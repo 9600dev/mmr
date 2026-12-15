@@ -3454,9 +3454,10 @@ class Trader():
         any opening while the approver tier is on. A BUY limit that opens asks
         for none, before the lock or under it. An order that is refused under
         the lock before any quote is read (an action that is not one, a
-        specification that is not one) asks for none either; nor does a look
-        that cannot be taken - an opening part found under the lock reads its
-        quote there.
+        specification that is not one, legs no opening on this side may
+        carry) asks for none either, and the position is not read for it
+        here; nor does a look that cannot be taken - an opening part found
+        under the lock reads its quote there.
 
         An order THROUGH ZERO asks for none before the lock either: it has a
         reducing part, and on this path that part goes to the broker the
@@ -3477,12 +3478,20 @@ class Trader():
             act = str(action).strip().upper()
             if act not in ('BUY', 'SELL') or not allow_open:
                 return False
+            from trader.trading.proposal import ExecutionSpec
+            spec = ExecutionSpec.from_dict(execution_spec)
+            # What the server refuses an OPENING for before it reads any quote
+            # (the specification itself; its legs for an entry on this side:
+            # the wrong side of the entry, IBKR's "no value" number). Asked
+            # before the position is read, because the answer is the same
+            # whatever the position is: an opening part of such an order is
+            # refused, a reducing part is valued from nothing.
+            if spec.validate(action=act):
+                return False
             if not force_open:
                 plan = _split_at_the_look(self, contract, act, quantity)
                 if plan.open_qty <= 0 or plan.reduce_qty > 0:
                     return False
-            from trader.trading.proposal import ExecutionSpec
-            spec = ExecutionSpec.from_dict(execution_spec)
             if opening_needs_live_price(act, spec.order_type, spec.limit_price):
                 return True
             threshold = usable_threshold(getattr(self, 'approver_required_above_usd', 0.0))

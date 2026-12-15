@@ -24,6 +24,10 @@ that answers after a stated wait):
    (On the direct path the quote was always read before the reducing part
    was placed; there it is read before the lock.) Nor an order that carries
    no authority to open: no part of it is opened, so nothing is read for it.
+2b. Nor an order whose specification the server refuses an opening for
+   before it reads any quote (a leg on the wrong side of the entry, IBKR's
+   "no value" number as a leg): it asks for no quote today, so none is read
+   before the lock, and the position is not read for it there either.
 3. An opening part that exists only under the lock (the position moved while
    the order queued) reads its quote THERE, after its reducing part has been
    placed - a whole order as much as the remainder of a crossing one.
@@ -301,6 +305,86 @@ def test_an_exit_queued_behind_an_approved_order_through_zero_waits_for_its_rema
             cover = named('exit', _direct(trader, SHORT, 'BUY', 40))
             await asyncio.gather(crossing, cover)
             assert trader.sent == [('SELL', 100.0, LONG.conId, 0.0), ('BUY', 40.0, SHORT.conId, Quotes.SILENT_S)]
+        finally:
+            close_trader(trader)
+
+    run_on_virtual_clock(main)
+
+
+# --------------------------------------------------------------------------- 2b. a specification no opening may carry
+
+#: (action, specification): each asks for a live price as an opening (a MARKET entry, a SELL
+#: that opens a short), and each is refused under the lock for its legs BEFORE any quote is read
+LEGS_NO_OPENING_MAY_CARRY = [
+    pytest.param('BUY', {'order_type': 'MARKET', 'exit_type': 'STOP_LOSS', 'stop_loss_price': 1.797e308},
+                 id="a market buy whose stop is IBKR's no-value number"),
+    pytest.param('SELL', {'order_type': 'LIMIT', 'limit_price': 97.0, 'exit_type': 'STOP_LOSS',
+                          'stop_loss_price': 93.0},
+                 id='a short at a limit with its stop below the entry'),
+    pytest.param('SELL', {'order_type': 'MARKET', 'exit_type': 'BRACKET', 'take_profit_price': 108.0,
+                          'stop_loss_price': 94.0},
+                 id='a short at the market with an inverted bracket'),
+    pytest.param('SELL', {'order_type': 'LIMIT', 'limit_price': 97.0, 'exit_type': 'TRAILING_STOP',
+                          'trailing_stop_percent': 250.0},
+                 id='a short at a limit with a trail that never triggers'),
+]
+
+
+@pytest.mark.parametrize('kind', ['full', 'silent'])
+@pytest.mark.parametrize('action, spec', LEGS_NO_OPENING_MAY_CARRY)
+def test_an_opening_that_is_refused_for_its_legs_requests_no_quote_before_the_lock_or_under_it(action, spec, kind):
+    """The read before the lock is made only for an opening part that asks for a quote TODAY.
+    An opening whose legs the server refuses asks for none: the refusal is made under the lock
+    before anything is valued. So nothing is requested for it before the lock either, and it is
+    refused when it is asked for - at 0 s, not after the 15 s of a silent stream.
+
+    (With the look judging the entry and not its legs, each of these made one request.)"""
+    async def main(loop):
+        trader = book_trader(BOOK, quotes=_quotes(kind, UNHELD))
+        try:
+            refused = await named('open', trader.place_expressive_order(UNHELD, action, 40, dict(spec)))
+            assert not refused.is_success() and 'Invalid execution spec' in str(refused.error), refused.error
+            assert trader.quotes.asked == [], f'an order that is refused for its legs asked market data: {trader.quotes.asked}'
+            assert trader.sent == [] and loop.time() == 0.0
+        finally:
+            close_trader(trader)
+
+    run_on_virtual_clock(main)
+
+
+#: (contract, action, quantity, what goes out): an opening, an order through zero and a close
+ORDERS_WITH_SUCH_LEGS = [
+    pytest.param(UNHELD, 'BUY', 40, [], id='a whole opening: refused'),
+    pytest.param(LONG, 'SELL', 130, [('SELL', 100.0, LONG.conId, 0.0)], id='through zero: its reduction alone'),
+    pytest.param(LONG, 'SELL', 100, [('SELL', 100.0, LONG.conId, 0.0)], id='a close: placed, its legs dropped'),
+]
+
+
+@pytest.mark.parametrize('contract, action, quantity, goes_out', ORDERS_WITH_SUCH_LEGS)
+def test_an_order_with_legs_no_opening_may_carry_is_not_looked_at_before_the_lock(
+        contract, action, quantity, goes_out):
+    """Whatever the position is, such an order asks for no quote: an opening part of it is
+    refused, a reducing part is valued from nothing. So the look does not read the position
+    for it - every read of the position made for the order is made under the lock, by the
+    placement itself, as before the unit. (A look that read the position first was one more
+    read in front of the read that splits the order.)"""
+    wrong_side = 108.0 if action == 'BUY' else 5.5          # a stop above a buy limit, below a sell limit
+    spec = {'order_type': 'LIMIT', 'limit_price': 9.75, 'exit_type': 'STOP_LOSS', 'stop_loss_price': wrong_side}
+
+    async def main(loop):
+        trader = book_trader(BOOK)
+        answers, under_the_lock = trader.get_positions, []
+
+        def read():
+            under_the_lock.append(trader.lock.locked())
+            return answers()
+
+        trader.get_positions = read
+        try:
+            await named('order', trader.place_expressive_order(contract, action, quantity, dict(spec)))
+            assert under_the_lock and all(under_the_lock), (
+                f'the position was read before the order had the lock: {under_the_lock}')
+            assert trader.sent == goes_out and trader.quotes.asked == []
         finally:
             close_trader(trader)
 
