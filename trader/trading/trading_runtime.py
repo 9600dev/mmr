@@ -4053,10 +4053,29 @@ class Trader():
         # the opening part was asked for and was not there before is the
         # opening part's (None: no request id is in force).
         reserved_before = self._reserved_under_the_request()
+        opening_raised = False
         if allow_open:
-            open_result = await self.place_expressive_order(
-                contract, action, plan.open_qty, execution_spec,
-                algo_name=algo_name, approver_key=approver_key, force_open=True)
+            try:
+                open_result = await self.place_expressive_order(
+                    contract, action, plan.open_qty, execution_spec,
+                    algo_name=algo_name, approver_key=approver_key, force_open=True)
+            except Exception as ex:
+                # Something RAISED while the opening part was being judged or
+                # placed (a gate input, a contract's multiplier, a failed
+                # self-check). Unguarded, the error left through the request
+                # wrapper's exception arm: the reply read 'UNKNOWN: intent
+                # ...: <the error>' and named no order, and the journal held
+                # no outcome - neither said that the closing part is working
+                # at the broker (BUG-184). The direct path has always caught
+                # it. The error is said as the wrapper's arm said it, and the
+                # reply below names the closing part.
+                self._note_failed_self_check(ex, 'the opening part of a position-crossing order')
+                logging.error(
+                    'flip split: the opening remainder of %s raised after the reduction of %s was placed '
+                    '(%s: %s); the reply names the reduction', plan.open_qty, plan.reduce_qty,
+                    type(ex).__name__, ex)
+                opening_raised = True
+                open_result = SuccessFail.fail(error=str(ex) or type(ex).__name__)
         else:
             open_result = SuccessFail.fail(error='opening exposure requires an approved proposal matching this exact order')
 
@@ -4069,9 +4088,22 @@ class Trader():
             # protective leg the broker ended). The word of its refusal
             # says so only when an order was RESERVED for it under the
             # request (_opening_part_label, BUG-180).
-            opening_unknown = _opening_part_label(
-                reserved_before, self._reserved_under_the_request(), open_result.error) == 'UNKNOWN'
-            if opening_unknown:
+            #
+            # An opening part that RAISED stays UNKNOWN whatever was
+            # reserved, so the reply keeps UNKNOWN as its first word, as it
+            # had before the call was guarded. The strategy executor files a
+            # failed reply it cannot match to an order by its words, and
+            # "PARTIAL ... was refused" with no word of doubt is "refused,
+            # nothing sent" to it: it would ask for its close again beside
+            # the closing part already working.
+            reserved_after = self._reserved_under_the_request()
+            opening_unknown = opening_raised or _opening_part_label(
+                reserved_before, reserved_after, open_result.error) == 'UNKNOWN'
+            if (opening_raised and reserved_before is not None and reserved_after is not None
+                    and not reserved_after - reserved_before):
+                said = (f'the opening remainder of {plan.open_qty:g} was not placed (an error ended it; '
+                        'no order of it was reserved)')
+            elif opening_unknown:
                 logging.warning(
                     'flip split: reduction of %s placed; what became of the opening remainder of %s '
                     'is NOT KNOWN - an order of it may be at the broker (%s); reduction execution '
