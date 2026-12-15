@@ -174,8 +174,6 @@ def print_df(df, title=None, notes=None):
 
     if df is None or df.empty:
         console.print("[dim]No data[/dim]")
-        for note in notes or ():
-            _print_words(note, 'yellow')
         return
 
     # Columns that benefit from wrapping (long text)
