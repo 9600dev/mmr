@@ -572,14 +572,14 @@ COMES_TO = [
 # catalogue can spell (played); what a later component is to bring (the line says which, in a field); a symbol
 # nobody has planned (a request no symbol makes, a broker the simulated gateway is not); a cell of the chokepoint
 # table (played); out of scope, and taken by nothing in the model.
-LINES = (39, 169, 134, 15, 164)
+LINES = (39, 168, 134, 15, 165)
 # ... and, of those, the 100 that were written (or written again) when the ledger was taken on the first trunk
 # and still stand (they were 130, and 119 on the second), the 118 that were written (or written again) when it
 # was taken on the trunk of fast-batch-17 and still stand (they were 132), and the 156 that were written (153) or
 # written again (3) when it was taken on the trunk of fast-batch-26.
 TRUNK_LINES = (2, 53, 21, 1, 23)
 SECOND_TRUNK_LINES = (10, 54, 26, 0, 28)
-THIRD_TRUNK_LINES = (17, 33, 59, 0, 47)
+THIRD_TRUNK_LINES = (17, 32, 59, 0, 48)
 # One number for the reached half: every branch that ran, in how many scenarios, first in which sequence
 # (``reach.reach_digest``). It is what `check` prints of a whole measurement, and what the whole measurement of
 # 2026-12-16 on the trunk of fast-batch-26 came to: so a count or a first sequence that is edited in the file,
@@ -3991,8 +3991,8 @@ def test_the_lines_that_nothing_plays_are_counted_by_what_holds_them():
     """Every branch that did not run, by the kind of line it has; and of the two kinds that carry
     no probe, what holds each line.
 
-    WHAT A LATER COMPONENT IS TO BRING: 169 lines, each of which says so in a field (``waits``)
-    and not only in its words: 157 name the faults component (a storage fault, a kill point
+    WHAT A LATER COMPONENT IS TO BRING: 168 lines, each of which says so in a field (``waits``)
+    and not only in its words: 156 name the faults component (a storage fault, a kill point
     inside a call, a second caller) and 18 the executor component (six name both). Nothing
     can hold them to what they name before it exists. What CAN be held is that nothing which
     is played takes one: no request here (above: a request takes nothing but what is listed
@@ -4024,8 +4024,8 @@ def test_the_lines_that_nothing_plays_are_counted_by_what_holds_them():
     left is what the ledger first said of those branches, the link dying inside the call
     (each of the requests is held to NOT taking them now).
 
-    They are 169 on the trunk of fast-batch-26 (157 name the faults component, 18 the
-    executor's, six both), and 33 of them were written when the ledger was taken there:
+    They are 168 on the trunk of fast-batch-26 (156 name the faults component, 18 the
+    executor's, six both), and 32 of them were written when the ledger was taken there:
     the kill points and the storage faults of the clauses that trunk's units added (a row
     claimed again for an exit, decision 17a; the quote of a part that arose under the lock;
     a protective order that raises after it read what it had displaced, BUG-223), and seven
@@ -4061,9 +4061,9 @@ def test_the_lines_that_nothing_plays_are_counted_by_what_holds_them():
     with it do not get there), and the second branch whose reach that trunk lost (a value
     no rate converts).
 
-    OUT OF SCOPE, with no cell of the table to show for it: 164 lines. 20 are held to the
+    OUT OF SCOPE, with no cell of the table to show for it: 165 lines. 20 are held to the
     request they name (what the design leaves out of the loop, made by hand above, which
-    also takes three branches that are the chokepoint table's); 144 are arguments, read by a
+    also takes three branches that are the chokepoint table's); 145 are arguments, read by a
     person."""
     lines = held_of(LEDGER)
     of = {kind: {name for name, each in lines.items() if not each['scenarios'] and reach.kind_of(each) == kind}
@@ -4071,7 +4071,7 @@ def test_the_lines_that_nothing_plays_are_counted_by_what_holds_them():
     _spelt, waiting, unplanned, table, apart, none = (of[kind] for kind in reach.KINDS)
     assert tuple(len(of[kind]) for kind in reach.KINDS[:5]) == LINES and none == set()
     assert {component: sum(1 for name in waiting if component in lines[name]['waits'])
-            for component in reach.LATER} == {'C17': 18, 'C18': 157}
+            for component in reach.LATER} == {'C17': 18, 'C18': 156}
     by_request = {branch for request in REQUESTS.values() for branch in request.takes}
     by_hand = {branch for request in OUT_OF_THE_LOOP.values() for branch in request.takes}
     assert not (by_request | by_hand) & waiting
