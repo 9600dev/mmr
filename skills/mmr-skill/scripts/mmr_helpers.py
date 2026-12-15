@@ -497,31 +497,55 @@ def _run_cli_to_completion(*args: str, timeout: int) -> str:
       of the file and the output so far. The command runs on to its end.
 
     The file is in the temporary directory, readable by its owner only, and
-    carries this process's id in its name."""
+    carries this process's id in its name.
+
+    The file is NOT a condition of starting the command. A temporary directory
+    that is gone (a volume that went away under a long-lived agent: `tempfile`
+    remembers its directory for the life of the process), read-only or full, or
+    none at all, used to stop a liquidation before it was started - an exit
+    that the route before this one sent. Then the command is started all the
+    same, in its own session, with what it prints going nowhere, and the answer
+    says that there is no output file and why."""
     cmd = _py_prefix() + ["python", "-m", "trader.mmr_cli"] + list(args)
     name = _command_words(args)[0] or "command"
-    handle, path = tempfile.mkstemp(prefix=f"mmr-{name}-{os.getpid()}-", suffix=".out",
-                                    dir=tempfile.gettempdir())            # created with mode 0600
-    os.close(handle)
-    output = open(path, "w")                     # the same file, by its name: `output.name` is the path
+    output, path, no_file = None, None, ""
+    try:
+        handle, path = tempfile.mkstemp(prefix=f"mmr-{name}-{os.getpid()}-", suffix=".out",
+                                        dir=tempfile.gettempdir())        # created with mode 0600
+        os.close(handle)
+        output = open(path, "w")                 # the same file, by its name: `output.name` is the path
+    except Exception as ex:                      # no directory, no permission, no space: no file
+        no_file = f"{type(ex).__name__}: {ex}"
+        _remove_quietly(path)                    # made and then not opened: nothing is left of it
+        output, path = None, None
     try:
         process = _invoke(cmd, None, start=lambda line: subprocess.Popen(
-            line, stdin=subprocess.DEVNULL, stdout=output, stderr=subprocess.STDOUT,
-            start_new_session=True, cwd=_STARTED_IN, env=_child_env(),
+            line, stdin=subprocess.DEVNULL, stdout=subprocess.DEVNULL if output is None else output,
+            stderr=subprocess.STDOUT, start_new_session=True, cwd=_STARTED_IN, env=_child_env(),
         ))
     except BaseException:
-        output.close()
-        os.unlink(path)
+        if output is not None:
+            output.close()
+        _remove_quietly(path)
         raise
     try:
         process.wait(timeout)
     except subprocess.TimeoutExpired:
         # NOT killed, and the file is not closed: the command goes on writing to it.
         _LEFT_RUNNING.append((process, output))
+        ran_on = f"{_unknown_verdict(args, timeout)} The helper did NOT end the command: it runs on to its end"
+        if output is None:
+            return (f"{ran_on}. There is NO output file: the helper could not make one ({no_file}) and started "
+                    f"the command all the same, so nothing it prints is kept - look at `orders`, `trades` and "
+                    f"`portfolio` to see what it did, and do not start the command again.")
         so_far = _ANSI_RE.sub('', _text_of(path).strip())
-        return (f"{_unknown_verdict(args, timeout)} The helper did NOT end the command: it runs on to its end, "
-                f"and everything it prints is in {path} - read that file to see what it did, and do not start "
-                f"the command again. Its output so far:\n{so_far or '(nothing yet)'}")
+        return (f"{ran_on}, and everything it prints is in {path} - read that file to see what it did, and do "
+                f"not start the command again. Its output so far:\n{so_far or '(nothing yet)'}")
+    if output is None:
+        return (f"`{name}` was started and has ended with exit status {process.returncode} (0: it reported no "
+                f"failure). There is NO output file: the helper could not make one ({no_file}) and started the "
+                f"command all the same, so what it printed is lost - look at `orders`, `trades` and `portfolio` "
+                f"to see what it did before anything else, and do not start it again blindly.")
     output.close()
     text = _text_of(path)
     try:
@@ -529,6 +553,14 @@ def _run_cli_to_completion(*args: str, timeout: int) -> str:
     except OSError:
         pass
     return _ANSI_RE.sub('', text.strip())
+
+
+def _remove_quietly(path: Optional[str]) -> None:
+    if path:
+        try:
+            os.unlink(path)
+        except OSError:
+            pass
 
 
 def _text_of(path: str) -> str:

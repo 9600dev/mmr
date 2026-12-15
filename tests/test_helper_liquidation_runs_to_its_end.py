@@ -28,6 +28,7 @@ import os
 import stat
 import subprocess
 import tempfile
+from types import SimpleNamespace
 
 import pytest
 
@@ -187,22 +188,80 @@ def _requests(rpc) -> list:
              if call.name == 'place_order_simple' else None) for call in rpc.calls]
 
 
+def _the_helpers_temporary_directory_is(module, monkeypatch, place) -> None:
+    """The HELPER MODULE's temporary directory is ``place``; the real ``mkstemp``
+    makes (or fails to make) the file there. Only the module's: the stand-in
+    for the command runs in this process and needs a directory of its own,
+    which a real command - another process - would not take from the helper."""
+    monkeypatch.setattr(module, 'tempfile', SimpleNamespace(gettempdir=lambda: str(place), mkstemp=tempfile.mkstemp))
+
+
+def _gone(module, monkeypatch, tmp_path) -> None:
+    _the_helpers_temporary_directory_is(module, monkeypatch, tmp_path / 'a-volume-that-went-away')
+
+
+def _read_only(module, monkeypatch, tmp_path) -> None:
+    place = tmp_path / 'read-only'
+    place.mkdir()
+    place.chmod(0o500)
+    _the_helpers_temporary_directory_is(module, monkeypatch, place)
+
+
+# The temporary directory when the helper is called -> what is done to it first.
+OUTPUT_FILE = {'a place for the output file': None, 'the temporary directory is gone': _gone,
+               'the temporary directory is read-only': _read_only}
+
+
 @pytest.mark.parametrize('mode', ['host', 'container'])
 @pytest.mark.parametrize('refuses', [(), (4036812,)], ids=['every close placed', 'one close refused'])
-def test_through_the_helper_the_liquidation_makes_the_requests_it_makes_typed_by_hand(mode, refuses):
+@pytest.mark.parametrize('place', OUTPUT_FILE)
+def test_through_the_helper_the_liquidation_makes_the_requests_it_makes_typed_by_hand(mode, refuses, place,
+                                                                                      monkeypatch, tmp_path):
     """The exit differential of the route: `cli('close-all-positions --yes')`, which
     now starts its command to run to its end, against `mmr close-all-positions
     --yes` - request for request, the cancel-all first and one close per non-zero
     position, a refused one included. (On the tree before the change the helper
     made the same requests through `subprocess.run`: the route decides who may
-    END the command, not what it asks for.)"""
+    END the command, not what it asks for.)
+
+    And in the state the route added: a temporary directory that cannot take the
+    output file. The tree before the unit needed no file and sent the
+    liquidation; so does this one - the same requests, with nothing but the
+    helper's ANSWER different (there is no text to give back: it says so)."""
+    if place == 'the temporary directory is read-only' and os.geteuid() == 0:
+        pytest.skip('root writes into a read-only directory')
     by_hand = AccountRpc(BOOK, working=STOPS, refuses=set(refuses))
     typed = run_mmr(['close-all-positions', '--yes'], sdk_over(by_hand))
     through = AccountRpc(BOOK, working=STOPS, refuses=set(refuses))
     module, fake = load_helpers(mode, respond=InProcessMmr(sdk_over(through)))
+    if OUTPUT_FILE[place] is not None:
+        OUTPUT_FILE[place](module, monkeypatch, tmp_path)
     answer = asyncio.run(module.MMRHelpers.cli('close-all-positions --yes'))
     assert fake.last.started_with == 'Popen' and fake.last.signals == []
     assert _requests(through) == _requests(by_hand)
     assert [name for name, _ in _requests(through)].count('place_order_simple') == 3
     assert through.working == by_hand.working == []
-    assert answer == typed.text.strip()
+    if OUTPUT_FILE[place] is None:
+        assert answer == typed.text.strip()
+        return
+    # Its own session, no standard input, and both streams to nowhere - not to a pipe.
+    kwargs = fake.last.kwargs
+    assert kwargs['stdout'] == subprocess.DEVNULL and kwargs['stderr'] == subprocess.STDOUT
+    assert kwargs['stdin'] == subprocess.DEVNULL and kwargs['start_new_session'] is True
+    assert answer.startswith(f'`close-all-positions` was started and has ended with exit status {typed.returncode} ')
+    assert 'There is NO output file' in answer and module._LEFT_RUNNING == []
+
+
+@pytest.mark.parametrize('line', ['close-all-positions --yes', 'resize-positions --max-bound 4000 --yes'])
+def test_with_no_output_file_an_expiry_ends_nothing_and_says_that_nothing_is_kept(line, monkeypatch, tmp_path):
+    module, fake = load_helpers(respond=outlives_its_budget)
+    _gone(module, monkeypatch, tmp_path)
+    answer = asyncio.run(module.MMRHelpers.cli(line))
+    (run,) = fake.runs
+    assert run.started_with == 'Popen' and run.signals == [] and run.waited == [120]
+    assert run.kwargs['stdout'] == subprocess.DEVNULL
+    verdict = _OPENING.format(command=line.split()[0], budget=120) + _AN_ORDER
+    assert answer.startswith(verdict + ' The helper did NOT end the command: it runs on to its end. There is NO '
+                                       'output file: the helper could not make one (FileNotFoundError')
+    assert 'do not start the command again' in answer and 'Its output so far' not in answer
+    assert [(process.run, sink) for process, sink in module._LEFT_RUNNING] == [(run, None)]
