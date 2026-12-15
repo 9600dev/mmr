@@ -29,8 +29,10 @@ import re
 import pytest
 from ib_async import Stock
 
-from in_memory_journal_world import desk, outcome_of
+from in_memory_journal_world import MARKET, UNREACHABLE, desk, outcome_of, stock
 from trader.common.reactivex import SuccessFail
+from trader.data.server_order_journal import EmergencyOrderJournal
+from trader.objects import Action
 from trader.trading.executioner import WorkingOrdersUnreadableError
 from trader.trading.risk_gate import RiskGate, RiskLimits
 
@@ -294,6 +296,126 @@ async def test_every_reply_of_a_placement_carries_the_status_just_written_to_the
         replayed = await d.ask(path, 'BUY', 40, 'the-opening')
         assert str(replayed.error) == str(refused.error) and replayed.journal_status == 'REJECTED'
         assert d.sent() == []
+
+
+async def _direct(d, action, quantity, intent, owner='orb_wds'):
+    """The request wrapper's OWN answer to a direct order (`mmr buy` /
+    `sell`), asked as ``Trader.place_order_simple`` asks it. That method
+    hands a failure on as a throwing observable, and the RPC handler above it
+    builds a reply of its own: neither carries the field over."""
+    async with d.server.serialized_orders():
+        return await d.server._run_order_intent(
+            'simple', intent, d.server._place_order_simple,
+            (stock(), action, None, quantity, None, True, 0.0), dict(algo_name=owner))
+
+
+@pytest.mark.asyncio
+async def test_a_placement_that_raises_carries_the_status_its_journal_row_holds(monkeypatch):
+    """A placement that RAISES ends in the wrapper's exception arm: every
+    refusal of the direct door (it hands each back as an error), and anything
+    that raises on the approve path. The answer states what that arm filed -
+    REJECTED, RETRYABLE or UNKNOWN: the row's own status, each time."""
+    with desk({}) as d:
+        _a_strategy_turnover_cap_of_one_dollar(d)
+        refused = await _direct(d, Action.BUY, 40, 'the-opening')
+        assert str(refused.error).startswith('REJECTED: intent the-opening: risk gate rejected: ')
+        assert (refused.journal_status, _filed(d, 'the-opening')) == ('REJECTED', ('REJECTED', 0))
+
+    with desk({100: 100}) as d:
+        stop = d.foreign_working_stop(100)
+        deferred = await _direct(d, Action.SELL, 100, 'the-close')
+        assert str(deferred.error).startswith('RETRYABLE: intent the-close: DEFERRED: ')
+        assert (deferred.journal_status, _filed(d, 'the-close')) == ('RETRYABLE', ('RETRYABLE', 0))
+        assert d.sent() == []
+
+        # The same close once the shares are free, its hand-over to the broker lost.
+        stop.orderStatus.status = 'Cancelled'
+        d.server.order_tracker.on_trade(stop)
+
+        async def the_send_is_lost(contract, order):
+            raise ConnectionError('socket closed while the order was handed over')
+
+        d.server.client.subscribe_place_order.side_effect = the_send_is_lost
+        lost = await _direct(d, Action.SELL, 100, 'the-close')
+        assert str(lost.error).startswith('UNKNOWN: intent the-close: ')
+        assert (lost.journal_status, _filed(d, 'the-close')) == ('UNKNOWN', ('UNKNOWN', 1))
+
+    for path in ('expressive', 'rpc_expressive'):
+        with desk({}) as d:
+            async def margin_checks(contract, order):
+                raise RuntimeError('probe: a gate input raised')
+
+            monkeypatch.setattr(d.server, 'margin_checks', margin_checks)
+            raised = await d.ask(path, 'BUY', 40, 'the-opening')
+            assert str(raised.error) == 'REJECTED: intent the-opening: probe: a gate input raised'
+            assert (raised.journal_status, _filed(d, 'the-opening')) == ('REJECTED', ('REJECTED', 0))
+            assert d.sent() == []
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize('path', ['expressive', 'rpc_expressive'])
+async def test_the_answers_for_an_id_that_already_holds_an_order_state_unknown(path):
+    """Three answers say "an order may be working under this id; reconcile":
+    another request under an id that holds a reserved order, the same request
+    while the journal cannot be asked, and an id the in-memory journal says
+    is claimed. Each states UNKNOWN in the field, beside its first word, and
+    sends nothing."""
+    with desk({100: 100}) as d:
+        placed = await d.ask(path, 'SELL', 60, 'the-close')
+        assert placed.is_success(), placed.error
+        order_id = d.server.server_order_journal().get('the-close')['orders'][0]['orderId']
+
+        # Another request (SELL 40, not 60) under the id that holds the order.
+        other = await d.ask(path, 'SELL', 40, 'the-close')
+        assert str(other.error) == (
+            f'UNKNOWN: intent the-close is already claimed; reconcile reserved broker orders [{order_id}] '
+            '(intent ID reused with a different account or payload)')
+        assert other.journal_status == 'UNKNOWN' and other.not_submitted is False
+
+        # The same request while the order journal cannot be asked.
+        with d.storage(UNREACHABLE):
+            unasked = await d.ask(path, 'SELL', 60, 'the-close')
+        assert str(unasked.error).startswith(
+            'UNKNOWN: intent the-close already reserved a broker order in this process and the order '
+            'journal cannot be asked (')
+        assert unasked.journal_status == 'UNKNOWN' and getattr(unasked, 'not_submitted', False) is False
+
+        assert d.sent() == [('SELL', 60.0)] and d.cancels == []
+
+    with desk({100: 100}) as d:
+        # The journal cannot be asked, and the in-memory journal - where an
+        # exit is claimed then - answers that the id is taken (another request
+        # under it claimed it there while this one waited for the journal).
+        class TakenInMemory(EmergencyOrderJournal):
+            def claim(self, intent_id, fingerprint, account):
+                return False
+
+        d.server._emergency_order_journal = TakenInMemory()
+        with d.storage(UNREACHABLE):
+            taken = await d.ask(path, 'SELL', 100, 'the-close')
+        assert str(taken.error) == 'UNKNOWN: emergency intent the-close already claimed; reconcile broker orders'
+        assert taken.journal_status == 'UNKNOWN' and taken.not_submitted is False
+        assert d.sent() == [] and d.cancels == []
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize('symbol', ['AUDIT', 'UNKNOWN', 'DEFERRED'])
+async def test_the_part_the_server_split_off_as_opening_is_an_opening_whatever_the_position_reads(
+        monkeypatch, symbol):
+    """The class of the after-hours refusal is stated only for an order the
+    server READ as opening. The opening part of a crossing order is one by
+    construction (``force_open``): its closing part went out a moment ago, so
+    the position still reads 100 long and a read alone would call SELL 50 a
+    reduction. Final for its request id, whatever the contract is called."""
+    with desk({100: 100}) as d:
+        _it_is_after_hours(d, monkeypatch)
+
+        result = await d.server.place_expressive_order(
+            _named(symbol), 'SELL', 50, MARKET, force_open=True, client_intent_id='the-opening-part')
+
+        assert not result.is_success() and f'{symbol}: {AFTER_HOURS}' in str(result.error)
+        assert d.sent() == []
+        assert (result.journal_status, _filed(d, 'the-opening-part')) == ('REJECTED', ('REJECTED', 0))
 
 
 # ---------------------------------------------------------------------------

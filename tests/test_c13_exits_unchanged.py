@@ -207,3 +207,103 @@ async def test_a_refused_exit_is_filed_as_one_that_may_be_asked_again_and_goes_o
             assert d.sent() == at_the_broker
             assert _filed(d) == ('SUBMITTED', 1)
         assert d.cancels == []
+
+
+# ---------------------------------------------------------------------------
+# A close whose position could not be READ, refused after hours
+# ---------------------------------------------------------------------------
+#
+# The opening-only branch of both order paths also holds a physical close
+# whose position could not be read: "not an exit", fail-closed, and gated
+# like an open. After hours it is refused in the opening's sentence, which
+# begins with the contract's symbol. For a contract called UNKNOWN or
+# DEFERRED those words have always filed the request "may be asked again",
+# and the SAME request id went out once the position was readable. The first
+# build of C13 stated the refusal's class (final) for every order in that
+# branch: these cells were then filed REJECTED and their refusal replayed for
+# ever - the only cells of the review's table that differed at the broker.
+# The class is now stated only where the server READ the position as opening.
+
+LIMIT = {'order_type': 'LIMIT', 'limit_price': 9.5}
+UNREAD_CLOSES = {
+    'the approve path': lambda d, c: d.expressive('SELL', 100, INTENT, contract=c),
+    'the approve path, a limit order': lambda d, c: d.expressive('SELL', 100, INTENT, contract=c, spec=LIMIT),
+    'the RPC handler': lambda d, c: d.rpc_expressive('SELL', 100, INTENT, contract=c),
+    'the direct door, at market': lambda d, c: d.simple('SELL', 100, INTENT, contract=c),
+    'the direct door, a limit order': lambda d, c: d.simple('SELL', 100, INTENT, contract=c, limit=9.5),
+}
+
+
+def _the_position_read_fails(d):
+    readable = d.server.get_positions
+
+    def unreadable():
+        raise RuntimeError('probe: the positions cannot be read')
+
+    d.server.get_positions = unreadable
+    return lambda: setattr(d.server, 'get_positions', readable)
+
+
+def _the_position_is_not_a_number(d):
+    d.held[100] = float('nan')
+    return lambda: d.held.__setitem__(100, 100)
+
+
+NOT_READ = {'the position read fails': _the_position_read_fails,
+            'the position is not a number': _the_position_is_not_a_number}
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize('symbol', ['UNKNOWN', 'DEFERRED'])
+@pytest.mark.parametrize('not_read', list(NOT_READ))
+@pytest.mark.parametrize('path', list(UNREAD_CLOSES))
+async def test_a_close_whose_position_could_not_be_read_goes_out_under_the_same_id_once_it_can(
+        monkeypatch, path, not_read, symbol):
+    """100 held and not readable, SELL 100 after hours, a contract whose
+    symbol is a marker word. Refused in the opening's words, nothing sent,
+    filed RETRYABLE - never final. Once the position is readable the same
+    request id is claimed again, the order is an exit, and it goes out."""
+    with desk({100: 100}) as d:
+        _after_hours(d, monkeypatch)
+        readable_again = NOT_READ[not_read](d)
+
+        refused = await UNREAD_CLOSES[path](d, _named(symbol))
+
+        assert not refused.is_success() and AFTER_HOURS in str(refused.error), refused.error
+        assert d.sent() == [] and d.cancels == []
+        assert _filed(d) == ('RETRYABLE', 0)
+
+        readable_again()
+        again = await UNREAD_CLOSES[path](d, _named(symbol))
+
+        assert again.is_success(), again.error
+        assert d.sent() == [('SELL', 100.0)] and d.cancels == []
+        assert _filed(d) == ('SUBMITTED', 1)
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize('not_read', list(NOT_READ))
+@pytest.mark.parametrize('path', list(UNREAD_CLOSES))
+async def test_the_same_close_of_an_ordinary_contract_is_filed_as_it_was(monkeypatch, path, not_read):
+    """AS FOUND, on the tree before the unit and after it: the twin for a
+    contract with an ordinary symbol holds no marker word, is filed REJECTED,
+    and the same request id is answered with the stored refusal - nothing is
+    sent when the position is readable again (a NEW request id goes out).
+    This states what the unit leaves alone, not what is right: whether such a
+    refusal should be final is not this unit's question."""
+    with desk({100: 100}) as d:
+        _after_hours(d, monkeypatch)
+        readable_again = NOT_READ[not_read](d)
+
+        refused = await UNREAD_CLOSES[path](d, _named('AUDIT'))
+
+        assert not refused.is_success() and AFTER_HOURS in str(refused.error), refused.error
+        assert d.sent() == [] and d.cancels == []
+        assert _filed(d) == ('REJECTED', 0)
+
+        readable_again()
+        again = await UNREAD_CLOSES[path](d, _named('AUDIT'))
+
+        assert not again.is_success() and AFTER_HOURS in str(again.error), again.error
+        assert d.sent() == [] and d.cancels == []
+        assert _filed(d) == ('REJECTED', 0)

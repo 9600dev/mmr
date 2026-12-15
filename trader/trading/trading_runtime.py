@@ -3311,6 +3311,42 @@ class Trader():
         # direction rule is verified there, where the toolchain can see it.
         return reduces_exposure(act, held, qty)
 
+    def _read_as_opening(self, contract: Contract, action: str, quantity: float) -> bool:
+        """True only when the server has READ the position and the read says
+        that ``action quantity`` on ``contract`` reduces nothing.
+
+        ``order_reduces_exposure`` answers False both for an order that opens
+        and for one whose position could not be read (fail-closed: gated like
+        an open). The second may be a physical close. This is the question
+        for the one place that must tell them apart: whether a refusal made
+        in the opening-only branch may state its CLASS (final for its request
+        id, BUG-180). A close whose position read failed is refused there in
+        words, and for words that hold a marker - a contract called UNKNOWN
+        or DEFERRED - its request has always been filed "may be asked again"
+        and went out under the same id once the position was readable. With
+        the class stated for it, it was filed final and its refusal replayed
+        for ever (review of fix unit C13). So: no read, no class - the words
+        are read as they always were.
+
+        Not a read: a position read that fails, a size that is not a number
+        (NaN, an infinity), a conId, an action or a quantity that cannot be
+        judged. A second read of the position, made by the caller in the
+        same synchronous stretch as its classification; it decides nothing
+        about whether the order is refused or sent.
+        """
+        try:
+            conid = int(getattr(contract, 'conId', 0) or 0)
+            qty = float(quantity or 0.0)
+        except (TypeError, ValueError, OverflowError):
+            return False
+        act = str(action).strip().upper()
+        if conid <= 0 or act not in ('BUY', 'SELL') or not math.isfinite(qty) or qty <= 0:
+            return False
+        held = self._signed_position(conid)
+        if held is None or not math.isfinite(held):
+            return False
+        return not reduces_exposure(act, held, qty)
+
     def split_for_order(
         self, contract: Contract, action: str, quantity: float
     ) -> SplitPlan:
@@ -6450,9 +6486,16 @@ class Trader():
                 # The sentence begins with the contract's symbol, which the
                 # caller supplies: its class is stated, so that a contract
                 # called UNKNOWN or DEFERRED is refused as finally as any
-                # other (BUG-180).
+                # other (BUG-180) - where the server READ the position as
+                # opening, and only there. This branch also holds a physical
+                # close whose position could not be read ("not an exit",
+                # fail-closed): no class is stated for it, so its words are
+                # read as they always were and a refusal filed "may be asked
+                # again" goes out under the same id once the position is
+                # readable (_read_as_opening; no await since classification).
                 after_hours = SuccessFail.fail(error=f'{contract.symbol}: {overnight}')
-                after_hours.refusal_class = REFUSAL_PLAIN
+                if force_open or self._read_as_opening(contract, action, quantity):
+                    after_hours.refusal_class = REFUSAL_PLAIN
                 return after_hours
 
         # Tri-state gate record carried into the entry leg's minted token
@@ -8009,9 +8052,15 @@ class Trader():
             if overnight:
                 # The sentence begins with the contract's symbol, which the
                 # caller supplies: its class is stated on the refusal, as on
-                # the approve path (BUG-180).
+                # the approve path (BUG-180) - and, as there, only where the
+                # server READ the position as opening. The whole quantity is
+                # "opening" here also when the position could not be read
+                # (split_for_order, fail-closed), and that order may be a
+                # physical close: no class, its words are read as before
+                # (_read_as_opening; no await since the split above).
                 after_hours = ValueError(f'{contract.symbol}: {overnight}')
-                setattr(after_hours, 'refusal_class', REFUSAL_PLAIN)
+                if self._read_as_opening(contract, str(action), final_qty):
+                    setattr(after_hours, 'refusal_class', REFUSAL_PLAIN)
                 return rx.throw(after_hours)
             if position_value_hint is None and not quote_asked:
                 # The WHOLE order opens, and only under the lock: it stated
