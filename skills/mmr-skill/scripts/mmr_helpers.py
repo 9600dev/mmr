@@ -5,6 +5,7 @@ import os
 import re
 import subprocess
 import sys
+import tempfile
 import time
 from pathlib import Path
 from typing import Any, Callable, Dict, List, Optional, Sequence, Tuple, Union
@@ -253,11 +254,17 @@ def _dockers_own_words(cmd: List[str]) -> int:
     return 0
 
 
-def _invoke(cmd: List[str], timeout: int) -> subprocess.CompletedProcess:
-    """Run a subprocess; caller handles TimeoutExpired."""
+def _invoke(cmd: List[str], timeout: Optional[int], start: Optional[Callable[[List[str]], Any]] = None) -> Any:
+    """Run a subprocess; caller handles TimeoutExpired.
+
+    With ``start`` (_run_cli_to_completion: a command the helper must not end)
+    the line - translated here, in the one place a line is translated - is
+    handed to it instead, and what it returns is returned."""
     if _exec_mode() == "container":
         own = _dockers_own_words(cmd)
         cmd = [*cmd[:own], *_translate_paths(cmd[own:])]
+    if start is not None:
+        return start(cmd)
     return subprocess.run(
         cmd, capture_output=True, text=True,
         cwd=_STARTED_IN, timeout=timeout, env=_child_env(),
@@ -453,6 +460,85 @@ def _run_cli_sync(*args: str, timeout: int = 30) -> str:
     return _ANSI_RE.sub('', (result.stdout + result.stderr).strip())
 
 
+# The commands that place one order after another, and what tells them to act.
+_ONE_ORDER_AFTER_ANOTHER = ("close-all-positions", "resize-positions", "resize")
+_CONSENT_FLAGS = ("--yes", "-y")
+# Commands a helper stopped waiting for and did not end: (the process, its
+# output file). Kept so that neither is collected - and the file closed - while
+# the command is still writing.
+_LEFT_RUNNING: List[Tuple[Any, Any]] = []
+
+
+def _runs_to_its_end(args: Sequence[str]) -> bool:
+    """Whether a command line is a liquidation or a resize that was told to act
+    (`--yes`): the commands _run_cli_to_completion is for."""
+    return _command_words(args)[0] in _ONE_ORDER_AFTER_ANOTHER and any(word in _CONSENT_FLAGS for word in args)
+
+
+def _run_cli_to_completion(*args: str, timeout: int) -> str:
+    """Run an mmr command that the helper must never end: a confirmed
+    `close-all-positions` or `resize-positions`. (The owner's decision 5a of
+    2026-12-13: "close-all no longer dies at the helper's timeout".)
+
+    `close-all-positions --yes` cancels every working order - the stops - and
+    then closes the positions one after another. `subprocess.run` KILLS its
+    child when the budget runs out; a liquidation killed between the cancel-all
+    and its last close leaves positions open and unprotected. So the budget
+    here only decides when the helper stops WAITING:
+
+    * the command is started in a session of its own (a signal to the agent's
+      process group does not reach it), with no standard input and with both
+      output streams going to a file - not to a pipe, whose reader would be
+      gone when the helper returned;
+    * when it ends within the budget, the answer is what it printed, as from
+      every other helper, and the file is removed;
+    * when it does not, nothing is killed and the file is left open: the
+      answer is the UNKNOWN verdict of a command that places orders, the path
+      of the file and the output so far. The command runs on to its end.
+
+    The file is in the temporary directory, readable by its owner only, and
+    carries this process's id in its name."""
+    cmd = _py_prefix() + ["python", "-m", "trader.mmr_cli"] + list(args)
+    name = _command_words(args)[0] or "command"
+    handle, path = tempfile.mkstemp(prefix=f"mmr-{name}-{os.getpid()}-", suffix=".out",
+                                    dir=tempfile.gettempdir())            # created with mode 0600
+    os.close(handle)
+    output = open(path, "w")                     # the same file, by its name: `output.name` is the path
+    try:
+        process = _invoke(cmd, None, start=lambda line: subprocess.Popen(
+            line, stdin=subprocess.DEVNULL, stdout=output, stderr=subprocess.STDOUT,
+            start_new_session=True, cwd=_STARTED_IN, env=_child_env(),
+        ))
+    except BaseException:
+        output.close()
+        os.unlink(path)
+        raise
+    try:
+        process.wait(timeout)
+    except subprocess.TimeoutExpired:
+        # NOT killed, and the file is not closed: the command goes on writing to it.
+        _LEFT_RUNNING.append((process, output))
+        so_far = _ANSI_RE.sub('', _text_of(path).strip())
+        return (f"{_unknown_verdict(args, timeout)} The helper did NOT end the command: it runs on to its end, "
+                f"and everything it prints is in {path} - read that file to see what it did, and do not start "
+                f"the command again. Its output so far:\n{so_far or '(nothing yet)'}")
+    output.close()
+    text = _text_of(path)
+    try:
+        os.unlink(path)
+    except OSError:
+        pass
+    return _ANSI_RE.sub('', text.strip())
+
+
+def _text_of(path: str) -> str:
+    try:
+        with open(path, "r", errors="replace") as written:
+            return written.read()
+    except OSError:
+        return ""
+
+
 def _run_cli_json_sync(*args: str, timeout: int = 30) -> dict:
     """Run mmr CLI with --json; parse stdout only (stderr carries uv / logging
     noise that would break json.loads)."""
@@ -486,6 +572,12 @@ def _run_sdk_script_sync(script: str, timeout: int = 30) -> str:
 async def _run_cli(*args: str, timeout: int = 30) -> str:
     async with _CLI_SLOTS:
         return await asyncio.to_thread(_run_cli_sync, *args, timeout=timeout)
+
+
+async def _run_cli_unended(*args: str, timeout: int) -> str:
+    """_run_cli for a command the helper must not end: see _run_cli_to_completion."""
+    async with _CLI_SLOTS:
+        return await asyncio.to_thread(_run_cli_to_completion, *args, timeout=timeout)
 
 
 async def _run_cli_json(*args: str, timeout: int = 30) -> dict:
@@ -4199,4 +4291,8 @@ class MMRHelpers:
         args = shlex.split(command)
         # The budget of the helper named after the command: `cli("approve 3")` on a
         # fixed 30 s undid the precaution approve() takes (BUG-75). A read keeps 30 s.
+        if _runs_to_its_end(args):
+            # A liquidation or a resize that was told to act: the budget ends the
+            # helper's wait and never the command (see _run_cli_to_completion).
+            return await _run_cli_unended(*args, timeout=_budget_for(args))
         return await _run_cli(*args, timeout=_budget_for(args))

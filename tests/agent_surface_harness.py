@@ -582,9 +582,16 @@ STATE_CHANGING_COMMANDS = frozenset(
 
 @dataclass
 class Run:
-    """One command a helper handed to ``subprocess.run``."""
+    """One command a helper handed to ``subprocess.run`` - or started with
+    ``subprocess.Popen`` (:attr:`started_with` says which): then :attr:`kwargs` are
+    ``Popen``'s, :attr:`waited` is every budget the helper gave ``wait``, and
+    :attr:`signals` is everything it did to END the command (``kill``,
+    ``terminate``, ``send_signal``)."""
     argv: list
     kwargs: dict
+    started_with: str = 'run'
+    waited: list = field(default_factory=list)
+    signals: list = field(default_factory=list)
 
     @property
     def env(self) -> Optional[dict]:
@@ -596,6 +603,10 @@ class Run:
 
     @property
     def timeout(self):
+        """The budget the helper gave the command: ``run``'s ``timeout``, or the
+        one it last gave ``wait`` for a command it started with ``Popen``."""
+        if self.started_with == 'Popen':
+            return self.waited[-1] if self.waited else None
         return self.kwargs.get('timeout')
 
     @property
@@ -620,11 +631,58 @@ class Run:
         return [options[i + 1] for i, part in enumerate(options[:-1]) if part in ('-e', '--env')]
 
 
+class FakeProcess:
+    """What :meth:`FakeSubprocess.Popen` hands back. The command "runs" when the
+    helper waits for it: ``respond`` is asked then, once, with the budget of that
+    wait on the :class:`Run`. What the command printed - stdout, then stderr - is
+    written to the file the helper gave it as its standard output, as a real
+    child would have; a ``respond`` that raises ``TimeoutExpired`` is a command
+    still running when the wait ends (``poll()`` stays None), and what the helper
+    then does to it is in :attr:`Run.signals`."""
+
+    def __init__(self, run: Run, respond: Optional[Callable[[Run], Any]]):
+        self.run, self.respond = run, respond
+        self.args, self.pid, self.returncode = run.argv, 4242, None
+        self._asked = False
+
+    def wait(self, timeout=None):
+        self.run.waited.append(timeout)
+        if self.returncode is not None:
+            return self.returncode
+        if self._asked:                                  # it outlived one wait already: still running
+            raise subprocess.TimeoutExpired(self.run.argv, timeout)
+        self._asked = True
+        result = (subprocess.CompletedProcess(self.run.argv, 0, stdout='', stderr='') if self.respond is None
+                  else self.respond(self.run))
+        printed = (result.stdout or '') + (result.stderr or '')
+        sink = self.run.kwargs.get('stdout')
+        if printed and hasattr(sink, 'write'):
+            sink.write(printed)
+            sink.flush()
+        self.returncode = result.returncode
+        return self.returncode
+
+    def poll(self):
+        return self.returncode
+
+    def kill(self):
+        self.run.signals.append('kill')
+
+    def terminate(self):
+        self.run.signals.append('terminate')
+
+    def send_signal(self, signal):
+        self.run.signals.append(signal)
+
+
 class FakeSubprocess:
     """Stands in for the ``subprocess`` module inside a helper module."""
 
     TimeoutExpired = subprocess.TimeoutExpired
     CompletedProcess = subprocess.CompletedProcess
+    DEVNULL = subprocess.DEVNULL
+    STDOUT = subprocess.STDOUT
+    PIPE = subprocess.PIPE
 
     def __init__(self, respond: Optional[Callable[[Run], Any]] = None):
         self.runs: list = []
@@ -636,6 +694,13 @@ class FakeSubprocess:
         if self.respond is None:
             return subprocess.CompletedProcess(run.argv, 0, stdout='', stderr='')
         return self.respond(run)
+
+    def Popen(self, cmd, **kwargs):
+        """A command the helper starts and waits for itself (the liquidation and
+        the resize that were told to act: they are never ended by the helper)."""
+        run = Run(list(cmd), dict(kwargs), started_with='Popen')
+        self.runs.append(run)
+        return FakeProcess(run, self.respond)
 
     @property
     def last(self) -> Run:
