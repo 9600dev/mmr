@@ -13,7 +13,3 @@ that local file, not at anything you can fetch here.
 
 If you are setting up a fresh clone, create it as you go; nothing in the code
 reads it. It is a human operator's log.
-
-Note: versions of the file from before 2026-07-24 remain in this repository's
-git history, including the strategy roster. Removing it from tracking stops
-future publication; it does not retract what was already pushed.

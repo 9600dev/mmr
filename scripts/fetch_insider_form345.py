@@ -9,9 +9,10 @@
 Source: https://www.sec.gov/files/structureddata/data/insider-transactions-data-sets/<YYYY>q<N>_form345.zip
 (one zip per FILING quarter; tab-separated SUBMISSION, REPORTINGOWNER,
 NONDERIV_TRANS, DERIV_TRANS, ... "as filed", amendments included). The SEC
-asks for a descriptive User-Agent and at most 10 requests/second; this
-script sends ``--user-agent`` (default names this project and a contact) and
-spaces requests >= 0.2 s apart.
+asks for a descriptive User-Agent that names a contact it can reach, and at
+most 10 requests/second; this script sends ``--user-agent`` (default: the
+``SEC_USER_AGENT`` environment variable, ``<name> <e-mail address>``), REFUSES
+to download while no contact is stated, and spaces requests >= 0.2 s apart.
 
 Outputs (D03 layout - one insider DB per research directory, next to its
 history DB):
@@ -62,7 +63,9 @@ DEFAULT_CACHE = '~/.local/share/mmr/insider_form345'
 DEFAULT_FULL_DB = '~/.local/share/mmr/research_full/' + INSIDER_DB_NAME
 DEFAULT_DEV_DB = '~/.local/share/mmr/research_dev/' + INSIDER_DB_NAME
 DEFAULT_DEV_CUTOFF = '2024-06-30'
-DEFAULT_USER_AGENT = 'MMR Research mmr-research@example.com'   # SEC format: '<name> <email>' - parentheses get the Archives 403 'Undeclared Automated Tool'
+# A PLACEHOLDER that shows the SEC's format, '<name> <email>' (parentheses get the Archives 403 'Undeclared Automated
+# Tool'). It names nobody, so a download is refused until SEC_USER_AGENT or --user-agent states a contact.
+DEFAULT_USER_AGENT = 'MMR Research mmr-research@example.com'
 MIN_REQUEST_INTERVAL_S = 0.2          # <= 5 requests/second, under the SEC's 10/s
 TABLES = ('SUBMISSION', 'REPORTINGOWNER', 'NONDERIV_TRANS', 'DERIV_TRANS')
 
@@ -111,6 +114,13 @@ def _throttle() -> None:
     if wait > 0:
         time.sleep(wait)
     _last_request_at = time.monotonic()
+
+
+def contact_stated(user_agent: Optional[str]) -> bool:
+    """True when ``user_agent`` holds an address the SEC could write to (one at a documentation domain names nobody)."""
+    words = (user_agent or '').replace('<', ' ').replace('>', ' ').split()
+    return any('@' in word and not word.lower().rstrip('.,;)').endswith(('@example.com', '@example.net', '@example.org'))
+               for word in words)
 
 
 def _request(url: str, user_agent: str, method: str = 'GET', timeout: float = 300.0) -> Tuple[int, bytes]:
@@ -1140,6 +1150,11 @@ def main(argv: Optional[Sequence[str]] = None) -> int:
 
     args = ap.parse_args(argv)
     if args.cmd == 'build':
+        if not args.no_download and not contact_stated(args.user_agent):
+            print("refusing to download: the SEC asks an automated client for a contact it can reach, and none is stated. "
+                  "Set SEC_USER_AGENT (or pass --user-agent) to '<name> <e-mail address>', without parentheses. "
+                  "--no-download builds from the zips already in --cache-dir and needs none.", file=sys.stderr)
+            return 2
         cache = Path(os.path.expanduser(args.cache_dir))
         last = args.last
         if last == 'latest':

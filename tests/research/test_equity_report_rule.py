@@ -44,9 +44,15 @@ def _results(**over):
 IDS = list(_results().keys())
 
 
+# The family's documents (PREREG.md, REPORT.md, the ledger) cite the round-1 checkpoint as 92653bf, the id that
+# commit had when they were written. In this repository the same commit, holding the same candidates.yaml, has
+# the id below; the documents keep the id they were written with.
+ROUND1_CHECKPOINT = '7c472566c3dbdc83673e066ba6285ad184ee3f8d'
+
+
 def test_original_entries_are_exactly_the_92653bf_registry():
     try:
-        text = subprocess.run(['git', 'show', '92653bf:research/lowfreq/equity/candidates.yaml'], cwd=str(REPO),
+        text = subprocess.run(['git', 'show', ROUND1_CHECKPOINT + ':research/lowfreq/equity/candidates.yaml'], cwd=str(REPO),
                               capture_output=True, text=True, timeout=20, check=True).stdout
     except (subprocess.SubprocessError, FileNotFoundError):
         pytest.skip('git history not available')

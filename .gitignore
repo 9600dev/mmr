@@ -48,3 +48,4 @@ docs/SMOKE_TEST_*.md
 # Coverage measurements (scripts/coverage_gate.py run) - regenerable, never committed.
 .coverage_gate/
 .coverage
+.DS_Store
