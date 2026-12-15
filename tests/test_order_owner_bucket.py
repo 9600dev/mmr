@@ -360,7 +360,15 @@ async def test_an_order_whose_position_cannot_be_read_is_an_open_under_every_spe
     This is ONE of the orders that are refused now, were placed before, and
     MAY have been reducing a position. It is not the only one, and a stock
     does not always "end at the concentration check" in this state, as this
-    docstring used to say: see the next test."""
+    docstring used to say: see the next test.
+
+    Integration, batch 12 (unit D130b; the owner's answer of 2026-12-15 to
+    Q15: "Refuse, as for stocks - Refused in both cases with the reason 'the
+    position could not be read'; it goes out when sent again once the read
+    works"): a currency-pair order whose position read FAILS no longer
+    reaches the order rate. All four are refused for the position, on both
+    paths and under every spelling, and nothing is submitted. (This test
+    held: two go out, the third and the fourth are refused for the rate.)"""
     pair = Forex('EURUSD', conId=900)
     trader, books = gate_trader(limits=RiskLimits(max_signals_per_hour=2))
     books.quote(pair, bid=1.0890, ask=1.0892, last=1.0891)
@@ -372,11 +380,11 @@ async def test_an_order_whose_position_cannot_be_read_is_an_open_under_every_spe
     outcomes = [await place(trader, path, pair, 'SELL', 20_000, limit=1.0, algo_name=label)
                 for _ in range(4)]
     shut_down(trader)
-    assert _accepted(outcomes) == [True, True, False, False]
-    assert all('order rate limit exceeded: 2 >= 2/hour' in refused.error for refused in outcomes[2:])
+    assert _accepted(outcomes) == [False, False, False, False]
+    assert all('aggregate position could not be valued: the position could not be read; the order was not sent'
+               in refused.error for refused in outcomes)
     rows = submissions(trader.event_store.events)
-    assert [(row.strategy_name, bool(row.metadata.get('exit_class'))) for row in rows] == [
-        (order_owner(label), False)] * 2
+    assert [(row.strategy_name, bool(row.metadata.get('exit_class'))) for row in rows] == []
 
 
 # The tests from here to the long-label section run on the staged stack: the
