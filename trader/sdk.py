@@ -461,6 +461,30 @@ def _cut_of(result) -> list:
     return [cut for cut in cuts if isinstance(cut, dict)]
 
 
+def names_instrument(typed: Any, symbol: Any, local_symbol: Any, sec_type: Any, currency: Any) -> bool:
+    """Does the text a caller ``typed`` name the instrument whose own symbol
+    is ``symbol`` (and whose ``localSymbol`` is ``local_symbol``)?
+
+    The typed text, stripped and compared without regard to case, equals the
+    instrument's symbol or its local symbol; for a currency pair (``CASH``)
+    also ``<symbol><currency>``, ``<symbol>.<currency>`` and
+    ``<symbol>/<currency>`` - IB names the pair EUR.USD by its base, EUR.
+    Nothing fuzzier: no prefix, no cut, no punctuation dropped, and a pair
+    spelling names no stock.
+    """
+    text = str(typed or '').strip().upper()
+    own = str(symbol or '').strip().upper()
+    local = str(local_symbol or '').strip().upper()
+    if not text:
+        return False
+    if (own and text == own) or (local and text == local):
+        return True
+    quote = str(currency or '').strip().upper()
+    if str(sec_type or '').strip().upper() == 'CASH' and own and quote:
+        return text in (f'{own}{quote}', f'{own}.{quote}', f'{own}/{quote}')
+    return False
+
+
 class MMR:
     """Synchronous Python SDK for the MMR trader_service.
 
@@ -2535,6 +2559,16 @@ class MMR:
         # placed AMD. (Shallow: only top-level keys are set below.)
         metadata = dict(metadata) if metadata is not None else {}
 
+        # The symbol the ROW holds is the instrument's own - the catalogue's
+        # or IB's - whenever one is resolved here (owner decision 24): typed
+        # `EURUSD`, a pair is stored as `EUR`, which is what the server's
+        # match compares with the contract that is sent (stored as typed, the
+        # opening was refused at approval for its spelling). `symbol`, the
+        # text the caller typed, is NOT reassigned: sizing, quotes and the
+        # group registration below ask with it and its hints exactly as
+        # before.
+        stored_symbol = symbol
+
         # Resolve the contract now when trader_service is reachable: a symbol
         # that doesn't exist (or is ambiguous) is refused here, and a resolved
         # conId is pinned so approval trades exactly what was reviewed.
@@ -2555,6 +2589,12 @@ class MMR:
                 else:
                     if int(getattr(_contract, 'conId', 0) or 0) > 0:
                         metadata['con_id'] = int(_contract.conId)
+                        _own = getattr(_contract, 'symbol', '')
+                        if isinstance(_own, str) and _own.strip():
+                            stored_symbol = _own.strip()
+        if stored_symbol != symbol:
+            # What the caller typed is kept beside the symbol the row holds.
+            metadata['symbol_as_typed'] = symbol
 
         # Auto-size when neither quantity nor amount is provided
         _cached_snap = None  # reused below to avoid duplicate snapshot RPC
@@ -2751,7 +2791,7 @@ class MMR:
                 raise ValueError(f'Invalid execution spec: {"; ".join(geometry_errors)}')
 
         proposal = TradeProposal(
-            symbol=symbol,
+            symbol=stored_symbol,
             action=action,
             quantity=quantity,
             amount=amount,
@@ -3003,6 +3043,9 @@ class MMR:
             'rejection_reason': p.rejection_reason,
             'group': p.group,
         }
+        # The conId approval is pinned to, and what the local catalogue says
+        # that conId is - asked NOW, never read from the metadata (below).
+        detail['con_id'], detail['con_id_check'] = self._pinned_conid_review(p)
         if p.status == 'EXECUTED':
             detail['fill'] = self._proposal_fill_outcomes([p]).get(
                 p.id, {'outcome': 'unknown', 'filled_quantity': None,
@@ -3043,10 +3086,17 @@ class MMR:
         # an opening limit may trade in the thin overnight session - was that
         # field; tests/test_propose_review_surface.py holds the block to
         # dataclasses.fields(ExecutionSpec), so the next one cannot be
-        # forgotten. The pinned conId is deliberately NOT here: it lives in
-        # metadata, which is proposer-supplied (see `untrusted` below).
+        # forgotten. The pinned conId lives in metadata, which is
+        # proposer-supplied (see `untrusted` below) and which any writer of
+        # the store can merge into while the row is PENDING: it is shown here
+        # WITH `con_id_check`, what the local catalogue says that conId is at
+        # the moment this block is built (owner decision 24). A conId alone
+        # would be a number nobody checked whenever propose could not check
+        # it, or the key arrived later.
         detail['trusted'] = {
             'symbol': p.symbol,
+            'con_id': detail['con_id'],
+            'con_id_check': detail['con_id_check'],
             'action': p.action,
             'quantity': p.quantity,
             'amount': p.amount,
@@ -3076,6 +3126,46 @@ class MMR:
         }
 
         return detail
+
+    def _pinned_conid_review(self, proposal) -> tuple:
+        """``(con_id, con_id_check)`` for the review block of ``proposal``.
+
+        ``con_id`` is the pin as stored - the value approval reads - or None.
+        ``con_id_check`` is computed here, from the local catalogue, and never
+        read from a flag in the metadata (a flag is proposer-supplied text):
+
+          * ``'names <stored symbol>'`` - the catalogue resolves that conId to
+            exactly one instrument, and the stored symbol names it;
+          * ``'DIFFERS: conId <n> is <symbol> <secType> <currency>'`` - it
+            resolves to another instrument;
+          * ``'not checked: ...'`` - the conId is in no local universe, or the
+            catalogue could not be asked (no trader_service);
+          * ``'not an integer'`` - the pin is not a conId at all (approval
+            looks such a pin up as a TICKER);
+          * None - there is no pin.
+        """
+        metadata = proposal.metadata if isinstance(proposal.metadata, dict) else {}
+        pin = metadata.get('con_id', metadata.get('conId'))
+        if pin is None:
+            return None, None
+        if type(pin) is not int or pin <= 0:
+            return pin, 'not an integer'
+        try:
+            rows = consume(self._rpc.rpc(return_type=list[SecurityDefinition]).resolve_symbol(pin, '', '', ''))
+            listings = self._dedupe_venue_duplicates(
+                [row for row in (rows or []) if getattr(row, 'conId', None) == pin])
+        except Exception as ex:
+            return pin, f'not checked: the local catalogue could not be asked what conId {pin} is ({ex})'
+        if not listings:
+            return pin, f'not checked: conId {pin} is in no local universe'
+        named = [row for row in listings if names_instrument(
+            proposal.symbol, getattr(row, 'symbol', ''), getattr(row, 'localSymbol', ''),
+            getattr(row, 'secType', ''), getattr(row, 'currency', ''))]
+        if len(listings) == 1 and named:
+            return pin, f'names {proposal.symbol}'
+        other = next((row for row in listings if row not in named), listings[0])
+        return pin, (f"DIFFERS: conId {pin} is {getattr(other, 'symbol', '')} "
+                     f"{getattr(other, 'secType', '')} {getattr(other, 'currency', '')}")
 
     def reject(self, proposal_id: int, reason: str = '') -> bool:
         """Reject a proposal. No trader_service needed for PENDING rows.

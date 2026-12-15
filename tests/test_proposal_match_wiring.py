@@ -2967,25 +2967,53 @@ async def test_an_intent_is_the_same_intent_whatever_key_it_is_retried_with_on_e
 
 # --------------------------------------------------------------------------- 4. defects
 
-@pytest.mark.xfail(strict=True, reason=(
-    'BUG-56: the match compares the proposal\'s symbol TEXT with IB\'s contract symbol, so a '
-    'proposal stored under another spelling of its own instrument is refused at approval'))
+# BUG-56, repaired where the row is written (fix unit D83, owner decision 24: "IB's own symbol
+# stored"). The match still compares the proposal's symbol TEXT with IB's contract symbol - that
+# is unchanged, and the test after this one holds it. What changed is the text: ``MMR.propose``
+# stores the symbol of the contract it resolved, so a pair typed ``EURUSD`` is stored as ``EUR``
+# and its opening is authorised. This was the defect's strict xfail; it wrote the typed text into
+# the store itself and asked the server, which no change to propose could reach, so it now goes
+# through ``MMR.propose``.
+@pytest.mark.asyncio
+async def test_a_proposal_is_authorised_for_its_own_instrument_however_its_symbol_was_typed(trader):
+    """Typed ``EURUSD``; IB names the pair by its base, EUR. Proposed through the real
+    ``MMR.propose`` into the store the server reads, then sent as ``sdk.approve`` sends it."""
+    from approve_pipeline_fakes import Instrument, RecordingRpc, make_sdk
+
+    pair = Forex('EURUSD', conId=12087792)
+    listing = Instrument('EUR', pair.conId, sec_type='CASH', exchange='IDEALPRO', primary='',
+                         currency='USD', valid_exchanges='IDEALPRO')
+    sdk = make_sdk(trader.duckdb_path, RecordingRpc(catalogue=(listing,)))
+    pid, _, _ = sdk.propose('EURUSD', 'BUY', quantity=20_000.0, sec_type='CASH')
+    store = ProposalStore(trader.duckdb_path)
+    proposal = store.get(pid)
+    assert (proposal.symbol, proposal.metadata['symbol_as_typed']) == ('EUR', 'EURUSD')
+    assert proposal.metadata['con_id'] == pair.conId
+    assert store.try_transition(pid, 'PENDING', 'APPROVED')
+
+    result = await TraderServiceApi(trader).place_expressive_order(**_wire(pid, proposal, contract=pair))
+
+    assert result.is_success(), result.error
+    assert [(conid, side, shares) for conid, side, shares, _ in _sent(trader)] == [
+        (pair.conId, 'BUY', 20_000.0)]
+
+
 @pytest.mark.asyncio
 @pytest.mark.parametrize('typed,contract,quantity,sec_type', [
     ('audit', _audit(), 7.0, 'STK'),                                  # as typed, lower case
     ('EURUSD', Forex('EURUSD', conId=12087792), 20_000.0, 'CASH'),    # a pair; IB names it by its base, EUR
 ])
-async def test_a_proposal_is_authorised_for_its_own_instrument_however_its_symbol_was_typed(
+async def test_a_row_stored_under_another_spelling_of_its_instrument_is_still_refused_by_the_match(
         trader, typed, contract, quantity, sec_type):
-    """The instrument is the conId the proposal recorded; the text is how the operator typed it."""
+    """What stays true: the server compares the stored text. A row some other writer stored
+    under the typed spelling - not through ``MMR.propose`` - authorises no opening."""
     proposal = TradeProposal(typed, 'BUY', quantity=quantity, sec_type=sec_type,
                              metadata={'con_id': contract.conId})
     pid = _store(trader, proposal)
     result = await TraderServiceApi(trader).place_expressive_order(
         **_wire(pid, proposal, contract=contract))
-    assert result.is_success(), result.error
-    assert [(conid, side, shares) for conid, side, shares, _ in _sent(trader)] == [
-        (contract.conId, 'BUY', quantity)]
+    assert str(result.error).startswith('Opening authorization refused: '), result.error
+    assert _nothing_reached_the_broker(trader)
 
 
 # BUG-59a, fixed (fix unit U01): allow_open is assigned from the match BEFORE the age rule is
