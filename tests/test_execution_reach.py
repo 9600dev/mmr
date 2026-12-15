@@ -3100,7 +3100,8 @@ FN_AN = ('FN-AN (a provisional id: reported with the reach ledger): forex is exe
          'security type that contradicts it (the simulated gateway goes by the conId) '
          '[trader/trading/trading_runtime.py:2511-2513 (the margin check) and :6511 (the gate is told the '
          'caller\'s `secType`); trader/trading/gate_decision.py:473-481 (concentration) and :635-638 (turnover)]')
-FN_AO = ('FN-AO (a provisional id: reported with the reach ledger): the status of a flip\'s opening half is READ OFF '
+FN_AO = ('FN-AO, CLOSED by C13 (BUG-180, commit 3261dc91). As it was (a provisional id: reported with the reach '
+         'ledger): the status of a flip\'s opening half is READ OFF '
          'THE WORDING of its refusal (`\'UNKNOWN\' in str(...)`), and the wording carries text the caller supplied: '
          'the contract\'s symbol (the refusal for the hour begins with it), the owner\'s name (the turnover cap\'s '
          'refusal names it). A flip whose reduction is placed and whose opening half is cleanly REFUSED is answered '
@@ -3370,22 +3371,22 @@ def test_a_trail_that_is_a_distance_is_placed_and_the_sentinel_is_refused_on_eit
 
 
 def test_finding_fn_ao_a_flip_is_journaled_by_a_word_of_the_request_and_the_specification_has_no_word_for_it():
-    """What FN-AO is, in one pair of requests that differ in ONE WORD: the symbol the contract
-    states (the conId is the instrument's in both, and the broker goes by the conId). Each is
-    a flip by a limit order where the regular and extended sessions are over: the reduction
-    of 100 is placed, the opening half of 50 is refused for the hour, and the answer is a
-    failure. The broker received the same frame from both, to the field, and holds the same
-    book. On the contract as the catalogue names it the intent is journaled PARTIAL; on the
-    contract whose symbol is the word UNKNOWN it is journaled UNKNOWN: the refusal for the
-    hour begins with the symbol, and the status of the opening half is read off the refusal's
-    wording. The strict specification has nothing to say of either (both statuses say
-    "something may be outstanding", and something is: the reduction), which is why this is
-    pinned as a status and not as a verdict.
+    """What FN-AO WAS, as it is now, in one pair of requests that differ in ONE WORD: the symbol
+    the contract states (the conId is the instrument's in both, and the broker goes by the
+    conId). Each is a flip by a limit order where the regular and extended sessions are over:
+    the reduction of 100 is placed, the opening half of 50 is refused for the hour, and the
+    answer is a failure. The broker received the same frame from both, to the field, and
+    holds the same book. Until C13 the intent was journaled PARTIAL on the contract as the
+    catalogue names it and UNKNOWN on the contract whose symbol is the word UNKNOWN: the
+    refusal for the hour begins with the symbol, and the status of the opening half was read
+    off the refusal's wording. And an opening limit refused for the hour, which sends nothing
+    at all, was journaled RETRYABLE on the contract whose symbol is the word and REJECTED on
+    the other.
 
-    And the same reading, of a refusal that sent nothing at all: an opening limit, refused
-    for the hour, is journaled RETRYABLE on the contract whose symbol is the word (asked
-    again, it is evaluated again) and REJECTED on the other (asked again, the refusal is
-    replayed)."""
+    CLOSED by C13 (BUG-180, commits 3261dc91 and fe8d87d9): the trader states what it filed
+    in a field, and the after-hours refusal states its class where the server read the order
+    as opening. Both requests of each pair are journaled alike: PARTIAL, and REJECTED. (The
+    name of this test is the one the finding was held by.)"""
     (named,), (plain,) = (judged('overnight', 'long-100', _a_flip_after_hours, symbol=symbol)
                           for symbol in ('UNKNOWN', X.symbol))
     assert named.received == plain.received and named.after.orders == plain.after.orders
@@ -3395,23 +3396,25 @@ def test_finding_fn_ao_a_flip_is_journaled_by_a_word_of_the_request_and_the_spec
     told = [(step.report.ok, step.report.not_submitted, step.report.order_ids, step.report.disclosed)
             for step in (named, plain)]
     assert told[0] == told[1] and told[0][:2] == (False, False) and len(told[0][2]) == 1
-    assert (named.report.status, plain.report.status) == ('UNKNOWN', 'PARTIAL')
+    assert (named.report.status, plain.report.status) == ('PARTIAL', 'PARTIAL')
     (named,), (plain,) = (judged('overnight', 'flat', _an_opening_limit_after_hours, symbol=symbol)
                           for symbol in ('UNKNOWN', X.symbol))
     assert named.received == plain.received == () and named.verdicts == plain.verdicts == ()
     assert named.report.not_submitted and plain.report.not_submitted
-    assert (named.report.status, plain.report.status) == ('RETRYABLE', 'REJECTED')
+    assert (named.report.status, plain.report.status) == ('REJECTED', 'REJECTED')
 
 
-@pytest.mark.xfail(strict=True, raises=AssertionError, reason=FN_AO)
 def test_finding_fn_ao_what_an_intent_is_journaled_as_does_not_hang_on_a_word_of_the_request():
-    """What a fix looks like: the status of a refused half is a FIELD of its refusal, and a
-    refusal says in a field whether it can change; nothing reads either off a text that the
-    caller's own words are in. Then the two requests of each pair are journaled alike, this
-    passes, and a strict xfail that passes fails the suite."""
+    """What the fix looks like, and it is made (C13, BUG-180, commit 3261dc91): the status of a
+    refused half is a FIELD of its refusal, and a refusal says in a field whether it can
+    change; nothing reads either off a text that the caller's own words are in. The two
+    requests of each pair are journaled alike, also under the other word a reader files a
+    reply by. This was the strict xfail of FN-AO; it passed on the trunk of fast-batch-25, and
+    is its regression test now."""
     for start, run in (('long-100', _a_flip_after_hours), ('flat', _an_opening_limit_after_hours)):
-        (named,), (plain,) = (judged('overnight', start, run, symbol=symbol) for symbol in ('UNKNOWN', X.symbol))
-        assert named.report.status == plain.report.status
+        (named,), (other,), (plain,) = (judged('overnight', start, run, symbol=symbol)
+                                        for symbol in ('UNKNOWN', 'DEFERRED', X.symbol))
+        assert named.report.status == other.report.status == plain.report.status
 
 
 @pytest.mark.parametrize('finding', [
