@@ -249,7 +249,7 @@ any import of `trader` does.
 | What | Command | Cost (section 4.1) |
 |---|---|---|
 | Tier 1, and the harness's own tests | the default suite: `uv run python -m pytest tests/ --timeout=60 -q --ignore=tests/test_ibrx_async.py` | part of the suite |
-| **Tier 2, with its tally: the gate** | `scripts/run_execution_model.sh` | 107 to 119 minutes of CPU; 30 to 75 minutes in four processes, by the load |
+| **Tier 2, with its tally: the gate** | `scripts/run_execution_model.sh` | 106 to 119 minutes of CPU; 27 to 75 minutes in four processes, by the load |
 | The same, through pre-commit | `uv run pre-commit run execution-model-tier2 --hook-stage manual --all-files --verbose` | the same |
 | Which process would run what | `scripts/run_execution_model.sh --plan` | none |
 | A part of a tier | `scripts/run_execution_model.sh tier2 --only tests/test_execution_model.py -- -k out-of-a-long` | by what is asked |
@@ -330,14 +330,14 @@ tier that is evidence of nothing as it is collected is not run for an hour to be
 
 ### 4.1 What it costs
 
-Measured 2026-12-12 and 2026-12-13, and once more on 2026-12-15 on the trunk, on the
+Measured 2026-12-12 and 2026-12-13, and again on 2026-12-15 on the trunk, on the
 development machine (sixteen cores, shared, never idle). CPU seconds are the figures to compare; elapsed ones depend on who else is
 running.
 
 <!-- COST: measured -->
 | Run | Processes | Wall clock | CPU |
 |---|---|---|---|
-| Tier 2, whole, through `scripts/run_execution_model.sh` | 4 | 30 to 75 minutes each | 107 to 119 minutes between them |
+| Tier 2, whole, through `scripts/run_execution_model.sh` | 4 | 27 to 75 minutes each | 106 to 119 minutes between them |
 <!-- /COST -->
 
 Those are the whole runs that were measured. The CPU moves by a few minutes between them,
@@ -354,9 +354,11 @@ doing:
 | the sixth, on the commit that answers that review (the load is the one-minute average, read every minute) | 34 to 164 | 72 to 74 minutes | 119 minutes |
 | the seventh, on the trunk with the fix units merged (669 tests; the load read every minute) | 17 to 59 | 30 to 34 minutes | 107 minutes |
 | the eighth, the same tree three commits on (the seeds of the kill matrix and this manual: nothing a tier runs) | 24 to 61 | 37 to 40 minutes | 112 minutes |
+| the ninth, on the trunk with the two sequences that are pinned against BUG-69 and the reach ledger taken again (671 tests) | 13 to 73 | 27 to 30 minutes | 106 minutes |
 
 **Plan for an hour, and for an hour and a quarter on a busy machine; not for half an
-hour.** A run is 671 tests (the same five files are 513 tests in tier 1, as the default
+hour**, which is what the two shortest runs took, on the trunk, when the machine was doing
+least. A run is 671 tests (the same five files are 513 tests in tier 1, as the default
 suite runs them). It was 669 and 511 until the two sequences that are pinned against BUG-69
 were added, and on the trunk, as 669 tests, it was 221,210 judgments in 20,420 worlds with
 55,214 order frames on the wire. (The six runs before the fix units were merged were of 690 tests:
@@ -367,12 +369,33 @@ tally was kept (all but the second) has the same digest, from the first to the l
 other hash seeds and another HOME; and what was *said* (the counts under `answered`,
 `over` and `stood`, and so the second digest: section 5) was the same in every one of
 them. The runs on the trunk are of another tree: their digest is another, as it has to
-be. There are two of them (the seventh and the eighth of the table), and both digests are
-the same in both; the second judged 221,160 steps in 20,410 worlds with 55,194 frames. Of
+be. The first two of them (the seventh and the eighth of the table) are of the same 669
+tests, and both digests are the same in both; the second judged 221,160 steps in 20,410
+worlds with 55,194 frames.
+**The ninth is the run of the model as it stands**: 671 tests, 613 passed and 58 failed as
+they are pinned to, none red; 221,168 judgments in 20,411 worlds with 55,192 frames. Its
+digest is another than the eighth's, as it has to be with two tests more. What was said
+differs by those two tests and by nothing else: 108 verdicts stood in tests that failed as
+pinned, where 106 had (the two lines pinned against BUG-69), and `answered`, `over` and
+what stood in tests that passed are the eighth's to the count, finding by finding and file
+by file. It ran on the commit before the one that put this paragraph here, with nothing
+uncommitted; the two differ in this manual, and in the range of the cost as the runner's
+head and the hook's comment quote it. Of
 the tests' own elapsed time,
-added up over the four processes, the exploration is 96 to 231 minutes (81 on the trunk),
-the single-step product 27 to 61 (41), the chokepoint table 8 to 15 (5), and the pinned
-sequences and the SDK bridge under a minute each.
+added up over the four processes, the exploration is 96 to 231 minutes (64 to 90 on the
+trunk), the single-step product 27 to 61 (41 to 54), the chokepoint table 8 to 15 (5 to
+9), and the pinned sequences and the SDK bridge under a minute each.
+
+**The harness's own tests on the trunk** (they are the default suite's, and no tier runs
+them: the sixteen files of the specification, the loop, the gateway, the world, the judge,
+the pinned sequences, the product and the chokepoint table, the exploration, the SDK
+bridge, the soak, the reach ledger, the kill matrix's wiring, the tally, the guard's rules
+for a judge, and this manual's), at the default tier on the same commit as the ninth run:
+2,375 tests, 2,302 passed and 73 failed as they are pinned to, none red. The reach
+ledger's file is among them (210 passed, 5 pinned): it was the one red file of the model
+on the trunk (148 failures) until the ledger was taken again. The soak's file at tier 3,
+which plays every walk of the fixed seed, was run one commit before that one (a commit of
+this manual alone): 174 passed, 10 pinned.
 
 The design sized tier 2 at six to ten thousand sequences and three to five minutes in four
 shards. It is sixteen thousand sequences and ten to fifteen times that, for reasons the files that
