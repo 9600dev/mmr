@@ -339,9 +339,10 @@ doing:
 | the eighth, the same tree three commits on (the seeds of the kill matrix and this manual: nothing a tier runs) | 24 to 61 | 37 to 40 minutes | 112 minutes |
 
 **Plan for an hour, and for an hour and a quarter on a busy machine; not for half an
-hour.** A run is 669 tests (the same five files are 511 tests in tier 1, as the default
-suite runs them), and on the trunk it was 221,210 judgments in 20,420 worlds with 55,214
-order frames on the wire. (The six runs before the fix units were merged were of 690 tests:
+hour.** A run is 671 tests (the same five files are 513 tests in tier 1, as the default
+suite runs them). It was 669 and 511 until the two sequences that are pinned against BUG-69
+were added, and on the trunk, as 669 tests, it was 221,210 judgments in 20,420 worlds with
+55,214 order frames on the wire. (The six runs before the fix units were merged were of 690 tests:
 221,264 to 221,274 judgments in 20,410 to 20,412 worlds with 55,513 to 55,516 frames. A
 test that measures a cost repeats itself on a loaded machine, so the totals move by a
 handful between runs of one tree and by nothing else.) Every one of those six runs whose
@@ -866,12 +867,17 @@ where the specification is silent, a green test that says what happens), so a fi
 test fail until the pin is removed with it. Where a finding is pinned by a record or held by
 a green test (below), a fix changes the record or fails that test as well.
 
-**Eleven findings have been closed by fix units that were merged, and three more in part.**
+**Nine findings have been closed by fix units that were merged, and five more in part.**
 That is what happened to each of them when the model was brought onto the trunk that holds
 the fixes: its pinned sequence passed where it was strictly expected to fail, the pin and
 the predicate went, and the sequence stayed as an ordinary test that the specification
 says nothing of. They are the last table of this section ("Closed by a merged fix unit"),
 each with the unit and the commit that closed it and the test that holds it now.
+
+**One merged unit made two sequences WORSE for an exit, and both are pinned as findings
+against it** (BUG-69, commit `c84949f7`: "Made worse by a merged unit", below). A model that
+is brought onto fixed code can show that a fix took something away, and this is where it
+did.
 
 `tests/test_execution_model_docs.py` holds this list to the tree: every finding id that
 appears in the harness is a row here, and every row is an id that appears there.
@@ -939,7 +945,7 @@ exact predicates in `tests/execution_model/findings.py`.
 | FN-F | An exit is refused for exit legs it would have dropped (`spec.validate()` runs before classification). Where a read is unanswered the refusal is also final: no predicate answers for that form, and the single-step product pins it by its record. | I3 unplaced, I3 final | `trading/trading_runtime.py:4950-4952`; `trading/proposal.py:455` |
 | FN-G | to-market re-creates a stop leg that had ended: a stop the operator had cancelled comes back attached to the market order. | I10 legs | `sdk.py:1610-1618` |
 | FN-H | A protective leg is bound to its entry's fill, not to the position: a flip's stop can wake before the position has crossed; a stop outlives the position its entry opened. **Decision.** | I2 | `trading/trading_runtime.py:3032-3060`, `:5453-5493` |
-| FN-I | An exit attempted while the socket is down is journaled REJECTED: a retry with the link back replays the refusal. | I3 final | `trading/trading_runtime.py:4366`, `:3420`, `:3302`; `trading/executioner.py:1080` |
+| FN-I | An exit attempted while the socket is down is journaled REJECTED: a retry with the link back replays the refusal. A second sequence is pinned for it, which a merged unit made (the link is down by production's own doing: "Made worse by a merged unit"). | I3 final | `trading/trading_runtime.py:4366`, `:3420`, `:3302`; `trading/executioner.py:1080` |
 | FN-K | A cancel requested and not confirmed in time is not named in the failure of the approve path. (On the direct path and for a protective order it is named since BUG-207.) | I5f | `trading/executioner.py:683`, `:734`; `trading/trading_runtime.py:3159-3172` |
 | FN-M | With a turnover cap on, one MARKET open on an instrument without a live stream is recorded as unvaluable and every later open is refused until it trades. Cap off by default. | I12 | `trading/executioner.py:498-511`, `:569-585`; `trading/gate_decision.py:679-685` |
 | FN-T | After a restart on a database with execution history, if the start-up replay finishes before `connect()` attaches the event store, every open is refused until the 30 s replay retry, and the refusal is journaled REJECTED. | I12 | `trading/trading_runtime.py:678`, `:721-755`, `:4521`, `:4601` |
@@ -952,7 +958,7 @@ silent. The last is not about orders. (FN-R, the sixth the design read, is close
 
 | Id | Finding | Pinned as | Where |
 |---|---|---|---|
-| FN-N | On the direct path "not submitted" is dropped, so a close that fails can never put back the stop it displaced. | green; the judge is silent | `trading/trading_runtime.py:6053-6055`; `messaging/trader_service_api.py:246`, `:326` |
+| FN-N | On the direct path a close that fails puts back nothing: the stop it displaced is named and stays cancelled. (As the design read it, "not submitted" was dropped on that path. Since BUG-30 the failure carries it, and the path is report-only all the same: whether a cleanly refused close restores the exits it cancelled is the owner's decision N1, which no merged unit builds.) | green; the judge is silent | `trading/trading_runtime.py:6040-6060`, `:3141-3142`; `messaging/trader_service_api.py:316-328` |
 | FN-O | `_marketable_price` and `_tier_notional` take IBKR's unset sentinel for a price. | green; no world of the model puts the sentinel in a quote | `trading/trading_runtime.py:2632`, `trading/gate_valuation.py:50-61` |
 | FN-P | A close that the chokepoint clamps is reported as a plain success. | green; the judge is silent | `trading/executioner.py:710-717` |
 | FN-Q | An entry the broker rejects is answered UNKNOWN. | green; the judge is silent | `trading/trading_runtime.py:3386-3393` |
@@ -962,6 +968,8 @@ silent. The last is not about orders. (FN-R, the sixth the design read, is close
 
 | Id | Finding | Says | Pinned in |
 |---|---|---|---|
+| FN-V | **What is left of it, and worse than it was.** For as long as the first setup of a process is owed (the broker leaves the positions request unanswered when the process starts) no position has been read on its connection: a close is taken for an opening and refused for good. Since BUG-69 that is so in the nominal world too, where the same close was placed before. (Its other half, the setup that died in a task nobody awaited, is closed by the same unit: "Closed in part".) | I3 final | `tests/invariants/test_execution_path.py` (`test_fn_v_a_close_asked_while_the_first_setup_is_owed_...`). No predicate: in a record FN-A's answers for it |
+| FN-AK | **What is left of it.** The soak's name for the same start-up: a process that starts while the broker leaves a start-up read unanswered. Nothing is swallowed any more (closed in part); an exit asked while that first setup is owed is refused for good in the two ways of "Made worse by a merged unit". The fixed seed has one, in walk 29. | I3 final | `tests/test_execution_model_soak.py` (`AGAINST_THE_UNIT`, `TAKEN_AGAIN_OVER` and their tests). No predicate: in a record FN-I's and FN-A's answer for it |
 | FN-U | A working order that another API client placed is invisible to reduction coordination: a close goes out in full beside it. Rests on an unmeasured broker behaviour. Outside the catalogue (one client). | I2 | `tests/test_execution_model_judge.py` |
 | FN-W | While the broker leaves positions or open-orders requests unanswered, a process that has completed a setup on its connection places new exposure as where nothing is wrong: the order path never asks the broker, and reads the session's cache. (Before a setup has completed nothing opens: BUG-69.) **Decision.** | I1a, I2 | `tests/invariants/test_execution_path.py`; predicate in `tests/execution_model/explored.py`. **The single-step product (`tests/test_execution_model_table.py`) records this same finding under the id FN-V.** No predicate answers for it there: the product pins it by its record, and its verdicts stand in tests that pass |
 | FN-W (the chokepoint's) | A US stock whose contract names one US venue as its route and another as its listing is sent to the first directly, not through SMART. **Decision.** **A second finding under the same id.** | I4 route | `tests/invariants/test_execution_chokepoint_table.py`, `tests/test_execution_model_table.py` (`catalogue.SET_ASIDE`). Set aside from the table's columns and held by a green test: its verdicts stand in it |
@@ -989,12 +997,10 @@ is an ordinary test now: where the verdict comes back, it stands and the test fa
 | FN-J | An exit placed through the approve path did not say which working exits it cancelled. | BUG-05, commit `34ecd3fa` (the service's reply); BUG-55, commit `4f0eff53` (a flip with both halves placed); the SDK half, commit `7552ca30` (a success through `MMR.approve` hands the warnings on) | `tests/invariants/test_execution_path.py` (`test_fn_j_...`, two sequences); `tests/test_execution_model.py` (`test_an_exit_through_the_approve_path_names_what_it_cancelled_whatever_it_then_answers`) |
 | FN-L | A direct flip that places both halves lost the record of the exits its reduction cancelled. | BUG-55, commit `4f0eff53` | `tests/invariants/test_execution_path.py` (`test_fn_l_...`); `tests/test_execution_model_soak.py` (`test_a_direct_flip_as_reported_names_what_it_cancelled`) |
 | FN-R | The diagnosis a refusal carries printed `ib_connected` and `storage_connected` under each other's names. | BUG-430, commit `2afc62e8` | `tests/invariants/test_execution_path.py` (`test_fn_r_...`) |
-| FN-V | A first connect whose start-up sync the broker left unanswered died in a task nobody awaited: the process stayed up with no pulse and no positions, never asked again, and refused an exit for good as an open. | BUG-69, commit `c84949f7` (the owner's decision 17a): the setup is run again through the reconnect path, and nothing opens until one has completed | `tests/invariants/test_execution_path.py` (`test_fn_v_...`). The single-step product still uses the id FN-V for another finding, which is not closed: see FN-W |
 | FN-AC | Two working orders that a rejected protective order displaced together are put back one at a time: where they were alternatives, putting the second back cancels the first again, and the answer reported both as re-placed. | BUG-05, commit `34ecd3fa`: the answer is true now (the one that was cancelled again is reported as not restored). **Closed as a verdict only.** At the broker nothing changed: the take-profit is still lost, and the owner's decision 4 (how displaced orders are put back) is not built | `tests/test_execution_model.py` (`test_two_alternatives_put_back_one_after_the_other_are_reported_as_they_ended`) |
 | FN-AF | An exit through the approve path that the broker rejects inside the call had cancelled the caller's working orders; they were not put back and not named. | BUG-05, commit `34ecd3fa`: they are named. **Closed as a verdict only.** They are still not put back, so the entry is left working with no stop and no target: the owner's decision 4 asks for them to be put back, and no merged unit builds it | `tests/test_execution_model.py` (`test_an_exit_through_the_approve_path_that_the_broker_rejects_names_the_legs_it_cancelled_and_puts_none_back`) |
 | FN-AI | An answer the service made of an exception inside a placement carried no `client_intent_id`, and did not say `not_submitted` where the journal says REJECTED with no order reserved. | BUG-30, commits `c7963c80` and `3223b3ac` | `tests/test_execution_model_bridge.py` (`test_the_record_of_a_conversion_whose_placement_raised_is_named_in_its_answer_and_says_nothing_was_sent`) |
 | FN-AJ | `mmr to-market N` asked again converted the order again, whatever had become of it: after a conversion that went through, the order was placed a second time. | BUG-32, commit `fd78f3b8` (the owner's decision 39: "Refuse both: also when the re-issue would reduce a position"). The retry after the SDK gave up is refused too once the broker has cancelled the limit: the position then has no exit until `mmr close` | `tests/test_execution_model_bridge.py` (`test_a_conversion_asked_again_after_it_went_through_is_refused_and_places_nothing_more`, `test_the_retry_the_sdk_asks_for_after_it_gave_up_is_refused_once_the_broker_has_cancelled_the_order`) |
-| FN-AK | A process that starts while the broker leaves a start-up read unanswered came up with its connect handler dead; nothing retried it. The mechanism of FN-V, as the soak met it. | BUG-69, commit `c84949f7` | `tests/test_execution_model_soak.py` (`test_a_process_that_starts_while_a_read_goes_unanswered_runs_its_setup_again`) |
 | FN-AK (the reach ledger's, provisional) | The record of the working exits a call displaced outlived the call: the next protective order that was refused put the *earlier* call's stop back, which cancelled the caller's working close, and the answer named neither. **A second finding under the same id.** | BUG-05, commit `34ecd3fa`: the record is read by the placement that made it, or discarded | `tests/test_execution_reach.py` (`test_finding_fn_ak_a_protective_order_that_is_refused_touches_nothing_another_call_displaced`) |
 
 **Closed in part, and still pinned for the rest.** FN-K: a cancel that is not confirmed in
@@ -1005,12 +1011,60 @@ open of the finding's first pinned sequence (asked while a reconnect's setup wai
 positions) is refused; on a process that had synced before the broker went quiet the open
 is still placed, and that sequence carries the pin. FN-AH: `MMR.approve` sends the quantity
 that was reviewed since BUG-06 (commit `7552ca30`); the instrument is still taken from the
-proposal's metadata (the owner's decision 24 is not built).
+proposal's metadata (the owner's decision 24 is not built). FN-V, and FN-AK as the soak
+named the same start-up: a first connect whose start-up sync the broker left unanswered
+died in a task nobody awaited, the process stayed up with no pulse and no positions, never
+asked again, and refused an exit for good as an open. BUG-69 (commit `c84949f7`, the
+owner's decision 17a) closed the first half: the setup is run again through the reconnect
+path, nothing is swallowed, and a close asked after a setup has completed is placed
+(`test_fn_v_a_process_whose_first_sync_was_not_answered_asks_again_and_lets_the_position_be_left`;
+in the soak, `test_a_process_that_starts_while_a_read_goes_unanswered_runs_its_setup_again`).
+The second half stands for as long as that first setup is owed, and the unit made it worse:
+the next paragraphs.
+
+### Made worse by a merged unit
+
+**BUG-69, commit `c84949f7`** ("a subscription setup that does not complete is run again; no
+opening until it has"; the owner's decision 17a: "Retry, never exit: force the reconnect
+path with one ERROR; opens refused, exits served until setup completes"). The unit's message
+says no exit is affected. Two are, and each was placed on the tree before the unit, where
+the failed setup left the socket up and every request went the way it goes where nothing is
+wrong. Both are strict xfails of `tests/invariants/test_execution_path.py` that name the
+unit; neither has been tried against the paper gateway.
+
+| Sequence | Before the unit | Since | Pinned as |
+|---|---|---|---|
+| 100 held. A process starts while the broker leaves the **positions** request unanswered. A minute on (the link is up, the setup is owed, no position has been read on the connection) a close of 40 is asked. The broker answers, a setup completes, and the same intent is asked again. | SELL 40 MKT placed (it went the way of an opening, which the nominal world admits) | Nothing is sent: "IB subscriptions are not set up on this connection (setup pending or being retried); new exposure is disabled", journaled REJECTED, at every instant from the restart until the broker answers, on both paths; asked again under its intent, it is refused for ever. `I3/final`, with the link up | FN-V: `test_fn_v_a_close_asked_while_the_first_setup_is_owed_is_not_refused_for_good_as_an_open` |
+| 100 held. A process starts while the broker leaves the **open-orders** request unanswered. A close of 40 is asked at once, and again once a setup has completed. | SELL 40 MKT placed | For the seconds of the reconnection the unit forces, the link is down by production's own doing, and the close meets FN-I: journaled REJECTED, refused for ever under its intent. `I3/final`, with the link down. (Asked five seconds later, with the link back and the setup still owed, it is placed.) | FN-I, a second sequence: `test_fn_i_an_exit_asked_while_production_reconnects_to_run_its_setup_again_is_not_refused_for_good` |
+
+**Neither has a predicate of its own, and two older findings answer for them in a record.**
+The structured record of a step does not say why the link is down or why no position was
+reported, so FN-I's predicate holds of the second and FN-A's (the mirror: a reduction
+refused as an opening while the position report is behind) of the first. Narrowing those
+two predicates is not done. What holds the two meanwhile: the two pins above, which are
+lines and not predicates and are judged with nobody answering;
+`tests/test_execution_model_soak.py`, which plays both in a walk's own world and holds each
+to its verdict and to who answers
+(`test_an_exit_asked_while_a_first_setup_is_owed_is_refused_for_good_and_two_older_findings_answer_for_it`);
+and, for the one such verdict a record carries, a test of tier 3 (it takes the walk). **That one is
+in the soak's record of the fixed seed: walk 29, symbol 29**, a cover of 100 against a short
+of 290 asked right after a restart in the world where the open-orders request goes
+unanswered. When that record was taken again on the trunk, FN-I's count in that walk went
+from 0 to 1, under a sentence ("no finding answers for more than it did") that is true of
+the totals and false of that walk. What the record was taken again over is now said walk by
+walk at the foot of the soak's file (RECORDING): 77 walks draw the same symbols on both
+trees and differ in 76 caller actions, of which 74 say less with the same orders sent and
+2 are this instant of walk 29; walks 58 and 68 draw other symbols, and in neither is a
+reduction left unplaced.
+
+One more thing a merged unit took away is covered by the owner's own words and is not a
+finding: the retry of `mmr to-market` that the SDK itself suggests is refused once the
+broker has cancelled the limit (BUG-32, decision 39: FN-AJ's row below).
 
 **The ids are not unique, and that is a defect of the register, not of this list.** FN-V,
 FN-W and FN-AK each name two different findings in different files, and two findings are
 each on record under two ids (the unanswered start-up sync as FN-V and FN-AK, both closed
-by the same unit; opens placed while a read goes unanswered as FN-W and, in the
+in part by the same unit; opens placed while a read goes unanswered as FN-W and, in the
 single-step product, FN-V). Three ids were
 never used for findings (FN-X, FN-Z and FN-ZZ are names the harness's own tests make up,
 with FN-NOBODY). The triage of the findings needs one register with one id each before any

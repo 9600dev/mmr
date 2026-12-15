@@ -136,15 +136,15 @@ MADE_UP = {'FN-X', 'FN-Z', 'FN-ZZ', 'FN-NOBODY'}
 # One id, two findings: the two statements, each in the file that makes it. Held here so that
 # the day the findings are given one register, this fails and the document is brought along.
 TWO_UNDER_ONE_ID = {
-    'FN-V': (('tests/invariants/test_execution_path.py',                # (closed by BUG-69: its sequence is kept)
-              "@closed('FN-V', SETUP_IS_RUN_AGAIN)"),
+    'FN-V': (('tests/invariants/test_execution_path.py',                # (closed IN PART by BUG-69, and pinned
+              "@finding('FN-V', 'for as long as the first setup of a process is owed"),     # for the rest)
              ('tests/test_execution_model_table.py',
               "'FN-V: while the broker does not answer a positions or an open-orders request, new exposure is placed")),
     'FN-W': (('tests/invariants/test_execution_path.py',
               "@finding('FN-W', 'while the broker leaves positions requests unanswered"),
              ('tests/invariants/test_execution_chokepoint_table.py',
               "'FN-W: a US stock whose contract names one US venue as its route and ANOTHER as its listing")),
-    'FN-AK': (('tests/test_execution_model_soak.py',                    # (closed by BUG-69, as FN-V is)
+    'FN-AK': (('tests/test_execution_model_soak.py',                    # (closed in part by BUG-69, as FN-V is)
                "'FN-AK': ('BUG-69, commit c84949f7 (owner decision 17a)',"),
               ('tests/test_execution_reach.py',
                "'FN-AK (a provisional id: reported with the reach ledger")),
@@ -215,8 +215,8 @@ def test_an_id_that_names_two_findings_is_two_rows_and_the_document_says_so():
     twice = sorted(name for name, count in Counter(listed()).items() if count > 1)
     assert twice == ['FN-AK', 'FN-W'], twice
     says(10, 'The ids are not unique', 'FN-V, FN-W and FN-AK each name two different findings in different files',
-         'records this same finding under the id FN-V', 'The mechanism of FN-V, as the soak met it.',
-         'the unanswered start-up sync as FN-V and FN-AK, both closed by the same unit',
+         'records this same finding under the id FN-V', 'The soak\'s name for the same start-up',
+         'the unanswered start-up sync as FN-V and FN-AK, both closed in part by the same unit',
          'FN-X, FN-Z and FN-ZZ are names the harness\'s own tests make up, with FN-NOBODY',
          'a change that says "fixes FN-W" does not say which')
 
@@ -234,13 +234,21 @@ def test_the_designs_findings_are_the_rows_of_their_table_and_only_what_a_unit_c
     # THE CLOSED ONES are a table of their own, and a row of it names the unit and the commit that closed the
     # finding and a test that is there. A finding is in ONE of the two: closed, or a row of the lists above it.
     closed = closed_rows()
-    assert list(closed) == ['FN-D', 'FN-J', 'FN-L', 'FN-R', 'FN-V', 'FN-AC', 'FN-AF', 'FN-AI', 'FN-AJ', 'FN-AK',
+    assert list(closed) == ['FN-D', 'FN-J', 'FN-L', 'FN-R', 'FN-AC', 'FN-AF', 'FN-AI', 'FN-AJ',
                             "FN-AK (the reach ledger's, provisional)"]
     above = section(10).split('### Closed by a merged fix unit')[0]
     pinned_rows = [row[0] for row in rows(above) if row[0].startswith('FN-')]
     assert not set(closed) & set(pinned_rows), 'a finding is a row of the closed list and of another'
-    says(10, '**Eleven findings have been closed by fix units that were merged, and three more in part.**',
+    says(10, '**Nine findings have been closed by fix units that were merged, and five more in part.**',
          '**Closed in part, and still pinned for the rest.**')
+    # The five that are closed in part are each named there, and each is still a row of a list above: what is
+    # left of it is pinned. (FN-V and the soak's FN-AK stood in the closed table until the review of 2026-12-15:
+    # the half of them that refuses an exit for good was not closed, and a merged unit had made it worse.)
+    in_part = flat(section(10).split('**Closed in part, and still pinned for the rest.**')[1].split('### ')[0])
+    assert re.findall(r'(FN-[A-Z]+)(?:, and FN-AK as the soak named the same start-up)?: ', in_part) == [
+        'FN-K', 'FN-W', 'FN-AH', 'FN-V']
+    assert 'FN-AK as the soak named the same start-up' in in_part and '`c84949f7`' in in_part
+    assert {'FN-K', 'FN-W', 'FN-AH', 'FN-V', 'FN-AK'} <= set(pinned_rows)
     for name, (_was, by, held) in closed.items():
         assert re.search(r'BUG-\d+, commits? `[0-9a-f]{8}`', by), (name, by)
         tests_named = re.findall(r'`(tests/[\w/]+\.py)` \(((?:`\w+(?:\.\.\.)?`(?:, )?)+)', held)
@@ -257,11 +265,49 @@ def test_the_designs_findings_are_the_rows_of_their_table_and_only_what_a_unit_c
     # The commits are commits of this repository: all of them, wherever its history is there to be asked. (A copy
     # of the tree has no history, or one of its own that knows none of them: nothing can be asked there.)
     commits = sorted(set(re.findall(r'`([0-9a-f]{8})`', ' '.join(' '.join(row) for row in closed.values()))))
-    assert len(commits) >= 9, commits
+    assert len(commits) >= 8, commits
     known = [commit for commit in commits if subprocess.run(
         ['git', '-C', str(REPOSITORY), 'cat-file', '-t', commit], capture_output=True, text=True,
         timeout=60).stdout.strip() == 'commit']
     assert known in ([], commits), f'the history knows some of these commits and not {sorted(set(commits) - set(known))}'
+
+
+def test_what_a_merged_unit_made_worse_is_said_with_the_unit_and_is_pinned_where_the_document_says():
+    """A model that is brought onto fixed code can show that a fix TOOK SOMETHING AWAY. Where it
+    did, the document says which unit, what was placed before and what is refused now, and
+    names the strict xfail that pins each sequence; the tree answers for all of it: the test
+    is there, it is a strict xfail, and its reason names the unit and the commit. And the
+    document says what a record that was taken again carried for it, walk by walk, and that
+    two older predicates answer for these verdicts (the review of 2026-12-15: one such verdict
+    had been taken into the soak's record under a sentence that was true of the totals)."""
+    worse = section(10).split('### Made worse by a merged unit')[1].split('### ')[0]
+    says(10, '**One merged unit made two sequences WORSE for an exit, and both are pinned as findings against it**',
+         '**BUG-69, commit `c84949f7`**', 'opens refused, exits served until setup completes',
+         'The unit\'s message says no exit is affected. Two are, and each was placed on the tree before the unit',
+         '**Neither has a predicate of its own, and two older findings answer for them in a record.**',
+         'Narrowing those two predicates is not done.',
+         '**That one is in the soak\'s record of the fixed seed: walk 29, symbol 29**',
+         'true of the totals and false of that walk',
+         '77 walks draw the same symbols on both trees and differ in 76 caller actions, of which 74 say less with '
+         'the same orders sent and 2 are this instant of walk 29; walks 58 and 68 draw other symbols, and in '
+         'neither is a reduction left unplaced')
+    table = [row for row in rows(worse) if len(row) == 4 and row[0] != 'Sequence']
+    assert len(table) == 2 and all('placed' in before and 'I3/final' in since for _seq, before, since, _pin in table)
+    pins = (REPOSITORY / 'tests' / 'invariants' / 'test_execution_path.py').read_text()
+    module = ast.parse(pins)
+    for (_sequence, _before, _since, pinned), identity in zip(table, ('FN-V', 'FN-I')):
+        (name,) = re.findall(r'`(test_\w+)`', pinned)
+        assert pinned.startswith(identity) and name.startswith(f'test_{identity.lower().replace("-", "_")}_')
+        (test,) = [node for node in module.body if isinstance(node, ast.FunctionDef) and node.name == name]
+        (mark,) = [ast.unparse(each) for each in test.decorator_list]
+        assert mark.startswith(f"finding('{identity}', ") and 'BUG-69, commit c84949f7' in mark, name
+    soak = (REPOSITORY / 'tests' / 'test_execution_model_soak.py').read_text()
+    for held in ('AGAINST_THE_UNIT = (', 'TAKEN_AGAIN_OVER = {',
+                 'WHAT THE RECORD BELOW WAS TAKEN AGAIN OVER, WALK BY WALK',
+                 'def test_an_exit_asked_while_a_first_setup_is_owed_is_refused_for_good_and_two_older_findings_'
+                 'answer_for_it():',
+                 'def test_the_one_verdict_the_record_was_taken_again_over_is_the_exit_that_a_merged_unit_refuses():'):
+        assert held in soak, held
 
 
 def test_what_the_list_says_a_finding_says_is_what_its_register_keeps_the_shapes_of():
@@ -666,9 +712,9 @@ def test_what_a_run_cost_is_a_measurement_and_not_a_placeholder():
     says(4, 'the kill matrix is 81 rows (71 kills, 6 declared gaps and 4 controls) and 91 runs')
 
 
-@pytest.mark.parametrize('tier, tests', [(1, 511), (2, 669)])
+@pytest.mark.parametrize('tier, tests', [(1, 513), (2, 671)])
 def test_the_number_of_tests_of_a_tier_is_what_the_tier_collects(tier, tests, tmp_path):
-    """"A run is 669 tests" is the document's, and no gate holds it: a tally says how many
+    """"A run is 671 tests" is the document's, and no gate holds it: a tally says how many
     tests were collected, and two tallies are compared by a digest that nobody keeps. So the
     five files of a tier are collected here for real, in the tier, as the command collects
     them whole (and nothing is run): the number is the document's."""
@@ -683,7 +729,7 @@ def test_the_number_of_tests_of_a_tier_is_what_the_tier_collects(tier, tests, tm
     assert done.returncode == 0, done.stdout[-2000:] + done.stderr[-2000:]
     (collected,) = re.findall(r'^(\d+) tests collected in ', done.stdout, re.MULTILINE)
     assert int(collected) == tests
-    says(4, 'A run is 669 tests (the same five files are 511 tests in tier 1, as the default suite runs them)')
+    says(4, 'A run is 671 tests (the same five files are 513 tests in tier 1, as the default suite runs them)')
 
 
 # ---------------------------------------------------------------------------
