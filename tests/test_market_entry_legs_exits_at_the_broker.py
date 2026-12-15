@@ -258,16 +258,10 @@ def _positions_cannot_be_read(stack, contract=None, really_held=0):
 
 
 def _positions_readable_once_the_quote_is_asked_for(stack, contract=None, really_held=0):
-    """Unreadable while the order is classified; readable again where the server values the
-    order - so readable where the legs are judged.
-
-    The name is the staging this had until the owner's decision 16a (D41): the read came
-    back "from the moment the server asks for the quote", which was after the order had been
-    classified. That quote is now asked for BEFORE the order takes the account order lock,
-    so before it is classified. The moment between the two that is still there is the margin
-    preview: the position is readable from the moment that has answered."""
+    """Unreadable while the order is classified; readable again from the moment the server
+    asks for the quote it values the order at - so readable where the legs are judged."""
     trader, answers = stack.trader, stack.trader.get_positions
-    preview = trader.margin_checks
+    snapshot = trader.client.get_snapshot.side_effect
     state = {'readable': False, 'failed': 0}
 
     def positions():
@@ -276,14 +270,12 @@ def _positions_readable_once_the_quote_is_asked_for(stack, contract=None, really
             raise ConnectionError('positions unreadable')
         return answers()
 
-    async def margin(contract, order):
-        try:
-            return await preview(contract, order)
-        finally:
-            state['readable'] = True
+    def quote(contract, *args, **kwargs):
+        state['readable'] = True
+        return snapshot(contract, *args, **kwargs)
 
     trader.get_positions = positions
-    trader.margin_checks = margin
+    trader.client.get_snapshot.side_effect = quote
     return state
 
 

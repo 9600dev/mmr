@@ -819,13 +819,10 @@ HELD = 1500
 
 
 def _positions_read(stack, when):
-    """``listed``: every read lists the holding. Otherwise the first three
-    reads - the look the server takes at the order before the account order
-    lock (the owner's decision 16a, D41: does any part of it use a quote?)
-    and its classification of the order under the lock, two reads - do not:
-    ``not-yet-listed`` answers with the other holding only, ``unreadable``
-    raises. The read after them (the concentration check's) is the broker's.
-    (Until D41 there was no look before the lock, and it was the first two.)"""
+    """``listed``: every read lists the holding. Otherwise the first two reads
+    - the server's classification of one order - do not: ``not-yet-listed``
+    answers with the other holding only, ``unreadable`` raises. The read after
+    them (the concentration check's) is the broker's."""
     if when == 'listed':
         return
     listed = stack.trader.get_positions
@@ -833,7 +830,7 @@ def _positions_read(stack, when):
 
     def get_positions():
         reads.append(1)
-        if len(reads) <= 3:
+        if len(reads) <= 2:
             if when == 'unreadable':
                 raise ConnectionError('positions feed down')
             return [Position(stack.trader.ib_account, other(), 50, 20.0)]
