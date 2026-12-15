@@ -20,7 +20,8 @@ the tree at commit `829fd8d9`, an earlier state of the same branch. The five sec
 the tag `fast-batch-23` (`33a29257`). The two sections after those were read on the tag `fast-batch-26`: the seven
 units merged in batches 24 and 25, and the five commits of batch 26, which are not units of the plan - they came out
 of an independent review of the seven places where two units had been merged by hand
-([Places where two units were merged by hand](#places-where-two-units-were-merged-by-hand)). Where a later unit
+([Places where two units were merged by hand](#places-where-two-units-were-merged-by-hand)). The section on the
+execution model was added in a fifth pass and was read on the final tree. Where a later unit
 changed what an earlier entry says, the earlier entry carries a line that
 begins **Since:** and names the unit; the entry is otherwise left as it was written, so its "Not built" lines are
 those of its own tree. What is open on the tag is the list at the end of this document, not the "Not built" line of

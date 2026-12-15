@@ -545,7 +545,19 @@ opening may use (halted, stale) and the row states its size during the
 placement's waits, it is refused `no quote this opening can be sized or valued
 on` and its request id is journaled `REJECTED`. A new request made once the row
 states its size is a reduction and is placed
-(`tests/test_close_beside_a_row_without_size_and_an_unusable_quote.py`). A journal outage refuses opens. An already-owned exit can use a
+(`tests/test_close_beside_a_row_without_size_and_an_unusable_quote.py`).
+A second known limit, found by the end-to-end execution model and open with
+the owner, is in what "a genuine reduction" is judged on: the position as the
+broker has reported it. Between a fill and the position report, execution
+report or acknowledgement that reflects it, the next order is classified and
+sized on the picture before the fill. A second close sent in that moment is
+treated as a reduction, goes out ungated and opens a short; a genuine close
+can be refused or cut as an opening; an exit beside its owner's resting exit
+that the broker has not acknowledged can be deferred. Since a reduction waits
+for no quote this is so with market data dark as well. No rule of this
+contract covers it and nothing repairs it
+([the execution model's manual](EXECUTION_MODEL.md), section 10: FN-A, FN-AB,
+FN-B; `tests/invariants/test_execution_path.py`). A journal outage refuses opens. An already-owned exit can use a
 broker-facing recovery path when cached confirmed ownership, fresh complete
 broker positions and competing-order capacity remain evaluable. The server
 can use a previously complete reservation census during a later outage, with
