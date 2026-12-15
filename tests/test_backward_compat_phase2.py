@@ -72,6 +72,7 @@ def _default_trader():
         portfolio_value=1_000_000.0, portfolio_value_evaluable=True,
     ))
     client = MagicMock()
+    client._md_lost_at = None        # no loss of market data is on record (a Mock attribute is no instant)
     client.get_snapshot = live_at_each_read(AsyncMock(return_value=_Tick()))
     t.client = client
     t.executioner = _StubExecutioner()

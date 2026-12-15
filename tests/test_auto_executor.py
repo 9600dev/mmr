@@ -1141,6 +1141,7 @@ class TestAutoExecutorApproverTier:
             open_order_count=0, daily_pnl=0.0, daily_pnl_evaluable=True,
             portfolio_value=1e7, portfolio_value_evaluable=True))
         client = MagicMock()
+        client._md_lost_at = None        # no loss of market data is on record (a Mock attribute is no instant)
         client.get_snapshot = live_at_each_read(AsyncMock(return_value=_Tick()))
         t.client = client
         t.executioner = _Exec()
