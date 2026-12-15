@@ -650,8 +650,11 @@ def test_a_conversion_of_an_entry_with_its_stop_waits_for_the_cancel_and_only_th
     # sleeps of a fifth of a second, on the world's clock.
     assert bridge.clock.slept == [0.2, 0.2] and CANCEL_LATE.cancel == LATE == 0.3
     assert replaced - asked_back >= sum(bridge.clock.slept) > LATE
-    assert bridge.asked == ['get_trades', 'get_positions', 'get_status', 'cancel_order'] + ['get_trades'] * 3 + [
-        'place_expressive_order']
+    # (Since D61, commit c5ab5a1f, the conversion ASKS BEFORE IT CANCELS: what is held, again, and the server's
+    # quote for the opening it would place. Both are asked before the cancel; a conversion that could not be
+    # placed on that quote leaves the limit working. The wait after the cancel is as it was.)
+    assert bridge.asked == ['get_trades', 'get_positions', 'get_status', 'get_positions', 'get_opening_quote',
+                            'cancel_order'] + ['get_trades'] * 3 + ['place_expressive_order']
 
 
 def entry_converted_without_a_wait(owner: str) -> dict:
@@ -2060,7 +2063,9 @@ def test_what_the_restricted_unpickler_refuses_does_not_cross_and_the_two_direct
         # The SDK had gone on, and answered: the conversion was made. The bridge raised all the same.
         (answer,) = made
         assert answer.is_success() and [order.order_type for order in world.gateway.live_orders()] == ['MKT']
-        assert len(bridge._unanswered) == 1
+        # (Two replies that could not be read, where there was one: since D61 the conversion reads the position
+        # a second time, before it cancels, and swallows that one as it swallows the first.)
+        assert len(bridge._unanswered) == 2
 
 
 def test_for_a_request_that_left_and_was_not_answered_the_sdk_is_handed_a_timeout_as_its_client_hands_it():
@@ -2424,10 +2429,13 @@ def test_what_a_bridge_reaches_of_the_sdk_is_reviewed_and_so_is_every_clock_it_r
     reached = reached_of_the_sdk()
     assert reached == (
         'MMR.to_market', 'MMR.approve', 'MMR.cancel', 'MMR._entry_reduces_position', 'MMR._approval_required',
-        'MMR._rpc', 'MMR._another_clients_order', 'MMR._proposal_store', 'MMR._proposal_ttl',
+        'MMR._held_quantity', 'MMR._rpc', 'MMR._another_clients_order', 'MMR._opening_quote_for',
+        'MMR._proposal_store', 'MMR._proposal_ttl',
         'MMR._recorded_request', 'MMR._resolve_contract', 'MMR._cut_of', 'MMR._to_base', 'MMR._record_request',
         'MMR._fx_rates', 'MMR._lost_final_transition', 'MMR.execution_snapshot', 'MMR.resolve',
         'MMR._dedupe_venue_duplicates', 'MMR._listing_text', '_cut_of', 'MMR._refuse_numeric_symbol_that_is_a_conid')
+    # (Two joined on the trunk of fast-batch-25, and neither reads a clock: what is held of the instrument, and
+    # the server's quote for an opening, which a conversion and an approval by amount ask before they act: D61.)
     # (Three joined on the trunk of fast-batch-17, and none reads a clock: what an approval says of an exit that
     # was cut down around other working orders, BUG-206, a method and the module's function; and how a listing is
     # named where a ticker has several, D100b.)
