@@ -30,6 +30,20 @@ strategy's name (owner decision 12), cancel anything inside the grace after an
 opening fill (the 2026-12-09 incident), list stops from an incomplete order
 snapshot, or touch the holding's resting CLOSE order (not covered by the
 answer: 'decision needed: 20').
+
+NOT BUILT, AND WHY (review of 2026-12-15): the brief's rule 3 also names "the
+snapshot is incomplete" as a reason to keep the holding OPEN. The owner's
+sentence is "waits for each cancel", and with the account-wide ORDER read
+incomplete no cancel is outstanding: the tracked stop's cancel is confirmed
+(its own read is scoped and complete) or there is none. A holding kept OPEN
+over nothing is not harmless - shares of the instrument that reach the account
+meanwhile are taken for its own (tests/test_d48_exits_reach_the_broker.py
+holds the two measured cases) - so in that state the answer is what it was
+before the decision: the tracked stop's cancel decides, no other stop is listed
+or asked from that read, the holding is retired, and what could not be shown is
+said once at WARNING. A stop left working there is BUG-16 as it was
+('decision needed: 20 (the order read is incomplete when a holding is found
+absent)').
 """
 import logging
 
@@ -54,6 +68,10 @@ def _statuses(harness):
 
 def _own_sells(harness):
     return harness.broker.working(owner=OWNER, conid=ALPHA.conid, action='SELL')
+
+
+#: The WARNING of a retirement made on an order read that could not list the strategy's stops.
+UNLISTED = 'is retired as closed externally, while'
 
 
 def _warnings(caplog, what='NOT retired as closed externally'):
@@ -161,6 +179,12 @@ def test_a_holding_is_retired_only_once_every_stop_it_owns_is_seen_ended(harness
         harness.manage()
 
     asked = list(broker.cancel_calls)
+    # The order read incomplete: the holding waits only for the cancel of the stop it TRACKS,
+    # as it always did. The stops that could not be listed are left as they were before the
+    # decision - working ('decision needed: 20').
+    waits_as_before = snapshot == 'orders incomplete' and tracked is not None and cancel != 'confirmed'
+    left_as_before = ([oid for oid in ids if oid != tracked]
+                      if snapshot == 'orders incomplete' and not waits_as_before else [])
     if snapshot == 'positions incomplete':
         # No evidence that the position is gone: nothing is cancelled, nothing retired.
         assert asked == [] and _statuses(harness) == ['OPEN']
@@ -168,11 +192,22 @@ def test_a_holding_is_retired_only_once_every_stop_it_owns_is_seen_ended(harness
         assert harness.retirements == []
     elif snapshot == 'orders incomplete':
         # The tracked stop is asked, as it always was; the others cannot be LISTED, so none of
-        # them is cancelled and the holding is not retired on a read that cannot show them.
+        # them is asked. No cancel is outstanding but the tracked one's: the holding is retired
+        # as soon as that is confirmed (at once when it tracks none), exactly as before the
+        # decision, and what the read could not show is said once.
         assert asked == ([tracked] if tracked else [])
-        assert _statuses(harness) == ['OPEN'] and harness.retirements == []
         assert all(broker.orders[oid]['status'] == 'Submitted' for oid in ids if oid != tracked)
-        assert len(_warnings(caplog)) == 1, _warnings(caplog)
+        if waits_as_before:
+            assert broker.orders[tracked]['status'] == ('PendingCancel' if cancel == 'pending' else 'Submitted')
+            assert _statuses(harness) == ['OPEN'] and harness.retirements == []
+            said, = _warnings(caplog)
+            assert str(tracked) in said and _warnings(caplog, UNLISTED) == []
+        else:
+            assert _statuses(harness) == ['CLOSED_EXTERNALLY'] and harness.holding(OWNER, ALPHA.conid) is None
+            said, = _warnings(caplog, UNLISTED)
+            assert 'could not be listed' in said and 'none of them was asked to cancel' in said
+            assert 'mmr orders' in said and 'mmr cancel' in said
+            assert _warnings(caplog) == [], 'nothing is waited for: no cancel is outstanding'
     elif cancel == 'confirmed':
         assert sorted(asked) == sorted(ids), 'every stop the executor owns is asked to cancel, each once'
         assert _statuses(harness) == ['CLOSED_EXTERNALLY'] and harness.holding(OWNER, ALPHA.conid) is None
@@ -199,10 +234,76 @@ def test_a_holding_is_retired_only_once_every_stop_it_owns_is_seen_ended(harness
         harness.manage()
 
     assert _statuses(harness) == ['CLOSED_EXTERNALLY'] and harness.holding(OWNER, ALPHA.conid) is None
-    assert _own_sells(harness) == [], 'after a retirement no stop the executor owns for the pair is working'
-    assert all(broker.orders[oid]['status'] == 'Cancelled' for oid in ids)
+    assert sorted(row['orderId'] for row in _own_sells(harness)) == sorted(left_as_before), (
+        'after a retirement on a complete order read no stop the executor owns for the pair is working')
+    assert all(broker.orders[oid]['status'] == 'Cancelled' for oid in ids if oid not in left_as_before)
     assert len(_warnings(caplog)) <= 1, 'said once per holding and cause, not once per pass'
+    assert len(_warnings(caplog, UNLISTED)) == (1 if snapshot == 'orders incomplete' and not waits_as_before else 0)
     assert broker.position(BRAVO.conid) == 5 and broker.violations == []
+
+
+def test_an_order_read_that_turns_incomplete_after_the_cancels_does_not_keep_the_holding_open(harness, caplog):
+    """Every stop was listed on a complete read, asked to cancel and each cancel confirmed; the
+    read taken afterwards is incomplete. Nothing the executor asked for is outstanding, so there
+    is nothing to wait for: the holding is retired, and that the second look could not be taken
+    is said once."""
+    broker = harness.broker
+    ids, tracked = _tracked_and_untracked(harness)
+    untracked, = [oid for oid in ids if oid != tracked]
+    _sold_elsewhere(harness)
+    cancel = broker.cancel
+
+    def the_read_fails_after_the_last_cancel(asked):
+        reply = cancel(asked)
+        if int(asked) == untracked:
+            _orders_incomplete(broker)
+        return reply
+
+    broker.cancel = the_read_fails_after_the_last_cancel
+
+    with caplog.at_level('WARNING', logger='auto_executor'):
+        harness.manage()
+        harness.manage()
+
+    assert broker.cancel_calls == [tracked, untracked]
+    assert all(broker.orders[oid]['status'] == 'Cancelled' for oid in ids) and _own_sells(harness) == []
+    assert _statuses(harness) == ['CLOSED_EXTERNALLY'] and _warnings(caplog) == []
+    said, = _warnings(caplog, UNLISTED)
+    assert 'each cancel confirmed' in said and str(untracked) in said
+
+
+@pytest.mark.parametrize('fails_after', ['the tracked cancel', 'the last cancel'])
+def test_an_order_list_that_cannot_be_read_at_all_does_not_keep_the_holding_open(harness, caplog, fails_after):
+    """The trader stops answering the account-wide read right after a cancel was confirmed (the
+    confirmation itself is a read scoped to that order). An order list that cannot be read is an
+    incomplete one: no cancel is outstanding, so the holding is retired in that pass, as it was
+    before the decision, and not kept OPEN until the trader answers again."""
+    broker = harness.broker
+    ids, tracked = _tracked_and_untracked(harness)
+    untracked, = [oid for oid in ids if oid != tracked]
+    _sold_elsewhere(harness)
+    cancel, answer = broker.cancel, broker.execution_snapshot
+    after = tracked if fails_after == 'the tracked cancel' else untracked
+
+    def then_the_trader_stops_answering(asked):
+        reply = cancel(asked)
+        if int(asked) == after:
+            def unreadable(intent_id='', order_ids=None):
+                if not intent_id and not order_ids:
+                    raise ConnectionError('trader service did not answer')
+                return answer(intent_id=intent_id, order_ids=order_ids)
+            broker.execution_snapshot = unreadable
+        return reply
+
+    broker.cancel = then_the_trader_stops_answering
+
+    with caplog.at_level('WARNING', logger='auto_executor'):
+        harness.manage()
+
+    assert broker.cancel_calls == ([tracked] if after == tracked else [tracked, untracked])
+    assert _statuses(harness) == ['CLOSED_EXTERNALLY'] and harness.holding(OWNER, ALPHA.conid) is None
+    assert broker.orders[untracked]['status'] == ('Submitted' if after == tracked else 'Cancelled')
+    assert len(_warnings(caplog, UNLISTED)) == 1 and _warnings(caplog) == []
 
 
 # ---------------------------------------------------------------------------

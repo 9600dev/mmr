@@ -3028,6 +3028,18 @@ class AutoExecutor:
         with the orders and the operator's way out. Nothing but stops over a
         position the broker no longer reports is cancelled here: a resting
         close order of the holding is not touched.
+
+        An account-wide order snapshot that is INCOMPLETE, or that cannot be
+        read at all, is not a reason to
+        wait: the decision says "waits for each cancel", and no cancel is
+        outstanding then. The answer is what it was before the decision - the
+        tracked stop's own cancel decides, no other stop is listed or asked
+        from that read - and what could not be shown is said once at WARNING.
+        A holding kept OPEN over nothing is not harmless: shares of the
+        instrument that reach the account meanwhile (another strategy's entry,
+        the operator's) are taken for its own - protected in its name, sold by
+        its next SELL, and the other strategy's exit deferred behind that
+        stop - and it is then never retired (review of 2026-12-15).
         """
         context = 'externally closed position'
         by_hand = ('`mmr orders` shows what is working in the strategy\'s name and `mmr cancel ORDER_ID` cancels '
@@ -3044,16 +3056,37 @@ class AutoExecutor:
                             'management pass. %s', strategy, conid, sentence, way_out)
             return False
 
+        def unlisted(cause, sentence):
+            self._warn_once(('retired-unlisted', strategy, int(conid), str(entry), cause), logging.warning,
+                            'auto-executor: %s conId %s is absent from a complete broker position read and the '
+                            "holding is retired as closed externally, while the trader's account-wide order "
+                            'snapshot is incomplete (%s): %s. A stop in the strategy\'s name may still be working '
+                            'with no position behind it - it sells short if it triggers. `mmr orders` shows what '
+                            'is working in the strategy\'s name and `mmr cancel ORDER_ID` cancels one; `mmr status` '
+                            "shows the trader's link to IB", strategy, conid, self._incomplete_read_words(), sentence)
+            return True
+
+        def order_list():
+            try:
+                return self._execution_snapshot()
+            except Exception:       # a list that cannot be read at all is an incomplete one
+                return {'complete': False}
+
         try:
             tracked_ended = self._cancel_protective(strategy, conid, tracked, context)
-            snapshot = self._execution_snapshot()
+            snapshot = order_list()
             if not snapshot.get('complete', False):
-                return waits('order-read', (
-                    "the trader's account-wide order snapshot is incomplete "
-                    f'({self._incomplete_read_words()}), so the stops working in the strategy\'s name cannot be '
-                    'listed and no stop but the one the holding tracks'
-                    + (f' ({tracked})' if tracked else ' (none)') + ' has been asked to cancel'),
-                    "`mmr status` shows the trader's link to IB")
+                # No sentence of decision 20 covers an order list that cannot
+                # be read: as before it, the tracked stop's cancel decides.
+                if not tracked_ended:
+                    return waits(('cancel', (int(tracked),) if tracked else ()), (
+                        'the cancel of protective stop order(s) '
+                        f"{tracked or 'of the holding'} is not confirmed, so a stop "
+                        'may still be working with no position behind it'))
+                return unlisted('order-read', (
+                    'the other stops working in the strategy\'s name could not be listed and none of them was '
+                    'asked to cancel (the stop the holding tracks'
+                    + (f', {tracked}, was cancelled' if tracked else ': none') + ')'))
             own = self._own_live_protectives(self._get_sdk(), strategy, conid)
             for protective in self.intents.all(strategy=strategy, conid=conid, kind='PROTECTIVE', active=True):
                 ids = protective['payload'].get('order_ids', [])
@@ -3080,13 +3113,12 @@ class AutoExecutor:
                     'the cancel of protective stop order(s) '
                     f"{', '.join(str(oid) for oid in unconfirmed) or 'of the holding'} is not confirmed, so a stop "
                     'may still be working with no position behind it'))
-            snapshot = self._execution_snapshot()
+            snapshot = order_list()
             if not snapshot.get('complete', False):
-                return waits('order-read-after-cancel', (
+                # every cancel asked above is confirmed: nothing is waited for
+                return unlisted('order-read-after-cancel', (
                     f"its protective stop order(s) {', '.join(str(oid) for oid in own) or 'none'} were cancelled "
-                    "and the trader's account-wide order snapshot is incomplete "
-                    f'({self._incomplete_read_words()}), so it is not shown that no stop is left'),
-                    "`mmr status` shows the trader's link to IB")
+                    'and each cancel confirmed, and it could not be shown afterwards that no other stop is left'))
             left = self._own_live_protectives(self._get_sdk(), strategy, conid)
             active = [intent['intent_id'] for intent in
                       self.intents.all(strategy=strategy, conid=conid, kind='PROTECTIVE', active=True)]
