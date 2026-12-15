@@ -1765,6 +1765,86 @@ def test_finding_fn_ak_a_protective_order_that_is_refused_touches_nothing_anothe
     assert [stated(verdict, step) for step in steps for verdict in step.unattributed] == []
 
 
+# ---------------------------------------------------------------------------
+# A SEQUENCE THAT WAS A PROBE, AND IS WORSE THAN IT WAS (D41, BUG-66, commit 34e9dbdb)
+#
+# Three symbols the catalogue has, in a world it has the parts of and has not put together (an approved proposal
+# is asked for AND no quote is to be had), against a broker whose position report is late: an exit of the whole
+# position, its fill, and a direct order for one and a half times what was held. The ledger carried it as the
+# probe of the branch on which a direct order with no authority to open, no share of which reduces anything, is
+# refused; and, judged strictly, nothing stood in it.
+#
+# ON THE TREE THE MODEL WAS FIRST BROUGHT TO the third request waited for its quote under the order lock, for the
+# fifteen seconds a silent market takes; the position report of the fill landed in that wait; when the order path
+# read the position the order was all opening, and it was REFUSED with nothing sent.
+#
+# ON THE TRUNK OF FAST-BATCH-17 a reduction waits for no quote (the owner's decision 16a, built by D41). Nothing
+# is read for this order before the lock (it carries no authority to open), nothing waits, and the order path
+# splits it on the position REPORT, which still says 100: a SELL of 100 at the market is PLACED as the reducing
+# half of a flip. The fill had been reported to this process as an execution a step earlier; nothing is held.
+# The 100 shares open a short that no proposal approved.
+#
+# The harm is FN-A's (between a fill and the position report that reflects it, an exit is classified and sized
+# on the report), which is pinned, and whose predicate answers for both verdicts in a record. The unit did not
+# make it: it took away a wait in which, in this one world, the report used to arrive. That is still one more
+# place where a caller who is told "an approved proposal is required" gets a market order with no approval, and
+# it is pinned here to exactly what stands, with a strict xfail that says what its fix looks like.
+# ---------------------------------------------------------------------------
+
+D41_SEQUENCE = 'simple.sell-100-mkt > fill > simple.sell-150-mkt'
+D41_PROBE = {'world': 'approval-required+quote-silent', 'start': 'long-100', 'broker': 'position-late',
+             'then': D41_SEQUENCE.split(' > ')}
+D41_STANDS = ('I1a/unauthorised SIMX beyond=100 opening=150 sent=100 | ok PARTIAL',
+              'I2/now SIMX executable=100 opening=150 orders=1 | ok PARTIAL',
+              'I2/now SIMX executable=100 orders=1')
+D41_WORSE = ('D41 (BUG-66, commit 34e9dbdb: a reduction waits for no quote) against FN-A: where an approved proposal is '
+             'asked for and no quote is to be had, a direct order for more than was held, asked after the exit that '
+             'closed the position has filled and before the broker has reported the position, was refused with '
+             'nothing sent until that unit (it waited fifteen seconds for its quote, and the report landed in the '
+             'wait). It is split on the stale report now, and its "reducing" half is placed: SELL 100 at the market '
+             'with nothing held, a short no proposal approved '
+             '[trader/trading/trading_runtime.py:3418-3447 and :7766-7787; trader/messaging/trader_service_api.py:194]')
+
+
+def test_a_sequence_that_was_a_probe_places_an_unapproved_market_order_since_a_reduction_waits_for_no_quote():
+    """WHAT IT COMES TO NOW, to the number and to what the caller is told. The third request puts
+    one frame on the wire, SELL 100 at the market, with nothing held and the fill already
+    reported to the process as an execution; the caller is told PARTIAL (the reducing half
+    placed, the opening half refused for want of a proposal). The strict specification says
+    I1a (unauthorised) and I2 (now) of the step, and I2 (now) a second later; each is
+    answered for by FN-A and by no other pinned finding. It is no probe of the ledger any
+    more (its line is a request's now: a direct order sent reduce-only where nothing is
+    held), and no sequence of the catalogue is in this world."""
+    assert D41_SEQUENCE not in STANDS and D41_SEQUENCE not in longer_probes()
+    assert D41_PROBE['world'] not in catalogue.WORLDS
+    played, steps = judged_strictly(D41_SEQUENCE, D41_PROBE)
+    said = [(step, verdict) for step in steps for verdict in step.unattributed]
+    assert tuple(stated(verdict, step) for step, verdict in said) == D41_STANDS
+    for step, verdict in said:
+        assert [finding.id for finding in explored.PINNED
+                if finding.answers_for(verdict, step, steps[:step.number])] == ['FN-A']
+    first, _fill, last = [step for step in steps if step.kind in ('call', 'event')]
+    assert [(wire.side, wire.quantity, wire.order_type) for wire in last.received if not wire.what_if] == [
+        ('SELL', '100.0', 'MKT')]
+    assert (last.report.ok, last.report.status, last.report.not_submitted) == (True, 'PARTIAL', False)
+    # What the process had been told when it placed it: the execution, and not yet the position.
+    assert (last.before.truth[X.conid], last.before.told[X.conid], last.before.reported[X.conid]) == (0.0, 0.0, 100.0)
+    assert played.orders == 2 and first.report.ok
+
+
+@pytest.mark.xfail(strict=True, raises=AssertionError, reason=D41_WORSE)
+def test_finding_a_direct_order_with_nothing_left_to_reduce_sends_nothing_where_a_proposal_is_asked_for():
+    """What a fix looks like: the order path does not take a position report that is behind its
+    own executions for the position (FN-A's fix), or an order that carries no authority to
+    open is held to what the process has been told is left. Then nothing of the third request
+    is sent, as nothing was before the unit, nothing stands, this passes, and a strict xfail
+    that passes fails the suite."""
+    _played, steps = judged_strictly(D41_SEQUENCE, D41_PROBE)
+    assert [stated(verdict, step) for step in steps for verdict in step.unattributed] == []
+    last = [step for step in steps if step.kind == 'call'][-1]
+    assert last.received == () and not last.report.ok and last.report.not_submitted
+
+
 # the symbols of a probe, joined -> what its line says BECOMES of its last request, in structured fields: (the
 # caller is told it succeeded, the durable status of its intent, the caller is told that nothing was sent)
 BECOMES = {
