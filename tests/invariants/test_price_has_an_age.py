@@ -579,10 +579,6 @@ def test_control_approve_turns_the_same_amount_into_half_the_shares_at_twice_the
     assert len(placed) == 1 and 895 <= placed[0][1] <= 902, f'9,000 at about 10.00 is about 900 shares: {placed}'
 
 
-@pytest.mark.xfail(strict=True, raises=KnownDefect,
-                   reason='BUG-64: approve turns a proposal\'s amount into shares at the last trade of a quote of any '
-                          'age - the client reads no time, market-data type or halt flag either, and for a limit buy '
-                          'the server values the quantity it is sent on no quote at all (decision needed: 14)')
 @settings(max_examples=120, deadline=None, suppress_health_check=[HealthCheck.too_slow])
 @given(state=UNUSABLE, approval=st.sampled_from(APPROVALS))
 # ONE explicit example (see the first property for why one), and this one: the limit buy. A market order, and a
@@ -604,10 +600,6 @@ def test_approve_never_turns_an_amount_into_shares_on_a_quote_that_is_old_delaye
                  f'{age_s / 3600:.1f}h old, {data_type.name}, halted={None if halted is None else halted.name}')
 
 
-@pytest.mark.xfail(strict=True, raises=KnownDefect,
-                   reason='BUG-64: approve of a proposal to BUY 9,000 at LIMIT 5.00 on a stream six hours old and '
-                          'halted sizes it at the stale last (5.01) and places BUY 1,796 LMT; the server reads no '
-                          'quote for it')
 def test_approve_does_not_size_a_limit_buy_on_a_six_hour_old_halted_quote():
     """A fourth case, found in the second review: the consumer that is not on
     the server. With the three server-side consumers repaired and this one
