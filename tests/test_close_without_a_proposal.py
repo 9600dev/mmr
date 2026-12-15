@@ -18,7 +18,8 @@ Rules 1, 2 and the first half of 3 are pinned in tests/test_executor_close_backo
 (the test that was BUG-42's strict xfail); what reaches the broker, before and
 after, in tests/test_close_without_a_proposal_exits.py - and there, that the
 SPACING of rule 1 ends with the holding as the count of rule 4 does (the close
-of the next holding is retried as before the unit). The rest is here.
+of the next holding is retried as before the unit; in one case stated there,
+sooner; never later). The rest is here.
 """
 import logging
 

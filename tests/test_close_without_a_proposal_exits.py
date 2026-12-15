@@ -28,9 +28,15 @@ is changed by the unit.)
 
 ``NOW`` holds the exits that differ, with the record the tree gives now and the
 sentence that accepts the difference. Every other exit is sent, cancelled and
-filed exactly as before - and so is the close of the NEXT holding of the
-strategy and instrument, however the one before it ended, and also when it is
-asked for before the holding's fill can be read (the last two sections).
+filed exactly as before.
+
+So is the close of the NEXT holding of the strategy and instrument, however the
+one before it ended and also when it is asked for before the holding's fill can
+be read (the two sections after that) - with ONE exception, stated with both
+trees' records in the last section: after a holding whose close was refused by
+the trader, could then not be proposed, and which ended without an accepted
+SELL, the next holding's refused close is retried SOONER than before (the
+refusal that used to be carried over to it is not). Never later.
 """
 import time as _time
 from collections import Counter
@@ -398,10 +404,11 @@ def test_the_one_exit_that_goes_out_later_goes_out_whole_and_ends_the_same():
 # instrument: its first close that the trader refuses cleanly would be retried ten seconds
 # later, where it was retried at the next pass.
 
-def _refuse_the_next_sell_once(sdk):
-    """The trader refuses the next SELL it is asked to approve and states that nothing was sent."""
+def _refuse_the_next_sell_once(sdk, refusals=1):
+    """The trader refuses the next SELL (``refusals`` of them) it is asked to approve and states
+    that nothing was sent."""
     approve = sdk.approve
-    left = dict(refusals=1)
+    left = dict(refusals=refusals)
 
     def refusing(pid, **kwargs):
         if sdk.propose_calls[-1]['action'] != 'SELL' or not left['refusals']:
@@ -443,6 +450,18 @@ def _sold_elsewhere_with_a_proposal_in_hand(sdk, executor, clock):
     age_opening_fills(executor)
     _passes(executor, clock, 6)
     executor.intents.update = update
+
+
+def _refused_by_the_trader_and_then_no_proposal(sdk, executor, clock, failures):
+    """The first holding: its close is refused once by the trader (nothing sent), and then
+    ``failures`` proposals for it cannot be created."""
+    _open(executor)
+    _refuse_the_next_sell_once(sdk)
+    _sell(executor)
+    assert len(sdk.approve_calls) == 2 and sdk.broker[CONID] == 140, 'refused: nothing sold'
+    sdk.store_down = failures
+    _passes(executor, clock, 8)
+    assert sdk.sell_attempts >= 1 + failures
 
 
 def _the_close_of_the_next_holding_refused_once_by_the_trader(sdk, executor, clock):
@@ -492,6 +511,11 @@ FIRST_HOLDINGS = {
     'sold by the emergency close after the hand-over': (
         lambda sdk, executor, clock: _sold_while_the_proposal_store_failed(sdk, executor, clock, 2), 1),
     'sold elsewhere while its close was spaced with a proposal in hand': (_sold_elsewhere_with_a_proposal_in_hand, 0),
+    # Its close was refused once by the trader as well, before the proposal store failed twice.
+    # Before the unit it was sold by its fourth attempt, and that accepted SELL cleared the
+    # trader's refusal with everything else. The hand-over's emergency SELL clears the same.
+    'refused once by the trader, then sold by the emergency close after the hand-over': (
+        lambda sdk, executor, clock: _refused_by_the_trader_and_then_no_proposal(sdk, executor, clock, 2), 1),
 }
 
 
@@ -614,3 +638,119 @@ def test_a_later_holdings_close_asked_before_its_fill_is_read_goes_out_when_the_
     assert len(sdk.emergency_calls) == hand_overs
     record = _the_close_of_the_next_holding_asked_before_its_fill_is_read(sdk, executor, clock, ended)
     assert record == UNREAD_FILL_BEFORE
+
+
+# -- the ONE close of a later holding that differs: it goes out SOONER -------------------
+#
+# The spacing is one count for the strategy and instrument. A close the trader refuses cleanly
+# has always been counted in it, and only an accepted SELL of the durable close ever cleared it:
+# a holding that ended another way (sold elsewhere, stopped out) left its refusals counted
+# against the next holding. The unit's failure joins that count (rule 1 of its brief: it "counts
+# as a failed close for the retry spacing"), and the count ends with the holding (rule 4: "The
+# count is per (strategy, instrument) and is cleared when a proposal is created for the pair or
+# the holding closes") - WHOLE, the trader's refusals of that holding with the unit's failures.
+#
+# So where the holding before this one had its close refused by the trader AND a proposal for it
+# could not be created, and it then ended without an accepted SELL, the tree before the unit
+# carried one refusal over to this holding and the tree now carries none: this holding's close,
+# refused by the trader, is retried at the next pass instead of five seconds later (refused
+# twice: sold after six seconds instead of fifteen), and fewer stops are placed and cancelled
+# while it waits. The exit is never later, the same shares are sold, and no stop is cancelled
+# that stayed working before.
+#
+# There is no choice that equals the tree before the unit everywhere. Taking only the unit's own
+# failures out of the count would keep this case as it was and make the close of the holding
+# after 'refused once by the trader, then sold by the emergency close after the hand-over'
+# (above) LATER than before the unit, where an accepted SELL cleared everything. Of the two, the
+# one that never holds an exit back is built. The owner's answer speaks of the close that failed
+# and not of the holding after it: this difference is listed for the owner.
+
+def _refused_by_the_trader_then_no_proposal_then_sold_elsewhere(sdk, executor, clock):
+    """The first holding: its close is refused once by the trader, the retry at the next pass
+    cannot create a proposal, and the shares are then sold outside MMR."""
+    _open(executor)
+    _refuse_the_next_sell_once(sdk)
+    _sell(executor)
+    sdk.store_down = None
+    _passes(executor, clock, 1)
+    assert sdk.sell_attempts == 2 and sdk.emergency_calls == [] and sdk.broker[CONID] == 140
+    sdk.broker[CONID] = 0.0
+    age_opening_fills(executor)
+    _passes(executor, clock, 3)
+    sdk.store_down = 0
+    assert sdk.emergency_calls == [], 'never handed over: one close without a proposal'
+
+
+def _the_close_of_the_next_holding_refused_by_the_trader(sdk, executor, clock, refusals):
+    """The SECOND holding (60), opened ten minutes later: its close is refused ``refusals`` times
+    by the trader and then accepted. Sixteen passes; what is seen is summed up as: the pass at
+    which each approval was asked for, the pass at which the account was flat, the stops placed
+    and cancelled on the way, and the end."""
+    assert executor.state.open_position(OWNER, CONID) is None and sdk.broker[CONID] == 0, 'the first holding is sold'
+    clock.advance(600.0)
+    executor._last_exec.clear()
+    executor._process_signal(make_work(quantity=60, bar_ts=TS + pd.Timedelta(minutes=2)))
+    assert executor.state.open_position(OWNER, CONID)['quantity'] == 60 and len(sdk.active_stops) == 1
+    proposed, approved, emergencies = len(sdk.propose_calls), len(sdk.approve_calls), len(sdk.emergency_calls)
+    stops, cancels = len(sdk.protective_calls), len(sdk.cancel_calls)
+    _refuse_the_next_sell_once(sdk, refusals)
+    _sell(executor, minutes=3)
+    asked_at, flat_at, never_unprotected = [0], None, True
+    for second in range(1, 17):
+        before = len(sdk.approve_calls)
+        _passes(executor, clock, 1)
+        asked_at += [second] * (len(sdk.approve_calls) - before)
+        if flat_at is None and sdk.broker[CONID] == 0:
+            flat_at = second
+        if sdk.broker[CONID] and not sdk.active_stops:
+            never_unprotected = False
+    return dict(approvals_asked_at=asked_at, flat_at=flat_at,
+                sells_proposed=[call.get('quantity') for call in sdk.propose_calls[proposed:]],
+                approvals_asked=len(sdk.approve_calls) - approved,
+                stops_placed=len(sdk.protective_calls) - stops, stops_cancelled=len(sdk.cancel_calls) - cancels,
+                held_with_a_stop_after_every_pass=never_unprotected,
+                emergency=[call['quantity'] for call in sdk.emergency_calls[emergencies:]],
+                account=sdk.broker.get(CONID), holding=executor.state.open_position(OWNER, CONID),
+                working_stops=len(sdk.active_stops))
+
+
+def _sold(asked_at, stops_placed):
+    return dict(approvals_asked_at=asked_at, flat_at=asked_at[-1], sells_proposed=[60.0] * len(asked_at),
+                approvals_asked=len(asked_at), stops_placed=stops_placed, stops_cancelled=1 + stops_placed,
+                held_with_a_stop_after_every_pass=True, emergency=[], account=0.0, holding=None, working_stops=0)
+
+
+#: The close of the holding AFTER one whose close was refused by the trader, could then not be
+#: proposed, and which was sold elsewhere - by how often the trader refuses this one.
+#: BEFORE the unit (8872f274): one refusal is carried over, so the first refusal here is spaced
+#: as a second one (five seconds), the second as a third (ten more).
+CARRIED_OVER_BEFORE = {1: _sold([0, 5], stops_placed=1), 2: _sold([0, 5, 15], stops_placed=2)}
+#: NOW: none is carried over. The first retry is the immediate one; the second, five seconds on.
+CARRIED_OVER_NOW = {1: _sold([0, 1], stops_placed=0), 2: _sold([0, 1, 6], stops_placed=1)}
+
+
+@pytest.mark.parametrize('refusals', [1, 2])
+def test_after_a_holding_refused_by_the_trader_and_then_without_a_proposal_the_next_close_is_retried_sooner(
+        refusals, tmp_path, monkeypatch, clock):
+    sdk = _Broker()
+    executor, _ = build_executor(tmp_path, sdk, monkeypatch)
+    executor.cooldown_seconds = 0
+    _refused_by_the_trader_then_no_proposal_then_sold_elsewhere(sdk, executor, clock)
+    record = _the_close_of_the_next_holding_refused_by_the_trader(sdk, executor, clock, refusals)
+    assert record == CARRIED_OVER_NOW[refusals]
+
+
+@pytest.mark.parametrize('refusals', [1, 2])
+def test_the_close_that_is_retried_sooner_is_the_same_exit_and_is_never_later(refusals):
+    before, now = CARRIED_OVER_BEFORE[refusals], CARRIED_OVER_NOW[refusals]
+    assert now != before, 'listed as differing, and the same'
+    assert now['flat_at'] < before['flat_at']
+    assert all(sooner <= was for sooner, was in zip(now['approvals_asked_at'], before['approvals_asked_at']))
+    # The same exit: as many SELLs of the same 60 proposed and approved, none through the
+    # emergency close, the account flat and the holding closed at the end.
+    same = ('sells_proposed', 'approvals_asked', 'emergency', 'account', 'holding', 'working_stops')
+    assert {key: now[key] for key in same} == {key: before[key] for key in same}
+    # Its stops: fewer placed and fewer cancelled (each wait puts the stop back and each attempt
+    # cancels it), and after every pass at which shares are held a stop is working, as before.
+    assert now['stops_placed'] < before['stops_placed'] and now['stops_cancelled'] < before['stops_cancelled']
+    assert now['held_with_a_stop_after_every_pass'] and before['held_with_a_stop_after_every_pass']
