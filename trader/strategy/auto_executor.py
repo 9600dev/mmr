@@ -3040,23 +3040,6 @@ class AutoExecutor:
         kind = 'OPEN' if action == 'BUY' else 'CLOSE'
         ident = payload['ident']
         self.intents.update(intent, status='SUBMITTING', submitted_at=time.time())
-        if intent['status'] in TERMINAL:
-            # The store holds this intent as finished and keeps it finished
-            # (owner decision 64): the write above was not taken. Nothing is
-            # proposed or approved under it. An order sent under an intent
-            # whose status can no longer leave final would never be read
-            # again - its fills would not reach the holding. One executor
-            # never hands a finished intent in here (an opening comes straight
-            # from `create`, a close is checked at the top of _advance_close),
-            # so this is another writer on the journal; a close's durable
-            # request gets a new intent at the next pass.
-            logging.warning('auto-executor: %s intent %s for %s conId %s is %s in the journal - finished by another '
-                            'writer after this pass read it - and stays finished: nothing is proposed or sent '
-                            'under it%s', intent['kind'], intent['intent_id'], intent['strategy'], intent['conid'],
-                            intent['status'],
-                            '; the exit request is taken up under a new intent at the next pass'
-                            if action == 'SELL' else '')
-            return
         approve_started = False
         # The proposal this attempt has in hand, if any: None until one is read
         # from the intent or created. Bound here, before the `try`, so that the
@@ -4908,9 +4891,7 @@ class AutoExecutor:
             # which holding a late protective receipt belongs to.
             self.intents.update(intent, status='UNKNOWN', attribution_unresolved=True)
         if intent['payload'].get('attribution_unresolved'):
-            # (A finished intent stays finished in the store - owner decision
-            # 64 - so asking again on every pass would only rewrite its row.)
-            if intent['status'] != 'UNKNOWN' and intent['status'] not in TERMINAL:
+            if intent['status'] != 'UNKNOWN':
                 self.intents.update(intent, status='UNKNOWN')
             self._warn_ownership_pending(intent['strategy'], intent['conid'], intent['intent_id'])
             return
