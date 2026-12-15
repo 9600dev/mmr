@@ -729,6 +729,19 @@ def _clamp_warnings(caplog):
             if record.levelno == logging.WARNING and record.getMessage().startswith('reduction SELL 100 clamped to 60')]
 
 
+# Integration, batch 12 (unit C27, BUG-206): the WARNING for a cut exit now ENDS with the sentence of the
+# cut itself (": SELL AAA: only 60 of the 100 asked for were sent - ..."), appended on purpose by that unit
+# to the same line. What the two tests below state - what the line says of the re-read - stands
+# immediately before that sentence, where it stood at the end of the line.
+_THE_CUTS_OWN_SENTENCE = ': SELL AAA: only 60 of the 100 asked for were sent - '
+
+
+def _before_the_cuts_own_sentence(line):
+    before, found, _ = line.partition(_THE_CUTS_OWN_SENTENCE)
+    assert found, line
+    return before
+
+
 @needs_this_half
 @pytest.mark.asyncio
 async def test_the_warning_for_a_cut_exit_says_the_reread_did_not_complete(desk, caplog):  # noqa: F811
@@ -740,7 +753,7 @@ async def test_the_warning_for_a_cut_exit_says_the_reread_did_not_complete(desk,
 
     assert outcome == ('placed', [(SELL, 60, 'MKT')], [READ, CANCEL, ORDER], False)
     said = _clamp_warnings(caplog)
-    assert len(said) == 1 and said[0].endswith(f'unconfirmed sends; {NOTE}'), said
+    assert len(said) == 1 and _before_the_cuts_own_sentence(said[0]).endswith(f'unconfirmed sends; {NOTE}'), said
 
 
 @needs_this_half
@@ -752,7 +765,8 @@ async def test_the_warning_for_an_exit_cut_after_a_complete_reread_does_not_say_
 
     assert outcome == ('placed', [(SELL, 60, 'MKT')], [READ, CANCEL, ORDER], False)
     said = _clamp_warnings(caplog)
-    assert len(said) == 1 and said[0].endswith('unconfirmed sends') and NOTE not in said[0], said
+    assert (len(said) == 1 and _before_the_cuts_own_sentence(said[0]).endswith('unconfirmed sends')
+            and NOTE not in said[0]), said
 
 
 @needs_this_half
