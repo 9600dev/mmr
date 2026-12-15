@@ -62,6 +62,11 @@ SELF_CHECKS = {
     'trader/data/proposal_expiry.py': ('proposal_ttl', 'is_expired'),
     'trader/data/server_order_journal.py': ('_reservation_metadata',),
     'trader/strategy/auto_executor.py': ('kept_close_by_time',),
+    # next_status (D15, decision 64): three postconditions on a total function of two
+    # strings - the result is one of its arguments, a finished status stays finished,
+    # nothing asked keeps what is stored. Met in every status write of the executor's
+    # intent store (IntentStore.update), an exit's intent included.
+    'trader/strategy/execution_intents.py': ('next_status',),
     'trader/trading/base_amount.py': ('local_amount', 'shares_for_base_amount'),
     'trader/trading/config_findings.py': ('usable_threshold', 'config_findings', 'held_findings', 'refusal_text'),
     'trader/trading/emergency_quantity.py': ('emergency_inventory', 'emergency_reduction_quantity'),

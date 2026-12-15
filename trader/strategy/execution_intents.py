@@ -13,11 +13,45 @@ import threading
 import json
 import time
 import uuid
+from typing import Optional
+
+import deal
 
 from trader.data.execution_journal import ExecutionJournal
 
 
 TERMINAL = frozenset({'FILLED', 'CANCELLED', 'REJECTED', 'RESOLVED'})
+
+
+@deal.ensure(lambda stored, requested, result: result == stored or result == requested)
+@deal.ensure(lambda stored, requested, result: stored not in TERMINAL or result in TERMINAL)
+@deal.ensure(lambda stored, requested, result: bool(requested) or result == stored)
+@deal.safe
+def next_status(stored: str, requested: Optional[str]) -> str:
+    """The status an intent has after a write that asks for ``requested``.
+
+    An intent that has finished stays finished (owner decision 64, BUG-117 /
+    BUG-118): a status in ``TERMINAL`` is never replaced by one that is not.
+    The executor decides what to send from "the outstanding intent of this
+    kind", and ``create`` keeps one of those per holding - so a finished
+    intent made outstanding again, beside the successor created since, gave
+    one holding two. Measured with a stop cancelled by hand and re-placed:
+    the old stop's intent read UNKNOWN again (its own snapshot incomplete),
+    the next SELL cancelled the live stop and then waited behind the dead
+    one - no exit and no stop.
+
+    A finished status may still become another finished one (a CANCELLED
+    order whose late fill completes it reads FILLED). No status asked for
+    (None or '') keeps the stored one, as it always did.
+
+    ``deal.ensure`` and ``deal.safe`` only: this runs inside the strategy
+    service, on the executor's worker, in every status write.
+    """
+    if not requested:
+        return stored
+    if stored in TERMINAL and requested not in TERMINAL:
+        return stored
+    return requested
 
 
 def merge_exit_scopes(previous: dict | None, current: dict | None) -> dict | None:
@@ -176,6 +210,14 @@ class IntentStore:
             return self._remember(self._decode(row))
 
     def update(self, intent: dict, *, status=None, **payload):
+        """Merge ``payload`` into the committed row and move its status where it may go.
+
+        A status that has ended is not replaced by one that has not
+        (``next_status``); the other fields of the same call are written all
+        the same. The caller's ``intent`` is brought up to the committed row,
+        so a status that was not taken shows as ``intent['status']`` being the
+        stored one after the call.
+        """
         with self.journal.transaction() as conn:
             row = conn.execute('SELECT * FROM execution_intents WHERE intent_id=?',
                                [intent['intent_id']]).fetchone()
@@ -188,7 +230,7 @@ class IntentStore:
                     for key in ('ownership_epoch', 'ownership_started_at')):
                 raise ValueError('a physical execution ownership binding is immutable')
             current['payload'].update(payload)
-            current['status'] = status or current['status']
+            current['status'] = next_status(current['status'], status)
             conn.execute('UPDATE execution_intents SET status=?, payload=?, updated=? WHERE intent_id=?',
                          [current['status'], json.dumps(current['payload']), time.time(), intent['intent_id']])
         intent.update(current)
