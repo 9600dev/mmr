@@ -210,7 +210,7 @@ Tests: `tests/test_exits_at_the_broker.py`, `tests/test_notional_underflow_paths
 
 ### U08 - BUG-11 (a cancel sent for another API client's order): tests only
 
-**Since:** two parts of decision 12 are built. Units D37 and D37b: an order of another client that has ended stops holding shares once a fresh all-clients read no longer lists it. Unit D39: `cancel-all` sends no cancel for an order this trader did not place. Reduction coordination's own cancel of such an order, and the BUG-11 strict xfails, are as this entry says. On the tag `fast-batch-23` the rule is built in reduction coordination: an order this client did not place holds its shares and is never cancelled (unit D38; owner's answers Q01 and Q02), the executor tells such an order by who placed it (D40), and no strict xfail names BUG-11 any more.
+**Since:** decision 12 has been built in parts. Units D37 and D37b: an order of another client that has ended stops holding shares once a fresh all-clients read no longer lists it. Unit D39: `cancel-all` sends no cancel for an order this trader did not place. On the tag `fast-batch-23` the rule is built in reduction coordination as well: an order this client did not place holds its shares and is never cancelled (unit D38; owner's answers Q01 and Q02), the executor tells such an order by who placed it (D40), and no strict xfail names BUG-11 any more. The paragraph below describes the tree before D38.
 
 The repair (reduction coordination cancels only orders this client placed) deferred an exit that is sent today and
 cancelled a working stop of ours that is kept today, in three cases the plan did not state; it was reverted and
@@ -358,7 +358,7 @@ warning; after the open, the fill and `reconcile`, `plan` plans again.
 
 ### U19 - What a placement cancelled is accounted for by that placement, on every path
 
-**Since:** a resize trim names the exits it cancelled (unit C38), a `buy` / `sell` that was placed is answered as placed when the cancelled exits cannot be listed (C14), and the dashboard names them (C62). Decision 4 is still not built. On the tag `fast-batch-23` decision 4 is built: nothing is cancelled before a refusal that can be known in advance (unit D35), and after an IB rejection the cancelled exits are put back no larger than the position - on `protect` and the operator's `approve` (D36) and on a direct `close` / `sell` (D57, owner's answer Q04).
+**Since:** a resize trim names the exits it cancelled (unit C38), a `buy` / `sell` that was placed is answered as placed when the cancelled exits cannot be listed (C14), and the dashboard names them (C62). On the tag `fast-batch-23` decision 4 is built: nothing is cancelled before a refusal that can be known in advance (unit D35), and after an IB rejection the cancelled exits are put back no larger than the position - on `protect` and the operator's `approve` (D36) and on a direct `close` / `sell` (D57, owner's answer Q04).
 
 **Defects.** BUG-05 (trader half), BUG-55, BUG-30. Decision 4 (N1: check first, restore after an IB rejection on an
 operator command) is not built by this unit.
@@ -577,7 +577,7 @@ read `Replaced: ...`.
 
 ### The narrowing of the exception arm of `Trader._run_order_intent`
 
-**Since:** the trader's half of decision 18 is on the trunk (unit D09: `never_sent` in the intent-scoped snapshot); the executor still does not read it. On the tag `fast-batch-23` the executor reads the statement: units D10 (an open is retired) and D11 (a close is filed as the refusal it was and retried). One state still waits - an open of the running process whose claim ended RETRYABLE - and keeps its strict xfail.
+**Since:** the trader's half of decision 18 is on the trunk (unit D09: `never_sent` in the intent-scoped snapshot). On the tag `fast-batch-23` the executor reads the statement: units D10 (an open is retired) and D11 (a close is filed as the refusal it was and retried). One state still waits - an open of the running process whose claim ended RETRYABLE - and keeps its strict xfail.
 
 **Defects.** BUG-30 as U19 built it, narrowed. Decision 19: "keep the U19 line narrowed to the direct path"; the
 executor's side is to be resolved by decision 18's journal rule, which is not built.
@@ -1085,7 +1085,7 @@ deployment.
 
 ### D05 - A journal row the broker has not reported on this connection: marked, and released by the operator (trader half)
 
-**Since:** the executor's half is built by unit D06 (owner's answer Q03): `strategies resolve-intent ... --stop-filled QTY`. M-A2's read after a nightly gateway restart is still owed. On the tag `fast-batch-23` M-A2's read after a nightly gateway restart is on record (2026-12-15, paper: the working stop was still delivered to a new connection under its own order id; the orders that had ended were no longer reported by either request). See "Checks on the paper account".
+**Since:** the executor's half is built by unit D06 (owner's answer Q03): `strategies resolve-intent ... --stop-filled QTY`. On the tag `fast-batch-23` M-A2's read after a nightly gateway restart is on record (2026-12-15, paper: the working stop was still delivered to a new connection under its own order id; the orders that had ended were no longer reported by either request). See "Checks on the paper account".
 
 **Defects:** BUG-62, the trader's half. Decision 1: nothing automatic; `reservations settle --attest` is accepted once this connection has replayed and read open orders and nothing matches; measure IB's reporting window on paper first.
 
@@ -1109,7 +1109,7 @@ deployment.
 
 **Tests:** `tests/test_journal_only_rows.py`, `tests/test_exits_behind_a_journal_only_row.py`, `tests/invariants/test_stale_checkpoint_release.py`, `tests/invariants/test_reservation_release_exists.py`.
 
-**Checks owed on the paper account:** M-A2 was started 2026-12-15; its first read (one hour, one gateway session) saw a working GTC stop delivered to a fresh connection under its own order id. Owed: the reads after the close and after a gateway restart, and how long ended orders stay reported.
+**Checks owed on the paper account:** M-A2 is on record (2026-12-15, three reads by a raw client: one hour into a gateway session, after the US close, and two minutes after the gateway's nightly restart). A working GTC stop was delivered to a fresh connection under its own order id at each; an order that ended before the nightly restart was no longer reported after it. Owed: the same in MMR's own form - the tracker rows after a restart of trader_service - and a weekend (see "Checks on the paper account").
 
 ### D07 - A subscription setup that does not complete is run again; no opening until it has
 
@@ -1265,7 +1265,7 @@ deployment.
 
 ### D25 - A strategy's own SELL while it is not RUNNING: tests only, decision 36 is NOT built
 
-**Since:** one of the four failure modes is repaired: an emergency SELL cancels its holding's stop once it is seen filled (unit D25b, owner's answer Q07). Decision 36 itself is still not built; by the owner's answer Q08 it follows the repairs of a refused send and a lost reply. On the tag `fast-batch-23` decision 36 is built by unit D25c with the owner's answers Q08 and Q09, and its `paper_only` half (decision 37) by D26: this entry describes the tree before them.
+**Since:** one of the four failure modes is repaired: an emergency SELL cancels its holding's stop once it is seen filled (unit D25b, owner's answer Q07). On the tag `fast-batch-23` decision 36 is built by unit D25c with the owner's answers Q08 and Q09, and its `paper_only` half (decision 37) by D26: this entry describes the tree before them.
 
 - Decision 36 (BUG-39, the RUNNING half) was built as one branch of `signal_decision.decide` and withdrawn: `trader/` is unchanged and a not-RUNNING strategy's SELL is still skipped (`strategy is not RUNNING`).
 - On the trunk: `tests/test_own_sell_at_the_broker.py`, 41 tests of what such a holding keeps today; 34 fail if the branch is re-applied.
@@ -2082,7 +2082,7 @@ position the split was made from. Strict expected failure in the test file.
 
 ### C26 - An unconfirmed cancel is named; another API client's order is never re-placed or called cancelled
 
-**Since:** `cancel-all` no longer writes a cancel for another client's order (unit D39); reduction coordination is unchanged. On the tag `fast-batch-23` coordination writes no cancel for an order this client did not place, so the refusal this entry describes for such an order is no longer reached through it (unit D38).
+**Since:** `cancel-all` no longer writes a cancel for another client's order (unit D39). On the tag `fast-batch-23` reduction coordination writes none either for an order this client did not place, so the refusal this entry describes for such an order is no longer reached through it (unit D38).
 
 **Defects:** BUG-207, BUG-217; the words of open owner question 158 (BUG-209). Decision 12 (MMR never cancels
 an order it did not place) is not built: a cancel request for that order NUMBER is still written.
@@ -2638,7 +2638,7 @@ measurement before they are used: D06 (with D05) for M-A2 after a nightly gatewa
 
 **Tests:** `tests/test_executor_phantom_stop.py`, `tests/test_stop_release_refusal.py`, `tests/test_executor_stop_release_edges.py`, `tests/test_exits_beside_an_unreported_strategy_stop.py`.
 
-**Checks owed on the paper account:** M-A2 after the gateway's nightly restart: is a working GTC stop delivered to the new session under its own ids.
+**Checks owed on the paper account:** M-A2 after the gateway's nightly restart is on record (2026-12-15: a working GTC stop was delivered to a new connection under its own order id and client id; orders that ended before the restart were no longer reported). Owed: the same in MMR's own form, and a weekend (see "Checks on the paper account").
 
 ### D25b - An emergency SELL cancels its holding's protective stop once it is seen filled
 
@@ -6022,8 +6022,10 @@ Handed back: two ids that failed while the operator's live `trader.yaml` changed
 
 Every measurement below was made on the PAPER gateway and the paper account, by a separate API client beside the
 running stack (client ids 197, 198 and 77), or read-only on the deployed paper files. Nothing was measured on the
-live account or the live gateway, and no unit of the remediation needed that. Times are AEDT. The scripts and the
-full notes are kept by the owner outside the repository.
+live account or the live gateway. Two reads of the live stack are owed: its sidecar before the trunk is deployed
+there (M-B4, unit D24), and the live gateway's market-data entitlements before `ib_market_data_type: 1` is set on
+live (M-D4, unit D62); both are under "Still owed". Times are AEDT. The scripts and the full notes are kept by the
+owner outside the repository.
 
 ### Taken
 
@@ -6069,7 +6071,7 @@ Each line gives the measurement, the unit it gates, and what is not known until 
 - **M-C4, M-C5, M-C6** (D49, the bracket unit of decision 32, not built): what IB does with a bracket whose stop is off the tick grid, with the legs of a part-filled entry, and the order and timing of a leg's rejection.
 - **M-C7** (D47): the OCA group of a FILLED bracket's two legs as an all-clients read reports them; not a blocking group would make every bracket-protected position a standing `exits_over` entry in the pulse.
 - **M-D1, M-D2** (D64, D66): the last portfolio and position message of a closed position, and how long `ib.portfolio()` is behind `ib.positions()` after a reconnect.
-- **M-D4, the competing session** (D62): what a delayed-if-not-live stream is served during a 10197 episode; it needs a second login.
+- **M-D4, the competing session** (D62): what a delayed-if-not-live stream is served during a 10197 episode; it needs a second login. **M-D4 on the LIVE gateway** (D62): the reads above are of the paper account; what the live gateway serves under type 1 has not been read - do that before `ib_market_data_type: 1` is set on live (the default is 3).
 - **M-D5** (D63): 100 snapshots beside the running roster streams on the built unit.
 - **M-E1** (D85, decision 26, not built): contract details by conId alone, and which instrument IB prices when conId and description disagree. **M-E2** (D78, optional): `cli('close-all-positions --yes')` on a paper book with working stops and the helper's budget forced to 1 s.
 - **M-F1** (D111, not built): a GTC stop on an option and on a micro future, on and off the increment. **M-F2** (D105, not built), **M-F3** (D102, not built): read-only looks at the catalogue and at a held pair's display symbol. **M-F4** (D114, optional): the direct route for a blank-exchange non-US listing. **M-F5** (D110): the roster rows' stored `minTick`.
