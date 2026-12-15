@@ -916,102 +916,146 @@ class TradeExecutioner():
             held = position_it_does_not_fit(working, unobserved)
             if held is None:
                 return
-        # Only the caller's own working reductions may be displaced, whatever
-        # the exit reason. Cancelling another owner's order (typically a
-        # strategy's disaster stop under a manual close) and then refusing
-        # this exit — cancel unconfirmed, inventory unreadable, an unconfirmed
-        # earlier send still reserving capacity — left the position naked.
-        # Nothing has been sent at this point, so a shortfall against orders
-        # owned elsewhere is a clean DEFERRED refusal, never an UNKNOWN.
-        #
-        # The caller's OWN: its owner class AND placed by this client. Every
-        # other order - another owner's, another API client's under whatever
-        # name, one typed into TWS or the mobile app - is owned elsewhere: it
-        # holds its shares and is never cancelled here (owner decision 12:
-        # "They hold their shares: never cancelled by MMR; an MMR exit
-        # deferred or cut down around them"). Picked by owner class alone, a
-        # cancel was written for another client's order; the request carries
-        # the bare order number under OUR client id, so with a collision it
-        # landed on this client's order of that number (BUG-11).
-        owner = self._owner_class(order.orderRef)
-        own = [t for t in working if self._owner_class(t.order.orderRef) == owner and ours(t)]
-        foreign = [t for t in working if not (self._owner_class(t.order.orderRef) == owner and ours(t))]
-        untouchable = capacity(foreign) + unobserved
-        if unrecorded:
-            # Owner's answer of 2026-12-15 ("wait whole, cancel nothing"): an
-            # exit that meets shares held for want of their release record
-            # goes out only as it would with them released - the same
-            # displacement of its owner's own reductions, its full size - and
-            # only when that leaves those shares untouched. Otherwise it waits
-            # at full size: it is not cut down, and nothing is cancelled for
-            # it. Decided here, before any cancel.
-            requested = num(order.totalQuantity)
-            displaces_anyway = reserved - held_back + requested > abs(held)
-            if not displaces_anyway or abs(held) - untouchable < requested:
-                raise RuntimeError(self._waits_whole(
-                    order, unrecorded, f'{abs(held):g} held, {reserved - held_back:g} reserved by other orders'))
-        if abs(held) - untouchable <= 0:
-            waiting = self._own_unacknowledged(own, unobserved) if not foreign and unobserved else []
-            if waiting:
-                # Words only (decision 158, BUG-209); the sums above are not
-                # touched. Every share is held by sends that are this
-                # owner's OWN working orders, counted a second time until
-                # IB's first status for them arrives. The deferral used to
-                # read "owned elsewhere []" and point at `mmr reservations
-                # settle` for a reservation that is simply waiting for its
-                # acknowledgement.
-                named = ', '.join(
-                    f'{item["order_id"]} ({item["quantity"]:g}, intent {item["intent_id"]})' for item in waiting)
+
+        def displaced_on(working, unobserved, held) -> list:
+            """The caller's own working reductions this order displaces on ONE
+            reading (the competing orders, the unconfirmed sends, the signed
+            position it does not fit in) - the orders about to be cancelled
+            for it; [] when there are none. Raises every refusal the pass
+            makes before a cancel: the wait behind shares held for want of
+            their release record, the deferral behind orders owned elsewhere,
+            and the side of the position. Written once and asked twice when a
+            wait lies between the reading and the first cancel (below)."""
+            # Only the caller's own working reductions may be displaced, whatever
+            # the exit reason. Cancelling another owner's order (typically a
+            # strategy's disaster stop under a manual close) and then refusing
+            # this exit — cancel unconfirmed, inventory unreadable, an unconfirmed
+            # earlier send still reserving capacity — left the position naked.
+            # Nothing has been sent at this point, so a shortfall against orders
+            # owned elsewhere is a clean DEFERRED refusal, never an UNKNOWN.
+            #
+            # The caller's OWN: its owner class AND placed by this client. Every
+            # other order - another owner's, another API client's under whatever
+            # name, one typed into TWS or the mobile app - is owned elsewhere: it
+            # holds its shares and is never cancelled here (owner decision 12:
+            # "They hold their shares: never cancelled by MMR; an MMR exit
+            # deferred or cut down around them"). Picked by owner class alone, a
+            # cancel was written for another client's order; the request carries
+            # the bare order number under OUR client id, so with a collision it
+            # landed on this client's order of that number (BUG-11).
+            owner = self._owner_class(order.orderRef)
+            own = [t for t in working if self._owner_class(t.order.orderRef) == owner and ours(t)]
+            foreign = [t for t in working if not (self._owner_class(t.order.orderRef) == owner and ours(t))]
+            untouchable = capacity(foreign) + unobserved
+            if unrecorded:
+                # Owner's answer of 2026-12-15 ("wait whole, cancel nothing"): an
+                # exit that meets shares held for want of their release record
+                # goes out only as it would with them released - the same
+                # displacement of its owner's own reductions, its full size - and
+                # only when that leaves those shares untouched. Otherwise it waits
+                # at full size: it is not cut down, and nothing is cancelled for
+                # it. Decided here, before any cancel.
+                requested = num(order.totalQuantity)
+                displaces_anyway = reserved - held_back + requested > abs(held)
+                if not displaces_anyway or abs(held) - untouchable < requested:
+                    raise RuntimeError(self._waits_whole(
+                        order, unrecorded, f'{abs(held):g} held, {reserved - held_back:g} reserved by other orders'))
+            if abs(held) - untouchable <= 0:
+                waiting = self._own_unacknowledged(own, unobserved) if not foreign and unobserved else []
+                if waiting:
+                    # Words only (decision 158, BUG-209); the sums above are not
+                    # touched. Every share is held by sends that are this
+                    # owner's OWN working orders, counted a second time until
+                    # IB's first status for them arrives. The deferral used to
+                    # read "owned elsewhere []" and point at `mmr reservations
+                    # settle` for a reservation that is simply waiting for its
+                    # acknowledgement.
+                    named = ', '.join(
+                        f'{item["order_id"]} ({item["quantity"]:g}, intent {item["intent_id"]})' for item in waiting)
+                    raise RuntimeError(
+                        f'DEFERRED: {order.action} {num(order.totalQuantity):g} not placed: all {abs(held):g} held '
+                        f"are reserved by this owner's own working order(s) [{named}], which IB has not "
+                        f'acknowledged yet ({unobserved:g} by unconfirmed earlier sends: these orders, counted until '
+                        "IB's first status for them); nothing has to be released for them - repeat the request "
+                        f'once IB has acknowledged them (`mmr reservations` lists them while they wait){reread_note}')
+                competing_orders = ', '.join(self._names_competing_order(t, own_client_id) for t in foreign)
+                # Said when any of them is not this client's: the caller cannot
+                # make room by asking MMR again, under whatever owner name.
+                elsewhere = ('; MMR never cancels an order it did not place: cancel it where it was placed'
+                             if any(not ours(t) for t in foreign) else '')
+                claims = f' and {unobserved:g} by unconfirmed earlier sends' if unobserved else ''
+                if unobserved:
+                    # Name the reservations and the way out. Without this the
+                    # operator sees a deferral that cites no order they can find
+                    # on the broker and no command that would release it.
+                    claims += self._unobserved_reservation_hint()
                 raise RuntimeError(
                     f'DEFERRED: {order.action} {num(order.totalQuantity):g} not placed: all {abs(held):g} held '
-                    f"are reserved by this owner's own working order(s) [{named}], which IB has not "
-                    f'acknowledged yet ({unobserved:g} by unconfirmed earlier sends: these orders, counted until '
-                    "IB's first status for them); nothing has to be released for them - repeat the request "
-                    f'once IB has acknowledged them (`mmr reservations` lists them while they wait){reread_note}')
-            competing_orders = ', '.join(self._names_competing_order(t, own_client_id) for t in foreign)
-            # Said when any of them is not this client's: the caller cannot
-            # make room by asking MMR again, under whatever owner name.
-            elsewhere = ('; MMR never cancels an order it did not place: cancel it where it was placed'
-                         if any(not ours(t) for t in foreign) else '')
-            claims = f' and {unobserved:g} by unconfirmed earlier sends' if unobserved else ''
-            if unobserved:
-                # Name the reservations and the way out. Without this the
-                # operator sees a deferral that cites no order they can find
-                # on the broker and no command that would release it.
-                claims += self._unobserved_reservation_hint()
-            raise RuntimeError(
-                f'DEFERRED: {order.action} {num(order.totalQuantity):g} not placed: all {abs(held):g} held '
-                f'are reserved by working reductions owned elsewhere [{competing_orders}]{claims}; '
-                f'that owner must retire them (or cancel them explicitly) before this close{elsewhere}{reread_note}')
-        if own:
+                    f'are reserved by working reductions owned elsewhere [{competing_orders}]{claims}; '
+                    f'that owner must retire them (or cancel them explicitly) before this close'
+                    f'{elsewhere}{reread_note}')
             # Owner decision 4: "no exit cancelled before every refusal
-            # knowable in advance has passed". The caller's own working
-            # orders are about to be cancelled for this order, and two kinds
-            # of refusal used to be met only after that - the exits were
-            # gone and the order that replaced them was never sent (BUG-05,
-            # BUG-30). Both are made here, immediately before the first
-            # cancel, and only when there is a cancel to make: in every other
-            # pass nothing moves.
-            #
-            # The side of the position. The recount below refuses an order
-            # on the side this position does not reduce; the position just
-            # read already says it, so the same refusal is made here, in the
-            # same words. Not earlier: an order on that side that FITS beside
-            # what is reserved returned above and is sent as requested, as it
-            # always was (owner decision 3).
-            if not ((order.action == 'SELL' and held > 0) or (order.action == 'BUY' and held < 0)):
+            # knowable in advance has passed". The side of the position: the
+            # recount after the cancel refuses an order on the side this
+            # position does not reduce; the position of this reading already
+            # says it, so the same refusal is made here, in the same words,
+            # and only when there is a cancel to make. Not earlier: an order
+            # on that side that FITS beside what is reserved has returned
+            # already and is sent as requested, as it always was (owner
+            # decision 3).
+            if own and not ((order.action == 'SELL' and held > 0) or (order.action == 'BUY' and held < 0)):
                 raise RuntimeError('UNKNOWN: reduction already filled or reserved; reconcile intent')
-            # What the reservation refuses without writing anything: no order
-            # id to be had, a foreign broker reference, an owner label that
-            # cannot carry the request's id (Trader.prepare_broker_order). It
-            # raises what the reservation raised, and the reservation asks it
-            # again when the order gets there.
+            return own
+
+        own = displaced_on(working, unobserved, held)
+        if own:
+            # Owner decision 4, the other refusals knowable in advance. The
+            # caller's own working orders are about to be cancelled for this
+            # order, and what its reservation refuses without writing
+            # anything - no order id to be had, a foreign broker reference,
+            # an owner label that cannot carry the request's id
+            # (Trader.prepare_broker_order) - used to be met only after that:
+            # the exits were gone and the order that replaced them was never
+            # sent (BUG-05, BUG-30). It is asked here, before the first
+            # cancel, and only in a pass that has a cancel to make. It raises
+            # what the reservation raised, and the reservation asks it again
+            # when the order gets there.
             # getattr: stand-in traders of older tests have no such method;
             # the Trader always does.
             prepare = getattr(self.trader, 'prepare_broker_order', None)
             prepared = prepare(order, is_exit=True, contract=contract) if callable(prepare) else None
             if inspect.isawaitable(prepared):
                 await prepared
+                # That question can WAIT: the first order numbered on an IB
+                # connection - after every reconnect and gateway restart -
+                # reads the journal's highest order id in a thread, and so
+                # does every order while that read fails. As after the
+                # re-read above, NOTHING read before a wait is believed
+                # after it: the competing orders, their remaining quantities
+                # and the position are read again here, and whether this
+                # order fits, is deferred, or displaces its owner's own
+                # working orders is decided on THAT reading - with the
+                # unconfirmed sends asked for again when the set of competing
+                # orders changed, and the answer in hand when it did not.
+                # Nothing below this reading is awaited before the first
+                # cancel. Decided on the reading from before the wait, a stop
+                # that traded during it was cancelled for an exit that then
+                # had nothing left to send (review of D35, 2026-12-15: 100
+                # held, our stop 60, a manual TWS SELL 90; the stop sold 20
+                # while the journal was read - its remaining 40 cancelled,
+                # nothing sent, 80 held with no order of ours left). When the
+                # question did not wait, this reading is the one from before
+                # it, made again in the same turn of the event loop.
+                try:
+                    if [id(trade) for trade in competing()] != [id(trade) for trade in working]:
+                        unobserved = await self.trader.unobserved_reduction_quantity(contract, order.action)
+                    working = competing()
+                except WorkingOrdersUnreadableError as ex:
+                    raise unreadable(ex) from ex
+                held = position_it_does_not_fit(working, unobserved)
+                if held is None:
+                    return
+                own = displaced_on(working, unobserved, held)
         for trade in own:
             self.trader.client.ib.cancelOrder(trade.order)
             deadline = time.monotonic() + getattr(self, '_cancel_wait_timeout', self.CANCEL_WAIT_TIMEOUT_S)

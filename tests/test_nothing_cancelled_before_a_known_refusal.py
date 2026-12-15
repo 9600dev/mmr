@@ -12,7 +12,7 @@ before coordination's first cancel, and only in a pass that has a cancel to make
 read it). A pass that cancels nothing - the order fits, or it is deferred - is what it
 was, step for step.
 
-Three parts.
+Four parts.
 
 1. THE RULE, as a table: refusal x door x book. No cancel request is written, every exit
    keeps its id and its terms, nothing is sent, the reply names no order and nothing is
@@ -36,7 +36,8 @@ Three parts.
          placement that is not reserved "is simply not used (nothing was written for
          it)"): the next order's NUMBER is one higher. The orders, their sizes and their
          sequence are the same. After a deferral, and after anything that cancels
-         nothing, the numbers are what they were.
+         nothing, the numbers are what they were (but for the deferral of part 4, made
+         on the reading that follows the question: its number is not used either).
 
    Every other row is the same on both trees, the order numbers included. No row has an
    exit that the tree before sent and this one does not, and none has a working order
@@ -49,12 +50,26 @@ Three parts.
    order reaches coordination with the id it ARRIVED with, so a new order still competes
    with a working order whose number the gateway hands out again.
 
+4. THE WAIT THAT ASKING FIRST CAN MAKE. The order id is asked for before the first cancel,
+   and the first order numbered on a connection waits for a journal read there. The
+   cancel is decided on a reading of the book made after that wait, never on the one from
+   before it: a stop that trades meanwhile is not cancelled for an exit that then has no
+   room, and is still displaced by one that has.
+
 Real stack throughout (tests/staged_broker.py): RPC entry, Trader, chokepoint, reduction
 coordination, intent journal.
 """
+import ast
+import asyncio
+import inspect
+import textwrap
+import threading
+
 import pytest
 
 from staged_broker import audit, names_order, staged_stack
+from test_manual_orders_at_the_broker import Run
+from trader.trading.executioner import TradeExecutioner
 from trader.trading.trading_runtime import Trader
 
 BEFORE = not hasattr(Trader, 'prepare_broker_order')        # the tree before fix unit D35
@@ -464,3 +479,158 @@ async def test_an_order_whose_new_id_is_the_number_of_a_working_order_still_comp
         assert len(broker.sent) == 1 and broker.cancels == [] and broker.status(theirs) == 'Submitted'
     finally:
         stack.close()
+
+
+# ---------------------------------------------------------------------------
+# 4. The cancel is decided on a reading made AFTER the last wait
+# ---------------------------------------------------------------------------
+#
+# Asking first has one real wait: the first order numbered on an IB connection - after
+# every reconnect and every nightly gateway restart - reads the journal's highest order
+# id in a thread (Trader._floor_order_ids), and so does every order while that read
+# fails. The tree before the unit read the book and requested its cancel in one turn of
+# the event loop; asked between the two, that wait let the book move under a decision
+# already made (review of 2026-12-15, with nothing patched on the order path: the stop
+# traded 20 while the read was out, its remaining 40 was then cancelled, the exit had
+# nothing left to send beside a manual order of 90 - 80 held and no order of MMR's
+# left). Reduction coordination reads the competing orders and the position again when
+# that question has been answered and decides on THAT reading; nothing it awaits lies
+# between that reading and the first cancel.
+#
+# Stated for both trees, like part 2. On the tree before the unit the journal is read
+# after the cancel, so the stop cannot trade then: the scenario's event finds it
+# cancelled. The difference in the first row is the one the unit's wait makes possible,
+# and the answer on the fresh reading is the pass's own: deferred behind an order MMR
+# did not place (owner decision 12), nothing cancelled for an exit that cannot be
+# placed (owner decision 4).
+
+def _the_stop_trades_while_the_order_id_floor_is_read(run, stop, journal_read):
+    """The connection has not numbered an order yet. While the journal read that numbers
+    the first one is out, the stop trades 20 - if it is still working then. The event is
+    handed to the event loop from inside the read, so it happens only if the placement
+    really gives the loop up there. ``journal_read``: 'answers', or 'fails' (the floor is
+    then never marked, and every order reads again). Returns the list the event writes
+    what it found to."""
+    trader, broker = run.trader, run.broker
+    loop = asyncio.get_running_loop()
+    trader._order_id_floor_ib = None
+    journal = trader.server_order_journal()
+    read, found, happened = journal.max_order_id, [], threading.Event()
+
+    def the_stop_trades():
+        found.append(broker.status(stop))
+        if found[-1] == 'Submitted':
+            broker.fill(stop, 20)
+        happened.set()
+
+    def the_read(client_id):
+        if not found:
+            loop.call_soon_threadsafe(the_stop_trades)
+            assert happened.wait(5), 'the event loop did not run while the journal was read'
+        if journal_read == 'fails':
+            raise OSError('the order journal cannot be read')
+        return read(client_id)
+
+    journal.max_order_id = the_read
+    return found
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize('journal_read', ['answers', 'fails'])
+async def test_a_stop_that_trades_while_the_order_id_is_asked_for_is_not_cancelled_for_an_exit_that_then_has_no_room(
+        tmp_path, journal_read):
+    """100 held; the operator's stop SELL 60 (order 1); a manual TWS order SELL 90, which
+    holds its shares and is never cancelled by MMR. `close` 100: on the reading it makes
+    first, 10 shares are free once its own stop is displaced. While its order id is asked
+    for the stop trades 20: 80 held, 90 of them the manual order's. Nothing is left for
+    the close - so the stop's remaining 40 is NOT cancelled for it, and the close is
+    deferred behind the manual order, having sent and reserved nothing."""
+    run = Run(tmp_path, held=100, other_held=50)
+    broker = run.broker
+    try:
+        stop = (await run.protect(audit(), 'SELL', 60, owner=OPERATOR)).obj.order.orderId
+        run.manual(audit(), 'SELL', 90, 9001)
+        reserved_before = _reserved(run.stack)
+        found = _the_stop_trades_while_the_order_id_floor_is_read(run, stop, journal_read)
+
+        reply = await run.direct(audit(), 'SELL', 100, client_intent_id='the-exit')
+
+        sent = [(s.order_id, s.order_type, s.action, s.quantity) for s in broker.sent[1:]]
+        if BEFORE:      # the journal was read after the cancel: the stop could not trade any more
+            assert found == ['Cancelled'] and broker.cancels == [stop]
+            assert reply.is_success() and sent == [(2, 'MKT', 'SELL', 10.0)]
+            return
+        assert found == ['Submitted'], 'the scenario did not happen: the stop was not working when it was to trade'
+        assert broker.cancels == [], f'{broker.cancels} cancelled on a reading from before the wait'
+        assert broker.status(stop) == 'Submitted'
+        assert (float(broker.trades[stop].orderStatus.filled), float(broker.trades[stop].orderStatus.remaining)) \
+            == (20.0, 40.0)
+        assert broker.held(audit()) == 80.0 and sent == []
+        assert not reply.is_success() and 'DEFERRED:' in str(reply.error), reply.error
+        assert 'manual order (permId 9001' in str(reply.error), reply.error
+        assert reply.not_submitted is True
+        assert 'CANCELLED' not in str(reply.error) and not names_order(reply, stop), reply.error
+        assert _reserved(run.stack) == reserved_before
+        assert run.trader.executioner.pop_displaced() == []
+        # the number asked for ahead of the cancel that was then not made is simply not used
+        assert broker._allocated == 2 and [s.order_id for s in broker.sent] == [stop]
+    finally:
+        run.stack.close()
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize('journal_read', ['answers', 'fails'])
+async def test_a_stop_that_trades_while_the_order_id_is_asked_for_is_still_displaced_by_an_exit_that_has_room(
+        tmp_path, journal_read):
+    """The twin, with nothing else working: the stop trades 20 while the close's order id
+    is asked for, 80 are held and the stop's remaining 40 are the only thing in the way.
+    The close is not withheld for it: the stop is cancelled and the close goes out for the
+    80 that are held - the answer of a pass that met this book in the first place."""
+    run = Run(tmp_path, held=100, other_held=50)
+    broker = run.broker
+    try:
+        stop = (await run.protect(audit(), 'SELL', 60, owner=OPERATOR)).obj.order.orderId
+        found = _the_stop_trades_while_the_order_id_floor_is_read(run, stop, journal_read)
+
+        reply = await run.direct(audit(), 'SELL', 100, client_intent_id='the-exit')
+
+        sent = [(s.order_id, s.order_type, s.action, s.quantity) for s in broker.sent[1:]]
+        assert reply.is_success(), reply.error
+        assert broker.cancels == [stop] and broker.status(stop) == 'Cancelled'
+        if BEFORE:      # the journal was read after the cancel: the stop could not trade any more
+            assert found == ['Cancelled'] and sent == [(2, 'MKT', 'SELL', 100.0)]
+            return
+        assert found == ['Submitted']
+        assert float(broker.trades[stop].orderStatus.filled) == 20.0 and broker.held(audit()) == 80.0
+        assert sent == [(2, 'MKT', 'SELL', 80.0)]
+    finally:
+        run.stack.close()
+
+
+def test_the_book_is_read_after_the_last_wait_that_precedes_the_first_cancel():
+    """Read off the source, so that a wait put back between the two is seen without a
+    scenario that happens to move the book during it: in reduction coordination, after
+    the last ``await`` that precedes the loop of cancels, the competing orders are read,
+    then the position (whether the order fits), then the orders to cancel are picked -
+    and that loop follows. True of the tree before the unit as well (its last wait was
+    the question about unconfirmed sends, made again after the all-clients re-read)."""
+    function = ast.parse(textwrap.dedent(inspect.getsource(TradeExecutioner._coordinate_reduction))).body[0]
+    cancels = next(node for node in function.body if isinstance(node, ast.For)
+                   and ast.unparse(node.iter) == 'own' and 'cancelOrder' in ast.unparse(node))
+    before = [node for statement in function.body[:function.body.index(cancels)]
+              for node in ast.walk(statement) if isinstance(node, (ast.expr, ast.stmt))]
+    last_wait = max(node.lineno for node in before if isinstance(node, ast.Await))
+
+    def first_after(line, what):
+        found = sorted(node.lineno for node in before if node.lineno > line and what(node))
+        assert found, f'not found after line {line} of the function'
+        return found[0]
+
+    def calls(name):
+        return lambda node: isinstance(node, ast.Call) and isinstance(node.func, ast.Name) and node.func.id == name
+
+    orders_read = first_after(last_wait, calls('competing'))
+    position_read = first_after(orders_read, calls('position_it_does_not_fit'))
+    picked = first_after(position_read, lambda node: isinstance(node, ast.Assign) and any(
+        isinstance(target, ast.Name) and target.id == 'own' for target in node.targets))
+    assert last_wait < orders_read < position_read < picked < cancels.lineno
