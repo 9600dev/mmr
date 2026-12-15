@@ -31,6 +31,25 @@ class StrategyServiceApi(RPCHandler):
             strategy = self.strategy.get_strategy(name)
             if strategy:
                 state = await asyncio.to_thread(self.strategy.enable_strategy, name)
+                replacement = self.strategy.get_strategy(name)
+                if replacement is not None and replacement != strategy:
+                    # Owner decision 49: this enable REPLACED the deployment (it
+                    # had been loaded disarmed for want of a gauntlet PASS and
+                    # the PASS now exists). `_retire_strategy` took the old one
+                    # out of every subscriber list and only a reconcile pass
+                    # subscribes the new one, so the pass is run here, in the
+                    # same act, as the reload RPC runs it: until it has run the
+                    # strategy's own code is handed no bar, and a holding would
+                    # wait up to 30 s for its strategy's SELL. Here and not in
+                    # the runtime's `enable_strategy`: that holds the deployment
+                    # lock, the pass makes trader RPCs, and a disable waits on
+                    # that lock. An enable that replaced nothing runs no pass,
+                    # nor does one whose replacement failed to load (nothing is
+                    # there to subscribe; the periodic pass retries the load, as
+                    # for every edit). A pass that raises is this call's
+                    # failure, as it is the reload's. (`!=`: a Strategy defines
+                    # no equality of its own, so this is "another object".)
+                    await self.strategy._reconcile()
                 if state not in (StrategyState.RUNNING, StrategyState.WAITING_HISTORICAL_DATA):
                     return SuccessFail.fail(error='Strategy could not be enabled; inspect runtime validation errors')
                 return SuccessFail.success(state)

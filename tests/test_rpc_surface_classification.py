@@ -240,7 +240,9 @@ TRADER_ENDPOINTS: Dict[str, Row] = {
 }
 
 STRATEGY_ENDPOINTS: Dict[str, Row] = {
-    'enable_strategy': _row(OPERATOR_ACT, 'get_strategy', 'enable_strategy'),
+    # `_reconcile`: an enable that REPLACED the deployment (owner decision 49) runs the pass that
+    # subscribes the replacement, in the same act, as the reload below does.
+    'enable_strategy': _row(OPERATOR_ACT, 'get_strategy', 'enable_strategy', '_reconcile'),
     'disable_strategy': _row(OPERATOR_ACT, 'get_strategy', 'disable_strategy'),
     'reload_strategies': _row(OPERATOR_ACT, 'config_loader', 'strategy_config_file', '_reconcile', 'get_strategies'),
     'adopt_legacy_holding': _row(OPERATOR_ACT, 'auto_executor', 'auto_executor.adopt_legacy_holding'),

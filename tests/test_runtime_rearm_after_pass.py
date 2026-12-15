@@ -42,7 +42,7 @@ from trader.messaging.clientserver import RPCClient, rpcmethod
 from trader.messaging.strategy_service_api import StrategyServiceApi
 from trader.messaging.trader_service_api import TraderServiceApi
 from trader.sdk import MMR
-from trader.trading.strategy import StrategyState
+from trader.trading.strategy import Strategy, StrategyState
 from trader.trading.trading_runtime import Trader
 
 NAME = 'review'
@@ -232,6 +232,123 @@ def test_the_loader_does_not_re_examine_unless_it_is_told_to(deployment):
     deployment.load()
     deployment.load(recheck_arming=False)
     assert deployment.strategy is loaded and loaded.ctx.auto_execute is False
+
+
+# ---------------------------------------------------------------------------
+# 1 (the feed). An enable that replaced the deployment subscribes the
+# replacement in the same act, as the reload does.
+# ---------------------------------------------------------------------------
+
+def _passes_run_on(runtime):
+    """Every reconcile pass from here on, with the deployment it found."""
+    passes = []
+    the_pass = runtime._reconcile_sync
+
+    def recorded():
+        passes.append(runtime.get_strategy(NAME))
+        return the_pass()
+    runtime._reconcile_sync = recorded
+    return passes
+
+
+def _the_enable_endpoint(runtime):
+    return asyncio.run(StrategyServiceApi(runtime).enable_strategy(NAME))
+
+
+class TestTheEnableEndpointSubscribesWhatItReplaced:
+    """Retiring a deployment takes it out of every subscriber list and only a
+    reconcile pass subscribes what replaced it. The reload endpoint has always
+    run that pass; the enable endpoint runs it when - and only when - its
+    enable replaced the deployment, so that the strategy's own code is handed
+    the next bar and not the first one after the service's 30-second pass.
+    (With real instruments and a holding: tests/test_runtime_rearm_exits.py.)"""
+
+    def test_an_enable_that_replaced_the_deployment_runs_one_pass_after_the_replacement_is_loaded(self, service):
+        runtime, strategy, generation = _disarmed(service)
+        _record_the_pass(service)
+        passes = _passes_run_on(runtime)
+
+        answer = _the_enable_endpoint(runtime)
+
+        assert answer.is_success() and answer.obj == StrategyState.RUNNING, answer.error
+        current, _ = _armed_under_a_new_deployment(runtime, strategy, generation)
+        assert passes == [current], 'one pass, and it found the replacement'
+
+    @pytest.mark.parametrize('why', ['no PASS', 'disarmed for its manifest', 'never asked to be armed',
+                                     'armed already'])
+    def test_an_enable_that_replaced_nothing_runs_no_pass(self, service, why):
+        if why == 'no PASS':
+            runtime, strategy, _ = _disarmed(service)
+        elif why == 'disarmed for its manifest':
+            _record_the_pass(service)
+            runtime, strategy, _ = _disarmed(service, manifest={'direction': 'short'})
+        elif why == 'never asked to be armed':
+            _record_the_pass(service)
+            runtime, strategy, _ = _disarmed(service, auto_execute=False)
+        else:
+            _record_the_pass(service)
+            service.write([service.entry()])
+            runtime = service.start()
+            strategy = runtime.get_strategy(NAME)
+            assert strategy.ctx.auto_execute is True
+        passes = _passes_run_on(runtime)
+
+        answer = _the_enable_endpoint(runtime)
+
+        assert answer.is_success() and answer.obj == StrategyState.RUNNING, answer.error
+        assert runtime.get_strategy(NAME) is strategy and passes == []
+
+    def test_a_replacement_that_failed_to_load_is_answered_at_once_and_retried_by_the_services_own_pass(
+            self, service, monkeypatch):
+        """Nothing is there to subscribe. A pass run here would also be the
+        retry of the load - a second worker start inside the same call."""
+        runtime, strategy, _ = _disarmed(service)
+        _record_the_pass(service)
+
+        def broken(name):
+            raise RuntimeError('the replacement load fails')
+        monkeypatch.setattr(runtime, '_load_enabled', broken)
+        passes = _passes_run_on(runtime)
+
+        answer = _the_enable_endpoint(runtime)
+
+        assert not answer.is_success() and 'could not be enabled' in str(answer.error)
+        assert runtime.get_strategy(NAME) is None and strategy in runtime._retired_strategies
+        assert passes == [] and runtime._load_retry_pending() == [NAME]
+        assert runtime._load_failures[NAME]['attempts'] == 1
+
+    def test_the_runtimes_own_enable_runs_no_pass(self, service):
+        """``StrategyRuntime.enable_strategy`` holds the deployment lock, and a
+        disable waits on that lock: the pass (trader RPCs) is the endpoint's,
+        after the lock is released."""
+        runtime, strategy, generation = _disarmed(service)
+        _record_the_pass(service)
+        passes = _passes_run_on(runtime)
+
+        assert runtime.enable_strategy(NAME) == StrategyState.RUNNING
+
+        _armed_under_a_new_deployment(runtime, strategy, generation)
+        assert passes == []
+
+    def test_another_deployment_is_another_object(self):
+        """The endpoint compares the deployment it found with the one under the
+        name afterwards by ``!=``. That is "another object" for as long as a
+        Strategy defines no equality of its own."""
+        assert Strategy.__eq__ is object.__eq__ and Strategy.__ne__ is object.__ne__
+
+    def test_a_pass_that_raises_is_the_calls_failure_and_the_replacement_stays_armed(self, service):
+        """As for the reload endpoint. The service's own pass is the retry."""
+        runtime, strategy, generation = _disarmed(service)
+        _record_the_pass(service)
+
+        def a_pass_that_raises():
+            raise RuntimeError('the pass could not finish')
+        runtime._reconcile_sync = a_pass_that_raises
+
+        answer = _the_enable_endpoint(runtime)
+
+        assert not answer.is_success() and 'the pass could not finish' in str(answer.error)
+        _armed_under_a_new_deployment(runtime, strategy, generation)
 
 
 # ---------------------------------------------------------------------------

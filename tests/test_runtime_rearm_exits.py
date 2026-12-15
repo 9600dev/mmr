@@ -23,38 +23,46 @@ DISARMED - RUNNING, opening nothing, still closing what it holds. Then:
 * the PASS recorded, ``enable``; the PASS recorded, the operator's reload: the
   two states in which the deployment is replaced.
 
+Both acts are made as the operator makes them: through the service's RPC
+endpoints (``StrategyServiceApi.enable_strategy`` / ``reload_strategies``).
+
 IT RUNS ON BOTH TREES. ``DECISION_49`` says which one it is running on (before
 the decision the operator's reload is the reload there was), and what reaches
 the broker - orders, quantities, stops placed and cancelled - is compared with
-a table for each. The two tables differ in TWO rows, both about the strategy's
-OWN code at the moment its deployment is replaced, and only in the states in
+a table for each. The two tables differ in ONE row, about the strategy's OWN
+code at the moment its deployment is replaced, and only in the two states in
 which it is replaced:
 
-1. A SELL the disarmed deployment's code had already computed when the
-   operator acted, delivered after it (the PASS recorded; ``enable`` or the
-   operator's reload). Before: the deployment was not replaced and its SELL
-   closed the holding. After: the deployment that computed it is retired and
-   its signal is dropped, as for every other retirement (an edit, a removal).
-2. Its own SELL on a bar that arrives after an ``enable`` replaced it and
-   BEFORE the service's next reconcile pass (every 30 seconds). Before: the
-   same deployment, still subscribed, was handed the bar. After: the
-   deployment that replaced it is subscribed to its instruments by that pass,
-   as every load is, and is handed no bar until then. The operator's reload
-   runs the pass itself, so this row does not differ there.
+    A SELL the disarmed deployment's code had already computed when the
+    operator acted, delivered after it (the PASS recorded; ``enable`` or the
+    operator's reload). Before: the deployment was not replaced and its SELL
+    closed the holding. After: the deployment that computed it is retired and
+    its signal is dropped, as for every other retirement (an edit, a removal).
 
-In both, the holding keeps its time exit - also on the bars before that pass -
-its stop and the operator's close, and once a pass has run the deployment
-that replaced the disarmed one is handed every bar: its own SELL then closes
-the holding (the last row of the table, the same on both trees in every
-state). The brief of the unit, under "Exits and protective orders": "a re-arm
-is a replacement load, made only after the gate has answered yes: the disarmed
-deployment is retired and a new one takes its name, as for any edit. Its
-holdings keep time exits, stop and operator close through the replacement as
-they do for an edit today."
+There the holding keeps its time exit, its stop and the operator's close, and
+the deployment that replaced the disarmed one is handed the very next bar: its
+own SELL then closes the holding. The brief of the unit, under "Exits and
+protective orders": "a re-arm is a replacement load, made only after the gate
+has answered yes: the disarmed deployment is retired and a new one takes its
+name, as for any edit. Its holdings keep time exits, stop and operator close
+through the replacement as they do for an edit today."
+
+A row that DID differ and no longer does: the strategy's own SELL on a bar
+between an ``enable`` that replaced its deployment and the service's next
+reconcile pass (every 30 seconds). Retirement takes a deployment out of every
+subscriber list and only a pass subscribes its replacement, so after such an
+enable the strategy's code was handed no bar until the service's next pass,
+where before the decision the same deployment, still subscribed, was handed
+it. No sentence of the brief accepts that ("No exit is refused or delayed"),
+so the enable endpoint now runs the pass itself when it replaced the
+deployment, as the reload endpoint always did, and the row reads the same on
+both trees. ``test_a_replacement_is_subscribed_when_the_act_returns`` holds it
+directly.
 
 Every time exit, every operator close, every broker stop and the strategy's
-own SELL after a pass are the same on both trees in every state:
-``test_no_other_row_differs`` holds that for the tables themselves.
+own SELL on a later bar - before or after a pass - are the same on both trees
+in every state: ``test_no_other_row_differs`` holds that for the tables
+themselves.
 """
 import asyncio
 import inspect
@@ -78,7 +86,8 @@ DECISION_49 = 'recheck_arming' in inspect.signature(StrategyRuntime.load_strateg
 
 
 def _enable(runtime):
-    assert runtime.enable_strategy('alpha') == StrategyState.RUNNING
+    answer = asyncio.run(StrategyServiceApi(runtime).enable_strategy('alpha'))
+    assert answer.is_success() and answer.obj == StrategyState.RUNNING, answer.error
 
 
 def _the_operators_reload(runtime):
@@ -109,8 +118,7 @@ STATES = {
     "the PASS, the operator's reload": (True, _the_operators_reload),
 }
 #: The states in which, since the decision, the deployment is replaced by an armed one.
-ENABLE_REPLACED = 'the PASS, enable'
-REPLACED = (ENABLE_REPLACED, "the PASS, the operator's reload")
+REPLACED = ('the PASS, enable', "the PASS, the operator's reload")
 
 
 class Run(_Run):
@@ -216,12 +224,10 @@ def _expected(scenario, state, with_the_decision):
         # Either act that replaces it retires the deployment that computed it.
         return dict(_HELD_ON) if with_the_decision and state in REPLACED else dict(_EXITED)
     assert scenario == BEFORE_THE_PASS
-    # The operator's reload runs a reconcile pass itself, so the deployment
-    # that replaced the disarmed one is subscribed before the next bar. An
-    # ``enable`` does not: its replacement is handed its first bar after the
-    # service's next pass.
-    if with_the_decision and state == ENABLE_REPLACED:
-        return dict(_HELD_ON, bars_with_its_code=False)
+    # Either act that replaces the deployment runs a reconcile pass itself (the
+    # reload endpoint always did; the enable endpoint does when it replaced
+    # it), so the deployment that replaced the disarmed one is subscribed
+    # before the next bar and its SELL closes the holding, as before.
     return dict(_EXITED, bars_with_its_code=True)
 
 
@@ -230,10 +236,7 @@ _AS_FOR_ANY_EDIT = ('a re-arm is a replacement load, made only after the gate ha
                     'exits, stop and operator close through the replacement as they do for an edit today')
 
 #: The rows in which the two trees differ, each with the sentence that accepts it.
-ACCEPTED = {
-    **{(IN_FLIGHT, state): _AS_FOR_ANY_EDIT for state in REPLACED},
-    (BEFORE_THE_PASS, ENABLE_REPLACED): _AS_FOR_ANY_EDIT,
-}
+ACCEPTED = {(IN_FLIGHT, state): _AS_FOR_ANY_EDIT for state in REPLACED}
 
 
 @pytest.fixture
@@ -282,3 +285,28 @@ def test_the_states_are_the_ones_the_change_is_about(directory, monkeypatch):
     replaced = (False, 'RUNNING', True)
     as_it_was = (True, 'RUNNING', False)
     assert found == {state: replaced if DECISION_49 and state in REPLACED else as_it_was for state in STATES}
+
+
+@pytest.mark.skipif(not DECISION_49, reason='before the decision neither act replaces the deployment')
+@pytest.mark.parametrize('state', REPLACED)
+def test_a_replacement_is_subscribed_when_the_act_returns(directory, monkeypatch, state):
+    """Retirement takes the disarmed deployment out of every subscriber list;
+    only a reconcile pass subscribes what replaced it. Both acts run that pass
+    themselves, so no bar of its instruments goes by without its code - the
+    service's own pass comes up to 30 seconds later."""
+    run = Run(directory, state, monkeypatch)
+    try:
+        _holding(run.stack)
+        disarmed = run.disarmed()
+        runtime = run.stack.runtime
+        assert any(disarmed in subscribers for subscribers in runtime.strategies.values())
+
+        run.the_operator_acts()
+
+        current = runtime.get_strategy('alpha')
+        assert current is not disarmed and current.ctx.auto_execute is True
+        assert not any(disarmed in subscribers for subscribers in runtime.strategies.values())
+        subscribed = [subscribers for subscribers in runtime.strategies.values() if current in subscribers]
+        assert len(subscribed) == len(LISTINGS), 'every instrument of its entry'
+    finally:
+        run.stack.close()
