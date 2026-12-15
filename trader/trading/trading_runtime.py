@@ -5612,37 +5612,13 @@ class Trader():
             # (whether it should be is not decided here). numbers.Real is
             # what the path works with (int, float, the numpy numbers); a
             # Decimal is not one and failed the same way.
-            #
-            # Only an order the server has READ as opening is refused: the
-            # forced opening half of a split, or one whose position was read
-            # as a number here - in the same synchronous stretch as the
-            # classification above - and is not reduced by it (the condition
-            # of `opening_is_a_read` below, BUG-247). One that is "opening"
-            # because its position could NOT be read may be a close and is
-            # left exactly as it was: SELL '20000' EURUSD with 50,000 held
-            # and the position read failing was placed before this rule (a
-            # pair has no size cap, so nothing else stopped it) and really
-            # reduced the holding; refused here, it would have been a refused
-            # exit. A size that is not a number is not a read.
             if isinstance(quantity, bool) or not isinstance(quantity, numbers.Real):
-                if force_open:
-                    _text_quantity_opens = True
-                else:
-                    try:
-                        _text_conid = int(getattr(contract, 'conId', 0) or 0)
-                    except (TypeError, ValueError):
-                        _text_conid = 0
-                    _text_held = self._signed_position(_text_conid) if _text_conid > 0 else None
-                    _text_quantity_opens = (
-                        _text_held is not None and math.isfinite(_text_held)
-                        and not reduces_exposure(action, _text_held, quantity))
-                if _text_quantity_opens:
-                    logging.warning(
-                        'refusing an opening order whose quantity is not a number before the '
-                        'broker is asked anything: %r (%s)', quantity, type(quantity).__name__)
-                    return SuccessFail.fail(
-                        error=f'structurally malformed order — quantity {quantity!r} is '
-                              f'{type(quantity).__name__}, not a number')
+                logging.warning(
+                    'refusing an opening order whose quantity is not a number before the '
+                    'broker is asked anything: %r (%s)', quantity, type(quantity).__name__)
+                return SuccessFail.fail(
+                    error=f'structurally malformed order — quantity {quantity!r} is '
+                          f'{type(quantity).__name__}, not a number')
             # Exit-leg geometry, for OPENING entries only: a stop on the wrong
             # side of a limit entry, or an inverted bracket, fires the moment
             # the entry fills. Deliberately after classification — a closing
