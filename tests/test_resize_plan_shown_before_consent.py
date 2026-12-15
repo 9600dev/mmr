@@ -308,11 +308,38 @@ class TestABoundThatIsNotAnAmountIsRefused:
             assert status == 1
             said = answer['message'] if json_mode else answer
             assert flag in said and '-1' in said
+            # The command's own refusal, under the command's name - not the SDK's ValueError as
+            # the dispatcher's handler words it ('Error: --max-bound must be ...').
+            assert ' '.join(said.split()).startswith(f'resize-positions: {flag} must be an amount of zero or more')
+            assert 'Error:' not in said
             if json_mode:
                 assert answer['success'] is False and 'adjustments' not in answer
             assert [call.method for call in stage.rpc.calls
                     if call.method in ('get_portfolio_summary', 'get_positions', 'get_trades', 'resize_position')] == []
             assert stage.sent() == []
+
+    @pytest.mark.asyncio
+    @pytest.mark.parametrize('json_mode', [True, False])
+    async def test_a_negative_bound_beside_a_good_one_is_what_the_answer_names(self, tmp_path, json_mode):
+        """`--max-bound -1 --min-bound 5`: the minimum IS greater than the maximum, and that is not
+        what is wrong with the command. The bound that is not an amount is refused first, by name;
+        the answer about the order of the two bounds is for two bounds that are amounts."""
+        async with _stage(tmp_path, also_held=[OUR_XOM]) as stage:
+            def reads():
+                return [call.method for call in stage.rpc.calls if call.method in (
+                    'get_portfolio_summary', 'get_positions', 'get_trades', 'resize_position')]
+            answer, status = await stage.run('resize-positions --max-bound -1 --min-bound 5 --yes', json_mode=json_mode)
+            assert status == 1
+            said = ' '.join((answer['message'] if json_mode else answer).split())
+            assert said.startswith('resize-positions: --max-bound must be an amount of zero or more') and '-1' in said
+            assert 'cannot be greater than' not in said
+            assert reads() == [] and stage.sent() == []
+            # The control: two amounts in the wrong order are answered as they were.
+            answer, status = await stage.run('resize-positions --max-bound 5 --min-bound 10 --yes', json_mode=json_mode)
+            assert status == 1
+            said = ' '.join((answer['message'] if json_mode else answer).split())
+            assert said == '--min-bound cannot be greater than --max-bound'
+            assert reads() == [] and stage.sent() == []
 
     @pytest.mark.asyncio
     async def test_a_bound_that_is_not_a_number_is_refused(self, tmp_path):
