@@ -25,11 +25,15 @@ WHAT THE TESTS HOLD
 3. Ended after a part fill, the holding still open: the stop is not cancelled
    on account of the SELL and one ERROR says so. (The rest of the holding is
    closed as it was before: by the retained exit request, which cancels the
-   stop itself before it sells.)
+   stop itself before it sells.) The same for a SELL that ended FILLED having
+   been sent for less than the holding has: the stop that is still working
+   beside the rest of the holding stays, journal down or back.
 4. A stop that has itself filled meanwhile has nothing to cancel, and one
    ERROR says that both orders sold.
 5. Only that holding's own stop: the operator's stop over his own shares of
-   the same instrument is not touched.
+   the same instrument is not touched, and neither is the stop of the
+   strategy's NEXT holding while the cancel of the earlier one's is still
+   owed.
 6. An emergency SELL that had ended before the executor recorded what it saw
    (``stop_after_fill``) is not revisited.
 
@@ -223,6 +227,88 @@ class TestNotSeenFilledTheStopStays:
         emergency, = [close for close in intents(s, 'CLOSE') if close['payload'].get('emergency')]
         assert 'stop_after_fill' not in emergency['payload'] and said(caplog, logging.ERROR, 'emergency SELL') == []
 
+    def test_a_sell_that_fills_for_less_than_the_holding_cancels_nothing_and_says_so_once(self, stack, caplog):
+        """The emergency SELL is cut to what the account holds. Here the
+        account has 25 of the 40 on record (15 left it outside MMR), so the
+        SELL is 25 and it ends FILLED - with 15 of the holding still on file.
+        A Filled SELL is not a sold-out holding."""
+        s = stack(held=0)                              # the strategy's 40 are all there is of the instrument
+        s.hold()
+        failing = s.the_journal_cannot_be_written()
+        s.server.inventory = 25
+        s.deliver(Action.SELL)
+        # As it was before this change: 25 leaves no room beside a stop of 40, so the trader's
+        # reduction coordination takes the stop out for the SELL. (Measured on 775ca930: the same rows.)
+        sell = [('cancel', 2), ('place', 3, 'SELL', 25.0, 'MKT', None, 'DAY', NAME)]
+        assert failing.met > 0 and s.since() == sell and s.working() == [(3, 'MKT', 'SELL', 25.0)]
+
+        with caplog.at_level(logging.ERROR):
+            s.fill(3)                                  # Filled: 25 sold, the holding has 15 left
+            s.manage(3)
+            failing.over()
+            s.manage(3)
+
+        assert s.since() == sell and s.working() == [] and s.holding() == 15
+        emergency, = [close for close in intents(s, 'CLOSE') if close['payload'].get('emergency')]
+        assert (emergency['status'], emergency['payload']['stop_after_fill']) == ('FILLED', 'part'), (
+            'a SELL that filled for less than the holding was taken for one that sold it out')
+        errors = said(caplog, logging.ERROR, 'emergency SELL')
+        assert len(errors) == 1, errors
+        assert 'ended FILLED having sold 25' in errors[0] and 'still has 15' in errors[0]
+        assert 'NOT cancelled on account of that SELL' in errors[0]
+        assert s.worker_errors == []
+
+    def test_a_sell_that_fills_for_less_than_the_holding_leaves_the_working_stop_beside_the_rest(self, stack, caplog):
+        """The SELL arrives while the entry order is still working: 15 of 30
+        bought, a stop over those 15, and the emergency SELL is for 15. The
+        other 15 are bought before it fills. Filled, it has sold half of the
+        holding; the stop covers exactly the other half, and it is the only
+        protection that half has while the journal cannot be written (a new
+        stop needs a new intent)."""
+        s = stack()
+        s.deliver(Action.BUY, quantity=30)
+        entry, = s.server.placed
+        s.ctx.fill(entry, 15, status='Submitted')
+        s.executor.manage_positions()
+        s.clock.next_bar()
+        s.mark = len(s.sent)
+        stop = (2, 'STP', 'SELL', 15.0)
+        assert s.working() == [(1, 'MKT', 'BUY', 30.0), stop] and s.holding() == 15
+
+        failing = s.the_journal_cannot_be_written()
+        s.deliver(Action.SELL)
+        sell = [('place', 3, 'SELL', 15.0, 'MKT', None, 'DAY', NAME)]
+        assert failing.met > 0 and s.since() == sell
+        s.manage(2)
+        s.ctx.fill(entry)                              # the rest of the entry fills: 30 held
+        s.manage(2)
+        assert s.since() == sell and s.working() == [stop, (3, 'MKT', 'SELL', 15.0)] and s.holding() == 30
+
+        with caplog.at_level(logging.ERROR):
+            s.fill(3)                                  # Filled: 15 of the 30 sold
+            s.manage(3)
+
+            assert s.since() == sell, 'the stop of a holding that still has shares was cancelled'
+            assert s.working() == [stop] and s.holding() == 15
+            emergency, = intents(s, 'CLOSE')
+            assert (emergency['status'], emergency['payload']['stop_after_fill']) == ('FILLED', 'part')
+
+            failing.over()                             # the journal is back: the retained exit request
+            s.manage(2)                                # closes the rest, as it did, and cancels the stop itself
+            rest = [('cancel', 2), ('place', 4, 'SELL', 15.0, 'MKT', None, 'DAY', NAME)]
+            assert s.since() == sell + rest and s.working() == [(4, 'MKT', 'SELL', 15.0)]
+            s.fill(4)
+            s.manage(2)
+
+        assert s.since() == sell + rest and s.working() == [] and s.holding() is None
+        emergency, = [close for close in intents(s, 'CLOSE') if close['payload'].get('emergency')]
+        assert emergency['payload']['stop_after_fill'] == 'done'
+        errors = said(caplog, logging.ERROR, 'emergency SELL')
+        assert len(errors) == 1, errors
+        assert 'ended FILLED having sold 15' in errors[0] and 'still has 15' in errors[0]
+        assert 'protective stop (order(s) 2) is NOT cancelled' in errors[0]
+        assert s.worker_errors == []
+
 
 class TestAStopThatFilledMeanwhile:
     def test_has_nothing_to_cancel_and_one_error_says_that_both_sold(self, stack, caplog):
@@ -269,6 +355,64 @@ class TestOnlyThatHoldingsOwnStop:
 
         assert s.since() == sell + THE_STOPS_CANCEL
         assert s.working() == [own], "the operator's stop is his"
+        assert s.worker_errors == []
+
+    def test_the_stop_of_the_strategys_next_holding_is_not_touched_while_the_cancel_is_still_owed(self, stack):
+        """The cancel of the sold-out holding's stop is not confirmed in the
+        pass that asked for it, so it is still owed (``stop_after_fill`` is
+        'due'). Before the next management pass the broker confirms it, the
+        strategy buys again, and the new holding's first bar places a stop of
+        its own. The pass that settles the earlier SELL then finds two stop
+        attempts on file for the strategy and the instrument: the one of the
+        holding that SELL sold out, and the one of the holding that is open
+        now. Only the first was ever its to cancel."""
+        s = stack()
+        s.hold()
+        failing = sell_with_the_journal_down(s)
+        ib = s.server.client.ib
+        recording = ib.cancelOrder.side_effect
+
+        def pending(order):                            # the broker takes the cancel and does not confirm it
+            s.sent.append(('cancel', order.orderId))
+            stop = trade(s, order.orderId)
+            stop.orderStatus.status = 'PendingCancel'
+            s.server.order_tracker.on_trade(stop)
+            return stop
+
+        ib.cancelOrder.side_effect = pending
+        s.fill(3)
+        before = THE_EMERGENCY_SELL + THE_STOPS_CANCEL
+        assert s.since() == before and s.working() == [STOP] and s.holding() is None
+        assert intents(s, 'CLOSE')[0]['payload']['stop_after_fill'] == 'due'
+
+        ib.cancelOrder.side_effect = recording
+        old = trade(s, 2)
+        old.orderStatus.status = 'Cancelled'           # ...and confirms it between two management passes
+        s.server.order_tracker.on_trade(old)
+        failing.over()
+        s.clock.next_bar()
+        s.deliver(Action.BUY, quantity=QUANTITY)       # the strategy buys again
+        s.ctx.fill(trade(s, 4))
+        assert s.executor.submit_bar(NAME, s.conid, s.clock.bar, 0) is True
+        s.work()                                       # the new holding's bar: stop repair places its stop
+        bought = [('place', 4, 'BUY', 40.0, 'MKT', None, 'DAY', NAME),
+                  ('place', 5, 'SELL', 40.0, 'STP', 9.2, 'GTC', NAME)]
+        mine = (5, 'STP', 'SELL', 40.0)
+        assert s.since() == before + bought and s.working() == [mine] and s.holding() == QUANTITY
+        # The state: the earlier SELL's cancel is still owed, and a stop of ANOTHER holding is on file.
+        emergency, = intents(s, 'CLOSE')
+        earlier, later = sorted(intents(s, 'PROTECTIVE'), key=lambda stop: stop['payload']['order_ids'])
+        assert emergency['payload']['stop_after_fill'] == 'due'
+        assert (earlier['status'], earlier['payload']['order_ids']) == ('CANCELLED', [2])
+        assert (later['status'], later['payload']['order_ids']) == ('WORKING', [5])
+        assert earlier['payload']['ownership_epoch'] == emergency['payload']['ownership_epoch']
+        assert later['payload']['ownership_epoch'] not in (None, emergency['payload']['ownership_epoch'])
+
+        s.manage(3)
+
+        assert s.since() == before + bought, "the next holding's own stop was cancelled for the earlier SELL"
+        assert s.working() == [mine] and s.holding() == QUANTITY
+        assert intents(s, 'CLOSE')[0]['payload']['stop_after_fill'] == 'done'
         assert s.worker_errors == []
 
 
