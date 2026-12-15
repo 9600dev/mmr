@@ -131,6 +131,72 @@ def test_a_generic_tick_request_closes_the_stream_it_had_to_open_and_no_other():
     assert wire.stream_is_live(STREAMED) and not wire.rx._has_market_data_stream(COLD)
 
 
+# --------------------------------------------------------------------------- what a request leaves listening
+# The same property for what a request SUBSCRIBES, over every way it can end.
+# One way more than above: the caller's task is cancelled while the request
+# waits (an RPC that timed out, a batch that was abandoned).
+ENDINGS = ANSWERS + ('cancelled mid-wait',)
+ENDED_REQUESTS = st.lists(st.tuples(st.sampled_from(('streamed', 'cold')), st.sampled_from(KINDS),
+                                    st.sampled_from(ENDINGS)), min_size=1, max_size=6)
+
+
+async def _request_to_its_end(wire: Wire, contract, kind: str, ending: str, stream_id) -> None:
+    """``_request``, or the same request cancelled as a task mid-wait."""
+    if ending != 'cancelled mid-wait':
+        await _request(wire, contract, kind, ending, stream_id)
+        return
+    if kind == 'generic tick':
+        pending = asyncio.ensure_future(wire.rx.get_shortable_shares(contract))
+    else:
+        pending = asyncio.ensure_future(wire.rx.get_snapshot(contract, delayed=(kind == 'delayed quote')))
+    await asyncio.sleep(0.05)
+    pending.cancel()                            # no effect on one the live stream had already answered
+    await asyncio.gather(pending, return_exceptions=True)
+
+
+def _listeners(wire: Wire) -> tuple:
+    """(on the shared tick stream, on the error stream, error filters kept by request id)."""
+    return (len(wire.rx._contracts_source.observers), len(wire.rx.error_subject.observers),
+            len(wire.rx.error_disposables))
+
+
+@settings(max_examples=150, deadline=None, suppress_health_check=[HealthCheck.too_slow])
+@given(stream=st.sampled_from(sorted(STREAM_STATES)), requests=ENDED_REQUESTS)
+@example(stream='silent', requests=[('cold', 'quote', 'cancelled mid-wait')])
+@example(stream='silent', requests=[('streamed', 'quote', 'cancelled mid-wait'), ('streamed', 'quote', 'partial')])
+@example(stream='a last and no book', requests=[('cold', 'delayed quote', 'refused'), ('cold', 'quote', 'nothing')])
+@example(stream='fully quoted', requests=[('cold', 'generic tick', 'cancelled mid-wait'),
+                                          ('streamed', 'generic tick', 'nothing'), ('cold', 'quote', 'complete')])
+def test_no_sequence_of_quote_requests_leaves_a_listener_on_the_shared_streams(stream, requests):
+    """Whatever was asked and however each request ended - answered, answered
+    in part, refused, given up on, cancelled mid-wait; for an instrument with
+    a stream and for one without - the shared tick stream and the error
+    stream have the listeners they had before the first request, no error
+    filter is kept for a request that is over, and the stream that was open
+    before still delivers its next tick to its own subscriber, once."""
+    async def main():
+        wire = Wire()
+        stream_id = wire.open_stream(STREAMED)
+        if STREAM_STATES[stream]:
+            wire.quote(stream_id, **STREAM_STATES[stream])
+        delivered: list = []
+        wire.rx.contracts_subject.subscribe(on_next=delivered.append)      # the feed's own subscriber
+        before = _listeners(wire)
+        assert before == (1, 0, 0), 'the fixture: the feed\'s subscriber and nothing else'
+        for done, (which, kind, ending) in enumerate(requests, start=1):
+            await _request_to_its_end(wire, STREAMED if which == 'streamed' else COLD, kind, ending, stream_id)
+            assert _listeners(wire) == before, (
+                f'(tick-stream, error-stream, kept error filter) listeners are {_listeners(wire)}, were {before}, '
+                f'after request {done} of {requests} beside a {stream} stream')
+        seen = len(delivered)
+        wire.quote(stream_id, bid=348.44)
+        assert delivered[seen:] == [wire.ib.ticker(STREAMED)], (
+            f'the stream\'s next tick reached its subscriber {len(delivered) - seen} times after {requests}')
+        assert wire.stream_is_live(STREAMED) and stream_id not in wire.cancels()
+
+    run_virtual(main)
+
+
 # --------------------------------------------------------------------------- registered defects
 class _CountedError:
     """An IB error message for no request of ours, which counts how many
