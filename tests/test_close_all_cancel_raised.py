@@ -234,7 +234,14 @@ def test_the_close_a_strategys_executor_has_just_sent_is_not_an_order_left_worki
     assert EXECUTOR_CLOSE not in _named(result)
     assert _named(result) == [1088, 1093]                # the stops of F and of T ended with their closes
     assert f'order {EXECUTOR_CLOSE}' not in result.flat
-    assert 'Close F: submitted' in result.flat and '2 order(s) left working (listed above)' in result.flat
+    # Adapted at integration (batch 14) for fix unit C71 (BUG-236): "Close X: submitted" is the
+    # word for a DIRECT order, and none goes out when the executor took the whole position; the
+    # executor's close is said on the line `mmr close` prints for it. Before C71 this read
+    # `'Close F: submitted' in result.flat` for both rows.
+    assert ('Close F: submitted' in result.flat) is (sent_directly is not None)
+    assert (f'Close F: {held_by_the_strategy:g} held by strategy orb_f: SUBMITTED, order(s) [{EXECUTOR_CLOSE}]'
+            in result.flat)
+    assert '2 order(s) left working (listed above)' in result.flat
     assert result.returncode == 1
 
 
@@ -243,14 +250,28 @@ def test_the_close_a_strategys_executor_has_just_sent_is_not_an_order_left_worki
 def test_an_executors_report_that_cannot_be_read_for_order_ids_fails_no_close(report):
     """Reading the reply for the order ids to leave out must cost nothing: the executor took the
     close and said so (a success), whatever it sent as its report. F is reported as submitted -
-    not as UNKNOWN, and not among the positions not confirmed closed - and T is closed."""
+    not as UNKNOWN, and not among the positions not confirmed closed - and T is closed.
+
+    Adapted at integration (batch 14) for fix unit C71 (BUG-236), for ONE row: a report that IS
+    a record ('ids that are no list': ``{'order_ids': 7}``) is read as the executor's answer,
+    and "a report that is not SUBMITTED or CLOSED puts the position among those NOT confirmed
+    closed" - this one names no status. So for that row F is said on the executor's line and
+    named as not confirmed; before C71 it read "Close F: submitted" like the other four. What
+    this test is for holds of all five: no close fails, T is closed, nothing is UNKNOWN."""
     rpc = _a_strategy_holds(100.0, report=[report])
     result = _liquidate(rpc)
     assert Counter(rpc.orders) == Counter([SentOrder(T.con_id, 'T', 'BUY', 34.0, True, None)])
     assert rpc.more_than_reads == ['cancel_all', 'close_strategy_holding', 'place_order_simple']
-    assert 'Close F: submitted' in result.flat and 'Close T: submitted' in result.flat
-    assert 'Close F: UNKNOWN' not in result.flat and 'NOT confirmed closed' not in result.flat
-    assert 'close-all-positions: the close of each of the 2 position(s) was answered as submitted.' in result.flat
+    assert 'Close T: submitted' in result.flat and 'Close F: UNKNOWN' not in result.flat
+    if isinstance(report, dict):        # C71: a record without a status is a close that was not sent
+        assert 'Close F: strategy None: None, NOT sent yet - waiting' in result.flat
+        assert 'Close F: submitted' not in result.flat
+        assert 'close-all-positions: 1 of 2 position(s) NOT confirmed closed: F.' in result.flat
+        assert 'was answered as submitted' not in result.flat
+    else:
+        assert 'Close F: submitted' in result.flat and 'NOT confirmed closed' not in result.flat
+        assert ('close-all-positions: the close of each of the 2 position(s) was answered as submitted.'
+                in result.flat)
     assert rpc.names.count('get_trades') == 1 and result.returncode == 1
 
 
