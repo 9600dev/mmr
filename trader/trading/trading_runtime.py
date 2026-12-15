@@ -175,6 +175,18 @@ def _handed_on_for(contract: Any) -> Optional[_QuoteHandedOn]:
     return handed
 
 
+# What the LAST Trader._signed_position of this task answered: (conId, the
+# signed position - or None: the read failed). The exit classifier fails
+# closed, so "opening" is also what it calls an order whose position it could
+# not read; a place that treats openings and such orders differently reads
+# this in the same synchronous stretch as its classification, and so learns
+# what the classifier's OWN read said without making another (a second read
+# can disagree with the first, and one more read changes which read of a
+# placement is the gate's). See Trader._position_was_read_for.
+_POSITION_AS_READ: ContextVar[Optional[Tuple[int, Optional[float]]]] = ContextVar(
+    'mmr_order_position_read', default=None)
+
+
 # True while the split resolver is asked for the LOOK an order is given before
 # it takes the account order lock (``_split_at_the_look``). The look is not
 # the placement's question: the placement asks the resolver again under the
@@ -2749,6 +2761,36 @@ class Trader():
         except Exception:           # noqa: BLE001 - see the docstring
             return False
 
+    def _position_was_read_for(self, contract: Any) -> bool:
+        """Whether the classifier READ the position of this instrument: False
+        when the last ``_signed_position`` made for it in this task failed,
+        or answered a size that is no number.
+
+        The classifier fails closed - an order whose position read fails is
+        "opening" (``split_for_order``, ``order_reduces_exposure``) - and
+        such an order may be a close: before the quote of an opening was
+        judged it was valued on whatever quote there was, went on, and
+        reached the broker as the exit it is once the position could be read
+        again, at the next classifier on its way. The rule about the quote is
+        for openings only (owner decision 7), and what happens to an order
+        nobody has read as one is not decided: it keeps what it had. So each
+        place that judges a quote asks this FIRST, in the same synchronous
+        stretch as its classification and never after an await - what is
+        answered is then what that classification's own read said - and
+        judges only on True.
+
+        No read is made here. True when no read of this instrument is on
+        record at all (a contract that names no instrument is classified
+        without one, and can be no exit at any later classifier either).
+        Never raises."""
+        try:
+            last = _POSITION_AS_READ.get()
+            if last is None or last[0] != int(getattr(contract, 'conId', 0) or 0):
+                return True
+            return last[1] is not None and math.isfinite(last[1])
+        except Exception:           # noqa: BLE001 - nothing on record that says the read failed
+            return True
+
     def restore_marker_status(self) -> dict:
         """What the restore marker says and whether it is refusing opens."""
         from trader.data.db_backup import read_restore_marker
@@ -3310,6 +3352,7 @@ class Trader():
             positions = self.get_positions()
         except Exception as ex:
             logging.warning('could not read broker positions for exit-class check: %s', ex)
+            _POSITION_AS_READ.set((conid, None))
             return None
         total = 0.0
         for p in positions or []:
@@ -3317,6 +3360,9 @@ class Trader():
             # get_positions owns account filtering at the broker/cache boundary.
             if c is not None and int(getattr(c, 'conId', 0) or 0) == conid:
                 total += float(getattr(p, 'position', 0.0) or 0.0)
+        # What this read said, for a caller that asks in the same synchronous
+        # stretch (_position_was_read_for). A note and nothing else.
+        _POSITION_AS_READ.set((conid, total))
         return total
 
     def _opening_position(self, conid: int) -> Optional[float]:
@@ -3793,9 +3839,13 @@ class Trader():
           trade, the previous close - and ``(price, None)``; ``(None, None)``
           when none of them is a price.
 
-        ``judge`` says whether a quote that is not usable refuses: True at
-        every call there is. It is one argument so that a caller for whom
-        the rule is decided otherwise is one argument, not a second reader.
+        ``judge`` says whether a quote that is not usable refuses. It is
+        False for one caller's one state: an order that is "opening" only
+        because its position could not be READ at classification
+        (``_position_was_read_for``) - it may be a close, the owner's answer is
+        about openings, and it is valued on the quote as it is, as it was
+        before the rule existed. It is one argument so that this is one
+        argument, not a second reader.
         The one opening the rule does not judge is recognised here
         (``_currency_pair_by_quantity_is_not_judged``: this path's orders all
         state their quantity). Only an order, or the part of one, the server
@@ -3837,13 +3887,15 @@ class Trader():
         return live, reference
 
     async def _opening_quote_and_reference(
-        self, contract: Contract, action: str,
+        self, contract: Contract, action: str, judge: bool = True,
     ) -> Tuple[Optional[float], Optional[float], Optional[str]]:
         """``_opening_quote`` and, from the SAME snapshot, the price a
         MARKET entry's exit legs are judged against: ``(marketable price,
         reference, gap)``, each of them None. ``gap`` is ``_opening_quote``'s
         second answer: why the quote that was read is not one an opening may
-        be valued on.
+        be valued on. ``judge`` is ``_opening_quote``'s: False for an order
+        whose position was not READ at classification
+        (``_position_was_read_for``), which is valued on the quote as it is.
 
         The two are different questions of one quote. The first values the
         order for the gate (the side it trades against, then the last trade,
@@ -3860,7 +3912,7 @@ class Trader():
         """
         from trader.trading.proposal import market_entry_reference
         quote: list = []
-        live, gap = await self._opening_quote(contract, action, quote=quote)
+        live, gap = await self._opening_quote(contract, action, judge, quote=quote)
         if not quote:
             return live, None, gap
         tick = quote[0]
@@ -4039,6 +4091,15 @@ class Trader():
         # decompose upstream — so this is defence in depth for the remainder.
         if not force_open and self.order_reduces_exposure(contract, action, quantity):
             return None
+        # Whether the quote this order is valued on is JUDGED below (owner
+        # decision 7: openings only). An order that came past the exemption
+        # above because its position could not be read may be a close: it is
+        # valued on the quote as it stands, as it was before the rule - only
+        # an order whose position WAS read is judged. Asked here, in the same
+        # synchronous stretch as that classification: the answer is what its
+        # own read said, and no read is added. The opening part of an order
+        # through zero was read by the split that made it.
+        quote_is_judged = force_open or self._position_was_read_for(contract)
         if threshold is None:
             # After the exit exemption, and with or without a key: a close
             # never needs the tier, and no key answers a threshold nobody can
@@ -4046,12 +4107,14 @@ class Trader():
             return TIER_REFUSAL
         notional, evaluable, quote_gap = await self._tier_notional_why(
             contract, action, quantity, order_type, limit_price)
-        if quote_gap:
+        if quote_gap and quote_is_judged:
             # The quote WAS read and is not one an opening may be valued on
             # (owner decision 7): "no live price" for the tier, like a
             # snapshot that failed. This is an opening - the exit exemption
-            # returned above.
+            # returned above, and the position was read.
             evaluable = False
+        else:
+            quote_gap = ''
         if not evaluable:
             return (
                 'approver notional tier is active but the order notional '
@@ -6714,6 +6777,9 @@ class Trader():
 
         # Set below, for an opening MARKET entry with exit legs only.
         opening_is_a_read = False
+        # Whether the QUOTE of this opening is judged (owner decision 7): set
+        # below, for an order the server has READ as opening.
+        quote_is_judged = False
 
         if not is_exit:
             # Exit-leg geometry, for OPENING entries only: a stop on the wrong
@@ -6754,6 +6820,27 @@ class Trader():
                     opening_is_a_read = (
                         _entry_held is not None and math.isfinite(_entry_held)
                         and not reduces_exposure(action, _entry_held, quantity))
+            # The same question for the quote this opening is valued on, and
+            # for the same reason: the rule about that quote is for openings
+            # only (owner decision 7), and an order that is "opening" because
+            # its position could not be read may be a CLOSE. Before the rule
+            # it was valued on the quote as it stood and went on - to the
+            # broker, once the position could be read again at the next
+            # classifier on its way. What becomes of it is not decided, so it
+            # keeps that: only an order whose position WAS read has its
+            # quote judged below. Asked here, in the same synchronous stretch
+            # as the classification and never after an await: the answer is
+            # what the classifier's own read said, and no read is added. The
+            # opening part of an order through zero was read by the split
+            # that made it. (A MARKET entry with exit legs has just been
+            # read a second time, above, and that read's answer decides: an
+            # entry it calls a reduction is not judged either.)
+            if force_open:
+                quote_is_judged = True
+            elif spec.order_type == 'MARKET' and spec.exit_type != 'NONE':
+                quote_is_judged = opening_is_a_read
+            else:
+                quote_is_judged = self._position_was_read_for(contract)
             # The US overnight session, for OPENING entries only and for the
             # same reason this sits after classification: an exit is never
             # refused for the hour it is sent at.
@@ -6860,8 +6947,9 @@ class Trader():
             reference: Optional[float] = None
             quote_gap: Optional[str] = None
             if opening_needs_live_price(action, spec.order_type, spec.limit_price):
-                live, reference, quote_gap = await self._opening_quote_and_reference(contract, action)
-            if quote_gap is None:
+                live, reference, quote_gap = await self._opening_quote_and_reference(
+                    contract, action, quote_is_judged)
+            if quote_gap is None and quote_is_judged:
                 # The budget match of an approved amount compared this
                 # order's size with the amount on a quote that is not one an
                 # opening may be valued on, and the placement took that
@@ -8305,6 +8393,20 @@ class Trader():
         # gated as the new exposure it is.
         final_qty = num(contract_order.order.totalQuantity, 0.0)
         plan = self.split_for_order(contract, str(action), final_qty)
+        # An order that only opens BY THIS SPLIT may be a close whose
+        # position could not be read (the split fails closed: unreadable is
+        # "the whole quantity opens"). The rule about the quote is for
+        # openings only (owner decision 7), and before it such an order was
+        # valued on the quote as it stood and went on - to the executioner,
+        # whose own classifier sends it as the exit it is once the position
+        # can be read. What becomes of it is not decided, so it keeps that:
+        # its quote is judged below only when the split READ the position.
+        # Asked here, in the same synchronous stretch as the split and never
+        # after an await: the answer is what the split's own read said, and
+        # no read is added. (An order through zero was read: its opening
+        # part is judged.)
+        whole_order_is_read_as_opening = (
+            plan.open_qty > 0 and not plan.is_flip and self._position_was_read_for(contract))
         if plan.is_flip:
             logging.warning(
                 'flip split (direct path): %s %s %s crosses zero — reduction %s '
@@ -8470,7 +8572,7 @@ class Trader():
             # keeps its words: the whole order opens, and the quote it took
             # its size or its value from is not one an opening may be sized
             # or valued on. Nothing has been reserved or sent.
-            quote_gap = opening_quote_gap(valued_from)
+            quote_gap = opening_quote_gap(valued_from) if whole_order_is_read_as_opening else None
             if quote_gap is not None:
                 logging.warning(
                     'direct order not sent: %s %s %s (conId %s) opens exposure and the quote it was sized '
