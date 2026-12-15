@@ -3517,6 +3517,11 @@ class AutoExecutor:
                               'client_intent_id': intent['intent_id']},
                     sec_type=ident['sec_type'], exchange=ident['exchange'], currency=ident['currency'])
                 proposed_here = True
+                if action == 'SELL':
+                    # A proposal exists for this holding's close: the count of
+                    # closes for which none could be created starts again.
+                    self._retry_cleared(f"close-propose:{intent['payload'].get('ownership_epoch')}",
+                                        intent['strategy'], intent['conid'])
                 self.intents.update(intent, proposal_id=int(proposal_id))
             if action == 'BUY':
                 generation = payload.get('deployment_generation', '')
@@ -3636,6 +3641,41 @@ class AutoExecutor:
             self.intents.update(intent, status=outcome, error=error)
             logging.exception('auto-executor: submission UNKNOWN for %s%s', intent['intent_id'],
                               self._unconfirmed_close_without_stop(intent))
+            if kind == 'CLOSE' and not approve_started:
+                # A close that failed before approval began was filed REJECTED
+                # above and nothing was sent: it is a failed close for the
+                # retry spacing, like one the trader refused (BUG-42). Without
+                # this every management pass made a new close intent,
+                # cancelled the holding's stop, failed again and re-placed the
+                # stop - once a second for as long as the cause lasted.
+                strategy, conid = intent['strategy'], intent['conid']
+                self._retry_failed('close', strategy, conid)
+                if proposal_id is None:
+                    # No proposal could even be created (the proposal store is
+                    # locked or unreadable). Owner decision 47: "Back off, then
+                    # emergency close after the first failed retry". Counted
+                    # per holding (its ownership epoch), so the count ends
+                    # with the holding; a proposal created for it clears it.
+                    # Handed over ONCE, when the count reaches two, to the
+                    # path that needs no proposal store - with the arguments
+                    # _advance_close's own handler passes. Never with a
+                    # proposal in hand (its number could not be written): that
+                    # PENDING proposal stays approvable, and approved after an
+                    # emergency close it would sell the shares again.
+                    unproposed = f"close-propose:{intent['payload'].get('ownership_epoch')}"
+                    self._retry_failed(unproposed, strategy, conid)
+                    if self._volatile('_retry_backoff', dict)[(unproposed, strategy, int(conid))][0] == 2:
+                        logging.error('auto-executor: CLOSE of %s conId %s - no proposal could be created, twice '
+                                      '(%s): the exit is handed to the emergency close, which needs no proposal '
+                                      'store', strategy, conid, error)
+                        self._remember_emergency_exit(
+                            strategy, conid, dt.datetime.fromisoformat(intent['payload']['bar_ts']),
+                            intent['payload'].get('reason', 'pending exit'),
+                            entry_bar_ts=intent['payload'].get('policy_entry_bar_ts'),
+                            request_entry_bar_ts=intent['payload'].get('request_entry_bar_ts'),
+                            explicit_exit_scope=intent['payload'].get('explicit_exit_scope'),
+                            capture_explicit=False, parent_intent_id=intent['intent_id'])
+                        self._retry_emergency_exits()
             return
         if not result.is_success():
             error = str(result.error)
