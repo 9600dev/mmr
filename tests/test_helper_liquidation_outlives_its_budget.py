@@ -15,6 +15,10 @@ that prints, takes longer than the helper waits, and prints again:
   directory that is gone, read-only, or not there at all, the liquidation and
   the resize are started all the same (the route before this one started them)
   and the answer says that there is no output file;
+* nor is the temporary VOLUME's answer: one that neither fails nor answers
+  (making the file, or opening it, does not return) is asked in a thread of its
+  own and waited for two seconds at most; then the command is started with no
+  output file, and the file that arrives late is removed;
 * and it is not a condition of CARRYING IT OUT: a file that was made and that
   takes no write - from the first line, or from somewhere after the cancel-all -
   ends nothing. The command writes to a pipe; the process that copies the pipe
@@ -530,3 +534,60 @@ def test_the_real_liquidation_sends_every_close_when_no_file_takes_a_write(tmp_p
     assert asked['names'].count('cancel_all') == 1
     assert asked['names'].index('cancel_all') < asked['names'].index('place_order_simple')
     assert 'All open orders cancelled' in answer and module._LEFT_RUNNING == []
+
+
+# --------------------------------------------------------------------------- a temporary volume that does not answer
+
+@pytest.mark.parametrize('line', ACTING)
+@pytest.mark.parametrize('stands_still', ['mkstemp does not return', 'open does not return'])
+def test_a_temporary_volume_that_does_not_answer_does_not_hold_the_command_back(marked_stub, monkeypatch, tmp_path,
+                                                                                 stands_still, line):
+    """The pin. The temporary volume neither fails nor answers: making the output
+    file, or opening it, does not return for longer than this test lasts. The
+    route before the unit never asked that volume for anything and started the
+    command at once; the unit made the file in the thread that starts the
+    command, so the liquidation was started when the volume answered - and never
+    if it never did. The file is asked for in a thread of its own and waited
+    for two seconds at most: the command is started within that, runs to its
+    end, and the answer says that there is no output file because the
+    directory did not answer. The file that arrives when the volume answers
+    after all is removed."""
+    stub, started, ended = marked_stub
+    module = _helpers_over_the_real_subprocess(stub)
+    assert 0 < module._OUTPUT_FILE_WAIT_S <= 2.0
+    place = tmp_path / 'outputs'
+    place.mkdir()
+    monkeypatch.setattr(tempfile, 'tempdir', str(place))
+    answers = threading.Event()
+    make = tempfile.mkstemp
+
+    def mkstemp(*args, **kwargs):
+        if stands_still.startswith('mkstemp'):
+            answers.wait(40)
+        return make(*args, **kwargs)
+
+    def opened(path, mode='r', *args, **kwargs):
+        if mode == 'w' and stands_still.startswith('open'):
+            answers.wait(40)
+        return open(path, mode, *args, **kwargs)
+    monkeypatch.setattr(tempfile, 'mkstemp', mkstemp)
+    monkeypatch.setattr(module, 'open', opened, raising=False)       # the module's own `open` only
+    called = time.time()
+    try:
+        answer = asyncio.run(module.MMRHelpers.cli(line))
+        took = time.time() - called
+        assert started.exists(), 'the command was never started'
+        assert started.stat().st_mtime - called < module._OUTPUT_FILE_WAIT_S + 3.0, 'the command waited for the volume'
+        assert took < module._OUTPUT_FILE_WAIT_S + 8.0
+        assert ended.exists() and module._LEFT_RUNNING == []
+        assert answer.startswith(f'`{line.split()[0]}` was started and has ended with exit status 1 (0: it '
+                                 f'reported no failure). There is NO output file: the helper could not make one '
+                                 f'(the temporary directory did not answer within 2s) and started the command all '
+                                 f'the same')
+        assert 'do not start it again blindly' in answer
+    finally:
+        answers.set()                                    # the volume answers after all
+        for thread in threading.enumerate():
+            if thread.name == 'mmr-liquidation-output-file':
+                thread.join(15)
+    assert list(place.iterdir()) == []                   # ... and the file that arrived then is not left behind

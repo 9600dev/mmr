@@ -539,6 +539,77 @@ os._exit(lost[0] if lost else 0)
 # copier - longer, so that it hears what became of that write.
 _COPIER_LAST_WRITE_S = 3.0
 _COPIER_GRACE_S = 5.0
+# How long the helper waits for the temporary volume to answer when it asks it
+# for the output file. A volume that neither fails nor answers (a network mount
+# that hangs, a disk that is spinning up) may not hold a liquidation back: after
+# this long the command is started with no output file, and the answer says so.
+_OUTPUT_FILE_WAIT_S = 2.0
+
+
+def _asked_of_the_temporary_volume(work: Callable[[], Any],
+                                   late: Optional[Callable[[Any], Any]] = None) -> Tuple[Any, str]:
+    """(what ``work`` returned, '') - or (None, why there is nothing).
+
+    ``work`` is something asked of the temporary volume (make the output file,
+    remove it). It runs in a thread of its own and is waited for
+    _OUTPUT_FILE_WAIT_S at most: the thread that starts the command never
+    stands in a call the volume may not answer. What ``work`` returns after the
+    wait was given up is handed to ``late`` in that thread (a file that arrives
+    late is removed there) and nothing else is done with it. With no thread to
+    be had, nothing is asked."""
+    decided = threading.Lock()
+    answered = threading.Event()
+    answer: List[Tuple[Any, str]] = []
+    given_up: List[bool] = []
+
+    def ask() -> None:
+        try:
+            result, why_not = work(), ""
+        except Exception as ex:
+            result, why_not = None, f"{type(ex).__name__}: {ex}"
+        with decided:
+            if not given_up:
+                answer.append((result, why_not))
+                answered.set()
+                return
+        if late is not None and not why_not:
+            late(result)
+
+    try:
+        threading.Thread(target=ask, name="mmr-liquidation-output-file", daemon=True).start()
+    except RuntimeError as ex:                   # no thread to be had
+        return None, f"{type(ex).__name__}: {ex}"
+    answered.wait(_OUTPUT_FILE_WAIT_S)
+    with decided:
+        if answer:
+            return answer[0]
+        given_up.append(True)
+    return None, f"the temporary directory did not answer within {_OUTPUT_FILE_WAIT_S:g}s"
+
+
+def _make_the_output_file(name: str) -> Tuple[Any, str]:
+    """(the output file of a command the helper must not end, open for writing;
+    its path). In the temporary directory, readable by its owner only, with this
+    process's id in its name. Raises when it cannot be made - then nothing is
+    left of it."""
+    handle, path = tempfile.mkstemp(prefix=f"mmr-{name}-{os.getpid()}-", suffix=".out",
+                                    dir=tempfile.gettempdir())            # created with mode 0600
+    try:
+        os.close(handle)
+        return open(path, "w"), path             # the same file, by its name: `output.name` is the path
+    except BaseException:
+        _remove_quietly(path)                    # made and then not opened: nothing is left of it
+        raise
+
+
+def _drop_the_output_file(made: Tuple[Any, str]) -> None:
+    """An output file that was made and is not used: closed and removed."""
+    output, path = made
+    try:
+        output.close()
+    except OSError:
+        pass
+    _remove_quietly(path)
 
 
 def _is_consent(word: str) -> bool:
@@ -663,6 +734,15 @@ def _run_cli_to_completion(*args: str, timeout: int) -> str:
       Then the command is started all the same, in its own session, with what
       it prints going nowhere, and the answer says that there is no output
       file and why.
+    * A temporary volume that neither fails nor ANSWERS (a mount that hangs)
+      held the command back for as long as that lasted - for good, if it never
+      answered: the file was made in the thread that starts the command. It
+      is asked for in a thread of its own (_asked_of_the_temporary_volume) and
+      waited for _OUTPUT_FILE_WAIT_S at most; then the command is started with
+      no output file, as above, and a file that arrives later is removed.
+      Nothing is asked of that volume in this thread before the command is
+      started - a file that was made and is not used (no copier) is removed
+      afterwards.
     * The command does not write to the file. Until 2026-12-15 it did, and a
       file that was made and then could not be WRITTEN - the volume filled, or
       went away while the cancel-all was carried out - ended the command at
@@ -677,23 +757,18 @@ def _run_cli_to_completion(*args: str, timeout: int) -> str:
       never empty."""
     cmd = _py_prefix() + ["python", "-m", "trader.mmr_cli"] + list(args)
     name = _command_words(args)[0] or "command"
-    output, path, no_file = None, None, ""
+    output, path = None, None
     copier, stream, kept, hears = None, None, None, None
-    try:
-        handle, path = tempfile.mkstemp(prefix=f"mmr-{name}-{os.getpid()}-", suffix=".out",
-                                        dir=tempfile.gettempdir())        # created with mode 0600
-        os.close(handle)
-        output = open(path, "w")                 # the same file, by its name: `output.name` is the path
-        copier, stream, kept, hears = _a_stream_that_cannot_fail(output)
-    except Exception as ex:                      # no directory, no permission, no space, no copier: no file
-        no_file = f"{type(ex).__name__}: {ex}"
-        if output is not None:
-            try:
-                output.close()
-            except OSError:
-                pass
-        _remove_quietly(path)                    # made and then not used: nothing is left of it
-        output, path = None, None
+    unused = None
+    # No directory, no permission, no space, no answer: no file. (Not asked in this thread.)
+    made, no_file = _asked_of_the_temporary_volume(lambda: _make_the_output_file(name), late=_drop_the_output_file)
+    if made is not None:
+        try:
+            copier, stream, kept, hears = _a_stream_that_cannot_fail(made[0])
+            output, path = made
+        except Exception as ex:                  # no copier: no file
+            no_file = f"{type(ex).__name__}: {ex}"
+            unused = made                        # made and then not used: removed once the command is started
     try:
         process = _invoke(cmd, None, start=lambda line: subprocess.Popen(
             line, stdin=subprocess.DEVNULL, stdout=subprocess.DEVNULL if stream is None else stream,
@@ -706,7 +781,11 @@ def _run_cli_to_completion(*args: str, timeout: int) -> str:
         if output is not None:
             output.close()
         _remove_quietly(path)
+        if unused is not None:
+            _drop_the_output_file(unused)
         raise
+    if unused is not None:                       # the command is running: nothing is left of the file
+        _asked_of_the_temporary_volume(lambda: _drop_the_output_file(unused))
     reader = None
     if stream is not None:
         os.close(stream)                         # the command has its own: the pipe ends when the command does

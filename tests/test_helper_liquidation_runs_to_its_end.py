@@ -38,6 +38,7 @@ import stat
 import subprocess
 import sys
 import tempfile
+import threading
 from types import SimpleNamespace
 
 import pytest
@@ -83,6 +84,22 @@ def nothing_is_left_in_the_temporary_directory():
     for name in os.listdir(tempfile.gettempdir()):
         if name.startswith('mmr-') and mine in name and name not in before:
             os.unlink(os.path.join(tempfile.gettempdir(), name))
+
+
+# What a test made stand still in the temporary volume (`_does_not_answer`): it
+# answers when the test ends, and the helper's thread that asked ends with it.
+_STANDING_STILL: list = []
+
+
+@pytest.fixture(autouse=True)
+def a_volume_that_does_not_answer_answers_when_the_test_ends():
+    yield
+    while _STANDING_STILL:
+        _STANDING_STILL.pop().set()
+    for thread in threading.enumerate():
+        if thread.name == 'mmr-liquidation-output-file':
+            thread.join(15)
+            assert not thread.is_alive(), 'the thread that asked the temporary volume did not end'
 
 
 # --------------------------------------------------------------------------- over the recording layer
@@ -322,9 +339,26 @@ def _full_part_way(module, monkeypatch, tmp_path) -> None:
     _the_output_file_has_room_for(module, monkeypatch, ROOM_PART_WAY)
 
 
+def _does_not_answer(module, monkeypatch, tmp_path) -> None:
+    """The temporary volume neither fails nor answers: ``mkstemp`` stands still
+    for longer than the test lasts (and then makes the file, as a volume that
+    comes back does). The helper waits a fifth of a second for it here."""
+    place = tmp_path / 'a-volume-that-hangs'
+    place.mkdir()
+    answers = threading.Event()
+    _STANDING_STILL.append(answers)
+
+    def mkstemp(*args, **kwargs):
+        answers.wait(60)
+        return tempfile.mkstemp(*args, **kwargs)
+    monkeypatch.setattr(module, 'tempfile', SimpleNamespace(gettempdir=lambda: str(place), mkstemp=mkstemp))
+    monkeypatch.setattr(module, '_OUTPUT_FILE_WAIT_S', 0.2)
+
+
 ROOM_PART_WAY = 60
 # The temporary directory when the helper is called -> what is done to it first.
-NO_FILE = {'the temporary directory is gone': _gone, 'the temporary directory is read-only': _read_only}
+NO_FILE = {'the temporary directory is gone': _gone, 'the temporary directory is read-only': _read_only,
+           'the temporary directory does not answer': _does_not_answer}
 # The output file was MADE -> what becomes of it while the command writes.
 NOT_WRITTEN = {'the output file is made and nothing can be written to it': _made_and_full,
                'a write to the output file fails part-way': _full_part_way}
@@ -348,7 +382,13 @@ def test_through_the_helper_the_liquidation_makes_the_requests_it_makes_typed_by
     volume full from the first line, or from somewhere in the middle). The tree
     before the unit needed no file and sent the liquidation; so does this one -
     the same requests, with nothing but the helper's ANSWER different (the text
-    is not there to give back, or not all of it: it says so, and is not empty)."""
+    is not there to give back, or not all of it: it says so, and is not empty).
+
+    And a temporary volume that neither fails nor answers: the tree before the
+    unit never asked it for anything and sent the liquidation at once; this one
+    asked it in the thread that starts the command, and sent nothing for as
+    long as it stood still. The same requests, and the answer says that there
+    is no output file because the directory did not answer."""
     if place == 'the temporary directory is read-only' and os.geteuid() == 0:
         pytest.skip('root writes into a read-only directory')
     by_hand = AccountRpc(BOOK, working=STOPS, refuses=set(refuses))
@@ -383,6 +423,9 @@ def test_through_the_helper_the_liquidation_makes_the_requests_it_makes_typed_by
     assert kwargs['stdin'] == subprocess.DEVNULL and kwargs['start_new_session'] is True
     assert answer.startswith(ended)
     assert 'There is NO output file' in answer and module._LEFT_RUNNING == []
+    if place.endswith('does not answer'):
+        assert 'the helper could not make one (the temporary directory did not answer within 0.2s)' in answer
+        assert fake.copiers == []                        # nothing was started for a file that is not there
 
 
 @pytest.mark.parametrize('line', ['close-all-positions --yes', 'resize-positions --max-bound 4000 --yes'])
@@ -398,6 +441,118 @@ def test_with_no_output_file_an_expiry_ends_nothing_and_says_that_nothing_is_kep
                                        'output file: the helper could not make one (FileNotFoundError')
     assert 'do not start the command again' in answer and 'Its output so far' not in answer
     assert [(process.run, sink) for process, sink in module._LEFT_RUNNING] == [(run, None)]
+
+
+@pytest.mark.parametrize('line', ['close-all-positions --yes', 'resize-positions --max-bound 4000 --yes'])
+@pytest.mark.parametrize('stands_still', ['mkstemp', 'open'])
+def test_a_temporary_volume_that_does_not_answer_holds_nothing_back_and_its_late_file_is_removed(
+        line, stands_still, monkeypatch, tmp_path):
+    """The file is asked for in a thread of its own, and is waited for a bounded
+    time. Making it (`mkstemp`) or opening it stands still for longer than the
+    test lasts: the command is started with no output file - both streams to
+    nowhere, no copier - and outlives its budget unended; the answer says that
+    the directory did not answer. When the volume answers after all, the file
+    that then arrives is removed: nobody is going to write to it or read it."""
+    module, fake = load_helpers(respond=outlives_its_budget)
+    place = tmp_path / 'a-volume-that-hangs'
+    place.mkdir()
+    answers = threading.Event()
+    _STANDING_STILL.append(answers)
+    asked = []
+
+    def mkstemp(*args, **kwargs):
+        asked.append(threading.current_thread().name)
+        if stands_still == 'mkstemp':
+            answers.wait(60)
+        return tempfile.mkstemp(*args, **kwargs)
+
+    def opened(path, mode='r', *args, **kwargs):
+        if mode == 'w' and stands_still == 'open':
+            answers.wait(60)
+        return builtins.open(path, mode, *args, **kwargs)
+    monkeypatch.setattr(module, 'tempfile', SimpleNamespace(gettempdir=lambda: str(place), mkstemp=mkstemp))
+    monkeypatch.setattr(module, 'open', opened, raising=False)
+    monkeypatch.setattr(module, '_OUTPUT_FILE_WAIT_S', 0.2)
+    answer = asyncio.run(module.MMRHelpers.cli(line))
+    (run,) = fake.runs
+    assert run.started_with == 'Popen' and run.signals == [] and run.waited == [120]
+    assert run.kwargs['stdout'] == subprocess.DEVNULL and run.kwargs['stdin'] == subprocess.DEVNULL
+    assert run.kwargs['start_new_session'] is True and fake.copiers == []
+    verdict = _OPENING.format(command=line.split()[0], budget=120) + _AN_ORDER
+    assert answer.startswith(verdict + ' The helper did NOT end the command: it runs on to its end. There is NO '
+                                       'output file: the helper could not make one (the temporary directory did '
+                                       'not answer within 0.2s) and started the command all the same')
+    assert [(process.run, sink) for process, sink in module._LEFT_RUNNING] == [(run, None)]
+    # Asked in a thread of its own - never in the one that starts the command.
+    assert asked == ['mmr-liquidation-output-file']
+    # The volume answers: the file is made, or opened, after all - and is not left behind.
+    assert len(list(place.iterdir())) == (1 if stands_still == 'open' else 0)
+    answers.set()
+    for thread in threading.enumerate():
+        if thread.name == 'mmr-liquidation-output-file':
+            thread.join(15)
+    assert list(place.iterdir()) == []
+
+
+def test_with_no_thread_to_ask_the_temporary_volume_in_nothing_is_asked_of_it_and_the_command_is_started(
+        monkeypatch, tmp_path):
+    """The process is out of threads. The file is not made in the thread that
+    starts the command instead - that thread may not stand in a call the volume
+    does not answer: there is no output file, the command is started and runs to
+    its end, and the answer says why."""
+    module, fake = load_helpers(respond=lambda run: subprocess.CompletedProcess(
+        run.argv, 1, stdout='All open orders cancelled\nClose F: submitted\n', stderr=''))
+    asked = []
+
+    def mkstemp(*args, **kwargs):
+        asked.append(threading.current_thread().name)
+        return tempfile.mkstemp(*args, **kwargs)
+    monkeypatch.setattr(module, 'tempfile', SimpleNamespace(gettempdir=lambda: str(tmp_path), mkstemp=mkstemp))
+    monkeypatch.setattr(module, 'threading', _threads_but_not('mmr-liquidation-output-file'))
+    answer = asyncio.run(module.MMRHelpers.cli('close-all-positions --yes'))
+    (run,) = fake.runs
+    assert run.started_with == 'Popen' and run.signals == [] and run.waited == [120]
+    assert run.kwargs['stdout'] == subprocess.DEVNULL and fake.copiers == [] and asked == []
+    assert answer.startswith('`close-all-positions` was started and has ended with exit status 1 (0: it reported '
+                             "no failure). There is NO output file: the helper could not make one (RuntimeError: "
+                             "can't start new thread)")
+    assert list(tmp_path.iterdir()) == []
+
+
+@pytest.mark.parametrize('interpreter', ['frozen', 'not named'])
+def test_a_host_that_cannot_start_its_interpreter_a_second_time_gets_no_copier_and_no_output_file(
+        interpreter, monkeypatch, tmp_path):
+    """The copier is this interpreter, started a second time with the program on
+    its standard input. In a frozen host `sys.executable` is the HOST program:
+    started with the copier's words it would be a second agent, not a copier;
+    and an interpreter with no name cannot be started at all. Nothing is
+    started in the place of a copier: the command gets no output file - both
+    streams to nowhere - and the answer says so. The file that was made for it
+    is still there when the command is started (nothing is asked of the
+    temporary volume in between) and is gone when the helper answers."""
+    module, fake = load_helpers(respond=lambda run: subprocess.CompletedProcess(
+        run.argv, 1, stdout='All open orders cancelled\nClose F: submitted\n', stderr=''))
+    _the_helpers_temporary_directory_is(module, monkeypatch, tmp_path)
+    if interpreter == 'frozen':
+        monkeypatch.setattr(sys, 'frozen', True, raising=False)
+    else:
+        monkeypatch.setattr(sys, 'executable', '')
+    start, there_at_the_start = fake.Popen, []
+
+    def started(cmd, **kwargs):
+        there_at_the_start.append(sorted(os.listdir(tmp_path)))
+        return start(cmd, **kwargs)
+    fake.Popen = started
+    answer = asyncio.run(module.MMRHelpers.cli('close-all-positions --yes'))
+    (run,) = fake.runs
+    assert fake.copiers == [], 'something was started in the place of a copier'
+    assert run.started_with == 'Popen' and run.signals == [] and run.waited == [120]
+    assert run.kwargs['stdout'] == subprocess.DEVNULL and run.kwargs['stderr'] == subprocess.STDOUT
+    assert answer.startswith('`close-all-positions` was started and has ended with exit status 1 (0: it reported '
+                             'no failure). There is NO output file: the helper could not make one (RuntimeError: '
+                             'this interpreter cannot be started a second time)')
+    ((made,),) = there_at_the_start
+    assert made.startswith(f'mmr-close-all-positions-{os.getpid()}-') and list(tmp_path.iterdir()) == []
 
 
 # --------------------------------------------------------------------------- an output file that cannot be written
@@ -445,20 +600,25 @@ def test_a_command_that_printed_nothing_is_not_answered_with_nothing(line):
     assert not os.path.exists(fake.last.output_file)
 
 
+def _threads_but_not(name: str):
+    """`threading` for a helper module in which the thread called ``name`` cannot
+    be started (the process is out of threads at that moment); every other
+    thread, lock and event is the real one."""
+    class Thread(threading.Thread):
+        def start(self):
+            if self.name == name:
+                raise RuntimeError("can't start new thread")
+            super().start()
+    return SimpleNamespace(Thread=Thread, Lock=threading.Lock, Event=threading.Event)
+
+
 def test_with_no_thread_to_stand_behind_the_copier_the_command_is_started_and_answered_for(monkeypatch):
     """The helper's thread behind the copier is started AFTER the command. One
     that cannot be started (the process is out of threads) is no reason to
     answer a liquidation that is running with an exception."""
     module, fake = load_helpers(respond=lambda run: subprocess.CompletedProcess(
         run.argv, 0, stdout='All open orders cancelled\nClose F: submitted\n', stderr=''))
-
-    class NoThread:
-        def __init__(self, *args, **kwargs):
-            pass
-
-        def start(self):
-            raise RuntimeError("can't start new thread")
-    monkeypatch.setattr(module, 'threading', SimpleNamespace(Thread=NoThread))
+    monkeypatch.setattr(module, 'threading', _threads_but_not('mmr-liquidation-output'))
     answer = asyncio.run(module.MMRHelpers.cli('close-all-positions --yes'))
     assert fake.last.started_with == 'Popen' and fake.last.signals == [] and fake.last.waited == [120]
     assert answer == 'All open orders cancelled\nClose F: submitted'
