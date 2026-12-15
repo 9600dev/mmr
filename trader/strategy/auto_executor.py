@@ -1974,13 +1974,30 @@ class AutoExecutor:
             # known, so the proceeds are recorded as unknown. A holding it
             # sells out is closed there and nothing is sent for it.
             if stated:
-                booked = self.state.apply_fill(intent, base + stated, cumulative_quote_notional=None)
-                if booked != stated:
+                # What that route books is decided BEFORE anything is booked:
+                # a refusal changes nothing. It books the stop's cumulative
+                # fill less what the holding already carries of it, and in
+                # floats (10 + 0.1) - 10 is not 0.1 - compared with what was
+                # STATED after the booking, an accepted fill was answered as
+                # a failure with the holding already cut, again at each retry.
+                expected = (base + stated) - base
+                if not expected > 0:
                     raise AutoExecutionError(
-                        f'cannot resolve {intent_id}: {stated:g} share(s) were stated as filled and {booked:g} '
-                        f'could be booked to the holding of {strategy}/{conid}; the intent is left as it was - '
-                        f'check `mmr strategies intents --strategy {strategy} --all`')
+                        f'refusing to resolve {intent_id}: --stop-filled {stated!r} is too small to be booked '
+                        f'on top of the {base:g} share(s) the holding of {strategy}/{conid} already carries of '
+                        f'this stop. Nothing was changed; state 0 if the stop sold nothing more')
+                booked = self.state.apply_fill(intent, base + stated, cumulative_quote_notional=None)
                 self._load_open_view()
+                if booked != expected:
+                    # Not reachable with one executor per database: the
+                    # holding and its record of this stop were read on this
+                    # worker a moment ago. Said as it is, never as "unchanged".
+                    raise AutoExecutionError(
+                        f'cannot resolve {intent_id}: {stated:g} share(s) were stated as filled, {expected:g} '
+                        f'were to be booked to the holding of {strategy}/{conid} and {booked:g} were booked - '
+                        f'the holding or its record of this stop changed while the release ran. The intent is '
+                        f'NOT resolved. Read the holding and `mmr strategies intents --strategy {strategy} '
+                        f'--all` before stating a fill again: it is counted on top of what is booked')
             release = dict(operator_released_order_ids=released, operator_stated_fill=stated)
         self.intents.update(intent, status='RESOLVED', operator_resolved=True, operator_reason=reason,
                             operator_resolved_at=time.time(), **release)

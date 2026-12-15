@@ -5,8 +5,9 @@ answer of 2026-12-15: `mmr strategies resolve-intent ID --reason .. --attest
 --stop-filled QTY` releases a PROTECTIVE intent whose every matching order row
 the trader knows from its journal alone. tests/test_executor_phantom_stop.py
 holds the scenarios the decision is about; this file holds the edges of the
-act that an adversarial review (2026-12-15) found held by no test: each rule
-below was removed or bent in the executor with every test of the unit green.
+act that an adversarial review (2026-12-15) found held by no test: each of
+rules 1 to 6 was removed or bent in the executor with every test of the unit
+green. Rule 7 it found broken.
 
 1. The act is built for the stop. A CLOSE or an OPEN whose order the trader
    knows from its journal alone is refused in the words it always was,
@@ -24,6 +25,12 @@ below was removed or bent in the executor with every test of the unit green.
 6. A released stop is not adopted again - also when its intent is an ADOPTED
    one (a stop another authorized workflow placed), which the adoption pass
    would otherwise set back to WORKING once its ownership proof is readable.
+7. A REFUSED release changes nothing, the holding included. The stated fill
+   is booked ON TOP of what the holding already carries of that stop, and in
+   floats ``(10 + 0.1) - 10`` is not ``0.1``: the release compared what was
+   booked with what was stated AFTER booking it, answered "the intent is left
+   as it was" and had cut the holding - again at every retry (30, 29.9, 29.8,
+   29.7 measured, then a stop placed for 29.699999999999996 shares).
 
 The native scenarios run both real services on one trading database
 (``stale_state_support.native_stack``), as the phantom-stop file does; the two
@@ -341,3 +348,91 @@ def test_a_released_stop_that_was_an_adopted_one_is_not_adopted_again(tmp_path, 
     assert stops == [(True, 'RESOLVED', [old_stop.order.orderId]),
                      (False, 'WORKING', [new_stop.order.orderId])], stops
     assert placed_now == [('STP', 'SELL', 40.0, 'Submitted')] and believed == [new_stop.order.orderId]
+
+
+# -- 7. a refused release changes nothing; an accepted one books once -------
+
+def _restart_after_a_booked_part_fill(tmp_path, monkeypatch, *, sold_while_down):
+    """Session one: the strategy's stop sold 10 of its 40 and that fill is in
+    the holding (30). The services stop; the stop sells ``sold_while_down``
+    more and ends; both restart."""
+    first = native_stack(tmp_path, monkeypatch, held=MANUAL)
+    first.executor._process_signal(first.work(quantity=QUANTITY))
+    opening, = first.server.placed
+    first.fill(opening)
+    first.executor.manage_positions()
+    _opening, stop = first.server.placed
+    first.fill(stop, 10, status='Submitted')
+    first.executor.manage_positions()
+    assert first.executor.state.open_position(first.owner, first.contract.conId)['quantity'] == 30
+    first.stop()
+    second = phantom._restart(tmp_path, monkeypatch, broker_holds=MANUAL + 30 - sold_while_down)
+    second.executor.manage_positions()
+    assert [answer.get('settled') for answer in phantom._settle(second)] == [True]
+    return second
+
+
+def test_a_fill_that_is_not_a_whole_number_is_booked_once_on_top_of_a_booked_part_fill(
+        tmp_path, monkeypatch, clock):
+    """`--stop-filled 0.1` after a booked part fill of 10. In floats
+    (10 + 0.1) - 10 is 0.09999999999999964: the release booked that, compared
+    it with 0.1, answered "the intent is left as it was" - and the holding was
+    29.9, then 29.8 and 29.7 at each retry of an act that never succeeded."""
+    second = _restart_after_a_booked_part_fill(tmp_path, monkeypatch, sold_while_down=0.1)
+    try:
+        intent_id = phantom._stop_intent(second)['intent_id']
+        answer = phantom._release(second, 0.1)
+        after = _holding(second)['quantity']
+        with pytest.raises(AutoExecutionError, match='is already RESOLVED'):
+            _resolve(second, intent_id, 0.1)
+        again = _holding(second)['quantity']
+        status, payload = _saved(second, intent_id)
+        carried = _checkpoint(second, intent_id)
+    finally:
+        second.stop()
+    assert answer['status'] == 'RESOLVED' and answer['stated_fill'] == 0.1
+    assert after == pytest.approx(29.9, abs=1e-9) and again == after, 'booked once'
+    assert status == 'RESOLVED' and payload['operator_stated_fill'] == 0.1
+    assert carried == pytest.approx(10.1, abs=1e-9)
+
+
+def test_a_stated_fill_too_small_to_be_booked_is_refused_before_anything_is_booked(
+        tmp_path, monkeypatch, clock):
+    """On top of the 10 the holding carries, 1e-20 of a share is no fill at
+    all (10 + 1e-20 is 10). Refused, and decided before the booking."""
+    second = _restart_after_a_booked_part_fill(tmp_path, monkeypatch, sold_while_down=0)
+    try:
+        intent_id = phantom._stop_intent(second)['intent_id']
+        before = _saved(second, intent_id)
+        booked = []
+        real = second.executor.state.apply_fill
+        second.executor.state.apply_fill = lambda *args, **kwargs: booked.append(args) or real(*args, **kwargs)
+        with pytest.raises(AutoExecutionError) as refused:
+            phantom._release(second, 1e-20)
+        holding, carried, after = _holding(second), _checkpoint(second, intent_id), _saved(second, intent_id)
+    finally:
+        second.stop()
+    assert 'too small to be booked' in str(refused.value) and 'Nothing was changed' in str(refused.value)
+    assert booked == [], 'decided before the booking, not after it'
+    assert holding['quantity'] == 30 and carried == 10 and after == before
+
+
+def test_a_booking_that_is_not_the_one_decided_is_never_reported_as_nothing_changed(
+        tmp_path, monkeypatch, clock):
+    """What is booked is decided before the booking. Should the store then
+    book something else (the holding's row replaced under the act - it cannot
+    happen with one executor per database), the act is not completed and does
+    not say that the intent is as it was: it says what was booked."""
+    second = _restart_after_a_booked_part_fill(tmp_path, monkeypatch, sold_while_down=15)
+    try:
+        intent_id = phantom._stop_intent(second)['intent_id']
+        second.executor.state.apply_fill = lambda *args, **kwargs: 0.0
+        with pytest.raises(AutoExecutionError) as refused:
+            phantom._release(second, 15)
+        status, _payload = _saved(second, intent_id)
+    finally:
+        second.stop()
+    said = str(refused.value)
+    assert '15 share(s) were stated as filled' in said and '0 were booked' in said
+    assert 'NOT resolved' in said and 'left as it was' not in said and 'Nothing was changed' not in said
+    assert status == 'WORKING'
