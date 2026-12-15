@@ -3518,10 +3518,38 @@ def _dispatch(mmr: MMR, args: argparse.Namespace) -> bool:
 
 def _order_status(trade) -> tuple:
     """``(status, IB messages)`` to show for an order: ib_async's transient
-    'ValidationError' marker is not shown for an order IB accepted with a
-    purely informational notice (ib_informational.order_status_and_warnings)."""
+    'ValidationError' marker is not shown for an order IB accepted with
+    nothing but notices about it - the everyday 2109, or "held until the venue
+    opens" (ib_informational.order_status_and_warnings)."""
     from trader.listeners.ib_informational import order_status_and_warnings
     return order_status_and_warnings(trade)
+
+
+HELD_BY_IB = 'IB is holding this order until the venue opens'
+
+
+def held_order_notes(trade, status, notes) -> list:
+    """``[HELD_BY_IB]`` for a reply whose order IB said it is holding until
+    the venue opens and that does not say so already; ``[]`` otherwise.
+
+    An order IB accepted outside trading hours is shown with the broker's
+    status ('PreSubmitted'), no longer with ib_async's 'ValidationError'
+    marker (BUG-441). That plainer word must not hide that a held stop is not
+    working yet: `protect` and a limit `buy` / `sell` carry no note about it,
+    so they gain this sentence, taken from IB's notice. `close` and a market
+    `buy` / `sell` already carry the SDK's note (market_session.
+    market_order_hold: "... is held until ..."), and that one stands alone.
+    An order whose status says it has ended is not said to be held. A report
+    only: nothing here raises."""
+    try:
+        from trader.listeners.ib_informational import order_drew_the_hold_notice
+        if not order_drew_the_hold_notice(trade) or str(status or '') in MMR._ENDED_ORDER_STATUSES:
+            return []
+        if any('held until' in str(note) for note in (notes or [])):
+            return []
+        return [HELD_BY_IB]
+    except Exception:
+        return []
 
 
 def _quantity_or_none(value) -> Optional[float]:
@@ -3652,6 +3680,10 @@ def _print_trade_result(result, action: str, symbol: str):
     replaced = list(getattr(result, 'warnings', None) or [])
     # e.g. a market order sent outside the regular session: IB holds it.
     notes = list(getattr(result, 'notes', None) or [])
+    # A LIMIT order IB accepted and is holding for the open has no such note:
+    # it is said in IB's words, beside the broker's status (BUG-441).
+    if result.is_success() and result.obj:
+        notes += held_order_notes(result.obj, status, notes)
     outcome = result.obj if (not result.is_success() and isinstance(result.obj, dict)
                              and 'reduction' in result.obj) else None
     reduction_ids = list((outcome or {}).get('reduction', {}).get('order_ids', []) or [])
@@ -5343,6 +5375,10 @@ def _handle_protect(mmr: MMR, args: argparse.Namespace):
     # and the line that names the other orders gets a label of its own.
     cut_lines, _cut_asked, cut_sent = _cut_report(result) if ok else ([], None, None)
     placed_for = _size_in_full(qty) if cut_sent is None else f'{_size_in_full(cut_sent)} (of {_size_in_full(qty)} asked)'
+    # A stop IB accepted outside trading hours and is holding for the open is
+    # shown with the broker's status; that it is not working yet is said in
+    # words (BUG-441). `protect` has no other note.
+    held_notes = held_order_notes(trade, broker_status, []) if ok else []
     if _json_mode:
         document = {'success': ok,
                     'order_id': order_id,
@@ -5356,6 +5392,8 @@ def _handle_protect(mmr: MMR, args: argparse.Namespace):
         if cut_sent is not None:
             document['quantity'] = qty
             document['quantity_sent'] = cut_sent
+        if held_notes:
+            document['notes'] = held_notes
         print(_json_dumps(document))
     elif ok:
         console.print(f'[green]Protective {escape(str(args.action))} {escape(str(order_type))} placed: {escape(str(desc))} '
@@ -5364,6 +5402,8 @@ def _handle_protect(mmr: MMR, args: argparse.Namespace):
             console.print(f'[yellow]  ! {escape(str(line))}[/yellow]')
         for line in cut_lines:
             _print_words(f'  cut: {line}', 'yellow')
+        for line in held_notes:
+            _print_words(f'  note: {line}', 'yellow')
     else:
         console.print(f'[red]Failed to place protective order: {escape(str(getattr(result, "error", "unknown")))}[/red]')
     if not ok:

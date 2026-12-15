@@ -134,6 +134,10 @@ _INFO_MESSAGES = (
     (10148, 'cannot be cancelled, state: Cancelled'),
 )
 
+# IB's notice that an order sent outside trading hours is HELD until the venue
+# opens: code 399 (its generic "order message") with this text.
+HELD_UNTIL_THE_VENUE_OPENS = (399, 'will not be placed at the exchange until')
+
 # Same idea at WARNING: worth seeing, not a failure.
 _WARNING_MESSAGES = (
     # 399 is IB's generic "order message". This text is its notice that an
@@ -142,7 +146,7 @@ _WARNING_MESSAGES = (
     # ERROR line (and an errors_<ts>.log entry the health monitor escalates);
     # found 2026-11-14 placing a bracket on a Saturday. Other 399 texts stay
     # ERROR. It stays visible because a held EXIT is not protection.
-    (399, 'will not be placed at the exchange until'),
+    HELD_UNTIL_THE_VENUE_OPENS,
 )
 
 
@@ -231,6 +235,39 @@ def ib_log_level(code: int, message: str = '') -> int:
 ORDER_WARNING_STATUS = 'ValidationError'
 
 
+def _explains_the_marker(entry: Any) -> bool:
+    """Is the message of this trade-log entry a notice about an order IB
+    accepted, of the kind a reply shows the broker's status for? The rule of
+    ``is_live_order_notice`` without decision 48's five codes (see
+    ``order_status_and_warnings``). A code that is not a number is not one."""
+    code = getattr(entry, 'errorCode', 0) or 0
+    try:
+        number = int(code)
+    except (TypeError, ValueError, OverflowError):
+        return False
+    if number in LIVE_ORDER_NOTICE_CODES:
+        return False
+    return is_live_order_notice(number, str(getattr(entry, 'message', '') or ''))
+
+
+def order_drew_the_hold_notice(trade: Any) -> bool:
+    """Did IB say about this order that it is HELD until the venue opens (399
+    "will not be placed at the exchange until ...")? Read from the trade's
+    log; any other 399 text, and the same text under another code, is not it.
+    For the sentence a reply adds beside the status (`mmr protect`, a limit
+    order): a report only - nothing that places or judges an order asks."""
+    for entry in list(getattr(trade, 'log', None) or []):
+        code = getattr(entry, 'errorCode', 0) or 0
+        try:
+            number = int(code)
+        except (TypeError, ValueError, OverflowError):
+            continue
+        message = str(getattr(entry, 'message', '') or '')
+        if number == HELD_UNTIL_THE_VENUE_OPENS[0] and HELD_UNTIL_THE_VENUE_OPENS[1] in message:
+            return True
+    return False
+
+
 def order_status_and_warnings(trade: Any) -> tuple:
     """``(status to report, [IB messages about the order])`` for a Trade.
 
@@ -243,13 +280,33 @@ def order_status_and_warnings(trade: Any) -> tuple:
     live 2026-11-16) - a word that reads as a failure, to an operator and to an
     agent alike.
 
-    When every message behind the marker is one this module classes as
-    informational (DEBUG / INFO: 2109, 10349, ...), the status reported is the
-    last one the broker actually gave before it, or ``PendingSubmit`` if there
-    was none. When ANY message is a real warning or error - 321 "missing order
-    exchange" arrived this way and the order was dead - the marker is reported
-    as it is: unknown is never treated as fine. The messages are returned in
-    both cases.
+    When every message behind the marker is a notice about an order IB
+    ACCEPTED, the status reported is the last one the broker actually gave
+    before it, or ``PendingSubmit`` if there was none. When ANY message is
+    something else - 321 "missing order exchange" arrived this way and the
+    order was dead - the marker is reported as it is: unknown is never treated
+    as fine. The messages are returned in both cases.
+
+    Which message is such a notice is asked of the rule the verdict on a
+    just-placed order reads (``is_live_order_notice``): the 2100-2199 range
+    (2109), 10349, and 399 with the "will not be placed at the exchange
+    until" text. Until 2026-12-15 the question was "is it logged at INFO or
+    below", and the hold notice is logged at WARNING on purpose (a held exit
+    is not protection): `mmr close BHP` on a Saturday answered success with
+    ``broker_status: ValidationError`` for an order IB had accepted and was
+    holding for the open (BUG-441) - to a reader, a failed order to send
+    again. A message that is merely quiet in the log (202, a confirmed cancel;
+    10148 "cannot be cancelled, state: Cancelled") says nothing about an
+    order being alive and no longer explains the marker away; ib_async files
+    neither behind it.
+
+    NOT every notice of that rule: the five of decision 48
+    (``LIVE_ORDER_NOTICE_CODES``: 404 held while shares are located, 481 size
+    reduced, 10233, 131, 10018) keep the marker. That decision was about the
+    VERDICT on a new order and how the message is logged; what a reply SHOWS
+    for them was left as it was, and a landed test holds it
+    (tests/test_order_status_reported.py). A plain working status for 481
+    would also hide that IB made the order smaller.
     """
     status = getattr(getattr(trade, 'orderStatus', None), 'status', None)
     entries = list(getattr(trade, 'log', None) or [])
@@ -258,9 +315,7 @@ def order_status_and_warnings(trade: Any) -> tuple:
     messages = [message for message in messages if message]
     if status != ORDER_WARNING_STATUS:
         return status, messages
-    benign = bool(flagged) and all(
-        ib_log_level(int(getattr(entry, 'errorCode', 0) or 0), str(getattr(entry, 'message', '') or '')) <= logging.INFO
-        for entry in flagged)
+    benign = bool(flagged) and all(_explains_the_marker(entry) for entry in flagged)
     if not benign:
         return status, messages
     earlier = [getattr(entry, 'status', None) for entry in entries]
