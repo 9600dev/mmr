@@ -11,18 +11,24 @@ def test_later_explicit_failure_keeps_pre_restart_scope_from_partial_upgrade(han
     ctx = handoff
     executor, sdk = ctx.executor, ctx.sdk
     sdk.fill_next = 0
+    # Two adds follow the holding's first entry (TS), in bar order. The first
+    # (bar `newer_entry`: newer than the entry at TS, and the entry the holding
+    # carries after the restart, when its order turns out to have filled late)
+    # is reported Cancelled with nothing filled, and its intent finishes. That
+    # admits the second (bar ADD), whose order is still unconfirmed - accepted,
+    # nothing filled, never reported ended - when the close is made: it is
+    # `old_opening`, the opening the scope captured before the restart holds.
+    # An opening is uncertain in that way only: a finished intent stays
+    # finished in the store (owner decision 64), so no later observation makes
+    # the first add outstanding again, while its late fill is still applied.
+    newer_entry = TS + pd.Timedelta(seconds=15)
+    executor._process_signal(make_work(quantity=20, pyramid_max_adds=1, bar_ts=newer_entry))
+    newer_receipt = sdk.accepted[-1]
+    newer_receipt.update(status="Cancelled")
+    executor._reconcile_intents(*OWNER)
     executor._process_signal(make_work(quantity=20, pyramid_max_adds=1, bar_ts=ADD))
     old_receipt = sdk.accepted[-1]
     old_opening = executor.intents.all(kind="OPEN", active=True)[0]
-    old_receipt.update(status="Cancelled")
-    executor._reconcile_intents(*OWNER)
-    newer_entry = TS + pd.Timedelta(seconds=45)
-    executor._process_signal(make_work(quantity=20, pyramid_max_adds=1, bar_ts=newer_entry))
-    newer_receipt = sdk.accepted[-1]
-    # A delayed active-status observation conservatively reopens uncertainty
-    # after C was admitted. The native tracker allows that status regression;
-    # this does not claim the old terminal BUY physically began filling again.
-    old_receipt.update(status="Submitted", brokerStatus="Submitted")
     sdk.cancel_fails = True
     executor._execute_close_durable(*OWNER, DUE, 40, "old timer", entry_bar_ts=TS)
     parent, = executor.intents.all(kind="CLOSE", active=True)
