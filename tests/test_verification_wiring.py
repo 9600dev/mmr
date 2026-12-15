@@ -245,6 +245,13 @@ _ORACLE_EXCLUSIONS = {
     # contract is evaluated), which mutmut never mutates: no body mutant can
     # change its answer.
     'tests/invariants/test_contracts_leave_the_process_alone.py',
+    # Self-tests of execution_spec.py, which imports nothing from trader/: no mutant can reach it.
+    'tests/invariants/test_execution_spec.py',
+    # Sequence-level test of orchestration (9,000 cells through the real chokepoint in a booted
+    # trader_service): too slow to run per mutant; its teeth are the execution-model kill matrix.
+    'tests/invariants/test_execution_chokepoint_table.py',
+    # Sequences through the whole booted trader stack: too slow per kernel mutant; its teeth are the kill matrix.
+    'tests/invariants/test_execution_path.py',
     # U33 (BUG-10, 2026-12-13): an opening order is judged on every working
     # order the broker reports on its side, and no count of working orders
     # stands between a holding and its exit - both through the real order
@@ -259,13 +266,6 @@ _ORACLE_EXCLUSIONS = {
     # two files of that function in the oracle leave alive. Move it in when
     # trading_runtime.py enters only_mutate.
     'tests/invariants/test_concentration_counts_every_order.py',
-    # Self-tests of execution_spec.py, which imports nothing from trader/: no mutant can reach it.
-    'tests/invariants/test_execution_spec.py',
-    # Sequence-level test of orchestration (9,000 cells through the real chokepoint in a booted
-    # trader_service): too slow to run per mutant; its teeth are the execution-model kill matrix.
-    'tests/invariants/test_execution_chokepoint_table.py',
-    # Sequences through the whole booted trader stack: too slow per kernel mutant; its teeth are the kill matrix.
-    'tests/invariants/test_execution_path.py',
 }
 
 
