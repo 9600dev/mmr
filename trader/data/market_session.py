@@ -772,6 +772,43 @@ def intraday_open_refusal(bar_ts, bar_seconds, exchange: str, primary_exchange: 
     return bar_open_refusal(bar_ts, bar_seconds, order_calendar(exchange, primary_exchange, sec_type))
 
 
+def send_open_refusal(sent_at, bar_seconds, exchange: str, primary_exchange: str = '',
+                      sec_type: str = '') -> Optional[str]:
+    """Why an OPEN that is SENT at *sent_at* could not execute in the regular
+    session of the instrument's listing venue — or None.
+
+    The second instant of the entry rule. :func:`intraday_open_refusal` judges
+    the END of the signal bar, on the assumption that the bar is acted on as
+    it completes; a bar is dispatched by the first tick AFTER it ends and may
+    be up to the stale-bar budget old, so the instant the order really goes
+    out is judged as well. Both must be inside the session.
+
+    The same instruments as that rule, decided the same way and in the same
+    order: an interval that is not a positive finite number is a refusal (the
+    rule cannot be said not to apply); a daily-or-slower bar is outside it (it
+    is decided after the close by design); so is an instrument with no order
+    calendar (:func:`order_calendar`: ``CASH`` / ``CRYPTO``, a listing venue
+    that is unknown or not mapped). Otherwise the answer is
+    :func:`regular_session_refusal` for *sent_at*, which fails closed on an
+    instant it cannot read and a calendar that cannot answer.
+
+    Opens only. Nothing that reduces a position asks this.
+    """
+    try:
+        seconds = float(bar_seconds)
+    except (TypeError, ValueError):
+        seconds = float('nan')
+    if not math.isfinite(seconds) or seconds <= 0:
+        return ('bar interval unknown — cannot tell whether the regular-session rule applies to this entry; '
+                'refusing to open (fail-closed)')
+    if seconds >= 86400:
+        return None
+    calendar_name = order_calendar(exchange, primary_exchange, sec_type)
+    if not calendar_name:
+        return None
+    return regular_session_refusal(sent_at, calendar_name)
+
+
 _early_shift_cache: Dict[Tuple[str, dt.date], dt.timedelta] = {}
 
 

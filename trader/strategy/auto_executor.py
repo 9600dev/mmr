@@ -71,7 +71,7 @@ from trader.data.db_backup import ACKNOWLEDGED_MARKER_PREFIX as _ACKNOWLEDGED_MA
 from trader.data.db_backup import RESTORE_MARKER as _RESTORE_MARKER
 from trader.data.duckdb_store import DuckDBConnection
 from trader.data.event_store import EventStore, EventType, TradingEvent
-from trader.data.market_session import close_by_on, intraday_open_refusal, order_calendar
+from trader.data.market_session import close_by_on, intraday_open_refusal, order_calendar, send_open_refusal
 from trader.strategy.execution_intents import (
     AccountRecord, IntentStore, TERMINAL, merge_exit_scopes, timestamp_text)
 # ManagementWork lives with the queue so admission can use isinstance; it is
@@ -3583,6 +3583,16 @@ class AutoExecutor:
                                         ident['exchange'], sec_type=ident['sec_type'])
         if outside is not None:
             raise OutsideRegularSession(outside)
+        # ... and the instant the order is SENT (owner decision 45, BUG-20).
+        # A bar is dispatched by the first tick AFTER it ends and the
+        # stale-bar gate admits one up to three intervals old: a bar that
+        # ended inside the session can be acted on after the bell. Second, so
+        # that the bar-end rule's own refusal stays what it is; before any
+        # intent or proposal exists. Opens only.
+        late = send_open_refusal(self._now_utc(), work.bar_size_seconds,
+                                 ident['exchange'], sec_type=ident['sec_type'])
+        if late is not None:
+            raise OutsideRegularSession(late)
         self._say_exit_rule_note(work)
         self._say_unreadable_probability(work, directive)
         payload = dict(bar_ts=timestamp_text(work.bar_ts), quantity=directive.quantity,
@@ -3764,7 +3774,17 @@ class AutoExecutor:
                 # decides whether this opening needs the live arm (owner
                 # decision 14a). Unreadable is a refusal. Opens only - a
                 # close's action is SELL and never reaches this block.
-                if not authority or self.kill_switch or not self._opening_still_permitted():
+                revoked = not authority or self.kill_switch or not self._opening_still_permitted()
+                # ... and the instant is judged once more (owner decision 45,
+                # BUG-20): the proposal's sizing since _execute_open judged it
+                # can take seconds, and an opening sized across the bell would
+                # be held by IB until the next session. Asked only when
+                # nothing above has refused; ended exactly as a revoked
+                # authority is. Opens only - see above.
+                late = None if revoked else send_open_refusal(
+                    self._now_utc(), payload.get('bar_size_seconds'), ident['exchange'], sec_type=ident['sec_type'])
+                if revoked or late is not None:
+                    stopped = 'opening authority revoked before approval' if late is None else f'not sent: {late}'
                     left: list[tuple[Optional[int], str]] = []
                     if proposed_here:
                         # The proposal first, the intent second. Left PENDING,
@@ -3775,7 +3795,7 @@ class AutoExecutor:
                         # it). A process that stops between the two writes
                         # leaves a SUBMITTING intent whose proposal is
                         # REJECTED: a restart resolves it.
-                        left = self._withdraw_unapproved_proposals(intent, 'opening authority revoked before approval')
+                        left = self._withdraw_unapproved_proposals(intent, stopped)
                     reached = [(number, status) for number, status in left
                                if number is not None and status not in ('missing', 'unreadable')
                                and approval_reached(status)]
@@ -3794,7 +3814,7 @@ class AutoExecutor:
                         claimed = ', '.join(f'proposal #{number} is {status}' for number, status in reached)
                         self.intents.update(
                             intent, status='UNKNOWN',
-                            error=f'opening authority revoked before approval, but {claimed}: claimed for '
+                            error=f'{stopped}, but {claimed}: claimed for '
                                   f'approval elsewhere, its order may be on its way')
                         logging.warning('auto-executor: %s conId %s BUY - opening stopped before approval, but %s '
                                         '(claimed for approval elsewhere): intent %s stays UNKNOWN and reserves the '
@@ -3802,13 +3822,14 @@ class AutoExecutor:
                                         'claim ended with nothing reserved',
                                         intent['strategy'], intent['conid'], claimed, intent['intent_id'])
                         return
-                    self.intents.update(intent, status='REJECTED', error='opening authority revoked before approval')
+                    self.intents.update(intent, status='REJECTED', error=stopped)
                     # Said and recorded like every other refused opening
                     # (BUG-328): until now this one left no log line and no
                     # row in the decisions `mmr strategies signals` shows.
                     self._say_opening_stopped_before_approval(
                         intent, proposal_id,
-                        'its deployment authority was withdrawn' if not authority
+                        late if late is not None
+                        else 'its deployment authority was withdrawn' if not authority
                         else f'the kill switch ({self.KILL_SWITCH_ENV}) was set' if self.kill_switch
                         else f'the live arm ({self.LIVE_ARM_ENV}) was removed')
                     return
