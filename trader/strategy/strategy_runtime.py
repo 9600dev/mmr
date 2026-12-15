@@ -24,6 +24,7 @@ from trader.strategy.auto_executor import AutoExecutor, read_trader_identity
 from trader.strategy.parameters import session_bar_ts
 from trader.strategy.signal_handoff import build_signal_work
 from trader.trading.strategy import Signal, Strategy, StrategyConfig, StrategyContext, StrategyState
+from trader.trading.strategy import refused_entry_warning
 from collections.abc import Mapping
 from typing import Any, cast, Dict, List, Optional
 
@@ -63,6 +64,32 @@ error_table = {
 # its YAML entry or source changes. Unbounded retries would spawn a child
 # process every 30s forever for a genuinely broken strategy.
 _MAX_LOAD_ATTEMPTS = 3
+
+
+class StrategyEntriesRefused(ValueError):
+    """``config_loader`` APPLIED the file and refused some of its entries
+    (owner decision 22). An entry is refused when it cannot be offered to the
+    loader at all - no ``bar_size``, ``module`` or ``class_name``, a
+    ``pyramid_max_adds`` or ``trade_amount`` that is not a number. By the time
+    this is raised every other entry has been applied wherever the refused
+    ones stand, and the deployment that was loaded under a refused entry's
+    name has been retired: it opens nothing, and keeps its exits.
+
+    It is a ``ValueError`` so that a caller which knows nothing of it still
+    treats the file as not accepted. ``refused`` is {name: reason} in file
+    order; ``applied`` counts the entries that were offered to the loader;
+    ``refused_entry_warnings`` is one line per refused entry, as the reload
+    RPC answers them (it knows this exception by that attribute)."""
+
+    def __init__(self, refused: Dict[str, str], applied: int):
+        self.refused: Dict[str, str] = dict(refused)
+        self.applied = int(applied)
+        self.refused_entry_warnings: List[str] = [
+            refused_entry_warning(name, reason) for name, reason in self.refused.items()]
+        super().__init__('{} of {} strategy entries refused and retired, the rest applied: {}'.format(
+            len(self.refused), len(self.refused) + self.applied,
+            '; '.join('{} ({})'.format(name, reason) for name, reason in self.refused.items())))
+
 
 # Same shape for the history backfill: an instrument whose backfill failed is
 # retried by the reconcile loop, at most this many attempts in total (the
@@ -154,6 +181,42 @@ def gauntlet_enforced(raw: str) -> bool:
     spelling, and silence, may switch it off.
     """
     return raw not in ('', '0')
+
+
+# The names an AUTO-EXECUTING strategy may not have (BUG-254). Working orders
+# are grouped by owner (``TradeExecutioner._owner_class``): an order labelled
+# blank, 'global', 'proposal' or 'manual' is the operator's, and so is one
+# labelled 'operator' - the name of the group itself; every other label is a
+# group of its own. An order makes room for itself by cancelling working exits
+# of its OWN group and no others, and a strategy's orders carry the strategy's
+# name as their label. A strategy with one of these names would therefore
+# trade as the operator: its exit could cancel the operator's stop, and the
+# operator's close could cancel its stop. Exact names only - the owner class is
+# the label as written, so 'Global' or 'globals' is a group of its own.
+# tests/test_reserved_strategy_name.py holds this set to the executioner's.
+OPERATOR_OWNER_NAMES = frozenset({'global', 'proposal', 'manual', 'operator'})
+
+
+def named_like_the_operator(name) -> bool:
+    """Is ``name`` one of the operator's order-owner labels?
+
+    Asked by the two doors through which a strategy is armed: the loader
+    (``StrategyRuntime.load_strategy``, which loads such a strategy DISARMED)
+    and ``mmr strategies deploy --auto-execute`` (which refuses). Only ARMING
+    is refused: the shipped template has a no-op strategy named ``global``
+    that places no orders, and it loads as it always did. A name that is not
+    text is not one of them (and is refused elsewhere).
+    """
+    return isinstance(name, str) and name in OPERATOR_OWNER_NAMES
+
+
+def operator_name_reason(name) -> str:
+    """Why a strategy named ``name`` is not armed - one text for both doors."""
+    return (
+        f"the name {name!r} is one of the operator's order-owner labels "
+        f"({', '.join(sorted(OPERATOR_OWNER_NAMES))}): the orders of a strategy with this name would be "
+        f"grouped with the operator's own, so each could cancel the other's working stops. Such a "
+        f"strategy can run only without auto_execute; give it another name to arm it")
 
 
 # The auto-executor is long-only by construction (decide_signal has no
@@ -444,6 +507,9 @@ def format_pulse(status: dict) -> str:
     ages = ','.join(f'{k}:{v}' for k, v in sorted(status.get('bar_age_s', {}).items()))
     trades = ','.join(f'{k}:{v}' for k, v in sorted(status.get('trade_age_s', {}).items()))
     oos = ','.join(f'{k}:{v}' for k, v in sorted(status.get('oos_bars', {}).items()))
+    # Entries of strategy_runtime.yaml the runtime refused (retired until the
+    # file changes). Only when there are any: a healthy line is unchanged.
+    refused = status.get('refused_entries') or {}
     return (
         'pulse strategies={running}/{total} ticks_60s=[{ticks}] '
         'bar_age_s=[{ages}] trade_age_s=[{trades}] oos_bars=[{oos}] '
@@ -456,7 +522,7 @@ def format_pulse(status: dict) -> str:
             oos=oos,
             open=status.get('auto_exec_open', 0),
         )
-    )
+    ) + (' refused=[{}]'.format(','.join(sorted(str(name) for name in refused))) if refused else '')
 
 
 class StrategyRuntime():
@@ -712,6 +778,15 @@ class StrategyRuntime():
             trader_identity=read_trader_identity,
         )
 
+    #: How long the save of an operator's DISABLE may wait for a database file
+    #: another process holds (seconds). trader_service forwards
+    #: ``disable_strategy`` with a 20-second limit and stopping the strategy's
+    #: worker can take 3 of them, so the save gives up inside the rest and the
+    #: call answers what is true - disabled in this process, not saved yet -
+    #: instead of being answered for by the limit. What is not saved by then is
+    #: written again by every reconcile pass (``_retry_pending_disables``).
+    DISABLE_SAVE_BUDGET_S = 15.0
+
     @log_method
     def _persist_enabled(self, name: str, enabled: bool, single_attempt: bool = False) -> None:
         """Persist a strategy's enabled/disabled state so it survives a restart
@@ -727,13 +802,32 @@ class StrategyRuntime():
         disable that could not be saved (``_retry_pending_disables``): the
         database is opened ONCE and nothing is waited for. The ordinary write
         goes through ``execute_atomic``, which waits out another process's hold
-        on the file for 55-110 s before it raises. That is right for the
-        operator's instruction, and it is the usual reason the first write
-        failed; in the pass that re-subscribes feeds it would be that long a
-        wait per strategy, on every pass. So the one attempt takes the store's
-        per-file lock only if it is free (another thread of this service may
-        be inside that very wait), opens the file once, and writes in one
-        transaction as the store itself does.
+        on the file for 55-110 s before it raises. That is right for an
+        ENABLE, which nothing writes again, and it is the usual reason the
+        first write failed; in the pass that re-subscribes feeds it would be
+        that long a wait per strategy, on every pass. So the one attempt takes
+        the store's per-file lock only if it is free (another thread of this
+        service may be inside that very wait), opens the file once, and writes
+        in one transaction as the store itself does.
+
+        The ordinary write of a DISABLE waits ``DISABLE_SAVE_BUDGET_S`` for a
+        file another process holds, and no longer
+        (``execute_atomic(..., max_wait_s=...)``). The operator is waiting for
+        the answer, trader_service forwards the request with a 20-second
+        limit, and a disable that was answered by that limit read 'timed out;
+        outcome UNKNOWN' at the prompt for a strategy that had been stopped at
+        once, while the store's wait went on for another minute. Inside the
+        bound the write is the store's own, with its retries; past it the
+        failure is raised (``DatabaseBusyError``) and the reconcile pass owns
+        the write from there. An enable keeps the store's whole wait: nothing
+        writes a lost enable again, so that wait is all that can land it.
+
+        Not bounded, for a disable either: the store's per-file lock, which
+        another thread of this service holds for the length of its own store
+        call - its own 55-110 s when the file is held and it got there first.
+        The time spent behind it counts against the bound, so such a disable
+        makes one open when it gets the lock; the answer is the true one, but
+        it can be later than the limit trader_service gives it.
         """
         from trader.data.duckdb_store import DuckDBConnection
         db = DuckDBConnection.get_instance(self.duckdb_path)
@@ -748,7 +842,10 @@ class StrategyRuntime():
                 [name, bool(enabled), dt.datetime.now()])
 
         if not single_attempt:
-            db.execute_atomic(_w)
+            if enabled:
+                db.execute_atomic(_w)
+            else:
+                db.execute_atomic(_w, max_wait_s=self.DISABLE_SAVE_BUDGET_S)
             return
         import duckdb
         if not db._lock.acquire(blocking=False):
@@ -885,6 +982,34 @@ class StrategyRuntime():
         """
         for implementation in self.strategy_implementations:
             if name == implementation.name:
+                # Owner decision 49: a deployment whose entry asked to be armed
+                # and that was loaded DISARMED for want of a gauntlet PASS is
+                # examined again here. The loader asks the gate first; only on
+                # a yes does it replace the deployment (armed, a new
+                # generation). On a no nothing is retired, and what is enabled
+                # below is the same disarmed deployment, as before.
+                requested = getattr(implementation, '_deployment_config', None)
+                if (getattr(implementation, '_disarmed_for', None) == 'gauntlet'
+                        and isinstance(requested, dict) and requested.get('auto_execute')):
+                    self.load_strategy(
+                        name=requested['name'], bar_size_str=requested['bar_size'],
+                        conids=requested.get('conids'), universe=requested.get('universe'),
+                        historical_days_prior=requested.get('historical_days_prior', 0),
+                        module=requested['module'], class_name=requested['class_name'],
+                        description=requested.get('description', ''),
+                        paper_only=requested.get('paper_only', False),
+                        auto_execute=requested['auto_execute'],
+                        params=requested.get('params'),
+                        pyramid_max_adds=requested.get('pyramid_max_adds', 0),
+                        trade_amount=requested.get('trade_amount', 0.0),
+                        manifest=requested.get('manifest'), recheck_arming=True)
+                    replacement = self.get_strategy(name)
+                    if replacement is None:
+                        # The gate said yes and the replacement load failed: the
+                        # loader has retired the deployment and scheduled its
+                        # retry, as for every edit that fails to load.
+                        return StrategyState.ERROR
+                    implementation = replacement
                 if implementation.ctx.auto_execute:
                     filepath = getattr(implementation, '_source_path', '')
                     if not filepath or not self._gauntlet_allows_arming(
@@ -939,6 +1064,16 @@ class StrategyRuntime():
         (``_retry_pending_disables``). A later enable takes its place; a later
         disable that is saved settles it. What it does not survive is a restart
         of the service before it has been saved, and the text says so.
+
+        The save made here waits for a database file another process holds
+        for ``DISABLE_SAVE_BUDGET_S`` at most (see ``_persist_enabled``), so
+        that this answer arrives inside the 20 seconds trader_service gives the
+        call: a held database is answered with the same failure, sooner, and
+        the passes that follow make the write. The two locks in front of the
+        save are waited for as before - the deployment lock this call is
+        serialized under and the store's per-file lock - so a disable asked
+        while another thread of the service holds one of them for longer than
+        that limit is still answered by the limit.
         """
         for implementation in self.strategy_implementations:
             if name == implementation.name:
@@ -1011,6 +1146,9 @@ class StrategyRuntime():
         # not in the store yet: a restart now would bring them back as they
         # were stored before (``_retry_pending_disables``).
         status['unsaved_disables'] = sorted(getattr(self, '_pending_disables', ()))
+        # Entries of the applied strategy_runtime.yaml the runtime refused
+        # ({name: reason}): each is retired until the file changes.
+        status['refused_entries'] = dict(self.__dict__.get('_refused_entries') or {})
         status['event_loop_lag_seconds'] = getattr(self, '_event_loop_lag_seconds', 0.0)
         status['signal_audit_pending'] = len(getattr(self, '_signal_audit_tasks', ()))
         status['signal_audit_overflow'] = getattr(self, '_signal_audit_overflow', 0)
@@ -1856,8 +1994,32 @@ class StrategyRuntime():
             if (name, conid) not in getattr(self, '_managed_contexts', {}):
                 self._invalidate_history(conid, bar_size)
         self._managed_contexts = contexts
+        # Last, after the contexts are in place: it only reports.
+        self._note_policy_known(records)
 
     def _note_policy_unknown(self, name: str, conid: int) -> None:
+        """Say, once per deferral, that a holding's time exits are deferred.
+
+        REPORT ONLY: the caller has already decided to defer, and defers
+        whatever this says. Two things decide WHEN it is said:
+
+        Not while a service start has not loaded strategy_runtime.yaml yet
+        (``_configuration_loaded_once`` is False - put up by ``_run_services``
+        before it starts the management loop, taken down when its start-up
+        load has returned). Until then no strategy is loaded for ANY holding,
+        and nobody knows which will be: the line used to be said at every
+        start for holdings whose strategy loaded a moment later. Nothing is
+        marked as said meanwhile, so the first pass after the load says what
+        is then true. A runtime nobody started as a service has no start-up
+        load to wait for and says it at once.
+
+        Once per (strategy, conId) until a strategy of that name is loaded
+        again (``_note_policy_known`` takes the mark back): a later deferral -
+        the entry removed, or edited into something that does not load - is
+        said again. The mark used to stay for the life of the process.
+        """
+        if self.__dict__.get('_configuration_loaded_once') is False:
+            return
         logged = getattr(self, '_policy_unknown_logged', None)
         if logged is None:
             logged = self._policy_unknown_logged = set()
@@ -1867,6 +2029,24 @@ class StrategyRuntime():
         logging.error('exit policy for %s conId %s has no recorded interval/session and the strategy is not '
                       'loaded; time exits are deferred (redeploy the strategy or close the holding manually)',
                       name, conid)
+
+    def _note_policy_known(self, records) -> None:
+        """Take back the 'deferral was said' mark of every (strategy, conId)
+        whose strategy is loaded, and say once that the deferral has ended for
+        a holding that is still there. REPORT ONLY: it reads the marks, the
+        loaded strategies and the executor's records, and decides nothing."""
+        logged = getattr(self, '_policy_unknown_logged', None)
+        if not logged:
+            return
+        held = {(record['strategy_name'], record['conid']) for record in records}
+        for name, conid in list(logged):
+            if self.get_strategy(name) is None:
+                continue
+            logged.discard((name, conid))
+            if (name, conid) in held:
+                logging.warning('exit policy for %s conId %s: strategy %s is loaded; its time exits are no longer '
+                                'deferred (they are evaluated on that strategy\'s interval and session)',
+                                name, conid, name)
 
     def _check_time_exit(self, strategy: Strategy, conId: int, frame, last_bar) -> bool:
         """If this (strategy, conid) has an open auto position, report the new
@@ -2123,7 +2303,23 @@ class StrategyRuntime():
         pyramid_max_adds: int = 0,
         trade_amount: float = 0.0,
         manifest: Optional[Dict] = None,
+        recheck_arming: bool = False,
     ) -> None:
+        """Load, or replace, the deployment of one entry.
+
+        ``recheck_arming`` (owner decision 49, 2026-12-13: "Only enable or
+        reload; the reconcile never arms by itself"). A deployment that asked
+        for ``auto_execute`` and was loaded DISARMED because its source had no
+        gauntlet PASS stays as it is for as long as its entry and source do not
+        change: the unchanged-fingerprint return below comes before the gate.
+        With ``recheck_arming=True`` - sent by ``enable_strategy`` and by a
+        reload RPC that carries the argument (the operator's reload), never by
+        the reconcile pass and never by the reload a deploy / undeploy confirms
+        itself with - the gate is asked FIRST for such a deployment. Only on a yes is it replaced, by the
+        ordinary load path (retired, a new instance, a new generation, armed);
+        on a no this call is what it was. A deployment disarmed for its
+        MANIFEST, or because it is named like the operator, is not re-examined.
+        """
 
         if not name or not class_name or not module or not bar_size_str:
             raise ValueError('invalid config. need name, bar_size, class_name and module specified')
@@ -2211,19 +2407,47 @@ class StrategyRuntime():
                 requested_config, sort_keys=True, allow_nan=False).encode()).hexdigest()
             existing = self.get_strategy(name)
             previous_state = existing.state if existing is not None else None
+            # Decision 49: the gate is asked BEFORE anything is retired, and
+            # only for a deployment that is disarmed for want of a PASS. Its
+            # answer is the one the load below uses: the gate is not asked a
+            # second time for the same load.
+            rechecked: Optional[bool] = None
+            if (recheck_arming and auto_execute and existing is not None
+                    and getattr(existing, '_disarmed_for', None) == 'gauntlet'):
+                rechecked = self._gauntlet_allows_arming(name, filepath, class_name)
             if existing is not None:
-                if getattr(existing, '_requested_fingerprint', None) == fingerprint:
+                if getattr(existing, '_requested_fingerprint', None) == fingerprint and not rechecked:
                     return
                 # Do this BEFORE imports/validation. Failed replacement cannot
                 # leave the superseded opening authority alive.
                 self._retire_strategy(existing)
+            # A strategy named like the operator is never armed (BUG-254): its
+            # orders would be grouped with the operator's and each could cancel
+            # the other's stops. Loaded DISARMED, as for a refused gauntlet:
+            # it opens nothing and still closes and protects what it holds.
+            # Before the gauntlet, which would otherwise say "arming anyway"
+            # about a strategy that is not armed. `mmr strategies deploy`
+            # refuses the same names; this is the authoritative check, because
+            # the YAML can be edited by hand.
+            if auto_execute and named_like_the_operator(name):
+                logging.error(
+                    'refusing to arm auto_execute strategy %r: %s — loading DISARMED '
+                    '(auto_execute stripped; it opens nothing and still closes what it holds)',
+                    name, operator_name_reason(name))
+                auto_execute = False
             # Gauntlet arm gate ("no hash, no live"): auto_execute needs a
             # PASS gauntlet record for the exact current source hash. The
             # CLI enforces this at deploy/enable, but the YAML can be
             # hand-edited and reconcile re-reads it — this is the
             # authoritative check.
-            if auto_execute and not self._gauntlet_allows_arming(name, filepath, class_name):
+            # Why this deployment is disarmed although its entry asked to be
+            # armed: 'gauntlet' (no PASS - what `recheck_arming` re-examines),
+            # 'manifest', or None.
+            disarmed_for: Optional[str] = None
+            if auto_execute and not (rechecked if rechecked is not None else
+                                     self._gauntlet_allows_arming(name, filepath, class_name)):
                 auto_execute = False
+                disarmed_for = 'gauntlet'
 
             # Strategy manifest — validate the declared trading envelope BEFORE
             # arming. Reuse the gauntlet-disarm pattern: a bad manifest loads
@@ -2252,6 +2476,7 @@ class StrategyRuntime():
                     'strategy %s has an invalid manifest: %s — loading DISARMED '
                     '(auto_execute stripped, manifest ignored)', name, manifest_disarm)
                 auto_execute = False
+                disarmed_for = 'manifest'
                 manifest_fields = {
                     'manifest_allowed_conids': None,
                     'manifest_direction': None,
@@ -2303,6 +2528,7 @@ class StrategyRuntime():
                 instance._source_path = filepath
                 instance._source_hash = source_hash
                 instance._requested_fingerprint = fingerprint
+                setattr(instance, '_disarmed_for', disarmed_for)
                 instance._requested_params = dict(params or {})
                 # The full subscription set (explicit conids + universe
                 # expansion) and the in-progress registration both feed
@@ -2390,49 +2616,98 @@ class StrategyRuntime():
             logging.error('failed to load strategy %s (%s): %s — will retry on the next reconcile '
                           '(attempt %d/%d)', name, class_name, ex, record['attempts'], _MAX_LOAD_ATTEMPTS)
 
+    def _say_refused_entries(self, refusal: StrategyEntriesRefused, file_mtime: float) -> None:
+        """Name the entries ``config_loader`` refused, at ERROR, once per
+        (file timestamp, refusal set): the loader runs again for a source that
+        changed or a load that is retried, and meets the same entries."""
+        key = (file_mtime, tuple(sorted(refusal.refused.items())))
+        if self.__dict__.get('_refused_entries_said') == key:
+            return
+        self._refused_entries_said = key
+        for name, reason in refusal.refused.items():
+            logging.error(
+                'strategy_runtime.yaml: entry %s is REFUSED (%s). Its deployment is retired - no new '
+                'entries; the exits of what it holds stay - and every other entry of the file was '
+                'applied (%d). It is offered again when the file changes.', name, reason, refusal.applied)
+
     def _load_retry_pending(self) -> List[str]:
         return sorted(name for name, record in getattr(self, '_load_failures', {}).items()
                       if record.get('attempts', 0) < _MAX_LOAD_ATTEMPTS)
 
     @_serialized_deployment
-    def config_loader(self, config_file: str):
+    def config_loader(self, config_file: str, recheck_arming: bool = False):
+        """Apply strategy_runtime.yaml entry by entry.
+
+        ``recheck_arming`` is handed to every ``load_strategy`` (owner decision
+        49): True only for a reload RPC that carries it (the operator's own
+        reload). The reconcile pass, the service's start and the reload a deploy / undeploy
+        confirms itself with call this without it, so none of them arms a
+        strategy that was loaded disarmed for want of a gauntlet PASS."""
         config_file = os.path.expanduser(config_file)
         logging.debug('loading config file {}'.format(config_file))
         # safe_load refuses Python-object tags — YAML-injection hardening.
         with open(config_file, 'r') as conf_file:
             config = yaml.safe_load(conf_file)
-        if not config or 'strategies' not in config:
-            logging.warning('strategy config %s has no strategies section', config_file)
-            return
+        # A file that cannot be attributed entry by entry is refused WHOLE:
+        # nothing retired, nothing applied. That includes one that is empty,
+        # comment-only or has lost its `strategies` key - it used to be a
+        # WARNING and accepted as "nothing to do" while every strategy went on
+        # trading. `strategies: []` is how everything is retired.
+        if not isinstance(config, dict) or 'strategies' not in config:
+            raise ValueError(
+                'strategy config {} has no strategies list (nothing was applied or retired; '
+                '`strategies: []` retires every strategy)'.format(config_file))
         entries = config['strategies']
         if not isinstance(entries, list) or any(not isinstance(e, dict) for e in entries):
             raise ValueError('strategies must be a list of mappings')
         names = [e.get('name') for e in entries]
         if any(not isinstance(n, str) or not n for n in names) or len(set(names)) != len(names):
             raise ValueError('strategy names must be nonempty and unique')
-        for entry in entries:
-            if not entry.get('bar_size'):
-                raise ValueError(f"strategy {entry['name']} requires bar_size")
         for strategy in list(self.strategy_implementations):
             if strategy.name not in names:
                 self._retire_strategy(strategy)
+        # From here the file is applied entry by entry (owner decision 22). An
+        # entry that cannot be offered to the loader is a REFUSED ENTRY: the
+        # deployment loaded under its name is retired (it opens nothing; its
+        # exits stay) and the entries behind it are applied all the same. An
+        # entry that fails INSIDE the loader is the loader's, as before
+        # (retired, a bounded retry, parked).
+        refused: Dict[str, str] = {}
+        applied = 0
         for strategy_config in entries:
-            self.load_strategy(
-                name=strategy_config['name'],
-                bar_size_str=strategy_config['bar_size'],
-                conids=strategy_config.get('conids'),
-                universe=strategy_config.get('universe'),
-                historical_days_prior=strategy_config.get('historical_days_prior', 1),
-                module=strategy_config.get('module', ''),
-                class_name=strategy_config.get('class_name', ''),
-                description=strategy_config.get('description', ''),
-                paper_only=strategy_config.get('paper_only', False),
-                auto_execute=strategy_config.get('auto_execute', False),
-                params=strategy_config.get('params', {}),
-                pyramid_max_adds=int(strategy_config.get('pyramid_max_adds', 0) or 0),
-                trade_amount=float(strategy_config.get('trade_amount', 0.0) or 0.0),
-                manifest=strategy_config.get('manifest'),
-            )
+            try:
+                if not strategy_config.get('bar_size'):
+                    raise ValueError(f"strategy {strategy_config['name']} requires bar_size")
+                self.load_strategy(
+                    name=strategy_config['name'],
+                    bar_size_str=strategy_config['bar_size'],
+                    conids=strategy_config.get('conids'),
+                    universe=strategy_config.get('universe'),
+                    historical_days_prior=strategy_config.get('historical_days_prior', 1),
+                    module=strategy_config.get('module', ''),
+                    class_name=strategy_config.get('class_name', ''),
+                    description=strategy_config.get('description', ''),
+                    paper_only=strategy_config.get('paper_only', False),
+                    auto_execute=strategy_config.get('auto_execute', False),
+                    params=strategy_config.get('params', {}),
+                    pyramid_max_adds=int(strategy_config.get('pyramid_max_adds', 0) or 0),
+                    trade_amount=float(strategy_config.get('trade_amount', 0.0) or 0.0),
+                    manifest=strategy_config.get('manifest'),
+                    recheck_arming=recheck_arming,
+                )
+                applied += 1
+            except (ValueError, TypeError, OverflowError) as ex:
+                name = strategy_config['name']
+                refused[name] = str(ex) or type(ex).__name__
+                existing = self.get_strategy(name)
+                if existing is not None:
+                    self._retire_strategy(existing)
+                # Not a load that is waiting for a retry: it is offered again
+                # when the file changes.
+                getattr(self, '_load_failures', {}).pop(name, None)
+        self._refused_entries = dict(refused)
+        if refused:
+            raise StrategyEntriesRefused(refused, applied)
 
     async def _reconcile(self):
         """Re-check config and subscriptions. Safe to call repeatedly (idempotent).
@@ -2461,9 +2736,8 @@ class StrategyRuntime():
         """Synchronous reconcile body. Called from ``_reconcile`` via
         ``asyncio.to_thread``; safe to call directly from non-async contexts.
 
-        However the pass ends - through its last line, at the early return
-        after a configuration that could not be reloaded, or with an exception
-        - the LAST thing it does is write the disables that are still waiting
+        However the pass ends - through its last line or with an exception -
+        the LAST thing it does is write the disables that are still waiting
         to be saved (``_retry_pending_disables``). Last, so that nothing the
         store does can stand in front of the feed maintenance below."""
         try:
@@ -2492,18 +2766,23 @@ class StrategyRuntime():
                     logging.info('retrying failed strategy load(s): %s', ', '.join(retry_names))
                 try:
                     self.config_loader(self.strategy_config_file)
-                except (yaml.YAMLError, ValueError, FileNotFoundError) as ex:
+                except StrategyEntriesRefused as ex:
+                    # The file IS applied: the refused entries are retired and
+                    # named, and offered again when the file changes.
+                    self._say_refused_entries(ex, current_mtime)
+                    self._config_mtime = current_mtime
+                except Exception as ex:
                     logging.error(
                         'failed to reload strategy config (will retry next cycle): %s', ex,
                     )
                     # Don't advance _config_mtime — re-try on next reconcile.
-                    # The holdings' exit feeds do not wait for the file to be
-                    # repaired: a trader that restarted meanwhile publishes
-                    # nothing until it is asked again.
-                    self._note_trader_boot()
-                    self._restore_exit_feeds()
-                    return
-                self._config_mtime = current_mtime
+                else:
+                    self._config_mtime = current_mtime
+                # After a refusal the pass GOES ON, as after a clean reload:
+                # the feeds of the loaded strategies and the holdings' exit
+                # feeds do not wait for the file to be repaired, and a trader
+                # that restarted meanwhile publishes nothing until it is asked
+                # again.
 
             # 1b. A strategy loaded after startup (just now, or by a deploy RPC's
             # own config load) gets the same history backfill as one loaded at
@@ -2540,7 +2819,13 @@ class StrategyRuntime():
                         self.subscribe_universe(strategy, strategy.universe)
             except (TimeoutError, ConnectionError) as ex:
                 logging.debug('reconciliation RPC failed (trader_service may be restarting): %s', ex)
-            self._restore_exit_feeds()
+            finally:
+                # Also when the re-subscription above raised something else
+                # (it still leaves the pass): a holding's exit feed does not
+                # depend on the strategies' own subscriptions. The branch that
+                # returned after a refused configuration asked for it before
+                # it returned; without that branch this is the one place.
+                self._restore_exit_feeds()
         finally:
             self._retry_pending_disables()
 
@@ -2662,11 +2947,22 @@ class StrategyRuntime():
             try:
                 definitions = self.trader_client.rpc().resolve_symbol(conid)
                 exact = [sd for sd in definitions or [] if sd.conId == conid]
+                from_ib = not exact
+                if from_ib:
+                    # No catalogue row (`portfolio` is emptied at every trader
+                    # start; an operator can remove one): a holding's feed does
+                    # not wait for it. IB is asked about exactly this conId and
+                    # only its own definition of it is published.
+                    definitions = self.trader_client.rpc().resolve_contract(Contract(conId=conid))
+                    exact = [sd for sd in definitions or [] if sd.conId == conid]
                 if not exact:
                     raise ValueError(f'no exact contract for managed conId {conid}')
                 contract = SecurityDefinition.to_contract(exact[0])
                 self.trader_client.rpc().publish_contract(contract=contract, delayed=False)
                 self._published_conids.add(conid)
+                if from_ib:
+                    logging.info("exit feed for %s conId %s: the conId is in no universe; published from IB's "
+                                 'own definition of it', name, conid)
             except Exception as ex:
                 cause = '{}: {}'.format(type(ex).__name__, ex)
                 if (conid, cause) not in said:
@@ -3223,6 +3519,13 @@ class StrategyRuntime():
         logging.info('starting strategy_runtime')
         logging.debug('StrategyRuntime.run()')
         self._loop = asyncio.get_running_loop()
+        # The management loop's passes begin before strategy_runtime.yaml is
+        # loaded below. Until that load has returned no strategy is loaded
+        # for any holding, and "its strategy is not loaded; time exits are
+        # deferred" is not yet known to be true of one: the line waits for
+        # the load (``_note_policy_unknown``). Only the line - what a pass
+        # defers and what it exits is the same.
+        self._configuration_loaded_once = False
         self._management_task = asyncio.create_task(self._management_loop())
 
         # Async setup that used to happen inside connect() via asyncio.run():
@@ -3258,7 +3561,19 @@ class StrategyRuntime():
             self._config_mtime = 0.0
 
         logging.debug('loading {} config file'.format(self.strategy_config_file))
-        await asyncio.to_thread(self.config_loader, self.strategy_config_file)
+        # A file or an entry the runtime refuses does not end the service
+        # (owner decision 22): what could be applied is, and the loop below
+        # is entered. A file refused WHOLE is offered again by every pass.
+        try:
+            await asyncio.to_thread(self.config_loader, self.strategy_config_file)
+        except StrategyEntriesRefused as ex:
+            self._say_refused_entries(ex, self._config_mtime)
+        except Exception as ex:
+            logging.error('failed to load strategy config at start (will retry next cycle): %s', ex)
+            self._config_mtime = 0.0
+        # From here a holding whose strategy is not loaded is one whose
+        # strategy did not load: the next management pass says so.
+        self._configuration_loaded_once = True
 
         # Every holding the executor attributes to a strategy gets its own exit
         # feed NOW - before the strategies' subscriptions and before the

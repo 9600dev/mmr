@@ -7,10 +7,12 @@ left a proposal behind from one that never created any:
 * the unit that hands a close whose proposal cannot be created to the emergency close
   (the owner's decision 47) keys on that name: no proposal id in hand;
 * the repair of BUG-13 that was built with this line - an opening that fails before
-  approval withdraws its proposal, only with one in hand - read it there. That repair is
-  handed back to the owner (tests/test_executor_refused_opening_proposal.py says why), so
-  NOTHING in the handler reads the local today; the line is kept, under exactly this
-  name, for the two units that will.
+  approval withdraws its proposal, only with one in hand - read it there. That repair
+  was handed back to the owner and is built again on the owner's answer
+  (tests/test_executor_refused_opening_proposal.py), bounded to a proposal THIS ATTEMPT
+  created: the handler reads a local of its own for that (``proposed_here``), so NOTHING
+  in the handler reads ``proposal_id`` today; the line is kept, under exactly this name,
+  for the unit that will.
 
 Nothing that RUNS can hold the line. The first statement inside the ``try`` binds the
 name again, from a lookup in the intent's payload that cannot raise, so no handler ever

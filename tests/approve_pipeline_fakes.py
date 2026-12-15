@@ -23,10 +23,12 @@ import math
 import os
 import shutil
 import tempfile
+import time
 from types import SimpleNamespace
 from typing import Any, Callable, Iterator, Optional
 from uuid import uuid4
 
+from quote_support import live_now
 from trader.common.reactivex import SuccessFail
 from trader.data.data_access import SecurityDefinition
 from trader.data.duckdb_store import DuckDBConnection
@@ -283,6 +285,12 @@ class RecordingRpc:
     ``calls`` holds every ``(method, args, kwargs)`` in order; ``placements``
     the keyword arguments of every ``place_expressive_order`` request that
     left the SDK, whether or not the trader ever saw it.
+
+    ``received`` is when this world's quotes arrived: ONE instant for every
+    quote of one ``RecordingRpc``, taken when it is built. ``MMR.propose``
+    stores the quote it read, receive time included, so a quote dated at each
+    read made two proposals of one test differ in something neither of them
+    did. A test that needs a quote received later says ``quotes_arrive()``.
     """
 
     def __init__(self, catalogue=CATALOGUE, *, trader: Optional[FakeTrader] = None,
@@ -293,6 +301,7 @@ class RecordingRpc:
         self.fx: dict = dict(FX) if fx is None else fx
         self.quote = Quote()                              # every instrument, unless overridden below
         self.quotes: dict[int, Quote] = {}                # per conId
+        self.quotes_arrive()                              # ... all received now, and at no later read
         self.positions: list = []
         self.account_values: dict = {}                    # tag -> {'value': str, 'currency': str}
         self.portfolio: list = []                         # PortfolioSummary-shaped tuples
@@ -305,6 +314,12 @@ class RecordingRpc:
         self.place: Optional[Callable[..., Any]] = None
         # Raised AFTER the trader acted on the request: the reply is lost. One per placement.
         self.lose_replies: list[BaseException] = []
+
+    def quotes_arrive(self) -> None:
+        """Every quote of this world was received at this instant - until a
+        test says this again. The clock is ``time.time()``: the one
+        ``quote_support.live_now`` reads, and the one a test moves."""
+        self.received = dt.datetime.fromtimestamp(time.time(), dt.timezone.utc)
 
     def rpc(self, return_type=None):
         outer = self
@@ -353,7 +368,11 @@ class RecordingRpc:
 
     def _rpc_get_snapshot(self, contract, delayed=False):
         quote = self.quotes.get(int(getattr(contract, 'conId', 0) or 0), self.quote)
-        return SimpleNamespace(contract=contract, last=quote.last, ask=quote.ask, bid=quote.bid)
+        # As it arrives from the server: live data (tests/quote_support.py), received when this
+        # world's quotes arrived - not at this read (``received``, above).
+        snapshot = live_now(SimpleNamespace(contract=contract, last=quote.last, ask=quote.ask, bid=quote.bid))
+        snapshot.time = self.received
+        return snapshot
 
     def _rpc_get_fx_rates(self):
         return dict(self.fx)

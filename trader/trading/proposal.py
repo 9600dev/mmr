@@ -249,6 +249,24 @@ def market_entry_reference(
     can refuse a sound stop; the caller re-proposes or uses a LIMIT entry),
     and it is not the price the order pays (a BUY's take-profit between the
     last trade and the ask is accepted).
+
+    What the first of the two costs at the server, where the order may in
+    truth be a CLOSE (BUG-248). The broker reports an execution before the
+    position it creates; until it does, shares just bought read 0 and a
+    SELL of them is classified as opening, so its legs are judged. With a
+    stale last trade, a stop that is sound against the bid and the ask can
+    then be on the wrong side of the reference: 100 just bought, quoted
+    13.4 / 13.6, last trade 15 - SELL 100 at market with a stop at 14 is
+    answered "stop_loss_price 14 is at or below the current price 15 for a
+    SELL" and nothing is sent, where until 2026-12 the sell and a resting
+    buy stop at 14 were placed. (The "current price" of that reply is the
+    last trade.) That order is NOT "a close plus a child that reverses it at
+    once", which is what the change that brought the server's check said of
+    every order it newly refuses: the stop would have rested above the
+    market. The server cannot know it is a close, and the rule is left as
+    it is - it is the one propose applies. The way out is the same order
+    without its stop leg, or ``mmr close``; once the position is reported
+    the order is an exit and is never judged.
     """
     traded = _price(last)
     if traded is not None:
@@ -361,6 +379,24 @@ def protective_trigger_error(
     return None
 
 
+# A leg value of this magnitude or more is "could not be read", never a price
+# or a distance. IBKR's "no value" number (ib_async's UNSET_DOUBLE,
+# sys.float_info.max = 1.797e308) is finite and positive, so "must be finite
+# and positive" let it through, and the order builder then turns it into "no
+# value": a stop or a target with no price, a trailing stop with no distance
+# (BUG-246). The bound is the one the tree already reads that way
+# (ib_compat.ACCOUNT_MONEY_BOUND, rebalance.plan.NOT_A_PRICE_FROM).
+LEG_VALUE_UNREADABLE_FROM = 1e300
+
+# The leg fields each exit type USES, and what each one is. A field the stated
+# exit type does not use is never placed and is not judged.
+_LEG_FIELDS_USED = {
+    'BRACKET': (('take_profit_price', 'price'), ('stop_loss_price', 'price')),
+    'STOP_LOSS': (('stop_loss_price', 'price'),),
+    'TRAILING_STOP': (('trailing_stop_percent', 'distance'), ('trailing_stop_amount', 'distance')),
+}
+
+
 @dataclass
 class ExecutionSpec:
     """Declarative order specification — serialized as dict over RPC,
@@ -412,6 +448,13 @@ class ExecutionSpec:
         With ``action`` the exit legs are also checked against the direction
         of the trade (see ``exit_geometry_errors``); without it only the
         action-independent rules apply, as before.
+
+        With ``action`` - that is, for an entry its caller has found to OPEN
+        exposure - a leg value of ``LEG_VALUE_UNREADABLE_FROM`` or more is
+        refused as well (``unusable_leg_values``). Not without it, on
+        purpose: the first, side-less validation also runs for a closing
+        entry, whose legs are dropped and which must stay placeable whatever
+        they say.
         """
         errors = []
         if self.order_type not in {member.value for member in OrderType}:
@@ -454,6 +497,9 @@ class ExecutionSpec:
             if self.order_type == 'MARKET':
                 errors.append('TRAILING_STOP exit cannot be attached to a MARKET order (IB requires LIMIT or STOP-LIMIT parent)')
         if action is not None and not errors:
+            # Beside the wrong-side check, not inside it: that function's
+            # contract is that it refuses only a leg on the wrong side.
+            errors.extend(self.unusable_leg_values())
             errors.extend(exit_geometry_errors(
                 action, self.order_type, self.limit_price, self.exit_type,
                 take_profit_price=self.take_profit_price,
@@ -461,6 +507,25 @@ class ExecutionSpec:
                 trailing_stop_percent=self.trailing_stop_percent,
                 trailing_stop_amount=self.trailing_stop_amount,
                 reference_price=reference_price))
+        return errors
+
+    def unusable_leg_values(self) -> List[str]:
+        """Legs of the stated exit type whose value is not a usable number:
+        ``LEG_VALUE_UNREADABLE_FROM`` or more - IBKR's "no value" number.
+
+        Only the fields the stated exit type uses are judged (a stray
+        trailing amount on an order with no exit legs is never placed), and
+        only a value that is a number: what is not one is the business of the
+        rules above. Asked of an OPENING entry only - see ``validate``.
+        """
+        errors: List[str] = []
+        for name, kind in _LEG_FIELDS_USED.get(self.exit_type, ()):
+            value = getattr(self, name)
+            if (isinstance(value, (float, int)) and not isinstance(value, bool)
+                    and value >= LEG_VALUE_UNREADABLE_FROM):
+                errors.append(
+                    f"{name} {value:g} is not a {kind}: a magnitude of {LEG_VALUE_UNREADABLE_FROM:g} "
+                    f"or more is no number a broker can act on (IBKR's 'no value' number is 1.797e308)")
         return errors
 
 

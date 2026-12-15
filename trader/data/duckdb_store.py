@@ -70,6 +70,16 @@ def _assert_not_shadowed(db_path: str) -> None:
     )
 
 
+class DatabaseBusyError(RuntimeError):
+    """A write that was given a bound (``execute_atomic(fn, max_wait_s=...)``)
+    found the database file held by another process until the bound ran out.
+
+    Raised only on that bounded path. Its cause is DuckDB's own error, which
+    names the holder. Nothing was written. A file that cannot be used at all is
+    still raised as DuckDB raises it, at the first open.
+    """
+
+
 class DuckDBConnection:
     """Manager for DuckDB database connections.
 
@@ -132,7 +142,7 @@ class DuckDBConnection:
 
         return self.execute_atomic(_run)
 
-    def execute_atomic(self, fn):
+    def execute_atomic(self, fn, max_wait_s: Optional[float] = None):
         """Execute a function with an exclusive connection.
 
         The function receives a DuckDBPyConnection and can perform
@@ -148,9 +158,31 @@ class DuckDBConnection:
         backoff + jitter so short-lived connections (open → write one
         row → close, typical at backtest end) don't all fail the first
         time they collide.
+
+        ``max_wait_s`` bounds those retries, in seconds of real time counted
+        from the call. ``None``, the default, is the behaviour above with
+        nothing changed. With a bound the schedule is the same one, cut where
+        the time runs out: the last wait is shortened to end at the bound, one
+        more open is made there, and then ``DatabaseBusyError`` is raised with
+        DuckDB's own error as its cause. It is for a caller that has something
+        behind it which makes the write again and somebody waiting for its
+        answer (the save of a strategy DISABLE: every reconcile pass writes it
+        again). What it does NOT bound: the per-file lock of this process,
+        which is waited for as before - the time that took counts, so a call
+        that got the lock late makes one open - and the transaction itself. An
+        open that fails for any reason other than a held file is raised at
+        once, as without a bound.
         """
+        import math
         import random
         import time as _time
+
+        deadline = None
+        if max_wait_s is not None:
+            if isinstance(max_wait_s, bool) or not isinstance(max_wait_s, (int, float)) \
+                    or not math.isfinite(max_wait_s) or max_wait_s < 0:
+                raise ValueError(f'max_wait_s must be a finite number of seconds, zero or more: {max_wait_s!r}')
+            deadline = _time.monotonic() + max_wait_s
 
         with self._lock:
             last_err: Optional[Exception] = None
@@ -183,7 +215,15 @@ class DuckDBConnection:
                     if not is_lock_contention(str(ex).replace(self.db_path, '')):
                         raise
                     last_err = ex
-                    _time.sleep(delay + random.uniform(0, delay))
+                    wait = delay + random.uniform(0, delay)
+                    if deadline is not None:
+                        remaining = deadline - _time.monotonic()
+                        if remaining <= 0:
+                            raise DatabaseBusyError(
+                                f'the database stayed busy for the {max_wait_s:g}s this write was given: '
+                                f'{ex}') from ex
+                        wait = min(wait, remaining)
+                    _time.sleep(wait)
             else:
                 # Exhausted retries. Propagate so the caller (usually a
                 # backtest subprocess) exits loudly rather than silently

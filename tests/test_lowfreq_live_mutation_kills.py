@@ -69,6 +69,28 @@ def test_document_rules_refuse_the_edge_cases(bad, why):
         T.validate_targets_document(dict(GOOD, **bad))
 
 
+# BUG-399. SLEEVE_RE ended in `$` and is applied with `match`, which in Python also matches just before
+# a trailing newline: the writer could produce a file for the sleeve "paper_s2p\n", which the rebalancer's
+# loader (same pattern shape) accepted as a sleeve of its own. Anchored at the true end of the text.
+@pytest.mark.parametrize('sleeve', ['paper_s2p', 'x', '9_'])
+def test_the_document_check_and_the_writer_refuse_a_sleeve_name_that_ends_in_a_newline(tmp_path, sleeve):
+    T.validate_targets_document(dict(GOOD, sleeve=sleeve))                          # the name itself: accepted
+    for ended in (sleeve + '\n', sleeve + '\n\n', sleeve + '\r\n'):
+        with pytest.raises(ValueError, match=r"sleeve '.*' must match"):
+            T.validate_targets_document(dict(GOOD, sleeve=ended))
+        with pytest.raises(ValueError, match=r"sleeve '.*' must match"):
+            T.write_targets(T.TargetsResult(document=dict(GOOD, sleeve=ended), benchmarks={}),
+                            targets_dir=str(tmp_path))
+    assert list(tmp_path.iterdir()) == []                                           # and nothing was written
+
+
+def test_compute_targets_refuses_a_sleeve_name_that_ends_in_a_newline(equity_family):
+    with pytest.raises(T.TargetsRefused) as exc:
+        T.compute_targets('equity', 'tiny_s2p', 'paper_s2p\n', 25_000.0, AS_OF)
+    assert str(exc.value).startswith("sleeve 'paper_s2p\\n' must match ") and str(exc.value).endswith(' (D08)')
+    assert T.compute_targets('equity', 'tiny_s2p', 'paper_s2p', 25_000.0, AS_OF).document['sleeve'] == 'paper_s2p'
+
+
 def test_fractional_capital_is_a_valid_document():                                  # _91
     T.validate_targets_document(dict(GOOD, capital_usd=0.5))
 
@@ -107,6 +129,34 @@ def test_list_sleeve_targets_only_lists_dated_d08_files(tmp_path):              
     root = tmp_path / 'paper_s2p'
     root.mkdir()
     for name in ('2026-09-01.json', '2026-09-01.benchmark.json', 'README.json', 'notes.json'):
+        (root / name).write_text('{}')
+    assert T.list_sleeve_targets('paper_s2p', str(tmp_path)) == [root / '2026-09-01.json']
+
+
+# BUG-398. The rebalancer's lookup and the nightly job read a file name with `date.fromisoformat`, which
+# since Python 3.11 also reads 20260915, 2026-W38-2 and 2026W382: such a file was their newest decision
+# and did not exist for this listing, whose caller (`track` / `rebuild`) is the check that stops a sleeve
+# when a file for another sleeve or strategy lies in its folder. It is refused here, with the file named.
+@pytest.mark.parametrize('stray', ['20260915.json', '2026-W38-2.json', '2026W382.json'])
+@pytest.mark.parametrize('beside', [['2026-09-01.json', '2026-09-01.benchmark.json'], ['2026-10-01.json'], []],
+                         ids=['the stray file is the newest', 'a newer decision exists', 'the stray file is alone'])
+def test_list_sleeve_targets_refuses_a_date_in_another_spelling_by_name(tmp_path, stray, beside):
+    root = tmp_path / 'paper_s2p'
+    root.mkdir()
+    for name in (*beside, stray, 'notes.json'):
+        (root / name).write_text('{}')
+    with pytest.raises(T.TargetsRefused) as exc:
+        T.list_sleeve_targets('paper_s2p', str(tmp_path))
+    assert str(exc.value) == (f'{root / stray}: a targets file is named YYYY-MM-DD.json and this name is a date in '
+                              f'another spelling (2026-09-15); rename or move it')
+
+
+@pytest.mark.parametrize('ignored', ['20260915.benchmark.json', '2026-W38-2.benchmark.json', 'notes.json',
+                                     'README.json', '2026-09-01.json.tmp', '20260915.txt', '0000-00-00.benchmark.json'])
+def test_list_sleeve_targets_still_ignores_a_name_that_is_not_a_date(tmp_path, ignored):
+    root = tmp_path / 'paper_s2p'
+    root.mkdir()
+    for name in ('2026-09-01.json', ignored):
         (root / name).write_text('{}')
     assert T.list_sleeve_targets('paper_s2p', str(tmp_path)) == [root / '2026-09-01.json']
 

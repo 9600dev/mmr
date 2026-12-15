@@ -15,7 +15,7 @@ from ib_async.contract import Contract
 from ib_async.objects import PortfolioItem, Position
 from ib_async.order import Order, Trade
 from ib_async.ticker import Ticker
-from trader.common.ib_compat import num, num_or_none, reported
+from trader.common.ib_compat import account_money, num, num_or_none, reported
 from trader.common.reactivex import SuccessFail
 from trader.data.data_access import PortfolioSummary, SecurityDefinition
 from trader.data.listing_guard import vendor_ticker
@@ -24,7 +24,7 @@ from trader.messaging.clientserver import consume, RPCClient, TopicPubSub, pack,
 from trader.messaging.data_service_api import DataServiceApi
 from trader.messaging.trader_service_api import TraderServiceApi
 from trader.trading.base_currency import to_base
-from trader.trading.close_order import (close_order, finite_size, may_close_from_positions_report,
+from trader.trading.close_order import (close_order, close_source, finite_size, may_close_from_positions_report,
                                         unreadable_size_refusal)
 from trader.trading.strategy import StrategyConfig, StrategyState
 from typing import Any, Callable, Dict, List, Optional, Union
@@ -42,6 +42,35 @@ import uuid
 import zmq
 
 logger = logging.getLogger(__name__)
+
+
+def figure_in_full(value: Any) -> str:
+    """A size or a price with every digit it has, its sign, and no exponent:
+    100.0 -> '100', 7.5 -> '7.5', 12345.67 -> '12345.67', 1234567.0 ->
+    '1234567', -2.5 -> '-2.5', 1e22 -> '10000000000000000000000'.
+
+    What a command shows of an order is the figure the order carries. ``:g``
+    wrote six significant digits (12345.67 -> '12345.7', 1234567 ->
+    '1.23457e+06'), ``:.0f`` and ``int()`` wrote whole numbers (2.5 -> '2',
+    7.5 -> 7): the operator was asked about, and told, a number that was not
+    the one sent. Read back as a number, the text is the number.
+
+    It NEVER raises - in `close` and `resize-positions` it runs before the
+    order is sent. What is not a finite number is written as ``:g`` wrote it
+    ('nan', 'inf'); what is not a number at all is written '?' (the old
+    formats raised on it), so the text never holds anything but digits, a
+    sign, a point and those words.
+    """
+    try:
+        from decimal import Decimal
+        number = float(value)
+        if not math.isfinite(number):
+            return f'{number:g}'
+        text = format(Decimal(repr(number)), 'f')
+        text = text.rstrip('0').rstrip('.') if '.' in text else text
+        return '0' if text == '-0' else text
+    except Exception:        # not a number: never fail the command for a figure
+        return '?'
 
 
 def tick_is_for(tick: Any, con_id: int) -> bool:
@@ -81,6 +110,32 @@ class Subscription:
         return self._thread is not None and self._thread.is_alive()
 
 
+def resize_bound_refusal(max_bound: Any, min_bound: Any) -> Optional[str]:
+    """Why these bounds cannot size a resize, or None when they can.
+
+    A bound is a portfolio value in the account's base currency: a number at
+    or above zero (0 keeps its meaning - trim everything; an infinite maximum
+    is "no bound"). A NEGATIVE bound made the scale factor negative: with a
+    small one (-1) every target rounded to zero and the plan, once confirmed,
+    sold every unprotected position, exactly as a bound of 0 does; with a
+    large one every target lay on the other side of zero. A bound that is not
+    a number (NaN, text) compared false against the total and planned
+    nothing, or ended in a TypeError. Both are refused here, by the command
+    line and by the plan functions, before anything is read.
+    """
+    for name, bound in (('--max-bound', max_bound), ('--min-bound', min_bound)):
+        if bound is None:
+            continue
+        try:
+            value = float('nan') if isinstance(bound, (str, bytes)) else float(bound)
+        except (TypeError, ValueError, OverflowError):
+            value = float('nan')
+        if math.isnan(value) or value < 0:
+            return (f'{name} must be an amount of zero or more (a portfolio value in the '
+                    f'account\'s base currency); got {bound!r}. Nothing was read or planned.')
+    return None
+
+
 def compute_resize_deltas(
     positions: list[dict],
     max_bound: Optional[float],
@@ -88,10 +143,11 @@ def compute_resize_deltas(
 ) -> tuple[float, list[dict]]:
     """Compute proportional resize plan from portfolio positions.
 
-    Returns (scale_factor, adjustments).
+    Returns (scale_factor, adjustments). Raises ``ValueError`` for a bound
+    that is negative or not a number (``resize_bound_refusal``).
 
-    Each adjustment: {symbol, conId, current_qty, target_qty, delta_qty, action,
-                      current_value, target_value, mkt_price}
+    Each adjustment: {symbol, conId, account, current_qty, target_qty, delta_qty,
+                      action, current_value, target_value, mkt_price}
 
     Rounding: the target quantity is truncated TOWARD ZERO, deliberately.
     * Trim (``max_bound``): every target is at or below the proportional one,
@@ -103,7 +159,9 @@ def compute_resize_deltas(
     A grow never REDUCES a holding: a fractional quantity whose truncated
     target falls below it (1.5 shares x 1.2 -> 1) is left alone.
     """
-    import math
+    refusal = resize_bound_refusal(max_bound, min_bound)
+    if refusal:
+        raise ValueError(refusal)
 
     # Prefer a base-currency-normalised value when the caller supplied one
     # (compute_resize_plan sets 'marketValueBase'); fall back to raw marketValue
@@ -157,6 +215,7 @@ def compute_resize_deltas(
         adjustments.append({
             'symbol': p.get('symbol', ''),
             'conId': p.get('conId', 0),
+            'account': p.get('account', '') or '',
             'current_qty': current_qty,
             'target_qty': target_qty,
             'delta_qty': delta_qty,
@@ -168,6 +227,26 @@ def compute_resize_deltas(
 
     return scale_factor, adjustments
 
+
+
+def _net_liquidation_unreadable(text: Any) -> str:
+    """The sentence for a NetLiquidation row ``ib_compat.account_money`` reads
+    as no number: what the row held, and that it is not the account's value.
+
+    The server reads the row with ``account_money`` and treats ``None`` as
+    "could not be read"; the SDK's views read the same text with ``float()``,
+    which believes IBKR's "no value" markers ('2147483647' is an account worth
+    2.1 billion). Every view that reads the row now says this instead of
+    showing a figure computed against it. Never raises.
+    """
+    try:
+        shown = repr(text)
+    except Exception:
+        shown = '<unprintable>'
+    if len(shown) > 40:
+        shown = shown[:37] + '...'
+    return ('NetLiquidation could not be read: the account row carries no number '
+            f'(it holds {shown} - one of IBKR\'s "no value" markers, or text that is not a number)')
 
 
 def _gate_daily_loss_limit() -> Optional[float]:
@@ -291,6 +370,14 @@ def _utc_now() -> dt.datetime:
 
 _VENUE_CLOSED_NOTE = 'venue session closed: quote not requested'
 
+# What a proposal for an option, a future or a currency pair says when it
+# states no size and its own quote gave none (the owner, 2026-12-15): it is
+# stored unsized and nothing is sent for it. `propose` cannot tell an opening
+# from an exit whose position it could not read, so the sentence names both.
+UNSIZED_NON_STOCK_ADVICE = (
+    "no size was found for this proposal on the instrument's own quote, and nothing is sent for it. "
+    'State a quantity or an amount; to exit a holding, state a quantity or use `mmr close`.')
+
 
 def _stock_venue_closed(contract: Any, now: dt.datetime) -> bool:
     """True only when ``contract`` is a stock whose venue is KNOWN to be
@@ -357,6 +444,21 @@ def account_trading_mode(account: Any) -> Optional[str]:
     if not isinstance(account, str) or not account:
         return None
     return 'paper' if account.startswith('D') else 'live'
+
+
+def _cut_of(result) -> list:
+    """What a placement's reply says about an exit that was SENT SMALLER
+    than it was asked for (BUG-206): the server's ``cut`` field, a list of
+    records - ``quantity`` (asked), ``quantity_sent``, ``line`` (the
+    sentence, naming the orders that hold the rest), ``held_by``.
+
+    A REPORT: it never decides what a caller answers. Anything that is
+    not a list of records reads as naming nothing, and nothing here
+    raises."""
+    cuts = getattr(result, 'cut', None)
+    if not isinstance(cuts, (list, tuple)):
+        return []
+    return [cut for cut in cuts if isinstance(cut, dict)]
 
 
 class MMR:
@@ -660,6 +762,24 @@ class MMR:
                 by_key[key] = c
         return list(by_key.values())
 
+    @staticmethod
+    def _listing_text(definition) -> str:
+        """One candidate of an ambiguity refusal: ``SYMBOL on VENUE in CCY (SECTYPE) [conId N]``.
+
+        The venue is the LISTING venue where the row names one, else its route
+        (a holding is stored routed SMART; 'on SMART' tells no two listings
+        apart). A field the row does not state reads '?'. Only words: a row
+        that got as far as being a candidate is described whatever it lacks.
+        """
+        def stated(*names: str) -> str:
+            for name in names:
+                value = str(getattr(definition, name, '') or '').strip()
+                if value:
+                    return value
+            return '?'
+        return (f"{stated('symbol')} on {stated('primaryExchange', 'exchange')} in {stated('currency')} "
+                f"({stated('secType')}) [conId {definition.conId}]")
+
     def _resolve_contract(self, symbol: Union[str, int], sec_type: str = 'STK',
                           exchange: str = '', currency: str = '') -> Contract:
         """Resolve *symbol* to a single Contract, raising on ambiguity.
@@ -706,8 +826,18 @@ class MMR:
             raise ValueError(f'No exact contract for {symbol!r} with sec_type={sec_type!r}, '
                              f'exchange={exchange!r}, currency={currency!r}')
         if len(matching) != 1:
-            raise ValueError(f'Ambiguous contract {symbol!r}: conIds '
-                             f'{[definition.conId for definition in matching]}; specify conId or exact exchange/currency')
+            # Each candidate is described BEFORE the word 'conIds', and the
+            # command after the list names no ticker: every number after that
+            # word is read as a candidate conId (the spec does, and so may any
+            # reader of the old text), and tickers and venues contain digits
+            # ('4391' is a Tokyo ticker, 'IBIS2' a venue). The sentence from
+            # 'Ambiguous contract' to the end of the list is as it always was.
+            raise ValueError(f'{symbol!r} is more than one listing - '
+                             + '; '.join(self._listing_text(definition) for definition in matching)
+                             + f'. Ambiguous contract {symbol!r}: conIds '
+                             f'{[definition.conId for definition in matching]}; '
+                             'name one listing with --exchange / --currency, or by its conId '
+                             '(for a position: `mmr close --conid N`)')
         sec = matching[0]
 
         # SMART is a capability of this exact listing, not a universal venue.
@@ -794,23 +924,35 @@ class MMR:
 
     @staticmethod
     def _extract_contract(contract) -> dict:
-        """Extract contract fields whether it's a Contract object or a dict."""
+        """Extract contract fields whether it's a Contract object or a dict.
+
+        ``multiplier`` is the text the contract states ('' for a stock, '100'
+        for an equity option): what one unit of the contract controls."""
         if isinstance(contract, dict):
             return {
                 'conId': contract.get('conId', ''),
                 'symbol': contract.get('localSymbol') or contract.get('symbol', ''),
                 'secType': contract.get('secType', ''),
                 'currency': contract.get('currency', ''),
+                'multiplier': str(contract.get('multiplier', '') or '').strip(),
             }
         return {
             'conId': contract.conId,
             'symbol': contract.localSymbol or contract.symbol,
             'secType': contract.secType,
             'currency': contract.currency,
+            'multiplier': str(getattr(contract, 'multiplier', '') or '').strip(),
         }
 
     def portfolio(self) -> pd.DataFrame:
-        """Portfolio with P&L (matches the old ``portfolio`` CLI command)."""
+        """Portfolio with P&L (matches the old ``portfolio`` CLI command).
+
+        The last two columns say what kind of holding a row is: ``secType``
+        and ``multiplier``, the contract's own text ('' for a stock, '100'
+        for an equity option). For a contract with a multiplier IB reports
+        ``avgCost`` per CONTRACT and ``mktPrice`` per UNIT, so the two are
+        not in one unit and no return can be read off them (BUG-405: the
+        command line prints "n/a" for such a row)."""
         summaries = self._rpc.rpc(
             return_type=list[PortfolioSummary]
         ).get_portfolio_summary()
@@ -839,6 +981,8 @@ class MMR:
                 'unrealizedPNL': unrealized,
                 'realizedPNL': realized,
                 'dailyPNL': daily,
+                'secType': con.get('secType', ''),
+                'multiplier': con.get('multiplier', ''),
             })
 
             # Cache the raw contract for close_position (avoids re-resolution
@@ -861,6 +1005,43 @@ class MMR:
                 i + 1: row['symbol'] for i, row in df.iterrows()
             }
         return df
+
+    def unconfirmed_portfolio_rows(self, portfolio: pd.DataFrame) -> List[bool]:
+        """For each row of a ``portfolio()`` frame, in its order: True when the
+        server's positions read does NOT report that row (BUG-295).
+
+        The portfolio summary is answered from trader_service's memory when
+        IB's portfolio list is empty, and that memory never removes an entry
+        and has no account filter: a row can be shares sold while MMR was not
+        listening, or another account's. The positions read
+        (``get_positions``: the trading account's rows, and empty once the
+        connection has synced and the account is flat) is what the server
+        judges an order against. A row is reported when that read carries
+        its account and conId with a size other than zero.
+
+        A REPORT, never a filter: no row is dropped here or anywhere (owner
+        decision 11 keeps the remembered rows for exits), and a mark says
+        what the positions read reported, not that the row is wrong - it can
+        itself be behind for a moment after a fill.
+
+        This is the RAW read. ``positions()`` rewrites the row numbers of the
+        interactive prompt (``_position_map``); this leaves them alone, so
+        ``close N`` goes on meaning row N of the table that was shown.
+        Raises what the read raises: positions that cannot be read mark
+        nothing, and the caller says so.
+        """
+        reported = set()
+        for p in self._rpc.rpc(return_type=list[Position]).get_positions():
+            # Position is a NamedTuple; msgpack may deserialize as a plain list
+            if isinstance(p, (list, tuple)) and not hasattr(p, 'account'):
+                account, contract, position = p[0], p[1], p[2]
+            else:
+                account, contract, position = p.account, p.contract, p.position
+            if num(position) == 0:
+                continue        # a row that says "none held" confirms no holding
+            reported.add((str(account), str(self._extract_contract(contract)['conId'])))
+        return [(str(account), str(con_id)) not in reported
+                for account, con_id in zip(portfolio['account'], portfolio['conId'])]
 
     def _approval_required(self) -> bool:
         """Whether the running trader_service gates opens behind an approved
@@ -1111,11 +1292,21 @@ class MMR:
         if not trades_raw:
             return pd.DataFrame()
 
-        # Get net liquidation for account % calculation
+        # Get net liquidation for account % calculation. The row is read as
+        # the server reads it (``account_money``): one of IBKR's "no value"
+        # markers ('2147483647') is no balance, and a share of it is no
+        # percentage - ``acctPct`` is then left empty, as it is when the
+        # account call fails.
         net_liq = 0.0
         try:
             acct_vals = consume(self._rpc.rpc(return_type=dict).get_account_values())
-            net_liq = float(acct_vals.get('NetLiquidation', {}).get('value', 0))
+            _net_liq_text = acct_vals.get('NetLiquidation', {}).get('value', 0)
+            _net_liq = account_money(_net_liq_text)
+            if _net_liq is None:
+                logger.warning('orders: %s; no account percentage is shown',
+                               _net_liquidation_unreadable(_net_liq_text))
+            else:
+                net_liq = _net_liq
         except Exception:
             pass
 
@@ -1291,6 +1482,30 @@ class MMR:
             df = df.sort_values(by='orderId', ascending=True)
         return df
 
+    def working_order_trigger(self, order_id: int) -> Optional[float]:
+        """The trigger (auxPrice) of a WORKING order in the trader's book.
+
+        None when the book has no working order of that id or the order has
+        no trigger. Read by the executor's attested adoption of a restored
+        holding's recorded stop, which refuses a stop whose trigger does not
+        fit the holding (the execution snapshot's rows carry no trigger).
+        """
+        trades_raw: dict[int, list[Trade]] = self._rpc.rpc(
+            return_type=dict[int, list[Trade]]
+        ).get_trades()
+        for trade_list in (trades_raw or {}).values():
+            if not trade_list:
+                continue
+            trade = trade_list[0]
+            if int(getattr(trade.order, 'orderId', 0) or 0) != int(order_id):
+                continue
+            if trade.orderStatus.status in ('Cancelled', 'Filled', 'Inactive', 'ApiCancelled'):
+                continue
+            trigger = num_or_none(trade.order.auxPrice)
+            if trigger is not None and math.isfinite(trigger) and trigger > 0:
+                return float(trigger)
+        return None
+
     # ------------------------------------------------------------------
     # Trading
     # ------------------------------------------------------------------
@@ -1327,6 +1542,16 @@ class MMR:
             raise ValueError("Specify market=True or provide a limit_price")
         if amount is None and quantity is None:
             raise ValueError("Specify amount (dollar value) or quantity")
+
+        # `debug` is retired (the owner's decision 57 of 2026-12-13). On the
+        # server it used to move a limit order's price away from the market;
+        # the server now ignores it. `buy` / `sell` keep the parameter in its
+        # positional slot so that a caller's positional arguments mean what
+        # they meant, and a caller that sets it is told here, in its own
+        # process (the server says the same in its log).
+        if debug:
+            logging.warning(
+                'debug is retired and ignored: the order is built at the price asked for')
 
         # Use cached contract from portfolio if available (international stocks).
         contract = self._contract_map.get(symbol) if isinstance(symbol, str) else None
@@ -1398,8 +1623,21 @@ class MMR:
             # used to drop them, so the caller never learned the stop was gone
             # (found live 2026-12-08).
             partial.warnings = list(getattr(result, 'warnings', None) or [])
+            # ... and it may have gone out smaller than the part that closes,
+            # behind other working orders (BUG-206): handed on the same way.
+            # Read through the module's function, never through the name
+            # `MMR`: this is a staticmethod, and a caller's world may have
+            # put something else under that name.
+            cuts = _cut_of(result)
+            if cuts:
+                partial.cut = cuts
             return partial
         return result
+
+    @staticmethod
+    def _cut_of(result) -> list:
+        """The reply's ``cut`` records (the module's ``_cut_of``)."""
+        return _cut_of(result)
 
     @staticmethod
     def _order_instant() -> dt.datetime:
@@ -1862,6 +2100,10 @@ class MMR:
         shared across calls by long-lived callers (the web dashboard) so the
         daily-close history behind correlation clustering is not re-read from
         DuckDB on every call. Default None reads fresh, as before.
+
+        Raises ``ValueError`` naming NetLiquidation when the account row
+        carries no number (one of IBKR's "no value" markers included): every
+        percentage in the report is a share of that value.
         """
         from trader.trading.portfolio_risk import PortfolioRiskAnalyzer
         cfg = self._container.config()
@@ -1883,7 +2125,20 @@ class MMR:
         # Let RPC failures propagate — silently defaulting net_liq to 0 makes
         # every exposure %/HHI/group-budget number wrong without signaling why.
         acct_vals = consume(self._rpc.rpc(return_type=dict).get_account_values())
-        net_liq = float(acct_vals.get('NetLiquidation', {}).get('value', 0)) if acct_vals else 0.0
+        net_liq = 0.0
+        if acct_vals:
+            # Read as the server reads it. A row that carries no number - one
+            # of IBKR's "no value" markers included, which float() believed as
+            # an account worth 2,147,483,647 - is not a balance of anything:
+            # every weight, the HHI and each group's share would be computed
+            # against it and nothing would look concentrated.
+            _net_liq_text = acct_vals.get('NetLiquidation', {}).get('value', 0)
+            _net_liq = account_money(_net_liq_text)
+            if _net_liq is None:
+                raise ValueError(
+                    f'{_net_liquidation_unreadable(_net_liq_text)}; the report\'s '
+                    f'percentages cannot be computed without the account\'s value')
+            net_liq = _net_liq
 
         analyzer = PortfolioRiskAnalyzer(duckdb_path, history_duckdb_path,
                                          history_cache=history_cache)
@@ -1905,6 +2160,10 @@ class MMR:
         Returns a small JSON object with just the key metrics an LLM needs
         to decide whether to dig deeper: total value, daily P&L, position count,
         and the top movers (biggest daily % changes). Requires trader_service.
+
+        ``net_liquidation`` and ``exposure_pct`` are None, with the reason in
+        ``warnings``, when the account's NetLiquidation row carries no number
+        (one of IBKR's "no value" markers: ``ib_compat.account_money``).
         """
         import math
 
@@ -1915,7 +2174,10 @@ class MMR:
 
         acct_vals = consume(self._rpc.rpc(return_type=dict).get_account_values())
         nl = (acct_vals or {}).get('NetLiquidation', {}) or {}
-        net_liq = float(nl.get('value', 0) or 0)
+        # Read as the server reads it: None when the row carries no number
+        # (one of IBKR's "no value" markers, text that is not a number). No
+        # row at all is the 0 it was.
+        net_liq: Optional[float] = account_money(nl.get('value', 0))
         base_ccy = str(nl.get('currency', '') or '')
 
         # Positions are valued in their own currency (USD stocks in a CAD
@@ -1923,6 +2185,9 @@ class MMR:
         # or they are meaningless (2026-11-05: exposure 13.7% vs the true
         # 19.2%). Missing FX makes the totals unavailable, never "rate 1".
         warnings: list = []
+        if net_liq is None:
+            warnings.append(f'{_net_liquidation_unreadable(nl.get("value", 0))}; '
+                            f'net_liquidation and exposure_pct omitted')
         try:
             fx = self._fx_rates()
         except Exception as ex:
@@ -1963,12 +2228,13 @@ class MMR:
         # Sort by absolute change — biggest movers first
         movers.sort(key=lambda m: abs(m['change_pct']), reverse=True)
 
-        exposure_pct = (total_value / net_liq) if (total_value is not None and net_liq > 0) else None
+        exposure_pct = ((total_value / net_liq)
+                        if (total_value is not None and net_liq is not None and net_liq > 0) else None)
 
         out = {
             'currency': base_ccy,
             'total_value': round(total_value, 2) if total_value is not None else None,
-            'net_liquidation': round(net_liq, 2),
+            'net_liquidation': round(net_liq, 2) if net_liq is not None else None,
             'daily_pnl': round(daily_pnl, 2) if daily_pnl is not None else None,
             'position_count': len(portfolio_df),
             'exposure_pct': round(exposure_pct, 4) if exposure_pct is not None else None,
@@ -2204,7 +2470,36 @@ class MMR:
 
         # Auto-size when neither quantity nor amount is provided
         _cached_snap = None  # reused below to avoid duplicate snapshot RPC
+        # The quote that sized an OPENING that is not a stock: the proposed
+        # instrument's own (decision 41). It is the one stored with the
+        # proposal, as a stock's sizing quote is; it is NOT handed to the
+        # exit-leg judgement below, which asks as it always did (which price
+        # judges a non-stock entry's legs is BUG-99's other half and is not
+        # decided: judged against its own price, an exit the SDK cannot see is
+        # refused at propose - tests/test_exits_propose_cannot_see.py).
+        _own_sizing_snap = None
+        # Two sizing rules for an option, a future or a pair with no size (the
+        # owner, 2026-12-15: "Exits keep today's size"). A blank type is not a
+        # statement that the instrument is something else, and keeps the
+        # stock's statements.
+        #   * the position read shows a holding on the other side: the
+        #     statements below run as they do for a stock - the quote asked by
+        #     symbol, bars under that quote's conId - so the proposal gets
+        #     exactly the size it always got. Sized on its own quote, the wide
+        #     spread of nearly every option halves the amount and the minimum
+        #     makes it zero: SELL with no size against 500 long options sent
+        #     SELL 12 and would send nothing.
+        #   * anything else - an opening, or an exit this read cannot show
+        #     (it failed, it is behind the broker, there is no pin): its own
+        #     quote and no bars. With no size it is stored unsized, nothing
+        #     is sent, and the proposal says what to state (below).
+        _own_quote = False
+        _sizing_said: Optional[dict] = None
         if quantity is None and amount is None:
+            _own_quote = (
+                str(sec_type or '').strip().upper() not in ('', 'STK')
+                and not self._entry_reduces_position(
+                    metadata.get('con_id') or metadata.get('conId'), action))
             try:
                 from trader.trading.position_sizing import (
                     LiquidityInfo, PositionSizingConfig, PositionSizer,
@@ -2218,8 +2513,23 @@ class MMR:
                 liq = None
                 vol_info = None
                 try:
-                    _cached_snap = self.snapshot(symbol, exchange=exchange, currency=currency)
-                    snap = _cached_snap
+                    if _own_quote:
+                        # Its own quote, by the conId the proposal pins - the
+                        # caller's or the one resolved above. `snapshot(symbol)`
+                        # resolves a STOCK: an AAPL call was sized on the
+                        # spread of AAPL the share, and on that share's volume
+                        # and volatility. No pin (trader_service unreachable,
+                        # a pin that is not a conId): no quote, and the sizer
+                        # runs without liquidity as it does for any proposal
+                        # whose quote cannot be had.
+                        _pin = metadata.get('con_id') or metadata.get('conId')
+                        if type(_pin) is int and _pin > 0:
+                            _own_sizing_snap = self.snapshot(
+                                _pin, exchange=exchange, currency=currency, sec_type=sec_type)
+                        snap = _own_sizing_snap
+                    else:
+                        _cached_snap = self.snapshot(symbol, exchange=exchange, currency=currency)
+                        snap = _cached_snap
                     if snap:
                         _bid = snap.get('bid', 0) or 0
                         _ask = snap.get('ask', 0) or 0
@@ -2246,7 +2556,14 @@ class MMR:
                             bid=_bid, ask=_ask, last=_last,
                             bid_size=_bid_sz, ask_size=_ask_sz,
                         )
-                        # Try to get ADV + ATR from local historical data
+                        # Try to get ADV + ATR from local historical data.
+                        # Not for a proposal sized on its own quote: it is
+                        # sized with NO bars - not the symbol's, not those of
+                        # the stock that shares it, and not its own either
+                        # (decision 41: "the sizing result says no volatility
+                        # data was used"; its own daily bars would scale the
+                        # amount UP for a quiet series, and IB quote bars
+                        # store volume 0).
                         try:
                             import datetime as _dt
                             from trader.data.duckdb_store import DuckDBDataStore
@@ -2259,7 +2576,7 @@ class MMR:
                             hist_path = cfg.get('history_duckdb_path', '') or cfg.get('duckdb_path', '')
                             _conid = (_cached_snap or {}).get('conId') if _cached_snap else None
                             read_key = str(_conid) if _conid else symbol
-                            if hist_path:
+                            if hist_path and not _own_quote:
                                 ds = DuckDBDataStore(hist_path)
                                 start = _dt.datetime.now() - _dt.timedelta(days=60)
                                 hist = ds.read(read_key, start=start, bar_size='1 day')
@@ -2295,6 +2612,9 @@ class MMR:
                         'reasoning': result.reasoning,
                         'capped_by': result.capped_by,
                         'warnings': result.warnings,
+                        # Whether an ATR reached the sizer. Never for a
+                        # proposal sized on its own quote (no bars are read).
+                        'volatility_used': vol_info is not None,
                     }
                 else:
                     # The sizer blocked/zeroed the trade (e.g. at the position
@@ -2306,9 +2626,17 @@ class MMR:
                         'reasoning': result.reasoning,
                         'capped_by': result.capped_by,
                         'warnings': result.warnings,
+                        'volatility_used': vol_info is not None,
                     }
+                    _sizing_said = metadata['sizing_result']
             except Exception:
                 pass  # Fall through — proposal will have no size, same as before
+            if _own_quote and amount is None:
+                # Its own quote gave no size (or the sizer could not run): the
+                # proposal is stored unsized, approval sends nothing, and the
+                # proposal says what to state. It may be an exit this process
+                # could not see as one - hence `close`.
+                metadata['sizing_result'] = dict(_sizing_said or {}, advice=UNSIZED_NON_STOCK_ADVICE)
 
         # Exit-leg geometry: a stop on the wrong side of the entry (or an
         # inverted bracket) is refused here rather than stored for approval.
@@ -2383,7 +2711,8 @@ class MMR:
         snapshot_info = None
         try:
             # Capture bid/ask/last at proposal time — reuse cached snapshot from sizing
-            snap = _cached_snap
+            # (for a proposal sized on its own quote, that quote).
+            snap = _own_sizing_snap if _own_sizing_snap is not None else _cached_snap
             # An entry that reduces a held position asks for no quote: the
             # record is all it would serve, and the request stood in front of
             # every close (an executor's included) for as long as the venue
@@ -2404,7 +2733,11 @@ class MMR:
 
             acct_vals = consume(self._rpc.rpc(return_type=dict).get_account_values())
             if acct_vals:
-                net_liq = float(acct_vals.get('NetLiquidation', {}).get('value', 0))
+                # Read as the server reads it: None when the row carries no
+                # number (one of IBKR's "no value" markers). There is then no
+                # account value to estimate against, and no estimate is made
+                # or stored - what happens when the account call fails.
+                net_liq = account_money(acct_vals.get('NetLiquidation', {}).get('value', 0))
                 gross_pos = float(acct_vals.get('GrossPositionValue', {}).get('value', 0))
                 buying_power = float(acct_vals.get('BuyingPower', {}).get('value', 0))
 
@@ -2425,7 +2758,8 @@ class MMR:
                 else:
                     order_value = amount or 0  # Amount is explicitly account-base currency.
 
-                if net_liq > 0 and all(math.isfinite(value) for value in (net_liq, gross_pos, order_value)):
+                if (net_liq is not None and net_liq > 0
+                        and all(math.isfinite(value) for value in (net_liq, gross_pos, order_value))):
                     current_leverage = gross_pos / net_liq
                     estimated_leverage = (gross_pos + order_value) / net_liq
                     leverage_info = {
@@ -2468,9 +2802,12 @@ class MMR:
             return {}
         out = {}
         for p in executed:
-            # The per-proposal bound (its own creation less a day), by the one
-            # rule reconcile reads the same journal through.
-            mine = events_for_proposal(events, p.order_ids, p.created_at)
+            # The per-proposal bounds (its own creation less a day; the next
+            # submission under the same order number), by the one rule
+            # reconcile reads the same journal through. The intent id is the
+            # one approve sent its orders under.
+            intent_id = str((p.metadata or {}).get('client_intent_id') or f'proposal:{p.id}')
+            mine = events_for_proposal(events, p.order_ids, p.created_at, intent_id)
             qty = p.quantity if (p.quantity is not None and p.quantity == p.quantity) else None
             # The proposal's action names the entry side: bracket / stop legs
             # trade the other side and are not fills of the proposal.
@@ -2862,6 +3199,9 @@ class MMR:
         # soon as its reply arrives, beside the receipt, for whichever reply is
         # built from here on (BUG-343).
         replaced: list = []
+        # ... and what it says about an exit that went out smaller than asked
+        # (BUG-206), taken the same way and for the same replies.
+        cuts: list = []
         try:
             contract = self._resolve_contract(
                 recorded['con_id'] if recorded is not None
@@ -2944,7 +3284,15 @@ class MMR:
 
             if qty is None or qty <= 0:
                 store.update_status(proposal_id, 'FAILED')
-                return SuccessFail.never_sent(error='No valid quantity or amount specified')
+                # An option, future or pair that propose could not size on its
+                # own quote: the reply says what to state instead. The marker
+                # is the proposal's; the words are this module's (metadata is
+                # free-form text and is never repeated into a reply).
+                _said = (proposal.metadata or {}).get('sizing_result')
+                _advised = isinstance(_said, dict) and bool(_said.get('advice'))
+                return SuccessFail.never_sent(
+                    error='No valid quantity or amount specified'
+                          + (f': {UNSIZED_NON_STOCK_ADVICE}' if _advised else ''))
 
             # The order-placement RPC is the one call where a client-side
             # timeout is genuinely ambiguous: the request may already be
@@ -3028,6 +3376,7 @@ class MMR:
                     'is not a list - read as naming none. What approve answers does not depend on it; look at '
                     '`mmr orders` for a protective order that is no longer working',
                     proposal_id, named)
+            cuts = self._cut_of(result)
             if result.is_success():
                 if result.obj:
                     for t in result.obj:
@@ -3065,6 +3414,10 @@ class MMR:
                 # this new success object used to drop them, so the caller
                 # never learned the stop was gone.
                 reply.warnings = list(replaced)
+                # An exit that went out smaller than asked, behind other
+                # working orders: its own field, not `warnings` (BUG-206).
+                if cuts:
+                    reply.cut = cuts
                 return reply
             else:
                 if 'UNKNOWN:' in str(result.error):
@@ -3108,6 +3461,8 @@ class MMR:
                 # success reply above - named the order and not the stop
                 # (BUG-343). How the reply is classified does not change.
                 reply.warnings = list(replaced)
+                if cuts:
+                    reply.cut = cuts
                 return reply
             # Pre-order failures (contract resolution, price snapshot, quantity):
             # no order was placed, so FAILED is the correct terminal state.
@@ -3194,7 +3549,7 @@ class MMR:
     @staticmethod
     def _ambiguous_position_error(symbol: str, rows: pd.DataFrame) -> str:
         listings = ', '.join(
-            f"conId {int(r['conId'])} ({r.get('currency', '') or '?'}, {float(r['position']):g})"
+            f"conId {int(r['conId'])} ({r.get('currency', '') or '?'}, {figure_in_full(float(r['position']))})"
             for _, r in rows.iterrows())
         return (f'{symbol} names more than one open position: {listings}. '
                 f'Pass the conId (`mmr close {symbol} --conid <id>`).')
@@ -3218,22 +3573,29 @@ class MMR:
         is not one (NaN is what the server reports for a position IB has not
         sized) used to read as a short - `pos_size > 0` is False - and the
         clamp let every quantity through, so `close --quantity 5` on such a
-        row sent BUY 5 and the server placed it beside the long (BUG-24). The
-        positions read is asked instead, and the one order that still goes
-        out is that BUY where the read confirms it reduces: a stated quantity
-        against a reported short, clamped to it. Anything else sends nothing
-        and says what each read answered.
+        row sent BUY 5 and the server placed it beside the long (BUG-24).
 
-        That BUY goes to the broker whole, as it did: a close whose size came
-        from the positions read does not ask the strategy service who holds
-        the instrument. It never did - against a size of NaN no quantity was
-        "the whole position" - and with the reported short standing where the
-        NaN stood, a cover of all of it would otherwise be cut down by what a
-        strategy is said to hold, and that holding handed to its executor,
-        which cancels its protective stop first. *_from_positions_report* is
+        Which size is believed (the owner's decision 11, ``close_source``):
+        the portfolio row's, when it is a finite number other than zero - the
+        positions read is then not asked, whatever it would say. Otherwise -
+        the row has no size, or reads zero: the last mark of a position
+        closed earlier stays in the server's cache and hid a position IB
+        reports (BUG-23) - the positions read's size for the same instrument,
+        when that is one, and the close is the order a row of that size would
+        have produced, a full close handed to the strategy executor that
+        holds it included; ``notes`` says which read the size came from.
+        When neither read states a size nothing is sent, and the reply says
+        what each read answered.
+
+        One order was sent from the positions read before that decision, and
+        it is sent as it was: a stated quantity against a reported short,
+        where the row has no size (not: reads zero). That BUY goes to the
+        broker whole, with no strategy service asked who holds the
+        instrument - against a size of NaN no quantity was "the whole
+        position", and a cover of all of the short would otherwise be cut
+        down by what a strategy is said to hold. *_from_positions_report* is
         how `mmr close`, which makes the two reads itself, says that the
-        *_pos_size* it hands over is such a size; it is then held to the same
-        rule (a short, a stated quantity) or nothing is sent.
+        *_pos_size* it hands over was read in that state.
 
         A close whose order is not answered (the RPC raises) is a failure
         that starts ``UNKNOWN:`` - the order may be working - as for buy and
@@ -3244,7 +3606,9 @@ class MMR:
         again under its order lock - places what reduces the position it
         finds there and nothing else, whatever ``require_proposal_approval``
         says. All of it placed: the reply as it always was. Part placed (the
-        position had shrunk): success, with a note that leads ``notes``.
+        position had shrunk): success, with a note that leads ``notes`` and
+        the size that went out in ``quantity_sent`` - which is also set for a
+        close sent smaller behind other working orders (``cut``, BUG-206).
         Nothing placed (the position is gone, on the other side, or the
         server could not read it): a failure with ``not_submitted``. A
         trader_service that does not know the argument is answered for in the
@@ -3271,26 +3635,35 @@ class MMR:
             if con_id is None and 'conId' in match.columns and match.iloc[0].get('conId'):
                 con_id = int(match.iloc[0]['conId'])
 
-        if pos_size == 0:
-            return SuccessFail.fail(error=f"Position for {symbol} is zero")
-
-        from_report = bool(_from_positions_report)
-        if finite_size(pos_size) is None:
-            # No side and no bound can be read off this size. Ask the positions
-            # read; only today's BUY, where that read confirms it reduces a
-            # short, is still sent (see the docstring).
+        # ONE believed size (decision 11). A row that states a size - a finite
+        # number other than zero - is believed as it always was and nothing
+        # more is read. A row with no size, or one that reads zero, says
+        # nothing: the positions read is asked for the same instrument.
+        held = finite_size(pos_size)
+        size_note = ''
+        # The one order that was already sent from the positions read: a
+        # stated quantity against a reported short, beside a row with no size.
+        cover_as_it_was_sent = False
+        if held is not None and held != 0:
+            # (`mmr close` made the two reads itself and says so.)
+            cover_as_it_was_sent = bool(_from_positions_report) and may_close_from_positions_report(held, quantity)
+        else:
             reported = self._position_size_from_positions(symbol, con_id)
-            refusal = unreadable_size_refusal(symbol, pos_size, reported, quantity)
-            if refusal or reported is None:         # no report is always a refusal
-                return SuccessFail.never_sent(error=refusal)
-            pos_size = reported
-            from_report = True
-        elif from_report and not may_close_from_positions_report(pos_size, quantity):
-            # The caller made the second read itself. What it may plan from it
-            # is what this method may: nothing but that BUY.
-            return SuccessFail.never_sent(error=(
-                f'close {symbol}: a size taken from the positions report ({pos_size!r}) closes only a '
-                f'short, and only for a stated quantity. Nothing was sent.'))
+            believed, _ = close_source(held, reported)
+            if believed is None:
+                if held is None:
+                    said = unreadable_size_refusal(symbol, pos_size, reported, None)
+                else:
+                    second = ('the positions report reads zero as well' if reported is not None
+                              else 'the positions report states no finite size for it')
+                    said = (f'Position for {symbol} is zero: the portfolio summary reads zero; {second}. '
+                            f'Nothing was sent.')
+                return SuccessFail.never_sent(error=said)
+            cover_as_it_was_sent = held is None and may_close_from_positions_report(believed, quantity)
+            size_note = (f'{symbol}: the portfolio row '
+                         f'{"reads zero" if held is not None else f"states no size ({pos_size!r})"}; '
+                         f'side and size are taken from the positions read, which reports {believed:g}')
+            pos_size = believed
 
         plan = close_order(pos_size, quantity)
         if plan.refusal:
@@ -3344,11 +3717,11 @@ class MMR:
         # lot (AUDIT B5.11 / B5.12, found live 2026-11-16). Only a FULL close
         # is routed: which lot a partial close means is not ours to guess.
         #
-        # Not for a size taken from the positions read: that close is the BUY
-        # that was already sent in this state, and it was sent whole, with no
-        # executor asked (the docstring).
+        # Not for the one BUY that was already sent from the positions read
+        # beside a row with no size: it was sent whole, with no executor
+        # asked (the docstring), and is sent so.
         strategy_closes: list = []
-        if close_qty >= abs(pos_size) and not from_report:
+        if close_qty >= abs(pos_size) and not cover_as_it_was_sent:
             closed = self._close_strategy_holdings(symbol, int(getattr(contract, 'conId', 0) or 0))
             if isinstance(closed, SuccessFail):
                 return closed
@@ -3357,6 +3730,8 @@ class MMR:
             if strategy_closes and close_qty <= 0:
                 handed = SuccessFail.success(obj=None)
                 handed.strategy_closes = strategy_closes
+                if size_note:
+                    handed.notes = [size_note]
                 return handed
         try:
             result = consume(
@@ -3406,12 +3781,19 @@ class MMR:
                 error=(f'UNKNOWN: close {action} {close_qty:g} {symbol}: {ex}; the order MAY have been '
                        f'placed - check `mmr orders` before closing again'),
                 exception=ex)
-        self._reduce_only_close_outcome(result, symbol, close_qty)
+        self._reduce_only_close_outcome(result, symbol, close_qty, listed=pos_size)
+        # How many shares went out, when the reply says it was fewer than the
+        # close asked for (BUG-239): the caller printed the size ASKED as
+        # "submitted". A report: the verdict and the order are what they were.
+        sent = self._close_quantity_sent(result)
+        if sent is not None:
+            setattr(result, 'quantity_sent', sent)
         if strategy_closes:
             result.strategy_closes = strategy_closes
         if result.is_success():
             only_part = getattr(result, 'close_only_reduces', None)
             result.notes = ([only_part] if isinstance(only_part, str) and only_part else []) \
+                + ([size_note] if size_note else []) \
                 + self._market_order_notes(contract)
         return result
 
@@ -3422,6 +3804,12 @@ class MMR:
     # server keeps its words; `close` says what they mean for a close.
     _NO_SHARE_REDUCES = ('Direct order rejected: require_proposal_approval is true',
                          'no share of this order reduces the position held now')
+    # ... and the two sentences of the first that are advice for a NEW trade.
+    # They are right for a `buy` / `sell` and wrong for a close of something
+    # that is not held: the command line leaves them out there (BUG-238).
+    _ADVICE_FOR_A_NEW_TRADE = ('New trades must go through propose → approve (see `mmr propose` and `mmr approve`). '
+                               'Orders that reduce an existing position (closes, resize trims) are exempt '
+                               'automatically.')
 
     @staticmethod
     def _service_does_not_know_reduce_only(ex: BaseException) -> bool:
@@ -3433,9 +3821,11 @@ class MMR:
         return isinstance(ex, TypeError) and "unexpected keyword argument 'reduce_only'" in str(ex)
 
     @classmethod
-    def _reduce_only_close_outcome(cls, result: SuccessFail, symbol: str, requested: float) -> None:
+    def _reduce_only_close_outcome(cls, result: SuccessFail, symbol: str, requested: float,
+                                   listed: Optional[float] = None) -> None:
         """What the server's reply to a reduce-only close MEANS (decision 25),
-        written onto the reply itself.
+        written onto the reply itself. ``listed`` is the size of the position
+        as the close's caller read it.
 
         All of it placed: the reply as it came. Part of it placed - the
         position was smaller than the close when the server read it under its
@@ -3444,8 +3834,10 @@ class MMR:
         Nothing placed because no share reduced the position the server read
         (it is flat, on the other side, or could not be read) is a failure
         that states that nothing was sent (``not_submitted``), in a close's
-        own words, followed by the server's. Any other reply - a deferral, an
-        unknown outcome, a structural refusal - is left as it came.
+        own words, followed by the server's; ``nothing_to_close`` holds the
+        sentence the command line prints for it (BUG-238). Any other reply -
+        a deferral, an unknown outcome, a structural refusal - is left as it
+        came.
         """
         if result.is_success():
             outcome = getattr(result, 'execution_outcome', None)
@@ -3461,9 +3853,57 @@ class MMR:
             return
         said = str(result.error or '')
         if any(sentence in said for sentence in cls._NO_SHARE_REDUCES):
-            result.error = (f'{symbol} is no longer held (or the trader could not read the position): '
-                            f'nothing was sent. The trader answered: {said}')
+            not_held = f'{symbol} is no longer held (or the trader could not read the position): nothing was sent.'
+            result.error = f'{not_held} The trader answered: {said}'
             result.not_submitted = True
+            # The same in a CLOSE's own terms, for the command line (BUG-238).
+            # The door's refusal ends with its advice for a new trade - "New
+            # trades must go through propose -> approve" - and an operator who
+            # wanted to close and follows it approves a SELL of shares the
+            # account does not hold: a short. This sentence says what was
+            # listed and is not confirmed, where to compare, and what an order
+            # for it would be; the trader's reason follows without that
+            # advice. ``error`` above keeps the trader's words whole.
+            was_listed = figure_in_full(abs(listed)) if isinstance(listed, (int, float)) else 'shares'
+            reason = said.replace(f' {cls._ADVICE_FOR_A_NEW_TRADE}', '')
+            setattr(result, 'nothing_to_close', (
+                f"{not_held} The {was_listed} that were listed are not confirmed by the trader's own read of "
+                f"the position (compare `mmr positions`); with nothing held, an order for them would open the "
+                f"other side - it is not a trade to put through a proposal. The trader answered: {reason}"))
+
+    @classmethod
+    def _close_quantity_sent(cls, result: SuccessFail) -> Optional[float]:
+        """The size a close's order went out for, when the server's reply
+        says that it is SMALLER than the size asked; None for every other
+        reply (BUG-239).
+
+        Two things make it smaller. The position had shrunk when the server
+        read it under its order lock: the reply's ``execution_outcome`` names
+        the reducing part that was placed (the rest was not sent - a close
+        only reduces). Or other working orders already hold part of the
+        position: the reply's ``cut`` names the size sent (BUG-206). Both at
+        once: the cut is what went out.
+
+        A REPORT. It is read off a reply that placed an order and decides
+        nothing; a figure that cannot be read (not a number, not finite,
+        below zero) names no size, and nothing here raises.
+        """
+        import math
+        try:
+            if not result.is_success():
+                return None
+            cuts = cls._cut_of(result)
+            if cuts:
+                sent = float(sum(float(cut['quantity_sent']) for cut in cuts))
+            else:
+                outcome = getattr(result, 'execution_outcome', None)
+                if not (isinstance(outcome, dict) and isinstance(outcome.get('opening'), dict)
+                        and outcome['opening'].get('status') == 'REJECTED'):
+                    return None
+                sent = float(outcome['reduction']['quantity'])
+            return sent if math.isfinite(sent) and sent >= 0 else None
+        except Exception:
+            return None
 
     def _position_size_from_positions(self, symbol: str, con_id: Optional[int]) -> Optional[float]:
         """The signed size the positions read reports for one holding, or None.
@@ -3524,8 +3964,32 @@ class MMR:
                     f'{symbol}: {float(holder["quantity"]):g} are held by strategy {name} and its executor '
                     f'did not take the close: {reply.error}'))
             reports.append(reply.obj)
-            attributed += abs(float(holder['quantity']))
+            attributed += self._quantity_the_executor_took(holder, reply.obj)
         return reports, attributed
+
+    @staticmethod
+    def _quantity_the_executor_took(holder: dict, report) -> float:
+        """How much of the position the executor's close answers for.
+
+        The holding's listed quantity - except after a restore, when the
+        executor tied the holding's recorded stop on this request and booked
+        what that stop had ALREADY sold (``tied_stop`` in its reply, with a
+        fill). Those shares left the account before this close and are not in
+        the position being closed; the reply's ``quantity`` is what is left of
+        the holding. Subtracting the listing instead cut the direct part of a
+        full close by the stop's fill and left that many shares held.
+        """
+        listed = abs(float(holder['quantity']))
+        tied = report.get('tied_stop') if isinstance(report, dict) else None
+        if not isinstance(tied, dict):
+            return listed
+        try:
+            booked, left = float(tied.get('filled')), abs(float(report.get('quantity')))
+        except (TypeError, ValueError):
+            return listed
+        if not (math.isfinite(booked) and booked > 0 and math.isfinite(left) and left <= listed):
+            return listed
+        return left
 
     # ------------------------------------------------------------------
     # Portfolio Resizing
@@ -3540,7 +4004,13 @@ class MMR:
 
         Returns a dict with scale_factor, current_total, target_total,
         and adjustments (each with associated_orders info).
+
+        Raises ``ValueError`` for a bound that is negative or not a number,
+        before the portfolio is read (``resize_bound_refusal``).
         """
+        refusal = resize_bound_refusal(max_bound, min_bound)
+        if refusal:
+            raise ValueError(refusal)
         portfolio_df = self.portfolio()
         if portfolio_df.empty:
             return {'scale_factor': 1.0, 'current_total': 0, 'target_total': 0, 'adjustments': []}
@@ -3636,13 +4106,145 @@ class MMR:
                         })
 
             adj['associated_orders'] = associated
+            self._mark_resize_deferral(adj, trades_raw)
 
-        return {
+        plan = {
             'scale_factor': scale_factor,
             'current_total': total_value,
             'target_total': target_total,
             'adjustments': adjustments,
         }
+        self._mark_unconfirmed_resize_rows(plan, positions)
+        return plan
+
+    def _mark_unconfirmed_resize_rows(self, plan: dict, positions: list) -> None:
+        """Say which rows of the plan's total the positions read does not
+        report (BUG-295): ``broker_confirmed`` on each adjustment (None when
+        the positions could not be read), and on the plan ``positions_read``
+        and ``unconfirmed_rows`` - every row with a size that counts toward
+        ``current_total`` and that the read does not list for its account.
+
+        The plan's rows are the portfolio summary's. When IB's own portfolio
+        list is empty the server answers that from a memory that never
+        forgets a row and has no account filter, so the total can include a
+        position sold while MMR was not listening, or another account's
+        (tests/test_stale_portfolio_row_at_the_broker.py, family 3) - and the
+        trims of the real holdings are worked out against it. REPORT ONLY:
+        no row is left out, the total, the targets and the orders are
+        unchanged. Whether such rows should count is the owner's (decision
+        166). The mark says what the positions read reported; it can itself
+        be a moment behind after a fill.
+
+        The read is the RAW one: ``MMR.positions()`` rewrites the row numbers
+        the interactive ``close N`` uses. Never raises.
+        """
+        for adj in plan['adjustments']:
+            adj['broker_confirmed'] = None
+        plan['positions_read'], plan['unconfirmed_rows'] = False, []
+        try:
+            reported_rows = self._rpc.rpc(return_type=list[Position]).get_positions()
+            confirmed = set()
+            for p in reported_rows or []:
+                if isinstance(p, (list, tuple)) and not hasattr(p, 'account'):
+                    account, contract, size = p[0], p[1], p[2]
+                else:
+                    account, contract, size = p.account, p.contract, p.position
+                if num(size) != 0:                      # a size that cannot be read is still a report
+                    confirmed.add((int(self._extract_contract(contract)['conId']), str(account or '')))
+        except Exception as ex:
+            logging.warning('resize plan: the positions could not be read, so no row of the plan was '
+                            'checked against them: %s', ex)
+            plan['positions_read'] = False
+            return
+        plan['positions_read'] = True
+
+        def is_confirmed(row: dict) -> bool:
+            try:
+                return (int(row['conId']), str(row['account'] or '')) in confirmed
+            except (KeyError, TypeError, ValueError):
+                return False
+
+        for adj in plan['adjustments']:
+            adj['broker_confirmed'] = is_confirmed(adj)
+        for row in positions:
+            if (row.get('position', 0) or 0) != 0 and not is_confirmed(row):
+                plan['unconfirmed_rows'].append({
+                    'symbol': row.get('symbol', ''),
+                    'conId': row.get('conId', 0),
+                    'account': row.get('account', '') or '',
+                    'position': row.get('position'),
+                    'value': row.get('marketValueBase', row.get('marketValue')),
+                })
+
+    @staticmethod
+    def _mark_resize_deferral(adj: dict, trades_raw: dict) -> None:
+        """Say, on the plan row, whether the server will leave the position
+        alone (BUG-275): ``will_defer``, ``defer_reason``, ``blocking_orders``
+        and ``blocking_order_ids``. REPORT ONLY - the row stays in the plan
+        and is handed to the server exactly as before, which decides against
+        the broker (``Trader._resize_position``).
+
+        The two rules are the server's own:
+
+        * only a target strictly inside the position, on its own side of
+          zero, is a trim (``trader.trading.resize_plan``): a grow is
+          deferred by rule;
+        * a trim is deferred, with nothing changed, when ANY order is working
+          on the side it would trade, in the row's account, for that
+          instrument - a stop, and a plain resting limit as well.
+
+        It is a statement about the working orders the service listed when
+        the plan was made. Nothing is marked deferred that this read does not
+        show to be: an order on the other side, a finished one and another
+        account's are not counted, because "nothing will change" beside a
+        trim that then goes out is the worse mistake. ``trades_raw`` is the
+        service's order book WITHOUT its finished orders (the caller has
+        taken them out). Never raises.
+        """
+        adj['will_defer'], adj['defer_reason'] = False, ''
+        adj['blocking_orders'], adj['blocking_order_ids'] = [], []
+        try:
+            from trader.trading import resize_plan as resize_rule
+            ruled = resize_rule.resize_plan(adj['current_qty'], adj['target_qty'])
+            if ruled.verdict != resize_rule.TRIM:
+                adj['will_defer'] = True
+                adj['defer_reason'] = (
+                    'a grow is an opening, and a resize only trims; nothing will change '
+                    '(use a reviewed proposal to grow)'
+                    if ruled.reason == resize_rule.REASON_GROWTH else
+                    f'the server will not send it ({ruled.reason}); nothing will change')
+                return
+            account = str(adj.get('account') or '')
+            blocking = []
+            for entries in (trades_raw or {}).values():
+                trade = entries[0]
+                contract, order = trade.contract, trade.order
+                con_id = contract.get('conId') if isinstance(contract, dict) else getattr(contract, 'conId', 0)
+                if (con_id != adj['conId'] or str(order.action or '') != ruled.action
+                        or (account and str(getattr(order, 'account', '') or '') != account)):
+                    continue
+                aux = num(getattr(order, 'auxPrice', None), 0.0)
+                limit = num(getattr(order, 'lmtPrice', None), 0.0)
+                blocking.append({
+                    'orderId': order.orderId,
+                    'orderType': str(order.orderType or ''),
+                    'action': str(order.action or ''),
+                    'quantity': num(order.totalQuantity, 0.0),
+                    'auxPrice': float(aux if aux < 1e300 else 0.0),
+                    'lmtPrice': float(limit if limit < 1e300 else 0.0),
+                    'trailingPercent': float(num(getattr(order, 'trailingPercent', None), 0.0)),
+                    'tif': order.tif or 'GTC',
+                })
+            if blocking:
+                ids = [entry['orderId'] for entry in blocking]
+                named = ', '.join(f'#{order_id}' for order_id in ids)
+                adj['will_defer'] = True
+                adj['blocking_orders'], adj['blocking_order_ids'] = blocking, ids
+                adj['defer_reason'] = (
+                    f"order {named} protects this position; nothing will change" if len(ids) == 1 else
+                    f"orders {named} protect this position; nothing will change")
+        except Exception as ex:
+            logging.debug('resize plan: could not say whether %s will be deferred: %s', adj.get('symbol'), ex)
 
     def _live_position_qty(self, con_id: int) -> float:
         """Current signed broker position quantity for *con_id* (0 if flat/unknown)."""
@@ -3717,6 +4319,11 @@ class MMR:
                     f"{symbol}: {outcome['status']} target {adj['target_qty']} (intent {intent})")
                 if outcome['status'] == 'SUBMITTED':
                     results['warnings'].append(f'{symbol}: execution pending; reconcile intent {intent}')
+                # Working exits the trim's placement cancelled to make room
+                # for itself, as the server names them (BUG-276).
+                cancelled = getattr(result, 'warnings', None)
+                for line in cancelled if isinstance(cancelled, (list, tuple)) else []:
+                    results['warnings'].append(f'{symbol}: {line}')
             except Exception as ex:
                 results['failures'].append(
                     f'{symbol}: UNKNOWN or unsupported resize ({ex}); reconcile intent {intent}')
@@ -3728,7 +4335,7 @@ class MMR:
 
     def snapshot(self, symbol: Union[str, int], delayed: bool = False,
                  exchange: str = '', currency: str = '',
-                 source: str = 'ib') -> dict:
+                 source: str = 'ib', sec_type: str = 'STK') -> dict:
         """Get a price snapshot for *symbol*.
 
         Parameters
@@ -3739,6 +4346,10 @@ class MMR:
             ``bid``/``ask`` come back as ``NaN`` (TD's REST quote doesn't
             expose level-1 quote sides; subscribe to the WebSocket via
             ``watch --source twelvedata`` for streaming bid/ask).
+        sec_type : str
+            The security type the instrument is resolved under on the IB
+            path ('STK' by default: the call every caller made before the
+            keyword existed). The vendor path quotes stocks and ignores it.
         """
         if source == 'twelvedata':
             if exchange or currency:
@@ -3785,7 +4396,7 @@ class MMR:
                 'name': payload.get('name', ''),
                 'source': 'twelvedata',
             }
-        contract = self._resolve_contract(symbol, exchange=exchange, currency=currency)
+        contract = self._resolve_contract(symbol, sec_type=sec_type, exchange=exchange, currency=currency)
         ticker = consume(
             self._rpc.rpc(return_type=Ticker).get_snapshot(contract, delayed)
         )
@@ -4039,8 +4650,19 @@ class MMR:
         """Disable a strategy by name."""
         return consume(self._rpc.rpc().disable_strategy(name))
 
-    def reload_strategies(self, *, timeout: float = 125.0) -> SuccessFail:
-        """Reload strategies from YAML config and re-subscribe to instruments."""
+    def reload_strategies(self, *, timeout: float = 125.0, recheck_arming: bool = False) -> SuccessFail:
+        """Reload strategies from YAML config and re-subscribe to instruments.
+
+        ``recheck_arming=True`` (owner decision 49) also asks the runtime to
+        re-examine every strategy that was loaded DISARMED for want of a
+        gauntlet PASS: one whose PASS now exists is loaded again, armed. It is
+        the operator's reload only; without it this call is the reload it
+        always was (a deploy / undeploy confirms itself with that one) and the
+        keyword is not sent at all. A service that does not know the keyword
+        answers a TypeError before it reloads anything.
+        """
+        if recheck_arming is True:
+            return consume(self._rpc.rpc(timeout=timeout).reload_strategies(recheck_arming=True))
         return consume(self._rpc.rpc(timeout=timeout).reload_strategies())
 
     def adopt_legacy_holding(self, strategy: str, conid: int,
@@ -4091,15 +4713,25 @@ class MMR:
         return consume(self._rpc.rpc(return_type=SuccessFail[dict]).close_strategy_holding(
             str(strategy), int(conid), str(reason or '')))
 
-    def resolve_execution_intent(self, intent_id: str, reason: str) -> SuccessFail:
+    def resolve_execution_intent(self, intent_id: str, reason: str,
+                                 stop_filled: Optional[float] = None) -> SuccessFail:
         """Operator resolution of an intent that has NO broker evidence.
 
         Refused server-side when the intent has order ids with a live status or
         the intent-scoped broker snapshot shows matching orders — resolving
         those would hide real exposure. Never automatic.
+
+        ``stop_filled`` releases a PROTECTIVE intent whose order the trader
+        lists from its journal alone (the broker has not reported it on the
+        current connection): the shares of that stop that filled while MMR was
+        not listening, 0 when it was cancelled unfilled. The fill is booked to
+        the strategy's holding first. Sent only when stated.
         """
+        if stop_filled is None:
+            return consume(self._rpc.rpc(return_type=SuccessFail[dict]).resolve_execution_intent(
+                str(intent_id), str(reason)))
         return consume(self._rpc.rpc(return_type=SuccessFail[dict]).resolve_execution_intent(
-            str(intent_id), str(reason)))
+            str(intent_id), str(reason), float(stop_filled)))
 
     def list_order_reservations(self, account: Optional[str] = None,
                                 include_settled: bool = False) -> list[dict]:
@@ -4421,10 +5053,15 @@ class MMR:
             account_values: dict[str, dict] — for each of NetLiquidation,
                 TotalCashValue, AvailableFunds, BuyingPower:
                     {value: float, currency: str}
-                (omitted when account values aren\'t streaming)
-            account_values_warning: str (only when values can\'t be fetched)
-            leverage: float (gross_position / net_liquidation), nullable
-            margin_used: dict {init_margin: float, net_liq: float, currency: str}, nullable
+                (omitted when account values aren\'t streaming; NetLiquidation
+                alone is omitted when its row carries no number - one of
+                IBKR\'s "no value" markers, read as the server reads it)
+            account_values_warning: str (only when values can\'t be fetched,
+                or the NetLiquidation row carries no number)
+            leverage: float (gross_position / net_liquidation), nullable;
+                absent when NetLiquidation carries no number
+            margin_used: dict {init_margin: float, net_liq: float, currency: str}, nullable;
+                absent when NetLiquidation carries no number
             cushion: float, nullable
             positions: int (count of non-zero positions)
             pnl: dict {daily, unrealized, realized, total} as floats, each the
@@ -4481,43 +5118,63 @@ class MMR:
             if acct_vals and 'NetLiquidation' in acct_vals:
                 # Raw structured account values (value + currency separated).
                 # Lets consumers do math; CLI formats for display.
+                # The NetLiquidation row is read as the server reads it
+                # (``account_money``): None when it carries no number. One of
+                # IBKR's "no value" markers ('2147483647') was shown as the
+                # account's value, with a leverage and a margin figure
+                # computed against it. Such a row is not shown, neither is
+                # anything computed from it, and the warning below says so.
+                net_liq_entry = acct_vals.get('NetLiquidation')
+                net_liq: Optional[float] = (
+                    account_money(net_liq_entry['value']) if net_liq_entry else None)
                 account_values: dict[str, dict] = {}
                 for key in ('NetLiquidation', 'TotalCashValue', 'AvailableFunds', 'BuyingPower'):
                     entry = acct_vals.get(key)
                     if entry:
+                        if key == 'NetLiquidation':
+                            if net_liq is None:
+                                continue
+                            value = net_liq
+                        else:
+                            value = float(entry['value'])
                         account_values[key] = {
-                            'value': float(entry['value']),
+                            'value': value,
                             'currency': entry['currency'],
                         }
                 if account_values:
                     result['account_values'] = account_values
 
                 # Leverage / margin info
-                net_liq_entry = acct_vals.get('NetLiquidation')
                 gross_pos_entry = acct_vals.get('GrossPositionValue')
                 init_margin_entry = acct_vals.get('InitMarginReq')
                 cushion_entry = acct_vals.get('Cushion')
 
                 if net_liq_entry and gross_pos_entry:
-                    net_liq = float(net_liq_entry['value'])
                     gross_pos = float(gross_pos_entry['value'])
-                    if net_liq > 0:
+                    if net_liq is not None and net_liq > 0:
                         result['leverage'] = round(gross_pos / net_liq, 4)
 
                 if init_margin_entry and net_liq_entry:
                     init_margin = float(init_margin_entry['value'])
-                    net_liq = float(net_liq_entry['value'])
-                    result['margin_used'] = {
-                        'init_margin': init_margin,
-                        'net_liq': net_liq,
-                        'currency': init_margin_entry.get('currency', net_liq_entry.get('currency', '')),
-                    }
+                    if net_liq is not None:
+                        result['margin_used'] = {
+                            'init_margin': init_margin,
+                            'net_liq': net_liq,
+                            'currency': init_margin_entry.get('currency', net_liq_entry.get('currency', '')),
+                        }
 
                 if cushion_entry:
                     try:
                         result['cushion'] = float(cushion_entry['value'])
                     except (TypeError, ValueError):
                         result['cushion'] = None
+
+                if net_liq_entry and net_liq is None:
+                    unreadable = (
+                        f'{_net_liquidation_unreadable(net_liq_entry["value"])}; it is not '
+                        f'shown, and the figures computed from it are left out')
+                    result['account_values_warning'] = unreadable
+                    logger.warning('status: %s', unreadable)
             else:
                 # acct_vals is empty / missing NetLiquidation. This is the
                 # classic IB-Gateway-demo-account symptom (DUM* accounts don't

@@ -63,6 +63,7 @@ from ib_async import Option, Position, Stock
 
 import trader as trader_package
 # The review harness: the real Trader on a fake broker transport.
+from quote_support import live_now
 from review.test_review_order_contract import _coordinated_trader, _trader
 from trader.trading.risk_gate import RiskInputs
 
@@ -895,6 +896,16 @@ class Quotes:
         return answer
 
 
+def _stamped(get_snapshot):
+    """``get_snapshot`` as an order path reads it: what the quote source
+    answers, after its wait, says when it was received and of what type as it
+    is handed over - just now, live (tests/quote_support.py). An exception the
+    source raises passes through. The source itself answers what was scripted."""
+    async def read(*args, **kwargs):
+        return live_now(await get_snapshot(*args, **kwargs))
+    return read
+
+
 def _date_rows_as_the_ledger_does(events) -> None:
     """The review harness keeps the events it is handed in a list, as they are
     handed over. The ledger (``EventStore``) keeps every row in ONE clock - the
@@ -969,7 +980,7 @@ def book_trader(positions: dict, *, quotes: Optional[Quotes] = None, portfolio_v
         for contract in book:
             quotes.full(contract)
     trader.quotes = quotes
-    trader.client.get_snapshot = quotes.get_snapshot
+    trader.client.get_snapshot = _stamped(quotes.get_snapshot)
     trader.client.ib.tickers = lambda: [full_quote(contract) for contract in book]
     trader.lock = LockLedger()
     trader._order_lock = trader.lock

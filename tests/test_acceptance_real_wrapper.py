@@ -57,7 +57,7 @@ from ib_boundary_harness import close_trader, real_ib, trader_on_real_ib
 from review.test_review_order_contract import _stock
 from trader.common.ib_compat import new_stop_order
 from trader.trading import order_acceptance as oa
-from trader.trading.order_acceptance import ACCEPTED, REJECTED, UNCONFIRMED
+from trader.trading.order_acceptance import ACCEPTED, ENDED, REJECTED, UNCONFIRMED
 
 ACCOUNT = 'DU_REVIEW_FAKE'
 AAA = Stock('AAA', 'SMART', 'USD', conId=1)
@@ -183,6 +183,14 @@ BUG_43 = ('decision 48 (N3) keeps today\'s verdict here - a warning that arrives
           'BUG-43 that stays, and a change to it is a new decision')
 
 
+# The owner's answer of 2026-12-15: "your own cancel inside the wait is not read as a rejection". One cell of
+# the table is that state - 202 is IB's confirmation of a cancel, here of the cancel the 'cancelling' phase
+# asked for. The order is over and it is ENDED, not REJECTED: nothing is put back for it. Every other code
+# that ends an order whose cancel was pending (201 and the rest of the list, the other unlisted codes) is
+# the broker's word against the order and stays a rejection.
+CANCEL_CONFIRMED = (202, 'cancelling')
+
+
 def _is_bug_43_cell(code, phase):
     return _class_of(code) == 'warning' and phase == 'new' and code not in DECIDED_NOTICES
 
@@ -250,6 +258,8 @@ class TestTheTable:
     def test_the_verdict(self, code, phase):
         trade = _after(code, phase)
         _, live, verdict = EXPECTED[_class_of(code)][phase]
+        if (code, phase) == CANCEL_CONFIRMED:
+            verdict = ENDED
         assert oa.classify(trade)[0] == verdict
         # the two ways a verdict does harm, stated once for the whole table
         assert not (oa.classify(trade)[0] == REJECTED and live), 'a live order was called REJECTED'
@@ -1043,6 +1053,23 @@ def _newly_no_verdict(status, log, was_harmless=_range_only):
             and all(_a_notice(entry.errorCode, entry.message) for entry in markers))
 
 
+def _ended_by_a_cancel_request(status, log):
+    """THE state the owner's answer of 2026-12-15 changed ("your own cancel
+    inside the wait is not read as a rejection"), written out: the order is
+    over, a cancel was requested for it (a ``PendingCancel`` entry), and the
+    broker said nothing about it but notices and the cancel's confirmation
+    (202). It was REJECTED; it is ENDED."""
+    return (status in ('Cancelled', 'ApiCancelled', 'Inactive')
+            and any(entry.status == 'PendingCancel' for entry in log)
+            and all(not entry.errorCode or entry.errorCode == 202 or _a_notice(entry.errorCode, entry.message)
+                    for entry in log))
+
+
+def _was_a_rejection_and_is_ended(before, after):
+    assert before[0] == REJECTED
+    assert after[0] == ENDED and after[1].startswith('it was cancelled by a cancel request ('), after
+
+
 _HOLD_AS_LOGGED = f'Warning 399, reqId 100: {NOTICE_TEXT[399]}'
 _EVERY_STATUS = ('PendingSubmit', 'ApiPending', 'PreSubmitted', 'Submitted', 'PendingCancel', 'ValidationError',
                  'ApiUpdate', 'Filled', 'Cancelled', 'ApiCancelled', 'Inactive', 'Disconnected', '')
@@ -1085,6 +1112,9 @@ class TestTheVerdictChangedForExactlyOneState:
             assert before[0] == REJECTED
             assert after == (UNCONFIRMED, 'ValidationError')
             return True
+        if _ended_by_a_cancel_request(status, log):      # the answer of 2026-12-15, and no fix's state
+            _was_a_rejection_and_is_ended(before, after)
+            return False
         assert after[0] == before[0], (status, [(entry.status, entry.errorCode, entry.message) for entry in log])
         assert after == _since_decision_56(before, status, log), (
             status, [(entry.status, entry.errorCode, entry.message) for entry in log])
@@ -1159,6 +1189,8 @@ class TestTheVerdictChangedForExactlyOneState:
     @example(status='ValidationError', log=[_entry('ValidationError', 10018, ''), _entry('ValidationError', 434, '')])
     @example(status='ValidationError', log=[_entry('Submitted', 0, ''), _entry('ValidationError', 404, '')])
     @example(status='Inactive', log=[_entry('ValidationError', 404, 'held for locate')])
+    @example(status='Cancelled', log=[_entry('PendingCancel', 0, '')])
+    @example(status='Cancelled', log=[_entry('PendingCancel', 0, ''), _entry('Cancelled', 201, 'no')])
     @given(status=st.sampled_from(_EVERY_STATUS),
            log=st.lists(st.builds(_entry, st.sampled_from(_EVERY_STATUS), st.sampled_from(_LOG_CODES),
                                   st.sampled_from(_LOG_TEXTS)), max_size=6))
@@ -1221,6 +1253,9 @@ class TestTheVerdictChangedForExactlyOneState:
                                   st.sampled_from(_LOG_TEXTS)), max_size=6))
     def test_over_arbitrary_logs_decision_56_changed_only_the_text_that_quoted_a_notice(self, status, log):
         before, after = _classify_before_decision_56(_order(status, log)), oa.classify(_order(status, log))
+        if _ended_by_a_cancel_request(status, log):      # the answer of 2026-12-15: its own state, not this one
+            _was_a_rejection_and_is_ended(before, after)
+            return
         assert after[0] == before[0]
         assert after == _since_decision_56(before, status, log)
         assert after == before or _quoted_a_notice(before, log)
@@ -1290,8 +1325,10 @@ class TestTheVerdictChangedForExactlyOneState:
             _, live, verdict = EXPECTED[_class_of(code)][phase]
             was_wrong = _class_of(code) == 'warning' and phase == 'new'
             assert then(trade)[0] == (REJECTED if was_wrong else verdict), (code, phase)
-            # and today: only the five moved
-            assert (oa.classify(trade) != then(trade)) is (was_wrong and code in DECIDED_NOTICES), (code, phase)
+            # and today: only the five moved - and, since the owner's answer of 2026-12-15, the one cell
+            # that is the confirmation of a cancel that was asked for
+            assert (oa.classify(trade) != then(trade)) is (
+                (was_wrong and code in DECIDED_NOTICES) or (code, phase) == CANCEL_CONFIRMED), (code, phase)
 
 
 # ---------------------------------------------------------------------------

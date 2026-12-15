@@ -33,8 +33,9 @@ operation sequences and compares all three after every step (harms 1, 3, 5, 6
 at the journals themselves). PART II drives the real ``Trader`` - intent
 claim, gates, chokepoint, reduction coordinator, lifecycle tracker - against a
 broker that counts what reaches it, through restarts and journal outages
-(harms 1-4 end to end). PART III states two properties the code does not
-satisfy today; each is pinned ``xfail(strict)`` and names its defect.
+(harms 1-4 end to end). PART III states properties the code did not satisfy
+when each was written; each was pinned ``xfail(strict)`` naming its defect
+until that defect was fixed, and none is unmet today.
 
 Three limits are part of the model, because they are part of the design:
 
@@ -94,6 +95,7 @@ from hypothesis.stateful import (
 from ib_async import Option, Order, OrderStatus, Position, Stock, Trade
 
 import trader.data.server_order_journal as journal_module
+from quote_support import live_now
 from review.test_review_order_contract import _coordinated_trader
 from trader.common.ib_compat import OrderNotSent
 from trader.data.server_order_journal import EmergencyOrderJournal, ServerOrderJournal
@@ -938,7 +940,7 @@ class _Station:
         quotes = {conid: SimpleNamespace(contract=contracts[conid], last=last, close=last, bid=bid, ask=ask)
                   for conid, (last, bid, ask) in _QUOTES.items()}
         trader.client.ib.tickers = lambda: list(quotes.values())
-        trader.client.get_snapshot = AsyncMock(side_effect=lambda contract: quotes[contract.conId])
+        trader.client.get_snapshot = AsyncMock(side_effect=lambda contract: live_now(quotes[contract.conId]))
         trader.client.ib.accountValues = lambda: [
             SimpleNamespace(account=trader.ib_account, tag='NetLiquidation', currency='USD', value='1000000'),
             SimpleNamespace(account=trader.ib_account, tag='ExchangeRate', currency='JPY', value='0.0067'),
@@ -1554,12 +1556,12 @@ def test_a_reservation_the_operator_retires_while_the_journal_cannot_be_written_
 
 
 # ===========================================================================
-# PART III - two properties the code does not satisfy today
+# PART III - properties the code did not satisfy when they were written
 # ===========================================================================
 # Each is a counterexample to a harm stated at the top of this file, found on
-# the unmodified code and pinned here ``xfail(strict)``: the marker expires
-# loudly the day the defect is fixed. PART II does not generate these
-# histories, and says so where it leaves them out.
+# the unmodified code and pinned here ``xfail(strict)`` until its defect was
+# fixed: the marker expires loudly that day, and none is left. PART II does
+# not generate these histories, and says so where it leaves them out.
 
 @contextlib.contextmanager
 def _one_trader(held=None):
@@ -1649,9 +1651,6 @@ def test_a_send_that_never_arrived_is_released_only_together_with_its_record():
     assert records[0]['reason'].strip()
 
 
-@pytest.mark.xfail(strict=True, reason=(
-    'BUG-38: a claim classified as a phantom is left out of the capacity sum before its audit row is '
-    'attempted, so a failed (or impossible) audit write still releases its shares for that evaluation'))
 @pytest.mark.parametrize('failure', [
     OSError('database or disk is full'), sqlite3.OperationalError('database is locked'),
     sqlite3.IntegrityError('constraint failed'), TimeoutError('journal write timed out'), None,

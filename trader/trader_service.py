@@ -2,7 +2,7 @@ from asyncio import AbstractEventLoop
 from trader.common.helpers import get_network_ip
 from trader.common.logging_helper import LogLevels, prune_old_logs, set_all_log_level, setup_logging
 from trader.common.loop_health import configure_event_loop
-from trader.container import Container, default_config_path
+from trader.container import Container, default_config_path, say_policy_files
 from trader.trading.trading_runtime import Trader
 
 import asyncio
@@ -37,6 +37,9 @@ def main(simulation: bool,
     asyncio.set_event_loop(loop)
 
     container = Container.create(config)
+    # Which policy files this process has in force, in full - and a WARNING
+    # when they are not in one directory (a service started with --config).
+    say_policy_files('trader_service', getattr(container, 'config_file', ''), logging)
     trader = container.resolve(Trader, simulation=simulation)
 
     async def graceful_shutdown():

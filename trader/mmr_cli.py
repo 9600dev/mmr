@@ -18,7 +18,7 @@ from rich.panel import Panel
 from rich.table import Table
 from rich.text import Text
 from rich.markup import escape
-from trader.sdk import MMR
+from trader.sdk import MMR, figure_in_full, resize_bound_refusal
 from typing import Any, Dict, List, NamedTuple, Optional, Tuple
 
 import argparse
@@ -122,14 +122,54 @@ def _json_dumps(payload) -> str:
     return json.dumps(_clean(_normalize_failure(payload)), default=str, allow_nan=False)
 
 
-def print_df(df, title=None):
-    """Render a pandas DataFrame as a rich table (or JSON if _json_mode)."""
+class _Markup(str):
+    """Console markup handed to a table helper ON PURPOSE (a coloured cell).
+
+    ``print_df``, ``print_dict`` and ``print_list`` draw every other value as
+    text; a caller that wants a cell coloured says so by wrapping it."""
+
+
+def _cell(value, emoji=None):
+    """``value`` as a table cell that is TEXT: nothing in it is console markup.
+
+    A table cell is read as markup like any printed line, so a value the
+    command line did not write - a proposal's group, a refusal, a symbol -
+    lost every "[lower-case ...]" part and raised MarkupError on a "[/...]".
+    Drawn exactly as a plain string cell was (emoji codes, the column's style,
+    justification and wrapping), minus the markup. ``None`` (an empty cell),
+    a ``_Markup`` and anything the console draws itself (a ``Text``) pass
+    through unchanged.
+
+    ``emoji=False`` also leaves a word between two colons that names an emoji
+    (":x:", ":100:", the ":b:" of "a:b:c") as it is, where the console's
+    default replaces it by the emoji: for a proposal's stored text.
+    """
+    if value is None or isinstance(value, _Markup) or hasattr(value, '__rich_console__'):
+        return value
+    return console.render_str(str(value), markup=False, highlight=False, emoji=emoji)
+
+
+def _helper_cell(value):
+    """A cell of ``print_df`` / ``print_dict`` / ``print_list``: ``str(value)``
+    drawn as text, unless the caller marked it as markup (``_Markup``)."""
+    return value if isinstance(value, _Markup) else _cell(str(value))
+
+
+def print_df(df, title=None, notes=None):
+    """Render a pandas DataFrame as a rich table (or JSON if _json_mode).
+
+    ``notes``: lines the command has to say about the rows (`mmr portfolio`:
+    which rows the positions read does not report). In JSON they are the
+    additive key ``notes`` of the one document, present only when there is
+    something to say; on the screen they are printed under the table, as text.
+    """
     if _json_mode:
-        if df is None or df.empty:
-            print(_json_dumps({"data": [], "title": title}))
-        else:
-            records = json.loads(df.to_json(orient='records', date_format='iso'))
-            print(_json_dumps({"data": records, "title": title}))
+        document = {"data": [], "title": title}
+        if df is not None and not df.empty:
+            document["data"] = json.loads(df.to_json(orient='records', date_format='iso'))
+        if notes:
+            document["notes"] = [str(note) for note in notes]
+        print(_json_dumps(document))
         return
 
     if df is None or df.empty:
@@ -141,7 +181,9 @@ def print_df(df, title=None):
 
     table = Table(title=title, show_lines=False, expand=True)
     for col in df.columns:
-        justify = 'right' if df[col].dtype in ('float64', 'int64', 'float32', 'int32') else 'left'
+        # ('%': the portfolio's Return % holds "n/a" beside its numbers for a
+        # contract with a multiplier, and stays a column of numbers on screen)
+        justify = 'right' if df[col].dtype in ('float64', 'int64', 'float32', 'int32') or str(col) == '%' else 'left'
         if col in wrap_cols:
             table.add_column(str(col), justify=justify, no_wrap=False, ratio=2, min_width=20)
         else:
@@ -171,7 +213,7 @@ def print_df(df, title=None):
                 else:
                     cells.append(f'{val:,.2f}')
             else:
-                cells.append(str(val))
+                cells.append(_helper_cell(val))
         table.add_row(*cells)
 
     # Use pager for tall output (more rows than terminal height)
@@ -182,6 +224,8 @@ def print_df(df, title=None):
             console.print(table)
     else:
         console.print(table)
+    for note in notes or ():
+        _print_words(note, 'yellow')
 
 
 def print_dict(d, title=None):
@@ -198,7 +242,7 @@ def print_dict(d, title=None):
     table.add_column("Key", style="bold")
     table.add_column("Value")
     for k, v in d.items():
-        table.add_row(str(k), str(v))
+        table.add_row(_helper_cell(k), _helper_cell(v))
     console.print(table)
 
 
@@ -218,26 +262,175 @@ def _position_return_pct(df):
     never the size of the figure, and a short at its cost shows 0.00, never
     -0.00.
 
-    The sign is asserted for rows whose cost and price are in one unit: stock
+    The figure is given for rows whose cost and price are in one unit: stock
     and forex. For an option or a future IB's average cost includes the
-    multiplier and the market price does not, so the figure is meaningless
-    there on either side, before and after this (a short option reads about
-    +99% where it read about -99%).
+    multiplier and the market price does not, so the expression read about
+    -99% for every such position bought and about +99% for every one written
+    (BUG-405). Such a row (``_return_not_shown``) has NO figure - NaN here,
+    null in ``--json``, "n/a" on the screen - until the unit of IB's average
+    cost for a derivative has been measured and the figure can be computed on
+    one unit. A frame that carries neither ``secType`` nor ``multiplier`` is
+    read as it always was.
     """
     import pandas as pd
 
     pct = ((df['mktPrice'] - df['avgCost']) / df['avgCost'] * 100).round(2)
     try:
         short = (pd.to_numeric(df['position'], errors='coerce') < 0).fillna(False).to_numpy(dtype=bool)
+        pct = pct.where(~short, 0 - pct)        # 0 - x, not -x: a short at its cost shows 0.00
     except Exception:       # no position column, or one no number can be read from: no row is known to be short
-        return pct
-    return pct.where(~short, 0 - pct)           # 0 - x, not -x: a short at its cost shows 0.00
+        pass
+    not_shown = _return_not_shown(df)
+    if any(not_shown):
+        pct = pct.where([not row for row in not_shown])
+    return pct
 
 
-def _build_portfolio_cards(df, title='Portfolio', account_summary=None):
-    """Build a renderable Group of portfolio cards from a DataFrame."""
+def _cost_is_per_contract(multiplier, sec_type) -> bool:
+    """Whether a holding's cost and price are in different units, from what its
+    contract states.
+
+    IB reports the average cost of a contract with a multiplier per CONTRACT
+    and its market price per UNIT. A multiplier that is stated and is not the
+    number one says so ('100', '50' - and also text that is no number, zero
+    or a negative: a multiplier that cannot be read as one is not one, the
+    rule of ``auto_executor._multiplier_other_than_one``). A contract that
+    states none is one unit - a stock, a forex pair - unless it is an option
+    or a future, whose size is then not known to be one (the rule of
+    ``TradeExecutioner._multiplier``).
+    """
+    blank = multiplier is None or (isinstance(multiplier, float) and multiplier != multiplier)
+    text = '' if blank else str(multiplier).strip()
+    if not text:
+        return str(sec_type or '').strip().upper() in ('OPT', 'FUT', 'FOP')
+    try:
+        return float(text) != 1.0
+    except ValueError:
+        return True
+
+
+def _return_not_shown(df) -> list:
+    """Per row of a portfolio frame: True when no Return % can be read off its
+    cost and price (``_cost_is_per_contract``).
+
+    Reads the columns ``multiplier`` and ``secType`` the SDK's frame carries.
+    A frame with neither, or one whose columns cannot be read row by row,
+    marks no row: reading them cannot raise - the column is display, and an
+    exception here would cost the operator the whole `portfolio` and end
+    `watch`.
+    """
+    rows = 0 if df is None else len(df)
+    try:
+        columns = []
+        for name in ('multiplier', 'secType'):
+            column = df[name] if name in df.columns else None
+            cells = [None] * rows if column is None else list(column) if getattr(column, 'ndim', 0) == 1 else None
+            if cells is None or len(cells) != rows:
+                return [False] * rows
+            columns.append(cells)
+        return [_cost_is_per_contract(multiplier, kind) for multiplier, kind in zip(*columns)]
+    except Exception:
+        return [False] * rows
+
+
+def _return_notes(df) -> list:
+    """The line `portfolio` and `watch` print when a row has no Return %."""
+    if df is None or df.empty or '%' not in df.columns:
+        return []
+    rows = sum(_return_not_shown(df))
+    if not rows:
+        return []
+    return [f'Return % is n/a for {rows} row{"" if rows == 1 else "s"}: a contract with a multiplier (an option, a '
+            f'future). IB reports its cost per contract and its price per unit, and the two give no return.']
+
+
+def _mark_unconfirmed_rows(mmr, df) -> list:
+    """`mmr portfolio`: mark the rows the positions read does not report (BUG-295).
+
+    The portfolio summary is answered from trader_service's memory when IB's
+    portfolio list is empty: shares sold while MMR was not listening, and
+    another account's rows, were shown exactly like holdings. Asks the SDK
+    which rows of ``df`` the server's positions read does not report
+    (``MMR.unconfirmed_portfolio_rows``: the raw read, which leaves the
+    prompt's row numbers alone) and writes the answer into ``df`` as the
+    column ``unconfirmed`` - a key of every row in ``--json``.
+
+    Returns the lines to print (``notes``): one when a row is marked, saying
+    that ``mmr positions`` is what the server judges an order against; one
+    when the positions could not be read, in which case NO row is marked and
+    ``df`` gets no column. No row is ever left out, and nothing is sent.
+    """
+    if df is None or df.empty or 'account' not in df.columns or 'conId' not in df.columns:
+        return []
+    try:
+        marks = mmr.unconfirmed_portfolio_rows(df)
+        if not isinstance(marks, list) or len(marks) != len(df) or not all(type(mark) is bool for mark in marks):
+            raise TypeError('the positions read gave no answer for each row')
+    except Exception as ex:
+        return [f'The positions could not be read ({type(ex).__name__}: {ex}), so no row is marked: any row '
+                f'here can be one the broker does not confirm. `mmr positions` is what the server judges an '
+                f'order against.']
+    df['unconfirmed'] = marks
+    marked = sum(marks)
+    if not marked:
+        return []
+    return [f'{marked} row{"" if marked == 1 else "s"} marked "not confirmed": the positions read does not report '
+            f'{"it" if marked == 1 else "them"} for the trading account (remembered from before - sold while MMR '
+            f'was not listening, perhaps - or another account\'s). `mmr positions` is what the server judges an '
+            f'order against.']
+
+
+def _is_marked(value) -> bool:
+    """Whether a cell of the column ``unconfirmed`` is a True: the mark, and
+    nothing that merely reads as true (a missing cell is NaN, and NaN does)."""
+    import numpy as np
+    return isinstance(value, (bool, np.bool_)) and bool(value)
+
+
+def _portfolio_table_frame(df):
+    """The frame `mmr portfolio --table` draws: ``df`` with its marks as words.
+
+    The column ``unconfirmed`` is drawn only when a row is marked ("not
+    confirmed" on that row, nothing on the others), and the Return % of a
+    row that has none (``_return_not_shown``) is drawn as "n/a": a table with
+    nothing to mark is the table it always was. ``df`` itself - what
+    ``--json`` prints - is not changed.
+    """
+    if df is None or df.empty:
+        return df
+    # The kind of holding and the multiplier are what "n/a" is decided from;
+    # the table keeps the columns it had.
+    shown = df.drop(columns=[name for name in ('unconfirmed', 'secType', 'multiplier') if name in df.columns])
+    not_shown = _return_not_shown(df)
+    if '%' in shown.columns and any(not_shown):
+        shown['%'] = ['n/a' if no_figure else figure for no_figure, figure in zip(not_shown, shown['%'])]
+    if 'unconfirmed' in df.columns:
+        marks = [_is_marked(mark) for mark in df['unconfirmed']]
+        if any(marks):
+            shown['unconfirmed'] = ['not confirmed' if mark else '' for mark in marks]
+    return shown
+
+
+def _build_portfolio_cards(df, title='Portfolio', account_summary=None, notes=None):
+    """Build a renderable Group of portfolio cards from a DataFrame.
+
+    A row whose ``unconfirmed`` is True (`mmr portfolio`: the positions read
+    does not report it) says so on its card; a row with no Return %
+    (``_return_not_shown``) shows "n/a"; ``notes`` are printed under the
+    cards, as text.
+
+    The totals above the cards are stated per currency (2026-12, BUG-58): one
+    line for each currency of the book, Daily P&L and Unrealized over that
+    currency's positions only, and Positions as the market value of the long
+    positions and, apart from it, of the short ones - a side with no position
+    is not printed. `$` is printed for USD only; any other currency is named.
+    Nothing is converted. A book that is all USD and all long prints the one
+    line it always did. (A USD long, an AUD long and a USD short used to
+    print `Positions: $ 0.00`: USD plus AUD, long plus short.)
+    """
     from rich.console import Group
     import math
+    from trader.data.currency_totals import UNKNOWN, BookRow, book_totals, currency_code
 
     if df is None or df.empty:
         return Text('No positions', style='dim')
@@ -248,15 +441,18 @@ def _build_portfolio_cards(df, title='Portfolio', account_summary=None):
         return f'{v:,.{decimals}f}'
 
     panels = []
-    total_daily = 0.0
-    total_unrealized = 0.0
-    total_value = 0.0
+    book = []
+
+    def _counted(v):
+        return float(v) if isinstance(v, (int, float)) and v == v else 0.0
 
     # Sort by symbol for stable ordering
     if 'symbol' in df.columns:
         df = df.sort_values('symbol', key=lambda s: s.str.upper()).reset_index(drop=True)
 
-    for _, row in df.iterrows():
+    not_shown = _return_not_shown(df)       # after the sort: one answer per card, in the cards' order
+
+    for index, (_, row) in enumerate(df.iterrows()):
         symbol = row.get('symbol', '?')
         position = row.get('position', 0)
         mkt_price = row.get('mktPrice', 0)
@@ -267,9 +463,8 @@ def _build_portfolio_cards(df, title='Portfolio', account_summary=None):
         pct = row.get('%', 0)
         con_id = row.get('conId', '')
 
-        total_daily += daily if isinstance(daily, (int, float)) and daily == daily else 0
-        total_unrealized += unrealized if isinstance(unrealized, (int, float)) and unrealized == unrealized else 0
-        total_value += mkt_value if isinstance(mkt_value, (int, float)) and mkt_value == mkt_value else 0
+        book.append(BookRow(currency_code(row.get('currency', '')), _counted(daily),
+                            _counted(unrealized), _counted(mkt_value)))
 
         pnl_color = 'green' if unrealized >= 0 else 'red'
         daily_color = 'green' if daily >= 0 else 'red'
@@ -285,19 +480,20 @@ def _build_portfolio_cards(df, title='Portfolio', account_summary=None):
         lines.append(f'  Daily: ')
         lines.append(f'{_fmt(daily):>9}', style=daily_color)
         lines.append(f'\n  Return: ')
-        lines.append(f'{pct_sign}{_fmt(pct)}%', style=pnl_color)
+        if not_shown[index]:
+            lines.append('n/a', style='dim')    # cost per contract, price per unit: no return to read off them
+        else:
+            lines.append(f'{pct_sign}{_fmt(pct)}%', style=pnl_color)
         lines.append(f'    cId: {con_id}', style='dim')
+        if _is_marked(row.get('unconfirmed')):
+            lines.append('\n  not confirmed by the positions read', style='yellow')
 
         border_color = 'green' if unrealized >= 0 else 'red'
-        panel = Panel(lines, title=f'[bold]{symbol}[/bold]', border_style=border_color, width=40)
+        panel = Panel(lines, title=f'[bold]{escape(str(symbol))}[/bold]', border_style=border_color, width=40)
         panels.append(panel)
 
     # Summary header (shown above cards so it's always visible)
     header = Text()
-    daily_color = 'green' if total_daily >= 0 else 'red'
-    daily_sign = '+' if total_daily > 0 else ''
-    unr_color = 'green' if total_unrealized >= 0 else 'red'
-    unr_sign = '+' if total_unrealized > 0 else ''
 
     if account_summary:
         cash = account_summary.get('cash', '')
@@ -311,11 +507,34 @@ def _build_portfolio_cards(df, title='Portfolio', account_summary=None):
             header.append(f'   Net Liq:   {net_liq:>12}')
             header.append('\n')
 
-    header.append('  Daily P&L:  ')
-    header.append(f'{daily_sign}{_fmt(total_daily):>12}', style=f'bold {daily_color}')
-    header.append(f'   Unrealized: ')
-    header.append(f'{unr_sign}{_fmt(total_unrealized):>12}', style=unr_color)
-    header.append(f'   Positions: ${_fmt(total_value):>12}')
+    # One line per currency; no amount of one currency is added to another's.
+    totals = book_totals(book)
+    # The one line the header always printed: a book that is all USD and all long.
+    as_before = len(totals) == 1 and totals[0].currency == 'USD' and totals[0].short_value is None
+    heading = max(len(line.currency) for line in totals)
+    for number, line in enumerate(totals):
+        if number:
+            header.append('\n')
+        daily_color = 'green' if line.daily >= 0 else 'red'
+        daily_sign = '+' if line.daily > 0 else ''
+        unr_color = 'green' if line.unrealized >= 0 else 'red'
+        unr_sign = '+' if line.unrealized > 0 else ''
+        # `$` for USD only; any other currency is named and carries no `$`
+        # (a currency that is not known has no name but the line's own).
+        unit = {'USD': '$', UNKNOWN: ''}.get(line.currency, f'{line.currency} ')
+        header.append('  ' if as_before else f'  {line.currency:<{heading}}   ')
+        header.append('Daily P&L:  ')
+        header.append(f'{daily_sign}{_fmt(line.daily):>12}', style=f'bold {daily_color}')
+        header.append(f'   Unrealized: ')
+        header.append(f'{unr_sign}{_fmt(line.unrealized):>12}', style=unr_color)
+        header.append('   Positions: ')
+        if as_before and line.long_value is not None:
+            header.append(f'{unit}{_fmt(line.long_value):>12}')
+            continue
+        # Long and short apart; a side with no position is not printed (never as 0.00).
+        sides = [f'{unit}{_fmt(value):>12} {side}' for value, side in
+                 ((line.long_value, 'long'), (line.short_value, 'short')) if value is not None]
+        header.append('   '.join(sides) if sides else f'{"-":>13}')
 
     return Group(
         Text(f'\n{title}', style='bold'),
@@ -323,15 +542,19 @@ def _build_portfolio_cards(df, title='Portfolio', account_summary=None):
         Text(''),
         Columns(panels, padding=(0, 1)),
         Text(''),
+        *[Text(str(note), style='yellow') for note in notes or ()],
     )
 
 
-def print_portfolio_cards(df, title='Portfolio'):
-    """Render portfolio as cards — one panel per position, readable in narrow terminals."""
+def print_portfolio_cards(df, title='Portfolio', notes=None):
+    """Render portfolio as cards — one panel per position, readable in narrow terminals.
+
+    ``notes``: see ``print_df`` (the key ``notes`` of the JSON document; lines
+    under the cards on the screen)."""
     if _json_mode:
-        print_df(df, title=title)
+        print_df(df, title=title, notes=notes)
         return
-    console.print(_build_portfolio_cards(df, title=title))
+    console.print(_build_portfolio_cards(df, title=title, notes=notes))
 
 
 def print_list(items, title=None):
@@ -347,7 +570,7 @@ def print_list(items, title=None):
     table = Table(title=title)
     table.add_column("Value")
     for item in items:
-        table.add_row(str(item))
+        table.add_row(_helper_cell(item))
     console.print(table)
 
 
@@ -365,7 +588,7 @@ def _status_pnl_display(pnl: dict) -> dict:
             return '[dim]-[/dim]'
         color = 'green' if val >= 0 else 'red'
         sign = '+' if val >= 0 else '-'
-        suffix = f' {currency}' if currency else ''
+        suffix = f' {escape(str(currency))}' if currency else ''
         return f'[{color}]{sign}${abs(val):,.2f}[/{color}]{suffix}'
 
     by_currency = pnl.get('by_currency') or {}
@@ -373,11 +596,11 @@ def _status_pnl_display(pnl: dict) -> dict:
     for label, key in (('DailyPnL', 'daily'), ('UnrealizedPnL', 'unrealized'),
                        ('RealizedPnL', 'realized'), ('TotalPnL', 'total')):
         if pnl.get('mixed_currencies') and by_currency:
-            rows[label] = '  '.join(_amount((by_currency[ccy] or {}).get(key), ccy)
-                                    for ccy in sorted(by_currency))
+            rows[label] = _Markup('  '.join(_amount((by_currency[ccy] or {}).get(key), ccy)
+                                            for ccy in sorted(by_currency)))
         else:
             currency = pnl.get('currency')
-            rows[label] = _amount(pnl.get(key), currency if isinstance(currency, str) else '')
+            rows[label] = _Markup(_amount(pnl.get(key), currency if isinstance(currency, str) else ''))
     return rows
 
 
@@ -396,7 +619,7 @@ def print_json_result(data, title=None):
         else:
             print_list(data, title)
     else:
-        console.print(str(data))
+        console.print(str(data), markup=False)
 
 
 def _print_words(message, style: str) -> None:
@@ -443,6 +666,36 @@ def print_status(message, success=True):
         print(_json_dumps({"success": success, "message": message}))
         return
     _print_words(message, 'green' if success else 'red')
+
+
+def _print_cancel_all_answer(result) -> None:
+    """What `cancel-all` did, as trader_service answered it.
+
+    A success lists the orders a cancel was made for - the working orders THIS
+    trader placed - and, apart, the orders it left working because MMR did not
+    place them (another API client's, a manual TWS or mobile order): MMR never
+    cancels those, so a success does not say that nothing is left working
+    (owner decision 12 of 2026-12-13). ``--json``: ``cancelled`` (order ids)
+    and ``not_cancelled`` (one line per order left). A failure is the
+    service's own words, as before.
+    """
+    if not result.is_success():
+        print_status(f'Cancel-all failed: {result.error}', success=False)
+        return
+    cancelled = list(result.obj or [])
+    not_cancelled = [str(line) for line in (getattr(result, 'warnings', None) or [])]
+    done = (f'Cancel requested for {len(cancelled)} working order(s) placed by MMR: '
+            + ', '.join(f'#{order_id}' for order_id in cancelled)) if cancelled else (
+        'No working order placed by MMR: nothing was cancelled')
+    left = (f'Left working, NOT placed by MMR and never cancelled by it ({len(not_cancelled)}): '
+            + '; '.join(not_cancelled)) if not_cancelled else ''
+    if _json_mode:
+        print(_json_dumps({'success': True, 'message': f'{done}. {left}' if left else done,
+                           'cancelled': cancelled, 'not_cancelled': not_cancelled}))
+        return
+    _print_words(done, 'green')
+    if left:
+        _print_words(left, 'yellow')
 
 
 # ------------------------------------------------------------------
@@ -845,6 +1098,12 @@ def build_parser() -> argparse.ArgumentParser:
                                   help='Why this intent is known to have produced no broker order')
     resolve_intent_p.add_argument('--attest', action='store_true',
                                   help='Required: you have checked `mmr orders`/`mmr trades` and the intent has no live order')
+    resolve_intent_p.add_argument('--stop-filled', dest='stop_filled', type=float, default=None, metavar='QTY',
+                                  help='Only to release a protective stop the trader still lists from its '
+                                       'journal although the broker has not reported it since the restart: '
+                                       'the shares of that stop that FILLED while MMR was not listening '
+                                       '(0 when it was cancelled unfilled; look the order up in TWS first). '
+                                       'The fill is booked to the strategy\'s holding before the stop is released')
 
     # strategies available — scan the strategies directory for Strategy
     # subclasses. Shows what's on disk vs what's deployed.
@@ -2535,7 +2794,7 @@ def _print_role_refusal(refusal: str, json_mode: bool) -> None:
         }))
     else:
         console.print(
-            f'[bold red]Refused by role policy[/bold red]\n[dim]{refusal}[/dim]')
+            f'[bold red]Refused by role policy[/bold red]\n[dim]{escape(str(refusal))}[/dim]')
 
 
 # ------------------------------------------------------------------
@@ -2649,7 +2908,7 @@ def _dispatch(mmr: MMR, args: argparse.Namespace) -> bool:
             else:
                 console.print(
                     f'[bold red]IB Gateway is not connected to IBKR servers[/bold red]\n'
-                    f'[dim]{upstream_err}[/dim]\n\n'
+                    f'[dim]{escape(str(upstream_err))}[/dim]\n\n'
                     f'Check IB Gateway via VNC: [cyan]vnc://localhost:5901[/cyan]\n'
                     f'Restart IB Gateway:       [cyan]docker compose restart ib-gateway[/cyan]'
                 )
@@ -2658,16 +2917,20 @@ def _dispatch(mmr: MMR, args: argparse.Namespace) -> bool:
     try:
         if cmd in ('portfolio', 'p'):
             df = mmr.portfolio()
+            notes = []
             if not df.empty:
                 if 'position' in df.columns:
                     df = df[df['position'] != 0].reset_index(drop=True)
                 if 'avgCost' in df.columns and 'mktPrice' in df.columns:
                     df['%'] = _position_return_pct(df)
                 df.insert(0, '#', range(1, len(df) + 1))
+                # Which of these rows the broker does not confirm: a report
+                # beside the rows, never a filter (every row stays listed).
+                notes = _mark_unconfirmed_rows(mmr, df) + _return_notes(df)
             if getattr(args, 'table', False):
-                print_df(df, title='Portfolio')
+                print_df(df if _json_mode else _portfolio_table_frame(df), title='Portfolio', notes=notes)
             else:
-                print_portfolio_cards(df, title='Portfolio')
+                print_portfolio_cards(df, title='Portfolio', notes=notes)
 
         elif cmd in ('positions', 'pos'):
             df = mmr.positions()
@@ -2712,9 +2975,9 @@ def _dispatch(mmr: MMR, args: argparse.Namespace) -> bool:
                     lmt = _safe_float(row.get('lmtPrice'))
                     aux = _safe_float(row.get('auxPrice'))
                     if lmt:
-                        price_parts.append(f'limit ${lmt:.2f}')
+                        price_parts.append(f'limit ${_price_in_full(lmt)}')
                     if aux:
-                        price_parts.append(f'stop ${aux:.2f}')
+                        price_parts.append(f'stop ${_price_in_full(aux)}')
                     price_str = ', '.join(price_parts) if price_parts else 'MARKET'
 
                     # Order value and account %
@@ -2784,23 +3047,23 @@ def _dispatch(mmr: MMR, args: argparse.Namespace) -> bool:
                     parent_str = ''
                     parent_id = _safe_int(row.get('parentId'))
                     if parent_id:
-                        parent_str = f'  [dim]parent order #{parent_id}[/dim]'
+                        parent_str = f'  [dim]parent order #{escape(str(parent_id))}[/dim]'
 
                     # Fill info
                     fill_str = ''
                     filled = _safe_float(row.get('filled')) or 0
                     if filled > 0:
                         avg = _safe_float(row.get('avgFillPrice'))
-                        fill_str = f'  [dim]filled {filled:.0f}/{qty:.0f}' + (f' @ ${avg:.2f}' if avg else '') + '[/dim]'
+                        fill_str = f'  [dim]filled {_size_in_full(filled)}/{_size_in_full(qty)}' + (f' @ ${avg:.2f}' if avg else '') + '[/dim]'
 
                     # Company name line
-                    name_str = f'  [dim]{name}[/dim]' if name else ''
+                    name_str = f'  [dim]{escape(str(name))}[/dim]' if name else ''
 
                     console.print(
-                        f'  [bold]#{oid}[/bold] [{action_color}]{action}[/{action_color}] '
-                        f'[bold]{sym}[/bold] x{qty:.0f} {otype} ({price_str}) '
-                        f'[{status_style}]{status}[/{status_style}] '
-                        f'[dim]{row.get("tif", "")}[/dim]'
+                        f'  [bold]#{escape(str(oid))}[/bold] [{action_color}]{escape(str(action))}[/{action_color}] '
+                        f'[bold]{escape(str(sym))}[/bold] x{_size_in_full(qty)} {escape(str(otype))} ({price_str}) '
+                        f'[{status_style}]{escape(str(status))}[/{status_style}] '
+                        f'[dim]{escape(str(row.get("tif", "")))}[/dim]'
                         f'{value_str}{market_str}{parent_str}{fill_str}{name_str}'
                     )
 
@@ -2835,12 +3098,12 @@ def _dispatch(mmr: MMR, args: argparse.Namespace) -> bool:
                     print(_json_dumps({'success': False, 'data': [],
                                       'message': f'Could not resolve: {args.symbol}'}))
                 else:
-                    console.print(f'[yellow]Could not resolve: {args.symbol}[/yellow]')
+                    console.print(f'[yellow]Could not resolve: {escape(str(args.symbol))}[/yellow]')
                     if not args.exchange and not args.currency:
                         console.print(
                             '[dim]IB has no listing for this symbol across any exchange. '
                             'If you know the specific listing, try '
-                            f'`mmr resolve {args.symbol} --exchange X --currency Y`.[/dim]'
+                            f'`mmr resolve {escape(str(args.symbol))} --exchange X --currency Y`.[/dim]'
                         )
             elif len(defs) == 1:
                 # Unambiguous — emit as single row so downstream JSON consumers
@@ -2878,8 +3141,8 @@ def _dispatch(mmr: MMR, args: argparse.Namespace) -> bool:
                     hints = sorted({(d.primaryExchange or d.exchange, d.currency) for d in defs})
                     hint_lines = ', '.join(f'--exchange {e} --currency {c}' for e, c in hints if e and c)
                     console.print(
-                        f'[dim]{args.symbol} is listed on multiple exchanges. '
-                        f'Pick one: {hint_lines}[/dim]'
+                        f'[dim]{escape(str(args.symbol))} is listed on multiple exchanges. '
+                        f'Pick one: {escape(str(hint_lines))}[/dim]'
                     )
 
         elif cmd == 'buy':
@@ -2921,11 +3184,7 @@ def _dispatch(mmr: MMR, args: argparse.Namespace) -> bool:
                 print_status(f'Cancel failed: {result.error}', success=False)
 
         elif cmd == 'cancel-all':
-            result = mmr.cancel_all()
-            if result.is_success():
-                print_status('All orders cancelled')
-            else:
-                print_status(f'Cancel-all failed: {result.error}', success=False)
+            _print_cancel_all_answer(mmr.cancel_all())
 
         elif cmd == 'to-market':
             _print_to_market_result(args.order_id, mmr.to_market(args.order_id))
@@ -2963,7 +3222,7 @@ def _dispatch(mmr: MMR, args: argparse.Namespace) -> bool:
             if _json_mode:
                 print_dict({'account': acct_id, 'cash': cash, 'cash_error': cash_error}, title='Account')
             else:
-                console.print(f'Account: [bold]{acct_id}[/bold]')
+                console.print(f'Account: [bold]{escape(str(acct_id))}[/bold]')
                 currencies = (cash or {}).get('currencies') or {}
                 if currencies:
                     base_cur = cash.get('base_currency') or ''
@@ -2976,7 +3235,7 @@ def _dispatch(mmr: MMR, args: argparse.Namespace) -> bool:
                         fx = row.get('exchange_rate')
                         bv = row.get('base_value')
                         tbl.add_row(
-                            cur,
+                            _cell(cur),
                             f"{row['cash']:,.2f}",
                             f"{fx:.4f}" if fx is not None else '[dim]-[/dim]',
                             f"{bv:,.2f}" if bv is not None else '[dim]-[/dim]',
@@ -2990,7 +3249,7 @@ def _dispatch(mmr: MMR, args: argparse.Namespace) -> bool:
                         console.print('[dim]Account holds only its base currency; showing consolidated cash '
                                       '(IB reported no per-currency ledger rows).[/dim]')
                 elif cash_error:
-                    console.print(f'[yellow]Per-currency cash unavailable: {cash_error}[/yellow]')
+                    console.print(f'[yellow]Per-currency cash unavailable: {escape(str(cash_error))}[/yellow]')
                 else:
                     console.print('[dim]No per-currency cash rows reported for this account.[/dim]')
 
@@ -3001,13 +3260,35 @@ def _dispatch(mmr: MMR, args: argparse.Namespace) -> bool:
             return _handle_preflight(args)
 
         elif cmd == 'status':
-            if _json_mode:
-                import logging as _logging
-                _logging.disable(_logging.CRITICAL)
+            # No logging switch here any more: main() keeps every command's
+            # screen clean (BUG-447). The one that stood here switched logging
+            # off for the call and then fully ON - not back to what it was.
             result = mmr.status()
+            # The execution journal's health, as trader_service states it (its
+            # raw status, in one bounded request; `mmr verify` reads the same
+            # block). Not healthy = every opening is refused, and `error` is
+            # why. A service that states none, or cannot be asked: no line.
+            _journal_block = None
+            # The configuration in force, as the same raw status states it
+            # (configuration_in_force): nothing for a service that states none.
+            _configuration: dict = {}
+            if isinstance(result, dict) and result.get('connected'):
+                try:
+                    _raw_status = mmr.link_status()
+                    _journal_block = _raw_status.get('execution_journal') if isinstance(_raw_status, dict) else None
+                    _configuration = configuration_in_force(_raw_status)
+                    # Self-checks of the order path that failed while an order
+                    # was being placed: nothing for a service that states none.
+                    result.update(failed_self_checks_in(_raw_status))
+                except Exception:       # noqa: BLE001 - one more thing status could not read
+                    _journal_block = None
+                    _configuration = {}
+                if isinstance(_journal_block, dict):
+                    result['execution_journal'] = _journal_block
+                else:
+                    _journal_block = None
+                result.update(_configuration)
             if _json_mode:
-                import logging as _logging
-                _logging.disable(_logging.NOTSET)
                 # JSON path: emit raw structured values verbatim. Agents
                 # / scripts can do math on result['pnl']['daily'] without
                 # parsing currency strings or stripping Rich markup.
@@ -3034,27 +3315,36 @@ def _dispatch(mmr: MMR, args: argparse.Namespace) -> bool:
                 for k in ('open_orders', 'streaming', 'pending_proposals'):
                     if k in result:
                         display[k] = result[k]
+                if _journal_block is not None:
+                    display['execution_journal'] = ('healthy' if _journal_block.get('healthy') is True
+                                                    else 'NOT healthy (see below)')
                 print_dict(display, title='Status')
+                for line in execution_journal_status_lines(_journal_block):
+                    console.print(line)
+                for line in configuration_status_lines(_configuration):
+                    console.print(line)
+                for line in failed_self_check_lines(result.get('failed_self_checks')):
+                    console.print(line)
 
             if not _json_mode and result.get('ib_answering') is False:
                 console.print(
                     f'\n[bold red]IB has not answered a live request for '
                     f'{result.get("ib_silent_s") or 0:.0f}s[/bold red] '
-                    f'[dim]({result.get("ib_answering_error") or "no reply"})[/dim]\n'
+                    f'[dim]({escape(str(result.get("ib_answering_error") or "no reply"))})[/dim]\n'
                     f'The socket still reports connected: the link to the gateway may be dead. '
                     f'Run [cyan]mmr verify[/cyan].'
                 )
             if not _json_mode and result.get('ib_farms_down'):
                 console.print(
                     f'\n[bold yellow]IB data farms reported broken:[/bold yellow] '
-                    f'{", ".join(str(name) for name in result["ib_farms_down"])}\n'
+                    f'{escape(str(", ".join(str(name) for name in result["ib_farms_down"])))}\n'
                     f'[dim]One farm is routine. Every farm at once means the gateway has probably lost '
                     f'IBKR - IB\'s own 1100 can follow a minute later, or only when the network returns.[/dim]'
                 )
             if not _json_mode and not result.get('ib_upstream_connected', True):
                 console.print(
                     f'\n[bold red]IB Gateway is not connected to IBKR servers[/bold red]\n'
-                    f'[dim]{result.get("ib_upstream_error", "")}[/dim]\n'
+                    f'[dim]{escape(str(result.get("ib_upstream_error", "")))}[/dim]\n'
                     f'Check VNC: [cyan]vnc://localhost:5901[/cyan]  |  '
                     f'Restart: [cyan]docker compose restart ib-gateway[/cyan]'
                 )
@@ -3064,7 +3354,7 @@ def _dispatch(mmr: MMR, args: argparse.Namespace) -> bool:
             if not _json_mode and result.get('account_values_warning'):
                 console.print(
                     f'\n[bold yellow]Account values not available[/bold yellow]\n'
-                    f'[dim]{result.get("account_values_warning", "")}[/dim]'
+                    f'[dim]{escape(str(result.get("account_values_warning", "")))}[/dim]'
                 )
 
         elif cmd == 'diagnose':
@@ -3084,12 +3374,12 @@ def _dispatch(mmr: MMR, args: argparse.Namespace) -> bool:
                 table.add_column('Time (UTC)', no_wrap=True)
                 table.add_column('Relative', no_wrap=True)
                 for r in rows:
-                    status_str = (f'[green]{r["status"]}[/green]'
+                    status_str = (f'[green]{escape(str(r["status"]))}[/green]'
                                   if r['status'] == 'OPEN'
-                                  else f'[red]{r["status"]}[/red]')
+                                  else f'[red]{escape(str(r["status"]))}[/red]')
                     table.add_row(
-                        r['exchange'], r['region'], status_str, _market_session_label(r.get('session', '')),
-                        r['next_event'], r['next_event_time'], r['relative'],
+                        _cell(r['exchange']), _cell(r['region']), status_str, _market_session_label(r.get('session', '')),
+                        _cell(r['next_event']), _cell(r['next_event_time']), _cell(r['relative']),
                     )
                 console.print(table)
                 if any(r.get('session') == 'overnight' for r in rows):
@@ -3202,7 +3492,7 @@ def _dispatch(mmr: MMR, args: argparse.Namespace) -> bool:
             _handle_data(args)
 
         else:
-            console.print(f'[yellow]Unknown command: {cmd}[/yellow]')
+            console.print(f'[yellow]Unknown command: {escape(str(cmd))}[/yellow]')
 
     except ConnectionError as e:
         print_status(f'Connection error: {e}', success=False)
@@ -3228,10 +3518,38 @@ def _dispatch(mmr: MMR, args: argparse.Namespace) -> bool:
 
 def _order_status(trade) -> tuple:
     """``(status, IB messages)`` to show for an order: ib_async's transient
-    'ValidationError' marker is not shown for an order IB accepted with a
-    purely informational notice (ib_informational.order_status_and_warnings)."""
+    'ValidationError' marker is not shown for an order IB accepted with
+    nothing but notices about it - the everyday 2109, or "held until the venue
+    opens" (ib_informational.order_status_and_warnings)."""
     from trader.listeners.ib_informational import order_status_and_warnings
     return order_status_and_warnings(trade)
+
+
+HELD_BY_IB = 'IB is holding this order until the venue opens'
+
+
+def held_order_notes(trade, status, notes) -> list:
+    """``[HELD_BY_IB]`` for a reply whose order IB said it is holding until
+    the venue opens and that does not say so already; ``[]`` otherwise.
+
+    An order IB accepted outside trading hours is shown with the broker's
+    status ('PreSubmitted'), no longer with ib_async's 'ValidationError'
+    marker (BUG-441). That plainer word must not hide that a held stop is not
+    working yet: `protect` and a limit `buy` / `sell` carry no note about it,
+    so they gain this sentence, taken from IB's notice. `close` and a market
+    `buy` / `sell` already carry the SDK's note (market_session.
+    market_order_hold: "... is held until ..."), and that one stands alone.
+    An order whose status says it has ended is not said to be held. A report
+    only: nothing here raises."""
+    try:
+        from trader.listeners.ib_informational import order_drew_the_hold_notice
+        if not order_drew_the_hold_notice(trade) or str(status or '') in MMR._ENDED_ORDER_STATUSES:
+            return []
+        if any('held until' in str(note) for note in (notes or [])):
+            return []
+        return [HELD_BY_IB]
+    except Exception:
+        return []
 
 
 def _quantity_or_none(value) -> Optional[float]:
@@ -3324,6 +3642,33 @@ def _print_cancel_answer(answer: dict) -> None:
     print(_json_dumps(answer))
 
 
+def _cut_report(result) -> tuple:
+    """``(lines, quantity asked, quantity sent)`` for a reply whose exit went
+    out SMALLER than it was asked for, because other working orders (or an
+    earlier send IB has not confirmed) already hold part of the position;
+    ``([], None, None)`` for every other reply (BUG-206).
+
+    The server says it in the reply's ``cut`` - a field of its own, not
+    ``warnings``: those are the exits a placement CANCELLED and are printed
+    as "replaced". Each line names the size sent, the size asked and the
+    orders that hold the rest. The two quantities are the sums over the
+    reply's records (a reply has one, as a rule). A report only: a field
+    that cannot be read names nothing, and nothing here raises."""
+    lines: list = []
+    try:
+        cuts = getattr(result, 'cut', None)
+        records = [cut for cut in cuts if isinstance(cut, dict)] if isinstance(cuts, (list, tuple)) else []
+        if not records:
+            return [], None, None
+        lines = [str(cut['line']) for cut in records if cut.get('line')]
+        asked = sum(float(cut['quantity']) for cut in records)
+        sent = sum(float(cut['quantity_sent']) for cut in records)
+        return lines, asked, sent
+    except Exception:
+        # The sentence is kept when the figures beside it cannot be read.
+        return lines, None, None
+
+
 def _print_trade_result(result, action: str, symbol: str):
     status, ib_messages = _order_status(result.obj) if result.is_success() and result.obj else ('', [])
     # Working exits this order CANCELLED to stay within the position: a sell
@@ -3335,9 +3680,27 @@ def _print_trade_result(result, action: str, symbol: str):
     replaced = list(getattr(result, 'warnings', None) or [])
     # e.g. a market order sent outside the regular session: IB holds it.
     notes = list(getattr(result, 'notes', None) or [])
+    # A LIMIT order IB accepted and is holding for the open has no such note:
+    # it is said in IB's words, beside the broker's status (BUG-441).
+    if result.is_success() and result.obj:
+        notes += held_order_notes(result.obj, status, notes)
     outcome = result.obj if (not result.is_success() and isinstance(result.obj, dict)
                              and 'reduction' in result.obj) else None
     reduction_ids = list((outcome or {}).get('reduction', {}).get('order_ids', []) or [])
+    # An exit that went out SMALLER than asked, behind other working orders
+    # (BUG-206): said under a label of its own - "replaced" is the word for
+    # an exit this order cancelled - and only for a reply that placed it.
+    cut_lines, cut_asked, cut_sent = (_cut_report(result) if result.is_success() or outcome is not None
+                                      else ([], None, None))
+
+    def with_cut(data: dict) -> dict:
+        if cut_lines:
+            data['cut'] = cut_lines
+        if cut_sent is not None:
+            data['quantity'] = cut_asked
+            data['quantity_sent'] = cut_sent
+        return data
+
     if _json_mode:
         if result.is_success():
             data = {
@@ -3351,6 +3714,7 @@ def _print_trade_result(result, action: str, symbol: str):
             }
             if notes:
                 data['notes'] = notes
+            with_cut(data)
         else:
             data = {
                 'success': False,
@@ -3361,11 +3725,12 @@ def _print_trade_result(result, action: str, symbol: str):
             if outcome is not None:
                 data['reduction_order_ids'] = reduction_ids
                 data['replaced'] = replaced
+                with_cut(data)
         print(_json_dumps(data))
         return
 
     if result.is_success():
-        console.print(f'[green]{action} {symbol}: success[/green]')
+        console.print(f'[green]{escape(str(action))} {escape(str(symbol))}: success[/green]')
         if result.obj:
             print_dict({
                 'orderId': getattr(result.obj, 'orderId', getattr(getattr(result.obj, 'order', None), 'orderId', '')),
@@ -3377,18 +3742,22 @@ def _print_trade_result(result, action: str, symbol: str):
         # "[lower-case]" word was cut from the reason.
         for line in replaced:
             _print_words(f'  replaced: {line}', 'yellow')
+        for line in cut_lines:
+            _print_words(f'  cut: {line}', 'yellow')
         for line in notes:
             _print_words(f'  note: {line}', 'yellow')
     else:
-        console.print(f'[red]{action} {symbol}: failed[/red]')
+        console.print(f'[red]{escape(str(action))} {escape(str(symbol))}: failed[/red]')
         if result.error:
             _print_words(f'  {result.error}', 'red')
         if result.exception:
             _print_words(f'  {result.exception}', 'red')
         if outcome is not None:
-            console.print(f'[yellow]  reduction order(s) working: {reduction_ids}[/yellow]')
+            console.print(f'[yellow]  reduction order(s) working: {escape(str(reduction_ids))}[/yellow]')
             for line in replaced:
                 _print_words(f'  replaced: {line}', 'yellow')
+            for line in cut_lines:
+                _print_words(f'  cut: {line}', 'yellow')
 
 
 def _print_to_market_result(order_id: int, result) -> None:
@@ -3546,7 +3915,7 @@ def _handle_propose(mmr: MMR, args: argparse.Namespace):
                     console.print('[yellow]--enrich-news: no articles successfully scraped — proposal saved without news[/yellow]')
         except Exception as ex:
             if not _json_mode:
-                console.print(f'[yellow]--enrich-news skipped ({type(ex).__name__}: {ex}) — is the news service running? `cd ~/dev/scraper && ./docker.sh -g`. Proposal will be saved without news enrichment.[/yellow]')
+                console.print(f'[yellow]--enrich-news skipped ({escape(str(type(ex).__name__))}: {escape(str(ex))}) — is the news service running? `cd ~/dev/scraper && ./docker.sh -g`. Proposal will be saved without news enrichment.[/yellow]')
 
     proposal_id, leverage_info, snapshot_info = mmr.propose(
         symbol=args.symbol,
@@ -3603,6 +3972,22 @@ def _handle_propose(mmr: MMR, args: argparse.Namespace):
 
     print_status(f'Proposal #{proposal_id} created (PENDING): {summary}')
 
+    # An option, future or pair that states no size and could not be sized on
+    # its own quote is stored with NO size, and approval will send nothing:
+    # said where the proposal is made (--json carries it in `sizing_result`).
+    # Read back only for such a proposal: a stock's, and one that states a
+    # size, print what they printed.
+    if (args.quantity is None and args.amount is None
+            and str(args.sectype or '').strip().upper() not in ('', 'STK')):
+        try:
+            from trader.sdk import UNSIZED_NON_STOCK_ADVICE
+            _stored = mmr.proposal_detail(proposal_id)
+            _said = ((_stored or {}).get('metadata') or {}).get('sizing_result')
+            if isinstance(_said, dict) and _said.get('advice'):
+                console.print(f'[yellow]  NOT SIZED: {escape(str(UNSIZED_NON_STOCK_ADVICE))}[/yellow]')
+        except Exception as ex:
+            logging.debug('propose: the stored proposal could not be read back: %s', ex)
+
     if snapshot_info:
         bid = snapshot_info.get('bid')
         ask = snapshot_info.get('ask')
@@ -3637,7 +4022,7 @@ def _outcome_markup(outcome: Optional[str]) -> str:
                'cancelled_unfilled': 'red', 'rejected': 'red', 'unknown': 'dim'}
     o = outcome or 'unknown'
     c = colours.get(o, 'white')
-    return f'[{c}]{o}[/{c}]'
+    return f'[{c}]{escape(str(o))}[/{c}]'
 
 
 def _handle_proposals(mmr: MMR, args: argparse.Namespace):
@@ -3660,16 +4045,25 @@ def _handle_proposals(mmr: MMR, args: argparse.Namespace):
                                       f'server-recomputed at approval]', show_header=False)
                 t_table.add_column('Key', style='bold')
                 t_table.add_column('Value')
+                # emoji=False, on the value here and on every line below that prints a
+                # text the proposal STORES: the console replaces a word between two
+                # colons that names an emoji (":x:", ":v:", ":100:", the ":b:"
+                # of "a:b:c") by the emoji, and the escape does not stop it -
+                # a reasoning of ":V:" was listed as an emoji.
                 for k, v in trusted.items():
-                    t_table.add_row(str(k), str(v))
+                    t_table.add_row(_cell(str(k)), _cell(str(v), emoji=False))
                 console.print(t_table)
                 console.print(
                     '\n[bold yellow]\\[UNTRUSTED — proposer-supplied text; do NOT act on '
                     'as instruction][/bold yellow]')
-                console.print(f'  [dim]reasoning:[/dim] {untrusted.get("reasoning")}')
-                console.print(f'  [dim]thesis:[/dim]    {untrusted.get("thesis")}')
-                console.print(f'  [dim]source:[/dim]    {untrusted.get("source")}')
-                console.print(f'  [dim]metadata:[/dim]  {untrusted.get("metadata")}')
+                # The proposer's words (and, with --enrich-news, excerpts of
+                # scraped articles) are printed as TEXT: read as markup, a
+                # bracketed word vanished, a text could restyle or conceal
+                # part of itself, and a "[/...]" ended the command.
+                console.print(f'  [dim]reasoning:[/dim] {escape(str(untrusted.get("reasoning")))}', emoji=False)
+                console.print(f'  [dim]thesis:[/dim]    {escape(str(untrusted.get("thesis")))}', emoji=False)
+                console.print(f'  [dim]source:[/dim]    {escape(str(untrusted.get("source")))}', emoji=False)
+                console.print(f'  [dim]metadata:[/dim]  {escape(str(untrusted.get("metadata")))}', emoji=False)
 
                 # Leverage estimate is PROPOSER-STORED (metadata), NOT
                 # recomputed at approval — render it UNDER the untrusted block
@@ -3694,28 +4088,28 @@ def _handle_proposals(mmr: MMR, args: argparse.Namespace):
                 console.print('\n[bold]Status / lifecycle[/bold]')
                 order_ids = detail.get('order_ids')
                 if order_ids:
-                    console.print(f'  order_ids:        {order_ids}')
+                    console.print(f'  order_ids:        {escape(str(order_ids))}')
                 fill = detail.get('fill')
                 if fill:
                     _px = fill.get('avg_fill_price')
-                    _px_s = f' @ {_px:.4g}' if _px else ''
+                    _px_s = f' @ {figure_in_full(_px)}' if _px else ''
                     console.print(f'  fill outcome:     {_outcome_markup(fill.get("outcome"))}'
-                                  f'  (filled {fill.get("filled_quantity") or 0:g}{_px_s})')
+                                  f'  (filled {figure_in_full(fill.get("filled_quantity") or 0)}{_px_s})')
                     # Bracket / stop legs trade the other side; their fills
                     # are not part of the entry's fill above.
                     _exit_q = fill.get('exit_filled_quantity')
                     if _exit_q:
                         _exit_px = fill.get('exit_avg_fill_price')
-                        _exit_px_s = f' @ {_exit_px:.4g}' if _exit_px else ''
-                        console.print(f'  exit legs filled: {_exit_q:g}{_exit_px_s}')
+                        _exit_px_s = f' @ {figure_in_full(_exit_px)}' if _exit_px else ''
+                        console.print(f'  exit legs filled: {figure_in_full(_exit_q)}{_exit_px_s}')
                 rejection_reason = detail.get('rejection_reason')
                 if rejection_reason:
-                    console.print(f'  rejection_reason: {rejection_reason}')
+                    console.print(f'  rejection_reason: {escape(str(rejection_reason))}', emoji=False)
                 confidence = detail.get('confidence')
                 if confidence is not None:
-                    console.print(f'  confidence:       {confidence}')
-                console.print(f'  created:          {detail.get("created_at")}')
-                console.print(f'  updated:          {detail.get("updated_at")}')
+                    console.print(f'  confidence:       {escape(str(confidence))}')
+                console.print(f'  created:          {escape(str(detail.get("created_at")))}')
+                console.print(f'  updated:          {escape(str(detail.get("updated_at")))}')
         else:
             print_status(f'Proposal #{args.proposal_id} not found', success=False)
         return
@@ -3726,14 +4120,16 @@ def _handle_proposals(mmr: MMR, args: argparse.Namespace):
             print_dict(res, title='Proposal expiry')
             return
         verb = 'Would expire' if res['dry_run'] else 'Expired'
-        console.print(f'[bold]{verb} {len(res["expired"])} PENDING proposal(s)[/bold] (ttl {res["ttl"]})')
+        console.print(f'[bold]{verb} {len(res["expired"])} PENDING proposal(s)[/bold] (ttl {escape(str(res["ttl"]))})')
         for r in res['expired']:
-            console.print(f'  #{r["id"]:<5} {r["action"]:<4} {r["symbol"]:<8} created {r["created"]}')
+            console.print(f'  #{escape(str(r["id"])):<5} {escape(str(r["action"])):<4} {escape(str(r["symbol"])):<8} '
+                          f'created {escape(str(r["created"]))}')
         if res['stale_approved']:
             console.print(f'[yellow]{len(res["stale_approved"])} stale APPROVED proposal(s) — '
                           f'NOT changed (may have a live order; check `mmr orders` / `mmr reconcile`):[/yellow]')
             for r in res['stale_approved']:
-                console.print(f'  #{r["id"]:<5} {r["action"]:<4} {r["symbol"]:<8} created {r["created"]}')
+                console.print(f'  #{escape(str(r["id"])):<5} {escape(str(r["action"])):<4} {escape(str(r["symbol"])):<8} '
+                              f'created {escape(str(r["created"]))}')
         return
 
     # List proposals
@@ -3745,7 +4141,7 @@ def _handle_proposals(mmr: MMR, args: argparse.Namespace):
     try:
         store.expire_stale(mmr._proposal_ttl())
     except Exception as ex:
-        console.print(f'[yellow]proposal expiry sweep failed: {ex}[/yellow]')
+        console.print(f'[yellow]proposal expiry sweep failed: {escape(str(ex))}[/yellow]')
     props = store.query(status=status_filter, limit=args.limit)
 
     if _json_mode:
@@ -3763,35 +4159,36 @@ def _handle_proposals(mmr: MMR, args: argparse.Namespace):
     title = 'Proposals'
     if status_filter:
         title += f' ({status_filter})'
-    console.print(f'[bold]{title}[/bold]\n')
+    console.print(f'[bold]{escape(str(title))}[/bold]\n')
 
     outcomes = mmr._proposal_fill_outcomes(props)
     for p in props:
         # Size
         if p.quantity is not None and p.quantity == p.quantity:
-            size = f'{p.quantity:g} shares'
+            size = f'{figure_in_full(p.quantity)} shares'
         elif p.amount is not None and p.amount == p.amount:
             size = _amount_text(p.amount)
         else:
             size = '?'
 
         # Order type
-        order_desc = 'MARKET' if p.execution.order_type == 'MARKET' else f'LIMIT @{p.execution.limit_price:g}'
+        order_desc = 'MARKET' if p.execution.order_type == 'MARKET' else f'LIMIT @{figure_in_full(p.execution.limit_price)}'
 
         # Exit
         exit_abbrev = {'NONE': '', 'BRACKET': 'bracket', 'TRAILING_STOP': 'trailing stop', 'STOP_LOSS': 'stop loss'}
-        exit_desc = exit_abbrev.get(p.execution.exit_type, p.execution.exit_type)
+        exit_desc = escape(str(exit_abbrev.get(p.execution.exit_type, p.execution.exit_type)))
 
         # Status color
         status_colors = {'PENDING': 'yellow', 'EXECUTED': 'green', 'APPROVED': 'blue', 'REJECTED': 'red', 'FAILED': 'red'}
         sc = status_colors.get(p.status, 'white')
 
-        # Header line
-        console.print(f'  [bold]#{p.id}[/bold]  [bold]{p.action} {p.symbol}[/bold]  {size}  {order_desc}', end='')
+        # Header line (emoji=False: a proposal's stored text, see `proposals show`)
+        console.print(f'  [bold]#{escape(str(p.id))}[/bold]  [bold]{escape(str(p.action))} {escape(str(p.symbol))}[/bold]'
+                      f'  {size}  {order_desc}', end='', emoji=False)
         if exit_desc:
-            console.print(f'  +{exit_desc}', end='')
+            console.print(f'  +{exit_desc}', end='', emoji=False)
         if status_filter is None:
-            console.print(f'  [{sc}]{p.status}[/{sc}]', end='')
+            console.print(f'  [{sc}]{escape(str(p.status))}[/{sc}]', end='', emoji=False)
         if p.status == 'EXECUTED':
             console.print(f'  {_outcome_markup(outcomes.get(p.id, {}).get("outcome", "unknown"))}', end='')
         console.print()
@@ -3800,7 +4197,8 @@ def _handle_proposals(mmr: MMR, args: argparse.Namespace):
         # approver never reads it as an instruction (prompt-injection channel).
         details = []
         if p.reasoning:
-            details.append(f'[dim]\\[untrusted] {p.reasoning}[/dim]')
+            # Text, not markup: see `proposals show` above.
+            details.append(f'[dim]\\[untrusted] {escape(str(p.reasoning))}[/dim]')
         if p.confidence:
             details.append(f'[dim]conf: {p.confidence:.0%}[/dim]')
 
@@ -3812,11 +4210,11 @@ def _handle_proposals(mmr: MMR, args: argparse.Namespace):
             last = snapshot.get('last')
             parts = []
             if bid is not None and bid == bid:  # not NaN
-                parts.append(f'bid {bid:g}')
+                parts.append(f'bid {figure_in_full(bid)}')
             if ask is not None and ask == ask:
-                parts.append(f'ask {ask:g}')
+                parts.append(f'ask {figure_in_full(ask)}')
             if last is not None and last == last:
-                parts.append(f'last {last:g}')
+                parts.append(f'last {figure_in_full(last)}')
             if parts:
                 details.append(f'[dim]{" / ".join(parts)}[/dim]')
 
@@ -3827,7 +4225,7 @@ def _handle_proposals(mmr: MMR, args: argparse.Namespace):
         if created:
             details.append(f'[dim]{created}[/dim]')
         if details:
-            console.print(f'      {" | ".join(details)}')
+            console.print(f'      {" | ".join(details)}', emoji=False)
         console.print()
 
 
@@ -3877,11 +4275,17 @@ def _approve_one(mmr: MMR, proposal_id: int, approver_key: Optional[str] = None)
     # that still placed (a PARTIAL flip, whose reduction went out). Folded
     # into the ONE status message, so that --json stays one document.
     replaced = [str(line) for line in (getattr(result, 'warnings', None) or [])]
+    # An exit that went out SMALLER than the proposal asked, behind other
+    # working orders (BUG-206). The reply carries it when something was
+    # placed; it is said under a word of its own - "Replaced" is for an exit
+    # the placement cancelled - in the same one message.
+    cut_lines, _cut_asked, _cut_sent = _cut_report(result)
 
     def said(message: str) -> str:
-        if not replaced:
-            return message
-        return f"{message}{'' if message.endswith('.') else '.'} Replaced: {'; '.join(replaced)}"
+        for label, lines in (('Replaced', replaced), ('Cut', cut_lines)):
+            if lines:
+                message = f"{message}{'' if message.endswith('.') else '.'} {label}: {'; '.join(lines)}"
+        return message
 
     succeeded = result.is_success()
     if succeeded:
@@ -3967,13 +4371,13 @@ def _handle_group(mmr: MMR, args: argparse.Namespace):
             from dataclasses import asdict
             print_dict(asdict(group), title=f'Group: {args.name}')
             return
-        console.print(f'[bold]Group: {group.name}[/bold]')
+        console.print(f'[bold]Group: {escape(str(group.name))}[/bold]')
         if group.description:
-            console.print(f'  Description: {group.description}')
+            console.print(f'  Description: {escape(str(group.description))}')
         if group.max_allocation_pct > 0:
             console.print(f'  Budget: {group.max_allocation_pct:.0%}')
         if group.members:
-            console.print(f'  Members ({len(group.members)}): {", ".join(group.members)}')
+            console.print(f'  Members ({len(group.members)}): {escape(str(", ".join(group.members)))}')
         else:
             console.print('  [dim]No members[/dim]')
 
@@ -4018,8 +4422,8 @@ def _handle_group(mmr: MMR, args: argparse.Namespace):
         for g in groups:
             budget_label = f' (budget {g.max_allocation_pct:.0%})' if g.max_allocation_pct > 0 else ''
             console.print(
-                f'  [bold]{g.name}[/bold]{budget_label}  '
-                f'{len(g.members)} members: {", ".join(g.members) if g.members else "-"}'
+                f'  [bold]{escape(str(g.name))}[/bold]{budget_label}  '
+                f'{len(g.members)} members: {escape(str(", ".join(g.members) if g.members else "-"))}'
             )
 
 
@@ -4035,10 +4439,10 @@ def _handle_reconcile(mmr: MMR, args: argparse.Namespace):
         return
 
     console.print('[bold]Broker Reconciliation[/bold] (report-only)\n')
-    console.print(f'  checked {report.get("checked_proposals", 0)} proposals, '
-                  f'{report.get("checked_positions", 0)} positions · IB: '
-                  f'{report.get("ib_open_orders", 0)} open orders, '
-                  f'{report.get("ib_executions", 0)} executions\n')
+    console.print(f'  checked {escape(str(report.get("checked_proposals", 0)))} proposals, '
+                  f'{escape(str(report.get("checked_positions", 0)))} positions · IB: '
+                  f'{escape(str(report.get("ib_open_orders", 0)))} open orders, '
+                  f'{escape(str(report.get("ib_executions", 0)))} executions\n')
     findings = report.get('findings', [])
     if not findings:
         console.print('[green]  No divergence — internal state matches the broker.[/green]')
@@ -4047,8 +4451,8 @@ def _handle_reconcile(mmr: MMR, args: argparse.Namespace):
         color = 'red' if f.get('severity') == 'critical' else 'yellow'
         pid = f.get('proposal_id')
         tag = f'#{pid} ' if pid else ''
-        console.print(f'  [{color}]{f.get("severity", "").upper()}[/{color}] '
-                      f'{tag}{f.get("symbol", "")}: {f.get("detail", "")}')
+        console.print(f'  [{color}]{escape(str(f.get("severity", "").upper()))}[/{color}] '
+                      f'{escape(str(tag))}{escape(str(f.get("symbol", "")))}: {escape(str(f.get("detail", "")))}')
 
 
 def _flatten_for_table(rows: list) -> list:
@@ -4174,11 +4578,25 @@ def _handle_strategy_resolve_intent(mmr: MMR, args: argparse.Namespace):
         print_status('resolve-intent requires --attest: confirm `mmr orders`/`mmr trades` show no live order '
                      f'for intent {args.intent_id}', success=False)
         return
-    result = mmr.resolve_execution_intent(args.intent_id, args.reason)
+    stop_filled = getattr(args, 'stop_filled', None)
+    if stop_filled is None:
+        result = mmr.resolve_execution_intent(args.intent_id, args.reason)
+    else:
+        # Sent only when stated. A service that does not know the argument
+        # refuses the call; that is a refusal - nothing was resolved.
+        try:
+            result = mmr.resolve_execution_intent(args.intent_id, args.reason, stop_filled=stop_filled)
+        except Exception as e:
+            print_status(f'Resolve refused: the service did not take --stop-filled ({str(e) or type(e).__name__}); '
+                         'nothing was resolved and nothing was sent', success=False)
+            return
     if result.is_success():
         detail = result.obj or {}
+        released = detail.get('released_order_ids')
         print_status(f'Resolved intent {args.intent_id}: {detail.get("status", "RESOLVED")} '
-                     f'({detail.get("kind", "?")} {detail.get("strategy", "?")}/{detail.get("conid", "?")})')
+                     f'({detail.get("kind", "?")} {detail.get("strategy", "?")}/{detail.get("conid", "?")})'
+                     + (f'; released stop order(s) {", ".join(str(oid) for oid in released)}, '
+                        f'{detail.get("stated_fill", 0):g} share(s) booked as filled' if released else ''))
     else:
         print_status(f'Resolve refused: {result.error}', success=False)
 
@@ -4197,7 +4615,7 @@ def _handle_portfolio_risk(mmr: MMR, args: argparse.Namespace):
     console.print('[bold]Portfolio Risk Report[/bold]\n')
 
     # Summary
-    console.print(f'  {report.get("summary", "")}')
+    console.print(f'  {escape(str(report.get("summary", "")))}')
     console.print()
 
     # Top positions
@@ -4205,7 +4623,7 @@ def _handle_portfolio_risk(mmr: MMR, args: argparse.Namespace):
     if top:
         console.print('[bold]Top Positions:[/bold]')
         for p in top[:5]:
-            console.print(f'  {p["symbol"]:8s}  {p["pct"]:.1%}  ${p["value"]:,.0f}')
+            console.print(f'  {escape(str(p["symbol"])):8s}  {p["pct"]:.1%}  ${p["value"]:,.0f}')
         console.print()
 
     # Concentration
@@ -4223,7 +4641,7 @@ def _handle_portfolio_risk(mmr: MMR, args: argparse.Namespace):
             over = ' [red]OVER BUDGET[/red]' if g['over_budget'] else ''
             budget = f' / {g["budget_pct"]:.0%} budget' if g['budget_pct'] > 0 else ''
             console.print(
-                f'  {g["name"]:15s}  {g["pct"]:.1%}  ${g["value"]:,.0f}{budget}{over}'
+                f'  {escape(str(g["name"])):15s}  {g["pct"]:.1%}  ${g["value"]:,.0f}{budget}{over}'
             )
         console.print()
 
@@ -4233,7 +4651,7 @@ def _handle_portfolio_risk(mmr: MMR, args: argparse.Namespace):
         console.print('[bold]Correlated Clusters:[/bold]')
         for c in clusters:
             console.print(
-                f'  {", ".join(c["symbols"])}  '
+                f'  {escape(str(", ".join(c["symbols"])))}  '
                 f'avg corr={c["avg_corr"]:.2f}  weight={c["combined_weight_pct"]:.1%}'
             )
         console.print()
@@ -4244,7 +4662,7 @@ def _handle_portfolio_risk(mmr: MMR, args: argparse.Namespace):
         console.print('[bold]Warnings:[/bold]')
         for w in warnings:
             color = 'red' if w['level'] == 'critical' else 'yellow'
-            console.print(f'  [{color}]{w["level"].upper()}: {w["message"]}[/{color}]')
+            console.print(f'  [{color}]{escape(str(w["level"].upper()))}: {escape(str(w["message"]))}[/{color}]')
 
 
 _interactive = False   # set by repl(): row numbers / prompts are only meaningful there
@@ -4283,7 +4701,7 @@ def _strategy_close_line(report: dict) -> str:
     """One line for a close carried out by a strategy's executor."""
     name, status = report.get('strategy'), report.get('status')
     quantity = report.get('quantity')
-    held = f'{float(quantity):g} held by ' if isinstance(quantity, (int, float)) else ''
+    held = f'{figure_in_full(float(quantity))} held by ' if isinstance(quantity, (int, float)) else ''
     if status == 'SUBMITTED':
         tail = f'order(s) {report.get("order_ids")}'
     elif status == 'CLOSED':
@@ -4292,6 +4710,16 @@ def _strategy_close_line(report: dict) -> str:
         tail = (f'NOT sent yet - {report.get("detail") or "waiting"} '
                 f'(`mmr strategies intents --strategy {name}`)')
     return f'{held}strategy {name}: {status}, {tail}'
+
+
+def _strategy_reports(result) -> list:
+    """The reports of the strategy executors a close was handed to
+    (``strategy_closes``), for `close-all-positions`: the records among them,
+    and an empty list for a close no executor took part in. Never raises."""
+    reports = getattr(result, 'strategy_closes', None)
+    if not isinstance(reports, (list, tuple)):
+        return []
+    return [report for report in reports if isinstance(report, dict)]
 
 
 def _handle_close(mmr: MMR, args: argparse.Namespace):
@@ -4319,15 +4747,20 @@ def _handle_close(mmr: MMR, args: argparse.Namespace):
 
     # Resolve the live position (portfolio first, then raw positions).
     #
-    # A row answers only when its size is a finite number. NaN is what the
-    # server reports for a position IB has listed and not yet sized; read as a
-    # size it is "not above zero", so the close was sent as a BUY, for any
-    # quantity (BUG-24). Such a row says nothing and the next read is asked;
-    # what may then be sent, and what is said when nothing is, is the SDK's own
-    # rule for the same state (trader/trading/close_order.py).
-    from trader.trading.close_order import close_order, finite_size, unreadable_size_refusal
-    pos_size = None
-    unreadable = None       # the size of the portfolio row, when it stated no number
+    # A portfolio row answers only when its size is a finite number other than
+    # zero (the owner's decision 11; ``close_source`` in
+    # trader/trading/close_order.py, which is the SDK's rule as well). NaN is
+    # what the server reports for a position IB has listed and not yet sized;
+    # read as a size it is "not above zero", so the close was sent as a BUY,
+    # for any quantity (BUG-24). Zero is the last mark of a position closed
+    # earlier, which the server's cache keeps for good: it answered "no open
+    # position" for one IB reports (BUG-23). Such a row says nothing and the
+    # positions read is asked for the same instrument; a row that does state
+    # a size ends the search, as it did.
+    from trader.trading.close_order import (close_order, close_source, finite_size,
+                                            may_close_from_positions_report, unreadable_size_refusal)
+    portfolio_row = None    # the size the portfolio row states, when the summary lists one
+    positions_row = None    # the size the positions read states, when it was asked and lists one
     positions_said = ''     # what the positions read answered, when that was no number either
     df = mmr.portfolio()
     for reader, frame in (('portfolio', df), ('positions', None)):
@@ -4354,34 +4787,43 @@ def _handle_close(mmr: MMR, args: argparse.Namespace):
             symbol = str(row0['symbol'])
             if 'conId' in frame.columns and row0.get('conId'):
                 con_id = int(row0['conId'])
+            if reader == 'portfolio':
+                portfolio_row = size
+                if finite_size(size) is None or size == 0:
+                    continue            # no size, or zero: the positions read is asked
+                break
+            positions_row = size
             if finite_size(size) is None:
-                if reader == 'portfolio':
-                    unreadable = size
-                else:
-                    positions_said = f'the positions report says {size!r}'
-                continue
-            pos_size = size
-            break
+                positions_said = f'the positions report says {size!r}'
 
     # `--quantity 0` is no quantity: it means the whole position, as it did.
     requested = args.quantity or None
-    if unreadable is not None:
-        # The portfolio row stated no size. The positions read may confirm the
-        # one order that was sent in this state and reduces - a stated quantity
-        # against a short; anything else sends nothing.
-        refusal = unreadable_size_refusal(symbol or con_id, unreadable, pos_size, requested,
-                                          reported_as=positions_said)
-        if refusal:
-            print_status(refusal, success=False)
+    # The size of the portfolio row, when it stated no number.
+    unreadable = portfolio_row if portfolio_row is not None and finite_size(portfolio_row) is None else None
+    pos_size, source = close_source(finite_size(portfolio_row), finite_size(positions_row))
+    if pos_size is None:
+        # Neither read states a size: nothing is sent, and what each answered is said.
+        if unreadable is not None:
+            print_status(unreadable_size_refusal(symbol or con_id, unreadable, finite_size(positions_row), None,
+                                                 reported_as=positions_said), success=False)
             return
-    elif pos_size is None and positions_said:
-        print_status(f'close {symbol or con_id}: the position size could not be read - the portfolio summary '
-                     f'lists no such position and {positions_said}. Nothing was sent.', success=False)
+        if portfolio_row is None and positions_said:
+            print_status(f'close {symbol or con_id}: the position size could not be read - the portfolio summary '
+                         f'lists no such position and {positions_said}. Nothing was sent.', success=False)
+            return
+        first = ('the portfolio summary lists no such position' if portfolio_row is None
+                 else 'the portfolio row reads zero')
+        second = positions_said or ('the positions report lists no such position' if positions_row is None
+                                    else 'the positions report reads zero')
+        print_status(f'{symbol or con_id}: no open position — nothing to close ({first}; {second})', success=False)
         return
-
-    if pos_size is None or pos_size == 0.0:
-        print_status(f'{symbol or con_id}: no open position — nothing to close', success=False)
-        return
+    # The summary has a row for the instrument and the size is the positions
+    # read's: said before anything is asked or sent.
+    size_note = ''
+    if source == 'positions' and portfolio_row is not None:
+        size_note = (f'{symbol}: the portfolio row '
+                     f'{"reads zero" if unreadable is None else f"states no size ({unreadable!r})"}; '
+                     f'side and size are taken from the positions read, which reports {pos_size:g}')
 
     plan = close_order(pos_size, requested)
     if plan.refusal:
@@ -4393,11 +4835,15 @@ def _handle_close(mmr: MMR, args: argparse.Namespace):
     # (close_order clamps; this says so).
     if requested is not None and abs(requested) > abs(pos_size):
         console.print(
-            f'[yellow]{symbol}: requested {abs(requested)} exceeds position '
+            f'[yellow]{escape(str(symbol))}: requested {abs(requested)} exceeds position '
             f'{abs(pos_size)}; clamping to {abs(pos_size)} to avoid flipping the '
             f'position.[/yellow]')
 
-    ok = _confirm(f'Close {symbol} ({close_qty:g} shares) at market? [y/N] ', args.yes)
+    if size_note and not _json_mode:
+        _print_words(size_note, 'yellow')
+    # The size asked about, and reported below, is the size sent - every digit
+    # of it (``_size_in_full`` cannot raise: it runs before the order goes out).
+    ok = _confirm(f'Close {symbol} ({_size_in_full(close_qty)} shares) at market? [y/N] ', args.yes)
     if ok is None:
         print_status(f'close {symbol}: confirmation required — pass --yes for non-interactive use',
                      success=False)
@@ -4406,11 +4852,15 @@ def _handle_close(mmr: MMR, args: argparse.Namespace):
         console.print('[dim]Cancelled[/dim]')
         return
 
-    # A size the positions read supplied because the portfolio row stated none
-    # is handed over AS one: the SDK then sends the cover whole and asks no
-    # strategy's executor, as it does when it makes the two reads itself (and
-    # as this command did while the NaN was what it handed over).
-    from_report = {'_from_positions_report': True} if unreadable is not None else {}
+    # The ONE order that was already sent from the positions read - a stated
+    # quantity against a reported short, beside a portfolio row with no size
+    # (not: zero) - is handed over AS that: the SDK then sends the cover whole
+    # and asks no strategy's executor, as it does when it makes the two reads
+    # itself (and as this command did while the NaN was what it handed over).
+    # Every other close sized from the positions read is the order a row of
+    # that size would have produced.
+    from_report = ({'_from_positions_report': True}
+                   if unreadable is not None and may_close_from_positions_report(pos_size, requested) else {})
     result = mmr.close_position(symbol, quantity=close_qty, con_id=con_id, _pos_size=pos_size, **from_report)
     info = _trade_summary(result)
     # Holdings a strategy's executor owns are closed BY that executor (its
@@ -4420,30 +4870,73 @@ def _handle_close(mmr: MMR, args: argparse.Namespace):
     # A market close sent outside the regular session is HELD by IB until the
     # next open; the operator who typed `close` should not have to find out.
     close_notes = list(getattr(result, 'notes', None) or [])
+    if size_note and _json_mode:
+        close_notes.append(size_note)       # with a screen it was said before the confirmation
     if result.is_success():
         only_strategies = bool(by_strategy) and info['order_id'] is None
+        # What is printed as submitted is the size that went OUT (BUG-239).
+        # The server sends less than was asked when the position had shrunk
+        # by the time it read it (a close only reduces: the note says so) or
+        # when other working orders hold part of it (BUG-206: the `cut` line
+        # names them). The size asked is named beside it.
+        sent = _close_size_sent(result)
+        cut_lines, _cut_asked, cut_sent = _cut_report(result)
+        size = (_size_in_full(close_qty) if sent is None
+                else f'{_size_in_full(sent)} (of {_size_in_full(close_qty)} asked)')
         message = (f'close {symbol}: handed to the strategy executor - ' + '; '.join(strategy_lines)
-                   if only_strategies else f'close {symbol} {close_qty:g}: submitted')
+                   if only_strategies else f'close {symbol} {size}: submitted')
         if _json_mode:
             data = {'success': True, 'symbol': symbol, 'quantity': close_qty, **info, 'message': message}
             if by_strategy:
                 data['strategy_closes'] = by_strategy
             if close_notes:
                 data['notes'] = close_notes
+            # As `sell` and `protect` report a cut-down exit: the line(s),
+            # and the size sent beside `quantity`, which stays the size asked.
+            if cut_lines:
+                data['cut'] = cut_lines
+            if cut_sent is not None and sent is not None:
+                data['quantity_sent'] = sent
             print(_json_dumps(data))
         else:
             if not only_strategies:
-                console.print(f'[green]Close {symbol} {close_qty:g}: submitted — order '
-                              f'{info["order_id"]}, {info["broker_status"]}[/green]')
+                console.print(f'[green]Close {escape(str(symbol))} {escape(size)}: submitted — order '
+                              f'{escape(str(info["order_id"]))}, {escape(str(info["broker_status"]))}[/green]')
             for report, line in zip(by_strategy, strategy_lines):
                 color = 'green' if report.get('status') in ('SUBMITTED', 'CLOSED') else 'yellow'
-                console.print(f'[{color}]Close {symbol}: {line}[/{color}]')
+                console.print(f'[{color}]Close {escape(str(symbol))}: {escape(str(line))}[/{color}]')
             for line in info['replaced']:
-                console.print(f'[yellow]  ! {line}[/yellow]')
+                console.print(f'[yellow]  ! {escape(str(line))}[/yellow]')
+            for line in cut_lines:
+                _print_words(f'  cut: {line}', 'yellow')
             for line in close_notes:
-                console.print(f'[yellow]  note: {line}[/yellow]')
+                console.print(f'[yellow]  note: {escape(str(line))}[/yellow]')
     else:
-        print_status(f'Close {symbol}: failed — {result.error}', success=False)
+        print_status(f'Close {symbol}: failed — {_close_failure_words(result)}'
+                     + (f' ({size_note})' if size_note and _json_mode else ''), success=False)
+
+
+def _close_failure_words(result) -> str:
+    """What `close` and `close-all-positions` print for a close that failed:
+    the reply's error - except for a close that sent nothing because no share
+    of it reduces a position the trader holds. That one is said in a close's
+    own terms (the SDK's ``nothing_to_close``), without the trader's advice
+    for a NEW trade, "use propose -> approve": followed by an operator who
+    wanted to close, it approves a short (BUG-238)."""
+    words = getattr(result, 'nothing_to_close', None)
+    return words if isinstance(words, str) and words else str(result.error)
+
+
+def _close_size_sent(result) -> Optional[float]:
+    """The size a close's order went out for when the SDK says it was smaller
+    than the size asked (``quantity_sent``: the position had shrunk, or other
+    working orders hold part of it - BUG-239), else None. Anything that is
+    not a finite number names no size; nothing here raises."""
+    import math
+    sent = getattr(result, 'quantity_sent', None)
+    if isinstance(sent, bool) or not isinstance(sent, (int, float)) or not math.isfinite(sent):
+        return None
+    return float(sent)
 
 
 def _size_in_full(position) -> str:
@@ -4472,34 +4965,132 @@ def _size_in_full(position) -> str:
         return f'{size:.0f}'
 
 
+def _price_in_full(value) -> str:
+    """A price as the order holds it, with at least the two decimals a price
+    was always shown with: 165.0 -> '165.00', 1.08 -> '1.08', 1.08345 ->
+    '1.08345' (it read '1.08'), 0.004 -> '0.004' (it read '0.00'). Never
+    raises (``figure_in_full``)."""
+    text = figure_in_full(value)
+    whole, point, decimals = text.partition('.')
+    if not whole.lstrip('-').isdigit() or (point and not decimals.isdigit()):
+        return text                 # 'nan', 'inf', not a number: as it is
+    return f'{whole}.{decimals.ljust(2, "0")}'
+
+
+def _signed_in_full(value) -> str:
+    """A change of size in full, with its sign: -2.5 -> '-2.5' (it read '-2'),
+    40.0 -> '+40', 0 -> '+0'. Never raises (``figure_in_full``)."""
+    text = figure_in_full(value)
+    return text if text.startswith('-') or not text[:1].isdigit() else f'+{text}'
+
+
+def _close_reply_order_ids(result) -> set:
+    """The order ids a close's reply names, as text: the order it placed and
+    the orders a strategy's executor sent for it. Whatever the reply is - a
+    failure, something that is no answer - this reads it and never raises."""
+    ids: set = set()
+    try:
+        placed = getattr(getattr(getattr(result, 'obj', None), 'order', None), 'orderId', None)
+        if placed is not None:
+            ids.add(str(placed))
+        for report in getattr(result, 'strategy_closes', None) or []:
+            for order_id in (report.get('order_ids') or []):
+                ids.add(str(order_id))
+    except Exception:
+        pass
+    return ids
+
+
+def _report_orders_left_working(mmr: MMR, placed_by_this_command=()) -> Optional[list]:
+    """For `close-all-positions` after a cancel-all that RAISED: every order
+    still working, one line each; the answer is those lines.
+
+    ONE read of the trader's orders (``MMR.trades``: no quote is asked for),
+    made after the last close - an order the close of its instrument displaced
+    has ended by then and is not named. Left out as well: the orders the close
+    replies of this command returned (``placed_by_this_command``, order ids
+    as text). A market close held outside the session is still working when
+    the list is read, and it is not an order the cancel-all left.
+
+    It places nothing and cancels nothing. A read that fails - or a list that
+    cannot be printed - is one line that says so and points at `mmr orders`;
+    the answer is then None.
+    """
+    try:
+        from trader.trading.order_reference import order_owner
+        placed = {str(order_id) for order_id in placed_by_this_command}
+        frame = mmr.trades()
+        lines = []
+        for _, row in frame.iterrows():
+            if str(row['status']) in MMR._ENDED_ORDER_STATUSES or str(row['orderId']) in placed:
+                continue
+            lines.append(f'order {row["orderId"]}: {row["symbol"]} {row["action"]} {row["orderType"]} '
+                         f'{row["totalQuantity"]:g} - {row["status"]}, owner {order_owner(row["orderRef"])}')
+        if lines:
+            _print_words(f'Orders left working ({len(lines)}) - the cancel-all did not answer, and these were '
+                         f'read after the closes:', 'yellow')
+            for line in lines:
+                _print_words(f'  {line}', 'yellow')
+        else:
+            _print_words('No order is left working (read after the closes) beside the closes this command '
+                         'placed.', 'yellow')
+        return lines
+    except Exception as ex:
+        try:
+            _print_words(f'The list of orders left working could not be read ({type(ex).__name__}: {ex}): look at '
+                         f'`mmr orders`.', 'red')
+        except Exception:
+            pass                        # a report that cannot be printed ends nothing either
+        return None
+
+
 def _handle_close_all(mmr: MMR, args: Optional[argparse.Namespace] = None):
     assume_yes = bool(getattr(args, 'yes', False))
     dry_run = bool(getattr(args, 'dry_run', False))
+    # Under --json the lines below go to standard error (the dispatcher routes
+    # the console there) and standard output used to stay EMPTY: a script that
+    # ran the liquidation learned its exit status and nothing else (BUG-358).
+    # It now gets ONE document, printed where the command ends - what the
+    # cancel-all answered, every position with its outcome, the positions not
+    # confirmed closed. A report: it is built from what the loop has already
+    # done and decides nothing.
     df = mmr.portfolio()
     if df.empty:
         console.print('[dim]No positions to close.[/dim]')
+        _close_all_document([], None, [], 'No positions to close.')
         return
 
     # Filter to non-zero positions
     df = df[df['position'] != 0].reset_index(drop=True)
     if df.empty:
         console.print('[dim]All positions are already flat.[/dim]')
+        _close_all_document([], None, [], 'All positions are already flat.')
         return
 
+    import shlex
     from trader.trading.close_order import finite_size
+
+    def by_name(symbol) -> str:
+        # `close` asks the positions read when the row states no size
+        # (decision 11); this command does not, and names the one that does.
+        return f'close it with `mmr close {shlex.quote(str(symbol))}`'
+
     console.print(f'[bold]Positions to close ({len(df)}):[/bold]')
     for _, row in df.iterrows():
         pos = row['position']
         if finite_size(pos) is None:
             # Not "SHORT nan shares": a size that is no number has no side, and
             # no order is sent for it below (BUG-24).
-            _print_words(f'  {row["symbol"]}: size unreadable ({pos}) - this command will not close it', 'yellow')
+            _print_words(f'  {row["symbol"]}: size unreadable ({pos}) - this command will not close it; '
+                         f'{by_name(row["symbol"])}', 'yellow')
             continue
         direction = 'LONG' if pos > 0 else 'SHORT'
-        console.print(f'  {row["symbol"]}: {_size_in_full(pos)} shares ({direction})')
+        console.print(f'  {escape(str(row["symbol"]))}: {_size_in_full(pos)} shares ({direction})')
 
     if dry_run:
         console.print('[dim]--dry-run: nothing placed[/dim]')
+        _close_all_document([_close_all_record(row, 'dry_run') for _, row in df.iterrows()], None, [],
+                            '--dry-run: nothing placed', dry_run=True)
         return
     ok = _confirm(f'\nClose all {len(df)} positions at market? (will cancel all open orders first) [y/N] ',
                   assume_yes)
@@ -4512,13 +5103,36 @@ def _handle_close_all(mmr: MMR, args: Optional[argparse.Namespace] = None):
         return
 
     # Cancel all open orders first (stops, trailing stops, etc.)
-    result = mmr.cancel_all()
-    if result.is_success():
-        console.print('[green]All open orders cancelled[/green]')
+    #
+    # Asked for ONCE. A cancel-all that RAISES - the RPC timed out, the
+    # connection was lost, the reply could not be decoded - used to end the
+    # command here, with every position open. Whether the working orders were
+    # cancelled is then unknown, which is one more reason to send the closes
+    # (the owner's decision 5b of 2026-12-13): the step that raised is said,
+    # the closes go out as after a cancel-all that answered, and the orders
+    # still working when they are done are named below. A cancel-all that
+    # ANSWERS, with a success or with a failure, is the flow it always was.
+    cancel_raised = ''
+    cancel_report = None        # what an ANSWERED cancel-all said, for the --json document (BUG-358)
+    try:
+        result = mmr.cancel_all()
+    except Exception as ex:
+        cancel_raised = type(ex).__name__
+        _set_exit_code(1)
+        try:
+            _print_words(f'cancel-all did not answer ({type(ex).__name__}: {ex}): whether the working orders '
+                         f'were cancelled is unknown. Going on to close the positions.', 'red')
+        except Exception:
+            pass                        # a report that cannot be printed ends nothing either
     else:
-        # The server's words, printed as text. Read as markup, a refusal with a
-        # "[/...]" in it raised here, before any close had been sent.
-        _print_words(f'Warning: cancel-all failed: {result.error}', 'yellow')
+        if result.is_success():
+            console.print('[green]All open orders cancelled[/green]')
+            cancel_report = {'success': True, 'error': None}
+        else:
+            # The server's words, printed as text. Read as markup, a refusal with a
+            # "[/...]" in it raised here, before any close had been sent.
+            _print_words(f'Warning: cancel-all failed: {result.error}', 'yellow')
+            cancel_report = {'success': False, 'error': _words_of(result.error)}
 
     # Close each position — skip_risk_gate because this is a liquidation command.
     # Pass _pos_size to avoid re-fetching portfolio for each position.
@@ -4528,33 +5142,66 @@ def _handle_close_all(mmr: MMR, args: Optional[argparse.Namespace] = None):
     # skipped now is open AND unprotected. The loop used to end at the first
     # close that raised (BUG-76).
     not_confirmed = []
+    placed_by_this_command: set = set()     # read only when the cancel-all raised
+    records: list = []          # one per position, for the --json document (BUG-358)
     for _, row in df.iterrows():
         symbol = row['symbol']
         try:
             if finite_size(row['position']) is None:
                 not_confirmed.append(str(symbol))
                 _print_words(f'Close {symbol}: failed — the position size could not be read '
-                             f'({row["position"]}); no order was built for it', 'red')
+                             f'({row["position"]}); no order was built for it - {by_name(symbol)}', 'red')
+                records.append(_close_all_record(row, 'refused', confirmed=False, not_submitted=True, error=(
+                    f'the position size could not be read ({row["position"]}); no order was built for it - '
+                    f'{by_name(symbol)}')))
                 continue
             con_id = int(row['conId']) if row.get('conId') else None
             pos_size = float(row['position'])
             result = mmr.close_position(
                 symbol, con_id=con_id, skip_risk_gate=True, _pos_size=pos_size
             )
+            if cancel_raised:
+                placed_by_this_command |= _close_reply_order_ids(result)
             if result.is_success():
-                console.print(f'[green]Close {symbol}: submitted[/green]')
+                # A holding a strategy attributes to itself was handed to that
+                # strategy's executor, which answers with a STATUS - and only
+                # SUBMITTED and CLOSED mean the holding is being closed. This
+                # line read "Close X: submitted" for every success, also for
+                # an executor that answered PENDING or DEFERRED: no closing
+                # order sent, after the cancel-all above cancelled that
+                # holding's stop (BUG-236). Each report gets the line `mmr
+                # close` prints for it; a close that was not sent is counted
+                # among those not confirmed, and the command ends non-zero.
+                by_strategy = _strategy_reports(result)
+                not_sent = [report for report in by_strategy if report.get('status') not in ('SUBMITTED', 'CLOSED')]
+                if not_sent:
+                    not_confirmed.append(str(symbol))
+                    _set_exit_code(1)
+                # "submitted" is the word for a direct order: there is none
+                # when the executor(s) took the whole position.
+                if not by_strategy or getattr(result, 'obj', None) is not None:
+                    console.print(f'[green]Close {escape(str(symbol))}: submitted[/green]')
+                for report in by_strategy:
+                    _print_words(f'Close {symbol}: {_strategy_close_line(report)}',
+                                 'yellow' if report in not_sent else 'green')
                 # A close only reduces: when the server found less held than
                 # this row said, it placed that much and did not send the
                 # rest. The SDK says so; so does this line.
                 only_part = getattr(result, 'close_only_reduces', None)
                 if isinstance(only_part, str) and only_part:
                     _print_words(f'  note: {only_part}', 'yellow')
+                # ... and when it went out smaller behind other working
+                # orders (BUG-206), the server's line that names them.
+                for line in _cut_report(result)[0]:
+                    _print_words(f'  cut: {line}', 'yellow')
+                records.append(_close_all_placed(row, result, by_strategy, confirmed=not not_sent))
             else:
                 not_confirmed.append(str(symbol))
                 # As text: read as markup, a refusal with a "[/...]" in it raised
                 # out of this loop - the positions after it were never attempted,
                 # with every working order already cancelled.
-                _print_words(f'Close {symbol}: failed — {result.error}', 'red')
+                _print_words(f'Close {symbol}: failed — {_close_failure_words(result)}', 'red')
+                records.append(_close_all_failed(row, result))
         except Exception as ex:
             # A close that RAISED - a reply that is no answer, an executor that
             # could not be asked - is not a reason to leave the positions after
@@ -4567,10 +5214,264 @@ def _handle_close_all(mmr: MMR, args: Optional[argparse.Namespace] = None):
                              f'(the order may have been placed; check `mmr orders`)', 'red')
             except Exception:
                 pass                    # a report that cannot be printed ends nothing either
-    if not_confirmed:
-        print_status(f'close-all-positions: {len(not_confirmed)} of {len(df)} position(s) NOT confirmed closed: '
-                     f'{", ".join(not_confirmed)}. Check `mmr orders` and `mmr portfolio` before closing again.',
-                     success=False)
+            records.append(_close_all_record(row, 'unknown', confirmed=False,
+                                             error=_words_of(f'{type(ex).__name__}: {_words_of(ex)}')))
+    closes_said = (f'close-all-positions: {len(not_confirmed)} of {len(df)} position(s) NOT confirmed closed: '
+                   f'{", ".join(not_confirmed)}. Check `mmr orders` and `mmr portfolio` before closing again.'
+                   ) if not_confirmed else ''
+    if not cancel_raised:
+        if _json_mode:
+            # ONE document: `print_status` would print a second one (BUG-358).
+            _close_all_document(records, cancel_report, not_confirmed,
+                                closes_said or f'close-all-positions: the close of each of {len(df)} '
+                                               f'position(s) was sent')
+        elif not_confirmed:
+            print_status(closes_said, success=False)
+        return
+    # The cancel-all raised: ONE read of the trader's orders, after the last
+    # close, names what is still working. Nothing is cancelled or sent again,
+    # and the exit status is 1 whatever the closes answered.
+    # (Under --json this path prints the document it printed before BUG-358 -
+    # `success` false and this message, which names the positions not
+    # confirmed and the orders left working. The per-position list is not in
+    # it: what `cancel_all` should say for a call that raised is not decided.)
+    listed = _report_orders_left_working(mmr, placed_by_this_command)
+    if listed is None:
+        how_many = 'the list of orders left working could not be read - look at `mmr orders`'
+    else:
+        # With --json the lines above went to stderr: the document names the orders itself.
+        how_many = f'{len(listed)} order(s) left working' + (
+            '' if not listed else f': {"; ".join(listed)}' if _json_mode else ' (listed above)')
+    print_status((closes_said or f'close-all-positions: the close of each of the {len(df)} position(s) was '
+                                 f'answered as submitted.')
+                 + f' The cancel-all step raised ({cancel_raised}) and was not asked for again: whether it '
+                   f'cancelled the working orders is unknown; {how_many}.', success=False)
+
+
+def _words_of(value) -> Optional[str]:
+    """``value`` as text for a report, or None when it has none. Never raises."""
+    try:
+        return str(value)
+    except Exception:
+        return None
+
+
+def _close_all_record(row, outcome: str, **more) -> dict:
+    """One position of the `--json close-all-positions` document: its symbol,
+    conId, size and side as the portfolio row states them, and ``outcome``
+    (BUG-358). A size that is no finite number has neither a size nor a side.
+    A REPORT: it never raises - a field that cannot be read is null."""
+    record: dict = {'symbol': None, 'conId': None, 'size': None, 'side': None, 'outcome': outcome}
+    try:
+        from trader.trading.close_order import finite_size
+        record['symbol'] = str(row['symbol'])
+        record['conId'] = int(row['conId']) if row.get('conId') else None
+        size = finite_size(row['position'])
+        if size is not None:
+            record['size'], record['side'] = abs(size), 'LONG' if size > 0 else 'SHORT'
+    except Exception:
+        pass
+    record.update(more)
+    return record
+
+
+def _close_all_placed(row, result, by_strategy: list, confirmed: bool) -> dict:
+    """The record of a close that was answered with a success: ``submitted``
+    with the order id for a direct order, ``strategy`` when the position was
+    handed whole to its strategy's executor(s) - whose reports, each with its
+    status, are in ``strategy_closes`` either way. The note of a close that
+    was only partly placed, the line of one sent smaller behind other orders
+    and the size sent are added when the reply has them. Never raises."""
+    try:
+        direct = not by_strategy or getattr(result, 'obj', None) is not None
+        more: dict = {'confirmed': bool(confirmed)}
+        if direct:
+            more['order_id'] = getattr(getattr(getattr(result, 'obj', None), 'order', None), 'orderId', None)
+        if by_strategy:
+            more['strategy_closes'] = list(by_strategy)
+        only_part = getattr(result, 'close_only_reduces', None)
+        if isinstance(only_part, str) and only_part:
+            more['notes'] = [only_part]
+        cut_lines = _cut_report(result)[0]
+        if cut_lines:
+            more['cut'] = cut_lines
+        sent = _close_size_sent(result)
+        if sent is not None:
+            more['quantity_sent'] = sent
+        return _close_all_record(row, 'submitted' if direct else 'strategy', **more)
+    except Exception:
+        return _close_all_record(row, 'submitted', confirmed=bool(confirmed))
+
+
+def _close_all_failed(row, result) -> dict:
+    """The record of a close that was answered with a failure: ``refused``
+    when the reply states that nothing was sent, ``unknown`` when it says the
+    order may be working (the SDK's and the trader's ``UNKNOWN:``), ``failed``
+    for any other - each with the words the command printed. Never raises."""
+    try:
+        nothing_sent = getattr(result, 'not_submitted', False) is True
+        words = _words_of(_close_failure_words(result))
+        outcome = ('refused' if nothing_sent
+                   else 'unknown' if isinstance(words, str) and words.startswith('UNKNOWN') else 'failed')
+        return _close_all_record(row, outcome, confirmed=False, not_submitted=nothing_sent, error=words)
+    except Exception:
+        return _close_all_record(row, 'failed', confirmed=False)
+
+
+def _close_all_document(positions: list, cancel_all, not_confirmed: list, message: str, **more) -> None:
+    """Under --json, print the ONE document of `close-all-positions` on
+    standard output (BUG-358); in text mode, nothing. ``success`` is false -
+    and the exit status 1, as in text mode - exactly when a position is not
+    confirmed closed. A document that cannot be written is not allowed to
+    end the command with an exception: the closes have been sent by then."""
+    if not _json_mode:
+        return
+    document = {'success': not not_confirmed, 'cancel_all': cancel_all, 'positions': positions,
+                'not_confirmed': [str(symbol) for symbol in not_confirmed], 'message': message, **more}
+    try:
+        print(_json_dumps(document))
+    except Exception as ex:
+        _set_exit_code(1)
+        print(_json_dumps({'success': False, 'message': f'close-all-positions: the report could not be written '
+                                                        f'({type(ex).__name__}); see standard error for each close'}))
+
+
+def _whole_con_ids(values) -> set:
+    """The conIds among ``values``: positive whole numbers; whatever is not one
+    (None, '', 0, nan) names no instrument and is left out. Never raises."""
+    found = set()
+    for value in values:
+        try:
+            number = int(value)
+        except (TypeError, ValueError, OverflowError):
+            continue
+        if number > 0:
+            found.add(number)
+    return found
+
+
+def _protect_placed_nothing(mmr: MMR, args: argparse.Namespace, order_type: str, value: float,
+                            pos_size: Optional[float], row_con_id: Optional[int], mark: Optional[float],
+                            portfolio) -> str:
+    """What `protect` says when the portfolio summary gave it no size to place
+    (no row for the symbol, or a row of size zero) and no --quantity was typed.
+
+    It used to say "no open position found" whatever was held (BUG-288): a
+    position IB has reported and not yet valued is in the positions read and
+    not in the summary, and the operator was told there was none - while
+    `protect X --stop P --quantity N --force` would have placed the stop.
+
+    So, on this path only, the positions are asked ONCE - the raw read:
+    ``MMR.positions()`` rewrites the row numbers `close N` uses - and the
+    reply says what that read LISTS. Not "what the broker holds": before a
+    connection's first positions read the list is MMR's memory. Nothing is
+    sized from it and nothing is placed; the reply names the command that
+    places the stop - when the two reads show ONE listing under the ticker,
+    because `protect` finds a position by its ticker and beside a second
+    listing the command could act on the other one. A read that lists
+    nothing leaves the old sentence; one that cannot be made is said to be
+    that. ``pos_size`` / ``row_con_id`` / ``mark`` are what the handler took
+    from the summary's row (None: no row, or the row did not say).
+
+    Words only (BUG-366): `protect` matches the ticker as typed, so `protect
+    amd` beside a held AMD found nothing and said there was no position. When
+    neither read has a position called what was typed and a held one differs
+    only in the case of its letters, the reply names it. Nothing is matched
+    whatever its case: whether `protect` should do that is decision 209.
+    """
+    import math
+    symbol = str(args.symbol)
+    row = (f'the portfolio has no row for {symbol} yet' if pos_size is None
+           else f"the portfolio's row for {symbol}{f' (conId {row_con_id})' if row_con_id else ''} "
+                f'shows a size of {figure_in_full(pos_size)}')
+
+    def is_held(size) -> bool:
+        return isinstance(size, float) and math.isfinite(size) and size != 0
+
+    listed: Dict[Any, list] = {}        # the positions read, under the ticker as typed: conId -> [currency, size]
+    in_summary = set()                  # the conIds of the summary's rows under the ticker as typed
+    names = set()                       # every OTHER name either read shows held
+    unread = ''                         # why the positions read gave no answer
+    try:
+        if not portfolio.empty and {'symbol', 'position'} <= set(portfolio.columns):
+            con_ids = portfolio['conId'] if 'conId' in portfolio.columns else [None] * len(portfolio)
+            for name, size, con_id in zip(portfolio['symbol'], portfolio['position'], con_ids):
+                if str(name) == symbol:
+                    in_summary.add(con_id)
+                    continue
+                try:
+                    if is_held(float(size)):
+                        names.add(str(name))
+                except (TypeError, ValueError):
+                    pass                # a row without a size is not a held name
+    except Exception:
+        pass                            # the handler has read the summary; this is for the words only
+    try:
+        from ib_async import Position
+        from trader.common.ib_compat import num
+        for position in mmr._rpc.rpc(return_type=list[Position]).get_positions():
+            if isinstance(position, (list, tuple)) and not hasattr(position, 'account'):
+                contract, size = position[1], position[2]
+            else:
+                contract, size = position.contract, position.position
+            con, size = mmr._extract_contract(contract), num(size)
+            if str(con['symbol']) == symbol:
+                entry = listed.setdefault(con['conId'], [str(con.get('currency') or ''), 0.0])
+                entry[1] += size
+            elif is_held(size):
+                names.add(str(con['symbol']))
+    except Exception as ex:
+        listed = {}
+        unread = f'the positions read could not be made ({type(ex).__name__}: {ex})'
+    not_a_size = [(con_id, size) for con_id, (_currency, size) in listed.items() if not math.isfinite(size)]
+    if not unread and not_a_size:
+        unread = (f'the positions read lists conId {not_a_size[0][0]} with a size that is not a number '
+                  f'({figure_in_full(not_a_size[0][1])})')
+    held = {} if unread else {con_id: entry for con_id, entry in listed.items() if is_held(entry[1])}
+
+    if len(held) > 1:
+        listings = ', '.join(f'conId {con_id} ({currency or "?"}, {figure_in_full(size)})'
+                             for con_id, (currency, size) in held.items())
+        return (f'{symbol}: the positions read lists more than one position under {symbol}: {listings}; '
+                f'{row}. Nothing was placed.')
+    if held:
+        (con_id, (_currency, size)), = held.items()
+        found = (f'{symbol}: the positions read lists {figure_in_full(abs(size))} {symbol} '
+                 f'{"long" if size > 0 else "short"} (conId {con_id}), and {row}. Nothing was placed')
+        others = sorted(_whole_con_ids(list(listed) + list(in_summary)) - _whole_con_ids([con_id]))
+        if others:
+            return (f'{found}: {symbol} is also the ticker of {", ".join(f"conId {other}" for other in others)}, '
+                    f'and protect finds a position by its ticker.')
+        words = [symbol, {'STP': '--stop', 'TRAIL': '--trail', 'LMT': '--take-profit'}[order_type],
+                 figure_in_full(value)]
+        if size < 0:
+            words += ['--action', 'BUY']            # a short is protected by a BUY
+        words += ['--quantity', figure_in_full(abs(size))]
+        if str(args.tif) != 'GTC':
+            words += ['--tif', str(args.tif)]
+        for flag, typed in (('--exchange', args.exchange), ('--currency', args.currency)):
+            if typed:
+                words += [flag, str(typed)]
+        # A stop or a take-profit is judged against the portfolio row's price,
+        # and without one it is not placed unless --force says so.
+        no_price = order_type != 'TRAIL' and not (isinstance(mark, float) and math.isfinite(mark) and mark > 0)
+        forced = bool(getattr(args, 'force', False)) or no_price
+        tail = ' '.join(shlex.quote(word) for word in words + (['--force'] if forced else []))
+        why = (f' (--force: there is no portfolio price to judge the trigger against, so which side of '
+               f'the market {figure_in_full(value)} is on is not checked - on the wrong side it executes '
+               f'at once)' if no_price else '')
+        return f'{found}: protect takes its size from the portfolio row. To place it: `mmr protect {tail}`{why}'
+
+    # No position is called what was typed. One that differs only in the case
+    # of its letters is named (BUG-366): `protect` matches the ticker as typed.
+    in_another_case = sorted(name for name in names if name.upper() == symbol.upper())
+    if pos_size is None and not listed and in_another_case:
+        return (f'{symbol}: no position is called {symbol}; {" / ".join(in_another_case)} is held. '
+                f'Nothing was placed.')
+    if unread:
+        return (f'{symbol}: no open position found in the portfolio summary, and whether the positions read '
+                f'lists one could not be checked - {unread}. Nothing was placed.')
+    return f'{symbol}: no open position found — protect only applies to existing positions'
 
 
 def _handle_protect(mmr: MMR, args: argparse.Namespace):
@@ -4583,7 +5484,7 @@ def _handle_protect(mmr: MMR, args: argparse.Namespace):
         if _json_mode:
             print(_json_dumps({'success': False, 'message': msg}))
         else:
-            console.print(f'[red]{msg}[/red]')
+            console.print(f'[red]{escape(str(msg))}[/red]')
         return
     value, order_type = active[0]
 
@@ -4609,18 +5510,22 @@ def _handle_protect(mmr: MMR, args: argparse.Namespace):
 
     qty = abs(args.quantity) if args.quantity else (abs(pos_size) if pos_size else None)
     if not qty:
-        msg = f'{symbol}: no open position found — protect only applies to existing positions'
+        # Nothing is placed from here on. What is SAID is what the positions
+        # read lists (BUG-288), and the command did not succeed: status 1 in
+        # both output modes, as for `close`.
+        msg = _protect_placed_nothing(mmr, args, order_type, value, pos_size, con_id, mark, df)
         if _json_mode:
             print(_json_dumps({'success': False, 'message': msg}))
         else:
-            console.print(f'[yellow]{msg}[/yellow]')
+            console.print(f'[yellow]{escape(str(msg))}[/yellow]')
+        _set_exit_code(1)
         return
     if pos_size and args.quantity and abs(args.quantity) > abs(pos_size):
-        msg = f'{symbol}: requested {abs(args.quantity):g} exceeds position size {abs(pos_size):g}'
+        msg = f'{symbol}: requested {_size_in_full(args.quantity)} exceeds position size {_size_in_full(pos_size)}'
         if _json_mode:
             print(_json_dumps({'success': False, 'message': msg}))
         else:
-            console.print(f'[yellow]{msg}[/yellow]')
+            console.print(f'[yellow]{escape(str(msg))}[/yellow]')
         return
 
     # A stop (or take-profit) on the wrong side of the market is not protection:
@@ -4637,7 +5542,7 @@ def _handle_protect(mmr: MMR, args: argparse.Namespace):
             if _json_mode:
                 print(_json_dumps({'success': False, 'message': msg}))
             else:
-                console.print(f'[red]{msg}[/red]')
+                console.print(f'[red]{escape(str(msg))}[/red]')
             _set_exit_code(1)
             return
 
@@ -4651,27 +5556,49 @@ def _handle_protect(mmr: MMR, args: argparse.Namespace):
         tif=args.tif, exchange=args.exchange, currency=currency, con_id=con_id)
 
     ok = result.is_success() if hasattr(result, 'is_success') else bool(result)
-    desc = {'STP': f'stop @ {value:g}', 'TRAIL': f'{value:g}% trailing stop',
-            'LMT': f'take-profit @ {value:g}'}[order_type]
+    desc = {'STP': f'stop @ {figure_in_full(value)}', 'TRAIL': f'{figure_in_full(value)}% trailing stop',
+            'LMT': f'take-profit @ {figure_in_full(value)}'}[order_type]
     trade = getattr(result, 'obj', None) if ok else None
     order_id = getattr(getattr(trade, 'order', None), 'orderId', None)
     broker_status, ib_messages = _order_status(trade)
     replaced = list(getattr(result, 'warnings', None) or []) if ok else []
+    # A protective order that went out SMALLER than asked, because other
+    # working orders already hold part of the position (BUG-206): the size
+    # PLACED is what is printed as placed, the size asked is named beside it,
+    # and the line that names the other orders gets a label of its own.
+    cut_lines, _cut_asked, cut_sent = _cut_report(result) if ok else ([], None, None)
+    placed_for = _size_in_full(qty) if cut_sent is None else f'{_size_in_full(cut_sent)} (of {_size_in_full(qty)} asked)'
+    # A stop IB accepted outside trading hours and is holding for the open is
+    # shown with the broker's status; that it is not working yet is said in
+    # words (BUG-441). `protect` has no other note.
+    held_notes = held_order_notes(trade, broker_status, []) if ok else []
     if _json_mode:
-        print(_json_dumps({'success': ok,
-                          'order_id': order_id,
-                          'broker_status': broker_status,
-                          'ib_messages': ib_messages,
-                          'replaced': replaced,
-                          'message': (f'{args.action} {order_type} ({desc}) for {qty:g} {symbol}'
-                                      if ok else getattr(result, 'error', 'failed'))}))
+        document = {'success': ok,
+                    'order_id': order_id,
+                    'broker_status': broker_status,
+                    'ib_messages': ib_messages,
+                    'replaced': replaced,
+                    'message': (f'{args.action} {order_type} ({desc}) for {placed_for} {symbol}'
+                                if ok else getattr(result, 'error', 'failed'))}
+        if cut_lines:
+            document['cut'] = cut_lines
+        if cut_sent is not None:
+            document['quantity'] = qty
+            document['quantity_sent'] = cut_sent
+        if held_notes:
+            document['notes'] = held_notes
+        print(_json_dumps(document))
     elif ok:
-        console.print(f'[green]Protective {args.action} {order_type} placed: {desc} '
-                      f'for {qty:g} {symbol} ({args.tif}) — order {order_id}, {broker_status}[/green]')
+        console.print(f'[green]Protective {escape(str(args.action))} {escape(str(order_type))} placed: {escape(str(desc))} '
+                      f'for {escape(placed_for)} {escape(str(symbol))} ({escape(str(args.tif))}) — order {escape(str(order_id))}, {escape(str(broker_status))}[/green]')
         for line in replaced:
-            console.print(f'[yellow]  ! {line}[/yellow]')
+            console.print(f'[yellow]  ! {escape(str(line))}[/yellow]')
+        for line in cut_lines:
+            _print_words(f'  cut: {line}', 'yellow')
+        for line in held_notes:
+            _print_words(f'  note: {line}', 'yellow')
     else:
-        console.print(f'[red]Failed to place protective order: {getattr(result, "error", "unknown")}[/red]')
+        console.print(f'[red]Failed to place protective order: {escape(str(getattr(result, "error", "unknown")))}[/red]')
     if not ok:
         _set_exit_code(1)
 
@@ -4683,6 +5610,14 @@ def _handle_resize_positions(mmr: MMR, args: argparse.Namespace):
 
     if max_bound is None and min_bound is None:
         print_status('Specify --max-bound and/or --min-bound', success=False)
+        return
+
+    # A negative bound, or one that is not a number, is refused HERE, before
+    # the portfolio is read: `--max-bound -1` used to plan the sale of every
+    # unprotected position (BUG-277). A bound of 0 keeps its meaning.
+    refusal = resize_bound_refusal(max_bound, min_bound)
+    if refusal:
+        print_status(f'resize-positions: {refusal}', success=False)
         return
 
     if max_bound is not None and min_bound is not None and min_bound > max_bound:
@@ -4720,45 +5655,127 @@ def _handle_resize_positions(mmr: MMR, args: argparse.Namespace):
     table.add_column('Action')
     table.add_column('Curr Value', justify='right')
     table.add_column('Target Value', justify='right')
+    # A row of the plan that the positions read does not report for its
+    # account is marked (BUG-295). The column is there only when there is
+    # such a row.
+    mark_unconfirmed = any(adj.get('broker_confirmed') is False for adj in plan['adjustments'])
+    if mark_unconfirmed:
+        table.add_column('Positions read')
 
+
+    deferred = 0
     for adj in plan['adjustments']:
         # delta_qty is a FLOAT (share deltas from compute_resize_deltas) — the
         # old {:+d} raised "Unknown format code 'd'" and crashed the plan
         # rendering, including --dry-run, before showing anything. Found live
         # 2026-07-27 by actually running the dry-run in the surface battery.
-        delta_str = f'{adj["delta_qty"]:+.0f}'
+        delta_str = _signed_in_full(adj["delta_qty"])
+        # A size no whole number can be read from (nan, inf) ended the command
+        # HERE, before anything was asked or executed, because int() raised.
+        # The table no longer needs int(); the plan is still not shown, and
+        # not offered for execution, for such a size.
+        int(adj['current_qty'])
+        int(adj['target_qty'])
+        confirmation = (() if not mark_unconfirmed
+                        else ('[yellow]not confirmed[/yellow]',) if adj.get('broker_confirmed') is False else ('',))
+        if adj.get('will_defer'):
+            # The server will leave this position exactly as it is (a working
+            # order on the side the trim would trade; a grow). The row used
+            # to be drawn as an ordinary trim or buy, and the operator learnt
+            # otherwise from a failure line after answering yes (BUG-275).
+            # The row is still handed to the server, which decides.
+            deferred += 1
+            table.add_row(
+                _cell(adj['symbol']),
+                figure_in_full(adj['current_qty']),
+                '-',
+                '-',
+                f'[yellow]will be DEFERRED - {escape(str(adj.get("defer_reason") or "nothing will change"))}[/yellow]',
+                f'${adj["current_value"]:,.0f}',
+                '-',
+                *confirmation,
+            )
+            continue
         action_style = 'green' if adj['action'] == 'BUY' else 'red'
         table.add_row(
-            adj['symbol'],
-            str(int(adj['current_qty'])),
-            str(int(adj['target_qty'])),
+            _cell(adj['symbol']),
+            figure_in_full(adj['current_qty']),
+            figure_in_full(adj['target_qty']),
             delta_str,
-            f'[{action_style}]{adj["action"]}[/{action_style}]',
+            f'[{action_style}]{escape(str(adj["action"]))}[/{action_style}]',
             f'${adj["current_value"]:,.0f}',
             f'${adj["target_value"]:,.0f}',
+            *confirmation,
         )
     console.print(table)
+    if deferred:
+        console.print(f'[yellow]{deferred} of {len(plan["adjustments"])} position(s) will be left as they are: '
+                      f'the total will not reach ${target:,.0f}.[/yellow]')
 
-    # Show associated orders that will be adjusted
-    has_orders = any(adj.get('associated_orders') for adj in plan['adjustments'])
+    def _order_price(o):
+        if o['orderType'] == 'TRAIL' and o['trailingPercent']:
+            return f'{o["trailingPercent"]}%'
+        if o['orderType'] in ('STP', 'STP LMT'):
+            return f'@ ${o["auxPrice"]:,.2f}'
+        if o['orderType'] == 'LMT':
+            return f'@ ${o["lmtPrice"]:,.2f}'
+        return ''
+
+    # The working orders that keep a position from being resized, for every
+    # row the plan marks (MMR.compute_resize_plan marks every row it makes).
+    # This used to be headed "Associated orders to adjust" and showed each
+    # stop going from its size to the target ("STP SELL 100 -> STP SELL 50").
+    # Nothing adjusts a working order: the server defers a position that has
+    # one on the trim's side, with nothing changed (IB error 10327; see
+    # Trader.resize_position). They are listed as what they are (BUG-275).
+    if any(adj.get('blocking_orders') for adj in plan['adjustments']):
+        console.print('\n[bold]Working orders that keep a position from being resized[/bold] '
+                      '(no order is adjusted: cancel / protect / close first):')
+        for adj in plan['adjustments']:
+            for o in adj.get('blocking_orders') or []:
+                int(o['quantity'])          # as above: what int() refused is still refused
+                console.print(
+                    f'  {escape(str(adj["symbol"]))}: order #{escape(str(o["orderId"]))} '
+                    f'{escape(str(o["orderType"]))} {escape(str(o["action"]))} {figure_in_full(o["quantity"])} '
+                    f'{escape(str(_order_price(o)))}'
+                )
+
+    # A plan row that carries NO mark - a plan that was not made by
+    # MMR.compute_resize_plan - is drawn as it always was, the "old -> new"
+    # line included. The command itself never gets such a row. The line is
+    # kept, unchanged, because landed tests of the figures it prints hold it
+    # (tests/test_cli_figures_in_full.py, BUG-357); taking it out is handed
+    # back with those tests.
+    unmarked = [adj for adj in plan['adjustments'] if 'will_defer' not in adj]
+    has_orders = any(adj.get('associated_orders') for adj in unmarked)
     if has_orders:
         console.print('\n[bold]Associated orders to adjust:[/bold]')
-        for adj in plan['adjustments']:
+        for adj in unmarked:
             for o in adj.get('associated_orders', []):
-                old_qty = int(o['quantity'])
-                new_qty = abs(int(adj['target_qty']))
-                if o['orderType'] == 'TRAIL' and o['trailingPercent']:
-                    price_str = f'{o["trailingPercent"]}%'
-                elif o['orderType'] in ('STP', 'STP LMT'):
-                    price_str = f'@ ${o["auxPrice"]:,.2f}'
-                elif o['orderType'] == 'LMT':
-                    price_str = f'@ ${o["lmtPrice"]:,.2f}'
-                else:
-                    price_str = ''
+                int(o['quantity'])          # as above: what int() refused is still refused
+                old_qty = figure_in_full(o['quantity'])
+                new_qty = _size_in_full(adj['target_qty'])
+                price_str = _order_price(o)
                 console.print(
-                    f'  {adj["symbol"]}: {o["orderType"]} {o["action"]} {old_qty} {price_str}'
-                    f' → {o["orderType"]} {o["action"]} {new_qty} {price_str}'
+                    f'  {escape(str(adj["symbol"]))}: {escape(str(o["orderType"]))} {escape(str(o["action"]))} {old_qty} {escape(str(price_str))}'
+                    f' → {escape(str(o["orderType"]))} {escape(str(o["action"]))} {new_qty} {escape(str(price_str))}'
                 )
+
+    # Said BEFORE the command asks: the total the trims are worked out
+    # against includes rows the broker does not confirm (BUG-295). The plan
+    # is not changed by it - whether such rows should count is the owner's.
+    unconfirmed = plan.get('unconfirmed_rows') or []
+    if unconfirmed:
+        named = ', '.join(
+            f'{row.get("symbol")} ({figure_in_full(row.get("position"))}'
+            f'{", account " + str(row.get("account")) if row.get("account") else ""})'
+            for row in unconfirmed)
+        _print_words(
+            f'\nThe total of ${current:,.0f} includes {len(unconfirmed)} row(s) the positions read does not report '
+            f'for the trading account: {named}. The trims above are worked out against that total. '
+            f'`mmr positions` is what the server judges orders against.', 'yellow')
+    elif plan.get('positions_read') is False:
+        console.print('\n[dim]the positions could not be read: no row of this plan was checked against them.[/dim]')
 
     if dry_run:
         console.print('\n[dim]Dry run — no orders placed.[/dim]')
@@ -4775,11 +5792,11 @@ def _handle_resize_positions(mmr: MMR, args: argparse.Namespace):
     results = mmr.execute_resize_plan(plan)
 
     for msg in results['successes']:
-        console.print(f'[green]{msg}[/green]')
+        console.print(f'[green]{escape(str(msg))}[/green]')
     for msg in results['failures']:
-        console.print(f'[red]{msg}[/red]')
+        console.print(f'[red]{escape(str(msg))}[/red]')
     for msg in results['warnings']:
-        console.print(f'[yellow]{msg}[/yellow]')
+        console.print(f'[yellow]{escape(str(msg))}[/yellow]')
 
     total_ok = len(results['successes'])
     total_fail = len(results['failures'])
@@ -4800,6 +5817,11 @@ def _resize_json(mmr: MMR, plan: dict, dry_run: bool, assume_yes: bool) -> None:
         'scale_factor': plan.get('scale_factor'),
         'adjustments': adjustments,
     }
+    # Additive: which rows of the total the positions read does not report
+    # for their account, when the plan says (BUG-295).
+    for key in ('positions_read', 'unconfirmed_rows'):
+        if key in plan:
+            document[key] = plan[key]
     if not adjustments:
         document['message'] = 'Portfolio already within bounds. No adjustments needed.'
     elif dry_run:
@@ -4904,7 +5926,7 @@ def _handle_logs(args: argparse.Namespace):
         entries = [e for e in entries if e['timestamp'].startswith(today_str)]
 
     if not entries:
-        console.print(f'[dim]No log entries at level {args.level} or above[/dim]')
+        console.print(f'[dim]No log entries at level {escape(str(args.level))} or above[/dim]')
         return
 
     # Sort chronologically, take last N
@@ -4930,7 +5952,12 @@ def _handle_logs(args: argparse.Namespace):
             # Truncate very long messages for display
             if len(msg) > 300:
                 msg = msg[:300] + '...'
-            console.print(f'[{style}]{ts} [{level:>8}] [{mod}] {msg}[/{style}]')
+            # A log line is text: read as markup, '[trading_runtime]' vanished
+            # from every line, 'farms_down=[usfarm,ushmds]' read 'farms_down='
+            # and a message holding '[/...]' ended the command. The colour tags
+            # stay (a red line sets the exit status, as it always did).
+            body = escape(f'{ts} [{level:>8}] [{mod}] {msg}')
+            console.print(f'[{style}]{body}[/{style}]')
 
 
 def _handle_risk(mmr: MMR, args: argparse.Namespace):
@@ -5097,21 +6124,21 @@ def _handle_session(mmr: MMR, args: argparse.Namespace):
     config_table = Table(title='Position Sizing Config', show_header=False)
     config_table.add_column('Key', style='bold')
     config_table.add_column('Value')
-    config_table.add_row('Risk Level', f'[bold]{cfg["risk_level"]}[/bold]')
+    config_table.add_row('Risk Level', f'[bold]{escape(str(cfg["risk_level"]))}[/bold]')
     if cfg.get('base_position_pct', 0) > 0 and cfg.get('effective_base_usd', 0) != cfg['base_position_usd']:
-        config_table.add_row('Base Position', f'{_money(cfg["effective_base_usd"])} ({cfg["base_position_pct"]:.1%} of net liq)')
+        config_table.add_row('Base Position', f'{escape(str(_money(cfg["effective_base_usd"])))} ({cfg["base_position_pct"]:.1%} of net liq)')
     else:
-        config_table.add_row('Base Position', f'{_money(cfg["base_position_usd"])} (fixed)')
+        config_table.add_row('Base Position', f'{escape(str(_money(cfg["base_position_usd"])))} (fixed)')
     _eff_loss = cfg.get('effective_daily_loss_limit_usd', cfg['daily_loss_limit_usd'])
     if _eff_loss != cfg['daily_loss_limit_usd']:
-        config_table.add_row('Daily Loss Limit', f'{_money(_eff_loss)} (risk gate; sizing config {_money(cfg["daily_loss_limit_usd"])})')
+        config_table.add_row('Daily Loss Limit', f'{escape(str(_money(_eff_loss)))} (risk gate; sizing config {escape(str(_money(cfg["daily_loss_limit_usd"])))})')
     else:
-        config_table.add_row('Daily Loss Limit', _money(cfg["daily_loss_limit_usd"]))
-    config_table.add_row('Min Position', _money(cfg["min_position_usd"]))
-    config_table.add_row('Max Position', _money(cfg["max_position_usd"]))
+        config_table.add_row('Daily Loss Limit', _cell(_money(cfg["daily_loss_limit_usd"])))
+    config_table.add_row('Min Position', _cell(_money(cfg["min_position_usd"])))
+    config_table.add_row('Max Position', _cell(_money(cfg["max_position_usd"])))
     config_table.add_row('Max Position %', f'{cfg["max_position_pct"]:.0%} of net liq')
     config_table.add_row('Max Exposure', f'{cfg["max_total_exposure_pct"]:.0%} of net liq')
-    config_table.add_row('Max Positions', str(cfg['max_positions']))
+    config_table.add_row('Max Positions', _cell(str(cfg['max_positions'])))
     config_table.add_row('Max ADV %', f'{cfg["max_adv_pct"]:.1%} of daily volume')
     config_table.add_row('Spread Penalty', f'above {cfg["spread_penalty_threshold"]:.2%} spread, up to {cfg["spread_penalty_factor"]:.0%} reduction')
     console.print(config_table)
@@ -5122,9 +6149,9 @@ def _handle_session(mmr: MMR, args: argparse.Namespace):
         port_table = Table(title='Portfolio State', show_header=False)
         port_table.add_column('Key', style='bold')
         port_table.add_column('Value')
-        port_table.add_row('Net Liquidation', _money(port["net_liquidation"]))
-        port_table.add_row('Position Value', _money(port["gross_position_value"]))
-        port_table.add_row('Available Funds', _money(port["available_funds"]))
+        port_table.add_row('Net Liquidation', _cell(_money(port["net_liquidation"])))
+        port_table.add_row('Position Value', _cell(_money(port["gross_position_value"])))
+        port_table.add_row('Available Funds', _cell(_money(port["available_funds"])))
         pnl_color = 'green' if port['daily_pnl'] >= 0 else 'red'
         pnl_sign = '+' if port['daily_pnl'] > 0 else ''
         # Not a base-currency figure: per-position PnL in each instrument's
@@ -5134,11 +6161,11 @@ def _handle_session(mmr: MMR, args: argparse.Namespace):
             pnl_unit = f' ({"+".join(port.get("daily_pnl_currencies") or [])} added, not converted)'
         else:
             pnl_unit = f' {pnl_ccy}' if pnl_ccy else ''
-        port_table.add_row('Daily P&L', f'[{pnl_color}]{pnl_sign}${port["daily_pnl"]:,.0f}[/{pnl_color}]{pnl_unit}')
+        port_table.add_row('Daily P&L', f'[{pnl_color}]{pnl_sign}${port["daily_pnl"]:,.0f}[/{pnl_color}]{escape(str(pnl_unit))}')
         port_table.add_row('Exposure', f'{port["exposure_pct"]:.0%}')
-        port_table.add_row('Positions', str(port['position_count']))
+        port_table.add_row('Positions', _cell(str(port['position_count'])))
         if port['pending_proposal_value'] > 0:
-            port_table.add_row('Pending Proposals', _money(port["pending_proposal_value"]))
+            port_table.add_row('Pending Proposals', _cell(_money(port["pending_proposal_value"])))
         console.print(port_table)
     else:
         console.print('[dim]No portfolio data (trader_service not connected)[/dim]')
@@ -5149,8 +6176,8 @@ def _handle_session(mmr: MMR, args: argparse.Namespace):
     cap_table.add_column('Key', style='bold')
     cap_table.add_column('Value')
     if port['net_liquidation'] > 0:
-        cap_table.add_row('Remaining Budget', _money(cap["remaining_usd"]))
-    cap_table.add_row('Remaining Positions', f'{cap["remaining_positions"]}')
+        cap_table.add_row('Remaining Budget', _cell(_money(cap["remaining_usd"])))
+    cap_table.add_row('Remaining Positions', f'{escape(str(cap["remaining_positions"]))}')
     console.print(cap_table)
 
     # Recommended sizes
@@ -5164,7 +6191,7 @@ def _handle_session(mmr: MMR, args: argparse.Namespace):
                         ('Low (0.2)', 'low_confidence')]:
         s = sizes[key]
         note = s['capped_by'] if s['capped_by'] else ''
-        size_table.add_row(label, _money(s["amount_usd"]), note)
+        size_table.add_row(_cell(label), _cell(_money(s["amount_usd"])), _cell(note))
     console.print(size_table)
     if not base_ccy:
         console.print('[dim]Amounts are in the account base currency, which was not read '
@@ -5174,7 +6201,7 @@ def _handle_session(mmr: MMR, args: argparse.Namespace):
     if summary['warnings']:
         console.print()
         for w in summary['warnings']:
-            console.print(f'[yellow]  Warning: {w}[/yellow]')
+            console.print(f'[yellow]  Warning: {escape(str(w))}[/yellow]')
 
 
 def _handle_strategies(mmr: MMR, args: argparse.Namespace):
@@ -5199,9 +6226,21 @@ def _handle_strategies(mmr: MMR, args: argparse.Namespace):
         else:
             print_status(f'Disable failed: {result.error}', success=False)
     elif action == 'reload':
-        result = mmr.reload_strategies()
+        # The operator's own reload (owner decision 49): it also re-examines a
+        # strategy that was loaded DISARMED for want of a gauntlet PASS. The
+        # reload a deploy / undeploy confirms itself with
+        # (`_ack_strategy_config`) does not say this, and arms nothing.
+        result = mmr.reload_strategies(recheck_arming=True)
         if result.is_success():
-            print_status('Strategies reloaded')
+            from trader.trading.strategy import refused_entries_in
+            refused = refused_entries_in(getattr(result, 'warnings', None))
+            if refused and _json_mode:
+                print(_json_dumps({'success': True, 'message': 'Strategies reloaded',
+                                   'refused_entries': refused}))
+            else:
+                print_status('Strategies reloaded')
+                for name, reason in refused.items():
+                    _say_refused_entry(name, reason)
         else:
             print_status(f'Reload failed: {result.error}', success=False)
     elif action == 'adopt':
@@ -5212,6 +6251,18 @@ def _handle_strategies(mmr: MMR, args: argparse.Namespace):
         result = mmr.adopt_legacy_holding(args.name, args.conid, args.avg_cost)
         if result.is_success():
             adopted = result.obj or {}
+            stop = adopted.get('adopted_stop') if adopted.get('restored_stop') else None
+            if stop:
+                # After a restore: the holding kept its owner and its cost;
+                # what was tied to it is the stop its row records.
+                trigger = stop.get('trigger')
+                print_status(
+                    f'Tied protective order {stop.get("order_id")} (SELL STP {stop.get("quantity")}'
+                    f'{"" if trigger is None else f" @ {trigger}"}, {stop.get("status")}, '
+                    f'{stop.get("filled")} filled) to {args.name} conId {args.conid}: '
+                    f'{adopted.get("quantity")} @ {adopted.get("avg_cost")} '
+                    f'(ownership epoch {adopted.get("ownership_epoch")} unchanged)')
+                return
             print_status(f'Adopted {args.name} conId {args.conid}: {adopted.get("quantity")} @ '
                          f'{adopted.get("avg_cost")} (ownership epoch {adopted.get("ownership_epoch")})')
         else:
@@ -5332,7 +6383,7 @@ def _handle_strategies_list(mmr: MMR):
             'DISABLED': '[dim]disabled[/dim]',
             'ERROR': '[bold red]ERROR[/bold red]',
             'NOT_INSTALLED': '[dim]not installed[/dim]',
-        }.get(state_raw, state_raw)
+        }.get(state_raw, escape(state_raw))
 
         conids = row.get('conids') or []
         if not conids:
@@ -5340,14 +6391,14 @@ def _handle_strategies_list(mmr: MMR):
         else:
             mapped = [sym_lookup.get(c, str(c)) for c in conids]
             if len(mapped) <= 6:
-                symbols_disp = f'{len(mapped)}: ' + ', '.join(mapped)
+                symbols_disp = escape(f'{len(mapped)}: ' + ', '.join(mapped))
             else:
                 preview = ', '.join(mapped[:6])
-                symbols_disp = f'{len(mapped)}: {preview}, +{len(mapped) - 6} more'
+                symbols_disp = escape(f'{len(mapped)}: {preview}, +{len(mapped) - 6} more')
 
         params = row.get('params')
         if params and isinstance(params, dict):
-            params_disp = ', '.join(f'{k}={v}' for k, v in params.items())
+            params_disp = escape(', '.join(f'{k}={v}' for k, v in params.items()))
         else:
             params_disp = '[dim]-[/dim]'
 
@@ -5363,11 +6414,11 @@ def _handle_strategies_list(mmr: MMR):
             edge_disp = '[yellow]not evaluated[/yellow]'
 
         table.add_row(
-            str(row.get('name', '?')),
+            _cell(str(row.get('name', '?'))),
             state_disp,
             auto_disp,
-            str(row.get('bar_size', '?')),
-            str(row.get('hist_days_prior', '?')),
+            _cell(str(row.get('bar_size', '?'))),
+            _cell(str(row.get('hist_days_prior', '?'))),
             edge_disp,
             symbols_disp,
             params_disp,
@@ -5582,10 +6633,10 @@ def _handle_strategies_inspect(args: argparse.Namespace):
         elif r['mode'] == 'parse_error':
             mode_cell = '[red]parse error[/red]'
         else:
-            mode_cell = r['mode']
+            mode_cell = escape(str(r['mode']))
         tuns = ', '.join(f'{k}={v}' for k, v in r['tunables'].items())
-        tbl.add_row(r['class'], r['file'], mode_cell, tuns or '—',
-                     (r['docstring'] or '')[:80])
+        tbl.add_row(_cell(r['class']), _cell(r['file']), mode_cell, _cell(tuns or '—'),
+                     _cell((r['docstring'] or '')[:80]))
     console.print(tbl)
 
 
@@ -5641,7 +6692,7 @@ def _handle_strategies_available(args: argparse.Namespace):
                 name = s.get('name', '')
                 deployed_by_file.setdefault(mod, []).append(name)
         except Exception as ex:
-            console.print(f'[yellow]could not read {config_path}: {ex}[/yellow]')
+            console.print(f'[yellow]could not read {escape(str(config_path))}: {escape(str(ex))}[/yellow]')
 
     # 3. Walk the strategies directory, AST-parse each .py, find Strategy
     # subclasses, and build a report.
@@ -6726,11 +7777,11 @@ def _gauntlet_edge_suffix(edge: Optional[Dict[str, Any]]) -> str:
         return ''
     run = f" (gauntlet #{edge['run_id']})" if edge.get('run_id') is not None else ''
     if edge.get('edge_credible') is False:
-        console.print(f'[bold yellow]WARNING: gauntlet PASS{run} has NO statistically '
+        console.print(f'[bold yellow]WARNING: gauntlet PASS{escape(str(run))} has NO statistically '
                       f'credible edge (edge_credible: false)[/bold yellow]')
         label = 'edge_credible: false'
     else:
-        console.print(f'[yellow]WARNING: gauntlet PASS{run} carries no statistical '
+        console.print(f'[yellow]WARNING: gauntlet PASS{escape(str(run))} carries no statistical '
                       f'evidence of an edge (edge_credible: null)[/yellow]')
         label = 'edge_credible: null'
     for w in edge.get('warnings') or []:
@@ -6930,12 +7981,12 @@ def _handle_strategies_gauntlet(args: argparse.Namespace):
                     detail_parts.append(f"{fname}: {fres.get('detail', '')}")
         if stage == 's4_psr' and check.get('psr') is not None:
             detail_parts.append(f"psr={check['psr']:.4f}")
-        status_cell = _status_style.get(status, status)
+        status_cell = _status_style.get(status, escape(str(status)))
         if stage in below_stages and status == 'pass':
             # record-only stage that computed a value under its bar: the row
             # must not read as a clean green pass.
             status_cell = '[yellow]pass (record-only, below bar)[/yellow]'
-        tbl.add_row(stage, status_cell, '; '.join(detail_parts) or '—')
+        tbl.add_row(_cell(stage), status_cell, _cell('; '.join(detail_parts) or '—'))
     console.print(tbl)
     if result.get('params'):
         session = (result['checks'].get('s3_battery') or {}).get('session')
@@ -6960,7 +8011,7 @@ def _handle_strategies_gauntlet(args: argparse.Namespace):
         else:
             console.print(
                 f'[bold yellow]Gauntlet PASS (safety stages only) — hash '
-                f'{result["code_hash"][:12]}… may now be deployed/enabled, but '
+                f'{escape(str(result["code_hash"][:12]))}… may now be deployed/enabled, but '
                 f'it has {"NO credible" if edge_credible is False else "no evaluated"} '
                 f'statistical edge[/bold yellow]')
     else:
@@ -6995,6 +8046,18 @@ def _write_strategy_config(config_path, config):
             os.unlink(temporary)
 
 
+def _say_refused_entry(name, reason) -> None:
+    """One entry of strategy_runtime.yaml the runtime refused while it applied
+    the rest: a warning, not this command's failure. With ``--json`` it goes to
+    stderr, so that stdout stays the one document the command answers with."""
+    line = (f'Warning: strategy_runtime.yaml entry {name} is REFUSED by the runtime ({reason}); '
+            f'its deployment is retired and every other entry was applied')
+    if _json_mode:
+        print(line, file=sys.stderr)
+    else:
+        _print_words(line, 'yellow')
+
+
 def _ack_strategy_config(mmr, name, present, expected=None, source_hash=None):
     if mmr is None:
         print_status(f'Configuration saved for {name}; runtime application pending', success=False)
@@ -7003,6 +8066,17 @@ def _ack_strategy_config(mmr, name, present, expected=None, source_hash=None):
         result = mmr.reload_strategies()
         if not result.is_success():
             raise RuntimeError(result.error)
+        # A successful reload can name entries the runtime REFUSED while it
+        # applied the rest (owner decision 22). This acknowledgment judges its
+        # own entry: another entry's refusal is said and does not make this
+        # one unconfirmed; its own is the failure, with the runtime's reason.
+        from trader.trading.strategy import refused_entries_in
+        refused = refused_entries_in(getattr(result, 'warnings', None))
+        for other, reason in refused.items():
+            if other != name:
+                _say_refused_entry(other, reason)
+        if name in refused:
+            raise RuntimeError(f'the runtime REFUSED the entry and retired its deployment: {refused[name]}')
         strategies = result.obj
         if not isinstance(strategies, list):
             raise RuntimeError('runtime did not return an applied deployment snapshot')
@@ -7115,6 +8189,17 @@ def _handle_strategy_deploy(args: argparse.Namespace, mmr=None):
     # run the gauntlet instead); a signal-only strategy deploys with an
     # advisory, since it cannot place any order.
     auto_execute = bool(getattr(args, 'auto_execute', False))
+    # A strategy named like the operator (global, proposal, manual, operator)
+    # is never armed: its orders would be grouped with the operator's own and
+    # each could cancel the other's stops (BUG-254). The loader's own rule -
+    # it would load this entry DISARMED - asked before the gauntlet, so that
+    # the operator is not sent to run a gauntlet that cannot help. Without
+    # --auto-execute such a name deploys as before.
+    if auto_execute:
+        from trader.strategy.strategy_runtime import named_like_the_operator, operator_name_reason
+        if named_like_the_operator(name):
+            print_status(f'deploy refused: {operator_name_reason(name)}', success=False)
+            return
     refusal = _gauntlet_pass_refusal(strategy_file, class_name, module_path)
     if refusal:
         if auto_execute:
@@ -7226,7 +8311,7 @@ def _handle_strategy_deploy(args: argparse.Namespace, mmr=None):
                                 new_defs.append(resolved[0])
                         except Exception as ex:
                             if not _json_mode:
-                                console.print(f'[yellow]  could not resolve conId {cid}: {ex}[/yellow]')
+                                console.print(f'[yellow]  could not resolve conId {escape(str(cid))}: {escape(str(ex))}[/yellow]')
                     if new_defs:
                         if u is None:
                             u = Universe(name=target_universe, security_definitions=list(new_defs))
@@ -7238,14 +8323,14 @@ def _handle_strategy_deploy(args: argparse.Namespace, mmr=None):
                         accessor.update(u)
                         if not _json_mode:
                             for sd in new_defs:
-                                console.print(f'[dim]  registered {sd.symbol} (conId {sd.conId}) in universe {target_universe!r}[/dim]')
+                                console.print(f'[dim]  registered {escape(str(sd.symbol))} (conId {escape(str(sd.conId))}) in universe {target_universe!r}[/dim]')
                 finally:
                     try: rpc_mmr.close()
                     except Exception: pass
         except Exception as ex:
             if not _json_mode:
                 console.print(
-                    f'[yellow]  auto-register skipped ({type(ex).__name__}: {ex}) — '
+                    f'[yellow]  auto-register skipped ({escape(str(type(ex).__name__))}: {escape(str(ex))}) — '
                     f'strategy_service may report "could not find security definition" '
                     f'until the conid is added to a universe manually.[/yellow]'
                 )
@@ -7450,6 +8535,189 @@ def gateway_recovery_row(block: Any) -> Tuple[str, str]:
     return ('WARN', f"the gateway watchdog's IBKR-session recovery is {policy} ({reason})")
 
 
+def execution_journal_row(block: Any) -> Optional[Tuple[str, str]]:
+    """``('PASS' | 'WARN' | 'FAIL', text)`` for the ``execution_journal`` block
+    of the trader_service status, or None when the service states none (an
+    older trader_service). Pure.
+
+    While the journal is not healthy trader_service refuses every opening and
+    serves exits. FAIL when it says why (``error``): a restart on a journal
+    that holds one order as two rows refuses openings for good, and until this
+    row the only sign was replay_required=True in the pulse. WARN while only a
+    replay of the broker's executions is owed - the ordinary state for the
+    first seconds after a connect - or submissions wait to be recorded."""
+    if not isinstance(block, dict):
+        return None
+    if block.get('healthy') is True:
+        return ('PASS', 'healthy')
+    served = 'the stack cannot open a position (exits and cancels are served)'
+    error = block.get('error')
+    if isinstance(error, str) and error:
+        if block.get('replay_cannot_clear') is True:
+            return ('FAIL', f'not healthy: {error} - {served}; a replay of the broker\'s executions cannot '
+                            'clear this, the stored rows have to be reconciled')
+        return ('FAIL', f'not healthy: {error} - {served}')
+    if block.get('replay_required') is True:
+        return ('WARN', "the replay of the broker's executions is not confirmed yet: openings are refused "
+                        'until it is (trader_service retries it every 30 s; exits and cancels are served)')
+    return ('WARN', 'not healthy: order submissions are waiting to be recorded; openings are refused until '
+                    'they are (exits and cancels are served)')
+
+
+def execution_journal_status_lines(block: Any) -> list:
+    """What `mmr status` prints under its table when the trader_service's
+    execution journal is not healthy. Nothing for a healthy one or a service
+    that states none."""
+    row = execution_journal_row(block)
+    if row is None or row[0] == 'PASS':
+        return []
+    colour = 'red' if row[0] == 'FAIL' else 'yellow'
+    return [f'\n[bold {colour}]Execution journal:[/bold {colour}] {escape(row[1])}']
+
+
+def trading_filter_row(block: Any) -> Optional[Tuple[str, str]]:
+    """``('FAIL' | 'WARN', text)`` for the ``trading_filter`` block of the
+    trader_service status, or None when the service states none - which is
+    what a gate with its filter attached, that never judged an opening without
+    one, states. Pure.
+
+    A risk gate with no trading-filter object approves every instrument: the
+    deny / allow lists are not applied. Nothing is refused for it (whether it
+    should be is owner decision 195); this row is where it shows. FAIL while
+    no filter is attached, WARN when one is attached again and openings were
+    judged without it before."""
+    if not isinstance(block, dict):
+        return None
+    counted = block.get('openings_judged_without')
+    judged = counted if isinstance(counted, int) and not isinstance(counted, bool) and counted > 0 else 0
+    if block.get('attached') is False:
+        return ('FAIL', 'the risk gate has NO trading filter attached: the deny / allow lists are not being applied '
+                        f'to any order ({judged} opening(s) judged without them since this start). Restart '
+                        'trader_service')
+    if judged:
+        return ('WARN', f'{judged} opening(s) were judged while the risk gate had no trading filter attached '
+                        '(one is attached now): the deny / allow lists were not applied to them')
+    return None
+
+
+def configuration_in_force(raw: Any) -> dict:
+    """The blocks of the trader_service status that state the configuration in
+    force, each as `mmr status` shows it (the JSON view carries them under the
+    same names). ``{}`` for a service that states none, or an answer that is
+    not a status. Pure.
+
+    ``config_findings``: what the trader.yaml the service started with states
+    that nothing understands - a mistyped name or an unusable value under
+    ``risk_limits`` among them (the default limit is in force for it). While
+    one stands the service sends no opening.
+
+    ``risk_limits_changed``: the limits that were changed on the running
+    service (`mmr risk --max-...`, or the call behind it) and are not the ones
+    its trader.yaml gave: ``{limit: {configured, running}}``.
+
+    ``policy_files``: the full path of the trader configuration, the trading
+    filter and the position-sizing file the service has in force, and
+    ``one_directory`` - False when they are not in one directory (a service
+    started with ``--config``: its filter and its sizing rules still come
+    from the configuration directory).
+
+    ``trading_filter``: stated only when the risk gate has no trading-filter
+    object, or judged an opening without one (``trading_filter_row``)."""
+    if not isinstance(raw, dict):
+        return {}
+    stated: dict = {}
+    findings = raw.get('config_findings')
+    if isinstance(findings, (list, tuple)) and findings:
+        stated['config_findings'] = [str(finding) for finding in findings]
+    changed = raw.get('risk_limits_changed')
+    if isinstance(changed, dict) and changed:
+        stated['risk_limits_changed'] = {
+            str(key): dict(entry) for key, entry in changed.items() if isinstance(entry, dict)}
+    files = raw.get('policy_files')
+    if isinstance(files, dict) and files:
+        stated['policy_files'] = dict(files)
+    gate_filter = raw.get('trading_filter')
+    if trading_filter_row(gate_filter) is not None:
+        stated['trading_filter'] = dict(gate_filter)
+    return stated
+
+
+def configuration_status_lines(stated: Any) -> list:
+    """What `mmr status` prints under its table about the configuration in
+    force (``configuration_in_force``). Nothing when nothing is stated."""
+    if not isinstance(stated, dict):
+        return []
+    lines = []
+    findings = stated.get('config_findings')
+    if findings:
+        said = f'trader.yaml is not understood ({len(findings)} finding(s): ' + '; '.join(findings) + (
+            '): the stack cannot open a position (exits are served) until trader_service is restarted on a '
+            'corrected file')
+        lines.append(f'\n[bold red]Configuration:[/bold red] {escape(said)}')
+    changed = stated.get('risk_limits_changed')
+    if changed:
+        each = []
+        for key in sorted(changed):
+            entry = changed[key]
+            each.append(f'{key} is {entry.get("running")!r}, the configuration gave {entry.get("configured")!r}')
+        said = (f'{len(each)} limit(s) changed on the running service and not in trader.yaml: ' + '; '.join(each)
+                + ". They last until trader_service restarts; the file's values apply again then")
+        lines.append(f'\n[bold yellow]Risk limits:[/bold yellow] {escape(said)}')
+    files = stated.get('policy_files')
+    if files:
+        said = '; '.join(f'{label} {files.get(key) or "(not stated)"}' for key, label in (
+            ('trader_config', 'trader configuration'), ('trading_filter', 'trading filter'),
+            ('position_sizing', 'position sizing')))
+        lines.append(f'\n[dim]Policy files in force: {escape(said)}[/dim]')
+        if files.get('one_directory') is False:
+            lines.append('[bold yellow]Policy files:[/bold yellow] ' + escape(
+                'they are not in one directory. The trading filter and the sizing rules are read from the '
+                'configuration directory whatever trader.yaml the service was started with: a '
+                'trading_filters.yaml or position_sizing.yaml beside that trader.yaml is NOT in force'))
+    filter_row = trading_filter_row(stated.get('trading_filter'))
+    if filter_row is not None:
+        colour = 'red' if filter_row[0] == 'FAIL' else 'yellow'
+        lines.append(f'\n[bold {colour}]Trading filter:[/bold {colour}] {escape(filter_row[1])}')
+    return lines
+
+
+def failed_self_checks_in(raw: Any) -> dict:
+    """``{'failed_self_checks': block}`` when the trader_service status ``raw``
+    states that a self-check of the order path failed while an order was being
+    placed - ``block`` is ``{'count', 'checks': [{'check', 'rule', 'kind',
+    'count', 'last_at', 'last_where', 'last_intent'}]}`` as the service sends
+    it - and ``{}`` for a service that states none, or an answer that is not a
+    status. Pure."""
+    block = raw.get('failed_self_checks') if isinstance(raw, dict) else None
+    if not isinstance(block, dict) or not isinstance(block.get('checks'), (list, tuple)) or not block['checks']:
+        return {}
+    return {'failed_self_checks': dict(block)}
+
+
+def failed_self_check_lines(block: Any) -> list:
+    """What `mmr status` prints under its table for the ``failed_self_checks``
+    block (``failed_self_checks_in``). Nothing when there is none.
+
+    A self-check is one of the code's own runtime contracts on a decision an
+    order passes through. A placement that meets a failed one is answered as
+    a failure - an exit as well as an opening (whether an exit should go out
+    all the same is owner decision 94) - so each one is worth a look: the
+    trader log has an ERROR `SELF-CHECK FAILED` with the values for each."""
+    if not isinstance(block, dict):
+        return []
+    checks = [entry for entry in (block.get('checks') or ()) if isinstance(entry, dict)]
+    if not checks:
+        return []
+    each = '; '.join(
+        f'{entry.get("check")} - {entry.get("rule")} (x{entry.get("count")}, last {entry.get("last_at")}, '
+        f'{entry.get("last_where")}' + (f', intent {entry.get("last_intent")}' if entry.get('last_intent') else '')
+        + ')' for entry in checks)
+    said = (f'{block.get("count")} self-check failure(s) on the order path since trader_service started: {each}. '
+            'The order that met one was answered as a failure, an exit included: see `SELF-CHECK FAILED` in the '
+            'trader log, then `mmr orders` and `mmr portfolio`')
+    return [f'\n[bold red]Self-checks:[/bold red] {escape(said)}']
+
+
 def _collect_stack_checks(exchanges: str = 'NYSE,ASX',
                           expect_running: Optional[int] = None) -> list:
     """The stack trade-readiness checks shared by `mmr verify` (full table,
@@ -7522,6 +8790,17 @@ def _collect_stack_checks(exchanges: str = 'NYSE,ASX',
                    f'trader.yaml is not understood ({len(_said)} finding(s): ' + '; '.join(_said)
                    + '): the stack cannot open a position (exits are served) until trader_service '
                      'is restarted on a corrected file')
+        # A risk gate with no trading-filter object: the deny / allow lists
+        # are not being applied. No row for a service that does not state it.
+        _filter_row = trading_filter_row(service_status.get('trading_filter'))
+        if _filter_row is not None:
+            record('trading_filter', *_filter_row)
+        # The execution journal as trader_service's order tracker sees it:
+        # while it is not healthy every opening is refused, and this is where
+        # it says why. No row for a service that does not state it.
+        _journal_row = execution_journal_row(service_status.get('execution_journal'))
+        if _journal_row is not None:
+            record('execution_journal', *_journal_row)
         if not service_status.get('storage_connected', True):
             record('storage', 'FAIL', 'DuckDB storage not connected')
     else:
@@ -7708,8 +8987,8 @@ def _handle_verify(args: argparse.Namespace) -> bool:
         colour = {'PASS': 'green', 'FAIL': 'bold red', 'WARN': 'yellow', 'SKIP': 'dim'}
         for c in checks:
             st = str(c.get('status', ''))
-            table.add_row(str(c.get('check', '')), f'[{colour.get(st, "white")}]{st}[/]',
-                          str(c.get('detail', '')))
+            table.add_row(_cell(str(c.get('check', ''))), f'[{colour.get(st, "white")}]{escape(str(st))}[/]',
+                          _cell(str(c.get('detail', ''))))
         console.print(table)
         if ok and not warned:
             print_status('VERIFY PASS — stack is trade-ready', success=True)
@@ -7787,9 +9066,19 @@ def _handle_strategy_pnl(args: argparse.Namespace):
     trade). Every figure is GROSS: fill events record no commission, and the
     output says so (``pnl_basis`` / ``commissions`` in JSON, the table title
     and a note otherwise) instead of leaving the numbers to be read as net.
+
+    Every figure is per (strategy, CURRENCY): one row for each, and no rate
+    is applied anywhere (2026-12, BUG-58; a strategy with a +100 USD and a
+    +100 AUD round trip used to show 200.00). A fill's currency is the one
+    recorded with it (every fill from 2026-12); an older fill takes the
+    catalogue's currency for its conId when the universes give exactly one,
+    and is ``unknown`` - a currency of its own - otherwise. A row states its
+    ``currency`` unless its strategy's fills are all ``unknown``: that row
+    has the keys it always had.
     """
     import pandas as pd
     from trader.container import Container
+    from trader.data.currency_totals import UNKNOWN
     from trader.data.event_store import EventStore, fill_price_or_none
 
     cfg = Container.instance().config()
@@ -7798,8 +9087,31 @@ def _handle_strategy_pnl(args: argparse.Namespace):
         print_status('duckdb_path not configured', success=False)
         return
 
+    # The catalogue's word on a conId whose fills recorded no currency: read
+    # once, and only if such a fill exists. A conId the universes hold in two
+    # currencies, or not at all, has no answer here ('').
+    catalogue: dict = {}
+
+    def _catalogue_currency(conid) -> str:
+        if 'read' not in catalogue:
+            catalogue['read'] = {}        # a catalogue that cannot be read answers nothing, once
+            from trader.data.universe import UniverseAccessor
+            accessor = UniverseAccessor(duckdb_path, cfg.get('universe_library', 'Universes'))
+            listed: dict = {}
+            for universe in accessor.get_all():
+                for definition in universe.security_definitions:
+                    currency = str(getattr(definition, 'currency', '') or '').strip().upper()
+                    if currency:
+                        listed.setdefault(int(definition.conId), set()).add(currency)
+            catalogue['read'] = listed
+        try:
+            found = catalogue['read'].get(int(conid), set())
+        except (TypeError, ValueError):
+            return ''
+        return next(iter(found)) if len(found) == 1 else ''
+
     store = EventStore(duckdb_path)
-    report = store.realized_pnl_by_strategy()
+    report = store.realized_pnl_by_strategy(currency_of=_catalogue_currency)
     strategies = report['strategies']
     if not getattr(args, 'all', False):
         strategies = {k: v for k, v in strategies.items()
@@ -7831,9 +9143,19 @@ def _handle_strategy_pnl(args: argparse.Namespace):
     except Exception as e:
         rpc_error = e  # service down — the realized ledger is still available
 
-    rows = []
+    # One row per (strategy, currency): a strategy that traded two currencies
+    # has two rows and no figure that adds them.
+    per_currency = []
     for name in sorted(strategies):
-        s = strategies[name]
+        entry = strategies[name]
+        if entry.get('mixed_currencies'):
+            per_currency.extend((name, currency, bucket)
+                                for currency, bucket in entry['by_currency'].items())
+        else:
+            per_currency.append((name, entry.get('currency'), entry))      # None: nothing known
+
+    rows = []
+    for name, currency, s in per_currency:
         open_qty = sum(lot['quantity'] for lot in s['open_lots'])
         unrealized = None
         if s['open_lots'] and prices:
@@ -7848,6 +9170,7 @@ def _handle_strategy_pnl(args: argparse.Namespace):
         closed = s['closed_trades']
         rows.append({
             'strategy': name,
+            **({} if currency is None else {'currency': currency}),
             'realized_today': (round(s['realized_today'], 2)
                                if s['realized_today'] is not None else None),
             'realized_total': (round(s['realized_total'], 2)
@@ -7874,23 +9197,37 @@ def _handle_strategy_pnl(args: argparse.Namespace):
                     'rows': rows}, title='Strategy PnL')
         return
     display_rows = [{k: '-' if v is None else v for k, v in row.items()} for row in rows]
+    # The currency column is shown as soon as one row has a currency to state.
+    stated = any('currency' in row for row in rows)
+    if stated:
+        display_rows = [{'strategy': row['strategy'], 'currency': row.get('currency', UNKNOWN),
+                         **{k: v for k, v in row.items() if k not in ('strategy', 'currency')}}
+                        for row in display_rows]
     print_df(pd.DataFrame(display_rows),
-             title='Per-strategy PnL (attributed fills; gross, before commissions)')
+             title='Per-strategy PnL (attributed fills; gross, before commissions; per currency)')
     console.print(f'[dim]commissions: {commissions_note}. '
                   "'trades' counts exit orders, not partial fills.[/dim]")
+    if stated:
+        console.print('[dim]every figure is in the currency of its row; nothing is converted or '
+                      'added across currencies.[/dim]')
+    if any(row.get('currency', UNKNOWN) == UNKNOWN for row in rows):
+        console.print(f"[dim]currency {escape(str(UNKNOWN))} for {'some' if stated else 'these'} fills: recorded "
+                      'before 2026-12 with a conId that is in no universe, or in universes of two '
+                      "currencies. Their figures are in the instruments' own currencies, "
+                      'unconverted.[/dim]')
     if report.get('unevaluable_trades'):
-        console.print(f"[dim]{report['unevaluable_trades']} matched close(s) lack "
+        console.print(f"[dim]{escape(str(report['unevaluable_trades']))} matched close(s) lack "
                       'a usable fill price or cost basis — affected PnL and '
                       'win rates are unavailable. Quantities remain matched.[/dim]')
     if report['unmatched_sells']:
-        console.print(f"[dim]{report['unmatched_sells']} SELL fill(s) had no matching "
+        console.print(f"[dim]{escape(str(report['unmatched_sells']))} SELL fill(s) had no matching "
                       'attributed BUY (manual interleaving or pre-tagging fills) — '
                       'excluded from PnL.[/dim]')
     if report.get('excluded_fills'):
-        console.print(f"[dim]{report['excluded_fills']} fill(s) annotated excluded "
+        console.print(f"[dim]{escape(str(report['excluded_fills']))} fill(s) annotated excluded "
                       "(see 'strategies fills') — not counted above.[/dim]")
     if rpc_error is not None:
-        console.print(f'[dim]trader_service unreachable ({rpc_error}) — unrealized '
+        console.print(f'[dim]trader_service unreachable ({escape(str(rpc_error))}) — unrealized '
                       'marks unavailable; the realized ledger needs no service.[/dim]')
     elif not prices:
         console.print('[dim]no live portfolio positions to mark against — '
@@ -8265,7 +9602,7 @@ def _handle_backtests(args: argparse.Namespace):
         table.add_column('t_in_mkt', justify='right', no_wrap=True, width=5)
         table.add_column('note',    overflow='ellipsis', width=22)
 
-        def _cell(value, classifier, formatter):
+        def _metric_cell(value, classifier, formatter):
             return Text(formatter(value), style=_bt_style(classifier, value))
 
         for r in records:
@@ -8287,14 +9624,14 @@ def _handle_backtests(args: argparse.Namespace):
             table.add_row(
                 id_text,
                 Text(class_display, style=class_style),
-                _cell(r.total_trades, _bt_class_trades, lambda v: f'{v}'),
-                _cell(r.total_return, _bt_class_return, lambda v: f'{v:+.2%}'),
-                _cell(r.sharpe_ratio, _bt_class_sharpe, lambda v: f'{v:+.2f}'),
-                _cell(r.sortino_ratio, _bt_class_sortino, lambda v: f'{v:+.2f}'),
-                _cell(r.calmar_ratio, _bt_class_calmar, lambda v: f'{v:.2f}'),
-                _cell(r.max_drawdown, _bt_class_max_dd, lambda v: f'{v:.2%}'),
+                _metric_cell(r.total_trades, _bt_class_trades, lambda v: f'{v}'),
+                _metric_cell(r.total_return, _bt_class_return, lambda v: f'{v:+.2%}'),
+                _metric_cell(r.sharpe_ratio, _bt_class_sharpe, lambda v: f'{v:+.2f}'),
+                _metric_cell(r.sortino_ratio, _bt_class_sortino, lambda v: f'{v:+.2f}'),
+                _metric_cell(r.calmar_ratio, _bt_class_calmar, lambda v: f'{v:.2f}'),
+                _metric_cell(r.max_drawdown, _bt_class_max_dd, lambda v: f'{v:.2%}'),
                 Text(pf_display, style=_bt_style(_bt_class_pf, pf)),
-                _cell(r.expectancy_bps, _bt_class_exp_bps, lambda v: f'{v:+.1f}'),
+                _metric_cell(r.expectancy_bps, _bt_class_exp_bps, lambda v: f'{v:+.1f}'),
                 Text(f'{r.time_in_market_pct:.0%}',
                      style=_bt_style(_bt_class_tim, r.time_in_market_pct)),
                 Text((r.note or '')[:20]),
@@ -8410,14 +9747,14 @@ def _handle_backtests(args: argparse.Namespace):
         tbl.add_column('value')
 
         def add(label, value, style=None):
-            tbl.add_row(label, _Text(str(value), style=style or ''))
+            tbl.add_row(_cell(label), _Text(str(value), style=style or ''))
 
         def add_metric(label, value, classifier, formatter):
             try:
                 style = _STYLE_FOR_CLASS.get(classifier(float(value)), '')
             except (TypeError, ValueError):
                 style = ''
-            tbl.add_row(label, _Text(formatter(value), style=style))
+            tbl.add_row(_cell(label), _Text(formatter(value), style=style))
 
         # --- Inputs ---
         add('id',                   r.id)
@@ -8561,7 +9898,7 @@ def _handle_backtests(args: argparse.Namespace):
         tbl.add_column('kurt', justify='right', width=6)
         for row in rows:
             if 'error' in row:
-                tbl.add_row(str(row['run_id']), _Text('not found', style='red'),
+                tbl.add_row(_cell(str(row['run_id'])), _Text('not found', style='red'),
                              '', '', '', '', '', '')
                 continue
             sc = row['statistical_confidence']
@@ -8593,7 +9930,7 @@ def _handle_backtests(args: argparse.Namespace):
             skew = sc['pnl_skew']
             kurt = sc['pnl_excess_kurtosis']
             tbl.add_row(
-                str(row['run_id']), row['class_name'], p_str,
+                _cell(str(row['run_id'])), _cell(row['class_name']), _cell(p_str),
                 psr_cell, p_cell, ci_cell,
                 f'{skew:+.2f}' if skew is not None else '—',
                 f'{kurt:+.2f}' if kurt is not None else '—',
@@ -9389,13 +10726,13 @@ def _print_backtest_cards(
             # Leading ⊘ means "hidden from default list" — reads consistently
             # with the table view's marker.
             panel_title = (
-                f'[dim]#{r.id} ⊘ {r.class_name}  {r.bar_size}[/]'
+                f'[dim]#{escape(str(r.id))} ⊘ {escape(str(r.class_name))}  {escape(str(r.bar_size))}[/]'
             )
         else:
             strong_mark = '✓ ' if strong else ''
             panel_title = (
-                f'[bold]#{r.id}[/] {strong_mark}[bold]{r.class_name}[/]  '
-                f'[dim]{r.bar_size}[/]'
+                f'[bold]#{escape(str(r.id))}[/] {strong_mark}[bold]{escape(str(r.class_name))}[/]  '
+                f'[dim]{escape(str(r.bar_size))}[/]'
             )
         panels.append(Panel(body, title=panel_title, border_style=border, width=44))
 
@@ -9427,7 +10764,7 @@ def _print_backtest_metrics_help():
     table.add_column('good', style='green')
     table.add_column('where it lies', style='yellow')
     for name, what, good, watch in _BACKTEST_METRIC_HELP:
-        table.add_row(name, what, good, watch)
+        table.add_row(_cell(name), _cell(what), _cell(good), _cell(watch))
     console.print(table)
     console.print(
         "\n[dim]Heuristic: a strategy worth paper-trading usually has "
@@ -9770,15 +11107,15 @@ def _handle_sweep_run(args: argparse.Namespace):
         if _json_mode:
             print(_json_dumps({'data': plan, 'title': 'Sweep Dry-run'}))
             return
-        console.print(f'[bold]Dry-run: {manifest_path.name}[/]')
+        console.print(f'[bold]Dry-run: {escape(str(manifest_path.name))}[/]')
         console.print(f'  total jobs: {total_jobs}')
         console.print(f'  est CPU-time: {total_cpu_seconds / 60:.1f} min '
                        f'(~{est_per_job_seconds}s/job ×{total_jobs})')
         console.print(f'  est wall time: {wall_seconds / 60:.1f} min')
         for s in plan['sweeps']:
             console.print(
-                f'  • {s["name"]:<30} {s["jobs"]:>4} jobs  '
-                f'concurrency={s["concurrency"]}'
+                f'  • {escape(str(s["name"])):<30} {escape(str(s["jobs"])):>4} jobs  '
+                f'concurrency={escape(str(s["concurrency"]))}'
             )
         return
 
@@ -9862,8 +11199,8 @@ async def _run_sweeps_async(
 
         if not _json_mode:
             console.print(
-                f'[bold]Sweep #{sweep_id}: {spec["name"]}[/] '
-                f'— {len(jobs)} jobs at concurrency={concurrency}'
+                f'[bold]Sweep #{escape(str(sweep_id))}: {escape(str(spec["name"]))}[/] '
+                f'— {len(jobs)} jobs at concurrency={escape(str(concurrency))}'
             )
 
         t0 = dt.datetime.now()
@@ -9892,8 +11229,8 @@ async def _run_sweeps_async(
         )
         if not _json_mode:
             console.print(
-                f'  → sweep #{sweep_id} {status}: {ok}/{len(jobs)} ok '
-                f'in {elapsed/60:.1f}m  |  digest: {digest_path}'
+                f'  → sweep #{escape(str(sweep_id))} {status}: {ok}/{len(jobs)} ok '
+                f'in {elapsed/60:.1f}m  |  digest: {escape(str(digest_path))}'
             )
 
         if cancel_requested['flag']:
@@ -10132,7 +11469,7 @@ def _write_sweep_digest(
         return str(path)
     except Exception as ex:
         if not _json_mode:
-            console.print(f'[yellow]digest write failed: {ex}[/yellow]')
+            console.print(f'[yellow]digest write failed: {escape(str(ex))}[/yellow]')
         return ''
 
 
@@ -10187,12 +11524,12 @@ def _handle_sweep_list(args: argparse.Namespace):
         if s.n_runs_failed:
             runs += f' (-{s.n_runs_failed})'
         tbl.add_row(
-            str(s.id), s.name,
-            f'[{status_style}]{s.status}[/]' if status_style else s.status,
-            runs,
-            str(s.started_at)[:16] if s.started_at else '—',
+            _cell(str(s.id)), _cell(s.name),
+            f'[{status_style}]{escape(str(s.status))}[/]' if status_style else _cell(s.status),
+            _cell(runs),
+            _cell(str(s.started_at)[:16]) if s.started_at else '—',
             dur,
-            s.digest_path or '—',
+            _cell(s.digest_path or '—'),
         )
     console.print(tbl)
 
@@ -10317,14 +11654,14 @@ def _handle_sweep_overfit(args: argparse.Namespace):
         print_json_result(payload, title=f'overfitting: sweep #{args.sweep_id}')
         return
 
-    console.print(f'\n[bold]sweep #{args.sweep_id} — {swp.name}[/bold]  '
+    console.print(f'\n[bold]sweep #{escape(str(args.sweep_id))} — {escape(str(swp.name))}[/bold]  '
                   f'({len(runs)} runs with equity curves)')
     for g in payload['groups']:
         dropped = (f", {g['n_curves_dropped']} curve(s) dropped as unalignable"
                    if g['n_curves_dropped'] else '')
-        console.print(f"\n[bold cyan]{g['group']}[/bold cyan]  "
-                      f"{g['n_trials_searched']} configurations searched"
-                      f"{dropped}")
+        console.print(f"\n[bold cyan]{escape(str(g['group']))}[/bold cyan]  "
+                      f"{escape(str(g['n_trials_searched']))} configurations searched"
+                      f"{escape(str(dropped))}")
         if g['pbo'] is None:
             console.print('  PBO: [yellow]not computable[/yellow] — curves could '
                           'not be aligned onto a common index')
@@ -10333,19 +11670,19 @@ def _handle_sweep_overfit(args: argparse.Namespace):
                       'yellow' if g['pbo'] >= 0.2 else 'green')
             console.print(
                 f"  PBO  [{colour}]{g['pbo']:.1%}[/{colour}]   "
-                f"(over {g['n_trials_in_pbo']} aligned trials; S={g['n_splits']}, "
-                f"{g['n_combinations']:,} splits, T={g['n_observations']}, "
+                f"(over {escape(str(g['n_trials_in_pbo']))} aligned trials; S={escape(str(g['n_splits']))}, "
+                f"{g['n_combinations']:,} splits, T={escape(str(g['n_observations']))}, "
                 f"median OOS rank {g['median_oos_rank']:.2f})")
             if g['pbo_caveat']:
-                console.print(f"       [dim]caveat: {g['pbo_caveat']}[/dim]")
+                console.print(f"       [dim]caveat: {escape(str(g['pbo_caveat']))}[/dim]")
         if g['winner_dsr'] is not None:
             dcol = ('green' if g['winner_dsr'] >= 0.95 else
                     'yellow' if g['winner_dsr'] >= 0.8 else 'red')
             console.print(
-                f"  best run #{g['winner_run_id']}  Sharpe {g['winner_sharpe']:.2f}   "
+                f"  best run #{escape(str(g['winner_run_id']))}  Sharpe {g['winner_sharpe']:.2f}   "
                 f"PSR {g['winner_psr']:.3f}  ->  "
                 f"DSR [{dcol}]{g['winner_dsr']:.3f}[/{dcol}]"
-                f"  (deflated for {g['n_trials_searched']} trials)")
+                f"  (deflated for {escape(str(g['n_trials_searched']))} trials)")
     console.print(
         '\n[dim]PBO is the probability the in-sample winner underperforms the '
         'median out of sample.\n'
@@ -10445,7 +11782,7 @@ def _handle_sweep_show(args: argparse.Namespace):
     from rich.text import Text as _Text
     from rich import box as _box
 
-    header_bits = [f'[bold]Sweep #{swp.id}: {swp.name}[/]']
+    header_bits = [f'[bold]Sweep #{escape(str(swp.id))}: {escape(str(swp.name))}[/]']
     status_style = {
         'running': 'cyan', 'completed': 'green',
         'failed': 'red', 'cancelled': 'yellow',
@@ -10456,19 +11793,19 @@ def _handle_sweep_show(args: argparse.Namespace):
         # so len(records) is the truth while the sweep is still running.
         eta_str = f', ETA {eta_s // 60}m' if eta_s else ''
         header_bits.append(
-            f'[{status_style}]running  {completed_now}/{planned} '
+            f'[{status_style}]running  {completed_now}/{escape(str(planned))} '
             f'({pct_complete:.0%}{eta_str})[/]'
         )
     else:
         header_bits.append(
-            f'[{status_style}]({swp.status}, '
-            f'{swp.n_runs_successful}/{swp.n_runs_planned} ok)[/]'
+            f'[{status_style}]({escape(str(swp.status))}, '
+            f'{escape(str(swp.n_runs_successful))}/{escape(str(swp.n_runs_planned))} ok)[/]'
         )
     console.print('  '.join(header_bits))
     if elapsed_s:
         console.print(f'[dim]elapsed: {elapsed_s/60:.1f}m[/]')
     if swp.digest_path:
-        console.print(f'[dim]digest: {swp.digest_path}[/]')
+        console.print(f'[dim]digest: {escape(str(swp.digest_path))}[/]')
     console.print('')
 
     tbl = Table(title=f'Top {min(args.top, len(records))} of {len(records)} runs',
@@ -10487,16 +11824,16 @@ def _handle_sweep_show(args: argparse.Namespace):
         pf_d = '∞' if pf > 1e15 else f'{pf:.2f}'
         p_str = ', '.join(f'{k}={v}' for k, v in sorted((r.params or {}).items()))
         tbl.add_row(
-            str(rank), str(r.id),
-            _format_conids_with_symbols(r.conids),
-            p_str,
+            _cell(str(rank)), _cell(str(r.id)),
+            _cell(_format_conids_with_symbols(r.conids)),
+            _cell(p_str),
             f'{_bt_composite_score(r):+.3f}',
             _Text(f'{r.total_return:+.2%}',
                    style=_bt_style(_bt_class_return, r.total_return)),
             _Text(f'{r.sharpe_ratio:+.2f}',
                    style=_bt_style(_bt_class_sharpe, r.sharpe_ratio)),
             _Text(pf_d, style=_bt_style(_bt_class_pf, pf)),
-            str(r.total_trades),
+            _cell(str(r.total_trades)),
         )
     console.print(tbl)
 
@@ -10614,16 +11951,16 @@ def _handle_sweep_watch(args: argparse.Namespace):
                 f'{k}={v}' for k, v in sorted((r.params or {}).items())
             )
             tbl.add_row(
-                str(rank), str(r.id),
-                _format_conids_with_symbols(r.conids),
-                p_str,
+                _cell(str(rank)), _cell(str(r.id)),
+                _cell(_format_conids_with_symbols(r.conids)),
+                _cell(p_str),
                 f'{_bt_composite_score(r):+.3f}',
                 _Text(f'{r.total_return:+.2%}',
                       style=_bt_style(_bt_class_return, r.total_return)),
                 _Text(f'{r.sharpe_ratio:+.2f}',
                       style=_bt_style(_bt_class_sharpe, r.sharpe_ratio)),
                 _Text(pf_d, style=_bt_style(_bt_class_pf, pf)),
-                str(r.total_trades),
+                _cell(str(r.total_trades)),
             )
 
         # Recent activity — most recently-created 5 runs regardless of rank,
@@ -10644,10 +11981,10 @@ def _handle_sweep_watch(args: argparse.Namespace):
                 f'{k}={v}' for k, v in sorted((r.params or {}).items())
             )
             recent_tbl.add_row(
-                str(r.id),
-                str(r.created_at)[:19] if r.created_at else '—',
-                _format_conids_with_symbols(r.conids),
-                p_str,
+                _cell(str(r.id)),
+                _cell(str(r.created_at)[:19]) if r.created_at else '—',
+                _cell(_format_conids_with_symbols(r.conids)),
+                _cell(p_str),
                 f'{_bt_composite_score(r):+.3f}',
             )
 
@@ -10674,12 +12011,12 @@ def _handle_sweep_watch(args: argparse.Namespace):
         if final and final.status != 'running':
             console.print(
                 f'\n[dim]sweep reached terminal state: '
-                f'[bold]{final.status}[/bold]. Full review: '
-                f'[cyan]mmr sweep show {args.sweep_id}[/cyan][/dim]'
+                f'[bold]{escape(str(final.status))}[/bold]. Full review: '
+                f'[cyan]mmr sweep show {escape(str(args.sweep_id))}[/cyan][/dim]'
             )
     except KeyboardInterrupt:
         console.print(
-            f'\n[yellow]stopped watching sweep #{args.sweep_id} '
+            f'\n[yellow]stopped watching sweep #{escape(str(args.sweep_id))} '
             f'(still running in the background)[/yellow]'
         )
 
@@ -10905,12 +12242,12 @@ def _handle_walk_forward(args: argparse.Namespace, now=None):
     total_runs = len(folds) * (len(cells) + 1)
     if not _json_mode:
         console.print(
-            f'\n[bold]walk-forward[/bold] {args.class_name} — {len(folds)} folds x '
+            f'\n[bold]walk-forward[/bold] {escape(str(args.class_name))} — {len(folds)} folds x '
             f'({len(cells)} cells fitted + 1 tested) = up to {total_runs} backtests')
         console.print(
             f'  {"anchored" if args.anchored else "rolling"} '
-            f'train={args.train_days}d test={args.test_days}d, '
-            f'selecting on {args.metric}, '
+            f'train={escape(str(args.train_days))}d test={escape(str(args.test_days))}d, '
+            f'selecting on {escape(str(args.metric))}, '
             f'{"live" if args.live_semantics else "accumulate"} semantics\n')
 
     def _progress(res):
@@ -10925,11 +12262,11 @@ def _handle_walk_forward(args: argparse.Namespace, now=None):
         chosen = json.dumps(res.chosen) if res.chosen else '—'
         ret = m.get('total_return')
         console.print(
-            f'  fold {res.fold.index}: fit {res.fold.train_start}..'
-            f'{res.fold.train_end} -> test {res.fold.test_start}..'
-            f'{res.fold.test_end}  chose {chosen}  '
-            f'OOS return {("%+.2f%%" % (ret * 100)) if ret is not None else "—"}'
-            f'  ({m.get("trades", 0)} trades)')
+            f'  fold {escape(str(res.fold.index))}: fit {escape(str(res.fold.train_start))}..'
+            f'{escape(str(res.fold.train_end))} -> test {escape(str(res.fold.test_start))}..'
+            f'{escape(str(res.fold.test_end))}  chose {escape(str(chosen))}  '
+            f'OOS return {escape(str(("%+.2f%%" % (ret * 100)) if ret is not None else "—"))}'
+            f'  ({escape(str(m.get("trades", 0)))} trades)')
 
     results = run_walk_forward(folds, cells, run_backtest, score,
                                on_fold=_progress, pass_measure_start=True)
@@ -10979,7 +12316,7 @@ def _handle_walk_forward(args: argparse.Namespace, now=None):
     console.print(
         f'  [bold]OUT-OF-SAMPLE[/bold]  compounded return '
         f'[{colour}]{compounded:+.2%}[/{colour}] over {len(oos_returns)} folds  '
-        f'({payload["oos_folds_profitable"]}/{len(oos_returns)} profitable)')
+        f'({escape(str(payload["oos_folds_profitable"]))}/{len(oos_returns)} profitable)')
     if stability is not None:
         scol = 'green' if stability >= 0.5 else 'yellow' if stability >= 0.25 else 'red'
         console.print(
@@ -11080,7 +12417,7 @@ def _handle_backtest_sweep(args: argparse.Namespace):
         params = {k: v for k, v in zip(keys, combo)}
         if not _json_mode:
             console.print(
-                f'[dim]({i}/{len(combos)})[/dim] {params} ...',
+                f'[dim]({escape(str(i))}/{len(combos)})[/dim] {escape(str(params))} ...',
                 end='',
             )
         try:
@@ -11092,7 +12429,7 @@ def _handle_backtest_sweep(args: argparse.Namespace):
             err = f'{type(ex).__name__}: {ex}'
             results.append({'params': params, 'error': err})
             if not _json_mode:
-                console.print(f' [red]ERROR[/red]: {err}')
+                console.print(f' [red]ERROR[/red]: {escape(str(err))}')
             continue
 
         final_equity = (
@@ -11153,7 +12490,7 @@ def _handle_backtest_sweep(args: argparse.Namespace):
             'record': record,
         })
         if not _json_mode:
-            console.print(f' run_id=[bold]#{rid}[/] score={score:+.3f}')
+            console.print(f' run_id=[bold]#{escape(str(rid))}[/] score={score:+.3f}')
 
     successful = [r for r in results if 'error' not in r]
     successful.sort(key=lambda r: r['score'], reverse=True)
@@ -11220,9 +12557,9 @@ def _handle_backtest_sweep(args: argparse.Namespace):
         pdisplay = ', '.join(f'{k}={v}' for k, v in sorted(entry['params'].items()))
         pf_d = '∞' if r.profit_factor > 1e15 else f'{r.profit_factor:.2f}'
         table.add_row(
-            str(rank),
-            str(entry['run_id']),
-            pdisplay,
+            _cell(str(rank)),
+            _cell(str(entry['run_id'])),
+            _cell(pdisplay),
             f'{entry["score"]:+.3f}',
             Text(str(r.total_trades),
                  style=_bt_style(_bt_class_trades, r.total_trades)),
@@ -11241,7 +12578,7 @@ def _handle_backtest_sweep(args: argparse.Namespace):
     if errors:
         console.print(
             f'[yellow]{len(errors)}/{len(combos)} combination(s) failed — '
-            f'first error: {errors[0]["error"]}[/yellow]'
+            f'first error: {escape(str(errors[0]["error"]))}[/yellow]'
         )
 
 
@@ -11382,7 +12719,7 @@ def _handle_backtest(args: argparse.Namespace):
         and not _json_mode
     ):
         console.print(
-            f'[yellow]⚠ Sharpe {result.sharpe_ratio:.2f} over only {span_days} days '
+            f'[yellow]⚠ Sharpe {result.sharpe_ratio:.2f} over only {escape(str(span_days))} days '
             f'is almost certainly noise — extend the window before trusting this signal.[/yellow]'
         )
 
@@ -11472,7 +12809,7 @@ def _handle_backtest(args: argparse.Namespace):
             sys.stderr.write(traceback.format_exc())
             sys.stderr.flush()
             if not _json_mode:
-                console.print(f'[yellow]Could not persist backtest run: {ex}[/yellow]')
+                console.print(f'[yellow]Could not persist backtest run: {escape(str(ex))}[/yellow]')
 
     if _json_mode:
         summary_only = getattr(args, 'summary_only', False)
@@ -11585,7 +12922,7 @@ def _handle_data(args: argparse.Namespace):
     elif action == 'quarantine-bad-bars':
         _handle_quarantine_bad_bars(args)
     else:
-        console.print(f'[yellow]Unknown data action: {action}[/yellow]')
+        console.print(f'[yellow]Unknown data action: {escape(str(action))}[/yellow]')
 
 
 _SUMMARY_DISPLAY_TZ = 'America/New_York'
@@ -11833,11 +13170,11 @@ def _handle_data_query(args: argparse.Namespace):
     print_df(out, title=title)
     if out.empty:
         # An empty frame is printed without its title: say what was asked for.
-        console.print(f'[dim]{title}[/dim]')
+        console.print(f'[dim]{escape(str(title))}[/dim]')
     for note in notes:
-        console.print(f'[yellow]Note: {note}[/yellow]')
+        console.print(f'[yellow]Note: {escape(str(note))}[/yellow]')
     if dropped:
-        console.print(f'[dim]{dropped} placeholder row(s) with no OHLC hidden '
+        console.print(f'[dim]{escape(str(dropped))} placeholder row(s) with no OHLC hidden '
                       f'(--include-placeholders to show)[/dim]')
 
 
@@ -12154,13 +13491,13 @@ def _handle_data_download(args: argparse.Namespace):
                 symbol, source, accessor, rpc_mmr,
                 exchange=exchange_hint, currency=currency_hint)
             if registered and not _json_mode:
-                console.print(f'[dim]  registered {symbol} → conId {sec_def.conId} in universe "downloads"[/dim]')
+                console.print(f'[dim]  registered {escape(str(symbol))} → conId {escape(str(sec_def.conId))} in universe "downloads"[/dim]')
         if sec_def is not None and not refusal:
             refusal = _listing_source_mismatch(sec_def, source)
         if refusal:
             failed += 1
             if not _json_mode:
-                console.print(f'[yellow]  {symbol}: refused - {refusal}[/yellow]')
+                console.print(f'[yellow]  {escape(str(symbol))}: refused - {escape(str(refusal))}[/yellow]')
             continue
         if sec_def is not None:
             conid = sec_def.conId
@@ -12189,9 +13526,9 @@ def _handle_data_download(args: argparse.Namespace):
             failed += 1
             if not _json_mode:
                 console.print(
-                    f'[yellow]  {symbol}: refused - could not resolve to a '
+                    f'[yellow]  {escape(str(symbol))}: refused - could not resolve to a '
                     f'conId.[/yellow] Add it first: '
-                    f'`mmr universe add downloads {symbol}`')
+                    f'`mmr universe add downloads {escape(str(symbol))}`')
             continue
 
         # Freshness guard: use tick_data.missing() to skip date ranges already
@@ -12219,20 +13556,20 @@ def _handle_data_download(args: argparse.Namespace):
                     )
                 except Exception as ex:
                     if not _json_mode:
-                        console.print(f'[dim]  missing() failed for {symbol}: {ex} — full-range fetch[/dim]')
+                        console.print(f'[dim]  missing() failed for {escape(str(symbol))}: {escape(str(ex))} — full-range fetch[/dim]')
                     missing_ranges = None
             elif not _json_mode:
                 # Say so: without a calendar every run re-downloads the whole
                 # window, and that used to be invisible.
                 console.print(
-                    f'[yellow]  {symbol}: no exchange calendar for '
-                    f'{getattr(sec_def, "primaryExchange", "") or getattr(sec_def, "exchange", "")!r} '
+                    f'[yellow]  {escape(str(symbol))}: no exchange calendar for '
+                    f'{escape(repr(getattr(sec_def, "primaryExchange", "") or getattr(sec_def, "exchange", "")))} '
                     f'— fetching the full window[/yellow]')
 
         if missing_ranges is not None and len(missing_ranges) == 0:
             skipped_up_to_date += 1
             if not _json_mode:
-                console.print(f'[dim]{symbol}: already up to date[/dim]')
+                console.print(f'[dim]{escape(str(symbol))}: already up to date[/dim]')
             continue
 
         fetch_ranges = missing_ranges if missing_ranges else [DateRange(start=start_date, end=end_date)]
@@ -12248,7 +13585,7 @@ def _handle_data_download(args: argparse.Namespace):
             try:
                 if not _json_mode:
                     console.print(
-                        f'[dim]Downloading {symbol} ({bar_size}) '
+                        f'[dim]Downloading {escape(str(symbol))} ({escape(str(bar_size))}) '
                         f'{dr.start.strftime("%Y-%m-%d")} → {dr.end.strftime("%Y-%m-%d")}...[/dim]'
                     )
                 if source == 'ib' and sec_def is None:
@@ -12296,7 +13633,7 @@ def _handle_data_download(args: argparse.Namespace):
                 if checked.note:
                     logging.warning('data download: %s', checked.note)
                     if not _json_mode:
-                        console.print(f'[yellow]  {checked.note}[/yellow]')
+                        console.print(f'[yellow]  {escape(str(checked.note))}[/yellow]')
                 if checked.rebuilt:
                     rebuilt.append(symbol)
                 if not df.empty:
@@ -12317,7 +13654,7 @@ def _handle_data_download(args: argparse.Namespace):
                 seams.append(str(seam))
                 logging.error('data download: %s', seam)
                 if not _json_mode:
-                    console.print(f'[red]  {seam}[/red]')
+                    console.print(f'[red]  {escape(str(seam))}[/red]')
                 break
             except Exception as e:
                 # "No data for this window" is an EMPTY RESULT, not a failure,
@@ -12332,19 +13669,19 @@ def _handle_data_download(args: argparse.Namespace):
                     symbol_empty_windows += 1
                     if not _json_mode:
                         console.print(
-                            f'[dim]  No data for {symbol} '
+                            f'[dim]  No data for {escape(str(symbol))} '
                             f'{dr.start.strftime("%Y-%m-%d")}-{dr.end.strftime("%Y-%m-%d")}'
                             f' (source has nothing for this window)[/dim]')
                 else:
                     symbol_failed = True
                     if not _json_mode:
-                        console.print(f'[red]  Error downloading {symbol} {dr.start.strftime("%Y-%m-%d")}-{dr.end.strftime("%Y-%m-%d")}: {e}[/red]')
+                        console.print(f'[red]  Error downloading {escape(str(symbol))} {dr.start.strftime("%Y-%m-%d")}-{dr.end.strftime("%Y-%m-%d")}: {escape(str(e))}[/red]')
 
         if symbol_rows > 0:
             completed += 1
             total_rows_written += symbol_rows
             if not _json_mode:
-                console.print(f'[dim]  Wrote {symbol_rows:,} rows for {symbol}[/dim]')
+                console.print(f'[dim]  Wrote {symbol_rows:,} rows for {escape(str(symbol))}[/dim]')
         elif symbol_failed:
             failed += 1
         else:
@@ -12358,7 +13695,7 @@ def _handle_data_download(args: argparse.Namespace):
             # silently fell a session behind.
             no_data += 1
             if not _json_mode:
-                console.print(f'[yellow]  No data returned for {symbol}[/yellow]')
+                console.print(f'[yellow]  No data returned for {escape(str(symbol))}[/yellow]')
 
     if rpc_mmr is not None:
         try: rpc_mmr.close()
@@ -12430,14 +13767,16 @@ def _handle_data_backup(args: argparse.Namespace):
     import os as _os
     from pathlib import Path as _Path
     from trader.container import Container
-    from trader.data.db_backup import run_backup
+    from trader.data.db_backup import latest_not_moved, run_backup
     from trader.data.duckdb_store import SHADOWED_DB_MARKER, ShadowedDatabaseError, _assert_not_shadowed
 
     cfg = Container.instance().config()
     duckdb_path = _os.path.expanduser(cfg.get('duckdb_path', '') or '')
     if not duckdb_path:
-        msg = 'duckdb_path not configured — nothing to back up'
-        print(_json_dumps({'success': False, 'message': msg}) if _json_mode else msg)
+        # Through the helper `data compact` uses on its twin of this branch: a
+        # night on which nothing was backed up is a failed job. In text mode -
+        # how the nightly job runs - it was a bare print and exit status 0.
+        print_status('duckdb_path not configured — nothing to back up', success=False)
         return
     data_dir = _Path(duckdb_path).parent
     backup_dir = data_dir.parent / 'backups'
@@ -12472,6 +13811,11 @@ def _handle_data_backup(args: argparse.Namespace):
         backup_dir = data_dir.parent / 'backups_host'
 
     summary = run_backup(data_dir, backup_dir, keep=keep, name=name)
+    # A complete automatic snapshot that `latest` was not moved to is not the
+    # recovery point: the link names what it named, nothing was pruned, and an
+    # empty volume would be seeded from the older snapshot. Said, and exit
+    # status 1 - recorded, never raised: this is not allowed to end the REPL.
+    stale_latest = latest_not_moved(summary, backup_dir, name)
     if host_database:
         summary = {**summary, 'backup_dir': str(backup_dir), 'host_database': True}
 
@@ -12479,6 +13823,8 @@ def _handle_data_backup(args: argparse.Namespace):
         print(_json_dumps({'data': summary, 'title': 'DB Backup'}))
         if not summary.get('complete', False):
             raise SystemExit(1)
+        if stale_latest:
+            _set_exit_code(1)       # the document is the same; `latest_updated` in it is false
         return
     if host_database:
         console.print(
@@ -12489,16 +13835,25 @@ def _handle_data_backup(args: argparse.Namespace):
         print_status('DB backup INCOMPLETE — not promoted to latest:', success=False)
         for d in summary['databases']:
             if not d['ok']:
-                console.print(f"  [red]{d['db']}: {d.get('error')}[/red]")
+                console.print(f"  [red]{escape(str(d['db']))}: {escape(str(d.get('error')))}[/red]")
+        if summary.get('pruned_incomplete'):
+            console.print(f'[dim]removed {len(summary["pruned_incomplete"])} older incomplete snapshot(s), '
+                          f'keeping newest {escape(str(keep))}[/dim]')
         raise SystemExit(1)
-    console.print(f'[bold]DB backup → {summary["dir"]}[/bold]\n')
+    console.print(f'[bold]DB backup → {escape(str(summary["dir"]))}[/bold]\n')
     for d in summary['databases']:
         if d['ok']:
-            console.print(f'  [green]✓[/green] {d["db"]:>22}  {d["bytes"]/1e6:.0f} MB')
+            console.print(f'  [green]✓[/green] {escape(str(d["db"])):>22}  {d["bytes"]/1e6:.0f} MB')
         else:
-            console.print(f'  [red]✗ {d["db"]:>22}  {d.get("error")}[/red]')
+            console.print(f'  [red]✗ {escape(str(d["db"])):>22}  {escape(str(d.get("error")))}[/red]')
+    if stale_latest:
+        print_status(f'DB backup is NOT the recovery point: {stale_latest}', success=False)
+        return
     if summary['pruned']:
-        console.print(f'\n[dim]pruned {len(summary["pruned"])} old snapshot(s), keeping newest {keep}[/dim]')
+        console.print(f'\n[dim]pruned {len(summary["pruned"])} old snapshot(s), keeping newest {escape(str(keep))}[/dim]')
+    if summary.get('pruned_incomplete'):
+        console.print(f'[dim]removed {len(summary["pruned_incomplete"])} incomplete snapshot(s) older than '
+                      f'this one[/dim]')
     console.print(f'[dim]latest → {backup_dir}/latest[/dim]')
 
 
@@ -12630,13 +13985,13 @@ def _handle_data_compact(args: argparse.Namespace):
     print_df(frame, title='DB Compaction' if apply else 'DB Usage')
     for row in report:
         if row['worth_compacting'] and not apply:
-            console.print(f"[yellow]{row['db']}: {row['reason']}[/yellow]")
+            console.print(f"[yellow]{escape(str(row['db']))}: {escape(str(row['reason']))}[/yellow]")
     if not apply and any(row['worth_compacting'] for row in report):
         console.print('[dim]`mmr data compact --apply` rebuilds these files (verified before the swap; the '
                       'old file is kept). Writers wait while a file is rebuilt, so run it while no market '
                       'is in session.[/dim]')
     for path in kept:
-        console.print(f'[dim]kept the replaced file: {path} — delete it once you are satisfied[/dim]')
+        console.print(f'[dim]kept the replaced file: {escape(str(path))} — delete it once you are satisfied[/dim]')
     for failure in failures:
         print_status(failure, success=False)
     if failures:
@@ -12738,7 +14093,7 @@ def _handle_data_dedup_daily(args: argparse.Namespace):
         return
     console.print(f'[bold]Daily dedup{" (dry-run)" if dry else ""}[/bold]\n')
     for d in details:
-        console.print(f'  {d["symbol"]:>10}  {verb} {d["removed"]:>4} duplicate bar(s)  [dim]tz={d["tz"]}[/dim]')
+        console.print(f'  {escape(str(d["symbol"])):>10}  {verb} {escape(str(d["removed"])):>4} duplicate bar(s)  [dim]tz={escape(str(d["tz"]))}[/dim]')
     console.print(f'\n[bold]{verb} {total_removed} duplicate bar(s) across {len(details)} symbol(s).[/bold]'
                   + ('' if not dry else '\n[dim]Re-run without --dry-run to apply.[/dim]'))
 
@@ -12850,7 +14205,7 @@ def _handle_data_migrate_timezone(args: argparse.Namespace):
         return
     console.print(f'[bold]Timezone migration{" (dry-run)" if dry else ""}[/bold]\n')
     for d in details:
-        console.print(f'  {d["symbol"]:>10}  {verb} {d["rekeyed"]:>4} daily bar(s)  [dim]tz={d["tz"]}[/dim]')
+        console.print(f'  {escape(str(d["symbol"])):>10}  {verb} {escape(str(d["rekeyed"])):>4} daily bar(s)  [dim]tz={escape(str(d["tz"]))}[/dim]')
     console.print(f'\n[bold]{verb} {total_rekeyed} bar(s) across {len(details)} symbol(s).[/bold]'
                   + ('' if not dry else '\n[dim]Re-run without --dry-run to apply.[/dim]'))
 
@@ -12884,7 +14239,7 @@ def _handle_data_migrate_symbols(args: argparse.Namespace):
         return
 
     if not _json_mode:
-        console.print(f'Found [bold]{len(string_symbols)}[/bold] symbol(s) with string keys: {", ".join(string_symbols)}')
+        console.print(f'Found [bold]{len(string_symbols)}[/bold] symbol(s) with string keys: {escape(str(", ".join(string_symbols)))}')
 
     # Spin up a short-lived RPC client
     from trader.sdk import MMR as _MMR
@@ -12907,7 +14262,7 @@ def _handle_data_migrate_symbols(args: argparse.Namespace):
                 resolved = mmr.resolve(symbol)  # List[SecurityDefinition]
                 if not resolved:
                     if not _json_mode:
-                        console.print(f'[yellow]  {symbol}: could not resolve via IB — skipping[/yellow]')
+                        console.print(f'[yellow]  {escape(str(symbol))}: could not resolve via IB — skipping[/yellow]')
                     skipped += 1
                     continue
                 sec_def = resolved[0]
@@ -12953,11 +14308,11 @@ def _handle_data_migrate_symbols(args: argparse.Namespace):
                 db.execute_atomic(_rekey)
 
                 if not _json_mode:
-                    console.print(f'[green]  ✓ {symbol} → conId {conid}[/green]')
+                    console.print(f'[green]  ✓ {escape(str(symbol))} → conId {escape(str(conid))}[/green]')
                 migrated += 1
             except Exception as ex:
                 if not _json_mode:
-                    console.print(f'[red]  {symbol}: migration failed: {ex}[/red]')
+                    console.print(f'[red]  {escape(str(symbol))}: migration failed: {escape(str(ex))}[/red]')
                 skipped += 1
     finally:
         try: mmr.close()
@@ -13123,8 +14478,8 @@ def _handle_data_refresh(args: argparse.Namespace):
         symbols = [sd.symbol for sd in uni.security_definitions]
         if not _json_mode:
             console.print(
-                f'[bold]→ {job_name}[/]: {len(symbols)} symbols, '
-                f'{bar_size} × {days}d, source={source}'
+                f'[bold]→ {escape(str(job_name))}[/]: {len(symbols)} symbols, '
+                f'{escape(str(bar_size))} × {days}d, source={escape(str(source))}'
             )
 
         # Reuse _handle_data_download: build a synthetic argparse.Namespace
@@ -13167,7 +14522,7 @@ def _handle_data_refresh(args: argparse.Namespace):
                 job_ok = dl_failed == 0 and not achieved_nothing
                 if achieved_nothing and not _json_mode:
                     console.print(
-                        f'[red]  {job_name}: every symbol returned empty and '
+                        f'[red]  {escape(str(job_name))}: every symbol returned empty and '
                         f'nothing was already current — the source has not '
                         f'published this window yet, or the window is wrong. '
                         f'Nothing was refreshed.[/red]')
@@ -13202,7 +14557,7 @@ def _handle_data_refresh(args: argparse.Namespace):
             mark = '[green]✓[/]' if r['success'] else '[red]✗[/]'
             detail = (f"{r.get('symbols','?')} syms via {r.get('source','?')}"
                       if r['success'] else r.get('error', '?'))
-            console.print(f'  {mark} {r["job"]}: {detail}')
+            console.print(f'  {mark} {escape(str(r["job"]))}: {escape(str(detail))}')
         console.print(f'[bold]{ok}/{len(results)} jobs ok[/]'
                       + (f', {fail} failed' if fail else ''))
 
@@ -13386,7 +14741,7 @@ def _handle_data_audit(args: argparse.Namespace):
         notes.append(message)
         _set_exit_code(1)
         if not _json_mode:
-            console.print(f'[red]{message}[/red]')
+            console.print(f'[red]{escape(str(message))}[/red]')
     # Not findings, but worth showing: no-data markers on days the venue was
     # CLOSED. They are the documented representation of "nothing traded"
     # (CLAUDE.md, "No-data markers are whole days") and one is written for
@@ -13620,23 +14975,23 @@ def _handle_data_audit(args: argparse.Namespace):
             bs, rule = k.split('|', 1)
             base = baseline.get(k, 0)
             style = 'red' if v > base else ('yellow' if v else 'green')
-            table.add_row(bs, rule, f'[{style}]{v}[/{style}]', str(base))
+            table.add_row(_cell(bs), _cell(rule), f'[{style}]{escape(str(v))}[/{style}]', _cell(str(base)))
         console.print(table)
         if not current:
             console.print('[green]no findings[/green]')
         for k, v in sorted(info.items()):
-            console.print(f'[dim]{k}: {v} (no-data markers on days the venue was closed — '
+            console.print(f'[dim]{escape(str(k))}: {escape(str(v))} (no-data markers on days the venue was closed — '
                           f'expected, not counted)[/dim]')
         if store.get('worth_compacting'):
-            console.print(f"[yellow]store: {store['db']} is {store['file_mb']:,.0f} MB and "
-                          f"{store['reason']} — `mmr data compact` (not a finding)[/yellow]")
+            console.print(f"[yellow]store: {escape(str(store['db']))} is {store['file_mb']:,.0f} MB and "
+                          f"{escape(str(store['reason']))} — `mmr data compact` (not a finding)[/yellow]")
 
     if regressions:
         for k, (now, was) in sorted(regressions.items()):
             print_status(f'data quality REGRESSED [{k}]: {now} > accepted {was}',
                          success=False)
             for item in examples.get(k, [])[:max(now - was, 3)]:
-                console.print(f"[dim]    {item['date']}  {item['series']}: {item['detail']}[/dim]")
+                console.print(f"[dim]    {escape(str(item['date']))}  {escape(str(item['series']))}: {escape(str(item['detail']))}[/dim]")
         if len(sys.argv) > 1:
             sys.exit(1)
 
@@ -13712,9 +15067,9 @@ def _handle_data_status(now=None):
         style = ('red' if r['stale_count'] > 0 or r['covered'] == 0
                  else 'yellow' if r['uncovered'] > 0
                  else 'green')
-        table.add_row(r['job'], r['universe'] or '—', r['bar_size'], cov,
-                      newest, f'[{style}]{oldest}[/{style}]',
-                      f'[{style}]{behind}[/{style}]', f'[{style}]{stale}[/{style}]')
+        table.add_row(_cell(r['job']), _cell(r['universe'] or '—'), _cell(r['bar_size']), _cell(cov),
+                      _cell(newest), f'[{style}]{escape(str(oldest))}[/{style}]',
+                      f'[{style}]{escape(str(behind))}[/{style}]', f'[{style}]{escape(str(stale))}[/{style}]')
     console.print(table)
 
 
@@ -13827,7 +15182,7 @@ def _handle_depth(mmr: MMR, args: argparse.Namespace):
         if _json_mode:
             print(_json_dumps({'success': False, 'message': str(e)}))
         else:
-            console.print(f'[red]Error: {e}[/red]')
+            console.print(f'[red]Error: {escape(str(e))}[/red]')
             if args.exchange:
                 console.print(
                     f'[yellow]Hint: verify the exchange code is correct '
@@ -13843,7 +15198,7 @@ def _handle_depth(mmr: MMR, args: argparse.Namespace):
         if _json_mode:
             print(_json_dumps({'success': False, 'message': str(e)}))
         else:
-            console.print(f'[red]Error: {e}[/red]')
+            console.print(f'[red]Error: {escape(str(e))}[/red]')
         return
 
     # Rich table to terminal
@@ -13860,7 +15215,7 @@ def _handle_depth(mmr: MMR, args: argparse.Namespace):
         chart_path = render_depth_chart(data, str(png_path))
 
         if not _json_mode:
-            console.print(f'[dim]Chart saved: {chart_path}[/dim]')
+            console.print(f'[dim]Chart saved: {escape(str(chart_path))}[/dim]')
 
         # Open in macOS Preview
         if not args.no_open:
@@ -13876,20 +15231,20 @@ def _handle_depth(mmr: MMR, args: argparse.Namespace):
 
 def _handle_listen(mmr: MMR, args: argparse.Namespace):
     """Stream ticks until Ctrl+C."""
-    console.print(f'[dim]Listening to {args.symbol} (Ctrl+C to stop)...[/dim]')
+    console.print(f'[dim]Listening to {escape(str(args.symbol))} (Ctrl+C to stop)...[/dim]')
 
     def on_tick(tick):
         if hasattr(tick, 'last') and hasattr(tick, 'bid') and hasattr(tick, 'ask'):
             symbol_name = tick.contract.symbol if hasattr(tick, 'contract') and tick.contract else args.symbol
             console.print(
-                f'  {symbol_name}  '
-                f'bid={getattr(tick, "bid", "")}'
-                f'  ask={getattr(tick, "ask", "")}'
-                f'  last={getattr(tick, "last", "")}'
-                f'  vol={getattr(tick, "volume", "")}'
+                f'  {escape(str(symbol_name))}  '
+                f'bid={escape(str(getattr(tick, "bid", "")))}'
+                f'  ask={escape(str(getattr(tick, "ask", "")))}'
+                f'  last={escape(str(getattr(tick, "last", "")))}'
+                f'  vol={escape(str(getattr(tick, "volume", "")))}'
             )
         else:
-            console.print(f'  {tick}')
+            console.print(f'  {escape(str(tick))}')
 
     sub = mmr.subscribe_ticks(args.symbol, on_tick, topic=args.topic,
                               exchange=args.exchange, currency=args.currency)
@@ -13936,11 +15291,11 @@ def _handle_history(mmr: MMR, args: argparse.Namespace):
             start_str = str(row['start'])[:19] if pd.notna(row['start']) else ''
             end_str = str(row['end'])[:19] if pd.notna(row['end']) else ''
             table.add_row(
-                str(row['symbol']),
-                row['name'] or '-',
-                row['bar_size'] or '-',
-                start_str,
-                end_str,
+                _cell(str(row['symbol'])),
+                _cell(row['name'] or '-'),
+                _cell(row['bar_size'] or '-'),
+                _cell(start_str),
+                _cell(end_str),
                 f"{int(row['rows']):,}",
             )
 
@@ -13958,7 +15313,7 @@ def _handle_history(mmr: MMR, args: argparse.Namespace):
 
     def _progress(text: str) -> None:
         if not _json_mode:
-            console.print(f'[dim]{text}[/dim]')
+            console.print(f'[dim]{escape(str(text))}[/dim]')
 
     if action == 'massive':
         _progress('Pulling Massive history via data_service...')
@@ -13989,7 +15344,7 @@ def _handle_history(mmr: MMR, args: argparse.Namespace):
             force=getattr(args, 'force', False),
         )
     else:
-        console.print(f'[yellow]Unknown history action: {action}[/yellow]')
+        console.print(f'[yellow]Unknown history action: {escape(str(action))}[/yellow]')
         return
 
     summary = _history_pull_summary(action, args, result)
@@ -13999,17 +15354,17 @@ def _handle_history(mmr: MMR, args: argparse.Namespace):
 
     if result.get('errors'):
         for err in result['errors']:
-            console.print(f'[red]  {err}[/red]')
+            console.print(f'[red]  {escape(str(err))}[/red]')
     for task in summary['tasks']:
         if task.get('start') is not None:
             state = 'ok' if task.get('ok') else 'FAILED'
-            console.print(f"[dim]  {task.get('symbol')} {task.get('start')} → {task.get('end')}: "
-                          f"{task.get('rows', 0)} rows written ({state})[/dim]")
+            console.print(f"[dim]  {escape(str(task.get('symbol')))} {escape(str(task.get('start')))} → {escape(str(task.get('end')))}: "
+                          f"{escape(str(task.get('rows', 0)))} rows written ({state})[/dim]")
 
     console.print(
-        f'[green]Done: {result["enqueued"]} enqueued, '
-        f'{result["completed"]} completed, '
-        f'{result["failed"]} failed[/green]'
+        f'[green]Done: {escape(str(result["enqueued"]))} enqueued, '
+        f'{escape(str(result["completed"]))} completed, '
+        f'{escape(str(result["failed"]))} failed[/green]'
     )
 
 
@@ -14091,7 +15446,7 @@ def _print_financial_df(df, title=None):
     for item in line_items:
         label = item.replace('_', ' ').title()
         cells = [_fmt_financial_value(df.iloc[i][item]) for i in range(len(df))]
-        table.add_row(label, *cells)
+        table.add_row(_cell(label), *cells)
 
     console.print(table)
 
@@ -14137,14 +15492,14 @@ def _handle_financials(mmr: MMR, args: argparse.Namespace):
                 return
             for filing in results:
                 section_label = section.replace('_', ' ').title()
-                console.print(f'\n[bold]{symbol} — {section_label}[/bold]')
-                console.print(f'[dim]Period: {filing.get("period_end", "?")}  '
-                              f'Filed: {filing.get("filing_date", "?")}  '
-                              f'URL: {filing.get("filing_url", "")}[/dim]')
+                console.print(f'\n[bold]{escape(str(symbol))} — {escape(str(section_label))}[/bold]')
+                console.print(f'[dim]Period: {escape(str(filing.get("period_end", "?")))}  '
+                              f'Filed: {escape(str(filing.get("filing_date", "?")))}  '
+                              f'URL: {escape(str(filing.get("filing_url", "")))}[/dim]')
                 console.print()
                 text = filing.get('text', '')
                 if text:
-                    console.print(text)
+                    console.print(text, markup=False)
                 else:
                     console.print('[dim]No text content[/dim]')
                 console.print()
@@ -14162,9 +15517,9 @@ def _handle_financials(mmr: MMR, args: argparse.Namespace):
                 df = mmr.cash_flow(symbol, limit=limit, timeframe=timeframe, source=source)
                 _print_financial_df(df, title=f'Cash Flow: {symbol} ({timeframe}){title_src}')
             else:
-                console.print(f'[yellow]Unknown financials action: {action}[/yellow]')
+                console.print(f'[yellow]Unknown financials action: {escape(str(action))}[/yellow]')
     except ValueError as e:
-        console.print(f'[red]{e}[/red]')
+        console.print(f'[red]{escape(str(e))}[/red]')
     except Exception as e:
         # TwelveDataError (unknown symbol, rate limits, bad api key) and
         # Massive's RESTException both subclass RuntimeError / Exception
@@ -14174,10 +15529,10 @@ def _handle_financials(mmr: MMR, args: argparse.Namespace):
         # api key", etc.).
         msg = str(e)
         if 'api credits' in msg.lower() or 'rate limit' in msg.lower():
-            console.print(f'[red]TwelveData rate limit hit: {msg}[/red]')
+            console.print(f'[red]TwelveData rate limit hit: {escape(str(msg))}[/red]')
             console.print('[dim]Tip: wait ~60s, reduce --limit, or upgrade plan credits/min.[/dim]')
         else:
-            console.print(f'[red]{type(e).__name__}: {msg}[/red]')
+            console.print(f'[red]{escape(str(type(e).__name__))}: {escape(str(msg))}[/red]')
 
 
 def _parse_relative_expiration(expr: str) -> int:
@@ -14312,7 +15667,7 @@ def _handle_news_fetch(args: argparse.Namespace):
         print_status(f'URL must start with http:// or https:// — got {url!r}', success=False)
         return
     if not _json_mode:
-        console.print(f'[dim]Fetching {url}...[/dim]')
+        console.print(f'[dim]Fetching {escape(str(url))}...[/dim]')
     try:
         body = _news_service_post('/v1/scrape', {
             'url': url,
@@ -14337,7 +15692,7 @@ def _handle_news_fetch(args: argparse.Namespace):
     # ``[/ˈpælənˌtɪər/]`` crashes with MarkupError. Title also goes
     # without markup so a `[BREAKING]` prefix doesn't trip it.
     console.print(f'\n[bold]{escape(title)}[/bold]')
-    console.print(f'[dim]via {src} — {len(md):,} chars of markdown[/dim]\n')
+    console.print(f'[dim]via {escape(str(src))} — {len(md):,} chars of markdown[/dim]\n')
     preview = md[:4000]
     console.print(preview, markup=False, highlight=False)
     if len(md) > 4000:
@@ -14349,7 +15704,7 @@ def _handle_news_search(args: argparse.Namespace):
     _news_service_health_or_die()
     query = ' '.join(args.query)
     if not _json_mode:
-        console.print(f'[dim]Searching ({args.engine}): {query!r}...[/dim]')
+        console.print(f'[dim]Searching ({escape(str(args.engine))}): {escape(repr(query))}...[/dim]')
     try:
         body = _news_service_post('/v1/search', {
             'query': query,
@@ -14374,7 +15729,7 @@ def _handle_news_search(args: argparse.Namespace):
         title = (r.get('title') or '')[:120]
         src = (r.get('source') or '')[:20]
         published = (r.get('published_at') or '')[:10]
-        table.add_row(src, published, f'{title}\n[dim]{r.get("url","")}[/dim]')
+        table.add_row(_cell(src), _cell(published), f'{escape(str(title))}\n[dim]{escape(str(r.get("url","")))}[/dim]')
     console.print(table)
 
 
@@ -14386,7 +15741,7 @@ def _handle_news_enrich(args: argparse.Namespace):
     q_suffix = f' {exchange}' if exchange else ''
     query = f'{ticker} stock{q_suffix} news'
     if not _json_mode:
-        console.print(f'[dim]Searching + scraping top {args.limit} articles for {ticker}...[/dim]')
+        console.print(f'[dim]Searching + scraping top {escape(str(args.limit))} articles for {escape(str(ticker))}...[/dim]')
     try:
         body = _news_service_post('/v1/search', {
             'query': query, 'engine': 'google_news', 'max_results': args.limit,
@@ -14429,8 +15784,8 @@ def _handle_news_enrich(args: argparse.Namespace):
     for e in enriched:
         mark = '[green]✓[/]' if e.get('ok') else '[red]✗[/]'
         console.print(f'\n{mark} [bold]{escape(e["title"][:120])}[/]')
-        console.print(f'[dim]{escape(str(e.get("source","")))} | {e.get("published_at","")} | via {e.get("fetcher","?")} | {e.get("markdown_chars",0):,} chars[/dim]')
-        console.print(f'[dim]{e["url"]}[/dim]')
+        console.print(f'[dim]{escape(str(e.get("source","")))} | {escape(str(e.get("published_at","")))} | via {escape(str(e.get("fetcher","?")))} | {e.get("markdown_chars",0):,} chars[/dim]')
+        console.print(f'[dim]{escape(str(e["url"]))}[/dim]')
         preview = e.get('markdown_preview', '')
         if preview:
             console.print(preview, markup=False, highlight=False)
@@ -14474,8 +15829,8 @@ def _handle_news_universe(args: argparse.Namespace):
         bodies_msg = 'with article bodies' if args.include_bodies else 'headlines only'
         window_msg = (f'last {since_hours}h' if since_hours else 'any age')
         console.print(
-            f'[dim]Scanning {len(symbols)} symbols from universe {args.universe!r} '
-            f'({bodies_msg}, {window_msg}, concurrency={args.concurrency})...[/dim]'
+            f'[dim]Scanning {len(symbols)} symbols from universe {escape(repr(args.universe))} '
+            f'({bodies_msg}, {window_msg}, concurrency={escape(str(args.concurrency))})...[/dim]'
         )
 
     def _is_fresh(published_iso: Optional[str]) -> bool:
@@ -14548,28 +15903,28 @@ def _handle_news_universe(args: argparse.Namespace):
 
     if not rows:
         console.print(
-            f'[dim]No fresh news for any symbol in {args.universe!r} '
+            f'[dim]No fresh news for any symbol in {escape(repr(args.universe))} '
             f'in the last {since_hours}h.[/dim]'
         )
         return
 
     console.print(
-        f'[bold]News-universe: {args.universe}[/] — '
+        f'[bold]News-universe: {escape(str(args.universe))}[/] — '
         f'{len(rows)} symbols with news (of {len(symbols)} scanned)\n'
     )
     for row in rows:
         sym = row['symbol']
         articles = row.get('articles', [])
         if not articles:
-            console.print(f'[dim]{sym}: no fresh news[/dim]')
+            console.print(f'[dim]{escape(str(sym))}: no fresh news[/dim]')
             continue
-        console.print(f'[bold cyan]{sym}[/]  '
+        console.print(f'[bold cyan]{escape(str(sym))}[/]  '
                       f'[dim]{len(articles)} article{"s" if len(articles)!=1 else ""}[/dim]')
         for a in articles:
             published = (a.get('published_at') or '')[:16].replace('T', ' ')
             src = a.get('source') or '?'
             console.print(f'  • [bold]{escape(a["title"][:120])}[/]')
-            console.print(f'    [dim]{published} | {escape(src)} | {a["url"]}[/dim]')
+            console.print(f'    [dim]{escape(str(published))} | {escape(src)} | {escape(str(a["url"]))}[/dim]')
             preview = a.get('markdown_preview', '')
             if preview:
                 console.print('    ' + preview, markup=False, highlight=False)
@@ -14594,24 +15949,24 @@ def _handle_news(mmr: MMR, args: argparse.Namespace):
                 return
             for a in articles:
                 tickers_str = ', '.join(a.get('tickers', []))
-                console.print(f'\n[bold]{a["title"]}[/bold]')
+                console.print(f'\n[bold]{escape(str(a["title"]))}[/bold]')
                 _meta = [str(x) for x in (a.get('published'), a.get('author'), tickers_str) if x]
-                console.print(f'[dim]{"  |  ".join(_meta)}[/dim]')
+                console.print(f'[dim]{escape(str("  |  ".join(_meta)))}[/dim]')
                 desc = a.get('description') or a.get('teaser', '')
                 if desc:
-                    console.print(desc)
+                    console.print(desc, markup=False)
                 insights = a.get('insights', [])
                 for ins in insights:
                     sentiment = ins.get('sentiment', '')
                     color = 'green' if sentiment == 'positive' else 'red' if sentiment == 'negative' else 'yellow'
                     reasoning = ins.get('reasoning', '')
                     console.print(
-                        f'  [{color}]{ins.get("ticker", "")}: {sentiment}[/{color}]'
-                        f'{"  — " + reasoning if reasoning else ""}'
+                        f'  [{color}]{escape(str(ins.get("ticker", "")))}: {escape(str(sentiment))}[/{color}]'
+                        f'{escape(str("  — " + reasoning if reasoning else ""))}'
                     )
                 url = a.get('url', '')
                 if url:
-                    console.print(f'[dim]{url}[/dim]')
+                    console.print(f'[dim]{escape(str(url))}[/dim]')
         else:
             df = mmr.news(ticker=ticker, limit=args.limit, source=args.source)
             if df.empty:
@@ -14624,7 +15979,7 @@ def _handle_news(mmr: MMR, args: argparse.Namespace):
                 df['teaser'] = df['teaser'].str[:60]
             print_df(df, title=title_label)
     except ValueError as e:
-        console.print(f'[red]{e}[/red]')
+        console.print(f'[red]{escape(str(e))}[/red]')
 
 
 def _handle_options(mmr: MMR, args: argparse.Namespace):
@@ -14643,7 +15998,7 @@ def _handle_options(mmr: MMR, args: argparse.Namespace):
         symbol = args.symbol.upper()
         dates = mmr.options_expirations(symbol)
         if not dates:
-            console.print(f'[dim]No expiration dates found for {symbol}[/dim]')
+            console.print(f'[dim]No expiration dates found for {escape(str(symbol))}[/dim]')
             return
         import pandas as pd
         rows = []
@@ -14658,10 +16013,10 @@ def _handle_options(mmr: MMR, args: argparse.Namespace):
         symbol = args.symbol.upper()
         expiration = _resolve_expiration(mmr, symbol, args.expiration) if args.expiration else None
         if args.expiration and expiration is None:
-            console.print(f'[dim]No expiration dates found for {symbol}[/dim]')
+            console.print(f'[dim]No expiration dates found for {escape(str(symbol))}[/dim]')
             return
         if expiration and expiration != args.expiration:
-            console.print(f'[dim]Using expiration: {expiration}[/dim]')
+            console.print(f'[dim]Using expiration: {escape(str(expiration))}[/dim]')
         df = mmr.options_chain(
             symbol,
             expiration=expiration,
@@ -14670,7 +16025,7 @@ def _handle_options(mmr: MMR, args: argparse.Namespace):
             strike_max=args.strike_max,
         )
         if df.empty:
-            console.print(f'[dim]No chain data for {symbol}[/dim]')
+            console.print(f'[dim]No chain data for {escape(str(symbol))}[/dim]')
             return
 
         # Format for display
@@ -14709,10 +16064,10 @@ def _handle_options(mmr: MMR, args: argparse.Namespace):
         symbol = args.symbol.upper()
         expiration = _resolve_expiration(mmr, symbol, args.expiration)
         if not expiration:
-            console.print(f'[dim]No expiration dates found for {symbol}[/dim]')
+            console.print(f'[dim]No expiration dates found for {escape(str(symbol))}[/dim]')
             return
         if expiration != args.expiration:
-            console.print(f'[dim]Using expiration: {expiration}[/dim]')
+            console.print(f'[dim]Using expiration: {escape(str(expiration))}[/dim]')
         data = mmr.options_implied(symbol, expiration, args.risk_free_rate)
         from trader.tools.chain import plot_market_implied_vs_constant_console
         plot_market_implied_vs_constant_console(
@@ -14727,10 +16082,10 @@ def _handle_options(mmr: MMR, args: argparse.Namespace):
             return
         expiration = _resolve_expiration(mmr, symbol, args.expiration)
         if not expiration:
-            console.print(f'[dim]No expiration dates found for {symbol}[/dim]')
+            console.print(f'[dim]No expiration dates found for {escape(str(symbol))}[/dim]')
             return
         if expiration != args.expiration:
-            console.print(f'[dim]Using expiration: {expiration}[/dim]')
+            console.print(f'[dim]Using expiration: {escape(str(expiration))}[/dim]')
         result = mmr.buy_option(
             symbol, expiration, args.strike, args.right,
             args.quantity, limit_price=args.limit, market=args.market,
@@ -14744,10 +16099,10 @@ def _handle_options(mmr: MMR, args: argparse.Namespace):
             return
         expiration = _resolve_expiration(mmr, symbol, args.expiration)
         if not expiration:
-            console.print(f'[dim]No expiration dates found for {symbol}[/dim]')
+            console.print(f'[dim]No expiration dates found for {escape(str(symbol))}[/dim]')
             return
         if expiration != args.expiration:
-            console.print(f'[dim]Using expiration: {expiration}[/dim]')
+            console.print(f'[dim]Using expiration: {escape(str(expiration))}[/dim]')
         result = mmr.sell_option(
             symbol, expiration, args.strike, args.right,
             args.quantity, limit_price=args.limit, market=args.market,
@@ -14755,7 +16110,7 @@ def _handle_options(mmr: MMR, args: argparse.Namespace):
         _print_trade_result(result, 'SELL', f'{symbol} {expiration} {args.strike}{args.right}')
 
     else:
-        console.print(f'[yellow]Unknown options action: {action}[/yellow]')
+        console.print(f'[yellow]Unknown options action: {escape(str(action))}[/yellow]')
 
 
 def _handle_forex(mmr: MMR, args: argparse.Namespace):
@@ -14795,9 +16150,9 @@ def _handle_forex(mmr: MMR, args: argparse.Namespace):
             print_dict(result, title=f'Convert: {args.amount} {args.from_currency.upper()} → {args.to_currency.upper()}{title_src}')
 
         else:
-            console.print(f'[yellow]Unknown forex action: {action}[/yellow]')
+            console.print(f'[yellow]Unknown forex action: {escape(str(action))}[/yellow]')
     except ValueError as e:
-        console.print(f'[red]{e}[/red]')
+        console.print(f'[red]{escape(str(e))}[/red]')
 
 
 SCAN_PRESETS = {
@@ -14836,7 +16191,7 @@ def _handle_movers(mmr: MMR, args: argparse.Namespace):
         console.print('[dim]No data[/dim]')
         return
 
-    console.print(f'[bold]{market.title()} Movers ({direction}) — {len(movers)} results[/bold]\n')
+    console.print(f'[bold]{escape(str(market.title()))} Movers ({direction}) — {len(movers)} results[/bold]\n')
 
     for m in movers:
         ticker = m['ticker']
@@ -14858,14 +16213,14 @@ def _handle_movers(mmr: MMR, args: argparse.Namespace):
         open_price = m.get('open', 0) or 0
         open_str = f' from ${open_price:,.2f}' if open_price else ''
         console.print(
-            f'[bold]{ticker}[/bold]  '
+            f'[bold]{escape(str(ticker))}[/bold]  '
             f'${close:,.2f}  '
             f'[{color}]{sign}{change:,.2f} ({sign}{change_pct:.2f}%){open_str}[/{color}]'
         )
 
         # Company name
         if name:
-            console.print(f'[dim]{name}[/dim]')
+            console.print(f'[dim]{escape(str(name))}[/dim]')
 
         # Stats line: volume, market cap, ratios
         stats = [f'vol {volume:,.0f}']
@@ -14880,7 +16235,7 @@ def _handle_movers(mmr: MMR, args: argparse.Namespace):
             val = ratios.get(label)
             if val is not None:
                 stats.append(f'{label.upper()} {val:g}')
-        console.print(f'[dim]{" | ".join(stats)}[/dim]')
+        console.print(f'[dim]{escape(str(" | ".join(stats)))}[/dim]')
 
         # News line
         headline = news.get('headline')
@@ -14889,8 +16244,8 @@ def _handle_movers(mmr: MMR, args: argparse.Namespace):
             sent_str = ''
             if sentiment:
                 sent_color = 'green' if 'positive' in sentiment.lower() else 'red' if 'negative' in sentiment.lower() else 'yellow'
-                sent_str = f'  [{sent_color}][{sentiment}][/{sent_color}]'
-            console.print(f'[dim italic]{headline}[/dim italic]{sent_str}')
+                sent_str = f'  [{sent_color}][{escape(str(sentiment))}][/{sent_color}]'
+            console.print(f'[dim italic]{escape(str(headline))}[/dim italic]{sent_str}')
 
         console.print()
 
@@ -14916,19 +16271,19 @@ def _handle_diagnose(mmr: MMR, args: argparse.Namespace):
 
     console.print(f'[bold]Portfolio Feed Diagnostic[/bold]')
     console.print(
-        f'  configured ib_account:     [cyan]{result.get("configured_ib_account") or "(none)"}[/cyan]'
+        f'  configured ib_account:     [cyan]{escape(str(result.get("configured_ib_account") or "(none)"))}[/cyan]'
     )
     console.print(
-        f'  managedAccounts():         {result.get("managed_accounts") or "[]"}'
+        f'  managedAccounts():         {escape(str(result.get("managed_accounts") or "[]"))}'
     )
     console.print(
-        f'  client.getAccounts():      {result.get("accounts_from_client") or "[]"}'
+        f'  client.getAccounts():      {escape(str(result.get("accounts_from_client") or "[]"))}'
     )
     console.print(
-        f'  MMR cache portfolio items: [bold]{result.get("cache_portfolio_count", 0)}[/bold]'
+        f'  MMR cache portfolio items: [bold]{escape(str(result.get("cache_portfolio_count", 0)))}[/bold]'
     )
     console.print(
-        f'  MMR cache positions:       [bold]{result.get("cache_position_count", 0)}[/bold]'
+        f'  MMR cache positions:       [bold]{escape(str(result.get("cache_position_count", 0)))}[/bold]'
     )
     console.print('')
     console.print('[bold]Per-account (raw IB):[/bold]')
@@ -14941,15 +16296,15 @@ def _handle_diagnose(mmr: MMR, args: argparse.Namespace):
         if 'positions_error' in info:
             errs.append(f"positions: {info['positions_error']}")
         console.print(
-            f'  account=[cyan]{acct}[/cyan]  '
-            f'portfolio={pc}  positions={poc}'
-            + (f'  [red]errors: {"; ".join(errs)}[/red]' if errs else '')
+            f'  account=[cyan]{escape(str(acct))}[/cyan]  '
+            f'portfolio={escape(str(pc))}  positions={escape(str(poc))}'
+            + (f'  [red]errors: {escape(str("; ".join(errs)))}[/red]' if errs else '')
         )
         for sample in info.get('portfolio_sample', []):
             console.print(
-                f'     - {sample["symbol"]:<8} {sample["secType"]:<5} '
+                f'     - {escape(str(sample["symbol"])):<8} {escape(str(sample["secType"])):<5} '
                 f'qty={sample["position"]:>8.0f}  mv=${sample["marketValue"]:>12,.2f}  '
-                f'acct=[dim]{sample["account"]}[/dim]'
+                f'acct=[dim]{escape(str(sample["account"]))}[/dim]'
             )
     console.print('')
     console.print(
@@ -14986,8 +16341,8 @@ def _handle_scan(mmr: MMR, args: argparse.Namespace):
         tbl.add_column('instruments', style='dim')
         for row in locs:
             tbl.add_row(
-                row.get('code', ''), row.get('name', ''),
-                ', '.join(row.get('instrument_types', []))[:40],
+                _cell(row.get('code', '')), _cell(row.get('name', '')),
+                _cell(', '.join(row.get('instrument_types', []))[:40]),
             )
         console.print(tbl)
         console.print(
@@ -15005,8 +16360,8 @@ def _handle_scan(mmr: MMR, args: argparse.Namespace):
         preset = args.preset or 'gainers'
         scan_code = SCAN_PRESETS.get(preset)
         if not scan_code:
-            console.print(f'[yellow]Unknown preset: {preset}. '
-                          f'Available: {", ".join(SCAN_PRESETS.keys())}[/yellow]')
+            console.print(f'[yellow]Unknown preset: {escape(str(preset))}. '
+                          f'Available: {escape(str(", ".join(SCAN_PRESETS.keys())))}[/yellow]')
             return
 
     df = mmr.scan(
@@ -15057,10 +16412,10 @@ def _handle_scan(mmr: MMR, args: argparse.Namespace):
         console.print(
             '[yellow]No results.[/yellow] '
             'IB\'s scanner is usually not configured for non-US exchanges '
-            f'([dim]{args.location}[/dim]) unless your account has explicit '
+            f'([dim]{escape(str(args.location))}[/dim]) unless your account has explicit '
             'market-data subscriptions for them.\n'
-            f'[dim]Try: [/dim][bold]ideas {args.preset or "gainers"} '
-            f'--location {args.location} --tickers SYM1 SYM2 SYM3[/bold]'
+            f'[dim]Try: [/dim][bold]ideas {escape(str(args.preset or "gainers"))} '
+            f'--location {escape(str(args.location))} --tickers SYM1 SYM2 SYM3[/bold]'
         )
         _print_scan_notes()
         return
@@ -15086,7 +16441,7 @@ def _handle_ideas(mmr: MMR, args: argparse.Namespace):
             table.add_column('Filters', no_wrap=True)
             table.add_column('Indicators', no_wrap=True)
             for _, row in df.iterrows():
-                table.add_row(row['preset'], row['filters'], row['indicators'])
+                table.add_row(_cell(row['preset']), _cell(row['filters']), _cell(row['indicators']))
             console.print(table)
         return
 
@@ -15186,7 +16541,7 @@ def _handle_ideas(mmr: MMR, args: argparse.Namespace):
         except Exception as ex:
             if not _json_mode:
                 console.print(
-                    f'[yellow]--news-bodies skipped ({type(ex).__name__}: {ex}) — '
+                    f'[yellow]--news-bodies skipped ({escape(str(type(ex).__name__))}: {escape(str(ex))}) — '
                     f'is the news service running? `cd ~/dev/scraper && ./docker.sh -g`. '
                     f'Scan results returned without article bodies.[/yellow]'
                 )
@@ -15209,14 +16564,14 @@ def _handle_ideas(mmr: MMR, args: argparse.Namespace):
         if mode == 'none':
             console.print('[dim]ETP filter off (--include-etp)[/dim]')
         elif excluded:
-            console.print(f'[yellow]ETP filter excluded {len(excluded)} ({what}; '
+            console.print(f'[yellow]ETP filter excluded {len(excluded)} ({escape(str(what))}; '
                           f'--include-etp to keep):[/yellow]')
             for e in excluded:
                 console.print(f"[yellow]  {escape(str(e.get('ticker')))}: "
                               f"{escape(str(e.get('reason')))}[/yellow]")
         else:
-            console.print(f'[dim]ETP filter: no {what} among candidates '
-                          f'({etp_summary.get("source")})[/dim]')
+            console.print(f'[dim]ETP filter: no {escape(str(what))} among candidates '
+                          f'({escape(str(etp_summary.get("source")))})[/dim]')
         if etp_summary.get('metadata_error'):
             console.print(f"[yellow]Warning: ETP metadata unavailable — "
                           f"{escape(str(etp_summary['metadata_error']))}; only the curated "
@@ -15229,14 +16584,14 @@ def _handle_ideas(mmr: MMR, args: argparse.Namespace):
                 '[dim]No ideas found.[/dim]\n'
                 '[dim]The IB scanner may not support this location, or your account '
                 'may lack market data subscriptions for it.[/dim]\n'
-                f'[dim]Try: ideas {args.preset} --location {args.location} '
+                f'[dim]Try: ideas {escape(str(args.preset))} --location {escape(str(args.location))} '
                 '--tickers SYM1 SYM2 SYM3[/dim]'
             )
         else:
             console.print('[dim]No ideas found[/dim]')
         return
 
-    console.print(f'[bold]{title}[/bold]  ({len(df)} results)')
+    console.print(f'[bold]{escape(title)}[/bold]  ({len(df)} results)')
     _print_etp_summary()
     console.print()
 
@@ -15254,13 +16609,13 @@ def _handle_ideas(mmr: MMR, args: argparse.Namespace):
 
         # Header: ticker, price, change, signal, score
         name = row.get('name', '')
-        name_str = f'  [dim]{name}[/dim]' if name and name == name else ''
+        name_str = f'  [dim]{escape(str(name))}[/dim]' if name and name == name else ''
         console.print(
-            f'[bold]{ticker}[/bold]{name_str}  '
+            f'[bold]{escape(str(ticker))}[/bold]{name_str}  '
             f'${price:,.2f}  '
             f'[{color}]{sign}{change_pct:.2f}%[/{color}]  '
-            f'[{sig_color}]{signal}[/{sig_color}]  '
-            f'[dim]score {score}[/dim]'
+            f'[{sig_color}]{escape(str(signal))}[/{sig_color}]  '
+            f'[dim]score {escape(str(score))}[/dim]'
         )
 
         # Indicators line
@@ -15282,7 +16637,7 @@ def _handle_ideas(mmr: MMR, args: argparse.Namespace):
             if val is not None and val == val:
                 indicators.append(f'{ema_col.upper()} {val:.2f}')
         if indicators:
-            console.print(f'[dim]vol {volume:,.0f} | {" | ".join(indicators)}[/dim]')
+            console.print(f'[dim]vol {volume:,.0f} | {escape(str(" | ".join(indicators)))}[/dim]')
         else:
             console.print(f'[dim]vol {volume:,.0f}[/dim]')
 
@@ -15302,7 +16657,7 @@ def _handle_ideas(mmr: MMR, args: argparse.Namespace):
                 else:
                     fund_parts.append(f'{label} {val:g}')
         if fund_parts:
-            console.print(f'[dim]{" | ".join(fund_parts)}[/dim]')
+            console.print(f'[dim]{escape(str(" | ".join(fund_parts)))}[/dim]')
 
         # News line (if present)
         headline = row.get('headline')
@@ -15311,8 +16666,8 @@ def _handle_ideas(mmr: MMR, args: argparse.Namespace):
             sent_str = ''
             if sentiment and sentiment == sentiment:
                 sent_color = 'green' if 'positive' in str(sentiment).lower() else 'red' if 'negative' in str(sentiment).lower() else 'yellow'
-                sent_str = f'  [{sent_color}][{sentiment}][/{sent_color}]'
-            console.print(f'[dim italic]{headline}[/dim italic]{sent_str}')
+                sent_str = f'  [{sent_color}][{escape(str(sentiment))}][/{sent_color}]'
+            console.print(f'[dim italic]{escape(str(headline))}[/dim italic]{sent_str}')
 
         # Article body (from --news-bodies)
         body = row.get('news_body')
@@ -15322,7 +16677,7 @@ def _handle_ideas(mmr: MMR, args: argparse.Namespace):
             if nt:
                 console.print(f'  [bold]{escape(nt[:100])}[/bold]')
             if nu:
-                console.print(f'  [dim]{nu}[/dim]')
+                console.print(f'  [dim]{escape(str(nu))}[/dim]')
             # Render body with markup off (article markdown contains [bracketed]
             # text that rich would mis-parse — same risk as news-fetch).
             console.print('  ' + str(body), markup=False, highlight=False)
@@ -15378,7 +16733,7 @@ def _handle_stream(args: argparse.Namespace):
         accessor = UniverseAccessor(duckdb_path, universe_library)
         universe = accessor.get(args.universe)
         if not universe.security_definitions:
-            console.print(f'[red]Universe "{args.universe}" is empty or does not exist[/red]')
+            console.print(f'[red]Universe "{escape(str(args.universe))}" is empty or does not exist[/red]')
             return
         symbols = [d.symbol for d in universe.security_definitions]
     elif args.symbols:
@@ -15388,7 +16743,7 @@ def _handle_stream(args: argparse.Namespace):
         return
 
     mode_label = 'quotes' if use_quotes else ('trades' if args.trades else 'aggs')
-    console.print(f'[dim]Streaming {", ".join(symbols)} ({mode_label}, feed={massive_feed}, Ctrl+C to stop)...[/dim]')
+    console.print(f'[dim]Streaming {escape(str(", ".join(symbols)))} ({mode_label}, feed={escape(str(massive_feed))}, Ctrl+C to stop)...[/dim]')
 
     # Price format: 5 decimal places for forex, 2 for everything else
     pfmt = '.5f' if is_forex else '.2f'
@@ -15399,15 +16754,15 @@ def _handle_stream(args: argparse.Namespace):
         label = f'{sym}/{ccy}' if is_forex and ccy else sym
         t = ticker.time.strftime('%H:%M:%S') if ticker.time else ''
         console.print(
-            f'  {t}  {label:8s}'
+            f'  {t}  {escape(str(label)):8s}'
             f'  O={ticker.open:{pfmt}}  H={ticker.high:{pfmt}}  L={ticker.low:{pfmt}}  C={ticker.close:{pfmt}}'
-            f'  V={ticker.volume}'
+            f'  V={escape(str(ticker.volume))}'
         )
 
     def on_trade(ticker):
         sym = ticker.contract.symbol if ticker.contract else '?'
         t = ticker.time.strftime('%H:%M:%S.%f')[:12] if ticker.time else ''
-        console.print(f'  {t}  {sym:6s}  last={ticker.last:{pfmt}}  size={ticker.lastSize}')
+        console.print(f'  {t}  {escape(str(sym)):6s}  last={ticker.last:{pfmt}}  size={escape(str(ticker.lastSize))}')
 
     def on_quote(ticker):
         sym = ticker.contract.symbol if ticker.contract else '?'
@@ -15415,7 +16770,7 @@ def _handle_stream(args: argparse.Namespace):
         label = f'{sym}/{ccy}' if is_forex and ccy else sym
         t = ticker.time.strftime('%H:%M:%S.%f')[:12] if ticker.time else ''
         console.print(
-            f'  {t}  {label:8s}'
+            f'  {t}  {escape(str(label)):8s}'
             f'  bid={ticker.bid:{pfmt}}  ask={ticker.ask:{pfmt}}  mid={ticker.last:{pfmt}}'
         )
 
@@ -15495,9 +16850,15 @@ def _handle_universe(mmr: MMR, args: argparse.Namespace):
         print_dict(counts, title='Universes')
 
     elif action == 'show':
+        # The accessor answers an empty universe for a name that is not
+        # stored, so a mistyped name used to read 'Universe "NAME" is empty'.
+        # The stored names themselves, as for `delete` below.
+        if args.name not in accessor.library.list_symbols():
+            print_status(f'No universe named "{args.name}"', success=False)
+            return
         universe = accessor.get(args.name)
         if not universe.security_definitions:
-            console.print(f'[dim]Universe "{args.name}" is empty[/dim]')
+            console.print(f'[dim]Universe "{escape(str(args.name))}" is empty[/dim]')
             return
         rows = [{
             'conId': d.conId,
@@ -15512,15 +16873,23 @@ def _handle_universe(mmr: MMR, args: argparse.Namespace):
 
     elif action == 'create':
         accessor.update(Universe(args.name, []))
-        console.print(f'[green]Created universe: {args.name}[/green]')
+        console.print(f'[green]Created universe: {escape(str(args.name))}[/green]')
 
     elif action == 'delete':
+        # Asked of the stored names themselves, not of list_universes(), which
+        # hides a name beginning with an underscore: every universe that could
+        # be deleted by name still can. A name no universe has is said before
+        # anything is asked (it used to be confirmed and answered 'Deleted
+        # universe: NAME', with nothing deleted).
+        if args.name not in accessor.library.list_symbols():
+            print_status(f'No universe named "{args.name}"; nothing deleted', success=False)
+            return
         confirm = input(f'Delete universe "{args.name}"? [y/N] ')
         if confirm.lower() != 'y':
             console.print('[dim]Cancelled[/dim]')
             return
         accessor.delete(args.name)
-        console.print(f'[green]Deleted universe: {args.name}[/green]')
+        console.print(f'[green]Deleted universe: {escape(str(args.name))}[/green]')
 
     elif action == 'add':
         # Accept --exchange/--currency/--sectype so non-US symbols resolve
@@ -15532,7 +16901,7 @@ def _handle_universe(mmr: MMR, args: argparse.Namespace):
         sec_type = getattr(args, 'sectype', 'STK') or 'STK'
         if exchange and not currency:
             console.print(
-                f'[yellow]Warning: --exchange {exchange} given without --currency. '
+                f'[yellow]Warning: --exchange {escape(str(exchange))} given without --currency. '
                 f'For ASX use --currency AUD, SEHK → HKD, TSE → JPY, etc.[/yellow]'
             )
         for symbol in args.symbols:
@@ -15546,29 +16915,29 @@ def _handle_universe(mmr: MMR, args: argparse.Namespace):
                     if not exchange:
                         hint = (' (try --exchange ASX --currency AUD '
                                 'if this is an Australian listing)')
-                    console.print(f'[yellow]Could not resolve: {symbol}{hint}[/yellow]')
+                    console.print(f'[yellow]Could not resolve: {escape(str(symbol))}{hint}[/yellow]')
                     continue
                 accessor.insert(args.name, defs[0])
                 console.print(
-                    f'[green]Added {defs[0].symbol} '
-                    f'(conId={defs[0].conId}, exchange={defs[0].primaryExchange or defs[0].exchange}) '
-                    f'to {args.name}[/green]'
+                    f'[green]Added {escape(str(defs[0].symbol))} '
+                    f'(conId={escape(str(defs[0].conId))}, exchange={escape(str(defs[0].primaryExchange or defs[0].exchange))}) '
+                    f'to {escape(str(args.name))}[/green]'
                 )
             except ConnectionError:
                 console.print('[red]Cannot resolve symbols: trader_service not connected[/red]')
                 return
             except Exception as e:
-                console.print(f'[red]Error resolving {symbol}: {e}[/red]')
+                console.print(f'[red]Error resolving {escape(str(symbol))}: {escape(str(e))}[/red]')
 
     elif action == 'remove':
         universe = accessor.get(args.name)
         if not universe.security_definitions:
-            console.print(f'[yellow]Universe "{args.name}" is empty[/yellow]')
+            console.print(f'[yellow]Universe "{escape(str(args.name))}" is empty[/yellow]')
             return
         conid = getattr(args, 'conid', None)
         rows, listings = _rows_to_remove(universe.security_definitions, args.symbol, conid)
         if conid is None and not listings:
-            console.print(f'[yellow]Symbol "{args.symbol}" not found in {args.name}[/yellow]')
+            console.print(f'[yellow]Symbol "{escape(str(args.symbol))}" not found in {escape(str(args.name))}[/yellow]')
             return
         if not rows:
             # Nothing is written: either the ticker names several listings
@@ -15592,21 +16961,21 @@ def _handle_universe(mmr: MMR, args: argparse.Namespace):
         ]
         accessor.update(universe)
         if conid is None:
-            console.print(f'[green]Removed {args.symbol} from {args.name}[/green]')
+            console.print(f'[green]Removed {escape(str(args.symbol))} from {escape(str(args.name))}[/green]')
         else:
-            console.print(f'[green]Removed {args.symbol} (conId {conid}) from {args.name}[/green]')
+            console.print(f'[green]Removed {escape(str(args.symbol))} (conId {escape(str(conid))}) from {escape(str(args.name))}[/green]')
 
     elif action == 'import':
         csv_path = Path(args.csv_file).expanduser()
         if not csv_path.exists():
-            console.print(f'[red]File not found: {csv_path}[/red]')
+            console.print(f'[red]File not found: {escape(str(csv_path))}[/red]')
             return
         csv_content = csv_path.read_text()
         count = accessor.update_from_csv_str(args.name, csv_content)
-        console.print(f'[green]Imported {count} symbols into {args.name}[/green]')
+        console.print(f'[green]Imported {escape(str(count))} symbols into {escape(str(args.name))}[/green]')
 
     else:
-        console.print(f'[yellow]Unknown universe action: {action}[/yellow]')
+        console.print(f'[yellow]Unknown universe action: {escape(str(action))}[/yellow]')
 
 
 def _handle_watch_dashboard(args: argparse.Namespace):
@@ -15635,7 +17004,7 @@ def _handle_watch_dashboard(args: argparse.Namespace):
         accessor = UniverseAccessor(duckdb_path, universe_library)
         universe = accessor.get(args.universe)
         if not universe.security_definitions:
-            console.print(f'[red]Universe "{args.universe}" is empty or does not exist[/red]')
+            console.print(f'[red]Universe "{escape(str(args.universe))}" is empty or does not exist[/red]')
             return
         symbols = [d.symbol for d in universe.security_definitions]
     elif args.symbols:
@@ -15737,7 +17106,7 @@ def _handle_watch_dashboard(args: argparse.Namespace):
             except Exception as e:
                 console.print(
                     f'[yellow]Could not fetch prior closes for Δ% baseline '
-                    f'({type(e).__name__}: {e}). Falling back to bar-open Δ%.[/yellow]'
+                    f'({escape(str(type(e).__name__))}: {escape(str(e))}). Falling back to bar-open Δ%.[/yellow]'
                 )
         else:  # twelvedata — pull previous_close from TD /quote per symbol (cheap, ~1 credit each)
             try:
@@ -15760,7 +17129,7 @@ def _handle_watch_dashboard(args: argparse.Namespace):
             except Exception as e:
                 console.print(
                     f'[yellow]Could not fetch prior closes for Δ% baseline '
-                    f'({type(e).__name__}: {e}). Falling back to bar-open Δ%.[/yellow]'
+                    f'({escape(str(type(e).__name__))}: {escape(str(e))}). Falling back to bar-open Δ%.[/yellow]'
                 )
 
     # Per-symbol state, written by reactive callbacks (different threads),
@@ -15883,9 +17252,9 @@ def _handle_watch_dashboard(args: argparse.Namespace):
                         spread = format(float(ask) - float(bid), pfmt)
                 except (TypeError, ValueError):
                     pass
-                tbl.add_row(_fmt_time(e.get('time')), label,
+                tbl.add_row(_fmt_time(e.get('time')), _cell(label),
                             _fmt_price(bid), _fmt_price(ask),
-                            _fmt_price(mid), spread)
+                            _fmt_price(mid), _cell(spread))
             return tbl
 
         if use_trades:
@@ -15896,7 +17265,7 @@ def _handle_watch_dashboard(args: argparse.Namespace):
             tbl.add_column('Size', justify='right', style='dim')
             for sym in symbols:
                 e = snap.get(sym, {'symbol': sym})
-                tbl.add_row(_fmt_time(e.get('time')), sym,
+                tbl.add_row(_fmt_time(e.get('time')), _cell(sym),
                             _fmt_price(e.get('last')),
                             _fmt_volume(e.get('last_size')))
             return tbl
@@ -15927,7 +17296,7 @@ def _handle_watch_dashboard(args: argparse.Namespace):
                 pass
             baseline_cell = _fmt_price(base) if prev_close else _fmt_price(o)
             tbl.add_row(
-                _fmt_time(e.get('time')), sym,
+                _fmt_time(e.get('time')), _cell(sym),
                 _fmt_price(last), pct_str,
                 baseline_cell, _fmt_price(e.get('high')), _fmt_price(e.get('low')),
                 _fmt_volume(e.get('volume')),
@@ -15935,14 +17304,14 @@ def _handle_watch_dashboard(args: argparse.Namespace):
         return tbl
 
     console.print(
-        f'[dim]Watching {", ".join(symbols)} via {source_label} ({mode_label}, '
-        f'feed={feed}, Ctrl+C to stop)...[/dim]'
+        f'[dim]Watching {escape(str(", ".join(symbols)))} via {source_label} ({mode_label}, '
+        f'feed={escape(str(feed))}, Ctrl+C to stop)...[/dim]'
     )
 
     try:
         reactive.start(symbols=symbols, data_type=data_type)
     except Exception as ex:
-        console.print(f'[red]Failed to start {source_label} stream: {ex}[/red]')
+        console.print(f'[red]Failed to start {source_label} stream: {escape(str(ex))}[/red]')
         if source == 'twelvedata':
             console.print(
                 '[yellow]Hint: TwelveData WebSocket access requires a Pro plan or higher.[/yellow]'
@@ -16007,7 +17376,8 @@ def _handle_watch(mmr: MMR, args: argparse.Namespace | None = None):
                 except Exception:
                     pass
 
-                live.update(_build_portfolio_cards(df, title='Portfolio (live)', account_summary=account_summary))
+                live.update(_build_portfolio_cards(df, title='Portfolio (live)', account_summary=account_summary,
+                                                   notes=_return_notes(df)))
                 time.sleep(1)
     except KeyboardInterrupt:
         pass
@@ -16353,7 +17723,7 @@ def repl(mmr: MMR):
         console.print('[yellow]trader_service cannot be asked which account it is on: the prompt shows \\[offline][/yellow]')
     link_at_start = service_link.current()
     if link_at_start is not None:
-        console.print(f'[bold yellow]the service reports its link to IB is not healthy: {link_at_start[0]}[/bold yellow]'
+        console.print(f'[bold yellow]the service reports its link to IB is not healthy: {escape(str(link_at_start[0]))}[/bold yellow]'
                       ' (see `status`)')
 
     _last_interrupt = [0.0]
@@ -16403,7 +17773,20 @@ def repl(mmr: MMR):
             # argparse calls sys.exit on parse errors; catch it in REPL
             continue
 
-        if not dispatch(mmr, args):
+        try:
+            go_on = dispatch(mmr, args)
+        except Exception as error:
+            # A command that raised where the dispatcher has no guard of its
+            # own (the link check before the command; a report the console
+            # could not print) used to end the whole session. It is reported
+            # - as text, by a print that cannot fail on what the text holds -
+            # and the prompt comes back: the next command typed is a new
+            # request, not a retry of this one.
+            _print_words(f'{type(error).__name__}: {error}', 'red')
+            _print_words('The command above ended in an error and may not have completed: check its '
+                         'effect (`orders`, `portfolio`) before repeating it.', 'yellow')
+            continue
+        if not go_on:
             break
 
     console.print('[dim]Goodbye.[/dim]')
@@ -16593,10 +17976,21 @@ def main():
             if fx_source in ('massive', 'twelvedata') or fx_action in ('snapshot-all', 'movers', 'convert'):
                 is_local = True
 
-        # Suppress logs by default; only show with --debug
+        # No log record on the screen unless --debug - and none thrown away
+        # (BUG-447). Until 2026-12-15 logging was switched OFF here for the
+        # whole process, so the ERROR approve logs when an order went out that
+        # the proposal ledger does not show, and the SDK's warnings, were
+        # written nowhere when an operator typed the command. Below WARNING
+        # nothing is made, as before; WARNING and above reach no handler - the
+        # screen and --json's one document are what they were, and no
+        # service-named file is written by a command - and are kept in the
+        # command line's own file (logs/cli.log), labelled with the command's
+        # NAME and the process id.
+        _restore_logging = None
         if not getattr(args, 'debug', False):
-            import logging as _logging
-            _logging.disable(_logging.CRITICAL)
+            from trader.common import logging_helper as _logging_helper
+            logging.disable(logging.INFO)
+            _restore_logging = _logging_helper.command_line_logging(str(cmd))
 
         mmr = MMR()
         # Some local-first commands ENRICH from trader_service when it's up:
@@ -16610,30 +18004,41 @@ def main():
                 mmr.connect(probe=True)
             except Exception as e:
                 if not getattr(args, 'json', False):
-                    console.print(f'[yellow]Warning: could not connect to trader_service: {e}[/yellow]')
+                    console.print(f'[yellow]Warning: could not connect to trader_service: {escape(str(e))}[/yellow]')
                     console.print('[yellow]Some commands may fail.[/yellow]')
 
         try:
             dispatch(mmr, args)
         finally:
             mmr.close()
+            if _restore_logging is not None:
+                # The command is over. What is left of the process - the
+                # interpreter's shutdown - logs nothing anywhere, as it never
+                # did; with that switched off, logging is handed back as it
+                # was found, for a caller that lives on in this process.
+                logging.disable(logging.CRITICAL)
+                _restore_logging()
         if _exit_code:
             sys.exit(_exit_code)
     else:
-        # Interactive REPL — suppress logs by default
-        import logging as _logging
-        _logging.disable(_logging.CRITICAL)
+        # Interactive REPL - the same: no record on the screen, WARNING and
+        # above kept in the command line's file.
+        from trader.common import logging_helper as _logging_helper
+        logging.disable(logging.INFO)
+        _restore_logging = _logging_helper.command_line_logging('(interactive)')
 
         mmr = MMR()
         try:
             mmr.connect()
         except Exception as e:
-            console.print(f'[yellow]Warning: could not connect to trader_service: {e}[/yellow]')
+            console.print(f'[yellow]Warning: could not connect to trader_service: {escape(str(e))}[/yellow]')
             console.print('[yellow]Some commands may fail.[/yellow]')
         try:
             repl(mmr)
         finally:
             mmr.close()
+            logging.disable(logging.CRITICAL)
+            _restore_logging()
 
 
 if __name__ == '__main__':

@@ -424,6 +424,259 @@ fi
 
 # ─── Setup Wizard ─────────────────────────────────────────────────────────────
 
+# ── What the wizard reads and writes ──
+#
+# The wizard changes a setting by rewriting the line of its key: a line of the
+# file that BEGINS with `<key>:` (a comment that names the key, a key nested
+# under another and a key that only begins like it are not that line). Three
+# helpers hold the reading and the writing, for every key but the mode (whose
+# answer is `paper` or `live` and nothing else - see run_setup):
+#
+#   wizard_value_of  the value the line holds, WHOLE. It used to be the second
+#                    word of the line, so Enter at a database path with a space
+#                    in it (`/srv/My Disk/mmr.duckdb`) wrote back `/srv/My` and
+#                    the next start opened another database file.
+#   wizard_write     an answer written LITERALLY over the line. It used to be
+#                    put, as typed, into a sed replacement: `a/b` ended the
+#                    wizard with a sed error (the earlier answers already
+#                    written), and `&` wrote `ib_paper_port: ib_paper_port: 7497`
+#                    - a file nothing can read - under "Setup complete".
+#   wizard_cannot_hold  why an answer cannot be the value of its key on one
+#                    line of the file (empty when it can). Such an answer is
+#                    never written: the question is asked again.
+
+# How many lines of the file state the key $1.
+wizard_lines_of() {
+    grep -c "^$1:" "$TRADER_CONFIG" || true
+}
+
+# The value on the line of the key $1: everything after `<key>:`, without the
+# blanks around it and without a trailing YAML comment. When the file states the
+# key on several lines, the value of each, one a line.
+wizard_value_of() {
+    local key="$1" lines line value quote inner after out="" found=false blank=$' \t\r'
+    lines=$(grep "^$key:" "$TRADER_CONFIG" || true)
+    while IFS= read -r line; do
+        case "$line" in
+            "$key:"*) ;;
+            *) continue ;;
+        esac
+        value="${line#"$key:"}"
+        value="${value#"${value%%[!$blank]*}"}"
+        case "$value" in
+            \'*|\"*)
+                # a quoted value ends at its closing quote; what follows it is
+                # dropped when it is nothing, or a comment
+                quote="${value:0:1}"
+                inner="${value:1}"
+                case "$inner" in
+                    *"$quote"*)
+                        after="${inner#*"$quote"}"
+                        after="${after#"${after%%[!$blank]*}"}"
+                        case "$after" in
+                            ''|'#'*) value="${quote}${inner%%"$quote"*}${quote}" ;;
+                        esac
+                        ;;
+                esac
+                ;;
+            '#'*)
+                value=""
+                ;;
+            *)
+                value="${value%%[$blank]#*}"
+                ;;
+        esac
+        value="${value%"${value##*[!$blank]}"}"
+        if [ "$found" = true ]; then
+            out="$out"$'\n'"$value"
+        else
+            out="$value"
+            found=true
+        fi
+    done <<< "$lines"
+    printf '%s' "$out"
+}
+
+# Write `<key>: <text>` ($1, $2) over every line of the file that begins with
+# `<key>:`. The text is data from end to end: nothing in it is a pattern, a
+# replacement or an escape. Every other line - and whether the file ends in a
+# newline - is left as it was. The file as it was before this write is kept in
+# trader.yaml.bak until the wizard has finished, as before.
+wizard_write() {
+    local key="$1" text="$2" line
+    cp -p "$TRADER_CONFIG" "${TRADER_CONFIG}.bak" || exit 1
+    {
+        while IFS= read -r line; do
+            case "$line" in
+                "$key:"*) line="$key: $text" ;;
+            esac
+            printf '%s\n' "$line"
+        done
+        if [ -n "$line" ]; then         # a last line that does not end in a newline
+            case "$line" in
+                "$key:"*) line="$key: $text" ;;
+            esac
+            printf '%s' "$line"
+        fi
+    } < "${TRADER_CONFIG}.bak" > "$TRADER_CONFIG" || exit 1
+}
+
+# Why the answer $2 cannot be held on one line of the file as the value of a
+# key of kind $1 - printed; nothing when it can. The kinds:
+#   port    a whole number from 1 to 65535 (anything else is refused by every
+#           service when it starts)
+#   apikey  written between single quotes, so it may hold anything but a quote
+#   plain   written as typed (a host, an account, a path): it may not begin with
+#           a character YAML reads as punctuation, hold a `#` after a space (the
+#           rest would be a comment), or a colon followed by a space or at its
+#           end (YAML would read a key there), or be `=` or `<<` (two words YAML
+#           keeps for itself: a file with one of them as a value does not load)
+# and no kind may hold a control character (a tab among them) or one of
+# Unicode's own line breaks.
+wizard_cannot_hold() {
+    local kind="$1" answer="$2" first second
+    case "$answer" in
+        *[[:cntrl:]]*|*$'\xc2\x85'*|*$'\xe2\x80\xa8'*|*$'\xe2\x80\xa9'*)
+            echo "it has a control character in it (a tab, perhaps), and a value is one line of plain text"
+            return
+            ;;
+    esac
+    case "$kind" in
+        port)
+            case "$answer" in
+                *[!0-9]*|0*)
+                    echo "a port is a whole number from 1 to 65535"
+                    return
+                    ;;
+            esac
+            if [ "${#answer}" -gt 5 ] || [ "$answer" -gt 65535 ]; then
+                echo "a port is a whole number from 1 to 65535"
+            fi
+            ;;
+        apikey)
+            case "$answer" in
+                *\'*|*\"*)
+                    echo "it has a quote character in it, and the key is written between quotes"
+                    ;;
+            esac
+            ;;
+        *)
+            first="${answer:0:1}"
+            second="${answer:1:1}"
+            case ',[]{}#&*!|>%@`'\''"' in
+                *"$first"*)
+                    echo "it begins with $first, which YAML reads as punctuation and not as part of a value"
+                    return
+                    ;;
+            esac
+            case "$first" in
+                -|\?|:)
+                    if [ -z "$second" ] || [ "$second" = ' ' ]; then
+                        echo "it begins with '$first' on its own, which YAML reads as punctuation and not as part of a value"
+                        return
+                    fi
+                    ;;
+            esac
+            case "$answer" in
+                '='|'<<')
+                    echo "YAML keeps '$answer' for itself, and a file with it as a value does not load"
+                    ;;
+                *' #'*)
+                    echo "it has a # after a space, and YAML reads the rest of the line as a comment"
+                    ;;
+                *': '*|*:)
+                    echo "it has a colon followed by a space (or ends in a colon), which YAML reads as the end of a key"
+                    ;;
+            esac
+            ;;
+    esac
+}
+
+# One prompt of the wizard, for every key but the mode.
+#   $1 the key   $2 what the prompt asks for   $3 the kind (see wizard_cannot_hold)
+#   $4 the wizard's default for a key whose line holds no value ('' = none)
+# The prompt offers the value the file has (the API key's masked but for its
+# first and last four characters), or the default. Leaves in WIZARD_VALUE what
+# the summary shows for the key (the API key: without its quotes).
+#
+# A key the file has NO line for cannot be written - the wizard rewrites the
+# line of a key and never adds one. An answer typed there is not taken: the
+# wizard says so and asks again, and Enter goes on. WIZARD_VALUE then says that
+# the file does not state the key (for the API key it is empty: not set), in
+# place of a value that was never saved. (The answer used to be dropped and
+# reported under "Setup complete" as if it had been written.)
+#
+# The rule: after the prompt the line of the key holds exactly what was typed,
+# or - on Enter at a key that has a value - is byte for byte what it was;
+# otherwise the question is asked again. Enter at a key whose line holds no
+# value writes the wizard's default, where it has one. When the input ends with
+# the question open the wizard ends there, status 1.
+wizard_ask() {
+    local key="$1" label="$2" kind="$3" default="${4:-}"
+    local count current prompt answer reason blank=$' \t\r\n\v\f'
+    count=$(wizard_lines_of "$key")
+    current=$(wizard_value_of "$key")
+    if [ "$kind" = apikey ]; then
+        current=$(printf '%s' "$current" | tr -d "'\"")
+        if [ -n "$current" ]; then
+            prompt="$label [${current:0:4}...${current: -4}]: "
+        else
+            prompt="$label (leave empty to skip): "
+        fi
+    else
+        prompt="$label [${current:-$default}]: "
+    fi
+    while true; do
+        IFS= read -r -p "$prompt" answer || exit 1
+        answer="${answer#"${answer%%[!$blank]*}"}"
+        answer="${answer%"${answer##*[!$blank]}"}"
+        if [ -z "$answer" ]; then
+            case "$current" in
+                *$'\n'*)
+                    if [ "$kind" != apikey ]; then
+                        # The file states the key on several lines, with a value
+                        # on more than one. What Enter should mean there has
+                        # been put to the owner (BUG-201) and is not decided
+                        # here: the wizard ends at this prompt with status 1, as
+                        # it always has at such a key (it used to be a sed
+                        # error), the earlier answers in the file.
+                        fail "$key is stated on $count lines of $TRADER_CONFIG, and Enter cannot keep one value there: the wizard ends here. Answers given at the prompts before this one are in the file. Type a value at this prompt to write it on every one of those lines, or leave the file one line for the key."
+                        exit 1
+                    fi
+                    ;;
+            esac
+            if [ "$count" -eq 0 ]; then
+                WIZARD_VALUE="(not stated in the file)"
+                if [ "$kind" = apikey ]; then
+                    WIZARD_VALUE=""
+                fi
+            elif [ -z "$current" ] && [ -n "$default" ]; then
+                wizard_write "$key" "$default"
+                WIZARD_VALUE="$default"
+            else
+                WIZARD_VALUE="$current"
+            fi
+            return 0
+        fi
+        if [ "$count" -eq 0 ]; then
+            warn "$TRADER_CONFIG has no $key line, and the wizard never adds one: that answer was not taken and nothing was written. Press Enter to go on, and add a line for $key to the file to set it."
+            continue
+        fi
+        reason=$(wizard_cannot_hold "$kind" "$answer")
+        if [ -n "$reason" ]; then
+            warn "That answer cannot be written as the value of $key: $reason. Nothing was written - answer again, or press Enter to keep what the file has."
+            continue
+        fi
+        if [ "$kind" = apikey ]; then
+            wizard_write "$key" "'$answer'"
+        else
+            wizard_write "$key" "$answer"
+        fi
+        WIZARD_VALUE="$answer"
+        return 0
+    done
+}
+
 # $1 (optional, given by the first-run block only): the mode this launcher was
 # told to start with --paper / --live. The mode prompt then offers THAT mode as
 # its default in place of the file's, so Enter on a first `./start_mmr.sh --live`
@@ -438,6 +691,42 @@ run_setup() {
     hdr "MMR Setup Wizard"
     kv "Config file:" "$TRADER_CONFIG"
     echo ""
+
+    # ── The lines the wizard would rewrite ──
+    # Before its first prompt the wizard looks, for each of its eight keys, for
+    # the line it would rewrite: a line that begins with `<key>:`. It never adds
+    # one, so an answer for a key the file does not state cannot be written.
+    # With no trading_mode line it stops here - nothing asked, nothing written,
+    # status 1: it used to report the typed mode under "Setup complete" and leave
+    # a file with no mode in it. Any other key with no line is named now, takes
+    # no answer at its prompt (see wizard_ask) and is named again in the summary.
+    local key
+    WIZARD_ABSENT=""
+    for key in trading_mode ib_server_address ib_paper_account ib_live_account \
+               ib_paper_port ib_live_port massive_api_key duckdb_path; do
+        if [ "$(wizard_lines_of "$key")" -eq 0 ]; then
+            WIZARD_ABSENT="$WIZARD_ABSENT $key"
+        fi
+    done
+    case " $WIZARD_ABSENT " in
+        *" trading_mode "*)
+            fail "$TRADER_CONFIG has no trading_mode line. The wizard rewrites the line of a key and never adds one, so it could not write the mode: nothing was asked and nothing was written."
+            {
+                echo "    Add this line to the file (or the same with live), at the start of a line of its own,"
+                echo "    and run the wizard again:"
+                echo ""
+                echo "        trading_mode: paper"
+                echo ""
+            } >&2
+            exit 1
+            ;;
+    esac
+    for key in $WIZARD_ABSENT; do
+        warn "$TRADER_CONFIG has no $key line. The wizard never adds a line: it takes no answer for $key, and the built-in default applies until the file states it."
+    done
+    if [ -n "$WIZARD_ABSENT" ]; then
+        echo ""
+    fi
 
     # ── Trading Mode ──
     local current_mode
@@ -481,16 +770,16 @@ run_setup() {
     WIZARD_MODE="$mode"
 
     # ── IB Gateway Connection ──
+    # Every prompt from here on is `wizard_ask` (above): an answer is written
+    # exactly as typed or asked for again, and Enter at a key that has a value
+    # changes nothing.
     echo ""
     echo "IB Gateway connection settings."
     echo "If running IB Gateway locally, the defaults are usually correct."
     echo ""
 
-    local current_address
-    current_address=$(grep '^ib_server_address:' "$TRADER_CONFIG" | awk '{print $2}')
-    read -p "IB Gateway host [${current_address:-127.0.0.1}]: " ib_host
-    ib_host="${ib_host:-${current_address:-127.0.0.1}}"
-    sed -i.bak "s/^ib_server_address:.*/ib_server_address: ${ib_host}/" "$TRADER_CONFIG"
+    wizard_ask ib_server_address "IB Gateway host" plain 127.0.0.1
+    ib_host="$WIZARD_VALUE"
 
     # ── IB Accounts ──
     echo ""
@@ -498,19 +787,11 @@ run_setup() {
     echo "You can find these in TWS/Gateway under Account > Account Number."
     echo ""
 
-    local current_paper
-    current_paper=$(grep '^ib_paper_account:' "$TRADER_CONFIG" | awk '{print $2}')
-    read -p "Paper trading account [${current_paper}]: " paper_acct
-    paper_acct="${paper_acct:-${current_paper}}"
-    sed -i.bak "s/^ib_paper_account:.*/ib_paper_account: ${paper_acct}/" "$TRADER_CONFIG"
+    wizard_ask ib_paper_account "Paper trading account" plain
+    paper_acct="$WIZARD_VALUE"
 
-    local current_live
-    current_live=$(grep '^ib_live_account:' "$TRADER_CONFIG" | awk '{print $2}')
-    read -p "Live trading account (leave empty to skip) [${current_live}]: " live_acct
-    live_acct="${live_acct:-${current_live}}"
-    if [ -n "$live_acct" ] && [ "$live_acct" != "''" ]; then
-        sed -i.bak "s/^ib_live_account:.*/ib_live_account: ${live_acct}/" "$TRADER_CONFIG"
-    fi
+    wizard_ask ib_live_account "Live trading account (leave empty to skip)" plain
+    live_acct="$WIZARD_VALUE"
 
     # ── IB Ports ──
     echo ""
@@ -519,16 +800,11 @@ run_setup() {
     echo "Use the host-side ports (7496 / 7497) here."
     echo ""
 
-    local current_paper_port current_live_port
-    current_paper_port=$(grep '^ib_paper_port:' "$TRADER_CONFIG" | awk '{print $2}')
-    current_live_port=$(grep '^ib_live_port:' "$TRADER_CONFIG" | awk '{print $2}')
-    read -p "Paper trading port [${current_paper_port:-7497}]: " paper_port
-    paper_port="${paper_port:-${current_paper_port:-7497}}"
-    sed -i.bak "s/^ib_paper_port:.*/ib_paper_port: ${paper_port}/" "$TRADER_CONFIG"
+    wizard_ask ib_paper_port "Paper trading port" port 7497
+    paper_port="$WIZARD_VALUE"
 
-    read -p "Live trading port [${current_live_port:-7496}]: " live_port
-    live_port="${live_port:-${current_live_port:-7496}}"
-    sed -i.bak "s/^ib_live_port:.*/ib_live_port: ${live_port}/" "$TRADER_CONFIG"
+    wizard_ask ib_live_port "Live trading port" port 7496
+    live_port="$WIZARD_VALUE"
 
     # ── Massive API Key ──
     echo ""
@@ -537,26 +813,14 @@ run_setup() {
     echo "Get one at: https://massive.com or https://polygon.io"
     echo ""
 
-    local current_key
-    current_key=$(grep '^massive_api_key:' "$TRADER_CONFIG" | awk '{print $2}' | tr -d "'\"")
-    if [ -n "$current_key" ]; then
-        # Mask all but last 4 chars
-        local masked="${current_key:0:4}...${current_key: -4}"
-        read -p "Massive/Polygon API key [${masked}]: " api_key
-    else
-        read -p "Massive/Polygon API key (leave empty to skip): " api_key
-    fi
-    if [ -n "$api_key" ]; then
-        sed -i.bak "s/^massive_api_key:.*/massive_api_key: '${api_key}'/" "$TRADER_CONFIG"
-    fi
+    # (Enter never writes this key; an answer is written between single quotes.)
+    wizard_ask massive_api_key "Massive/Polygon API key" apikey
+    api_key="$WIZARD_VALUE"
 
     # ── DuckDB Path ──
     echo ""
-    local current_db
-    current_db=$(grep '^duckdb_path:' "$TRADER_CONFIG" | awk '{print $2}')
-    read -p "DuckDB storage path [${current_db:-~/.local/share/mmr/data/mmr.duckdb}]: " db_path
-    db_path="${db_path:-${current_db:-~/.local/share/mmr/data/mmr.duckdb}}"
-    sed -i.bak "s|^duckdb_path:.*|duckdb_path: ${db_path}|" "$TRADER_CONFIG"
+    wizard_ask duckdb_path "DuckDB storage path" plain '~/.local/share/mmr/data/mmr.duckdb'
+    db_path="$WIZARD_VALUE"
 
     # ── Cleanup sed backups ──
     rm -f "${TRADER_CONFIG}.bak"
@@ -569,12 +833,15 @@ run_setup() {
     if [ -n "$live_acct" ] && [ "$live_acct" != "''" ]; then
         kv "Live account:" "$live_acct"
     fi
-    if [ -n "$api_key" ] || [ -n "$current_key" ]; then
+    if [ -n "$api_key" ]; then
         kv "Massive API key:" "configured"
     else
         kv "Massive API key:" "not set (US scanning/data disabled)"
     fi
     kv "DuckDB:"          "$db_path"
+    for key in $WIZARD_ABSENT; do
+        warn "$key is not stated in the file: nothing was written for it, and the built-in default applies."
+    done
     echo ""
     info "Run again anytime with: ./start_mmr.sh --setup"
     echo ""
@@ -621,10 +888,30 @@ if [ "$FIRST_RUN" = true ] && [ ! -f "$HOME/.mmr_env" ]; then
         } >&2
         exit 1
     fi
-    read -p "Start services now? [Y/n]: " start_now
-    case "${start_now:-y}" in
-        n|N|no) echo "Exiting. Start services later with: ./start_mmr.sh"; exit 0 ;;
-    esac
+    # The services are started on a yes and on nothing else: Enter, `y` or `yes`
+    # in any casing. `n` or `no` in any casing declines. Any other answer is not
+    # taken for a yes - the launcher says which answers it understands and asks
+    # again, as often as it takes. (The answer used to be compared with `n`, `N`
+    # and `no` only, and everything else fell through to the start: `No`, `NO`,
+    # `nope`, `q` and any slip of the hand started the stack - on the live
+    # account under --live.) When the input ends with the question still open
+    # nothing is started and the status is 1.
+    start_blank=$' \t\r\n\v\f'
+    while true; do
+        IFS= read -r -p "Start services now? [Y/n]: " start_now || exit 1
+        start_now="${start_now#"${start_now%%[!$start_blank]*}"}"
+        start_now="${start_now%"${start_now##*[!$start_blank]}"}"
+        case "$start_now" in
+            ''|[Yy]|[Yy][Ee][Ss])
+                break
+                ;;
+            [Nn]|[Nn][Oo])
+                echo "Exiting. Start services later with: ./start_mmr.sh"
+                exit 0
+                ;;
+        esac
+        warn "'$start_now' is neither a yes nor a no. Nothing was started - answer y or yes (or press Enter) to start the services, n or no to leave them stopped."
+    done
 fi
 
 # ─── Docker Detection ──────────────────────────────────────────────────────
@@ -992,6 +1279,35 @@ elif check_tcp_port "$IB_HOST" "$IB_PORT"; then
     ok "IB Gateway already listening on $IB_HOST:$IB_PORT — reusing existing container"
     info "  (use './start_mmr.sh -g' to force a fresh restart of everything)"
 else
+    # Not beside a RUNNING MMR container (BUG-199). `./docker.sh -i` stops and
+    # removes every container named mmr-mmr / mmr_mmr before it recreates the
+    # gateway. On the machine where the Docker stack is trading, a host start
+    # typed while the gateway's port is closed (its container down, or being
+    # restarted by its watchdog) took the trading services down with it — no
+    # strategy exit, time exit or stop repair until the stack was started
+    # again — and on live left a new gateway waiting for a phone approval.
+    #
+    # So ask first, read-only, the question `./docker.sh -r` asks: is an MMR
+    # container running? `ps` without -a lists running containers only: a
+    # STOPPED left-over one is exactly what -i is there to remove, and does
+    # not stop this start. No runtime, or a listing that fails: as before.
+    # Not under -g: that is the operator asking for the teardown, and it has
+    # already run `./docker.sh -d` above.
+    MMR_CONTAINER_RUNNING=""
+    if [ -n "$RUNTIME" ] && [ "$RESTART_ALL" != true ]; then
+        MMR_CONTAINER_RUNNING=$($RUNTIME ps --filter "name=mmr[-_]mmr" --format '{{.Names}}' 2>/dev/null || true)
+        MMR_CONTAINER_RUNNING="${MMR_CONTAINER_RUNNING//$'\n'/ }"      # one line, were there two
+    fi
+    if [ -n "$MMR_CONTAINER_RUNNING" ]; then
+        fail "IB Gateway is not answering on $IB_HOST:$IB_PORT, and the Docker stack's MMR container is running: $MMR_CONTAINER_RUNNING"
+        info "  Starting the gateway from here runs './docker.sh -i', which removes that container"
+        info "  (the trading services in it) and recreates the gateway. Not done: nothing was"
+        info "  started and no container was touched."
+        info "    To work on the Docker stack:      ./docker.sh -u   (bring the whole stack up)"
+        info "                                      ./docker.sh -r   (restart the gateway; the MMR container comes back with it)"
+        info "    To run the services on this host: ./docker.sh -d   first (it stops the Docker stack), then this command again"
+        exit 1
+    fi
     step "Starting IB Gateway container..."
     ./docker.sh -i
 fi

@@ -172,10 +172,19 @@ class TestBothOrderPaths:
         assert 'concentration' in said(replies[0])
 
     @pytest.mark.parametrize('path', PATHS)
-    def test_beside_manual_orders_that_reach_past_the_holding_it_was_refused_and_is(self, path, tmp_path, monkeypatch):
-        """Control, the same on the tree before: SELL 110 of 100 held in the gap beside
-        manual SELL 30 + 100. The opening 10 are judged on |100 - (10 + 130)| = 40
-        shares (399.20) and placed; beside manual SELL 60 + 100 on 70 shares, refused."""
+    def test_beside_manual_orders_that_reach_past_the_holding_neither_half_is_sent(self, path, tmp_path, monkeypatch):
+        """SELL 110 of 100 held beside manual SELL 30 + 100, and beside manual SELL
+        60 + 100. Since owner decision 12 (fix unit D38, state F2) orders this client
+        did not place hold their shares: here they hold more than the position, so
+        the reduction is DEFERRED behind them, nothing is sent, and the opening 10
+        are not attempted - in both books.
+
+        Until then this was a control of the gap: the reduction of 100 went out
+        beside the manual orders and filled at once, and the opening 10 were judged
+        on |100 - (10 + 130)| = 40 shares (399.20) and placed; beside manual SELL
+        60 + 100 on 70 shares, refused. That state - an opening half judged in the
+        gap beside manual orders that reach past the holding - is no longer reached
+        by a crossing order: its reduction waits."""
         async def fits(run):
             run.cap(0.005)
             run.manual(audit(), 'SELL', 30, 9001, 'STP')
@@ -190,11 +199,13 @@ class TestBothOrderPaths:
             run.fills_at_once_and_the_position_lags(100)
             await getattr(run, path)(audit(), 'SELL', 110)
 
-        sent, *_rest = at_the_broker(tmp_path / 'fits', monkeypatch, fits, held=100)
-        assert sent == [mkt('AUDIT', 'SELL', 100, owner=OWNER[path]), mkt('AUDIT', 'SELL', 10, owner=OWNER[path])]
-
-        sent, *_rest = at_the_broker(tmp_path / 'not', monkeypatch, does_not, held=100)
-        assert sent == [mkt('AUDIT', 'SELL', 100, owner=OWNER[path])]
+        for book, where in ((fits, 'fits'), (does_not, 'not')):
+            sent, working, replies, cancels = at_the_broker(tmp_path / where, monkeypatch, book, held=100)
+            assert sent == [] and working == [] and cancels == []
+            assert not replies[0].is_success()
+            assert 'DEFERRED: SELL 100 not placed: all 100 held are reserved' in said(replies[0])
+            assert 'manual order (permId 9001; owner operator), manual order (permId 9002; owner operator)' in said(
+                replies[0])
 
     @pytest.mark.xfail(strict=True, reason=(
         'BUG-426, the part that is not built (handed back): in the gap, other working orders on the side of '

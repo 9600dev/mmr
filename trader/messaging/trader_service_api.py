@@ -6,12 +6,12 @@ from ib_async.ticker import Ticker
 from reactivex.abc import DisposableBase
 from reactivex.disposable import Disposable
 from reactivex.observer import Observer
-from trader.common.ib_compat import is_inventory_listing_route, num
+from trader.common.ib_compat import account_money, is_inventory_listing_route, num
 from trader.common.logging_helper import setup_logging
 from trader.common.reactivex import SuccessFail, SuccessFailEnum
 from trader.data.data_access import PortfolioSummary, SecurityDefinition
 from trader.data.universe import Universe
-from trader.messaging.clientserver import RPCHandler, rpcmethod
+from trader.messaging.clientserver import hold_until_done, RPCHandler, rpcmethod
 from trader.objects import TickList, TradeLogSimple
 from trader.trading.strategy import StrategyConfig, StrategyState
 from typing import List, Optional, Tuple, Union
@@ -22,6 +22,7 @@ import math
 import reactivex.operators as ops
 import time
 import trader.trading.trading_runtime as runtime
+import uuid
 
 
 logging = setup_logging(module_name='trader_service_api')
@@ -109,6 +110,14 @@ class TraderServiceApi(RPCHandler):
         allow_overnight: bool = False,
         reduce_only: bool = False,
     ) -> SuccessFail[Trade]:
+        # The placement deadline is counted from HERE, the handler's entry -
+        # not from the moment the placement starts: with the approval
+        # requirement on, an order sized from an amount waits for a quote
+        # below (up to 17 s) before there is a placement to wait for, and
+        # counted from its start the answer could come after the caller's own
+        # 30 s RPC timeout (the owner's decision 16a of 2026-12-13).
+        loop = asyncio.get_running_loop()
+        entered = loop.time()
         # Position records carry exchange=''; IB rejects market-data and order
         # requests on that shape (321). Supply the routing venue at the boundary.
         contract = _routed(self.trader, contract)
@@ -125,7 +134,9 @@ class TraderServiceApi(RPCHandler):
         elif _a == 'SELL':
             act = Action.SELL
         else:
-            return SuccessFail.fail(
+            # Refused before the trader is asked: no intent is claimed, no
+            # exit cancelled, no order reserved. The reply says so (BUG-182).
+            return SuccessFail.never_sent(
                 error=f'invalid action {action!r}: expected "BUY" or "SELL"')
 
         # skip_risk_gate is kept for wire compatibility but no longer trusted:
@@ -135,6 +146,19 @@ class TraderServiceApi(RPCHandler):
             logging.warning(
                 'place_order_simple: skip_risk_gate=True is deprecated and IGNORED — '
                 'exit-class orders are detected server-side from the live broker position')
+
+        # `debug` is kept for wire compatibility and does nothing (the
+        # owner's decision 57 of 2026-12-13). It used to move a limit order's
+        # price away from the market in the order builder; the builder no
+        # longer takes it. The order is built, classified, gated and placed
+        # exactly as the same request without the flag. It is still handed to
+        # the Trader below, where nothing reads it: its value is part of the
+        # durable intent's fingerprint, and a request claimed before the flag
+        # was retired has to be the same intent when it is repeated.
+        if debug:
+            logging.warning(
+                'place_order_simple: debug is retired and ignored: the order is built at '
+                'the price asked for')
 
         # Proposal-approval gate: when require_proposal_approval is on in
         # trader.yaml, reject direct buy/sell that would INCREASE exposure.
@@ -169,18 +193,30 @@ class TraderServiceApi(RPCHandler):
             # an early refusal; it is no longer what withholds the authority.
             allow_open = False
             if quantity is None:
+                if equity_amount is None:
+                    # Neither a quantity nor an amount: the request has no
+                    # size, and is refused for that - at once, in the words
+                    # the executioner's order builder has always used and the
+                    # same request gets where proposals are not required. It
+                    # used to wait for a market-data quote first and was then
+                    # answered "FX rate unavailable" on an account whose rate
+                    # was there to be read (BUG-417). Nothing has been asked
+                    # of anybody: no quote, no position, no order lock, no
+                    # journal claim. (The SDK refuses such an order before it
+                    # gets here; this is for a caller that goes round it.)
+                    return SuccessFail.never_sent(error='equity_amount or quantity need to be specified')
                 try:
                     tick = await self.trader.client.get_snapshot(contract)
                     rate = self.trader.convert_notional(1.0, contract.currency)
                     if rate is None or rate <= 0 or equity_amount is None:
-                        return SuccessFail.fail(error='Cannot size base-currency amount: FX rate unavailable')
+                        return SuccessFail.never_sent(error='Cannot size base-currency amount: FX rate unavailable')
                     sized = self.trader.executioner.helper_create_order(
                         contract, act, tick, equity_amount / rate, None, limit_price,
-                        market_order, stop_loss_percentage, algo_name, debug)
+                        market_order, stop_loss_percentage, algo_name)
                     quantity = num(sized.order.totalQuantity)
                     equity_amount = None
                 except Exception as ex:
-                    return SuccessFail.fail(error=f'Cannot resolve order quantity: {ex}')
+                    return SuccessFail.never_sent(error=f'Cannot resolve order quantity: {ex}')
             try:
                 plan = self.trader.split_for_order(contract, _a, quantity)
             except Exception as ex:
@@ -201,12 +237,44 @@ class TraderServiceApi(RPCHandler):
                         _a, quantity, getattr(contract, 'symbol', '?'),
                         plan.reduce_qty, plan.open_qty)
                 else:
-                    return SuccessFail.fail(
+                    # Said here, once, at WARNING: this refusal used to leave
+                    # no line in the trader's log at all - the caller's reply
+                    # was its only trace (BUG-349; the Trader's own refusal of
+                    # the same kind says its line since fix unit C15). A log
+                    # line and nothing else: the reply is the one it was, and
+                    # no audit event is written (which refusals leave one, and
+                    # where it may be written, is the owner's - decision 104).
+                    # The position is stated as this handler knows it: by what
+                    # its one look (the split above) made of the order. It is
+                    # not read a second time for the line.
+                    logging.warning(
+                        'direct order refused before the trader was asked: %s %s %s (conId %s) may not '
+                        'open (require_proposal_approval is true) and no share of it reduces the '
+                        'position as read for this request (%s)',
+                        _a, quantity, getattr(contract, 'symbol', '?'), getattr(contract, 'conId', '?'),
+                        'the position could not be read, or the order not split against it' if plan is None
+                        else f'against it {plan.reduce_qty} would reduce and {plan.open_qty} would open')
+                    # The front-door refusal: the trader has not been asked,
+                    # so nothing was sent - and the reply states it (BUG-182).
+                    return SuccessFail.never_sent(
                         error=(
                             'Direct order rejected: require_proposal_approval is true. '
                             'New trades must go through propose → approve (see `mmr propose` '
                             'and `mmr approve`). Orders that reduce an existing position '
                             '(closes, resize trims) are exempt automatically.'
+                            # One sentence for the caller who MEANT a reduction
+                            # (BUG-177, the part that needs no decision). The
+                            # server cannot tell the two states apart: nothing
+                            # is held, or a fill of a moment ago has not been
+                            # reported as a position yet (measured: 0.38 s
+                            # after a fill a complete read did not list the
+                            # holding). Nothing was filed for this request, so
+                            # it can simply be asked again. It adds none of the
+                            # words a caller files a reply by.
+                            ' If this order was meant to reduce a position: the trader read none '
+                            'that it reduces - the broker reports none for this account, or IB has '
+                            'not reported it yet (in the moments after a fill); in that case repeat '
+                            'the request as a new one.'
                         ),
                     )
 
@@ -232,112 +300,278 @@ class TraderServiceApi(RPCHandler):
         if reduce_only:
             allow_open = False
 
-        task = asyncio.Event()
-        disposable: DisposableBase = Disposable()
-        result: Optional[SuccessFail] = None
+        # A direct order is answered at its deadline, and its placement runs
+        # on (the owner's decision 16a of 2026-12-13: "a direct order answers
+        # UNKNOWN at its deadline"). The whole placement - the wait for the
+        # account order lock and everything under it - used to be awaited
+        # here BEFORE the bounded wait began, so the bound could never
+        # expire: a close queued behind a stalled order was answered when
+        # that order ended (measured: 59.9 s after it was asked for), and the
+        # caller's own 30 s transport timeout was the only limit (BUG-67).
+        #
+        # The id the deadline's answer names. A caller that sent none gets the
+        # one the Trader would have generated for it (`simple:<uuid>`,
+        # _run_order_intent), generated here so that it is known when the
+        # deadline passes - and only where the Trader would have generated
+        # one: with a durable journal. A Trader without one runs the order
+        # under no intent, and is handed none.
+        if not client_intent_id and isinstance(getattr(self.trader, 'duckdb_path', None), str):
+            client_intent_id = f'simple:{uuid.uuid4().hex}'
 
-        def on_next(trade: Trade):
-            nonlocal result
-            result = SuccessFail.success(obj=trade)
-            task.set()
-
-        def on_error(ex):
-            nonlocal result
-            result = SuccessFail.fail(error=str(ex), exception=ex)
-            task.set()
-
-        def on_completed():
-            task.set()
-
-        observer = Observer(on_next=on_next, on_completed=on_completed, on_error=on_error)
-
-        observable = await self.trader.place_order_simple(
-            contract=contract,
-            action=act,
-            equity_amount=equity_amount,
-            quantity=quantity,
-            limit_price=limit_price,
-            market_order=market_order,
-            stop_loss_percentage=stop_loss_percentage,
-            algo_name=algo_name,
-            debug=debug,
-            skip_risk_gate=skip_risk_gate,
-            approver_key=approver_key,
-            allow_open=allow_open,
-            client_intent_id=client_intent_id,
-            allow_overnight=bool(allow_overnight),
-        )
-        disposable = observable.pipe(ops.take(1)).subscribe(observer)
-
-        # The bound is derived from the chokepoint's documented waits (own
-        # reduction cancel 8s + broker receipt 8s + submission audit 5s, plus
-        # slack) rather than a flat 10s that expired on placements which
-        # then completed. It stays under the SDK's 30s RPC timeout.
-        try:
-            await asyncio.wait_for(task.wait(), timeout=self._placement_deadline_s())
-        except asyncio.TimeoutError:
-            if result is None:
-                result = SuccessFail.fail(error=(
-                    f'UNKNOWN: order placement did not confirm within {self._placement_deadline_s():.0f}s; '
+        def not_confirmed() -> str:
+            # What the caller is told when the deadline passes and the
+            # placement has not ended: the order may still be placed, it must
+            # not be sent again, and where to look.
+            return (f'UNKNOWN: order placement did not confirm within {self._placement_deadline_s():.0f}s; '
                     'the order MAY have been placed. Do not resend: reconcile with '
-                    '`mmr execution-snapshot` and `mmr reservations`'
-                    + (f' (intent {client_intent_id})' if client_intent_id else '')))
-        disposable.dispose()
-        # The working exits reduction coordination cancelled for this order.
-        # The trader accounts for them itself, under its own order lock, and
-        # hands the outcome over on the observable: the list for a placed
-        # order (it becomes the reply's warnings), an EMPTY list for a failed
-        # one, whose error already carries the sentence about them. Reading
-        # the executioner's record from here - after the lock has been
-        # released - is kept only for a trader that handed nothing over: one
-        # running without a durable journal, which cannot state that nothing
-        # was sent, so that branch reports and never re-places.
-        displaced = getattr(observable, 'displaced', None)
-        if not isinstance(displaced, list):
-            displaced = []
-            executioner = getattr(self.trader, 'executioner', None)
-            if executioner is not None and hasattr(executioner, 'pop_displaced'):
-                displaced = executioner.pop_displaced()
-        if result is not None:
-            if not result.is_success() and getattr(observable, 'not_submitted', False) is True:
-                # The trader's own statement: this intent reserved no broker
-                # order. It used to be lost here, where the failure is rebuilt
-                # from the observable's error (BUG-30).
-                result.not_submitted = True
-            if displaced and result.is_success():
-                from trader.trading.executioner import describe_displaced
-                result.warnings = describe_displaced(displaced)
-                for line in result.warnings:
-                    logging.warning('place_order_simple: %s', line)
-            elif isinstance(displaced, list) and displaced:
-                # The order FAILED after coordination cancelled working exits
-                # to make room for it (a `close` displaces the operator's own
-                # stop). The failure used to say nothing about them: position
-                # still held, stop gone, operator not told (AUDIT B1.9).
-                # Reached only for a trader that handed nothing over (see
-                # above): its failures never carry not_submitted, so this
-                # reports the cancelled orders and re-places nothing. A trader
-                # with a durable journal has said it all in the error already
-                # and hands over an empty list.
-                # Accounting for them must never replace the failure itself.
-                symbol = getattr(contract, 'symbol', '?')
-                try:
-                    note = await self.trader._account_for_displaced(
-                        displaced, symbol, restore=bool(getattr(result, 'not_submitted', False)))
-                except Exception as ex:
-                    logging.error('place_order_simple: could not account for displaced exits: %s', ex)
-                    note = (f' Working exit order(s) were CANCELLED to make room for this placement and '
-                            f'could not be accounted for ({type(ex).__name__}: {ex}): check `mmr orders` '
-                            f'and re-protect {symbol} if it is still held.')
-                base = str(result.error or result.exception or 'order placement failed').rstrip('.')
-                result.error = f'{base}.{note}'
-            result.client_intent_id = getattr(observable, 'client_intent_id', client_intent_id)
-            outcome = getattr(observable, 'execution_outcome', None)
-            if outcome is not None:
-                result.execution_outcome = outcome
-                if outcome['opening']['status'] != 'SUBMITTED':
-                    result.error = f"PARTIAL: reduction SUBMITTED; opening {outcome['opening']['status']}: {outcome['opening'].get('error', '')}"
-        return result if result else SuccessFail.fail()
+                    '`mmr orders`, `mmr trades` and `mmr reservations`'
+                    + (f' (intent {client_intent_id})' if client_intent_id else ''))
+
+        async def placed() -> SuccessFail:
+            # The placement of the order and the reply it ends with: what
+            # this handler did in its own body until it answered at a
+            # deadline. It is run as a task (below) that the handler waits
+            # for until the deadline and no longer; either way it runs to its
+            # end, and the working exits the order cancelled are accounted
+            # for here exactly as they were.
+            task = asyncio.Event()
+            disposable: DisposableBase = Disposable()
+            result: Optional[SuccessFail] = None
+
+            def on_next(trade: Trade):
+                nonlocal result
+                result = SuccessFail.success(obj=trade)
+                task.set()
+
+            def on_error(ex):
+                nonlocal result
+                # An exception with no text (asyncio.TimeoutError, a bare
+                # RuntimeError()) used to leave here as a failure with an empty
+                # error: `--json` printed "error": "". Its type name is the least
+                # that can be said (BUG-183).
+                text = str(ex)
+                result = SuccessFail.fail(error=text if text.strip() else type(ex).__name__, exception=ex)
+                task.set()
+
+            def on_completed():
+                task.set()
+
+            observer = Observer(on_next=on_next, on_completed=on_completed, on_error=on_error)
+
+
+            observable = await self.trader.place_order_simple(
+                contract=contract,
+                action=act,
+                equity_amount=equity_amount,
+                quantity=quantity,
+                limit_price=limit_price,
+                market_order=market_order,
+                stop_loss_percentage=stop_loss_percentage,
+                algo_name=algo_name,
+                debug=debug,
+                skip_risk_gate=skip_risk_gate,
+                approver_key=approver_key,
+                allow_open=allow_open,
+                client_intent_id=client_intent_id,
+                allow_overnight=bool(allow_overnight),
+            )
+            disposable = observable.pipe(ops.take(1)).subscribe(observer)
+
+            # The bound is derived from the chokepoint's documented waits (own
+            # reduction cancel 8s + broker receipt 8s + submission audit 5s, plus
+            # slack) rather than a flat 10s that expired on placements which
+            # then completed. It stays under the SDK's 30s RPC timeout.
+            try:
+                await asyncio.wait_for(task.wait(), timeout=self._placement_deadline_s())
+            except asyncio.TimeoutError:
+                if result is None:
+                    result = SuccessFail.fail(error=not_confirmed())
+            disposable.dispose()
+            # The working exits reduction coordination cancelled for this order.
+            # The trader accounts for them itself, under its own order lock, and
+            # hands the outcome over on the observable: the list for a placed
+            # order (it becomes the reply's warnings), an EMPTY list for a failed
+            # one, whose error already carries the sentence about them. Reading
+            # the executioner's record from here - after the lock has been
+            # released - is kept only for a trader that handed nothing over: one
+            # running without a durable journal, which cannot state that nothing
+            # was sent, so that branch reports and never re-places.
+            displaced = getattr(observable, 'displaced', None)
+            if not isinstance(displaced, list):
+                displaced = []
+                executioner = getattr(self.trader, 'executioner', None)
+                if executioner is not None and hasattr(executioner, 'pop_displaced'):
+                    displaced = executioner.pop_displaced()
+            # ... and whether the exit went out SMALLER than it was asked for,
+            # because other working orders or an unconfirmed earlier send hold the
+            # rest (BUG-206). Handed over by the trader in the same way, read
+            # under its own order lock; a trader that hands nothing over (one
+            # running without a durable journal) names no cut, and its record is
+            # dropped when the next workflow takes the lock. It goes on the reply
+            # of a PLACED order, as `cut` - a field of its own: `warnings` is
+            # where cancelled exits are named, and the command line prints them
+            # as "replaced". Nothing here can cost the reply.
+            cuts = getattr(observable, 'cut', None)
+            if (result is not None and result.is_success() and isinstance(cuts, list)
+                    and cuts and all(isinstance(cut, dict) for cut in cuts)):
+                result.cut = cuts
+            # The one warning a PLACED direct order carries when the working exits it
+            # cancelled could not be read or described (BUG-224).
+            exits_not_listed = ('working exit order(s) may have been cancelled to make room for this order and '
+                                'could not be listed: check `mmr orders`')
+            if result is not None:
+                if not result.is_success() and getattr(observable, 'not_submitted', False) is True:
+                    # The trader's own statement: this intent reserved no broker
+                    # order. It used to be lost here, where the failure is rebuilt
+                    # from the observable's error (BUG-30).
+                    result.not_submitted = True
+                if displaced and result.is_success():
+                    # Bookkeeping about an order that is AT THE BROKER: it must
+                    # not cost the caller the reply. Describing the list was
+                    # outside any guard; had it failed, a close that was placed
+                    # would have been answered with an error, and might have been
+                    # sent again (BUG-224).
+                    try:
+                        from trader.trading.executioner import describe_displaced
+                        result.warnings = describe_displaced(displaced)
+                        for line in result.warnings:
+                            logging.warning('place_order_simple: %s', line)
+                    except Exception as ex:
+                        logging.error(
+                            'place_order_simple: the order was placed; could not describe the working exits '
+                            'it cancelled (%s: %s) - check `mmr orders`', type(ex).__name__, ex)
+                        result.warnings = [exits_not_listed]
+                elif result.is_success() and getattr(observable, 'displaced_unlisted', False) is True:
+                    # The trader could not read the list at all (it has logged
+                    # why): the same single warning.
+                    result.warnings = [exits_not_listed]
+                elif isinstance(displaced, list) and displaced:
+                    # The order FAILED after coordination cancelled working exits
+                    # to make room for it (a `close` displaces the operator's own
+                    # stop). The failure used to say nothing about them: position
+                    # still held, stop gone, operator not told (AUDIT B1.9).
+                    # Reached only for a trader that handed nothing over (see
+                    # above): its failures never carry not_submitted, so this
+                    # reports the cancelled orders and re-places nothing. A trader
+                    # with a durable journal has said it all in the error already
+                    # and hands over an empty list.
+                    # Accounting for them must never replace the failure itself.
+                    symbol = getattr(contract, 'symbol', '?')
+                    try:
+                        note = await self.trader._account_for_displaced(
+                            displaced, symbol, restore=bool(getattr(result, 'not_submitted', False)))
+                    except Exception as ex:
+                        logging.error('place_order_simple: could not account for displaced exits: %s', ex)
+                        # The sentence names the orders, in the bracketed form of
+                        # the others: this place holds the list and printed no
+                        # ids (BUG-224). Reading an id cannot raise here: an
+                        # entry that cannot be read is named '?'.
+                        cancelled_ids = []
+                        for item in displaced:
+                            try:
+                                cancelled_ids.append(getattr(item[1], 'orderId', '?'))
+                            except Exception:
+                                cancelled_ids.append('?')
+                        note = (f' Working exit order(s) {cancelled_ids} were CANCELLED to make '
+                                f'room for this placement and could not be accounted for '
+                                f'({type(ex).__name__}: {ex}): check `mmr orders` '
+                                f'and re-protect {symbol} if it is still held.')
+                    base = str(result.error or result.exception or 'order placement failed').rstrip('.')
+                    result.error = f'{base}.{note}'
+                result.client_intent_id = getattr(observable, 'client_intent_id', client_intent_id)
+                outcome = getattr(observable, 'execution_outcome', None)
+                if outcome is not None:
+                    result.execution_outcome = outcome
+                    if outcome['opening']['status'] != 'SUBMITTED':
+                        result.error = f"PARTIAL: reduction SUBMITTED; opening {outcome['opening']['status']}: {outcome['opening'].get('error', '')}"
+            if result is None:
+                # The placement ended and produced neither an order nor an error.
+                # No path of the trader ends that way today; if one ever does, the
+                # caller is not handed a failure without words (BUG-183). What
+                # became of the order is not known here, and the reply says so: it
+                # states nothing about what was sent and re-places nothing.
+                intent = getattr(observable, 'client_intent_id', client_intent_id)
+                result = SuccessFail.fail(error=(
+                    'UNKNOWN: the placement ended without a result; the order MAY have been placed - '
+                    'reconcile with `mmr orders`' + (f' (intent {intent})' if intent else '')))
+                result.client_intent_id = intent
+            return result
+
+        def ended(finished) -> None:
+            # One log line for a placement that ended AFTER its caller was
+            # answered UNKNOWN at the deadline: WARNING when the order was
+            # placed, ERROR when it was not. The reply has gone, so this line
+            # is the only place that says what became of the order - and
+            # which working exits it cancelled (they are the warnings of the
+            # reply nobody was left to read, or part of the failure's own
+            # sentence).
+            head = (f"place_order_simple: the direct order {_a} "
+                    f"{quantity if quantity is not None else f'amount {equity_amount}'} "
+                    f"{getattr(contract, 'symbol', '?')} (conId {getattr(contract, 'conId', '?')}), answered "
+                    f"UNKNOWN at its deadline ({f'intent {client_intent_id}' if client_intent_id else 'no intent id'}), "
+                    f"has ENDED")
+            try:
+                if finished.cancelled():
+                    logging.error('%s: its placement was CANCELLED before it finished - what it sent is not '
+                                  'known here: check `mmr orders`', head)
+                    return
+                raised = finished.exception()
+                if raised is not None:
+                    logging.error('%s: its placement FAILED with %s: %s - check `mmr orders`',
+                                  head, type(raised).__name__, raised)
+                    return
+                reply = finished.result()
+                if reply.is_success():
+                    cancelled = '; '.join(str(line) for line in (getattr(reply, 'warnings', None) or []))
+                    logging.warning(
+                        '%s: it was PLACED as order %s%s%s', head,
+                        getattr(getattr(reply.obj, 'order', None), 'orderId', '?'),
+                        f' ({reply.error})' if reply.error else '',
+                        f'. Working exits: {cancelled}' if cancelled else '')
+                else:
+                    logging.error(
+                        '%s: it was NOT placed as asked: %s%s', head, reply.error,
+                        ' (the trader states that nothing was sent)'
+                        if getattr(reply, 'not_submitted', False) is True else '')
+            except Exception as ex:
+                # A line about an order must not become an exception in the
+                # event loop's callback handling, where nothing would say
+                # which order.
+                logging.error('%s: its outcome could not be read (%s: %s) - check `mmr orders`',
+                              head, type(ex).__name__, ex)
+
+        # The placement is a task of its own. Started EAGERLY (asyncio,
+        # Python 3.12): it runs here and now, up to its first real wait - so
+        # a direct order asks for the account order lock in the same step of
+        # the event loop in which its request is handled, exactly as it did
+        # when the handler awaited the placement itself. Scheduled the
+        # ordinary way (ensure_future) it would begin one turn of the loop
+        # later, and a request handled in between - an opening on the approve
+        # path, say - would take the lock ahead of an exit that was asked for
+        # before it.
+        #
+        # hold_until_done keeps a strong reference to it until it ends.
+        # asyncio keeps only weak references to its tasks: once this handler
+        # has answered and returned, a placement that waits on something
+        # nobody else holds would be collected in the middle of an exit
+        # ("Task was destroyed but it is pending").
+        placement = hold_until_done(asyncio.Task(placed(), loop=loop, eager_start=True))
+
+        # asyncio.wait, never wait_for: wait_for CANCELS what it waited for,
+        # and a placement cancelled at the deadline is an exit that queued for
+        # the order lock and is then never sent. The placement is never
+        # cancelled from here; it runs on under the lock rules it has always
+        # run under, and is sent when its turn comes.
+        remaining = max(0.0, self._placement_deadline_s() - (loop.time() - entered))
+        finished, _still_running = await asyncio.wait({placement}, timeout=remaining)
+        if not finished:
+            placement.add_done_callback(ended)
+            unanswered = SuccessFail.fail(error=not_confirmed())
+            unanswered.client_intent_id = client_intent_id
+            return unanswered
+        # Ended in time: its own reply, as it always was (and its own
+        # exception, if the Trader raised one).
+        return placement.result()
 
     @rpcmethod
     def cancel_order(self, order_id: int) -> SuccessFail[Trade]:
@@ -432,7 +666,11 @@ class TraderServiceApi(RPCHandler):
         return await self.trader.disable_strategy(name)
 
     @rpcmethod
-    async def reload_strategies(self) -> SuccessFail[list[StrategyConfig]]:
+    async def reload_strategies(self, recheck_arming: bool = False) -> SuccessFail[list[StrategyConfig]]:
+        # Owner decision 49: ``recheck_arming`` marks the operator's own
+        # reload; it is passed on only when it is True.
+        if recheck_arming is True:
+            return await self.trader.reload_strategies(recheck_arming=True)
         return await self.trader.reload_strategies()
 
     @rpcmethod
@@ -464,10 +702,15 @@ class TraderServiceApi(RPCHandler):
         return await self.trader.close_strategy_holding(str(strategy), int(conid), str(reason or ''))
 
     @rpcmethod
-    async def resolve_execution_intent(self, intent_id: str, reason: str) -> SuccessFail[dict]:
+    async def resolve_execution_intent(self, intent_id: str, reason: str,
+                                       stop_filled: Optional[float] = None) -> SuccessFail[dict]:
         """Operator resolution of an executor intent with no broker evidence;
-        forwarded to strategy_service like adopt_legacy_holding."""
-        return await self.trader.resolve_execution_intent(str(intent_id), str(reason))
+        forwarded to strategy_service like adopt_legacy_holding. ``stop_filled``
+        (the release of a stop the broker has not reported on this connection)
+        is forwarded only when it was stated."""
+        if stop_filled is None:
+            return await self.trader.resolve_execution_intent(str(intent_id), str(reason))
+        return await self.trader.resolve_execution_intent(str(intent_id), str(reason), stop_filled=stop_filled)
 
     # -- operator reconciliation tools -----------------------------------------
     # Every DEFERRED exit and every refused open needs a human path out. None
@@ -586,7 +829,14 @@ class TraderServiceApi(RPCHandler):
                 try:
                     from trader.data.proposal_store import ProposalStore
                     from trader.trading import proposal_authorization as authorization
-                    store = ProposalStore(self.trader.duckdb_path)
+                    # The store is BUILT in a worker thread, like the read
+                    # that follows. Its constructor is a DDL transaction on
+                    # the shared DuckDB file: made on this event loop, it
+                    # stood still - and with it every fill, every RPC and
+                    # every other order - for as long as another process
+                    # held the file (BUG-93; owner decision 16a of
+                    # 2026-12-13).
+                    store = await asyncio.to_thread(lambda: ProposalStore(self.trader.duckdb_path))
                     proposal = await asyncio.to_thread(store.get, proposal_id)
                     # The decision itself is pure and lives in
                     # trader.trading.proposal_authorization: where the request
@@ -640,7 +890,17 @@ class TraderServiceApi(RPCHandler):
                         # A proposal's prices and sizing describe the moment it
                         # was written; past proposal_ttl_hours it may not OPEN.
                         from trader.data.proposal_expiry import describe_ttl, is_expired
-                        ttl = getattr(self.trader, 'proposal_ttl', None)
+                        # Read by plain attribute access, inside this block:
+                        # an age limit that cannot be read authorises nothing.
+                        # With a fallback of None here, a trader object with
+                        # no such attribute read as "proposals never expire",
+                        # and an approved proposal of any age opened (BUG-350;
+                        # the constructor always sets it, so no running trader
+                        # is such an object). Now it lands in the arm below:
+                        # the authority to open is withheld and a reduction is
+                        # still forwarded. An explicit "off" - 0 hours, held
+                        # as None - keeps its meaning.
+                        ttl = self.trader.proposal_ttl
                         if not authorization.proposal_authorizes(
                                 compared.agreement, sized,
                                 expired=is_expired(proposal.created_at, dt.datetime.now(), ttl)):
@@ -662,7 +922,9 @@ class TraderServiceApi(RPCHandler):
                 logging.warning('proposal authorization refused opening remainder: %s', reason)
                 plan = self.trader.split_for_order(contract, action, quantity)
                 if plan.reduce_qty <= 0:
-                    return SuccessFail.fail(error=f'Opening authorization refused: {reason}')
+                    # Refused before the trader is asked: no intent claimed,
+                    # no exit cancelled, no order reserved (BUG-182).
+                    return SuccessFail.never_sent(error=f'Opening authorization refused: {reason}')
         result = await self.trader.place_expressive_order(
             contract=contract,
             action=action,
@@ -692,12 +954,12 @@ class TraderServiceApi(RPCHandler):
                                        strategy_name: str, client_intent_id: str) -> SuccessFail:
         """Reduction-only recovery path independent of proposal storage."""
         if type(con_id) is not int or con_id <= 0 or not math.isfinite(quantity) or quantity <= 0:
-            return SuccessFail.fail(error='emergency close requires exact conId and finite positive quantity')
+            return SuccessFail.never_sent(error='emergency close requires exact conId and finite positive quantity')
         positions = self.trader.get_positions()
         matching = [p for p in positions if p.contract.conId == con_id and p.account == self.trader.ib_account]
         held = sum(num(p.position) for p in matching)
         if not matching or not math.isfinite(held) or held == 0:
-            return SuccessFail.fail(error='emergency close has no confirmed broker inventory')
+            return SuccessFail.never_sent(error='emergency close has no confirmed broker inventory')
         # A position record is not order-routable as IB reports it: a blank
         # exchange is rejected (error 321, and the executor would retry the
         # same shape forever), and a US stock's listing exchange in `exchange`
@@ -877,10 +1139,24 @@ class TraderServiceApi(RPCHandler):
                 'USD': {'cash': 3100.0, 'exchange_rate': 1.36, 'base_value': 4216.0},
               },
               'total_base_value': 10106.0,
+              'total_partial': False,
             }
 
         ``exchange_rate`` / ``base_value`` are ``None`` when IB didn't supply
-        a rate for that currency.
+        a rate for that currency. Such a currency is left out of
+        ``total_base_value``, and ``total_partial`` is then True: the total is
+        the currencies that could be valued, not the account's cash.
+
+        Every rate is the one the trader itself believes
+        (``Trader.fx_rates_to_base``, the order path's reader), so this view
+        and the order path cannot disagree: a rate row that holds IBKR's "no
+        value" marker, not-a-number, a zero or a negative is no rate, and the
+        currency has the rate of its other tag form or none. Read here with a
+        bare ``float()``, the marker was an exchange rate of 2,147,483,647
+        and 5,000 USD a base value of 10,737,418,235,000 (BUG-401). The cash
+        rows are read with ``ib_compat.account_money`` for the same reason: a
+        row that carries no number gives no cash figure. A zero and a
+        negative ARE cash figures (a debit balance).
         """
         active_account = self.trader.ib_account
         if not active_account:
@@ -896,16 +1172,8 @@ class TraderServiceApi(RPCHandler):
         # plus a consolidated ``BASE`` row we skip. Some non-ledger IB
         # account types instead expose plain ``CashBalance`` / ``ExchangeRate``
         # tags, so we accept both — the ledger form takes precedence.
-        def _num(x):
-            try:
-                return float(x)
-            except (TypeError, ValueError):
-                return None
-
         ledger_cash: dict = {}
         plain_cash: dict = {}
-        ledger_fx: dict = {}
-        plain_fx: dict = {}
         base_currency = None
         for v in self.trader.client.ib.accountValues():
             if not _for_account(v):
@@ -918,21 +1186,20 @@ class TraderServiceApi(RPCHandler):
             cur = v.currency
             if not cur or cur == 'BASE':
                 continue
-            n = _num(v.value)
+            if v.tag not in ('$LEDGER-CashBalance', 'CashBalance'):
+                continue
+            n = account_money(v.value)
             if n is None:
                 continue
             if v.tag == '$LEDGER-CashBalance':
                 ledger_cash[cur] = n
-            elif v.tag == 'CashBalance':
+            else:
                 plain_cash[cur] = n
-            elif v.tag == '$LEDGER-ExchangeRate':
-                ledger_fx[cur] = n
-            elif v.tag == 'ExchangeRate':
-                plain_fx[cur] = n
 
         # Ledger form wins where present; plain tags fill any gaps.
         cash = {**plain_cash, **ledger_cash}
-        fx = {**plain_fx, **ledger_fx}
+        # The rates are the trader's own, never a second reading of the rows.
+        fx = {**self.trader.fx_rates_to_base()}
         # Base currency's rate is 1.0 by definition — backfill if IB omitted it.
         if base_currency and base_currency not in fx:
             fx[base_currency] = 1.0
@@ -940,6 +1207,7 @@ class TraderServiceApi(RPCHandler):
         currencies: dict = {}
         total_base = 0.0
         have_total = False
+        total_partial = False
         for cur in sorted(cash):
             amt = cash[cur]
             rate = fx.get(cur)
@@ -947,6 +1215,8 @@ class TraderServiceApi(RPCHandler):
             if base_value is not None:
                 total_base += base_value
                 have_total = True
+            else:
+                total_partial = True
             currencies[cur] = {
                 'cash': amt,
                 'exchange_rate': rate,
@@ -964,9 +1234,8 @@ class TraderServiceApi(RPCHandler):
                 if not _for_account(v):
                     continue
                 if v.tag == 'TotalCashValue' and v.currency and v.currency != 'BASE':
-                    try:
-                        amt = float(v.value)
-                    except (TypeError, ValueError):
+                    amt = account_money(v.value)
+                    if amt is None:
                         continue
                     currencies[v.currency] = {
                         'cash': amt,
@@ -983,5 +1252,6 @@ class TraderServiceApi(RPCHandler):
             'base_currency': base_currency,
             'currencies': currencies,
             'total_base_value': total_base if have_total else None,
+            'total_partial': total_partial,
             'consolidated': consolidated,
         }

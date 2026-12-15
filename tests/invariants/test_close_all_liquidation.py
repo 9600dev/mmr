@@ -168,6 +168,14 @@ outcome of BUG-76, reached by a call that RETURNED. That half was repaired
 with BUG-76 (the loop reports such a close and goes on) and its test runs as a
 plain test. The other half stands, xfail(strict) under the marker: a
 cancel-all that comes back so ends the command before any close is sent.
+
+Added since (BUG-354): statement 3 for a close that RAISES in words the console
+reads as a closing tag. The cases of NEW-WP-29-1 are closes that were ANSWERED
+in such words, and the words a raising close is drawn with leave out "[". The
+repair of BUG-76 reports a close that raised and goes on - and that report
+carries the exception's words, so it is one more line that can end the
+liquidation part-way on them, or lose them. The console library's own error is
+such an exception: its message quotes the tag it could not read.
 """
 from __future__ import annotations
 
@@ -198,10 +206,6 @@ from trader.common.reactivex import SuccessFail
 
 _SETTINGS = settings(max_examples=150, deadline=None)
 
-CANCEL_UNANSWERED = pytest.mark.xfail(strict=True, reason=(
-    'WP-29 finding (the BUG-76 family, no BUG id): a cancel-all that does not answer ends close-all-positions '
-    'before any close is sent - the handler carries on after a REFUSED cancel but not after one that raises'))
-
 NO_ANSWER_OBJECT = pytest.mark.xfail(strict=True, reason=(
     "NEW-WP-29-3: close-all-positions takes whatever the RPC client hands back for an answer - a cancel-all that "
     "comes back with no answer object (None when the handler returned nothing, a mapping, a word) raises "
@@ -215,6 +219,31 @@ _READ_AS_A_CLOSING_TAG = {
     'the path of a log file': (
         'REJECTED: the order journal is not writable - see [/home/trader/.local/share/mmr/logs/trader_service.log]'),
     'a bare one': 'REJECTED: [/]',
+}
+
+
+def _the_console_librarys_own_error() -> MarkupError:
+    """What the console library raises on words it read as a closing tag: made by
+    the library, from a report line as it was once printed. Its message QUOTES
+    the tag - so a report that failed on such words, and is then reported
+    itself, meets the same words again."""
+    from rich.markup import render
+    try:
+        render('[red]Close F: failed — ' + _READ_AS_A_CLOSING_TAG['the stop that holds the shares'] + '[/red]')
+    except MarkupError as error:
+        return error
+    raise AssertionError('the console library read "[/stop 1090]" without raising: this is no closing tag to it')
+
+
+# What a close RAISES - the call ended in an exception, which is not an answer -
+# in words the console reads as a closing tag (BUG-354). The far side's failure
+# as the real client hands it on, and the console library's own error.
+_RAISED_IN_WORDS_READ_AS_A_CLOSING_TAG = {
+    'the stop that holds the shares': lambda: far_side(
+        'RuntimeError', _READ_AS_A_CLOSING_TAG['the stop that holds the shares']).of('place_order_simple'),
+    'the path of a log file': lambda: far_side(
+        'RuntimeError', _READ_AS_A_CLOSING_TAG['the path of a log file']).of('place_order_simple'),
+    "the console library's own error": _the_console_librarys_own_error,
 }
 
 # Two listings of one ticker (BHP in Sydney and its ADR), a currency pair's base,
@@ -336,7 +365,6 @@ class TestOneFailureNeverStrandsTheRest:
         assert result.returncode == 1
 
 
-    @CANCEL_UNANSWERED
     @_SETTINGS
     @given(book=_books(min_open=1))
     def test_a_cancel_all_that_never_answers_does_not_end_the_liquidation(self, book):
@@ -391,6 +419,28 @@ class TestOneFailureNeverStrandsTheRest:
         result = _liquidate(rpc, '--yes')
         assert Counter(rpc.orders) == _closes(book) and result.returncode == 1
         assert words in result.flat
+
+    @pytest.mark.parametrize('silent', [9599491, 37018770], ids=['F, the first close', 'T, the last close'])
+    @pytest.mark.parametrize('raised', _RAISED_IN_WORDS_READ_AS_A_CLOSING_TAG)
+    def test_a_close_that_raises_stops_nothing_whatever_its_words_look_like_to_the_console(self, raised, silent):
+        """The three tests above are of a close that was ANSWERED in such words. This
+        is the close that RAISES in them (BUG-354): the call ends in an exception
+        whose words the console reads as a closing tag - the far side's failure
+        naming the stop, or a path in brackets, and the console library's own
+        error, which quotes the tag it could not read. The BUG-76 book, each
+        close in turn. Every position's own closing order went out exactly once,
+        after the one cancel-all, and nothing else was asked for; the words of
+        what was raised reach the caller whole; exit status 1."""
+        error = _RAISED_IN_WORDS_READ_AS_A_CLOSING_TAG[raised]()
+        book = [Holding('F', 9599491, 100.0, primary='NYSE', price=11.37, daily_pnl=5.0),
+                Holding('T', 37018770, -34.0, primary='NYSE', price=28.4, daily_pnl=-5.0)]
+        rpc = AccountRpc(book, raises={silent: error})
+        result = _liquidate(rpc, '--yes')
+        assert Counter(rpc.orders) == _closes(book), f'attempted {[order.symbol for order in rpc.orders]}'
+        assert _cancelled_before_any_close(rpc)
+        assert sorted(rpc.more_than_reads) == ['cancel_all', 'place_order_simple', 'place_order_simple']
+        assert str(error) in result.flat and '[/' in str(error)
+        assert result.returncode == 1
 
 
 # What a call that is not answered ends in. Once the request has left, the
@@ -1542,3 +1592,196 @@ class TestPinnedRegressions:
         assert stops.asked == 1 and stops.working == [1090]
         assert rpc.more_than_reads == ['cancel_all', 'place_order_simple', 'place_order_simple']
         assert 'Failed to cancel: [1090]' in result.flat and result.returncode == 0
+
+
+# --------------------------------------------------------------------------- the cancel-all raised: go on, and say what is left
+#
+# Statement 6, added with the owner's decision 5b of 2026-12-13 ("carry on to the
+# closes, report the step that raised, name orders left working"): a cancel-all
+# that RAISES - however the client ends the call - does not end the liquidation
+# (the property in TestOneFailureNeverStrandsTheRest, whose marker went when
+# this was decided), and whether it cancelled anything is then unknown. So,
+# whatever it did cancel before it raised - nothing, some, everything:
+#
+# * every non-zero position gets its close attempt, each once, after the ONE
+#   cancel-all; besides its reads the command asks trader_service for nothing
+#   else - no second cancel-all, no cancel of a single order, no second close;
+# * what it reports names EXACTLY the orders still working when the closes are
+#   done: an order the close of its instrument displaced has ended and is not
+#   named, an order nothing displaced (a resting opening order, another owner's
+#   stop, the stop of a position whose close was refused or not answered) is,
+#   and the closes this command has itself just placed - working too, when the
+#   venue holds a market order - are not;
+# * the exit status is 1, whatever the closes answered.
+#
+# The orders are the fake's (``Resting``): ``get_trades`` answers with what is
+# working when it is asked. Of the report's wording one thing is used: an order
+# left working is named on a line of its own that begins "order <id>:".
+
+from agent_surface_harness import Resting   # noqa: E402
+import re                                   # noqa: E402
+
+_WORKING_STATUS = st.sampled_from(['Submitted', 'PreSubmitted', 'PendingSubmit', 'PendingCancel'])
+_ORDER_TYPE = st.sampled_from(['STP', 'TRAIL', 'LMT', 'STP LMT'])
+_OWNER = st.sampled_from(['', 'manual', 'orb_wds|mmr:5f0c2a', 'proposal_41'])
+
+
+@st.composite
+def _working_orders(draw, book):
+    """Up to six working orders, each with an id of its own: the caller's own exits
+    of open positions, which the close of the instrument displaces when it is
+    placed - and orders no close displaces, on a position's instrument or on
+    another one (a resting opening order, another owner's)."""
+    open_rows = [h for h in book if h.position != 0]
+    orders = []
+    for order_id in draw(st.lists(st.integers(min_value=1, max_value=8000), max_size=6, unique=True)):
+        if draw(st.booleans()):
+            held = draw(st.sampled_from(open_rows))
+            orders.append(Resting(order_id, held.con_id, held.symbol, 'SELL' if held.position > 0 else 'BUY',
+                                  draw(_ORDER_TYPE), abs(held.position), draw(_WORKING_STATUS), own_exit=True))
+        else:
+            con_id = draw(st.sampled_from([h.con_id for h in book] + [900_000_001]))
+            orders.append(Resting(order_id, con_id, 'XOM', draw(st.sampled_from(['BUY', 'SELL'])), draw(_ORDER_TYPE),
+                                  draw(_magnitude), draw(_WORKING_STATUS), order_ref=draw(_OWNER), own_exit=False))
+    return orders
+
+
+def _named_as_left_working(result) -> list:
+    return sorted(int(order_id) for order_id in re.findall(r'^\s*order (\d+): ', result.text, flags=re.M))
+
+
+class TestTheCancelAllRaised:
+    @_SETTINGS
+    @given(book=_books(min_open=1), data=st.data(), held_by_the_venue=st.booleans())
+    def test_every_position_is_still_closed_once_and_exactly_the_orders_left_working_are_named(
+            self, book, data, held_by_the_venue):
+        """Any book, any working orders, any subset of them cancelled before the
+        cancel-all raised (in any way the client ends a call), any subset of the
+        closes refused and any other subset not answered."""
+        open_ids = [h.con_id for h in book if h.position != 0]
+        working = data.draw(_working_orders(book))
+        cancelled = set(data.draw(st.lists(st.sampled_from([order.order_id for order in working]), unique=True))
+                        if working else [])
+        ending = data.draw(_ENDS_UNANSWERED).of('cancel_all')
+        silent = data.draw(st.dictionaries(st.sampled_from(open_ids), _NOT_ANSWERED))
+        refused = set(data.draw(st.lists(st.sampled_from(open_ids), unique=True))) - set(silent)
+        rpc = AccountRpc(book, working=working, closes_rest=held_by_the_venue, refuses=refused, raises=silent)
+
+        def raised_having_cancelled_those():
+            rpc.working[:] = [order for order in rpc.working if order.order_id not in cancelled]
+            raise ending
+
+        rpc.answers['cancel_all'] = raised_having_cancelled_those
+        result = _liquidate(rpc, '--yes')
+
+        assert Counter(rpc.orders) == _closes(book)                       # each non-zero row, once
+        assert _cancelled_before_any_close(rpc)
+        assert sorted(rpc.more_than_reads) == ['cancel_all'] + ['place_order_simple'] * len(open_ids)
+        still_working = sorted({order.order_id for order in rpc.working} - set(rpc.resting_closes))
+        assert _named_as_left_working(result) == still_working
+        assert result.returncode == 1
+
+    @pytest.mark.parametrize('ending', UNANSWERED, ids=lambda ending: ending.how)
+    def test_the_list_of_working_orders_is_not_answered_either_and_every_close_was_still_attempted(self, ending):
+        """Walked: the cancel-all and the one read after the closes both end the way
+        the client ends a call that gets no answer. Every position was still sent
+        its close, once; nothing else was asked for; no order is named; exit 1."""
+        stop = Resting(1090, 9599491, 'F', 'SELL', 'STP', 100.0)
+        rpc = AccountRpc(_READABLE, working=[stop], cancel_all=_never_answers(ending.of('cancel_all')),
+                         get_trades=_never_answers(ending.of('get_trades')))
+        result = _liquidate(rpc, '--yes')
+        assert Counter(rpc.orders) == _closes(_READABLE)
+        _nothing_twice_and_nothing_else(rpc, _READABLE, result)
+        assert rpc.names.count('get_trades') == 1 and _named_as_left_working(result) == []
+
+    def test_a_stop_displaced_by_its_close_is_not_named_and_an_opening_order_left_resting_is(self):
+        """The property above on a book a person can read. Nothing was cancelled. F's
+        stop (1090) is displaced when F's close is placed; the short's trailing
+        stop (1091) stays, because the short's close is refused; the bid for
+        another instrument (1088) is an opening order no close touches."""
+        working = [Resting(1088, 208813719, 'GOOGL', 'BUY', 'LMT', 10.0, own_exit=False),
+                   Resting(1090, 9599491, 'F', 'SELL', 'STP', 100.0),
+                   Resting(1091, 4036812, 'BHP', 'BUY', 'TRAIL', 340.0)]
+        rpc = AccountRpc(_READABLE, working=working, refuses={4036812},
+                         cancel_all=_never_answers(TimeoutError('RPC cancel_all timed out after 30s; outcome UNKNOWN')))
+        result = _liquidate(rpc, '--yes')
+        assert Counter(rpc.orders) == _closes(_READABLE)
+        assert rpc.more_than_reads == ['cancel_all'] + ['place_order_simple'] * 3
+        assert _named_as_left_working(result) == [1088, 1091] and result.returncode == 1
+
+
+# --------------------------------------------------------------------------- a book a strategy owns part of
+#
+# (Numbered 7 at integration, batch 14: statement 6 is the cancel-all that raised, above.)
+# ADDED (fix unit C71, BUG-236). The scope paragraph of the module docstring leaves books a
+# strategy owns out of statements 2 to 5: such a holding is closed through its strategy's
+# executor, not by a direct market order. What that hand-over may NOT cost is stated here.
+#
+# 7. *A strategy's holding is handed over once, and a close that was not sent is not called
+#    sent.* For every book, whichever of its open positions a strategy holds, and whatever
+#    each executor answers (SUBMITTED, CLOSED, DEFERRED, PENDING): the working orders are
+#    cancelled once, first; each holding a strategy owns is handed to that strategy's
+#    executor exactly once and gets NO direct order; every other open position gets its
+#    own closing order exactly once, as in statement 2 - whatever the executors answered;
+#    nothing else is asked of trader_service; and the exit status is 1 exactly when some
+#    executor answered that its close was not sent (DEFERRED, PENDING). Until BUG-236 was
+#    repaired the status was 0, and the line "Close X: submitted", for such a holding -
+#    whose stop the cancel-all had just cancelled.
+
+_EXECUTOR_SAYS = st.sampled_from(['SUBMITTED', 'CLOSED', 'DEFERRED', 'PENDING'])
+_SENT_BY_THE_EXECUTOR = ('SUBMITTED', 'CLOSED')
+
+
+def _owned_by_strategies(book, statuses) -> AccountRpc:
+    """``book`` with the holdings in ``statuses`` (conId -> what its executor answers)
+    attributed, whole, to a strategy of their own."""
+    def holdings(conid=None):
+        return [dict(strategy=f'strategy_{h.con_id}', conid=h.con_id, quantity=abs(h.position),
+                     protective_order_id=None)
+                for h in book if h.con_id in statuses and (conid is None or conid == h.con_id)]
+
+    def executor(strategy, conid, reason=''):
+        status = statuses[conid]
+        return SuccessFail.success(obj=dict(
+            strategy=strategy, conid=conid, quantity=next(abs(h.position) for h in book if h.con_id == conid),
+            status=status, order_ids=[7001] if status == 'SUBMITTED' else [], intent_id='close-1',
+            emergency_pending=False, detail='' if status in _SENT_BY_THE_EXECUTOR else 'waiting'))
+
+    return AccountRpc(book, list_strategy_holdings=holdings, close_strategy_holding=executor)
+
+
+def _handed_over_once_and_the_rest_closed(rpc, book, statuses, result) -> None:
+    handed = Counter(call.args[1] for call in rpc.made('close_strategy_holding'))
+    assert handed == Counter(list(statuses)), 'a strategy holding was not handed to its executor exactly once'
+    assert Counter(rpc.orders) == _closes([h for h in book if h.con_id not in statuses])
+    assert rpc.more_than_reads[:1] == ['cancel_all'] and rpc.more_than_reads.count('cancel_all') == 1
+    assert set(rpc.more_than_reads) <= {'cancel_all', 'place_order_simple', 'close_strategy_holding'}
+    not_sent = any(status not in _SENT_BY_THE_EXECUTOR for status in statuses.values())
+    assert result.returncode == (1 if not_sent else 0)
+
+
+class TestABookAStrategyOwnsPartOf:
+    @_SETTINGS
+    @given(book=_books(min_open=1), data=st.data())
+    def test_each_strategy_holding_is_handed_over_once_and_a_close_not_sent_is_not_called_sent(self, book, data):
+        open_positions = [h.con_id for h in book if h.position != 0]
+        owned = data.draw(st.lists(st.sampled_from(open_positions), unique=True, min_size=1),
+                          label='held by a strategy')
+        statuses = {con_id: data.draw(_EXECUTOR_SAYS, label=f'the executor of {con_id} answers') for con_id in owned}
+        rpc = _owned_by_strategies(book, statuses)
+        result = _liquidate(rpc, '--yes')
+        _handed_over_once_and_the_rest_closed(rpc, book, statuses, result)
+
+    @pytest.mark.parametrize('status', ['SUBMITTED', 'CLOSED', 'DEFERRED', 'PENDING'])
+    @pytest.mark.parametrize('alone', [True, False], ids=['alone', 'beside an operator-owned position'])
+    def test_one_strategy_holding_whose_executor_answers_each_status_in_turn(self, status, alone):
+        """The property above on a book a person can read: F is a strategy's, the short in
+        BHP is the operator's."""
+        book = [Holding('F', 9599491, 100.0, primary='NYSE', daily_pnl=14.0)] + ([] if alone else [
+            Holding('BHP', 4036812, -340.0, currency='AUD', exchange='ASX', primary='ASX', daily_pnl=-9.0)])
+        rpc = _owned_by_strategies(book, {9599491: status})
+        result = _liquidate(rpc, '--yes')
+        _handed_over_once_and_the_rest_closed(rpc, book, {9599491: status}, result)
+        assert rpc.orders == ([] if alone else [_ITS_CLOSE])
+        assert f'strategy strategy_9599491: {status}' in result.flat and 'Close F: submitted' not in result.flat
+        assert ('NOT confirmed closed: F.' in result.flat) is (status not in _SENT_BY_THE_EXECUTOR)

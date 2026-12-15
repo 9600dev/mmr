@@ -35,6 +35,7 @@ from types import SimpleNamespace
 import pandas as pd
 from hypothesis import HealthCheck, Phase, settings
 
+from quote_support import live_now
 from review.test_review_order_contract import _coordinated_trader
 from review.test_review_strategy_contract import FakeResult, TS, make_work  # noqa: F401
 from test_intent_support import SnapshotSDK
@@ -247,7 +248,8 @@ class AccountBroker(SnapshotSDK):
             return pd.DataFrame()
         rows = list(self.accepted)
         rows += [self._stop_row(oid, stop, 'Submitted', 0.0) for oid, stop in self.active_stops.items()]
-        rows += [self._stop_row(oid, stop, 'Cancelled', 0.0) for oid, stop in self.cancelled_stops.items()]
+        rows += [self._stop_row(oid, stop, 'Cancelled', stop.get('filled_before_cancel', 0.0))
+                 for oid, stop in self.cancelled_stops.items()]
         rows += [self._stop_row(oid, stop, 'Filled', stop['quantity']) for oid, stop in self.filled_stops.items()]
         return pd.DataFrame(rows)
 
@@ -256,6 +258,12 @@ class AccountBroker(SnapshotSDK):
         # trading_runtime.Trader.execution_snapshot states the account it read.
         snapshot.update(account=self.account, account_confirmed=True)
         return snapshot
+
+    def working_order_trigger(self, order_id):
+        """MMR.working_order_trigger: the trigger of a WORKING order in the
+        trader's book (the execution snapshot's rows carry none), else None."""
+        stop = self.active_stops.get(int(order_id))
+        return None if stop is None else float(stop['aux_price'])
 
     # -- things that happen at the broker with no order of the executor's ---
 
@@ -271,6 +279,18 @@ class AccountBroker(SnapshotSDK):
         self.broker[conid] = self.broker.get(conid, 0.0) - quantity
         self.executions.append(dict(strategy=stop['order_ref'], conid=conid, action='SELL',
                                     quantity=quantity, order_id=order_id,
+                                    intent_id=stop.get('client_intent_id', '')))
+
+    def partly_fill_stop_then_cancel(self, order_id: int, filled: float) -> None:
+        """A working protective stop sells ``filled`` of its size and the rest
+        of it is cancelled at the broker: reported Cancelled with that fill."""
+        stop = self.active_stops.pop(order_id)
+        stop['filled_before_cancel'] = float(filled)
+        self.cancelled_stops[order_id] = stop
+        conid = int(stop['con_id'])
+        self.broker[conid] = self.broker.get(conid, 0.0) - filled
+        self.executions.append(dict(strategy=stop['order_ref'], conid=conid, action='SELL',
+                                    quantity=float(filled), order_id=order_id,
                                     intent_id=stop.get('client_intent_id', '')))
 
     # -- ground truth --------------------------------------------------------
@@ -454,7 +474,8 @@ def native_stack(directory, monkeypatch, *, held, first_order_id: int = 1,
         place_standalone_order=place_standalone_order,
         cancel_order=cancel_order,
         execution_snapshot=lambda **kwargs: asyncio.run(api.execution_snapshot(**kwargs)),
-        get_snapshot=lambda contract, generic: server.client.ib.tickers()[0],
+        get_trades=lambda: api.get_trades(),
+        get_snapshot=lambda contract, generic: live_now(server.client.ib.tickers()[0]),
         get_fx_rates=lambda: {'USD': 1.0},
         get_account_values=lambda: {},
         resolve_contract=lambda wanted: [contract] if wanted.symbol == contract.symbol else [])

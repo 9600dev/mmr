@@ -58,10 +58,11 @@ after the gate has counted - its rows are stamped with the cut name and
 counted under the whole one, on both paths. And a caller that changes its
 label per order still has one bucket per label.
 
-NOT fixed either, found on the way and in no register (a strict xfail at the
-end of the file): on the expressive path - and for a blank label that is not
-text on either path - an order under a label that is not text still fails only
-AFTER its reservation is journaled.
+Found on the way, in no register, and repaired since (fix unit D35, owner
+decision 4; the test at the end of the file, a strict xfail until then): on
+the expressive path - and for a blank label that is not text on either path -
+an order under a label that is not text failed only AFTER its reservation was
+journaled. It is refused before anything is written now.
 """
 
 from __future__ import annotations
@@ -360,7 +361,15 @@ async def test_an_order_whose_position_cannot_be_read_is_an_open_under_every_spe
     This is ONE of the orders that are refused now, were placed before, and
     MAY have been reducing a position. It is not the only one, and a stock
     does not always "end at the concentration check" in this state, as this
-    docstring used to say: see the next test."""
+    docstring used to say: see the next test.
+
+    Integration, batch 12 (unit D130b; the owner's answer of 2026-12-15 to
+    Q15: "Refuse, as for stocks - Refused in both cases with the reason 'the
+    position could not be read'; it goes out when sent again once the read
+    works"): a currency-pair order whose position read FAILS no longer
+    reaches the order rate. All four are refused for the position, on both
+    paths and under every spelling, and nothing is submitted. (This test
+    held: two go out, the third and the fourth are refused for the rate.)"""
     pair = Forex('EURUSD', conId=900)
     trader, books = gate_trader(limits=RiskLimits(max_signals_per_hour=2))
     books.quote(pair, bid=1.0890, ask=1.0892, last=1.0891)
@@ -372,11 +381,11 @@ async def test_an_order_whose_position_cannot_be_read_is_an_open_under_every_spe
     outcomes = [await place(trader, path, pair, 'SELL', 20_000, limit=1.0, algo_name=label)
                 for _ in range(4)]
     shut_down(trader)
-    assert _accepted(outcomes) == [True, True, False, False]
-    assert all('order rate limit exceeded: 2 >= 2/hour' in refused.error for refused in outcomes[2:])
+    assert _accepted(outcomes) == [False, False, False, False]
+    assert all('aggregate position could not be valued: the position could not be read; the order was not sent'
+               in refused.error for refused in outcomes)
     rows = submissions(trader.event_store.events)
-    assert [(row.strategy_name, bool(row.metadata.get('exit_class'))) for row in rows] == [
-        (order_owner(label), False)] * 2
+    assert [(row.strategy_name, bool(row.metadata.get('exit_class'))) for row in rows] == []
 
 
 # The tests from here to the long-label section run on the staged stack: the
@@ -403,11 +412,13 @@ async def _staged(stack, path, contract, action, quantity, *, limit, label, inte
         market_order=limit is None, algo_name=label, client_intent_id=intent)
 
 
-def _listed_late(stack, reads_behind=2):
+def _listed_late(stack, reads_behind=3):
     """A new connection still receiving its positions: the first
     ``reads_behind`` position reads list the OTHER holding and not yet this
-    one. Two is the server's classification of one order (the split, the
-    exit-class predicate); the read after that is the concentration check's."""
+    one. Three is the look an order is given before it takes the account
+    order lock and the server's classification of it under the lock (the
+    split, the exit-class predicate); the read after that is the
+    concentration check's."""
     listed = stack.trader.get_positions
     reads = []
 
@@ -860,8 +871,15 @@ def test_no_order_path_module_spells_the_owner_rule_for_itself(source):
 
 
 # --------------------------------------------------------------------------
-# NOT fixed, and in no register: a label that is not text meets the reservation
+# A label that is not text met the reservation (in no register; repaired by D35)
 # --------------------------------------------------------------------------
+#
+# REPAIRED (fix unit D35, owner decision 4: "no exit cancelled before every
+# refusal knowable in advance has passed"): whether the label can carry the
+# request's id is asked by Trader.prepare_broker_order, before anything is
+# cancelled for the order and before anything is journaled, so such an order
+# is refused with nothing left behind. The test below was a strict xfail until then; what
+# follows is the finding as it was written.
 #
 # Trader.reserve_broker_order journals the reservation and then asks
 # `'|mmr:' not in order.orderRef`, which raises for a label that is not text.
@@ -894,13 +912,6 @@ _MEETS_THE_RESERVATION = [
 ]
 
 
-@pytest.mark.xfail(strict=True, raises=AssertionError, reason=(
-    'NEW FINDING of the U26 review (2026-12-13), in no register, decision needed (no number yet): '
-    'Trader.reserve_broker_order fails on a label that is not text AFTER it has journaled the '
-    'reservation, so the order is not sent, is answered UNKNOWN and leaves an unsettled reservation '
-    'that the next exit on the instrument is clamped or deferred by - any order on the expressive '
-    'path, an opening order under a blank non-text label on the direct path, an EXIT on both. '
-    'The same before and after the BUG-26 repair'))
 @pytest.mark.asyncio
 @pytest.mark.parametrize(('name', 'path', 'action', 'held', 'label'), _MEETS_THE_RESERVATION,
                          ids=[row[0] for row in _MEETS_THE_RESERVATION])

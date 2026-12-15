@@ -1094,31 +1094,82 @@ def test_a_startup_request_nobody_answers_delays_the_connect_and_does_not_fail_i
     assert client.ib.isConnected() is True and wire.gateway.session.open
 
 
-def test_today_the_answer_to_the_next_request_is_taken_for_the_abandoned_start_up_one(wire):
-    """Pinned by name, not endorsed. ib_async goes on expecting the answer to
-    the start-up request it gave up on (for a minute) and discards the NEXT
-    answer for that key as the late one. MMR withdraws the requests IT gives
-    up on (``ib_compat.forget_unanswered``); nothing withdraws the ones
-    ib_async's connect gave up on. So when the gateway never answers the
-    start-up positions request, the positions request setup_subscriptions
-    makes straight after the connect loses its reply too."""
+# A request of ib_async's start-up sync, as the gateway knows it, and the
+# request setup_subscriptions makes under the same ib_async key straight after
+# the connect: what the gateway knows it by, and the call that makes it.
+OWN_REQUEST_AFTER = {
+    'positions': ('positions', lambda ib: ib.reqPositionsAsync()),
+    'openOrders': ('allOpenOrders', lambda ib: ib.reqAllOpenOrdersAsync()),
+    'completedOrders': ('completedOrders', lambda ib: ib.reqCompletedOrdersAsync(False)),
+}
+
+
+@pytest.mark.parametrize('way_in', WAYS_IN)
+def test_the_answer_to_the_next_request_is_kept_although_the_start_up_one_was_never_answered(wire, way_in):
+    """BUG-436. ib_async goes on expecting the answer to a start-up request
+    it gave up on (for a minute) and discards the NEXT answer for that key as
+    the late one. MMR withdrew the requests IT gives up on
+    (``ib_compat.forget_unanswered``) and not the ones ib_async's connect gave
+    up on, so when the gateway never answered the start-up positions request,
+    the positions request setup_subscriptions makes straight after the connect
+    lost its reply too (30 s, and a failed setup). Both ways of connecting now
+    withdraw a start-up request the connect got no answer to: the next request
+    is asked once, answered, and its answer is the one the caller gets."""
     client = wire.wrapper()
     wire.gateway.positions.append((BHP, -40.0, 45.5))
     wire.gateway.unanswered['positions'] = 1
-    wire.run(client.connect_async())
-    answered = len(wire.gateway.session.asked('positions'))
-    with pytest.raises(asyncio.TimeoutError):
-        wire.run(asyncio.wait_for(client.ib.reqPositionsAsync(), 30))
-    assert len(wire.gateway.session.asked('positions')) == answered + 1     # asked, and answered by the gateway
-    # once the abandoned request is withdrawn (what single_flight does on its timeout) the next one is heard
-    from trader.common.ib_compat import forget_unanswered
-    assert forget_unanswered(client.ib, 'positions') is True
+    started = wire.loop.time()
+    _first_connection(wire, client, way_in)
+    session = wire.gateway.session
+    assert wire.loop.time() - started == 10 and session.outcomes_of('positions') == ['silent']
+    asked_at = wire.loop.time()
     positions = wire.run(asyncio.wait_for(client.ib.reqPositionsAsync(), 30))
+    assert session.outcomes_of('positions') == ['silent', 'answered']      # asked once more, and no third time
+    assert wire.loop.time() == asked_at                                     # ... and heard at once, not 30 s later
     # (the library's answer is every managed account's positions, in the order the
     # login lists the accounts: the master's, a sibling's, this account's, the other sibling's)
     assert [(p.account, p.contract.conId, float(p.position)) for p in positions] == [
         ('DF_MASTER', AAPL.conId, 9000.0), ('DF_MASTER', 272093, -310.0), ('DU_SIBLING', 4815747, 700.0),
         ('DU_FAKE', BHP.conId, -40.0), ('DU_ELDER', BHP.conId, 1250.0)]
+    assert wire.errors == []
+
+
+@pytest.mark.parametrize('way_in', WAYS_IN)
+@pytest.mark.parametrize('startup_request', ['openOrders', 'completedOrders'])
+def test_the_same_holds_for_the_open_and_the_completed_orders_the_connect_asks_for(wire, way_in, startup_request):
+    """The open and the completed orders share an ib_async key with a start-up
+    request too (BUG-436, NEW-WP-07-2): the open orders the book is primed
+    with and the replay's completed orders are heard at their first request
+    after a connect whose own request of that kind was never answered."""
+    own, ask = OWN_REQUEST_AFTER[startup_request]
+    client = wire.wrapper()
+    wire.gateway.unanswered[startup_request] = 1
+    _first_connection(wire, client, way_in)
+    session = wire.gateway.session
+    assert session.outcomes_of(startup_request) == ['silent']
+    before, asked_at = len(session.asked(own)), wire.loop.time()
+    wire.run(asyncio.wait_for(ask(client.ib), 30))
+    assert len(session.asked(own)) == before + 1 and session.outcomes_of(own)[-1] == 'answered'
+    assert wire.loop.time() == asked_at
+    assert wire.errors == []
+
+
+@pytest.mark.parametrize('way_in', WAYS_IN)
+def test_a_start_up_request_that_was_answered_is_not_withdrawn_and_its_answer_stands(wire, way_in):
+    """The control: a connect whose start-up requests were all answered
+    withdraws nothing - what they read is what the wrapper holds - and a
+    request made after it is answered as it always was."""
+    client = wire.wrapper()
+    wire.gateway.positions.append((BHP, -40.0, 45.5))
+    _first_connection(wire, client, way_in)
+    session, tally = wire.gateway.session, client.ib.wrapper.tally
+    assert [session.outcomes_of(name) for name in ('positions', 'openOrders', 'completedOrders')] == [['answered']] * 3
+    assert (tally.requestsWithdrawn, tally.requestsAbandoned, tally.requestsTimedOut) == (0, 0, 0)
+    assert ('DU_FAKE', BHP.conId, -40.0) in [
+        (p.account, p.contract.conId, float(p.position)) for p in client.ib.positions()]
+    assert len(wire.run(asyncio.wait_for(client.ib.reqPositionsAsync(), 30))) == 5
+    assert session.outcomes_of('positions') == ['answered', 'answered'] and tally.requestsWithdrawn == 0
+    assert len(client.ib.requestTimeoutEvent) == 0          # the connect's listener went with the connect
 
 
 def test_an_unqualified_contract_is_refused_by_the_library_before_anything_is_sent(wire):

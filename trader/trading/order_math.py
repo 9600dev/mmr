@@ -200,11 +200,17 @@ def order_notional(
     every conceivable cap forever. Callers strip the sentinel at the boundary
     where they know it is ib_async's; this rule is here as well because the
     consequence is severe and the guard that misses it looks correct.
+
+    A NUMBER TOO LARGE TO HOLD IS NOT A NUMBER HERE. ``float()`` of a whole
+    number no double can hold (10**400) raises OverflowError, not ValueError.
+    As a quantity or a multiplier it is "not evaluable"; as a price candidate
+    it is skipped and the next one is tried, like any candidate that is not a
+    price. Until 2026-12 it escaped as a contract error (BUG-415).
     """
     try:
         qty = abs(float(quantity))
         mult = float(multiplier)
-    except (TypeError, ValueError):
+    except (TypeError, ValueError, OverflowError):
         return (0.0, False)
     if not (math.isfinite(qty) and qty > 0):
         return (0.0, False)
@@ -214,7 +220,7 @@ def order_notional(
     for candidate in price_candidates:
         try:
             price = float(candidate)
-        except (TypeError, ValueError):
+        except (TypeError, ValueError, OverflowError):
             continue
         if not (math.isfinite(price) and price > 0):
             continue

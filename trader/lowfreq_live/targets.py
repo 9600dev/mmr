@@ -34,7 +34,9 @@ from trader.simulation.panel import normalise_weights
 
 SCHEMA = 'mmr.targets.v1'                    # D08
 BENCHMARK_SCHEMA = 'mmr.lowfreq_benchmark.v1'
-SLEEVE_RE = re.compile(r'^[a-z0-9_]+$')       # D08: lowercase letters, digits, underscore
+# \Z, the true end of the text: `$` also matches just before a trailing newline, so the
+# writer could name a sleeve "paper_s2p\n" (the rebalancer's loader ends its patterns the same way).
+SLEEVE_RE = re.compile(r'^[a-z0-9_]+\Z')      # D08: lowercase letters, digits, underscore
 DEFAULT_TARGETS_DIR = '~/.local/share/mmr/data/targets'
 DEFAULT_MAX_FUNDAMENTALS_LAG_DAYS = 7
 
@@ -333,9 +335,28 @@ def read_targets(path: Path) -> Dict[str, Any]:
 
 
 def list_sleeve_targets(sleeve: str, targets_dir: Optional[str] = None) -> List[Path]:
-    """Every D08 file of ``sleeve`` in decision-session order."""
+    """Every D08 file of ``sleeve`` in decision-session order.
+
+    A D08 file is named ``YYYY-MM-DD.json``. A ``.json`` whose name is not a date is ignored
+    (the benchmark sidecars, ``notes.json``). One whose name is a date in ANOTHER spelling
+    (``20260915.json``, ``2026-W38-2.json``) raises ``TargetsRefused`` naming the file: the
+    rebalancer's lookup and the nightly job read such a name as a date, so the file was their
+    newest decision while this listing - the ledger's check of every decision file - never saw it.
+    """
     root = Path(os.path.expanduser(targets_dir or DEFAULT_TARGETS_DIR)) / sleeve
     if not root.exists():
         return []
-    return sorted(p for p in root.glob('*.json')
-                  if not p.name.endswith('.benchmark.json') and re.fullmatch(r'\d{4}-\d{2}-\d{2}\.json', p.name))
+    listed: List[Path] = []
+    for p in sorted(root.glob('*.json')):
+        if p.name.endswith('.benchmark.json'):
+            continue
+        if re.fullmatch(r'\d{4}-\d{2}-\d{2}\.json', p.name):
+            listed.append(p)
+            continue
+        try:
+            as_of = dt.date.fromisoformat(p.stem)
+        except ValueError:
+            continue                                        # not a date at all: ignored
+        raise TargetsRefused(f'{p}: a targets file is named YYYY-MM-DD.json and this name is a date in '
+                             f'another spelling ({as_of.isoformat()}); rename or move it')
+    return listed

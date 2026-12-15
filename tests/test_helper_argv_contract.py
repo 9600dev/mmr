@@ -123,7 +123,8 @@ ORDER_HELPERS = {
         'sell_option', ('AAPL', '2027-01-15', 245.0, 'P', 3.0), dict(limit_price=2.0, market=False)),
     'enable_strategy': (lambda h: h.enable_strategy('orb_googl'), 'enable_strategy', ('orb_googl',), {}),
     'disable_strategy': (lambda h: h.disable_strategy('orb_googl'), 'disable_strategy', ('orb_googl',), {}),
-    'reload_strategies': (lambda h: h.reload_strategies(), 'reload_strategies', (), {}),
+    # `strategies reload` is the operator's reload (owner decision 49): it says so to the SDK.
+    'reload_strategies': (lambda h: h.reload_strategies(), 'reload_strategies', (), dict(recheck_arming=True)),
     'approve': (lambda h: h.approve(42), 'approve', (42,), dict(approver_key=None)),
     'reject': (lambda h: h.reject(42, reason='Changed thesis'), 'reject', (42,), dict(reason='Changed thesis')),
 }

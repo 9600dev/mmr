@@ -29,6 +29,7 @@ from __future__ import annotations
 
 import argparse
 import collections
+import json
 
 import pytest
 from hypothesis import event, given, settings, strategies as st
@@ -169,8 +170,11 @@ def test_show_gives_the_identity_of_every_stored_row(db, capsys):
     ]
 
 
-@pytest.mark.parametrize('name', ['empty', 'never_created'])
+@pytest.mark.parametrize('name', ['empty'])
 def test_show_of_a_universe_with_no_rows_says_so_and_creates_nothing(db, capsys, name):
+    """A STORED universe with no rows. (Until BUG-373 was repaired a name that was never created
+    was answered the same way; that case is
+    ``test_show_of_a_name_that_is_no_universe_says_so_and_fails`` now.)"""
     seed(db, empty=[], watch=[definition(**BHP_ASX)])
     assert run_cli(RecordingMMR(), capsys, 'universe', 'show', name) == f'Universe "{name}" is empty'
     assert names(db) == ['empty', 'watch']
@@ -218,6 +222,156 @@ def test_delete_confirmed_removes_that_universe_and_only_that_one(db, capsys, mo
 
 
 # ---------------------------------------------------------------------------
+# delete: a name that is no universe's (BUG-373)
+#
+# The command asked 'Delete universe "NAME"? [y/N]' and, after a "y", printed 'Deleted universe:
+# NAME' without looking whether a universe of that name is stored: `universe delete portfolo`
+# was confirmed and reported as deleted, nothing was deleted, and the universe the operator
+# meant was still there. Now:
+#
+# 1. a name that no stored universe has: nothing is asked, nothing is deleted, the answer is
+#    'No universe named "NAME"; nothing deleted' - a failure, exit status 1;
+# 2. a stored name is deleted as it always was: asked, deleted after "y", kept otherwise, exit
+#    status 0 - whatever the universe holds (no rows at all included) and whatever its name
+#    looks like (a name `universe list` hides included).
+#
+# Three wrong implementations, each failing a test here by name:
+#
+# * the look made AFTER the confirmation (asks, then fails):
+#   ``test_delete_of_a_name_that_is_no_universe_asks_nothing_deletes_nothing_and_fails``;
+# * "exists" read from the list that hides names beginning with an underscore:
+#   ``test_delete_of_a_stored_universe_that_list_does_not_show_goes_as_it_always_did``;
+# * "exists" read as "holds rows" (an empty universe can no longer be deleted):
+#   ``test_delete_of_a_stored_universe_with_no_rows_goes_as_it_always_did``.
+# ---------------------------------------------------------------------------
+
+@pytest.fixture
+def told(db, capsys, monkeypatch):
+    """One command: ``(what it printed, the exit status a one-shot `mmr` would return, the
+    confirmation prompts it showed)``. Every prompt is answered with ``answer``."""
+    codes = []
+    real = mmr_cli._set_exit_code
+    monkeypatch.setattr(mmr_cli, '_set_exit_code', lambda code=1: (codes.append(code), real(code))[1])
+
+    def run(*argv, answer='y'):
+        prompts = []
+        monkeypatch.setattr('builtins.input', lambda prompt='': prompts.append(prompt) or answer)
+        del codes[:]
+        out = run_cli(RecordingMMR(), capsys, *argv)
+        return out, max(codes, default=0), prompts
+
+    return run
+
+
+def stored_names(db):
+    """Every name the catalogue holds - the names `universe list` hides included."""
+    return UniverseAccessor(db, LIBRARY).library.list_symbols()
+
+
+@pytest.mark.parametrize('name', ['portfolo', 'watc', 'atch', 'watchlis', 'watchX', 'wtach', 'WATCH', 'never_made'])
+def test_delete_of_a_name_that_is_no_universe_asks_nothing_deletes_nothing_and_fails(db, told, name):
+    """`portfolio`, `watch` and `watchlist` exist; the name typed is none of them."""
+    rows = dict(portfolio=[definition(**AMD)], watch=[definition(**BHP_ASX), definition(**STM_PARIS)],
+                watchlist=[definition(**BHP_ADR)])
+    seed(db, **rows)
+    out, status, prompts = told('universe', 'delete', name)
+    assert prompts == [], f'`universe delete {name}` asked for a confirmation of a delete it cannot make'
+    assert out == f'No universe named "{name}"; nothing deleted'
+    assert status == 1
+    assert stored_names(db) == ['portfolio', 'watch', 'watchlist']
+    assert all(stored(db, kept) == rows[kept] for kept in rows)
+
+
+def test_delete_of_a_name_that_is_no_universe_is_one_failure_document_under_json(db, told):
+    seed(db, watch=[definition(**BHP_ASX)])
+    out, status, prompts = told('--json', 'universe', 'delete', 'watc')
+    assert json.loads(out) == {'success': False, 'message': 'No universe named "watc"; nothing deleted'}
+    assert status == 1 and prompts == [] and stored(db, 'watch') == [definition(**BHP_ASX)]
+
+
+def test_delete_in_an_empty_catalogue_fails_the_same_way_and_stores_nothing(db, told):
+    out, status, prompts = told('universe', 'delete', 'watch')
+    assert (out, status, prompts) == ('No universe named "watch"; nothing deleted', 1, [])
+    assert stored_names(db) == []
+
+
+@pytest.mark.parametrize('answer, left', [('y', ['other']), ('n', ['other', 'watch'])])
+def test_delete_of_a_stored_universe_is_asked_and_answered_as_it_always_was(db, told, answer, left):
+    """Control: nothing that is deleted today stops being deleted, and nothing new is asked."""
+    seed(db, watch=[definition(**BHP_ASX)], other=[definition(**AMD)])
+    out, status, prompts = told('universe', 'delete', 'watch', answer=answer)
+    assert prompts == ['Delete universe "watch"? [y/N] ']
+    assert out == ('Deleted universe: watch' if answer == 'y' else 'Cancelled') and status == 0
+    assert stored_names(db) == left and stored(db, 'other') == [definition(**AMD)]
+
+
+def test_delete_of_a_stored_universe_with_no_rows_goes_as_it_always_did(db, told):
+    """A universe `universe create` made and nothing was added to is a universe: it is stored,
+    `universe list` counts it with 0, and `universe delete` takes it out."""
+    seed(db, empty=[], watch=[definition(**BHP_ASX)])
+    out, status, prompts = told('universe', 'delete', 'empty')
+    assert (out, status, prompts) == ('Deleted universe: empty', 0, ['Delete universe "empty"? [y/N] '])
+    assert stored_names(db) == ['watch']
+
+
+def test_delete_of_a_stored_universe_that_list_does_not_show_goes_as_it_always_did(db, told):
+    """`universe list` leaves out a name that begins with an underscore; the universe is stored
+    all the same and was deletable by name. "Is there such a universe" is asked of the stored
+    names themselves, so it still is."""
+    seed(db, _scratch=[definition(**STM_PARIS)], watch=[definition(**BHP_ASX)])
+    assert names(db) == ['watch'] and stored_names(db) == ['_scratch', 'watch']
+    out, status, prompts = told('universe', 'delete', '_scratch')
+    assert (out, status, prompts) == ('Deleted universe: _scratch', 0, ['Delete universe "_scratch"? [y/N] '])
+    assert stored_names(db) == ['watch'] and stored(db, 'watch') == [definition(**BHP_ASX)]
+
+
+# ---------------------------------------------------------------------------
+# show: a name that is no universe's (the other half of BUG-373)
+#
+# `universe show NAME` answered 'Universe "NAME" is empty' for a name that was never stored -
+# the accessor answers an empty universe for a missing key - so a mistyped name read as a
+# universe that holds nothing. Now a name that no stored universe has is answered 'No universe
+# named "NAME"', a failure (exit status 1); a stored universe with no rows still "is empty"
+# (exit status 0), and a stored universe is shown whatever its name looks like. Nothing is
+# written either way.
+# ---------------------------------------------------------------------------
+
+@pytest.mark.parametrize('name', ['portfolo', 'watc', 'atch', 'watchlis', 'watchX', 'wtach', 'WATCH', 'never_made'])
+def test_show_of_a_name_that_is_no_universe_says_so_and_fails(db, told, name):
+    seed(db, portfolio=[definition(**AMD)], watch=[definition(**BHP_ASX)], watchlist=[definition(**BHP_ADR)],
+         empty=[])
+    out, status, prompts = told('universe', 'show', name)
+    assert out == f'No universe named "{name}"'
+    assert status == 1 and prompts == []
+    assert stored_names(db) == ['empty', 'portfolio', 'watch', 'watchlist']       # ... and none was made
+
+
+def test_show_of_a_name_that_is_no_universe_is_one_failure_document_under_json(db, told):
+    seed(db, watch=[definition(**BHP_ASX)])
+    out, status, _ = told('--json', 'universe', 'show', 'watc')
+    assert json.loads(out) == {'success': False, 'message': 'No universe named "watc"'}
+    assert status == 1 and stored_names(db) == ['watch']
+
+
+def test_show_of_a_stored_universe_with_no_rows_is_empty_and_no_failure(db, told):
+    """Control: "is empty" is still the answer for a universe that exists and holds nothing."""
+    seed(db, empty=[], watch=[definition(**BHP_ASX)])
+    assert told('universe', 'show', 'empty') == ('Universe "empty" is empty', 0, [])
+    assert stored_names(db) == ['empty', 'watch']
+
+
+def test_show_of_a_stored_universe_that_list_does_not_show_gives_its_rows(db, told):
+    """Control: a name beginning with an underscore is left out of `universe list` and is a
+    stored universe all the same; `universe show` of it gave its rows and still does."""
+    seed(db, _scratch=[definition(**STM_PARIS)], watch=[definition(**BHP_ASX)])
+    out, status, _ = told('--json', 'universe', 'show', '_scratch')
+    document = json.loads(out)
+    assert document['title'] == 'Universe: _scratch' and status == 0
+    assert [(row['conId'], row['symbol']) for row in document['data']] == [
+        (STM_PARIS['con_id'], STM_PARIS['symbol'])]
+
+
+# ---------------------------------------------------------------------------
 # the universe NAME is a whole name
 # ---------------------------------------------------------------------------
 
@@ -235,10 +389,10 @@ def test_delete_of_a_universe_leaves_the_universes_whose_names_hold_its_name(db,
 @pytest.mark.parametrize('name', ['watc', 'atch', 'watchlis', 'watchX', 'wtach'])
 def test_no_universe_command_takes_a_name_near_a_universe_for_that_universe(db, capsys, monkeypatch, name):
     """`watch` and `watchlist` exist; the name typed is part of one of them, holds one, or is a
-    keystroke away - and is neither. `universe remove NAME BHP` and `universe show NAME` answer
-    that NAME is empty, `universe delete NAME`, confirmed, deletes nothing, and `universe add
-    NAME AMD` makes a universe of exactly that name: `watch` and `watchlist` hold what they
-    held throughout."""
+    keystroke away - and is neither. `universe remove NAME BHP` answers that NAME is empty,
+    `universe show NAME` that there is no universe of that name (BUG-373; it said "is empty"
+    too), `universe delete NAME` deletes nothing, and `universe add NAME AMD` makes a universe
+    of exactly that name: `watch` and `watchlist` hold what they held throughout."""
     watch, watchlist = [definition(**BHP_ASX), definition(**STM_PARIS)], [definition(**BHP_ADR)]
     seed(db, watch=watch, watchlist=watchlist)
 
@@ -248,7 +402,7 @@ def test_no_universe_command_takes_a_name_near_a_universe_for_that_universe(db, 
     removed = run_cli(RecordingMMR(), capsys, 'universe', 'remove', name, 'BHP')
     assert untouched(), f'`universe remove {name} BHP` removed BHP from a universe of another name'
     assert removed == f'Universe "{name}" is empty'
-    assert run_cli(RecordingMMR(), capsys, 'universe', 'show', name) == f'Universe "{name}" is empty'
+    assert run_cli(RecordingMMR(), capsys, 'universe', 'show', name) == f'No universe named "{name}"'
     monkeypatch.setattr('builtins.input', lambda prompt='': 'y')
     run_cli(RecordingMMR(), capsys, 'universe', 'delete', name)
     assert names(db) == ['watch', 'watchlist'], f'`universe delete {name}` deleted a universe'

@@ -54,10 +54,16 @@ When ONE of the server's reads of the position fails and the next one answers,
 an order that crosses the position goes out whole as an exit - its opening
 half unjudged, its legs dropped, no gate: NEW-WP-06-1, stated beside the
 position that cannot be read, as a strict xfail on the cells that fail today.
+
+IBKR's "no value" number (1.797e308) is finite and positive and was accepted as
+the price or the trailing distance of an opening entry's leg (BUG-246). Where
+an opening entry's legs are judged it is refused, the field named; a closing
+entry carrying it is placed as it was: stated at the very end.
 """
 import asyncio
 import itertools
 import math
+import sys
 import tempfile
 from pathlib import Path
 
@@ -1018,6 +1024,14 @@ def test_for_all_positions_on_the_entrys_own_side_the_server_sends_nothing_whose
 # EURUSD LIMIT 1.10 with a stop at 1.50 was placed - entry and stop both working - with every
 # test of this file green (verification of 2026-12-13). This is the server's half of
 # `test_propose_treats_a_position_it_cannot_read_as_an_opening`, further down.
+#
+# Since the owner's answer of 2026-12-15 ("Refuse, as for stocks") a currency-pair order is
+# refused while the position read FAILS: 'the position could not be read'. In those three
+# states the entry with its legs the right way round is therefore no longer PLACED, and the
+# control that showed "it was the leg" is the two refusals read side by side: the entry whose
+# leg fires is refused for its LEG ('Invalid execution spec'), before the position is asked
+# for, and the same entry protected is refused for the POSITION. Where the read answers -
+# nothing, or something that is not a number - the control is the placed entry, as it was.
 
 def _eurusd():
     """A currency pair: its own conId, its own quote, and no size cap."""
@@ -1058,6 +1072,10 @@ _FIRES_AND_PROTECTS_A_CURRENCY_PAIR = {
 # comes back, or what comes back for the instrument is not a number.
 _NO_POSITION_TO_READ = ['the-broker-does-not-answer', 'the-request-times-out', 'the-read-fails',
                         'the-answer-is-not-a-list', 'the-position-is-not-a-number', 'the-position-is-infinite']
+# ... of which these are a read that FAILS: a currency-pair order is refused for it.
+_THE_READ_FAILS = ('the-broker-does-not-answer', 'the-request-times-out', 'the-read-fails')
+_REFUSED_FOR_THE_LEG = 'Invalid execution spec'
+_REFUSED_FOR_THE_POSITION = 'the position could not be read'
 
 
 def _the_server_cannot_read_the_position_of(stack, contract, how, really_held, cost):
@@ -1082,10 +1100,14 @@ def _the_server_cannot_read_the_position_of(stack, contract, how, really_held, c
 
 
 async def _nothing_for_the_leg_that_fires_and_the_same_entry_protected_goes_out_for(
-        stack, contract, side, quantity, fires, protects):
+        stack, contract, side, quantity, fires, protects, the_read_fails=False):
     """``_nothing_for_the_leg_that_fires_and_the_same_entry_protected_goes_out`` for an
     instrument that is named - both halves on one book - and every order that does go out is
-    an order for that instrument."""
+    an order for that instrument.
+
+    ``the_read_fails``: the instrument is a currency pair and the read of its position FAILS.
+    Nothing goes out for the protected entry either (owner's answer of 2026-12-15); the two
+    entries are then told apart by what each was refused FOR."""
     broker = stack.broker
     wrong = await stack.api.place_expressive_order(
         contract, side, quantity, dict(fires), algo_name=OWNER, client_intent_id='fires')
@@ -1096,6 +1118,15 @@ async def _nothing_for_the_leg_that_fires_and_the_same_entry_protected_goes_out_
 
     right = await stack.api.place_expressive_order(
         contract, side, quantity, dict(protects), algo_name=OWNER, client_intent_id='protects')
+    if the_read_fails:
+        # The leg was judged, and judged first: its entry never got as far as the position.
+        assert _REFUSED_FOR_THE_LEG in str(wrong.error) and _REFUSED_FOR_THE_POSITION not in str(wrong.error)
+        assert not right.is_success()
+        assert _REFUSED_FOR_THE_POSITION in str(right.error) and _REFUSED_FOR_THE_LEG not in str(right.error)
+        assert broker.sent == [] and broker.cancels == []
+        row = stack.journal('protects')
+        assert row['status'] == 'REJECTED' and row['orders'] == [] and right.not_submitted is True
+        return
     assert right.is_success(), right.error
     entry, legs = broker.sent[0], broker.sent[1:]
     assert (entry.con_id, entry.action, entry.quantity, entry.parent_id) == (contract.conId, side, float(quantity), 0)
@@ -1124,9 +1155,11 @@ async def test_the_server_judges_the_legs_of_an_entry_whose_position_it_cannot_r
     or answers something that is not a number - so the entry opens, and for a currency pair
     the size cap that refuses such an open for a stock does not apply. Nothing is sent,
     cancelled or reserved for the entry whose leg fires on arrival, for every kind of leg, on
-    both sides; and it is the LEG that was refused: the same entry protected is placed, as the
-    entry and every leg of it. (AUDIT and OTHER hold positions this side would close: what
-    another instrument holds says nothing either.)"""
+    both sides; and it is the LEG that was refused. Where the read answers (nothing, or not a
+    number) the same entry protected is placed, as the entry and every leg of it; where the
+    read FAILS it is refused for the position, and the entry whose leg fires was refused for
+    its leg. (AUDIT and OTHER hold positions this side would close: what another instrument
+    holds says nothing either.)"""
     sign = 1 if side == 'BUY' else -1
     stack = staged_stack(tmp_path, held=-sign * 100, other_held=-sign * 50, gate=True)
     try:
@@ -1134,7 +1167,7 @@ async def test_the_server_judges_the_legs_of_an_entry_whose_position_it_cannot_r
         stack.broker.quote(pair, bid=1.0998, ask=1.1002, last=1.1001)
         _the_server_cannot_read_the_position_of(stack, pair, how, really_held=-sign * 50_000, cost=1.08)
         await _nothing_for_the_leg_that_fires_and_the_same_entry_protected_goes_out_for(
-            stack, pair, side, 20_000, fires, protects)
+            stack, pair, side, 20_000, fires, protects, the_read_fails=how in _THE_READ_FAILS)
     finally:
         stack.close()
 
@@ -1181,7 +1214,8 @@ def test_for_all_legs_that_fire_on_arrival_the_server_sends_nothing_for_a_pair_w
     MARKET entry whose bracket is inverted - for a second pair, quoted where AUDIT is (USDSEK,
     9.98 / 10.02, so that the control is on the right side of every price it is quoted at),
     with any size of order, any position really held on the other side, and each of the six
-    ways it cannot be read. Each example with its control: the same entry protected is placed."""
+    ways it cannot be read. Each example with its control: the same entry protected is placed
+    where the read answers, and refused for the position - not for a leg - where it fails."""
     sign = 1 if side == 'BUY' else -1
 
     # No shrinking, as for the positions drawn on the entry's own side: an example is a whole
@@ -1202,7 +1236,8 @@ def test_for_all_legs_that_fire_on_arrival_the_server_sends_nothing_for_a_pair_w
                 _the_server_cannot_read_the_position_of(
                     stack, pair, how, really_held=-sign * really_held, cost=9.75)
                 await _nothing_for_the_leg_that_fires_and_the_same_entry_protected_goes_out_for(
-                    stack, pair, side, quantity, fires, _the_same_entry_protected(side, fires))
+                    stack, pair, side, quantity, fires, _the_same_entry_protected(side, fires),
+                    the_read_fails=how in _THE_READ_FAILS)
             finally:
                 stack.close()
 
@@ -2221,3 +2256,374 @@ async def test_the_server_judges_a_market_entry_against_its_own_quote(tmp_path, 
         assert stack.broker.sent == []
     finally:
         stack.close()
+
+
+# ===========================================================================
+# BUG-247: a position that was not read is not judged against the quote
+# ===========================================================================
+#
+# The judgement of a MARKET entry against the quote is for an entry the server has READ as
+# opening. One that is "opening" only because its position could not be read may be a close,
+# and the server said it would leave such an order as it was before it had that judgement.
+# "Read" means the read returned a finite number. The design sketched it as "the read did
+# not answer None" - and the reader answers None only when the read RAISES: a position row
+# whose size is not a number makes the sum not-a-number, which is not None, so that order
+# would have been judged and refused. Four cells, a MARKET entry with a stop the market is
+# through: the row is not a number / the read raises, for a currency pair / for a stock. Each
+# is handled as it was before the server judged a MARKET entry at all. (The LIMIT rule and
+# the inverted bracket, which need no quote, do judge such an entry: further up.)
+
+_NOT_READ = ['the-position-is-not-a-number', 'the-read-fails']
+_MARKET_ENTRY_WITH_A_STOP = {'order_type': 'MARKET', 'exit_type': 'STOP_LOSS'}
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize('side, stop', [('BUY', 1.4975), ('SELL', 1.0525)], ids=['buy', 'sell'])
+@pytest.mark.parametrize('how', _NOT_READ)
+async def test_a_market_entry_on_a_pair_whose_position_was_not_read_goes_out_with_its_stop(
+        tmp_path, how, side, stop):
+    """20,000 EURUSD at market against 50,000 held on the other side - a close, if the server
+    could know. EURUSD is quoted 1.0998 / 1.1002, last 1.1001, and the stop is through all of
+    it. A pair has no size cap: beside a position that is not a number the entry and its stop
+    are sent, as before the judgement against the quote existed. Refused FOR ITS STOP here, an
+    order that may be a close would be refused on a judgement the server said it would not
+    make.
+
+    Where the read FAILS the order is no longer sent: since the owner's answer of 2026-12-15
+    a currency-pair order is refused while its position cannot be read ("Refuse, as for
+    stocks ... a forex close typed as a plain sell is refused during a failed read"). What
+    this property holds there is the reason: it is refused for the POSITION, and its stop is
+    still not judged against the quote."""
+    sign = 1 if side == 'BUY' else -1
+    stack = staged_stack(tmp_path, gate=True)
+    broker = stack.broker
+    try:
+        pair = _eurusd()
+        broker.quote(pair, bid=1.0998, ask=1.1002, last=1.1001)
+        _the_server_cannot_read_the_position_of(stack, pair, how, really_held=-sign * 50_000, cost=1.08)
+        result = await stack.api.place_expressive_order(
+            pair, side, 20_000, {**_MARKET_ENTRY_WITH_A_STOP, 'stop_loss_price': stop},
+            algo_name=OWNER, client_intent_id='not-read')
+        if how in _THE_READ_FAILS:
+            assert not result.is_success()
+            assert _REFUSED_FOR_THE_POSITION in str(result.error) and _REFUSED_FOR_THE_LEG not in str(result.error)
+            assert broker.sent == [] and broker.cancels == []
+            row = stack.journal('not-read')
+            assert row['status'] == 'REJECTED' and row['orders'] == [] and result.not_submitted is True
+            return
+        assert result.is_success(), result.error
+        entry, leg = broker.sent
+        assert (entry.con_id, entry.order_type, entry.action, entry.quantity, entry.parent_id) == (
+            pair.conId, 'MKT', side, 20_000.0, 0)
+        assert (leg.con_id, leg.order_type, leg.action, leg.quantity, leg.aux_price, leg.parent_id) == (
+            pair.conId, 'STP', 'SELL' if side == 'BUY' else 'BUY', 20_000.0, stop, entry.order_id)
+        assert broker.cancels == []
+    finally:
+        stack.close()
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize('side, stop', [('BUY', 1.4975), ('SELL', 1.0525)], ids=['buy', 'sell'])
+async def test_the_same_market_entry_on_a_pair_whose_position_was_read_is_refused_for_its_stop(
+        tmp_path, side, stop):
+    """The control of the cells above: nothing held and the read answers. The entry opens,
+    the server knows it, and the stop the market is through is what it is refused for."""
+    stack = staged_stack(tmp_path, gate=True)
+    broker = stack.broker
+    try:
+        pair = _eurusd()
+        broker.quote(pair, bid=1.0998, ask=1.1002, last=1.1001)
+        result = await stack.api.place_expressive_order(
+            pair, side, 20_000, {**_MARKET_ENTRY_WITH_A_STOP, 'stop_loss_price': stop},
+            algo_name=OWNER, client_intent_id='read')
+        assert not result.is_success() and str(result.error).startswith('Invalid execution spec: ')
+        assert broker.sent == [] and broker.cancels == []
+        row = stack.journal('read')
+        assert row['status'] == 'REJECTED' and row['orders'] == [] and result.not_submitted is True
+    finally:
+        stack.close()
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize('side, stop', [('BUY', 50.0), ('SELL', 5.0)], ids=['buy', 'sell'])
+@pytest.mark.parametrize('how', _NOT_READ)
+async def test_a_market_entry_on_a_stock_whose_position_was_not_read_is_refused_in_the_gates_words(
+        tmp_path, how, side, stop):
+    """37 AUDIT at market against 100 held on the other side, quoted 9.98 / 10.02, last 10.00.
+    The size cap cannot be evaluated on a position that was not read, and the gate refuses the
+    open for that, in its own words, as it did before. Not as an invalid spec: the stop was
+    not judged, and an operator is not told that the stop is what is wrong with a close."""
+    sign = 1 if side == 'BUY' else -1
+    stack = staged_stack(tmp_path, held=-sign * 100, gate=True)
+    broker = stack.broker
+    try:
+        _the_server_cannot_read_the_position_of(stack, audit(), how, really_held=-sign * 100, cost=10.0)
+        result = await stack.api.place_expressive_order(
+            audit(), side, 37, {**_MARKET_ENTRY_WITH_A_STOP, 'stop_loss_price': stop},
+            algo_name=OWNER, client_intent_id='not-read')
+        assert not result.is_success()
+        assert 'Invalid execution spec' not in str(result.error)
+        assert str(result.error).startswith('Risk gate:'), result.error
+        assert broker.sent == [] and broker.cancels == []
+        row = stack.journal('not-read')
+        assert row['status'] == 'REJECTED' and row['orders'] == [] and result.not_submitted is True
+    finally:
+        stack.close()
+
+
+# ===========================================================================
+# BUG-248: a close the broker has not reported yet, and a last trade that is stale
+# ===========================================================================
+#
+# AS FOUND, said so that it is not read as a rule somebody chose. The reference a MARKET
+# entry is judged against is the last trade when there is one, and a last trade has no age.
+# The broker reports an execution before the position it creates: for a moment 100 shares
+# just bought still read 0, and a SELL of them is, for the server, the opening of a short.
+# In that window an order that really closes the holding is refused when its stop is sound
+# against the bid and the ask and on the wrong side of a stale last trade - where, until the
+# server judged a MARKET entry against the quote, the sell and a resting stop were placed.
+# The change that brought the judgement said of every order it newly refuses that it "is a
+# close plus a child that reverses it at once". Not this one: the buy stop at 14 rests above
+# a market of 13.4 / 13.6.
+#
+# The server cannot know better (it classifies on the position it reads), the rule is the
+# one pinned above for the proposal door, and neither is changed here. The way out is the
+# same order without its stop leg (stated with the refusal, on the same book), or
+# `mmr close`. The order is an exit again, and goes out whole, the moment the position is
+# reported: stated last.
+
+_STOP_SOUND_AGAINST_BID_AND_ASK = [
+    # side, the last trade (stale), the stop, what the refusal says of it
+    ('SELL', 15.0, 14.0, 'stop_loss_price 14 is at or below the current price 15 for a SELL'),
+    ('BUY', 12.0, 13.0, 'stop_loss_price 13 is at or above the current price 12 for a BUY'),
+]
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize('side, stale, stop, said', _STOP_SOUND_AGAINST_BID_AND_ASK, ids=['sell', 'buy'])
+async def test_a_close_the_broker_has_not_reported_yet_is_refused_for_a_stop_beyond_a_stale_last_trade(
+        tmp_path, side, stale, stop, said):
+    """AUDIT is quoted 13.4 / 13.6. 100 were just bought (sold) and the position still reads
+    0. SELL (BUY) 100 at market with a stop at 14 (13): on its side of the bid and of the
+    ask, and beyond a last trade of 15 (12) that the market has left."""
+    other_side = 'BUY' if side == 'SELL' else 'SELL'
+    with_the_stop = {'order_type': 'MARKET', 'exit_type': 'STOP_LOSS', 'stop_loss_price': stop}
+
+    # refused: nothing sent, cancelled or reserved, and the reply names the price it judged
+    # against - the last trade, not the bid, the ask or their midpoint
+    stack = staged_stack(tmp_path / 'stale', gate=True)
+    broker = stack.broker
+    try:
+        broker.quote(audit(), bid=13.4, ask=13.6, last=stale)
+        result = await stack.api.place_expressive_order(
+            audit(), side, 100, dict(with_the_stop), algo_name=OWNER, client_intent_id='stale')
+        assert not result.is_success()
+        assert str(result.error).startswith('Invalid execution spec: ') and said in result.error
+        assert broker.sent == [] and broker.cancels == []
+        row = stack.journal('stale')
+        assert row['status'] == 'REJECTED' and row['orders'] == [] and result.not_submitted is True
+
+        # the way out, on the same book at the same quote: the same order without its stop leg
+        bare = await stack.api.place_expressive_order(
+            audit(), side, 100, {'order_type': 'MARKET'}, algo_name=OWNER, client_intent_id='bare')
+        assert bare.is_success(), bare.error
+        (only,) = broker.sent
+        assert (only.order_type, only.action, only.quantity, only.parent_id, only.transmit) == (
+            'MKT', side, 100.0, 0, True)
+    finally:
+        stack.close()
+
+    # the twin: a last trade inside the quote, and the same order is placed with its stop
+    stack = staged_stack(tmp_path / 'fresh', gate=True)
+    broker = stack.broker
+    try:
+        broker.quote(audit(), bid=13.4, ask=13.6, last=13.5)
+        result = await stack.api.place_expressive_order(
+            audit(), side, 100, dict(with_the_stop), algo_name=OWNER, client_intent_id='fresh')
+        assert result.is_success(), result.error
+        assert [(s.order_type, s.action, s.quantity, s.aux_price, s.parent_id != 0) for s in broker.sent] == [
+            ('MKT', side, 100.0, None, False), ('STP', other_side, 100.0, stop, True)]
+    finally:
+        stack.close()
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize('side, stale, stop, said', _STOP_SOUND_AGAINST_BID_AND_ASK, ids=['sell', 'buy'])
+async def test_once_the_position_is_reported_the_same_order_is_a_close_and_goes_out_whole(
+        tmp_path, side, stale, stop, said):
+    """The same quote, the same stale last trade, the same order - and the 100 are reported.
+    It is an exit: ONE order, its legs dropped, no quote asked for, nothing refused."""
+    stack = staged_stack(tmp_path, held=100 if side == 'SELL' else -100, gate=True)
+    broker = stack.broker
+    try:
+        broker.quote(audit(), bid=13.4, ask=13.6, last=stale)
+        result = await stack.api.place_expressive_order(
+            audit(), side, 100, {'order_type': 'MARKET', 'exit_type': 'STOP_LOSS', 'stop_loss_price': stop},
+            algo_name=OWNER, client_intent_id='reported')
+        assert result.is_success(), result.error
+        (only,) = broker.sent
+        assert (only.order_type, only.action, only.quantity, only.parent_id, only.transmit) == (
+            'MKT', side, 100.0, 0, True)
+        assert broker.working() == [only] and broker.cancels == []
+        assert stack.trader.client.get_snapshot.await_count == 0
+        assert stack.journal('reported')['status'] == 'SUBMITTED'
+    finally:
+        stack.close()
+
+
+# ===========================================================================
+# BUG-246: IBKR's "no value" number is not the price or the distance of an opening entry's leg
+# ===========================================================================
+#
+# Added 2026-12-15; nothing above this line was changed. ib_async's UNSET_DOUBLE
+# (sys.float_info.max, 1.797e308) is finite and positive, so "must be finite and positive"
+# let it through as a stop, a target or a trailing distance, and the order builder then turns
+# it into "no value": SELL 100 LMT 11 from flat with that trailing AMOUNT was answered as
+# placed, with a BUY trail that stated no distance; with that STOP the entry was previewed
+# for margin, staged and rolled back. Where the legs of an OPENING entry are judged
+# (``validate`` given a side) a value of 1e300 or more - the bound the tree already reads as
+# "could not be read" - in a field the stated exit type USES is refused, the field named.
+# Never by the side-less validation (it also runs for a closing entry, whose legs are
+# dropped), never by ``exit_geometry_errors`` (it refuses only a leg on the wrong side), and
+# never for a field the exit type does not use.
+
+_NO_VALUE = sys.float_info.max
+_UNREADABLE = st.floats(min_value=1e300, max_value=_NO_VALUE, allow_nan=False, allow_infinity=False)
+_USABLE = st.floats(min_value=0.01, max_value=math.nextafter(1e300, 0.0), allow_nan=False, allow_infinity=False)
+
+# (exit type, the field under test, what it is, the rest of a spec that is sound on the side named)
+_NO_VALUE_LEGS = {
+    'sell-limit-stop': ('SELL', 'stop_loss_price', 'price',
+                        dict(order_type='LIMIT', limit_price=11.0, exit_type='STOP_LOSS')),
+    'sell-market-stop': ('SELL', 'stop_loss_price', 'price', dict(order_type='MARKET', exit_type='STOP_LOSS')),
+    'buy-bracket-target': ('BUY', 'take_profit_price', 'price',
+                           dict(order_type='LIMIT', limit_price=10.0, exit_type='BRACKET', stop_loss_price=9.0)),
+    'sell-bracket-stop': ('SELL', 'stop_loss_price', 'price',
+                          dict(order_type='LIMIT', limit_price=11.0, exit_type='BRACKET', take_profit_price=9.0)),
+    'sell-trailing-amount': ('SELL', 'trailing_stop_amount', 'distance',
+                             dict(order_type='LIMIT', limit_price=11.0, exit_type='TRAILING_STOP')),
+}
+
+
+@pytest.mark.parametrize('case', list(_NO_VALUE_LEGS))
+@_SETTINGS
+@given(value=st.one_of(st.just(_NO_VALUE), st.just(1e300), _UNREADABLE))
+def test_a_leg_value_of_1e300_or_more_is_refused_for_an_opening_entry_and_only_with_a_side(case, value):
+    side, field, kind, rest = _NO_VALUE_LEGS[case]
+    spec = ExecutionSpec(**rest, **{field: value})
+    # on the right side of the entry: the wrong-side rule has nothing to say, before as after
+    assert exit_geometry_errors(
+        side, spec.order_type, spec.limit_price, spec.exit_type, take_profit_price=spec.take_profit_price,
+        stop_loss_price=spec.stop_loss_price, trailing_stop_percent=spec.trailing_stop_percent,
+        trailing_stop_amount=spec.trailing_stop_amount) == []
+    # the side-less validation - the one a closing entry meets - does not know the rule
+    assert spec.validate() == []
+    (reason,) = spec.validate(action=side)
+    assert reason.startswith(f'{field} ') and f'is not a {kind}' in reason
+
+
+@pytest.mark.parametrize('case', list(_NO_VALUE_LEGS))
+@_SETTINGS
+@given(value=_USABLE, quote=st.one_of(st.none(), _PRICES))
+def test_below_1e300_the_legs_of_an_opening_entry_are_judged_for_their_side_and_nothing_else(case, value, quote):
+    """The rule adds nothing below its bound: with a side, a structurally valid spec is
+    refused for exactly what ``exit_geometry_errors`` refuses it for."""
+    side, field, _, rest = _NO_VALUE_LEGS[case]
+    spec = ExecutionSpec(**rest, **{field: value})
+    assert spec.validate(action=side, reference_price=quote) == exit_geometry_errors(
+        side, spec.order_type, spec.limit_price, spec.exit_type, take_profit_price=spec.take_profit_price,
+        stop_loss_price=spec.stop_loss_price, trailing_stop_percent=spec.trailing_stop_percent,
+        trailing_stop_amount=spec.trailing_stop_amount, reference_price=quote)
+
+
+@_SETTINGS
+@given(side=_SIDES, exit_type=st.sampled_from(EXIT_TYPES), stray=_UNREADABLE,
+       fields=st.sets(st.sampled_from(PRICE_FIELDS[1:])))
+def test_a_field_the_stated_exit_type_does_not_use_is_never_refused_for_its_number(side, exit_type, stray, fields):
+    """An order with no exit legs and a stray trailing amount, a stop-loss with a stray
+    target: the field is never placed, and the order is judged as if it were not there."""
+    used = {'NONE': (), 'BRACKET': ('take_profit_price', 'stop_loss_price'), 'STOP_LOSS': ('stop_loss_price',),
+            'TRAILING_STOP': ('trailing_stop_amount',)}[exit_type]
+    sound = dict(order_type='LIMIT', limit_price=10.0, exit_type=exit_type)
+    if exit_type in ('BRACKET', 'STOP_LOSS'):
+        sound['stop_loss_price'] = 9.0 if side == 'BUY' else 11.0
+    if exit_type == 'BRACKET':
+        sound['take_profit_price'] = 11.0 if side == 'BUY' else 9.0
+    if exit_type == 'TRAILING_STOP':
+        sound['trailing_stop_amount'] = 0.5
+    strays = {field: stray for field in fields if field not in used and field != 'trailing_stop_percent'}
+    assert ExecutionSpec(**sound).validate(action=side) == []
+    assert ExecutionSpec(**sound, **strays).validate(action=side) == []
+
+
+_NO_VALUE_SERVER = settings(max_examples=25, deadline=None,
+                            suppress_health_check=[HealthCheck.too_slow, HealthCheck.function_scoped_fixture])
+
+
+@pytest.mark.parametrize('case', list(_NO_VALUE_LEGS))
+@_NO_VALUE_SERVER
+@given(value=st.one_of(st.just(_NO_VALUE), _UNREADABLE), quantity=st.integers(min_value=1, max_value=200))
+def test_the_server_asks_the_broker_nothing_for_an_opening_entry_whose_leg_is_the_no_value_number(
+        case, value, quantity):
+    """No margin preview, no quote, nothing staged or sent - and the reply says so."""
+    side, field, _, rest = _NO_VALUE_LEGS[case]
+
+    async def place(directory):
+        stack = staged_stack(directory, gate=True)                         # flat: the entry opens
+        try:
+            result = await stack.api.place_expressive_order(
+                audit(), side, quantity, {**rest, field: value}, algo_name=OWNER, client_intent_id='no-value')
+            assert not result.is_success()
+            assert str(result.error).startswith('Invalid execution spec: ') and field in str(result.error)
+            assert stack.trader.check_order_margin.await_count == 0
+            assert stack.trader.client.get_snapshot.await_count == 0
+            assert stack.broker.sent == [] and stack.broker.cancels == []
+            row = stack.journal('no-value')
+            assert row['status'] == 'REJECTED' and row['orders'] == [] and result.not_submitted is True
+        finally:
+            stack.close()
+
+    with tempfile.TemporaryDirectory() as directory:
+        asyncio.run(place(Path(directory)))
+
+
+@pytest.mark.parametrize('case', list(_NO_VALUE_LEGS))
+@_NO_VALUE_SERVER
+@given(value=st.one_of(st.just(_NO_VALUE), _UNREADABLE), held=st.integers(min_value=1, max_value=500),
+       part=st.integers(min_value=1, max_value=100))
+def test_the_server_never_refuses_a_closing_entry_for_the_number_its_legs_carry(case, value, held, part):
+    """The same specs on an entry that reduces the live position: placed, as ONE order of
+    the size asked - the legs are dropped, so there is no leg to state no price."""
+    side, field, _, rest = _NO_VALUE_LEGS[case]
+    quantity = max(1, held * part // 100)
+    with tempfile.TemporaryDirectory() as directory:
+        result, broker, row = asyncio.run(_place(
+            Path(directory), held if side == 'SELL' else -held, side, quantity, {**rest, field: value}))
+    assert result.is_success(), result.error
+    (only,) = broker.sent
+    assert (only.action, only.quantity, only.parent_id, only.transmit) == (side, float(quantity), 0, True)
+    assert only.order_type == ('MKT' if rest['order_type'] == 'MARKET' else 'LMT')
+    assert row['status'] == 'SUBMITTED' and broker.cancels == []
+
+
+@pytest.mark.parametrize('case', list(_NO_VALUE_LEGS))
+def test_propose_stores_no_opening_proposal_whose_leg_is_the_no_value_number_and_stores_a_closing_one(
+        tmp_path, case):
+    side, field, _, rest = _NO_VALUE_LEGS[case]
+    spec = {**rest, field: _NO_VALUE}
+    flat = staged_stack(tmp_path / 'flat')
+    try:
+        sdk = _Sdk(flat, tmp_path / 'flat', {'last': 10.0, 'bid': 9.98, 'ask': 10.02})
+        with pytest.raises(ValueError) as refused:
+            sdk.propose(side, spec)
+        assert str(refused.value).startswith('Invalid execution spec: ') and field in str(refused.value)
+        assert sdk.stored() == []
+    finally:
+        flat.close()
+    holding = staged_stack(tmp_path / 'holding', held=100 if side == 'SELL' else -100)
+    try:
+        sdk = _Sdk(holding, tmp_path / 'holding', {'last': 10.0, 'bid': 9.98, 'ask': 10.02})
+        sdk.propose(side, spec)                                            # its legs will never be placed
+        assert len(sdk.stored()) == 1
+    finally:
+        holding.close()

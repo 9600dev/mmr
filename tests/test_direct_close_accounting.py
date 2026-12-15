@@ -100,7 +100,11 @@ def _position_gone_when_the_cancel_lands(stack):
 
 # failure -> (set it up, journal status, orders reserved, the trader states nothing was sent, the sentence)
 FAILURES = {
-    'no-order-id': (lambda stack: stack.broker.no_order_id(), 'REJECTED', 0, True, SHORT),
+    # (No order id to be had was the first row until it was asked BEFORE the first cancel -
+    # owner decision 4: that refusal cancels nothing now and has no exit to name. Its place is
+    # taken by another failure that follows the cancel and reserves nothing.)
+    'position-unreadable-after-the-cancel': (
+        lambda stack: stack.broker.position_unreadable_after_cancel(), 'RETRYABLE', 0, True, SHORT),
     'position-gone-after-the-cancel': (_position_gone_when_the_cancel_lands, 'RETRYABLE', 0, True, SHORT),
     'receipt-lost': (lambda stack: stack.broker.lose_receipt(lambda sent: sent.order_type == 'MKT'),
                      'UNKNOWN', 1, False, UNKNOWN_OUTCOME),
@@ -120,9 +124,9 @@ FAILURES = {
 async def test_a_failed_direct_close_states_what_it_knows_and_names_every_exit_it_cancelled(tmp_path, failure, book):
     """The operator's exits are working on 100 shares; `mmr close` cancels them and fails.
 
-      refused before anything was reserved    the trader states it (not_submitted), and the
-      (no order id; the position gone at      sentence does not call the outcome unknown
-      the re-count)
+      failed before anything was reserved     the trader states it (not_submitted), and the
+      (the position unreadable, or gone,      sentence does not call the outcome unknown
+      at the re-count)
       no receipt for the send                 nothing is stated, and the sentence says the
                                               outcome is unknown - it is
 
@@ -351,7 +355,7 @@ async def test_a_request_waiting_for_the_lock_finds_nothing_of_the_failed_close_
     broker = stack.broker
     try:
         (stop_id,) = await _place_book(stack, 'one-exit')
-        broker.no_order_id()
+        broker.position_unreadable_after_cancel()        # the close fails after its cancel; nothing is sent
         close, later = await asyncio.gather(
             _close(stack),
             stack.api.place_standalone_order(other(), 'SELL', 50, 'STP', client_intent_id='later'))   # no stop price
@@ -540,7 +544,11 @@ async def test_a_refused_direct_order_sent_without_an_intent_id_names_the_intent
     none still gets one - the trader claims the request under an id of its own - and until
     BUG-30 was repaired only the reply of a PLACED order carried it: a refusal filed
     REJECTED in the journal answered with no id, so its row could not be found from the
-    reply."""
+    reply.
+
+    The refusal is "no order id to be had", which is known before anything is cancelled for
+    the close (owner decision 4): the operator's stop is still working and the reply names
+    no order. (It used to cancel the stop first, and named it.)"""
     stack = staged_stack(tmp_path, held=100, other_held=50)
     try:
         (stop_id,) = await _place_book(stack, 'one-exit')
@@ -553,7 +561,8 @@ async def test_a_refused_direct_order_sent_without_an_intent_id_names_the_intent
         assert result.client_intent_id.startswith('simple:') and result.client_intent_id in result.error
         row = stack.journal(result.client_intent_id)
         assert (row['status'], row['orders']) == ('REJECTED', [])
-        assert names_order(result, stop_id)
+        assert stack.broker.cancels == [] and stack.broker.status(stop_id) == 'Submitted'
+        assert not names_order(result, stop_id) and 'Working exit' not in str(result.error)
     finally:
         stack.close()
 
@@ -607,3 +616,126 @@ async def test_a_crossing_approve_that_raises_after_its_reduction_went_out_does_
         assert names_order(result, stop_id) and _record(stack) == []
     finally:
         stack.close()
+
+
+# ---------------------------------------------------------------------------
+# 6. The bookkeeping itself fails: the reply survives it (BUG-224)
+# ---------------------------------------------------------------------------
+#
+# After a direct order has been placed two pieces of bookkeeping still run before the reply
+# leaves: the trader reads its record of cancelled exits, and the wrapper turns the list
+# into the reply's warnings. Neither was guarded: had either failed, the caller of a close
+# that WAS placed got an exception - an error for an order that is at the broker, which
+# they might send again. Nothing known makes them fail; these tests make them.
+
+NOT_LISTED = ('working exit order(s) may have been cancelled to make room for this order and could not be '
+              'listed: check `mmr orders`')
+
+
+def _the_read_fails(stack):
+    def unreadable():
+        raise RuntimeError('the record cannot be read')
+
+    stack.trader.executioner.pop_displaced = unreadable
+
+
+def _describing_fails(stack, monkeypatch):
+    import trader.trading.executioner as executioner
+
+    def undescribable(displaced):
+        raise RuntimeError('the record cannot be described')
+
+    monkeypatch.setattr(executioner, 'describe_displaced', undescribable)
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize('broken', ['the trader cannot read the record', 'the wrapper cannot describe it'])
+async def test_a_direct_close_that_went_out_is_answered_as_placed_when_its_bookkeeping_fails(
+        tmp_path, monkeypatch, caplog, broken):
+    """The close is at the broker. Its reply is the success it is - it names the order - with
+    ONE warning that working exits may have been cancelled and could not be listed; the
+    failure is logged at ERROR; the order lock is free and nothing else was sent."""
+    import logging
+    stack = staged_stack(tmp_path, held=100, other_held=50)
+    try:
+        before = await _place_book(stack, 'one-exit')
+        if broken == 'the trader cannot read the record':
+            _the_read_fails(stack)
+        else:
+            _describing_fails(stack, monkeypatch)
+        with caplog.at_level(logging.ERROR):
+            result = await _close(stack)
+
+        assert result.is_success(), result.error
+        assert result.obj.order.orderType == 'MKT' and float(result.obj.order.totalQuantity) == 100.0
+        assert result.warnings == [NOT_LISTED]
+        assert result.not_submitted is False and result.client_intent_id == 'the-close'
+        assert _sent(stack, len(before)) == [('AUDIT', 'MKT', 'SELL', 100.0)]
+        assert len(stack.broker.cancels) == len(before), 'the stop was cancelled for the close, and nothing else'
+        assert _lock_is_free(stack)
+        errors = [record.getMessage() for record in caplog.records if record.levelno >= logging.ERROR
+                  and 'working exits' in record.getMessage()]
+        assert len(errors) == 1 and 'RuntimeError: the record cannot be' in errors[0], errors
+    finally:
+        stack.close()
+
+
+@pytest.mark.asyncio
+async def test_a_failed_direct_close_is_answered_with_its_failure_when_the_record_cannot_be_read(tmp_path, caplog):
+    """The other reply the read could cost: a refusal. It goes out as the refusal it is -
+    the journal's verdict, the trader's statement that nothing was sent, the intent - and
+    not as an exception; the failed read is logged."""
+    import logging
+    stack = staged_stack(tmp_path, held=100, other_held=50)
+    try:
+        before = await _place_book(stack, 'one-exit')
+        stack.broker.no_order_id()
+        _the_read_fails(stack)
+        with caplog.at_level(logging.ERROR):
+            result = await _close(stack)
+
+        assert not result.is_success() and result.not_submitted is True
+        assert str(result.error).startswith('REJECTED: intent the-close: ')
+        assert 'were CANCELLED' not in str(result.error), 'nothing is said about exits that could not be read'
+        assert result.client_intent_id == 'the-close'
+        assert _sent(stack, len(before)) == [] and _lock_is_free(stack)
+        assert [record for record in caplog.records if 'could not read the working exits' in record.getMessage()]
+    finally:
+        stack.close()
+
+
+@pytest.mark.asyncio
+async def test_the_wrappers_fallback_sentence_names_the_orders_it_holds():
+    """A trader without a durable journal hands nothing over, and the wrapper accounts for a
+    FAILED order's cancelled exits itself. When that accounting raises, the failure keeps
+    its own text and gains the fallback sentence - which held the list and printed no ids.
+    It names them now, in the bracketed form of the other sentences."""
+    trader = _trader(held=100, gate_enabled=False)
+    try:
+        stop = await trader.place_standalone_order(_stock(), 'SELL', 100, 'STP', aux_price=8)
+        assert stop.is_success(), stop.error
+        place = trader.client.subscribe_place_order.side_effect
+
+        async def fails_for_the_close(contract, order):
+            if order.orderType == 'MKT':
+                raise ValueError('broker refused the request')
+            return await place(contract, order)
+
+        trader.client.subscribe_place_order.side_effect = fails_for_the_close
+
+        async def no_accounting(displaced, symbol, *, restore, outcome_known=False):
+            raise RuntimeError('ledger down')
+
+        trader._account_for_displaced = no_accounting
+        result = await TraderServiceApi(trader).place_order_simple(
+            _stock(), 'SELL', equity_amount=None, quantity=100, limit_price=None, market_order=True)
+
+        assert not result.is_success()
+        assert 'broker refused the request' in result.error
+        assert result.error.endswith(
+            f' Working exit order(s) [{stop.obj.order.orderId}] were CANCELLED to make room for this placement '
+            f'and could not be accounted for (RuntimeError: ledger down): check `mmr orders` and re-protect '
+            f'AUDIT if it is still held.')
+        assert [t.order.orderType for t in trader.placed if t.orderStatus.status == 'Submitted'] == []
+    finally:
+        trader.order_tracker.close(timeout=1)

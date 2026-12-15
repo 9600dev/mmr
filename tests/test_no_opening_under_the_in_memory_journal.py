@@ -273,7 +273,19 @@ async def test_a_direct_reduction_whose_position_goes_before_it_is_placed_is_not
     """mmr sell while the claim cannot be written: a reduction when it is
     claimed (in memory) and when it is planned. The position goes while the
     quote is awaited, so the executioner, which classifies again, calls the
-    order an opening - and it was sent, reserved in memory."""
+    order an opening - and it was sent, reserved in memory.
+
+    Integration, batch 15, for fix unit D41 (BUG-66; the owner's decision 16a
+    of 2026-12-13, rule 1: "A direct order that states its quantity and only
+    reduces ... requests no quote, before the lock or under it"). There is no
+    quote wait any more for the position to go in; staged as it was - at the
+    hand-over to the executioner - the order that the executioner now calls an
+    opening arrives there with no price to value it, and the risk gate, which
+    is asked before any reservation is made, refuses it for that (fail-closed)
+    where the in-memory journal's rule refused it next. The refusal asserted
+    below is therefore the gate's; it was ``str(result.error).endswith(
+    REFUSAL)``. What the test is for is unchanged and asserted as before:
+    nothing is sent, and nothing is reserved in either journal."""
     with desk({100: 100}) as d:
         await d.books_are_read()
         place_order = d.server.executioner.place_order
@@ -287,7 +299,9 @@ async def test_a_direct_reduction_whose_position_goes_before_it_is_placed_is_not
             result = await d.simple('SELL', 100, 'the-close')
 
         assert d.sent() == [], 'a short was opened under a claim that exists only in memory'
-        assert not result.is_success() and str(result.error).endswith(REFUSAL)
+        assert not result.is_success() and str(result.error).startswith(
+            'REJECTED: intent the-close: risk gate rejected: no price available to value the position — refusing '
+            'to open new exposure without the concentration check (fail-closed)\n')
         assert d.in_memory() == [] and d.durable() == []
 
 

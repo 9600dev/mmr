@@ -13,7 +13,9 @@ from reactivex.abc import DisposableBase, ObserverBase
 from reactivex.observable import Observable
 from reactivex.observer import AutoDetachObserver, Observer
 from reactivex.subject import Subject
-from trader.common.ib_compat import forget_unanswered, new_ib, num, place_order_checked
+from trader.common.ib_compat import (
+    forget_unanswered, new_ib, num, place_order_checked, withdrawing_unanswered_startup_requests,
+)
 from trader.common.listener_helpers import Helpers
 from trader.common.logging_helper import setup_logging
 from trader.common.reactivex import EventSubject
@@ -351,6 +353,15 @@ class IBAIORx():
         # reconnect: an entry is a stream requested on this connection or an
         # earlier one.
         self._streaming_contracts: Dict[int, Contract] = {}
+        # The keys of the streams above that were MADE as delayed (a request
+        # that went out inside the delayed bracket: type 3, the request, type
+        # 1). Written and discarded where the record above is. A recovery pass
+        # re-creates the stream that was working, so it asks for a delayed
+        # one inside the bracket again; without this it had only the contract
+        # to go by and asked for it live-only (BUG-149). A request that was
+        # answered from an existing stream and sent nothing made no stream
+        # and changes nothing here.
+        self._streaming_delayed: Set[int] = set()
         # Called with (code, message) for every "farm connection is OK"
         # message, which error_subject deliberately does not carry.
         self.farm_ok_listeners: List[Callable[[int, str], None]] = []
@@ -489,16 +500,55 @@ class IBAIORx():
             contracts = list(self.contracts_cache.keys())
         for c in contracts:
             self._cancel_stream_quietly(c)
+            # A stream that was made as DELAYED is asked for again the way it
+            # was made: inside the delayed bracket (market-data type 3, the
+            # request, back to 1), stated after the cancel and immediately
+            # before the request. Asked for with a bare request it went out
+            # live-only - type 1 is where every delayed request leaves the
+            # connection - which on a venue with no live subscription is no
+            # data, and which a reconnect, remembering how each stream was
+            # asked for, never does (BUG-149). Every other stream - one made
+            # live, one this pass has no record of - is requested as before.
+            delayed = self._made_as_delayed(c)
             try:
-                self._contracts_source.call_event_subscriber_sync(
-                    lambda c=c: self.ib.reqMktData(
-                        contract=c, genericTickList='',
-                        snapshot=False, regulatorySnapshot=False),
-                    asend_result=False)
+                if delayed:
+                    self.ib.reqMarketDataType(3)
+                try:
+                    self._contracts_source.call_event_subscriber_sync(
+                        lambda c=c: self.ib.reqMktData(
+                            contract=c, genericTickList='',
+                            snapshot=False, regulatorySnapshot=False),
+                        asend_result=False)
+                finally:
+                    if delayed:
+                        self.ib.reqMarketDataType(1)        # the bracket's close: back to live
             except Exception as ex:
                 logging.warning('10197 resubscribe failed for %s: %s',
                                 getattr(c, 'symbol', c), ex)
         return len(contracts)
+
+    def _made_as_delayed(self, contract: Contract) -> bool:
+        """Whether the recorded stream of ``contract`` was made as delayed.
+        False for anything there is no record of, and for a contract that has
+        no key (unqualified): never raises."""
+        try:
+            return hash(contract) in self._streaming_delayed
+        except Exception:
+            return False
+
+    def _note_stream(self, stream_key: int, contract: Contract, delayed: bool, made: bool) -> None:
+        """Record a STREAM request that has returned, for the 10197 recovery
+        pass: the contract always (as before), and - when the request really
+        went out (``made``) - whether the stream was made as delayed. ib_async
+        answers a request for an instrument that already has a stream with
+        that stream and sends nothing: the stream at IB is still the one that
+        was made first, the way it was made."""
+        self._streaming_contracts[stream_key] = contract
+        if made:
+            if delayed:
+                self._streaming_delayed.add(stream_key)
+            else:
+                self._streaming_delayed.discard(stream_key)
 
     def _cancel_stream_quietly(self, contract: Contract) -> None:
         """Cancel the contract's current streaming request, if it has one.
@@ -673,14 +723,17 @@ class IBAIORx():
             self.ib_server_address, self.ib_server_port, self.ib_client_id, self.ib_account
         ))
 
-        self.ib.connect(
-            host=self.ib_server_address,
-            port=self.ib_server_port,
-            clientId=self.ib_client_id,
-            timeout=10,
-            readonly=self.read_only,
-            account=self.ib_account,
-        )
+        # A start-up request ib_async's connect gives up on is withdrawn, so
+        # that setup's own request of that kind keeps its reply (ib_compat).
+        with withdrawing_unanswered_startup_requests(self.ib):
+            self.ib.connect(
+                host=self.ib_server_address,
+                port=self.ib_server_port,
+                clientId=self.ib_client_id,
+                timeout=10,
+                readonly=self.read_only,
+                account=self.ib_account,
+            )
 
         net_client.conn.disconnected -= __handle_socket_closed
 
@@ -741,14 +794,17 @@ class IBAIORx():
             self.ib_client_id, self.ib_account,
         )
 
-        await self.ib.connectAsync(
-            host=self.ib_server_address,
-            port=self.ib_server_port,
-            clientId=self.ib_client_id,
-            timeout=10,
-            readonly=self.read_only,
-            account=self.ib_account,
-        )
+        # As in the sync connect(): a start-up request ib_async gives up on is
+        # withdrawn, so that setup's own request keeps its reply.
+        with withdrawing_unanswered_startup_requests(self.ib):
+            await self.ib.connectAsync(
+                host=self.ib_server_address,
+                port=self.ib_server_port,
+                clientId=self.ib_client_id,
+                timeout=10,
+                readonly=self.read_only,
+                account=self.ib_account,
+            )
 
         # See long note in sync connect() — do NOT add an explicit
         # reqAccountUpdates here. It's synchronous-blocking and deadlocks
@@ -865,14 +921,13 @@ class IBAIORx():
             ),
             asend_result=False
         )
+        reqId = self._sent_req_id(reqId)
         if stream_key is not None:
-            self._streaming_contracts[stream_key] = contract
+            self._note_stream(stream_key, contract, delayed, made=reqId >= 0)
 
         if delayed:
             self.ib.reqMarketDataType(1)
             logging.debug('reqMarketDataType(1)')
-
-        reqId = self._sent_req_id(reqId)
 
         def filter_reqid(error: IBAIORxError):
             return error.reqId == reqId
@@ -902,7 +957,25 @@ class IBAIORx():
         tick_list: List[TickList] = [],
         one_time_snapshot: bool = False,
         delayed: bool = False,
+        release_into: Optional[List[Callable[[], None]]] = None,
     ) -> Observable[Ticker]:
+        """The relay a caller listens to for ``contract``'s ticks, and - for a
+        caller that hands in ``release_into`` - the callable that ends what
+        this call subscribed on the shared streams (appended to that list).
+
+        Two subscriptions are made here on streams every request shares: the
+        relay's, on the tick stream, and - when a request really went out -
+        an error filter's, on the error stream, kept in ``error_disposables``
+        under the request's id. Neither is reachable from anywhere else: the
+        relay is local to this call and the filter is keyed by this request.
+        A caller whose request ENDS (a quote) releases both; one that keeps
+        the relay for the life of the connection (``subscribe_contract``)
+        hands in nothing and nothing is ever released, as before.
+
+        The release is handed back through a list and not as a second return
+        value because the return value is the relay, and tests replace this
+        function with one that returns a relay alone.
+        """
         generic_tick_list = ''.join(str(int(x)) for x in tick_list)
 
         if delayed:
@@ -929,14 +1002,13 @@ class IBAIORx():
             ),
             asend_result=False
         )
+        reqId = self._sent_req_id(reqId)
         if stream_key is not None:
-            self._streaming_contracts[stream_key] = contract
+            self._note_stream(stream_key, contract, delayed, made=reqId >= 0)
 
         if delayed:
             self.ib.reqMarketDataType(1)
             logging.debug('reqMarketDataType(1)')
-
-        reqId = self._sent_req_id(reqId)
 
         def filter_contract(ticker):
             return self._filter_contract(contract, ticker)
@@ -946,7 +1018,7 @@ class IBAIORx():
         )
 
         xs: Subject = Subject()
-        contract_filter.subscribe(xs)
+        relay_subscription = contract_filter.subscribe(xs)
 
         # error handling, which will listen to the error source, and pipe
         # any errors through to the subscriber
@@ -967,8 +1039,36 @@ class IBAIORx():
             ops.filter(filter_reqid)
         )
 
+        error_subscription: Optional[DisposableBase] = None
         if reqId >= 0:
-            self.error_disposables[reqId] = err.subscribe(error_observer)
+            error_subscription = err.subscribe(error_observer)
+            self.error_disposables[reqId] = error_subscription
+
+        if release_into is not None:
+            released = False
+
+            def release() -> None:
+                # Ends the two subscriptions made above and forgets the kept
+                # one. It writes nothing to IB: whether a market-data request
+                # is cancelled is the caller's decision and is made elsewhere.
+                # Each step is guarded so that one failing does not skip the
+                # others; a second call does nothing.
+                nonlocal released
+                if released:
+                    return
+                released = True
+                try:
+                    relay_subscription.dispose()
+                except Exception as ex:
+                    logging.debug('quote relay release failed: %s', ex)
+                if error_subscription is not None:
+                    try:
+                        error_subscription.dispose()
+                    except Exception as ex:
+                        logging.debug('quote error-filter release failed: %s', ex)
+                    self.error_disposables.pop(reqId, None)
+
+            release_into.append(release)
         return xs
 
     def subscribe_contract(
@@ -1085,8 +1185,38 @@ class IBAIORx():
     async def get_completed_orders(self) -> List[Trade]:
         return await self.ib.reqCompletedOrdersAsync(apiOnly=True)
 
+    #: Seconds ``get_executions`` waits for IB's list of executions: the limit
+    #: the start-up replay gives the same request
+    #: (``execution_replay.replay_execution_history``). Not the 15 s of
+    #: ``get_open_orders``: the reconciliation makes the two reads one after
+    #: the other and the command line gives the whole call 30 s, so with both
+    #: unanswered 15 + 15 s would still end in a client timeout and no report.
+    EXECUTIONS_TIMEOUT_S = 5.0
+
     async def get_executions(self) -> List[Fill]:
-        return await self.ib.reqExecutionsAsync()
+        """IB's executions, or a ``TimeoutError`` that says what was not
+        answered once ``EXECUTIONS_TIMEOUT_S`` have passed.
+
+        This was a bare wait on ib_async's request. Its one caller is the
+        report-only reconciliation (``Trader.reconcile_with_broker``: ``mmr
+        reconcile`` and the one-shot eight seconds after every start); with a
+        gateway that never answered, the one-shot never ended or logged, and
+        every ``mmr reconcile`` waited until the command line gave up, each
+        leaving its handler - and the RPC request slot the handler holds -
+        behind until the socket next closed (BUG-438).
+
+        Nothing has to be withdrawn from ib_async, unlike the fixed-key
+        requests of ``single_flight``: this request goes out under a number
+        of its own, so a late answer to it can only be taken for itself.
+        """
+        timeout = self.EXECUTIONS_TIMEOUT_S
+        try:
+            return await asyncio.wait_for(self.ib.reqExecutionsAsync(), timeout)
+        except asyncio.TimeoutError:
+            # asyncio's own has no text: a log line or a report built from it
+            # would say nothing after the colon.
+            raise asyncio.TimeoutError(
+                f'IB did not answer the request for executions within {timeout:g}s') from None
 
     async def __get_single_mrkt_data(
         self,
@@ -1198,81 +1328,103 @@ class IBAIORx():
         def on_completed():
             logging.debug('get_snapshot() aclose')
 
-        # Subscribe to the raw stream — no ``take(1)``. Ticker fires
-        # multiple events as price/quote/volume ticks arrive; we want
-        # to see all of them until we have a complete picture or
-        # PARTIAL_WAIT expires.
-        observable: Observable[Ticker] = self.__subscribe_contract(
-            contract=contract,
-            tick_list=tick_list,
-            one_time_snapshot=snapshot,
-            delayed=delayed,
-        )
-        xs: Observable[Ticker] = observable
-
-        observer = AutoDetachObserver[Ticker](on_next=on_next, on_error=on_error, on_completed=on_completed)
-        subscription = xs.subscribe(observer)
-
-        # A live stream that is only partly filled (after hours: a last and no
-        # quote) may not tick again inside the wait. Its current state is
-        # still IB's answer; without this seed the request above — which sent
-        # nothing — would time out beside a ticker that has data.
-        if had_stream and existing is not None and any(
-                _populated(x) for x in (existing.last, existing.bid, existing.ask, existing.close)):
-            on_next(existing)
-
-        # Two-phase wait:
-        #   Phase 1 — wait up to PARTIAL_WAIT for bid+ask+last all populated
-        #             (the realistic "snapshot is usable" state).
-        #   Phase 2 — if PARTIAL_WAIT expires, fall back to "any data at all"
-        #             up to the hard ``wait_timeout``. Some symbols never
-        #             quote bid/ask in this venue (IB returns -1 or NaN);
-        #             returning partial data is better than timing out.
-        #   Phase 3 — if even the first event never arrives, raise so the
-        #             caller sees a clear error instead of a silent hang.
+        # What this request subscribes is ended when the request ends, however
+        # it ends: answered, answered in part, refused by IB, given up on, or
+        # cancelled as a task. The caller's own subscription to the relay was
+        # always disposed on the two ways out that return or time out; the
+        # relay's subscription to the shared tick stream and the request's
+        # error filter were not, on any of them, so every quote that had to
+        # be asked for left one listener on every later tick and one on every
+        # later IB message for the life of the connection (BUG-106). Nothing
+        # is written to IB here: which market-data request is cancelled, and
+        # when, is decided below and in the callers exactly as before.
+        releases: List[Callable[[], None]] = []
+        subscription: Optional[DisposableBase] = None
         try:
-            await asyncio.wait_for(_complete_event.wait(), timeout=PARTIAL_WAIT)
-        except asyncio.TimeoutError:
-            # Didn't get the full bid/ask/last triple in time; accept
-            # whatever we have if at least one tick arrived.
-            remaining = max(0.5, wait_timeout - PARTIAL_WAIT)
+            # Subscribe to the raw stream — no ``take(1)``. Ticker fires
+            # multiple events as price/quote/volume ticks arrive; we want
+            # to see all of them until we have a complete picture or
+            # PARTIAL_WAIT expires.
+            observable: Observable[Ticker] = self.__subscribe_contract(
+                contract=contract,
+                tick_list=tick_list,
+                one_time_snapshot=snapshot,
+                delayed=delayed,
+                release_into=releases,
+            )
+            xs: Observable[Ticker] = observable
+
+            observer = AutoDetachObserver[Ticker](on_next=on_next, on_error=on_error, on_completed=on_completed)
+            subscription = xs.subscribe(observer)
+
+            # A live stream that is only partly filled (after hours: a last and no
+            # quote) may not tick again inside the wait. Its current state is
+            # still IB's answer; without this seed the request above — which sent
+            # nothing — would time out beside a ticker that has data.
+            if had_stream and existing is not None and any(
+                    _populated(x) for x in (existing.last, existing.bid, existing.ask, existing.close)):
+                on_next(existing)
+
+            # Two-phase wait:
+            #   Phase 1 — wait up to PARTIAL_WAIT for bid+ask+last all populated
+            #             (the realistic "snapshot is usable" state).
+            #   Phase 2 — if PARTIAL_WAIT expires, fall back to "any data at all"
+            #             up to the hard ``wait_timeout``. Some symbols never
+            #             quote bid/ask in this venue (IB returns -1 or NaN);
+            #             returning partial data is better than timing out.
+            #   Phase 3 — if even the first event never arrives, raise so the
+            #             caller sees a clear error instead of a silent hang.
             try:
-                await asyncio.wait_for(_first_event.wait(), timeout=remaining)
+                await asyncio.wait_for(_complete_event.wait(), timeout=PARTIAL_WAIT)
             except asyncio.TimeoutError:
-                subscription.dispose()
-                # Cancel only a STREAM this call opened. A snapshot ends by
-                # itself, and when the instrument already had a stream this
-                # call sent nothing: cancelMktData(contract) would end the
-                # live feed strategies are reading.
-                if not snapshot and not had_stream:
-                    try:
-                        self._cancel_stream_quietly(contract)
-                    except Exception:
-                        pass
-                sym = getattr(contract, 'symbol', '?')
-                cid = getattr(contract, 'conId', '?')
-                raise TimeoutError(
-                    f'No market data received for {sym} (conId={cid}) within {wait_timeout}s. '
-                    f'Check: (1) IB market-data subscription enabled for this exchange, '
-                    f'(2) symbol qualifies on the chosen exchange, '
-                    f'(3) market is open or pass delayed=True for frozen data.'
-                )
-        # Both paths (full quote, or partial after PARTIAL_WAIT): a bounded
-        # extra wait for close + volume. Under a concurrent batch (a 19-row
-        # `mmr scan`) IB delivers them ~3.5s+ after the request — right at
-        # the PARTIAL_WAIT edge — so the partial path needs it most.
-        if not _extras_event.is_set():
-            try:
-                await asyncio.wait_for(_extras_event.wait(), timeout=EXTRAS_GRACE)
-            except asyncio.TimeoutError:
-                pass  # no prior close / volume for this name — return as is
-        observer.on_completed()
-        subscription.dispose()
-        await asyncio.sleep(0.1)
-        if thrown_exception is not None:
-            ex = cast(Exception, thrown_exception)
-            raise ex
-        return cast(Ticker, populated_ticker)
+                # Didn't get the full bid/ask/last triple in time; accept
+                # whatever we have if at least one tick arrived.
+                remaining = max(0.5, wait_timeout - PARTIAL_WAIT)
+                try:
+                    await asyncio.wait_for(_first_event.wait(), timeout=remaining)
+                except asyncio.TimeoutError:
+                    subscription.dispose()
+                    # Cancel only a STREAM this call opened. A snapshot ends by
+                    # itself, and when the instrument already had a stream this
+                    # call sent nothing: cancelMktData(contract) would end the
+                    # live feed strategies are reading.
+                    if not snapshot and not had_stream:
+                        try:
+                            self._cancel_stream_quietly(contract)
+                        except Exception:
+                            pass
+                    sym = getattr(contract, 'symbol', '?')
+                    cid = getattr(contract, 'conId', '?')
+                    raise TimeoutError(
+                        f'No market data received for {sym} (conId={cid}) within {wait_timeout}s. '
+                        f'Check: (1) IB market-data subscription enabled for this exchange, '
+                        f'(2) symbol qualifies on the chosen exchange, '
+                        f'(3) market is open or pass delayed=True for frozen data.'
+                    )
+            # Both paths (full quote, or partial after PARTIAL_WAIT): a bounded
+            # extra wait for close + volume. Under a concurrent batch (a 19-row
+            # `mmr scan`) IB delivers them ~3.5s+ after the request — right at
+            # the PARTIAL_WAIT edge — so the partial path needs it most.
+            if not _extras_event.is_set():
+                try:
+                    await asyncio.wait_for(_extras_event.wait(), timeout=EXTRAS_GRACE)
+                except asyncio.TimeoutError:
+                    pass  # no prior close / volume for this name — return as is
+            observer.on_completed()
+            subscription.dispose()
+            await asyncio.sleep(0.1)
+            if thrown_exception is not None:
+                ex = cast(Exception, thrown_exception)
+                raise ex
+            return cast(Ticker, populated_ticker)
+        finally:
+            if subscription is not None:
+                try:
+                    subscription.dispose()
+                except Exception as dispose_ex:
+                    logging.debug('quote subscription release failed: %s', dispose_ex)
+            for release in releases:
+                release()
 
     async def get_shortable_shares(
         self,
@@ -1299,6 +1451,7 @@ class IBAIORx():
             if not had_stream:
                 try:
                     self._streaming_contracts.pop(hash(contract), None)
+                    self._streaming_delayed.discard(hash(contract))
                 except Exception:
                     pass            # an unqualified contract is not hashable
                 self._cancel_stream_quietly(contract)

@@ -50,9 +50,12 @@ The file has five parts:
    gap register does not hold ('WP-04 finding 1': one approval is spent once
    per spelling of its id; 'WP-04 finding 3': a request that matches and
    cannot be placed spends the approval) - and, on the direct door,
-   NEW-WP-04-2 (a direct order that names no size is refused for an FX rate
-   that is not missing) - and BUG-59, fixed since (fix unit U01), whose two
-   pins stand there as ordinary regression tests;
+   NEW-WP-04-2 (a direct order that names no size was refused for an FX rate
+   that is not missing; BUG-417 - fixed since where approvals are required,
+   and its pins stand there as ordinary regression tests; the quote wait
+   where they are not is the one expected failure left) - and BUG-59, fixed
+   since (fix unit U01), whose two pins stand there as ordinary regression
+   tests;
 5. the pure module itself: which flag each difference turns off, and what it
    hands back when a condition cannot be evaluated.
 
@@ -3343,33 +3346,97 @@ async def test_a_request_cannot_make_its_order_cheaper_by_what_its_own_contract_
 
 # -- ... and one on the direct door, found while its gate was being run for every shape of order ----
 
-@pytest.mark.asyncio
-@pytest.mark.parametrize('required,refusal', [
-    (False, 'equity_amount or quantity need to be specified'),
-    (True, 'Cannot size base-currency amount: FX rate unavailable'),
-], ids=['approvals not required', 'approvals required'])
-async def test_today_a_direct_order_that_names_no_size_is_refused_in_two_wordings(tmp_path, required, refusal):
-    """Today's two answers to the same request - a direct order with neither a quantity nor an
-    amount - pinned by name: they describe what is there, they do not endorse the second.
-    Nothing is sent either way, on an account whose rate for the instrument's currency is 1.40."""
+NO_SIZE = 'equity_amount or quantity need to be specified'
+
+
+def _watch_what_a_refusal_must_not_touch(trader):
+    """Count the market-data requests and the takings of the account's order lock."""
+    touched = {'quotes': 0, 'lock': 0}
+    snapshot, serialized = trader.client.get_snapshot, trader.serialized_orders
+
+    async def quoted(*arguments, **named):
+        touched['quotes'] += 1
+        return await snapshot(*arguments, **named)
+
+    def locked(*arguments, **named):
+        touched['lock'] += 1
+        return serialized(*arguments, **named)
+
+    trader.client.get_snapshot, trader.serialized_orders = quoted, locked
+    return touched
+
+
+async def _no_size(tmp_path, required, limit):
+    """A direct order with neither a quantity nor an amount, on an account whose rate for the
+    instrument's currency is 1.40: the reply, what was touched for it, and the trader."""
     trader = _approval_trader(tmp_path, base='CAD', rates={'USD': 1.40})
     trader.require_proposal_approval = required
+    assert trader.convert_notional(1.0, 'USD') == pytest.approx(1.40)       # the rate is there to be read
+    touched = _watch_what_a_refusal_must_not_touch(trader)
+    result = await TraderServiceApi(trader).place_order_simple(
+        _audit(), 'BUY', None, None, limit, market_order=limit is None, client_intent_id='no-size')
+    return trader, result, touched
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize('limit', [10.5, None], ids=['at a limit', 'at the market'])
+async def test_where_approvals_are_required_an_order_that_names_no_size_is_refused_for_that_at_once(
+        tmp_path, limit):
+    """NEW-WP-04-2 / BUG-417, turned. Where approvals are required, a direct order with
+    neither a quantity nor an amount first waited for a quote and was then answered "FX
+    rate unavailable", on an account whose rate was there to be read. It is refused for
+    having no size, in the words the order builder has always used, before anything is
+    asked of anybody: no market data, no order lock, no journal claim - and the reply
+    says that nothing was sent."""
+    trader, result, touched = await _no_size(tmp_path, True, limit)
     try:
-        assert trader.convert_notional(1.0, 'USD') == pytest.approx(1.40)       # the rate is there to be read
-        result = await TraderServiceApi(trader).place_order_simple(_audit(), 'BUY', None, None, 10.5)
         assert not result.is_success() and _nothing_reached_the_broker(trader)
-        assert refusal in str(result.error), result.error
+        assert str(result.error) == NO_SIZE and result.not_submitted is True
+        assert touched == {'quotes': 0, 'lock': 0}
+        assert trader.server_order_journal().get('no-size') is None
+    finally:
+        _close(trader)
+
+
+@pytest.mark.asyncio
+async def test_where_approvals_are_not_required_the_same_order_is_told_the_same_and_still_waits(tmp_path):
+    """The other setting, as it is: the same words - they were always the true ones there -
+    after one quote request made under the account's order lock. Nothing is sent. (That the
+    wait goes too is the expected failure below.)"""
+    trader, result, touched = await _no_size(tmp_path, False, 10.5)
+    try:
+        assert not result.is_success() and _nothing_reached_the_broker(trader)
+        assert NO_SIZE in str(result.error), result.error
+        # One quote request, and the order lock taken for it. (How many times the Trader takes
+        # its lock for one request is not this test's: run after the rest of this file it has
+        # been seen to take it twice.)
+        assert touched['quotes'] == 1 and touched['lock'] >= 1, touched
     finally:
         _close(trader)
 
 
 @pytest.mark.xfail(strict=True, reason=(
-    'NEW-WP-04-2: where approvals are required, a direct order that names neither a quantity nor an amount '
-    'is refused as "Cannot size base-currency amount: FX rate unavailable" although the rate was read and '
-    'is not the reason (trader_service_api.py:161 tests the rate and the missing amount in one condition)'))
+    'BUG-417, the half where approvals are NOT required - decision needed: the request is handed to the '
+    'Trader, which asks for a quote under the account order lock before the order builder refuses it. '
+    'Refusing it in the handler, as where approvals are required, contradicts a landed property the unit '
+    'was not given to revise: tests/test_direct_gate_opening_authority.py::'
+    'test_with_the_requirement_the_trader_is_never_handed_authority_to_open requires EVERY shape of request '
+    'to be handed to the Trader once when the requirement is off. The wait also goes with the unit that '
+    'builds decision 16a (no direct order waits for a quote under the order lock)'))
+@pytest.mark.asyncio
+async def test_where_approvals_are_not_required_an_order_that_names_no_size_waits_for_nothing(tmp_path):
+    trader, result, touched = await _no_size(tmp_path, False, 10.5)
+    try:
+        assert not result.is_success() and _nothing_reached_the_broker(trader)
+        assert NO_SIZE in str(result.error), result.error
+        assert touched == {'quotes': 0, 'lock': 0}
+    finally:
+        _close(trader)
+
+
 @pytest.mark.asyncio
 async def test_a_direct_order_that_names_no_size_is_not_refused_for_a_missing_fx_rate(tmp_path):
-    """The refusal is right; the reason it gives is not. An operator told that the FX rate is
+    """The refusal is right; the reason it gave was not. An operator told that the FX rate is
     unavailable looks at the account's exchange rates, which are fine: the request named no size,
     which is what the same request is told where approvals are not required."""
     trader = _approval_trader(tmp_path, base='CAD', rates={'USD': 1.40})
@@ -3377,6 +3444,39 @@ async def test_a_direct_order_that_names_no_size_is_not_refused_for_a_missing_fx
         result = await TraderServiceApi(trader).place_order_simple(_audit(), 'BUY', None, None, 10.5)
         assert not result.is_success() and _nothing_reached_the_broker(trader)
         assert 'FX rate' not in str(result.error), result.error
+    finally:
+        _close(trader)
+
+
+@pytest.mark.asyncio
+async def test_an_amount_with_no_usable_fx_rate_is_still_told_that_the_rate_is_missing(tmp_path):
+    """The sentence is kept for the case it is true of: approvals required, an amount named,
+    and no rate for the instrument's currency on the account."""
+    trader = _approval_trader(tmp_path, base='CAD', rates={})
+    try:
+        assert trader.convert_notional(1.0, 'USD') is None
+        result = await TraderServiceApi(trader).place_order_simple(_audit(), 'BUY', 1000.0, None, 10.5)
+        assert not result.is_success() and _nothing_reached_the_broker(trader)
+        assert str(result.error) == 'Cannot size base-currency amount: FX rate unavailable'
+    finally:
+        _close(trader)
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize('required', [False, True], ids=['approvals not required', 'approvals required'])
+async def test_an_exit_sized_by_an_amount_or_by_a_quantity_is_not_caught_by_the_missing_size_refusal(
+        tmp_path, required):
+    """The control: the refusal is for a request that names NEITHER. An exit that names an
+    amount and no quantity, and one that names a quantity and no amount, go out as before."""
+    trader = _approval_trader(tmp_path, held=500)
+    trader.require_proposal_approval = required
+    try:
+        api = TraderServiceApi(trader)
+        by_amount = await api.place_order_simple(_stock(), 'SELL', 1000.0, None, None, market_order=True)
+        by_quantity = await api.place_order_simple(_stock(), 'SELL', None, 40.0, None, market_order=True)
+        assert by_amount.is_success() and by_quantity.is_success(), (by_amount.error, by_quantity.error)
+        assert [(side, kind) for _, side, _, kind in _sent(trader)] == [('SELL', 'MKT'), ('SELL', 'MKT')]
+        assert _sent(trader)[1][2] == 40.0 and 0 < _sent(trader)[0][2] <= 500.0
     finally:
         _close(trader)
 

@@ -365,14 +365,20 @@ SENT = {
     limit_close_good_till_cancelled: [('place', 'SELL', 100, 'LMT', AAPL.conId, 'proposal')],
 }
 
-# What each exit asks MARKET DATA for, in the control state. Nothing, on every door but the direct one - which
-# asks for a quote first, whatever the order: 'live data' and, when the instrument has no stream to answer
-# from, one snapshot request (a streaming instrument is answered from its stream and nothing is sent).
+# What each exit asks MARKET DATA for, in the control state. Nothing, on every door.
+#
+# Integration, batch 15, for fix unit D41 (BUG-66; the owner's decision 16a of 2026-12-13: "reductions wait
+# for no quote"). When this table was written the direct door asked for a quote first, whatever the order:
+# 'live data' and, when the instrument has no stream to answer from, one snapshot request - so the three
+# direct exits read [('marketDataType', 1)], [('marketDataType', 1)] and [('marketDataType', 1),
+# SNAPSHOT_OF_THE_CALLS]. D41's rule 1: "A direct order that states its quantity and only reduces (every
+# `mmr close`, `sell --quantity` within the holding, a cover) requests no quote, before the lock or under it."
+# The three rows stay, each with what is asked now: nothing. The comparison is the exact one it was.
 SNAPSHOT_OF_THE_CALLS = ('mktData', {'conId': CALLS.conId, 'snapshot': True, 'genericTickList': ''})
 ASKED_OF_MARKET_DATA = {
-    direct_close: [('marketDataType', 1)],
-    direct_limit_cover: [('marketDataType', 1)],
-    direct_sale_of_a_call: [('marketDataType', 1), SNAPSHOT_OF_THE_CALLS],
+    direct_close: [],
+    direct_limit_cover: [],
+    direct_sale_of_a_call: [],
 }
 
 

@@ -1238,13 +1238,33 @@ def _about_this_position_only(symbol, batch, single) -> tuple:
     return {**batch, 'data': kept}, None
 
 
-def test_the_sessions_drawn_below_are_of_every_kind_in_numbers():
+def _a_sample_that_is_the_same_in_every_process(monkeypatch) -> None:
+    """``derandomize`` alone does not fix a sample. Hypothesis takes about one drawn
+    value in twenty from a pool of constants, and part of that pool is every literal
+    in the source of every module of this repository that the PROCESS has imported
+    (``hypothesis.internal.conjecture.providers``): the sample is fixed for one set
+    of imported modules, not for one test. Measured 2026-12-15 for the sample below:
+    'data that is not a list' was drawn 27 times with this file run alone; 19, 12,
+    15 and 20 times after the import of four other sets of test files; and 0 times
+    after the import - nothing more - of the 70 files that ran before this one in
+    one process of a full run of the suite, where the test failed (and passed
+    alone). For the rest of the test that part of the pool is empty, whatever has
+    been imported; the constants Hypothesis brings itself are drawn as ever. (Two
+    names inside Hypothesis: one that is gone after an upgrade fails here by name.)"""
+    from hypothesis.internal.cache import LRUCache
+    from hypothesis.internal.conjecture import providers
+    monkeypatch.setattr(providers, '_get_local_constants', lambda: providers.Constants())
+    monkeypatch.setattr(providers, 'CONSTANTS_CACHE', LRUCache(1024))  # what it holds was filtered from the old pool
+
+
+def test_the_sessions_drawn_below_are_of_every_kind_in_numbers(monkeypatch):
     """The property below says "the same answer unless ..." and "no alert is lost":
     it is worth its strategy only if that draws, in numbers, sessions that hold
     nothing of the list, sessions that hold each thing of it, and positions whose
     thresholds are not finite numbers that the old check judged (the reference
     gives a STOP-LOSS or a TARGET-HIT for them). Counted over a fixed sample of
     the same strategy."""
+    _a_sample_that_is_the_same_in_every_process(monkeypatch)
     seen = {'nothing of the list': 0, 'a threshold that is not finite, judged by the old check': 0,
             'answered differently': 0, **{what: 0 for what in ON_THE_LIST + (BESIDE_THE_LIST,)}}
 

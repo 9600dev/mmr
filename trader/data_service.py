@@ -7,7 +7,7 @@ Can run in two modes:
 
 from trader.common.helpers import dateify, pdt
 from trader.common.logging_helper import prune_old_logs, setup_logging
-from trader.container import Container, default_config_path
+from trader.container import Container, default_config_path, say_policy_files
 from trader.data.data_access import SecurityDefinition, TickData, TickStorage
 from trader.data.store import DateRange
 from trader.data.universe import Universe, UniverseAccessor
@@ -563,6 +563,9 @@ def main():
 
     config_file = args.config or default_config_path()
     container = Container.create(config_file)
+    # Which policy files this process has in force, in full - and a WARNING
+    # when they are not in one directory (a service started with --config).
+    say_policy_files('data_service', getattr(container, 'config_file', ''), logging)
     service = container.resolve(DataService)
 
     logging.info('starting data_service in persistent RPC server mode')

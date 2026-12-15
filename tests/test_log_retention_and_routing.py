@@ -29,9 +29,10 @@ DAY = 86400.0
 @pytest.fixture
 def restore_logging():
     yield
-    # Put the session's real config back for the rest of the suite.
-    logging_helper.global_loggers.clear()
-    logging_helper.setup_logging(module_name='root')
+    # Put the session's real config back for the rest of the suite. The
+    # configuration is applied once per process (BUG-448), so applying it again
+    # is asked for by name; forgetting the names handed out no longer does it.
+    logging_helper.setup_logging(module_name='root', reapply=True)
 
 
 # --------------------------------------------------------------------------

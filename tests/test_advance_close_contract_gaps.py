@@ -230,12 +230,17 @@ def test_late_terminal_open_replay_does_not_skip_a_second_live_reservation(close
     ctx = close_context
     historical = _intent(ctx, "OPEN", status="FILLED", order_ids=[81])
     live = _intent(ctx, "OPEN", status="WORKING", order_ids=[82])
-    # A late receipt can return historical terminal metadata to UNKNOWN
-    # after a newer active OPEN was created. Native IntentStore permits this.
+    # A journal can hold a historical entry intent as UNKNOWN beside a newer
+    # active OPEN: a late receipt used to return finished metadata to UNKNOWN.
+    # IntentStore.update no longer takes that write (a finished intent stays
+    # finished), so the row a journal written before that rule can still hold
+    # is written with the journal's own SQL.
     updates = iter((live["updated"] + 1.0, live["updated"] + 2.0))
     with monkeypatch.context() as patch:
         patch.setattr(intent_storage, "time", SimpleNamespace(time=lambda: next(updates)))
-        ctx.executor.intents.update(historical, status="UNKNOWN")
+        with ctx.executor.intents.journal.transaction() as conn:
+            conn.execute("UPDATE execution_intents SET status='UNKNOWN', updated=? WHERE intent_id=?",
+                         [next(updates), historical["intent_id"]])
         ctx.executor.intents.update(live, status="WORKING")
     ctx.snapshot["orders"] = [
         {"orderId": 81, "clientIntentId": historical["intent_id"], "conId": CONID,

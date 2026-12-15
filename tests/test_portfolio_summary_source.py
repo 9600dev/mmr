@@ -12,23 +12,30 @@ by position / portfolio events that never removes an entry and has no account
 filter. ``get_positions`` learned on 2026-11-14 that an EMPTY live answer on a
 synced connection means flat (the cache had reported a position closed during
 an outage, and a SELL against it went out ungated). The summary never learned
-it: BUG-23, pinned here as strict xfails, together with what ``mmr close``
-then sends. They wait for the owner (decision 6): a repair that stopped
-listing such rows was built in 2026-12 and taken out again, because an order
-sized from one of them is an exit whenever the position is reported before the
-order arrives - tests/test_stale_portfolio_row_at_the_broker.py has what was
-measured and the question.
+it (BUG-23), and by the owner's decision it is not taught: "exits keep the
+cache" (2026-12-13, row 11 of the decisions log; the question was remediation
+decision 6). A repair that stopped listing such rows was built in 2026-12 and
+taken out again, because an order sized from one of them is an exit whenever
+the position is reported before the order arrives -
+tests/test_stale_portfolio_row_at_the_broker.py has what was measured. So the
+summary serves what the cache remembers whenever ``ib.portfolio()`` fails or
+lists nothing, and this file says so in plain tests (until fix unit D66 four
+of them were strict xfails that asked for the opposite), together with what
+``mmr close`` then sends. What bounds it: ``close`` may only reduce (decision
+25, fix unit D34), and asks the positions read when the row reads zero or has
+no size (fix unit D64).
 
-What is pinned as it is TODAY, pending the owner's decision on what a failed
-live read should mean ("use the cache" or "unknown"): both readers answer a
-read that RAISES from the cache, and the exit classifier's reader calls a
-remembered row whose size was never stated flat.
+What the same answer leaves as it is: both readers answer a read that RAISES
+from the cache (the tests of that carry the words they were written with), and
+the exit classifier's reader calls a remembered row whose size was never
+stated flat.
 
 Everything runs on a real ``IB`` (``tests/ib_boundary_harness.py``): the live
 tables are ib_async's own, filled from the gateway's frames, and the cache is
 fed by the same events that feed it in production.
 """
 import math
+import os
 from decimal import Decimal
 from types import SimpleNamespace
 from unittest.mock import MagicMock
@@ -37,20 +44,12 @@ import pytest
 from ib_async import PnLSingle, Stock
 
 from ib_boundary_harness import OTHER_ACCOUNT, reader_on as _trader, real_ib, reconnect as _reconnected
-from trader.common.reactivex import SuccessFail
 from trader.data.data_access import PortfolioSummary
 
 ACCOUNT = 'DU_REVIEW_FAKE'
 AIG = Stock('AIG', 'NYSE', 'USD', conId=61319701)
 XOM = Stock('XOM', 'NYSE', 'USD', conId=13977)
 BHP = Stock('BHP', 'ASX', 'AUD', conId=4036812)
-
-BUG_23 = ('decision needed: 6 (BUG-23, returned to the owner by the review of fix unit U27, 2026-12-13) - when '
-          'ib.portfolio() is empty the portfolio summary answers from a cache that never removes an entry and '
-          'has no account filter. Not listing such a row loses an order the server calls an exit when the '
-          'position is reported between the client\'s read and the server\'s: '
-          'tests/test_stale_portfolio_row_at_the_broker.py')
-
 
 def _rows(summary):
     return sorted((row.account, row.contract.symbol, row.position) for row in summary)
@@ -143,9 +142,18 @@ class TestTheSummarysFallbackToTheCache:
         broken.portfolio.assert_called_once_with(account=ACCOUNT)
 
 
-class TestBug23TheSummaryServesTheCacheWhenTheBrokerSaysFlat:
-    @pytest.mark.xfail(strict=True, raises=AssertionError, reason=BUG_23)
-    def test_a_position_closed_while_disconnected_is_not_listed_after_the_resync(self):
+class TestTheSummaryServesTheCacheWhenTheBrokerListsNothing:
+    """Decided 2026-12-13: exits keep the cache (decision 11; BUG-23 stays as
+    it is in the code). Each test says what the summary SERVES when
+    ``ib.portfolio()`` lists nothing for the account, and fails on a tree whose
+    summary filters the cache - by what the broker holds, by the account, or by
+    a size of zero - so that such a filter cannot land unnoticed: it would
+    delay an exit in the moment a position is reported
+    (tests/test_stale_portfolio_row_at_the_broker.py, the race). The control
+    is the class at the top: what the broker lists wins over anything the
+    cache remembers."""
+
+    def test_a_position_closed_while_disconnected_is_still_listed_after_the_resync(self):
         old, old_gateway = real_ib()
         trader = _trader(old)
         old_gateway.portfolio(ACCOUNT, AIG, '11')
@@ -157,56 +165,63 @@ class TestBug23TheSummaryServesTheCacheWhenTheBrokerSaysFlat:
         assert fresh.portfolio(ACCOUNT) == [] and fresh.positions(ACCOUNT) == []
         assert trader.get_positions() == []           # the positions reader says flat ...
 
-        assert trader._get_portfolio_summary_sync() == []      # ... and so must the summary
+        # ... and the summary goes on listing the row the cache remembers
+        assert _rows(trader._get_portfolio_summary_sync()) == [(ACCOUNT, 'AIG', 11.0)]
 
-    @pytest.mark.xfail(strict=True, raises=AssertionError, reason=BUG_23)
-    def test_the_last_position_closing_on_a_live_connection_leaves_an_empty_summary(self):
+    def test_the_last_position_closing_on_a_live_connection_leaves_its_zero_row_in_the_summary(self):
         # ib_async emits the closing item with position 0 and drops it from
         # ib.portfolio(); the cache keeps the zero row and the fallback serves it.
+        # (It is how the sizer hears of the day's loss of a position closed
+        # since, and a zero row sends `close` on to the positions read: D64.)
         ib, gateway = real_ib()
         trader = _trader(ib)
         gateway.portfolio(ACCOUNT, AIG, '11')
         gateway.portfolio(ACCOUNT, AIG, '0')
         assert ib.portfolio(ACCOUNT) == []
-        assert trader._get_portfolio_summary_sync() == []
+        assert _rows(trader._get_portfolio_summary_sync()) == [(ACCOUNT, 'AIG', 0.0)]
 
-    @pytest.mark.xfail(strict=True, raises=AssertionError, reason=BUG_23)
-    def test_a_remembered_item_of_another_account_is_never_listed(self):
+    def test_a_remembered_item_of_another_account_is_listed(self):
+        # The cache has no account filter and the fallback adds none: a row of
+        # another account of the same login is served beside our own ...
         ib, gateway = real_ib()
         trader = _trader(ib)
         gateway.portfolio(OTHER_ACCOUNT, XOM, '5000')
         gateway.portfolio(OTHER_ACCOUNT, XOM, '0')    # gone from the live table, remembered by the cache
         gateway.portfolio(ACCOUNT, AIG, '11')
         gateway.portfolio(ACCOUNT, AIG, '0')
-        assert all(row.account == ACCOUNT for row in trader._get_portfolio_summary_sync())
+        assert ib.portfolio() == []
+        assert _rows(trader._get_portfolio_summary_sync()) == [(ACCOUNT, 'AIG', 0.0), (OTHER_ACCOUNT, 'XOM', 0.0)]
 
-    @pytest.mark.xfail(strict=True, raises=AssertionError, reason=BUG_23)
-    def test_close_sends_nothing_for_a_position_the_broker_no_longer_has(self):
-        # What the stale row costs: `mmr close AIG` sizes its order from the
-        # summary. The broker is flat, so SELL 11 at market is an opening short.
-        from trader.sdk import MMR
+        # ... with the size it was last heard with, when that was not zero.
         old, old_gateway = real_ib()
         trader = _trader(old)
-        old_gateway.portfolio(ACCOUNT, AIG, '11')
+        old_gateway.portfolio(OTHER_ACCOUNT, XOM, '5000')
         old_gateway.drop_socket()
-        _reconnected(trader)
+        fresh, _ = _reconnected(trader)
+        assert fresh.portfolio() == []
+        assert _rows(trader._get_portfolio_summary_sync()) == [(OTHER_ACCOUNT, 'XOM', 5000.0)]
 
-        client = MagicMock()
-        client.is_setup = True
-        rpc = client.rpc.return_value
-        rpc.get_portfolio_summary.return_value = trader._get_portfolio_summary_sync()
-        rpc.list_strategy_holdings.return_value = []
-        rpc.place_order_simple.return_value = SuccessFail.success(obj=None)
-        mmr = MMR.__new__(MMR)
-        mmr._client, mmr._timeout, mmr._subscriptions = client, 5, []
-        mmr._position_map, mmr._contract_map, mmr._container = {}, {}, MagicMock()
-        mmr.strategy_holdings = lambda con_id: []
-        mmr._market_order_notes = lambda contract: []
+    # (This file is in a mutation run's test selection for the broker-number readers; the whole
+    # stack of the test below is not that run's oracle and is left out of it.)
+    @pytest.mark.skipif('MUTANT_UNDER_TEST' in os.environ, reason='drives the whole order stack; not under mutmut')
+    @pytest.mark.asyncio
+    async def test_close_of_a_position_the_broker_no_longer_has_is_asked_for_reduce_only_and_nothing_is_sent(
+            self, tmp_path):
+        # What the stale row costs now, through the real command line, SDK,
+        # RPC handler and Trader over ib_async's own IB: `mmr close AIG` still
+        # finds the row and sizes its order from it - SELL 11 - and says that
+        # the order may only reduce (decision 25). The server reads the
+        # position itself, finds nothing to reduce and sends nothing. (Until
+        # fix unit D34 it sold 11 short with the proposal requirement off.)
+        from test_stale_portfolio_row_at_the_broker import FLAT_WITH_A_STALE_ROW, _observe as at_a_real_server
+        seen = await at_a_real_server(tmp_path, FLAT_WITH_A_STALE_ROW, ['close AIG --yes'])
 
-        result = mmr.close_position('AIG')
-
-        assert not result.is_success()
-        rpc.place_order_simple.assert_not_called()
+        assert seen.listed == [(ACCOUNT, 'AIG', 11.0)] and seen.held == []
+        assert seen.calls == [('place_order_simple', 'SELL', 11.0)]     # asked for, sized from the row ...
+        assert seen.reduce_only == [True]                               # ... reduce-only ...
+        assert seen.sent == [] and seen.working == []                   # ... and nothing reaches the broker
+        assert seen.replies[-1]['success'] is False
+        assert 'nothing was sent' in seen.replies[-1]['message']
 
 
 # ---------------------------------------------------------------------------

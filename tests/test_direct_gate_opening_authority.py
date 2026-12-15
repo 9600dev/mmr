@@ -560,6 +560,102 @@ async def test_an_exit_that_is_placed_and_a_part_that_is_not_opened_say_no_such_
     assert not [record for record in caplog.records if 'carries no authority to open' in record.getMessage()]
 
 
+# The handler's half of BUG-349: the refusal made BEFORE the Trader is asked - the handler's
+# own look shows no share of the order to reduce anything - left no line either.
+
+_FRONT_DOOR = ('Direct order rejected: require_proposal_approval is true. New trades must go through '
+               'propose → approve (see `mmr propose` and `mmr approve`). Orders that reduce an existing '
+               'position (closes, resize trims) are exempt automatically. If this order was meant to reduce a '
+               'position: the trader read none that it reduces - the broker reports none for this account, '
+               'or IB has not reported it yet (in the moments after a fill); in that case repeat the request '
+               'as a new one.')
+_SAID_AT_THE_FRONT_DOOR = 'direct order refused before the trader was asked: '
+
+# (the position at the handler's look, action, quantity, what the line says that look made of the order)
+_REFUSED_AT_THE_HANDLERS_LOOK = {
+    'nothing is held: SELL 100': (0.0, 'SELL', 100.0, 'against it 0.0 would reduce and 100.0 would open'),
+    'a buy onto a long: BUY 50': (100.0, 'BUY', 50.0, 'against it 0.0 would reduce and 50.0 would open'),
+    'a sell onto a short: SELL 30': (-50.0, 'SELL', 30.0, 'against it 0.0 would reduce and 30.0 would open'),
+}
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize('state', sorted(_REFUSED_AT_THE_HANDLERS_LOOK))
+async def test_the_handlers_refusal_is_said_once_in_the_log_with_the_order_and_the_position(servers, caplog, state):
+    """BUG-349 (the handler's half). One WARNING - the action, the quantity, the instrument,
+    and the position as the handler's one look read it: what of the order would reduce it and
+    what would open - and nothing else changes: the reply is the sentence it was, the Trader
+    is not asked (no journal row), the position is not read a second time, nothing is sent or
+    cancelled, and no audit event is written (which refusals leave one is the owner's,
+    decision 104)."""
+    held, action, quantity, position = _REFUSED_AT_THE_HANDLERS_LOOK[state]
+    server = servers(held)
+    with caplog.at_level(logging.WARNING):
+        result = await _direct(server, action, quantity, client_intent_id='the-order')
+
+    said = [record for record in caplog.records if _SAID_AT_THE_FRONT_DOOR in record.getMessage()]
+    assert [record.levelno for record in said] == [logging.WARNING]
+    line = said[0].getMessage()
+    assert line.startswith(_SAID_AT_THE_FRONT_DOOR)
+    assert all(part in line for part in (action, str(quantity), 'AUDIT', 'conId 100', position,
+                                         'may not open', 'no share of it reduces')), line
+    assert not result.is_success() and str(result.error) == _FRONT_DOOR
+    assert server.placed == [] and server.event_store.events == []
+    assert server.client.ib.cancelOrder.call_count == 0
+    assert server.server_order_journal().get('the-order') is None
+    assert server.position_reads == [held], 'one look, as before: the line reads nothing again'
+    assert not [record for record in caplog.records if 'carries no authority to open' in record.getMessage()], (
+        'the Trader was not asked: its own line is not said')
+
+
+@pytest.mark.asyncio
+async def test_the_handlers_refusal_is_said_when_the_position_cannot_be_read(servers, caplog):
+    """A position that cannot be read is treated as an open by the splitter, which says so
+    itself; the refusal that follows has its line too."""
+    server = servers(100.0)
+
+    def unreadable():
+        raise RuntimeError('positions feed down')
+
+    server.get_positions = unreadable
+    with caplog.at_level(logging.WARNING):
+        result = await _direct(server, 'SELL', 100.0)
+    said = [record.getMessage() for record in caplog.records if _SAID_AT_THE_FRONT_DOOR in record.getMessage()]
+    assert len(said) == 1 and 'against it 0.0 would reduce and 100.0 would open' in said[0], said
+    assert [record for record in caplog.records if 'could not read broker positions' in record.getMessage()]
+    assert str(result.error) == _FRONT_DOOR and server.placed == []
+
+
+def test_the_handlers_refusal_is_said_when_its_look_gave_no_answer(caplog):
+    """A look that raises was logged as that - the reason, not the refusal ("split check
+    failed ... treating as an open"). The refusal has its line now, and says there was no
+    answer to state."""
+    trader = _RecordingTrader(True, RuntimeError('position read exploded'))
+    with caplog.at_level(logging.WARNING):
+        result = _hand_over(trader, 'SELL', 100.0, None)
+    said = [record.getMessage() for record in caplog.records if _SAID_AT_THE_FRONT_DOOR in record.getMessage()]
+    assert len(said) == 1 and all(part in said[0] for part in (
+        'SELL', '100.0', 'AUDIT', 'conId 100', 'the position could not be read, or the order not split against it'))
+    assert trader.handed == [] and str(result.error) == _FRONT_DOOR
+
+
+@pytest.mark.asyncio
+async def test_an_order_the_handler_hands_on_says_no_such_line(servers, caplog):
+    """The control: the line belongs to the order refused at the handler. A close that goes
+    out, a crossing order whose reduction goes out, an order the Trader refuses at ITS look,
+    and any order where proposals are not required do not say it."""
+    with caplog.at_level(logging.WARNING):
+        assert (await _direct(servers(100.0), 'SELL', 100.0)).is_success()
+        crossing = servers(100.0)
+        await _direct(crossing, 'SELL', 150.0)
+        await _direct(servers(100.0, 0.0), 'SELL', 100.0)
+        opened = servers(0.0, required=False)
+        assert (await _direct(opened, 'BUY', 10.0, limit=10.0)).is_success()
+    assert [float(trade.order.totalQuantity) for trade in crossing.placed] == [100.0]
+    assert [float(trade.order.totalQuantity) for trade in opened.placed] == [10.0]
+    assert not [record for record in caplog.records if _SAID_AT_THE_FRONT_DOOR in record.getMessage()]
+
+
 # --------------------------------------------------------------------------- 5. the executioner's own look
 
 async def _handed_to_the_executioner(server, action, quantity, limit=None, **authority):

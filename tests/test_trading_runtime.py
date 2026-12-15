@@ -17,6 +17,7 @@ from unittest.mock import AsyncMock, MagicMock
 
 import pytest
 
+from quote_support import live_at_each_read
 from trader.trading.trading_runtime import AccountNotPinnedError, Trader
 
 
@@ -210,7 +211,7 @@ async def test_bracket_rolls_back_when_tp_fails(monkeypatch):
         def get_orders(self):
             return []
 
-        def get_open_order_count(self):
+        def get_open_order_count(self, *_):
             return 0
     trader.book = _Book()
 
@@ -432,6 +433,9 @@ def _api_with_account_values(configured_account, values, managed=None):
     trader.ib_account = configured_account
     trader.client.ib.accountValues = MagicMock(return_value=values)
     trader.client.ib.managedAccounts = MagicMock(return_value=managed or [])
+    # The cash-by-currency view takes its rates from the trader's own reader
+    # (BUG-401): the stand-in gets the real one, over the same rows.
+    trader.fx_rates_to_base = lambda: Trader.fx_rates_to_base(trader)
     return TraderServiceApi(trader)
 
 
@@ -1200,7 +1204,7 @@ class TestStructuralCheckPrecedesTheBroker:
         t.check_order_margin = AsyncMock(
             return_value={'initMarginAfter': 1.0, 'equityWithLoanAfter': 2.0})
         t.client = MagicMock()
-        t.client.get_snapshot = AsyncMock(return_value=MagicMock(ask=20.0, bid=19.0))
+        t.client.get_snapshot = live_at_each_read(AsyncMock(return_value=MagicMock(ask=20.0, bid=19.0)))
         t.executioner = MagicMock()
         t.executioner.subscribe_place_order_direct = AsyncMock()
         return t
@@ -1321,8 +1325,8 @@ class TestProtectiveChildIsActuallyAChild:
         t.check_order_margin = AsyncMock(
             return_value={'initMarginAfter': 1.0, 'equityWithLoanAfter': 2.0})
         t.client = MagicMock()
-        t.client.get_snapshot = AsyncMock(
-            return_value=MagicMock(ask=20.0, bid=19.0, last=19.5, close=19.5))
+        t.client.get_snapshot = live_at_each_read(AsyncMock(
+            return_value=MagicMock(ask=20.0, bid=19.0, last=19.5, close=19.5)))
         t.client.ib.accountValues = MagicMock(return_value=[])
         t.client.ib.managedAccounts = MagicMock(return_value=['DU1'])
         t.client.ib.cancelOrder = MagicMock()
@@ -1472,7 +1476,8 @@ class TestFlipSplitting:
         t.check_order_margin = AsyncMock(
             return_value={'initMarginAfter': 1.0, 'equityWithLoanAfter': 2.0})
         t.client = MagicMock()
-        t.client.get_snapshot = AsyncMock(return_value=MagicMock(ask=20.0, bid=19.0, last=19.5, close=19.5))
+        t.client.get_snapshot = live_at_each_read(
+            AsyncMock(return_value=MagicMock(ask=20.0, bid=19.0, last=19.5, close=19.5)))
         t.client.ib.accountValues = MagicMock(return_value=[])
         t.client.ib.managedAccounts = MagicMock(return_value=['DU1'])
         placed = []

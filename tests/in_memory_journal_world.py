@@ -35,6 +35,7 @@ from unittest.mock import AsyncMock, MagicMock
 
 from ib_async import Forex, Option, Order, OrderStatus, Position, Stock, Trade
 
+from quote_support import live_now
 from review.test_review_order_contract import _coordinated_trader
 from trader.messaging.trader_service_api import TraderServiceApi
 from trader.trading.risk_gate import RiskGate, RiskLimits
@@ -104,7 +105,8 @@ class Desk:
         quotes = {conid: SimpleNamespace(contract=INSTRUMENTS[conid](), last=last, close=close, bid=bid, ask=ask)
                   for conid, (last, close, bid, ask) in _QUOTES.items()}
         server.client.ib.tickers = lambda: list(quotes.values())
-        server.client.get_snapshot = AsyncMock(side_effect=lambda contract: quotes[contract.conId])
+        # ... each of which says, when it is read, that it was received just now and is live data
+        server.client.get_snapshot = AsyncMock(side_effect=lambda contract: live_now(quotes[contract.conId]))
         self.orders, self.cancels = [], []
         place = server.client.subscribe_place_order.side_effect
 

@@ -260,6 +260,7 @@ from test_direct_gate_moving_position import _AMOUNTS, _wanted              # se
 from test_direct_gate_moving_position import _INTENT, _SAID, _SAYINGS       # section H: what a request says of itself
 from test_expressive_gate_split import (                                     # section G: the kinds of entry
     _ENTRIES, _GOOD_TILL, _PROTECTIVE_ORDERS, _entries, _entry, _store_proposal)
+from quote_support import live_now
 from trader.messaging.trader_service_api import TraderServiceApi
 from trader.trading.trading_filter import TradingFilter
 
@@ -312,7 +313,8 @@ async def _no_usable_quote(trader, contract):
     nan = float('nan')
 
     async def snapshot(contract, delayed=False):
-        return SimpleNamespace(contract=contract, bid=nan, ask=-1.0, last=nan, close=None)
+        # ... received just now, and live data (tests/quote_support.py): it is its PRICES that are no price
+        return live_now(SimpleNamespace(contract=contract, bid=nan, ask=-1.0, last=nan, close=None))
     trader.client.get_snapshot = snapshot
     trader.client.ib.tickers = lambda: []
 

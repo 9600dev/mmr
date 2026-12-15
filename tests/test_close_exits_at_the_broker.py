@@ -64,6 +64,21 @@ executor is handed anything, whatever the strategy service would have
 answered (``unreadable: a short a strategy is said to hold ...``; the first
 cut of the repair sent BUY 30 there and handed the holding over).
 
+DECISION 11 (2026-12-13, built as fix unit D64): "`close` takes side and size
+from the positions read when the cached row has no size or reads zero". Five
+scenarios in which the BUG-24 repair sent NOTHING for a row that says NaN - a
+reported long (with and without a quantity, and beside its stop), a reported
+short with no quantity asked, a strategy's long - were rewritten to that
+answer: the close of the position the positions read reports is sent, as a row
+of that size would have sent it. So a full close hands a strategy's holding to
+its executor, and a close beside the operator's own stop displaces the stop
+when the two together exceed the position ("such a close cancels a stop that
+stays working today", as the question put it). They carry ``(decision 11)`` in
+their names. The cover that was already sent in this state - a stated quantity
+against a reported short - is unchanged in every scenario, the two a strategy
+is said to hold included: whole, and nothing handed over. The differential of
+THAT change is tests/test_close_from_positions_read_exit_differential.py.
+
 ``liquidation:`` scenarios are BUG-76's: a close of `close-all-positions`
 that is not answered. ``before`` there is what the old tree sent - the first
 closes of the same list, and never an order the new tree does not send: the
@@ -345,27 +360,29 @@ def _(floor):
     floor.type('close', 'OTHER', '--quantity', '500', '--yes')
 
 
-@scenario('unreadable: a short, no quantity asked - nothing, as before', other_held=-40, sent=[])
+@scenario('unreadable: a short, no quantity asked - the reported short is covered whole (decision 11)',
+          other_held=-40, sent=[MKT('OTHER', 'BUY', 40)])
 def _(floor):
     floor.service.cache_says[200] = NAN
     floor.type('close', 'OTHER', '--yes')
 
 
-@scenario('unreadable: a long, no quantity asked - nothing, as before', held=100, sent=[])
+@scenario('unreadable: a long, no quantity asked - the reported long is sold whole (decision 11)', held=100,
+          sent=[MKT('AUDIT', 'SELL', 100)])
 def _(floor):
     floor.service.cache_says[100] = NAN
     floor.type('close', 'AUDIT', '--yes')
 
 
-@scenario('unreadable: a long, a quantity asked - the BUY that opened beside it is not sent', held=100, sent=[],
-          before={'sent': [MKT('AUDIT', 'BUY', 30)]})
+@scenario('unreadable: a long, a quantity asked - sold, where a BUY opened beside it (decision 11)', held=100,
+          sent=[MKT('AUDIT', 'SELL', 30)], before={'sent': [MKT('AUDIT', 'BUY', 30)]})
 def _(floor):
     floor.service.cache_says[100] = NAN
     floor.type('close', 'AUDIT', '--quantity', '30', '--yes')
 
 
-@scenario('unreadable: a long beside its stop, a quantity asked - no BUY, and the stop works on',
-          held=100, sent=[STP('AUDIT', 'SELL', 100, 8.25)],
+@scenario('unreadable: a long beside its stop, a quantity asked - sold, the stop displaced (decision 11)',
+          held=100, sent=[STP('AUDIT', 'SELL', 100, 8.25), MKT('AUDIT', 'SELL', 30)], cancels=[1],
           before={'sent': [STP('AUDIT', 'SELL', 100, 8.25), MKT('AUDIT', 'BUY', 30)]})
 def _(floor):
     floor.stop(audit(), 'SELL', 100, 8.25)
@@ -373,8 +390,8 @@ def _(floor):
     floor.type('close', 'AUDIT', '--quantity', '30', '--yes')
 
 
-@scenario('unreadable: a strategy\'s long, no quantity asked - nothing sent, nothing handed over, as before',
-          held=100, sent=[])
+@scenario('unreadable: a strategy\'s long, no quantity asked - handed to its executor, as a row\'s (decision 11)',
+          held=100, sent=[], handed=[('orb_audit', 100)])
 def _(floor):
     floor.service.holders = [{'strategy': 'orb_audit', 'conid': 100, 'quantity': 100.0}]
     floor.service.cache_says[100] = NAN
@@ -493,26 +510,37 @@ def test_what_reaches_the_broker(name, tmp_path, monkeypatch, capsys):
 def test_where_the_old_tree_differed_is_stated_and_is_never_a_cancel():
     """The stated differences, as data. In the unreadable state the old tree sent
     MORE - an opening BUY, the opening excess of a cover - or the one cover the
-    command can no longer confirm. It never cancelled an order that now stays
-    working, nor left working one that is now cancelled: ``before`` names
-    orders only."""
+    command can no longer confirm. The BUG-24 repair never cancelled an order
+    that then stayed working, nor left working one that was then cancelled:
+    ``before`` names orders only. Decision 11 then put, in place of the BUY
+    that opened beside a reported long, the SELL of the same size - and beside
+    the operator's own stop that close displaces the stop, which is the one
+    cancel in these scenarios (``DECISION_11``)."""
     differing = {name: row for name, row in SCENARIOS.items() if row.before}
     assert all(set(row.before) == {'sent'} for row in differing.values())
     assert all(name.startswith(('unreadable: ', 'liquidation: ')) for name in differing)
     for name, row in differing.items():
         if name.startswith('unreadable: '):
-            # what is sent now is a part of what was sent, in the same order
-            assert row.sent == [order for order in row.before['sent'] if order in row.sent], name
+            # what was sent before and is sent now is in the same order ...
+            kept = [order for order in row.before['sent'] if order in row.sent]
             dropped = [order for order in row.before['sent'] if order not in row.sent]
+            # ... what is no longer sent is a market BUY ...
             assert dropped and all(order[1] == 'BUY' and order[3] == 'MKT' for order in dropped), name
+            added = [order for order in row.sent if order not in row.before['sent']]
+            if name.endswith('(decision 11)'):
+                # ... and decision 11 sends the close of the reported long where that BUY stood
+                assert row.sent == kept + added and len(added) == len(dropped) == 1, name
+                assert added[0] == MKT(dropped[0][0], 'SELL', dropped[0][2]), name
+            else:
+                assert row.sent == kept and row.cancels == [], name
         else:
             # the liquidation: the old tree sent the first closes of the same list and stopped
             sent_before = row.before['sent']
             assert sent_before == [order for order in row.sent if order in sent_before], name
             assert len(sent_before) < len(row.sent), name
     assert sorted(name for name in differing if name.startswith('unreadable: ')) == [
-        'unreadable: a long beside its stop, a quantity asked - no BUY, and the stop works on',
-        'unreadable: a long, a quantity asked - the BUY that opened beside it is not sent',
+        'unreadable: a long beside its stop, a quantity asked - sold, the stop displaced (decision 11)',
+        'unreadable: a long, a quantity asked - sold, where a BUY opened beside it (decision 11)',
         "unreadable: a short, a quantity asked, the client's positions read fails - nothing is sent",
         "unreadable: a short, a quantity asked, the client's positions read lists no such row - nothing is sent",
         'unreadable: a short, more asked than is held - the cover, without the opening excess',
@@ -523,6 +551,16 @@ def test_where_the_old_tree_differed_is_stated_and_is_never_a_cancel():
         'liquidation: the first close never reaches trader_service - the position after it is still closed',
         "liquidation: the first close's reply is lost - the position after it is still closed",
     ]
+
+
+def test_decision_11_changed_five_scenarios_and_only_one_of_them_cancels():
+    changed = {name: row for name, row in SCENARIOS.items() if name.endswith('(decision 11)')}
+    assert len(changed) == 5 and all(name.startswith('unreadable: ') for name in changed)
+    assert [name for name, row in changed.items() if row.cancels] == [
+        'unreadable: a long beside its stop, a quantity asked - sold, the stop displaced (decision 11)']
+    # each sends the close of the reported position, or hands it whole to the strategy that holds it
+    assert all(len([order for order in row.sent if order[3] == 'MKT']) == (0 if row.handed else 1)
+               for row in changed.values())
 
 
 def test_every_readable_scenario_is_the_same_on_both_trees():

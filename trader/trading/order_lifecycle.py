@@ -77,6 +77,21 @@ def _quantity(value) -> Optional[float]:
         return None
 
 
+def _contract_currency(contract) -> str:
+    """The currency of the instrument that filled, for the fill's audit row.
+
+    Written beside a fill that is being recorded anyway, and read by the
+    reports only (`strategies pnl` states its figures per currency). It is
+    never a reason to lose the observation: a contract whose currency cannot
+    be read, or is not text, is '' - nothing is recorded for it, and the
+    ledger asks the catalogue for the conId."""
+    try:
+        currency = getattr(contract, 'currency', '')
+        return currency.strip().upper() if isinstance(currency, str) else ''
+    except Exception:
+        return ''
+
+
 class OrderLifecycleTracker:
     def __init__(self, event_store: Optional[EventStore] = None):
         self._event_store = event_store
@@ -122,6 +137,15 @@ class OrderLifecycleTracker:
         # is remembered here until the window closes and the rest is journaled.
         self._replay_open = False
         self._replay_capped: dict[str, None] = {}
+        # conId -> the currency its contract last stated, for the audit row of
+        # a fill (ORDER_FILLED metadata `currency`; the reports state their
+        # totals per currency). Memory only and beside the rows, never in
+        # them: a tracker row is what the executor and the reduction
+        # coordinator read, and it holds what it always held. A fill journaled
+        # before this process has seen the instrument's contract (the rest of
+        # a replay, after a restart), or of a contract that states none,
+        # records no currency and the ledger asks the catalogue for its conId.
+        self._fill_currencies: dict[int, str] = {}
         self._closed = threading.Event()
         self._wake = threading.Event()
         self._delivery_wake = threading.Event()
@@ -181,8 +205,19 @@ class OrderLifecycleTracker:
                     for identity in identities}
                 if self._identity_conflicts:
                     # An old duplicate audit fill cannot be undone by replay.
-                    self._identity_error = 'ambiguous persisted broker identities; reconciliation required'
+                    stored_twice, stored_rows = self._stored_twice()
+                    self._identity_error = (f'ambiguous persisted broker identities: {stored_twice}; '
+                                            'reconciliation required')
                     self._replay_required = True
+                    # Said once, here: nothing else names this state where an
+                    # operator reads (the pulse shows replay_required=True and
+                    # the monitoring guide then points at the gateway).
+                    logging.error(
+                        'execution journal: %s. The stored rows: %s. A restarted order tracker cannot tell '
+                        'which row is the order, so every opening is refused from this start on (exits and '
+                        'cancels are served) and no replay of the broker\'s executions is acknowledged: a '
+                        'replay cannot clear this - the stored rows have to be reconciled',
+                        stored_twice, stored_rows)
                 buffered_count = self._queue.qsize()
                 # Journaled first: durable truth before what was heard since.
                 self._queue_remainders(short)
@@ -518,6 +553,47 @@ class OrderLifecycleTracker:
         alone = not (self._queue.unfinished_tasks or self._persist_error or self._identity_error)
         return self._unread or reason, alone
 
+    def replay_cannot_clear(self) -> str:
+        """Why NO replay will be acknowledged, however complete the broker's
+        answer: one order stored as more than one row when this tracker
+        started (``_start_worker``). ``''`` when a replay can clear whatever
+        is in the way."""
+        return self._identity_error
+
+    def _stored_twice(self) -> tuple[str, str]:
+        """Name the orders the journal holds as more than one row: (the words
+        the tracker's error carries, the rows in full for the log).
+
+        The first is made of numbers only - client, order number, permanent
+        ids, filled quantities - because it travels in the refusal of an
+        opening, and replies are filed by their wording: a row's status
+        ('Unknown'), its symbol or its reference could put a filing word
+        there. The second is for the log and names everything."""
+        def quantity(value) -> str:
+            try:
+                return format(float(value), 'g')
+            except (TypeError, ValueError):
+                return '?'
+
+        said, logged = [], []
+        for scope in sorted(self._scoped_identities, key=repr):
+            identities = self._scoped_identities[scope]
+            if not identities & self._identity_conflicts:
+                continue
+            rows = sorted((self._snapshots[identity] for identity in identities),
+                          key=lambda row: (not row['permId'], row['permId'], row['identity']))
+            times = 'twice' if len(rows) == 2 else f'{len(rows)} times'
+            said.append(
+                f"order {rows[0]['orderId']} of client {rows[0]['clientId']} is stored {times} ("
+                + ', '.join((f"one row with permanent id {row['permId']}" if row['permId']
+                             else 'one row with no permanent id') + f" and {quantity(row['filled'])} filled"
+                            for row in rows) + ')')
+            logged.extend(f"{self._name_row(row)} of account {row.get('account', '')}, filled "
+                          f"{quantity(row['filled'])}, stored as {row['identity']!r}" for row in rows)
+        more = len(said) - 3
+        return ('; '.join(said[:3]) + (f'; and {more} more order(s)' if more > 0 else ''),
+                '; '.join(logged))
+
     @staticmethod
     def _name_row(row) -> str:
         return (f"order {row.get('orderId', 0)} (client {row.get('clientId', 0)}, permanent id "
@@ -646,7 +722,11 @@ class OrderLifecycleTracker:
                 receipt = weakref.ref(trade)
             except TypeError:
                 receipt = None  # minimal legacy adapter, numeric API only
+            currency = _contract_currency(contract)
             with self._lock:
+                if currency and row['conId']:
+                    # before the row is queued: its fill's audit event reads this
+                    self._fill_currencies[row['conId']] = currency
                 raw = row
                 row = self._store_observation(raw, receipt)
                 # The receipt belongs to this raw FIFO observation, including
@@ -921,6 +1001,8 @@ class OrderLifecycleTracker:
                             'price_evaluable': price_evaluable}
                 if execution:
                     metadata['execId'] = execution['execId']
+                if self._fill_currencies.get(row['conId']):
+                    metadata['currency'] = self._fill_currencies[row['conId']]
                 if terminal == 'dead':
                     metadata['superseded'] = 'Cancelled'
                 event = self._event(row, EventType.ORDER_FILLED, delta, price, metadata)
@@ -981,6 +1063,8 @@ class OrderLifecycleTracker:
                         'broker_identity': identity, 'broker_status': row['brokerStatus'],
                         'fill_quantity_known': row['fillQuantityKnown'],
                         'price_evaluable': covered, 'execId': execution['execId']}
+            if self._fill_currencies.get(row['conId']):
+                metadata['currency'] = self._fill_currencies[row['conId']]
             if terminal == 'dead':
                 metadata['superseded'] = 'Cancelled'
             event = self._event(row, EventType.ORDER_FILLED, delta, price, metadata)

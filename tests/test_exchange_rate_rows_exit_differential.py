@@ -295,7 +295,7 @@ def _the_strategys_account_rows(ctx, state) -> None:
     server.client.ib.accountValues = lambda: rows
     use_real_account_reader(server)
     server.book = SimpleNamespace(
-        get_open_order_count=lambda: 0,
+        get_open_order_count=lambda *_: 0,
         get_order=lambda order_id: next(
             (trade.order for trade in server.placed if trade.order.orderId == order_id), None))
     ctx.sdk._client.rpc().get_fx_rates = lambda: ctx.api.get_fx_rates()

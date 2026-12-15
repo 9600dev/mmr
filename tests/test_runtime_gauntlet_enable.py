@@ -18,9 +18,12 @@ It is stated for the switch at ``1`` and repeated for values that are not
 exactly ``1``: every value but unset, empty and ``0`` enforces (owner decision
 15, part 13c, 2026-12-13: "a misspelt gauntlet switch counts as ON").
 
-One ``xfail(strict)`` regression is what is left of BUG-48: a PASS recorded
-after a disarmed load never re-arms without a restart. Its marker names the
-decision it waits for (N13). The spellings of the switch were the second such
+What was left of BUG-48 - a PASS recorded after a disarmed load never re-armed
+without a restart - was an ``xfail(strict)`` regression here until owner
+decision 49 (N13) was built: ``enable`` and the operator's reload re-examine
+such a deployment, and nothing else does. Its test is a plain test now; the
+rules of that decision are tests/test_runtime_rearm_after_pass.py. The
+spellings of the switch were the second such
 regression until decision 13c was built: ``true``, ``1`` followed by a space
 and every other value that was not the exact string ``1`` left enforcement off
 and armed a strategy with no PASS. Its tests are plain tests now. The third
@@ -786,10 +789,6 @@ class TestAnEnableThatFailedIsNotCarriedOutLater:
 # ---------------------------------------------------------------------------
 
 class TestBug48:
-    @pytest.mark.xfail(strict=True, reason=(
-        'decision needed: N13 (re-arming after a late gauntlet PASS; the rest of BUG-48) - under enforcement '
-        'a PASS recorded after a disarmed load never re-arms: the unchanged-fingerprint early return precedes '
-        'the gauntlet check and enable consults it only when auto_execute is already True'))
     def test_a_pass_recorded_after_a_disarmed_load_arms_the_strategy(self, deployment):
         deployment.enforce()
         deployment.load()

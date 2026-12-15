@@ -3,8 +3,10 @@
 DuckDB COPY FROM DATABASE retries contention with short-lived writers; SQLite's
 online backup API includes committed WAL transactions. A manifest records the
 snapshot interval because separate databases do not share one transaction.
-Only complete snapshots update latest or rotate old recovery points. Restore
-requires broker reconciliation before opening authority can resume.
+Only complete snapshots update latest or rotate old recovery points. Incomplete
+automatic snapshots are bounded: a completing run removes the older ones and a
+failing run keeps the newest ``keep``. Restore requires broker reconciliation
+before opening authority can resume.
 
 The container data directory is a named volume; backups are host-mounted so
 these snapshots survive volume loss and image rebuilds.
@@ -99,6 +101,53 @@ def acknowledge_restore_marker(data_dir, reason: str, actor: str = 'operator',
 def _database_files(directory: Path) -> list[Path]:
     return sorted(path for path in directory.iterdir()
                   if path.is_file() and path.suffix in ('.duckdb', '.sqlite3'))
+
+
+def _copy_order(databases: list[Path]) -> list[Path]:
+    """The order one snapshot copies its databases in: every SQLite execution
+    journal before any DuckDB file, each group by name (BUG-81).
+
+    The executor commits a fill to its inventory (DuckDB) before its intent
+    journal (SQLite) says FILLED. Copied in that same order - journal first - a
+    restored journal is never ahead of the restored inventory: every intent it
+    calls FILLED has its fill there. The other order restored a FILLED intent
+    with no holding behind it, which nothing reads again. ``_database_files``
+    itself stays in name order: it is what inventories are compared with.
+    """
+    return sorted(databases, key=lambda path: (path.suffix != '.sqlite3', path.name))
+
+
+# Reading an instant a manifest recorded is not a reading of the clock: the
+# parser is bound here, so that what replaces this module's clock (``dt``, to
+# date a run) does not have to know how to parse.
+_parse_instant = dt.datetime.fromisoformat
+
+
+def _instant(value) -> Optional[dt.datetime]:
+    try:
+        return _parse_instant(value)
+    except (TypeError, ValueError):
+        return None
+
+
+def _journal_copied_first(copies: list[dict]) -> Optional[bool]:
+    """Whether every ``.sqlite3`` copy of a snapshot completed before any
+    ``.duckdb`` copy started, by the instants its manifest recorded - never by
+    the order of the list. None when the snapshot holds only one kind; False
+    whenever the instants do not show it, an unreadable instant included."""
+    journals = [item for item in copies if Path(str(item.get('db'))).suffix == '.sqlite3']
+    inventories = [item for item in copies if Path(str(item.get('db'))).suffix == '.duckdb']
+    if not journals or not inventories:
+        return None
+    completed = [_instant(item.get('completed_at')) for item in journals]
+    started = [_instant(item.get('started_at')) for item in inventories]
+    try:
+        # One process makes the copies one after another: a journal copy that
+        # completed AT the instant the next copy started was before it.
+        return all(done is not None and begun is not None and done <= begun
+                   for done in completed for begun in started)
+    except TypeError:       # an instant with a UTC offset beside one without
+        return False
 
 
 # The log companions an engine looks for beside a database when it opens it,
@@ -217,6 +266,10 @@ def backup_database(src_path: str, dst_path: str, max_attempts: int = 8) -> int:
     # taken out before the text is searched for "lock" (BUG-127 - a backup of a
     # corrupt file under `blocker/`, or one written to `before_unlock/`, was
     # waited for eight times). A held file says so outside its path.
+    # The filesystem need not spell a name the way the caller did: on a
+    # case-insensitive one DuckDB quotes `blocker/` for a source given as
+    # `BLOCKER/`, so the names are taken out as given and then again without
+    # regard to case (BUG-379).
     named = sorted({str(path) for path in (src, src.resolve(), dst, dst.resolve())}, key=len, reverse=True)
 
     last_err: Optional[Exception] = None
@@ -236,7 +289,10 @@ def backup_database(src_path: str, dst_path: str, max_attempts: int = 8) -> int:
             text = str(ex)
             for path in named:
                 text = text.replace(path, '')
-            if 'lock' not in text.lower():
+            text = text.lower()
+            for path in named:
+                text = text.replace(path.lower(), '')
+            if 'lock' not in text:
                 raise   # not contention (corrupt/other) — fail fast
             time.sleep(min(2.0, 0.1 * (2 ** attempt)) + random.random() * 0.1)
         finally:
@@ -284,6 +340,112 @@ def _auto_snapshots(backup_dir: Path) -> list[Path]:
                   key=lambda path: path.name)
 
 
+# The nightly job's own limit (``timeout_minutes`` of ``db_backup`` in
+# pycron.yaml). A directory with no manifest whose run started less than this
+# long ago may be another run that is still copying into it.
+_STILL_COPYING_S = 60 * 60
+# What an automatic snapshot is named by: the UTC instant its run started at
+# (``run_backup``), with and without the fraction of a second. Bound here for
+# the reason ``_parse_instant`` is.
+_STAMP_FORMATS = ('%Y-%m-%dT%H-%M-%S-%f', '%Y-%m-%dT%H-%M-%S')
+_parse_stamp = dt.datetime.strptime
+
+
+def _seconds_since_started(directory: Path) -> Optional[float]:
+    """How long ago the run that made *directory* started: by the UTC instant
+    its name is (a name is not changed by what is written under it, a
+    modification time is), and for a name that is not such an instant by the
+    directory's modification time. None when neither can be read."""
+    stamp = directory.name[:-len(_SUFFIX)]
+    for layout in _STAMP_FORMATS:
+        try:
+            started = _parse_stamp(stamp, layout).replace(tzinfo=dt.timezone.utc)
+        except ValueError:
+            continue
+        return (dt.datetime.now(dt.timezone.utc) - started).total_seconds()
+    try:
+        return time.time() - directory.stat().st_mtime
+    except OSError:
+        return None
+
+
+def _incomplete_auto_snapshots(backup_dir: Path) -> list[Path]:
+    """The automatic snapshots (``*_clean``) no restore accepts, oldest name
+    first: real directories - never a link, never a file - that
+    ``_is_complete_snapshot`` does not call complete and whose manifest does
+    not say they are manual.
+
+    Evidence is "there is no manifest" (an interrupted run) or "there is one
+    and it does not describe a whole snapshot". A directory with no manifest
+    whose run started less than ``_STILL_COPYING_S`` ago is left out: that is
+    what a run that is still copying looks like. So is one whose manifest is
+    there and cannot be read (a warning): that says nothing about the copies.
+    """
+    found = []
+    for path in backup_dir.glob(f'*{_SUFFIX}'):
+        if path.is_symlink() or not path.is_dir() or _is_complete_snapshot(path):
+            continue
+        try:
+            text = (path / MANIFEST).read_text()
+        except FileNotFoundError:
+            age = _seconds_since_started(path)
+            if age is not None and age >= _STILL_COPYING_S:
+                found.append(path)
+            continue
+        except ValueError:      # bytes that are not text: a manifest, and not one of a whole snapshot
+            text = ''
+        except OSError as ex:
+            logger.warning('db-backup: the manifest of %s cannot be read (%s); the directory is left as it is',
+                           path, ex)
+            continue
+        try:
+            manifest = json.loads(text)
+        except ValueError:
+            manifest = None
+        if isinstance(manifest, dict) and manifest.get('manual', False):
+            continue
+        found.append(path)
+    return sorted(found, key=lambda path: path.name)
+
+
+def _prune_incomplete(backup_dir: Path, *, older_than: Optional[str] = None, keep: int = 0,
+                      spare: tuple = ()) -> list:
+    """Remove incomplete automatic snapshots; returns the names removed.
+
+    With *older_than* (a snapshot's name): every one whose name sorts before
+    it - what a run that completed does. Otherwise all but the newest *keep*
+    by name, the ones named in *spare* counted among those kept and never
+    removed - what a run that did not complete does, sparing its own
+    directory. Neither given: nothing.
+
+    "Older" and "newest" are by NAME, as they are for the complete ones
+    (``_prune``). The directory ``latest`` names is never removed here,
+    whatever has become of it. One that cannot be removed is a warning.
+    """
+    try:
+        named_by_latest = Path(os.readlink(backup_dir / 'latest')).name
+    except OSError:             # no `latest`, or it is not a link
+        named_by_latest = None
+    incomplete = [path for path in _incomplete_auto_snapshots(backup_dir) if path.name != named_by_latest]
+    others = [path for path in incomplete if path.name not in spare]
+    if older_than is not None:
+        doomed = [path for path in others if path.name < older_than]
+    elif keep > 0:
+        room = max(0, keep - (len(incomplete) - len(others)))
+        doomed = others[:max(0, len(others) - room)]
+    else:
+        doomed = []
+    removed = []
+    for old in doomed:
+        try:
+            shutil.rmtree(old)
+            removed.append(old.name)
+            logger.info('db-backup: removed incomplete snapshot %s', old.name)
+        except Exception as ex:
+            logger.warning('db-backup: removing incomplete snapshot %s failed: %s', old, ex)
+    return removed
+
+
 def _prune(backup_dir: Path, keep: int) -> list:
     """Keep the newest *keep* auto-snapshots (``*_clean``); delete older ones.
     Manual backups (without the suffix) are never touched."""
@@ -313,10 +475,20 @@ def run_backup(data_dir, backup_dir, keep: int = 7,
     never deletes it, and ``latest`` is left pointing at the newest auto-snapshot).
 
     Best-effort per database; ``ok`` means some data was captured, ``complete``
-    means all expected databases were captured. Only complete snapshots update
-    latest or rotate recovery points. Snapshots are consistent PER DATABASE,
+    means all expected databases were captured AND are in the snapshot's
+    directory once the manifest has been written (the copies re-create a
+    directory that is removed under them). Only complete snapshots update
+    latest or rotate recovery points. With ``keep > 0`` an automatic run also
+    bounds the incomplete automatic snapshots (``pruned_incomplete``): one that
+    completed removes those older than itself by name, once ``latest`` is on
+    disk; one that did not keeps the newest ``keep``, its own among them.
+    Snapshots are consistent PER DATABASE,
     not one cross-engine transaction; every restore requires broker
     reconciliation of the manifest's snapshot interval and subsequent gap.
+
+    The execution journals are copied before the DuckDB files (``_copy_order``)
+    and the manifest lists the copies in the order they were made, each with
+    the instants it started and completed.
     """
     data_dir = Path(os.path.expanduser(str(data_dir)))
     backup_dir = Path(os.path.expanduser(str(backup_dir)))
@@ -335,7 +507,7 @@ def run_backup(data_dir, backup_dir, keep: int = 7,
     dst_dir.mkdir(parents=True, exist_ok=False)
 
     results = []
-    for db in databases:
+    for db in _copy_order(databases):
         record = {'db': db.name, 'engine': 'sqlite' if db.suffix == '.sqlite3' else 'duckdb',
                   'started_at': _utcnow()}
         try:
@@ -359,7 +531,15 @@ def run_backup(data_dir, backup_dir, keep: int = 7,
         'broker_reconciliation_required': True,
     }
     _write_json(dst_dir / MANIFEST, manifest)
+    if complete and not _is_complete_snapshot(dst_dir):
+        # Every copy said ok, and both copy functions re-create the directory
+        # they write into: one that was removed under this run between two
+        # copies holds the later copies and a manifest that lists them all.
+        complete = False
+        logger.error('db-backup: %s does not hold what this run copied into it (a database is missing or is '
+                     'not the size it was copied at); the snapshot is reported incomplete', dst_dir)
     pruned = []
+    pruned_incomplete = []
     latest_updated = False
     if complete and not manual:
         # Timestamp overrides may be older than the existing recovery point.
@@ -367,6 +547,12 @@ def run_backup(data_dir, backup_dir, keep: int = 7,
         latest_updated = _update_latest(backup_dir, _auto_snapshots(backup_dir)[-1])
         if latest_updated:
             pruned = _prune(backup_dir, keep)
+            if keep > 0:
+                pruned_incomplete = _prune_incomplete(backup_dir, older_than=dst_dir.name)
+    elif not manual and keep > 0:
+        # Nothing here is a recovery point and `latest` stays where it is: what
+        # failing nights leave behind is bounded by the same number.
+        pruned_incomplete = _prune_incomplete(backup_dir, keep=keep, spare=(dst_dir.name,))
 
     return {
         'timestamp': dst_dir.name,
@@ -378,7 +564,36 @@ def run_backup(data_dir, backup_dir, keep: int = 7,
         'latest_updated': latest_updated,
         'kept': keep,
         'pruned': pruned,
+        'pruned_incomplete': pruned_incomplete,
     }
+
+
+def latest_not_moved(summary: dict, backup_dir, name: Optional[str] = None) -> Optional[str]:
+    """What to say about a run whose snapshot did not become the recovery point.
+
+    None for every run that is not that: an incomplete snapshot (reported as
+    incomplete, by its own branch), a named backup (it never moves ``latest``),
+    and an automatic one whose ``latest`` was moved in this run.
+
+    Otherwise the snapshot is whole and can be restored by name, but ``latest``
+    - what an empty database volume is seeded from - is where it was, and
+    because of that nothing was pruned (``run_backup``). The link is read off
+    the disk as it is now. The only other trace of such a night is one WARNING
+    (``_update_latest``); with exit status 0 the scheduler recorded it as
+    backed up (BUG-377).
+    """
+    if name or summary.get('complete') is not True or summary.get('latest_updated'):
+        return None
+    link = Path(os.path.expanduser(str(backup_dir))) / 'latest'
+    if link.is_symlink():
+        stands = f'{link} still points at {os.readlink(link)}'
+    elif link.exists():
+        stands = f'{link} is not a link and was left as it is'
+    else:
+        stands = f'there is no {link}'
+    return (f'the snapshot {summary.get("dir")} was written and is complete, but `latest` was not moved: '
+            f'{stands}. Nothing was pruned. This snapshot is not what an empty database volume would be '
+            f'seeded from; the log line "db-backup: latest symlink update failed" says why.')
 
 
 def restore_snapshot(snapshot_dir, data_dir) -> dict:
@@ -423,6 +638,11 @@ def restore_snapshot(snapshot_dir, data_dir) -> dict:
         names.append(name)
     if set(names) != {path.name for path in _database_files(source)}:
         raise ValueError('backup database inventory does not match its manifest')
+    # The manifest lists the databases in the order they were COPIED, which is
+    # the journal first since BUG-81. What a restore does with their names -
+    # which companions it looks for, what it publishes after what - stays in
+    # name order, as it was when the manifest was in name order too.
+    names = sorted(names)
     # After every check of the snapshot itself (so none of their errors changes
     # precedence) and before anything is written into the target.
     stale = _stale_companions(destination, names)
@@ -441,6 +661,17 @@ def restore_snapshot(snapshot_dir, data_dir) -> dict:
         'snapshot_completed_at': manifest['completed_at'],
         'status': 'BROKER_RECONCILIATION_REQUIRED',
         'reason': 'Per-database snapshot interval and post-snapshot broker activity must be reconciled.',
+        # When each database of the snapshot was copied, from the manifest and
+        # nothing else, in the manifest's order - and whether the journal's copy
+        # is the older one. True: every intent the restored journal calls FILLED
+        # has its fill in the restored inventory, and a fill between the copies
+        # is a holding whose intents the journal does not hold. False (every
+        # snapshot taken before the journal was copied first): the restored
+        # journal can be ahead of the restored inventory.
+        'databases': [{'db': item['db'], 'engine': item.get('engine'),
+                       'started_at': item.get('started_at'), 'completed_at': item.get('completed_at')}
+                      for item in manifest['databases']],
+        'journal_copied_first': _journal_copied_first(manifest['databases']),
     }
     published = []
     with tempfile.TemporaryDirectory(prefix='.restore-', dir=destination) as staging:
@@ -484,5 +715,9 @@ if __name__ == '__main__':
     if args.command == 'backup':
         summary = run_backup(args.data_dir, args.backup_dir, name=args.name, keep=args.keep)
         print(json.dumps(summary, indent=2))
+        # Standard output stays the one document; the sentence goes to stderr.
+        stale = latest_not_moved(summary, args.backup_dir, args.name)
+        if stale:
+            parser.exit(1, f'db-backup: {stale}\n')
         raise SystemExit(0 if summary['complete'] else 1)
     print(json.dumps(restore_snapshot(args.snapshot_dir, args.data_dir), indent=2))

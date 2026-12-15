@@ -10,8 +10,12 @@ durable-intent ``Trader`` and its gate on a real event store
 questions the repair raises for a strategy:
 
   * its CLOSE: does it still go out, as it did, in every book of manual
-    orders - the ones on its own side, the ones in which an entry is now
-    refused, and the one whose first manual order cannot be read?
+    orders that leaves its shares free - the ones on its own side, the ones
+    in which an entry is now refused? (Since owner decision 12, D38, a
+    manual order on the close's side holds its shares: here 100 of 104 are
+    held by hand-typed orders and the strategy's 4 are free. The book whose
+    first manual order cannot be read is state C8 of that unit: the close is
+    refused UNKNOWN, nothing sent, and retried.)
   * its ENTRY, when it is now refused: is it filed as a refusal that sent
     nothing, so that the key is not kept and the next bar's signal opens once
     there is room? (An entry filed UNKNOWN reserves its key: no later open.)
@@ -85,7 +89,10 @@ BOOKS = {
 }
 
 
-@pytest.mark.parametrize('book', list(BOOKS))
+UNREADABLE_ON_THE_CLOSES_SIDE = 'two manual SELL orders, the first of unreadable size'
+
+
+@pytest.mark.parametrize('book', [book for book in BOOKS if book != UNREADABLE_ON_THE_CLOSES_SIDE])
 def test_a_strategys_close_goes_out_in_every_book_of_manual_orders(native, book):
     ctx = native
     _native_holding_of_four(ctx)
@@ -98,6 +105,42 @@ def test_a_strategys_close_goes_out_in_every_book_of_manual_orders(native, book)
     assert at_the_broker(ctx, 'SELL') == [('MKT', 4.0)]
     assert filed(ctx, 'CLOSE') == [PLACED]
     assert untouched(ctx)
+
+
+def test_a_strategys_close_beside_a_manual_order_of_unreadable_size_is_refused_and_nothing_is_sent(native):
+    """State C8 of D38 (owner decision 12; NOT covered by the answer, built
+    as the standing rule). A manual SELL order whose quantity the broker did
+    not report is on the close's side. It is a competing order of unreadable
+    size like any other: 'UNKNOWN: competing reduction quantity is
+    unreadable', raised in the first pass - nothing sent, nothing cancelled,
+    and the trader states that nothing was sent, so the executor files a
+    refusal it retries, not an UNKNOWN that reserves the key.
+
+    Until D38 the first pass did not see an order without an API order id and
+    the close went out: SELL 4 MKT."""
+    ctx = native
+    _native_holding_of_four(ctx)
+    for index, (side, quantity, kind) in enumerate(BOOKS[UNREADABLE_ON_THE_CLOSES_SIDE]):
+        manual(ctx, side, quantity, 9001 + index, kind)
+
+    ctx.manager._process_signal(make_work(strategy_name=NATIVE_OWNER, conid=HELD.conId, action=Action.SELL,
+                                          bar_ts=TS + pd.Timedelta(minutes=1)))
+
+    assert at_the_broker(ctx, 'SELL') == []
+    assert untouched(ctx)
+    (intent,) = ctx.manager.intents.all(strategy=NATIVE_OWNER, conid=HELD.conId, kind='CLOSE')
+    assert intent['status'] == 'REJECTED', intent
+    assert 'UNKNOWN: competing reduction quantity is unreadable' in str(intent['payload'].get('error')), intent
+    journal = ctx.server.server_order_journal().get(intent['intent_id'])
+    assert (journal['status'], len(journal['orders'])) == ('RETRYABLE', 0)
+    assert ctx.manager.state.open_position(NATIVE_OWNER, HELD.conId) is not None, 'the holding was retired'
+
+    # The manual order is worked off or cancelled where it was placed; the close is asked for again.
+    ctx.manual_orders.clear()
+    ctx.manager._process_signal(make_work(strategy_name=NATIVE_OWNER, conid=HELD.conId, action=Action.SELL,
+                                          bar_ts=TS + pd.Timedelta(minutes=2)))
+
+    assert at_the_broker(ctx, 'SELL') == [('MKT', 4.0)]
 
 
 @pytest.mark.parametrize(('book', 'refused_as'), [

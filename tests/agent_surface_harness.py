@@ -1007,7 +1007,9 @@ class RecordingSdk(_Recorder):
 # counts as more than a read, so one that is missing fails loudly instead of
 # passing unseen - and each one that IS here is held to the service's own
 # classification of its endpoints (tests/test_sdk_direct_order_unknown.py).
-TRADER_READS = frozenset({'get_portfolio_summary', 'get_status', 'list_strategy_holdings'})
+# (`get_trades`: the one read `close-all-positions` makes of the working orders,
+# after its closes, when its cancel-all RAISED - the owner's decision 5b.)
+TRADER_READS = frozenset({'get_portfolio_summary', 'get_status', 'list_strategy_holdings', 'get_trades'})
 
 
 class RecordingRpc(_Recorder):
@@ -1077,9 +1079,36 @@ class SentOrder:
     limit_price: Optional[float]
 
 
+@dataclass(frozen=True)
+class Resting:
+    """One order trader_service shows WORKING on the account, as ``get_trades``
+    reports it. ``own_exit``: it is a working exit of whoever closes the
+    instrument, so the service cancels it to make room when that close is placed
+    (reduction coordination) - a resting order that is not (an opening order,
+    another owner's) stays working through the close."""
+    order_id: int
+    con_id: int
+    symbol: str
+    action: str
+    order_type: str = 'STP'
+    quantity: float = 100.0
+    status: str = 'Submitted'
+    order_ref: str = ''
+    own_exit: bool = True
+
+
 class AccountRpc(RecordingRpc):
     """trader_service for an account that holds ``holdings``: the portfolio, the
     cancel-all and the order entry the liquidation paths use.
+
+    ``working`` (:class:`Resting`) are the orders working on it. The fake's own
+    cancel-all cancels all of them and answers with their ids; one a test hands
+    it (``cancel_all=``) leaves :attr:`working` as that test left it - all of
+    them, when the call only raised. ``get_trades`` answers with what is working
+    when it is asked: a close that is PLACED has by then ended the ``own_exit``
+    orders of its instrument, and with ``closes_rest`` (a market order held
+    outside the session) the close itself is working too, under an order id its
+    reply carries (:attr:`resting_closes`).
 
     A close of a conId in ``refuses`` is answered with a clean refusal; one in
     ``raises`` does not answer at all (the client's RPC timeout). Every order the
@@ -1097,10 +1126,14 @@ class AccountRpc(RecordingRpc):
     sent through any other entry of the service is not among them: it is in
     :attr:`more_than_reads`, by the name of the entry."""
 
-    def __init__(self, holdings, *, refuses=(), raises=(), account: str = 'DU1234567', **answers):
+    def __init__(self, holdings, *, refuses=(), raises=(), account: str = 'DU1234567', working=(),
+                 closes_rest: bool = False, **answers):
         from ib_async import Contract
         from trader.data.data_access import PortfolioSummary
         self.holdings = list(holdings)
+        self.working = list(working)
+        self.closes_rest = closes_rest
+        self.resting_closes: list = []           # the order ids of the closes that were placed and rest
         self.refuses = set(refuses)
         self.raises = (dict(raises) if isinstance(raises, dict) else
                        {con_id: TimeoutError('RPC place_order_simple timed out after 30s') for con_id in raises})
@@ -1114,9 +1147,26 @@ class AccountRpc(RecordingRpc):
         answers.setdefault('get_portfolio_summary', lambda: list(summaries))
         answers.setdefault('get_status', lambda: {'ib_upstream_connected': True})
         answers.setdefault('list_strategy_holdings', lambda conid=None: [])
-        answers.setdefault('cancel_all', lambda: SuccessFail.success(obj=[]))
+        answers.setdefault('cancel_all', self._cancel_all)
+        answers.setdefault('get_trades', self._trades)
         answers.setdefault('place_order_simple', self._place)
         super().__init__(**answers)
+
+    def _cancel_all(self):
+        cancelled = [order.order_id for order in self.working]
+        self.working.clear()
+        return SuccessFail.success(obj=cancelled)
+
+    @staticmethod
+    def _as_a_trade(resting: Resting):
+        from ib_async import Contract, Order, OrderStatus, Trade
+        return Trade(Contract(conId=resting.con_id, symbol=resting.symbol, secType='STK'),
+                     Order(orderId=resting.order_id, clientId=7, action=resting.action, orderType=resting.order_type,
+                           totalQuantity=resting.quantity, orderRef=resting.order_ref),
+                     OrderStatus(orderId=resting.order_id, clientId=7, status=resting.status))
+
+    def _trades(self) -> dict:
+        return {order.order_id: [self._as_a_trade(order)] for order in self.working}
 
     def _place(self, **order):
         con_id = int(order['contract'].conId)
@@ -1128,7 +1178,16 @@ class AccountRpc(RecordingRpc):
             self.refusals[con_id] = (f'DEFERRED: {order["action"]} {order["quantity"]:g} of conId {con_id} not '
                                      f'placed: all held are reserved by working reductions owned elsewhere')
             return SuccessFail.fail(error=self.refusals[con_id])
-        return SuccessFail.success(obj=None)
+        # Placed: the caller's own working exits of the instrument made room for it.
+        self.working[:] = [resting for resting in self.working
+                           if not (resting.con_id == con_id and resting.own_exit)]
+        if not self.closes_rest:
+            return SuccessFail.success(obj=None)
+        placed = Resting(9001 + len(self.resting_closes), con_id, order['contract'].symbol, order['action'],
+                         order_type='MKT', quantity=float(order['quantity']), status='PreSubmitted', own_exit=False)
+        self.resting_closes.append(placed.order_id)
+        self.working.append(placed)
+        return SuccessFail.success(obj=self._as_a_trade(placed))
 
     @property
     def orders(self) -> list:
@@ -1847,10 +1906,19 @@ class WorkingOrders:
         return SimpleNamespace(order=SimpleNamespace(orderId=order_id))
 
     def cancel_all(self) -> SuccessFail:
+        from ib_async import Contract, Order, OrderStatus, Trade
+        from trader.trading.book import BookSubject
         from trader.trading.trading_runtime import Trader
         self.asked += 1
-        service = SimpleNamespace(book=SimpleNamespace(get_orders=lambda: dict.fromkeys(list(self.working))),
-                                  cancel_order=self._cancel)
+        # The service's book as the order events fill it: each working order is
+        # one this trader (API client 7) placed. cancel-all reads the book by
+        # who placed an order, so the stand-in is the real book.
+        book = BookSubject()
+        for order_id in self.working:
+            book.add_update_trade(Trade(Contract(), Order(orderId=order_id, clientId=7),
+                                        OrderStatus(orderId=order_id, clientId=7, status='Submitted')))
+        service = SimpleNamespace(book=book, cancel_order=self._cancel, trading_runtime_ib_client_id=7,
+                                  _TERMINAL_STATUSES=Trader._TERMINAL_STATUSES, ended_elsewhere=lambda trade: False)
         return Trader.cancel_all(service)
 
 

@@ -1,4 +1,5 @@
 import asyncio
+import concurrent.futures
 import json
 import os
 import re
@@ -6,7 +7,7 @@ import subprocess
 import sys
 import time
 from pathlib import Path
-from typing import Any, Dict, List, Optional, Sequence, Tuple, Union
+from typing import Any, Callable, Dict, List, Optional, Sequence, Tuple, Union
 
 
 def _three_directories_up(helper_file: str) -> Path:
@@ -503,6 +504,28 @@ async def _run_cli_json_str(*args: str, timeout: int = 30) -> str:
 async def _run_sdk_script(script: str, timeout: int = 30) -> str:
     async with _CLI_SLOTS:
         return await asyncio.to_thread(_run_sdk_script_sync, script, timeout=timeout)
+
+
+async def _in_a_thread_of_its_own(work: Callable[[], Any]) -> Any:
+    """Run ``work`` off the event loop in a thread started for it, now.
+
+    For the liquidation helper, which is an exit. Until 2026-12-15 it ran its
+    command inside the coroutine: the agent's whole loop stood still for up to
+    120 s (BUG-352), and the command was started the moment the helper was
+    called, whatever else the agent had in flight. The hand-off every other
+    helper uses frees the loop, but behind it the command would wait for one
+    of the _CLI_SLOTS (sixteen backtests of a batch hold them for minutes) and
+    then for a free thread of the loop's pool: an exit that waits where it did
+    not. So this takes neither: one thread, for this one command.
+
+    A caller that stops waiting (asyncio.wait_for, a cancelled task) does not
+    end the command: it runs to its end in its thread, and the interpreter
+    waits for that thread before it exits."""
+    pool = concurrent.futures.ThreadPoolExecutor(max_workers=1, thread_name_prefix="mmr-liquidation")
+    try:
+        return await asyncio.get_running_loop().run_in_executor(pool, work)
+    finally:
+        pool.shutdown(wait=False)
 
 
 # ---------------------------------------------------------------------------
@@ -1684,10 +1707,10 @@ class MMRHelpers:
         Example:
         result = await MMRHelpers.universe_delete("old_universe")
         """
-        # Pipe "y" to auto-confirm the deletion prompt
-        cmd = _py_prefix() + ["python", "-m", "trader.mmr_cli", "universe", "delete", name]
-        try:
-            result = subprocess.run(
+        def the_deletion() -> subprocess.CompletedProcess:
+            # Pipe "y" to auto-confirm the deletion prompt
+            cmd = _py_prefix() + ["python", "-m", "trader.mmr_cli", "universe", "delete", name]
+            return subprocess.run(
                 cmd,
                 input="y\n",
                 capture_output=True,
@@ -1696,6 +1719,13 @@ class MMRHelpers:
                 timeout=15,
                 env=_child_env(),
             )
+
+        try:
+            # Off the event loop, by the hand-off every other helper uses. Until
+            # 2026-12-15 the command was run here, inside the coroutine, and the
+            # agent's whole loop stood still for up to 15 s (BUG-352).
+            async with _CLI_SLOTS:
+                result = await asyncio.to_thread(the_deletion)
         except subprocess.TimeoutExpired:
             # The deletion may have happened: the verdict every other helper gives
             # (BUG-75), where this one let the exception out.
@@ -3328,14 +3358,19 @@ class MMRHelpers:
         Example:
         result = await MMRHelpers.close_all_positions()
         """
-        # Pipe "y" to auto-confirm
-        cmd = _py_prefix() + ["python", "-m", "trader.mmr_cli", "close-all-positions"]
-        try:
-            result = subprocess.run(
+        def the_liquidation() -> subprocess.CompletedProcess:
+            # Pipe "y" to auto-confirm
+            cmd = _py_prefix() + ["python", "-m", "trader.mmr_cli", "close-all-positions"]
+            return subprocess.run(
                 cmd, input="y\n", capture_output=True, text=True,
                 cwd=_STARTED_IN, timeout=_LIQUIDATION_BUDGET_S,
                 env=_child_env(),
             )
+
+        try:
+            # Off the event loop (BUG-352), and started at once: see
+            # _in_a_thread_of_its_own.
+            result = await _in_a_thread_of_its_own(the_liquidation)
         except subprocess.TimeoutExpired:
             # Orders may have been cancelled and closes sent: the verdict every other
             # order helper gives (BUG-75), where this one let the exception out. The

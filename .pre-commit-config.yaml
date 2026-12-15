@@ -77,7 +77,14 @@ repos:
         # NEW module there triggers the gate and the wiring test that demands it
         # be assigned a scope. Over-triggering is free — the gate decides what
         # it actually checks; under-triggering is how coverage rots.
-        files: ^(trader/(trading|data|simulation|strategy)/.*\.py|trader/sdk\.py|scripts/ty_gate\.py|scripts/ty_baseline.*\.json)$
+        # It rotted again (BUG-450): the list above was kept by hand beside the
+        # gate's scopes, and seventeen files the gate checks were outside it —
+        # trader/rebalance/ (11) and trader/lowfreq_live/ (4), both held at
+        # zero, and trader/config.py and trader/container.py. The trigger is now
+        # EVERY Python file under trader/: nothing is left to keep in step, and
+        # a changed signature in an unchecked module can add a diagnostic in a
+        # checked one. tests/test_verification_wiring.py holds it to the scopes.
+        files: ^(trader/.*\.py|scripts/ty_gate\.py|scripts/ty_baseline.*\.json)$
 
       # CrossHair symbolic-execution over the deal-contracted pure kernel.
       # MANUAL stage only: CrossHair spends tens of seconds per function via z3,
@@ -85,13 +92,22 @@ repos:
       # first-class, discoverable gate — run it after touching a contracted
       # function (order_math / position_sizing pure helpers / proposal
       # transitions), and in any nightly/CI job:
-      #     uv run pre-commit run crosshair-check --hook-stage manual
+      #     uv run pre-commit run crosshair-check --hook-stage manual --all-files
       # or directly:  uv run python scripts/crosshair_check.py
+      # `always_run` is what makes that command RUN (BUG-451): a hook that is
+      # handed no file names and matches no staged file is reported
+      # "(no files to check)Skipped" and the run ends with success, so on a
+      # clean tree the documented command passed without calling CrossHair.
+      # The stage is still manual only, so it never runs at a commit.
+      # `--all-files` is what makes it check the WORKING TREE: without it (or
+      # --files) the tool first sets every unstaged change aside for the length
+      # of the run, and the check is of the last staged state.
       - id: crosshair-check
         name: crosshair symbolic check (deal contracts on the pure kernel)
         entry: uv run python scripts/crosshair_check.py
         language: system
         pass_filenames: false
+        always_run: true
         stages: [manual]
 
       # The execution model, tier 2: every sequence of the order-placement path

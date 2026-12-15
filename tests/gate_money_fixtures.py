@@ -56,6 +56,7 @@ from unittest.mock import AsyncMock
 
 from ib_async import Option, Order, OrderStatus, Position, Stock, Trade
 
+from quote_support import live_now
 from review.test_review_order_contract import _coordinated_trader, _stock, _trader
 from trader.data.event_store import EventType
 from trader.messaging.trader_service_api import TraderServiceApi
@@ -163,7 +164,7 @@ def money_trader(tmp_path=None, *, positions=None, net_liquidation=100_000.0, ba
     broker.accountValues = lambda: rows
     # The login manages two accounts and the pinned one is not the first.
     broker.managedAccounts = lambda: [OTHER_ACCOUNT, trader.ib_account]
-    trader.book.get_open_order_count = lambda: 0
+    trader.book.get_open_order_count = lambda *_: 0
     # The account PnL feed is I/O; "read, and flat on the day" is its value here.
     trader._read_account_daily_pnl = lambda: (0.0, True)
     trader.gather_risk_inputs = Trader.gather_risk_inputs.__get__(trader)
@@ -182,7 +183,7 @@ def money_trader(tmp_path=None, *, positions=None, net_liquidation=100_000.0, ba
     async def snapshot(contract, *args, **kwargs):
         if contract.conId not in book:
             raise RuntimeError(f'no market data for conId {contract.conId}')
-        return book[contract.conId]
+        return live_now(book[contract.conId])        # received at this read, live (tests/quote_support.py)
 
     trader.client.get_snapshot = AsyncMock(side_effect=snapshot)
     broker.tickers = lambda: list(book.values())

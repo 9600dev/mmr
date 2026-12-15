@@ -21,10 +21,13 @@ The functions are called through ``trader.strategy.callback_worker``, the path
 the supervisor thread and the child take, and the second half of the file sends
 real signals through real spawned workers. No broker, no network.
 
-``xfail(strict)`` regressions: BUG-08 (a ``max_hold_bars`` that is not a whole
-number of bars crosses the pipe; the BUY fills and the holding can then never be
-recorded) and BUG-40 (a timezone-aware ``close_by_time`` crosses it and every
-later time-exit check raises).
+Two ``xfail(strict)`` statements stay, by decision (decision 8 of 2026-12-13:
+"no order refused"). A ``max_hold_bars`` that is not a whole number of bars
+(BUG-08) and a timezone-aware ``close_by_time`` (BUG-40) DO cross the pipe, and
+the entry is placed. What was repaired is the record (unit D71): the fill is
+applied and the holding is recorded without a rule that cannot be kept, with an
+ERROR (tests/test_exit_rule_kept_or_none.py). The two tests still say what a
+refusal at the pipe would be, and still fail: refusing there refuses the order.
 """
 import ast
 import asyncio
@@ -545,8 +548,9 @@ class TestThroughARealWorker:
         assert (again.get_nowait().message, again.empty()) == (words, True)
 
     @pytest.mark.xfail(strict=True, reason=(
-        'BUG-08: max_hold_bars is validated nowhere; a tuple (a trailing comma) crosses the pipe as a list, '
-        'the BUY is approved and filled, and apply_fill then raises on every management pass'))
+        'decided 2026-12-13 (decision 8): such a rule IS delivered and the entry is placed; the holding is '
+        'recorded without a rule that cannot be kept (D71). Not refused at the pipe: no order is refused for '
+        'what a Signal carries'))
     @pytest.mark.parametrize('value', ["(20,)", "'20'"])
     def test_a_holding_period_that_is_not_a_positive_whole_number_of_bars_is_not_delivered(self, spawn, value):
         worker = spawn(f"Signal(self.name, Action.BUY, 0.6, 0.4, quantity=10, max_hold_bars={value})")
@@ -558,8 +562,9 @@ class TestThroughARealWorker:
             and delivered.max_hold_bars > 0, f'the parent was handed max_hold_bars={delivered.max_hold_bars!r}'
 
     @pytest.mark.xfail(strict=True, reason=(
-        'BUG-40: a timezone-aware close_by_time crosses the pipe; the position opens and every later '
-        'check_time_exit raises TypeError comparing offset-naive and offset-aware times'))
+        'decided 2026-12-13 (decision 8): such a rule IS delivered and the entry is placed; the holding is '
+        'recorded without the rule (D71). Not refused at the pipe: no order is refused for what a Signal '
+        'carries'))
     def test_a_close_by_time_that_carries_a_timezone_is_not_delivered(self, spawn):
         worker = spawn("Signal(self.name, Action.BUY, 0.6, 0.4, quantity=10, "
                        "close_by_time=dt.time(15, 45, tzinfo=dt.timezone.utc))")

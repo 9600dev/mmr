@@ -266,6 +266,18 @@ _ORACLE_EXCLUSIONS = {
     # two files of that function in the oracle leave alive. Move it in when
     # trading_runtime.py enters only_mutate.
     'tests/invariants/test_concentration_counts_every_order.py',
+    # D73 (decision 8, 2026-12-13): what a fill records when its exit rule
+    # cannot be kept. Its subject - AutoExecState.apply_fill / _bigint_or_none
+    # and kept_close_by_time - IS in only_mutate (auto_executor.py); it is kept
+    # out of the oracle for its cost, not its reach: 600-odd examples on a
+    # DuckDB file and 100-odd DuckDB-backed executors, about 90 s, which every
+    # mutant of auto_executor.py that it covers would pay. Its wrong
+    # implementations were applied by hand (the rule bound inside the
+    # transaction, both fields dropped when one cannot be kept, the entry
+    # refused for its rule: each fails it). Neither it nor
+    # tests/test_exit_rule_kept_or_none.py (D71) is in the selection: move both
+    # in when the oracle for auto_executor.py is next measured.
+    'tests/invariants/test_exit_rule_record.py',
 }
 
 
@@ -315,6 +327,18 @@ _CROSSHAIR_EXCLUSIONS = {
     # Moving it to a module the checker can import (as WP-11 did for the
     # executor's other pure decisions) makes it a target and ends this entry.
     'trader.strategy.auto_executor.kept_close_by_time',
+    # D16 (BUG-45, decision 50). The body of events_for_proposal over lists:
+    # its rows are journal events of any shape (TradingEvent from the store,
+    # stand-ins in tests), annotated List[Any], and through such a parameter
+    # CrossHair explores nothing and confirms everything. The decision it
+    # makes for each order id is submission_span - precisely annotated, a
+    # TARGET, and a wrong body of it is reported with a counterexample. This
+    # function's own contract (a subsequence of the events given, nothing
+    # below the lower bound, one submission per order id, everything where a
+    # number was never re-used) is evaluated at run time on every call:
+    # tests/test_proposal_event_span.py runs it over generated journals and
+    # shows it refusing two wrong selections.
+    'trader.trading.proposal_outcome._selected_events',
 }
 
 
@@ -489,3 +513,265 @@ class TestPaperSleeveOrderPathIsMutationTested:
     def test_their_tests_are_in_the_oracle(self):
         missing = self.ORACLE - _mutation_oracle()
         assert not missing, f'paper-sleeve test files outside the mutmut oracle: {sorted(missing)}'
+
+
+# --- the commit hooks run for what they guard (C93: BUG-450, BUG-451) -------
+#
+# .pre-commit-config.yaml is the repository's only enforcement point (there is
+# no CI), and a hook that is not TRIGGERED is a gate that passes because it did
+# not run. Nothing above reads that file: the tests of the type gate compare its
+# scopes with the tree, never with the hook that decides when the gate runs.
+
+_PRE_COMMIT_CONFIG = REPO / '.pre-commit-config.yaml'
+
+
+def _pre_commit_hooks() -> dict[str, dict]:
+    """Every hook of .pre-commit-config.yaml by id, as written."""
+    import yaml
+    config = yaml.safe_load(_PRE_COMMIT_CONFIG.read_text())
+    hooks = {hook['id']: hook
+             for repo in config['repos'] for hook in repo['hooks']}
+    assert hooks, 'no hook found in .pre-commit-config.yaml'
+    return hooks
+
+
+def _hook_is_triggered_by(hook: dict, rel_path: str) -> bool:
+    """pre-commit's own rule for `files` / `exclude`: a SEARCH of each pattern
+    in the path relative to the repository (pre_commit.commands.run.Classifier:
+    `include_re.search(name) and not exclude_re.search(name)`; the defaults are
+    '' - everything - and '^$' - nothing)."""
+    return (re.search(hook.get('files', ''), rel_path) is not None
+            and re.search(hook.get('exclude', '^$'), rel_path) is None)
+
+
+def _ty_gate_module():
+    import importlib.util
+    spec = importlib.util.spec_from_file_location(
+        'ty_gate_for_hook_wiring', REPO / 'scripts' / 'ty_gate.py')
+    assert spec and spec.loader
+    mod = importlib.util.module_from_spec(spec)
+    spec.loader.exec_module(mod)
+    return mod
+
+
+def _paths_the_type_gate_checks() -> dict[str, list[str]]:
+    """Per scope of the gate: each file it names, every Python file under each
+    directory it names, and - a file that does not exist yet is the one the
+    trigger is for - a new module directly in, and one level below, each
+    directory."""
+    out: dict[str, list[str]] = {}
+    for name, scope in _ty_gate_module().SCOPES.items():
+        paths: list[str] = []
+        for entry in scope['dirs']:
+            if entry.endswith('.py'):
+                assert (REPO / entry).is_file(), f'{entry}: a ty scope names a file that is not there'
+                paths.append(entry)
+                continue
+            root = REPO / entry
+            assert root.is_dir(), f'{entry}: a ty scope names a directory that is not there'
+            found = sorted(str(p.relative_to(REPO)) for p in root.rglob('*.py'))
+            assert found, f'{entry}: a ty scope names a directory with no Python file'
+            paths += found
+            paths += [entry.rstrip('/') + '/a_module_added_tomorrow.py',
+                      entry.rstrip('/') + '/a_package_added_tomorrow/module.py']
+        out[name] = paths
+    return out
+
+
+class TestTypeGateHookRunsForEveryPathTheGateChecks:
+    """BUG-450. The type gate checks two scopes; the commit hook that runs it
+    had a hand-written trigger of its own (trading, data, simulation, strategy,
+    sdk.py), and seventeen files the gate holds to its rules were outside it:
+    the rebalancer (11) and the paper-sleeve code (4), both held at ZERO
+    diagnostics, and trader/config.py and trader/container.py, which decide
+    which account and mode a process acts on. A commit touching only those
+    skipped the hook and a new type error was committed unchecked."""
+
+    def test_every_path_in_a_scope_of_the_gate_triggers_the_hook(self):
+        hook = _pre_commit_hooks()['ty-gate']
+        missed = {
+            scope: [p for p in paths if not _hook_is_triggered_by(hook, p)]
+            for scope, paths in _paths_the_type_gate_checks().items()
+        }
+        missed = {scope: paths for scope, paths in missed.items() if paths}
+        assert not missed, (
+            'the type gate checks these paths and a commit that touches only '
+            'them does not run it - widen `files` of the ty-gate hook in '
+            f'.pre-commit-config.yaml: {missed}')
+
+    def test_the_gate_itself_and_its_baselines_trigger_the_hook(self):
+        """An edit to the gate's script or to a baseline is the edit most able
+        to loosen the gate; it is re-validated by the gate it changes."""
+        hook = _pre_commit_hooks()['ty-gate']
+        gate = _ty_gate_module()
+        own = ['scripts/ty_gate.py'] + sorted(
+            str(pathlib.Path(scope['baseline']).relative_to(gate.REPO))
+            for scope in gate.SCOPES.values())
+        missed = [p for p in own if not _hook_is_triggered_by(hook, p)]
+        assert not missed, f'the ty-gate hook is not triggered by {missed}'
+
+    def test_the_hook_still_runs_the_gate_at_commit(self):
+        """What the trigger is for is as it was: the entry, the stage, and that
+        the gate is handed no file names (it decides what it checks)."""
+        hook = _pre_commit_hooks()['ty-gate']
+        assert hook['entry'] == 'uv run python scripts/ty_gate.py'
+        assert hook['stages'] == ['pre-commit']
+        assert hook['pass_filenames'] is False
+        assert 'exclude' not in hook
+        assert 'always_run' not in hook
+
+
+import pytest  # noqa: E402  (appended block; the file's import list is left alone)
+
+# `pre-commit run [hook-id] [options]` as a document gives it. A token ends at
+# the first character a command line would not hold (a backtick, a quote, a
+# bracket), so the sentence around the command is not read as part of it.
+_PRE_COMMIT_RUN = re.compile(r'pre-commit run((?:[ \t]+[A-Za-z0-9_./=-]+)*)')
+_OPTIONS_WITH_A_VALUE = {'--hook-stage', '-c', '--config', '-s', '--source',
+                         '-o', '--origin', '--from-ref', '--to-ref'}
+
+# The four places that state the command for the symbolic check. Two are
+# documents, which no fix unit edits: their line is handed to the closing step
+# and pinned below as a strict expected failure until it is made.
+_PLACES_THAT_GIVE_THE_CROSSHAIR_COMMAND = {
+    '.pre-commit-config.yaml',
+    'scripts/crosshair_check.py',
+    'CLAUDE.md',
+    'skills/mmr-verification/SKILL.md',
+}
+_DOCUMENT_LINES_HANDED_TO_THE_CLOSING_STEP = ('CLAUDE.md', 'skills/mmr-verification/SKILL.md')
+
+
+def _files_that_may_give_a_pre_commit_command() -> list[pathlib.Path]:
+    found = [_PRE_COMMIT_CONFIG, *REPO.glob('*.md')]
+    for root, pattern in (('docs', '*.md'), ('skills', '*.md'),
+                          ('tests/invariants', '*.md'),
+                          ('scripts', '*.py'), ('scripts', '*.sh')):
+        found += (REPO / root).rglob(pattern)
+    return sorted(set(found))
+
+
+def _documented_pre_commit_commands() -> list[dict]:
+    """Every `pre-commit run ...` the repository's documents, scripts and the
+    hook configuration's own comments give: where, the hook it names (None =
+    every hook of the stage), the stage it runs and whether it carries
+    --all-files."""
+    commands: list[dict] = []
+    for path in _files_that_may_give_a_pre_commit_command():
+        for number, line in enumerate(path.read_text().splitlines(), 1):
+            for match in _PRE_COMMIT_RUN.finditer(line):
+                tokens = [t.rstrip('.,;:') for t in match.group(1).split()]
+                hook_id, stage, takes_value = None, 'pre-commit', None
+                for token in tokens:
+                    if takes_value is not None:
+                        if takes_value == '--hook-stage':
+                            stage = token
+                        takes_value = None
+                    elif token in _OPTIONS_WITH_A_VALUE:
+                        takes_value = token
+                    elif token == '--files':
+                        break                       # the rest are file names
+                    elif not token.startswith('-') and hook_id is None:
+                        hook_id = token
+                commands.append({
+                    'where': f'{path.relative_to(REPO)}:{number}',
+                    'file': str(path.relative_to(REPO)),
+                    'hook': hook_id, 'stage': stage,
+                    'all_files': '--all-files' in tokens or '-a' in tokens,
+                })
+    return commands
+
+
+def _is_a_manual_hook_that_takes_no_file_names(hook: dict) -> bool:
+    return 'manual' in hook.get('stages', []) and hook.get('pass_filenames') is False
+
+
+def _documented_runs_of_a_manual_hook() -> list[dict]:
+    hooks = _pre_commit_hooks()
+    return [c for c in _documented_pre_commit_commands()
+            if c['hook'] in hooks
+            and _is_a_manual_hook_that_takes_no_file_names(hooks[c['hook']])]
+
+
+class TestTheDocumentedCrossHairCommandRunsCrossHair:
+    """BUG-451. CLAUDE.md, the verification skill, the check's own script and
+    the hook's comment give `pre-commit run crosshair-check --hook-stage manual`
+    as the way to run the symbolic check of the contracted kernel. The hook
+    took no file names and had no `always_run`, so with nothing staged
+    pre-commit (4.7.0, commands/run.py) printed `(no files to check)Skipped`
+    and ended with 0: the gate passed because it did not run. With something
+    staged it ran, but a run given neither --all-files nor --files first sets
+    every unstaged change aside - the check was not of the files being
+    edited."""
+
+    def test_every_manual_hook_that_takes_no_file_names_always_runs(self):
+        """A hook that is handed no file names and has no `files` to match is
+        skipped when nothing is staged, unless it says `always_run`. For a hook
+        somebody runs by hand, "nothing staged" is the ordinary case."""
+        manual = {hook_id: hook for hook_id, hook in _pre_commit_hooks().items()
+                  if _is_a_manual_hook_that_takes_no_file_names(hook)}
+        assert 'crosshair-check' in manual, 'the crosshair hook is no longer a manual hook: re-read this test'
+        skipped = sorted(h for h, hook in manual.items() if hook.get('always_run') is not True)
+        assert not skipped, (
+            'these manual-stage hooks take no file names and lack `always_run: '
+            'true`: run by hand on a clean tree they are skipped and pre-commit '
+            f'reports success: {skipped}')
+
+    def test_crosshair_stays_a_manual_gate(self):
+        """The gate itself is as it was: the same command, and the manual stage
+        only - `always_run` must not put tens of seconds per function on every
+        commit."""
+        hook = _pre_commit_hooks()['crosshair-check']
+        assert hook['entry'] == 'uv run python scripts/crosshair_check.py'
+        assert hook['stages'] == ['manual']
+        assert hook['pass_filenames'] is False
+        assert 'files' not in hook
+
+    def test_every_documented_pre_commit_command_names_a_hook_of_its_stage(self):
+        """A document that names a hook that does not exist, or runs one in a
+        stage it does not have, gives a command that checks nothing."""
+        hooks = _pre_commit_hooks()
+        commands = _documented_pre_commit_commands()
+        places = {c['file'] for c in commands}
+        assert _PLACES_THAT_GIVE_THE_CROSSHAIR_COMMAND <= places, (
+            'the search for documented pre-commit commands no longer finds the '
+            f'places known to give one: {sorted(_PLACES_THAT_GIVE_THE_CROSSHAIR_COMMAND - places)}')
+        wrong = []
+        for command in commands:
+            if command['hook'] is None:
+                continue
+            hook = hooks.get(command['hook'])
+            if hook is None:
+                wrong.append(f"{command['where']}: no hook `{command['hook']}`")
+            elif command['stage'] not in hook.get('stages', [command['stage']]):
+                wrong.append(f"{command['where']}: hook `{command['hook']}` has stages "
+                             f"{hook['stages']}, the command runs stage `{command['stage']}`")
+        assert not wrong, f'documented pre-commit commands that run nothing: {wrong}'
+
+    def test_a_documented_run_of_a_manual_hook_checks_the_working_tree(self):
+        """Without --all-files (or --files) pre-commit sets the unstaged changes
+        aside for the length of the run: the symbolic check would be of the
+        last staged state, not of the function just edited."""
+        runs = [c for c in _documented_runs_of_a_manual_hook()
+                if c['file'] not in _DOCUMENT_LINES_HANDED_TO_THE_CLOSING_STEP]
+        assert {c['file'] for c in runs} >= (
+            _PLACES_THAT_GIVE_THE_CROSSHAIR_COMMAND
+            - set(_DOCUMENT_LINES_HANDED_TO_THE_CLOSING_STEP))
+        without = [c['where'] for c in runs if not c['all_files']]
+        assert not without, (
+            'these give the command for a manual hook without --all-files: '
+            f'{without}')
+
+    @pytest.mark.parametrize('document', [
+        pytest.param(name, marks=pytest.mark.xfail(strict=True, reason=(
+            'BUG-451 (C93): the document still gives the command without '
+            '--all-files. No fix unit edits a document; the line is handed to '
+            'the closing step. Remove this marker in the commit that edits it.')))
+        for name in _DOCUMENT_LINES_HANDED_TO_THE_CLOSING_STEP])
+    def test_the_documents_give_the_command_with_all_files(self, document):
+        runs = [c for c in _documented_runs_of_a_manual_hook() if c['file'] == document]
+        assert runs, f'{document} no longer gives the command: re-read this test'
+        without = [c['where'] for c in runs if not c['all_files']]
+        assert not without, (
+            'these give the command for a manual hook without --all-files: '
+            f'{without}')

@@ -75,18 +75,23 @@ it - frozen copies, their tables written out:
   has a verdict; a rejected one was cancelled first. With IB's status ahead
   of the execution receipt the order is accepted and what is held then is
   closed. With the receipt ahead of any status the fill is logged under the
-  marker and reads as a rejection: the remainder is cancelled and the old
-  stop put back at its old size - 100 shares of stop over the 70 that are
-  left, or over a flat position. That is the notice class's standing race
-  (2109 goes the same way under both rules); the five used to be in another
-  one, a fill crossing the cancel of the false rejection, with the same end.
+  marker - and is acceptance all the same (the owner's answer of 2026-12-15,
+  "A fill is acceptance"): nothing is cancelled and nothing put back. Until
+  then it read as a rejection: the remainder was cancelled and the old stop
+  put back at its old size - 100 shares of stop over the 70 that were left,
+  or over a flat position. 2109 goes the same way under both rules; the five
+  used to be in another race, a fill crossing the cancel of the false
+  rejection, which ended in that oversized stop.
 * A CANCEL THAT ARRIVES DURING THE WAIT. `cancel-all` takes no lock. One that
   arrives while a noticed replacement waits for IB's word ends the
-  replacement, the ended order reads as a rejection, and the stop it had
-  displaced is put back AFTER the cancel-all: one stop is working where
-  nothing was (before, the restore had happened at the notice and the
-  cancel-all took the restored stop with it). As behind a replacement IB
-  says nothing about, before and after. All of it when the broker confirms
+  replacement. That is the operator's own cancel and no rejection (the
+  owner's answer of 2026-12-15): `protect` answers that the new order was
+  cancelled by a cancel request, names the exit it had displaced, and puts
+  nothing back - nothing is working, as nothing was before (then, the
+  restore had happened at the notice and the cancel-all took the restored
+  stop with it). Until that answer the ended order read as a rejection and
+  the old stop was put back AFTER the cancel-all. As behind a replacement IB
+  says nothing about. All of it when the broker confirms
   the cancel INSIDE the wait: confirmed after it, `protect` has answered
   success showing PendingCancel, nothing is put back, and no stop is working
   where the old one had been put back before. A socket that drops in the wait
@@ -1232,6 +1237,18 @@ def _without_cancels(events):
     return [event for event in events if event != 'cancel']
 
 
+def _cancelled_by_request(protected, displaced='[100]'):
+    """`protect`'s reply about a new order that a cancel request ended inside
+    its wait: a failure that says so, calls nothing rejected and names the
+    exits the order had displaced, which are not put back."""
+    assert not protected.is_success()
+    assert ('protective TRAIL SELL 100 AUDIT (order 101) is NOT working: it was cancelled by a cancel request '
+            '(Cancelled). ') in protected.error
+    assert (f'Working exit order(s) {displaced} were CANCELLED to make room for this placement and were NOT '
+            're-placed: check `mmr orders` and re-protect AUDIT if it is still held.') in protected.error
+    assert 'REJECTED' not in protected.error and 're-placed as' not in protected.error
+
+
 class TestACancelThatArrivesDuringTheWait:
     """`cancel` and `cancel-all` take no lock: they act at once, also while a
     protective placement is waiting for IB's verdict. One second after the
@@ -1242,29 +1259,35 @@ class TestACancelThatArrivesDuringTheWait:
     (cancelling the live replacement) and `protect` had answered. A cancel-all
     a second later took the restored stop with it: nothing was left working.
 
-    Now the cancel-all arrives INSIDE the wait. It ends the replacement, the
-    ended order reads as a rejection ("IB REJECTED protective TRAIL ...
-    Cancelled ...") and the stop the replacement had displaced is put back
-    AFTER the cancel-all: one stop is working. It is what a cancel-all did
-    before, and does now, behind a replacement that drew 2109 or about which
-    IB said nothing. Measured in real time with the production wait, tree
-    against tree, the cancel-all one second after the replacement's frame:
-    nothing working -> the old STP 100 working, put back at 1.05-1.07 s.
+    Now the cancel-all arrives INSIDE the wait and ends the replacement. Until
+    2026-12-15 the ended order read as a rejection ("IB REJECTED protective
+    TRAIL ... Cancelled ...") and the stop the replacement had displaced was
+    put back AFTER the cancel-all: one stop was working (measured in real
+    time, tree against tree: nothing working -> the old STP 100 working, put
+    back at 1.05-1.07 s). The owner's answer of that day: "your own cancel
+    inside the wait is not read as a rejection". `protect` now answers a
+    failure that says the new order was cancelled by a cancel request and
+    names the exit it had displaced; nothing is put back, and nothing is
+    working - what the cancel-all asked for. The same behind a replacement
+    that drew 2109 or about which IB said nothing.
 
     In every test of this class the broker confirms a cancel at once - INSIDE
-    the wait. The ended order is what brings the old stop back, so that is a
-    condition: a cancel the broker confirms when the wait is over brings
-    nothing back (``TestACancelTheBrokerConfirmsAfterTheWait``).
+    the wait. Confirmed when the wait is over, `protect` has answered success
+    before (``TestACancelTheBrokerConfirmsAfterTheWait``).
 
     The last two tests are the other thing that can reach a waiting order
     without the lock: the socket to the gateway drops."""
 
     @pytest.mark.parametrize('code', [str(code) for code in FIVE])
     @pytest.mark.asyncio
-    async def test_a_cancel_all_one_second_after_the_notice_is_followed_by_the_put_back(self, tmp_path, code):
+    async def test_a_cancel_all_one_second_after_the_notice_ends_the_replacement_and_nothing_is_put_back(
+            self, tmp_path, code):
+        # Revised 2026-12-15 (the owner: "your own cancel inside the wait is not read as a rejection"). The
+        # second half held: 'the operator acts', 'sent STP SELL 100', 'protect answered ok=False', with "IB
+        # REJECTED ... Cancelled ... re-placed as [102]" and STP 100 working after the operator's cancel-all.
         before, after = await _reprotect_under_both(tmp_path, _says(code), TAKEN, operator=_cancel_all)
 
-        # Before: restored at the notice, answered, and then everything cancelled.
+        # Before decision 48: restored at the notice, answered, and then everything cancelled.
         assert _without_cancels(before.events) == ['sent STP SELL 100', 'protect answered ok=False',
                                                    'the operator acts']
         assert f'ValidationError: Warning {code}, reqId 101' in before.protected.error
@@ -1272,32 +1295,27 @@ class TestACancelThatArrivesDuringTheWait:
         assert before.acted[0].is_success() and 102 in before.acted[0].obj         # the restored stop went with it
         assert before.working == []
 
-        # Now: the cancel-all finds the replacement waiting; the old stop comes back after it.
-        assert _without_cancels(after.events) == ['the operator acts', 'sent STP SELL 100',
-                                                  'protect answered ok=False']
+        # Now: the cancel-all finds the replacement waiting and ends it. Nothing is put back.
+        assert _without_cancels(after.events) == ['the operator acts', 'protect answered ok=False']
         assert after.at('the operator acts') == 1.0
-        # (what follows "Cancelled" in the reason is not this test's: whether a rejection's reason may quote a
-        # notice is the owner's decision 56)
-        assert 'IB REJECTED protective TRAIL SELL 100 AUDIT (order 101): Cancelled' in after.protected.error
-        assert 'Previous protective order(s) re-placed as [102]' in after.protected.error
+        _cancelled_by_request(after.protected)
         assert after.acted[0].is_success() and 101 in after.acted[0].obj           # the waiting replacement ...
-        assert 102 not in after.acted[0].obj                                       # ... and no stop: none existed yet
-        assert after.working == [(102, 'STP', 100.0, 'Submitted')]
+        assert 102 not in after.acted[0].obj                                       # ... and no stop: none existed
+        assert after.working == []
 
     @pytest.mark.parametrize('replacement', [_says('2109'), NOT_A_WORD], ids=['2109', 'not a word'])
     @pytest.mark.asyncio
-    async def test_it_is_what_a_cancel_all_already_did_behind_a_silent_replacement(self, tmp_path, replacement):
+    async def test_it_is_what_a_cancel_all_does_behind_a_silent_replacement(self, tmp_path, replacement):
+        # (revised 2026-12-15 with the test above: the three used to end with the old stop put back)
         before, after = await _reprotect_under_both(tmp_path, replacement, TAKEN, operator=_cancel_all)
         with pytest.MonkeyPatch.context() as patch:              # ... and behind one of the five, as they are
             noticed = await _reprotect(tmp_path / 'noticed', _WaitClock(patch), _says('404'), TAKEN,
                                        operator=_cancel_all)
         assert before.events == after.events == noticed.events
-        assert _without_cancels(after.events) == ['the operator acts', 'sent STP SELL 100',
-                                                  'protect answered ok=False']
-        assert before.working == after.working == noticed.working == [(102, 'STP', 100.0, 'Submitted')]
-        for seen in (before, after):
-            assert 'IB REJECTED protective TRAIL SELL 100 AUDIT (order 101): Cancelled.' in seen.protected.error
-            assert 'Previous protective order(s) re-placed as [102]' in seen.protected.error
+        assert _without_cancels(after.events) == ['the operator acts', 'protect answered ok=False']
+        assert before.working == after.working == noticed.working == []
+        for seen in (before, after, noticed):
+            _cancelled_by_request(seen.protected)
 
     @pytest.mark.asyncio
     async def test_behind_a_warning_the_decision_left_alone_a_cancel_all_leaves_nothing_under_both(self, tmp_path):
@@ -1309,22 +1327,19 @@ class TestACancelThatArrivesDuringTheWait:
 
     @pytest.mark.parametrize('code', ['404', '481'])
     @pytest.mark.asyncio
-    async def test_a_cancel_of_the_replacement_leaves_the_old_stop_working_under_both(self, tmp_path, code):
-        # `cancel N` of the trailing stop. Before, the replacement was gone already and the old stop back
-        # when the cancel arrived; now the cancel is what ends the replacement, and the old stop is put back
-        # after it. The same single stop is working either way - because the broker confirms the cancel
-        # INSIDE the wait (here: at once). Confirmed after the wait has ended, the cancel leaves no stop at
-        # all where the old one was put back before: TestACancelTheBrokerConfirmsAfterTheWait. (Until the
-        # second review of the decision this comment, and the report it was written from, said "the same
-        # single stop is working either way" without that condition.)
+    async def test_a_cancel_of_the_replacement_is_a_cancel_and_the_old_stop_is_not_put_back(self, tmp_path, code):
+        # `cancel N` of the trailing stop. Before decision 48 the replacement was gone already and the old
+        # stop back when the cancel arrived. Now the cancel is what ends the replacement - and, since the
+        # owner's answer of 2026-12-15, that is the operator's cancel and no rejection: the old stop is not
+        # put back after it. (Until then this test held "the same single stop is working either way".)
         before, after = await _reprotect_under_both(tmp_path, _says(code), TAKEN, operator=_cancel_the_replacement)
         assert _without_cancels(before.events) == ['sent STP SELL 100', 'protect answered ok=False',
                                                    'the operator acts']
-        assert _without_cancels(after.events) == ['the operator acts', 'sent STP SELL 100',
-                                                  'protect answered ok=False']
-        assert before.working == after.working == [(102, 'STP', 100.0, 'Submitted')]
-        for seen in (before, after):
-            assert 'Previous protective order(s) re-placed as [102]' in seen.protected.error
+        assert before.working == [(102, 'STP', 100.0, 'Submitted')]
+        assert 'Previous protective order(s) re-placed as [102]' in before.protected.error
+        assert _without_cancels(after.events) == ['the operator acts', 'protect answered ok=False']
+        _cancelled_by_request(after.protected)
+        assert after.working == []
 
     @pytest.mark.parametrize('code', ['404', '481'])
     @pytest.mark.asyncio
@@ -1836,14 +1851,18 @@ TRADED_INSIDE_THE_WAIT = {
         ['100 of the new order trade', 'protect answered ok=True', 'the broker reports the stock position 0',
          'nothing is held: nothing to close'],
         'Filled', [], [], []),
+    # A fill is acceptance (the owner's answer of 2026-12-15): the receipt alone is enough. Until then these
+    # two rows read "cancel, sent STP SELL 100, protect answered ok=False" - the remainder of an order that
+    # had traded cancelled, and the old stop back at 100 over 70 held, or over a flat position. (The script
+    # sends no status after the receipt, so the order still shows the marker it carried.)
     (30, 'receipt first'): (
-        ['30 of the new order trade', 'cancel', 'sent STP SELL 100', 'protect answered ok=False',
-         'the broker reports the stock position 70', 'cancel', 'sent MKT SELL 70', 'the close answered ok=True'],
-        None, [(102, 'STP', 100.0, 'Submitted')], [(103, 'MKT', 70.0, 'Submitted')], [70.0]),
+        ['30 of the new order trade', 'protect answered ok=True', 'the broker reports the stock position 70',
+         'cancel', 'sent MKT SELL 70', 'the close answered ok=True'],
+        'ValidationError', [(101, 'TRAIL', 100.0, 'ValidationError')], [(102, 'MKT', 70.0, 'Submitted')], [70.0]),
     (100, 'receipt first'): (
-        ['100 of the new order trade', 'cancel', 'sent STP SELL 100', 'protect answered ok=False',
-         'the broker reports the stock position 0', 'nothing is held: nothing to close'],
-        None, [(102, 'STP', 100.0, 'Submitted')], [(102, 'STP', 100.0, 'Submitted')], []),
+        ['100 of the new order trade', 'protect answered ok=True', 'the broker reports the stock position 0',
+         'nothing is held: nothing to close'],
+        'ValidationError', [(101, 'LMT', 100.0, 'ValidationError')], [(101, 'LMT', 100.0, 'ValidationError')], []),
 }
 
 
@@ -1865,29 +1884,25 @@ class TestAReplacementThatTradesInsideTheWait:
     trade: 100 shares of stop over 100 held, and the close sold 100.
 
     (ii) The receipt BEFORE any status. ib_async logs "Fill 30@10" under the
-    marker the order still carries, with error code 0, and a marker entry
-    that is no notice is a hard one (``order_acceptance._hard_validation_
-    entry``; the plan's brief for this decision: "Unchanged and not this
-    unit's: an order whose log shows a fill under the marker and no working
-    status still reads REJECTED"). So `protect` answers "IB REJECTED
-    protective ...: ValidationError: Fill 30@10 ... re-placed as [102]", the
-    restore cancels the remainder of an order that TRADED and puts the old
-    stop back at its old size: STP SELL 100 over 70 held - and, when the
-    replacement filled completely, STP SELL 100 working over a FLAT position
-    with nothing to close. Before the decision the five did not come to this
-    by that road: they were rejected at the notice, before the order could
-    trade.
+    marker the order still carries, with error code 0. A fill is acceptance
+    (the owner's answer of 2026-12-15): `protect` answers success at the
+    receipt, nothing of the order is cancelled and the old stop is not put
+    back; the close of what is then held sells 70 after 30 traded, and
+    nothing after a complete fill. Until that answer a marker entry that is
+    no notice was a hard one whatever it said, so `protect` answered "IB
+    REJECTED protective ...: ValidationError: Fill 30@10 ... re-placed as
+    [102]", the restore cancelled the remainder of an order that had TRADED
+    and put the old stop back at its old size: STP SELL 100 over 70 held -
+    and, after a complete fill, over a FLAT position with nothing to close.
 
-    Both are, frame for frame, what happens behind 2109 before the decision
-    and after it: the decision moves the five into that class. And the tree
-    before the decision had its own way to the same end for the five - a fill
+    Both are, frame for frame, what happens behind 2109: the decision moved
+    the five into that class, and the answer of 2026-12-15 took the receipt-
+    first race out of the class as a whole. The tree before decision 48 had
+    its own way to a stop larger than the position for the five - a fill
     that crosses the cancel of the falsely rejected replacement on the wire
     (the last test) left the old stop, 100 shares of it, over what remained:
-    over a flat position when the fill was complete. So the decision takes
-    the five OUT of one race (a fill crossing the false rejection's cancel)
-    and INTO the notice class's standing one (a receipt ahead of the first
-    working status). The result of either - a restored stop larger than the
-    position - is not new, is not repaired here, and is with the owner.
+    over a flat position when the fill was complete. That race is the false
+    rejection's, is gone with it, and is what the last test still records.
 
     Measured in real time, tree against tree (the replacement trades 150 ms
     after the notice), and held here with the production wait on the virtual
@@ -1920,29 +1935,30 @@ class TestAReplacementThatTradesInsideTheWait:
     @pytest.mark.parametrize('shares', [30, 100], ids=['30 of it', 'all of it'])
     @pytest.mark.parametrize('code', [str(code) for code in FIVE])
     @pytest.mark.asyncio
-    async def test_the_receipt_before_any_status_it_reads_as_rejected_and_the_old_stop_comes_back_too_large(
+    async def test_the_receipt_before_any_status_is_acceptance_and_nothing_is_cancelled_or_put_back(
             self, tmp_path, shares, code):
+        # Revised 2026-12-15 on the owner's answer "A fill is acceptance". Until then the second half of this
+        # test held today's defect: `protect` answered "IB REJECTED ...: ValidationError: Fill 30@10 ...
+        # re-placed as [102]", and STP SELL 100 was working over 70 held, or over a flat position.
         before, after = await _protect_again_under_both(tmp_path, code, **_trading(shares, 'receipt first'))
         kind = 'TRAIL' if shares < 100 else 'LMT'
 
-        # Before: rejected at the notice, before the order could trade. The stop put back fits the position.
+        # Before decision 48: rejected at the notice, before the order could trade. The stop put back fits
+        # the position.
         assert before.events == REJECTED_BEFORE_IT_COULD_TRADE
         assert before.when_answered == [(102, 'STP', 100.0, 'Submitted')] and before.held == [100.0]
         assert _sells(before) == [(100.0, 'an exit')]
 
-        # Now: kept, it trades, and the receipt under the marker reads as a rejection.
+        # Now: kept, it trades, and the receipt is acceptance - at IB's word, not at the wait's end.
         assert _what_happened(after) == TRADED_INSIDE_THE_WAIT[(shares, 'receipt first')]
-        assert after.protected.error.endswith(
-            f'IB REJECTED protective {kind} SELL 100 AUDIT (order 101): ValidationError: Fill {shares}@10. '
-            'Previous protective order(s) re-placed as [102].')
+        assert after.protected.is_success() and _words(after.protected) == ''
+        assert after.protected.obj.order.orderType == kind
         assert 1.0 <= after.at('protect answered') < 1.0 + A_POLL_OR_TWO
-        # The stop that came back is the old one at its old size, over what the fill left: 100 over 70 ...
-        assert after.when_answered == [(102, 'STP', 100.0, 'Submitted')]
-        if shares < 100:
-            assert after.held == [70.0] and _sells(after) == [(70.0, 'an exit')]   # ... which the close then sells
-        else:                                                    # ... or 100 over nothing, and nothing to close
-            assert after.held == [] and after.frames == []
-            assert after.working == [(102, 'STP', 100.0, 'Submitted')]
+        assert 'sent STP SELL 100' not in after.events                       # the old stop is not put back
+        assert after.events[:2] == [f'{shares} of the new order trade', 'protect answered ok=True']  # no cancel
+        # What is held then is closed whole: 70 after 30 traded, nothing after a complete fill.
+        assert _sells(after) == ([(70.0, 'an exit')] if shares < 100 else [])
+        assert all(order_type != 'STP' for _, order_type, _, _ in after.working)
 
     @pytest.mark.parametrize('shares, messages', sorted(TRADED_INSIDE_THE_WAIT))
     @pytest.mark.parametrize('crosses', [False, True], ids=['as scripted', 'a fill that may cross a cancel'])
@@ -1987,9 +2003,10 @@ class TestACancelTheBrokerConfirmsAfterTheWait:
     the broker confirms it; the order is ``PendingCancel`` meanwhile, and that
     is no verdict.
 
-    Confirmed INSIDE the wait, the ended replacement reads as a rejection and
-    the stop it had displaced is put back (``TestACancelThatArrivesDuringThe
-    Wait``): one stop is working, as before the decision. Confirmed AFTER the
+    Confirmed INSIDE the wait, `protect` answers that the new order was
+    cancelled by a cancel request and nothing is put back (``TestACancelThat
+    ArrivesDuringTheWait``; until the owner's answer of 2026-12-15 the ended
+    replacement read as a rejection and the old stop came back). Confirmed AFTER the
     wait, `protect` has answered success showing PendingCancel, nothing is put
     back when the confirmation comes, and NOTHING is working - where before
     the decision the old stop had been put back at the notice. It is "an order
@@ -2038,17 +2055,18 @@ class TestACancelTheBrokerConfirmsAfterTheWait:
 
     @pytest.mark.parametrize('says', ['404', '481', '2109', None], ids=['404', '481', '2109', 'not a word'])
     @pytest.mark.asyncio
-    async def test_confirmed_inside_the_wait_the_old_stop_is_put_back(self, tmp_path, says):
+    async def test_confirmed_inside_the_wait_it_is_a_cancel_and_nothing_is_put_back(self, tmp_path, says):
         # The other side of the line, on the same script: the confirmation half a second before the wait would
-        # have ended. As the functions are, for one of the five and for the notices MMR knew alike.
+        # have ended. As the functions are, for one of the five and for the notices MMR knew alike. (Until
+        # the owner's answer of 2026-12-15 the old stop was put back here: 'sent STP SELL 100' and "IB
+        # REJECTED ... Cancelled ... re-placed as [102]".)
         with pytest.MonkeyPatch.context() as patch:
             seen = await _protect_again(tmp_path, _WaitClock(patch), says, meanwhile=[(1.0, 'cancel', self.INSIDE)])
         assert seen.events == ['the operator cancels the new order', 'cancel', 'the broker confirms the cancel',
-                               'sent STP SELL 100', 'protect answered ok=False']
+                               'protect answered ok=False']
         assert 1.0 + self.INSIDE <= seen.at('protect answered') < 1.0 + self.INSIDE + A_POLL_OR_TWO < WAIT
-        assert 'IB REJECTED protective TRAIL SELL 100 AUDIT (order 101): Cancelled' in seen.protected.error
-        assert 'Previous protective order(s) re-placed as [102]' in seen.protected.error
-        assert seen.working == [(102, 'STP', 100.0, 'Submitted')]
+        _cancelled_by_request(seen.protected)
+        assert seen.working == [] and seen.held == [100.0]
 
 
 # --------------------------------------------------------------------------

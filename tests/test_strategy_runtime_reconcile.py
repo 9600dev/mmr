@@ -209,14 +209,17 @@ class TestConfigLoader:
         with pytest.raises(yaml.constructor.ConstructorError):
             rt.config_loader(str(config_file))
 
-    def test_empty_strategies_section_no_op(self, tmp_path):
+    def test_a_file_without_a_strategies_key_is_refused(self, tmp_path):
+        """It was a WARNING and a no-op (``test_empty_strategies_section_no_op``)
+        until the owner's decision 22: a file with no strategies list is refused
+        like an unparseable one. ``strategies: []`` is how nothing is deployed."""
         strategies = tmp_path / 'strategies'
         strategies.mkdir()
         config_file = tmp_path / 'strategy_runtime.yaml'
         config_file.write_text('other_key: true\n')
         rt = _make_runtime(tmp_path, strategies, config_file)
-        # Should not raise even though 'strategies' key is missing.
-        rt.config_loader(str(config_file))
+        with pytest.raises(ValueError, match='has no strategies list'):
+            rt.config_loader(str(config_file))
         assert rt.strategy_implementations == []
 
 

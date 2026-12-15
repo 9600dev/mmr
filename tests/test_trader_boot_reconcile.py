@@ -106,6 +106,11 @@ class _RpcPort:
             contracts = [CATALOGUE[conId]] if conId in CATALOGUE else []
         return [SecurityDefinition.from_contract_details(ContractDetails(contract=contract)) for contract in contracts]
 
+    def resolve_contract(self, contract: Contract):
+        """IB's own definition of a conId, asked when the catalogue holds no row of a holding's
+        conId (fix unit D97, owner decision 46). IB knows none of these instruments."""
+        return []
+
 
 def _runtime(directory: Path, port: _RpcPort) -> StrategyRuntime:
     """A StrategyRuntime with the wiring its reconcile reads (the one

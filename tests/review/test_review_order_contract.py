@@ -32,6 +32,7 @@ def _submitted(order) -> OrderStatus:
     return OrderStatus(orderId=order.orderId, status='Submitted',
                        filled=Decimal(0), remaining=order.totalQuantity)
 
+from quote_support import live_at_each_read
 from trader.data.event_store import EventStore, EventType, TradingEvent
 from trader.common.reactivex import EventSubject, SuccessFail
 from trader.listeners.ibreactive import IBAIORx
@@ -71,7 +72,18 @@ def _trader(held=0, gate_enabled=True, portfolio_value=100_000):
     trader = object.__new__(Trader)
     contract = _stock()
     trader.ib_account = 'DU_REVIEW_FAKE'
+    # Who places this trader's orders. The constructor always sets it; reduction
+    # coordination displaces only a working order it can show THIS client placed
+    # (owner decision 12, D38), so a trader that does not say who it is cancels nothing.
+    trader.trading_runtime_ib_client_id = 7
     trader.require_proposal_approval = False
+    # The age limit of an approved proposal, stated: this Trader is built without the
+    # constructor, which is what always sets one. None is the constructor's value for
+    # "expiry off" (0 hours) - what every test on this harness ran under while the request
+    # handler read a missing limit as that. It reads the attribute plainly now (BUG-350):
+    # a trader with no limit at all authorises no opening. A test that wants an age judged
+    # sets its own.
+    trader.proposal_ttl = None
     trader.approver_required_above_usd = 0
     trader.get_positions = lambda: (
         [Position(trader.ib_account, contract, held, 10)] if held else [])
@@ -101,7 +113,11 @@ def _trader(held=0, gate_enabled=True, portfolio_value=100_000):
         # no working orders and says so explicitly.
         openTrades=lambda: [],
     )
-    trader.client.get_snapshot = AsyncMock(return_value=ticker)
+    # The quote of an order says when it was received and of what type
+    # (tests/quote_support.py), and says it when it is READ: this fixture's
+    # quote, or whichever quote a test has put in `return_value` by then. (A
+    # test that means a quote of another age or type puts its own reader here.)
+    trader.client.get_snapshot = live_at_each_read(AsyncMock(return_value=ticker))
     trader.check_order_margin = AsyncMock(return_value={
         'initMarginAfter': 100,
         'equityWithLoanAfter': portfolio_value,
@@ -120,6 +136,8 @@ def _trader(held=0, gate_enabled=True, portfolio_value=100_000):
 
     async def place(contract, order):
         order.orderId = len(trader.placed) + 1
+        # As ib_async's placeOrder does: the order carries the client that placed it.
+        order.clientId = trader.trading_runtime_ib_client_id
         trade = Trade(contract, order, _submitted(order))
         trader.placed.append(trade)
         trader.order_tracker.on_trade(trade)

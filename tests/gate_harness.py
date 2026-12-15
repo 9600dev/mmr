@@ -30,6 +30,7 @@ from unittest.mock import AsyncMock
 import reactivex as rx
 from ib_async import Contract, Option, Position, Stock, Trade
 
+from quote_support import live_now
 from review.test_review_order_contract import _coordinated_trader, _submitted, _trader
 from trader.data.event_store import EventStore, EventType
 from trader.messaging.trader_service_api import TraderServiceApi
@@ -178,7 +179,7 @@ class Books:
         ticker = self.tickers.get(int(contract.conId or 0))
         if ticker is None:
             raise ConnectionError(f'10197 no market data for conId {contract.conId}')
-        return ticker
+        return live_now(ticker)
 
     # holdings -------------------------------------------------------------
     def hold(self, contract: Contract, quantity: float, average_cost: float = 10.0) -> None:
@@ -249,7 +250,7 @@ def use_real_account_reader(trader, daily_pnl=(0.0, True), open_orders: int = 0)
     has its own reader and its own tests."""
     if 'gather_risk_inputs' in vars(trader):
         del trader.gather_risk_inputs
-    trader.book = SimpleNamespace(get_open_order_count=lambda: open_orders)
+    trader.book = SimpleNamespace(get_open_order_count=lambda *_: open_orders)
     trader._read_account_daily_pnl = lambda: daily_pnl
 
 

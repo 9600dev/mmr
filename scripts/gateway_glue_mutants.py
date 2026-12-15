@@ -49,8 +49,11 @@ MUTANTS = [
     ('p05 connect() does not hand the writer to the Trader', RUNTIME,
      '                self._gateway_marker.on_seen = self._gateway_files_seen\n', '',
      TRADER_TESTS, 'connect_states_down'),
+    # shutdown() runs every closing step through a helper that reports a step that raises since unit
+    # C52 (a stop of trader_service runs every closing step): the wait for the last word is the same
+    # `drain(2.0)` off the loop, spelt through `close_off_loop`. The wrong version is still the line gone.
     ('p9a shutdown() does not wait for its last word', RUNTIME,
-     '            await asyncio.to_thread(_writer.drain, 2.0)\n', '',
+     "            await close_off_loop('the gateway statement', lambda: _writer.drain(2.0))\n", '',
      TRADER_TESTS, 'shutdown_returns_only'),
     ('p9b the statement is written in place', MARKER,
      '''            handle, temporary = tempfile.mkstemp(prefix=f'.{STATEMENT_FILE}.', dir=directory)
@@ -242,8 +245,9 @@ MUTANTS = [
                 # yet). No loop is running here, so it is written where it stands.
                 self._publish_gateway_state()
 """, '', TRADER_TESTS, 'connect_states_down'),
+    # Since unit C52 the statement is made through shutdown()'s `close_now` helper (see p9a).
     ('w02 shutdown() does not state `down`', RUNTIME,
-     "            self._publish_gateway_state()        # 'down': the socket is closed\n", '',
+     "            close_now('the gateway statement', self._publish_gateway_state)     # 'down': the socket is closed\n", '',
      TRADER_TESTS, 'shutdown_leaves_down or shutdown_returns_only'),
     ('w03 a farm reported OK waits for the pulse', RUNTIME,
      '                self._publish_gateway_state()     # the count starts again: say so now, not at the next pulse\n',

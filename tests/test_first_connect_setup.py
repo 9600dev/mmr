@@ -386,6 +386,85 @@ def test_the_one_start_up_reconciliation_waits_for_a_setup_that_completed(stage)
     assert trader._startup_reconciled is True and trader.client.ib.isConnected()
 
 
+STOPPED = 'start-up read interrupted by shutdown: '
+
+
+def _warnings(caplog) -> list[str]:
+    return [record.getMessage() for record in caplog.records if record.levelno == logging.WARNING]
+
+
+class TestAStopDuringTheFirstAccountRead:
+    """BUG-434 (fix unit C53). The service is stopped while the first setup - a task of IB's
+    ``connectedEvent`` that nothing awaits - is waiting for the account: ``shutdown()`` closes
+    the socket under the read and it fails with 'Socket disconnect'. Before decision 17a was
+    built the only trace was asyncio's 'Task exception was never retrieved' when the process
+    ended; with it (measured on that tree, 2026-12-15) the same stop was answered like any
+    other failed first setup: one ERROR, 'IB subscription setup did not complete on this
+    connection (ConnectionError: Socket disconnect): reconnecting to run it again', and a
+    forced reconnect that started nothing (shutdown had already taken the trader's disconnect
+    handler off the connection). "Retry, never exit" is read as an answer about a service that
+    is meant to keep running. One that was told to stop says so once, at WARNING, and
+    reconnects nothing."""
+
+    def _stop_during(self, stage, unanswered: str):
+        stage.gateway.silent = {unanswered}                 # never answered: the read is waiting
+        trader, forced, periods = stage.build(), [], []
+        force = trader._schedule_reconnect
+        trader._schedule_reconnect = lambda: (forced.append(trader.client.ib), force())[1]
+        scheduler = trading_runtime.AsyncIOThreadSafeScheduler
+        schedule = scheduler.schedule_periodic
+        stage.monkeypatch.setattr(scheduler, 'schedule_periodic', lambda self, period, *args, **kwargs: (
+            periods.append(period), schedule(self, period, *args, **kwargs))[1])
+        trader.connect()
+        assert stage.settle(lambda: unanswered in stage.gateway.requests, timeout=REQUEST_BOUND_S / 2), (
+            'control: the first setup never got as far as the read')
+        assert trader._ib_setup_pending() and not getattr(trader, '_reconnecting', False)
+        stage.run(trader.shutdown())                        # ... and the stop closes the socket under it
+        stage.settle(timeout=3 * REQUEST_BOUND_S)           # longer than the read's own bound
+        gc.collect()                                        # asyncio reports an unread failure when the task dies
+        stage.settle(timeout=0.05)
+        return trader, forced, periods
+
+    @UNANSWERED
+    def test_it_is_one_warning_that_names_the_stop_and_no_error(self, stage, unanswered, caplog):
+        self._stop_during(stage, unanswered)
+        said = [warning for warning in _warnings(caplog) if warning.startswith(STOPPED)]
+        assert said == [f'{STOPPED}ConnectionError: Socket disconnect. The setup is not run again: '
+                        f'trader_service is shutting down.']
+        assert _errors(caplog) == [], 'a stop was reported as an error'
+        assert 'reconnecting' not in ' '.join(_warnings(caplog)), 'a stopping service said it was reconnecting'
+
+    @UNANSWERED
+    def test_nothing_is_left_unread_and_no_reconnect_and_no_timer_is_started(self, stage, unanswered):
+        trader, forced, periods = self._stop_during(stage, unanswered)
+        assert stage.unhandled == [], 'the failed read was left for asyncio to report'
+        assert forced == [], 'a stopping service forced a reconnect'
+        assert stage.gateway.connections == 1 and not trader.client.ib.isConnected()
+        assert not getattr(trader, '_reconnecting', False)
+        assert periods == [] and trader.scheduler is None           # no pulse, no PnL pump, no replay retry
+        assert stage.pending_tasks() == []
+
+    @UNANSWERED
+    def test_control_a_socket_that_drops_under_the_same_read_with_no_stop_is_an_error_and_is_retried(
+            self, stage, unanswered, caplog):
+        """The same failure of the same read - 'ConnectionError: Socket disconnect' - when
+        nobody asked the service to stop: the peer closes the socket. That is decision 17a's
+        (one ERROR, the setup run again on a second connection), and stays so: a stop is told
+        from a drop by what ``shutdown()`` said, never by the kind of error."""
+        stage.gateway.silent, stage.gateway.silent_times = {unanswered}, 1
+        trader = stage.build()
+        trader.connect()
+        assert stage.settle(lambda: unanswered in stage.gateway.requests, timeout=REQUEST_BOUND_S / 2)
+        trader.client.ib.client.conn.connection_lost(None)          # the peer closes the socket
+        assert _settled_set_up(stage, trader)
+        assert [error for error in _errors(caplog) if error.startswith(SETUP_ERROR)] == [
+            f'{SETUP_ERROR} (ConnectionError: Socket disconnect): reconnecting to run it again. New exposure '
+            f'is refused until a setup completes; exits are still served.']
+        assert not [warning for warning in _warnings(caplog) if warning.startswith(STOPPED)]
+        assert stage.gateway.connections == 2 and trader.status()['ib_setup_complete'] is True
+        assert stage.unhandled == []
+
+
 def test_after_a_failed_first_setup_the_service_retries_until_it_is_set_up_or_exits_non_zero(stage):
     """Through ``trader_service.main``, the real entry point: the first positions request goes
     unanswered, every later one is answered. Within the bound the service must either have set

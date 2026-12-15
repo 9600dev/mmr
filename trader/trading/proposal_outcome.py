@@ -13,7 +13,9 @@ proposal's own (``events_for_proposal``), and what they add up to
 (``fill_outcome``).
 """
 import datetime as dt
-from typing import Any, Iterable, List, Optional
+from typing import Any, Dict, Iterable, List, Optional, Tuple
+
+import deal
 
 from trader.data.fill_pairing import fill_price_or_none
 
@@ -26,10 +28,24 @@ UNKNOWN = 'unknown'
 
 _EPS = 1e-9
 
+# The slack below a proposal's creation (``events_for_proposal``): one day.
+_SLACK = dt.timedelta(days=1)
+
 
 def _etype(ev: Any) -> str:
-    t = getattr(ev, 'event_type', '')
-    return str(getattr(t, 'value', t))
+    # ``t = getattr(ev, 'event_type', '')``, then ``str(getattr(t, 'value', t))``,
+    # written as the attribute reads they are: the kernel's side-effect-free
+    # vocabulary (tests/test_kernel_purity.py) has no ``getattr``, and a
+    # default taken on AttributeError is what its third argument means.
+    try:
+        t = ev.event_type
+    except AttributeError:
+        return ''                    # the default '' has no ``value``: str('')
+    try:
+        value = t.value
+    except AttributeError:
+        value = t
+    return str(value)
 
 
 def _side(value: Any) -> str:
@@ -38,17 +54,186 @@ def _side(value: Any) -> str:
     return side if side in ('BUY', 'SELL') else ''
 
 
+def _own(mark: Optional[str], own_suffix: str) -> bool:
+    """Is this submission row the proposal's own? ``mark`` as ``submission_span`` reads it."""
+    return mark is not None and bool(own_suffix) and mark.endswith(own_suffix)
+
+
+def _span_is_the_rule(marks: List[Optional[str]], own_suffix: str, result: Tuple[int, int]) -> bool:
+    start, end = result
+    if not 0 <= start <= end <= len(marks):
+        return False
+    own = [index for index, mark in enumerate(marks) if _own(mark, own_suffix)]
+    if start != (own[0] if own else 0):
+        return False
+    # nothing after the first row of the span is another submission ...
+    if any(marks[index] is not None and not _own(marks[index], own_suffix)
+           for index in range(start + 1, end)):
+        return False
+    # ... and the span stops only at one (or where the rows stop)
+    return end == len(marks) or (end > start and marks[end] is not None
+                                 and not _own(marks[end], own_suffix))
+
+
+@deal.ensure(lambda marks, own_suffix, result: _span_is_the_rule(marks, own_suffix, result))
+@deal.safe
+def submission_span(marks: List[Optional[str]], own_suffix: str) -> Tuple[int, int]:
+    """``(start, end)``: which rows of ONE order number are one submission's.
+
+    ``marks`` has an entry for each journal row of the order number, in the
+    journal's own sequence: None for a row that is not ORDER_SUBMITTED,
+    otherwise the row's ``submission_identity`` ('' when it carries none).
+    ``own_suffix`` is ``':<intent id>:<order id>'`` for the submission that is
+    asked about, '' when its intent is not known. The rows are
+    ``marks[start:end]`` (decision 50, N14):
+
+    1. From the submission's OWN row - the first whose identity ends with
+       ``own_suffix`` - up to, not including, the next ORDER_SUBMITTED row
+       that is not its own. IB has handed an order number out twice (1946 and
+       1950-1952 on 2026-11-14, after a gateway recreate): the next submission
+       under the number is another order's, and so is everything after it.
+       Rows before the own row are an older order's.
+    2. With no own row (rows written before 2026-09-13 carry no identity; an
+       exit whose audit write failed has no row): from the first row, up to,
+       not including, the first ORDER_SUBMITTED row that is not that first row.
+
+    The two are one walk: where no row is the submission's own, "not its own"
+    is every ORDER_SUBMITTED row.
+    """
+    start = 0
+    for index, mark in enumerate(marks):
+        if _own(mark, own_suffix):
+            start = index
+            break
+    for end in range(start + 1, len(marks)):
+        if marks[end] is not None and not _own(marks[end], own_suffix):
+            return start, end
+    return start, len(marks)
+
+
+def _mark(ev: Any) -> Optional[str]:
+    """A journal row as ``submission_span`` reads it."""
+    if _etype(ev) != 'ORDER_SUBMITTED':
+        return None
+    try:
+        metadata = ev.metadata
+    except AttributeError:
+        metadata = None
+    identity = metadata.get('submission_identity') if isinstance(metadata, dict) else None
+    return identity if isinstance(identity, str) else ''
+
+
+def _not_older(ev: Any, floor: Optional[dt.datetime]) -> bool:
+    return floor is None or ev.timestamp is None or ev.timestamp >= floor
+
+
+def _has_row_id(ev: Any) -> bool:
+    """Does the event carry the journal's row id (``getattr(ev, 'id', None) is not None``)?"""
+    try:
+        return ev.id is not None
+    except AttributeError:
+        return False
+
+
+def _by_order(rows: List[Any], ids: List[Any]) -> Dict[Any, List[Tuple[int, Any]]]:
+    """``{order id: [(position in rows, event), ...]}`` for the events of
+    ``ids``, each order's in the JOURNAL's sequence: by row id. Rows of an
+    order that do not all carry one (events that never were in a store) keep
+    the order they were given in."""
+    wanted = set(ids)
+    groups: Dict[Any, List[Tuple[int, Any]]] = {}
+    for position, ev in enumerate(rows):
+        if ev.order_id in wanted:
+            groups.setdefault(ev.order_id, []).append((position, ev))
+    for group in groups.values():
+        if all(_has_row_id(ev) for _, ev in group):
+            group.sort(key=lambda row: (row[1].id, row[0]))
+    return groups
+
+
+def _selection_is_the_rule(rows: List[Any], ids: List[Any], created_at: Optional[dt.datetime],
+                           intent_id: Optional[str], result: List[Any]) -> bool:
+    floor = (created_at - _SLACK) if created_at else None
+    wanted = set(ids)
+    # the events themselves, in the order given ...
+    remaining = iter(rows)
+    if not all(any(given is ev for given in remaining) for ev in result):
+        return False
+    # ... of the proposal's orders, none older than the lower bound
+    if not all(ev.order_id in wanted and _not_older(ev, floor) for ev in result):
+        return False
+    kept = {id(ev) for ev in result}
+    for order_id, group in _by_order(rows, ids).items():
+        suffix = f':{intent_id}:{order_id}' if intent_id else ''
+        marks = [_mark(ev) for _, ev in group]
+        submissions = {id(ev): mark for (_, ev), mark in zip(group, marks)
+                       if mark is not None and id(ev) in kept}
+        # one submission: its own rows only, or a single row nobody can name
+        if len(submissions) > 1 and not all(_own(mark, suffix) for mark in submissions.values()):
+            return False
+        # where the number was never re-used, everything from the lower bound
+        if all(mark is None for mark in marks[1:]):
+            if not all(id(ev) in kept for _, ev in group if _not_older(ev, floor)):
+                return False
+    return True
+
+
+@deal.ensure(lambda rows, ids, created_at, intent_id, result:
+             _selection_is_the_rule(rows, ids, created_at, intent_id, result))
+@deal.safe
+def _selected_events(rows: List[Any], ids: List[Any], created_at: Optional[dt.datetime],
+                     intent_id: Optional[str]) -> List[Any]:
+    """``events_for_proposal`` over lists, which its contract reads again."""
+    floor = (created_at - _SLACK) if created_at else None
+    kept = set()
+    for order_id, group in _by_order(rows, ids).items():
+        recent = [(position, ev) for position, ev in group if _not_older(ev, floor)]
+        suffix = f':{intent_id}:{order_id}' if intent_id else ''
+        start, end = submission_span([_mark(ev) for _, ev in recent], suffix)
+        kept.update(position for position, _ in recent[start:end])
+    return [ev for position, ev in enumerate(rows) if position in kept]
+
+
 def events_for_proposal(events: Iterable[Any], order_ids: Iterable[Any],
-                        created_at: Optional[dt.datetime]) -> List[Any]:
-    """The journal events that are a proposal's own: those of its order ids
-    that are not older than a day before the proposal was created.
+                        created_at: Optional[dt.datetime],
+                        intent_id: Optional[str] = None) -> List[Any]:
+    """The journal events that are a proposal's own: for each of its order
+    ids, the events of ONE submission under that number, not older than a day
+    before the proposal was created.
 
     A proposal records bare order ids, and IB has handed the same id out
     again (after a gateway recreate; a paper-account reset restarts the
-    sequence), so an id alone also names an older order. The proposal table
-    and the journal are stamped by different processes: a day of slack absorbs
-    their zone difference, and beyond it an event is a stranger's. An event
-    with no timestamp is kept, and with ``created_at`` None there is no floor.
+    sequence), so an id alone also names an older order and a newer one.
+
+    Below, a time. The proposal table and the journal are stamped by different
+    processes: a day of slack absorbs their zone difference, and beyond it an
+    event is a stranger's. An event with no timestamp is kept, and with
+    ``created_at`` None there is no floor.
+
+    Above, the next submission under the same number (decision 50, N14;
+    ``submission_span`` is the rule). ``intent_id`` is the proposal's intent
+    (``metadata['client_intent_id']``, else ``proposal:<id>``, as approve
+    derives it): the executioner stamps every ORDER_SUBMITTED row with
+    ``submission:<account>:<client>:<intent id>:<order id>``, and a row is the
+    proposal's own when its identity ENDS WITH ``:<intent id>:<order id>`` -
+    the two components a reader knows, compared as one suffix (an intent id
+    contains colons, so the identity is never split). The proposal's events of
+    that order run from its own row to the next submission that is not its
+    own. Where no row is its own - rows older than the identities, an exit
+    whose audit write failed, ``intent_id`` None - they run from the lower
+    bound to the first ORDER_SUBMITTED row that is not the first event read.
+    "Next" and "first" are the journal's sequence (row id) among the rows of
+    one order id, never the timestamps: the submission row is stamped by the
+    executioner's local clock and the tracker's rows in UTC, so east of UTC an
+    order's fill carries an earlier time than its own submission. There is no
+    time window above: a GTC order that fills months later is the proposal's.
+
+    Not closed by this (plan stage D, 7.A 18): for rows with no identity, an
+    older order of the same number submitted inside the day of slack is taken
+    for the proposal's own submission; a re-used number where neither order
+    left an ORDER_SUBMITTED row keeps the lower bound only; a fill of the
+    older order that is journaled after the newer order's submission is read
+    with the newer one.
 
     ONE rule for the two readers of a proposal's outcome - the SDK
     (``MMR._proposal_fill_outcomes``: `mmr proposals`, `proposals show`) and
@@ -59,13 +244,9 @@ def events_for_proposal(events: Iterable[Any], order_ids: Iterable[Any],
     number (BUG-45).
 
     The events keep the order they were given in. Ids are compared as they
-    are stored, with no coercion. There is no UPPER bound: a newer order that
-    re-uses the id is still read as the proposal's (decision N14).
+    are stored, with no coercion.
     """
-    ids = set(order_ids)
-    floor = (created_at - dt.timedelta(days=1)) if created_at else None
-    return [e for e in events if e.order_id in ids
-            and (floor is None or e.timestamp is None or e.timestamp >= floor)]
+    return _selected_events(list(events), list(order_ids), created_at, intent_id)
 
 
 def fill_outcome(events: Iterable[Any], order_ids: Iterable[int],

@@ -65,15 +65,19 @@ The silent-link states wait out production's own deadlines for an order nobody a
 (5 to 24 s each), so the file drives five orders there and three in the control; the measurement
 above drove all twelve.
 """
+import asyncio
 import json
 import logging
 import os
+import struct
+import sys
 
 import pytest
 from ib_async._pb import CurrentTime_pb2
 
+import trader.listeners.ibreactive as ibreactive
 import trader.trading.trading_runtime as trading_runtime
-from ib3_harness import proto_frame
+from ib3_harness import PROTOBUF_MSG_ID, proto_frame
 from limits_file_harness import EXITS, FLIPS, LOOSE, WORKING_AT_THE_BROKER, Broker, on_the_wire, said
 from trader.container import Container
 from trader.trading.trading_runtime import Trader
@@ -85,8 +89,24 @@ HALF_OPEN = 'the same, half-open from its first live request on'
 SILENT_FIRST = 'no outage: the first connection, half-open from its second live request on'
 STATES = (AFTER_THE_OUTAGE, ONE_MISS, HALF_OPEN, SILENT_FIRST)
 PULSES_IN_THE_OUTAGE = 3
-PING_DEADLINE_S = 0.05               # production: 5 s
+# The two deadlines below are given ONLY to a request the broker of this file will never answer
+# (see ``LinkBroker.never_answers``): there the test's statement is that the deadline expires, and
+# nothing races it. A request that IS answered keeps production's deadline - seconds, which no
+# load on the machine uses up. And the short deadline of a live request is counted from the
+# moment the broker HAS the request, not from the moment the trader starts to wait: the trader
+# spaces two live requests (10 ms here) inside that wait. (Until 2026-12-15 every wait
+# trading_runtime makes was cut to 50 ms from its start, answered or not. Beside a full run of
+# the suite the margin preview of a position-crossing order missed it and the remainder was
+# refused for "no margin reply" - 3 of 8 runs, 9 of 60 under twenty copies of this file, never
+# alone; and 3 times in 60 a live request was given up before it had been written, so that one
+# request fewer had gone into a half-open socket than in the same state beside it.)
+PING_DEADLINE_S = 0.05               # production: 5 s (a live request) and 10 s (a margin preview)
 REQUEST_BOUND_S = 0.3                # production: 15 s and 30 s (the open-orders and positions reads)
+# The waits trading_runtime makes for an ANSWER OF THE BROKER'S: the function that makes the
+# wait, and what it has asked. Its other waits (a placement's receipt, which the process gives
+# itself) keep production's deadline in every state.
+_WAITS_FOR_THE_BROKER = {'Trader.ping_ib.<locals>.request': 'currentTime',
+                         'Trader.check_order_margin': 'a margin preview'}
 _CURRENT_TIME = 49
 ORDERS = {**{('exit', name): order.send for name, order in EXITS.items()},
           **{('flip', name): flip[0] for name, flip in FLIPS.items()}}
@@ -107,6 +127,21 @@ class LinkBroker(Broker):
         self.half_open = set()           # connections (1-based) on which nothing arrives at all
         self.into_the_void: list = []    # requests written to a half-open connection
         self.live_requests: dict = {}    # connection -> live requests received on it
+        self.time_asked = 0              # live requests written to any connection, a half-open one included
+        self.cut_short: list = []        # (request, connection) of every wait given a short deadline
+
+    def never_answers(self, request: str, ib=None) -> bool:
+        """Whether ``request``, made on ``ib``'s connection (by default the one in use: the last
+        accepted), is one this broker will not answer however long it is waited for. Only such
+        a wait is given a short deadline, and each one is recorded in ``cut_short``."""
+        made = [id(accepted) for accepted in self.accepted]
+        if ib is not None and id(ib) not in made:
+            return False
+        on = self.connections if ib is None else 1 + made.index(id(ib))
+        never = on in self.half_open or (request == 'currentTime' and on in self.no_time)
+        if never:
+            self.cut_short.append((request, on))
+        return never
 
     def accept(self, ib, client_id: int) -> None:
         if self.away:
@@ -116,6 +151,8 @@ class LinkBroker(Broker):
 
     def _received(self, ib, frame: bytes) -> None:
         self._serving = 1 + [id(accepted) for accepted in self.accepted].index(id(ib))
+        if len(frame) >= 8 and struct.unpack('>I', frame[4:8])[0] == PROTOBUF_MSG_ID + _CURRENT_TIME:
+            self.time_asked += 1
         if self._serving in self.half_open:
             self.into_the_void.append(frame)
             return
@@ -141,21 +178,55 @@ class _Errors(logging.Handler):
         self.texts.append(record.getMessage())
 
 
-def _short_ping_deadline(stage: Stage) -> None:
-    """The 5 s a live request waits for its answer become ``PING_DEADLINE_S`` (and the 1 s
-    between two of them is already shortened with the module's other sleeps)."""
+async def _from_the_asking(live_request, timeout: float, broker: LinkBroker):
+    """``asyncio.wait_for(live_request, timeout)`` for a live request that will not be answered,
+    with the deadline that expires counted from the moment the broker has the request: then
+    ``PING_DEADLINE_S``, and ``TimeoutError`` as from ``wait_for``. Until the request is written
+    (the trader first waits out what is left of the spacing between two of them) it is
+    production's ``timeout`` that bounds the wait, so the request is never given up unmade."""
+    asked_before = broker.time_asked
+    request = asyncio.ensure_future(live_request)
+    try:
+        async with asyncio.timeout(timeout):
+            while not request.done() and broker.time_asked == asked_before:
+                await asyncio.sleep(0.001)
+        return await asyncio.wait_for(request, PING_DEADLINE_S)
+    finally:
+        request.cancel()
+
+
+def _short_deadlines_for_what_is_never_answered(stage: Stage, broker: LinkBroker) -> None:
+    """A wait for an answer this broker will never give lasts ``PING_DEADLINE_S`` (a live
+    request, a margin preview) or ``REQUEST_BOUND_S`` (the open-orders and positions reads)
+    instead of production's 5 to 30 s. Every other wait keeps production's deadline: its answer
+    comes, and how long that takes on a loaded machine is not what any test here is about.
+    (The 1 s between two live requests is already shortened with the module's other sleeps.)"""
     shortened = trading_runtime.asyncio
     real_wait_for = shortened.wait_for
+    real_single_flight = ibreactive.single_flight
 
-    class _ShortDeadlines:
+    class _Deadlines:
         def __getattr__(self, name):
             return getattr(shortened, name)
 
         @staticmethod
-        async def wait_for(awaitable, timeout):
-            return await real_wait_for(awaitable, None if timeout is None else min(timeout, PING_DEADLINE_S))
+        def wait_for(awaitable, timeout):
+            # Not a coroutine function: the frame above is the one that makes the wait.
+            request = _WAITS_FOR_THE_BROKER.get(sys._getframe(1).f_code.co_qualname)
+            if timeout is None or request is None or not broker.never_answers(request):
+                return real_wait_for(awaitable, timeout)
+            if request == 'currentTime':
+                return _from_the_asking(awaitable, timeout, broker)
+            return real_wait_for(awaitable, min(timeout, PING_DEADLINE_S))      # a preview is asked, then waited for
 
-    stage.monkeypatch.setattr(trading_runtime, 'asyncio', _ShortDeadlines())
+    async def single_flight(ib, key, call, timeout=10.0):
+        if broker.never_answers(key, ib):
+            timeout = min(timeout, REQUEST_BOUND_S)
+        return await real_single_flight(ib, key, call, timeout)
+
+    stage.monkeypatch.setattr(trading_runtime, 'asyncio', _Deadlines())
+    stage.monkeypatch.setattr(ibreactive, 'single_flight', single_flight)
+    stage.monkeypatch.setattr(trading_runtime, 'single_flight', single_flight)
 
 
 def _pulse(stage: Stage, trader: Trader) -> None:
@@ -215,8 +286,7 @@ def drive(tmp_path, kind: str, name: str, state: str) -> dict:
             stage.write_config(max_open_orders=LOOSE)
             stage.gateway = broker = LinkBroker(stop_owner)
             stage.shorten_runtime_sleeps()
-            stage.shorten_request_bounds(REQUEST_BOUND_S)
-            _short_ping_deadline(stage)
+            _short_deadlines_for_what_is_never_answered(stage, broker)
             stage.start_loop()
             trader = Container().resolve(Trader, simulation=False)
             trading_runtime.logging.addHandler(said_at_error)        # after the Container has configured logging
@@ -241,6 +311,7 @@ def drive(tmp_path, kind: str, name: str, state: str) -> dict:
                 'wire': [on_the_wire(request) for request in broker.placed],
                 'into_the_void': len(broker.into_the_void),
                 'at_the_order': at_the_order,
+                'cut_short': sorted(set(broker.cut_short)),
                 'dead_link_alarms': sum('has not answered a live request' in text for text in records),
                 'closed_for_silence': sum('closing it and reconnecting' in text for text in records),
             }
@@ -351,6 +422,28 @@ class TestOnALiveFreshConnectionEveryOrderGoesOutAsASetUpServiceSendsIt:
         assert len(EXITS) == 10 and len(FLIPS) == 2
         assert {order.reaches[4] for order in EXITS.values() if order.reaches} == {'MKT', 'LMT', 'STP'}
         assert {order.reaches[2] for order in EXITS.values() if order.reaches} == {'BUY', 'SELL'}
+
+
+class TestADeadlineIsShortOnlyWhereTheAnswerNeverComes:
+    """The file's liberty with time, held to its rule: a wait is given a short deadline only for
+    a request the broker never answers. (Were the two functions of ``_WAITS_FOR_THE_BROKER`` no
+    longer the ones that make those waits, every unanswered request would wait out production's
+    deadline instead: no other test would fail, and the file would take minutes more.)"""
+
+    def test_on_a_connection_that_answers_no_wait_is_cut_short(self, driven):
+        got = driven('flip', 'a sell through a long', AFTER_THE_OUTAGE)
+        assert got['previews'] == 1 and got['cut_short'] == []
+
+    def test_beside_an_unanswered_live_request_the_margin_preview_keeps_its_deadline(self, driven):
+        got = driven('flip', 'a sell through a long', ONE_MISS)
+        assert got['previews'] == 1 and got['cut_short'] == [('currentTime', 2)]
+
+    @pytest.mark.parametrize('state, connection', [(HALF_OPEN, 2), (SILENT_FIRST, 1)])
+    def test_on_a_half_open_connection_the_live_request_and_the_margin_preview_are_cut_short(
+            self, driven, state, connection):
+        got = driven('flip', 'a sell through a long', state)
+        assert got['previews'] == 0
+        assert got['cut_short'] == [('a margin preview', connection), ('currentTime', connection)]
 
 
 # The orders driven on a link that answers nothing. Each takes the production waits of an order

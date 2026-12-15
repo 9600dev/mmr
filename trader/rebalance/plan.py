@@ -483,6 +483,15 @@ def sleeve_state(sleeve: str, gateway: Gateway, today: dt.date | None = None) ->
 
     ``today`` is the date fills are counted through (splits executed on or before it); None is
     :func:`through_date` - the trade date of now.
+
+    The last warning names the sleeve's EXECUTED proposals that carry no broker
+    order number, in the words ``reconcile`` uses for them, and says what that
+    means for a plan. Such a proposal cannot be matched to an execution, the
+    journal check passes over it, and until this was said here ``plan``,
+    ``propose`` and ``status`` gave no sign: #1 BUY 25 AAPL EXECUTED with no
+    order number, the account holding the 25 shares - a plan of BUY 25 AAPL
+    and not a word. It is a warning and refuses nothing: a refusal would hold
+    the sleeve with no command to release it.
     """
     from trader.rebalance.targets import sleeve_group
     records = list(gateway.proposals_in_group(sleeve_group(sleeve)))
@@ -502,6 +511,12 @@ def sleeve_state(sleeve: str, gateway: Gateway, today: dt.date | None = None) ->
         raise Refusal('IB_UNREADABLE', f'cannot reconcile the sleeve with IB positions: {exc}') from exc
     except ValueError as exc:
         raise Refusal('JOURNAL_UNREADABLE', f'the sleeve_fills journal cannot be reconciled: {exc}') from exc
+    # fills.executed_order_ids' second answer, by the same rule (this module does not import that one).
+    unmatched = sorted(r.id for r in records if r.status == 'EXECUTED' and not r.order_ids)
+    if unmatched:
+        warnings.append(f'EXECUTED proposals without broker order ids (cannot be matched): '
+                        f'{", ".join(f"#{i}" for i in unmatched)}. If the order of one of them filled, its '
+                        f"shares are not in the sleeve's journal and a plan for this sleeve asks for them again")
     return SleeveState(holdings=holdings, warnings=tuple(split_warnings) + tuple(warnings),
                        open_proposals=tuple(open_proposals(records)), ib_positions=ib_positions,
                        journal=journal, journal_raw=raw)

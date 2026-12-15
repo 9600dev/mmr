@@ -19,14 +19,23 @@ orders or with everybody's. Above it runs the real stack of the review
 harness: ``Trader`` placement paths, the chokepoint, the coordinator, the
 reservation journal and the lifecycle tracker.
 
-Three defects are pinned as strict xfails:
+Two defects were pinned here as strict xfails and are plain tests since owner
+decision 12 was built (D38): an order this client did not place holds its
+shares and is never cancelled.
 
 * BUG-10 -- an order reported with order id 0 (a manual TWS / mobile order)
-  is invisible to coordination, and several of them collapse into one row;
-* BUG-11 -- a cancel aimed at another client's order is written on our
-  connection and lands on our own order of that number;
-* BUG-34 -- other clients' orders are a connect-time snapshot: one that has
-  ended keeps reserving shares, one placed later is never seen.
+  was invisible to coordination, and several of them collapsed into one row;
+* BUG-11 -- a cancel aimed at another client's order was written on our
+  connection and landed on our own order of that number.
+
+One is still pinned as a strict xfail:
+
+* BUG-34 -- other clients' orders are only as fresh as the last all-clients
+  read: one placed since is never seen (the half that stays pinned: owner
+  decision 12 adds no read before every exit). The other half -- one that
+  has ended kept reserving shares for the life of the connection -- is a
+  plain test since D37: it stops counting once a later all-clients read no
+  longer lists it.
 
 What holds today is stated beside each (and over generated books at the
 bottom): no cancel is written for an order of another owner or for an order
@@ -259,8 +268,10 @@ class _Desk:
             journal.journal.close()
 
     async def connect_time_read(self):
-        """The open-order read ``Trader.setup_subscriptions`` makes at every connect."""
-        return await asyncio.wait_for(self.ib.reqAllOpenOrdersAsync(), 5)
+        """The open-order read ``Trader.setup_subscriptions`` makes at every
+        connect: through the Trader's one all-clients read, which records what
+        the answer lists (``Trader.reread_all_open_orders``, D37)."""
+        return await self.trader.reread_all_open_orders(5)
 
     async def protect(self, contract, quantity, owner='', kind='STP'):
         """A working exit of ``owner`` that this session places itself, through
@@ -527,10 +538,6 @@ async def test_two_clients_orders_that_share_a_number_are_two_orders(desk):
 # BUG-11: a cancel aimed at another client's order
 # ---------------------------------------------------------------------------
 
-@pytest.mark.xfail(strict=True, raises=AssertionError, reason=(
-    "BUG-11: coordination picks the orders to displace by owner class only and calls "
-    "ib.cancelOrder on another client's order; the request carries the bare number and lands "
-    "on OUR order of that number (here another strategy's stop on another instrument)"))
 @pytest.mark.asyncio
 async def test_a_close_never_cancels_our_own_order_that_shares_a_number_with_another_clients(desk):
     """probe_b1 A / demo_cancel_other_client: the operator closes AAA beside
@@ -552,9 +559,6 @@ async def test_a_close_never_cancels_our_own_order_that_shares_a_number_with_ano
     assert d.gateway.cancels == []
 
 
-@pytest.mark.xfail(strict=True, raises=AssertionError, reason=(
-    "BUG-11: without an id collision the cancel is still written for an order id this client "
-    "does not own, and the close then fails UNKNOWN waiting for a confirmation that cannot come"))
 @pytest.mark.asyncio
 async def test_a_close_never_writes_a_cancel_for_a_number_this_client_does_not_own(desk):
     """probe_b1 D: client 9's order is #55; we have no order 55."""
@@ -594,10 +598,6 @@ async def test_no_cancel_is_ever_written_for_an_order_that_has_no_order_id(desk,
     assert reported.orderStatus.status == 'Submitted', 'ib.cancelOrder was called on the manual order'
 
 
-@pytest.mark.xfail(strict=True, raises=AssertionError, reason=(
-    'BUG-10: the competing set is filtered with t.order.orderId != order.orderId while the new '
-    "order's id is still 0, so every working order reported with order id 0 is dropped and the "
-    'exit is placed in full beside it'))
 @pytest.mark.asyncio
 @pytest.mark.parametrize('exit_owner', ['orb_aaa', 'global'])
 async def test_an_exit_is_not_placed_in_full_beside_a_manual_order_for_the_same_shares(desk, exit_owner):
@@ -631,16 +631,15 @@ async def test_control_the_same_order_with_an_order_id_defers_a_strategy_exit(de
     assert d.gateway.working_at_the_broker(AAA, 'SELL') == 100
 
 
-@pytest.mark.xfail(strict=True, raises=AssertionError, reason=(
-    'decision needed: 3 (the undecided part of BUG-10) - working_trades de-duplicates on (clientId, orderId); '
-    'every manual order is (0, 0), so several of them on one instrument collapse into one row. That list is '
-    'what reduction coordination reads, and what an exit does about orders this client did not place is the '
-    "owner's. The concentration check no longer takes its count from it alone (Trader.every_working_order, "
-    '2026-12: tests/test_every_working_order.py)'))
 @pytest.mark.asyncio
 async def test_two_manual_orders_on_one_instrument_are_two_working_orders(desk):
     """probe_manual_orders_collapse / repro_working_trades_key: ib_async keeps
-    them apart (by permId); the working set MMR reads must too."""
+    them apart (by permId); the working set reduction coordination reads must
+    too. Since owner decision 12 (D38) that set is ``every_working_order``:
+    one row per order. ``working_trades`` is unchanged and still holds one row
+    for all of a client's orders without an API order id; its remaining
+    readers each match a positive order id of this client, on which the two
+    lists agree."""
     d = desk()
     first = d.gateway.other_order(AAA, 'SELL', 60, client_id=TWS, order_id=0, perm_id=9001)
     second = d.gateway.other_order(AAA, 'SELL', 40, client_id=TWS, order_id=0, perm_id=9002)
@@ -648,17 +647,13 @@ async def test_two_manual_orders_on_one_instrument_are_two_working_orders(desk):
     _require(sorted(trade.order.permId for trade in d.ib.openTrades()) == [first.permId, second.permId],
              'premise: ib_async reports the two manual orders as two trades')
 
-    seen = d.trader.working_trades(AAA)
+    seen = d.trader.every_working_order(AAA)
 
     assert sorted(float(trade.order.totalQuantity) for trade in seen) == [40.0, 60.0], (
-        f'the broker reports SELL 60 and SELL 40; working_trades returns '
+        f'the broker reports SELL 60 and SELL 40; every_working_order returns '
         f'{[float(trade.order.totalQuantity) for trade in seen]}')
 
 
-@pytest.mark.xfail(strict=True, raises=AssertionError, reason=(
-    'BUG-10: two manual orders (order id 0) are invisible to the first pass of coordination AND collapse '
-    'into one row of the working set, so an exit is placed in full beside orders that already hold nine '
-    'tenths of the position'))
 @pytest.mark.asyncio
 @pytest.mark.parametrize('exit_owner', ['orb_aaa', 'global'])
 @pytest.mark.parametrize('aaa', [100, -100])
@@ -707,10 +702,6 @@ async def test_control_an_order_in_the_connect_time_snapshot_defers_a_strategy_e
     assert not result.is_success() and 'DEFERRED' in result.error, result.error
 
 
-@pytest.mark.xfail(strict=True, raises=AssertionError, reason=(
-    "BUG-34: another client's order that has ended at the broker stays in the working set for "
-    'the life of the connection (even a later all-clients read that no longer lists it does not '
-    'retire it), so a strategy exit is DEFERRED behind an order that does not exist'))
 @pytest.mark.asyncio
 async def test_an_exit_is_not_deferred_behind_another_clients_order_that_has_ended(desk):
     """probe_b2 steps 2-4."""
@@ -732,8 +723,10 @@ async def test_an_exit_is_not_deferred_behind_another_clients_order_that_has_end
 
 
 @pytest.mark.xfail(strict=True, raises=AssertionError, reason=(
-    "BUG-34: an order another client places after the connect-time read is never seen (nothing "
-    're-reads the all-clients book before an exit is sent), so a full-size exit is placed beside it'))
+    "BUG-34, the accepted limit (owner decision 12, D37 state S5): an order another client places "
+    'after the last all-clients read is not seen until the next one is made - by a connect or a '
+    'reconcile. "The plan does not add a read before every exit, which is what seeing an order '
+    'placed elsewhere since the last connect would need", so a full-size exit is placed beside it'))
 @pytest.mark.asyncio
 async def test_an_exit_is_not_placed_in_full_beside_an_order_another_client_placed_since_connect(desk):
     """probe_b2 step 5. The gateway answers any open-order request made while

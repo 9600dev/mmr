@@ -33,6 +33,15 @@ order N belongs to API client M and was not re-placed, and the success reply
 says that a cancel request was sent for order number N and cannot reach API
 client M's order.
 
+Since unit D38 (owner decision 12; integration, batch 13) coordination no
+longer writes that cancel at all: an order this client did not place holds
+its shares, and an exit or a protective order that does not fit beside it is
+DEFERRED before anything is written. The three tests that drove the staged
+book through a placement state that now (the comment in each says what it
+held before). The rules above are still held directly - the put-back,
+``describe_displaced``, ``_account_for_displaced`` - and by the book in which
+the other client's order ends during the re-read.
+
 Everything here runs the real ``Trader`` placement paths, chokepoint and
 coordinator over a real ``ib_async`` session (the wire harness of
 ``tests/test_coordination_wire_identity.py``). The last tests are the
@@ -138,12 +147,38 @@ async def test_a_rejected_protect_never_places_a_copy_of_another_clients_order(d
     result = await d.exit(AAA, 100, '', kind='TRAIL')
 
     _require(book == 'staged' or begun, 'premise: coordination began for this placement')
-    _require(not result.is_success() and 'IB REJECTED protective TRAIL' in str(result.error),
-             f'premise: the trailing stop was placed and IB rejected it ({result.error})')
-    assert _written(d, before) == [('SELL', Decimal(100), 'TRAIL')], (
-        f'after the rejection MMR placed {_written(d, before)[1:]}: a copy of API client 9\'s order as its own')
+    if book == 'staged':
+        # Integration, batch 13 (unit D38, owner decision 12: "They hold their shares: never cancelled by MMR;
+        # an MMR exit deferred or cut down around them"; the owner's answer of 2026-12-15 that a protective
+        # stop is no exception; the unit's plan, state C7: another client's STAGED order holds its shares by
+        # the letter). Client 9's staged order holds all 100, so the trailing stop is DEFERRED before
+        # anything is written: no cancel for order 55, no trailing stop for IB to reject, and so nothing to
+        # put back. (This case held: the stop was placed, IB rejected it, and the reply said "order 55
+        # belongs to API client 9 and was not re-placed".) What the test is about stands, and more simply:
+        # MMR places no order at all, so no copy of client 9's.
+        assert not result.is_success() and str(result.error).startswith('DEFERRED: SELL 100 not placed'), result.error
+        assert _written(d, before) == [], (
+            f'beside API client 9\'s staged order MMR placed {_written(d, before)}')
+        assert d.gateway.cancels == []
+    else:
+        _require(not result.is_success() and 'IB REJECTED protective TRAIL' in str(result.error),
+                 f'premise: the trailing stop was placed and IB rejected it ({result.error})')
+        assert _written(d, before) == [('SELL', Decimal(100), 'TRAIL')], (
+            f'after the rejection MMR placed {_written(d, before)[1:]}: a copy of API client 9\'s order as its own')
     assert 're-placed as' not in result.error, result.error
-    assert f'order {THEIRS} belongs to API client {OTHER_CLIENT} and was not re-placed' in result.error, result.error
+    if book == 'staged':
+        # (batch 13, D38: the deferral names the order and who placed it, in the trader's words.)
+        assert (f'reserved by working reductions owned elsewhere [{THEIRS} (owner operator) placed by API client '
+                f'{OTHER_CLIENT}]') in result.error, result.error
+        assert 'MMR never cancels an order it did not place' in result.error, result.error
+    else:
+        # Integration, batch 12 (unit D37b, decision 12, rule 3: "ONE all-clients open-order read is made -
+        # before anything is cancelled"): the coordinator's first wait, where this case tells the session
+        # that client 9 ended its order (``_once_coordination_has_begun``), is now that read and no longer
+        # the cancel wait. Its answer no longer lists order 55, so nothing is cancelled for the trailing stop
+        # and there is no order of client 9's for the reply to speak of. (This case held, as the staged one
+        # still does: the reply says whose order 55 is.)
+        assert f'order {THEIRS}' not in result.error, result.error
     assert 'UNPROTECTED' not in result.error, result.error      # nothing of ours was lost: none was cancelled
 
 
@@ -180,15 +215,23 @@ async def test_an_accepted_exit_does_not_report_another_clients_order_as_cancell
 
     result = await d.exit(AAA, 100, '', kind=kind)
 
-    assert result.is_success(), result.error
-    assert _written(d, before) == [('SELL', Decimal(100), kind)]             # the exit itself is as it was
-    assert d.gateway.cancels == [THEIRS]                                     # ... and so is the cancel (BUG-11)
-    assert d.gateway.working_at_the_broker(AAA, 'SELL') == 200               # theirs is still there
+    # Integration, batch 13 (unit D38, owner decision 12; the unit's plan, state C7: "Another client's STAGED
+    # order ... Today a close is sent beside it - by accident ... After, by the letter of 'they hold their
+    # shares', it defers"; "No longer sent: any cancel request for an order another client placed"). The
+    # exit is not accepted in this book any more: it is DEFERRED naming client 9's order, before anything is
+    # written. (These five lines held: success; [('SELL', 100, kind)] written; cancels == [55], BUG-11; 200
+    # working at the broker; one warning, "a cancel request was sent for order number 55; it cannot reach
+    # API client 9's order ...".) What the test is about stands: nothing says order 55 was cancelled.
+    assert not result.is_success() and str(result.error).startswith('DEFERRED: SELL 100 not placed'), result.error
+    assert (f'reserved by working reductions owned elsewhere [{THEIRS} (owner operator) placed by API client '
+            f'{OTHER_CLIENT}]') in result.error, result.error
+    assert _written(d, before) == []                                         # no exit is written
+    assert d.gateway.cancels == []                                           # ... and no cancel (BUG-11 is closed)
+    assert d.gateway.working_at_the_broker(AAA, 'SELL') == 100               # theirs is still there, alone
     warnings = list(result.warnings or [])
     assert not [line for line in warnings if line.startswith('cancelled working')], warnings
-    assert warnings == [
-        f'a cancel request was sent for order number {THEIRS}; it cannot reach API client {OTHER_CLIENT}\'s order '
-        f'(LMT SELL 100 AAA limit 12.5), which is not this client\'s and was not cancelled by it'], warnings
+    assert warnings == [], warnings
+    assert 'cancelled working' not in result.error and 'a cancel request was sent' not in result.error, result.error
 
 
 def test_the_line_for_another_clients_order_is_not_the_line_for_a_cancelled_exit():
@@ -278,9 +321,18 @@ async def test_control_a_client_id_that_cannot_be_read_keeps_the_rule_there_was(
     d = desk()
     await _staged_by_client_9(d)
     d.trader.trading_runtime_ib_client_id = own_id
+    before = len(d.gateway.placed)
 
     result = await d.exit(AAA, 100, '', kind='TRAIL')
 
-    assert result.is_success(), result.error
-    assert [line.split(' — ')[0] for line in result.warnings] == [
-        f'cancelled working LMT SELL 100 AAA limit 12.5 (order {THEIRS})']
+    # Integration, batch 13 (unit D38, owner decision 12, rule 2 of the unit: "An identity that cannot be read
+    # - ... a trader that cannot state its own client id - is not 'placed by this client'": MMR cancels only
+    # what it can show it placed). With no client id of its own to compare, the trader can show of no order
+    # that it placed it: client 9's staged order holds its shares, the trailing stop is DEFERRED and nothing
+    # is cancelled - so no record of a displaced order is made, by owner name or otherwise. (This held:
+    # success, and one warning 'cancelled working LMT SELL 100 AAA limit 12.5 (order 55)'.) The name of the
+    # test is kept for its id; the rule it was a control for has no case left to act on.
+    assert not result.is_success() and str(result.error).startswith('DEFERRED: SELL 100 not placed'), result.error
+    assert f'reserved by working reductions owned elsewhere [{THEIRS} (owner operator)]' in result.error, result.error
+    assert _written(d, before) == [] and d.gateway.cancels == []
+    assert [line.split(' — ')[0] for line in (result.warnings or [])] == []

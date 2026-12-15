@@ -12,8 +12,11 @@ callers act on both:
   * the row's status - FAILED is terminal and reads "this never traded".
 
 The rule both must obey (S09 property 3): the flag is True ONLY IF no order can
-have been sent for the proposal by this or an earlier attempt, and it IS True
-whenever that is provable.
+have been sent for the proposal by this or an earlier attempt, and - once
+approve has CLAIMED the proposal - it IS True whenever that is provable. Its
+refusals BEFORE the claim (an unknown id, a proposal that is not PENDING or
+has expired, a lost claim) are not flagged, by the owner's decision 19: see
+below.
 
 This file enumerates the return paths as a table (``PATHS``): one scenario per
 way of returning, each driven through the real ``MMR.propose`` / ``approve``
@@ -41,25 +44,36 @@ request that left for its proposal, as a first attempt or as a resume, to that
 order. With the default spec a retry that had lost its exit legs, or a
 strategy's limit order sent at the market, would be the same request.
 
-Rows that are false today are ``xfail(strict=True)``: BUG-51 (a refusal that
-provably sent nothing is not flagged), BUG-35 (a failed RESUME is filed
-never-sent beside the order the first attempt placed) and BUG-36 (a lost final
-transition is reported as success). What such a row states that the defect
-does NOT falsify - no request left, the row expired, the order count - is
-asserted by a second, passing test (``test_what_a_known_defect_leaves_true``):
+Rows that are false today are ``xfail(strict=True)``: BUG-35 (a failed RESUME
+is filed never-sent beside the order the first attempt placed) and BUG-36 (a
+lost final transition is reported as success). What such a row states that the
+defect does NOT falsify - no request left, the row expired, the order count -
+is asserted by a second, passing test (``test_what_a_known_defect_leaves_true``):
 under the xfail alone those statements could break unnoticed.
 
-(BUG-51 - an unknown id and an expired proposal are refused without the flag -
-was repaired on 2026-12-11 and the repair was taken out again: its four rows
-are ``xfail`` as they were, and it is a decision for the owner. The flag is
-read by the AutoExecutor, which files a flagged refusal REJECTED, and five
-reviews each measured one more thing that follows from that beyond the flag -
-an opening that goes out where it is refused today, another owner's exit
-deferred behind the stop the executor then puts back, a second order where
-the store's word is false. What approve and the executor do today in those
-states is ``tests/test_approve_refusal_flag.py`` and
-``tests/test_approve_exit_orders.py``; the repair as built is the branch
-``held/u05-with-bug51``. Of BUG-36's lost final transition the LOG line was
+BUG-51 - an unknown id and an expired proposal are refused without the flag -
+IS DECIDED, AND IS NOT REPAIRED. The owner's decision 19 (2026-12-13): "One
+mechanism: drop BUG-51's inference from the proposal store; keep the U19 line
+narrowed to the direct path; both cases resolved by decision 18's journal rule
+on the executor's next pass. held/u05-with-bug51 not used". Its rows were
+strict xfails that expected the flag; they are plain rows now, and what they
+expect is what approve answers: failed, NOT flagged, nothing asked of the
+trader. The flag is read by the AutoExecutor, which files a flagged refusal
+REJECTED, and five reviews of the repair as built each measured one more thing
+that follows from that beyond the flag - an opening that goes out where it is
+refused today, another owner's exit deferred behind the stop the executor then
+puts back, a second order where the store's word is false. So the executor
+files such a refusal UNKNOWN (the last section of this file), and what resolves
+an UNKNOWN intent is the TRADER's journal, not approve's reading of its own
+store. What that does NOT repair, so that it is not read as repaired: in these
+very states approve never asked the trader, the trader holds no claim for the
+intent, and no claim proves nothing - a strategy's close whose own proposal is
+gone or has expired when it is approved stays UNKNOWN in the running process,
+with no retry and no stop. What approve and the executor do in those states
+is ``tests/test_approve_refusal_flag.py`` and
+``tests/test_approve_exit_orders.py``.
+
+(Of BUG-36's lost final transition the LOG line was
 repaired on 2026-12-11 and the reply was not: an UNKNOWN answer made the
 AutoExecutor skip its bar record and cooldown for such a close, so the reply
 is a decision for the owner and its row is still ``xfail`` - joined by a row
@@ -87,6 +101,7 @@ from approve_pipeline_fakes import (
 from trader.common.reactivex import SuccessFail
 from trader.sdk import MMR
 from trader.trading.proposal import ExecutionSpec, TradeProposal
+from trader.trading.submission_outcome import CLOSE, OPEN, REJECTED, UNKNOWN, classify_submission
 
 TTL_HOURS = 24
 THREE_DAYS = dt.timedelta(days=3)
@@ -176,13 +191,11 @@ _NEVER_SENT = dict(success=False, flagged=True, status='FAILED', requests=0, ord
 # The submission is ambiguous: an order may be at the broker, by this attempt or
 # an earlier one. Never flagged, and the claim is kept for reconciliation.
 _AMBIGUOUS = dict(success=False, flagged=False, status='APPROVED')
-_BUG_51 = dict(bug='decision needed: new (BUG-51, review of fix unit U05) - a refusal of a proposal that provably '
-                   'never reached placement is not flagged not_submitted. The repair (flag the unknown id and the '
-                   'row that reads EXPIRED) was built and taken out again: the AutoExecutor files a flagged refusal '
-                   'REJECTED, and with that an opening goes out that is refused today, another owner\'s exit is '
-                   'deferred behind the stop that is put back, and a second order can follow where the store\'s '
-                   'word is false (tests/test_approve_exit_orders.py; the repair as built: branch '
-                   'held/u05-with-bug51)', false_today=('flagged',))
+# Refused before the claim, for a proposal that is unknown or has expired:
+# failed, NOT flagged, nothing sent. This was BUG-51, and six strict xfails
+# that expected the flag; the owner's decision 19 is that it is not repaired
+# (the module docstring), so these are plain rows of what approve answers.
+_UNFLAGGED_BEFORE_THE_CLAIM = dict(success=False, flagged=False, requests=0, orders=0)
 _BUG_35 = dict(bug='BUG-35: a RESUME that fails before placement, or is refused cleanly, is filed FAILED / '
                    'never sent although the first attempt may have placed the order',
                false_today=('flagged', 'status'))
@@ -196,21 +209,20 @@ _STRATEGY = {'strategy': 'orb_bhp', 'client_intent_id': 'orb_bhp:open:7c1'}
 
 # ---- A. refused before the claim ---------------------------------------------
 
-@path('unknown id', success=False, flagged=True, status=None, requests=0, orders=0, **_BUG_51)
+@path('unknown id', status=None, **_UNFLAGGED_BEFORE_THE_CLAIM)
 def _(ctx):
     ctx.quantity_proposal()
     return _approve(ctx, 40_404)
 
 
-@path('pending past its ttl', success=False, flagged=True, status='EXPIRED', requests=0, orders=0, **_BUG_51)
+@path('pending past its ttl', status='EXPIRED', **_UNFLAGGED_BEFORE_THE_CLAIM)
 def _(ctx):
     proposal_id = ctx.quantity_proposal()
     backdate(ctx.store, proposal_id, THREE_DAYS)
     return _approve(ctx, proposal_id)
 
 
-@path("pending past its ttl: a strategy's amount-sized BUY", success=False, flagged=True, status='EXPIRED',
-      requests=0, orders=0, **_BUG_51)
+@path("pending past its ttl: a strategy's amount-sized BUY", status='EXPIRED', **_UNFLAGGED_BEFORE_THE_CLAIM)
 def _(ctx):
     # The age rule does not depend on who wrote the proposal, on its side or
     # on how it is sized: the other kind of proposal than the row above.
@@ -219,7 +231,7 @@ def _(ctx):
     return _approve(ctx, proposal_id)
 
 
-@path('already expired', success=False, flagged=True, status='EXPIRED', requests=0, orders=0, **_BUG_51)
+@path('already expired', status='EXPIRED', **_UNFLAGGED_BEFORE_THE_CLAIM)
 def _(ctx):
     proposal_id = ctx.quantity_proposal(BHP, 'BUY', 40.0)
     backdate(ctx.store, proposal_id, THREE_DAYS)
@@ -815,8 +827,7 @@ def _(ctx):
     return _approve(ctx, ctx.quantity_proposal(), resume=True)
 
 
-@path('resume flag on a stale pending row', success=False, flagged=True, status='EXPIRED', requests=0, orders=0,
-      **_BUG_51)
+@path('resume flag on a stale pending row', status='EXPIRED', **_UNFLAGGED_BEFORE_THE_CLAIM)
 def _(ctx):
     # The flag does not make a resume: only an APPROVED row - a claim somebody
     # holds - is exempt from the age rule. A row nobody ever claimed, three
@@ -827,8 +838,8 @@ def _(ctx):
     return _approve(ctx, proposal_id, resume=True)
 
 
-@path("resume flag on a stale pending row: the executor's own close", success=False, flagged=True,
-      status='EXPIRED', requests=0, orders=0, **_BUG_51)
+@path("resume flag on a stale pending row: the executor's own close", status='EXPIRED',
+      **_UNFLAGGED_BEFORE_THE_CLAIM)
 def _(ctx):
     # The caller that asks to resume in production is a strategy's executor,
     # for a proposal it wrote itself (auto_executor.py::AutoExecutor._submit_intent).
@@ -968,12 +979,6 @@ def _defect(reason: str) -> str:
 def test_the_defect_rows_are_the_ones_this_file_knows():
     """So that a row cannot be parked under ``xfail`` without a second look."""
     assert {name: _defect(PATHS[name][1].bug) for name in _DEFECT_ROWS} == {
-        'unknown id': 'BUG-51',
-        'pending past its ttl': 'BUG-51',
-        "pending past its ttl: a strategy's amount-sized BUY": 'BUG-51',
-        'already expired': 'BUG-51',
-        'resume flag on a stale pending row': 'BUG-51',
-        "resume flag on a stale pending row: the executor's own close": 'BUG-51',
         'final transition lost to another writer': 'BUG-36',
         'resume: the resumed request is placed, final transition lost to another writer': 'BUG-36',
         'resume: reply was lost, catalogue now unreachable': 'BUG-35',
@@ -1496,3 +1501,65 @@ def test_a_missing_or_non_positive_quantity_never_reaches_the_trader(tmp_duckdb_
     assert sent(rpc) == [] and not reply.is_success() and reply.not_submitted is True
     assert 'No valid quantity or amount' in str(reply.error)
     assert sdk._proposal_store().get(proposal_id).status == 'FAILED'
+
+
+# --------------------------------------------------------------------------
+# Decision 19: how the executor files a refusal before the claim
+# --------------------------------------------------------------------------
+
+# The rows that were BUG-51's: the four the defect was registered with, and the
+# same return reached with the resume flag set (the caller that sets it in
+# production is the AutoExecutor).
+_REFUSED_BEFORE_THE_CLAIM = (
+    'unknown id',
+    'pending past its ttl',
+    "pending past its ttl: a strategy's amount-sized BUY",
+    'already expired',
+    'resume flag on a stale pending row',
+    "resume flag on a stale pending row: the executor's own close",
+)
+
+
+@pytest.mark.parametrize('name', _REFUSED_BEFORE_THE_CLAIM,
+                         ids=[name.replace(' ', '_') for name in _REFUSED_BEFORE_THE_CLAIM])
+def test_the_executor_files_a_refusal_before_the_claim_unknown(name, tmp_duckdb_path):
+    """What the owner's decision 19 keeps, as a table over the rows that were
+    BUG-51's. approve refuses an unknown id and an expired proposal without
+    asking the trader anything and WITHOUT the statement that nothing was
+    sent; the AutoExecutor, which reads a failed reply by that statement and
+    otherwise by its words (auto_executor.py::AutoExecutor._submit_intent,
+    through submission_outcome.py::classify_submission), files the attempt
+    UNKNOWN - an opening and a close alike. Neither refusal has a word of
+    refusal in it ("not found", "expired"), so the flag is the one thing that
+    would file it REJECTED: the control. That inference - "the proposal store
+    shows no claim, so nothing was sent" - is the one the decision drops. An
+    UNKNOWN intent is resolved by the trader's journal on the executor's next
+    pass where the trader holds a claim for it; here it holds none (no RPC
+    call was made), and the intent stays UNKNOWN in the running process.
+    Through the real executor, stores and Trader: tests/test_approve_refusal_flag.py."""
+    rpc = RecordingRpc()
+    ctx = Ctx(make_sdk(tmp_duckdb_path, rpc, proposal_ttl_hours=TTL_HOURS), rpc)
+    approve = ctx.sdk.approve
+    asked_of_the_trader: list[list] = []
+
+    def recorded(proposal_id, **kwargs):
+        before = len(rpc.calls)
+        try:
+            return approve(proposal_id, **kwargs)
+        finally:
+            asked_of_the_trader.append(rpc.calls[before:])
+
+    ctx.sdk.approve = recorded
+    scenario, _expect = PATHS[name]
+    reply = scenario(ctx).reply
+
+    assert not reply.is_success() and reply.not_submitted is False, reply.error
+    assert asked_of_the_trader[-1] == [], 'the refusal asked the trader something'
+    words = str(reply.error)
+    for kind in (OPEN, CLOSE):
+        # The facts as _submit_intent hands them over: approval began, a reply
+        # came back (nothing raised), its words, its flag, no order recovered.
+        flag = reply.not_submitted is True
+        assert classify_submission(kind, True, False, words, flag, False) == UNKNOWN, (kind, words)
+        assert classify_submission(kind, True, False, words, True, False) == REJECTED, (
+            f'{kind}: the flag is not what decides the filing of {words!r}')

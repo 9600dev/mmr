@@ -34,20 +34,28 @@ pinned as it stands in tests/test_cli_buy_sell_dispatch.py
 that is not a number at all (a word, a mapping) raised TypeError where it was
 read; it is a refusal now.
 
-``may_close_from_positions_report`` and ``unreadable_size_refusal`` are what a
-caller does when the size it holds is unreadable and it has asked the positions
-read instead: the ONE order that may still go out is the BUY that was already
-sent in that state - a stated quantity against a reported short, now clamped to
-it. A SELL, or a whole-position close, built from the positions read alone
-would be an order MMR does not send today and would displace a stop that stays
-working today: that is a decision, not a repair.
+``close_source`` says WHICH read a close believes (the owner's decision 11,
+fix unit D64): the portfolio row's size when it is a finite number other than
+zero - the cache is kept, and the positions read is not asked; otherwise the
+positions read's size for the same instrument, when that is one; otherwise
+none, and nothing is sent. A row that reads zero used to end the search: the
+last mark of a position closed earlier stays in the server's cache for good,
+and it hid a position IB reports from `close` (BUG-23, from the other side).
+
+``may_close_from_positions_report`` and ``unreadable_size_refusal`` are the
+rule that stood before that decision, for a size that is unreadable: the ONE
+order that went out from the positions read was the BUY that was already sent
+in that state - a stated quantity against a reported short, clamped to it.
+`close` no longer refuses by them. It still asks the first, to send that one
+BUY as it was sent (whole, with no strategy's executor asked), and the second
+for its words when neither read states a size.
 
 No ``deal.has`` / ``deal.pure``: these run inside the SDK, which the strategy
 service calls from its executor thread while other threads log.
 """
 import math
 
-from typing import NamedTuple, Optional
+from typing import NamedTuple, Optional, Tuple
 
 import deal
 
@@ -137,6 +145,45 @@ def close_order(position: float, requested: Optional[float] = None) -> CloseOrde
     if asked > held:
         asked = held
     return CloseOrder(action, asked, '')
+
+
+def _is_a_size(size: Optional[float]) -> bool:
+    """A finite number other than zero: what states a side and a bound."""
+    return size is not None and math.isfinite(size) and size != 0
+
+
+@deal.safe
+@deal.ensure(
+    lambda portfolio_size, positions_size, result: result[0] is None or _is_a_size(result[0]),
+    message='the believed size is a finite number other than zero, or there is none')
+@deal.ensure(
+    lambda portfolio_size, positions_size, result: (result[1] == 'portfolio') == _is_a_size(portfolio_size),
+    message='the portfolio row is believed exactly when its size is a finite number other than zero')
+@deal.ensure(
+    lambda portfolio_size, positions_size, result: (
+        (result[1] == 'positions') == (not _is_a_size(portfolio_size) and _is_a_size(positions_size))),
+    message='the positions read is believed exactly when the portfolio row states no size and it does')
+@deal.ensure(
+    lambda portfolio_size, positions_size, result: (
+        (result[1] == 'portfolio' and result[0] == portfolio_size)
+        or (result[1] == 'positions' and result[0] == positions_size)
+        or (result[1] == '' and result[0] is None)),
+    message='the size is the one the named read states, and never a size from neither')
+def close_source(portfolio_size: Optional[float],
+                 positions_size: Optional[float]) -> Tuple[Optional[float], str]:
+    """The size a close believes, and the read it came from: ``'portfolio'``,
+    ``'positions'``, or ``''`` with no size when neither read states one.
+
+    ``portfolio_size`` is what the portfolio row says (None: no number);
+    ``positions_size`` what the positions read says for the same instrument
+    (None: not asked, no row, a read that failed). The portfolio row is
+    believed whenever it states a size, whatever the positions read says.
+    """
+    if _is_a_size(portfolio_size):
+        return portfolio_size, 'portfolio'
+    if _is_a_size(positions_size):
+        return positions_size, 'positions'
+    return None, ''
 
 
 def may_close_from_positions_report(reported, requested) -> bool:

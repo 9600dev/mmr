@@ -134,6 +134,63 @@ def default_config_path() -> str:
     return str(config_dir / 'trader.yaml')
 
 
+# The policy files of a process, by what each is: the trader configuration
+# (account, mode, risk limits), the trading filter (deny / allow lists) and
+# the position-sizing rules.
+POLICY_FILES = ('trader_config', 'trading_filter', 'position_sizing')
+
+
+def policy_files(trader_config: str) -> Dict[str, str]:
+    """The full path of every policy file in force for a process that read
+    ``trader_config`` (its trader.yaml, as its Container opened it - a leading
+    ``~`` is not expanded, as the Container does not expand it).
+
+    The trading filter and the sizing rules are NOT looked for beside that
+    trader.yaml: their loaders read them from the configuration directory
+    whatever file the process was started with, and this reports where they
+    do (which directory a second stack's policy should come from is owner
+    decision 140). It reads nothing and changes nothing.
+    """
+    from trader.trading.position_sizing import _default_path as sizing_path
+    from trader.trading.trading_filter import _default_path as filter_path
+    return {
+        'trader_config': os.path.abspath(trader_config) if trader_config else '',
+        'trading_filter': os.path.abspath(str(filter_path())),
+        'position_sizing': os.path.abspath(str(sizing_path())),
+    }
+
+
+def policy_directories(files: Mapping[str, str]) -> Tuple[str, ...]:
+    """The distinct directories the stated policy files are in, in the order
+    of POLICY_FILES. More than one: the files are not in one directory."""
+    directories: list = []
+    for name in POLICY_FILES:
+        path = files.get(name)
+        if path and os.path.dirname(path) not in directories:
+            directories.append(os.path.dirname(path))
+    return tuple(directories)
+
+
+def say_policy_files(service: str, trader_config: str, log: Any, level: int = logging.INFO) -> None:
+    """What a service logs at start: the full path of every policy file in
+    force (``policy_files`` of the trader.yaml its Container read) at
+    ``level``, and a WARNING when they are not in one directory. Total: a line
+    of the start log never ends a start."""
+    try:
+        files = policy_files(trader_config)
+        log.log(level, '%s: policy files in force: trader configuration %s; trading filter %s; position sizing %s',
+                service, files['trader_config'] or '(none)', files['trading_filter'], files['position_sizing'])
+        directories = policy_directories(files)
+        if len(directories) > 1:
+            log.warning(
+                '%s: the policy files in force are not in one directory (%s). The trading filter and the sizing '
+                'rules are read from the configuration directory whatever trader.yaml a service is started with: '
+                'a trading_filters.yaml or position_sizing.yaml beside %s is NOT in force',
+                service, ', '.join(directories), files['trader_config'] or 'that trader.yaml')
+    except Exception as ex:     # noqa: BLE001 - see the docstring
+        log.warning('%s: the policy files in force could not be listed: %s: %s', service, type(ex).__name__, ex)
+
+
 class _RecordingLoader(yaml.SafeLoader):
     """``yaml.SafeLoader`` that also records every TOP-LEVEL key the document states more
     than once, with the lines it stands on. The value kept is the last one, as

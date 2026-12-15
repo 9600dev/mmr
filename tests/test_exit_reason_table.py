@@ -19,11 +19,16 @@ a visible edit of this file and not a line in a larger diff.
    function that hands the chokepoint an order and says whether that path
    reads the record. Until BUG-05 was repaired the expressive path (approve,
    the executor, the emergency close) and the restore itself did not; they
-   do now. The one path that still does not cannot cancel anything (resize,
-   which defers when anything is working). It is listed as such rather than
-   hidden, and a record that any path leaves unread is thrown away - logged,
-   never applied - when the next request takes the order lock
-   (``Trader._discard_unread_displaced``, the reader that is nobody's).
+   do now. The last path that did not was the resize trim, listed here as
+   one that "cannot displace: it defers, with nothing changed, when any
+   working exit exists". That was not true (BUG-276): it defers on what
+   IB's answer to this client's open-orders request shows, and reduction
+   coordination reads every working order the service knows of - an exit
+   the first read missed was cancelled by the trim and nobody was told. It
+   reads the record now, so every path does; a record that any path leaves
+   unread is thrown away - logged, never applied - when the next request
+   takes the order lock (``Trader._discard_unread_displaced``, the reader
+   that is nobody's).
 """
 from __future__ import annotations
 
@@ -150,7 +155,11 @@ CHOKEPOINT_CALLERS = {
                 'it releases the order lock (the halves of a flip leave the record to that call): approve, '
                 'the executor and the emergency close name what they cancelled; they put nothing back (N1)'),
     ('trader/trading/trading_runtime.py', 'Trader._resize_position'):
-        ('never', 'cannot displace: it defers, with nothing changed, when any working exit exists'),
+        (READS, 'in the same function, after the placement returns and on either outcome, under the hold of '
+                'the order lock that produced the record: a trim that went out names what it cancelled in '
+                'warnings and in its protection field, a trim that failed in one sentence; it puts nothing '
+                "back. It defers when IB's open-orders answer shows a working exit - but coordination reads "
+                "the session's own list, which can hold one that answer did not (BUG-276)"),
     ('trader/trading/trading_runtime.py', 'Trader._restore_displaced'):
         (READS, 'in the same function, after its loop: an exit it put back and a later re-placement '
                 'cancelled again is reported as not restored'),
@@ -158,8 +167,10 @@ CHOKEPOINT_CALLERS = {
 RECORD_READERS = {
     ('trader/trading/trading_runtime.py', 'Trader._place_standalone_order'): 2,     # normal path and except branch
     ('trader/trading/trading_runtime.py', 'Trader.place_order_simple'): 1,          # the direct path, under its lock
-    ('trader/messaging/trader_service_api.py', 'TraderServiceApi.place_order_simple'): 1,   # its fallback (above)
+    # its fallback (above): in the placement the handler runs as a task and answers for at its deadline (D42)
+    ('trader/messaging/trader_service_api.py', 'TraderServiceApi.place_order_simple.placed'): 1,
     ('trader/trading/trading_runtime.py', 'Trader._report_displaced'): 1,           # the expressive path
+    ('trader/trading/trading_runtime.py', 'Trader._resize_position'): 1,            # the trim, on either outcome
     ('trader/trading/trading_runtime.py', 'Trader._restore_displaced'): 1,          # what the restore itself cancelled
     # Nobody's reader: at the start of every outermost hold of the order lock, a record the
     # previous workflow left unread is logged and dropped. It reports to no request and
@@ -186,12 +197,14 @@ def test_the_record_is_read_exactly_where_the_table_says():
         f'CHOKEPOINT_CALLERS with it. Found {readers}')
 
 
-def test_the_one_path_that_does_not_read_the_record_is_the_one_that_cannot_displace():
-    """Every function that hands the chokepoint a non-child exit reads the record, or is the
-    resize trim, which defers before it could cancel anything. A new path that forgets would
-    have to be written into the table as 'never' - and then explain itself here."""
+def test_no_path_to_the_chokepoint_leaves_the_record_unread():
+    """Every function that hands the chokepoint a non-child exit reads the record. The resize
+    trim was the exception, on the claim that it "cannot displace" because it defers when any
+    working exit exists; it could (BUG-276: its deferral and the coordination read two
+    different lists), and it reads the record now. A new path that forgets would have to be
+    written into the table as 'never' - and then explain itself here."""
     unread = {caller for caller, (reads, _why) in CHOKEPOINT_CALLERS.items() if reads != READS}
-    assert unread == {('trader/trading/trading_runtime.py', 'Trader._resize_position')}
+    assert unread == set()
 
 
 def test_the_report_and_the_discard_are_each_called_from_one_place():

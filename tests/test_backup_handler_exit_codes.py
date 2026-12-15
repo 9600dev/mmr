@@ -19,10 +19,12 @@ which directories count as recovery points (each way a snapshot can fail to be
 whole, one at a time), what the two copy functions do when the source is held,
 damaged, missing or slow, and the module run as the offline tool.
 
-Pinned as strict expected failures, stating the correct behaviour:
-  * BUG-109 - a snapshot that did not complete is never removed: every failing
-    night leaves one more directory holding a full copy of every database
-    that did copy.
+Was pinned as strict expected failures here and is fixed (decision 52 b):
+  * BUG-109 - a snapshot that did not complete was never removed: every failing
+    night left one more directory holding a full copy of every database that
+    did copy. A run that completes removes the incomplete automatic snapshots
+    older than itself, a run that fails keeps the newest `keep`; and a run
+    whose directory was removed under it no longer reports complete.
 
 Was pinned that way here and is fixed (the handler refuses what the stores
 refuse; tests/test_backup_refuses_host_shadow.py has every way the command
@@ -32,6 +34,17 @@ that is the owner's):
     volume. The stores refuse to open a database there; the backup handler
     did not, so a host-side run snapshotted the HOST database, moved `latest`
     to it and pruned a real recovery point.
+
+Fixed with its tests written first (seen failing on the tree before it):
+  * BUG-377 - a complete automatic snapshot that `latest` could not be moved
+    to ended 0 with the line "latest → <backups>/latest", in the handler and
+    in the offline tool. It ends 1 and says which snapshot `latest` still
+    names. The --name half (a named backup prints that line too) is pinned
+    as a strict expected failure and handed back: two landed tests of
+    decision 52 require the line for --name.
+  * BUG-378 - with no database path configured the handler, in text mode,
+    printed that there is nothing to back up and ended 0. It reports through
+    the helper `data compact` uses: exit status 1.
 """
 import argparse
 import ast
@@ -54,14 +67,11 @@ import pytest
 from hypothesis import HealthCheck, given, settings, strategies as st
 
 from trader import mmr_cli as cli
+from trader.common import logging_helper
 from trader.container import Container
 from trader.data import db_backup
 from trader.data.db_backup import MANIFEST, backup_sqlite_database, restore_snapshot, run_backup
 from trader.data.duckdb_store import SHADOWED_DB_MARKER, DuckDBConnection, ShadowedDatabaseError
-
-BUG_109 = ('BUG-109: incomplete snapshots are never pruned - every failing night leaves another directory holding '
-           'a full copy of every database that did copy')
-
 
 def _database(path: Path, label: str = 'live'):
     con = duckdb.connect(str(path))
@@ -121,7 +131,8 @@ class Install:
         self._monkeypatch.setattr(cli, '_json_mode', json_mode)
         arguments = {'keep': 7, 'name': None}
         arguments.update(flags)
-        logging.disable(logging.CRITICAL)        # as the CLI entry point does: stdout is the document only
+        # as the CLI entry point does: no log record reaches a handler, so stdout is the document only
+        restore_logging = logging_helper.command_line_logging('data')
         try:
             try:
                 cli._handle_data_backup(argparse.Namespace(**arguments))
@@ -129,7 +140,7 @@ class Install:
             except SystemExit as ex:
                 status = ex.code
         finally:
-            logging.disable(logging.NOTSET)
+            restore_logging()
         return status, self._capsys.readouterr().out
 
     def snapshots(self):
@@ -260,16 +271,265 @@ def test_the_handler_defaults_are_those_of_the_command_line(install, monkeypatch
     assert (parsed.keep, parsed.name) == (7, None)
 
 
-def test_today_an_unconfigured_database_path_is_a_message_and_exit_status_zero(install, monkeypatch):
-    """PIN of today's behaviour (WP-25 finding), not a requirement: with no
-    `duckdb_path` the nightly job backs up nothing and still exits 0."""
-    monkeypatch.setattr(Container, 'instance', classmethod(lambda cls: SimpleNamespace(config=lambda: {})))
+# ── BUG-377: a complete snapshot that did not become the recovery point ──────
 
+def _words(text: str) -> str:
+    """Rich breaks a long line where it likes; the words are what is compared."""
+    return ''.join(text.split())
+
+
+def _exit_status(status):
+    """What the process ends with: the code of a SystemExit, or - the handler
+    having returned - the exit code it recorded for `main()` to end with."""
+    return status if status is not None else cli._exit_code
+
+
+def _latest_cannot_be_moved(monkeypatch):
+    """The rename that puts the new `latest` link in place fails, as on a
+    directory entry that cannot be replaced. Everything before it - the copies,
+    the manifest - is done; the link still names what it named."""
+    real = db_backup.os.replace
+
+    def replace(source, destination, *args, **kwargs):
+        if Path(destination).name == 'latest':
+            raise PermissionError('read-only directory entry')
+        return real(source, destination, *args, **kwargs)
+
+    monkeypatch.setattr(db_backup.os, 'replace', replace)
+
+
+@pytest.fixture
+def the_night_latest_did_not_move(install, monkeypatch):
+    """One good night (`latest` names it), then the move of `latest` fails."""
+    _database(install.data / 'mmr.duckdb')
+    _ticking_clock(monkeypatch)
+    assert install.backup(keep=1)[0] is None and cli._exit_code == 0
+    previous, = install.snapshots()
+    _latest_cannot_be_moved(monkeypatch)
+    return SimpleNamespace(install=install, previous=previous)
+
+
+@pytest.mark.parametrize('json_mode', [True, False])
+def test_a_complete_snapshot_that_latest_was_not_moved_to_ends_non_zero_and_says_what_latest_still_names(
+        the_night_latest_did_not_move, json_mode):
+    """BUG-377. The snapshot is whole, the link still names LAST night's, and
+    nothing was pruned: an empty volume would be seeded from the older one.
+    The night ended 0 with the line "latest → <backups>/latest"."""
+    install, previous = the_night_latest_did_not_move.install, the_night_latest_did_not_move.previous
+
+    status, output = install.backup(json_mode=json_mode, keep=1)
+
+    assert _exit_status(status) == 1, 'pycron records the night as backed up'
+    written, = [name for name in install.snapshots() if name != previous]
+    assert install.latest() == previous, 'the fixture: the link was not moved'
+    assert (install.backups / previous).is_dir(), 'the snapshot `latest` names was pruned'
+    if json_mode:
+        document = json.loads(output)                                   # the same document as a healthy run's
+        assert document['title'] == 'DB Backup' and sorted(document) == ['data', 'title']
+        assert document['data']['complete'] is True and document['data']['latest_updated'] is False
+        assert document['data']['pruned'] == [] and document['data']['dir'] == str(install.backups / written)
+    else:
+        said = _words(output)
+        assert 'latest→' not in said and 'latest->' not in said, 'a line that reads as if the link had moved'
+        assert _words(f'DB backup → {install.backups / written}') in said, 'the snapshot WAS written'
+        assert _words(f'{install.backups}/latest still points at {previous}') in said
+        assert _words('Nothing was pruned') in said
+        assert 'INCOMPLETE' not in output, 'the snapshot is complete: it can be restored by name'
+
+
+@pytest.mark.parametrize('json_mode', [True, False])
+def test_the_first_snapshot_ever_that_latest_was_not_moved_to_says_there_is_no_latest(install, monkeypatch,
+                                                                                    json_mode):
+    """No earlier night: there is no link at all, and an empty volume would be
+    seeded from nothing."""
+    _database(install.data / 'mmr.duckdb')
+    _latest_cannot_be_moved(monkeypatch)
+
+    status, output = install.backup(json_mode=json_mode)
+
+    assert _exit_status(status) == 1 and install.latest() is None
+    snapshot, = install.snapshots()
+    if json_mode:
+        assert json.loads(output)['data']['latest_updated'] is False
+    else:
+        said = _words(output)
+        assert 'latest→' not in said and _words(f'there is no {install.backups}/latest') in said
+        assert snapshot in said
+
+
+@pytest.mark.parametrize('json_mode', [True, False])
+def test_a_night_latest_did_not_move_does_not_end_the_operators_interactive_session(
+        the_night_latest_did_not_move, monkeypatch, json_mode):
+    """U16's rule for this handler: typed in the REPL, a failure is said and
+    recorded - a SystemExit out of a handler ends the session."""
+    monkeypatch.setattr(cli, '_interactive', True)
+
+    status, output = the_night_latest_did_not_move.install.backup(json_mode=json_mode, keep=1)
+
+    assert status is None, f'the handler raised SystemExit({status}) inside the REPL'
+    assert cli._exit_code == 1
+    if not json_mode:
+        assert _words(f'still points at {the_night_latest_did_not_move.previous}') in _words(output)
+
+
+@pytest.mark.parametrize('json_mode', [True, False])
+def test_a_healthy_night_still_ends_zero_with_the_line_that_says_where_latest_is(install, monkeypatch, json_mode):
+    """Control: the link moved in this run, so the line is true."""
+    _database(install.data / 'mmr.duckdb')
+    _ticking_clock(monkeypatch)
+    assert install.backup(keep=1)[0] is None
+
+    status, output = install.backup(json_mode=json_mode, keep=1)
+
+    snapshot, = install.snapshots()                       # last night's was pruned
+    assert _exit_status(status) == 0 and install.latest() == snapshot
+    if json_mode:
+        data = json.loads(output)['data']
+        assert data['latest_updated'] is True and len(data['pruned']) == 1
+    else:
+        said = _words(output)
+        assert _words(f'latest → {install.backups}/latest') in said and 'stillpointsat' not in said
+
+
+@pytest.mark.parametrize('json_mode', [True, False])
+def test_a_named_backup_ends_zero_although_latest_is_where_it_was(the_night_latest_did_not_move, json_mode):
+    """Control: a named backup never moves `latest` (`latest_updated` is false
+    by design), so that is no failure - also on a night the link could not
+    have been moved."""
+    install, previous = the_night_latest_did_not_move.install, the_night_latest_did_not_move.previous
+
+    status, output = install.backup(json_mode=json_mode, name='before_upgrade')
+
+    assert _exit_status(status) == 0 and install.latest() == previous
+    assert sorted(install.snapshots()) == sorted([previous, 'before_upgrade'])
+    if json_mode:
+        data = json.loads(output)['data']
+        assert data['complete'] is True and data['latest_updated'] is False
+    else:
+        assert 'stillpointsat' not in _words(output) and 'INCOMPLETE' not in output
+
+
+BUG_377_NAMED = ('BUG-377, the --name half - handed back, not built: a named backup still prints "latest → '
+                 '<backups>/latest", a line that reads as if the link had moved. Two landed tests of decision 52 '
+                 '(tests/test_backup_under_host_db_override.py::test_the_text_says_the_directory_and_that_what_an_'
+                 'empty_volume_is_seeded_from_was_not_touched[named] and ::test_which_directory_is_written_for_'
+                 'every_marker_override_kind_and_output[... named, text]) require that line for --name')
+
+
+@pytest.mark.xfail(strict=True, raises=AssertionError, reason=BUG_377_NAMED)
+def test_a_named_backup_says_latest_is_unchanged_and_prints_no_line_that_reads_as_if_it_had_moved(install,
+                                                                                                monkeypatch):
+    _database(install.data / 'mmr.duckdb')
+    _ticking_clock(monkeypatch)
+    assert install.backup(keep=1)[0] is None
+    automatic, = install.snapshots()
+
+    status, output = install.backup(json_mode=False, name='before_upgrade')
+
+    assert _exit_status(status) == 0 and install.latest() == automatic
+    said = _words(output)
+    assert 'latest→' not in said, 'a named backup never moves `latest`'
+    assert 'unchanged' in said
+
+
+@pytest.mark.parametrize('link, says', [
+    ('names last night', '{backups}/latest still points at 2026-12-01T03-17-00_clean'),
+    ('absent', 'there is no {backups}/latest'),
+    ('a directory', '{backups}/latest is not a link'),
+])
+def test_what_is_said_about_latest_is_read_off_the_disk(tmp_path, link, says):
+    data, backups = tmp_path / 'data', tmp_path / 'backups'
+    data.mkdir()
+    _database(data / 'mmr.duckdb')
+    if link == 'names last night':
+        assert _nightly(data, backups, 1)['latest_updated']
+    elif link == 'a directory':
+        (backups / 'latest').mkdir(parents=True)                # a real cause: a link copied as a directory
+        (backups / 'latest' / 'mmr.duckdb').write_text('x')
+    tonight = backups / '2026-12-02T03-17-00_clean'
+    summary = {'complete': True, 'latest_updated': False, 'dir': str(tonight), 'pruned': []}
+
+    said = db_backup.latest_not_moved(summary, backups, None)
+
+    assert says.format(backups=backups) in said and str(tonight) in said and 'Nothing was pruned' in said
+    assert '→' not in said and '->' not in said
+    assert db_backup.latest_not_moved(summary, backups, 'milestone') is None, 'a named backup never moves it'
+    assert db_backup.latest_not_moved({**summary, 'latest_updated': True}, backups, None) is None
+    assert db_backup.latest_not_moved({**summary, 'complete': False}, backups, None) is None, (
+        'an incomplete snapshot is reported as incomplete, by the branch that always did')
+
+
+def test_latest_as_a_directory_is_a_real_night_on_which_the_link_cannot_be_moved(tmp_path):
+    """Not only a stand-in for `os.replace`: a `latest` that was copied as a
+    directory cannot be replaced by a link, on Linux as on macOS."""
+    data, backups = tmp_path / 'data', tmp_path / 'backups'
+    data.mkdir()
+    _database(data / 'mmr.duckdb')
+    (backups / 'latest').mkdir(parents=True)
+    (backups / 'latest' / 'mmr.duckdb').write_text('a copy, not a link')
+
+    summary = _nightly(data, backups, 1)
+
+    assert summary['complete'] is True and summary['latest_updated'] is False
+    assert f'{backups}/latest is not a link' in db_backup.latest_not_moved(summary, backups, None)
+
+
+# ── BUG-378: no database path configured ─────────────────────────────────────
+
+UNCONFIGURED = {'no key': {}, 'an empty value': {'duckdb_path': ''}, 'null': {'duckdb_path': None}}
+
+
+@pytest.mark.parametrize('json_mode', [True, False])
+@pytest.mark.parametrize('how', sorted(UNCONFIGURED))
+def test_an_unconfigured_database_path_is_a_failed_backup_not_exit_status_zero(install, monkeypatch, how, json_mode):
+    """BUG-378. A trader.yaml that has lost its `duckdb_path` line: the nightly
+    job - which runs in text mode - backed up nothing, said so with a bare
+    print, and ended 0, every night. `data compact` always ended 1 on the
+    same branch. (With --json the exit status was 1 before the repair as
+    well: a `success: false` document records it as it is serialised. Those
+    cases are controls; the test that stood here pinned only that the handler
+    returns, as "today's behaviour, not a requirement".)"""
+    monkeypatch.setattr(Container, 'instance', classmethod(
+        lambda cls: SimpleNamespace(config=lambda: UNCONFIGURED[how])))
+
+    status, output = install.backup(json_mode=json_mode)
+
+    assert _exit_status(status) == 1, 'pycron records a night with no backup as backed up'
+    if json_mode:
+        assert json.loads(output) == {'success': False, 'message': 'duckdb_path not configured — nothing to back up'}
+    else:
+        assert _words(output) == _words('duckdb_path not configured — nothing to back up')
+    assert not install.backups.exists(), 'something was created under the backup directory'
+    assert sorted(path.name for path in install.root.iterdir()) == ['data']
+
+
+@pytest.mark.parametrize('json_mode', [True, False])
+def test_an_unconfigured_database_path_does_not_end_the_operators_interactive_session(install, monkeypatch,
+                                                                                    json_mode):
+    """U16's rule for this handler: the failure is recorded, never raised."""
+    monkeypatch.setattr(Container, 'instance', classmethod(lambda cls: SimpleNamespace(config=lambda: {})))
+    monkeypatch.setattr(cli, '_interactive', True)
+
+    status, output = install.backup(json_mode=json_mode)
+
+    assert status is None, f'the handler raised SystemExit({status}) inside the REPL'
+    assert cli._exit_code == 1 and 'nothing to back up' in output
+
+
+def test_the_backup_and_the_compaction_report_an_unconfigured_path_the_same_way(install, monkeypatch, capsys):
+    """The twin branch of `data compact` is the reference: one document shape,
+    one exit status."""
+    monkeypatch.setattr(Container, 'instance', classmethod(lambda cls: SimpleNamespace(config=lambda: {})))
+    monkeypatch.setattr(cli, '_json_mode', True)
+
+    cli._handle_data_compact(argparse.Namespace(db=None, apply=False, discard_old=False))
+    compact, compact_status = json.loads(capsys.readouterr().out), cli._exit_code
+    monkeypatch.setattr(cli, '_exit_code', 0)
     status, output = install.backup()
 
-    assert status is None and json.loads(output) == {
-        'success': False, 'message': 'duckdb_path not configured — nothing to back up'}
-    assert not install.backups.exists()
+    backup = json.loads(output)
+    assert (compact_status, _exit_status(status)) == (1, 1)
+    assert sorted(compact) == sorted(backup) == ['message', 'success'] and compact['success'] is backup['success']
 
 
 # ── BUG-108: the host's shadow of the container volume ───────────────────────
@@ -429,8 +689,9 @@ def test_the_manifest_says_what_was_copied_when_and_that_reconciliation_is_requi
     assert manifest['version'] == 1 and manifest['snapshot_id'] == '2026-12-01T03-17-00_clean'
     assert manifest['complete'] is True and manifest['inventory_stable'] is True and manifest['manual'] is False
     assert manifest['broker_reconciliation_required'] is True and manifest['consistency'] == 'per_database'
+    # In the order they were copied: the execution journal before the trading database (BUG-81).
     assert [(item['db'], item['engine'], item['ok']) for item in manifest['databases']] == [
-        ('mmr.duckdb', 'duckdb', True), ('mmr.duckdb.execution.sqlite3', 'sqlite', True)]
+        ('mmr.duckdb.execution.sqlite3', 'sqlite', True), ('mmr.duckdb', 'duckdb', True)]
     stamps = [manifest['started_at']]
     for item in manifest['databases']:
         copy = Path(summary['dir']) / item['db']
@@ -550,7 +811,6 @@ def test_a_run_that_was_interrupted_is_never_the_recovery_point(tmp_path, monkey
     assert Path(second['dir']).is_dir() and Path(third['dir']).is_dir()
 
 
-@pytest.mark.xfail(strict=True, raises=AssertionError, reason=BUG_109)
 def test_what_an_interrupted_run_left_behind_is_cleared_by_the_backups_that_follow(tmp_path, monkeypatch):
     data, backups = tmp_path / 'data', tmp_path / 'backups'
     data.mkdir()
@@ -563,7 +823,6 @@ def test_what_an_interrupted_run_left_behind_is_cleared_by_the_backups_that_foll
     assert not left.exists(), f'{left.name} (no manifest, never restorable) is still there after three good nights'
 
 
-@pytest.mark.xfail(strict=True, raises=AssertionError, reason=BUG_109)
 def test_failing_nights_do_not_pile_up_copies_of_the_databases_that_did_copy(tmp_path):
     """Ten nights on which the trading database cannot be read, with --keep 2:
     the history database is copied in full every night. What stays behind must
@@ -830,10 +1089,439 @@ def test_a_failed_copy_is_an_error_in_the_log_naming_the_database(tmp_path, capl
         f'db-backup: mmr.duckdb → {summary["dir"]}/mmr.duckdb ({megabytes} MB)']
 
 
+# ── what did not complete is bounded (decision 52 b, BUG-109) ────────────────
+
+def _failing(data, backups, day, **kwargs):
+    """A night on which the history database cannot be read: the trading
+    database is copied, the manifest says incomplete."""
+    (data / 'mmr_history.duckdb').write_bytes(b'unreadable tonight')
+    try:
+        summary = _nightly(data, backups, day, **kwargs)
+    finally:
+        (data / 'mmr_history.duckdb').unlink()
+    assert summary['ok'] and not summary['complete']
+    return summary
+
+
+def _listing(backups: Path) -> list:
+    return sorted(path.name for path in backups.iterdir())
+
+
+@pytest.mark.parametrize('why', sorted(NOT_WHOLE))
+def test_a_completing_run_removes_an_older_directory_that_is_not_whole_only_if_it_is_a_real_one_and_not_manual(
+        tmp_path, why):
+    """Each way a directory with the automatic suffix can fail to be a whole
+    snapshot, placed OLDER by name than a run that completes. It goes exactly
+    when it is a real directory whose manifest does not say manual: a link is
+    not followed, a file is not a snapshot, a manual backup is the operator's."""
+    data, backups = tmp_path / 'data', tmp_path / 'backups'
+    data.mkdir()
+    _database(data / 'mmr.duckdb')
+    first = _nightly(data, backups, 1, keep=5)
+    spoiled = Path(_nightly(data, backups, 2, keep=5)['dir'])
+    NOT_WHOLE[why](spoiled)
+    stays = why in ('it is a manual snapshot', 'it is a link, not a directory', 'it is a file, not a directory')
+    elsewhere = _tree(tmp_path / 'elsewhere') if (tmp_path / 'elsewhere').exists() else None
+
+    third = _nightly(data, backups, 3, keep=5)
+
+    assert third['complete'] and third['latest_updated'] and third['pruned'] == []
+    assert third['pruned_incomplete'] == ([] if stays else [spoiled.name])
+    assert os.path.lexists(spoiled) is stays, f'the directory where {why}'
+    assert Path(first['dir']).is_dir() and (backups / 'latest').resolve() == Path(third['dir'])
+    if why == 'it is a link, not a directory':
+        assert spoiled.is_symlink() and _tree(tmp_path / 'elsewhere') == elsewhere, 'the link was followed'
+    if why == 'it is a manual snapshot':
+        assert (spoiled / 'mmr.duckdb').is_file() and (spoiled / MANIFEST).is_file()
+
+
+def test_older_and_newest_are_by_name_never_by_when_a_directory_was_last_written(tmp_path):
+    """A backdated run that completes: the failed night named AFTER it stays
+    although its directory is the oldest on disk, and the one named BEFORE it
+    goes although its directory was written last."""
+    data, backups = tmp_path / 'data', tmp_path / 'backups'
+    data.mkdir()
+    _database(data / 'mmr.duckdb')
+    named_later = Path(_failing(data, backups, 9, keep=5)['dir'])
+    named_earlier = Path(_failing(data, backups, 1, keep=5)['dir'])
+    os.utime(named_later, (946684800, 946684800))                   # written long ago
+    future = dt.datetime.now().timestamp() + 86400
+    os.utime(named_earlier, (future, future))                       # written "tomorrow"
+
+    summary = _nightly(data, backups, 3, keep=5)
+
+    assert summary['complete'] and summary['pruned_incomplete'] == [named_earlier.name]
+    assert named_later.is_dir() and not named_earlier.exists()
+
+
+def test_a_failing_run_never_removes_its_own_directory_and_keeps_the_newest_of_the_rest(tmp_path):
+    """Its own directory is the OLDEST by name here (a backdated run): it is
+    what the operator is about to read, and it is one of the `keep`."""
+    data, backups = tmp_path / 'data', tmp_path / 'backups'
+    data.mkdir()
+    _database(data / 'mmr.duckdb')
+    whole = _nightly(data, backups, 4, keep=2)
+    for night in (5, 6, 7):
+        _failing(data, backups, night, keep=5)
+    # "Newest" is by name: the one named last was written longest ago, the one named first is being written.
+    os.utime(backups / '2026-12-07T03-17-00_clean', (946684800, 946684800))
+    future = dt.datetime.now().timestamp() + 86400
+    os.utime(backups / '2026-12-05T03-17-00_clean', (future, future))
+
+    own = _failing(data, backups, 1, keep=2)
+
+    assert own['pruned_incomplete'] == ['2026-12-05T03-17-00_clean', '2026-12-06T03-17-00_clean']
+    assert own['pruned'] == [] and own['latest_updated'] is False
+    assert (Path(own['dir']) / MANIFEST).is_file() and (Path(own['dir']) / 'mmr.duckdb').is_file()
+    assert _listing(backups) == ['2026-12-01T03-17-00_clean', '2026-12-04T03-17-00_clean',
+                                 '2026-12-07T03-17-00_clean', 'latest']
+    assert (backups / 'latest').resolve() == Path(whole['dir']) and _restorable(backups / 'latest', tmp_path / 'v')
+
+
+def test_a_link_with_the_automatic_suffix_is_not_followed_not_counted_and_not_tried(tmp_path, caplog):
+    """What a failed night left was moved to another disk and a link put in
+    its place. The link is not one of the `keep`, nothing tries to remove it
+    (not even to fail at it), and what it points at is not touched."""
+    data, backups = tmp_path / 'data', tmp_path / 'backups'
+    data.mkdir()
+    _database(data / 'mmr.duckdb')
+    moved = Path(_failing(data, backups, 1, keep=2)['dir'])
+    _replaced_by_a_link(moved)
+    elsewhere = _tree(tmp_path / 'elsewhere')
+    assert moved.is_symlink() and elsewhere
+
+    with caplog.at_level(logging.WARNING, logger='trader.data.db_backup'):
+        failing = [_failing(data, backups, night, keep=2) for night in (2, 3)]
+        complete = _nightly(data, backups, 4, keep=2)
+
+    assert [run['pruned_incomplete'] for run in failing] == [[], []], 'the link took one of the two places'
+    assert complete['pruned_incomplete'] == ['2026-12-02T03-17-00_clean', '2026-12-03T03-17-00_clean']
+    assert moved.is_symlink() and _tree(tmp_path / 'elsewhere') == elsewhere
+    assert [record.getMessage() for record in caplog.records if record.levelno == logging.WARNING] == []
+
+
+def test_with_keep_zero_and_for_a_named_backup_nothing_that_did_not_complete_is_removed(tmp_path, monkeypatch):
+    data, backups = tmp_path / 'data', tmp_path / 'backups'
+    data.mkdir()
+    _database(data / 'mmr.duckdb')
+    _interrupted(monkeypatch, data, backups, 1)
+    for night in (2, 3):
+        assert _failing(data, backups, night, keep=0)['pruned_incomplete'] == []
+    before = _listing(backups)
+
+    complete = _nightly(data, backups, 4, keep=0)
+    named = run_backup(data, backups, keep=1, name='milestone')
+    a_failing_named_one = None
+    (data / 'mmr_history.duckdb').write_bytes(b'unreadable tonight')
+    try:
+        a_failing_named_one = run_backup(data, backups, keep=1, name='torn_milestone')
+    finally:
+        (data / 'mmr_history.duckdb').unlink()
+
+    assert complete['complete'] and named['complete'] and not a_failing_named_one['complete']
+    assert [run['pruned_incomplete'] for run in (complete, named, a_failing_named_one)] == [[], [], []]
+    assert _listing(backups) == sorted(before + [complete['timestamp'], 'latest', 'milestone', 'torn_milestone'])
+
+
+def test_a_named_backup_that_failed_is_the_operators_also_under_a_name_with_the_automatic_suffix(tmp_path):
+    """`--name 1999_milestone_clean` on a night one database could not be
+    read: the manifest says manual and incomplete. Older by name than every
+    automatic run, and never removed by one - complete or failing."""
+    data, backups = tmp_path / 'data', tmp_path / 'backups'
+    data.mkdir()
+    _database(data / 'mmr.duckdb')
+    (data / 'mmr_history.duckdb').write_bytes(b'unreadable tonight')
+    named = run_backup(data, backups, keep=1, name='1999_milestone_clean')
+    (data / 'mmr_history.duckdb').unlink()
+    assert named['ok'] and not named['complete']
+    assert json.loads((Path(named['dir']) / MANIFEST).read_text())['manual'] is True
+
+    runs = [_failing(data, backups, 1, keep=1), _failing(data, backups, 2, keep=1), _nightly(data, backups, 3, keep=1)]
+
+    assert [run['pruned_incomplete'] for run in runs] == [
+        [], ['2026-12-01T03-17-00_clean'], ['2026-12-02T03-17-00_clean']]
+    assert _listing(backups) == ['1999_milestone_clean', '2026-12-03T03-17-00_clean', 'latest']
+    assert (Path(named['dir']) / 'mmr.duckdb').is_file()
+
+
+def test_nothing_that_did_not_complete_is_removed_when_latest_could_not_be_moved(tmp_path, monkeypatch):
+    data, backups = tmp_path / 'data', tmp_path / 'backups'
+    data.mkdir()
+    _database(data / 'mmr.duckdb')
+    failed = _failing(data, backups, 1, keep=3)
+    _latest_cannot_be_moved(monkeypatch)
+
+    summary = _nightly(data, backups, 2, keep=3)
+
+    assert summary['complete'] and summary['latest_updated'] is False
+    assert summary['pruned'] == [] and summary['pruned_incomplete'] == []
+    assert Path(failed['dir']).is_dir()
+
+
+def test_what_did_not_complete_is_removed_only_after_the_new_latest_is_on_disk(tmp_path, monkeypatch):
+    """The order of events of a night that completes, with one failed night
+    behind it: nothing is deleted before the link is renamed and synced."""
+    data, backups = tmp_path / 'data', tmp_path / 'backups'
+    data.mkdir()
+    _database(data / 'mmr.duckdb')
+    failed = Path(_failing(data, backups, 1, keep=3)['dir'])
+    directory = os.stat(backups)
+    events = []
+    real_fsync, real_replace, real_rmtree = os.fsync, os.replace, shutil.rmtree
+
+    def fsync(descriptor):
+        synced = os.fstat(descriptor)
+        if (synced.st_dev, synced.st_ino) == (directory.st_dev, directory.st_ino):
+            events.append('the backups directory synced')
+        return real_fsync(descriptor)
+
+    def replace(source, destination, *args, **kwargs):
+        if Path(destination).name == 'latest':
+            events.append('latest moved')
+        return real_replace(source, destination, *args, **kwargs)
+
+    def rmtree(path, *args, **kwargs):
+        if Path(path).parent == backups:
+            events.append(f'{Path(path).name} deleted')
+        return real_rmtree(path, *args, **kwargs)
+
+    monkeypatch.setattr(db_backup.os, 'fsync', fsync)
+    monkeypatch.setattr(db_backup.os, 'replace', replace)
+    monkeypatch.setattr(db_backup.shutil, 'rmtree', rmtree)
+
+    summary = _nightly(data, backups, 2, keep=3)
+
+    assert summary['pruned_incomplete'] == [failed.name] and (backups / 'latest').resolve() == Path(summary['dir'])
+    assert events == ['latest moved', 'the backups directory synced', f'{failed.name} deleted'], events
+
+
+def test_an_incomplete_snapshot_that_cannot_be_removed_is_a_warning_and_does_not_fail_the_backup(tmp_path,
+                                                                                               monkeypatch, caplog):
+    data, backups = tmp_path / 'data', tmp_path / 'backups'
+    data.mkdir()
+    _database(data / 'mmr.duckdb')
+    stuck, removable = (Path(_failing(data, backups, night, keep=5)['dir']) for night in (1, 2))
+    real = db_backup.shutil.rmtree
+
+    def rmtree(path, *args, **kwargs):
+        if Path(path) == stuck:
+            raise PermissionError('snapshot directory is read-only')
+        return real(path, *args, **kwargs)
+
+    monkeypatch.setattr(db_backup.shutil, 'rmtree', rmtree)
+    with caplog.at_level(logging.WARNING, logger='trader.data.db_backup'):
+        summary = _nightly(data, backups, 3, keep=5)
+
+    assert summary['complete'] and summary['latest_updated'] and summary['pruned'] == []
+    assert summary['pruned_incomplete'] == [removable.name], 'pruned_incomplete must list what was really removed'
+    assert stuck.is_dir() and not removable.exists()
+    warning, = [record.getMessage() for record in caplog.records if record.levelno == logging.WARNING]
+    assert warning == f'db-backup: removing incomplete snapshot {stuck} failed: snapshot directory is read-only'
+
+
+def _left_without_a_manifest(backups: Path, name: str) -> Path:
+    left = backups / name
+    left.mkdir(parents=True)
+    (left / 'mmr.duckdb').write_bytes(b'what had been copied')
+    return left
+
+
+@pytest.mark.parametrize('name, minutes, goes', [
+    ('2026-12-09T03-12-05-250000_clean', 5, False),
+    ('2026-12-09T02-18-05_clean', 59, False),
+    ('2026-12-09T02-16-05_clean', 61, True),
+    ('2026-12-09T01-17-05-250000_clean', 120, True),
+    ('2026-12-09T03-47-05_clean', -30, False),             # named for an instant that has not come
+])
+def test_a_directory_with_no_manifest_is_another_run_still_copying_until_its_name_is_an_hour_old(
+        tmp_path, monkeypatch, name, minutes, goes):
+    """The nightly job is stopped after 60 minutes. A directory with no
+    manifest that was started less than that long ago - by its NAME, which is
+    the UTC instant its run started at - may be a run that is still copying;
+    after that it is what an interrupted run left. Judged on the module's own
+    clock, whose readings during this run are 03:17:05 to 03:17:30."""
+    data, backups = tmp_path / 'data', tmp_path / 'backups'
+    data.mkdir()
+    _database(data / 'mmr.duckdb')
+    (data / 'mmr_history.duckdb').write_bytes(b'unreadable tonight')
+    left = _left_without_a_manifest(backups, name)
+    os.utime(left, (946684800, 946684800))                  # when it was last written is not what is asked
+    _ticking_clock(monkeypatch)
+
+    summary = run_backup(data, backups, keep=1)             # a failing night: only its own directory is kept
+
+    assert not summary['complete'] and Path(summary['dir']).is_dir()
+    assert summary['pruned_incomplete'] == ([name] if goes else []), f'{minutes} minutes old'
+    assert left.exists() is not goes
+
+
+@pytest.mark.parametrize('written_ago, goes', [(5 * 60, False), (2 * 3600, True)])
+def test_a_directory_with_no_manifest_whose_name_is_no_instant_is_judged_by_when_it_was_written(tmp_path,
+                                                                                               written_ago, goes):
+    data, backups = tmp_path / 'data', tmp_path / 'backups'
+    data.mkdir()
+    _database(data / 'mmr.duckdb')
+    left = _left_without_a_manifest(backups, '1999-before-the-move_clean')
+    written = dt.datetime.now().timestamp() - written_ago
+    os.utime(left, (written, written))
+
+    summary = _nightly(data, backups, 1, keep=2)
+
+    assert summary['complete'] and summary['pruned_incomplete'] == ([left.name] if goes else [])
+    assert left.exists() is not goes
+
+
+def test_a_manifest_that_cannot_be_read_is_no_evidence_the_directory_stays_and_a_warning_says_so(tmp_path, caplog):
+    """`manifest.json` is there and reading it fails (here: it is a directory).
+    That is not "no manifest" and not "a manifest that does not say complete"."""
+    data, backups = tmp_path / 'data', tmp_path / 'backups'
+    data.mkdir()
+    _database(data / 'mmr.duckdb')
+    unreadable = Path(_nightly(data, backups, 1, keep=5)['dir'])
+    (unreadable / MANIFEST).unlink()
+    (unreadable / MANIFEST).mkdir()
+    with pytest.raises(OSError):
+        (unreadable / MANIFEST).read_text()
+
+    with caplog.at_level(logging.WARNING, logger='trader.data.db_backup'):
+        summary = _nightly(data, backups, 2, keep=5)
+
+    assert summary['complete'] and summary['latest_updated'] and summary['pruned_incomplete'] == []
+    assert (unreadable / 'mmr.duckdb').is_file(), 'a directory whose manifest could not be read was deleted'
+    warning, = [record.getMessage() for record in caplog.records if record.levelno == logging.WARNING]
+    assert warning.startswith(f'db-backup: the manifest of {unreadable} cannot be read (')
+    assert warning.endswith('); the directory is left as it is')
+
+
+def test_the_directory_latest_names_is_not_removed_whatever_has_become_of_it(tmp_path):
+    """`latest` named a whole snapshot; a database in it was lost since. The
+    nights that follow fail. What an operator opens first is still there."""
+    data, backups = tmp_path / 'data', tmp_path / 'backups'
+    data.mkdir()
+    _database(data / 'mmr.duckdb')
+    _journal(data / 'mmr.duckdb.execution.sqlite3')
+    named = Path(_nightly(data, backups, 1, keep=1)['dir'])
+    (named / 'mmr.duckdb').unlink()
+
+    for night in (2, 3, 4):
+        _failing(data, backups, night, keep=1)
+
+    assert os.readlink(backups / 'latest') == named.name and (named / 'mmr.duckdb.execution.sqlite3').is_file()
+    assert _listing(backups) == [named.name, '2026-12-04T03-17-00_clean', 'latest']
+
+
+def _directory_removed_between_the_copies(monkeypatch):
+    """The review's probe: the snapshot's directory is removed after the first
+    copy (the journal's) and before the second - as another run that removes
+    what looks abandoned would. The second copy re-creates the directory, and
+    the manifest is written into what it re-created."""
+    real = db_backup.backup_database
+
+    def lose_the_directory_then_copy(source, destination, *args, **kwargs):
+        shutil.rmtree(Path(destination).parent)
+        return real(source, destination, *args, **kwargs)
+
+    monkeypatch.setattr(db_backup, 'backup_database', lose_the_directory_then_copy)
+
+
+@pytest.mark.parametrize('json_mode', [True, False])
+def test_a_run_whose_directory_was_removed_under_it_between_two_copies_is_incomplete_and_ends_non_zero(
+        install, monkeypatch, json_mode):
+    """Every copy said ok and the manifest lists them all - in a directory that
+    holds one of the two databases. It was reported complete: exit status 0
+    and "DB backup -> <that directory>"."""
+    _database(install.data / 'mmr.duckdb')
+    _journal(install.data / 'mmr.duckdb.execution.sqlite3')
+    assert install.backup(keep=3)[0] is None
+    previous, = install.snapshots()
+    _directory_removed_between_the_copies(monkeypatch)
+
+    status, output = install.backup(json_mode=json_mode, keep=3)
+
+    torn, = [name for name in install.snapshots() if name != previous]
+    assert sorted(path.name for path in (install.backups / torn).iterdir()) == ['manifest.json', 'mmr.duckdb']
+    assert status == 1, 'pycron records a snapshot that is missing a database as backed up'
+    assert install.latest() == previous
+    if json_mode:
+        document = json.loads(output)['data']
+        assert document['complete'] is False and document['latest_updated'] is False
+        assert [item['ok'] for item in document['databases']] == [True, True]
+    else:
+        assert 'INCOMPLETE' in output and 'DB backup →' not in output
+
+
+def test_a_run_whose_directory_was_removed_under_it_says_so_in_the_log_and_is_bounded_like_any_failed_night(
+        tmp_path, monkeypatch, caplog):
+    """Its manifest says complete. What the directory holds is what counts:
+    the run reports incomplete, an ERROR says why, `latest` stays, and the
+    next good night removes the directory."""
+    data, backups = tmp_path / 'data', tmp_path / 'backups'
+    data.mkdir()
+    _database(data / 'mmr.duckdb')
+    _journal(data / 'mmr.duckdb.execution.sqlite3')
+    first = _nightly(data, backups, 1, keep=3)
+    with monkeypatch.context() as patched:
+        _directory_removed_between_the_copies(patched)
+        with caplog.at_level(logging.ERROR, logger='trader.data.db_backup'):
+            torn = _nightly(data, backups, 2, keep=3)
+
+    assert (torn['ok'], torn['complete'], torn['latest_updated']) == (True, False, False)
+    assert torn['pruned'] == [] and torn['pruned_incomplete'] == []
+    assert json.loads(Path(torn['manifest']).read_text())['complete'] is True, 'the fixture: the manifest says whole'
+    assert (backups / 'latest').resolve() == Path(first['dir'])
+    error, = [record.getMessage() for record in caplog.records if record.levelno == logging.ERROR]
+    assert error.startswith(f'db-backup: {torn["dir"]} does not hold what this run copied into it')
+
+    third = _nightly(data, backups, 3, keep=3)
+
+    assert third['complete'] and third['pruned_incomplete'] == [torn['timestamp']]
+    assert not Path(torn['dir']).exists() and Path(first['dir']).is_dir()
+
+
+@pytest.mark.parametrize('json_mode', [True, False])
+def test_the_handler_says_what_it_removed_on_a_night_that_completes_and_on_one_that_does_not(install, monkeypatch,
+                                                                                            json_mode):
+    _database(install.data / 'mmr.duckdb')
+    (install.data / 'mmr_history.duckdb').write_bytes(b'not a duckdb file at all' * 50)
+    for _ in range(3):
+        assert install.backup(json_mode=json_mode, keep=2)[0] == 1
+    failed = install.snapshots()
+    assert len(failed) == 2, 'three failing nights with --keep 2'
+
+    status, output = install.backup(json_mode=json_mode, keep=2)
+
+    assert status == 1 and len(install.snapshots()) == 2 and install.snapshots()[0] == failed[1]
+    if json_mode:
+        assert json.loads(output)['data']['pruned_incomplete'] == [failed[0]]
+    else:
+        assert _words('removed 1 older incomplete snapshot(s), keeping newest 2') in _words(output)
+    left = install.snapshots()
+
+    (install.data / 'mmr_history.duckdb').unlink()
+    monkeypatch.setattr(cli, '_exit_code', 0)               # the failed nights before this one recorded theirs
+    status, output = install.backup(json_mode=json_mode, keep=2)
+
+    assert status is None and cli._exit_code == 0
+    assert install.snapshots() == [install.latest()], 'the failed nights before a good one are gone'
+    if json_mode:
+        document = json.loads(output)['data']
+        assert document['pruned_incomplete'] == left and document['pruned'] == []
+    else:
+        assert _words('removed 2 incomplete snapshot(s) older than this one') in _words(output)
+
+
 # ── retention, for every sequence of nights ──────────────────────────────────
 
 _night = st.tuples(st.sampled_from(['complete', 'complete', 'failing', 'interrupted', 'named']),
                    st.integers(min_value=0, max_value=3))
+
+
+def _incomplete_automatic_snapshots(backups: Path, whole: list) -> list:
+    """Read off the disk, not asked of the module: real directories with the
+    automatic suffix that are not among the whole ones."""
+    return sorted(path.name for path in backups.iterdir()
+                  if path.is_dir() and not path.is_symlink() and path.name.endswith('_clean')
+                  and path.name not in whole)
 
 
 def _whole_automatic_snapshots(backups: Path) -> list:
@@ -856,13 +1544,19 @@ def test_for_every_sequence_of_nights_latest_is_the_newest_whole_snapshot_and_ke
     night adds one whole snapshot, points `latest` at the newest whole one and
     leaves the newest `keep` (0 = all); nothing else moves `latest` or removes
     a whole snapshot; a named backup is never removed; and `latest`, whenever
-    it exists, can be restored."""
+    it exists, can be restored.
+
+    And what did NOT complete is bounded (decision 52 b; with keep 0 nothing is
+    removed): a complete night removes every incomplete automatic snapshot
+    older by name than its own and no other; a failing night leaves at most
+    `keep` of them, its own and the newest by name of the rest; an interrupted
+    night and a named backup remove nothing. `pruned_incomplete` is what went."""
     with tempfile.TemporaryDirectory() as scratch:
         root = Path(scratch)
         data, backups = root / 'data', root / 'backups'
         data.mkdir()
         _database(data / 'mmr.duckdb')
-        whole, named = [], []
+        whole, named, incomplete = [], [], []
         for index, ((kind, keep), day) in enumerate(zip(nights, days)):
             stamp = f'2026-12-{day:02d}T03-17-00'
             if kind == 'complete':
@@ -871,11 +1565,18 @@ def test_for_every_sequence_of_nights_latest_is_the_newest_whole_snapshot_and_ke
                 pruned = whole[:-keep] if keep > 0 else []
                 assert summary['complete'] and summary['latest_updated'] and summary['pruned'] == pruned
                 whole = [name for name in whole if name not in pruned]
+                older = [name for name in incomplete if name < summary['timestamp']] if keep > 0 else []
+                assert summary['pruned_incomplete'] == older
+                incomplete = [name for name in incomplete if name not in older]
             elif kind == 'failing':
                 (data / 'mmr_history.duckdb').write_bytes(b'unreadable tonight')
                 summary = run_backup(data, backups, keep=keep, timestamp=stamp)
                 (data / 'mmr_history.duckdb').unlink()
                 assert (summary['complete'], summary['latest_updated'], summary['pruned']) == (False, False, [])
+                beyond = incomplete[:max(0, len(incomplete) - (keep - 1))] if keep > 0 else []
+                assert summary['pruned_incomplete'] == beyond
+                incomplete = sorted([name for name in incomplete if name not in beyond] + [summary['timestamp']])
+                assert keep <= 0 or len(incomplete) <= keep
             elif kind == 'interrupted':
                 real = db_backup.backup_database
 
@@ -886,12 +1587,16 @@ def test_for_every_sequence_of_nights_latest_is_the_newest_whole_snapshot_and_ke
                 with mock.patch.object(db_backup, 'backup_database', copy_then_die):
                     with pytest.raises(KeyboardInterrupt):
                         run_backup(data, backups, keep=keep, timestamp=stamp)
+                incomplete = sorted(incomplete + [f'{stamp}_clean'])
             else:
                 summary = run_backup(data, backups, keep=keep, name=f'milestone-{index}')
                 named.append(f'milestone-{index}')
                 assert (summary['complete'], summary['latest_updated'], summary['pruned']) == (True, False, [])
+                assert summary['pruned_incomplete'] == []
 
             assert _whole_automatic_snapshots(backups) == whole, f'after night {index} ({kind}, keep {keep})'
+            assert _incomplete_automatic_snapshots(backups, whole) == incomplete, (
+                f'after night {index} ({kind}, keep {keep})')
             assert all((backups / name / 'mmr.duckdb').is_file() for name in named), 'a named backup was removed'
             latest = backups / 'latest'
             if whole:
@@ -1190,6 +1895,47 @@ def test_the_offline_tool_exits_zero_only_for_a_complete_snapshot(tmp_path):
     status, document, _ = _offline('backup', good, tmp_path / 'backups-good', '--name', 'before_upgrade')
     assert status == 0 and document['timestamp'] == 'before_upgrade'
     assert (tmp_path / 'backups-good' / 'latest').resolve().name.endswith('_clean')
+
+
+def _offline_on_a_night_latest_cannot_be_moved(*arguments):
+    """The same FILE run as a script, in a process whose `os.replace` refuses
+    to put anything in place of a `latest` entry."""
+    program = (
+        'import os, runpy, sys\n'
+        'real = os.replace\n'
+        'def replace(source, destination, *args, **kwargs):\n'
+        '    if os.path.basename(str(destination)) == "latest":\n'
+        '        raise PermissionError("read-only directory entry")\n'
+        '    return real(source, destination, *args, **kwargs)\n'
+        'os.replace = replace\n'
+        'sys.argv = sys.argv[1:]\n'
+        'runpy.run_path(sys.argv[0], run_name="__main__")\n')
+    process = subprocess.run([sys.executable, '-c', program, db_backup.__file__, *map(str, arguments)],
+                             capture_output=True, text=True)
+    return process.returncode, json.loads(process.stdout), process.stderr
+
+
+def test_the_offline_tool_exits_non_zero_when_the_snapshot_did_not_become_the_recovery_point(tmp_path):
+    """BUG-377, behind `./docker.sh -B` with the stack down: it exited 0 on
+    `complete` alone. Standard output stays the one JSON document."""
+    data, backups = tmp_path / 'data', tmp_path / 'backups'
+    data.mkdir()
+    _database(data / 'mmr.duckdb')
+    status, first, _ = _offline('backup', data, backups, '--keep', '1')
+    assert status == 0 and first['latest_updated'] is True
+
+    status, document, stderr = _offline_on_a_night_latest_cannot_be_moved('backup', data, backups, '--keep', '1')
+
+    assert status == 1, 'docker.sh would print "Backup complete"'
+    assert document['complete'] is True and document['latest_updated'] is False and document['pruned'] == []
+    assert (backups / 'latest').resolve().name == first['timestamp'] and Path(first['dir']).is_dir()
+    assert f'{backups}/latest still points at {first["timestamp"]}' in stderr and document['dir'] in stderr
+    assert 'Nothing was pruned' in stderr
+
+    status, document, stderr = _offline_on_a_night_latest_cannot_be_moved(
+        'backup', data, backups, '--name', 'before_upgrade')
+    assert status == 0 and document['timestamp'] == 'before_upgrade', 'a named backup never moves `latest`'
+    assert 'still points at' not in stderr
 
 
 def test_the_offline_tool_restores_once_and_fails_loudly_the_second_time(tmp_path):

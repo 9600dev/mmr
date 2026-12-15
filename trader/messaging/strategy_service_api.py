@@ -31,6 +31,25 @@ class StrategyServiceApi(RPCHandler):
             strategy = self.strategy.get_strategy(name)
             if strategy:
                 state = await asyncio.to_thread(self.strategy.enable_strategy, name)
+                replacement = self.strategy.get_strategy(name)
+                if replacement is not None and replacement != strategy:
+                    # Owner decision 49: this enable REPLACED the deployment (it
+                    # had been loaded disarmed for want of a gauntlet PASS and
+                    # the PASS now exists). `_retire_strategy` took the old one
+                    # out of every subscriber list and only a reconcile pass
+                    # subscribes the new one, so the pass is run here, in the
+                    # same act, as the reload RPC runs it: until it has run the
+                    # strategy's own code is handed no bar, and a holding would
+                    # wait up to 30 s for its strategy's SELL. Here and not in
+                    # the runtime's `enable_strategy`: that holds the deployment
+                    # lock, the pass makes trader RPCs, and a disable waits on
+                    # that lock. An enable that replaced nothing runs no pass,
+                    # nor does one whose replacement failed to load (nothing is
+                    # there to subscribe; the periodic pass retries the load, as
+                    # for every edit). A pass that raises is this call's
+                    # failure, as it is the reload's. (`!=`: a Strategy defines
+                    # no equality of its own, so this is "another object".)
+                    await self.strategy._reconcile()
                 if state not in (StrategyState.RUNNING, StrategyState.WAITING_HISTORICAL_DATA):
                     return SuccessFail.fail(error='Strategy could not be enabled; inspect runtime validation errors')
                 return SuccessFail.success(state)
@@ -123,13 +142,20 @@ class StrategyServiceApi(RPCHandler):
                                        None if conid is None else int(conid), bool(active_only))
 
     @rpcmethod
-    async def resolve_execution_intent(self, intent_id: str, reason: str) -> SuccessFail[dict]:
+    async def resolve_execution_intent(self, intent_id: str, reason: str,
+                                       stop_filled: Optional[float] = None) -> SuccessFail[dict]:
         """Operator resolution of an intent that has no broker evidence.
 
         An explicit human act, never invoked automatically. Runs on the
         executor worker; refused (success False, reason in ``error``) when the
         intent recorded order ids not proven terminal or the intent-scoped
         broker snapshot still shows matching orders.
+
+        ``stop_filled`` (owner decision 1) is stated for one case only: a
+        protective stop the trader lists from its journal alone, which the
+        broker has not reported on this connection. It is the shares of that
+        stop that filled while nobody was listening (0: cancelled unfilled).
+        Left out, the call is what it always was.
         """
         executor = getattr(self.strategy, 'auto_executor', None)
         if executor is None:
@@ -137,20 +163,53 @@ class StrategyServiceApi(RPCHandler):
         if not str(reason or '').strip():
             return SuccessFail.fail(error='operator resolution requires a non-empty reason')
         try:
-            resolved = await asyncio.to_thread(executor.resolve_execution_intent, str(intent_id), str(reason))
+            if stop_filled is None:
+                resolved = await asyncio.to_thread(executor.resolve_execution_intent, str(intent_id), str(reason))
+            else:
+                resolved = await asyncio.to_thread(executor.resolve_execution_intent, str(intent_id), str(reason),
+                                                   stop_filled)
             return SuccessFail.success(obj=resolved)
         except Exception as ex:
             return SuccessFail.fail(error=str(ex) or type(ex).__name__, exception=ex)
 
     @rpcmethod
-    async def reload_strategies(self) -> SuccessFail[List[StrategyConfig]]:
+    async def reload_strategies(self, recheck_arming: bool = False) -> SuccessFail[List[StrategyConfig]]:
+        """``recheck_arming`` (owner decision 49): the operator's own reload,
+        as opposed to every other. It lets the loader re-examine a
+        strategy that was loaded DISARMED for want of a gauntlet PASS. The
+        reload a deploy / undeploy confirms itself with does not send it, so
+        deploying one strategy never arms another. The loader is handed the
+        keyword only when it is True - exactly ``True``: anything else that
+        arrives over the wire is today's reload."""
         try:
             # Explicit reload is an application acknowledgment, independent
             # of filesystem timestamp resolution or periodic reconciliation.
-            await asyncio.to_thread(self.strategy.config_loader, self.strategy.strategy_config_file)
-            await self.strategy._reconcile()
-            return SuccessFail.success(
+            warnings = []
+            try:
+                if recheck_arming is True:
+                    await asyncio.to_thread(self.strategy.config_loader, self.strategy.strategy_config_file,
+                                            recheck_arming=True)
+                else:
+                    await asyncio.to_thread(self.strategy.config_loader, self.strategy.strategy_config_file)
+            except ValueError as ex:
+                # The loader's StrategyEntriesRefused (owner decision 22): the
+                # file WAS applied. The answer is the applied snapshot, and
+                # the entries the runtime refused - each retired - are named
+                # in `warnings`. A failure here would make every deploy /
+                # undeploy of ANOTHER strategy read "unconfirmed" although the
+                # runtime applied it. It is known by the lines it carries, so
+                # that this endpoint names nothing outside `self.strategy`;
+                # every other ValueError is a file refused WHOLE: a failure.
+                warnings = getattr(ex, 'refused_entry_warnings', None)
+                if warnings is None:
+                    raise
+            finally:
+                # What was applied is subscribed whatever the load answered.
+                await self.strategy._reconcile()
+            result = SuccessFail.success(
                 [StrategyConfig.from_strategy(s) for s in self.strategy.get_strategies()]
             )
+            result.warnings = list(warnings)
+            return result
         except Exception as ex:
             return SuccessFail.fail(error=str(ex) or type(ex).__name__, exception=ex)

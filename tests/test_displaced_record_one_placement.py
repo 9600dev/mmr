@@ -385,7 +385,8 @@ EXPRESSIVE_DOORS = {
 }
 # failure -> (journal status, was an order reserved, does the trader state nothing was sent)
 FAILURES = {
-    'refused': ('REJECTED', False, True),        # no order id to be had: nothing was reserved or sent
+    # the position cannot be read once the exits are cancelled: nothing was reserved or sent
+    'unreadable': ('RETRYABLE', False, True),
     'lost': ('UNKNOWN', True, False),            # no receipt: it may be working
     'rejected': ('UNKNOWN', True, False),        # the broker refused it after the receipt
 }
@@ -405,8 +406,12 @@ async def _place_book(stack, book, owner):
 
 def _fail_the_close(broker, failure):
     is_the_close = (lambda sent: sent.order_type == 'MKT')
-    if failure == 'refused':
-        broker.no_order_id()
+    if failure == 'unreadable':
+        # After the cancels and before anything is reserved: the position cannot be read once
+        # the exits are gone. (No order id to be had was the device here until it was asked
+        # BEFORE the first cancel - owner decision 4 - where it cancels nothing:
+        # tests/test_nothing_cancelled_before_a_known_refusal.py.)
+        broker.position_unreadable_after_cancel()
     elif failure == 'lost':
         broker.lose_receipt(is_the_close)
     else:
@@ -428,8 +433,8 @@ def _without_the_note(error):
 async def test_a_failed_expressive_close_names_every_exit_it_cancelled_and_places_nothing_for_them(
         tmp_path, door, failure, book, owner):
     """The caller's exits are working on 100 shares; a close of all 100 cancels them and then
-    fails - refused before anything was reserved, lost on the way, or rejected by the
-    broker. The reply is the failure it always was, plus ONE sentence that lists every
+    fails - before anything was reserved (the position cannot be read after the cancels),
+    lost on the way, or rejected by the broker. The reply is the failure it always was, plus ONE sentence that lists every
     cancelled order; the trader's own statements about the attempt (the intent id, whether
     anything was sent, the journal row) are what they were; and NO order is placed for the
     cancelled exits. That last part is deliberate and is not this repair's to change: on
@@ -710,14 +715,16 @@ async def test_a_report_that_fails_never_replaces_the_reply(tmp_path, monkeypatc
             async def cannot_write(*args, **kwargs):
                 raise RuntimeError('the sentence cannot be written')
             trader._displaced_note = cannot_write
-            broker.no_order_id()
+            # the close fails after its cancel, with nothing reserved or sent (no order id to be
+            # had was the device; that refusal now precedes the cancel - owner decision 4)
+            broker.position_unreadable_after_cancel()
         caplog.set_level(logging.ERROR)
 
         result = await EXPRESSIVE_DOORS[door](stack, OPERATOR)
 
         if fails:
-            assert not result.is_success() and 'order ID allocation' in result.error
-            assert result.not_submitted is True and stack.journal('the-close')['status'] == 'REJECTED'
+            assert not result.is_success() and 'broker inventory unreadable after cancellation' in result.error
+            assert result.not_submitted is True and stack.journal('the-close')['status'] == 'RETRYABLE'
             assert _sent(stack, 1) == []
         else:
             assert result.is_success(), result.error
@@ -950,8 +957,10 @@ def _native_close(ctx, failure, silent):
 FILED = {
     'placed': dict(intent='WORKING', proposal='EXECUTED', proposal_order_ids=1, journal=('SUBMITTED', 1),
                    sells=[('MKT', 4.0)], exit='Cancelled'),
+    # No order id to be had: known before anything is cancelled for the close (owner decision 4),
+    # so the strategy's exit is still working and there is nothing for the reply to name.
     'refused': dict(intent='REJECTED', proposal='FAILED', proposal_order_ids=0, journal=('REJECTED', 0),
-                    sells=[], exit='Cancelled'),
+                    sells=[], exit='Submitted'),
     'lost': dict(intent='UNKNOWN', proposal='APPROVED', proposal_order_ids=0, journal=('UNKNOWN', 1),
                  sells=[], exit='Cancelled'),
     # The executor reconciles the intent against the broker after an UNKNOWN reply: it finds
@@ -970,10 +979,12 @@ def test_approve_and_the_executor_file_a_close_the_same_with_and_without_the_rep
     What the executor files (and so whether it retries and whether the key stays reserved),
     what ``approve`` leaves the proposal as, what the trader's journal says and what is at
     the broker are the same in both; the one difference is that the failed reply, as the
-    executor keeps it, names the cancelled stop."""
+    executor keeps it, names the cancelled stop - where one was cancelled: a close refused
+    for want of an order id cancels nothing and names nothing."""
     filed, error, stop_id = _native_close(native, failure, silent=report == 'switched-off')
     assert filed == FILED[failure], error
-    assert names_order(error, stop_id) is (report == 'as-it-is' and failure != 'placed'), error
+    cancelled_and_failed = failure in ('lost', 'rejected')
+    assert names_order(error, stop_id) is (report == 'as-it-is' and cancelled_and_failed), error
 
 
 # ---------------------------------------------------------------------------
@@ -1477,15 +1488,22 @@ async def test_two_requests_at_once_each_account_for_the_exits_they_cancelled_th
         caplog.set_level(logging.ERROR)
 
         first = asyncio.create_task(the_other_request(stack))
-        # it takes the order lock in its first turn and then waits, inside it, for its journal
-        await _until(lambda: trader._order_lock_owner is first, first, 'the other request never took the order lock')
+        # it takes the order lock in its first turn and then waits, inside it, for its journal.
+        # A DIRECT order's placement is a task of its own since D42 (its handler answers at the
+        # placement deadline and the placement runs on): that task, which the request started in
+        # its first turn, is the one that owns the lock - not the request's own.
+        direct = held_by == 'a-direct-close'
+        await _until(lambda: trader._order_lock_owner is not None if direct else trader._order_lock_owner is first,
+                     first, 'the other request never took the order lock')
+        holder = trader._order_lock_owner
+        assert (holder is first) is not direct
         assert broker.cancels == [] and len(broker.sent) == 2
         starts = _watch_the_start(trader)
         second = asyncio.create_task(COVERS[door](stack))
         first_reply, cover = await asyncio.gather(first, second)
 
         # the hand-over: the cover was made while the other request's task owned the order lock
-        assert starts == [(first, second)]
+        assert starts == [(holder, second)]
         # the cover names the buy stop it cancelled, and nothing of AUDIT's
         assert cover.is_success(), cover.error
         (line,) = cover.warnings

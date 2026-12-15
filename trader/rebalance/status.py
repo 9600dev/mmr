@@ -6,7 +6,7 @@ from dataclasses import dataclass, field
 from typing import Mapping, Optional, Sequence
 
 from trader.rebalance.plan import (
-    Refusal, fetch_prices, sleeve_state, target_shares,
+    Refusal, _priced, fetch_prices, sleeve_state, target_shares,
 )
 from trader.rebalance.ports import Gateway, ProposalRecord
 from trader.rebalance.targets import Targets, latest_targets_path, load_targets, sleeve_group
@@ -73,8 +73,12 @@ def sleeve_status(sleeve: str, gateway: Gateway, *, targets_dir: str | None = No
     prices = fetch_prices(gateway, symbols)
     lines: list[HoldingLine] = []
     for sym in symbols:
-        px = prices.get(sym)
-        px = float(px) if px is not None else None
+        # The planner's own check decides what a price is: a value it would refuse to size with (the
+        # broker library's "unset" 1.797e308, NaN, an infinity, zero or less) is shown exactly as a
+        # missing price is. Used as it came, the unset marker gave the line a target of 0 shares and the
+        # sleeve a market value of infinity, beside a `plan` that refused the same sleeve as unpriceable.
+        answered = prices.get(sym)
+        px = float(answered) if answered is not None and _priced(answered) else None
         w = targets.weights.get(sym, 0.0) if targets else 0.0
         tgt = target_shares(w, targets.capital_usd, px) if (targets and px) else (0 if targets else None)
         lines.append(HoldingLine(symbol=sym, shares=holdings.get(sym, 0), price=px,

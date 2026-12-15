@@ -95,7 +95,7 @@ import math
 import operator
 import sys
 
-from typing import Sequence, Tuple
+from typing import List, NamedTuple, Optional, Sequence, Tuple
 
 import deal
 
@@ -232,3 +232,177 @@ def reserved_capacity(orders: Sequence[Tuple[float, str, int]]) -> float:
             # Type 3 lacks overfill protection and must remain additive.
             independent += quantity
     return independent + sum(groups.values())
+
+
+# ---------------------------------------------------------------------------
+# Working exits larger than the position they would close (owner decision 20)
+# ---------------------------------------------------------------------------
+#
+# A position can shrink with no order of ours: a written call is assigned, an
+# option expires, a trade is made in TWS or the IBKR app. An operator's stop
+# for 140 shares then stays working over 40, or over none. The owner's
+# decision 20 of 2026-12-13: "operator exits never touched, mismatch reported
+# in reconcile and the pulse". This is the arithmetic of that report - the
+# coordinator's own (``reserved_capacity``), asked of a whole book instead of
+# beside one new order. It decides nothing about any order.
+
+EXITS_EXCEED_POSITION = 'exits_exceed_position'
+STOP_WITHOUT_POSITION = 'stop_without_position'
+
+
+class WorkingOrder(NamedTuple):
+    """One working order as the report reads it. The caller hands over only
+    orders that count: working, of the pinned account, and not ended at the
+    broker without this client being told."""
+    con_id: int
+    order_id: int                # the API order id; 0 for an order placed by hand
+    action: str                  # 'BUY' | 'SELL'; anything else is on no side
+    quantity: Optional[float]    # working_quantity of the order; None: it could not be read
+    oca_group: str
+    oca_type: int
+    stop: bool                   # STP, STP LMT, TRAIL, TRAIL LIMIT
+    parent_id: int               # the order this one is attached to; 0: none
+
+
+class ExitMismatch(NamedTuple):
+    """One instrument whose working exits do not fit its position."""
+    kind: str                    # EXITS_EXCEED_POSITION | STOP_WITHOUT_POSITION
+    con_id: int
+    position: float              # signed; 0.0 for STOP_WITHOUT_POSITION
+    working: float               # what the readable orders named here can execute
+    orders: Tuple[int, ...]      # indices into the input: the orders the finding is about, quantity read
+    unreadable: Tuple[int, ...]  # indices into the input: the same, quantity NOT read (counted as nothing)
+
+
+def _readable(quantity: Optional[float]) -> bool:
+    """A quantity that can be counted: a finite number, not negative, not
+    IBKR's unset sentinel. Anything else is named and counted as nothing."""
+    return quantity is not None and math.isfinite(quantity) and 0 <= quantity < _UNSET_SENTINEL
+
+
+def _attached(order: WorkingOrder, orders: Sequence[WorkingOrder]) -> bool:
+    """True for the attached child of an order that is itself still listed on
+    the same instrument: a bracket's stop and target while its entry works.
+    They cannot execute before the entry does, and the entry adds the shares
+    they would sell. An order id of 0 names no order (a hand-placed one)."""
+    return order.parent_id > 0 and any(
+        parent.order_id == order.parent_id and parent.con_id == order.con_id for parent in orders)
+
+
+def _capacity(orders: Sequence[WorkingOrder], indices: Sequence[int]) -> float:
+    return reserved_capacity([
+        (float(orders[index].quantity or 0.0), orders[index].oca_group,
+         orders[index].oca_type if orders[index].oca_group else 0)
+        for index in indices])
+
+
+@deal.safe
+# Each instrument at most once, in conId order: the report is read by people.
+@deal.ensure(
+    lambda _: all(earlier.con_id < later.con_id for earlier, later in zip(_.result, _.result[1:])),
+    message='an instrument was reported twice, or out of order')
+# What a finding says is true of the inputs: more can execute than is held
+# (never said of a flat instrument, whose reducing side is not known, nor of a
+# position that cannot be read), or nothing is held.
+@deal.ensure(
+    lambda _: all(
+        (found.kind == EXITS_EXCEED_POSITION and math.isfinite(found.position) and found.position != 0
+         and found.working > abs(found.position))
+        or (found.kind == STOP_WITHOUT_POSITION and found.position == 0
+            and len(found.orders) + len(found.unreadable) > 0)
+        for found in _.result),
+    message='a finding that its own numbers do not support')
+# ... and of the orders it names: each is on the reported instrument, not an
+# attached child of a listed order, and on the reducing side (or a stop, when
+# nothing is held). Nothing is named twice.
+@deal.ensure(
+    lambda _: all(
+        len(set(found.orders + found.unreadable)) == len(found.orders) + len(found.unreadable)
+        and all(0 <= index < len(_.orders)
+                and _.orders[index].con_id == found.con_id
+                and (_.orders[index].stop if found.kind == STOP_WITHOUT_POSITION
+                     else _.orders[index].action == ('SELL' if found.position > 0 else 'BUY'))
+                for index in found.orders + found.unreadable)
+        for found in _.result),
+    message='a finding names an order that is not an exit of its instrument')
+# Agreement with coordination, both ways: an instrument with a position is
+# reported IFF what coordination would count on its reducing side - the
+# unattached orders whose quantity was read, through reserved_capacity -
+# exceeds what is held.
+@deal.ensure(
+    lambda _: all(
+        (con_id in {found.con_id for found in _.result if found.kind == EXITS_EXCEED_POSITION})
+        == (reserved_capacity([
+            (float(order.quantity or 0.0), order.oca_group, order.oca_type if order.oca_group else 0)
+            for order in _.orders
+            if order.con_id == con_id and order.action == ('SELL' if position > 0 else 'BUY')
+            and _readable(order.quantity) and not _attached(order, _.orders)]) > abs(position))
+        for con_id, position in _position_by_instrument(_.positions).items()
+        if math.isfinite(position) and position != 0),
+    message='exits_exceed_position must be reported exactly when the reducing side can execute more than is held')
+# ... and a flat instrument IFF an unattached stop is working on it.
+@deal.ensure(
+    lambda _: all(
+        (order.con_id in {found.con_id for found in _.result if found.kind == STOP_WITHOUT_POSITION})
+        == any(other.con_id == order.con_id and other.stop and not _attached(other, _.orders)
+               for other in _.orders)
+        for order in _.orders if _position_by_instrument(_.positions).get(order.con_id, 0.0) == 0),
+    message='stop_without_position must be reported exactly when an unattached stop works over no position')
+def exits_exceeding_position(positions: Sequence[Tuple[int, float]],
+                             orders: Sequence[WorkingOrder]) -> List[ExitMismatch]:
+    """The instruments whose working exits do not fit the position, in conId
+    order. Report only: what to do about one is the operator's.
+
+    ``positions`` is one ``(conId, signed quantity)`` per position row of the
+    account (rows of one instrument add up; an instrument with no row is
+    flat). ``orders`` is every working order that counts (``WorkingOrder``).
+
+      * ``EXITS_EXCEED_POSITION``: something is held, and the orders on the
+        side that reduces it can execute MORE than is held - blocking
+        one-cancels-all alternatives counted once, as ``reserved_capacity``
+        counts them for a new exit.
+      * ``STOP_WITHOUT_POSITION``: nothing is held and a stop-type order is
+        working. (A limit order over no position cannot be told from an
+        opening order and is not reported; neither is a stop on the
+        position's own side, which is not an exit.)
+
+    The attached child of an order that is itself still listed is in neither:
+    a bracket added to a held, protected position would otherwise read as too
+    many exits while its entry works. An order whose quantity could not be
+    read is named (``unreadable``) and counted as nothing, so a finding reads
+    "at least"; one that only such orders could make is not made. A position
+    that is not a finite number is not judged.
+    """
+    held = _position_by_instrument(positions)
+    found: List[ExitMismatch] = []
+    for con_id in sorted({order.con_id for order in orders}):
+        position = held.get(con_id, 0.0)
+        if not math.isfinite(position):
+            continue
+        free = [index for index, order in enumerate(orders)
+                if order.con_id == con_id and not _attached(order, orders)]
+        if position == 0:
+            stops = [index for index in free if orders[index].stop]
+            if stops:
+                counted = tuple(index for index in stops if _readable(orders[index].quantity))
+                found = found + [ExitMismatch(
+                    STOP_WITHOUT_POSITION, con_id, 0.0, _capacity(orders, counted), counted,
+                    tuple(index for index in stops if not _readable(orders[index].quantity)))]
+            continue
+        side = 'SELL' if position > 0 else 'BUY'
+        exits = [index for index in free if orders[index].action == side]
+        counted = tuple(index for index in exits if _readable(orders[index].quantity))
+        working = _capacity(orders, counted)
+        if working > abs(position):
+            found = found + [ExitMismatch(
+                EXITS_EXCEED_POSITION, con_id, position, working, counted,
+                tuple(index for index in exits if not _readable(orders[index].quantity)))]
+    return found
+
+
+def _position_by_instrument(positions: Sequence[Tuple[int, float]]) -> dict:
+    """conId -> the signed sum of its position rows."""
+    held: dict = {}
+    for con_id, quantity in positions:
+        held[con_id] = held.get(con_id, 0.0) + quantity
+    return held

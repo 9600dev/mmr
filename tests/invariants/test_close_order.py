@@ -189,3 +189,67 @@ class TestWhatThePositionsReadMayConfirm:
         assert all(finite_size(value) is None for value in (
             float('nan'), float('inf'), float('-inf'), None, '11', b'11', 'nan', [11.0], object(), 10 ** 400))
         assert math.isfinite(finite_size(1e308))
+
+
+# --------------------------------------------------------------------------- which read a close believes
+#
+# ADDED 2026-12-15 - the owner's decision 11 of 2026-12-13 (fix unit D64): "`close` takes side and size
+# from the positions read when the cached row has no size or reads zero". A pure addition; the properties
+# above are unchanged. Property 4 still describes ``may_close_from_positions_report`` and
+# ``unreadable_size_refusal`` as functions; since that decision `close` no longer refuses by them - it
+# believes the size ``close_source`` names, stated here:
+#
+# 5. *One believed size.* The portfolio row's, when it is a finite number other than zero - whatever
+#    the positions read says. Otherwise the positions read's, when THAT is one. Otherwise none. Never a
+#    size that neither read states, never zero, never a size that is not a number - and whatever is
+#    believed, ``close_order`` plans an order for it.
+
+from trader.trading.close_order import close_source                                # noqa: E402
+
+_NAN, _INF = float('nan'), float('inf')
+_a_read = st.one_of(st.none(), st.sampled_from([0.0, -0.0, _NAN, _INF, -_INF]), _held,
+                    st.floats(allow_nan=True, allow_infinity=True))
+
+
+def _is_a_size(said) -> bool:
+    return said is not None and math.isfinite(said) and said != 0
+
+
+class TestWhichReadACloseBelieves:
+    @_SETTINGS
+    @given(portfolio=_a_read, positions=_a_read, requested=_requested)
+    def test_the_portfolio_row_when_it_states_a_size_else_the_positions_read_else_neither(
+            self, portfolio, positions, requested):
+        size, source = close_source(portfolio, positions)
+
+        if _is_a_size(portfolio):
+            assert (size, source) == (portfolio, 'portfolio')
+        elif _is_a_size(positions):
+            assert (size, source) == (positions, 'positions')
+        else:
+            assert (size, source) == (None, '')
+        if size is not None:
+            plan = close_order(size, requested)
+            assert plan.refusal == '' and plan.action == ('SELL' if size > 0 else 'BUY')
+
+    @pytest.mark.parametrize(('portfolio', 'positions', 'expected'), [
+        (11.0, None, (11.0, 'portfolio')),          # a row that states a size: believed, whatever else is said
+        (11.0, -40.0, (11.0, 'portfolio')),
+        (-40.0, 11.0, (-40.0, 'portfolio')),
+        (11.0, 0.0, (11.0, 'portfolio')),
+        (11.0, _NAN, (11.0, 'portfolio')),
+        (0.0, 11.0, (11.0, 'positions')),           # a row that reads zero says nothing (BUG-23)
+        (-0.0, -40.0, (-40.0, 'positions')),
+        (_NAN, 11.0, (11.0, 'positions')),          # nor does a row with no size (BUG-24)
+        (_INF, -40.0, (-40.0, 'positions')),
+        (None, 11.0, (11.0, 'positions')),          # no row at all
+        (0.0, 0.0, (None, '')),                     # neither read states a size
+        (0.0, None, (None, '')),
+        (_NAN, _NAN, (None, '')),
+        (_NAN, 0.0, (None, '')),
+        (0.0, -_INF, (None, '')),
+        (None, None, (None, '')),
+    ], ids=repr)
+    def test_the_table(self, portfolio, positions, expected):
+        assert close_source(portfolio, positions) == expected
+

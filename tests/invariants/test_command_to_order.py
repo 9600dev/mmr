@@ -1440,3 +1440,142 @@ class TestARowNumberNamesTheRowThatWasShown:
         row = next(row for row in _rows_shown(mmr, ('positions',)).values() if row['conId'] == BHP_ASX.con_id)
         run_cli(mmr, ['close', str(row['#']), '--yes'], interactive=True)
         assert _nothing_but_the_close_of(row, rpc.changes(), holdings) is not None and len(rpc.changes()) == 1
+
+
+# --------------------------------------------------------------------------- 6. which read `close` believes
+#
+# ADDED 2026-12-15 - the owner's decision 11 of 2026-12-13 (fix unit D64): "`close` takes side and size
+# from the positions read when the cached row has no size or reads zero". A pure addition: nothing above
+# is changed, and everything above still holds - its books put the same size in both reads, so "a flat
+# position sends nothing" (2) and "a position whose size is not a number sends nothing" (3) are the case
+# of this property in which NEITHER read states a size.
+#
+# The server's portfolio summary and its positions read are two reads, and they can disagree: the summary
+# is answered from a cache that keeps the last mark of a position closed earlier - zero, or no size - for
+# good (BUG-23), while the positions read reports what IB reports now. `close` believes ONE size:
+#
+#   a. the portfolio row's, when it is a finite number other than zero - whatever the positions read
+#      says, and without asking it ("exits keep the cache");
+#   b. otherwise the positions read's size for the same instrument, when that is such a number;
+#   c. otherwise none: nothing is sent.
+#
+# and what it sends is the one reducing order for THAT size - SELL a long, BUY a short, for the size
+# asked or for all of it, never for more - on the instrument's own conId. By every route: the SDK by
+# ticker, by conId and with the size handed over, the command line by ticker and by conId.
+#
+# NOT SAID: ``MMR.close_position`` asked for an instrument the summary has NO row for answers "No
+# position" without asking the positions read (the command line does ask); a derivative that only the
+# positions read lists is refused (WHAT IS NOT SAID, above). Both are as they were and are left out of
+# the routes below. Nothing about `close-all-positions` or `protect`, which do not ask the positions
+# read. Nothing about which read is RIGHT when both state a size and disagree: (a) is the owner's answer.
+
+from ib_async import Position                                                       # noqa: E402
+
+from trader.trading.close_order import close_order, close_source, finite_size       # noqa: E402
+
+_NO_ROW, _READ_FAILS = 'no row', 'the read fails'
+_signed_size = st.builds(lambda sign, size: sign * size, st.sampled_from([1, -1]), _position)
+_no_size = st.sampled_from([0.0, -0.0, float('nan'), math.inf, -math.inf])
+_the_summary_says = st.one_of(st.just(_NO_ROW), _no_size, _signed_size)
+_the_positions_say = st.one_of(st.sampled_from([_NO_ROW, _READ_FAILS]), _no_size, _signed_size)
+_CLOSE_ROUTES = ('sdk, by ticker', 'sdk, by conId', 'sdk, size from the caller',
+                 'command line, by ticker', 'command line, by conId')
+
+
+def _states_a_size(said) -> bool:
+    return isinstance(said, float) and math.isfinite(said) and said != 0
+
+
+def _a_desk_whose_two_reads_say(listing, summary, positions):
+    """``listing`` as the portfolio summary reports it (``summary``: a size, or
+    no row) and as the positions read does (``positions``: a size, no row, or
+    a read that fails). A second holding stands beside it in both reads."""
+    other = SHOP if listing is not SHOP else AMD
+    held = Holding(listing, 0.0 if isinstance(summary, str) else summary, 50.0, in_summary=summary != _NO_ROW)
+    beside = Holding(other, 10.0, 5.0)
+    desk = Desk(holdings=[held, beside])
+
+    def get_positions():
+        if positions == _READ_FAILS:
+            raise ConnectionError('positions unavailable')
+        rows = [Position(beside.account, other.held_contract(), 10.0, 5.0)]
+        if positions != _NO_ROW:
+            rows.append(Position(held.account, listing.held_contract(), positions, 50.0))
+        return rows
+
+    desk.get_positions = get_positions
+    return desk
+
+
+def _close_by(route, mmr, listing, summary, requested):
+    symbol = listing.local_symbol or listing.symbol
+    if route == 'sdk, by ticker':
+        mmr.close_position(symbol, quantity=requested)
+    elif route == 'sdk, by conId':
+        mmr.close_position(symbol, quantity=requested, con_id=listing.con_id)
+    elif route == 'sdk, size from the caller':
+        mmr.portfolio()
+        mmr.close_position(symbol, quantity=requested, con_id=listing.con_id, _pos_size=summary)
+    else:
+        by_conid = route.endswith('by conId') or symbol.isdigit()       # a number is read as a row, not a ticker
+        run_cli(mmr, ['close'] + (['--conid', str(listing.con_id)] if by_conid else [symbol])
+                + ([] if requested is None else [f'--quantity={number(requested)}']) + ['--yes'])
+
+
+class TestWhichReadCloseBelieves:
+
+    @_SETTINGS
+    @given(listing=st.sampled_from(LISTINGS), summary=_the_summary_says, positions=_the_positions_say,
+           requested=_requested, route=st.sampled_from(_CLOSE_ROUTES), warm=st.booleans())
+    @example(listing=AMD, summary=0.0, positions=11.0, requested=None, route='command line, by ticker',
+             warm=False)                                    # BUG-23, from the other side: "no open position"
+    @example(listing=AMD, summary=float('nan'), positions=11.0, requested=5.0, route='sdk, by ticker',
+             warm=False)                                    # BUG-24: it was BUY 5, beside the long
+    @example(listing=AMD, summary=11.0, positions=-11.0, requested=None, route='sdk, by conId', warm=True)
+    @example(listing=SHOP, summary=0.0, positions=0.0, requested=5.0, route='sdk, size from the caller',
+             warm=False)
+    def test_the_order_is_the_close_of_the_one_size_believed_or_nothing(
+            self, listing, summary, positions, requested, route, warm):
+        no_row = summary == _NO_ROW
+        # Left out (NOT SAID): a caller with no row has no size to hand over; the SDK by itself does not
+        # look past the summary for a row it does not list; a derivative only the positions read lists.
+        assume(not (no_row and route.startswith('sdk')))
+        assume(not (no_row and listing.sec_type != 'STK'))
+        mmr, rpc = sdk_over(_a_desk_whose_two_reads_say(listing, summary, positions))
+        if warm:
+            mmr.portfolio()
+
+        _close_by(route, mmr, listing, summary, requested)
+
+        believed = summary if _states_a_size(summary) else positions if _states_a_size(positions) else None
+        sent = [(call.method, call.con_id, call['action'], call['quantity'], call['market_order'],
+                 call['limit_price'], call['equity_amount']) for call in rpc.changes()]
+        if believed is None:
+            assert sent == [], (summary, positions, sent)
+            return
+        size = abs(believed) if requested is None else min(requested, abs(believed))
+        assert sent == [('place_order_simple', listing.con_id, 'SELL' if believed > 0 else 'BUY', size,
+                         True, None, None)], (summary, positions, sent)
+        # ... which is what the two rules say, each stated once in trader/trading/close_order.py
+        stated = finite_size(positions) if isinstance(positions, float) else None
+        source = close_source(None if no_row else finite_size(summary), stated)
+        plan = close_order(source[0], requested)
+        assert (plan.action, plan.quantity) == (sent[0][2], sent[0][3])
+        assert source[1] == ('portfolio' if _states_a_size(summary) else 'positions')
+
+    @_SETTINGS
+    @given(listing=st.sampled_from(LISTINGS), held=_signed_size, positions=_the_positions_say,
+           requested=_requested, route=st.sampled_from(_CLOSE_ROUTES))
+    def test_a_row_that_states_a_size_is_believed_alone_and_the_positions_read_is_not_asked(
+            self, listing, held, positions, requested, route):
+        """(a), and its cost: a close of a row that states its size makes no
+        second read - whatever that read would say, and also when it would
+        fail."""
+        mmr, rpc = sdk_over(_a_desk_whose_two_reads_say(listing, held, positions))
+
+        _close_by(route, mmr, listing, held, requested)
+
+        order = _the_one_order(rpc)
+        assert order.con_id == listing.con_id
+        _reduces(order, held, requested)
+        assert rpc.sent('get_positions') == []

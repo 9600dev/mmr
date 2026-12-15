@@ -172,7 +172,9 @@ _SITES = {
     'the match is decided': ('authorization.proposal_authorizes', 'quantity', False),
     # allow_open = matches: from here on the block used to leave the opening authorised.
     'import of the age rule': ('import trader.data.proposal_expiry', 'quantity', True),
-    'the time to live is read': ('getattr', 'quantity', True),
+    # A plain attribute read since BUG-350 (it was getattr(..., None), which answered None
+    # for a trader that has no such attribute: "proposals never expire").
+    'the time to live is read': ('self.trader.proposal_ttl', 'quantity', True),
     'the clock is read': ('dt.datetime.now', 'quantity', True),
     'the age is judged': ('is_expired', 'quantity', True),
     'the age verdict is decided': ('authorization.proposal_authorizes', 'quantity', True),
@@ -198,10 +200,9 @@ def _rows():
             yield site, 'ImportError'                          # what a failed import raises
             continue
         for kind in _ERRORS:
-            if (site, kind) == ('the time to live is read', 'AttributeError'):
-                # getattr(trader, 'proposal_ttl', None) answers None for an AttributeError by
-                # definition: an absent time to live is "no time to live", not a fault.
-                continue
+            # ('the time to live is read', 'AttributeError') was the one cell left out, on
+            # purpose: getattr(trader, 'proposal_ttl', None) answered None for it. The limit
+            # is read by plain attribute access now (BUG-350), and the cell is a row.
             yield site, kind
 
 
@@ -230,6 +231,9 @@ def test_the_table_covers_the_block():
                 in_the_block.add((f'import {node.module}', node.lineno > granted[0]))
             elif isinstance(node, ast.Raise):
                 in_the_block.add(('raise', node.lineno > granted[0]))
+            elif isinstance(node, ast.Attribute) and ast.unparse(node) == 'self.trader.proposal_ttl':
+                # The age limit is read as a plain attribute: a read that can raise, and no call.
+                in_the_block.add((ast.unparse(node), node.lineno > granted[0]))
     assert in_the_block == {(source, after) for source, _, after in _SITES.values()}
 
 
@@ -310,5 +314,78 @@ async def test_a_verification_that_does_not_finish_opens_nothing_and_still_close
         else:
             assert _stamped_exits(trader) == [True]
             assert result.is_success(), result.error
+    finally:
+        _close(trader)
+
+
+# --------------------------------------------------------------------------- BUG-350: no age limit at all
+#
+# The fault above makes the READ raise. This is the object the defect was about: a trader
+# that has no ``proposal_ttl`` attribute. The constructor always sets one, so no running
+# trader is such an object; the handler read it with a fallback of None, and None is what
+# ``is_expired`` takes for "expiry switched off" - an approved proposal of any age opened.
+
+def test_the_block_reads_the_age_limit_without_a_fallback():
+    """The read is ``self.trader.proposal_ttl`` and nothing softer: no getattr, in the block
+    or anywhere in the handler, names the limit."""
+    handler = ast.parse(textwrap.dedent(inspect.getsource(TraderServiceApi.place_expressive_order)))
+    softened = [ast.unparse(node) for node in ast.walk(handler)
+                if isinstance(node, ast.Call) and ast.unparse(node.func) in ('getattr', 'hasattr')
+                and any(isinstance(argument, ast.Constant) and argument.value == 'proposal_ttl'
+                        for argument in node.args)]
+    assert softened == []
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize('request_name', sorted(_REQUESTS))
+@pytest.mark.parametrize('age', [dt.timedelta(hours=1), dt.timedelta(days=35)], ids=['an hour old', '35 days old'])
+async def test_a_trader_with_no_age_limit_at_all_opens_nothing_and_still_closes(tmp_path, request_name, age):
+    """An opening is refused ("could not be verified"), whatever the proposal's age; an exit
+    is placed; of a crossing order the reduction is placed and the opening part refused."""
+    held, side, placed = _REQUESTS[request_name]
+    trader = _approval_trader(tmp_path, held=held)
+    proposal = _proposal(side)
+    pid = _store(trader, proposal, age=age)
+    del trader.proposal_ttl
+    assert not hasattr(trader, 'proposal_ttl')
+    try:
+        with _clock(NOW):
+            result = await TraderServiceApi(trader).place_expressive_order(**_wire(pid, proposal))
+        assert _sent(trader) == placed
+        if request_name == 'an open':
+            assert not result.is_success() and str(result.error).startswith(UNVERIFIED), result.error
+            assert 'proposal_ttl' in str(result.error)
+            assert trader.client.subscribe_place_order.await_count == 0
+        elif request_name == 'a crossing order':
+            assert _stamped_exits(trader) == [True]
+            assert not result.is_success() and str(result.error).startswith('PARTIAL'), result.error
+            assert (result.obj['opening']['status'], result.obj['opening']['quantity']) == ('REJECTED', 2.0)
+            assert result.obj['reduction']['status'] == 'SUBMITTED'
+        else:
+            assert _stamped_exits(trader) == [True]
+            assert result.is_success(), result.error
+    finally:
+        _close(trader)
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize('hours,opens', [(0, True), (-1, True), (24, False)],
+                         ids=['0 hours: expiry off', 'a negative number: expiry off', '24 hours'])
+async def test_an_explicit_off_keeps_its_meaning(tmp_path, hours, opens):
+    """A limit of 0 hours is the documented way to switch expiry off: the constructor holds
+    it as None, and under it a 35-day-old approved proposal still opens. (24 hours is the
+    control: the same proposal is refused for its age.)"""
+    trader = _approval_trader(tmp_path)
+    proposal = _proposal('BUY')
+    pid = _store(trader, proposal, age=dt.timedelta(days=35))
+    trader.proposal_ttl = proposal_expiry.proposal_ttl(hours)
+    assert (trader.proposal_ttl is None) == opens
+    try:
+        with _clock(NOW):
+            result = await TraderServiceApi(trader).place_expressive_order(**_wire(pid, proposal))
+        assert result.is_success() == opens, result.error
+        assert _sent(trader) == ([(100, 'BUY', 7.0, 'LMT')] if opens else [])
+        if not opens:
+            assert 'older than proposal_ttl_hours' in str(result.error)
     finally:
         _close(trader)

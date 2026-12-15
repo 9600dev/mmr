@@ -48,10 +48,12 @@ Safety rails, in the order they are checked:
 """
 import datetime as dt
 import hashlib
+import json
 import os
 import math
 import numbers
 import re
+import sqlite3
 import sys
 import time
 import uuid
@@ -65,6 +67,8 @@ import deal
 import duckdb
 
 from trader.common.logging_helper import setup_logging
+from trader.data.db_backup import ACKNOWLEDGED_MARKER_PREFIX as _ACKNOWLEDGED_MARKER_PREFIX
+from trader.data.db_backup import RESTORE_MARKER as _RESTORE_MARKER
 from trader.data.duckdb_store import DuckDBConnection
 from trader.data.event_store import EventStore, EventType, TradingEvent
 from trader.data.market_session import close_by_on, intraday_open_refusal, order_calendar
@@ -76,11 +80,20 @@ from trader.objects import Action
 from trader.trading.emergency_quantity import OnDemand, emergency_inventory_as_reached, emergency_reduction_quantity
 from trader.trading.order_math import reducible_quantity
 from trader.trading.protective_stop import protective_stop_plan
+from trader.trading.signal_codec import close_by_time_note
 from trader.trading.signal_decision import decide, opening_rules
+from trader.trading.order_identity import has_api_order_id
 from trader.trading.order_reference import split_order_reference
+# Which statuses mean an order is still working: ib_async's active statuses,
+# its warning marker on a live order (`ValidationError`) included, stated once
+# for every reader here (owner decision 74). `Disconnected` is not among them.
+from trader.trading.order_status import ACTIVE as _WORKING_STATUSES
 from trader.trading.submission_outcome import (
-    DEFERRED, NEVER_APPROVED, NEVER_PROPOSED, ORDER_IDS_RECORDED, PROPOSAL_MISSING, REJECTED, RETRYABLE,
-    approval_reached, classify_submission, deferral_text, never_submitted_verdict, predates_process,
+    DEFERRED, NEVER_APPROVED, NEVER_PROPOSED, NEVER_SENT, ORDER_IDS_RECORDED, PROPOSAL_MISSING, REJECTED, RETRYABLE,
+    approval_reached, classify_submission, deferral_text, never_submitted_verdict, predates_process, trader_proof,
+    RESUME, UNPROVEN,
+    RELEASE_FILL_NOT_A_QUANTITY, RELEASE_FILL_NOT_STATED, RELEASE_NOT_A_STOP, RELEASE_OTHER_CLIENT,
+    RELEASE_SNAPSHOT_INCOMPLETE, RELEASE_VIEW_INCOMPLETE, stop_release_refusal,
 )
 
 # Named logger routed to the strategy_service log (logging.yaml) so the
@@ -127,12 +140,23 @@ OPERATOR_WORK_TIMEOUT_SECONDS = 45.0
 # found, or the trader's RETRYABLE proof) before it may submit itself.
 EMERGENCY_HANDOFF_SECONDS = 120.0
 _DEFERRED_ORDER_ID = re.compile(r'(\d+) \(owner ')
+# An order with no API order id (typed into TWS or the mobile app) has no
+# number to be named by: a DEFERRED verdict names it by IB's permanent id, in
+# a form the pattern above does not match, so that a permId is never taken
+# for an order number (TradeExecutioner._names_competing_order).
+_DEFERRED_MANUAL_ORDER = re.compile(r'manual order \(permId (\d+); owner ')
+# "Read the trader's client id from the snapshot of this pass"
+# (AutoExecutor._foreign_reservation_covering).
+_AS_THE_SNAPSHOT_STATES = object()
+# What a DEFERRED verdict adds when an order it names is not this client's.
+_NOT_OURS_TO_CANCEL = '; MMR never cancels an order it did not place: cancel it where it was placed'
 # How the executor's own prediction of a DEFERRED verdict ends
 # (AutoExecutor._foreign_reservation_covering). A deferral stored before
 # deferrals recorded who made them is a predicted one exactly when its reason
 # ends with these words; the trader's verdicts never do.
 _PREDICTED_DEFERRAL_ENDING = '(predicted before cancelling own protection)'
-_WORKING_STATUSES = frozenset({'PendingSubmit', 'ApiPending', 'PreSubmitted', 'Submitted', 'PendingCancel'})
+_ENDED_STATUSES = frozenset({'Filled', 'Cancelled', 'ApiCancelled', 'Inactive'})
+_CANCELLED_STATUSES = frozenset({'Cancelled', 'ApiCancelled', 'Inactive'})
 
 
 # ---------------------------------------------------------------------------
@@ -516,6 +540,44 @@ def parse_stale_bar_multiple(raw: str) -> float:
     except ValueError:
         return 3.0
     return value if math.isfinite(value) and value > 0 else 3.0
+
+
+def _shown(value: Any) -> str:
+    """A value a strategy (or an exception) supplied, for a log line and the
+    decision log: escaped - no line break, no control or non-ASCII character
+    reaches the text - and cut to 200 characters."""
+    try:
+        text = ascii(value)
+    except Exception:
+        text = f'<{type(value).__name__}, which cannot be shown>'
+    return text[:200]
+
+
+def unrecorded_entry_reason(work: SignalWork, exc: BaseException) -> str:
+    """Why a BUY that an exception dropped before its record existed was not
+    sent: the exception and, where an exit rule value cannot be written into
+    an entry's record, the field and the value (BUG-318).
+
+    The two exit rule fields are asked exactly what ``_execute_open`` and the
+    intent journal ask of them (``isoformat()`` of a close-by time that is
+    set; JSON for the holding period), so a field is named when it could not
+    have been recorded, whichever exception came first.
+    """
+    at_fault = []
+    try:
+        if work.close_by_time:
+            work.close_by_time.isoformat()
+    except Exception:
+        at_fault.append(('close_by_time', work.close_by_time))
+    try:
+        json.dumps(work.max_hold_bars)
+    except Exception:
+        at_fault.append(('max_hold_bars', work.max_hold_bars))
+    reason = (f'entry failed before its record existed, no order was sent for it: '
+              f'{type(exc).__name__}: {_shown(str(exc))}')
+    for name, value in at_fault:
+        reason += f"; {name}={_shown(value)} cannot be written into an entry's record"
+    return reason
 
 
 # ---------------------------------------------------------------------------
@@ -1411,6 +1473,10 @@ class AutoExecutor:
             metrics['durability_degraded'] = bool(self._emergency_exits)
             metrics['overflow_exit_intents'] = len(self._exit_overflow)
             metrics['overflow_bar_items'] = len(self._bar_overflow)
+            # Holdings whose stop is counted from a journal row the broker has
+            # not reported on this connection (_say_stops_not_reported).
+            metrics['stops_not_reported_by_broker'] = len(
+                set(self._volatile('_stops_not_reported', set)) & set(self._open_view))
         metrics.update(self._queue.metrics())
         return metrics
 
@@ -1524,9 +1590,35 @@ class AutoExecutor:
 
     def _operator_close_on_worker(self, strategy: str, conid: int, reason: str) -> dict:
         self._snapshot_cache = None
+        already = self._recorded_stops_tied(strategy, conid)
+        tied_before = None if already is None else frozenset(already)
         self._reconcile_intents(strategy, conid)
+        # After a restore the holding's recorded stop can be on record without
+        # being tied to it. The operator's full close does not wait for
+        # `strategies adopt` in that state: it is sent (below), and the stop
+        # it cancels on the way is the one the holding's row records.
+        self._tie_restored_stop_for_operator_close(strategy, conid)
+        # What a tie made on THIS request booked is said in the reply (the
+        # replay just above ties a stop that ended cancelled, the line above
+        # any other): ``quantity`` below is what is left of the holding AFTER
+        # the recorded stop's fill was booked, and the caller listed the
+        # holding before it. A full `mmr close` sizes its direct part from
+        # this reply, not from that listing.
+        booked = self._recorded_stop_tied_since(strategy, conid, tied_before)
+        tied: dict[str, Any] = {}
+        if booked is not None and booked['filled'] > 0:
+            tied = dict(tied_stop=booked)
         position = self.state.open_position(strategy, conid)
         pending = self.intents.all(strategy=strategy, conid=conid, kind='OPEN', active=True)
+        if position is None and not pending and booked is not None:
+            # The recorded stop had already filled: tying it booked its fill
+            # and the holding is closed. Nothing is left to sell.
+            self._load_open_view()
+            return dict(strategy=strategy, conid=int(conid), quantity=0.0, status='CLOSED', order_ids=[],
+                        intent_id=None, emergency_pending=False,
+                        detail=(f'the recorded protective stop {booked["order_id"]} had already ended '
+                                f'({booked["status"]}, {booked["filled"]:g} filled); its fill is booked '
+                                f'and nothing of {strategy}/{conid} is left to close'), **tied)
         if position is None and not pending:
             raise AutoExecutionError(
                 f'{strategy}/{conid} has no attributed OPEN holding and no pending entry to close')
@@ -1540,7 +1632,10 @@ class AutoExecutor:
             if row['status'] in TERMINAL)
         self._execute_close(strategy, conid, self._now_utc(), held,
                             reason='operator close' + (f': {reason}' if reason else ''))
-        return self._operator_close_report(strategy, conid, held, finished_before)
+        self._remember_operator_close_of_restored_holding(strategy, conid)
+        report = self._operator_close_report(strategy, conid, held, finished_before)
+        report.update(tied)
+        return report
 
     def _operator_close_report(self, strategy: str, conid: int, held: float,
                                finished_before: frozenset = frozenset()) -> dict:
@@ -1584,11 +1679,342 @@ class AutoExecutor:
             report['waits_for'] = waits_for
         return report
 
+    # -- a restored holding whose recorded stop is not tied to it ---------------
+    #
+    # A snapshot copies the intent journal before the inventory. A stop placed
+    # between the two copies restores as a holding whose row records the
+    # stop's order id while the journal has never heard of it: the stop is
+    # adopted from the broker's report with its attribution unresolved, and an
+    # unresolved stop holds back the strategy's close and the stop's own
+    # repair. The owner's answer (Q13, 2026-12-15): after a restore only, the
+    # attested `strategies adopt` shows the recorded stop and ties it to the
+    # holding - also one that already filled, so that its fill is booked -
+    # and refuses when size or trigger do not fit; a full `mmr close` is sent
+    # without it. Nothing here exists without a restore record beside the
+    # database: outside a restore an unresolved stop keeps every refusal.
+
+    def _restore_record_beside_database(self) -> bool:
+        """A restore's marker, or its acknowledged record, beside this executor's database."""
+        path = getattr(self, '_duckdb_path', None)
+        if not isinstance(path, (str, os.PathLike)) or not os.fspath(path):
+            return False
+        try:
+            names = os.listdir(os.path.dirname(os.path.abspath(os.fspath(path))))
+        except OSError:
+            return False
+        return any(name == _RESTORE_MARKER
+                   or (name.startswith(_ACKNOWLEDGED_MARKER_PREFIX) and name.endswith('.json'))
+                   for name in names)
+
+    def _restored_stop(self, strategy: str, conid: int, position: Optional[dict]) -> Optional[dict]:
+        """The recorded stop of a restored holding that is not tied to it, or None.
+
+        The holding has an owner (an ownership epoch), its row records a stop
+        by order id, an active PROTECTIVE intent carrying that id has its
+        attribution unresolved (and is bound to no other holding), and a
+        restore record is beside the database. Reads nothing at the broker.
+        """
+        if position is None or position.get('ownership_epoch') is None:
+            return None
+        tracked = position.get('protective_order_id')
+        if not tracked or int(tracked) <= 0:
+            return None
+        epoch = position['ownership_epoch']
+        intents = [intent for intent in self.intents.all(strategy=strategy, conid=conid,
+                                                         kind='PROTECTIVE', active=True)
+                   if intent['payload'].get('attribution_unresolved')
+                   and int(tracked) in [int(oid) for oid in intent['payload'].get('order_ids', []) or []]
+                   and intent['payload'].get('ownership_epoch') in (None, epoch)]
+        if not intents or not self._restore_record_beside_database():
+            return None
+        return dict(order_id=int(tracked), intents=intents, epoch=epoch,
+                    started=position.get('ownership_started_at'))
+
+    def _observe_recorded_stop(self, strategy: str, conid: int, order_id: int) -> dict:
+        """What a COMPLETE broker read says of the stop a holding's row records.
+
+        Raises ``AutoExecutionError`` naming what is missing: an incomplete
+        read, an order that is not reported as this strategy's SELL stop for
+        the instrument exactly once, an ambiguous identity, or a quantity
+        that cannot be read.
+        """
+        snapshot = self._execution_snapshot()
+        if not snapshot.get('complete', False):
+            raise AutoExecutionError('broker order snapshot is incomplete; retry once the trader is connected')
+        rows = [row for row in self._records(snapshot.get('orders', []))
+                if int(row.get('orderId', 0) or 0) == int(order_id)
+                and self._is_owned_protective(row, strategy, conid)]
+        if len(rows) != 1:
+            raise AutoExecutionError(
+                f'the recorded protective order {order_id} is reported {len(rows)} time(s) as a {strategy} '
+                f'SELL stop for conId {conid}; exactly one report is required')
+        row = rows[0]
+        if row.get('identityAmbiguous', False):
+            raise AutoExecutionError(f'the identity of the recorded protective order {order_id} is ambiguous')
+        statuses = {str(value) for value in (row.get('status'), row.get('brokerStatus'))
+                    if isinstance(value, str) and value}
+        working = bool(statuses) and statuses <= _WORKING_STATUSES
+        ended = bool(statuses) and statuses <= _ENDED_STATUSES
+        if not working and not ended:
+            raise AutoExecutionError(
+                f'the recorded protective order {order_id} is neither working nor ended at the broker '
+                f'({sorted(statuses)})')
+        try:
+            quantity = float(row.get('totalQuantity'))
+            filled = float(row.get('filled') or 0.0)
+        except (TypeError, ValueError):
+            raise AutoExecutionError(f'the size of the recorded protective order {order_id} cannot be read')
+        if (not math.isfinite(quantity) or quantity <= 0 or not math.isfinite(filled) or filled < 0
+                or row.get('fillQuantityKnown') is False):
+            raise AutoExecutionError(f'the size of the recorded protective order {order_id} cannot be read')
+        return dict(order_id=int(order_id), quantity=quantity, filled=filled, working=working,
+                    cancelled=statuses <= _CANCELLED_STATUSES,
+                    status='/'.join(sorted(statuses)))
+
+    def _working_stop_trigger(self, order_id: int) -> Optional[float]:
+        """The trigger price of a working order, from the trader's order book; None when unreadable."""
+        reader = getattr(self._get_sdk(), 'working_order_trigger', None)
+        if not callable(reader):
+            return None
+        try:
+            trigger = float(reader(int(order_id)))
+        except Exception as exc:
+            logging.warning('auto-executor: the trigger of working order %s could not be read: %s', order_id, exc)
+            return None
+        return trigger if math.isfinite(trigger) and trigger > 0 else None
+
+    def _tie_restored_stop(self, strategy: str, conid: int, restored: dict, attestation: str,
+                           observed: dict) -> list[str]:
+        """Bind the recorded stop's unresolved intents to the holding's EXISTING epoch.
+
+        No epoch is assigned and the cost basis is not touched. The intents
+        are then read again at once, so a stop that has ended has its fill
+        booked (and the holding reduced or closed) before anything else runs.
+        """
+        tied: list[str] = []
+        for intent in restored['intents']:
+            binding: dict[str, Any] = {}
+            if intent['payload'].get('ownership_epoch') is None:
+                binding = dict(ownership_epoch=restored['epoch'], ownership_started_at=restored['started'])
+            self.intents.update(intent, status='WORKING' if observed['working'] else 'UNKNOWN',
+                                attribution_unresolved=False, adopted_by_attestation=attestation,
+                                adopted_stop=dict(order_id=observed['order_id'], quantity=observed['quantity'],
+                                                  filled=observed['filled'], status=observed['status'],
+                                                  trigger=observed.get('trigger')),
+                                **binding)
+            self._ownership_warnings.discard((strategy, conid, intent['intent_id']))
+            tied.append(intent['intent_id'])
+        logging.warning(
+            'auto-executor: TIED the recorded protective order %s (%s, %s of %s filled) to the restored holding '
+            '%s/%s (ownership epoch %s unchanged; %s; intents %s); its fills are booked to the holding, and '
+            'closes and protective repair may proceed',
+            observed['order_id'], observed['status'], f'{observed["filled"]:g}', f'{observed["quantity"]:g}',
+            strategy, conid, restored['epoch'], attestation, tied)
+        self._snapshot_cache = None
+        for intent in restored['intents']:
+            self._reconcile_intent(intent)
+        return tied
+
+    def _tie_restored_stop_for_operator_close(self, strategy: str, conid: int) -> Optional[dict]:
+        """An operator's full close of a restored holding does not wait for `adopt`.
+
+        Returns what was tied, or None when the state is not this one (no
+        restore record, no recorded stop, nothing unresolved, an entry still
+        being resolved) or the stop cannot be observed - the close then stays
+        the durable request it was.
+        """
+        try:
+            if self.intents.all(strategy=strategy, conid=conid, kind='OPEN', active=True):
+                return None     # an entry still being resolved has its own release (resolve-intent)
+            restored = self._restored_stop(strategy, conid, self.state.open_position(strategy, conid))
+            if restored is None:
+                return None
+            self._snapshot_cache = None
+            observed = self._observe_recorded_stop(strategy, conid, restored['order_id'])
+            stamp = dt.datetime.now(dt.timezone.utc).isoformat()
+            self._tie_restored_stop(strategy, conid, restored, f'operator-close:{stamp}', observed)
+            return observed
+        except Exception as exc:
+            logging.warning('auto-executor: operator close of %s/%s: the recorded protective order could not '
+                            'be tied to the restored holding (%s); the close stays a durable request',
+                            strategy, conid, exc)
+            return None
+
+    def _recorded_stops_tied(self, strategy: str, conid: int) -> Optional[dict[str, dict]]:
+        """Every recorded stop a restore left untied that has been tied since,
+        by intent id, as it was observed when it was tied (journal only).
+        None when that cannot be read: a close never fails for what its reply
+        would have said."""
+        try:
+            return {intent['intent_id']: intent['payload']['adopted_stop']
+                    for intent in self.intents.all(strategy=strategy, conid=conid, kind='PROTECTIVE')
+                    if isinstance(intent['payload'].get('adopted_stop'), dict)
+                    and not intent['payload'].get('attribution_unresolved')}
+        except Exception:
+            logging.exception('auto-executor: the tied stops of %s/%s could not be read', strategy, conid)
+            return None
+
+    def _recorded_stop_tied_since(self, strategy: str, conid: int,
+                                  tied_before: Optional[frozenset]) -> Optional[dict]:
+        """The recorded stop that was tied after ``tied_before`` was read
+        (the ids ``_recorded_stops_tied`` answered earlier on this request),
+        as it was observed then; None when none was, or it cannot be said."""
+        tied_now = self._recorded_stops_tied(strategy, conid)
+        if tied_before is None or tied_now is None:
+            return None
+        try:
+            for intent_id, stop in tied_now.items():
+                if intent_id not in tied_before:
+                    return dict(order_id=int(stop['order_id']), quantity=float(stop['quantity']),
+                                filled=float(stop['filled']), status=str(stop['status']))
+        except (KeyError, TypeError, ValueError):
+            logging.exception('auto-executor: the tied stop of %s/%s could not be read', strategy, conid)
+        return None
+
+    def _remember_operator_close_of_restored_holding(self, strategy: str, conid: int) -> None:
+        """The operator's full close stays the operator's until it is sent.
+
+        When the recorded stop could not be tied at the instant of the request
+        (an incomplete read, order rows not yet reported - the ordinary
+        condition of a trader just restarted after a restore), the request is
+        written on the waiting CLOSE intent, and every management pass tries
+        the tie again (``_release_restored_stops``). Without this the close
+        answered "retried every management pass" and no pass ever sent it.
+        Written only in this state: an ordinary close's journal is unchanged.
+        """
+        try:
+            if self._restored_stop(strategy, conid, self.state.open_position(strategy, conid)) is None:
+                return
+            for intent in self.intents.all(strategy=strategy, conid=conid, kind='CLOSE', active=True):
+                if not intent['payload'].get('operator_close_requested'):
+                    self.intents.update(intent, operator_close_requested=True)
+        except Exception:
+            logging.exception('auto-executor: operator close of %s/%s could not be recorded as waiting for '
+                              'its recorded stop; a second close retries it', strategy, conid)
+
+    def _operator_close_outstanding(self, strategy: str, conid: int) -> bool:
+        """An operator's full close of this holding is still waiting to be sent
+        (and no entry is still being resolved - that has its own release)."""
+        if self.intents.all(strategy=strategy, conid=conid, kind='OPEN', active=True):
+            return False
+        return any(intent['payload'].get('operator_close_requested')
+                   for intent in self.intents.all(strategy=strategy, conid=conid, kind='CLOSE', active=True))
+
+    def _release_restored_stops(self, strategy=None, conid=None) -> None:
+        """What releases a restored holding's recorded stop on a management pass.
+
+        1. Protective repair does not wait behind a recorded stop that is
+           gone. A stop that a COMPLETE read shows CANCELLED, with a fill
+           quantity that is known (none, or a part), is tied to the holding:
+           the ordinary replay books what it sold and calls it CANCELLED, and
+           the holding gets a new stop for what is left on this pass - as it
+           did when the restored journal knew the stop.
+        2. An operator's full close that is still waiting (it was asked for
+           while the stop could not be observed) has the tie tried again, so
+           that it is sent on the first pass with a complete read; a stop that
+           had filled is booked and the close finds nothing left to sell.
+
+        A recorded stop that FILLED and that no operator's close is waiting
+        on is not touched here: booking its fill is the attested adoption's.
+        The strategy's own close releases nothing.
+        """
+        if not any(intent['payload'].get('attribution_unresolved')
+                   for intent in self.intents.all(strategy=strategy, conid=conid, kind='PROTECTIVE', active=True)):
+            return
+        for owner, instrument, _qty, _entry, _tracked in self.state.all_open():
+            if (strategy is not None and owner != strategy) or (conid is not None and int(instrument) != conid):
+                continue
+            try:
+                restored = self._restored_stop(owner, int(instrument),
+                                               self.state.open_position(owner, int(instrument)))
+                if restored is None:
+                    continue
+                observed = self._observe_recorded_stop(owner, int(instrument), restored['order_id'])
+                if observed['cancelled']:
+                    reason = ('restored-stop-ended-unfilled' if observed['filled'] == 0
+                              else 'restored-stop-cancelled-after-fill')
+                elif self._operator_close_outstanding(owner, int(instrument)):
+                    reason = 'operator-close'
+                else:
+                    continue
+                stamp = dt.datetime.now(dt.timezone.utc).isoformat()
+                self._tie_restored_stop(owner, int(instrument), restored, f'{reason}:{stamp}', observed)
+            except AutoExecutionError:
+                continue    # not observable on this read; nothing changes, and the next pass asks again
+            except Exception:
+                logging.exception('auto-executor: the recorded stop of restored holding %s/%s could not be '
+                                  'judged; nothing was changed', owner, instrument)
+
+    def _adopt_restored_stop_on_worker(self, strategy: str, conid: int, position: dict, restored: dict,
+                                       avg_cost: Optional[float]) -> dict:
+        """The attested adoption of a restored holding's recorded stop (no new epoch)."""
+        epoch = position['ownership_epoch']
+        if avg_cost is not None:
+            raise AutoExecutionError(
+                f'--avg-cost is refused for {strategy}/{conid}: the holding already has ownership epoch '
+                f'{epoch} and its cost basis; this adoption only ties its recorded protective order '
+                f'{restored["order_id"]} to it')
+        self._snapshot_cache = None  # an attestation corroborates against a FRESH broker read
+        broker, complete = self._position_snapshot()
+        if not complete:
+            raise AutoExecutionError('broker position snapshot is incomplete; retry once the trader is connected')
+        observed = self._observe_recorded_stop(strategy, conid, restored['order_id'])
+        attributed = float(position['quantity'])
+        held = broker.get(conid, 0.0)
+        # Shares the recorded stop has already sold were the holding's.
+        if not math.isfinite(held) or held + observed['filled'] < attributed:
+            raise AutoExecutionError(
+                f'broker holds {held:g} of conId {conid} and the recorded protective order '
+                f'{observed["order_id"]} has sold {observed["filled"]:g}, less than the {attributed:g} '
+                f'attributed to {strategy}; reconcile before adopting')
+        if abs(observed['quantity'] - attributed) > 1e-9:
+            raise AutoExecutionError(
+                f'the recorded protective order {observed["order_id"]} is for {observed["quantity"]:g}, not '
+                f'the {attributed:g} attributed to {strategy}; its size does not fit the holding and it is '
+                f'not tied')
+        cost = position.get('avg_cost')
+        if observed['working']:
+            # A stop that is still working stays working after this: its
+            # trigger has to be one this holding could have placed.
+            trigger = self._working_stop_trigger(observed['order_id'])
+            if trigger is None:
+                raise AutoExecutionError(
+                    f'the trigger of the recorded protective order {observed["order_id"]} cannot be read; '
+                    f'it is not tied')
+            if not isinstance(cost, (int, float)) or not math.isfinite(cost) or not trigger < cost:
+                raise AutoExecutionError(
+                    f'the recorded protective order {observed["order_id"]} triggers at {trigger:g}, which is '
+                    f'not below the holding\'s cost {cost}; its trigger does not fit the holding and it is '
+                    f'not tied')
+            observed['trigger'] = trigger
+        attestation = f'restore-adoption:{dt.datetime.now(dt.timezone.utc).isoformat()}'
+        tied = self._tie_restored_stop(strategy, conid, restored, attestation, observed)
+        self._snapshot_cache = None
+        self._load_open_view()
+        self.submit_management()
+        return dict(strategy=strategy, conid=int(conid), quantity=attributed, avg_cost=cost,
+                    ownership_epoch=epoch, ownership_started_at=position.get('ownership_started_at'),
+                    restored_stop=True, adopted_protective_intents=tied, attestation=attestation,
+                    adopted_stop=dict(order_id=observed['order_id'], quantity=observed['quantity'],
+                                      filled=observed['filled'], status=observed['status'],
+                                      trigger=observed.get('trigger')))
+
     def _adopt_legacy_holding_on_worker(self, strategy: str, conid: int, avg_cost: Optional[float]) -> dict:
         position = self.state.open_position(strategy, conid)
         if position is None:
             raise AutoExecutionError(f'{strategy}/{conid} has no attributed OPEN holding to adopt')
         if position.get('ownership_epoch') is not None:
+            if self._restore_record_beside_database():
+                # After a restore only: the holding has its owner, and what
+                # the attestation can still settle is its recorded stop.
+                self._snapshot_cache = None
+                self._reconcile_intents(strategy, conid)
+                position = self.state.open_position(strategy, conid)
+                if position is None:
+                    raise AutoExecutionError(f'{strategy}/{conid} has no attributed OPEN holding to adopt')
+                restored = self._restored_stop(strategy, conid, position)
+                if restored is not None:
+                    return self._adopt_restored_stop_on_worker(strategy, conid, position, restored, avg_cost)
             raise AutoExecutionError(
                 f'{strategy}/{conid} already has ownership epoch {position["ownership_epoch"]}')
         self._snapshot_cache = None  # an attestation corroborates against a FRESH broker read
@@ -1650,7 +2076,8 @@ class AutoExecutor:
             return []
         try:
             self._snapshot_cache = None
-            rows = self._records(self._execution_snapshot().get('orders', []))
+            snapshot = self._execution_snapshot()
+            rows = self._records(snapshot.get('orders', []))
         except Exception as exc:
             logging.warning('auto-executor: adopted %s/%s but its tracked protective %s could not be observed '
                             '(%s); that stop stays attribution-unresolved until reconciliation can see it',
@@ -1658,7 +2085,7 @@ class AutoExecutor:
             return []
         observed = [row for row in rows
                     if int(row.get('orderId', 0) or 0) == int(tracked)
-                    and self._is_owned_protective(row, strategy, conid)
+                    and self._is_owned_protective(row, strategy, conid, snapshot.get('client_id'))
                     and any(row.get(field) in _WORKING_STATUSES for field in ('status', 'brokerStatus'))]
         if not observed:
             logging.warning('auto-executor: adopted %s/%s but its tracked protective %s is not observed as a '
@@ -1780,28 +2207,98 @@ class AutoExecutor:
             notes.append('emergency exit pending for this instrument')
         return '; '.join(notes) or 'none'
 
-    def resolve_execution_intent(self, intent_id: str, reason: str) -> dict:
+    def resolve_execution_intent(self, intent_id: str, reason: str,
+                                 stop_filled: Optional[float] = None) -> dict:
         """Operator resolution of an intent with NO broker evidence — never automatic.
 
         Runs on the worker (it mutates the journal and the snapshot cache).
         Refused when the intent recorded order ids that are not proven
         terminal or when the intent-scoped snapshot still shows matching
         orders: resolving those would hide real exposure.
+
+        One case is released although the snapshot shows a matching order
+        (owner decision 1, BUG-62): a PROTECTIVE intent whose every matching
+        row is known from the trader's journal alone - the broker has not
+        reported the stop on the current connection. It needs ``stop_filled``,
+        the shares of that stop that filled while nobody was listening (0 when
+        it was cancelled unfilled); see ``_stop_release``.
         """
         reason = (reason or '').strip()
         if not reason:
             raise AutoExecutionError('operator resolution requires a non-empty reason')
+        if stop_filled is None:     # not stated: the call it always was
+            return self._run_on_worker(
+                lambda: self._resolve_execution_intent_on_worker(str(intent_id), reason),
+                f'operator resolution of intent {intent_id}')
         return self._run_on_worker(
-            lambda: self._resolve_execution_intent_on_worker(str(intent_id), reason),
+            lambda: self._resolve_execution_intent_on_worker(str(intent_id), reason, stop_filled),
             f'operator resolution of intent {intent_id}')
 
-    def _resolve_execution_intent_on_worker(self, intent_id: str, reason: str) -> dict:
+    @staticmethod
+    def _stated_fill(stop_filled) -> Optional[float]:
+        """``stop_filled`` as a number, None when it was not stated. Anything
+        that is not a number is NaN: stated, and not a quantity."""
+        if stop_filled is None:
+            return None
+        if isinstance(stop_filled, bool):
+            return math.nan
+        try:
+            return float(stop_filled)
+        except (TypeError, ValueError, OverflowError):
+            return math.nan
+
+    def _stop_release(self, intent: dict, snapshot: dict, matched: list, stated: Optional[float]):
+        """The operator's release of a stop the broker has not reported on
+        this connection (owner decision 1): ``(refusal, bookable, base)``.
+
+        ``refusal`` is None when ``stop_release_refusal`` accepts, else which
+        of its rules refuses. ``bookable`` is how much of the strategy's
+        holding the stated fill can be booked to: the holding's quantity when
+        this stop belongs to the holding as it is now (the same ownership
+        epoch, attribution not in doubt), otherwise nothing - a fill of a stop
+        of an EARLIER holding is not this holding's to lose. ``base`` is what
+        of that stop's fills the holding already carries (its checkpoint): the
+        operator states what filled while nobody was listening, on top of it.
+        """
+        strategy, conid, payload = intent['strategy'], int(intent['conid']), intent['payload']
+        position = self.state.open_position(strategy, conid)
+        bookable = 0.0
+        if (position is not None and not payload.get('attribution_unresolved')
+                and payload.get('ownership_epoch') is not None
+                and payload.get('ownership_epoch') == position.get('ownership_epoch')):
+            bookable = float(position['quantity'])
+        own_client = snapshot.get('trader_client_id')
+        rows_own_client = (isinstance(own_client, int) and not isinstance(own_client, bool)
+                           and all(row.get('clientId') == own_client for row in matched))
+        marks = tuple(mark if isinstance(mark, bool) else None
+                      for mark in (row.get('observedSinceReplay') for row in matched))
+        refusal = stop_release_refusal(
+            str(intent['kind']), snapshot.get('complete') is True, snapshot.get('broker_view_complete') is True,
+            marks, rows_own_client, stated, bookable)
+        _positions, checkpoints = self.state.ownership_snapshot([intent])
+        return refusal, bookable, float(checkpoints.get(intent['intent_id'], 0.0) or 0.0)
+
+    _STOP_RELEASE_WORDS = {
+        RELEASE_SNAPSHOT_INCOMPLETE: "the trader's snapshot of this intent is incomplete",
+        RELEASE_VIEW_INCOMPLETE: ("the trader's view of the broker is not complete for this connection (its "
+                                  'replay of orders and executions is still owed, or could not read an order)'),
+        RELEASE_OTHER_CLIENT: ("a matching row was placed under another API client id, whose orders this "
+                               "connection's open-order read does not list"),
+        RELEASE_FILL_NOT_STATED: ('state what became of the stop with --stop-filled QTY: the shares of that '
+                                  'stop that filled while MMR was not listening (0 when it was cancelled '
+                                  'unfilled; look the order up in TWS first)'),
+        RELEASE_FILL_NOT_A_QUANTITY: '--stop-filled must be a number of shares, 0 or more',
+    }
+
+    def _resolve_execution_intent_on_worker(self, intent_id: str, reason: str,
+                                            stop_filled: Optional[float] = None) -> dict:
         intent = self.intents.get(intent_id)
         if intent is None:
             raise AutoExecutionError(f'intent {intent_id} is unknown to this executor')
         if intent['status'] in TERMINAL:
             raise AutoExecutionError(f'intent {intent_id} is already {intent["status"]}')
         payload = intent['payload']
+        stated = self._stated_fill(stop_filled)
         self._snapshot_cache = None
         try:
             snapshot = self._execution_snapshot(intent)
@@ -1809,27 +2306,93 @@ class AutoExecutor:
             raise AutoExecutionError(
                 f'cannot resolve {intent_id}: the intent-scoped broker snapshot is unavailable ({exc})') from exc
         matched = self._matching_rows(intent, self._records(snapshot.get('orders', [])))
+        released: list = []
+        base = 0.0
         if matched:
             described = ', '.join(
                 f"{int(row.get('orderId', 0) or 0)}:{row.get('status') or row.get('brokerStatus') or 'unknown'}"
                 for row in matched)
+            still_shows = (f'refusing to resolve {intent_id}: the broker snapshot still shows matching orders '
+                           f'[{described}]; reconcile them (mmr orders / mmr reservations) instead of resolving')
+            refusal, bookable, base = self._stop_release(intent, snapshot, matched, stated)
+            released = sorted({int(row.get('orderId', 0) or 0) for row in matched})
+            journal_only = all(row.get('observedSinceReplay') is False for row in matched)
+            if (refusal == RELEASE_NOT_A_STOP or not journal_only or released[0] <= 0):
+                # As it always was, in the same words: an OPEN or a CLOSE, a
+                # row the broker has reported on this connection, a row that
+                # does not say. (And a row with no order number: nothing the
+                # executor could stop counting by number.)
+                raise AutoExecutionError(still_shows)
+            if refusal is not None:
+                why = self._STOP_RELEASE_WORDS.get(refusal) or (
+                    f'--stop-filled {stated:g} is more than the {bookable:g} share(s) of the holding of '
+                    f"{intent['strategy']}/{intent['conid']} that a fill of this stop can be booked to")
+                raise AutoExecutionError(
+                    f'{still_shows}. Every one of them is known from the journal alone (the broker has not '
+                    f'reported it on this connection), and a protective stop in that state can be released '
+                    f'by this command - not this time: {why}. Nothing was changed')
+        elif stated is not None:
             raise AutoExecutionError(
-                f'refusing to resolve {intent_id}: the broker snapshot still shows matching orders '
-                f'[{described}]; reconcile them (mmr orders / mmr reservations) instead of resolving')
+                f'refusing to resolve {intent_id}: --stop-filled was stated, and it is read only for a '
+                f'protective stop that the trader still lists from its journal; the snapshot shows no order '
+                f'of this intent, so the stated fill would be booked nowhere. Nothing was changed; resolve '
+                f'it without --stop-filled if that is what is meant')
         ids = [int(oid) for oid in payload.get('order_ids', []) if int(oid) > 0]
         if ids and not snapshot.get('complete', False):
             raise AutoExecutionError(
                 f'refusing to resolve {intent_id}: it recorded broker order ids {ids} and the snapshot is '
                 f'incomplete, so their status cannot be checked')
         for oid in ids:
-            if not self._order_is_terminal(oid):
+            if oid not in released and not self._order_is_terminal(oid):
                 raise AutoExecutionError(
                     f'refusing to resolve {intent_id}: broker order {oid} is not proven terminal at IB')
         previous = intent['status']
-        self.intents.update(intent, status='RESOLVED', operator_resolved=True, operator_reason=reason,
-                            operator_resolved_at=time.time())
-        self._volatile('_reconcile_schedule', dict).pop(intent_id, None)
         strategy, conid = intent['strategy'], int(intent['conid'])
+        release: dict = {}
+        if released:
+            # The stated fill is booked to the holding FIRST, by the route
+            # every observed fill of this intent takes; its price is not
+            # known, so the proceeds are recorded as unknown. A holding it
+            # sells out is closed there and nothing is sent for it.
+            if stated:
+                # What that route books is decided BEFORE anything is booked:
+                # a refusal changes nothing. It books the stop's cumulative
+                # fill less what the holding already carries of it, and in
+                # floats (10 + 0.1) - 10 is not 0.1 - compared with what was
+                # STATED after the booking, an accepted fill was answered as
+                # a failure with the holding already cut, again at each retry.
+                expected = (base + stated) - base
+                if not expected > 0:
+                    raise AutoExecutionError(
+                        f'refusing to resolve {intent_id}: --stop-filled {stated!r} is too small to be booked '
+                        f'on top of the {base:g} share(s) the holding of {strategy}/{conid} already carries of '
+                        f'this stop. Nothing was changed; state 0 if the stop sold nothing more')
+                booked = self.state.apply_fill(intent, base + stated, cumulative_quote_notional=None)
+                self._load_open_view()
+                if booked != expected:
+                    # Not reachable with one executor per database: the
+                    # holding and its record of this stop were read on this
+                    # worker a moment ago. Said as it is, never as "unchanged".
+                    raise AutoExecutionError(
+                        f'cannot resolve {intent_id}: {stated:g} share(s) were stated as filled, {expected:g} '
+                        f'were to be booked to the holding of {strategy}/{conid} and {booked:g} were booked - '
+                        f'the holding or its record of this stop changed while the release ran. The intent is '
+                        f'NOT resolved. Read the holding and `mmr strategies intents --strategy {strategy} '
+                        f'--all` before stating a fill again: it is counted on top of what is booked')
+            release = dict(operator_released_order_ids=released, operator_stated_fill=stated)
+        self.intents.update(intent, status='RESOLVED', operator_resolved=True, operator_reason=reason,
+                            operator_resolved_at=time.time(), **release)
+        self._volatile('_reconcile_schedule', dict).pop(intent_id, None)
+        if released:
+            position = self.state.open_position(strategy, conid)
+            tracked = position.get('protective_order_id') if position else None
+            if tracked and int(tracked) in released:
+                self.state.set_protective(strategy, conid, None)
+            self._stops_not_reported = self._volatile('_stops_not_reported', set) - {(strategy, conid)}
+            logging.warning('auto-executor: OPERATOR RELEASED protective stop order(s) %s of %s conId %s, which '
+                            'the broker has not reported on this connection; stated as filled: %s share(s)%s',
+                            ', '.join(str(oid) for oid in released), strategy, conid, f'{stated:g}',
+                            '' if position else ' - no holding is left open by it, and nothing is sent')
         try:
             bar_ts = (dt.datetime.fromisoformat(payload['bar_ts']) if payload.get('bar_ts')
                       else dt.datetime.now(dt.timezone.utc))
@@ -1843,8 +2406,32 @@ class AutoExecutor:
         self._snapshot_cache = None
         self._load_open_view()
         self.submit_management()
-        return dict(intent_id=intent_id, kind=intent['kind'], strategy=strategy, conid=conid,
-                    status='RESOLVED', previous_status=previous, reason=reason)
+        answer = dict(intent_id=intent_id, kind=intent['kind'], strategy=strategy, conid=conid,
+                      status='RESOLVED', previous_status=previous, reason=reason)
+        if released:
+            answer.update(released_order_ids=released, stated_fill=stated)
+        return answer
+
+    def _released_order_ids(self, strategy: str, conid: int) -> set:
+        """Order ids of this holding's stops that the operator released
+        (``_resolve_execution_intent_on_worker``): the executor no longer
+        counts them as the holding's protection, does not adopt them again and
+        waits on no cancel of theirs. Of THIS strategy's intents on the
+        instrument only - another strategy's holding of it keeps its own."""
+        released: set = set()
+        journal = getattr(self, 'intents', None)        # absent on a partially built executor: nothing released
+        if journal is None:
+            return released
+        for intent in journal.all(strategy=strategy, conid=int(conid), kind='PROTECTIVE'):
+            for oid in intent['payload'].get('operator_released_order_ids') or []:
+                if isinstance(oid, int) and not isinstance(oid, bool):
+                    released.add(oid)
+        return released
+
+    def _unreleased(self, rows: list, strategy: str, conid: int) -> list:
+        """``rows`` without the orders the operator released for this holding."""
+        released = self._released_order_ids(strategy, conid) if rows else set()
+        return [row for row in rows if int(row.get('orderId', 0) or 0) not in released] if released else rows
 
     @staticmethod
     def _records(rows) -> list:
@@ -1981,6 +2568,18 @@ class AutoExecutor:
         # an unresolved opening still leaves owned inventory to reduce.
         for intent in self.intents.all(kind='CLOSE'):
             self._isolated('finish close request', intent, self._finish_close_request)
+        # An emergency SELL that was seen filled: the stop of the holding it
+        # sold out. After every close has been advanced, and unable to stop
+        # the repair of the other holdings' stops below.
+        try:
+            marked = [intent for intent in self.intents.all(kind='CLOSE')
+                      if intent['payload'].get('stop_after_fill') in ('due', 'part')]
+        except Exception:
+            logging.exception('auto-executor: the stops of filled emergency SELLs could not be looked up; '
+                              'asked again at the next management pass')
+            marked = []
+        for intent in marked:
+            self._isolated('stop after emergency fill', intent, self._stop_after_emergency_fill)
         for strategy, conid, _qty, _entry, _protective in self.state.all_open():
             self._ensure_protective(strategy, int(conid))
         self._load_open_view()
@@ -2105,6 +2704,36 @@ class AutoExecutor:
         return {'symbol': symbol, 'exchange': exchange, 'currency': currency,
                 'sec_type': sec_type}
 
+    def _held_contract(self, conid: int):
+        """The contract of the broker's own record of a position under exactly
+        ``conid``, or None.
+
+        Only from a COMPLETE position read that lists a finite, non-zero
+        position under that conId, and only where the trader's snapshot
+        carries the record's contract (of that same conId). Anything else -
+        an incomplete read, no such row, a zero or unreadable size, an SDK
+        without the snapshot, a read that raises - is None: the caller then
+        does what it did before there was a record to ask."""
+        try:
+            if not callable(getattr(self._get_sdk(), 'execution_snapshot', None)):
+                return None
+            snapshot = self._execution_snapshot()
+            if not snapshot.get('positions_complete', False):
+                return None
+            raw = snapshot.get('positions')
+            rows = raw.to_dict('records') if hasattr(raw, 'to_dict') else (raw or [])
+            for row in rows:
+                if int(row['conId']) != int(conid):
+                    continue
+                quantity = float(row['position'])
+                contract = row.get('contract')
+                if (math.isfinite(quantity) and quantity != 0
+                        and int(getattr(contract, 'conId', 0) or 0) == int(conid)):
+                    return contract
+        except Exception:
+            return None
+        return None
+
     # -- signal processing ------------------------------------------------------
 
     def _now_utc(self) -> dt.datetime:
@@ -2157,12 +2786,65 @@ class AutoExecutor:
             return self._process_signal_durable(work)
         except AutoExecutionError:
             raise
-        except Exception:
+        except Exception as exc:
             if work.action != Action.SELL:
+                self._say_entry_unrecorded(work, exc)
                 raise  # Opens require readable execution state.
             self._remember_emergency_exit(work.strategy_name, work.conid, work.bar_ts,
                                           'SELL signal (local state unavailable)')
             self._retry_emergency_exits()
+
+    def _say_entry_unrecorded(self, work: SignalWork, exc: Exception) -> None:
+        """One 'refused' decision row and one ERROR for a BUY that an
+        exception dropped BEFORE its record existed (BUG-318).
+
+        Nothing is decided here: the caller re-raises the same exception
+        whatever happens in this method, and it is reached for no SELL. An
+        entry whose intent exists gets no row - an order may be at the broker
+        and the intent says what became of it; 'refused' would be false. The
+        intent is known by the bar it carries. Any failure in here (the intent
+        journal cannot be read, the decision log cannot be written) leaves the
+        caller's traceback as the only record, as it was before.
+
+        When the exception IS the decision log's store failing (a DuckDB
+        IOException - for a file another process holds, raised only after
+        execute_atomic's 55-110 s of retries), the line is said and the row
+        is not attempted: it could not be written, and trying would wait that
+        budget a second time on the one worker thread, in front of every exit
+        queued behind this BUY. The journal's FILE is not asked then either:
+        what holds one of the executor's files can hold the other, and a held
+        journal is 5 s more in front of the same exits. Whether the entry's
+        record exists is answered from what this process last saw of the
+        journal, which costs no wait and is the whole journal as far as this
+        entry goes - the worker reads all of it before any signal reaches
+        this handler (_reconcile_once), and an intent claimed since was
+        remembered when it was written. When the exception is the intent
+        journal's own (a SQLite OperationalError - a held journal, after its
+        5 s), the journal is not read again for the same reason, and nothing
+        is said.
+        """
+        try:
+            if work.action != Action.BUY:
+                return
+            if isinstance(exc, sqlite3.OperationalError):
+                return
+            store_failed = isinstance(exc, duckdb.IOException)
+            bar = timestamp_text(work.bar_ts)
+            if store_failed:
+                key = (work.strategy_name, int(work.conid), 'OPEN')
+                openings = [intent for intent in self.intents.cached()
+                            if (intent['strategy'], int(intent['conid']), intent['kind']) == key]
+            else:
+                openings = self.intents.all(strategy=work.strategy_name, conid=work.conid, kind='OPEN')
+            if any(intent['payload'].get('bar_ts') == bar for intent in openings):
+                return
+            reason = unrecorded_entry_reason(work, exc)
+            logging.error('auto-executor: %s conId %s BUY %s', work.strategy_name, work.conid, reason)
+            if store_failed:
+                return
+            self.state.log_decision(work.strategy_name, work.conid, work.bar_ts, 'BUY', 'refused', reason)
+        except Exception:
+            logging.debug('auto-executor: a dropped entry could not be recorded', exc_info=True)
 
     def _process_signal_durable(self, work: SignalWork):
         self._snapshot_cache = None
@@ -2353,6 +3035,8 @@ class AutoExecutor:
                                         ident['exchange'], sec_type=ident['sec_type'])
         if outside is not None:
             raise OutsideRegularSession(outside)
+        self._say_exit_rule_note(work)
+        self._say_unreadable_probability(work, directive)
         payload = dict(bar_ts=timestamp_text(work.bar_ts), quantity=directive.quantity,
                        amount=work.trade_amount if not directive.quantity and work.trade_amount > 0 else None,
                        probability=max(0.0, min(1.0, work.probability)), risk=work.risk,
@@ -2366,6 +3050,60 @@ class AutoExecutor:
         self._submit_intent(intent)
         self._ensure_protective(work.strategy_name, work.conid)
 
+    def _say_exit_rule_note(self, work: SignalWork) -> None:
+        """Say what the entry's record is about to lose of its ``close_by_time``.
+
+        The record below writes the rule as ``value.isoformat() if value else
+        None``: a value that is no time and is empty or zero becomes "no time
+        rule", and a time of day that names a zone is written without it and
+        read on the session clock. Neither is refused and neither is changed
+        here; ``signal_codec.close_by_time_note`` words what happens, and it
+        is logged once per strategy, instrument, level and value. A strategy
+        run in its own process had this said by that process: what crosses
+        from there is already none, or a time without a zone, and gets no
+        second line. A report must not cost the entry, so nothing raised here
+        leaves this method.
+        """
+        try:
+            note = close_by_time_note(work.close_by_time, work.bar_ts)
+            if note is None:
+                return
+            self._warn_once(('exit_rule_note', work.strategy_name, work.conid, note['level'], note['value']),
+                            logging.error if note['level'] == 'ERROR' else logging.warning,
+                            'auto-executor: %s conId %s: %s (once for this value)',
+                            work.strategy_name, work.conid, note['text'])
+        except Exception:
+            pass
+
+    def _say_unreadable_probability(self, work: SignalWork, directive: Directive) -> None:
+        """One ERROR when an entry is about to be SIZED from a probability that
+        is not a finite number.
+
+        The record below clamps the probability with ``max(0.0, min(1.0, p))``,
+        which gives 1.0 for a NaN and for +infinity and 0.0 for -infinity, and
+        an entry that states neither a quantity nor a fixed amount is sized by
+        the result. What size such an entry SHOULD get is the owner's
+        (decision 176); this names the number and the confidence it is sized
+        as, once per strategy, instrument and value, and changes neither. Only
+        a strategy run in-process can hand over such a number: one cannot
+        cross from a strategy's own process. Nothing raised here leaves this
+        method; a probability that is no number at all fails in the clamp as
+        it always did.
+        """
+        try:
+            probability = work.probability
+            if isinstance(probability, bool) or not isinstance(probability, (int, float)):
+                return
+            if math.isfinite(probability) or directive.quantity or work.trade_amount > 0:
+                return
+            self._warn_once(('unreadable_probability', work.strategy_name, work.conid, repr(probability)),
+                            logging.error,
+                            'auto-executor: %s conId %s: probability=%r is not a finite number: the entry states '
+                            'no quantity and no fixed amount and is sized as confidence %s (once for this value)',
+                            work.strategy_name, work.conid, probability, max(0.0, min(1.0, probability)))
+        except Exception:
+            pass
+
     def _submit_intent(self, intent):
         sdk = self._get_sdk()
         payload = intent['payload']
@@ -2375,11 +3113,33 @@ class AutoExecutor:
         kind = 'OPEN' if action == 'BUY' else 'CLOSE'
         ident = payload['ident']
         self.intents.update(intent, status='SUBMITTING', submitted_at=time.time())
+        if intent['status'] in TERMINAL:
+            # The store holds this intent as finished and keeps it finished
+            # (owner decision 64): the write above was not taken. Nothing is
+            # proposed or approved under it. An order sent under an intent
+            # whose status can no longer leave final would never be read
+            # again - its fills would not reach the holding. One executor
+            # never hands a finished intent in here (an opening comes straight
+            # from `create`, a close is checked at the top of _advance_close),
+            # so this is another writer on the journal; a close's durable
+            # request gets a new intent at the next pass.
+            logging.warning('auto-executor: %s intent %s for %s conId %s is %s in the journal - finished by another '
+                            'writer after this pass read it - and stays finished: nothing is proposed or sent '
+                            'under it%s', intent['kind'], intent['intent_id'], intent['strategy'], intent['conid'],
+                            intent['status'],
+                            '; the exit request is taken up under a new intent at the next pass'
+                            if action == 'SELL' else '')
+            return
         approve_started = False
         # The proposal this attempt has in hand, if any: None until one is read
         # from the intent or created. Bound here, before the `try`, so that the
         # name is defined for its handler whatever raised first.
         proposal_id = None
+        # Did THIS attempt create a proposal? Only such a proposal is the
+        # executor's to withdraw when the opening is abandoned before approval
+        # (BUG-13): never a number read from the intent, whose proposal an
+        # earlier attempt may have put to an approver.
+        proposed_here = False
         try:
             proposal_id = payload.get('proposal_id')
             if proposal_id is not None and self._recorded_proposal_is_foreign(intent, proposal_id):
@@ -2406,6 +3166,7 @@ class AutoExecutor:
                               'bar_ts': payload['bar_ts'], 'close_reason': payload.get('reason'),
                               'client_intent_id': intent['intent_id']},
                     sec_type=ident['sec_type'], exchange=ident['exchange'], currency=ident['currency'])
+                proposed_here = True
                 self.intents.update(intent, proposal_id=int(proposal_id))
             if action == 'BUY':
                 generation = payload.get('deployment_generation', '')
@@ -2417,6 +3178,43 @@ class AutoExecutor:
                 # decision 14a). Unreadable is a refusal. Opens only - a
                 # close's action is SELL and never reaches this block.
                 if not authority or self.kill_switch or not self._opening_still_permitted():
+                    left: list[tuple[Optional[int], str]] = []
+                    if proposed_here:
+                        # The proposal first, the intent second. Left PENDING,
+                        # the proposal just created stays approvable for its
+                        # lifetime, and whoever approves it places a BUY under
+                        # this intent's id that no holding will ever own
+                        # (BUG-13; the owner's answer of 2026-12-15: withdraw
+                        # it). A process that stops between the two writes
+                        # leaves a SUBMITTING intent whose proposal is
+                        # REJECTED: a restart resolves it.
+                        left = self._withdraw_unapproved_proposals(intent, 'opening authority revoked before approval')
+                    reached = [(number, status) for number, status in left
+                               if number is not None and status not in ('missing', 'unreadable')
+                               and approval_reached(status)]
+                    if reached:
+                        # The withdrawal came too late: a proposal of this
+                        # intent has been claimed for approval by somebody
+                        # else, and its order may be on its way under this
+                        # intent's id (owner decision 18: "an open stays
+                        # unresolved while its proposal was claimed
+                        # elsewhere"). Filed REJECTED the key would read as
+                        # free and the fill would never be attributed. Filed
+                        # UNKNOWN the order is adopted by its receipt when it
+                        # appears, and the intent is retired on a later pass
+                        # once the trader's journal shows its claim ended with
+                        # nothing reserved (_resolve_unsubmitted_open).
+                        claimed = ', '.join(f'proposal #{number} is {status}' for number, status in reached)
+                        self.intents.update(
+                            intent, status='UNKNOWN',
+                            error=f'opening authority revoked before approval, but {claimed}: claimed for '
+                                  f'approval elsewhere, its order may be on its way')
+                        logging.warning('auto-executor: %s conId %s BUY - opening stopped before approval, but %s '
+                                        '(claimed for approval elsewhere): intent %s stays UNKNOWN and reserves the '
+                                        'instrument until that order appears or the trader\'s journal shows the '
+                                        'claim ended with nothing reserved',
+                                        intent['strategy'], intent['conid'], claimed, intent['intent_id'])
+                        return
                     self.intents.update(intent, status='REJECTED', error='opening authority revoked before approval')
                     # Said and recorded like every other refused opening
                     # (BUG-328): until now this one left no log line and no
@@ -2442,6 +3240,46 @@ class AutoExecutor:
                 # DEFERRED names the foreign orders and changes nothing).
                 self._defer_close(intent, deferral)
                 return
+            if action == 'BUY' and not approve_started and proposed_here:
+                # An opening that failed with its proposal already created
+                # (the write of its number raised, or the authority check
+                # did) is filed REJECTED below like one that was refused, and
+                # leaves the same approvable proposal behind: withdraw it
+                # first (BUG-13). Only a proposal this attempt created: when
+                # propose itself raised there is nothing to withdraw, and a
+                # store that could not be written is not asked again ahead of
+                # the exits queued behind this opening. Never once approval
+                # began: that proposal is the approver's.
+                left = self._withdraw_unapproved_proposals(intent, f'opening failed before approval: {error}')
+                reached = [(number, status) for number, status in left
+                           if number is not None and status not in ('missing', 'unreadable')
+                           and approval_reached(status)]
+                if reached:
+                    # The same as for the opening REFUSED between propose and
+                    # approve (the BUY re-check above; owner decision 18: "an
+                    # open stays unresolved while its proposal was claimed
+                    # elsewhere"): the withdrawal came too late, an approver
+                    # has claimed a proposal of this intent, and its order may
+                    # be on its way under this intent's id. Filed REJECTED
+                    # here, that order was never attributed - measured: the
+                    # rival's approval bought 4, the strategy's SELL sold 4 of
+                    # its 8, and 4 shares stayed at the broker with no holding
+                    # and no stop. UNKNOWN: the order is adopted by its receipt
+                    # when it appears, and the intent is retired once the
+                    # trader's journal shows its claim ended with nothing
+                    # reserved (_resolve_unsubmitted_open).
+                    claimed = ', '.join(f'proposal #{number} is {status}' for number, status in reached)
+                    self.intents.update(
+                        intent, status='UNKNOWN',
+                        error=f'opening failed before approval ({error}), but {claimed}: claimed for approval '
+                              f'elsewhere, its order may be on its way')
+                    logging.warning('auto-executor: %s conId %s BUY - opening failed before approval (%s), but %s '
+                                    '(claimed for approval elsewhere): intent %s stays UNKNOWN and reserves the '
+                                    'instrument until that order appears or the trader\'s journal shows the '
+                                    'claim ended with nothing reserved',
+                                    intent['strategy'], intent['conid'], error, claimed, intent['intent_id'],
+                                    exc_info=True)
+                    return
             # Even a connection error may occur after server receipt. The
             # absence of a reply is never proof that the broker did nothing:
             # UNKNOWN once approval began, REJECTED before it.
@@ -2487,20 +3325,7 @@ class AutoExecutor:
                 return
             # An opening the trader deferred was, by contract, never sent: it
             # is a clean refusal too, not a reservation that blocks the key.
-            explicit_rejection = outcome == REJECTED
-            self.intents.update(intent, status='REJECTED' if explicit_rejection else 'UNKNOWN', error=error)
-            self.state.log_decision(intent['strategy'], intent['conid'],
-                                    dt.datetime.fromisoformat(payload['bar_ts']), action,
-                                    'open_failed' if action == 'BUY' else 'close_failed', error)
-            logging.error('auto-executor: %s for %s conId %s (%s): %s',
-                          'OPEN failed' if action == 'BUY' else 'CLOSE FAILED - position remains OPEN',
-                          intent['strategy'], intent['conid'],
-                          'refused, nothing sent' if explicit_rejection else 'outcome UNKNOWN', error)
-            if explicit_rejection:
-                self._append_event(EventType.ORDER_REJECTED, intent['strategy'], intent['conid'],
-                                   action, payload.get('quantity') or 0.0, error)
-                if action == 'SELL':
-                    self._retry_failed('close', intent['strategy'], intent['conid'])
+            self._file_failed_submission(intent, action, error, outcome == REJECTED)
             return
         obj = result.obj
         order_ids = obj.get('order_ids', []) if isinstance(obj, dict) else (obj or [])
@@ -2544,6 +3369,36 @@ class AutoExecutor:
                             proposal_id, intent['strategy'], intent['conid'], line)
         self._last_exec[(intent['strategy'], intent['conid'])] = time.time()
         self._reconcile_intent(intent)
+
+    def _file_failed_submission(self, intent: dict, action: str, error: str, explicit_rejection: bool) -> None:
+        """File a submission that was answered with a failure and left no broker order.
+
+        ``explicit_rejection``: nothing was sent - a clean refusal. The intent
+        is REJECTED, the refusal is an ORDER_REJECTED event, and a close arms
+        its retry backoff (the durable exit request stays; the next attempt is
+        a new intent). Otherwise the outcome is not known and the intent is
+        UNKNOWN. Either way: one decision row and one ERROR line.
+
+        These are the statements _submit_intent has always filed a failed
+        approval with. They live here so that the one other place that files a
+        clean refusal - a close the trader's journal proves was never sent
+        (_refile_unsent_close) - files it with the same statements and the two
+        cannot drift.
+        """
+        payload = intent['payload']
+        self.intents.update(intent, status='REJECTED' if explicit_rejection else 'UNKNOWN', error=error)
+        self.state.log_decision(intent['strategy'], intent['conid'],
+                                dt.datetime.fromisoformat(payload['bar_ts']), action,
+                                'open_failed' if action == 'BUY' else 'close_failed', error)
+        logging.error('auto-executor: %s for %s conId %s (%s): %s',
+                      'OPEN failed' if action == 'BUY' else 'CLOSE FAILED - position remains OPEN',
+                      intent['strategy'], intent['conid'],
+                      'refused, nothing sent' if explicit_rejection else 'outcome UNKNOWN', error)
+        if explicit_rejection:
+            self._append_event(EventType.ORDER_REJECTED, intent['strategy'], intent['conid'],
+                               action, payload.get('quantity') or 0.0, error)
+            if action == 'SELL':
+                self._retry_failed('close', intent['strategy'], intent['conid'])
 
     def _say_opening_stopped_before_approval(self, intent: dict, proposal_id, why: str) -> None:
         """One WARNING and one decision row for an opening stopped between its
@@ -2601,6 +3456,86 @@ class AutoExecutor:
                     f"`mmr strategies resolve-intent {intent['intent_id']} --reason \"...\" --attest` releases it")
         except Exception:
             return ''
+
+    def _withdraw_unapproved_proposals(self, intent: dict, reason: str) -> list[tuple[Optional[int], str]]:
+        """Withdraw every proposal of ``intent`` that could still be approved.
+
+        An opening that is refused after ``propose`` and before ``approve``
+        leaves the proposal it created PENDING for its whole lifetime (24 h).
+        Approved later by anyone - an operator, the dashboard, a loop reading
+        `mmr proposals` - it becomes an order under this intent's id. The
+        intent is REJECTED by then and reconciliation skips it, so the fill is
+        never attributed: shares at the broker with no holding and no stop.
+        The caller calls this only for an OPENING whose proposal its own
+        attempt created and never put to an approver.
+
+        Every PENDING proposal that carries this intent's ``client_intent_id``
+        is moved PENDING -> REJECTED by compare-and-swap, with ``reason``. The
+        rows are selected by IDENTITY, never by number: a number is not an
+        identity, a proposal whose number was never recorded is found too, and
+        no other intent's proposal - a close of the same strategy, an
+        operator's - can match. ``MMR.reject`` is deliberately not used: on a
+        row that has meanwhile become APPROVED it takes the stale-approval
+        branch, beside an order that may be in flight.
+
+        The cost the owner accepted (2026-12-15): if the account has gone
+        short in the instrument by the time somebody approves the leftover,
+        that BUY would have covered the short; withdrawn, it is refused, and
+        the operator covers with an order of their own.
+
+        Returns what is LEFT, as ``(proposal number, status)`` pairs; empty
+        when no proposal of this intent can still become an order:
+
+        * ``(number, status)`` with the status the store holds - a proposal
+          of this intent that was not withdrawn and is neither REJECTED nor
+          EXPIRED. It had reached approval when it was read (APPROVED,
+          EXECUTED, FAILED), or the swap was lost and this is what it reads
+          now;
+        * ``(number, 'missing')`` - the number the intent recorded is carried
+          by no proposal of this intent, or the row went away under the swap;
+        * ``(recorded number or None, 'unreadable')`` - the store could not
+          be read or written.
+
+        A swap lost to REJECTED or EXPIRED leaves nothing. Anything left is
+        said once, at ERROR. Nothing is raised and the intent is not touched:
+        the caller files it exactly as it would have without this call.
+        """
+        intent_id = intent['intent_id']
+        recorded = intent['payload'].get('proposal_id')
+        left: list[tuple[Optional[int], str]] = []
+        failure = ''
+        try:
+            store = self._approval_proposal_store()
+            if store is None:
+                raise LookupError('the proposal store is unavailable to this executor')
+            found = [(int(row[0]), row[1]) for row in store.db.execute(
+                "SELECT id, status FROM trade_proposals "
+                "WHERE json_extract_string(metadata, '$.client_intent_id') = ? ORDER BY id",
+                [intent_id], fetch='all') or []]
+            for number, status in found:
+                if status == 'PENDING':
+                    if store.try_transition(number, 'PENDING', 'REJECTED', rejection_reason=reason):
+                        continue
+                    # The swap was lost: somebody moved the row first. What it
+                    # became decides whether it can still turn into an order.
+                    row = store.get(number)
+                    status = 'missing' if row is None else row.status
+                if status not in ('REJECTED', 'EXPIRED'):
+                    left.append((number, status))
+            if recorded is not None and all(int(recorded) != number for number, _status in found):
+                left.append((int(recorded), 'missing'))
+        except Exception as exc:
+            failure = f' ({type(exc).__name__}: {exc})'
+            left.append((recorded, 'unreadable'))
+        if left:
+            logging.error(
+                'auto-executor: OPEN intent %s for %s conId %s was abandoned before approval (%s), but not every '
+                'proposal created for it could be withdrawn: %s%s. Inspect with `mmr proposals show N`; reject only '
+                'if still PENDING; if APPROVED an order may go out under this intent\'s id and will not be attributed',
+                intent_id, intent['strategy'], intent['conid'], reason,
+                ', '.join(f'#{number} {status}' if number is not None else f'number not recorded, {status}'
+                          for number, status in left), failure)
+        return left
 
     def _recorded_proposal_is_foreign(self, intent: dict, proposal_id) -> bool:
         """Does the proposal that carries this NUMBER belong to somebody else?
@@ -2819,9 +3754,10 @@ class AutoExecutor:
                 held = broker.get(conid, 0.0)
                 if held > 0:
                     rows = self._records(snapshot.get('orders'))
-                    if self._foreign_reservation_covering(strategy, conid, held, rows) is not None:
+                    if self._foreign_reservation_covering(strategy, conid, held, rows,
+                                                          snapshot.get('client_id')) is not None:
                         return True
-                    if self._foreign_reductions_reserve_all(strategy, conid, held, rows):
+                    if self._foreign_reductions_reserve_all(strategy, conid, held, rows, snapshot.get('client_id')):
                         # No single foreign order covers the position and
                         # together they still reserve all of it: the trader
                         # would defer. The owner's answer does not speak of
@@ -2857,23 +3793,47 @@ class AutoExecutor:
         The rule every deferral was examined by before deferrals recorded who
         made them. No order id named: no. A book that cannot be read: yes
         (keep waiting rather than churn protection).
+
+        A sentence the EXECUTOR predicted - it ends with the words every
+        prediction of its own ends with - is read as that prediction was made
+        (owner decision 12): it names an order by its number or, when the
+        order has no API order id, by IB's permanent id (``manual order
+        (permId <p>; owner <name>)``; a permId is never taken for an order
+        number, nor a number for a permId), and the row it names is foreign
+        as it was for that prediction (_foreign_for_prediction).
+
+        A verdict of the TRADER is examined exactly as it always was: by the
+        numbers it names, among the rows under another owner's name. The
+        trader's snapshot goes on listing an order its client did not place
+        after that order has ended, and only the trader, asked again, reads
+        every client's open orders: such a close is asked for again on its
+        backoff and is not made to wait on a row that may have outlived its
+        order.
         """
-        named = {int(match) for match in _DEFERRED_ORDER_ID.findall(str(reason or ''))}
-        if not named:
+        text = str(reason or '')
+        own_prediction = text.endswith(_PREDICTED_DEFERRAL_ENDING)
+        named = {int(match) for match in _DEFERRED_ORDER_ID.findall(text)}
+        manual = ({int(match) for match in _DEFERRED_MANUAL_ORDER.findall(text)} - {0}) if own_prediction else set()
+        if not named and not manual:
             return False
         try:
-            rows = self._records(self._execution_snapshot().get('orders', []))
+            snapshot = self._execution_snapshot()
+            rows = self._records(snapshot.get('orders', []))
         except Exception:
             return True  # cannot see the book; keep waiting rather than churn protection
-        return any(int(row.get('orderId', 0) or 0) in named
+        trader_client_id = snapshot.get('client_id') if own_prediction else None
+        return any((int(row.get('orderId', 0) or 0) in named
+                    or (row.get('permId') in manual and not has_api_order_id(row.get('orderId'))))
                    and int(row.get('conId', 0) or 0) == int(intent['conid'])
                    and str(row.get('action', '')).upper() == 'SELL'
-                   and split_order_reference(row.get('orderRef'))[0] != intent['strategy']
+                   and self._foreign_for_prediction(row, intent['strategy'], intent['conid'], trader_client_id)
                    and any(row.get(field) in _WORKING_STATUSES for field in ('status', 'brokerStatus'))
+                   and row.get('operatorReleased') is not True   # the operator settled it: it holds nothing
                    for row in rows)
 
     @staticmethod
-    def _foreign_reductions_reserve_all(strategy: str, conid: int, held: float, rows: list) -> bool:
+    def _foreign_reductions_reserve_all(strategy: str, conid: int, held: float, rows: list,
+                                        trader_client_id=None) -> bool:
         """Do the foreign working SELLs on this conId TOGETHER reserve ``held``?
 
         The trader adds foreign working reductions up (blocking OCA groups
@@ -2884,8 +3844,9 @@ class AutoExecutor:
         together = 0.0
         for row in rows:
             if (int(row.get('conId', 0) or 0) != int(conid) or str(row.get('action', '')).upper() != 'SELL'
-                    or split_order_reference(row.get('orderRef'))[0] == strategy
-                    or not any(row.get(field) in _WORKING_STATUSES for field in ('status', 'brokerStatus'))):
+                    or not AutoExecutor._foreign_for_prediction(row, strategy, conid, trader_client_id)
+                    or not any(row.get(field) in _WORKING_STATUSES for field in ('status', 'brokerStatus'))
+                    or row.get('operatorReleased') is True):   # the operator settled it: no reservation
                 continue
             try:
                 total = float(row.get('totalQuantity', 0) or 0)
@@ -2897,7 +3858,8 @@ class AutoExecutor:
             together += max(0.0, total - filled)
         return held - together <= 0
 
-    def _foreign_reservation_covering(self, strategy: str, conid: int, held: float, rows: list) -> Optional[str]:
+    def _foreign_reservation_covering(self, strategy: str, conid: int, held: float, rows: list,
+                                      trader_client_id=_AS_THE_SNAPSHOT_STATES) -> Optional[str]:
         """A DEFERRED verdict the trader is certain to return, predicted locally.
 
         The trader defers an exit when foreign working reductions reserve the
@@ -2906,26 +3868,110 @@ class AutoExecutor:
         stands. Only the single largest foreign reduction is compared, which is
         a lower bound on the server's reserved capacity under any OCA grouping,
         so this can only predict deferrals the server would issue anyway.
+
+        FOREIGN (owner decision 12: "the executor recognises a foreign order
+        by client, not by owner name"; _foreign_for_prediction): a row under
+        another owner's name, OR a STOP under the strategy's own name that
+        shows the trader's client did not place it - another API client's, or
+        one typed into TWS or the mobile app (_placed_elsewhere).
+        ``trader_client_id`` is the client id the trader's snapshot states; a
+        caller that does not pass it has the snapshot of this pass read for
+        it. A snapshot that states none (an older trader_service) is read as
+        before: by the owner name alone.
+
+        The order is named as the trader names it in its own verdict
+        (TradeExecutioner._names_competing_order): a numbered row as it always
+        was, ``<orderId> (owner <name>)``, followed by `` placed by API client
+        <n>`` for another API client's; one with no API order id as ``manual
+        order (permId <p>; owner <name>)``.
         """
-        cover = AutoExecutor._foreign_cover(strategy, conid, held, rows)
-        if cover is None:
+        if trader_client_id is _AS_THE_SNAPSHOT_STATES:
+            try:
+                trader_client_id = self._execution_snapshot().get('client_id')
+            except Exception:
+                trader_client_id = None  # nothing states it: read as before
+        found = AutoExecutor._covering_foreign_row(strategy, conid, held, rows, trader_client_id)
+        if found is None:
             return None
+        row = found[1]
+        elsewhere = _NOT_OURS_TO_CANCEL if AutoExecutor._placed_elsewhere(row, trader_client_id) else ''
         return (f"DEFERRED: SELL {held:g} not placed: all {held:g} held are reserved by working reductions "
-                f"owned elsewhere [{cover['order_id']} (owner {cover['owner']})]; that owner must retire "
-                f"them (or cancel them explicitly) before this close (predicted before cancelling own protection)")
+                f"owned elsewhere [{AutoExecutor._names_foreign_row(row, trader_client_id)}]; that owner must retire "
+                f"them (or cancel them explicitly) before this close{elsewhere} (predicted before cancelling own "
+                f"protection)")
 
     @staticmethod
-    def _foreign_cover(strategy: str, conid: int, held: float, rows: list) -> Optional[dict]:
+    def _foreign_for_prediction(row, strategy, conid, trader_client_id) -> bool:
+        """Is this row of the trader's snapshot FOREIGN for the executor's own
+        prediction of a DEFERRED verdict?
+
+        Yes when it carries another owner's name (the rule there always was),
+        and - owner decision 12 - when it carries the strategy's OWN name, is
+        a SELL stop on the instrument and shows that the trader's client did
+        not place it (_placed_elsewhere). That is the order the executor took
+        for the holding's own stop while it told own from foreign by the name
+        alone: a close asked for its cancel first, the trader never cancels
+        an order its client did not place, and so no close ever left behind
+        it. Predicting the deferral there withholds nothing that was sent.
+
+        NOT foreign here, although it is not the strategy's either: an order
+        under the strategy's name that the trader's client did not place and
+        that is NOT a stop (a sell limit another client or TWS placed under
+        that name). The executor never predicted behind such an order: the
+        close goes to the trader, which defers it while that order works and
+        - asked again on the backoff - places it once the order has ended,
+        because the trader reads every client's open orders anew. A
+        prediction is made again from the trader's snapshot, which goes on
+        listing an order its client did not place after it has ended; made
+        behind such an order it would keep a close waiting that is sent
+        today. Until the snapshot retires those rows (D37, rule 6) that order
+        is left to the trader's verdict.
+        """
+        if split_order_reference(row.get('orderRef'))[0] != strategy:
+            return True
+        return (AutoExecutor._placed_elsewhere(row, trader_client_id)
+                and AutoExecutor._is_owned_protective(row, strategy, int(conid)))
+
+    @staticmethod
+    def _names_foreign_row(row, trader_client_id) -> str:
+        """How a predicted DEFERRED sentence names the order that holds the
+        shares: the words of TradeExecutioner._names_competing_order, from a
+        row of the trader's snapshot. A row that does not show that the
+        trader's client did not place it - and every row of a snapshot that
+        states no client id - is named as it always was, by its number."""
+        name = split_order_reference(row.get('orderRef'))[0] or 'operator'
+        number = row.get('orderId')
+        if not AutoExecutor._placed_elsewhere(row, trader_client_id):
+            return f"{int(number or 0)} (owner {name})"
+        if not has_api_order_id(number):
+            return f"manual order (permId {row.get('permId', 0)}; owner {name})"
+        return f"{number} (owner {name}) placed by API client {row.get('clientId')}"
+
+    @staticmethod
+    def _foreign_cover(strategy: str, conid: int, held: float, rows: list, trader_client_id=None) -> Optional[dict]:
         """The figures _foreign_reservation_covering predicts from, or None.
 
         ``held`` as it was read, and the single largest foreign working SELL
         that covers it: its order id, its owner and what it still reserves.
         """
+        found = AutoExecutor._covering_foreign_row(strategy, conid, held, rows, trader_client_id)
+        if found is None:
+            return None
+        largest, row = found
+        owner = split_order_reference(row.get('orderRef'))[0] or 'operator'
+        return dict(held=float(held), order_id=int(row.get('orderId', 0) or 0), owner=owner, reserves=float(largest))
+
+    @staticmethod
+    def _covering_foreign_row(strategy: str, conid: int, held: float, rows: list,
+                              trader_client_id=None) -> Optional[tuple]:
+        """The single largest foreign working SELL when it covers ``held``:
+        (what it still reserves, its row); else None."""
         foreign = []
         for row in rows:
             if (int(row.get('conId', 0) or 0) != int(conid) or str(row.get('action', '')).upper() != 'SELL'
-                    or split_order_reference(row.get('orderRef'))[0] == strategy
-                    or not any(row.get(field) in _WORKING_STATUSES for field in ('status', 'brokerStatus'))):
+                    or not AutoExecutor._foreign_for_prediction(row, strategy, conid, trader_client_id)
+                    or not any(row.get(field) in _WORKING_STATUSES for field in ('status', 'brokerStatus'))
+                    or row.get('operatorReleased') is True):   # the operator settled it: no reservation
                 continue
             try:
                 total = float(row.get('totalQuantity', 0) or 0)
@@ -2940,8 +3986,7 @@ class AutoExecutor:
         largest, row = max(foreign, key=lambda item: item[0])
         if largest <= 0 or held - largest > 0:
             return None
-        owner = split_order_reference(row.get('orderRef'))[0] or 'operator'
-        return dict(held=float(held), order_id=int(row.get('orderId', 0) or 0), owner=owner, reserves=float(largest))
+        return largest, row
 
     @staticmethod
     def _prediction_words(payload: dict) -> Optional[str]:
@@ -3383,7 +4428,14 @@ class AutoExecutor:
                 logging.warning('auto-executor: exit %s awaits retry proof: %s',
                                 intent['intent_id'], exc)
                 return
-            if not snapshot.get('retry_safe', False):
+            # Resumed, re-filed, adopted or left - by the trader's journal, and
+            # for a close an earlier process left by its proposal as well
+            # (owner decisions 18 and 19). Judged here, before anything is
+            # cancelled; the judgement itself sends and cancels nothing.
+            verdict = self._resolve_unsubmitted_close(intent, snapshot)
+            if verdict == 'settled':
+                return
+            if verdict != 'resume':
                 proposal = intent['payload'].get('proposal_id')
                 self._close_waits(intent, 'unknown-close', (
                     f"an earlier submission of this close ({intent['status']}"
@@ -3837,6 +4889,145 @@ class AutoExecutor:
             except Exception:
                 logging.exception('auto-executor: emergency reduction pending; no local durability claim')
 
+    def _stop_after_emergency_fill(self, intent: dict) -> None:
+        """An emergency SELL that sold its holding out cancels that holding's stop.
+
+        The emergency SELL is sent while the executor cannot write its
+        journal, at once and BESIDE the holding's working protective stop: a
+        close cancels the stop first, and a stop cancelled for a SELL that
+        then cannot be sent leaves the holding with neither. Nothing cancelled
+        the stop afterwards either (measured: SELL 40 MKT and SELL 40 STP
+        working for a holding of 40, the stop still working after the SELL had
+        filled and the journal was back; triggered later it sells other shares
+        of the instrument in the account, or opens a short). The owner's
+        answer (2026-12-15): the SELL goes out as it does, and once it is seen
+        filled the executor cancels that holding's stop and waits for the
+        cancel.
+
+        ``intent`` is the emergency SELL as restored in the journal, marked
+        ``stop_after_fill='due'`` by the reconciliation that first saw it
+        ended with a fill; an emergency SELL that ended before that mark
+        existed is not looked at.
+
+        - FILLED, and the holding it was sent for (the same ownership epoch)
+          is no longer open: every protective order ON RECORD for that holding
+          - the order numbers of the PROTECTIVE intents of that epoch, never
+          an order found by its reference - that is still working is
+          cancelled, and the cancel is awaited as a close awaits it
+          (``_cancel_order``). Not confirmed, or refused: said, and asked
+          again at the next management pass. A stop that has itself FILLED
+          since the SELL was made has nothing to cancel, and that is an ERROR
+          naming both quantities.
+        - Ended with the holding still open (Cancelled after a part fill, or
+          Filled for less than the holding): the stop is left as it is and one
+          ERROR says so. A Filled SELL is looked at again when its holding is
+          gone.
+
+        Nothing here sends, sizes, delays or refuses an order, and a stop is
+        cancelled only for a holding this journal records as sold out.
+        """
+        payload = intent['payload']
+        mark = payload.get('stop_after_fill')
+        if (mark not in ('due', 'part') or intent['kind'] != 'CLOSE' or not payload.get('emergency')
+                or intent['status'] not in ('FILLED', 'CANCELLED')):
+            return
+        epoch = payload.get('ownership_epoch')
+        if epoch is None or payload.get('attribution_unresolved'):
+            return
+        strategy, conid, identity = intent['strategy'], int(intent['conid']), intent['intent_id']
+        sold = float(payload.get('cumulative_filled') or 0.0)
+        orders = ', '.join(str(oid) for oid in payload.get('order_ids') or []) or 'not on record'
+        position = self.state.open_position(strategy, conid)
+        held = position is not None and position.get('ownership_epoch') == epoch
+        stops = [stop for stop in self.intents.all(strategy=strategy, conid=conid, kind='PROTECTIVE')
+                 if stop['payload'].get('ownership_epoch') == epoch]
+        if intent['status'] != 'FILLED' or held:
+            if held and mark == 'due':
+                working = sorted({int(oid) for stop in stops if stop['status'] not in TERMINAL
+                                  for oid in stop['payload'].get('order_ids') or []})
+                self._warn_once(('stop-after-emergency', identity, 'part'), logging.error,
+                                'auto-executor: the emergency SELL of %s conId %s (order(s) %s) ended %s having sold '
+                                '%s, and the holding it was sent for still has %s: its protective stop (order(s) %s) '
+                                'is NOT cancelled on account of that SELL and is left as it is - it may cover another '
+                                'quantity than the holding does now. `mmr orders` shows what is working for the '
+                                'instrument, `mmr strategies intents --strategy %s` what the executor has on file',
+                                strategy, conid, orders, intent['status'], f'{sold:g}',
+                                f"{float(position['quantity']):g}",
+                                ', '.join(str(oid) for oid in working) or 'none on record as working', strategy)
+            closing = 'part' if intent['status'] == 'FILLED' and held else 'left'
+            if closing != mark:
+                self.intents.update(intent, stop_after_fill=closing)
+            return
+        try:
+            made = int(identity.split('-')[1], 16) / 1000.0 if identity.startswith('emergency-') else None
+        except (ValueError, IndexError):
+            made = None
+        refused = self._volatile('_cancel_refused', dict)
+        waiting, cancelled, filled = False, [], []
+        for stop in stops:
+            ids = stop['payload'].get('order_ids') or []
+            was_working = stop['status'] not in TERMINAL
+            if was_working:
+                if (stop['payload'].get('attribution_unresolved') or not ids
+                        or not all(isinstance(oid, int) and not isinstance(oid, bool) and oid > 0 for oid in ids)):
+                    # No order number to cancel by, or fills whose owner is not
+                    # proven: it is not cancelled by guess.
+                    waiting = True
+                    self._warn_once(('stop-after-emergency', identity, 'unidentified', stop['intent_id']),
+                                    logging.error,
+                                    'auto-executor: the emergency SELL of %s conId %s (order(s) %s) sold the holding '
+                                    'out, and the protective stop attempt %s (%s) of that holding cannot be cancelled '
+                                    'by number (%s): a stop may be working at the broker with no holding behind it. '
+                                    '`mmr orders` shows it; `mmr cancel <id>` removes it',
+                                    strategy, conid, orders, stop['intent_id'], stop['status'],
+                                    'its fills are not attributed yet' if ids else 'no order number is on record')
+                    continue
+                unconfirmed = [oid for oid in ids if not self._cancel_order(oid)]
+                if unconfirmed:
+                    waiting = True
+                    for oid in unconfirmed:
+                        reason = refused.get(int(oid))
+                        self._warn_once(('stop-after-emergency', identity, 'cancel', int(oid), reason),
+                                        logging.warning if reason is None else logging.error,
+                                        'auto-executor: the emergency SELL of %s conId %s (order(s) %s) sold the '
+                                        'holding out; the cancel of its protective stop %s %s. Until the cancel is '
+                                        'confirmed that stop is working with no holding behind it; it is asked again '
+                                        'on every management pass',
+                                        strategy, conid, orders, oid,
+                                        'is not confirmed yet' if reason is None
+                                        else f'was REFUSED by the trader: {reason}')
+                    continue
+                self._snapshot_cache = None     # a terminal-only probe can reveal a newer fill too
+                self._reconcile_intent(stop)
+                if stop['status'] not in ('FILLED', 'CANCELLED'):
+                    waiting = True              # the terminal probe did not checkpoint its fills yet
+                    continue
+            ended = stop['payload'].get('terminal_observed_at')
+            meanwhile = was_working or made is None or (
+                isinstance(ended, (int, float)) and not isinstance(ended, bool) and ended >= made)
+            stop_sold = float(stop['payload'].get('cumulative_filled') or 0.0)
+            if stop['status'] == 'FILLED' and stop_sold > 0 and meanwhile:
+                filled.append((ids, stop_sold))
+            elif was_working:
+                cancelled.append((ids, stop_sold))
+        if waiting:
+            return
+        for ids, stop_sold in filled:
+            self._warn_once(('stop-after-emergency', identity, 'stop-filled', tuple(ids)), logging.error,
+                            'auto-executor: the emergency SELL of %s conId %s (order(s) %s) sold %s, and the '
+                            "holding's protective stop (order(s) %s) has itself FILLED, selling %s: there is nothing "
+                            'to cancel. Both were working for one holding; what the two sold beyond it came out of '
+                            'other shares of this instrument in the account or opened a short. `mmr portfolio` shows '
+                            'the position, `mmr strategies fills --strategy %s` the fills',
+                            strategy, conid, orders, f'{sold:g}', ', '.join(str(oid) for oid in ids),
+                            f'{stop_sold:g}', strategy)
+        for ids, stop_sold in cancelled:
+            logging.info("auto-executor: the emergency SELL of %s conId %s (order(s) %s) sold the holding out (%s): "
+                         "the holding's protective stop (order(s) %s) is cancelled%s",
+                         strategy, conid, orders, f'{sold:g}', ', '.join(str(oid) for oid in ids),
+                         f' (it had sold {stop_sold:g} itself)' if stop_sold > 0 else '')
+        self.intents.update(intent, stop_after_fill='done')
+
     def _confirmed_absent(self, conid: int) -> bool:
         """True only when a FRESH, complete broker read shows no long holding.
 
@@ -3977,7 +5168,9 @@ class AutoExecutor:
             # which holding a late protective receipt belongs to.
             self.intents.update(intent, status='UNKNOWN', attribution_unresolved=True)
         if intent['payload'].get('attribution_unresolved'):
-            if intent['status'] != 'UNKNOWN':
+            # (A finished intent stays finished in the store - owner decision
+            # 64 - so asking again on every pass would only rewrite its row.)
+            if intent['status'] != 'UNKNOWN' and intent['status'] not in TERMINAL:
                 self.intents.update(intent, status='UNKNOWN')
             self._warn_ownership_pending(intent['strategy'], intent['conid'], intent['intent_id'])
             return
@@ -4062,7 +5255,14 @@ class AutoExecutor:
                 # trails its execution report, so "absent" is not believed
                 # for a while after this (_confirmed_absent).
                 stamp['last_fill_at'] = now
-            self.intents.update(intent, status=status, cumulative_filled=cumulative, **stamp)
+            mark = {}
+            if (status in ('FILLED', 'CANCELLED') and cumulative > 0 and intent['kind'] == 'CLOSE'
+                    and intent['payload'].get('emergency') and intent['payload'].get('stop_after_fill') is None):
+                # An emergency SELL is sent beside its holding's working stop.
+                # This is where it is first seen ended with a fill: recorded
+                # with the status itself, for _stop_after_emergency_fill.
+                mark = dict(stop_after_fill='due')
+            self.intents.update(intent, status=status, cumulative_filled=cumulative, **stamp, **mark)
             self._log_terminal(intent, status, cumulative, quote_notional if cost_evaluable else None)
         elif status == 'CANCELLED' and not intent['payload'].get('reconciled_terminal'):
             # IB can report Cancelled and then a late fill, so a cancelled
@@ -4181,6 +5381,7 @@ class AutoExecutor:
         of one round-trip per historical intent forever.
         """
         self._adopt_observed_protectives(strategy, conid)
+        self._release_restored_stops(strategy, conid)
         # Terminal observations are replayed too: IB can report Cancelled and
         # then a late fill. Atomic checkpoints make both restart and late-fill
         # replay harmless, without deleting broker truth on cancellation.
@@ -4258,26 +5459,44 @@ class AutoExecutor:
     def _resolve_unsubmitted_open(self, intent: dict) -> None:
         """Retire an OPEN intent that PROVABLY never reached the broker.
 
-        After a crash between SUBMITTING and the approve reply an OPEN intent
-        can sit with no order ids forever, and every BUY for the key is then
-        skipped as reserved exposure while every exit waits for its size. Only
-        an intent created by an EARLIER process is considered (nothing older
-        than this process can still be mid-submission). Proof, in order:
+        An OPEN intent can sit with no order ids forever - after a crash
+        between SUBMITTING and the approve reply, or in the running process
+        when approve's reply was lost or said nothing certain - and every BUY
+        for the key is then skipped as reserved exposure while every exit of
+        a pyramiding holding waits behind it. Two kinds of intent are judged
+        (owner decisions 18 and 19):
 
-        * no proposal recorded and none in the store carries this intent id
+        * one whose OWN submission call has returned without a broker order
+          (UNKNOWN, created by this process): by the trader's journal alone.
+          It is retired when the intent-scoped snapshot states that its claim
+          ended with no reserved order (``never_sent``), the claim ended
+          REJECTED, and no order is listed for it. A claim that ended
+          RETRYABLE is not proof in the process that sent it (see
+          ``trader_proof``: that reading is the owner's to decide). Anything
+          less changes nothing and says nothing, as before. An intent of this
+          process in any other status may still be in flight and is not
+          judged;
+        * one an EARLIER process left: by the proposal-store ladder, in
+          order -
+          no proposal recorded and none in the store carries this intent id
           -> nothing was ever proposed;
-        * its proposal is PENDING -> reject it ('never approved'), nothing
-          was placed; REJECTED/EXPIRED -> never approved;
-        * approve was reached (APPROVED/EXECUTED/FAILED): adopt any order ids
-          the proposal recorded, otherwise resolve only when the trader's
-          intent-scoped snapshot says ``retry_safe`` (its journal claim is
-          RETRYABLE with zero reserved orders). Anything less stays UNKNOWN
-          and is explained once, naming the operator commands.
+          its proposal is PENDING -> reject it ('never approved'), nothing
+          was placed - unless that swap is lost, in which case the row is
+          read again; REJECTED/EXPIRED -> never approved;
+          approve was reached (APPROVED/EXECUTED/FAILED): adopt any order ids
+          the proposal recorded, otherwise ask the trader as above;
+          the recorded proposal is gone, or the row that carries its number
+          was not created for this intent (that row is never rejected, its
+          order ids are never adopted, its status is never evidence): ask
+          the trader as above.
+          Anything less stays unresolved and is explained once, naming the
+          operator commands.
         """
         payload = intent['payload']
         if intent['kind'] != 'OPEN' or intent['status'] in TERMINAL or payload.get('order_ids'):
             return
-        if not predates_process(getattr(self, '_started_at', None), payload.get('intent_created_at')):
+        earlier = predates_process(getattr(self, '_started_at', None), payload.get('intent_created_at'))
+        if not earlier and intent['status'] != 'UNKNOWN':
             return  # possibly still in flight in this process; keep the reservation
         strategy, conid, intent_id = intent['strategy'], intent['conid'], intent['intent_id']
 
@@ -4300,6 +5519,21 @@ class AutoExecutor:
                 '`mmr strategies resolve-intent %s --reason "..." --attest`.',
                 intent_id, strategy, conid, why, strategy, conid, intent_id)
 
+        if not earlier:
+            # This process's own submission call has returned and left no
+            # broker order. The proposal store is not walked for it (its rows
+            # may still be moving under an approver of this process's own
+            # making); the trader's journal alone decides, and without its
+            # proof nothing changes and nothing is said - as before.
+            try:
+                stated, claim_status, reserved, observed = self._traders_statement(intent)
+                if stated is True and trader_proof('OPEN', True, claim_status, reserved, observed) == NEVER_SENT:
+                    resolve(f'its submission returned without a broker order and the trader reports its intent '
+                            f'claim {claim_status} with no reserved order')
+            except Exception:
+                pass  # proof that cannot be read is not proof
+            return
+
         try:
             store = self._proposal_store_or_none()
             if store is None:
@@ -4319,34 +5553,55 @@ class AutoExecutor:
                 if verdict == NEVER_PROPOSED:
                     resolve('no proposal was ever created for it')
                     return
+                claimed_elsewhere = None
                 if verdict == NEVER_APPROVED:
                     for pid, status in found:
-                        if status == 'PENDING':
-                            store.try_transition(int(pid), 'PENDING', 'REJECTED',
-                                                 rejection_reason='never approved; resolved on restart')
-                    resolve(f'its proposal(s) {[int(row[0]) for row in found]} were never approved')
-                    return
+                        if status == 'PENDING' and not store.try_transition(
+                                int(pid), 'PENDING', 'REJECTED',
+                                rejection_reason='never approved; resolved on restart'):
+                            # The swap was lost (BUG-41): somebody moved the
+                            # row between the read and the write. REJECTED or
+                            # EXPIRED is still "never approved"; anything else
+                            # has been claimed for approval.
+                            row = store.get(int(pid))
+                            if row is None or row.status not in ('REJECTED', 'EXPIRED'):
+                                claimed_elsewhere = int(pid)
+                                break
+                    if claimed_elsewhere is None:
+                        resolve(f'its proposal(s) {[int(row[0]) for row in found]} were never approved')
+                        return
                 # Approval was reached: the oldest proposal that reached it is
                 # the intent's, and is judged exactly like a recorded one.
-                proposal_id = int(next(row[0] for row in found if approval_reached(row[1])))
+                proposal_id = (claimed_elsewhere if claimed_elsewhere is not None
+                               else int(next(row[0] for row in found if approval_reached(row[1]))))
                 self.intents.update(intent, proposal_id=proposal_id)
-            proposal = store.get(int(proposal_id))
-            statuses = tuple([] if proposal is None else [proposal.status])
-            # Order ids are only read from a proposal that reached approval.
-            recorded = ([int(oid) for oid in (proposal.order_ids or []) if int(oid) > 0]
-                        if proposal is not None and approval_reached(proposal.status) else [])
-            verdict = never_submitted_verdict(True, statuses, bool(recorded))
-            if verdict == PROPOSAL_MISSING:
-                unresolved(f'proposal #{proposal_id} is not in the proposal store')
-                return
-            status = statuses[0]
-            if verdict == NEVER_APPROVED:
-                if status == 'PENDING':
-                    store.try_transition(int(proposal_id), 'PENDING', 'REJECTED',
-                                         rejection_reason='never approved; resolved on restart')
+            # At most two reads of the recorded row: the second only after a
+            # PENDING -> REJECTED swap that was lost.
+            for _read in range(2):
+                proposal = store.get(int(proposal_id))
+                # A number is not an identity (BUG-82): the row that carries
+                # the recorded number is the intent's only if it was created
+                # for it. A row that was not is read no further - not its
+                # status, not its order ids - and is never rejected.
+                foreign = proposal is not None and not self._proposal_is_for(intent_id, proposal)
+                statuses = tuple([] if proposal is None or foreign else [proposal.status])
+                # Order ids are only read from a proposal that reached approval.
+                recorded = ([int(oid) for oid in (proposal.order_ids or []) if int(oid) > 0]
+                            if statuses and approval_reached(statuses[0]) else [])
+                verdict = never_submitted_verdict(True, statuses, bool(recorded))
+                if verdict != NEVER_APPROVED:
+                    break
+                status = statuses[0]
+                if status != 'PENDING':
+                    resolve(f'proposal #{proposal_id} is {status}; approval never happened')
+                    return
+                if store.try_transition(int(proposal_id), 'PENDING', 'REJECTED',
+                                        rejection_reason='never approved; resolved on restart'):
                     resolve(f'proposal #{proposal_id} was still PENDING (never approved); rejected')
                     return
-                resolve(f'proposal #{proposal_id} is {status}; approval never happened')
+                # The swap was lost (BUG-41): the row is read again.
+            else:
+                unresolved(f'proposal #{proposal_id} could not be rejected and still reads PENDING')
                 return
             if verdict == ORDER_IDS_RECORDED:
                 # The reply was lost but the proposal kept the physical ids:
@@ -4354,21 +5609,259 @@ class AutoExecutor:
                 self.intents.update(intent, status='UNKNOWN', order_ids=recorded)
                 self._reconcile_intent(intent)
                 return
-            snapshot = self._execution_snapshot(intent)  # the read _reconcile_intent just made, cached
-            retry_safe = snapshot.get('retry_safe')
-            # Only an affirmation can be contradicted: without one the
-            # snapshot's rows are not read (as before).
-            observed = (bool(self._matching_rows(intent, self._records(snapshot.get('orders', []))))
-                        if retry_safe else False)
-            verdict = never_submitted_verdict(True, statuses, bool(recorded), True, retry_safe, observed)
+            described = (f'proposal #{proposal_id} is {statuses[0]}' if statuses
+                         else f'proposal #{proposal_id} in the proposal store was not created for this intent'
+                         if foreign else f'proposal #{proposal_id} is not in the proposal store')
+            # Only the trader can answer now (ASK_TRADER): the intent-scoped
+            # snapshot, the read _reconcile_intent just made, cached.
+            stated, claim_status, _reserved, observed = self._traders_statement(intent)
+            verdict = never_submitted_verdict(True, statuses, bool(recorded), True, stated, observed)
             if verdict == RETRYABLE:
-                resolve(f'proposal #{proposal_id} is {status} and the trader reports its intent claim '
-                        f'RETRYABLE with no reserved order')
+                resolve(f'{described} and the trader reports its intent claim {claim_status or "ended"} with no '
+                        f'reserved order')
                 return
-            unresolved(f'proposal #{proposal_id} is {status} and the trader cannot prove no order was '
-                       f'reserved for it')
+            if verdict == PROPOSAL_MISSING:
+                unresolved(described)
+                return
+            unresolved(f'{described} and the trader cannot prove no order was reserved for it')
         except Exception as exc:
             unresolved(f'proof unavailable: {exc}')
+
+    def _resolve_unsubmitted_close(self, intent: dict, snapshot: dict) -> str:
+        """What is done with a CLOSE that was submitted and has no broker order.
+
+        Asked by _advance_close on every pass, before anything is cancelled,
+        with the intent-scoped ``snapshot`` it has just read. The answer is
+        ``'resume'`` (go on: the recorded proposal is approved again, as
+        before), ``'settled'`` (this call filed the attempt or gave it its
+        order ids: nothing more on this pass) or ``'wait'`` (nothing is proven:
+        the close is not sent again, as before). The judgement sends nothing
+        and cancels nothing.
+
+        Until owner decisions 18 and 19 the one thing read was the trader's
+        ``retry_safe`` - its claim ended RETRYABLE with nothing reserved - and
+        everything else waited for an operator: a close whose reply was lost
+        while the trader refused it cleanly (its claim REJECTED, nothing
+        reserved), and a close whose process stopped between propose and
+        approve, had no SELL and - the stop is cancelled before a close is
+        proposed - no stop, for good. The rules:
+
+        1. ``retry_safe`` -> ``'resume'``, exactly as before. One state is
+           taken out of it: a resume has been TRIED by this process and came
+           back without an order, and it cannot be made - the recorded
+           proposal is this intent's own and reads REJECTED, EXPIRED or FAILED
+           with no order ids, or the store no longer has it, so ``approve``
+           refuses it before any claim, on every pass - while the trader
+           states that the claim ended RETRYABLE with no reserved order and
+           lists no order for the intent. That attempt is filed as in rule 2.
+        2. The trader states that the claim ended REJECTED with no reserved
+           order, and lists no order for the intent -> the attempt is filed as
+           the clean refusal it was (_refile_unsent_close): REJECTED, the close
+           backoff armed. The durable exit request stays; the next attempt is
+           a new intent and a new proposal. In the process that sent it and
+           after a restart.
+        3. For a close an EARLIER process left, and only for that one (a
+           proposal of this process may still be moving), the proposal-store
+           ladder of the OPEN (never_submitted_verdict), before the trader is
+           believed: a proposal still PENDING is rejected by compare-and-swap
+           and the attempt filed as in 2; REJECTED or EXPIRED, the same (but
+           never beside an order the trader lists for the intent, or a claim
+           of it that has not ended with nothing reserved: that waits); a
+           lost swap is read again; a row that reached approval gives the
+           intent the order ids it recorded (replay judges them) and otherwise
+           leaves it to the trader's statement; so does a recorded number
+           that the store no longer has, or that names a row which was not
+           created for this intent - that row is never rejected, its order
+           ids are never adopted, its status is never evidence.
+        4. Anything else waits, as before.
+
+        Judged: an UNKNOWN close (its own submission call has returned), and
+        a SUBMITTING one an earlier process left, with a recorded proposal.
+        Not judged, and answered by ``retry_safe`` alone as before: an
+        emergency attempt or a restored receipt (no proposal, or fills on
+        record), a WORKING intent, and a SUBMITTING one of this process.
+        """
+        payload = intent['payload']
+        as_before = 'resume' if snapshot.get('retry_safe', False) else 'wait'
+        number = payload.get('proposal_id')
+        if (intent['kind'] != 'CLOSE' or not number or payload.get('emergency')
+                or 'cumulative_filled' in payload or payload.get('order_ids')):
+            return as_before
+        earlier = predates_process(getattr(self, '_started_at', None), payload.get('intent_created_at'))
+        if intent['status'] != 'UNKNOWN' and not (earlier and intent['status'] == 'SUBMITTING'):
+            return as_before
+        intent_id = intent['intent_id']
+        try:
+            stated, claim_status, reserved, observed = self._traders_statement(intent)
+            proof = (trader_proof('CLOSE', not earlier, claim_status, reserved, observed)
+                     if stated is True else UNPROVEN)
+        except Exception:
+            return as_before    # a statement that cannot be read is not one
+        claim = f"the trader's journal shows its claim ended {claim_status} with no reserved order"
+
+        def own_ids(row) -> list:
+            return [int(oid) for oid in (row.order_ids or []) if int(oid) > 0]
+
+        if as_before == 'resume':
+            # Rule 1: resumed, as before. One state is taken out of it, and
+            # only AFTER a resume has been tried and has come back without an
+            # order (this process marked the close for resuming, and a
+            # submission has run since): what this executor can read of the
+            # proposal store never keeps back a resume nobody has tried.
+            marked = self._volatile('_resume_marked', dict)
+            tried = intent_id in marked and payload.get('submitted_at') != marked[intent_id]
+            unresumable = ''
+            if tried and proof == RESUME:
+                try:
+                    store = self._approval_proposal_store()
+                    row = None if store is None else store.get(int(number))
+                    if store is not None and row is None:
+                        unresumable = f'proposal #{number} is no longer in the proposal store'
+                    elif (row is not None and self._proposal_is_for(intent_id, row)
+                          and row.status in ('REJECTED', 'EXPIRED', 'FAILED') and not own_ids(row)):
+                        unresumable = f'proposal #{number} is {row.status}'
+                except Exception:
+                    unresumable = ''    # what cannot be read changes nothing: resumed as before
+            if unresumable:
+                # approve refuses that row before any claim, on every pass,
+                # while the trader states that nothing was sent for the close.
+                marked.pop(intent_id, None)
+                self._refile_unsent_close(intent, f'{unresumable} and cannot be resumed; {claim}')
+                return 'settled'
+            if len(marked) >= 256 and intent_id not in marked:
+                marked.clear()      # bounded: at worst one more resume is tried before a filing
+            marked[intent_id] = payload.get('submitted_at')
+            return 'resume'
+
+        if earlier:
+            # Rule 3: the ladder, for a close an earlier process left. The
+            # store is read (and a PENDING row rejected) here; what follows
+            # from it is done below, outside this guard.
+            rung: tuple = ()
+            try:
+                # What the proposal store says never outweighs the trader: an
+                # order it lists for the intent, or a claim in its journal
+                # that has not ended REJECTED or RETRYABLE with no reserved
+                # order (still open, or an order reserved; a count that cannot
+                # be read is not zero). Beside either, nothing is filed on the
+                # store's word and nothing is rejected.
+                stated_claim = snapshot.get('intent_claim')
+                contradicted = bool(self._matching_rows(intent, self._records(snapshot.get('orders', []))))
+                if isinstance(stated_claim, dict):
+                    counted = stated_claim.get('reserved_orders')
+                    contradicted = contradicted or not (
+                        stated_claim.get('status') in ('REJECTED', 'RETRYABLE')
+                        and isinstance(counted, int) and not isinstance(counted, bool) and counted == 0)
+                store = self._approval_proposal_store()
+                # At most two reads of the recorded row: the second only after
+                # a PENDING -> REJECTED swap that was lost.
+                for _read in range(2 if store is not None else 0):
+                    row = store.get(int(number))
+                    foreign = row is not None and not self._proposal_is_for(intent_id, row)
+                    statuses = tuple([] if row is None or foreign else [row.status])
+                    recorded = own_ids(row) if statuses and approval_reached(statuses[0]) else []
+                    verdict = never_submitted_verdict(True, statuses, bool(recorded))
+                    if verdict == ORDER_IDS_RECORDED:
+                        rung = ('adopt', recorded)
+                    elif verdict == NEVER_APPROVED and contradicted:
+                        rung = ('wait',)
+                    elif verdict == NEVER_APPROVED and statuses[0] != 'PENDING':
+                        rung = ('re-file', f'proposal #{number} is {statuses[0]}: approval never happened')
+                    elif verdict == NEVER_APPROVED:
+                        if not store.try_transition(int(number), 'PENDING', 'REJECTED',
+                                                    rejection_reason='never approved; resolved on restart'):
+                            # The swap was lost: somebody moved the row. It is
+                            # read again; if it still reads PENDING it waits.
+                            rung = ('wait',)
+                            continue
+                        rung = ('re-file', f'proposal #{number} was still PENDING (never approved) and has '
+                                           f'been rejected')
+                    else:
+                        rung = ()       # it reached approval, is gone or is another intent's: the trader decides
+                    break
+            except Exception:
+                rung = ()
+                logging.warning('auto-executor: the proposal of close %s (#%s) could not be read; only the '
+                                "trader's journal is asked about it", intent_id, number, exc_info=True)
+            if rung and rung[0] == 'adopt':
+                # The reply was lost but the proposal kept the physical ids:
+                # give them to the intent; replay judges them.
+                self.intents.update(intent, status='UNKNOWN', order_ids=rung[1])
+                self._reconcile_intent(intent)
+                return 'settled'
+            if rung and rung[0] == 're-file':
+                self._refile_unsent_close(intent, rung[1])
+                return 'settled'
+            if rung:
+                return 'wait'
+        if proof == NEVER_SENT:
+            # Rule 2 - and the last rung of rule 3.
+            self._refile_unsent_close(intent, claim)
+            return 'settled'
+        return 'wait'
+
+    def _refile_unsent_close(self, intent: dict, proof: str) -> None:
+        """File a CLOSE attempt that PROVABLY sent nothing as the clean refusal it was.
+
+        ``proof`` says what proves it. Filed with the very statements
+        _submit_intent files a refusal the trader gave in so many words
+        (_file_failed_submission): REJECTED, the decision row, the
+        ORDER_REJECTED event, 'CLOSE FAILED - position remains OPEN ...
+        (refused, nothing sent)', and the close backoff armed. Nothing is sent
+        and nothing is cancelled here. The durable exit request stays with the
+        intent: _finish_close_request moves it to a new attempt - at once
+        after a first refusal, then on the backoff - sized against the account
+        then, and the holding's stop is repaired between attempts.
+        """
+        was = intent['payload'].get('error')
+        self._file_failed_submission(
+            intent, 'SELL',
+            f'nothing was sent for this close: {proof}' + (f' (its submission had answered: {was})' if was else ''),
+            True)
+        self._close_wait_over(intent)
+
+    def _traders_statement(self, intent: dict) -> tuple:
+        """What the trader's journal states about ``intent``'s claim, as read
+        from the intent-scoped snapshot: ``(never_sent, claim status, reserved
+        orders, an order for the intent is listed)``.
+
+        ``never_sent`` is the trader's own field (owner decision 18): its
+        journal holds a claim for the intent that ended REJECTED or RETRYABLE
+        with no reserved order. A trader that does not send the field is read
+        as before it existed: its ``retry_safe``, which says the same of a
+        RETRYABLE claim only. The statement is handed on as read - None when
+        the snapshot carries neither.
+
+        Only a statement can be contradicted: without one the snapshot's rows
+        are not read (as before) and no order is reported.
+        """
+        snapshot = self._execution_snapshot(intent)
+        stated = snapshot.get('never_sent')
+        if stated is None:
+            stated = snapshot.get('retry_safe')
+            status, reserved = ('RETRYABLE', 0) if stated is True else (None, None)
+        else:
+            claim = snapshot.get('intent_claim')
+            claim = claim if isinstance(claim, dict) else {}
+            status, reserved = claim.get('status'), claim.get('reserved_orders')
+            if not isinstance(status, str):
+                status = None
+            if not isinstance(reserved, int) or isinstance(reserved, bool):
+                reserved = None
+        observed = (bool(self._matching_rows(intent, self._records(snapshot.get('orders', []))))
+                    if stated else False)
+        return stated, status, reserved, observed
+
+    @staticmethod
+    def _proposal_is_for(intent_id: str, proposal) -> bool:
+        """Was this proposal row created for the intent ``intent_id``?
+
+        True only when the row's metadata carries exactly that
+        ``client_intent_id``. Another id, none, or metadata that is not a
+        mapping: it is not this intent's proposal.
+        """
+        metadata = getattr(proposal, 'metadata', None)
+        return isinstance(metadata, dict) and metadata.get('client_intent_id') == intent_id
 
     def _proposal_store_or_none(self):
         """The proposal store on this executor's DuckDB (the SDK uses the same file)."""
@@ -4477,16 +5970,23 @@ class AutoExecutor:
                         logging.error('auto-executor: recovered emergency %s has no unique durable parent', recovered_id)
                 restored = self.intents.restore_exit(recovered_id, owner, int(instrument), payload)
                 existing.append(restored)
-            candidates = self._protective_rows(orders, owner, int(instrument))
+            # Only what the trader's client placed is the strategy's (owner
+            # decision 12): another client's order under the strategy's name
+            # is never adopted as the holding's protection.
+            trader_client_id = snapshot.get('client_id')
+            candidates = self._protective_rows(orders, owner, int(instrument), trader_client_id)
             candidates.extend(row for row in orders if tracked
                               and int(row.get('orderId', 0) or 0) == int(tracked)
                               and split_order_reference(row.get('orderRef'))[0] == owner and row.get('action') == 'SELL'
-                              and int(row.get('conId', 0) or 0) == int(instrument))
+                              and int(row.get('conId', 0) or 0) == int(instrument)
+                              and not self._placed_elsewhere(row, trader_client_id))
             candidates.extend(row for row in orders
-                              if self._is_owned_protective(row, owner, int(instrument))
+                              if self._is_owned_protective(row, owner, int(instrument), trader_client_id)
                               and row.get('orderType')
                               and any(row.get(field) in ('Filled', 'Cancelled', 'ApiCancelled', 'Inactive')
                                       for field in ('status', 'brokerStatus')))
+            # A stop the operator released is not adopted again (decision 1).
+            candidates = self._unreleased(candidates, owner, int(instrument))
             position = self.state.open_position(owner, int(instrument))
             if position is None:
                 continue
@@ -4641,7 +6141,16 @@ class AutoExecutor:
         if key not in cache:
             definitions = self._get_sdk().resolve(key, sec_type='')
             if not definitions:
-                raise AutoExecutionError(f'conId {conid} not found in universe DB')
+                # No catalogue row (`portfolio` is emptied at every trader
+                # start): the venue is the held record's, when the broker lists
+                # the position (owner decision 46). Not remembered - a failed
+                # lookup never was, and this must not outlive the row's return.
+                held = self._held_contract(key)
+                if held is None:
+                    raise AutoExecutionError(f'conId {conid} not found in universe DB')
+                return order_calendar(getattr(held, 'exchange', '') or '',
+                                      getattr(held, 'primaryExchange', '') or '',
+                                      getattr(held, 'secType', '') or '')
             definition = definitions[0]
             cache[key] = order_calendar(getattr(definition, 'exchange', '') or '',
                                         getattr(definition, 'primaryExchange', '') or '',
@@ -4681,12 +6190,15 @@ class AutoExecutor:
             if self._retry_blocked('protective', strategy, conid):
                 return
             snapshot = self._execution_snapshot()
+            self._note_stop_repair_read(strategy, conid, pos, snapshot)
             if not snapshot.get('complete', False):
                 return
             rows = snapshot.get('orders', [])
             if hasattr(rows, 'to_dict'):
                 rows = rows.to_dict('records')
-            own = self._protective_rows(rows, strategy, conid)
+            own = self._unreleased(self._protective_rows(rows, strategy, conid, snapshot.get('client_id')),
+                                   strategy, conid)
+            self._say_stops_not_reported(strategy, conid, own)
             sdk = self._get_sdk()
             # Whether there is anything to cover, and how much: asked on every
             # pass, of the cent grid, with no catalogue lookup. The instrument's
@@ -4702,12 +6214,19 @@ class AutoExecutor:
                     # ...and when it covers another quantity than the holding,
                     # that is said: without a plan it cannot be re-sized.
                     self._warn_stop_cannot_be_resized(strategy, conid, pos, own)
+                    self._warn_stop_short_while_cost_pending(strategy, conid, pos, own)
                 return
             # Pending cancel remains executable. Never remove a reservation
             # until a fresh complete broker observation confirms termination.
             coverage = sum(max(0.0, float(row.get('totalQuantity', 0)) -
                                float(row.get('filled', 0) or 0)) for row in own)
             if own and abs(coverage - plan.quantity) < 1e-9:
+                self.state.set_protective(strategy, conid, int(own[0]['orderId']))
+                return
+            if own and self._stop_kept_beside_order_not_ours(strategy, conid, pos, own, coverage, plan.quantity,
+                                                             rows, snapshot):
+                # The trader cut this stop around orders MMR may not cancel:
+                # while they leave no more free, the stop IS the plan.
                 self.state.set_protective(strategy, conid, int(own[0]['orderId']))
                 return
             for row in own:
@@ -4740,12 +6259,14 @@ class AutoExecutor:
                     or self.intents.all(strategy=strategy, conid=conid, kind='PROTECTIVE', active=True)):
                 return
             snapshot = self._execution_snapshot()
+            self._note_stop_repair_read(strategy, conid, pos, snapshot)
             if not snapshot.get('complete', False):
                 return
             rows = snapshot.get('orders', [])
             if hasattr(rows, 'to_dict'):
                 rows = rows.to_dict('records')
-            if self._protective_rows(rows, strategy, conid):
+            if self._unreleased(self._protective_rows(rows, strategy, conid, snapshot.get('client_id')),
+                                strategy, conid):
                 return  # a replacement appeared while cancellation was in flight
             plan = self._protective_plan(conid, pos, snapshot, tick=None)
             if plan is None:
@@ -4976,17 +6497,319 @@ class AutoExecutor:
             strategy, conid, covered, held, position.get('avg_cost'), pct,
             ', '.join(str(row.get('orderId')) for row in own))
 
+    # How long a stop kept below the plan beside orders the trader did not
+    # place stays unasked. IB sends the trader no status for such an order, so
+    # its row in the snapshot outlives the order: only the trader, asked to
+    # place the whole stop, reads every client's open orders again and learns
+    # that it has ended. Each asking costs one cancel and one placement of
+    # the holding's stop, so it is spaced, not made on every pass.
+    STOP_KEPT_REASK_S = 300.0
+
     @staticmethod
-    def _is_owned_protective(row, strategy, conid):
+    def _placed_elsewhere(row, trader_client_id) -> bool:
+        """Does this row of the trader's snapshot SHOW that the trader's
+        client did not place the order? (Owner decision 12: "the executor
+        recognises a foreign order by client, not by owner name".)
+
+        Yes when the snapshot states the trader's client id and the row
+        carries an API order id under ANOTHER client's id, or is a working
+        order with no API order id (typed into TWS or the mobile app;
+        ``order_identity``: such an order is nobody's API order, whatever
+        client id it carries).
+
+        No for everything that shows nothing: a snapshot that states no
+        client id (an older trader_service - every row is then read by the
+        rule there was, the owner name), a row whose client id or order id
+        cannot be read, and an ENDED row with no API order id (IB reports a
+        completed order without one, this client's own included).
+
+        The one statement of it: which stop is the strategy's own
+        (_is_owned_protective), which stop under the strategy's name is
+        foreign for the deferral prediction (_foreign_for_prediction, asked by
+        _covering_foreign_row, _foreign_reductions_reserve_all and
+        _named_orders_working) and which orders keep a cut stop short
+        (_orders_not_ours) all ask this.
+        """
+        if isinstance(trader_client_id, bool) or not isinstance(trader_client_id, int):
+            return False
+        number, client = row.get('orderId'), row.get('clientId')
+        if isinstance(number, bool) or not isinstance(number, int):
+            return False
+        if has_api_order_id(number):
+            return isinstance(client, int) and not isinstance(client, bool) and client != trader_client_id
+        return any(row.get(field) in _WORKING_STATUSES for field in ('status', 'brokerStatus'))
+
+    @staticmethod
+    def _orders_not_ours(rows, conid, trader_client_id) -> list:
+        """Every working SELL order on ``conid`` that the trader's client did
+        NOT place and that still holds shares: what each holds, how it is
+        named, and who it is.
+
+        "Did not place" is said only of a row that shows it: it has no API
+        order id (typed into TWS or the mobile app; ``order_identity``: such
+        an order is nobody's API order, whatever client id it carries), or it
+        carries another client's id. A row that does not state either, a row
+        whose quantity cannot be read, and a snapshot that does not state the
+        trader's client id, show nothing: such a row is left out, so what the
+        list holds is never more than what those orders hold.
+        """
+        found = []
+        for row in rows:
+            if (int(row.get('conId', 0) or 0) != int(conid) or str(row.get('action', '')).upper() != 'SELL'
+                    or not any(row.get(field) in _WORKING_STATUSES for field in ('status', 'brokerStatus'))):
+                continue
+            if not AutoExecutor._placed_elsewhere(row, trader_client_id):
+                continue
+            number, client = row.get('orderId'), row.get('clientId')
+            try:
+                remaining = max(0.0, float(row.get('totalQuantity', 0) or 0) - float(row.get('filled', 0) or 0))
+            except (TypeError, ValueError):
+                continue
+            if not math.isfinite(remaining) or remaining <= 1e-9:
+                continue
+            named = (f'order {number} of API client {client}' if has_api_order_id(number)
+                     else f'manual order (permId {row.get("permId")})')
+            found.append(dict(holds=remaining, named=named,
+                              identity=(client, number) if has_api_order_id(number) else ('permId', row.get('permId'))))
+        return found
+
+    @staticmethod
+    def _account_position(snapshot, conid) -> Optional[float]:
+        """What the account holds of ``conid`` by this snapshot - the reading
+        ``_protective_plan`` clamps the stop to - or None when the snapshot
+        does not say (positions not complete, no row, not a positive finite
+        number)."""
+        if snapshot.get('positions_complete', False) is not True or snapshot.get('positions') is None:
+            return None
+        listed = snapshot['positions']
+        if hasattr(listed, 'to_dict'):
+            listed = listed.to_dict('records')
+        for row in listed:
+            if int(row.get('conId', 0) or 0) == int(conid):
+                try:
+                    held = float(row.get('position'))
+                except (TypeError, ValueError):
+                    return None
+                return held if math.isfinite(held) and held > 0 else None
+        return None
+
+    def _stop_kept_beside_order_not_ours(self, strategy, conid, position, own, coverage, planned, rows,
+                                         snapshot) -> bool:
+        """Is a working stop that covers LESS than the plan to be kept as it is?
+
+        Yes while the trader, asked for the whole stop again, could not place
+        more than the stop already covers: what the account holds, less what
+        the working SELL orders its client did not place still hold, is no
+        more than the coverage. Since owner decision 12 the trader places a
+        protective stop only for the shares such orders leave free (the
+        owner's answer of 2026-12-15: "the stop covers only the shares the
+        manual order leaves free") and answers success. Cancelling that stop
+        to place the planned quantity again would have the trader cut it
+        again: one cancel, one all-clients read under the account order lock
+        and one placement on every management pass, the holding with no stop
+        between each cancel and its confirmation. So the cut stop IS the plan
+        while those orders leave no more free.
+
+        It is the ACCOUNT's position that is compared, as the trader does:
+        orders not ours that sell other shares of the account (a manual
+        holding beside the strategy's) are not in the stop's way, and a stop
+        that is short for another reason - placed on a first partial fill,
+        before an add - is re-planned as it always was. And every such order
+        counts, not the largest alone: two orders typed into TWS hold what
+        they hold together.
+
+        Not for ever. IB tells the trader nothing about an order its client
+        did not place, so the snapshot goes on listing one that has been
+        cancelled or has filled; only the trader, asked to place, reads every
+        client's open orders again (D37). So a kept stop is asked for again
+        every ``STOP_KEPT_REASK_S``: the answer False, once the stop has been
+        kept that long, sends the pass down the path it always took - cancel,
+        place the plan - and the trader places the whole stop when the order
+        has ended, or cuts it again when it has not (then it is kept again,
+        for as long again).
+
+        Said once per (holding, those orders) at ERROR: covered, held, what
+        the account holds and what holds the rest. "Held" is what the stop is
+        planned for - the attributed quantity, no more than the broker
+        reports.
+
+        Anything that cannot be read here answers False: the pass then does
+        what it did before this rule existed. A stop that covers MORE than
+        the plan is never kept by it.
+        """
+        try:
+            shortfall = float(planned) - float(coverage)
+            if not shortfall > 1e-9:
+                return False
+            others = self._orders_not_ours(rows, conid, snapshot.get('client_id'))
+            at_broker = self._account_position(snapshot, conid)
+            if not others or at_broker is None:
+                return False
+            elsewhere = sum(item['holds'] for item in others)
+            if at_broker - elsewhere > float(coverage) + 1e-9:
+                return False  # the trader, asked again, would place more than this stop covers
+            kept = self._volatile('_stops_kept_short', dict)
+            stop_ids = sorted(int(row['orderId']) for row in own)
+            stamp, now = (position.get('ownership_epoch'), tuple(stop_ids)), time.monotonic()
+            entry = kept.get((strategy, int(conid)))
+            if entry is None or entry[0] != stamp:
+                entry = kept[(strategy, int(conid))] = (stamp, now, False)
+            if now - entry[1] >= self.STOP_KEPT_REASK_S:
+                if not entry[2]:
+                    kept[(strategy, int(conid))] = (stamp, entry[1], True)
+                    logging.info(
+                        'auto-executor: the protective stop of %s conId %s has been left at %s of %s held for %ss '
+                        'beside working SELL order(s) the trader did not place; the trader is asked for the whole '
+                        "stop again (it reads every client's open orders before it cuts or defers one)",
+                        strategy, conid, f'{coverage:g}', f'{planned:g}', f'{now - entry[1]:.0f}')
+                return False
+            self._warn_once(
+                ('stop-kept-beside-order-not-ours', strategy, int(conid), position.get('ownership_epoch'),
+                 tuple(sorted(str(item['identity']) for item in others))),
+                logging.error,
+                'auto-executor: the protective stop of %s conId %s covers %s of %s held and is left at that size: '
+                'the account holds %s and %s of them are held by working SELL order(s) that the trader did not '
+                'place and MMR never cancels - %s (cancel them where they were placed); working stop order(s) %s '
+                'left as they are, and the trader is asked for the whole stop again every %ss',
+                strategy, conid, f'{coverage:g}', f'{planned:g}', f'{at_broker:g}', f'{elsewhere:g}',
+                ', '.join(f'{item["named"]} for {item["holds"]:g}' for item in others),
+                ', '.join(str(number) for number in stop_ids), f'{self.STOP_KEPT_REASK_S:g}')
+            return True
+        except Exception as ex:
+            logging.debug('auto-executor: stop of %s conId %s beside an order not ours not assessed: %r',
+                          strategy, conid, ex)
+            return False
+
+    # How long a stop repair that cannot go ahead stays quiet before it says
+    # so. Stop repair runs in the very work item that applied a fill, and both
+    # a fill's price and a complete read usually follow within moments.
+    STOP_REPAIR_WAIT_REPORT_S = 60.0
+
+    def _warn_stop_short_while_cost_pending(self, strategy, conid, position, own):
+        """Say, once, that a working stop covers LESS than its holding because the holding has no cost yet.
+
+        ``_warn_stop_cannot_be_resized`` for the other reason no stop can be
+        planned: not "no cent price fits" but "the owned cost is unknown". A
+        pyramid add's fill was reported without a price - 140 held with a stop
+        for 140, an add of 140: 280 held, the stop still for 140. That stop is
+        left exactly as it is (the owner's decision 60, 2026-12-13); until
+        2026-12 the only line was ``_warn_cost_pending``'s "protective repair
+        deferred", which does not say that half the stack has no broker-side
+        stop.
+
+        NOT at the first pass: stop repair runs in the work item that applied
+        the fill, and a price usually follows its fill within moments. The
+        ERROR is written once the same facts (holding, covered, held) have
+        stood for ``STOP_REPAIR_WAIT_REPORT_S``, and then once per process.
+        Other facts - a stack that grows again, a stop that trades - start
+        their own wait and get their own line.
+
+        Only a SHORTFALL: stops that cover the whole holding are nothing to
+        say, and stops that cover more are the owner's to decide (decision
+        160). "Held" is the quantity attributed to the holding.
+
+        A report and nothing more: no order, cancellation, intent or holding
+        is touched, every pass still retries, and nothing that goes wrong in
+        here may end the pass - it runs inside stop repair.
+        """
+        try:
+            if position.get('cost_evaluable', False):
+                return  # the cost is known: ``_warn_stop_cannot_be_resized`` speaks for the price
+            held = float(position['quantity'])
+            covered = sum(max(0.0, float(row.get('totalQuantity', 0)) -
+                              float(row.get('filled', 0) or 0)) for row in own)
+            if not own or not covered < held - 1e-9:
+                return
+            facts = (strategy, int(conid), position.get('ownership_epoch'), covered, held)
+            since = self._volatile('_stop_short_since', dict)
+            now = time.monotonic()
+            if now - since.setdefault(facts, now) < self.STOP_REPAIR_WAIT_REPORT_S:
+                return
+            self._warn_once(
+                ('stop-short-cost-pending',) + facts, logging.error,
+                'auto-executor: the protective stop of %s conId %s covers %s of %s held and cannot be re-sized '
+                'yet: the owned fill price has been unavailable for more than %ss (%s), so no stop can be '
+                'planned for the whole holding; working stop order(s) %s left as they are',
+                strategy, conid, covered, held, f'{self.STOP_REPAIR_WAIT_REPORT_S:g}',
+                position.get('cost_unavailable_reason', 'owned fill cost is unknown'),
+                ', '.join(str(row.get('orderId')) for row in own))
+        except Exception as ex:
+            logging.debug('auto-executor: stop shortfall of %s conId %s not assessed: %r', strategy, conid, ex)
+
+    def _note_stop_repair_read(self, strategy, conid, position, snapshot):
+        """Say, once per wait, that a holding's stop repair is waiting for a complete read.
+
+        Stop repair returns without a word while the trader's account-wide
+        order snapshot is incomplete, and plans no stop while its position
+        read is. On an ordinary day either lasts a moment. When the trader
+        cannot complete its read at all it lasts for good, for every holding,
+        and until 2026-12 strategy_service wrote nothing about it: no stop is
+        placed or re-sized, and the log is quiet.
+
+        Called with every read stop repair makes. An incomplete read starts
+        the wait, a complete one ends it. Once stop repair has had no
+        complete read for ``STOP_REPAIR_WAIT_REPORT_S``, one WARNING per
+        holding names which read is incomplete and what the trader stated
+        about it; a later wait is said again. A pass that returns before it
+        reads (a close in flight, a retry backoff) neither ends the wait nor
+        makes it longer than it is: the line says how long no complete read
+        was had, which stays true.
+
+        A report and nothing more: the caller returns exactly where it did,
+        no order, cancellation, intent or holding is touched, and nothing
+        that goes wrong in here may end the pass - it runs inside stop repair.
+        """
+        try:
+            waits = self._volatile('_stop_repair_read_waits', dict)
+            key = (strategy, int(conid))
+            if not snapshot.get('complete', False):
+                what = 'order snapshot'
+            elif 'positions_complete' in snapshot and not snapshot['positions_complete']:
+                what = 'position read'
+            else:
+                waits.pop(key, None)
+                return
+            now = time.monotonic()
+            since = waits.setdefault(key, now)
+            if now - since < self.STOP_REPAIR_WAIT_REPORT_S:
+                return
+            stated = ', '.join(f'{name}=False' for name in (
+                'orders_complete', 'executions_complete', 'positions_complete', 'account_confirmed')
+                if name in snapshot and not snapshot[name])
+            self._warn_once(
+                ('stop-repair-read-wait', strategy, int(conid), position.get('ownership_epoch'), since),
+                logging.warning,
+                'auto-executor: stop repair for %s conId %s has had no complete read from the trader for more '
+                "than %ss: the trader's %s is incomplete (%s); no protective stop is placed or re-sized for "
+                'holding %s until a read is complete',
+                strategy, conid, f'{self.STOP_REPAIR_WAIT_REPORT_S:g}', what,
+                stated or 'the trader names no part', position.get('ownership_epoch'))
+        except Exception as ex:
+            logging.debug('auto-executor: stop repair read of %s conId %s not assessed: %r', strategy, conid, ex)
+
+    @staticmethod
+    def _is_owned_protective(row, strategy, conid, trader_client_id=None):
+        """Is this row a protective order of the strategy's OWN?
+
+        It carries the strategy's name, is a SELL stop on the instrument, and
+        does not show that the trader's client did not place it
+        (_placed_elsewhere; owner decision 12). Another API client's stop
+        under the strategy's name, or one typed into TWS, is not the
+        strategy's protection: the trader never cancels it, so a close that
+        waited for its cancel waited for ever (BUG-11, the executor's half).
+        ``trader_client_id`` is the client id the trader's snapshot states;
+        without one the owner name decides alone, as it always did.
+        """
         return (split_order_reference(row.get('orderRef'))[0] == strategy
                 and int(row.get('conId', 0) or 0) == conid
                 and str(row.get('action', '')).upper() == 'SELL'
-                and str(row.get('orderType', '')).upper() in ('STP', 'STP LMT', 'TRAIL', 'TRAIL LIMIT'))
+                and str(row.get('orderType', '')).upper() in ('STP', 'STP LMT', 'TRAIL', 'TRAIL LIMIT')
+                and not AutoExecutor._placed_elsewhere(row, trader_client_id))
 
     @classmethod
-    def _protective_rows(cls, rows, strategy, conid):
-        return [row for row in rows if cls._is_owned_protective(row, strategy, conid)
-                and str(row.get('status', '')) in ('PendingSubmit', 'ApiPending', 'PreSubmitted', 'Submitted', 'PendingCancel')]
+    def _protective_rows(cls, rows, strategy, conid, trader_client_id=None):
+        return [row for row in rows if cls._is_owned_protective(row, strategy, conid, trader_client_id)
+                and str(row.get('status', '')) in _WORKING_STATUSES]
 
     def _own_live_protectives(self, sdk, strategy: str, conid: int) -> list:
         snapshot = self._execution_snapshot()
@@ -4995,7 +6818,65 @@ class AutoExecutor:
         rows = snapshot.get('orders', [])
         if hasattr(rows, 'to_dict'):
             rows = rows.to_dict('records')
-        return [int(row['orderId']) for row in self._protective_rows(rows, strategy, conid)]
+        return [int(row['orderId'])
+                for row in self._unreleased(self._protective_rows(rows, strategy, conid, snapshot.get('client_id')),
+                                            strategy, conid)]
+
+    def _say_stops_not_reported(self, strategy: str, conid: int, own: list) -> None:
+        """Report only: the holding's stop is counted from a row the broker
+        has NOT reported on this connection (owner decision 1, BUG-62).
+
+        After a restart the trader lists a stop from its journal alone when
+        the broker no longer reports it - cancelled, expired or FILLED while
+        the services were down. Nothing is automatic: the row goes on counting
+        as the holding's stop, a close goes on waiting for its cancel, and a
+        holding the broker no longer has is not retired, until the operator
+        releases it. That is said once per (strategy, instrument, order) per
+        process, at ERROR, with the two commands; ``status_metrics`` counts
+        the holdings in that state. Nothing here can raise into the repair it
+        is called from.
+        """
+        try:
+            unreported = [row for row in own if row.get('observedSinceReplay') is False]
+            key = (strategy, int(conid))
+            holdings = self._volatile('_stops_not_reported', set)
+            if not unreported:
+                if key in holdings:
+                    self._stops_not_reported = holdings - {key}
+                return
+            if key not in holdings:
+                self._stops_not_reported = holdings | {key}     # replaced, never mutated: read off-thread
+            for row in unreported:
+                oid = int(row.get('orderId', 0) or 0)
+                said = ('stop-not-reported', strategy, int(conid), oid)
+                if said in self._volatile('_env_warned', set):
+                    continue
+                # Two ids, one per command. The trader's reservation is named
+                # by the id the ORDER carries; the executor's intent has its
+                # own, and for a stop it adopted (placed by another workflow)
+                # that is not the order's - `resolve-intent` with the order's
+                # answers "unknown to this executor".
+                intent_id = self._observed_intent_id(row) or '<intent id>'
+                journal = getattr(self, 'intents', None)    # absent on a partially built executor
+                own_id = next(
+                    (intent['intent_id'] for intent in (journal.all(
+                        strategy=strategy, conid=int(conid), kind='PROTECTIVE', active=True) if journal is not None else [])
+                     if self._matching_rows(intent, [row])), intent_id)
+                self._warn_once(said, logging.error,
+                                'auto-executor: %s conId %s: protective stop order %s (%s) is counted as the '
+                                "holding's stop from the trader's journal alone - the broker has NOT reported it "
+                                'on this connection. If it was cancelled, expired or FILLED while the services '
+                                'were down, the holding has no working stop, its close waits for a cancel that '
+                                'cannot be confirmed, and a holding the broker no longer has is not retired. '
+                                'Nothing releases it automatically. Look the order up in TWS, then release it: '
+                                '`mmr reservations settle %s %s %s --reason "..." --attest`, then `mmr strategies '
+                                'resolve-intent %s --reason "..." --attest --stop-filled QTY` (QTY: the shares '
+                                'of that stop that filled while MMR was not listening; 0 when it was cancelled '
+                                'unfilled). `mmr strategies intents --strategy %s` lists the intent',
+                                strategy, conid, oid, row.get('status') or 'status unknown',
+                                intent_id, row.get('clientId', '<client id>'), oid, own_id, strategy)
+        except Exception as ex:
+            logging.debug('auto-executor: journal-only stop of %s conId %s not reported: %r', strategy, conid, ex)
 
     def _opening_is_broker_terminal(self, intent) -> bool:
         snapshot = self._execution_snapshot(intent)

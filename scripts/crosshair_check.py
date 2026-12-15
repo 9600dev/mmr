@@ -31,7 +31,11 @@ Exit code: 0 if every target is clean, 1 if any target is not clean
 MANUAL-stage hook — CrossHair is too slow (tens of seconds/function) to run on
 every commit, so it does not block ``git commit``. Invoke deliberately with:
 
-    uv run pre-commit run crosshair-check --hook-stage manual
+    uv run pre-commit run crosshair-check --hook-stage manual --all-files
+
+(``--all-files`` checks the working tree: without it the tool sets unstaged
+changes aside for the length of the run. The hook carries ``always_run``, so
+the command runs this script also when nothing is staged.)
 
 `crosshair` is dev-only (in the `dev` extra); run via `uv run`.
 """
@@ -108,6 +112,9 @@ TARGETS = [
     "trader.trading.reduction_capacity.is_blocking",
     "trader.trading.reduction_capacity.working_quantity",
     "trader.trading.reduction_capacity.reserved_capacity",
+    # D47 (owner decision 20): which instruments hold working exits larger
+    # than the position. Report only - it decides nothing about an order.
+    ("trader.trading.reduction_capacity.exits_exceeding_position", 20),
     # WP-04. Both take only booleans and numbers and are CONFIRMED over all
     # paths (not merely "no counterexample in the budget"); the text-level
     # comparison beside them is deliberately not contracted, because CrossHair
@@ -530,6 +537,64 @@ TARGETS = [
     # (a number of seconds from 1 to 86400, or ValueError).
     "trader.trading.quote_usability.opening_quote_gap",
     "trader.trading.quote_usability.max_age_seconds",
+    # D16 (BUG-45, owner decision 50): which rows of ONE order number are one
+    # submission's - from its own ORDER_SUBMITTED row (else from the first
+    # row) up to the next submission row that is not its own. The decision
+    # proposal_outcome.events_for_proposal makes for each order id of a
+    # proposal; the function that groups journal events around it
+    # (_selected_events) takes events of any shape and is excluded in
+    # tests/test_verification_wiring.py, with the reason.
+    "trader.trading.proposal_outcome.submission_span",
+    # Fix unit D37 (owner decision 12, BUG-34): who an order is - (client id,
+    # order id) when it has an API order id, ('permId', permanent id) when it
+    # has none, nothing otherwise - and whether a client placed it. The
+    # parameters are what a broker record can carry (a whole number, a float,
+    # text, nothing); the postconditions are the rule, clause by clause.
+    "trader.trading.order_identity._whole",
+    "trader.trading.order_identity.has_api_order_id",
+    "trader.trading.order_identity._names_a_client",
+    "trader.trading.order_identity._names_an_order",
+    "trader.trading.order_identity.order_identity",
+    "trader.trading.order_identity.placed_by",
+    # D06 (decision 1, BUG-62 the executor's half): may the operator release a
+    # protective stop the broker has not reported on this connection? The
+    # contract is complete - six clauses that an acceptance implies (a
+    # PROTECTIVE intent, both views complete, every row marked False, the
+    # trader's own client id, a stated fill from 0 to the holding) and their
+    # converse - so each input admits exactly one of accepted and refused. A
+    # tuple of optional booleans and two floats: capped.
+    ("trader.trading.submission_outcome.stop_release_refusal", 10),
+    # D64 (BUG-23 / BUG-24, owner decision 11): which read `close` believes -
+    # the portfolio row's size when it is a finite number other than zero,
+    # otherwise the positions read's when that is one, otherwise none. Two
+    # optional floats in, so the postconditions are checked over NaN, the
+    # infinities, both zeros and None on either side.
+    "trader.trading.close_order.close_source",
+    # Totals per currency (decision 51, BUG-58): the `portfolio` header's
+    # lines, the currency an instrument's fills are in, and the ledger's
+    # buckets per (strategy, currency). Report code - no order path reads
+    # any of them. The ledger takes conId -> currency as a MAPPING: handed a
+    # callable, CrossHair answered with one that names two currencies for one
+    # conId on successive calls, which no bucket can be checked against.
+    "trader.data.currency_totals.book_totals",
+    "trader.data.currency_totals.fill_currency",
+    ("trader.data.currency_totals.ledger_by_currency", 30),
+    # D15 (BUG-117 / BUG-118, owner decision 64): where an executor intent's
+    # status may go. A status that has ended is never replaced by one that has
+    # not; the answer is always the stored or the requested status; no status
+    # asked for keeps the stored one. Two strings in, one out: capped like the
+    # other text-taking targets (the nine statuses, pair by pair, are a table
+    # in tests/test_execution_intents_rules.py).
+    ("trader.strategy.execution_intents.next_status", 10),
+    # D10 (owner decisions 18 and 19; BUG-85, BUG-41): what the trader's
+    # journal proves about an executor intent that has no broker order. Never
+    # anything but unproven unless the claim ended REJECTED or RETRYABLE
+    # with no reserved order and no order is shown; the two exact answers
+    # (never sent, resume) are stated clause by clause. Two strings in:
+    # capped like the other text-taking targets (the whole table is in
+    # tests/test_open_resolved_by_the_traders_journal.py and, as properties,
+    # in tests/invariants/test_submission_outcome.py).
+    ("trader.trading.submission_outcome.trader_proof", 10),
 ]
 
 

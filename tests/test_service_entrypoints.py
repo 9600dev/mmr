@@ -449,11 +449,23 @@ class TestStrategyServiceRestartsACrashedGeneration:
 
 
 class TestStrategyServiceDoesNotRestartWhatDidNotCrash:
-    @pytest.mark.parametrize('ending', ['return', 'cancelled'])
+    @staticmethod
+    def _said_about_the_runtime(caplog) -> list:
+        return [record for record in caplog.records if 'strategy_runtime' in record.getMessage()]
+
+    @pytest.mark.parametrize('ending, how', [
+        ('return', 'its task returned'),
+        ('cancelled', 'its task was cancelled, and not by a stop of the service'),
+    ])
     def test_today_a_generation_that_ends_without_an_error_leaves_the_service_up_with_no_runtime(
-            self, stage, ending, caplog):
-        """Pinned by name: 'completed normally' is logged, nothing is restarted and the process
-        stays up - a live pid with no strategy runtime in it."""
+            self, stage, ending, how, caplog):
+        """Pinned by name: nothing is restarted and the process stays up - a live pid with no
+        strategy runtime in it (what it should do instead is owner decision 108).
+
+        BUG-302: the one thing the service said in that state was INFO 'strategy_runtime task
+        completed normally', which reads as healthy and reaches neither the errors log nor the
+        health monitor. It now says ONCE, at ERROR, what the state is - no strategies are run,
+        broker-side stops are all that is left - and what ends it: a restart of the service."""
         generations = Generations(stage, ending)
         seen = {}
 
@@ -461,14 +473,71 @@ class TestStrategyServiceDoesNotRestartWhatDidNotCrash:
             await stage.wait_until(lambda: '1: run' in generations.events)
             await asyncio.sleep(0.1)
             seen.update(built=len(generations.built), delays=list(generations.delays),
-                        still_running=stage.loop.is_running())
+                        still_running=stage.loop.is_running(),
+                        said=[(record.levelno, record.getMessage())
+                              for record in self._said_about_the_runtime(caplog)])
 
         with caplog.at_level(logging.INFO):
             ended = _strategy_service(stage, a_while_later)
+        said = seen.pop('said')
         assert seen == {'built': 1, 'delays': [], 'still_running': True}
-        assert 'strategy_runtime task completed normally' in caplog.text
+        assert len(said) == 1, said                                # one line, while the service is still up
+        level, message = said[0]
+        assert level == logging.ERROR, message
+        assert message.startswith(f'strategy_runtime ended without an error ({how})')
+        for stated in ('no stop of the service was requested', 'runs NO strategies', 'no signals',
+                       'no strategy exits', 'no time exits', 'broker-side stops remain',
+                       'Restart strategy_service'):
+            assert stated in message, stated
+        # The stop that ends the test adds nothing, and the old words are gone.
+        assert len(self._said_about_the_runtime(caplog)) == 1
+        assert 'completed normally' not in caplog.text
         assert 'strategy_runtime crashed' not in caplog.text
         assert ended.code == 0
+
+    def test_the_line_is_not_said_of_a_generation_that_is_running(self, stage, caplog):
+        """The control: a runtime that is up says nothing at ERROR, and the stop that ends it
+        does not either."""
+        generations = Generations(stage, 'park')
+
+        async def a_while_later():
+            await stage.wait_until(lambda: '1: run' in generations.events)
+            await asyncio.sleep(0.1)
+
+        with caplog.at_level(logging.INFO):
+            ended = _strategy_service(stage, a_while_later)
+        assert ended.code == 0 and generations.of(1)[-1] == 'cancelled'
+        assert self._said_about_the_runtime(caplog) == []
+        assert [record for record in caplog.records if record.levelno >= logging.ERROR] == []
+
+    def test_a_generation_that_dies_while_the_service_is_stopping_is_not_reported_as_one_that_ended(
+            self, stage, caplog):
+        """After a requested stop the service writes no line about its runtime at all, whatever
+        the generation ended with - here an exception raised under the stop's cancellation."""
+        generations = Generations(stage, 'crash on stop')
+
+        async def interrupt():
+            await stage.wait_until(lambda: '1: run' in generations.events)
+
+        with caplog.at_level(logging.INFO):
+            ended = _strategy_service(stage, interrupt)
+        assert ended.code == 0 and generations.of(1)[-1] == 'cancelled'
+        assert self._said_about_the_runtime(caplog) == []
+
+    def test_a_crash_is_still_reported_as_a_crash_and_restarted(self, stage, caplog):
+        """Only an ending that is NOT counted as a crash gets the new line: a crash keeps its
+        own words, its count and its restart."""
+        generations = Generations(stage, 'crash', 'park')
+
+        async def until_the_second_runs():
+            await stage.wait_until(lambda: '2: run' in generations.events)
+
+        with caplog.at_level(logging.INFO):
+            ended = _strategy_service(stage, until_the_second_runs)
+        assert ended.code == 0 and generations.delays == [5] and len(generations.built) == 2
+        assert [record.getMessage() for record in self._said_about_the_runtime(caplog)] == [
+            'strategy_runtime crashed (attempt 1/5): generation 1 crashed',
+            'restarting strategy_runtime in 5s']
 
 
 class TestAStopThatComesBetweenAnAnswerAndItsRestart:

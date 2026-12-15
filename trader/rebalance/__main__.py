@@ -9,7 +9,12 @@ write nothing at all.
 Live ``plan`` and ``propose`` first check that the ``sleeve_fills`` journal is
 not behind the broker (``check_journal_current``): holdings are read from it,
 so an un-journaled execution is bought again. ``status`` reports the same
-condition as a warning instead of refusing.
+condition as a warning instead of refusing. ``propose`` runs that check a
+second time after the open-batch check has passed and before it creates
+anything: a proposal of the sleeve approved elsewhere while ``propose`` was
+sizing the plan is seen by that second look (``ORDERS_WORKING``, or
+``UNRECONCILED_EXECUTIONS`` once its order has filled) instead of being
+proposed again. ``plan`` creates nothing and looks once.
 
 ``plan`` / ``propose --sleeve NAME`` take the newest ``<as_of>.json`` in NAME's
 directory and refuse it (``WRONG_SLEEVE``, exit 1, before any gateway is built)
@@ -202,6 +207,15 @@ def _run(args, *, gateway_factory: Optional[GatewayFactory], limits: Optional[Po
                     print(render_plan(plan, targets), file=out)
                 return 0
             check_no_open_batch(targets, gateway)
+            # The second look. A proposal approved in another terminal since the journal check above
+            # was PENDING there (no order to ask the broker about) and is EXECUTED here (no longer an
+            # open batch): neither check sees it, and the batch created next repeats its order. A
+            # proposal only moves forward, so one that was still open is refused by the line above,
+            # and one that had been submitted by then is seen by this look - as an order the broker
+            # has not reported finished, or as executions the journal does not hold. It comes AFTER
+            # the open-batch check (before it, the same gap opens one step later) and the first look
+            # stays where it is: the order in which refusals are printed is unchanged.
+            check_journal_current(targets.sleeve, gateway)
             result = propose_plan(targets, plan, gateway, gateway)
             if args.json:
                 payload = plan_to_dict(plan, targets)

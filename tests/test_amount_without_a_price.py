@@ -162,9 +162,13 @@ def test_an_amount_at_a_limit_whose_snapshot_fails_is_refused_there_and_no_log_s
             assert f'Cannot size {contract.symbol} from an amount: no market data (' in str(refused.error)
             assert why in str(refused.error), refused.error
             assert _said_placing(caplog) == [], 'a log line says an order is being placed, and none is'
-            # one request, and nothing waited after it: where the refusal is made costs no time
+            # one request, and nothing waited after it: where the refusal is made costs no time.
+            # The request is made before the order takes the account order lock (the owner's
+            # decision 16a, D41): the order is answered when it is over, and the lock - which
+            # this request held for all of its 15 s until then - is held for none of it.
             assert trader.quotes.asked == [(contract.conId, 0.0)]
-            assert loop.time() == trader.lock.held_for('order') == (Quotes.SILENT_S if kind == 'silent' else 0.0)
+            assert loop.time() == (Quotes.SILENT_S if kind == 'silent' else 0.0)
+            assert trader.lock.held_for('order') == 0.0
         finally:
             close_trader(trader)
 
@@ -175,8 +179,13 @@ def test_an_amount_at_a_limit_whose_snapshot_fails_is_refused_there_and_no_log_s
 @pytest.mark.parametrize('amount', [None, 500.0], ids=['a quantity', 'a quantity and an amount'])
 def test_an_exit_that_states_its_quantity_needs_no_quote_whatever_else_it_states(tmp_path, caplog, limit, amount):
     """The rule turns on the order having no quantity, not on its carrying an
-    amount: a quantity-stated exit goes out with market data dark - and the
-    WARNING that it is placed without a snapshot is true of it."""
+    amount: a quantity-stated exit goes out with market data dark.
+
+    Revised with the owner's decision 16a (D41): no quote is asked for an
+    order that states its quantity and only reduces, so there is no failed
+    snapshot to speak of and the WARNING that it is "placed without one" is
+    not said. (Until then one request was made, under the lock, and that line
+    was logged once.)"""
     async def main(loop):
         trader = book_trader(BOOK, quotes=_quotes(_kind('refused_at_once', LONG)), journal_dir=tmp_path)
         try:
@@ -184,7 +193,7 @@ def test_an_exit_that_states_its_quantity_needs_no_quote_whatever_else_it_states
                 placed = await named('exit', _by_amount(trader, LONG, 'SELL', amount, limit, quantity=60))
             assert placed.is_success(), placed.error
             assert trader.sent == [('SELL', 60.0, LONG.conId, 0.0)]
-            assert len(_said_placing(caplog)) == 1 and 'AUDIT' in _said_placing(caplog)[0]
+            assert _said_placing(caplog) == [] and trader.quotes.asked == []
         finally:
             close_trader(trader)
 

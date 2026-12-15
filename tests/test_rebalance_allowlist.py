@@ -570,10 +570,13 @@ ATTRIBUTES = {
                    'fetchall', 'is_file', 'isfinite', 'prices_as_of'},
     # plan.py reads the journal's ROWS (`sleeve_fills`) and the split history (`splits_for`) since
     # decision 44 - it no longer asks for the sums (`sleeve_holdings`). `datetime` / `timezone`: now, in UTC.
+    # `order_ids` (BUG-390): read off a ProposalRecord in sleeve_state, to NAME the EXECUTED proposals that
+    # carry none in a warning. A field of the port's own frozen record, as in fills.py; nothing is called on it.
     'plan.py': {'action', 'as_of', 'capital_usd', 'code', 'datetime', 'delta', 'floor', 'get_calendar',
                 'held_before', 'holdings', 'ib_positions', 'id', 'isfinite', 'limit_flag', 'max_position_size_pct',
-                'max_position_usd', 'message', 'net_liquidation', 'notional', 'open_proposals', 'orders',
-                'price', 'price_many', 'proposals_in_group', 'quantity', 'refusal_reason', 'sessions_in_range',
+                'max_position_usd', 'message', 'net_liquidation', 'notional', 'open_proposals', 'order_ids',
+                'orders', 'price', 'price_many', 'proposals_in_group', 'quantity', 'refusal_reason',
+                'sessions_in_range',
                 'shares_after', 'sleeve', 'sleeve_fills', 'splits_for', 'status', 'stock_positions', 'symbol',
                 'ticker', 'timedelta', 'timezone', 'unevaluable_reason', 'warning', 'warnings', 'weights'},
     'ports.py': {'datetime', 'status'},

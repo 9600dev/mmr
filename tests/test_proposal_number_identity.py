@@ -22,8 +22,13 @@ recorded number the executor reads the row, and one that was not created for
 its intent is neither approved nor rejected - the close proposes afresh
 (the test of the close path through both real services, below, was a strict
 xfail until then; tests/test_executor_recorded_proposal_identity.py has the
-rest). The stuck OPEN is not: strict xfails for each stored status that is
-mishandled today, waiting for the owner's decision 13a.
+rest). The stuck OPEN was not, until the owner's decision 13a (decision 18 of
+2026-12-13: "an open stays unresolved while its proposal was claimed
+elsewhere") was built: a row that carries the recorded number and was not
+created for the intent is never rejected, its order ids are never adopted and
+its status is never evidence - the trader's journal decides, and without its
+proof the OPEN stays unresolved. The tests of that were strict xfails for each
+stored status that was mishandled.
 
 PASSING TODAY: the one place where identity IS used - the lookup of a stuck
 open's proposals by intent id - rejects only that intent's own proposal. With
@@ -49,11 +54,6 @@ from trader.objects import Action
 from trader.trading.proposal import ExecutionSpec, TradeProposal
 
 INVENTORY, JOURNAL = 'mmr.duckdb', 'mmr.duckdb.execution.sqlite3'
-BUG_82 = ('decision needed: 13a (BUG-82, the part that is not fixed) - a stuck OPEN rejects, or reads as evidence '
-          'about its own order, the proposal that carries the NUMBER its intent recorded, without checking it was '
-          'created for that intent. Leaving that proposal alone keeps the OPEN unresolved where today it is '
-          'resolved (wrongly), and an unresolved OPEN makes an exit of that instrument wait: the owner\'s question '
-          'about an entry with no broker evidence. The retried CLOSE of the same defect is fixed')
 
 
 class _ProcessDies(BaseException):
@@ -137,7 +137,6 @@ def _stuck_open_on_an_older_proposal_store(tmp_path, monkeypatch, clock, status)
     return store, number, before, intent
 
 
-@pytest.mark.xfail(strict=True, reason=BUG_82)
 @pytest.mark.parametrize('status', ['PENDING', 'REJECTED', 'EXPIRED', 'EXECUTED'])
 def test_a_stuck_open_leaves_alone_another_proposal_that_now_carries_its_number(
         tmp_path, monkeypatch, clock, status):

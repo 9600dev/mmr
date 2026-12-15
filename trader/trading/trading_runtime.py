@@ -29,9 +29,10 @@ from trader.data.universe import Universe, UniverseAccessor
 from trader.trading.approved_order import ExitReason, mint_approved_order
 from trader.trading.base_amount import NO_RATE, local_amount
 from trader.trading.config_findings import (
-    NOT_A_QUOTE_AGE, QUOTE_AGE, TIER_REFUSAL, Finding, held_findings, refusal_text, usable_threshold,
+    MARKET_DATA_TYPE, NOT_A_MARKET_DATA_TYPE, NOT_A_QUOTE_AGE, QUOTE_AGE, TIER_REFUSAL, Finding, held_findings, refusal_text, usable_threshold,
 )
 from trader.trading.exit_class import reduces_exposure
+from trader.trading.gate_decision import is_forex
 from trader.trading.gate_valuation import (
     aggregate_exposure, direct_opening_valuation, exposure_readable, opening_needs_live_price,
     opening_part_exposure, opening_position, opening_valuation, tier_live_price, tier_valuation,
@@ -40,11 +41,15 @@ from trader.trading import gateway_marker, gateway_recovery, ib_farms
 from trader.trading import reservation_release
 from trader.trading import quote_usability
 from trader.trading.ib_farms import FarmStatus
+from trader.trading.order_identity import order_identity, placed_by
+from trader.trading.reduction_capacity import WorkingOrder, exits_exceeding_position
 from trader.trading.order_reference import order_owner, split_order_reference
 from trader.trading.order_split import SplitPlan, split_order
 from trader.trading.order_structure import rejection_for_order
 from trader.trading import resize_plan as resize_rule
-from trader.trading.risk_gate import RiskGate, RiskGateResult, RiskInputs, RiskLimits
+from trader.trading.risk_gate import (
+    GATE_STATUS_KEYS, RiskGate, RiskGateResult, RiskInputs, RiskLimits, gate_status, note_opening_without_filter,
+)
 from trader.trading.submission_outcome import claim_never_sent
 from trader.listeners.ibreactive import IBAIORx, IBAIORxError, single_flight
 from trader.messaging.clientserver import MessageBusServer, MultithreadedTopicPubSub, RPCClient, RPCServer
@@ -54,6 +59,10 @@ from trader.trading.executioner import (
     OrderNotSentRefusal, TradeExecutioner, WorkingOrdersUnreadableError, _working_reduction_quantity,
     position_for_the_log,
 )
+from trader.trading.executioner import EXCHANGE_RATES_UNREADABLE, exchange_rates_unreadable
+from trader.trading.executioner import order_left_working_line
+from trader.trading.executioner import POSITION_UNREAD, OpeningPositionUnreadError
+from trader.trading.executioner import take_cuts
 from trader.trading.portfolio import Portfolio
 from trader.trading.strategy import Strategy, StrategyConfig, StrategyState
 from typing import Any, Callable, cast, Dict, List, NamedTuple, Optional, Tuple, Union
@@ -63,6 +72,7 @@ import copy
 from contextlib import asynccontextmanager
 import backoff
 import datetime as dt
+import deal
 import hmac
 import hashlib
 import inspect
@@ -106,6 +116,85 @@ def _is_secret_argument(name: str) -> bool:
 
 _CURRENT_INTENT: ContextVar[Optional[str]] = ContextVar('mmr_order_intent', default=None)
 _CURRENT_JOURNAL: ContextVar[Any] = ContextVar('mmr_order_journal', default=None)
+
+# How old a quote that was read for an order BEFORE it took the account order
+# lock may be when the order, at its turn, values an opening part from it
+# (the owner's decision 16a of 2026-12-13: "an opening's quote read before the
+# lock"). The clock is the time since that read was made, on time.monotonic().
+# It is this rule's own bound and nobody else's: how old the market-data
+# stream's last tick may be is another rule with another clock.
+PRELOCK_QUOTE_MAX_AGE_S = 60.0
+
+
+class NoQuoteHandedOn(Exception):
+    """The quote read for an order before it took the account order lock is
+    no quote: the read failed, or it is older than ``PRELOCK_QUOTE_MAX_AGE_S``.
+    It is never read again under the lock."""
+
+
+@dataclass(frozen=True)
+class _QuoteHandedOn:
+    """What the read made for one order before the account order lock gave.
+
+    ``tick`` is None when the read failed, and ``error`` is then why. A
+    failure is REMEMBERED, not raised where it happened: whether the order
+    needed the quote at all is only known under the lock.
+    """
+    conid: int
+    tick: Any
+    error: Optional[BaseException]
+    read_at: float                 # time.monotonic() when the read returned
+
+    def age(self) -> float:
+        return time.monotonic() - self.read_at
+
+    def too_old(self) -> bool:
+        return self.age() > PRELOCK_QUOTE_MAX_AGE_S
+
+
+# The quote of the order this task is placing, read before the lock. Beside
+# _CURRENT_INTENT, and like it NOT an argument of the call a durable intent is
+# fingerprinted over: no fingerprint knows it exists.
+_QUOTE_HANDED_ON: ContextVar[Optional[_QuoteHandedOn]] = ContextVar('mmr_order_quote', default=None)
+
+
+def _conid_or_none(contract: Any) -> Optional[int]:
+    """The contract's conId as a whole number, or None when it cannot be read as one."""
+    try:
+        return int(getattr(contract, 'conId', 0) or 0)
+    except (TypeError, ValueError, OverflowError):
+        return None
+
+
+def _handed_on_for(contract: Any) -> Optional[_QuoteHandedOn]:
+    """What was read before the lock FOR THIS INSTRUMENT, or None when nothing
+    was: a quote of another conId is not this order's quote."""
+    handed = _QUOTE_HANDED_ON.get()
+    if handed is None or handed.conid != _conid_or_none(contract):
+        return None
+    return handed
+
+
+# True while the split resolver is asked for the LOOK an order is given before
+# it takes the account order lock (``_split_at_the_look``). The look is not
+# the placement's question: the placement asks the resolver again under the
+# lock, and THAT question is the one whose failed self-check is said and
+# counted (one failed check is one line and one count per placement). A split
+# contract that fails at the look is therefore not said there.
+_LOOK_BEFORE_THE_LOCK: ContextVar[bool] = ContextVar('mmr_order_look', default=False)
+
+
+def _split_at_the_look(trader: Any, contract: Any, action: str, quantity: Any) -> SplitPlan:
+    """``trader.split_for_order(contract, action, quantity)``, asked for the
+    look before the order lock: the same resolver, the same answer and the
+    same exceptions - only a failed contract of the split is not REPORTED
+    from here (see ``_LOOK_BEFORE_THE_LOCK``). What the caller does with a
+    look that could not be taken is the caller's, as before."""
+    look = _LOOK_BEFORE_THE_LOCK.set(True)
+    try:
+        return trader.split_for_order(contract, action, quantity)
+    finally:
+        _LOOK_BEFORE_THE_LOCK.reset(look)
 
 # notes
 # https://groups.io/g/insync/topic/using_reqallopenorders/27261173?p=,,,20,0,0,0::recentpostdate%2Fsticky,,,20,2,0,27261173
@@ -309,6 +398,84 @@ def _dead_leg_report(tracker: Any, trades: list) -> str:
         return ''
 
 
+def _policy_files_in_force(trader: Any) -> Optional[dict]:
+    """For ``Trader.status()``: the full path of every policy file this
+    service has in force, and whether they are in one directory -
+    ``{'trader_config', 'trading_filter', 'position_sizing', 'one_directory'}``
+    (trader.container.policy_files). None when they cannot be listed.
+
+    The trader configuration is the file the limits are loaded from
+    (connect(): TRADER_CONFIG when exported, else what the Container handed
+    on, else the default file); the trading filter is the file the attached
+    filter object reads, when it says. Found once per Trader: none of it
+    changes while the process runs."""
+    known = getattr(trader, '_policy_files', None)
+    if isinstance(known, dict):
+        return dict(known)
+    try:
+        from trader.container import default_config_path, policy_directories, policy_files
+        files: dict = policy_files(
+            os.getenv('TRADER_CONFIG') or getattr(trader, 'trader_config', '') or default_config_path())
+        attached = getattr(getattr(getattr(trader, 'risk_gate', None), 'trading_filter', None), '_path', None)
+        if isinstance(attached, (str, os.PathLike)):
+            files['trading_filter'] = os.path.abspath(os.fspath(attached))
+        files['one_directory'] = len(policy_directories(files)) <= 1
+    except Exception as ex:     # noqa: BLE001 - status() is polled by every client; this is information
+        logging.debug('status: the policy files in force could not be listed: %s', ex)
+        return None
+    if getattr(trader, 'risk_gate', None) is not None:      # connected: the filter object is the one in force
+        trader._policy_files = files
+    return dict(files)
+
+
+def failed_self_check(failure: Any) -> Optional[BaseException]:
+    """The failed self-check behind ``failure``: the ``deal.ContractError`` it
+    is, or was raised from, or carries as the ``inner`` of a TraderException -
+    None when there is none (and for anything that is not an exception).
+
+    A self-check is a runtime contract on one of the small decisions an order
+    passes through (order_split, reduction_capacity, order_structure ...). One
+    that fails refuses the placement, an exit included; whether an exit should
+    go out all the same is the owner's (decision 94). This only FINDS the
+    failure so that it can be said; it decides nothing."""
+    pending, looked_at = [failure], 0
+    while pending and looked_at < 64:
+        link = pending.pop(0)
+        looked_at += 1
+        if not isinstance(link, BaseException):
+            continue
+        if isinstance(link, deal.ContractError):
+            return link
+        pending.extend((link.__cause__, link.__context__, getattr(link, 'inner', None)))
+    return None
+
+
+def _self_check_named(violation: BaseException) -> Tuple[str, str, str]:
+    """``(check, rule, kind)`` of a failed contract: the contracted function
+    by its full name, the sentence of the clause that failed, and which side
+    of the function it is about."""
+    origin = getattr(violation, 'origin', None)
+    name = getattr(origin, '__qualname__', None) or getattr(origin, '__name__', None)
+    check = f'{getattr(origin, "__module__", None) or "?"}.{name}' if name else 'a contract that names no function'
+    rule = str(getattr(violation, 'message', None) or '').strip() or 'a clause with no sentence of its own'
+    kind = ('what the function was given' if isinstance(violation, deal.PreContractError) else
+            "the function's own result" if isinstance(violation, deal.PostContractError) else
+            type(violation).__name__)
+    return check, rule, kind
+
+
+def _failed_self_checks_stated(trader: Any) -> Optional[dict]:
+    """For ``Trader.status()``: the self-checks that failed while an order was
+    being placed since this start - ``{'count', 'checks': [{'check', 'rule',
+    'kind', 'count', 'last_at', 'last_where', 'last_intent'}]}``, the most
+    recent first. None when none has."""
+    recorded = getattr(trader, '_failed_self_checks', None)
+    if not recorded:
+        return None
+    checks = sorted((dict(entry) for entry in recorded.values()), key=lambda entry: entry['last_at'], reverse=True)
+    return {'count': sum(entry['count'] for entry in checks), 'checks': checks}
+
+
 class Trader():
     def __init__(self,
                  ib_server_address: str,
@@ -334,6 +501,7 @@ class Trader():
                  proposal_ttl_hours: float = 24.0,
                  gateway_lost_after_s: float = 600.0,
                  opening_quote_max_age_s: float = quote_usability.DEFAULT_MAX_AGE_S,
+                 ib_market_data_type: int = 3,
                  config_findings: tuple = (),
                  trader_config: str = ''):
         # The trader.yaml this service's Container read, as the Container hands
@@ -411,10 +579,31 @@ class Trader():
             self._opening_quote_setting_error = (
                 f'{quote_usability.SETTING} is not usable ({opening_quote_max_age_s!r})')
             self._config_findings += (Finding(NOT_A_QUOTE_AGE, QUOTE_AGE),)
+        # The market-data type the CONNECTION is set to at every connect and
+        # reconnect (setup_subscriptions; owner decision 33: "connect-time type
+        # a named setting"): 1 live, 2 frozen, 3 live or - where the account
+        # has no live subscription - delayed (the default: what was always
+        # sent), 4 delayed frozen. It governs the requests made after it that
+        # state no type of their own: a live stream requested before any
+        # quote or delayed request has switched the connection to 1.
+        # Anything but one of those four whole numbers does NOT end the start
+        # (a refusal to start takes the service's exits with it): the
+        # connection is set to 3 and the value is one more finding
+        # (decision 15).
+        self.market_data: int = 3
+        self._market_data_type_setting_error: Optional[str] = None
+        if type(ib_market_data_type) is int and ib_market_data_type in (1, 2, 3, 4):
+            self.market_data = ib_market_data_type
+        else:
+            self._market_data_type_setting_error = (
+                f'{MARKET_DATA_TYPE} is not usable ({ib_market_data_type!r}); the connection is set to 3')
+            self._config_findings += (Finding(NOT_A_MARKET_DATA_TYPE, MARKET_DATA_TYPE),)
         if self._config_findings:
             _said = '; '.join(finding.sentence for finding in self._config_findings)
             if self._opening_quote_setting_error is not None:
                 _said += f' [{self._opening_quote_setting_error}]'
+            if self._market_data_type_setting_error is not None:
+                _said += f' [{self._market_data_type_setting_error}]'
             logging.error(
                 'trader.yaml is not understood (%d finding(s)): %s. trader_service starts and serves every '
                 'exit, and it sends NO opening order until it is restarted on a corrected file',
@@ -475,8 +664,6 @@ class Trader():
         self.risk_gate: Optional[RiskGate] = None
         # takes care of execution of orders
         self.executioner: TradeExecutioner
-        # a list of all the universes of stocks we have registered
-        self.market_data = 3
         self.zmq_rpc_server: RPCServer[bus.TraderServiceApi]
         self.zmq_pubsub_server: MultithreadedTopicPubSub
         self.zmq_pubsub_contracts: Dict[int, Observable[IBAIORxError]] = {}
@@ -520,6 +707,9 @@ class Trader():
         # Identities behind the most recent unobserved-capacity evaluation,
         # so a DEFERRED reason can name what is reserving the shares.
         self._unobserved_reservation_detail: List[dict] = []
+        # What that evaluation answered before the claims flagged
+        # ``release_unrecorded`` in the detail were counted in.
+        self._unobserved_beside_unrecorded: float = 0.0
         # intent id -> the broker order ids this PROCESS reserved under it
         # (durably or in memory) and has not released before a send. It is
         # what still answers "an order of this intent is already out" while
@@ -831,38 +1021,127 @@ class Trader():
 
     @log_method
     async def shutdown(self):
-        self._invalidate_account_pnl()
-        self.client.ib.connectedEvent -= self.connected_event
-        self.client.ib.disconnectedEvent -= self.disconnected_event
-        self.client.ib.disconnect()
+        # Every closing step runs, in this order, whatever an earlier one did:
+        # the IB socket first, then the subscriptions and the messaging
+        # endpoints, the request server, the order record, the IB client. A
+        # step that raises is logged at ERROR by name and the FIRST failure is
+        # raised again at the end (trader_service reports it). Until
+        # 2026-12-15 the steps were a plain list: one that raised - or an
+        # object the start had not built yet - skipped everything after it, so
+        # the order record was neither written out nor closed and requests
+        # were still answered until the process exited. An object that does
+        # not exist is skipped (the IB client of a Trader that never
+        # connected; the request server of a start still inside its connect).
+        #
+        # Said before the socket is closed: a reconnect loop that is already
+        # running (disconnected_event) reads this before each attempt, after
+        # each wait and when a connect returns, and ends. Detaching the two
+        # handlers below only keeps THIS disconnect from starting a loop; one
+        # that an outage had started went on, connected again after shutdown
+        # had returned - a new session under the service's client id - and
+        # ran its setup on what the stop had disposed. Never cleared: a Trader
+        # that has been shut down is not connected again.
+        self._shutdown_requested = True
+        failures: List[Exception] = []
+
+        def failed(step: str, ex: Exception) -> None:
+            logging.error('shutdown: closing %s failed (%s: %s); the closing steps after it still run',
+                          step, type(ex).__name__, ex)
+            failures.append(ex)
+
+        def close_now(step: str, close: Callable[[], Any]) -> None:
+            try:
+                close()
+            except Exception as ex:
+                failed(step, ex)
+
+        async def close_off_loop(step: str, close: Callable[[], Any]) -> None:
+            try:
+                await asyncio.to_thread(close)
+            except Exception as ex:
+                failed(step, ex)
+
+        close_now('the account PnL subscription', self._invalidate_account_pnl)
+        client = getattr(self, 'client', None)
+        ib = getattr(client, 'ib', None)
+        if ib is not None:
+            def detach() -> None:
+                ib.connectedEvent -= self.connected_event
+                ib.disconnectedEvent -= self.disconnected_event
+
+            close_now('the IB event handlers', detach)
+            close_now('the IB socket', lambda: ib.disconnect())
         _writer = getattr(self, '_gateway_marker', None)
         if _writer is not None:
-            self._publish_gateway_state()        # 'down': the socket is closed
-            await asyncio.to_thread(_writer.drain, 2.0)
+            close_now('the gateway statement', self._publish_gateway_state)     # 'down': the socket is closed
+            await close_off_loop('the gateway statement', lambda: _writer.drain(2.0))
 
-        for contract, sink in self.contract_subscriptions.items():
-            sink.dispose()
+        for contract, sink in list(self.contract_subscriptions.items()):
+            close_now('a ticker sink', lambda sink=sink: sink.dispose())
 
-        self.zmq_pubsub_contract_subscription.dispose()
+        close_now('the ticker publication', lambda: self.zmq_pubsub_contract_subscription.dispose())
 
         # for security_definition, security_datastream in self.market_data_subscriptions.items():
         #   security_datastream.dispose()
 
-        for disposable in self.disposables:
-            disposable.dispose()
+        for disposable in list(self.disposables):
+            close_now('a subscription', lambda disposable=disposable: disposable.dispose())
 
-        self.book.dispose()
-        for name, method in (('zmq_pubsub_server', 'stop'), ('zmq_messagebus', 'stop'),
-                             ('zmq_strategy_client', 'close')):
+        close_now('the order book', lambda: self.book.dispose())
+        for step, name, method in (('the publisher', 'zmq_pubsub_server', 'stop'),
+                                   ('the message bus', 'zmq_messagebus', 'stop'),
+                                   ('the strategy client', 'zmq_strategy_client', 'close')):
             resource = getattr(self, name, None)
             close = getattr(resource, method, None)
             if callable(close):
-                await asyncio.to_thread(close)
+                await close_off_loop(step, close)
         # ROUTER socket/task ownership belongs to this asyncio thread.
-        self.zmq_rpc_server.close()
+        rpc_server = getattr(self, 'zmq_rpc_server', None)
+        if rpc_server is not None:
+            close_now('the RPC server', lambda: rpc_server.close())
         if getattr(self, 'order_tracker', None) is not None:
-            await asyncio.to_thread(self.order_tracker.close)
-        await self.client.shutdown()
+            try:
+                # With close()'s own default budget, spelled as it always was
+                # (tests/test_service_entrypoints.py pins the call).
+                await asyncio.to_thread(self.order_tracker.close)
+                await asyncio.to_thread(self._say_what_the_order_record_left, self.order_tracker)
+            except Exception as ex:
+                failed('the order record', ex)
+        if client is not None:
+            try:
+                await client.shutdown()
+            except Exception as ex:
+                failed('the IB client', ex)
+        if failures:
+            raise failures[0]
+
+    @staticmethod
+    def _say_what_the_order_record_left(tracker: Any) -> None:
+        """One line when the order record was closed with something unwritten.
+
+        The tracker's close() waits (5 s) for the broker events it has been
+        handed to reach the journal and for their audit copies to reach the
+        event store, and ignores the answer: a flush that gave up said
+        nothing. What is left is read here, after the close, when both
+        writer threads have been told to stop. Report only - it never fails
+        the stop, and a tracker that cannot be asked is passed over."""
+        try:
+            health = getattr(tracker, 'health', None)
+            unwritten = int(health.get('pending', 0) or 0) if isinstance(health, dict) else 0
+            if unwritten > 0:
+                logging.error(
+                    'shutdown: the order record was closed with %d broker order event(s) not yet in the '
+                    'journal: they are lost with this process, and the next start reads those orders as '
+                    'the journal last had them', unwritten)
+                return
+            pending_outbox = getattr(tracker, '_pending_outbox', None)
+            if callable(pending_outbox) and pending_outbox():
+                logging.warning(
+                    'shutdown: the order record was closed with audit copies not yet delivered to the event '
+                    'store; every order event is in the journal, and the next start delivers the copies')
+        except Exception as ex:
+            logging.warning('shutdown: what the order record left unwritten could not be read (%s: %s)',
+                            type(ex).__name__, ex)
 
     @log_method
     def reconnect(self):
@@ -1080,10 +1359,32 @@ class Trader():
         # make sure we're getting either live, or delayed data
         self.client.ib.reqMarketDataType(self.market_data)
 
-        orders = await single_flight(
-            self.client.ib, 'openOrders', self.client.ib.reqAllOpenOrdersAsync, 30.0)
-        for o in orders:
-            self.book.on_next(o)
+        # Through the Trader's one all-clients read, so that what this answer
+        # lists is what "an order another client placed is still working"
+        # means on this connection (owner decision 12; ended_elsewhere).
+        ib = self.client.ib
+        orders = await self.reread_all_open_orders(30.0)
+        # The book takes the answer in. When the answer is a COMPLETE read of
+        # this connection, an order the previous session left `Disconnected`
+        # that it does not list stops counting as open (owner decision 11:
+        # "old-session Disconnected orders stop counting once the new
+        # session's read completes"). Complete is what it is for the
+        # all-clients view (_record_all_clients_answer): the socket the answer
+        # arrived on is still this connection's and connected, and the answer
+        # is certainly this request's. Anything else releases nothing - the
+        # orders are fed as they always were (a read that raised never gets
+        # here).
+        if ib is self.client.ib and ib.isConnected() is True and self._no_request_given_up(ib):
+            released = self.book.resync(orders)
+            if released:
+                logging.info(
+                    '%d order(s) the previous session left Disconnected are not among the broker\'s open '
+                    'orders and are no longer counted as open: %s', len(released),
+                    ', '.join(f'permId {key[1]}' if key[0] == 'permId' else f'{key[1]} (client {key[0]})'
+                              for key in released))
+        else:
+            for o in orders:
+                self.book.on_next(o)
 
         # ensure that pnl is getting pumped out of zmq
         if self.scheduler is None:
@@ -1226,6 +1527,33 @@ class Trader():
             if getattr(self, '_ib_farms_ib', None) is not ib:
                 self._farms().reset()
         self._publish_gateway_state()       # a 1100 belongs to the IB object that delivered it
+        # ib_async numbers every request and every order from ONE counter, and
+        # it looks an error up by that number alone: a notice addressed to a
+        # stream (IB's per-stream 10197, a refused market-data request) is
+        # applied to the order that shares its number - Cancelled in this
+        # process, its cancel event fired, while it is still working at IB.
+        # The floor above the journal's order numbers used to be taken only
+        # when the next ORDER was numbered, so until then the streams below
+        # (the account's PnL, each position's, the tickers) took their numbers
+        # from the gateway's own counter, which a recreated gateway restarts
+        # and which knows nothing of a number reserved just before a reconnect
+        # (measured: order 11 reserved, the reconnect, the first ticker stream
+        # numbered 11, the order sent as 11, and one 10197 for that stream
+        # left the order Cancelled). So it is taken here, before the first of
+        # them; the call where an order is numbered stays, as the second line,
+        # and this one does not stand in for it: the first order numbered on
+        # the connection reads the journal for itself, as it always did.
+        # Inside its own guard, and bounded: a journal that cannot be read, or
+        # not at once, leaves the gateway's counter in force for this set-up.
+        # Not awaited: everything from here to the duplicate check below runs
+        # in one piece, as it did, so which call owns a set-up and when the
+        # first set-up of a start begins are what they were.
+        try:
+            self._floor_order_ids_at_setup()
+        except Exception as ex:
+            logging.warning('order ids were not floored at connection set-up (%s); the set-up goes on with the '
+                            "gateway's counter, and the journal is read again when the next order is numbered",
+                            ('%s: %s' % (type(ex).__name__, ex)).rstrip(': '))
         # Replacement IB objects can arrive while a prior setup is unwinding.
         # Bind the account feed before coalescing or awaiting other setup work.
         self._ensure_account_pnl_subscription()
@@ -1237,6 +1565,10 @@ class Trader():
             logging.debug('connected_event already running — skipping duplicate invocation')
             return
         self._in_connected_event = True
+        # Whose work this setup is - for the reconnect loop, when ITS call is
+        # the duplicate that was skipped above (_reconnect_shortfall): it waits
+        # for this invocation and reads how it ended. Dropped with the marker.
+        self._setup_task = asyncio.current_task()
         try:
             # Capture the main event loop now that we're running inside it. Used
             # to schedule async work from IB callback threads without spinning up
@@ -1271,6 +1603,21 @@ class Trader():
                 # hand awaits this itself and is told, as it always was.)
                 if getattr(self, '_reconnecting', False) or not getattr(self, '_setup_retry_owned', False):
                     raise
+                if getattr(self, '_shutdown_requested', False):
+                    # The service's own stop closed the socket under the read
+                    # (shutdown() says so before it closes it). "Retry, never
+                    # exit" is about a service that is meant to keep running:
+                    # one that was told to stop reconnects nothing - a forced
+                    # reconnect would in fact start nothing, shutdown() having
+                    # taken the disconnect handler off, so the ERROR below
+                    # would only say that one is under way. Said once, by
+                    # name, and ended here: nothing is left for asyncio to
+                    # report when the process exits.
+                    logging.warning(
+                        'start-up read interrupted by shutdown: %s. The setup is not run again: '
+                        'trader_service is shutting down.',
+                        ('%s: %s' % (type(ex).__name__, ex)).rstrip(': '))
+                    return
                 # Anywhere else - the first connect, where this coroutine is a
                 # task of ib_async's connectedEvent that nobody awaits - nothing
                 # would run it again: the service stayed up half-wired, with no
@@ -1305,6 +1652,7 @@ class Trader():
                     pass
         finally:
             self._in_connected_event = False
+            self._setup_task = None
 
     def _republish_ticker_subscriptions(self):
         """Replay remembered publish_contract() calls after a reconnect."""
@@ -1348,6 +1696,10 @@ class Trader():
         try:
             attempt = 0
             while True:
+                # Before each attempt (also the first: an event that was
+                # queued when the stop began) - see shutdown().
+                if self._reconnect_ended_by_shutdown('before attempt %d' % (attempt + 1)):
+                    return
                 attempt += 1
                 delay = min(2 ** min(attempt, 7), 120)  # exponential backoff, cap at 2 minutes
 
@@ -1371,8 +1723,20 @@ class Trader():
                     )
                     attempt = 1
 
+                # After each wait: the stop may have begun during it.
+                if self._reconnect_ended_by_shutdown('after the wait before attempt %d' % attempt):
+                    return
+
                 try:
                     await self.client.connect_async()
+                    if self._reconnect_ended_by_shutdown('while attempt %d was connecting' % attempt):
+                        # shutdown()'s disconnect found a socket that was not
+                        # connected yet and closed nothing (ib_async ignores a
+                        # disconnect during a connect). The session this
+                        # attempt has just opened is closed here; no handler
+                        # is attached and no setup runs.
+                        self.client.ib.disconnect()
+                        return
                     # Re-attach event handlers to the fresh IB instance
                     if self.connected_event not in self.client.ib.connectedEvent:
                         self.client.ib.connectedEvent += self.connected_event
@@ -1380,12 +1744,73 @@ class Trader():
                         self.client.ib.disconnectedEvent += self.disconnected_event
                     logging.info('reconnected to IB Gateway on attempt %d', attempt)
                     await self.connected_event()
-                    return
+                    # The loop ends connected and set up, or keeps trying. A
+                    # disconnect that arrives while this marker is set is
+                    # ignored (above), the silent-link reconnect does nothing
+                    # on a closed socket and the gateway's watchdog does not
+                    # act on 'down': returning here without looking left
+                    # nothing that would ever connect again.
+                    shortfall = await self._reconnect_shortfall()
+                    if not shortfall:
+                        return
+                    if self._reconnect_ended_by_shutdown('after the setup of attempt %d' % attempt):
+                        return
+                    logging.error('reconnection attempt %d did not end connected and set up (%s): trying again',
+                                  attempt, shortfall)
                 except Exception as ex:
                     logging.error('reconnection attempt %d failed: %s: %s',
                                   attempt, type(ex).__name__, ex)
         finally:
             self._reconnecting = False
+
+    async def _reconnect_shortfall(self) -> str:
+        """What a reconnect attempt still lacks when its call of
+        connected_event has returned; '' when the trader is connected and
+        set up on the connection it holds.
+
+        Until 2026-12-15 the loop returned as soon as that call returned.
+        That was enough only by two accidents of ordering. (1) The last thing
+        setup waits on is an IB request, which ib_async fails when the socket
+        drops - so a drop during setup always raised. One wait after it that
+        is not an IB request, and a drop inside it, ended the loop
+        disconnected. (2) The loop's own call always starts before the copy
+        that IB's connectedEvent fires (a task that is only scheduled), so the
+        call the loop waits on is the one that does the work. Were that order
+        reversed, the loop's call would be the duplicate, return at once, and
+        the loop would end while the setup was still running in a task
+        nothing awaits.
+
+        So: a setup another invocation is running is waited for - never torn
+        down - and how it ended is read here: its failure is this attempt's,
+        raised to the loop as the loop's own call would have raised it (and
+        so not left for asyncio to report). Then the socket must be connected
+        and the setup complete on it (_ib_setup_pending). A marker that is
+        set with no invocation behind it - a Trader wired by hand that set it
+        to keep the setup out; connected_event sets both together - leaves
+        nothing to wait for and no setup to judge: the socket alone is read,
+        and the loop ends as it always did."""
+        if getattr(self, '_in_connected_event', False):
+            running = getattr(self, '_setup_task', None)
+            if running is not None and running is not asyncio.current_task():
+                await asyncio.wait([running])
+                failure = None if running.cancelled() else running.exception()
+                if failure is not None:
+                    raise failure
+        if self.client.ib.isConnected() is not True:
+            return 'the socket closed while the setup was running'
+        if not getattr(self, '_in_connected_event', False) and self._ib_setup_pending():
+            return 'no setup completed on this connection'
+        return ''
+
+    def _reconnect_ended_by_shutdown(self, where: str) -> bool:
+        """True, and said once, when shutdown() has begun: the reconnect loop
+        makes no further attempt. Read with getattr - fixtures build Traders
+        with object.__new__, and a Trader that was never shut down has no
+        such attribute."""
+        if not getattr(self, '_shutdown_requested', False):
+            return False
+        logging.info('IB Gateway reconnection ended (%s): trader_service is shutting down', where)
+        return True
 
     @log_method
     async def enable_strategy(self, name: str) -> SuccessFail[StrategyState]:
@@ -1415,8 +1840,14 @@ class Trader():
             return SuccessFail.fail(error=str(ex) or type(ex).__name__, exception=ex)
 
     @log_method
-    async def reload_strategies(self) -> SuccessFail[List[StrategyConfig]]:
+    async def reload_strategies(self, recheck_arming: bool = False) -> SuccessFail[List[StrategyConfig]]:
+        """Forward a reload to strategy_service. ``recheck_arming`` (owner
+        decision 49) is forwarded only when it is True, so every other reload
+        reaches strategy_service as the call it always was."""
         try:
+            if recheck_arming is True:
+                return await asyncio.to_thread(
+                    self.zmq_strategy_client.rpc(timeout=120).reload_strategies, recheck_arming=True)
             return await asyncio.to_thread(self.zmq_strategy_client.rpc(timeout=120).reload_strategies)
         except Exception as ex:
             logging.error('reload_strategies: {}'.format(ex))
@@ -1488,11 +1919,17 @@ class Trader():
                 exception=ex)
 
     @log_method
-    async def resolve_execution_intent(self, intent_id: str, reason: str) -> SuccessFail[dict]:
-        """Forward an operator's intent resolution to strategy_service (like adopt)."""
+    async def resolve_execution_intent(self, intent_id: str, reason: str,
+                                       stop_filled: Optional[float] = None) -> SuccessFail[dict]:
+        """Forward an operator's intent resolution to strategy_service (like adopt).
+
+        ``stop_filled`` is sent only when it was stated, so a strategy_service
+        that does not know the argument is asked exactly as before."""
         try:
+            stated = () if stop_filled is None else (stop_filled,)
             return await asyncio.to_thread(
-                self.zmq_strategy_client.rpc(timeout=60).resolve_execution_intent, str(intent_id), str(reason))
+                self.zmq_strategy_client.rpc(timeout=60).resolve_execution_intent, str(intent_id), str(reason),
+                *stated)
         except Exception as ex:
             logging.error('resolve_execution_intent: {}'.format(ex))
             return SuccessFail.fail(error=str(ex) or type(ex).__name__, exception=ex)
@@ -1909,9 +2346,22 @@ class Trader():
             try:
                 # Inside the try: whatever happens here, the owner is reset.
                 self._discard_unread_displaced()
+                self._discard_unread_cuts()
                 yield
             finally:
                 self._order_lock_owner = None
+
+    def _discard_unread_cuts(self) -> None:
+        """Drop the record of a cut-down exit (``executioner.take_cuts``) that
+        an EARLIER workflow left unread, so that the request now taking the
+        order lock is never told about another request's cut (BUG-206).
+        Nothing is logged at the level of a fault: the cut was said at
+        WARNING when it was made, and a path that does not report cuts (the
+        resize trim, a put-back) leaves its record here by design. Never
+        raises (it runs at the start of every placement, exits included)."""
+        left = take_cuts(getattr(self, 'executioner', None))
+        if left:
+            logging.debug('discarded %d unread record(s) of a cut-down exit left by an earlier placement', len(left))
 
     def _discard_unread_displaced(self) -> None:
         """Drop, loudly, a displaced-exit record an EARLIER workflow left unread.
@@ -1980,6 +2430,64 @@ class Trader():
             return
         self._journal_recovered()
 
+    # Words by which a reply is filed somewhere (the strategy executor's
+    # submission_outcome vocabularies, the verdict prefixes, the gate names a
+    # client looks for). What is ADDED to the execution-journal refusal below
+    # carries none of them, so the refusal is filed exactly as it was.
+    _REPLY_FILING_WORDS = ('unknown', 'deferred:', 'partial:', 'timeout', 'timed out', 'connection',
+                           'reject', 'refus', 'risk gate', 'margin', 'leverage')
+    _EXECUTION_JOURNAL_REFUSAL = 'execution journal degraded; new exposure is disabled'
+
+    def _execution_journal_refusal(self, health) -> str:
+        """The words an opening is refused with while the execution journal is
+        not healthy: the ones it always had and, in brackets, why - the order
+        tracker's own error text, or that the replay of the broker's executions
+        is not confirmed yet. Report only: WHAT is refused is decided by the
+        caller, on the same health it hands in.
+
+        A reason that holds a word replies are filed by (a storage error can
+        say 'connection') is left out: the refusal then reads as it always
+        did, and `status()` / the log carry the reason."""
+        refusal = self._EXECUTION_JOURNAL_REFUSAL
+        if not isinstance(health, dict):
+            return refusal
+        why = health.get('error')
+        if not why and health.get('replay_required') is True:
+            why = ("the replay of the broker's execution history is not confirmed yet; it is retried "
+                   f'within {self._EXECUTION_REPLAY_RETRY_S} s')
+        if not isinstance(why, str) or not why:
+            return refusal
+        if any(word in why.lower() for word in self._REPLY_FILING_WORDS):
+            return refusal
+        return f'{refusal} ({why})'
+
+    def _execution_journal_status(self) -> Optional[dict]:
+        """The execution journal's health for ``status()``: what the order
+        tracker says of itself (no I/O). ``replay_cannot_clear`` is True in the
+        one state no replay ends - an order stored as more than one row when
+        the service started. None when there is no tracker to ask."""
+        tracker = getattr(self, 'order_tracker', None)
+        health = getattr(tracker, 'health', None)
+        if not isinstance(health, dict):
+            return None
+        return {'healthy': health.get('healthy') is True,
+                'replay_required': health.get('replay_required') is True,
+                'replay_cannot_clear': bool(self._replay_cannot_clear(tracker)),
+                'error': str(health.get('error') or '')}
+
+    @staticmethod
+    def _replay_cannot_clear(tracker) -> str:
+        """The tracker's reason why no replay will be acknowledged ('' when a
+        replay can clear what is in the way, or the tracker cannot say)."""
+        standing = getattr(tracker, 'replay_cannot_clear', None)
+        if not callable(standing):
+            return ''
+        try:
+            said = standing()
+        except Exception:
+            return ''
+        return said if isinstance(said, str) else ''
+
     async def margin_checks(self, contract: Contract, order: Order) -> RiskGateResult:
         """Shared opening-order margin policy for every execution path."""
         restored = self.opening_restore_error()
@@ -1996,8 +2504,9 @@ class Trader():
                                   checks={'broker_setup': 'unevaluable:setup-incomplete'})
         tracker = getattr(self, 'order_tracker', None)
         await self._probe_journal_if_degraded()
-        if getattr(self, '_journal_degraded', '') or (tracker is not None and not tracker.health['healthy']):
-            return RiskGateResult(False, reason='execution journal degraded; new exposure is disabled',
+        health = tracker.health if tracker is not None else None
+        if getattr(self, '_journal_degraded', '') or (health is not None and not health['healthy']):
+            return RiskGateResult(False, reason=self._execution_journal_refusal(health),
                                   checks={'execution_journal': 'unevaluable:durable-storage'})
         if (contract.secType or '').upper() == 'CASH':
             return RiskGateResult(True, checks={
@@ -2031,7 +2540,8 @@ class Trader():
         except OSError as ex:
             return f'broker reconciliation marker cannot be read: {ex}'
         return ('broker reconciliation is required after database restore; new exposure is disabled '
-                '(review `mmr execution-snapshot`, then `mmr restore-marker ack --reason "..."`)')
+                '(review `mmr restore-ack --status`, `mmr orders` and `mmr trades`, '
+                'then `mmr restore-ack --reason "..." --attest`)')
 
     def opening_config_error(self) -> Optional[str]:
         """A trader.yaml that is not understood authorizes no exposure (owner
@@ -2175,13 +2685,34 @@ class Trader():
         return rates
 
     def convert_notional(self, value: float, currency: str, target: str = 'BASE') -> Optional[float]:
-        """Convert financial units explicitly; missing FX never means rate one."""
+        """Convert financial units explicitly; missing FX never means rate one.
+
+        A rate table that cannot be READ is "no rate" as well, whatever the
+        reader raised, and is said once at WARNING with what it raised
+        (BUG-402). Four kinds of error were read so before
+        (``executioner.READ_AS_NO_RATE``, the ones caught below) and any
+        other left this method: the audit writer calls it for every
+        order, so an EXIT went out with its ORDER_SUBMITTED row unwritten and
+        the journal marked degraded for a fault of the account feed. The row
+        is written now, as "not evaluable".
+
+        That answer must not let an OPENING order through that the exception
+        used to stop: both order paths ask ``exchange_rates_unreadable`` for
+        an opening before they convert, and refuse it by name.
+        """
         if not currency or not math.isfinite(value) or value < 0:
             return None
         if currency == target:
             return value
         try:
             rates = self.fx_rates_to_base()
+        except Exception as ex:
+            logging.warning(
+                'exchange rates could not be read (%s: %s): an amount in %s has no value in %s and is '
+                'treated as not evaluable',
+                type(ex).__name__, ex, currency, 'the base currency' if target == 'BASE' else target)
+            return None
+        try:
             source_rate = rates[currency]
             target_rate = 1.0 if target == 'BASE' else rates[target]
             converted = value * source_rate / target_rate
@@ -2242,6 +2773,13 @@ class Trader():
         not looked at (a currency pair) that is the only refusal there is in
         that state. The answer is NaN either way.
 
+        A currency pair whose position READ FAILED gets no answer at all:
+        ``OpeningPositionUnreadError``, which both order paths refuse the
+        order on. NaN refuses a stock there and never refused a pair, whose
+        concentration is not looked at (owner's answer of 2026-12-15:
+        "Refuse, as for stocks"). For every other instrument, and for a pair
+        in every other state, nothing is raised that was not.
+
         ``opening_part`` is said by the two order paths for the part of a
         position-crossing order that the server itself split off as opening
         (``force_open``), and for nothing else. Such a part is never judged
@@ -2254,6 +2792,17 @@ class Trader():
         for any other order it is the figure it was.
         """
         held, as_classified = self._opening_position_read(int(contract.conId or 0))
+        if as_classified is None and is_forex(getattr(contract, 'secType', '') or ''):
+            # The read FAILED (the second answer is None in that state and in
+            # no other), and the order is in a currency pair. The answer
+            # below would be NaN, which the gate refuses for every instrument
+            # whose concentration it looks at - and it does not look at a
+            # pair's, so that order went out, a close as much as an opening:
+            # the server could not tell which it was. It is refused where the
+            # stock's is, by both order paths (owner's answer of 2026-12-15).
+            # A size-less row, and a row that is not a number, are not this
+            # state: they answer as they did.
+            raise OpeningPositionUnreadError(POSITION_UNREAD)
         pending = 0.0
         every = 0.0
         # The book is only read when the position was READ (and the order has
@@ -2342,16 +2891,175 @@ class Trader():
                     or getattr(order, 'account', '') != self.ib_account
                     or trade.orderStatus.status in self._TERMINAL_STATUSES):
                 continue
-            if order.orderId:
-                key: tuple = (getattr(order, 'clientId', 0), order.orderId)
-            else:
-                perm_id = getattr(order, 'permId', 0)
-                # Only a whole number other than zero names an order. Anything
-                # else (unset, a stand-in) leaves the record a row of its own.
-                names_an_order = isinstance(perm_id, int) and not isinstance(perm_id, bool) and perm_id != 0
-                key = ('permId', perm_id) if names_an_order else ('trade', id(trade))
+            # Who the order is: the one pure rule (order_identity). What it
+            # does not name keeps the key it always had - an order id that is
+            # not a positive whole number is still that client's order of
+            # that "number", and a record with neither id is a row of its own.
+            key: Optional[tuple] = order_identity(
+                getattr(order, 'clientId', 0), order.orderId, getattr(order, 'permId', 0))
+            if key is None:
+                key = (getattr(order, 'clientId', 0), order.orderId) if order.orderId else ('trade', id(trade))
             rows[key] = trade
         return list(rows.values())
+
+    async def reread_all_open_orders(self, timeout: float) -> list:
+        """One all-clients open-order read (``reqAllOpenOrders``), bounded,
+        and the Trader's ONE way of making it: what a complete answer lists
+        is recorded as this connection's view of the orders this client did
+        not place (``ended_elsewhere``).
+
+        IB sends this client no status for an order it did not place - a
+        manual TWS or mobile order, another API client's. ib_async files
+        every order of any all-clients answer in its trade list and never
+        retires one: an order that has ended at the broker stays "working"
+        there for the life of the connection (BUG-34). The only evidence
+        that it ended is a later all-clients answer that no longer lists it.
+
+        ``timeout`` bounds the request (``single_flight`` withdraws one it
+        gives up on) AND the wait for its turn: ``single_flight`` runs one
+        fixed-key request at a time and bounds only the request.
+
+        Returns the trades of the answer, and raises what the request raises
+        (a timeout included): the caller decides what a failed read means. A
+        read that fails records nothing - the view stays the one there was -
+        and neither does an answer that may be another request's
+        (``_no_request_given_up``).
+        This does NOT feed the book (the connect-time read does that itself:
+        feeding again would prepend every order to the book's history).
+        """
+        ib = self.client.ib
+        trades = await asyncio.wait_for(
+            single_flight(ib, 'openOrders', ib.reqAllOpenOrdersAsync, timeout), timeout)
+        self._record_all_clients_answer(ib, trades)
+        return trades
+
+    def _record_all_clients_answer(self, ib, trades) -> None:
+        """Keep what a COMPLETE all-clients open-order answer of ``ib``
+        listed: ``(ib, SEEN, LATEST)`` - every identity any complete answer
+        of this IB object has listed, and what this one listed.
+
+        Complete means: the answer arrived, the socket it arrived on is
+        connected, AND the answer is this request's
+        (``_no_request_given_up``). Anything else - a socket that is not
+        connected (the bool True is the only "connected"), no session at all
+        (a stand-in client), an answer that is not a list of orders, an IB
+        object on which a request has been given up - records nothing: the
+        view stays the one there was. An answer taken on another IB object
+        starts the sets again: SEEN never crosses a reconnect. Never raises:
+        the record is evidence for a later exit, and the read that produced
+        it must not fail for it.
+        """
+        try:
+            if ib is None or ib.isConnected() is not True or not isinstance(trades, (list, tuple)):
+                return
+            if not self._no_request_given_up(ib):
+                return
+            latest = set()
+            for trade in trades:
+                order = trade.order
+                identity = order_identity(getattr(order, 'clientId', None), getattr(order, 'orderId', None),
+                                          getattr(order, 'permId', None))
+                if identity is not None:
+                    latest.add(identity)
+            previous = getattr(self, '_all_clients_view', None)
+            seen = previous[1] if previous is not None and previous[0] is ib else frozenset()
+            self._all_clients_view = (ib, seen | latest, frozenset(latest))
+        except Exception as ex:
+            logging.warning('the all-clients open-order answer could not be recorded (%s: %s); the view of '
+                            "other clients' orders stays the one there was", type(ex).__name__, ex)
+
+    def _no_request_given_up(self, ib) -> bool:
+        """True when every request made on ``ib`` so far has been waited for
+        until its answer: ib_async's own counters of that IB object
+        (``IB.runtimeState().counters``, totals since the IB was created)
+        show none abandoned and none withdrawn. Only then is the answer an
+        all-clients read was given certainly that read's.
+
+        Why. ``reqOpenOrders`` (this client's orders; ``execution_snapshot``
+        and two more reads make it) and ``reqAllOpenOrders`` share ONE
+        request key, and IB's answer names no request. ``single_flight``
+        withdraws a request it gives up on, so its answer, when it is only
+        late, completes the NEXT request on the key. When that is an
+        all-clients read, its "answer" lists this client's orders alone:
+        recorded as LATEST, every other client's WORKING order would be
+        "ended elsewhere" and an exit would be sent in full beside it.
+        Measured on the real ib_async session (review of D37, 2026-12-15):
+        client 9's SELL 100 #41 working throughout, an own-orders read given
+        up after 0.2 s, its late answer delivered inside the next reconcile's
+        all-clients read - a close of 100 and a stop for 100 both went out
+        beside the live order.
+
+        The rule is wider than the danger on purpose. A request this process
+        gave up on is not remembered per key anywhere the Trader can read
+        (``single_flight`` and ``ib_compat.forget_unanswered`` keep no
+        record, and ib_async's registry forgets a withdrawn request), so
+        ANY request given up on this IB object - a history request that
+        timed out included - ends the recording for the life of the
+        connection. What was recorded before stays (an order a clean answer
+        no longer listed HAD ended). Nothing recorded from then on means the
+        behaviour before this view existed: an order of another client that
+        ends later keeps counting until the next connection. It can only
+        withhold a release, never make one.
+
+        Counters that cannot be read (a stand-in session, an ib_async
+        without them), or that are not whole numbers, are "given up".
+        """
+        try:
+            counters = ib.runtimeState().counters
+            given_up = (counters.requestsAbandoned, counters.requestsWithdrawn)
+        except Exception:
+            return False
+        if any(type(count) is not int for count in given_up):
+            return False
+        if given_up == (0, 0):
+            return True
+        if getattr(self, '_all_clients_answers_not_recorded_on', None) is not ib:
+            self._all_clients_answers_not_recorded_on = ib
+            logging.warning(
+                'all-clients open-order answers are no longer recorded on this IB connection: %d request(s) '
+                'were given up on it before their answer came (%d abandoned, %d withdrawn), and a late answer '
+                'to one of them can complete a later open-order read. An order of another client that ends '
+                'from here on keeps counting against an exit until the next connection.',
+                sum(given_up), given_up[0], given_up[1])
+        return False
+
+    def ended_elsewhere(self, trade) -> bool:
+        """True when ``trade`` is an order this client did NOT place that
+        has ended at the broker, as far as this connection can know: a
+        complete all-clients open-order answer of the CURRENT IB object
+        listed it once, and the latest one does not (owner decision 12:
+        "after a fresh re-read of every client's open orders ... so an
+        order that has ended stops holding shares").
+
+        False - the order counts, as it always did - for:
+
+          * an order this client placed (its client id and an API order
+            id): never judged by absence from an answer. IB reports its
+            status to this client itself;
+          * an order no all-clients answer of this connection ever listed.
+            ib_async files every order of ANY all-clients answer, so an
+            order can be in its list that no answer this Trader recorded
+            holds; "not in the latest answer" alone would retire it;
+          * a view taken on another IB object (before a reconnect), or none;
+          * an order without an identity, a client id of this trader that
+            cannot be read, and anything that cannot be read at all.
+
+        It can only release: an order stops counting. What it releases on
+        is one IB answer.
+        """
+        try:
+            view = getattr(self, '_all_clients_view', None)
+            if view is None or view[0] is not self.client.ib:
+                return False
+            order = trade.order
+            client_id, order_id = getattr(order, 'clientId', None), getattr(order, 'orderId', None)
+            own = getattr(self, 'trading_runtime_ib_client_id', None)
+            if isinstance(own, bool) or not isinstance(own, int) or placed_by(client_id, order_id, own):
+                return False
+            identity = order_identity(client_id, order_id, getattr(order, 'permId', None))
+            return identity is not None and identity in view[1] and identity not in view[2]
+        except Exception:
+            return False
 
     def _live_submitted_trades(self) -> list:
         """Locally submitted trades that can still be believed.
@@ -2528,11 +3236,16 @@ class Trader():
         true open. No matching position or an unreadable portfolio returns
         False (gated like an open, fail-closed). A symbol never substitutes for
         an exact conId: stocks, options and futures can share the same ticker.
+
+        A number that cannot be HELD is unreadable too: ``int()`` of an
+        infinite conId and ``float()`` of a whole number too large for a
+        double (10**400) raise OverflowError, not ValueError. Either is
+        "not an exit", like text (BUG-249: the predicate raised instead).
         """
         try:
             conid = int(getattr(contract, 'conId', 0) or 0)
             qty = float(quantity or 0.0)
-        except (TypeError, ValueError):
+        except (TypeError, ValueError, OverflowError):
             return False
         if qty <= 0 or not math.isfinite(qty):
             return False
@@ -2570,14 +3283,19 @@ class Trader():
         action is not BUY/SELL. The arithmetic itself
         lives in the pure, contracted, mutation- and CrossHair-checked kernel
         (``trader.trading.order_split``); this method only resolves ``held``.
+
+        A number that cannot be held (an infinite conId, a quantity too large
+        for a double: OverflowError) is unreadable like any other: a conId
+        makes the whole quantity an opening, a quantity makes the plan empty
+        (BUG-249: the splitter raised instead).
         """
         try:
             conid = int(getattr(contract, 'conId', 0) or 0)
             qty = float(quantity or 0.0)
-        except (TypeError, ValueError):
+        except (TypeError, ValueError, OverflowError):
             try:
                 return SplitPlan(0.0, abs(float(quantity or 0.0)))
-            except (TypeError, ValueError):
+            except (TypeError, ValueError, OverflowError):
                 return SplitPlan(0.0, 0.0)
         if qty <= 0 or not math.isfinite(qty):
             return SplitPlan(0.0, 0.0)
@@ -2587,7 +3305,30 @@ class Trader():
         held = self._signed_position(conid) if conid > 0 else None
         if held is None:
             return SplitPlan(0.0, qty)  # fail-closed: unreadable → opening
-        return split_order(act, held, qty)
+        try:
+            return split_order(act, held, qty)
+        except deal.ContractError as ex:
+            # The split's own contract failed. It is SAID here, where it is
+            # raised, and handed on as it is (a bare re-raise: the same
+            # exception, to the same caller). The order request reports what
+            # raises into it (_run_order_intent), but with
+            # require_proposal_approval on the RPC handlers ask this resolver
+            # BEFORE the order request begins - the direct path catches the
+            # failure and answers its front-door refusal, the approve path
+            # lets it out of the handler - and neither was reported. A report
+            # and nothing else (_note_failed_self_check never raises, and says
+            # one failed contract once however often it is met again); a
+            # caller that is not a whole Trader is not asked.
+            #
+            # Not said for the look an order is given BEFORE the order lock
+            # (_split_at_the_look): the order request that follows asks this
+            # resolver again, under the lock and with its intent, and that
+            # failure is the one said and counted. Said at the look as well,
+            # one failed split was two lines and a count of two for one order.
+            said = getattr(self, '_note_failed_self_check', None)
+            if callable(said) and not _LOOK_BEFORE_THE_LOCK.get():
+                said(ex, 'the split resolver')
+            raise
 
     def _opening_exposure_quantity(
         self, contract: Contract, action: str, quantity: float
@@ -2600,6 +3341,170 @@ class Trader():
         """
         return self.split_for_order(contract, action, quantity).open_qty
 
+    async def _quote_for_order(self, contract: Contract) -> Any:
+        """The quote an order on ``contract`` is sized or valued from: the ONE
+        reader of market data on the placement path (the owner's decision 16a
+        of 2026-12-13).
+
+        * A quote was read for this instrument before the order took the
+          account order lock and is at most ``PRELOCK_QUOTE_MAX_AGE_S`` old:
+          that quote. Nothing is requested.
+        * That read failed, or its quote is older than the bound: there is no
+          quote for this order - ``NoQuoteHandedOn``. It is NOT read again
+          here: a wait for market data under the lock is what the read before
+          it exists to remove, and every caller treats the exception as it
+          treats a snapshot that failed (an opening part is not evaluable and
+          is refused; a reducing part reads no quote at all).
+        * Nothing was handed on - the opening part arose under the lock, after
+          the look that was taken before it (the position moved while the
+          order queued); or it is the opening part of an order through zero
+          on the expressive path, whose reducing part was placed first and
+          was not held back for a quote; or the caller came past no such
+          look: the adapter is asked HERE, as every order's quote was until
+          2026-12, and its wait (bounded inside the adapter only) is spent
+          under the lock.
+        """
+        handed = _handed_on_for(contract)
+        if handed is None:
+            return await self.client.get_snapshot(contract)
+        if handed.tick is None:
+            raise NoQuoteHandedOn(str(handed.error) if handed.error is not None else 'no quote was read')
+        if handed.too_old():
+            raise NoQuoteHandedOn(
+                f'the quote read for this order before it took the account order lock is '
+                f'{handed.age():.0f}s old (at most {PRELOCK_QUOTE_MAX_AGE_S:.0f}s is used) and is not '
+                'read again under the lock')
+        return handed.tick
+
+    @asynccontextmanager
+    async def _quote_read_before_the_lock(self, contract: Contract, wanted: bool):
+        """Read the quote of the order that is about to be placed, BEFORE it
+        takes the account order lock, and hand it on to the placement (see
+        ``_quote_for_order``). Entered first in the ``async with`` that takes
+        the lock, so the adapter's wait - up to 17 s when market data is dark
+        - delays this order and no other order of the account.
+
+        ``wanted`` is the caller's look at the order: False for an order no
+        part of which uses a quote, and then nothing is requested at all.
+
+        The read is made by the OUTERMOST call only. A call made while this
+        task already holds the lock is one half of a position-crossing order:
+        it inherits what was handed on, if anything was, and makes no read
+        HERE. So does any call made where a quote of this instrument has
+        already been handed on.
+
+        A read that fails is remembered as "no quote" and is not raised: the
+        order may turn out, under the lock, to need none.
+        """
+        conid = _conid_or_none(contract)
+        nested = getattr(self, '_order_lock_owner', None) is asyncio.current_task()
+        if not wanted or nested or conid is None or _handed_on_for(contract) is not None:
+            yield
+            return
+        tick: Any = None
+        error: Optional[BaseException] = None
+        try:
+            tick = await self.client.get_snapshot(contract)
+        except Exception as ex:
+            error = ex
+        if tick is None and error is None:
+            error = LookupError('market data answered with no quote')
+        token = _QUOTE_HANDED_ON.set(_QuoteHandedOn(conid, tick, error, time.monotonic()))
+        try:
+            yield
+        finally:
+            _QUOTE_HANDED_ON.reset(token)
+
+    def _direct_order_uses_a_quote(
+        self, contract: Contract, action: Any, quantity: Any, allow_open: bool,
+    ) -> bool:
+        """The look a DIRECT order is given before the lock: does any part of
+        it use a quote?
+
+        * An order that states no quantity is sized from an amount (or states
+          neither and is refused under the lock): it does, whatever it turns
+          out to be - the order builder's own test, ``not quantity``.
+        * An order that states its quantity and carries no authority to open
+          can only reduce: it does not, whatever the position is (every
+          ``mmr close``).
+        * Any other order does when it has an opening part by the split the
+          server makes again under the lock.
+
+        A look that cannot be taken answers False: nothing is read before the
+        lock, and an opening part found under it reads its quote there, as
+        every order did until 2026-12.
+        """
+        if not quantity:
+            return True
+        if not allow_open:
+            return False
+        try:
+            return _split_at_the_look(self, contract, str(action), quantity).open_qty > 0
+        except Exception as ex:
+            logging.warning('could not look at %s %s %s before the order lock (%s: %s); its quote, if it '
+                            'needs one, is read under the lock',
+                            action, quantity, getattr(contract, 'symbol', '?'), type(ex).__name__, ex)
+            return False
+
+    def _expressive_order_uses_a_quote(
+        self, contract: Contract, action: Any, quantity: Any, execution_spec: Any,
+        force_open: bool, allow_open: bool,
+    ) -> bool:
+        """The look an EXPRESSIVE order is given before the lock: does its
+        opening part ask for a quote?
+
+        Only an order that is an opening as a WHOLE (the split the server
+        makes again under the lock) and may be opened, and of those only the
+        ones that ask today: an order valued off the live price (a MARKET
+        order, a SELL that opens a short - ``opening_needs_live_price``) and
+        any opening while the approver tier is on. A BUY limit that opens asks
+        for none, before the lock or under it. An order that is refused under
+        the lock before any quote is read (an action that is not one, a
+        specification that is not one, legs no opening on this side may
+        carry) asks for none either, and the position is not read for it
+        here; nor does a look that cannot be taken - an opening part found
+        under the lock reads its quote there.
+
+        An order THROUGH ZERO asks for none before the lock either: it has a
+        reducing part, and on this path that part goes to the broker the
+        moment the order has the lock, before anything is read for the
+        opening part (``_place_flip_split``). A read made before the lock for
+        the opening part would hold the reducing part back for as long as
+        market data takes - 4.1 s on a stream with a last trade and no book,
+        15 s on a silent one, measured - and a reduction waits for no quote.
+        So nothing is handed on for such an order, and its opening part, when
+        its turn comes after the reduction has been placed, reads its quote
+        under the lock, as every opening did until 2026-12.
+
+        An order that carries no authority to open (``allow_open`` False: the
+        emergency close, an executor's close) asks for none whatever its
+        size: no part of it is opened, so no part of it is valued.
+        """
+        try:
+            act = str(action).strip().upper()
+            if act not in ('BUY', 'SELL') or not allow_open:
+                return False
+            from trader.trading.proposal import ExecutionSpec
+            spec = ExecutionSpec.from_dict(execution_spec)
+            # What the server refuses an OPENING for before it reads any quote
+            # (the specification itself; its legs for an entry on this side:
+            # the wrong side of the entry, IBKR's "no value" number). Asked
+            # before the position is read, because the answer is the same
+            # whatever the position is: an opening part of such an order is
+            # refused, a reducing part is valued from nothing.
+            if spec.validate(action=act):
+                return False
+            if not force_open:
+                plan = _split_at_the_look(self, contract, act, quantity)
+                if plan.open_qty <= 0 or plan.reduce_qty > 0:
+                    return False
+            if opening_needs_live_price(act, spec.order_type, spec.limit_price):
+                return True
+            threshold = usable_threshold(getattr(self, 'approver_required_above_usd', 0.0))
+            return threshold is not None and threshold > 0
+        except Exception:
+            return False
+
     async def _marketable_price(
         self, contract: Contract, action: str, *, quote: Optional[list] = None,
     ) -> Optional[float]:
@@ -2609,10 +3514,12 @@ class Trader():
         ``quote``, when a caller hands one in, receives the snapshot this
         price was read from (nothing when there was none), so that
         ``_marketable_price_and_reference`` reads a second answer off the ONE
-        request made here. The request, and its bound, stay in this function.
+        quote read here. The quote is ``_quote_for_order``'s: the one read
+        for this order before it took the account order lock, and a request
+        made here only when nothing was handed on.
         """
         try:
-            tick = await self.client.get_snapshot(contract)
+            tick = await self._quote_for_order(contract)
         except Exception as ex:
             logging.warning('risk gate: no snapshot price to value %s %s: %s',
                             action, getattr(contract, 'symbol', '?'), ex)
@@ -2694,7 +3601,9 @@ class Trader():
         act = str(action).strip().upper()
         bid = ask = last = close = None
         try:
-            tick = await self.client.get_snapshot(contract)
+            # The quote read for this order before it took the account order
+            # lock; requested here only when nothing was handed on.
+            tick = await self._quote_for_order(contract)
             # Only the side the order trades against is read; the other stays
             # None. A snapshot object that lacks the other side is still a
             # quote for this order, as it was when the walk was inline here.
@@ -2860,13 +3769,31 @@ class Trader():
                 except Exception as ex:
                     logging.warning('account PnL callback cleanup failed: %s', ex)
             if subscription.request_started:
+                # Cancel only a request the IB object still has. ib_async
+                # closes and forgets every subscription BEFORE it reports a
+                # socket loss, and unregisters by itself a request it could
+                # not send; asked to cancel what it no longer has, it logs
+                # 'cancelPnL: No subscription for account ...' at ERROR - one
+                # false line per socket drop (BUG-439). Asked through the
+                # reader _account_pnl_is_current goes by, for the request
+                # cancelPnL(account, '') would cancel: this account, no model
+                # (IB.pnl(account, '') lists the account's model subsets too).
+                # An object that cannot say is cancelled on, as before: a
+                # request that was registered and never sent must still be
+                # cancelled even when no PnL object was returned, otherwise
+                # every retry meets it.
                 try:
-                    # reqPnL registers the request BEFORE sending it. A send
-                    # failure can therefore need cancellation even when no PnL
-                    # object was returned; otherwise every retry asserts.
-                    subscription.ib.cancelPnL(subscription.account, '')
-                except Exception as ex:
-                    logging.warning('account PnL request cleanup failed: %s', ex)
+                    registered = any(
+                        getattr(item, 'account', None) == subscription.account
+                        and getattr(item, 'modelCode', None) == ''
+                        for item in list(subscription.ib.pnl(subscription.account, '')))
+                except Exception:
+                    registered = True
+                if registered:
+                    try:
+                        subscription.ib.cancelPnL(subscription.account, '')
+                    except Exception as ex:
+                        logging.warning('account PnL request cleanup failed: %s', ex)
 
     def _ensure_account_pnl_subscription(self) -> None:
         """On the IB loop, request exactly the pinned account's full PnL.
@@ -2960,7 +3887,13 @@ class Trader():
         NetLiquidation row carries a number (``ib_compat.account_money``): an
         unset sentinel in that row is "could not read", not a balance.
         """
-        open_order_count = self.book.get_open_order_count() if hasattr(self, 'book') else 0
+        # The pinned account's working orders, each counted once whoever
+        # placed it (owner decision 12): the all-clients read fills the book
+        # with the orders of every account the login manages, and an order of
+        # another client that has ended at the broker keeps its last status
+        # here (ended_elsewhere).
+        open_order_count = (self.book.get_open_order_count(getattr(self, 'ib_account', None), self.ended_elsewhere)
+                            if hasattr(self, 'book') else 0)
 
         daily_pnl, daily_pnl_evaluable = self._read_account_daily_pnl()
 
@@ -3113,7 +4046,18 @@ class Trader():
         # for the whole placement.
         owner = getattr(self, '_order_lock_owner', None)
         nested = owner is not None and owner is asyncio.current_task()
-        async with self.serialized_orders():
+        # The quote an opening will ask for is read BEFORE the lock is
+        # taken, and handed on (the owner's decision 16a of 2026-12-13): an
+        # exit queued behind this order does not wait for it. An order no
+        # part of which asks for a quote - every exit on this path - is
+        # looked at and requests nothing, as before. Nor does an order
+        # through zero: its reducing part is placed the moment it has the
+        # lock, and is not held back for its opening part's quote, which is
+        # read under the lock after it, as before. Not an argument of the
+        # hashed call: no fingerprint changes.
+        uses_a_quote = not nested and self._expressive_order_uses_a_quote(
+            contract, action, quantity, execution_spec, force_open, allow_open)
+        async with self._quote_read_before_the_lock(contract, uses_a_quote), self.serialized_orders():
             result = await self._run_order_intent('expressive', client_intent_id,
                                                  self._place_expressive_order, args, kwargs)
             if not nested:
@@ -3147,7 +4091,20 @@ class Trader():
 
         Never raises: the report is extra information on a reply and must not
         replace it.
+
+        It also says, in the reply's ``cut``, that the exit went out SMALLER
+        than it was asked for and which orders hold the rest (BUG-206) - for
+        a reply that placed it (a success, or a position-crossing order whose
+        reduction went out). The record is read either way, so that it is
+        never left for a later request.
         """
+        cuts = take_cuts(getattr(self, 'executioner', None))
+        try:
+            if cuts and (result.is_success() or (isinstance(result.obj, dict) and 'reduction' in result.obj)):
+                setattr(result, 'cut', cuts)
+        except Exception as ex:
+            logging.error('place_expressive_order: could not report that the exit was sent smaller than asked '
+                          '(its result stands as it is): %s', ex)
         try:
             executioner = getattr(self, 'executioner', None)
             if executioner is None or not hasattr(executioner, 'pop_displaced'):
@@ -3186,6 +4143,48 @@ class Trader():
         except Exception as ex:
             logging.error('place_expressive_order: could not report the working exits this placement '
                           'cancelled (its result stands as it is): %s', ex)
+
+    def _note_failed_self_check(self, failure: Any, where: str, intent_id: Optional[str] = None) -> None:
+        """Say that one of the code's own self-checks failed while an order
+        was being placed: one ERROR naming the check, and a count the pulse
+        and ``status()`` carry (go-ahead part of decision 94, BUG-250).
+
+        ``failure`` is whatever the placement raised or answered with; when
+        no failed contract is behind it (``failed_self_check``) nothing is
+        said. A report and nothing else: it reads no order, changes no reply
+        and never raises - what happens to the order is what happened before
+        this line existed (a failed self-check refuses the placement, an exit
+        included). Each failed contract is said once, however many of the
+        places that catch it hand it over."""
+        try:
+            violation = failed_self_check(failure)
+            if violation is None or getattr(violation, '_mmr_self_check_said', False):
+                return
+            try:
+                setattr(violation, '_mmr_self_check_said', True)
+            except Exception:       # noqa: BLE001 - an exception that takes no attribute is still said
+                pass
+            check, rule, kind = _self_check_named(violation)
+            intent = intent_id or _CURRENT_INTENT.get() or ''
+            recorded = self.__dict__.setdefault('_failed_self_checks', {})
+            entry = recorded.setdefault((check, rule), {'check': check, 'rule': rule, 'kind': kind, 'count': 0})
+            entry['count'] += 1
+            entry['last_at'] = dt.datetime.now().isoformat(timespec='seconds')
+            entry['last_where'] = where
+            entry['last_intent'] = intent
+            values = getattr(violation, 'params', None)
+            logging.error(
+                'SELF-CHECK FAILED while an order was being placed (%s%s): %s - %s [%s, about %s; values %s]. '
+                'This line is a report and changes nothing: the placement is answered exactly as it was '
+                'before the line existed - as a failure, for an exit as for an opening; its reply and '
+                '`mmr orders` say what reached the broker. Failure %d of this check, %d of any, since this '
+                'start; `mmr status` lists them',
+                where, f', intent {intent}' if intent else '', check, rule, type(violation).__name__, kind,
+                repr(values)[:400] if values else 'not stated',
+                entry['count'], sum(each['count'] for each in recorded.values()))
+        except Exception as ex:     # noqa: BLE001 - a report must never change what a placement answers
+            logging.error('a failed self-check on the order path could not be recorded (%s: %s); the '
+                          'placement is answered as before', type(ex).__name__, ex)
 
     async def _run_order_intent(self, operation: str, intent_id: str, call,
                                 args: tuple, kwargs: dict) -> SuccessFail:
@@ -3376,6 +4375,10 @@ class Trader():
                     outcome = getattr(observable, 'execution_outcome', None)
                     if outcome is not None:
                         result.execution_outcome = outcome
+                # A placement that ANSWERED with a failure it caught: when a
+                # failed self-check is behind it, that is said (a report; the
+                # answer goes on below as it is).
+                self._note_failed_self_check(getattr(result, 'exception', None), operation, intent_id)
                 journal = _CURRENT_JOURNAL.get()
                 reserved = await asyncio.to_thread(journal.get, intent_id)
                 outcome = (result.obj if isinstance(result.obj, dict)
@@ -3413,6 +4416,10 @@ class Trader():
                 # in-memory row is filed UNKNOWN with its order, the reply is
                 # UNKNOWN, and the durable claim is left CLAIMED - which is
                 # what refuses the same id in every later process.
+                #
+                # A placement that RAISED: when a failed self-check is behind
+                # it, that is said first (a report; nothing below reads it).
+                self._note_failed_self_check(ex, operation, intent_id)
                 journal = _CURRENT_JOURNAL.get() or started
                 try:
                     reserved = await asyncio.to_thread(journal.get, intent_id)
@@ -3824,22 +4831,13 @@ class Trader():
         view = self._reservation_view(account, rows)
         visible = self._visible_working(contract, action)
         settled: list[tuple] = []
-        phantoms: list[tuple[tuple, dict]] = []
+        phantoms: list[tuple[tuple, dict, dict]] = []
         missing: dict[tuple, float] = {}
         detail: list[dict] = []
-        for reservation in rows:
-            key = (reservation['intent_id'], reservation['client_id'], reservation['order_id'])
-            verdict = self._classify_reservation(reservation, view)
-            if verdict['settle']:
-                if verdict['settle_reason'] == 'phantom-own-session':
-                    phantoms.append((key, reservation))
-                else:
-                    settled.append(key)
-                continue
-            if verdict['scope_error']:
-                raise RuntimeError(verdict['scope_error'])
+
+        def count(key: tuple, reservation: dict, verdict: dict, release_unrecorded: str = '') -> None:
             if verdict['conid'] != contract.conId or verdict['side'] != action:
-                continue
+                return
             reserve = self._reserved_quantity(verdict, visible)
             # A verified in-place modification preserves the original broker
             # reference and physical ID. Parent claims are not extra orders.
@@ -3848,30 +4846,64 @@ class Trader():
             if reserve > 0:
                 item = dict(intent_id=reservation['intent_id'], client_id=reservation['client_id'],
                             order_id=reservation['order_id'], quantity=reserve)
-                if self._journal_only(verdict['observation']):
+                if release_unrecorded:
+                    # Only its absence would release this claim, and the record
+                    # of that release was not written: it reserves, and the
+                    # reduction coordinator makes an exit that does not fit
+                    # beside it wait whole (owner's answer of 2026-12-15).
+                    item['release_unrecorded'] = release_unrecorded
+                elif self._journal_only(verdict['observation']):
                     # Nothing automatic (decision 1): it reserves as it always
                     # did. It is only SAID that the broker has not reported it.
                     item['journal_only'] = True
                     self._warn_journal_only_claim(key, reservation, reserve)
                 detail.append(item)
-        self._unobserved_reservation_detail = detail
-        for key, reservation in phantoms:
+
+        for reservation in rows:
+            key = (reservation['intent_id'], reservation['client_id'], reservation['order_id'])
+            verdict = self._classify_reservation(reservation, view)
+            if verdict['settle']:
+                if verdict['settle_reason'] == 'phantom-own-session':
+                    phantoms.append((key, reservation, verdict))
+                else:
+                    settled.append(key)
+                continue
+            if verdict['scope_error']:
+                raise RuntimeError(verdict['scope_error'])
+            count(key, reservation, verdict)
+        # What this evaluation answers with every claim of the loop below
+        # released: the sum before a claim held for want of its record was
+        # counted in. The reduction coordinator sizes by it once it has
+        # cancelled the caller's own reductions (see its second evaluation).
+        beside_unrecorded = sum(missing.values())
+        for key, reservation, verdict in phantoms:
             # Absence-as-evidence is retired DURABLY with its reason, or not at
             # all: an in-memory-only release would come back after a restart
-            # and, worse, would have let a close through in between.
-            if journal is None:
-                continue
-            evidence = dict(rule='phantom-own-session', reserved_at=reservation.get('reserved_at'),
-                            replay_completed_epoch=view['replay_completed_epoch'],
-                            client_id=view['own_client_id'], boot_id=_BOOT_ID)
-            try:
-                await asyncio.to_thread(
-                    journal.record_settlement, *key, account=account, actor='trader_service:automatic',
-                    reason='unconfirmed own-client send in the current IB session, after broker replay, '
-                           'never observed by the lifecycle tracker or ib_async; it did not reach IB',
-                    evidence=evidence)
-            except Exception as ex:
-                logging.warning('could not persist phantom reservation settlement %s: %s', key, ex)
+            # and, worse, would have let a close through in between. So the
+            # record is attempted BEFORE the claim's capacity is decided, and a
+            # claim whose record was not written reserves on this evaluation
+            # like any unsettled claim (BUG-38, decision 17b).
+            unwritten = 'the order journal cannot be reached'
+            if journal is not None:
+                evidence = dict(rule='phantom-own-session', reserved_at=reservation.get('reserved_at'),
+                                replay_completed_epoch=view['replay_completed_epoch'],
+                                client_id=view['own_client_id'], boot_id=_BOOT_ID)
+                try:
+                    await asyncio.to_thread(
+                        journal.record_settlement, *key, account=account, actor='trader_service:automatic',
+                        reason='unconfirmed own-client send in the current IB session, after broker replay, '
+                               'never observed by the lifecycle tracker or ib_async; it did not reach IB',
+                        evidence=evidence)
+                    unwritten = ''
+                except Exception as ex:
+                    logging.warning('could not persist phantom reservation settlement %s: %s', key, ex)
+                    unwritten = str(ex) or type(ex).__name__
+            if unwritten:
+                logging.warning('reservation intent %s client %s order %s (%s %s x %s) stays reserved: only its '
+                                'absence from the broker would release it, and the record of that release was '
+                                'not written (%s)', key[0], key[1], key[2], reservation.get('action'),
+                                reservation.get('conid'), reservation.get('quantity'), unwritten)
+                count(key, reservation, verdict, release_unrecorded=unwritten)
                 continue
             logging.warning('RESERVATION SETTLED automatically: intent %s client %s order %s (%s %s x %s) '
                             'was reserved this session after replay and never observed; releasing its capacity',
@@ -3881,7 +4913,7 @@ class Trader():
         if settled:
             # Keep the source claim/audit intact. This index records only the
             # authoritative retirement of its executable capacity.
-            evidence_based = [key for key in settled if key not in {k for k, _ in phantoms}]
+            evidence_based = [key for key in settled if key not in {k for k, _, _ in phantoms}]
             if journal is not None and evidence_based:
                 try:
                     await asyncio.to_thread(journal.settle_reservations, evidence_based)
@@ -3897,6 +4929,10 @@ class Trader():
         total = sum(missing.values())
         if not math.isfinite(total):
             raise RuntimeError('UNKNOWN: competing reduction capacity overflow')
+        # Last, with no await between this and the return: the coordinator
+        # reads the detail of THIS evaluation straight after the call.
+        self._unobserved_reservation_detail = detail
+        self._unobserved_beside_unrecorded = float(beside_unrecorded)
         return total
 
     def _warn_journal_only_claim(self, key: tuple, reservation: dict, reserve: float) -> None:
@@ -4000,6 +5036,16 @@ class Trader():
         the journal was down gets written once the journal answers. Until
         then such a claim is listed (with ``include_settled``) as settled,
         with a note saying the record is in memory.
+
+        The rows are listed oldest first: by the time the order number was
+        reserved (``reserved_at``), then request id, client id and order
+        number; a row that carries no such time (it is older than the column)
+        comes before every row that does, by the same ids. They are put in
+        order HERE, after everything has been computed on the rows as loaded:
+        the journal's query states no order (its rows come back by request
+        id, a random string) and is left alone, because the capacity read
+        every reduction is judged on goes through it, and the rows held in
+        memory during a journal outage are merged in after it anyway.
         """
         account = account or self.ib_account
         rows, _journal, _emergency = await self._load_reservations(account, include_settled)
@@ -4052,7 +5098,18 @@ class Trader():
                 settled=bool(reservation.get('settled')),
                 observation=self._observation_summary(verdict['observation']),
                 blocking=blocking, reserved_quantity=reserved, note=note))
-        return result
+
+        def by_number(value: Any) -> tuple:
+            return (0, value, '') if isinstance(value, int) else (1, 0, str(value))
+
+        def oldest_first(index: int) -> tuple:
+            row = rows[index]
+            at = row.get('reserved_at')
+            dated = isinstance(at, (int, float)) and not isinstance(at, bool) and math.isfinite(at)
+            return (dated, at if dated else 0.0, str(row['intent_id']),
+                    by_number(row['client_id']), by_number(row['order_id']))
+
+        return [result[index] for index in sorted(range(len(rows)), key=oldest_first)]
 
     async def settle_order_reservation(self, intent_id: str, client_id: int, order_id: int,
                                        reason: str) -> dict:
@@ -4264,24 +5321,75 @@ class Trader():
         for row in legs:
             row['leg_count'] = 0
 
-    async def _floor_order_ids(self) -> None:
-        """Once per IB connection: never allocate an order id this client has
-        used before. See ServerOrderJournal.max_order_id, and
-        EmergencyOrderJournal.max_order_id for the ids this process reserved
-        in memory only. A journal that cannot be read leaves IB's own counter
-        in force, raised above the in-memory ids when there are any — an exit
-        must not wait on this."""
+    #: How long a connection's set-up waits for the journal's highest order id
+    #: before it goes on without it (_floor_order_ids_at_setup). The order
+    #: path has no such bound and never had: it reads the journal again when
+    #: it numbers its next order.
+    ORDER_ID_FLOOR_SETUP_WAIT_S = 0.5
+
+    def _floor_order_ids_at_setup(self) -> None:
+        """The floor of _floor_order_ids, taken when a connection is set up:
+        before MMR asks for the first stream on it (connected_event), so that
+        no request of the connection - not only no order - is given a number
+        the journal holds for this client.
+
+        Not a coroutine, on purpose: connected_event runs from its first line
+        to its duplicate check without yielding, and which of two calls owns a
+        set-up, and when the first set-up of a start begins, hang on that. The
+        journal is read in a thread of its own and waited for, for at most
+        ORDER_ID_FLOOR_SETUP_WAIT_S and once per IB object. A journal that
+        cannot be read, or not in that time, leaves the gateway's counter in
+        force for the set-up (raised above the in-memory ids when there are
+        any).
+
+        ADDED to the floor an order takes, never instead of it: this records
+        only that the set-up of ``ib`` has had its one read
+        (_order_id_floor_setup_ib) and never that the connection is floored
+        for the order path (_order_id_floor_ib, which _floor_order_ids alone
+        sets). The first order numbered on the connection reads the journal
+        at that moment, as it did before there was a floor here. A number
+        reserved on the old connection whose journal write was still queued
+        when this read ran is not in this read: with the order path switched
+        off by it, a held exit went out on the new connection as 26 and a
+        later exit was numbered 26 as well."""
         ib = self.client.ib
-        if getattr(self, '_order_id_floor_ib', None) is ib:
+        if (getattr(self, '_order_id_floor_ib', None) is ib
+                or getattr(self, '_order_id_floor_setup_ib', None) is ib):
             return
+        self._order_id_floor_setup_ib = ib          # one wait per connection, however often its set-up runs
+        in_memory = self._floor_order_ids_in_memory(ib)
+        answer: list = []
+
+        def read() -> None:
+            try:
+                answer.append(self.server_order_journal().max_order_id(self.trading_runtime_ib_client_id))
+            except Exception as ex:
+                answer.append(ex)
+
+        reader = threading.Thread(target=read, name='order-id-floor', daemon=True)
+        reader.start()
+        reader.join(self.ORDER_ID_FLOOR_SETUP_WAIT_S)
+        try:
+            if not answer:
+                raise TimeoutError(f'no answer in {self.ORDER_ID_FLOOR_SETUP_WAIT_S}s')
+            if isinstance(answer[0], Exception):
+                raise answer[0]
+            self._floor_order_ids_above(ib, answer[0], in_memory)
+        except Exception as ex:
+            self._order_ids_not_floored(ex, in_memory)
+
+    def _floor_order_ids_in_memory(self, ib) -> int:
+        """Raise ``ib``'s id sequence above the ids this process's in-memory
+        journal holds; returns the highest of them (0: none, or not readable)."""
         # What this process's in-memory journal holds comes first and has a
         # guard of its own. An id reserved there (an exit sent while its
         # reservation or its claim could not be written) is unknown to the
         # durable journal, so the floor read from that alone handed it out
         # again when the gateway's counter restarted: 53 twice on the wire.
-        # Not inside the guard below - the durable read aborts that one, and
-        # these are the ids of exactly the hours in which it does - and not
-        # outside any: every order awaits this, and nothing here may stop one.
+        # Not inside the guard of the durable read - that read aborts its
+        # guard, and these are the ids of exactly the hours in which it does -
+        # and not outside any: every order awaits this, and nothing here may
+        # stop one.
         in_memory = 0
         try:
             emergency = getattr(self, '_emergency_order_journal', None)
@@ -4292,26 +5400,79 @@ class Trader():
         except Exception as ex:
             in_memory = 0
             logging.warning('could not floor order ids from the in-memory order journal (%s)', ex)
+        return in_memory
+
+    def _floor_order_ids_above(self, ib, top: int, in_memory: int) -> None:
+        """``top`` is the durable journal's highest id for this client: raise
+        ``ib``'s sequence above it. Records nothing: whether the connection is
+        floored for the order path is _floor_order_ids's to say."""
+        if top > 0:
+            ib.client.updateReqId(top + 1)
+        if max(top, in_memory) > 0:
+            logging.info('order ids for client %s start above %d (highest id ever reserved)',
+                         self.trading_runtime_ib_client_id, max(top, in_memory))
+
+    def _order_ids_not_floored(self, ex: Exception, in_memory: int) -> None:
+        if in_memory > 0:
+            logging.warning('could not floor order ids from the journal (%s); they start above %d, the '
+                            'highest id the in-memory order journal holds, and the journal is read again '
+                            'at the next order', ex, in_memory)
+        else:
+            logging.warning('could not floor order ids from the journal (%s); using the '
+                            "gateway's counter as is", ex)
+
+    async def _floor_order_ids(self) -> None:
+        """Once per IB connection: never allocate an order id this client has
+        used before. See ServerOrderJournal.max_order_id, and
+        EmergencyOrderJournal.max_order_id for the ids this process reserved
+        in memory only. A journal that cannot be read leaves IB's own counter
+        in force, raised above the in-memory ids when there are any — an exit
+        must not wait on this.
+
+        The connection's set-up takes the same floor first, before any stream
+        is asked for (_floor_order_ids_at_setup). That one is additional: the
+        first order numbered on a connection reads the journal here whether
+        or not the set-up did, and only this read marks the connection as
+        floored."""
+        ib = self.client.ib
+        if getattr(self, '_order_id_floor_ib', None) is ib:
+            return
+        in_memory = self._floor_order_ids_in_memory(ib)
         try:
             journal = await asyncio.to_thread(self.server_order_journal)
             top = await asyncio.to_thread(journal.max_order_id, self.trading_runtime_ib_client_id)
-            if top > 0:
-                ib.client.updateReqId(top + 1)
-            if max(top, in_memory) > 0:
-                logging.info('order ids for client %s start above %d (highest id ever reserved)',
-                             self.trading_runtime_ib_client_id, max(top, in_memory))
+            self._floor_order_ids_above(ib, top, in_memory)
             self._order_id_floor_ib = ib
         except Exception as ex:
-            if in_memory > 0:
-                logging.warning('could not floor order ids from the journal (%s); they start above %d, the '
-                                'highest id the in-memory order journal holds, and the journal is read again '
-                                'at the next order', ex, in_memory)
-            else:
-                logging.warning('could not floor order ids from the journal (%s); using the '
-                                "gateway's counter as is", ex)
+            self._order_ids_not_floored(ex, in_memory)
 
-    async def reserve_broker_order(self, order: Order, is_exit: bool = False,
+    async def prepare_broker_order(self, order: Order, is_exit: bool = False,
                                    contract: Optional[Contract] = None) -> None:
+        """Every refusal of a broker order that can be known before anything
+        is cancelled or written for it, in the order reserve_broker_order made
+        them: the in-memory journal authorizes no opening, a foreign broker
+        reference must be a verified modification, there is an order id to be
+        had, and the owner label can carry the request's id.
+
+        Reduction coordination calls this immediately BEFORE ITS FIRST CANCEL
+        (owner decision 4: "no exit cancelled before every refusal knowable in
+        advance has passed"). They used to be met only inside
+        reserve_broker_order, after coordination had cancelled the caller's
+        working exits for the order: a close refused for want of an order id
+        left the position with neither its stop nor the close (BUG-05,
+        BUG-30). reserve_broker_order runs it too, first thing, for whatever
+        order it is handed - so an order coordination cancelled nothing for,
+        and any other caller, meets these refusals where it always did, and
+        an order coordination has cut down is asked again as it is then.
+
+        It WRITES NOTHING: no journal row, no cache, not the order's
+        reference, not the order's id. The id is TAKEN from the gateway's
+        sequence here and GIVEN to the order where it is reserved
+        (``_order_id_taken``): an order still reaches its reservation with no
+        id of its own, and is handed over under its id once. An id taken for
+        an order whose placement then fails before its reservation - after
+        its cancel - is simply not used: nothing was written or sent under
+        it, and the next order takes its own."""
         intent_id = _CURRENT_INTENT.get()
         if not intent_id:
             return
@@ -4361,7 +5522,11 @@ class Trader():
                        and trade.order.totalQuantity == order.totalQuantity]
             if len(matches) != 1:
                 raise ValueError('foreign broker reference is not a verified same-quantity modification')
-        if not order.orderId:
+        taken = getattr(self, '_order_id_taken', None)
+        if not order.orderId and (taken is None or taken[0] is not self.client.ib or taken[2] is not order):
+            # No id is waiting for THIS order on this connection. (One taken
+            # for another order, or on an earlier connection, is dropped: it
+            # was never written or sent.)
             await self._floor_order_ids()
             allocated_id = self.client.ib.client.getReqId()
             # IB.placeOrder treats zero as unallocated, so never reserve it.
@@ -4370,7 +5535,44 @@ class Trader():
             if (not isinstance(allocated_id, int) or isinstance(allocated_id, bool)
                     or allocated_id <= 0):
                 raise ValueError('broker order ID allocation requires a positive integer')
-            order.orderId = allocated_id
+            self._order_id_taken = (self.client.ib, allocated_id, order)
+        # Whether the owner label can take the request's id: the questions
+        # reserve_broker_order's stamp asks, asked here, before anything is
+        # written. A label that is not text fails on one of these lines with
+        # the error it always failed with - it used to fail only after the
+        # reservation had been journaled.
+        label = order.orderRef
+        bare = isinstance(label, str) and label.endswith('|mmr:')
+        if bare:
+            label = label[:-len('|mmr:')]
+        if bare or '|mmr:' not in label:
+            suffix = f'|mmr:{intent_id}'
+            if len(suffix.encode()) > 200:
+                raise ValueError('client_intent_id is too long for broker recovery identity')
+            label.encode()
+
+    async def reserve_broker_order(self, order: Order, is_exit: bool = False,
+                                   contract: Optional[Contract] = None) -> None:
+        intent_id = _CURRENT_INTENT.get()
+        if not intent_id:
+            return
+        # The refusals that need no write, and an order id. Reduction
+        # coordination has asked them already when it cancelled anything for
+        # this order; asked here they are the same questions about the order
+        # as it is now (the id taken then is still waiting, so none is taken
+        # again), and every other order meets them where it always did.
+        await self.prepare_broker_order(order, is_exit=is_exit, contract=contract)
+        if not order.orderId:
+            # Given to the order here, where it is reserved. No await between
+            # prepare_broker_order's answer and this line: the id that is
+            # waiting was taken for this order, on this connection.
+            taken = getattr(self, '_order_id_taken', None)
+            self._order_id_taken = None
+            if taken is None:       # not reachable: prepare_broker_order has just answered for it
+                raise ValueError('broker order ID allocation requires a positive integer')
+            order.orderId = taken[1]
+        from trader.data.server_order_journal import EmergencyOrderJournal
+        broker_reference = split_order_reference(order.orderRef)[1] or intent_id
         journal = _CURRENT_JOURNAL.get() or await asyncio.to_thread(self.server_order_journal)
         metadata = (dict(conid=contract.conId, action=order.action,
                          quantity=num(order.totalQuantity), is_exit=is_exit,
@@ -4426,15 +5628,14 @@ class Trader():
         # position twice and its reservation was never retired (BUG-191). The
         # bare marker is taken off and the label gets its id like any other,
         # inside the same 255 bytes. Only the reference changes. (A label
-        # that is not text is not looked at: it fails below as it always did.)
+        # that is not text never gets here: prepare_broker_order refused it.)
         label = order.orderRef
         bare = isinstance(label, str) and label.endswith('|mmr:')
         if bare:
             label = label[:-len('|mmr:')]
         if bare or '|mmr:' not in label:
+            # (That the id fits was asked by prepare_broker_order, above.)
             suffix = f'|mmr:{intent_id}'
-            if len(suffix.encode()) > 200:
-                raise ValueError('client_intent_id is too long for broker recovery identity')
             prefix = label.encode()[:max(0, 255 - len(suffix.encode()))].decode(errors='ignore')
             order.orderRef = prefix + suffix
 
@@ -4560,7 +5761,12 @@ class Trader():
         else:
             refused = 0     # acknowledged, or something else is in the way as well
         self._execution_replay_refused = (ib, refused)
+        # One order stored as more than one row when the service started: no
+        # replay is acknowledged again, whatever it reads ('' otherwise).
+        standing = self._replay_cannot_clear(tracker) if acknowledged is False else ''
         if not what:
+            if acknowledged is False:
+                self._say_replay_unacknowledged(ib, tracker, standing)
             return
         reported_ib, reported = getattr(self, '_execution_replay_refusals_reported', (None, frozenset()))
         if reported_ib is not ib:
@@ -4572,7 +5778,35 @@ class Trader():
         logging.error('broker execution replay is NOT complete: the order tracker could not read %s. '
                       'New exposure stays disabled, and no reservation is released because the broker does '
                       'not report its order, until a replay has read every order the broker lists '
-                      '(retried every %ss)', what, self._EXECUTION_REPLAY_RETRY_S)
+                      '(retried every %ss)%s', what, self._EXECUTION_REPLAY_RETRY_S,
+                      f'. That will not be enough here, and a replay cannot clear the rest: {standing}'
+                      if standing else '')
+
+    def _say_replay_unacknowledged(self, ib, tracker, standing: str) -> None:
+        """A replay read IB's whole answer and the tracker read every order in
+        it - and still did not acknowledge it. Say why, once per connection for
+        each reason (repeats at DEBUG): until now nothing did, and every
+        opening is refused meanwhile."""
+        health = getattr(tracker, 'health', None)
+        health = health if isinstance(health, dict) else {}
+        pending = health.get('pending')
+        why = standing or str(health.get('error') or '') or (
+            f'{pending} observation(s) of it were still waiting to be journaled'
+            if isinstance(pending, int) and not isinstance(pending, bool) and pending > 0
+            else 'the tracker gave no reason')
+        reported_ib, reported = getattr(self, '_execution_replay_unacknowledged_reported', (None, frozenset()))
+        if reported_ib is not ib:
+            reported = frozenset()
+        if why in reported:
+            logging.debug('broker execution replay still not acknowledged by the order tracker: %s', why)
+            return
+        self._execution_replay_unacknowledged_reported = (ib, reported | {why})
+        logging.warning(
+            'broker execution replay was read in full but the order tracker did NOT acknowledge it: %s. '
+            'New exposure stays disabled until a replay is acknowledged (retried every %ss)%s',
+            why, self._EXECUTION_REPLAY_RETRY_S,
+            '. A replay cannot clear this: one order is stored as more than one row in the execution '
+            'journal, and the stored rows have to be reconciled' if standing else '')
 
     def _replay_left_to_the_retry(self) -> bool:
         """Should execution_snapshot leave the replay the tracker owes to the
@@ -4635,7 +5869,15 @@ class Trader():
                 pass
             if loop is None or not loop.is_running():
                 return None
-            logging.info('broker execution replay still required; retrying')
+            standing = self._replay_cannot_clear(tracker)
+            if standing:
+                # The replay still runs (it is what brings the broker's fills
+                # in); the line no longer reads as if it could end this.
+                logging.info('broker execution replay still required; retrying - but a replay cannot clear '
+                             'this state: %s. New exposure stays disabled until the stored rows are '
+                             'reconciled; exits and cancels are served', standing)
+            else:
+                logging.info('broker execution replay still required; retrying')
             return loop.create_task(self._replay_broker_executions())
         except Exception as ex:
             logging.warning('execution replay retry tick failed: %s', ex)
@@ -5049,7 +6291,10 @@ class Trader():
             # side of a limit entry, or an inverted bracket, fires the moment
             # the entry fills. Deliberately after classification — a closing
             # entry has its legs dropped just below and must never be refused
-            # for them.
+            # for them. The same call refuses a leg value that is not a
+            # usable number (IBKR's "no value" number as a stop, a target or
+            # a trailing distance, BUG-246) - here, before the margin preview
+            # and before anything is staged.
             geometry_errors = spec.validate(action=str(action).upper())
             if geometry_errors:
                 return SuccessFail.fail(
@@ -5125,6 +6370,9 @@ class Trader():
             )
             if not instrument_result.approved:
                 return SuccessFail.fail(error=instrument_result.reason)
+            # A report, never a decision: a gate with no filter object
+            # approved that without the deny / allow lists (it is counted).
+            note_opening_without_filter(self.risk_gate)
 
             # Build a temporary entry order for margin simulation
             probe_order = _build_entry(**common)
@@ -5179,6 +6427,17 @@ class Trader():
             # read off the snapshot just awaited. No reference, or a position
             # that was not read at classification: nothing is judged. Nothing
             # has been reserved or sent at this point.
+            #
+            # Among the orders refused here is one that is in truth a CLOSE
+            # (BUG-248): shares the broker has not reported yet read 0, so
+            # the sale of them is "opening", and a stop that is sound against
+            # the bid and the ask is refused when a stale last trade lies
+            # beyond it (100 just bought, 13.4 / 13.6, last 15: SELL 100 at
+            # market with a stop at 14). That order was a sell and a RESTING
+            # stop, not a close with a child that reverses it at once. The
+            # server cannot tell it from the opening of a short; the "current
+            # price" its reply names is the last trade; the way out is the
+            # same order without the stop leg, or `mmr close`.
             if (reference is not None and spec.order_type == 'MARKET'
                     and spec.exit_type != 'NONE' and opening_is_a_read):
                 leg_errors = spec.validate(action=action, reference_price=reference)
@@ -5188,6 +6447,23 @@ class Trader():
 
             position_value, position_value_evaluable = opening_valuation(
                 action, spec.order_type, spec.limit_price, live, quantity, multiplier)
+
+            # An exchange-rate table that cannot be read: the conversion
+            # below answers "no rate" for it, and until it did the reader's
+            # exception ended this opening on this line. "No rate" refuses a
+            # stock (concentration has no value to judge) but not a currency
+            # pair, which that check does not apply to - so the refusal is
+            # made here, for every instrument, in words (BUG-402). Opens
+            # only: this is the non-exit branch. Nothing has been reserved
+            # or sent.
+            rates_error = exchange_rates_unreadable(self)
+            if rates_error is not None:
+                logging.warning(
+                    'opening order not sent: %s %s %s (conId %s): the exchange rates of the account '
+                    'could not be read (%s: %s)',
+                    action, quantity, getattr(contract, 'symbol', '?'), getattr(contract, 'conId', '?'),
+                    type(rates_error).__name__, rates_error)
+                return SuccessFail.fail(error=EXCHANGE_RATES_UNREADABLE)
 
             converted = self.convert_notional(position_value, contract.currency)
             position_value_evaluable = position_value_evaluable and converted is not None
@@ -5204,6 +6480,16 @@ class Trader():
                 # concentration input. Unreadable is unevaluable: refuse.
                 logging.error('refusing open (fail-closed): %s', ex)
                 return SuccessFail.fail(error=f'Risk gate: concentration unevaluable — {ex}')
+            except OpeningPositionUnreadError as ex:
+                # A currency pair whose position read failed: refused where
+                # the gate below refuses a stock in that state, in the same
+                # sentence with the reason (a pair is exempt from the check
+                # that refuses the stock, and was placed). Opens only: this
+                # is the non-exit branch. Nothing has been reserved or sent.
+                logging.error(
+                    'refusing open (fail-closed): %s %s %s (conId %s): %s',
+                    action, quantity, getattr(contract, 'symbol', '?'), getattr(contract, 'conId', '?'), ex)
+                return SuccessFail.fail(error=f'Risk gate: {ex}')
             # The gate reads the order history from the trading database. On
             # this thread - the event loop, inside the account order lock -
             # that read stopped the whole service for as long as another
@@ -5633,14 +6919,89 @@ class Trader():
         observable = await self.executioner.subscribe_place_order_direct(
             mint_approved_order(contract, order, is_exit=True,
                                 exit_reason=ExitReason.POSITION_CLASSIFIED))
+        # (The words for a placement that returned without a receipt, which
+        # the chokepoint never does: it answers with a trade or raises.)
+        trade, failure = None, 'UNKNOWN: resize submission requires reconciliation: no receipt was returned'
         try:
             trade = await asyncio.wait_for(observable.pipe(ops.take(1)), timeout=8.0)
         except Exception as ex:
-            return SuccessFail.fail(error=f'UNKNOWN: resize submission requires reconciliation: {ex}')
-        return SuccessFail.success(obj={
+            failure = f'UNKNOWN: resize submission requires reconciliation: {ex}'
+            # A trim refused BEFORE any broker order was reserved for it - no
+            # route, a malformed order, no order id, the shares held by an
+            # earlier send - sent nothing, and "requires reconciliation" sent
+            # the operator off to reconcile an order that does not exist
+            # while the same reply was marked "nothing was sent" (BUG-187).
+            # It says so, with the refusal's own reason. WORDS ONLY: the lead
+            # keeps a marker the filing rule reads (_is_transient_refusal),
+            # so the request is filed as before - it may be asked again under
+            # the same id - where a bare refusal would be filed final.
+            #
+            # "No order was reserved" is this process's own memory of the
+            # orders it reserved under the request (reserve_broker_order).
+            # The UNKNOWN words stay for everything else: an order was
+            # reserved (a lost receipt, the 8 s wait running out), a request
+            # with no id to remember it under, and the chokepoint's typed
+            # "order not sent" refusal - an order WAS reserved for that one
+            # and released when the closed socket refused the hand-over.
+            intent_id = _CURRENT_INTENT.get()
+            if (intent_id and not isinstance(ex, OrderNotSentRefusal)
+                    and not (getattr(self, '_intents_with_reserved_orders', None) or {}).get(intent_id)):
+                failure = f'DEFERRED: trim not sent: {ex}; nothing was sent'
+        # What the trim's placement cancelled, read by the placement that
+        # caused it and still under its hold of the order lock (BUG-276).
+        # "No working exit" was decided above from IB's answer to THIS
+        # client's open-orders request; reduction coordination decides from
+        # every working order the service knows of (working_trades). An exit
+        # of the caller's own that the first read did not show is cancelled
+        # by the trim, and until 2026-12 nothing here read the record: the
+        # reply said NO_EXISTING_PROTECTION and the only trace was the
+        # "never accounted for" ERROR when the next request took the lock.
+        # REPORT ONLY: the same trim is sent, nothing more is deferred and
+        # nothing is put back.
+        symbol = getattr(contract, 'symbol', '?')
+        displaced: list = []
+        try:
+            if hasattr(self.executioner, 'pop_displaced'):
+                read = self.executioner.pop_displaced()
+                displaced = read if isinstance(read, list) else []
+        except Exception as ex:
+            logging.error('resize_position: could not report the working exits this trim cancelled '
+                          '(its result stands as it is): %s', ex)
+        if trade is None:
+            if displaced:
+                # One sentence naming the cancelled order ids. It gives no
+                # reason and so brings none of the words a reply is filed by:
+                # the failure keeps the words it had - and is the reply
+                # whatever the sentence runs into.
+                try:
+                    note = await self._displaced_note(displaced, symbol, restore=False, outcome_known=True)
+                    failure = f"{failure.rstrip('.')}.{note}"
+                except Exception as ex:
+                    logging.error('resize_position: could not report the working exits this trim cancelled '
+                                  '(its result stands as it is): %s', ex)
+            return SuccessFail.fail(error=failure)
+        # The target is echoed as a plain float: the reply crosses the RPC
+        # boundary and is written into the intent journal, and a target that
+        # arrived as a numpy integer or a 32-bit float was neither a Python
+        # number nor something the journal could write (BUG-186). It is NOT
+        # converted before the request's checksum (_run_order_intent).
+        submitted = SuccessFail.success(obj={
             'status': 'SUBMITTED', 'order_ids': [trade.order.orderId],
-            'target_quantity': target_quantity,
+            'target_quantity': float(target_quantity),
             'protection': 'NO_EXISTING_PROTECTION'})
+        if displaced:
+            try:
+                from trader.trading.executioner import describe_displaced
+                lines = describe_displaced(displaced)
+                if lines:
+                    submitted.warnings = lines
+                    submitted.obj['protection'] = 'WORKING_EXITS_DISPLACED_BY_TRIM: ' + '; '.join(lines)
+                    for line in lines:
+                        logging.warning('resize_position: %s', line)
+            except Exception as ex:
+                logging.error('resize_position: could not report the working exits this trim cancelled '
+                              '(its result stands as it is): %s', ex)
+        return submitted
 
     async def _place_standalone_order(
         self,
@@ -5758,6 +7119,10 @@ class Trader():
             observable.pipe(ops.take(1)).subscribe(Observer(on_next=on_next, on_error=on_error, on_completed=lambda: None))
             await task.wait()
             displaced = self.executioner.pop_displaced() if hasattr(self.executioner, 'pop_displaced') else []
+            # Whether THIS protective order went out smaller than asked
+            # (BUG-206). Read here, before any put-back below passes through
+            # the chokepoint again, and reported by the accepted branch only.
+            cuts = take_cuts(getattr(self, 'executioner', None))
 
             if not result_trade:
                 # Coordination may already have cancelled the working stop this
@@ -5791,16 +7156,48 @@ class Trader():
 
             # A receipt is not acceptance: wait for IB's verdict before
             # claiming the position is protected (trader.trading.order_acceptance).
-            from trader.trading.order_acceptance import REJECTED, await_acceptance
+            from trader.trading.order_acceptance import ENDED, REJECTED, UNCONFIRMED, await_acceptance
             verdict, detail = await await_acceptance(
                 result_trade, timeout=getattr(self, 'ACCEPTANCE_TIMEOUT_S', 4.0))
+            if verdict == ENDED:
+                # Over, and not by IB's word against it (order_acceptance):
+                # some of it traded before it ended, or a cancel that was
+                # requested ended it. It protects nothing, so this is a
+                # failure - but the exits it displaced are NOT put back. After
+                # a fill they were sized for the position before it traded (a
+                # sell stop for 100 over the 70 left, or over none); after a
+                # cancel request - `cancel` and `cancel-all` take no order
+                # lock and can land inside this wait - a stop put back would
+                # be an order placed after the operator's own cancel. They
+                # are named, and nothing is cancelled or placed.
+                symbol = getattr(contract, 'symbol', '?')
+                msg = (f'protective {order_type} {action} {quantity:g} {symbol} '
+                       f'(order {result_trade.order.orderId}) is NOT working: {detail}.')
+                msg += await self._account_for_displaced(displaced, symbol, restore=False, outcome_known=True)
+                logging.error(msg)
+                return SuccessFail.fail(error=msg)
             if verdict != REJECTED:
+                if verdict == UNCONFIRMED:
+                    # Kept on no verdict at all. If the broker ends it later
+                    # without its ever having worked, that is said (once).
+                    from trader.trading.executioner import split_displaced
+                    cancelled_for_it = split_displaced(
+                        displaced, getattr(self, 'trading_runtime_ib_client_id', None))[0]
+                    self._watch_kept_protective(
+                        result_trade, getattr(contract, 'symbol', '?'),
+                        [getattr(order, 'orderId', '?') for _contract, order, _remaining in cancelled_for_it])
                 ok = SuccessFail.success(obj=result_trade)
                 if displaced:
                     from trader.trading.executioner import describe_displaced
                     ok.warnings = describe_displaced(displaced)
                     for line in ok.warnings:
                         logging.warning('place_standalone_order: %s', line)
+                if cuts:
+                    # The stop covers less than was asked: other working
+                    # orders, or an earlier send IB has not confirmed, hold
+                    # the rest. Said in a field of its own - `warnings` is
+                    # read as "replaced", the word for a cancelled exit.
+                    setattr(ok, 'cut', cuts)
                 return ok
 
             symbol = getattr(contract, 'symbol', '?')
@@ -5824,6 +7221,71 @@ class Trader():
             if note:
                 return SuccessFail.fail(error=f'{type(ex).__name__}: {ex}.{note}')
             return SuccessFail.fail(exception=ex)
+
+    def _watch_kept_protective(self, trade: Any, symbol: str, displaced_ids: list) -> None:
+        """Say it when a protective order that was KEPT without a verdict is
+        ended by the broker without ever having worked.
+
+        A protective order whose acceptance wait ends with no word from the
+        broker - or with nothing but notices about a live order - is kept:
+        `protect` answers success, an exit put back is reported re-placed. If
+        the broker then ends that order (a hold that fails), nothing protects
+        the instrument: the exits it had displaced were cancelled for it and
+        the request that could have said so has answered. Until 2026-12-15
+        nothing said so at all (the owner's answer of that day: "a kept stop
+        that never worked and is then ended brings the old stop back or is
+        said at ERROR").
+
+        This is the ERROR, once per order. Nothing is placed or cancelled
+        here: putting the old stop back at this point would be a placement
+        nobody is waiting for, under the order lock, sized for a position
+        read when it was displaced, whose coordination could cancel a stop
+        placed since. That part is not built.
+
+        Silent, and the watch over, when the order works or trades (from
+        then on it is a working order like any other), and when it ends
+        after a cancel was requested for it (``order_acceptance.ENDED``: the
+        operator's `cancel`, the executor's own, coordination's - the ending
+        was asked for). The watch is on this connection's Trade object: a
+        connection that is rebuilt ends it without a word, as before.
+
+        ENDED means over at the broker (Cancelled / ApiCancelled /
+        Inactive). ``classify`` also answers REJECTED for an order that is
+        still LIVE under the marker of a warning that is no notice (434, a
+        399 text that is not the hold): the broker has not ended that order
+        and can still take it, so nothing is said and the watch goes on, as
+        it does while there is no verdict.
+        """
+        from trader.trading.order_acceptance import REJECTED, UNCONFIRMED, classify, ever_worked, is_over
+        try:
+            event = trade.statusEvent
+
+            def on_status(*_args: Any) -> None:
+                try:
+                    verdict, detail = classify(trade)
+                    if verdict == UNCONFIRMED:
+                        return
+                    if verdict == REJECTED and not is_over(trade):
+                        return
+                    event.disconnect(on_status)
+                    if verdict != REJECTED or ever_worked(trade):
+                        return
+                    order = trade.order
+                    replaced = (f'; the exit order(s) {displaced_ids} cancelled to make room for it were not '
+                                f'put back' if displaced_ids else '')
+                    logging.error(
+                        '%s: protective %s %s %s (order %s) was kept at the end of its acceptance wait without '
+                        'a working status, and the broker has now ended it (%s). It never worked and protects '
+                        'nothing%s: %s HAS NO STOP from that request - check `mmr orders` and re-protect %s if '
+                        'it is still held.',
+                        symbol, order.orderType, order.action, f'{float(order.totalQuantity):g}', order.orderId,
+                        detail, replaced, symbol, symbol)
+                except Exception as ex:
+                    logging.error('watch on kept protective order of %s failed: %s', symbol, ex)
+
+            event.connect(on_status, keep_ref=True)
+        except Exception as ex:
+            logging.error('could not watch kept protective order of %s: %s', symbol, ex)
 
     async def _account_for_displaced(self, displaced: list, symbol: str, *, restore: bool,
                                      outcome_known: bool = False) -> str:
@@ -5972,6 +7434,8 @@ class Trader():
                 if verdict in (ACCEPTED, UNCONFIRMED):
                     restored.append(trade.order.orderId)
                     replaces[trade.order.orderId] = old_id
+                    if verdict == UNCONFIRMED:
+                        self._watch_kept_protective(trade, getattr(d_contract, 'symbol', '?'), [])
                 else:
                     lost.append(old_id)
             except Exception as ex:
@@ -6014,11 +7478,30 @@ class Trader():
         skip_risk_gate: bool = False, approver_key: str = '', allow_open: bool = True,
         client_intent_id: str = '', allow_overnight: bool = False,
     ) -> Observable[Trade]:
+        # `debug` is retired (the owner's decision 57 of 2026-12-13): nothing
+        # reads it. It stays a parameter here and of _place_order_simple, and
+        # is handed down with the caller's value, because the durable intent
+        # of a direct order is fingerprinted over _place_order_simple's bound
+        # arguments (defaults applied, _run_order_intent). Dropped from either
+        # signature, every direct intent's fingerprint changes, and a direct
+        # exit deferred before the upgrade is refused as "intent ID reused
+        # with a different account or payload" when it is retried after it.
         args = (contract, action, equity_amount, quantity, limit_price,
                 market_order, stop_loss_percentage)
         kwargs = dict(algo_name=algo_name, debug=debug, skip_risk_gate=skip_risk_gate,
                       approver_key=approver_key, allow_open=allow_open, allow_overnight=allow_overnight)
-        async with self.serialized_orders():
+        # A direct order's quote is read BEFORE the lock is taken, and handed
+        # on (the owner's decision 16a of 2026-12-13) - and only for an order
+        # that uses one: an order sized from an amount, and an order that has
+        # an opening part at this look. An order that states its quantity and
+        # only reduces (every `mmr close`, `sell --quantity` within the
+        # holding) requests no quote at all. Until 2026-12 every direct order
+        # awaited one under the lock - up to 17 s when market data is dark -
+        # and every other order of the account, exits included, queued behind
+        # that wait (BUG-66). Not an argument of the hashed call: no
+        # fingerprint changes.
+        uses_a_quote = self._direct_order_uses_a_quote(contract, action, quantity, allow_open)
+        async with self._quote_read_before_the_lock(contract, uses_a_quote), self.serialized_orders():
             intent_id = client_intent_id
             if not intent_id and not isinstance(getattr(self, 'duckdb_path', None), str):
                 return await self._place_order_simple(
@@ -6033,10 +7516,32 @@ class Trader():
             # function had returned - the lock released - and, for a failure,
             # to say the order's "outcome is unknown" whatever had happened
             # to it (BUG-30).
+            #
+            # The placement has RETURNED: what follows is bookkeeping about an
+            # order that is already at the broker, or already refused. It
+            # must not replace that answer. Reading the record was outside
+            # any guard, so a read that failed left this function as an
+            # exception - the caller of a close that WAS placed was shown an
+            # error and might send it again (BUG-224). Nothing known makes the
+            # read fail; if it does, the answer goes out as it is, the failure
+            # is logged, and a placed order's reply says that exits may have
+            # been cancelled and could not be listed.
             executioner = getattr(self, 'executioner', None)
-            displaced = executioner.pop_displaced() if hasattr(executioner, 'pop_displaced') else []
+            unlisted = False
+            try:
+                displaced = executioner.pop_displaced() if hasattr(executioner, 'pop_displaced') else []
+            except Exception as ex:
+                logging.error(
+                    'place_order_simple: %s %s: could not read the working exits this order cancelled '
+                    '(%s: %s); its answer goes out without them - check `mmr orders`',
+                    action, getattr(contract, 'symbol', '?'), type(ex).__name__, ex)
+                displaced, unlisted = [], True
             if not isinstance(displaced, list):
                 displaced = []
+            # ... and whether its exit went out smaller than asked (BUG-206).
+            # Read here whatever the result is, so that the record is never
+            # left for a later request; handed over for a PLACED order only.
+            cuts = take_cuts(getattr(self, 'executioner', None))
             if not result.is_success():
                 error = str(result.error)
                 not_submitted = getattr(result, 'not_submitted', False) is True
@@ -6057,6 +7562,7 @@ class Trader():
                 # neither reads the executioner's record for this order nor
                 # has anything it could re-place.
                 setattr(failure, 'displaced', [])
+                setattr(failure, 'cut', [])
                 return failure
             observable = rx.of(cast(Trade, result.obj))
             if hasattr(result, 'execution_outcome'):
@@ -6064,6 +7570,12 @@ class Trader():
             setattr(observable, 'client_intent_id', getattr(result, 'client_intent_id', intent_id))
             # What a placed order cancelled, for the reply's warnings.
             setattr(observable, 'displaced', displaced)
+            # Handed over ALWAYS (empty when nothing was cut), so that the RPC
+            # wrapper does not read the executioner's record for this order.
+            setattr(observable, 'cut', cuts)
+            if unlisted:
+                # ... and that the list could not be read: one warning.
+                setattr(observable, 'displaced_unlisted', True)
             return observable
 
     async def _place_order_simple(
@@ -6088,40 +7600,86 @@ class Trader():
         position concluded: a close must never be blocked behind a proposal,
         but the OPENING half of a position-crossing order, and an order no
         share of which reduces the position read below, are new trades and
-        have to go through propose → approve like any other."""
-        # The snapshot is only NEEDED to size an amount.
-        # A quantity-specified order (every `mmr close`, `sell --quantity`)
-        # does not use it for the order at all — yet a failed snapshot used to
-        # raise here, so with market data dark (10197 competing session, a
-        # delayed-only venue, no ticks) a manual exit could not be sent, while
-        # also holding the account order lock for the snapshot's whole wait.
-        # Now it is best-effort unless sizing depends on it. Without a price an
-        # OPEN is still refused downstream (concentration is unevaluable).
+        have to go through propose → approve like any other.
+
+        ``debug`` is retired and read by NOTHING in here (the owner's decision
+        57 of 2026-12-13). It stays in this signature because these bound
+        arguments are what a direct order's durable intent is fingerprinted
+        over (see ``place_order_simple``)."""
+        # The quote is only NEEDED to size an amount, and to value an opening
+        # part. A quantity-specified order that only reduces (every `mmr
+        # close`, `sell --quantity` within the holding) uses it for nothing -
+        # and until 2026-12 this function awaited a snapshot HERE for every
+        # direct order, under the account order lock: 4.1 s for a stream with
+        # a last trade and no book, 15 s on a silent one, with every other
+        # order of the account, exits included, queued behind it (BUG-66; the
+        # owner's decision 16a of 2026-12-13). No snapshot is requested here
+        # any more:
         #
-        # An amount at a LIMIT needs it as well (BUG-134): by today's rule
-        # helper_create_order sizes every amount on the side of the quote the
-        # order pays, whatever limit it carries, so with no snapshot there is
-        # nothing to size it at. This line used to leave that order out
-        # ("an amount without a limit price"): it went on with an empty quote,
-        # after a WARNING that a "quantity-specified" order was being placed,
-        # and was refused by the sizing step. It is refused here now, in the
-        # words the amount at the market already gets; the same orders are
-        # refused, and nothing waits longer. Should the owner decide that a
-        # limit order's amount is sized at its own limit (the open question
-        # "an amount as a ceiling"), that order needs no quote and the second
-        # half of this condition goes with the rule. An order that states
-        # neither a quantity nor an amount keeps its own refusal below.
+        #   * the wrapper read one BEFORE it took the lock for an order that
+        #     uses one at its look (sized from an amount; an opening part),
+        #     and handed it on - it is used here, and its failure is "no
+        #     quote" here, without a second request;
+        #   * an order for which nothing was handed on and that states its
+        #     quantity is built without one (the empty ticker that stood in
+        #     for dark market data until now). Should it turn out, at the
+        #     split below, to have an opening part after all - the position
+        #     moved while it queued - that part reads its quote THERE, after
+        #     the reducing part has been placed.
+        #
+        # An amount at a LIMIT needs a quote as well (BUG-134): by today's
+        # rule helper_create_order sizes every amount on the side of the quote
+        # the order pays, whatever limit it carries, so with no snapshot there
+        # is nothing to size it at, and it is refused here in the words the
+        # amount at the market gets. Should the owner decide that a limit
+        # order's amount is sized at its own limit (the open question "an
+        # amount as a ceiling"), that order needs no quote and the second half
+        # of this condition goes with the rule. An order that states neither
+        # a quantity nor an amount keeps its own refusal below.
         needs_quote = quantity is None and (not limit_price or bool(equity_amount))
-        try:
-            latest_tick: Ticker = await self.client.get_snapshot(contract)
-        except Exception as ex:
+        # ``quote``: what an opening part of this order is valued from, when
+        # there is one to hand. ``quote_asked``: a quote was read for this
+        # order - before the lock, or just below - so none is requested again,
+        # whatever became of that read.
+        quote: Any = None
+        quote_asked = False
+        built_from: Any = None
+        no_quote_because: Optional[BaseException] = None
+        handed = _handed_on_for(contract)
+        if handed is not None:
+            quote_asked = True
+            if handed.tick is None:
+                no_quote_because = handed.error if handed.error is not None else LookupError('no quote was read')
+            else:
+                # An amount is sized from the quote that was read for it,
+                # whatever its age: the age bound is about VALUING an opening
+                # part, and refusing to size would refuse an amount-sized
+                # reduction that waited for the lock. A quote that is too old
+                # values nothing, and is not read again.
+                built_from = handed.tick
+                if handed.too_old():
+                    logging.warning(
+                        'the quote read for %s %s before the order lock is %.0fs old (at most %.0fs is '
+                        'used): an opening part of this order is not valued from it, and it is not read again',
+                        action, contract.symbol, handed.age(), PRELOCK_QUOTE_MAX_AGE_S)
+                else:
+                    quote = handed.tick
+        elif not quantity:
+            # Sized from an amount by a caller that came past no read before
+            # the lock: the quote is asked for here, as it always was.
+            quote_asked = True
+            try:
+                quote = built_from = await self._quote_for_order(contract)
+            except Exception as ex:
+                no_quote_because = ex
+        if no_quote_because is not None:
             if needs_quote:
                 return rx.throw(ValueError(
-                    f'Cannot size {contract.symbol} from an amount: no market data ({ex})'))
+                    f'Cannot size {contract.symbol} from an amount: no market data ({no_quote_because})'))
             logging.warning(
                 'no market-data snapshot for %s (%s); placing the quantity-specified '
-                '%s without one', contract.symbol, ex, action)
-            latest_tick = new_ticker(contract)
+                '%s without one', contract.symbol, no_quote_because, action)
+        latest_tick: Ticker = built_from if built_from is not None else new_ticker(contract)
 
         if quantity is None and equity_amount is not None:
             # An amount is in the ACCOUNT's base currency. Dividing it by the
@@ -6143,7 +7701,6 @@ class Trader():
             market_order,
             stop_loss_percentage,
             algo_name=algo_name,
-            debug=debug
         )
 
         # Position-value hint for the concentration check, for the order that
@@ -6157,8 +7714,12 @@ class Trader():
         # short opened with a lowball limit, and a MARKET order with a low
         # limit riding along, were valued at that limit (BUG-01).
         #
-        # Read from the snapshot this path has already fetched: no second
-        # request, nothing new awaited under the order lock.
+        # Valued from the quote that is to hand - the one read for this order
+        # before the lock - and from an empty quote when there is none: no
+        # request is made for it here. An order for which nothing was read
+        # (it only reduced at the look before the lock) and that has an
+        # opening part at the split below is valued again THERE, from a quote
+        # read under the lock, after its reducing part has been placed.
         #
         # This runs BEFORE the order is classified, for every direct order, so
         # it is total: whatever goes wrong in here is logged and leaves the
@@ -6170,28 +7731,29 @@ class Trader():
         # OverflowError for an integer too large for a float, and out there
         # that failed every direct order on such a contract - a close as much
         # as an open.
-        position_value_hint: Optional[float] = None
-        try:
-            side = 'BUY' if action == Action.BUY else 'SELL'
-            value, evaluable = direct_opening_valuation(
-                side,
-                'MARKET' if market_order else 'LIMIT',
-                limit_price,
-                num_or_none(contract_order.order.lmtPrice),
-                latest_tick.ask if side == 'BUY' else latest_tick.bid,
-                getattr(latest_tick, 'last', None),
-                getattr(latest_tick, 'close', None),
-                num(contract_order.order.totalQuantity),
-                TradeExecutioner._multiplier(contract),
-            )
-            if evaluable:
-                position_value_hint = value
-        except Exception as ex:
-            logging.error(
-                'could not value %s %s for the concentration check (%s: %s); handing the gate '
-                '"not evaluable": an order with an opening part is refused, an exit is unaffected',
-                action, getattr(contract, 'symbol', '?'), type(ex).__name__, ex)
-            position_value_hint = None
+        def value_from(tick: Any) -> Optional[float]:
+            try:
+                side = 'BUY' if action == Action.BUY else 'SELL'
+                value, evaluable = direct_opening_valuation(
+                    side,
+                    'MARKET' if market_order else 'LIMIT',
+                    limit_price,
+                    num_or_none(contract_order.order.lmtPrice),
+                    tick.ask if side == 'BUY' else tick.bid,
+                    getattr(tick, 'last', None),
+                    getattr(tick, 'close', None),
+                    num(contract_order.order.totalQuantity),
+                    TradeExecutioner._multiplier(contract),
+                )
+                return value if evaluable else None
+            except Exception as ex:
+                logging.error(
+                    'could not value %s %s for the concentration check (%s: %s); handing the gate '
+                    '"not evaluable": an order with an opening part is refused, an exit is unaffected',
+                    action, getattr(contract, 'symbol', '?'), type(ex).__name__, ex)
+                return None
+
+        position_value_hint: Optional[float] = value_from(quote if quote is not None else new_ticker(contract))
 
         # FLIP SPLITTING on the direct path too. This is the path the
         # 2026-07-27 probe used (`mmr sell QBTS --quantity 5` against 3 held),
@@ -6209,7 +7771,7 @@ class Trader():
                 'gated' if allow_open else 'REFUSED: opens need propose → approve')
             reduce_order = self.executioner.helper_create_order(
                 contract, action, latest_tick, None, plan.reduce_qty,
-                limit_price, market_order, stop_loss_percentage, algo_name, debug)
+                limit_price, market_order, stop_loss_percentage, algo_name)
             reduce_obs = await self.executioner.place_order(
                 contract_order=reduce_order,
                 condition=ExecutorCondition.SANITY_CHECK,
@@ -6235,7 +7797,21 @@ class Trader():
                 try:
                     open_order = self.executioner.helper_create_order(
                         contract, action, latest_tick, None, plan.open_qty,
-                        limit_price, market_order, stop_loss_percentage, algo_name, debug)
+                        limit_price, market_order, stop_loss_percentage, algo_name)
+                    if position_value_hint is None and not quote_asked:
+                        # This opening part exists only under the lock: the
+                        # order only reduced at the look taken before it, so
+                        # no quote was read for it. Read here, AFTER the
+                        # reduction above has been placed. A read that fails
+                        # leaves the part without a value, and the gate
+                        # refuses it in its own words, as it always did.
+                        quote_asked = True
+                        try:
+                            position_value_hint = value_from(await self._quote_for_order(contract))
+                        except Exception as ex:
+                            logging.warning(
+                                'no market-data snapshot for %s (%s); the opening part of the %s is '
+                                'handed to the gate without a value', contract.symbol, ex, action)
                     open_value = position_value_hint * plan.open_qty / final_qty if position_value_hint is not None else None
                     open_obs = await self.executioner.place_order(
                         contract_order=open_order,
@@ -6295,6 +7871,23 @@ class Trader():
                 contract, 'MARKET' if market_order else 'LIMIT', True, allow_overnight)
             if overnight:
                 return rx.throw(ValueError(f'{contract.symbol}: {overnight}'))
+            if position_value_hint is None and not quote_asked:
+                # The WHOLE order opens, and only under the lock: it stated
+                # its quantity and only reduced at the look taken before the
+                # lock (a `sell --quantity` whose position went while it
+                # queued), so no quote was read for it. It is valued here,
+                # from a quote read under the lock - the one state in which
+                # this path still waits for market data there - and gated;
+                # it is not handed to the gate with no value. A read that
+                # fails leaves it without one, and the gate refuses it in its
+                # own words, as it always did.
+                quote_asked = True
+                try:
+                    position_value_hint = value_from(await self._quote_for_order(contract))
+                except Exception as ex:
+                    logging.warning(
+                        'no market-data snapshot for %s (%s); the %s is handed to the gate without '
+                        'a value', contract.symbol, ex, action)
 
         return await self.executioner.place_order(
             contract_order=contract_order,
@@ -6316,19 +7909,51 @@ class Trader():
 
     @log_method
     def cancel_all(self) -> SuccessFail[List[int]]:
+        """Ask IB to cancel every order THIS client placed that the book does
+        not show as ended, and no other order (owner decision 12 of
+        2026-12-13: "cancel-all cancels only this client's and names the
+        rest").
+
+        One cancel per order, by who the order is (``order_identity``): an
+        order whose latest status is an ended one gets none; an order whose
+        status is not known does. Success means each of those cancels was
+        made: ``obj`` lists their order ids, and ``warnings`` carries one
+        line for every order the book shows working that this client did not
+        place - another API client's, a manual one - which is NOT cancelled
+        and never is (an order of those that has ended at the broker,
+        ``ended_elsewhere``, is not named). A cancel that could not be made
+        fails the call, naming the order.
+
+        Until 2026-12 this walked every order number the book had ever held
+        (BUG-50): a cancel was sent for orders that had filled or been
+        cancelled, they were reported as cancelled, and one order of another
+        client - the book is loaded from an all-clients read, so one manual
+        TWS order was enough - made every cancel-all answer failure although
+        each order it may cancel had been cancelled.
+        """
+        own = self.trading_runtime_ib_client_id
         cancelled = []
         failed_cancels = []
-        for order_id, _ in self.book.get_orders().items():
-            trade: Optional[Trade] = self.cancel_order(order_id)
-            if trade:
-                cancelled.append(order_id)
-            else:
-                failed_cancels.append(order_id)
+        left_working = []
+        for order, latest in self.book.latest_by_identity().values():
+            status = getattr(getattr(latest, 'orderStatus', None), 'status', None)
+            if status in self._TERMINAL_STATUSES:
+                continue
+            order_id = getattr(order, 'orderId', None)
+            if placed_by(getattr(order, 'clientId', None), order_id, own):
+                trade: Optional[Trade] = self.cancel_order(order_id)
+                if trade:
+                    cancelled.append(order_id)
+                else:
+                    failed_cancels.append(order_id)
+            elif latest is None or not self.ended_elsewhere(latest):
+                left_working.append(order_left_working_line(order))
 
         if failed_cancels:
             return SuccessFail.fail(error=f'Failed to cancel: {failed_cancels}')
-        else:
-            return SuccessFail.success(obj=cancelled)
+        result = SuccessFail.success(obj=cancelled)
+        result.warnings = left_working
+        return result
 
     async def scanner_data(self, **kwargs) -> list[dict]:
         return await self.client.scanner_data(**kwargs)
@@ -6375,7 +8000,9 @@ class Trader():
                 'replay_required=%s unsettled_reservations=%s ib_answering=%s%s',
                 ib_connected,
                 bool(ib_connected and self._ib_upstream_connected),
-                book.get_open_order_count() if book is not None else 0,
+                # The count the risk gate reads (gather_risk_inputs).
+                (book.get_open_order_count(getattr(self, 'ib_account', None), self.ended_elsewhere)
+                 if book is not None else 0),
                 # Ticks the bounded publisher refused; a rising count is a
                 # degraded feed (subscribers see gaps), MONITORING.md.
                 getattr(self, 'zmq_pubsub_dropped_ticks', 0),
@@ -6390,7 +8017,14 @@ class Trader():
                 (f' farms_down=[{",".join(farms_down)}]' if farms_down else '') + self._gateway_pulse_text()
                 # The current connection's subscription setup has not completed
                 # (or is being retried): every opening is refused meanwhile.
-                + (' setup=pending' if self._ib_setup_pending() else ''),
+                + (' setup=pending' if self._ib_setup_pending() else '')
+                # Self-checks of the order path that failed while an order was
+                # being placed, since this start (_note_failed_self_check).
+                + (' failed_self_checks=%d' % _self_checks['count']
+                   if (_self_checks := _failed_self_checks_stated(self)) else '')
+                # Working exits that can execute more than the position holds
+                # (it shrank with no order of ours). Reported, never corrected.
+                + self._exits_over_pulse_text(),
             )
             self._say_farm_outage()
         except Exception as ex:
@@ -6970,6 +8604,16 @@ class Trader():
         # end. False = pending or being retried: every opening is refused
         # (margin_checks, `broker_setup`), exits are served.
         setup_complete = not self._ib_setup_pending()
+        # Where the policy the gate has in force is not what its configuration
+        # states (risk_gate.gate_status): limits changed on the running
+        # service, a gate with no trading-filter object. Read on every call,
+        # like the flags above - a change made a moment ago is not served
+        # from the cache as "none".
+        gate_stated = gate_status(getattr(self, 'risk_gate', None))
+        # The self-checks of the order path that failed while an order was
+        # being placed (_note_failed_self_check). Read on every call for the
+        # same reason: one that failed a moment ago is not served as "none".
+        self_checks_stated = _failed_self_checks_stated(self)
         now = time.monotonic()
         cached_ts = getattr(self, '_status_cache_ts', 0.0)
         if now - cached_ts < 1.0:
@@ -6978,7 +8622,9 @@ class Trader():
                     and cached.get('ib_connected') == ib_connected
                     and cached.get('ib_upstream_connected') == upstream_connected
                     and cached.get('ib_upstream_error') == upstream_error
-                    and cached.get('ib_setup_complete') == setup_complete):
+                    and cached.get('ib_setup_complete') == setup_complete
+                    and all(cached.get(key) == gate_stated.get(key) for key in GATE_STATUS_KEYS)
+                    and cached.get('failed_self_checks') == self_checks_stated):
                 return cached
         status = {
             'ib_connected': ib_connected,
@@ -7040,6 +8686,26 @@ class Trader():
         _findings = tuple(getattr(self, '_config_findings', ()) or ())
         if _findings:
             status['config_findings'] = [finding.sentence for finding in _findings]
+        # The limits changed on the running service, for as long as they are
+        # not the configuration's; a gate with no trading-filter object (the
+        # deny / allow lists are not applied). Each absent when there is none.
+        status.update(gate_stated)
+        # Which of the order path's own self-checks failed while an order was
+        # being placed, and how often. Absent when none has.
+        if self_checks_stated is not None:
+            status['failed_self_checks'] = self_checks_stated
+        # The policy files in force, in full, and whether they are in one
+        # directory (the filter and the sizing rules are read from the
+        # configuration directory whatever trader.yaml the service started on).
+        _policy = _policy_files_in_force(self)
+        if _policy is not None:
+            status['policy_files'] = _policy
+        # The execution journal as the order tracker sees it. While it is not
+        # healthy every opening is refused (margin_checks, `execution_journal`)
+        # and exits are served; `error` is why, in the tracker's own words.
+        _journal = self._execution_journal_status()
+        if _journal is not None:
+            status['execution_journal'] = _journal
         self._status_cache = status
         self._status_cache_ts = now
         return status
@@ -7102,6 +8768,7 @@ class Trader():
         # belt-and-braces for the reverse failure.
         if not portfolio_items and self.portfolio.portfolio_items:
             portfolio_items = self.portfolio.get_portfolio_items()
+            self._say_summary_from_memory(portfolio_items)
 
         summary: List[PortfolioSummary] = []
         for portfolio_item in portfolio_items:
@@ -7119,6 +8786,54 @@ class Trader():
                 dailyPNL=find_pnl_or_nan(portfolio_item.account, portfolio_item.contract)
             ))
         return summary
+
+    def _say_summary_from_memory(self, remembered: list) -> None:
+        """One WARNING when the portfolio summary is answered from MMR's memory
+        and a remembered row claims a size (BUG-295).
+
+        ``ib.portfolio()`` listed nothing, and the cache answered in its
+        place: it never removes an entry and has no account filter, so its
+        rows can be shares sold while MMR was not listening, or another
+        account's. The rows are LISTED exactly as before (owner decision 11:
+        exits keep them); until this line the log said nothing about it - only
+        a read that RAISED was logged.
+
+        Named: every remembered row whose size is not zero, a row that states
+        no size included - symbol, conId, size, account. Rows of size zero are
+        the ordinary last marks of closed positions and are not named, so a
+        flat account says nothing. Said once per distinct set of such rows per
+        process: this runs on every reconcile of strategy_service (30 s) and
+        on every `mmr portfolio`.
+
+        A report only: it changes no row, and whatever goes wrong while the
+        line is composed is logged at DEBUG and costs the summary nothing.
+        """
+        try:
+            claimed = []
+            for item in remembered:
+                size = num(item.position)
+                if size == 0:
+                    continue
+                contract = item.contract
+                symbol = str(getattr(contract, 'localSymbol', '') or getattr(contract, 'symbol', '') or '?')
+                stated = 'no size stated' if size != size else f'size {size:.12g}'
+                claimed.append(f'{symbol} (conId {getattr(contract, "conId", "?")}, {stated}, '
+                               f'account {str(item.account)})')
+            if not claimed:
+                return
+            said = self.__dict__.setdefault('_summary_from_memory_said', set())
+            rows = frozenset(claimed)
+            if rows in said:
+                return
+            said.add(rows)
+            logging.warning(
+                'portfolio summary answered from memory: ib.portfolio() listed nothing, and %d remembered '
+                'row(s) claim a size the broker has not confirmed on this read: %s. They are listed as '
+                'before (`mmr portfolio`, `close` and `resize-positions` read them); `mmr positions` is '
+                'what an order is judged against. Said once for this set of rows.',
+                len(claimed), '; '.join(sorted(claimed)))
+        except Exception as ex:
+            logging.debug('the rows a portfolio summary took from memory could not be named: %s', ex)
 
     @staticmethod
     def routable_contract(contract: Contract) -> Contract:
@@ -7200,6 +8915,112 @@ class Trader():
             logging.warning('ib.positions() failed, using cache: %s', ex)
         return [p for p in self.portfolio.get_positions() if p.account == self.ib_account]
 
+    def _exit_report_fields(self, trade) -> dict:
+        """What the report on working exits larger than the position reads
+        off one order (owner decision 20; ``reduction_capacity.
+        exits_exceeding_position``). Never raises: a field that cannot be
+        read is the value that counts the order as nothing (``remaining``
+        None) or as an order on its own (no group, no parent).
+
+        ``remaining`` is what reduction coordination would count the order
+        for - ``_working_reduction_quantity``, with its guards: a quantity
+        that cannot be believed is unreadable, never a number.
+        """
+        order = getattr(trade, 'order', trade)
+
+        def whole(name: str) -> int:
+            try:
+                return int(getattr(order, name, 0) or 0)
+            except (TypeError, ValueError, OverflowError):
+                return 0
+
+        try:
+            remaining: Optional[float] = float(_working_reduction_quantity(trade))
+        except Exception:
+            remaining = None
+        group = getattr(order, 'ocaGroup', '')
+        group = group if isinstance(group, str) else ''
+        return {
+            'remaining': remaining,
+            'ocaGroup': group,
+            'ocaType': whole('ocaType') if group else 0,
+            'parentId': whole('parentId'),
+        }
+
+    def _exits_over_position(self) -> Optional[Dict[int, str]]:
+        """conId -> ``<working>/<held>`` for every instrument whose working
+        exits can execute more than the pinned account holds, or that has a
+        stop working over no position - or None when that cannot be said.
+
+        Local reads only (``get_positions`` and ib_async's own list of open
+        trades): this runs in the pulse. The orders judged are the pinned
+        account's that have not ended elsewhere (``ended_elsewhere``); the
+        attached child of an order that is still listed is left out by the
+        rule itself. None - nothing is said - unless the socket is
+        connected, this connection has completed a positions sync and the
+        open trades could be listed: "no position" must be an answer, not a
+        table that has not been filled yet.
+        """
+        ib = self.client.ib
+        if ib.isConnected() is not True or getattr(self, '_positions_synced_ib', None) is not ib:
+            return None
+        trades = ib.openTrades()
+        if not isinstance(trades, (list, tuple)):
+            return None
+        held = []
+        for position in self.get_positions() or []:
+            contract = getattr(position, 'contract', None)
+            if contract is None:
+                continue
+            held.append((int(getattr(contract, 'conId', 0) or 0), float(num(position.position, float('nan')))))
+        orders = []
+        for trade in trades:
+            order = trade.order
+            if (getattr(order, 'account', '') != self.ib_account
+                    or trade.orderStatus.status in self._TERMINAL_STATUSES
+                    or self.ended_elsewhere(trade) is True):
+                continue
+            fields = self._exit_report_fields(trade)
+            orders.append(WorkingOrder(
+                con_id=int(getattr(trade.contract, 'conId', 0) or 0),
+                order_id=int(getattr(order, 'orderId', 0) or 0),
+                action=str(getattr(order, 'action', '') or '').upper(),
+                quantity=fields['remaining'], oca_group=fields['ocaGroup'], oca_type=fields['ocaType'],
+                stop=str(getattr(order, 'orderType', '') or '').upper() in self._STOP_ORDER_TYPES,
+                parent_id=fields['parentId']))
+        return {found.con_id: f'{found.working:g}/{found.position:g}'
+                for found in exits_exceeding_position(held, orders)}
+
+    _STOP_ORDER_TYPES = frozenset({'STP', 'STP LMT', 'TRAIL', 'TRAIL LIMIT'})
+
+    def _exits_over_pulse_text(self) -> str:
+        """`` exits_over=[<conId>:<working>/<held>,...]`` while working exits
+        can execute more than the position holds, '' otherwise (owner
+        decision 20: "operator exits never touched, mismatch reported in
+        reconcile and the pulse"). Reports; places and cancels nothing.
+
+        An instrument is named only when the PREVIOUS pulse saw it too: IB
+        reports an execution before the position it creates (0.38 s measured
+        2026-12-09), and a stop placed in that gap is not a finding. A pulse
+        at which the question could not be asked remembers nothing, so the
+        next one starts the count again. Never raises: an exception escaping
+        the pulse ends the pulse for good.
+        """
+        try:
+            now = self._exits_over_position()
+        except Exception as ex:
+            now = None
+            said = f'{type(ex).__name__}: {ex}'
+            if getattr(self, '_exits_over_failure_said', None) != said:
+                self._exits_over_failure_said = said
+                logging.warning('pulse: working exits could not be compared with the positions (%s); '
+                                'exits_over is not reported meanwhile', said)
+        before = getattr(self, '_exits_over_last_pulse', None) or {}
+        self._exits_over_last_pulse = now
+        found = now or {}
+        standing = [f'{con_id}:{found[con_id]}' for con_id in sorted(found) if con_id in before]
+        return f' exits_over=[{",".join(standing)}]' if standing else ''
+
     async def reconcile_with_broker(self) -> dict:
         """Cross-check recent proposals + positions against live IB truth.
 
@@ -7226,7 +9047,14 @@ class Trader():
         # Open orders — reqAllOpenOrders returns Trade objects (order+contract+status).
         open_orders = []
         try:
-            for t in (await self.client.get_open_orders()) or []:
+            ib = getattr(self.client, 'ib', None)       # the session the request is made on
+            answer = (await self.client.get_open_orders()) or []
+            # An all-clients answer: what it lists is this connection's view
+            # of the orders this client did not place (ended_elsewhere), as
+            # the connect-time read's is. Without this an order first seen
+            # here would be in ib_async's list and in no recorded answer.
+            self._record_all_clients_answer(ib, answer)
+            for t in answer:
                 order = getattr(t, 'order', t)
                 contract = getattr(t, 'contract', None)
                 st = getattr(t, 'orderStatus', None)
@@ -7313,8 +9141,11 @@ class Trader():
                     [o for p in executed for o in p.order_ids], since=since)
                 for p in executed:
                     # `since` is the OLDEST proposal's bound; each proposal has
-                    # its own, the same one the SDK reads its outcome through.
-                    mine = events_for_proposal(events, p.order_ids, p.created_at)
+                    # its own, and its events end at the next submission under
+                    # the same order number: the rule the SDK reads its
+                    # outcome through, with the intent id approve sent under.
+                    intent_id = str((p.metadata or {}).get('client_intent_id') or f'proposal:{p.id}')
+                    mine = events_for_proposal(events, p.order_ids, p.created_at, intent_id)
                     qty = p.quantity if (p.quantity is not None and p.quantity == p.quantity) else None
                     known_outcomes[p.id] = fill_outcome(
                         mine, p.order_ids, qty, action=p.action)['outcome']

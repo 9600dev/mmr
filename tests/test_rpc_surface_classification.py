@@ -168,7 +168,10 @@ TRADER_ENDPOINTS: Dict[str, Row] = {
     'place_order_simple': _row(
         GATED_OPEN, 'require_proposal_approval', 'client.get_snapshot', 'convert_notional',
         'executioner.helper_create_order', 'split_for_order', 'place_order_simple',
-        'executioner.pop_displaced', '_account_for_displaced', 'routable_contract'),
+        'executioner.pop_displaced', '_account_for_displaced', 'routable_contract',
+        # read, not handed on: is there a durable journal? Then an order sent without an intent id
+        # is given the one the Trader would generate, so that the deadline's answer can name it (D42)
+        'duckdb_path'),
     'place_expressive_order': _row(
         GATED_OPEN, 'require_proposal_approval', 'duckdb_path', '_tier_notional', 'proposal_ttl',
         'split_for_order', 'place_expressive_order', 'routable_contract'),
@@ -232,11 +235,14 @@ TRADER_ENDPOINTS: Dict[str, Row] = {
     'get_fx_rates': _row(READ, 'fx_rates_to_base'),
     'get_account_values': _row(READ, 'client.ib.accountValues', 'client.ib.managedAccounts', 'ib_account'),
     'get_account_cash_by_currency': _row(
-        READ, 'client.ib.accountValues', 'client.ib.managedAccounts', 'ib_account'),
+        READ, 'client.ib.accountValues', 'client.ib.managedAccounts', 'ib_account',
+        'fx_rates_to_base'),                                                      # the rates the trader believes (BUG-401)
 }
 
 STRATEGY_ENDPOINTS: Dict[str, Row] = {
-    'enable_strategy': _row(OPERATOR_ACT, 'get_strategy', 'enable_strategy'),
+    # `_reconcile`: an enable that REPLACED the deployment (owner decision 49) runs the pass that
+    # subscribes the replacement, in the same act, as the reload below does.
+    'enable_strategy': _row(OPERATOR_ACT, 'get_strategy', 'enable_strategy', '_reconcile'),
     'disable_strategy': _row(OPERATOR_ACT, 'get_strategy', 'disable_strategy'),
     'reload_strategies': _row(OPERATOR_ACT, 'config_loader', 'strategy_config_file', '_reconcile', 'get_strategies'),
     'adopt_legacy_holding': _row(OPERATOR_ACT, 'auto_executor', 'auto_executor.adopt_legacy_holding'),
@@ -2756,6 +2762,12 @@ _NAMES_FROM_THE_MODULE: Dict[type, FrozenSet[str]] = {
         'asyncio', 'math', 'dt', 'logging', 'num', 'ops',           # plumbing: no reference to any service
         'Observer', 'Disposable', 'DisposableBase',                 # the observer place_order_simple waits on
         '_routed', 'Contract', 'is_inventory_listing_route',        # the routing helper and what it reads
+        'account_money',                                            # the account-row number reader: text in, a float or None out
+        # D42, place_order_simple: the id generator (the intent id the Trader would have generated,
+        # made where the deadline's answer can name it) and the RPC module's holder of a task the
+        # handler has stopped waiting for - it is handed the placement's TASK, keeps it in a set of
+        # its own module until it ends and gives it back: no reference to any service
+        'uuid', 'hold_until_done',
     }),
     StrategyServiceApi: frozenset({'SuccessFail', 'StrategyConfig', 'StrategyState', 'asyncio'}),
     DataServiceApi: frozenset(),

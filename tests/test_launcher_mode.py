@@ -1036,6 +1036,490 @@ class TestTheSetupWizardWhereverTheModeLineIs:
 
 
 # ═════════════════════════════════════════════════════════════════════════════════════════════
+# "Start services now? [Y/n]": the services are started on a yes, and on nothing else
+# ═════════════════════════════════════════════════════════════════════════════════════════════
+# BUG-200. The first run of the launcher ends its wizard with that question, and the answer was
+# compared with `n`, `N` and `no` only: every other word fell through to the launch. `No`, `NO`,
+# `nope`, `q` and any slip of the hand started the three services - on the live account under
+# `--live`. Measured in this sandbox before the repair: each of those four words, with no flag and
+# with --live, launched data_service, trader_service and strategy_service.
+#
+# WHAT IS STATED
+#   1. Enter, `y` and `yes` (any case) start the services, as they did.
+#   2. `n` and `no` (any case) decline: status 0, "Start services later with: ./start_mmr.sh",
+#      nothing started.
+#   3. Any other answer is not taken for a yes: the launcher says which answers it understands
+#      and asks again - as often as it takes.
+#   4. When the input ends with the question open, nothing is started and the status is 1.
+# In every case the file is what the wizard left.
+
+NOT_AN_ANSWER = 'is neither a yes nor a no'       # what the launcher says before it asks again
+DECLINED = 'Start services later with: ./start_mmr.sh'
+NO_FLAG_OR_LIVE = [pytest.param((), 'paper', id='no flag'), pytest.param(('--live',), 'live', id='--live')]
+
+
+def first_run_asked(box, flags, *answers):
+    """A FIRST run (no ~/.config/mmr, the shipped defaults beside the launcher) with Enter at
+    each of the wizard's eight prompts - its mode prompt offers the launcher's own mode, so the
+    two agree and the question is reached - and then ``answers``, one a line, at "Start services
+    now?". The input ends after the last of them."""
+    shutil.rmtree(box.config_dir)
+    box.install_config_defaults()
+    run = ended(box, *flags, stdin='\n' * 8 + ''.join(answer + '\n' for answer in answers))
+    assert 'First run detected' in run.output and 'Setup complete' in run.output, run.output
+    return run
+
+
+def assert_nothing_was_started(box, run, mode):
+    """Not a service, not a probe for the gateway, not a look for a container runtime; and
+    trader.yaml is what the wizard left: the shipped template with the wizard's mode."""
+    assert run.calls == [], run.calls
+    assert box.trader_yaml.read_text() == shipped_template(f'trading_mode: {mode}')
+    assert not box.trader_yaml.with_name('trader.yaml.bak').exists()
+
+
+class TestStartServicesNow:
+    @pytest.mark.parametrize('flags, mode', NO_FLAG_OR_LIVE)
+    @pytest.mark.parametrize('word', ['nope', 'q', 'yikes', 'noo', 'yes.'])
+    def test_a_word_that_is_neither_a_yes_nor_a_no_starts_nothing_and_is_asked_again(self, box, flags, mode, word):
+        """... and the `n` that follows declines. (Today's launcher starts the stack at the
+        word; one that takes every word beginning with y for a yes starts it at `yikes`.)"""
+        run = first_run_asked(box, flags, word, 'n')
+        assert run.returncode == 0, run.output
+        assert run.output.count(NOT_AN_ANSWER) == 1 and DECLINED in run.output, run.output
+        assert_nothing_was_started(box, run, mode)
+
+    @pytest.mark.parametrize('flags, mode', NO_FLAG_OR_LIVE)
+    @pytest.mark.parametrize('word', ['No', 'NO', 'nO', 'N', ' no '])
+    def test_a_no_in_any_case_declines_at_once(self, box, flags, mode, word):
+        """`No` and `NO` started the stack. The `y` queued behind the answer is never read."""
+        run = first_run_asked(box, flags, word, 'y')
+        assert run.returncode == 0, run.output
+        assert NOT_AN_ANSWER not in run.output and DECLINED in run.output, run.output
+        assert_nothing_was_started(box, run, mode)
+
+    @pytest.mark.parametrize('flags, mode', NO_FLAG_OR_LIVE)
+    @pytest.mark.parametrize('yes', ['Y', 'yes', 'YES', '', ' y '])
+    def test_enter_and_a_yes_in_any_case_start_the_three_services(self, box, flags, mode, yes):
+        """(A control: these started the stack before, and still do - in the mode the wizard
+        reported.)"""
+        run = first_run_asked(box, flags, yes)
+        assert run.returncode is None, f'the launcher ended by itself:\n{run.output}'
+        assert NOT_AN_ANSWER not in run.output and DECLINED not in run.output
+        assert set(run.services()) == set(SERVICES)
+        assert {call['env'].get('TRADING_MODE') for call in run.services().values()} == {mode}
+
+    @pytest.mark.parametrize('flags, mode', NO_FLAG_OR_LIVE)
+    def test_after_a_word_it_does_not_know_a_yes_still_starts_the_services(self, box, flags, mode):
+        run = first_run_asked(box, flags, 'q', 'yes')
+        assert run.returncode is None, f'the launcher ended by itself:\n{run.output}'
+        assert run.output.count(NOT_AN_ANSWER) == 1
+        assert set(run.services()) == set(SERVICES)
+        assert {call['env'].get('TRADING_MODE') for call in run.services().values()} == {mode}
+
+    @pytest.mark.parametrize('flags, mode', NO_FLAG_OR_LIVE)
+    def test_it_asks_again_as_often_as_it_takes(self, box, flags, mode):
+        """A launcher that asks again once and then starts would start here at the second
+        `q`."""
+        run = first_run_asked(box, flags, 'q', 'q', 'nope', 'No')
+        assert run.returncode == 0, run.output
+        assert run.output.count(NOT_AN_ANSWER) == 3 and DECLINED in run.output, run.output
+        assert_nothing_was_started(box, run, mode)
+
+    @pytest.mark.parametrize('flags, mode', NO_FLAG_OR_LIVE)
+    @pytest.mark.parametrize('before_the_end', [(), ('q',), ('nope', 'q')], ids=['no answer', 'q', 'nope, q'])
+    def test_when_the_input_ends_with_the_question_open_nothing_is_started_and_the_status_is_1(
+            self, box, flags, mode, before_the_end):
+        """With no answer at all this is what happened before (the control); after a word
+        that is no answer it has to hold as well - the question is open again."""
+        run = first_run_asked(box, flags, *before_the_end)
+        assert run.returncode == 1, run.output
+        assert run.output.count(NOT_AN_ANSWER) == len(before_the_end) and DECLINED not in run.output, run.output
+        assert_nothing_was_started(box, run, mode)
+
+
+# ═════════════════════════════════════════════════════════════════════════════════════════════
+# The setup wizard keeps a value whole
+# ═════════════════════════════════════════════════════════════════════════════════════════════
+# BUG-203. The wizard read each current value as the SECOND WORD of its line and wrote each answer
+# by putting it, as typed, into a sed replacement. Measured in this sandbox before the repair, on
+# the shipped template: `&` typed at the paper-port prompt -> status 0, "Setup complete", and the
+# line `ib_paper_port: ib_paper_port: 7497` (a file nothing can read); `a/b` at the host prompt ->
+# a sed error, status 1, the mode already written and a trader.yaml.bak left; Enter at every
+# prompt of a file whose line is `duckdb_path: /srv/My Disk/mmr.duckdb` -> `duckdb_path: /srv/My`,
+# reported as saved - the next start opens another database file.
+#
+# WHAT IS STATED, for each of the seven prompts after the mode's (the mode prompt keeps its own
+# rule: paper or live and nothing else):
+#   1. After the prompt the line of that key holds exactly what was typed, or - on Enter at a key
+#      that has a value - is byte for byte what it was. Otherwise the question is asked again.
+#      Never a sed error, never a line that is not what was typed, never a value cut short.
+#   2. An answer that cannot be held on one line of the file as that key's value is asked for
+#      again with the reason, and so is a port that is not a whole number from 1 to 65535.
+#   3. An answer the wizard stored faithfully before is stored exactly as before (the two tests
+#      named ..._every_answer_lands_... above are the controls).
+
+OTHER_KEYS = ['ib_server_address', 'ib_paper_account', 'ib_live_account', 'ib_paper_port', 'ib_live_port',
+              'massive_api_key', 'duckdb_path']         # the wizard's prompts after the mode's, in order
+PORTS = ('ib_paper_port', 'ib_live_port')
+CANNOT_BE_WRITTEN = 'cannot be written as the value of'       # what the wizard says before it asks again
+
+
+def answered_at(box, key, *typed, text=None):
+    """`./start_mmr.sh --setup` on a trader.yaml that holds ``text`` (the shipped template
+    unless given): Enter at the mode prompt and at every prompt before ``key``'s, ``typed`` in
+    order at ``key``'s, and Enter at whatever is asked after that. Returns (the run, the file
+    as it was)."""
+    text = shipped_template() if text is None else text
+    box.trader_yaml.write_text(text)
+    stdin = '\n' * (1 + OTHER_KEYS.index(key)) + ''.join(answer + '\n' for answer in typed) + '\n' * 13
+    return ended(box, '--setup', stdin=stdin), text
+
+
+def scalar_of(text: str, key: str) -> str:
+    """The text of the value a YAML reader finds for the top-level ``key`` - before it is read
+    as a number, a null or a string, so `7497` and `~` are themselves."""
+    [node] = [value for name, value in yaml.compose(text).value if name.value == key]
+    return node.value
+
+
+def as_written(key: str, typed: str) -> str:
+    """The line the wizard writes for an answer it takes (the API key goes between quotes)."""
+    return f"{key}: '{typed}'" if key == 'massive_api_key' else f'{key}: {typed}'
+
+
+def assert_the_wizard_completed(box, run, was: str, key: str = '', line: str = '') -> str:
+    """Status 0 and "Setup complete", no sed error, nothing started, no .bak left - and the file
+    is what it was, line for line, but for the line of ``key`` which is ``line`` (with no key:
+    byte for byte what it was). It still parses. Returns the file's text."""
+    assert run.returncode == 0 and 'Setup complete' in run.output, run.output
+    assert 'sed:' not in run.output, run.output
+    assert run.launches() == {} and run.probes() == []
+    now = box.trader_yaml.read_text()
+    if key:
+        assert now.split('\n') == [line if before.startswith(key + ':') else before for before in was.split('\n')]
+    else:
+        assert now == was
+    yaml.safe_load(now)
+    assert not box.trader_yaml.with_name('trader.yaml.bak').exists()
+    return now
+
+
+def taken(key: str, typed: str) -> bool:
+    """Whether the wizard takes ``typed`` at ``key``'s prompt, for the answers of the table
+    below: a port is a number; a value written as typed may not BEGIN with `&` or `|` (YAML
+    reads them as punctuation there); between the API key's quotes both are text."""
+    if key in PORTS:
+        return False
+    return key == 'massive_api_key' or typed[0] not in '&|'
+
+
+class TestTheSetupWizardKeepsAValueWhole:
+    @pytest.mark.parametrize('typed', ['&', 'a/b', 'a\\b'])
+    @pytest.mark.parametrize('key', OTHER_KEYS)
+    def test_a_slash_an_ampersand_and_a_backslash_are_stored_as_typed_or_asked_for_again(self, box, key, typed):
+        """At each of the seven prompts: the answer is on the key's line exactly as typed
+        and a YAML reader finds it there - or nothing was written, the wizard said why and
+        asked again, and the Enter that follows keeps what the file had."""
+        run, was = answered_at(box, key, typed)
+        if taken(key, typed):
+            now = assert_the_wizard_completed(box, run, was, key, as_written(key, typed))
+            assert scalar_of(now, key) == typed
+            assert CANNOT_BE_WRITTEN not in run.output
+        else:
+            assert_the_wizard_completed(box, run, was)
+            assert run.output.count(CANNOT_BE_WRITTEN) == 1 and key in run.output, run.output
+
+    @pytest.mark.parametrize('key, typed', [
+        ('ib_server_address', 'a&b'),           # a script that escapes `/` and not `&` writes `aib_server_address: ...b`
+        ('massive_api_key', 'a&b'),
+        ('duckdb_path', '/srv/x|y/mmr.duckdb'),         # the path used to be written with `|` as sed's delimiter
+        ('duckdb_path', '|'),
+    ])
+    def test_an_ampersand_and_a_bar_inside_a_value_are_text(self, box, key, typed):
+        run, was = answered_at(box, key, typed)
+        if taken(key, typed):
+            now = assert_the_wizard_completed(box, run, was, key, as_written(key, typed))
+            assert scalar_of(now, key) == typed
+        else:
+            assert_the_wizard_completed(box, run, was)
+            assert run.output.count(CANNOT_BE_WRITTEN) == 1, run.output
+
+    def test_answers_that_look_like_trouble_and_are_not_are_stored_as_typed(self, box):
+        """All seven prompts answered with text a careless rule would turn away - a path with
+        spaces in it, a `#` and a colon that no blank follows, a leading `-`, the two ends of
+        the port range: each is on its own line as typed, a YAML reader finds exactly it, and
+        the wizard asked nothing twice."""
+        answers = {
+            'ib_server_address': '-gateway.local', 'ib_paper_account': 'DU#1234567', 'ib_live_account': 'U:12345678',
+            'ib_paper_port': '1', 'ib_live_port': '65535', 'massive_api_key': 'pk #1: a/b&c\\d',
+            'duckdb_path': '~/My Disk/mmr data/x y.duckdb',
+        }
+        box.write_template()
+        was = box.trader_yaml.read_text()
+        run = ended(box, '--setup', stdin='\n' + ''.join(answers[key] + '\n' for key in OTHER_KEYS))
+        assert run.returncode == 0 and 'Setup complete' in run.output and CANNOT_BE_WRITTEN not in run.output, run.output
+        now = box.trader_yaml.read_text()
+        lines = {key: as_written(key, typed) for key, typed in answers.items()}
+        assert now.split('\n') == [lines.get(before.split(':', 1)[0], before) for before in was.split('\n')]
+        assert {key: scalar_of(now, key) for key in OTHER_KEYS} == answers
+        assert yaml.safe_load(now)['duckdb_path'] == '~/My Disk/mmr data/x y.duckdb'
+
+    @pytest.mark.parametrize('key, refused', [
+        ('ib_server_address', ['# x', 'a #b', 'a: b', 'abc:', "'x'", '"x"', '- x', '-', '? x', ': x', '[x', '{x', '*x',
+                               '!x', '%x', '@x', '`x', '>x', ',x', 'a\tb']),
+        ('massive_api_key', ["it's", 'say "x"', 'a\tb']),
+        ('ib_paper_port', ['abc', '0', '65536', '74 97', '-1', '07497', '7497.0', '1e3', '99999999999999999999']),
+        ('ib_live_port', ['seven']),
+    ])
+    def test_an_answer_the_line_cannot_hold_is_asked_for_again_and_never_written(self, box, key, refused):
+        """Each of these, written after `<key>: ` (between quotes for the API key), is a line
+        that is not that value any more - a comment, a key, an alias, a file that does not
+        parse - or a port no service accepts. One after the other at one prompt: each is
+        turned away with the reason, and after the Enter that follows the file is byte for
+        byte what it was. (A script that checks an answer AFTER writing it leaves the last of
+        them in the file.)"""
+        run, was = answered_at(box, key, *refused)
+        assert_the_wizard_completed(box, run, was)
+        assert run.output.count(CANNOT_BE_WRITTEN) == len(refused), run.output
+
+    @pytest.mark.parametrize('line, label, shown', [
+        ('duckdb_path: /srv/My Disk/mmr.duckdb', 'DuckDB:', '/srv/My Disk/mmr.duckdb'),
+        ('ib_paper_port: 7497      # the host side of 4004', 'IB Gateway:', '127.0.0.1 (paper:7497 / live:7496)'),
+        ("ib_server_address:   'gate way'   # quoted by hand", 'IB Gateway:', "'gate way' (paper:7497 / live:7496)"),
+    ])
+    def test_enter_at_every_prompt_leaves_a_value_with_a_space_or_a_comment_byte_for_byte(self, box, line, label, shown):
+        """The current value is read whole - the summary shows all of it and none of the
+        comment - and Enter writes nothing over it. (Read as the first word after the key, the
+        path was reported, and written back, as `/srv/My`.)"""
+        key = line.split(':', 1)[0]
+        text = '\n'.join(line if before.startswith(key + ':') else before for before in shipped_template().split('\n'))
+        assert text.count(line) == 1
+        box.trader_yaml.write_text(text)
+        run = ended(box, '--setup', stdin='\n' * 13)
+        assert_the_wizard_completed(box, run, text)
+        assert run.banner(label) == shown, run.output
+
+    def test_enter_at_a_key_whose_line_holds_no_value_writes_the_wizards_default(self, box):
+        """(A control: nothing to keep there. As before, and as the mode prompt does.)"""
+        text = shipped_template().replace('ib_paper_port: 7497', 'ib_paper_port:')
+        box.trader_yaml.write_text(text)
+        run = ended(box, '--setup', stdin='\n' * 13)
+        assert_the_wizard_completed(box, run, text, 'ib_paper_port', 'ib_paper_port: 7497')
+
+    @pytest.mark.parametrize('key, typed', [
+        ('ib_server_address', '10.9.8.7'),              # written as typed
+        ('massive_api_key', 'pk_a/b&c'),                # written between quotes
+    ])
+    def test_a_value_typed_on_a_file_that_does_not_end_in_a_newline_keeps_the_files_last_line(self, box, key, typed):
+        """A trader.yaml edited by hand, whose last line - the last entry of `risk_limits:` -
+        has no newline after it. A value typed at a key further up is written on that key's
+        line; every other line is what it was, the last one is still there, and the file still
+        does not end in a newline. (A script that copies the file line by line with `read`
+        and forgets the line `read` hands back at the end of the input drops that entry -
+        the built-in limit then applies, under "Setup complete".)"""
+        last = '  max_open_orders: 7'
+        text = shipped_template().rstrip('\n') + '\nrisk_limits:\n' + last
+        assert not text.split('\n')[-1].startswith(key + ':')
+        run, was = answered_at(box, key, typed, text=text)
+        now = assert_the_wizard_completed(box, run, was, key, as_written(key, typed))
+        assert scalar_of(now, key) == typed
+        assert now.split('\n')[-1] == last and not now.endswith('\n')
+        assert yaml.safe_load(now)['risk_limits'] == {'max_open_orders': 7}
+
+    @pytest.mark.parametrize('key, typed', [
+        ('massive_api_key', 'pk_live_0123456789'),
+        ('duckdb_path', '/srv/My Disk/mmr.duckdb'),
+        ('ib_live_port', '14001'),
+    ])
+    def test_a_value_typed_at_the_key_on_a_last_line_with_no_newline_is_written_on_that_line(self, box, key, typed):
+        """The same file with the line of the key being answered moved to its end: the answer
+        is on that last line, as typed, a YAML reader finds it, nothing else moved and the
+        file still does not end in a newline. (The script that forgets the last line drops
+        the answer with it and still reports it; one that copies the last line without
+        looking at its key keeps the old value.)"""
+        lines = shipped_template().rstrip('\n').split('\n')
+        [at] = [number for number, line in enumerate(lines) if line.startswith(key + ':')]
+        lines.append(lines.pop(at))
+        text = '\n'.join(lines)
+        assert text.split('\n')[-1].startswith(key + ':') and not text.endswith('\n')
+        run, was = answered_at(box, key, typed, text=text)
+        now = assert_the_wizard_completed(box, run, was, key, as_written(key, typed))
+        assert now.split('\n')[-1] == as_written(key, typed) and not now.endswith('\n')
+        assert scalar_of(now, key) == typed
+
+    def test_when_the_input_ends_at_a_question_that_was_asked_again_the_wizard_ends_with_status_1(self, box):
+        """As at every prompt whose input ends: status 1, no "Setup complete" - and here
+        nothing of the refused answer in the file."""
+        box.write_template()
+        was = box.trader_yaml.read_text()
+        run = ended(box, '--setup', stdin='\n' * 4 + '&\n')
+        assert run.returncode == 1 and 'Setup complete' not in run.output, run.output
+        assert run.output.count(CANNOT_BE_WRITTEN) == 1 and 'sed:' not in run.output
+        assert box.trader_yaml.read_text() == was
+
+    @pytest.mark.parametrize('typed', ['', '10.9.8.7'])
+    def test_a_key_stated_on_two_lines_is_left_as_it_was_handled(self, box, typed):
+        """(Controls. What Enter should mean at a key the file states twice is the owner's
+        question - BUG-201 - and is not answered by this repair: the wizard ends there with
+        status 1 as it did, the mode already written. A value TYPED there is written on every
+        line of the key, as it was.)"""
+        text = shipped_template() + '\n# set by hand on the 3rd\nib_server_address: 10.0.0.1\n'
+        box.trader_yaml.write_text(text)
+        run = ended(box, '--setup', stdin='live\n' + typed + '\n' + '\n' * 13)
+        now = box.trader_yaml.read_text()
+        assert mode_lines(box.trader_yaml) == ['trading_mode: live']
+        hosts = [line for line in now.split('\n') if line.startswith('ib_server_address:')]
+        if typed:
+            assert run.returncode == 0 and 'Setup complete' in run.output, run.output
+            assert hosts == ['ib_server_address: 10.9.8.7'] * 2
+        else:
+            assert run.returncode == 1 and 'Setup complete' not in run.output, run.output
+            assert hosts == ['ib_server_address: 127.0.0.1', 'ib_server_address: 10.0.0.1']
+
+    @given(key=st.sampled_from(OTHER_KEYS),
+           typed=st.one_of(st.text(alphabet=st.characters(min_codepoint=0x20, max_codepoint=0x7e), max_size=12),
+                           st.sampled_from(['&', '\\1', '\\n', 's/x/y/', '$HOME', '`id`', '$(id)', '%s', '*', "''", '~',
+                                            'null', '7497', '0x1F', ' 7497 ', 'a  b', '#', 'x: y', '- ', '---'])))
+    @example(key='ib_paper_port', typed='&')
+    @example(key='duckdb_path', typed='/srv/My Disk/a&b|c.duckdb')
+    @example(key='massive_api_key', typed='\\&/|#: ')
+    @settings(max_examples=14, deadline=None)
+    def test_for_any_printable_answer_the_file_parses_and_the_line_holds_it_or_what_it_held(
+            self, tmp_path_factory, key, typed):
+        """For ANY printable text at any one of the seven prompts: the wizard completes, the
+        file still parses, no line was added or removed, no other line moved, and the value a
+        YAML reader finds for the key is the text typed (the blanks around it apart) or the
+        value the key had. A port that is written is a whole number from 1 to 65535."""
+        box = Sandbox(tmp_path_factory.mktemp('wizard_value'))
+        run, was = answered_at(box, key, typed)
+        assert run.returncode == 0 and 'Setup complete' in run.output and 'sed:' not in run.output, run.output
+        now = box.trader_yaml.read_text()
+        yaml.safe_load(now)
+        before, after = was.split('\n'), now.split('\n')
+        assert len(after) == len(before)
+        assert [(a, b) for a, b in zip(before, after) if a != b and not a.startswith(key + ':')] == []
+        answer = typed.strip()
+        if scalar_of(now, key) == scalar_of(was, key):
+            assert now == was
+            assert answer in ('', scalar_of(was, key)) or CANNOT_BE_WRITTEN in run.output
+        else:
+            assert scalar_of(now, key) == answer and CANNOT_BE_WRITTEN not in run.output
+            assert as_written(key, answer) in after
+            if key in PORTS:
+                assert answer.isascii() and answer.isdigit() and 1 <= int(answer) <= 65535 and str(int(answer)) == answer
+
+
+# ═════════════════════════════════════════════════════════════════════════════════════════════
+# The setup wizard on a file that has no line for one of its keys
+# ═════════════════════════════════════════════════════════════════════════════════════════════
+# BUG-202. The wizard changes a setting by rewriting the line of its key. With no such line it
+# rewrote nothing - and still ended with "Setup complete" and the typed value. Measured in this
+# sandbox before the repair: the shipped template without its trading_mode line, `paper` typed ->
+# status 0, "Setup complete", "Trading mode: paper", the file unchanged and still without a mode
+# line (which a service started by hand reads as LIVE until decision 14b is built); the template
+# without its paper-port line, 14004 typed -> the summary reads "paper:14004".
+#
+# WHAT IS STATED
+#   1. Before its first prompt the wizard looks, for each of its eight keys, for the line it
+#      would rewrite: a line that BEGINS with `<key>:`.
+#   2. With no `trading_mode:` line it stops there, status 1: nothing asked, nothing written, the
+#      key named and the line to add shown. No "Setup complete".
+#   3. Another key with no line is named before the first prompt; at its prompt a typed value is
+#      not taken (asked again; Enter goes on); the summary says the file does not state it.
+#   4. It never adds a line. On a file that states every key - the shipped template - nothing of
+#      this is said.
+
+NOT_TAKEN = 'that answer was not taken'             # at the prompt of a key the file has no line for
+NOT_STATED = 'is not stated in the file'            # in the summary, after the key's name
+
+
+def without_the_line_of(text: str, key: str, instead: str = '') -> str:
+    """``text`` with its one `<key>:` line taken out - or replaced by ``instead``: what a hand
+    leaves in its place."""
+    lines = text.split('\n')
+    [at] = [number for number, line in enumerate(lines) if line.startswith(key + ':')]
+    lines[at:at + 1] = instead.split('\n') if instead else []
+    return '\n'.join(lines)
+
+
+# Three ways a file comes to have no mode line. In the last two the key's NAME is still in the
+# file - in a comment, nested under another key, at the start of a longer key: a wizard that
+# looks for the key anywhere in a line is satisfied, asks, and reports a mode it cannot write.
+NO_MODE_LINE = {
+    'the line taken out': '',
+    'the line commented out': '# trading_mode: paper     <- commented out on the 3rd',
+    'the key nested, and one that only begins like it': 'notes:\n  trading_mode: paper\ntrading_mode_was: paper',
+}
+
+
+class TestTheSetupWizardOnAFileThatDoesNotStateAKey:
+    @pytest.mark.parametrize('where, typed', [
+        ('the line taken out', 'paper'), ('the line taken out', ''), ('the line commented out', 'paper'),
+        ('the key nested, and one that only begins like it', 'live'),
+    ])
+    def test_with_no_trading_mode_line_it_stops_before_it_asks_anything(self, box, where, typed):
+        text = without_the_line_of(shipped_template(), 'trading_mode', NO_MODE_LINE[where])
+        assert where_the_mode_is_stated(text) == []
+        box.trader_yaml.write_text(text)
+        run = ended(box, '--setup', stdin=typed + '\n' + '\n' * 12)
+        assert run.returncode == 1 and 'Setup complete' not in run.output, run.output
+        assert 'has no trading_mode line' in run.output, run.output
+        assert 'trading_mode: paper' in [line.strip() for line in run.output.splitlines()], run.output   # the line to add
+        # nothing was asked: neither the mode prompt's introduction nor the next section's was reached
+        assert 'Trading mode determines' not in run.output and 'IB Gateway connection settings' not in run.output
+        assert run.calls == []
+        assert box.trader_yaml.read_text() == text
+        assert not box.trader_yaml.with_name('trader.yaml.bak').exists()
+
+    def test_a_value_typed_for_a_key_the_file_has_no_line_for_is_not_taken_and_not_reported(self, box):
+        """The shipped template with its paper-port line commented out, and all eight prompts
+        answered: the port typed is turned away (the wizard says the file has no line for the
+        key) and the Enter that follows goes on. Every other answer is on its own line, the
+        file still has no paper-port line - none was added - and the summary says the paper
+        port is not stated instead of printing 14004 as if it had been saved."""
+        text = without_the_line_of(shipped_template(), 'ib_paper_port', '# ib_paper_port: 7497    <- taken out on the 3rd')
+        box.trader_yaml.write_text(text)
+        stdin = ''.join(typed + '\n' + ('\n' if line.startswith('ib_paper_port:') else '') for line, typed, _ in EVERY_ANSWER)
+        run = ended(box, '--setup', stdin=stdin)
+        assert run.returncode == 0 and 'Setup complete' in run.output, run.output
+        before_the_first_prompt = run.output.split('Trading mode determines', 1)[0]
+        summary = run.output.split('Setup complete', 1)[1]
+        assert 'has no ib_paper_port line' in before_the_first_prompt, run.output
+        assert run.output.count(NOT_TAKEN) == 1, run.output
+        assert '14004' not in summary and f'ib_paper_port {NOT_STATED}' in summary, run.output
+        assert summary.count(NOT_STATED) == 1
+        answered = {line: afterwards for line, _, afterwards in EVERY_ANSWER if not line.startswith('ib_paper_port:')}
+        assert box.trader_yaml.read_text().split('\n') == [answered.get(line, line) for line in text.split('\n')]
+        assert not box.trader_yaml.with_name('trader.yaml.bak').exists()
+
+    def test_an_api_key_typed_on_a_file_with_no_line_for_it_is_not_reported_as_configured(self, box):
+        """The small file has no host, API-key or database-path line. Enter at such a key
+        goes on, as it did (every test of TestTheSetupWizard); a key typed there is not
+        taken, the summary names the three keys, and the file is byte for byte what it was."""
+        box.write_yaml('trading_mode: paper')
+        was = box.trader_yaml.read_text()
+        run = ended(box, '--setup', stdin='\n' * 6 + 'pk_scratch_1234\n' + '\n' * 12)
+        assert run.returncode == 0 and 'Setup complete' in run.output, run.output
+        summary = run.output.split('Setup complete', 1)[1]
+        assert 'configured' not in summary and 'pk_scratch_1234' not in summary, run.output
+        assert run.output.count(NOT_TAKEN) == 1
+        for key in ('ib_server_address', 'massive_api_key', 'duckdb_path'):
+            assert f'{key} {NOT_STATED}' in summary, run.output
+        assert summary.count(NOT_STATED) == 3
+        assert box.trader_yaml.read_text() == was
+
+    def test_on_the_shipped_template_every_key_is_stated_and_nothing_of_this_is_said(self, box):
+        """(A control: nothing is refused or reported on a file that states every key.)"""
+        box.write_template()
+        was = box.trader_yaml.read_text()
+        run = ended(box, '--setup', stdin='\n' * 13)
+        assert run.returncode == 0 and 'Setup complete' in run.output, run.output
+        assert 'has no' not in run.output and NOT_TAKEN not in run.output and NOT_STATED not in run.output, run.output
+        assert box.trader_yaml.read_text() == was
+
+
+# ═════════════════════════════════════════════════════════════════════════════════════════════
 # The sandbox itself: what keeps "reaches nothing real" true
 # ═════════════════════════════════════════════════════════════════════════════════════════════
 

@@ -210,3 +210,283 @@ def test_close_summary_keeps_a_real_failure_visible():
     dead = _trade('ValidationError', _entry('ValidationError', MISSING_EXCHANGE, 321), order_id=1073)
     summary = cli._trade_summary(SuccessFail.success(obj=dead))
     assert summary['broker_status'] == 'ValidationError' and summary['ib_messages'] == [MISSING_EXCHANGE]
+
+
+# ------------------------------------------------- an order IB is HOLDING (BUG-441)
+#
+# `mmr close BHP` on a Saturday answered success with broker_status
+# 'ValidationError': IB had accepted the order and said (399) that it "will
+# not be placed at the exchange until" the venue opens. The repair of November
+# explained the marker away only for messages logged at INFO or below, and
+# the hold notice is logged at WARNING on purpose. The status reporter now
+# asks the rule for "a notice about an order IB accepted"
+# (ib_informational.is_live_order_notice) - without the five notices of
+# decision 48, whose marker the test above holds.
+
+HELD = ('Warning 399, reqId 2467: Order Message:\nSELL 2 PFE NYSE\nWarning: Your order will not be placed at the '
+        'exchange until 2026-11-17 09:30:00 US/Eastern')
+OTHER_399 = 'Warning 399, reqId 2467: Order Message:\nSELL 2 PFE NYSE\nWarning: your order may be rejected'
+CROSS_SIDE = 'Warning 2137, reqId 2467: The closing order quantity is greater than your current position.'
+SIZE_REDUCED = 'Warning 481, reqId 2467: Order size was reduced.'
+CANCEL_CONFIRMED = 'Error 202, reqId 2467: Order Canceled - reason:'
+ALREADY_CANCELLED = 'Error 10148, reqId 2467: OrderId 2467 that needs to be cancelled cannot be cancelled, state: Cancelled'
+SDK_HOLD_NOTE = ('XNYS has no regular session on 2026-11-14: a market order sent now is held until the next one. '
+                 'A limit order can trade before that (extended hours, and the overnight session for US stocks): '
+                 '`mmr sell SYMBOL --limit PRICE`')
+HELD_SENTENCE = 'IB is holding this order until the venue opens'
+
+
+def _held(*, broker_status='PreSubmitted', order_id=2467):
+    earlier = [_entry('PendingSubmit')] + ([_entry(broker_status)] if broker_status else [])
+    return _trade('ValidationError', *earlier, _entry('ValidationError', HELD, 399), order_id=order_id)
+
+
+def test_an_order_ib_is_holding_for_the_open_shows_the_brokers_last_status():
+    """Before the repair this was ('ValidationError', [HELD])."""
+    assert order_status_and_warnings(_held()) == ('PreSubmitted', [HELD])
+
+
+def test_a_held_order_with_no_broker_status_yet_is_pending_submission():
+    trade = _trade('ValidationError', _entry('ValidationError', HELD, 399))
+    assert order_status_and_warnings(trade) == ('PendingSubmit', [HELD])
+
+
+def test_a_held_stop_beside_its_everyday_notice_shows_the_brokers_status_and_both_messages():
+    trade = _trade('ValidationError', _entry('PendingSubmit'), _entry('ValidationError', OUTSIDE_RTH, 2109),
+                   _entry('PreSubmitted'), _entry('ValidationError', HELD, 399))
+    assert order_status_and_warnings(trade) == ('PreSubmitted', [OUTSIDE_RTH, HELD])
+
+
+def test_a_notice_of_the_warning_range_other_than_2109_shows_the_brokers_status():
+    """The widening is stated, not accidental: every code of 2100-2199 is a
+    notice about an order IB accepted, also one MMR logs at WARNING."""
+    import logging
+    from trader.listeners.ib_informational import ib_log_level
+    assert ib_log_level(2137, CROSS_SIDE) == logging.WARNING
+    trade = _trade('ValidationError', _entry('PendingSubmit'), _entry('Submitted'),
+                   _entry('ValidationError', CROSS_SIDE, 2137))
+    assert order_status_and_warnings(trade) == ('Submitted', [CROSS_SIDE])
+
+
+def test_a_399_with_any_other_text_keeps_the_marker():
+    trade = _trade('ValidationError', _entry('PendingSubmit'), _entry('PreSubmitted'),
+                   _entry('ValidationError', OTHER_399, 399))
+    assert order_status_and_warnings(trade) == ('ValidationError', [OTHER_399])
+
+
+@pytest.mark.parametrize('text, code', [(MISSING_EXCHANGE, 321), (OTHER_399, 399), (SIZE_REDUCED, 481),
+                                        ('Warning 99999, reqId 2467: a code nobody has classed', 99999),
+                                        ('a message with no code', 0)])
+def test_a_held_order_with_anything_else_behind_the_marker_keeps_the_marker(text, code):
+    """321, an unknown code, a message with no code - and decision 48's five,
+    which keep the marker by the test above: one of them beside the hold
+    notice does not make the order read as plainly working."""
+    trade = _trade('ValidationError', _entry('PendingSubmit'), _entry('PreSubmitted'),
+                   _entry('ValidationError', HELD, 399), _entry('ValidationError', text, code))
+    assert order_status_and_warnings(trade) == ('ValidationError', [HELD, text])
+
+
+@pytest.mark.parametrize('text, code', [(CANCEL_CONFIRMED, 202), (ALREADY_CANCELLED, 10148)])
+def test_a_message_that_is_only_quiet_in_the_log_does_not_explain_the_marker_away(text, code):
+    """The rule is "a notice about an order IB accepted", not "logged at INFO
+    or below": a confirmed cancel (DEBUG) and "cannot be cancelled, state:
+    Cancelled" (INFO) say nothing about an order being alive. ib_async files
+    neither behind the marker (they are not warnings to it); if one ever sits
+    there, the marker stays."""
+    import logging
+    from trader.listeners.ib_informational import ib_log_level, is_live_order_notice
+    assert ib_log_level(code, text) <= logging.INFO and not is_live_order_notice(code, text)
+    trade = _trade('ValidationError', _entry('PendingSubmit'), _entry('PreSubmitted'),
+                   _entry('ValidationError', text, code))
+    assert order_status_and_warnings(trade) == ('ValidationError', [text])
+
+
+def test_the_hold_notice_is_still_logged_at_warning():
+    """A held exit is not protection: the line stays visible."""
+    import logging
+    from trader.listeners.ib_informational import ib_log_level
+    assert ib_log_level(399, HELD) == logging.WARNING
+
+
+def test_nothing_on_an_order_path_reads_the_status_a_reply_shows():
+    """The exit-safety statement of the repair: the status reporter, and the
+    question whether an order drew the hold notice, are read by the command
+    line's replies and by nothing that places, sizes, cancels or judges an
+    order."""
+    import pathlib
+    import re
+    root = pathlib.Path(cli.__file__).resolve().parent
+    readers = sorted(str(path.relative_to(root)) for path in root.rglob('*.py')
+                     if re.search(r'\b(order_status_and_warnings|order_drew_the_hold_notice)\b', path.read_text()))
+    assert readers == ['listeners/ib_informational.py', 'mmr_cli.py']
+
+
+# ---- the replies
+
+def _printed_json(capsys):
+    return json.loads(capsys.readouterr().out.strip().splitlines()[-1])
+
+
+def test_buy_limit_json_for_a_held_order_shows_the_brokers_status_and_says_ib_is_holding_it(monkeypatch, capsys):
+    """A limit order has no note from the SDK (that one is for MARKET orders):
+    the reply gains the sentence."""
+    monkeypatch.setattr(cli, '_json_mode', True)
+    cli._print_trade_result(SuccessFail.success(obj=_held()), 'BUY', 'PFE')
+    out = _printed_json(capsys)
+    assert out['success'] is True and out['orderId'] == 2467
+    assert out['status'] == 'PreSubmitted'
+    assert out['ib_messages'] == [HELD]
+    assert out['notes'] == [HELD_SENTENCE]
+
+
+def test_buy_market_json_for_a_held_order_keeps_the_note_it_already_carries(monkeypatch, capsys):
+    monkeypatch.setattr(cli, '_json_mode', True)
+    result = SuccessFail.success(obj=_held(broker_status=None))
+    result.notes = [SDK_HOLD_NOTE]
+    cli._print_trade_result(result, 'BUY', 'PFE')
+    out = _printed_json(capsys)
+    assert out['success'] is True and out['status'] == 'PendingSubmit' and out['ib_messages'] == [HELD]
+    assert out['notes'] == [SDK_HOLD_NOTE]
+
+
+def test_buy_text_view_for_a_held_limit_order(monkeypatch):
+    printed = []
+    monkeypatch.setattr(cli, '_json_mode', False)
+    monkeypatch.setattr(cli.console, 'print', lambda *args, **kwargs: printed.append(' '.join(str(a) for a in args)))
+    monkeypatch.setattr(cli, 'print_dict', lambda data, **kwargs: printed.append(str(data)))
+    monkeypatch.setattr(cli, '_print_words', lambda message, style: printed.append(str(message)))
+    cli._print_trade_result(SuccessFail.success(obj=_held()), 'BUY', 'PFE')
+    text = '\n'.join(printed)
+    assert "'status': 'PreSubmitted'" in text and 'ValidationError' not in text
+    assert f'note: {HELD_SENTENCE}' in text
+
+
+def test_an_order_that_drew_no_hold_notice_gains_no_note(monkeypatch, capsys):
+    monkeypatch.setattr(cli, '_json_mode', True)
+    cli._print_trade_result(SuccessFail.success(obj=_accepted_market_sell()), 'SELL', 'PFE')
+    assert 'notes' not in _printed_json(capsys)
+
+
+class _Holding:
+    """An SDK that holds 2 PFE (marked 30.00) and answers every order with one
+    IB accepted and is holding for the open."""
+
+    def __init__(self, notes=(), trade=None):
+        self.notes, self.trade, self.sent, self._position_map = list(notes), trade, [], {}
+
+    def portfolio(self):
+        import pandas as pd
+        return pd.DataFrame([{'symbol': 'PFE', 'conId': 11031, 'position': 2.0, 'currency': 'USD', 'mktPrice': 30.0}])
+
+    positions = portfolio
+
+    def _answer(self, **order):
+        self.sent.append(order)
+        result = SuccessFail.success(obj=self.trade or _held())
+        if self.notes:
+            result.notes = list(self.notes)
+        return result
+
+    def close_position(self, symbol, quantity=None, con_id=None, _pos_size=None, **kw):
+        return self._answer(symbol=symbol, quantity=quantity, con_id=con_id)
+
+    def place_protective_order(self, **kwargs):
+        return self._answer(**kwargs)
+
+
+def test_close_json_for_a_held_order_shows_the_brokers_status_and_its_own_note(monkeypatch, capsys):
+    """`mmr close BHP` on a Saturday: success, and broker_status read
+    'ValidationError'. `close` already says IB holds the order (the SDK's
+    note); it is not said twice."""
+    import argparse
+    monkeypatch.setattr(cli, '_json_mode', True)
+    monkeypatch.setattr(cli, '_exit_code', 0)
+    monkeypatch.setattr(cli, '_interactive', False)
+    sdk = _Holding(notes=[SDK_HOLD_NOTE])
+    cli._handle_close(sdk, argparse.Namespace(target='PFE', conid=None, quantity=None, yes=True))
+    out = _printed_json(capsys)
+    assert sdk.sent == [{'symbol': 'PFE', 'quantity': 2.0, 'con_id': 11031}]
+    assert out['success'] is True and out['order_id'] == 2467
+    assert out['broker_status'] == 'PreSubmitted'
+    assert out['ib_messages'] == [HELD]
+    assert out['notes'] == [SDK_HOLD_NOTE]
+    assert cli._exit_code == 0
+
+
+def _protect(sdk, *argv):
+    cli._handle_protect(sdk, cli.build_parser().parse_args(['protect', *argv]))
+
+
+def test_protect_json_for_a_held_stop_shows_the_brokers_status_and_says_ib_is_holding_it(monkeypatch, capsys):
+    """The plainer status must not hide that a held stop is not working yet:
+    `protect` has no note of its own, so it gains the sentence."""
+    monkeypatch.setattr(cli, '_json_mode', True)
+    monkeypatch.setattr(cli, '_exit_code', 0)
+    sdk = _Holding()
+    _protect(sdk, 'PFE', '--stop', '26')
+    out = _printed_json(capsys)
+    assert [(o['symbol'], o['order_type'], o['action'], o['quantity'], o['aux_price']) for o in sdk.sent] == [
+        ('PFE', 'STP', 'SELL', 2.0, 26.0)]
+    assert out['success'] is True and out['order_id'] == 2467
+    assert out['broker_status'] == 'PreSubmitted'
+    assert out['ib_messages'] == [HELD]
+    assert out['notes'] == [HELD_SENTENCE]
+    assert out['message'] == 'SELL STP (stop @ 26) for 2 PFE' and out['replaced'] == []
+    assert cli._exit_code == 0
+
+
+def test_protect_text_view_for_a_held_stop(monkeypatch, capsys):
+    monkeypatch.setattr(cli, '_json_mode', False)
+    monkeypatch.setattr(cli, '_exit_code', 0)
+    _protect(_Holding(), 'PFE', '--stop', '26')
+    text = ' '.join(capsys.readouterr().out.split())
+    assert 'order 2467, PreSubmitted' in text and 'ValidationError' not in text
+    assert f'note: {HELD_SENTENCE}' in text
+
+
+def test_protect_json_for_a_stop_that_drew_no_hold_notice_has_no_notes_key(monkeypatch, capsys):
+    monkeypatch.setattr(cli, '_json_mode', True)
+    monkeypatch.setattr(cli, '_exit_code', 0)
+    _protect(_Holding(trade=_accepted_market_sell()), 'PFE', '--stop', '26')
+    out = _printed_json(capsys)
+    assert out['success'] is True and out['broker_status'] == 'PendingSubmit' and 'notes' not in out
+
+
+# ---- the sentence itself
+
+@pytest.mark.parametrize('ended', ['Cancelled', 'ApiCancelled', 'Inactive', 'Filled'])
+def test_an_order_that_has_ended_is_not_said_to_be_held(ended):
+    trade = _trade(ended, _entry('PendingSubmit'), _entry('ValidationError', HELD, 399), _entry(ended))
+    assert cli.held_order_notes(trade, ended, []) == []
+
+
+@pytest.mark.parametrize('status', ['PreSubmitted', 'PendingSubmit', 'Submitted', 'ValidationError'])
+def test_a_held_order_is_said_to_be_held_whatever_its_working_status_reads(status):
+    """Also when the marker stays (another message stands beside the notice),
+    and beside a note about something else."""
+    assert cli.held_order_notes(_held(), status, []) == [HELD_SENTENCE]
+    assert cli.held_order_notes(_held(), status, ['some other note']) == [HELD_SENTENCE]
+
+
+def test_only_the_hold_text_of_399_is_the_hold_notice():
+    for text, code in ((OTHER_399, 399), (OUTSIDE_RTH, 2109), (HELD, 2109), (HELD, 0), (MISSING_EXCHANGE, 321)):
+        trade = _trade('ValidationError', _entry('PendingSubmit'), _entry('ValidationError', text, code))
+        assert cli.held_order_notes(trade, 'PendingSubmit', []) == [], (code, text)
+    assert cli.held_order_notes(None, '', []) == []
+    assert cli.held_order_notes(SimpleNamespace(log=None), 'Submitted', []) == []
+
+
+def test_every_wording_of_the_sdks_note_counts_as_already_said():
+    """The note `close` and a market `buy` / `sell` carry is composed by
+    market_session.market_order_hold; whichever of its wordings is on the
+    reply, the sentence is not added beside it."""
+    from trader.data import market_session
+    new_york = dt.timezone(dt.timedelta(hours=-5))
+    instants = {'no session': dt.datetime(2026, 11, 14, 12, 0, tzinfo=new_york),       # a Saturday
+                'not opened': dt.datetime(2026, 11, 16, 8, 0, tzinfo=new_york),
+                'closed': dt.datetime(2026, 11, 16, 18, 0, tzinfo=new_york)}
+    notes = {name: market_session.market_order_hold(at, 'SMART', 'NYSE', 'STK') for name, at in instants.items()}
+    assert all(notes.values()), notes
+    assert len(set(notes.values())) == 3
+    for note in notes.values():
+        assert cli.held_order_notes(_held(), 'PreSubmitted', ['another note', note]) == []

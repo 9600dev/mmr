@@ -58,13 +58,16 @@ still reserves) and the tree with it cancels nothing.
 
 NOT IN THIS TABLE, because the change does not touch it: a claim only its
 absence would release (phantom, legacy) while the journal cannot record the
-retirement. Both trees release it with no record (BUG-38, pinned strict xfail
-in tests/test_phantom_settlement_audit.py and
-tests/invariants/test_order_journal_model.py). The first sentence of decision
-17b ("an automatic release needs its audit row") was built and withdrawn:
-with such a claim counted, the coordinator cut a close of 100 down to 60 and
-cancelled the caller's own working stop of 60 to place 40 more, where the
-tree before cancels nothing - neither is the wait the owner's answer accepts.
+retirement. When this table was written both trees released it with no record
+(BUG-38): the first sentence of decision 17b ("an automatic release needs its
+audit row") had been built and withdrawn, because with such a claim counted
+the coordinator cut a close of 100 down to 60 and cancelled the caller's own
+working stop of 60 to place 40 more, where the tree before cancels nothing -
+neither is a wait. The owner answered that on 2026-12-15 ("wait whole, cancel
+nothing"): the phantom now stays reserved until its record is written and an
+exit that does not fit beside it waits at full size with nothing cancelled -
+tests/test_exits_beside_shares_held_for_want_of_a_record.py is that table.
+The legacy claim is still released with no record.
 """
 import contextlib
 import json

@@ -1267,6 +1267,21 @@ def test_a_contract_never_changes_what_a_call_does():
         # type, and the two claim rows - none, or a (status, reserved orders) pair holding values of any type.
         'claim_never_sent': itertools.product([True, False, None, 1, '', 'yes', 0, float('nan')],
                                               claim_rows, claim_rows),
+        # stop_release_refusal (fix unit D06, decision 1): a kind and three statements of any type, the marks of
+        # no row to two rows (each a boolean, None or something else), and the two quantities as its one
+        # caller hands them (AutoExecutor._stated_fill: None or a float; a holding's quantity: a float).
+        'stop_release_refusal': itertools.product(
+            ['OPEN', 'CLOSE', 'PROTECTIVE', 'X', None], [True, False, None, 1], [True, False, None, 1],
+            [(), (False,), (True,), (None,), (False, False), (False, True), (False, None), (0,), ('',)],
+            [True, False, None, 1],
+            [None, float('nan'), float('inf'), -float('inf'), -1.0, 0.0, 15.0, 40.0, 41.0],
+            [40.0, 0.0, float('nan'), float('inf')]),
+        # trader_proof (fix unit D10, decisions 18 and 19): the kind, whose process, the claim's status, its
+        # reserved orders and whether an order is shown - each of any type. Its body compares and never raises.
+        'trader_proof': itertools.product(
+            ['OPEN', 'CLOSE', 'PROTECTIVE', 'X', None, 5, []], odd_facts,
+            ['REJECTED', 'RETRYABLE', 'CLAIMED', 'SUBMITTED', 'UNKNOWN', 'rejected', None, 5, []],
+            [0, 1, -1, 0.0, float('nan'), None, '0', False, 10 ** 400], [True, False, None, 0, '']),
     }
     contracted = {}
     for module in (decision_module, outcome_module, emergency_quantity_module):

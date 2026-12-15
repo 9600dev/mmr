@@ -1281,7 +1281,9 @@ BUG_24 =('BUG-24: close decides the side with `pos_size > 0` and guards only `po
 class TestAPositionOfUnknownSizeIsNotClosed:
     """A position row can carry no size: ``PortfolioItem.position`` is unset until
     IB reports it, and the server turns that into NaN. Nothing can be said about
-    which side reduces such a position, so `close` must send nothing."""
+    which side reduces such a position, so `close` must send nothing when
+    neither read states a size (decision 11: the positions read is asked, and
+    a size it states is closed - tests/test_close_unreadable_size.py)."""
 
     def test_an_unset_broker_position_reaches_the_sdk_as_nan(self):
         """Where the NaN comes from, through the server's own portfolio read."""
@@ -1352,26 +1354,30 @@ class TestAPositionOfUnknownSizeIsNotClosed:
             assert (order['action'], order['quantity']) == ('SELL', quantity)
 
 
-BUG_23 = ('decision needed: 6 (BUG-23, returned to the owner by the review of fix unit U27, 2026-12-13) - when IB '
-          'reports nothing for the trading account the server answers from its Portfolio cache, which has no '
-          'account filter and never forgets an item, and `close` sizes its order from that row. Why a summary '
-          'that stops listing such rows was built and taken out again: '
-          'tests/test_stale_portfolio_row_at_the_broker.py')
-
-
 class TestAPositionOfAnotherAccountIsNotClosed:
     """The login can see more than one account; trader_service trades one. A
-    position of another account must not size, side or prompt a close in the
-    trading account. Through the server's own portfolio read, like the NaN
+    position of another account is never closed, and never opens one in the
+    trading account - but its row still sizes, sides and prompts the close
+    that is ASKED for. Through the server's own portfolio read, like the NaN
     above: the SDK acts on the rows it is given and cannot tell whose they are.
 
-    How far this reaches today: the server's cache keeps every portfolio
-    update it is handed, whatever the account, and serves all of it when IB
-    lists nothing for the trading account. IB sends such updates for the
+    How far this reaches: the server's cache keeps every portfolio update it
+    is handed, whatever the account, and serves all of it when IB lists
+    nothing for the trading account (BUG-23). IB sends such updates for the
     account the connection subscribed to, which is the pinned one, so another
     account's row gets in only where that does not hold (no account pinned;
-    a subscription changed under a running service). The missing filter is
-    the defect; this is what it lets through at the command line."""
+    a subscription changed under a running service).
+
+    Decided 2026-12-13 (row 11 of the decisions log, "exits keep the cache"):
+    the cache is not filtered - a summary that unlists remembered rows delays
+    an exit in the moment a position is reported
+    (tests/test_stale_portfolio_row_at_the_broker.py). What bounds the row is
+    decision 25: a close may only reduce, and the server reads the trading
+    account's own position. So each route asks for a reduce-only close sized
+    from the other account's row; behind a real Trader nothing is placed for a
+    flat trading account, and where the trading account holds the instrument
+    at most that holding is reduced. (Until fix unit D66 the first of these
+    was a strict xfail that asked for no order at all.)"""
 
     @staticmethod
     def _item(position, account):
@@ -1405,27 +1411,76 @@ class TestAPositionOfAnotherAccountIsNotClosed:
         'close-all': lambda mmr: run_cli(mmr, 'close-all-positions --yes'.split(), json_mode=False),
     }
 
-    @pytest.mark.xfail(strict=True, raises=AssertionError, reason=BUG_23)
     @pytest.mark.parametrize('theirs', [500, -500])
     @pytest.mark.parametrize('route', sorted(ROUTES))
-    def test_a_flat_trading_account_sends_nothing(self, route, theirs):
+    def test_a_flat_trading_account_is_asked_for_a_reduce_only_close_sized_from_their_row(self, route, theirs):
         """Our account holds no AMD; another account is long (or short) 500 and
-        the server's cache has seen that row. `close AMD` then sends SELL 500 -
-        or BUY 500 - in the trading account, where it opens a position."""
+        the server's cache has seen that row. `close AMD` then asks for SELL
+        500 - or BUY 500 - in the trading account, and says that the order may
+        only reduce. (A summary that filtered the cache by account would send
+        nothing here: this is the test that such a filter fails.)"""
         other = self._item(theirs, 'DU_SOMEONE_ELSE')
         mmr, rpc = self._sdk(at_the_broker=[other], seen_by_the_server=[other])
-        mmr.portfolio()             # the read answers: a read that raised would also send nothing
+        mmr.portfolio()             # the read answers: a read that raised would send nothing
 
         self.ROUTES[route](mmr)
 
-        assert rpc.orders() == [], [(c.method, c['action'], c['quantity']) for c in rpc.orders()]
+        orders = rpc.orders()
+        assert [(c.method, c['action'], c['quantity'], c.con_id) for c in orders] == [
+            ('place_order_simple', 'SELL' if theirs > 0 else 'BUY', 500.0, AMD.con_id)]
+        assert orders[0]['reduce_only'] is True
+
+    # The same four routes behind the real RPC handlers and a real Trader over ib_async's own IB
+    # (the stack of tests/test_stale_portfolio_row_at_the_broker.py: AUDIT is its instrument).
+    AT_A_REAL_SERVER = {
+        'sdk': lambda mmr: mmr.close_position('AUDIT'),
+        'command line': 'close AUDIT --yes',
+        'command line, by conId': 'close --conid 100 --yes',
+        'close-all': 'close-all-positions --yes',
+    }
+
+    @staticmethod
+    async def _at_a_real_server(directory, route, ours, theirs):
+        """``ours`` shares are held in the trading account; the only row the summary has is
+        another account's ``theirs`` of the same instrument."""
+        import test_stale_portfolio_row_at_the_broker as stack
+        seen = await stack._observe(directory, dict(held=ours, cache=[(stack.THEM, stack.AUDIT, str(theirs), 10.0)]),
+                                    [TestAPositionOfAnotherAccountIsNotClosed.AT_A_REAL_SERVER[route]])
+        assert seen.listed == [(stack.THEM, 'AUDIT', float(theirs))]
+        # every route asks for the size and the side of THEIR row, reduce-only
+        assert [call for call in seen.calls if call[0] != 'cancel_all'] == [
+            ('place_order_simple', 'SELL' if theirs > 0 else 'BUY', 500.0)]
+        assert seen.reduce_only == [True]
+        return seen
+
+    @pytest.mark.asyncio
+    @pytest.mark.parametrize('theirs', [500, -500])
+    @pytest.mark.parametrize('route', sorted(AT_A_REAL_SERVER))
+    async def test_behind_a_real_trader_nothing_is_placed_for_a_flat_trading_account(self, tmp_path, route, theirs):
+        seen = await self._at_a_real_server(tmp_path, route, ours=0, theirs=theirs)
+        assert seen.sent == [] and seen.working == [] and seen.held == []
+
+    @pytest.mark.asyncio
+    @pytest.mark.parametrize(('ours', 'theirs', 'sent'), [
+        (100, 500, ['MKT SELL 100 AUDIT DAY for global [exit]']),      # their long beside ours: ours is closed
+        (-100, -500, ['MKT BUY 100 AUDIT DAY for global [exit]']),     # their short beside ours: ours is covered
+        (100, -500, []),                                               # their short beside our long: a BUY
+        (-100, 500, []),                                               # ... reduces nothing, and is not sent
+    ])
+    @pytest.mark.parametrize('route', sorted(AT_A_REAL_SERVER))
+    async def test_behind_a_real_trader_at_most_the_trading_accounts_holding_is_reduced(
+            self, tmp_path, route, ours, theirs, sent):
+        seen = await self._at_a_real_server(tmp_path, route, ours=ours, theirs=theirs)
+        assert seen.sent == sent
+        assert seen.held == [('AUDIT', float(ours))]                    # (the gateway of this stack does not fill)
 
     @pytest.mark.parametrize('theirs', [500, -500])
     @pytest.mark.parametrize('route', ['sdk', 'command line', 'command line, by conId'])
     def test_control_our_own_position_is_what_a_close_reads_while_ib_reports_it(self, route, theirs):
-        """The xfail above fails for the empty report, not for the second
-        account: with our 11 shares reported, the other account's row is not
-        served and the close is ours."""
+        """The orders above are sized from the other account's row because of
+        the empty report, not because of the second account: with our 11
+        shares reported, the other account's row is not served and the close
+        is ours."""
         ours, other = self._item(11, ACCOUNT), self._item(theirs, 'DU_SOMEONE_ELSE')
         mmr, rpc = self._sdk(at_the_broker=[other, ours], seen_by_the_server=[other, ours])
 
@@ -1747,7 +1802,6 @@ class TestCloseOfAPositionOnlyThePositionsReadLists:
         order = _order(rpc)
         assert (order['action'], order['quantity'], order.con_id) == ('BUY', 40.0, SHOP.con_id)
 
-    @pytest.mark.xfail(strict=True, raises=AssertionError, reason=BUG_23)
     def test_a_flat_row_the_servers_cache_still_holds_does_not_hide_the_position(self):
         """BUG-23 from the other side. AMD was held and closed; IB's last
         portfolio update for it said zero, ib_async dropped the item and the
@@ -1799,7 +1853,9 @@ class TestWhatElseHappensTodayToAPositionOnlyThePositionsReadLists:
                                and nothing is said of the other
         close-all-positions    closes what the summary lists; of the rest it
                                says nothing, or "No positions to close"
-        protect                "no open position found"
+        protect                places nothing; says what the positions read
+                               lists (it said "no open position found"
+                               until fix unit C72, BUG-288)
         MMR.close_position     "No position for ...": the second read is the
                                command line's, not the SDK's
     """
@@ -1879,13 +1935,23 @@ class TestWhatElseHappensTodayToAPositionOnlyThePositionsReadLists:
         assert 'No positions to close' in capsys.readouterr().out
 
     def test_protect_does_not_find_it(self, capsys):
+        """`protect` still places nothing for it: whether it should take its
+        size from the positions read is the owner's (decision 178). What it
+        SAYS changed with fix unit C72 (BUG-288): it asks the positions once
+        and names what they list and the command that places the stop,
+        where it said "no open position found"
+        (tests/test_protect_says_what_the_positions_read_lists.py)."""
         mmr, rpc = sdk_over(_half_reported_book())
 
         run_cli(mmr, 'protect SHOP --stop 99 --action BUY'.split())
 
         assert rpc.changes() == []
+        assert [call.method for call in rpc.sent('get_portfolio_summary', 'get_positions')] == [
+            'get_portfolio_summary', 'get_positions']
         reply = json.loads(capsys.readouterr().out)
-        assert reply['success'] is False and 'no open position found' in reply['message']
+        assert reply['success'] is False and 'no open position found' not in reply['message']
+        assert 'the positions read lists 40 SHOP short (conId 100003)' in reply['message']
+        assert 'Nothing was placed' in reply['message']
 
     @pytest.mark.parametrize('how', ['by ticker', 'by conId'])
     def test_the_sdk_by_itself_does_not_find_it(self, how):

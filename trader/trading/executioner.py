@@ -22,12 +22,14 @@ from trader.objects import Action, Basket, ContractOrderPair, ExecutorCondition
 from trader.trading.approved_order import ApprovedOrder, ExitReason, mint_approved_order
 from trader.trading.gate_decision import ORDER_HISTORY_UNREADABLE
 from trader.trading.gate_evidence import record_refusal
+from trader.trading.order_identity import has_api_order_id, placed_by
+from trader.trading.order_identity import order_identity
 from trader.trading.order_math import order_notional, whole_shares_for_notional
 from trader.trading.order_structure import rejection_for_order
 from trader.trading.order_reference import order_owner, split_order_reference
 from trader.trading.order_validator import OrderValidator
 from trader.trading.reduction_capacity import reserved_capacity, working_quantity
-from trader.trading.risk_gate import RiskGate, RiskGateResult
+from trader.trading.risk_gate import RiskGate, RiskGateResult, note_opening_without_filter
 from typing import cast, List, Optional, TYPE_CHECKING
 
 import datetime as dt
@@ -101,6 +103,50 @@ def _refusal_not_recorded(trader: 'Trader', ex: Exception, contract: Contract, o
         getattr(order, 'action', '?'), getattr(order, 'totalQuantity', '?'),
         getattr(contract, 'symbol', '?'), ex)
     return REFUSAL_NOT_RECORDED
+
+
+#: The kinds of error ``Trader.convert_notional`` has always read as "no
+#: rate", wherever in the conversion they were raised. With one of them an
+#: order is judged exactly as it is with a rate row that is missing.
+READ_AS_NO_RATE = (KeyError, TypeError, ValueError, AttributeError)
+
+#: What an OPENING order is answered with when the account's exchange-rate
+#: table could not be read at all. One fixed sentence with none of the words a
+#: caller files a reply by; what the reader raised goes to the log, never
+#: into the reply (its text is the feed's, and may hold any of those words).
+EXCHANGE_RATES_UNREADABLE = (
+    "the account's exchange rates could not be read, so this opening order cannot be valued in the "
+    "account's currency; the order was not sent")
+
+
+def exchange_rates_unreadable(trader: 'Trader') -> Optional[Exception]:
+    """What ``trader.fx_rates_to_base`` raised, when the account's
+    exchange-rate table cannot be read; None when it can, or when the failure
+    is one the conversion has always read as "no rate".
+
+    Asked for an OPENING order only, by both order paths, at the place where
+    each converts the order's value (BUG-402). ``Trader.convert_notional``
+    answers "no rate" for a table that cannot be read, so that an exit's
+    audit record is written rather than lost. For an opening that is not
+    enough: until the conversion did so, the reader's exception was what
+    stopped the order - for a stock, which the concentration check refuses
+    without a value anyway, and for a currency pair, which that check does
+    not judge and which "no rate" alone would therefore have PLACED. This is
+    the refusal the exception was, said as one.
+
+    ``READ_AS_NO_RATE`` stays outside it on purpose: those four kinds never
+    stopped an order, and whether a currency opening may go out with no rate
+    is the owner's question (decision 123), not this function's.
+
+    Never asked for an exit, and never raises.
+    """
+    try:
+        trader.fx_rates_to_base()
+    except READ_AS_NO_RATE:
+        return None
+    except Exception as ex:
+        return ex
+    return None
 
 
 def position_for_the_log(trader: 'Trader', contract: Contract) -> str:
@@ -303,6 +349,68 @@ def describe_displaced(displaced: list) -> list:
                      f"(order {getattr(order, 'orderId', '?')}) — reducing orders may not exceed the position")
     return lines
 
+
+def cut_line(cut: dict) -> str:
+    """The one line a reply carries about an exit that was SENT SMALLER than
+    it was asked for (``cut`` is one record of ``pop_cuts()``).
+
+    It names the size asked, the size sent, and what holds the difference:
+    every working order on that side (its number, type, size and owner, and
+    the API client that placed it when that is not this one) and what earlier
+    sends that IB has not confirmed still hold.
+
+    It brings none of the words a reply is filed by (UNKNOWN, DEFERRED,
+    PARTIAL, 'unknown', 'timeout', 'timed out', 'connection', 'reject',
+    'refus', 'risk gate', 'margin', 'leverage'): the reply it rides on is a
+    placement that went out, and is filed as it was (BUG-206).
+    """
+    holders = []
+    for holder in cut.get('held_by') or []:
+        client = holder.get('client_id')
+        holders.append(
+            f"working order {holder.get('order_id', '?')} ({holder.get('order_type', '?')} "
+            f"{cut.get('action', '?')} {float(holder.get('quantity') or 0):g}, owner {holder.get('owner') or 'operator'}"
+            + (f', placed by API client {client}' if client is not None else '') + ')')
+    pending = float(cut.get('unconfirmed') or 0)
+    if pending:
+        sends = ', '.join(
+            f"{send.get('intent_id', '?')}/{send.get('client_id', '?')}/{send.get('order_id', '?')} "
+            f"({float(send.get('quantity') or 0):g})" for send in cut.get('unconfirmed_sends') or [])
+        holders.append(f'{pending:g} by earlier send(s) that IB has not confirmed' + (f' [{sends}]' if sends else ''))
+    held_by = '; '.join(holders) if holders else 'other working orders on that side'
+    return (f"{cut.get('action', '?')} {cut.get('symbol', '?')}: only {float(cut.get('quantity_sent') or 0):g} of the "
+            f"{float(cut.get('quantity') or 0):g} asked for were sent - of the {float(cut.get('held') or 0):g} held, "
+            f"{float(cut.get('reserved') or 0):g} are already held by: {held_by}. Reducing orders may not exceed "
+            f"the position; this order does not cover what those hold")
+
+
+def take_cuts(executioner) -> list:
+    """The record of the exits the current placement sent SMALLER than it
+    was asked (``TradeExecutioner._record_cut``), read and cleared: a list of
+    plain records, each with its own sentence, or [].
+
+    For the placement that made the cut, under the lock hold that produced
+    it. A reply that PLACED the order carries the list as its field ``cut``,
+    beside ``warnings`` and not in it: ``warnings`` is where the exits a
+    placement CANCELLED are named, and the command line prints them as
+    "replaced" (BUG-206).
+
+    Never raises, and never returns anything but a list of dicts: the record
+    is extra information on an answer and must not replace it. An executioner
+    that keeps no such record (a stand-in, None) names nothing.
+    """
+    try:
+        pop = getattr(executioner, 'pop_cuts', None)
+        if not callable(pop):
+            return []
+        cuts = pop()
+        return [cut for cut in cuts if isinstance(cut, dict)] if isinstance(cuts, list) else []
+    except Exception as ex:
+        logging.error('could not read the record of an exit that was sent smaller than asked (the answer '
+                      'goes out without it; the WARNING of the cut has the two sizes): %s', ex)
+        return []
+
+
 class WorkingOrdersUnreadableError(RuntimeError):
     """The broker's working-order set could not be read.
 
@@ -311,6 +419,33 @@ class WorkingOrdersUnreadableError(RuntimeError):
     close be sent against the same shares and lets a concentration check
     under-count; "unreadable" is a different fact and callers must treat it
     as unevaluable: an open is refused, a reduction is deferred.
+    """
+
+
+#: What an OPENING order in a currency pair is answered with when the position
+#: read made to value it failed. The first half is the sentence a stock gets in
+#: that state from the concentration check; the second is the reason. None of
+#: the words a caller files a reply by (it is a refusal: nothing was sent).
+POSITION_UNREAD = ('aggregate position could not be valued: the position could not be read; '
+                   'the order was not sent')
+
+
+class OpeningPositionUnreadError(RuntimeError):
+    """The position an opening order in a CURRENCY PAIR is valued against
+    could not be read: the read itself failed.
+
+    Raised by ``Trader.aggregate_position_value``, for a ``CASH`` contract
+    only, instead of the not-a-number it answers for every other instrument.
+    That figure refuses a stock (the concentration check has nothing to
+    judge: 'aggregate position could not be valued'), and a pair, which that
+    check does not apply to, was PLACED on it - while the server, unable to
+    read the position, could not tell whether the order was a close or an
+    opening. Both order paths catch this and refuse the order where they
+    refuse the stock's (owner's answer of 2026-12-15: "Refuse, as for
+    stocks"). Sent again once the read works, the order goes out.
+
+    Never raised for an order the server classified as an exit: only the
+    opening branch of an order path asks for the valuation.
     """
 
 
@@ -382,6 +517,21 @@ def cancel_not_made_reason(order_id: int, order: Optional[Order], own_client_id:
             f'{order_id} cannot be reached behind it')
 
 
+def order_left_working_line(order: Order) -> str:
+    """One order ``cancel-all`` leaves working because this API client did not
+    place it, named the way the broker knows it (``order_identity``): another
+    client's order by its number and that client, an order with no API order
+    id - one placed by hand in TWS or the mobile app - by its permanent id.
+    These lines are the ``warnings`` of ``Trader.cancel_all``'s success."""
+    client_id, order_id = getattr(order, 'clientId', None), getattr(order, 'orderId', None)
+    identity = order_identity(client_id, order_id, getattr(order, 'permId', None))
+    if identity is None:
+        return f'an order nothing identifies (order id {order_id}, client id {client_id})'
+    if identity[0] == 'permId':
+        return f'manual order permId {identity[1]}'
+    return f'order {identity[1]} placed by API client {identity[0]}'
+
+
 def cancel_not_tracked_reason(order_id: int) -> str:
     """The reply for a cancel that WAS written and that ib_async answered with
     no Trade: the current broker session does not track the order (one placed
@@ -418,6 +568,15 @@ _RESERVATION_TOOLING_HINT = (
     'on the current connection)')
 
 
+#: What the answer for an exit says when the all-clients open-order re-read
+#: made before it was deferred or cut down did not complete (owner decision
+#: 12: "If the re-read fails, today's view is used and the reply says so").
+#: It makes no statement about the outcome, so it carries none of the words a
+#: reply is filed by (UNKNOWN, DEFERRED, PARTIAL, 'unknown', 'timeout', 'timed
+#: out', 'connection', 'reject', 'refus', 'risk gate', 'margin', 'leverage').
+OPEN_ORDER_REREAD_NOTE = 'the open-order re-read did not complete; orders that have ended may still be counted'
+
+
 def _working_reduction_quantity(trade: Trade) -> float:
     # ib_async 3: an order's quantity is Decimal | None, and an OrderStatus
     # holds None for filled / remaining until TWS reports a status (2.x: 0.0).
@@ -444,11 +603,15 @@ class TradeExecutioner():
     CANCEL_WAIT_TIMEOUT_S = 8.0   # own competing reduction confirmed terminal
     RECEIPT_TIMEOUT_S = 8.0       # broker submission receipt
     AUDIT_TIMEOUT_S = 5.0         # durable ORDER_SUBMITTED before the send
+    # The all-clients open-order re-read an exit makes before it is deferred or
+    # cut down behind an order this client did not place (owner decision 12).
+    OPEN_ORDER_REREAD_TIMEOUT_S = 4.0
 
     @classmethod
     def placement_deadline_s(cls) -> float:
         """Upper bound for one placement through the chokepoint, plus slack."""
-        return cls.CANCEL_WAIT_TIMEOUT_S + cls.RECEIPT_TIMEOUT_S + cls.AUDIT_TIMEOUT_S + 2.0
+        return (cls.CANCEL_WAIT_TIMEOUT_S + cls.RECEIPT_TIMEOUT_S + cls.AUDIT_TIMEOUT_S
+                + cls.OPEN_ORDER_REREAD_TIMEOUT_S + 2.0)
 
     def __init__(
         self,
@@ -592,22 +755,63 @@ class TradeExecutioner():
         leaves the new reduction pending/unknown; it never submits a second
         independently executable close. Confirmed fills force a fresh clamp.
         """
-        try:
-            unobserved = await self.trader.unobserved_reduction_quantity(contract, order.action)
-            working = [t for t in self.trader.working_trades(contract)
-                       if t.order.action == order.action and t.order.orderId != order.orderId]
-        except WorkingOrdersUnreadableError as ex:
+        # An order this client did not place - a manual TWS or mobile order,
+        # another API client's - counts only while IB's latest all-clients
+        # open-order answer lists it (owner decision 12; Trader.ended_elsewhere).
+        # IB sends this client no status for such an order, so the session's
+        # record of one that has ended stays "working" for the life of the
+        # connection (BUG-34). An order this client placed is never judged by
+        # that answer, and an answer that is not the bool True is "not ended":
+        # a trader that cannot say (a stand-in, an older one) counts every
+        # order, as before.
+        ended_elsewhere = getattr(self.trader, 'ended_elsewhere', None)
+        own_client_id = getattr(self.trader, 'trading_runtime_ib_client_id', None)
+
+        def counted(trade) -> bool:
+            return not (callable(ended_elsewhere) and ended_elsewhere(trade) is True)
+
+        def placed_elsewhere(trade) -> bool:
+            # The orders ``ended_elsewhere`` can judge. A client id of this
+            # trader that cannot be read tells nothing apart: every order is
+            # then treated as it always was, and no re-read is made for it.
+            return (isinstance(own_client_id, int) and not isinstance(own_client_id, bool)
+                    and not placed_by(getattr(trade.order, 'clientId', None), trade.order.orderId, own_client_id))
+
+        def ours(trade) -> bool:
+            # An order this client placed: it has an API order id and carries
+            # this trader's client id (owner decision 12: "identity by
+            # client+order id or permId"). An order typed into TWS or the
+            # mobile app has no API order id and is nobody's API order, this
+            # client's included; an identity that cannot be read - the
+            # order's, or this trader's own client id - is not shown to be
+            # ours, and MMR cancels only what it can show it placed.
+            return placed_by(getattr(trade.order, 'clientId', None), trade.order.orderId, own_client_id)
+
+        def the_order_itself(trade) -> bool:
+            # The one row a pass leaves out: the order being placed, when it
+            # arrived with an id - this client's order of that number. The
+            # filter used to be ``orderId != order.orderId``: while the new
+            # order's id is still 0 that dropped every order that has no API
+            # order id (a manual TWS / mobile order), and an exit was placed
+            # in full beside it (BUG-10).
+            return has_api_order_id(order.orderId) and trade.order.orderId == order.orderId and ours(trade)
+
+        # The first read of a pass. Written once; made again when the pass
+        # starts again after a re-read (below). One row per ORDER
+        # (Trader.every_working_order): ``working_trades`` keys its rows
+        # (clientId, orderId), so every order without an API order id was the
+        # same row there and only the last one read was counted (BUG-10).
+        competing = lambda: [t for t in self.trader.every_working_order(contract)  # noqa: E731
+                             if t.order.action == order.action and not the_order_itself(t) and counted(t)]
+
+        def unreadable(ex) -> RuntimeError:
             # Nothing has been sent, so this is a clean deferral, not an
             # UNKNOWN: the broker's working set is what decides whether this
             # close would be a second executable reduction of the same shares.
-            raise RuntimeError(
+            return RuntimeError(
                 f'DEFERRED: {order.action} {num(order.totalQuantity):g} not placed: '
-                f'{str(ex).removeprefix("UNKNOWN: ")}; retry once the broker order book is readable') from ex
-        if not working and not unobserved:
-            return
-        held = self.trader._signed_position(int(contract.conId or 0))
-        if held is None or not math.isfinite(held):
-            raise RuntimeError('UNKNOWN: cannot coordinate reductions without broker inventory')
+                f'{str(ex).removeprefix("UNKNOWN: ")}; retry once the broker order book is readable')
+
         def capacity(trades):
             # Blocking OCA alternatives reserve their maximum, not their sum.
             # Type 3 lacks overfill protection and must remain additive.
@@ -620,56 +824,238 @@ class TradeExecutioner():
                  trade.order.ocaType if trade.order.ocaGroup else 0)
                 for trade in trades])
 
-        reserved = capacity(working) + unobserved
-        if order.ocaGroup and order.ocaType in (1, 2):
-            matching = [t for t in working if t.order.ocaGroup == order.ocaGroup
-                        and t.order.ocaType == order.ocaType]
-            if matching:
-                reserved -= min(num(order.totalQuantity), capacity(matching))
-        if reserved + num(order.totalQuantity) <= abs(held):
+        # What a reading (below) found beside the position: the shares held
+        # ONLY because the record of their automatic release could not be
+        # written (see _held_for_want_of_a_record; none everywhere else, and
+        # then nothing below differs from what it was), how many of them the
+        # evaluation counted, and what the order has to fit beside. They
+        # belong to the reading: a pass that starts again reads them again.
+        unrecorded: list = []
+        held_back = 0.0
+        reserved = 0.0
+
+        def position_it_does_not_fit(working, unobserved) -> Optional[float]:
+            """The signed position when the order does NOT fit beside what is
+            working and unconfirmed on this reading; None when nothing
+            competes or it fits - the order then goes out as requested."""
+            nonlocal unrecorded, held_back, reserved
+            if not working and not unobserved:
+                return None
+            unrecorded = self._held_for_want_of_a_record()
+            # Never more than the evaluation itself counted (claims that share
+            # one physical order are counted once there).
+            held_back = min(sum(item['quantity'] for item in unrecorded), unobserved)
+            held = self.trader._signed_position(int(contract.conId or 0))
+            if held is None or not math.isfinite(held):
+                if unrecorded and not working and unobserved - held_back <= 0:
+                    # With those shares released this order went out without the
+                    # position being read. It cannot be shown to fit beside them.
+                    raise RuntimeError(self._waits_whole(order, unrecorded, 'the position cannot be read'))
+                raise RuntimeError('UNKNOWN: cannot coordinate reductions without broker inventory')
+            reserved = capacity(working) + unobserved
+            if order.ocaGroup and order.ocaType in (1, 2):
+                matching = [t for t in working if t.order.ocaGroup == order.ocaGroup
+                            and t.order.ocaType == order.ocaType]
+                if matching:
+                    reserved -= min(num(order.totalQuantity), capacity(matching))
+            if reserved + num(order.totalQuantity) <= abs(held):
+                return None
+            return held
+
+        try:
+            unobserved = await self.trader.unobserved_reduction_quantity(contract, order.action)
+            working = competing()
+        except WorkingOrdersUnreadableError as ex:
+            raise unreadable(ex) from ex
+        held = position_it_does_not_fit(working, unobserved)
+        if held is None:
             return
-        # Only the caller's own working reductions may be displaced, whatever
-        # the exit reason. Cancelling another owner's order (typically a
-        # strategy's disaster stop under a manual close) and then refusing
-        # this exit — cancel unconfirmed, inventory unreadable, an unconfirmed
-        # earlier send still reserving capacity — left the position naked.
-        # Nothing has been sent at this point, so a shortfall against orders
-        # owned elsewhere is a clean DEFERRED refusal, never an UNKNOWN.
-        owner = self._owner_class(order.orderRef)
-        own = [t for t in working if self._owner_class(t.order.orderRef) == owner]
-        foreign = [t for t in working if self._owner_class(t.order.orderRef) != owner]
-        untouchable = capacity(foreign) + unobserved
-        if abs(held) - untouchable <= 0:
-            waiting = self._own_unacknowledged(own, unobserved) if not foreign and unobserved else []
-            if waiting:
-                # Words only (decision 158, BUG-209); the sums above are not
-                # touched. Every share is held by sends that are this
-                # owner's OWN working orders, counted a second time until
-                # IB's first status for them arrives. The deferral used to
-                # read "owned elsewhere []" and point at `mmr reservations
-                # settle` for a reservation that is simply waiting for its
-                # acknowledgement.
-                named = ', '.join(
-                    f'{item["order_id"]} ({item["quantity"]:g}, intent {item["intent_id"]})' for item in waiting)
+        # The exit does not fit. Before it is deferred or cut down behind an
+        # order this client did not place - and before anything is cancelled -
+        # every client's open orders are read once more (owner decision 12:
+        # "after a fresh re-read of every client's open orders ... so an order
+        # that has ended stops holding shares"). IB sends this client no
+        # status for such an order; a later all-clients answer that no longer
+        # lists it is the only evidence that it ended. No read is made in any
+        # other pass: nothing placed elsewhere competes, or the exit fits.
+        #
+        # A read that fails, does not complete in its bound or is not recorded
+        # retires nothing - the view of what has ended is the one there was,
+        # and the answer says so ("If the re-read fails, today's view is used
+        # and the reply says so").
+        #
+        # Whatever the read answered, NOTHING read before it is believed after
+        # it. The wait can last the whole bound, under the order lock, and
+        # the book moves meanwhile: our own stop fills in part, the position
+        # shrinks, and ib_async files every order an answer lists whether or
+        # not that answer was recorded. So the competing orders, their
+        # remaining quantities and the position are read again here, and
+        # whether the exit fits, is deferred, or may displace this owner's own
+        # working exits is decided on THAT reading. Decided on the one from
+        # before the wait, our working stop was cancelled for an exit that
+        # then had nothing left to send (review of D37, 2026-12-15: 100 held,
+        # our stop 60, client 9's SELL 90; the stop filled 20 while the read
+        # was out - stop cancelled, nothing sent, 80 held with no order of
+        # ours left; and, on a connection that no longer records answers,
+        # client 9's SELL 60 placed since: the same).
+        #
+        # When the set of competing orders changed, the pass starts again
+        # from its first read, once: the unconfirmed sends are asked for
+        # again as well. When the same orders compete, that first question is
+        # not repeated: its answer is the one in hand.
+        reread_note = ''
+        if any(placed_elsewhere(trade) for trade in working):
+            if not await self._reread_other_clients_orders():
+                reread_note = f'; {OPEN_ORDER_REREAD_NOTE}'
+            try:
+                if [id(trade) for trade in competing()] != [id(trade) for trade in working]:
+                    unobserved = await self.trader.unobserved_reduction_quantity(contract, order.action)
+                working = competing()
+            except WorkingOrdersUnreadableError as ex:
+                raise unreadable(ex) from ex
+            held = position_it_does_not_fit(working, unobserved)
+            if held is None:
+                return
+
+        def displaced_on(working, unobserved, held) -> list:
+            """The caller's own working reductions this order displaces on ONE
+            reading (the competing orders, the unconfirmed sends, the signed
+            position it does not fit in) - the orders about to be cancelled
+            for it; [] when there are none. Raises every refusal the pass
+            makes before a cancel: the wait behind shares held for want of
+            their release record, the deferral behind orders owned elsewhere,
+            and the side of the position. Written once and asked twice when a
+            wait lies between the reading and the first cancel (below)."""
+            # Only the caller's own working reductions may be displaced, whatever
+            # the exit reason. Cancelling another owner's order (typically a
+            # strategy's disaster stop under a manual close) and then refusing
+            # this exit — cancel unconfirmed, inventory unreadable, an unconfirmed
+            # earlier send still reserving capacity — left the position naked.
+            # Nothing has been sent at this point, so a shortfall against orders
+            # owned elsewhere is a clean DEFERRED refusal, never an UNKNOWN.
+            #
+            # The caller's OWN: its owner class AND placed by this client. Every
+            # other order - another owner's, another API client's under whatever
+            # name, one typed into TWS or the mobile app - is owned elsewhere: it
+            # holds its shares and is never cancelled here (owner decision 12:
+            # "They hold their shares: never cancelled by MMR; an MMR exit
+            # deferred or cut down around them"). Picked by owner class alone, a
+            # cancel was written for another client's order; the request carries
+            # the bare order number under OUR client id, so with a collision it
+            # landed on this client's order of that number (BUG-11).
+            owner = self._owner_class(order.orderRef)
+            own = [t for t in working if self._owner_class(t.order.orderRef) == owner and ours(t)]
+            foreign = [t for t in working if not (self._owner_class(t.order.orderRef) == owner and ours(t))]
+            untouchable = capacity(foreign) + unobserved
+            if unrecorded:
+                # Owner's answer of 2026-12-15 ("wait whole, cancel nothing"): an
+                # exit that meets shares held for want of their release record
+                # goes out only as it would with them released - the same
+                # displacement of its owner's own reductions, its full size - and
+                # only when that leaves those shares untouched. Otherwise it waits
+                # at full size: it is not cut down, and nothing is cancelled for
+                # it. Decided here, before any cancel.
+                requested = num(order.totalQuantity)
+                displaces_anyway = reserved - held_back + requested > abs(held)
+                if not displaces_anyway or abs(held) - untouchable < requested:
+                    raise RuntimeError(self._waits_whole(
+                        order, unrecorded, f'{abs(held):g} held, {reserved - held_back:g} reserved by other orders'))
+            if abs(held) - untouchable <= 0:
+                waiting = self._own_unacknowledged(own, unobserved) if not foreign and unobserved else []
+                if waiting:
+                    # Words only (decision 158, BUG-209); the sums above are not
+                    # touched. Every share is held by sends that are this
+                    # owner's OWN working orders, counted a second time until
+                    # IB's first status for them arrives. The deferral used to
+                    # read "owned elsewhere []" and point at `mmr reservations
+                    # settle` for a reservation that is simply waiting for its
+                    # acknowledgement.
+                    named = ', '.join(
+                        f'{item["order_id"]} ({item["quantity"]:g}, intent {item["intent_id"]})' for item in waiting)
+                    raise RuntimeError(
+                        f'DEFERRED: {order.action} {num(order.totalQuantity):g} not placed: all {abs(held):g} held '
+                        f"are reserved by this owner's own working order(s) [{named}], which IB has not "
+                        f'acknowledged yet ({unobserved:g} by unconfirmed earlier sends: these orders, counted until '
+                        "IB's first status for them); nothing has to be released for them - repeat the request "
+                        f'once IB has acknowledged them (`mmr reservations` lists them while they wait){reread_note}')
+                competing_orders = ', '.join(self._names_competing_order(t, own_client_id) for t in foreign)
+                # Said when any of them is not this client's: the caller cannot
+                # make room by asking MMR again, under whatever owner name.
+                elsewhere = ('; MMR never cancels an order it did not place: cancel it where it was placed'
+                             if any(not ours(t) for t in foreign) else '')
+                claims = f' and {unobserved:g} by unconfirmed earlier sends' if unobserved else ''
+                if unobserved:
+                    # Name the reservations and the way out. Without this the
+                    # operator sees a deferral that cites no order they can find
+                    # on the broker and no command that would release it.
+                    claims += self._unobserved_reservation_hint()
                 raise RuntimeError(
                     f'DEFERRED: {order.action} {num(order.totalQuantity):g} not placed: all {abs(held):g} held '
-                    f"are reserved by this owner's own working order(s) [{named}], which IB has not "
-                    f'acknowledged yet ({unobserved:g} by unconfirmed earlier sends: these orders, counted until '
-                    "IB's first status for them); nothing has to be released for them - repeat the request "
-                    'once IB has acknowledged them (`mmr reservations` lists them while they wait)')
-            competing = ', '.join(
-                f'{t.order.orderId} (owner {split_order_reference(t.order.orderRef)[0] or "operator"})'
-                for t in foreign)
-            claims = f' and {unobserved:g} by unconfirmed earlier sends' if unobserved else ''
-            if unobserved:
-                # Name the reservations and the way out. Without this the
-                # operator sees a deferral that cites no order they can find
-                # on the broker and no command that would release it.
-                claims += self._unobserved_reservation_hint()
-            raise RuntimeError(
-                f'DEFERRED: {order.action} {num(order.totalQuantity):g} not placed: all {abs(held):g} held '
-                f'are reserved by working reductions owned elsewhere [{competing}]{claims}; '
-                'that owner must retire them (or cancel them explicitly) before this close')
+                    f'are reserved by working reductions owned elsewhere [{competing_orders}]{claims}; '
+                    f'that owner must retire them (or cancel them explicitly) before this close'
+                    f'{elsewhere}{reread_note}')
+            # Owner decision 4: "no exit cancelled before every refusal
+            # knowable in advance has passed". The side of the position: the
+            # recount after the cancel refuses an order on the side this
+            # position does not reduce; the position of this reading already
+            # says it, so the same refusal is made here, in the same words,
+            # and only when there is a cancel to make. Not earlier: an order
+            # on that side that FITS beside what is reserved has returned
+            # already and is sent as requested, as it always was (owner
+            # decision 3).
+            if own and not ((order.action == 'SELL' and held > 0) or (order.action == 'BUY' and held < 0)):
+                raise RuntimeError('UNKNOWN: reduction already filled or reserved; reconcile intent')
+            return own
+
+        own = displaced_on(working, unobserved, held)
+        if own:
+            # Owner decision 4, the other refusals knowable in advance. The
+            # caller's own working orders are about to be cancelled for this
+            # order, and what its reservation refuses without writing
+            # anything - no order id to be had, a foreign broker reference,
+            # an owner label that cannot carry the request's id
+            # (Trader.prepare_broker_order) - used to be met only after that:
+            # the exits were gone and the order that replaced them was never
+            # sent (BUG-05, BUG-30). It is asked here, before the first
+            # cancel, and only in a pass that has a cancel to make. It raises
+            # what the reservation raised, and the reservation asks it again
+            # when the order gets there.
+            # getattr: stand-in traders of older tests have no such method;
+            # the Trader always does.
+            prepare = getattr(self.trader, 'prepare_broker_order', None)
+            prepared = prepare(order, is_exit=True, contract=contract) if callable(prepare) else None
+            if inspect.isawaitable(prepared):
+                await prepared
+                # That question can WAIT: the first order numbered on an IB
+                # connection - after every reconnect and gateway restart -
+                # reads the journal's highest order id in a thread, and so
+                # does every order while that read fails. As after the
+                # re-read above, NOTHING read before a wait is believed
+                # after it: the competing orders, their remaining quantities
+                # and the position are read again here, and whether this
+                # order fits, is deferred, or displaces its owner's own
+                # working orders is decided on THAT reading - with the
+                # unconfirmed sends asked for again when the set of competing
+                # orders changed, and the answer in hand when it did not.
+                # Nothing below this reading is awaited before the first
+                # cancel. Decided on the reading from before the wait, a stop
+                # that traded during it was cancelled for an exit that then
+                # had nothing left to send (review of D35, 2026-12-15: 100
+                # held, our stop 60, a manual TWS SELL 90; the stop sold 20
+                # while the journal was read - its remaining 40 cancelled,
+                # nothing sent, 80 held with no order of ours left). When the
+                # question did not wait, this reading is the one from before
+                # it, made again in the same turn of the event loop.
+                try:
+                    if [id(trade) for trade in competing()] != [id(trade) for trade in working]:
+                        unobserved = await self.trader.unobserved_reduction_quantity(contract, order.action)
+                    working = competing()
+                except WorkingOrdersUnreadableError as ex:
+                    raise unreadable(ex) from ex
+                held = position_it_does_not_fit(working, unobserved)
+                if held is None:
+                    return
+                own = displaced_on(working, unobserved, held)
         for trade in own:
             self.trader.client.ib.cancelOrder(trade.order)
             deadline = time.monotonic() + getattr(self, '_cancel_wait_timeout', self.CANCEL_WAIT_TIMEOUT_S)
@@ -698,23 +1084,169 @@ class TradeExecutioner():
         # Own reductions have been cancelled above, so from here an unreadable
         # broker view is UNKNOWN (the book has been touched), not DEFERRED.
         unobserved = await self.trader.unobserved_reduction_quantity(contract, order.action)
+        # The wait for shares held for want of their release record was
+        # decided above, before any cancel, and "cancel nothing" cannot be
+        # had any more: the caller's own reductions may be gone for this
+        # order. From here it is sized as it was before that rule existed -
+        # such shares are left out of the sum it is cut to, exactly as an
+        # evaluation that released them left them out. The claim itself is
+        # not released by this: it reserves on every later evaluation. Cut
+        # to what such shares leave, a close of 100 went out as 60 and a
+        # stop over 100 as a stop over 60 after the stop of 60 had been
+        # cancelled (a claim that passed its grace during the cancel), and a
+        # close of 50 as 40 (20 of the displaced stop filled meanwhile).
+        left_out = unobserved
+        unobserved = self._beside_unrecorded(unobserved)
+        left_out -= unobserved
         held = self.trader._signed_position(int(contract.conId or 0))
         if held is None or not math.isfinite(held):
             raise RuntimeError('UNKNOWN: broker inventory unreadable after cancellation')
-        remaining = unobserved + capacity([t for t in self.trader.working_trades(contract)
-                                          if t.order.action == order.action])
+        holding = [t for t in self.trader.every_working_order(contract)
+                   if t.order.action == order.action and counted(t)]
+        remaining = unobserved + capacity(holding)
         available = max(0.0, abs(held) - remaining)
         correct_direction = (order.action == 'SELL' and held > 0) or (order.action == 'BUY' and held < 0)
         if not correct_direction or available <= 0:
             raise RuntimeError('UNKNOWN: reduction already filled or reserved; reconcile intent')
         requested = num(order.totalQuantity)
         if available < requested:
+            # The cut itself is the rule there was. What is new is that it is
+            # put on record for the placement that made it, naming the orders
+            # that hold the difference, so that the reply can say so: the
+            # exit used to be answered as a plain success, with this line -
+            # two numbers and no order - as its only trace (BUG-206). The
+            # line itself is left as it is: its exact words are held by
+            # landed tests of two later units (the re-read's note at its end;
+            # the cut beside an order typed into TWS).
+            self._record_cut(contract, order, requested, available, held, remaining, holding, unobserved)
             logging.warning(
-                'reduction %s %g clamped to %g: %g reserved by other working reductions or unconfirmed sends',
-                order.action, requested, available, remaining)
+                'reduction %s %g clamped to %g: %g reserved by other working reductions or unconfirmed sends%s',
+                order.action, requested, available, remaining, reread_note)
+        if left_out > 0 and min(requested, available) > available - left_out:
+            # Said where it made a difference: cut to what those shares
+            # leave, this order would have gone out smaller, or not at all.
+            logging.warning(
+                'reduction %s %g is not cut down for the %g reserved by earlier send(s) the broker never '
+                'reported whose release has no record yet (%s): whether it waits for them was decided before '
+                "its owner's working reductions were cancelled for it. They stay reserved for every later order",
+                order.action, min(requested, available), left_out,
+                ', '.join(f'{item["intent_id"]}/{item["client_id"]}/{item["order_id"]}'
+                          for item in self._held_for_want_of_a_record()))
         # Through the Order's own coercion: a float assigned to the attribute
         # directly would be sent as str(float).
         set_order_number(order, 'totalQuantity', min(requested, available))
+
+    @staticmethod
+    def _names_competing_order(trade: Trade, own_client_id) -> str:
+        """How a DEFERRED answer names a working order that holds the shares.
+
+        An order with an API order id is named as it always was,
+        ``<orderId> (owner <name>)`` - the executor finds the number by that
+        form - followed by `` placed by API client <n>`` when another API
+        client placed it. An order with none (typed into TWS or the mobile
+        app) has no number to name: it is known by IB's permanent id, in a
+        form that pattern does not match, so that a permId is never taken
+        for an order number.
+        """
+        order = trade.order
+        name = split_order_reference(order.orderRef)[0] or 'operator'
+        if not has_api_order_id(order.orderId):
+            return f'manual order (permId {getattr(order, "permId", 0)}; owner {name})'
+        client_id = getattr(order, 'clientId', None)
+        another = (isinstance(own_client_id, int) and not isinstance(own_client_id, bool)
+                   and isinstance(client_id, int) and not isinstance(client_id, bool)
+                   and client_id != own_client_id)
+        return f'{order.orderId} (owner {name})' + (f' placed by API client {client_id}' if another else '')
+
+    async def _reread_other_clients_orders(self) -> bool:
+        """One all-clients open-order read, bounded here by
+        ``OPEN_ORDER_REREAD_TIMEOUT_S``: True when a complete answer was
+        taken (the trader's view of the orders this client did not place is
+        that answer), False when the read failed, did not complete in its
+        bound, was not recorded as an all-clients answer, or cannot be made
+        (a trader without the reader). Never raises for a read that failed:
+        the pass that asked goes on with the view it had."""
+        reread = getattr(self.trader, 'reread_all_open_orders', None)
+        if not callable(reread):
+            return False
+        before = getattr(self.trader, '_all_clients_view', None)
+        try:
+            await asyncio.wait_for(reread(self.OPEN_ORDER_REREAD_TIMEOUT_S), timeout=self.OPEN_ORDER_REREAD_TIMEOUT_S)
+        except Exception as ex:
+            logging.warning(
+                'the all-clients open-order re-read made before an exit is deferred or cut down did not '
+                'complete (%s: %s); the exit is judged on the view there was', type(ex).__name__, ex)
+            return False
+        after = getattr(self.trader, '_all_clients_view', None)
+        return after is not None and after is not before
+
+    def _record_cut(self, contract: Contract, order: Order, requested: float, sent: float,
+                    held: float, reserved: float, holding: list, unobserved: float) -> Optional[dict]:
+        """Put on record that this placement's exit goes out SMALLER than it
+        was asked for: the size asked, the size sent, and what holds the
+        difference - every working order on that side (number, type, size,
+        owner, and the placing API client when it is not this one) and the
+        earlier sends IB has not confirmed.
+
+        The record is plain values only (it crosses the wire on the reply)
+        and carries its own sentence (``line``). It is kept like the record
+        of cancelled exits: for the placement that made it, which reads it
+        (``pop_cuts``) before it releases the order lock.
+
+        REPORT ONLY, and it never raises: the order is cut and sent exactly
+        as it was whatever happens here. Returns the record, or None when it
+        could not be made (said at ERROR; the reply then names no cut)."""
+        try:
+            own_client_id = getattr(self.trader, 'trading_runtime_ib_client_id', None)
+            held_by = [{
+                'order_id': trade.order.orderId,
+                'order_type': str(trade.order.orderType),
+                'owner': split_order_reference(trade.order.orderRef)[0] or 'operator',
+                'client_id': other_clients_id(trade.order, own_client_id),
+                'quantity': float(_working_reduction_quantity(trade)),
+            } for trade in holding]
+            sends = []
+            detail = getattr(self.trader, '_unobserved_reservation_detail', None)
+            if unobserved and isinstance(detail, list):
+                sends = [{'intent_id': str(item.get('intent_id')), 'client_id': item.get('client_id'),
+                          'order_id': item.get('order_id'), 'quantity': float(item.get('quantity') or 0)}
+                         for item in detail if isinstance(item, dict)]
+            cut = {
+                'symbol': str(getattr(contract, 'symbol', '?')),
+                'con_id': int(getattr(contract, 'conId', 0) or 0),
+                'action': str(order.action),
+                'order_type': str(order.orderType),
+                'quantity': float(requested),
+                'quantity_sent': float(sent),
+                'held': abs(float(held)),
+                'reserved': float(reserved),
+                'held_by': held_by,
+                'unconfirmed': float(unobserved or 0),
+                'unconfirmed_sends': sends,
+            }
+            cut['line'] = cut_line(cut)
+            self.__dict__.setdefault('_cuts', []).append(cut)
+            return cut
+        except Exception as ex:
+            logging.error('could not record that %s %s goes out for less than was asked (the order is sent as '
+                          'cut all the same): %s', getattr(order, 'action', '?'), getattr(contract, 'symbol', '?'), ex)
+            return None
+
+    def pop_cuts(self) -> list:
+        """The exits of the current serialized placement that went out SMALLER
+        than asked (``_record_cut``), and clears the record.
+
+        Kept like the record of cancelled exits (``pop_displaced``): the
+        placement that produced it reads it before it releases the order
+        lock, and a record nobody read is thrown away when the next workflow
+        takes the lock (``Trader._discard_unread_cuts``), so that no later
+        request is ever told about another request's cut. A record is made
+        when the order is cut, BEFORE it is sent: only a reply that placed
+        the order may report it.
+        """
+        cuts = self.__dict__.get('_cuts', [])
+        self._cuts = []
+        return cuts
 
     def _record_unconfirmed_cancel(self, trade: Trade) -> None:
         """Put the order whose cancel was requested and not confirmed on the
@@ -756,6 +1288,61 @@ class TradeExecutioner():
         displaced = self.__dict__.get('_displaced', [])
         self._displaced = []
         return displaced
+
+    def _held_for_want_of_a_record(self) -> list:
+        """The claims of the last unobserved-capacity evaluation that reserve
+        ONLY because the record of their automatic release could not be
+        written (``release_unrecorded`` in the trader's detail: a send the
+        broker never reported, past its grace, whose audit row the order
+        journal did not take). [] when there are none, and for a trader that
+        keeps no such detail (a stand-in): the coordination is then what it
+        always was."""
+        try:
+            detail = getattr(self.trader, '_unobserved_reservation_detail', None)
+            if not isinstance(detail, list):
+                return []
+            marked = [item for item in detail if isinstance(item, dict)
+                      and isinstance(item.get('release_unrecorded'), str) and item['release_unrecorded']
+                      and isinstance(item.get('quantity'), float)
+                      and math.isfinite(item['quantity']) and item['quantity'] > 0]
+            return marked
+        except Exception:
+            return []
+
+    def _beside_unrecorded(self, unobserved: float) -> float:
+        """``unobserved`` - what the last unobserved-capacity evaluation
+        answered - without the claims that reserve only because the record of
+        their automatic release could not be written: the trader's own sum
+        from before it counted them in (so it is the figure an evaluation
+        that released them returns, not a subtraction). ``unobserved`` itself
+        when there are none, and when that figure cannot be read as a number
+        between 0 and ``unobserved``. For the sizing AFTER the caller's own
+        reductions were cancelled only: before any cancel such shares make an
+        order that does not fit beside them wait whole."""
+        if not self._held_for_want_of_a_record():
+            return unobserved
+        beside = getattr(self.trader, '_unobserved_beside_unrecorded', None)
+        if not isinstance(beside, float) or not math.isfinite(beside) or not 0 <= beside <= unobserved:
+            return unobserved
+        return beside
+
+    @staticmethod
+    def _waits_whole(order: Order, unrecorded: list, why: str) -> str:
+        """The DEFERRED reason of an exit that meets shares held for want of
+        their release record: the claims, why each has no record, that the
+        order was neither cut down nor made room for, and the two ways out."""
+        named = ', '.join(
+            f'{item["intent_id"]}/{item["client_id"]}/{item["order_id"]} ({item["quantity"]:g}; '
+            f'{item["release_unrecorded"]})' for item in unrecorded)
+        total = sum(item['quantity'] for item in unrecorded)
+        return (
+            f'DEFERRED: {order.action} {num(order.totalQuantity):g} not placed: {total:g} are reserved by '
+            f'earlier send(s) the broker never reported [{named}]. Only their absence would release them, that '
+            'release needs its audit record, and the order journal did not take it (the reason after each '
+            f'quantity). This order does not fit beside them ({why}), so it waits at its full size: it was not '
+            'cut down and no working order was cancelled for it. It goes out when the journal can record the '
+            'release - repeat the request - or release them now with `mmr reservations settle <intent_id> '
+            '<client_id> <order_id> --reason "..." --attest`')
 
     def _own_unacknowledged(self, own: list, unobserved: float) -> list:
         """The unconfirmed sends behind the last unobserved-capacity
@@ -1032,6 +1619,15 @@ class TradeExecutioner():
                 self.trader._submitted_trades = []
             self.trader._submitted_trades.append(trade)
         except Exception as ex:
+            # What is caught here is handed on in WORDS below (the placement
+            # exception, or text a caller builds its reply from), so a failed
+            # self-check - a contract of the reduction arithmetic, say - is
+            # no longer recognisable where the order request ends. It is said
+            # here, once (Trader._note_failed_self_check: a report; nothing
+            # below reads it, and a trader that cannot say it is not asked).
+            said = getattr(self.trader, '_note_failed_self_check', None)
+            if callable(said):
+                said(ex, 'the placement chokepoint')
             if submission_started and isinstance(ex, OrderNotSent):
                 # A PROOF that nothing left this process for this order: the
                 # hand-over itself raised, on a socket ib_async reports not
@@ -1200,6 +1796,9 @@ class TradeExecutioner():
                         message=f'trading filter rejected: {instrument_result.reason}{unrecorded}'
                     )
                 )
+            # A report, never a decision: a gate with no filter object
+            # approved that without the deny / allow lists (it is counted).
+            note_opening_without_filter(gate)
 
             structural_reason = rejection_for_order(order)
             if structural_reason is not None:
@@ -1271,6 +1870,27 @@ class TradeExecutioner():
                     pass
 
             inputs = self.trader.gather_risk_inputs()
+            # An exchange-rate table that cannot be read: the conversion
+            # below, and the audit writer's, answer "no rate" for it, and
+            # until they did the reader's exception ended this opening here
+            # or at its audit row. "No rate" refuses a stock (concentration
+            # has no value to judge) but not a currency pair, which that
+            # check does not apply to - so the refusal is made here, for
+            # every instrument, in words (BUG-402). It is asked whether or
+            # not this order has a value to convert: a currency market order
+            # with no price to hand anywhere asked nobody for a conversion,
+            # and was the one opening that went out on such a table. Opens
+            # only: this is the non-exit branch. Nothing has been reserved
+            # or sent, and no audit row is written for it (which refusals
+            # leave one is the owner's - decision 104).
+            rates_error = exchange_rates_unreadable(self.trader)
+            if rates_error is not None:
+                logging.warning(
+                    'opening order not sent: %s %s %s (conId %s): the exchange rates of the account '
+                    'could not be read (%s: %s)',
+                    order.action, order.totalQuantity, getattr(contract, 'symbol', '?'),
+                    getattr(contract, 'conId', '?'), type(rates_error).__name__, rates_error)
+                return rx.throw(ValueError(EXCHANGE_RATES_UNREADABLE))
             if position_value_hint is not None:
                 position_value_hint = self.trader.convert_notional(
                     position_value_hint, getattr(contract, 'currency', ''))
@@ -1296,6 +1916,30 @@ class TradeExecutioner():
                         trader=self.trader,
                         exception_type=TraderException,
                         message=f'risk gate rejected: concentration unevaluable — {ex}{unrecorded}'
+                    )
+                )
+            except OpeningPositionUnreadError as ex:
+                # A currency pair whose position read failed. A stock is
+                # refused by the gate just below in this state (the exposure
+                # is not a number); a pair is exempt from that check and was
+                # placed. It is refused here, in the stock's sentence with
+                # the reason, and recorded as the gate's refusal is. Opens
+                # only: this is the non-exit branch. Nothing has been
+                # reserved or sent.
+                unrecorded = ''
+                try:
+                    await self._log_event(EventType.RISK_GATE_REJECTED, contract, order)
+                except Exception as storage_error:
+                    unrecorded = _refusal_not_recorded(self.trader, storage_error, contract, order)
+                logging.error(
+                    'refusing open (fail-closed): %s %s %s (conId %s): %s',
+                    order.action, order.totalQuantity, getattr(contract, 'symbol', '?'),
+                    getattr(contract, 'conId', '?'), ex)
+                return rx.throw(
+                    trader_exception(
+                        trader=self.trader,
+                        exception_type=TraderException,
+                        message=f'risk gate rejected: {ex}{unrecorded}'
                     )
                 )
             # The gate reads the order history from the trading database. On
@@ -1508,7 +2152,6 @@ class TradeExecutioner():
         market_order: bool,
         stop_loss_percentage: float,
         algo_name: str,
-        debug: bool = False,
     ) -> ContractOrderPair:
         if limit_price and limit_price <= 0.0:
             raise ValueError('limit_price specified but invalid: {}'.format(limit_price))
@@ -1555,12 +2198,13 @@ class TradeExecutioner():
         elif market_order:
             order_price = num(latest_tick.ask)
 
-        # if debug, move the buy/sell by 10%
-        if debug and action == Action.BUY:
-            order_price = order_price * 0.9
-            order_price = round(order_price * 0.9, ndigits=2)
-        if debug and action == Action.SELL:
-            order_price = round(order_price * 1.1, ndigits=2)
+        # A limit order is built at the limit it was given. This builder used
+        # to take a `debug` flag that moved it (a SELL to 1.1 of its limit, a
+        # BUY - shaded twice - to 0.81 of it, both rounded to cents, so a
+        # limit under about half a cent had no price left). The flag is
+        # retired (the owner's decision 57 of 2026-12-13): the direct order
+        # path still accepts it on the wire and ignores it with a warning,
+        # and nothing reaches this function that could move a price.
 
         # This single-order helper cannot express "enter now + attach a
         # protective stop" — it builds ONE order. The old code, when asked for a
