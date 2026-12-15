@@ -3272,6 +3272,20 @@ class Trader():
             as_classified += float(size or 0.0)        # _signed_position's own line
         return None, as_classified
 
+    # What the exit classifier's last READ said of the order it was asked
+    # about: True only when the read answered a finite position that the
+    # order does not reduce - an order the server has READ as opening. Written
+    # by order_reduces_exposure and taken, in the same synchronous stretch, by
+    # the two placements that classify an order and may state the class of
+    # the gate's refusal after their waits (_place_expressive_order,
+    # TradeExecutioner.place_order). The classifier clears it before it
+    # reads, and each of the two clears it before it asks, so that a
+    # classification that made no read - or that this method did not make -
+    # leaves "not read". A record of the classifier's own read and nothing
+    # else: no order is refused, sent or classified by it, and no read of the
+    # position is made for it.
+    _classified_as_opening: bool = False
+
     def order_reduces_exposure(self, contract: Contract, action: str, quantity: float) -> bool:
         """The single server-side EXIT-CLASS predicate: True iff placing
         ``action quantity`` on ``contract`` reduces the live broker position
@@ -3292,6 +3306,8 @@ class Trader():
         double (10**400) raise OverflowError, not ValueError. Either is
         "not an exit", like text (BUG-249: the predicate raised instead).
         """
+        # Until the read below has answered, nothing was read as opening.
+        self._classified_as_opening = False
         try:
             conid = int(getattr(contract, 'conId', 0) or 0)
             qty = float(quantity or 0.0)
@@ -3309,7 +3325,11 @@ class Trader():
         # CrossHair-checked kernel (trader.trading.exit_class). This method's
         # remaining job is resolving `held` from the live portfolio; the
         # direction rule is verified there, where the toolchain can see it.
-        return reduces_exposure(act, held, qty)
+        reduces = reduces_exposure(act, held, qty)
+        # What this read said, for the placement that asked (see
+        # _classified_as_opening): a size that is not a number is not a read.
+        self._classified_as_opening = not reduces and math.isfinite(held)
+        return reduces
 
     def _read_as_opening(self, contract: Contract, action: str, quantity: float) -> bool:
         """True only when the server has READ the position and the read says
@@ -6430,8 +6450,19 @@ class Trader():
                     contract, action, plan, execution_spec, algo_name,
                     approver_key, allow_open=allow_open)
 
+        # Cleared, so that what is taken two lines down is this
+        # classification's own read or nothing (_classified_as_opening).
+        self._classified_as_opening = False
         is_exit = False if force_open else self.order_reduces_exposure(
             contract, action, quantity)
+        # Whether the server has READ this order as opening: the part it
+        # split off as opening itself, or an order whose position the
+        # classifier just read as finite and not reduced by it. Taken here,
+        # from the classifier's own read, and never asked again after a wait:
+        # the gate's refusal below states its class by it. "Not an exit" is
+        # also the answer for an order whose position could not be read, and
+        # that order may be a physical close.
+        read_as_opening = force_open or self._classified_as_opening is True
         if not is_exit and not allow_open:
             return SuccessFail.fail(error='Opening exposure requires an approved proposal matching this exact order')
 
@@ -6694,9 +6725,24 @@ class Trader():
                 # cap: "daily turnover cap for <owner>: ..."), which the
                 # caller supplies, and holds no marker of its own: its class
                 # is stated, so that an owner called UNKNOWN is refused as
-                # finally as any other (BUG-180).
+                # finally as any other (BUG-180) - where the server READ the
+                # order as opening when it classified it, and only there.
+                # This branch also holds a physical close whose position was
+                # not read at classification ("not an exit", fail-closed).
+                # The waits above lie between that read and this line, and a
+                # read that answers again lets the gate be asked in full: the
+                # cap then refuses the close in the owner's name. No class is
+                # stated for it, so its words are read as they always were,
+                # and a refusal filed "may be asked again" goes out under the
+                # same id once the position is readable. Decided on the
+                # classifier's read (read_as_opening), never on one made here:
+                # the read made here can only WITHDRAW the statement. Shares
+                # the broker had not reported at classification read "nothing
+                # held"; when they are reported during the waits the order is
+                # the close it always was, and it gets no class either.
                 gate_refusal = SuccessFail.fail(error=f'Risk gate: {gate_result.reason}')
-                gate_refusal.refusal_class = REFUSAL_PLAIN
+                if force_open or (read_as_opening and self._read_as_opening(contract, action, quantity)):
+                    gate_refusal.refusal_class = REFUSAL_PLAIN
                 return gate_refusal
             # New dict, not gate_result.checks by reference — mutating that would
             # rewrite the gate's own record. The leverage entries ride along so

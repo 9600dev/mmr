@@ -1719,8 +1719,19 @@ class TradeExecutioner():
                 'place_order: skip_risk_gate=True is deprecated and IGNORED — '
                 'exit-class orders are detected server-side from the live broker position')
 
+        # Cleared, so that what is taken two lines down is this
+        # classification's own read or nothing (Trader._classified_as_opening).
+        self.trader._classified_as_opening = False
         is_exit = False if force_open else self.trader.order_reduces_exposure(
             contract, str(order.action), float(order.totalQuantity or 0))
+        # Whether the server has READ this order as opening: the part the
+        # caller split off as opening, or an order whose position the
+        # classifier just read as finite and not reduced by it. Taken here,
+        # from the classifier's own read, and never asked again after a wait:
+        # the gate's refusal below states its class by it. "Not an exit" is
+        # also the answer for an order whose position could not be read, and
+        # that order may be a physical close.
+        read_as_opening = force_open or self.trader._classified_as_opening is True
 
         if not allow_open and not is_exit:
             # The cost of this rule, by name: order_reduces_exposure answers
@@ -2004,13 +2015,28 @@ class TradeExecutioner():
                 # caller supplies, and holds no marker of its own. Its class
                 # is stated on the refusal, as on the approve path, so that
                 # an owner called UNKNOWN is refused as finally as any other
-                # (BUG-180; read by Trader._run_order_intent).
+                # (BUG-180; read by Trader._run_order_intent) - and, as
+                # there, only where the server READ the order as opening when
+                # it classified it. This branch also holds a physical close
+                # whose position was not read at classification; the margin
+                # preview's wait lies between that read and this line, and on
+                # a read that answers again the cap refuses the close in the
+                # owner's name. No class is stated for it: its words are read
+                # as they always were, and a refusal filed "may be asked
+                # again" goes out under the same id once the position is
+                # readable. Decided on the classifier's read
+                # (read_as_opening), never on one made here: the read made
+                # here can only WITHDRAW the statement (shares the broker had
+                # not reported at classification and reports during the wait
+                # make the order the close it always was).
                 gate_refusal = trader_exception(
                     trader=self.trader,
                     exception_type=TraderException,
                     message=f'risk gate rejected: {result.reason}{unrecorded}'
                 )
-                setattr(gate_refusal, 'refusal_class', REFUSAL_PLAIN)
+                if force_open or (read_as_opening and self.trader._read_as_opening(
+                        contract, str(order.action), float(order.totalQuantity or 0)) is True):
+                    setattr(gate_refusal, 'refusal_class', REFUSAL_PLAIN)
                 return rx.throw(gate_refusal)
             gate_checks = {**result.checks, **margin_result.checks}
 

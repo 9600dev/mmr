@@ -33,7 +33,7 @@ The real Trader, chokepoint, coordinator and journals run throughout
 (``in_memory_journal_world``); only the broker is a fake.
 """
 import pytest
-from ib_async import Stock
+from ib_async import Position, Stock
 
 from in_memory_journal_world import desk
 from trader.trading.executioner import WorkingOrdersUnreadableError
@@ -305,5 +305,162 @@ async def test_the_same_close_of_an_ordinary_contract_is_filed_as_it_was(monkeyp
         again = await UNREAD_CLOSES[path](d, _named('AUDIT'))
 
         assert not again.is_success() and AFTER_HOURS in str(again.error), again.error
+        assert d.sent() == [] and d.cancels == []
+        assert _filed(d) == ('REJECTED', 0)
+
+
+# ---------------------------------------------------------------------------
+# A close whose position was not read AT CLASSIFICATION, refused by the gate
+# ---------------------------------------------------------------------------
+#
+# The other refusal whose class the unit states is the gate's: a turnover cap
+# that is spent answers "daily turnover cap for <owner>: ...", in the owner's
+# name. It is made after the waits of the opening-only branch (the margin
+# preview, a quote), and the position is read again before it: an order whose
+# position was not read when it was CLASSIFIED - "not an exit", fail-closed -
+# can be valued on a read that answers, and is then refused by the cap like
+# an opening. For an owner called UNKNOWN or DEFERRED those words have always
+# filed the request "may be asked again", and the SAME request id went out
+# as the close it is once the position was readable. With the class stated
+# for every order of the branch these cells were filed REJECTED and their
+# refusal replayed for ever (the confirmation of the unit's review: the only
+# cells in which the orders at the broker differed from the tree before the
+# unit). The gate's class is stated only for an order the classifier's own
+# read said is opening.
+
+FAILS, NOT_A_NUMBER, FLAT, HELD = 'fails', 'not a number', 'flat', 'held'
+
+
+def _reads_of_the_first_asking(answer):
+    """``get_positions`` for the FIRST asking of a request: ``answer(n)`` says
+    what its n-th call does (1 = the split's read, 2 = the classifier's,
+    later ones are made after the waits). It FAILS, answers a size that is
+    NOT_A_NUMBER, answers an account that holds nothing (FLAT) or the 100
+    HELD. Returns what makes the positions readable again."""
+    def arrange(d):
+        readable = d.server.get_positions
+        asked = {'calls': 0}
+
+        def read():
+            asked['calls'] += 1
+            what = answer(asked['calls'])
+            if what == FAILS:
+                raise RuntimeError('probe: the positions cannot be read')
+            if what == NOT_A_NUMBER:
+                return [Position(row.account, row.contract, float('nan'), row.avgCost) for row in readable()]
+            return [] if what == FLAT else readable()
+
+        d.server.get_positions = read
+        return lambda: setattr(d.server, 'get_positions', readable)
+    return arrange
+
+
+UNREAD_AT_CLASSIFICATION = {
+    'both reads of the classification fail': _reads_of_the_first_asking(lambda n: FAILS if n <= 2 else HELD),
+    'both reads of the classification are not a number':
+        _reads_of_the_first_asking(lambda n: NOT_A_NUMBER if n <= 2 else HELD),
+    "the classifier's own read fails": _reads_of_the_first_asking(lambda n: FAILS if n == 2 else HELD),
+    "the classifier's own read is not a number":
+        _reads_of_the_first_asking(lambda n: NOT_A_NUMBER if n == 2 else HELD),
+    # Not read at classification, and every read after it says the account is
+    # flat: decided on a read made at the refusal, the class would be stated.
+    'both reads of the classification fail, and the next ones answer flat':
+        _reads_of_the_first_asking(lambda n: FAILS if n <= 2 else FLAT),
+    # Shares the broker had not reported yet: "nothing held" to the classifier
+    # (an opening by its read), and reported before the gate answers.
+    "the classifier's own read answers flat, and the shares are reported during the waits":
+        _reads_of_the_first_asking(lambda n: FLAT if n == 2 else HELD),
+}
+GATED_CLOSES = {
+    'the approve path': lambda d, o: d.expressive('SELL', 100, INTENT, owner=o),
+    'the approve path, a limit order': lambda d, o: d.expressive('SELL', 100, INTENT, owner=o, spec=LIMIT),
+    'the RPC handler': lambda d, o: d.rpc_expressive('SELL', 100, INTENT, owner=o),
+    'the direct door, at market': lambda d, o: d.simple('SELL', 100, INTENT, owner=o),
+    'the direct door, a limit order': lambda d, o: d.simple('SELL', 100, INTENT, owner=o, limit=9.5),
+}
+GATED_CROSSING = {
+    'a crossing order (approve path)': lambda d, o: d.expressive('SELL', 150, INTENT, owner=o),
+    'a crossing order (direct path)': lambda d, o: d.simple('SELL', 150, INTENT, owner=o),
+}
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize('owner', ['UNKNOWN', 'DEFERRED'])
+@pytest.mark.parametrize('unread', list(UNREAD_AT_CLASSIFICATION))
+@pytest.mark.parametrize('path', list(GATED_CLOSES))
+async def test_a_close_not_read_at_classification_and_refused_by_a_cap_goes_out_under_the_same_id(
+        monkeypatch, path, unread, owner):
+    """100 held, not read when SELL 100 is classified and read when it is
+    valued; the owner's turnover cap is spent and the owner's name is a
+    marker word. Refused in the cap's words, nothing sent, filed RETRYABLE -
+    never final. Once the position is readable the same request id is
+    claimed again, the order is an exit, and it goes out."""
+    with desk({100: 100}) as d:
+        _cap_spent(d, monkeypatch)
+        readable_again = UNREAD_AT_CLASSIFICATION[unread](d)
+
+        refused = await GATED_CLOSES[path](d, owner)
+
+        assert not refused.is_success() and f'daily turnover cap for {owner}:' in str(refused.error), refused.error
+        assert d.sent() == [] and d.cancels == []
+        assert _filed(d) == ('RETRYABLE', 0)
+
+        readable_again()
+        again = await GATED_CLOSES[path](d, owner)
+
+        assert again.is_success(), again.error
+        assert d.sent() == [('SELL', 100.0)] and d.cancels == []
+        assert _filed(d) == ('SUBMITTED', 1)
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize('owner', ['UNKNOWN', 'DEFERRED'])
+@pytest.mark.parametrize('unread', list(UNREAD_AT_CLASSIFICATION))
+@pytest.mark.parametrize('path', list(GATED_CROSSING))
+async def test_a_crossing_order_not_read_at_classification_places_its_closing_part_under_the_same_id(
+        monkeypatch, path, unread, owner):
+    """SELL 150 against 100 held, in the same state. Whatever the first
+    asking came to, it was not filed final with nothing at the broker: asked
+    again under the same id once the position is readable, the closing 100
+    go out (the opening 50 are the cap's to refuse)."""
+    with desk({100: 100}) as d:
+        _cap_spent(d, monkeypatch)
+        readable_again = UNREAD_AT_CLASSIFICATION[unread](d)
+
+        await GATED_CROSSING[path](d, owner)
+        first, at_the_broker_first = _filed(d), d.sent()
+
+        readable_again()
+        await GATED_CROSSING[path](d, owner)
+
+        assert first != ('REJECTED', 0), 'filed final with nothing sent: the refusal is replayed for ever'
+        assert at_the_broker_first in ([], [('SELL', 100.0)])
+        assert d.sent() == [('SELL', 100.0)] and d.cancels == []
+        assert _filed(d)[0] in ('PARTIAL', 'UNKNOWN') and _filed(d)[1] == 1
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize('unread', list(UNREAD_AT_CLASSIFICATION))
+@pytest.mark.parametrize('path', list(GATED_CLOSES))
+async def test_the_same_close_under_an_ordinary_owner_is_filed_as_it_was(monkeypatch, path, unread):
+    """AS FOUND, on the tree before the unit and after it: the twin under an
+    owner with an ordinary name holds no marker word, is filed REJECTED, and
+    the same request id is answered with the stored refusal - nothing is
+    sent when the position is readable again. What the unit leaves alone,
+    not what is right."""
+    with desk({100: 100}) as d:
+        _cap_spent(d, monkeypatch)
+        readable_again = UNREAD_AT_CLASSIFICATION[unread](d)
+
+        refused = await GATED_CLOSES[path](d, 'orb_wds')
+
+        assert not refused.is_success() and 'daily turnover cap for orb_wds:' in str(refused.error), refused.error
+        assert d.sent() == [] and d.cancels == []
+        assert _filed(d) == ('REJECTED', 0)
+
+        readable_again()
+        again = await GATED_CLOSES[path](d, 'orb_wds')
+
+        assert not again.is_success() and 'daily turnover cap for orb_wds:' in str(again.error), again.error
         assert d.sent() == [] and d.cancels == []
         assert _filed(d) == ('REJECTED', 0)

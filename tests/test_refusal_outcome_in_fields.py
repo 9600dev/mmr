@@ -32,7 +32,7 @@ from ib_async import Stock
 from in_memory_journal_world import MARKET, UNREACHABLE, desk, outcome_of, stock
 from trader.common.reactivex import SuccessFail
 from trader.data.server_order_journal import EmergencyOrderJournal
-from trader.objects import Action
+from trader.objects import Action, ExecutorCondition
 from trader.trading.executioner import WorkingOrdersUnreadableError
 from trader.trading.risk_gate import RiskGate, RiskLimits
 
@@ -416,6 +416,96 @@ async def test_the_part_the_server_split_off_as_opening_is_an_opening_whatever_t
         assert not result.is_success() and f'{symbol}: {AFTER_HOURS}' in str(result.error)
         assert d.sent() == []
         assert (result.journal_status, _filed(d, 'the-opening-part')) == ('REJECTED', ('REJECTED', 0))
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize('path', ['the approve path', 'the direct path'])
+@pytest.mark.parametrize('owner', ['orb_wds', 'UNKNOWN', 'DEFERRED'])
+async def test_the_gates_refusal_of_the_part_split_off_as_opening_is_final_whatever_its_owner_is_called(path, owner):
+    """The class of the gate's refusal is stated only for an order the server
+    READ as opening when it classified it - or split off as opening itself
+    (``force_open``): the classifier is not asked about that part, and with
+    its closing part just placed the position still reads 100 long. Refused
+    by a cap that is spent, it is final for its request id, whatever its
+    owner is called."""
+    with desk({100: 100}) as d:
+        _a_strategy_turnover_cap_of_one_dollar(d)
+
+        if path == 'the approve path':
+            result = await d.server.place_expressive_order(
+                stock(), 'SELL', 50, MARKET, algo_name=owner, force_open=True, client_intent_id='the-opening-part')
+        else:
+            # As Trader._place_order_simple hands the opening part of a
+            # crossing order to the executioner, under a request of its own.
+            async def the_opening_part(contract, action, quantity):
+                order = d.server.executioner.helper_create_order(
+                    contract, action, await d.server.client.get_snapshot(contract), None, quantity, None, True, 0.0,
+                    algo_name=owner)
+                return await d.server.executioner.place_order(
+                    contract_order=order, condition=ExecutorCondition.SANITY_CHECK, position_value_hint=480.0,
+                    force_open=True)
+
+            async with d.server.serialized_orders():
+                result = await d.server._run_order_intent(
+                    'simple', 'the-opening-part', the_opening_part, (stock(), Action.SELL, 50), {})
+
+        assert not result.is_success() and f'daily turnover cap for {owner}:' in str(result.error), result.error
+        assert d.sent() == []
+        assert (result.journal_status, _filed(d, 'the-opening-part')) == ('REJECTED', ('REJECTED', 0))
+
+
+@pytest.mark.asyncio
+async def test_the_classifier_records_what_its_own_read_said_and_nothing_older():
+    """``Trader._classified_as_opening`` after each classification: True only
+    for a read that answered a finite position the order does not reduce. A
+    reduction, a size that is not a number, a read that failed and an order
+    that cannot be judged all leave "not read as opening" - also directly
+    after a classification that was."""
+    with desk({}) as d:
+        def classified(action, quantity, conid=100):
+            return (d.server.order_reduces_exposure(Stock('AUDIT', 'SMART', 'USD', conId=conid), action, quantity),
+                    d.server._classified_as_opening)
+
+        assert classified('SELL', 100) == (False, True)             # nothing held: SELL 100 opens a short
+        d.held[100] = 100
+        assert classified('SELL', 100) == (True, False)             # a reduction
+        assert classified('BUY', 100) == (False, True)              # adds to the long
+        d.held[100] = float('nan')
+        assert classified('BUY', 100) == (False, False)             # not a number is not a read
+        d.held[100] = 100
+        assert classified('BUY', 100) == (False, True)
+        assert classified('BUY', 0) == (False, False)               # no order to judge
+        assert classified('BUY', 100) == (False, True)
+        assert classified('BUY', 100, conid=0) == (False, False)    # no instrument to read
+
+        def unreadable():
+            raise RuntimeError('probe: the positions cannot be read')
+
+        assert classified('BUY', 100) == (False, True)
+        d.server.get_positions = unreadable
+        assert classified('BUY', 100) == (False, False)             # the read failed
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize('path', PATHS)
+async def test_a_classifier_that_read_nothing_leaves_the_gates_refusal_to_its_words(monkeypatch, path):
+    """"Read as opening" is the classifier's own read and nothing older: an
+    opening just read as one (BUY 40 from flat, filed final) leaves no trace
+    for the next request. That one's classification makes no read of the
+    position (the classifier is answered for it here), so the cap's refusal
+    states no class and is filed by its words: an owner called UNKNOWN,
+    "may be asked again" - as before the class existed."""
+    with desk({}) as d:
+        _a_strategy_turnover_cap_of_one_dollar(d)
+        read = await d.ask(path, 'BUY', 40, 'read-as-opening', owner='UNKNOWN')
+        assert not read.is_success() and _filed(d, 'read-as-opening') == ('REJECTED', 0)
+
+        monkeypatch.setattr(d.server, 'order_reduces_exposure', lambda contract, action, quantity: False)
+        unread = await d.ask(path, 'BUY', 40, 'not-read', owner='UNKNOWN')
+
+        assert not unread.is_success() and 'daily turnover cap for UNKNOWN:' in str(unread.error)
+        assert d.sent() == []
+        assert _filed(d, 'not-read') == ('RETRYABLE', 0)
 
 
 # ---------------------------------------------------------------------------
