@@ -4857,6 +4857,66 @@ def _signed_in_full(value) -> str:
     return text if text.startswith('-') or not text[:1].isdigit() else f'+{text}'
 
 
+def _close_reply_order_ids(result) -> set:
+    """The order ids a close's reply names, as text: the order it placed and
+    the orders a strategy's executor sent for it. Whatever the reply is - a
+    failure, something that is no answer - this reads it and never raises."""
+    ids: set = set()
+    try:
+        placed = getattr(getattr(getattr(result, 'obj', None), 'order', None), 'orderId', None)
+        if placed is not None:
+            ids.add(str(placed))
+        for report in getattr(result, 'strategy_closes', None) or []:
+            for order_id in (report.get('order_ids') or []):
+                ids.add(str(order_id))
+    except Exception:
+        pass
+    return ids
+
+
+def _report_orders_left_working(mmr: MMR, placed_by_this_command=()) -> Optional[list]:
+    """For `close-all-positions` after a cancel-all that RAISED: every order
+    still working, one line each; the answer is those lines.
+
+    ONE read of the trader's orders (``MMR.trades``: no quote is asked for),
+    made after the last close - an order the close of its instrument displaced
+    has ended by then and is not named. Left out as well: the orders the close
+    replies of this command returned (``placed_by_this_command``, order ids
+    as text). A market close held outside the session is still working when
+    the list is read, and it is not an order the cancel-all left.
+
+    It places nothing and cancels nothing. A read that fails - or a list that
+    cannot be printed - is one line that says so and points at `mmr orders`;
+    the answer is then None.
+    """
+    try:
+        from trader.trading.order_reference import order_owner
+        placed = {str(order_id) for order_id in placed_by_this_command}
+        frame = mmr.trades()
+        lines = []
+        for _, row in frame.iterrows():
+            if str(row['status']) in MMR._ENDED_ORDER_STATUSES or str(row['orderId']) in placed:
+                continue
+            lines.append(f'order {row["orderId"]}: {row["symbol"]} {row["action"]} {row["orderType"]} '
+                         f'{row["totalQuantity"]:g} - {row["status"]}, owner {order_owner(row["orderRef"])}')
+        if lines:
+            _print_words(f'Orders left working ({len(lines)}) - the cancel-all did not answer, and these were '
+                         f'read after the closes:', 'yellow')
+            for line in lines:
+                _print_words(f'  {line}', 'yellow')
+        else:
+            _print_words('No order is left working (read after the closes) beside the closes this command '
+                         'placed.', 'yellow')
+        return lines
+    except Exception as ex:
+        try:
+            _print_words(f'The list of orders left working could not be read ({type(ex).__name__}: {ex}): look at '
+                         f'`mmr orders`.', 'red')
+        except Exception:
+            pass                        # a report that cannot be printed ends nothing either
+        return None
+
+
 def _handle_close_all(mmr: MMR, args: Optional[argparse.Namespace] = None):
     assume_yes = bool(getattr(args, 'yes', False))
     dry_run = bool(getattr(args, 'dry_run', False))
@@ -4905,13 +4965,33 @@ def _handle_close_all(mmr: MMR, args: Optional[argparse.Namespace] = None):
         return
 
     # Cancel all open orders first (stops, trailing stops, etc.)
-    result = mmr.cancel_all()
-    if result.is_success():
-        console.print('[green]All open orders cancelled[/green]')
+    #
+    # Asked for ONCE. A cancel-all that RAISES - the RPC timed out, the
+    # connection was lost, the reply could not be decoded - used to end the
+    # command here, with every position open. Whether the working orders were
+    # cancelled is then unknown, which is one more reason to send the closes
+    # (the owner's decision 5b of 2026-12-13): the step that raised is said,
+    # the closes go out as after a cancel-all that answered, and the orders
+    # still working when they are done are named below. A cancel-all that
+    # ANSWERS, with a success or with a failure, is the flow it always was.
+    cancel_raised = ''
+    try:
+        result = mmr.cancel_all()
+    except Exception as ex:
+        cancel_raised = type(ex).__name__
+        _set_exit_code(1)
+        try:
+            _print_words(f'cancel-all did not answer ({type(ex).__name__}: {ex}): whether the working orders '
+                         f'were cancelled is unknown. Going on to close the positions.', 'red')
+        except Exception:
+            pass                        # a report that cannot be printed ends nothing either
     else:
-        # The server's words, printed as text. Read as markup, a refusal with a
-        # "[/...]" in it raised here, before any close had been sent.
-        _print_words(f'Warning: cancel-all failed: {result.error}', 'yellow')
+        if result.is_success():
+            console.print('[green]All open orders cancelled[/green]')
+        else:
+            # The server's words, printed as text. Read as markup, a refusal with a
+            # "[/...]" in it raised here, before any close had been sent.
+            _print_words(f'Warning: cancel-all failed: {result.error}', 'yellow')
 
     # Close each position — skip_risk_gate because this is a liquidation command.
     # Pass _pos_size to avoid re-fetching portfolio for each position.
@@ -4921,6 +5001,7 @@ def _handle_close_all(mmr: MMR, args: Optional[argparse.Namespace] = None):
     # skipped now is open AND unprotected. The loop used to end at the first
     # close that raised (BUG-76).
     not_confirmed = []
+    placed_by_this_command: set = set()     # read only when the cancel-all raised
     for _, row in df.iterrows():
         symbol = row['symbol']
         try:
@@ -4934,6 +5015,8 @@ def _handle_close_all(mmr: MMR, args: Optional[argparse.Namespace] = None):
             result = mmr.close_position(
                 symbol, con_id=con_id, skip_risk_gate=True, _pos_size=pos_size
             )
+            if cancel_raised:
+                placed_by_this_command |= _close_reply_order_ids(result)
             if result.is_success():
                 console.print(f'[green]Close {escape(str(symbol))}: submitted[/green]')
                 # A close only reduces: when the server found less held than
@@ -4960,10 +5043,27 @@ def _handle_close_all(mmr: MMR, args: Optional[argparse.Namespace] = None):
                              f'(the order may have been placed; check `mmr orders`)', 'red')
             except Exception:
                 pass                    # a report that cannot be printed ends nothing either
-    if not_confirmed:
-        print_status(f'close-all-positions: {len(not_confirmed)} of {len(df)} position(s) NOT confirmed closed: '
-                     f'{", ".join(not_confirmed)}. Check `mmr orders` and `mmr portfolio` before closing again.',
-                     success=False)
+    closes_said = (f'close-all-positions: {len(not_confirmed)} of {len(df)} position(s) NOT confirmed closed: '
+                   f'{", ".join(not_confirmed)}. Check `mmr orders` and `mmr portfolio` before closing again.'
+                   ) if not_confirmed else ''
+    if not cancel_raised:
+        if not_confirmed:
+            print_status(closes_said, success=False)
+        return
+    # The cancel-all raised: ONE read of the trader's orders, after the last
+    # close, names what is still working. Nothing is cancelled or sent again,
+    # and the exit status is 1 whatever the closes answered.
+    listed = _report_orders_left_working(mmr, placed_by_this_command)
+    if listed is None:
+        how_many = 'the list of orders left working could not be read - look at `mmr orders`'
+    else:
+        # With --json the lines above went to stderr: the document names the orders itself.
+        how_many = f'{len(listed)} order(s) left working' + (
+            '' if not listed else f': {"; ".join(listed)}' if _json_mode else ' (listed above)')
+    print_status((closes_said or f'close-all-positions: the close of each of the {len(df)} position(s) was '
+                                 f'answered as submitted.')
+                 + f' The cancel-all step raised ({cancel_raised}) and was not asked for again: whether it '
+                   f'cancelled the working orders is unknown; {how_many}.', success=False)
 
 
 def _handle_protect(mmr: MMR, args: argparse.Namespace):
