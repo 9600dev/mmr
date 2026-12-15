@@ -18,7 +18,7 @@ from rich.panel import Panel
 from rich.table import Table
 from rich.text import Text
 from rich.markup import escape
-from trader.sdk import MMR, figure_in_full
+from trader.sdk import MMR, figure_in_full, resize_bound_refusal
 from typing import Any, Dict, List, NamedTuple, Optional, Tuple
 
 import argparse
@@ -4768,6 +4768,14 @@ def _handle_resize_positions(mmr: MMR, args: argparse.Namespace):
 
     if max_bound is None and min_bound is None:
         print_status('Specify --max-bound and/or --min-bound', success=False)
+        return
+
+    # A negative bound, or one that is not a number, is refused HERE, before
+    # the portfolio is read: `--max-bound -1` used to plan the sale of every
+    # unprotected position (BUG-277). A bound of 0 keeps its meaning.
+    refusal = resize_bound_refusal(max_bound, min_bound)
+    if refusal:
+        print_status(f'resize-positions: {refusal}', success=False)
         return
 
     if max_bound is not None and min_bound is not None and min_bound > max_bound:

@@ -110,6 +110,32 @@ class Subscription:
         return self._thread is not None and self._thread.is_alive()
 
 
+def resize_bound_refusal(max_bound: Any, min_bound: Any) -> Optional[str]:
+    """Why these bounds cannot size a resize, or None when they can.
+
+    A bound is a portfolio value in the account's base currency: a number at
+    or above zero (0 keeps its meaning - trim everything; an infinite maximum
+    is "no bound"). A NEGATIVE bound made the scale factor negative: with a
+    small one (-1) every target rounded to zero and the plan, once confirmed,
+    sold every unprotected position, exactly as a bound of 0 does; with a
+    large one every target lay on the other side of zero. A bound that is not
+    a number (NaN, text) compared false against the total and planned
+    nothing, or ended in a TypeError. Both are refused here, by the command
+    line and by the plan functions, before anything is read.
+    """
+    for name, bound in (('--max-bound', max_bound), ('--min-bound', min_bound)):
+        if bound is None:
+            continue
+        try:
+            value = float('nan') if isinstance(bound, (str, bytes)) else float(bound)
+        except (TypeError, ValueError, OverflowError):
+            value = float('nan')
+        if math.isnan(value) or value < 0:
+            return (f'{name} must be an amount of zero or more (a portfolio value in the '
+                    f'account\'s base currency); got {bound!r}. Nothing was read or planned.')
+    return None
+
+
 def compute_resize_deltas(
     positions: list[dict],
     max_bound: Optional[float],
@@ -117,7 +143,8 @@ def compute_resize_deltas(
 ) -> tuple[float, list[dict]]:
     """Compute proportional resize plan from portfolio positions.
 
-    Returns (scale_factor, adjustments).
+    Returns (scale_factor, adjustments). Raises ``ValueError`` for a bound
+    that is negative or not a number (``resize_bound_refusal``).
 
     Each adjustment: {symbol, conId, current_qty, target_qty, delta_qty, action,
                       current_value, target_value, mkt_price}
@@ -132,7 +159,9 @@ def compute_resize_deltas(
     A grow never REDUCES a holding: a fractional quantity whose truncated
     target falls below it (1.5 shares x 1.2 -> 1) is left alone.
     """
-    import math
+    refusal = resize_bound_refusal(max_bound, min_bound)
+    if refusal:
+        raise ValueError(refusal)
 
     # Prefer a base-currency-normalised value when the caller supplied one
     # (compute_resize_plan sets 'marketValueBase'); fall back to raw marketValue
@@ -3645,7 +3674,13 @@ class MMR:
 
         Returns a dict with scale_factor, current_total, target_total,
         and adjustments (each with associated_orders info).
+
+        Raises ``ValueError`` for a bound that is negative or not a number,
+        before the portfolio is read (``resize_bound_refusal``).
         """
+        refusal = resize_bound_refusal(max_bound, min_bound)
+        if refusal:
+            raise ValueError(refusal)
         portfolio_df = self.portfolio()
         if portfolio_df.empty:
             return {'scale_factor': 1.0, 'current_total': 0, 'target_total': 0, 'adjustments': []}
