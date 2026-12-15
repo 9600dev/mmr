@@ -29,6 +29,7 @@ import pytest
 from ib_async import Position, Stock
 
 from executor_model_broker import ALPHA, BRAVO, ExecutorHarness
+from opening_quote_support import opening_quote_answer
 from quote_support import live_now
 from review.test_review_strategy_contract import TS, make_work
 from trading_identity_support import paper_identity
@@ -182,6 +183,15 @@ def native(tmp_path, monkeypatch):
             place_expressive_order=lambda **kwargs: asyncio.run(api.place_expressive_order(**kwargs)),
             execution_snapshot=lambda **kwargs: asyncio.run(api.execution_snapshot(**kwargs)),
             get_snapshot=lambda contract, generic: live_now(server.client.ib.tickers()[0]),
+            # Integration, batch 21 (D61; owner decision 7): `approve` asks the server
+            # `get_opening_quote`, and no longer `get_snapshot`, before it turns an AMOUNT
+            # into shares for an entry that does not reduce a position (the executor's
+            # auto-sized opens). This surface stands where trader_service does, so it
+            # answers from the SAME quote `get_snapshot` hands out - the production
+            # reader's own verdict on it (tests/opening_quote_support.py), as D61 gave
+            # its own fake surfaces. Without it such an opening was refused for
+            # "'SimpleNamespace' object has no attribute 'get_opening_quote'".
+            get_opening_quote=lambda contract: opening_quote_answer(live_now(server.client.ib.tickers()[0])),
             get_fx_rates=lambda: {'USD': 1.0},
             get_account_values=lambda: {},
             resolve_contract=lambda contract: listings(contract.conId or contract.symbol, contract.secType,
