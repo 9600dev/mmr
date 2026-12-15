@@ -48,16 +48,32 @@ deferred behind it, where the tree before sent it beside an order it could
 not see ("an MMR exit deferred or cut down around them after a fresh re-read
 of every client's open orders"; the brief's S5: such an order "is not seen
 until one is made - by a connect, a reconcile, or a pass of rule 3").
+
+And one rule the review of this half added (2026-12-15), with tables of its
+own (``MOVED_WHILE_THE_READ_WAS_OUT``, ``ON_A_CONNECTION_THAT_NO_LONGER_RECORDS``):
+NOTHING read before the wait is believed after it. The read can be out for
+its whole bound, and the book moves meanwhile - our own stop fills in part,
+the position shrinks, ib_async files every order an answer lists whether or
+not the Trader recorded that answer. Whether the exit fits, is deferred, or
+may displace this owner's own working exits is decided on the orders, the
+remaining quantities and the position as they are AFTER the read, answered
+or not. Decided on the reading from before it, our working stop was
+cancelled for an exit that then had nothing left to send. Those exits are
+DEFERRED now, before any cancel, with our stop still working - the answer
+the same book gets, on both trees, when it is the book at the moment of the
+request.
 """
 import asyncio
 import os
 from decimal import Decimal
 
 import pytest
+from ib_async.order import OrderState
 
 from ib3_harness import PLACE_ORDER
 from test_coordination_wire_identity import (  # noqa: F401 - ``desk`` is a fixture
     AAA, CANCEL_ORDER, OTHER_CLIENT, OWN, REQ_ALL_OPEN_ORDERS, TWS, desk)
+from trader.listeners.ibreactive import single_flight
 from trader.messaging.trader_service_api import TraderServiceApi
 from trader.trading import executioner as executioner_module
 from trader.trading.executioner import TradeExecutioner
@@ -268,6 +284,156 @@ async def a_close_beside_a_manual_order_that_ended(d):
     return _outcome(d, await d.exit(AAA, 100, 'orb_aaa'), mark)
 
 
+# --------------------------------------------------------------------------- the book moves while the read is out
+
+def _while_the_read_is_out(d, happens, answered=True):
+    """``happens()`` runs when IB has the all-clients request and before it
+    answers - or, with ``answered`` off, IB never answers and the read is
+    given 0.2 s here. On the tree before this half no read is made, so
+    nothing happens: the book is the one at the moment of the request."""
+    answer = d.gateway._answer_open_orders
+
+    def then(every_client):
+        happens()
+        if answered:
+            answer(every_client)
+
+    d.gateway._answer_open_orders = then
+    if not answered:
+        d.trader.executioner.OPEN_ORDER_REREAD_TIMEOUT_S = 0.2
+
+
+def _our_stop_fills_twenty(d, stop):
+    """20 of our stop for 60 fill: 80 held, 40 of the stop still working."""
+    d.positions[AAA.conId] = 80
+    d.ib.wrapper.orderStatus(stop.order.orderId, 'Submitted', Decimal(20), Decimal(40), Decimal(8),
+                             stop.order.permId, 0, Decimal(8), OWN, '')
+
+
+def _ours(stop):
+    return stop.orderStatus.status, Decimal(str(stop.orderStatus.remaining))
+
+
+async def our_stop_fills_in_part_while_the_read_is_out(d, owner='', answered=True):
+    """100 held, our stop SELL 60, client 9's working SELL 90, a close of
+    100. Before: no read, the book does not move - 10 are free, our stop is
+    displaced for them. Now the read is out when 20 of our stop fill: 80
+    held, client 9's 90 hold them all. Our stop's 40 stay working."""
+    stop = await d.protect(AAA, 60, owner=owner)
+    await _listed_at_connect(d, quantity=90)
+    _while_the_read_is_out(d, lambda: _our_stop_fills_twenty(d, stop), answered)
+    mark = _mark(d)
+    outcome = _outcome(d, await d.exit(AAA, 100, owner or 'global'), mark)
+    return outcome, _ours(stop)
+
+
+async def our_stop_fills_in_part_while_a_read_that_is_never_answered_is_out(d):
+    return await our_stop_fills_in_part_while_the_read_is_out(d, answered=False)
+
+
+async def our_stop_fills_in_part_while_the_read_for_a_partial_close_is_out(d):
+    """The same book and a close of 50: before, cut to the 10 that were
+    free, our stop displaced for them."""
+    stop = await d.protect(AAA, 60, owner='')
+    await _listed_at_connect(d, quantity=90)
+    _while_the_read_is_out(d, lambda: _our_stop_fills_twenty(d, stop))
+    mark = _mark(d)
+    return _outcome(d, await d.exit(AAA, 50, 'global'), mark), _ours(stop)
+
+
+async def a_strategys_stop_fills_in_part_while_the_read_for_its_close_is_out(d):
+    return await our_stop_fills_in_part_while_the_read_is_out(d, owner='orb_aaa')
+
+
+async def their_order_fills_in_part_while_the_read_is_out(d):
+    """No order of ours. Client 9's SELL 100 fills 30 while the read is
+    out: 70 held, 70 of theirs working. Nothing is free - a deferral, not
+    "already filled or reserved; reconcile"."""
+    theirs = await _listed_at_connect(d)
+
+    def fills_thirty_and_the_answer_says_so(every_client):
+        d.positions[AAA.conId] = 70
+        wrapper = d.ib.wrapper
+        wrapper.openOrder(theirs.orderId, AAA, theirs, OrderState(status='Submitted'))
+        wrapper.orderStatus(theirs.orderId, 'Submitted', Decimal(30), Decimal(70), Decimal(10), theirs.permId, 0,
+                            Decimal(10), theirs.clientId, '')
+        wrapper.openOrderEnd()
+
+    d.gateway._answer_open_orders = fills_thirty_and_the_answer_says_so
+    mark = _mark(d)
+    return _outcome(d, await d.exit(AAA, 100, 'global'), mark), None
+
+
+async def the_same_book_when_the_fill_came_before_the_request(d):
+    """The control: the state the first scenario ends in, as the book at
+    the moment of the request. DEFERRED on both trees, nothing cancelled."""
+    stop = await d.protect(AAA, 60, owner='')
+    await _listed_at_connect(d, quantity=90)
+    _our_stop_fills_twenty(d, stop)
+    mark = _mark(d)
+    return _outcome(d, await d.exit(AAA, 100, 'global'), mark), _ours(stop)
+
+
+# --------------------------------------------------------------------------- an answer that is taken and not recorded
+
+async def _an_open_order_read_was_given_up_on_this_connection(d):
+    """An own-orders read (the one ``execution_snapshot`` makes) is not
+    answered in its bound and is given up. From then on the Trader records
+    no all-clients answer of this connection (``_no_request_given_up``) -
+    and ib_async still files every order such an answer lists."""
+    answer = d.gateway._answer_open_orders
+    d.gateway._answer_open_orders = lambda every_client: None
+    try:
+        with pytest.raises(asyncio.TimeoutError):
+            await single_flight(d.ib, 'openOrders', d.ib.reqOpenOrdersAsync, 0.2)
+    finally:
+        d.gateway._answer_open_orders = answer
+
+
+async def _their_forty_listed_and_their_sixty_placed_since_on_such_a_connection(d):
+    await _listed_at_connect(d, quantity=40)
+    await _an_open_order_read_was_given_up_on_this_connection(d)
+    d.gateway.other_order(AAA, 'SELL', 60, order_id=ALSO_THEIRS, owner='orb_theirs')
+
+
+async def a_close_beside_our_stop_when_the_answer_is_not_recorded_and_lists_a_new_order(d, kind='MKT', owner='global'):
+    """100 held, our stop 60, client 9's SELL 40 - and its SELL 60 #42,
+    placed since. The answer is taken (ib_async files #42) and not recorded.
+    Before: no read, #42 not seen - our stop displaced, 60 sent beside 100
+    of client 9's. Now: #42 competes from the read on, nothing is free:
+    DEFERRED before any cancel, our stop working, and the answer says that
+    the re-read did not complete (nothing was retired on it)."""
+    stop = await d.protect(AAA, 60, owner='')
+    await _their_forty_listed_and_their_sixty_placed_since_on_such_a_connection(d)
+    mark = _mark(d)
+    outcome = _outcome(d, await d.exit(AAA, 100, owner, kind=kind), mark)
+    return outcome, stop.orderStatus.status
+
+
+async def a_protective_stop_beside_our_stop_when_the_answer_is_not_recorded_and_lists_a_new_order(d):
+    return await a_close_beside_our_stop_when_the_answer_is_not_recorded_and_lists_a_new_order(d, kind='STP', owner='')
+
+
+async def the_reduction_half_of_a_crossing_order_when_the_answer_is_not_recorded_and_lists_a_new_order(d):
+    """SELL 150 against 100 held, on the direct path, in the same book: the
+    reduction is the 100."""
+    stop = await d.protect(AAA, 60, owner='')
+    await _their_forty_listed_and_their_sixty_placed_since_on_such_a_connection(d)
+    mark = _mark(d)
+    result = await TraderServiceApi(d.trader).place_order_simple(
+        AAA, 'SELL', None, 150, None, market_order=True, client_intent_id='crossing')
+    await asyncio.sleep(0)
+    return _outcome(d, result, mark), stop.orderStatus.status
+
+
+async def a_strategys_close_when_the_answer_is_not_recorded_and_lists_a_new_order(d):
+    """No order of ours: the strategy's close went out for the 60 client
+    9's listed order left, beside the 60 it could not see."""
+    await _their_forty_listed_and_their_sixty_placed_since_on_such_a_connection(d)
+    mark = _mark(d)
+    return _outcome(d, await d.exit(AAA, 100, 'orb_aaa'), mark), None
+
+
 SELL = 'SELL'
 DEFERRED = ('DEFERRED', [], [], False)
 
@@ -310,7 +476,43 @@ SEEN_AT_THE_REREAD = {
         (('placed', [(SELL, 60, 'MKT')], [CANCEL, ORDER], False), 160),
         (('DEFERRED', [], [READ], False), 160)),
 }
-EVERY_SCENARIO = {**EXITS, **SEEN_AT_THE_REREAD}
+
+_DISPLACED_FOR_TEN = (('placed', [(SELL, 10, 'MKT')], [CANCEL, ORDER], False), ('Cancelled', 0))
+_DEFERRED_OUR_STOP_WORKING = (('DEFERRED', [], [READ], False), ('Submitted', 40))
+
+#: scenario -> (what reached the broker, our stop afterwards: status and what is left of it), BEFORE and NOW.
+#: BEFORE no read is made and the book does not move. NOW it moves while the read is out, and the exit
+#: is judged on the book AFTER the read: deferred with our stop working - never our stop cancelled on
+#: the position there was before the wait, and nothing sent.
+MOVED_WHILE_THE_READ_WAS_OUT = {
+    our_stop_fills_in_part_while_the_read_is_out: (_DISPLACED_FOR_TEN, _DEFERRED_OUR_STOP_WORKING),
+    our_stop_fills_in_part_while_a_read_that_is_never_answered_is_out: (
+        _DISPLACED_FOR_TEN, (('DEFERRED', [], [READ], True), ('Submitted', 40))),
+    our_stop_fills_in_part_while_the_read_for_a_partial_close_is_out: (_DISPLACED_FOR_TEN, _DEFERRED_OUR_STOP_WORKING),
+    a_strategys_stop_fills_in_part_while_the_read_for_its_close_is_out: (_DISPLACED_FOR_TEN, _DEFERRED_OUR_STOP_WORKING),
+    their_order_fills_in_part_while_the_read_is_out: ((DEFERRED, None), (('DEFERRED', [], [READ], False), None)),
+    the_same_book_when_the_fill_came_before_the_request: ((DEFERRED, ('Submitted', 40)), _DEFERRED_OUR_STOP_WORKING),
+}
+
+#: scenario -> (what reached the broker, our stop's status afterwards), BEFORE and NOW. The answer of the
+#: read is taken, not recorded, and lists an order placed elsewhere since: it holds its shares from then on
+#: (as in SEEN_AT_THE_REREAD), nothing is retired, and the DEFERRED answer says the re-read did not complete.
+ON_A_CONNECTION_THAT_NO_LONGER_RECORDS = {
+    a_close_beside_our_stop_when_the_answer_is_not_recorded_and_lists_a_new_order: (
+        (('placed', [(SELL, 60, 'MKT')], [CANCEL, ORDER], False), 'Cancelled'),
+        (('DEFERRED', [], [READ], True), 'PreSubmitted')),
+    a_protective_stop_beside_our_stop_when_the_answer_is_not_recorded_and_lists_a_new_order: (
+        (('placed', [(SELL, 60, 'STP')], [CANCEL, ORDER], False), 'Cancelled'),
+        (('DEFERRED', [], [READ], True), 'PreSubmitted')),
+    the_reduction_half_of_a_crossing_order_when_the_answer_is_not_recorded_and_lists_a_new_order: (
+        (('placed', [(SELL, 60, 'MKT')], [CANCEL, ORDER], False), 'Cancelled'),
+        (('DEFERRED', [], [READ], True), 'PreSubmitted')),
+    a_strategys_close_when_the_answer_is_not_recorded_and_lists_a_new_order: (
+        (('placed', [(SELL, 60, 'MKT')], [ORDER], False), None),
+        (('DEFERRED', [], [READ], True), None)),
+}
+AFTER_THE_READ = {**MOVED_WHILE_THE_READ_WAS_OUT, **ON_A_CONNECTION_THAT_NO_LONGER_RECORDS}
+EVERY_SCENARIO = {**EXITS, **SEEN_AT_THE_REREAD, **AFTER_THE_READ}
 
 
 @pytest.mark.asyncio
@@ -332,6 +534,22 @@ def test_an_exit_is_smaller_or_held_back_only_around_an_order_the_read_listed():
             assert working_now == 100 and now[1][0][1] < before[1][0][1]
         else:
             assert now == ('DEFERRED', [], [READ], False), 'nothing cancelled, nothing sent'
+
+
+def test_after_the_read_an_exit_is_deferred_before_any_cancel_and_our_stop_stays_working():
+    """The two tables of the review, as a rule: in every one of their
+    scenarios the exit is DEFERRED now, one read was written and NOTHING
+    else - no cancel, no order - and our own stop is working afterwards
+    with what was left of it. No scenario ends with a stop of ours cancelled
+    and nothing in its place. Only where the answer was not taken, or not
+    recorded, does the DEFERRED answer say that the re-read did not complete."""
+    for scenario, (_before, (now, ours)) in AFTER_THE_READ.items():
+        assert now[:3] == ('DEFERRED', [], [READ]), scenario.__name__
+        assert ours is None or (ours if isinstance(ours, str) else ours[0]) in ('Submitted', 'PreSubmitted'), (
+            scenario.__name__)
+    said = {scenario for scenario, (_before, (now, _ours)) in AFTER_THE_READ.items() if now[3]}
+    assert said == {our_stop_fills_in_part_while_a_read_that_is_never_answered_is_out,
+                    *ON_A_CONNECTION_THAT_NO_LONGER_RECORDS}
 
 
 def test_every_difference_is_one_the_owners_answer_states():
@@ -457,3 +675,4 @@ def test_the_bound_of_the_reread_is_a_documented_wait_of_the_placement_path():
                + TradeExecutioner.AUDIT_TIMEOUT_S + 2.0)
     assert TradeExecutioner.placement_deadline_s() == without + TradeExecutioner.OPEN_ORDER_REREAD_TIMEOUT_S == 27.0
     assert TradeExecutioner.placement_deadline_s() < 30.0, "the SDK's own RPC timeout"
+

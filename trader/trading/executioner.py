@@ -814,27 +814,43 @@ class TradeExecutioner():
         # lists it is the only evidence that it ended. No read is made in any
         # other pass: nothing placed elsewhere competes, or the exit fits.
         #
-        # When the answer changes what competes, the pass starts again from
-        # its first read, once. When it changes nothing, the pass goes on
-        # from the reading it had: asking again could only answer the same.
-        # A read that fails or does not complete in its bound changes nothing
-        # either - the pass goes on with the view it had, and the answer says
-        # so ("If the re-read fails, today's view is used and the reply says
-        # so").
+        # A read that fails, does not complete in its bound or is not recorded
+        # retires nothing - the view of what has ended is the one there was,
+        # and the answer says so ("If the re-read fails, today's view is used
+        # and the reply says so").
+        #
+        # Whatever the read answered, NOTHING read before it is believed after
+        # it. The wait can last the whole bound, under the order lock, and
+        # the book moves meanwhile: our own stop fills in part, the position
+        # shrinks, and ib_async files every order an answer lists whether or
+        # not that answer was recorded. So the competing orders, their
+        # remaining quantities and the position are read again here, and
+        # whether the exit fits, is deferred, or may displace this owner's own
+        # working exits is decided on THAT reading. Decided on the one from
+        # before the wait, our working stop was cancelled for an exit that
+        # then had nothing left to send (review of D37, 2026-12-15: 100 held,
+        # our stop 60, client 9's SELL 90; the stop filled 20 while the read
+        # was out - stop cancelled, nothing sent, 80 held with no order of
+        # ours left; and, on a connection that no longer records answers,
+        # client 9's SELL 60 placed since: the same).
+        #
+        # When the set of competing orders changed, the pass starts again
+        # from its first read, once: the unconfirmed sends are asked for
+        # again as well. When the same orders compete, that first question is
+        # not repeated: its answer is the one in hand.
         reread_note = ''
         if any(placed_elsewhere(trade) for trade in working):
-            if await self._reread_other_clients_orders():
-                try:
-                    if [id(trade) for trade in competing()] != [id(trade) for trade in working]:
-                        unobserved = await self.trader.unobserved_reduction_quantity(contract, order.action)
-                        working = competing()
-                        held = position_it_does_not_fit(working, unobserved)
-                except WorkingOrdersUnreadableError as ex:
-                    raise unreadable(ex) from ex
-                if held is None:
-                    return
-            else:
+            if not await self._reread_other_clients_orders():
                 reread_note = f'; {OPEN_ORDER_REREAD_NOTE}'
+            try:
+                if [id(trade) for trade in competing()] != [id(trade) for trade in working]:
+                    unobserved = await self.trader.unobserved_reduction_quantity(contract, order.action)
+                working = competing()
+            except WorkingOrdersUnreadableError as ex:
+                raise unreadable(ex) from ex
+            held = position_it_does_not_fit(working, unobserved)
+            if held is None:
+                return
         # Only the caller's own working reductions may be displaced, whatever
         # the exit reason. Cancelling another owner's order (typically a
         # strategy's disaster stop under a manual close) and then refusing
