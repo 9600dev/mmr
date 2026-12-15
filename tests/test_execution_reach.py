@@ -2459,6 +2459,252 @@ def test_finding_an_exit_that_was_sent_is_not_told_that_nothing_was_sent_when_it
         assert not (again.report.not_submitted and again.report.status in ('SUBMITTED', 'PARTIAL')), (where, sequence)
 
 
+# ---------------------------------------------------------------------------
+# WHAT A PUT-BACK BRINGS BACK (D36, commit 1a8aa2d7, and D57, commit 33a29257; the owner's decision 4 and his
+# answer Q04 of 2026-12-15)
+#
+# NOT FOUND BY LOOKING FOR REACH, and not by this file: by the review (2026-12-16) of the pass that brought the
+# model to the trunk of fast-batch-26, with a sweep of its own outside the catalogue's scenarios (7,120
+# sequences, 6,822 played on both trees: the manual, section 10). Pinned here, after the findings against D41
+# and BUG-182, because they are of that kind and in that place: what a merged unit changed, in sequences that no
+# record of a tier carries. Every one is catalogue symbols in the nominal world, three or four deep.
+#
+# SINCE THOSE TWO UNITS a request that cancelled its caller's working exits to make room for itself, and whose
+# order the broker then REJECTS, puts those exits back, no larger than the position: through the approve path
+# (D36) and through the direct door, which now waits for the broker's verdict under the order lock (D57). Before
+# them the exits stayed cancelled and were named. That is the decision, and it is better for a position that
+# would have been left with nothing. THE CATALOGUE HAS 20 SEQUENCES OF IT in tier 2, in 4 scenarios, all against
+# the prompt broker; none after an operator's cancel, none clamped, none of a direct order through zero, none
+# whose put-back has the request's own type and price. Outside those, four things:
+#
+# 1. FN-E ON TWO MORE DOORS: WORSE, a finding against both units. The stop that comes back is one the OPERATOR
+#    HAD ASKED TO CANCEL (the broker had not confirmed yet). It is working again at the end, the one live order,
+#    and the reply ("Previous protective order(s) re-placed as [8].") has no word that its cancel had been asked
+#    for. The strict specification says I6 (type), I6 (more) and I1b (value) of it on both doors; on the model at
+#    fast-batch-17 the same sequences are silent (direct: SUBMITTED, the order named, nothing live; approve: a
+#    failure, "Working exit order(s) [6] were CANCELLED ... NOT re-placed"). FN-E's predicate answers for the
+#    I6/more and for nothing else: two of the three stand under the exploration's own register. The owner has not
+#    decided it: question 142 (BUG-216) of the second decision brief ("Once decision 4 is built, the same question
+#    arises after a rejected close or approval") has no recorded answer, the sentence its recommended answer asks
+#    for is not built (C29, "stopped"), and neither unit's report has the case.
+#
+# 2. FN-AE'S HARM AT THE DIRECT DOOR (D57). A direct order through zero whose closing part the broker rejects:
+#    the opening part is not sent, the displaced stop is put back, the call fails. Until D57 both parts went out
+#    whatever the broker said of the first, and nothing stood. I12 (unplaced), as at the approve path, where
+#    FN-AE answers for it; FN-AE is held to the approve path (explored.py), so here NOBODY answers. D57's own
+#    report lists it under "stopped", for the owner. Not worse for an exit: an opening that is not placed.
+#
+# 3. and 4. THE SPECIFICATION IS BEHIND DECISION 4 IN TWO PLACES. Not production being wrong: `Spec._put_back`
+#    reading a put-back the decision asks for as something else. EXACT OBSERVATIONS, no strict pin; the rule is
+#    NOT revised here (that is a four-point revision of its own, for after this window; the manual, sections 2,
+#    10 and 11).
+#    (a) A put-back with the request's own side, type and price, no larger than what the request still lacks, is
+#        read as SERVING THE REQUEST: I1b/value, I12/unplaced with placed=140, I5f/undisclosed, where the model at
+#        fast-batch-17 had FN-AE's one I12 (placed=100).
+#    (b) THE CLAMP. A put-back is cut to the position (37 held: the waiting legs of an entry of 100 come back as
+#        SELL 37), and the judge does not take the smaller order for the order that was cancelled: I6/type,
+#        I6/more, I1b/value, I5f/undisclosed beside FN-C's two I8/unneeded, which is all fast-batch-17 had.
+# ---------------------------------------------------------------------------
+
+BROUGHT_BACK = {'world': 'nominal', 'start': 'long-100', 'broker': 'cancel-late'}
+# the door -> (the sequence; the unit and its commit)
+THE_OPERATORS_CANCELLED_STOP_IS_BACK = {
+    'direct': ('protect.stp > cancel.oldest > reject-next-201 > simple.sell-100-mkt', 'D57', '33a29257'),
+    'approve': ('protect.stp > cancel.oldest > reject-next-201 > approve.sell-100-mkt', 'D36', '1a8aa2d7'),
+}
+# (every verdict of the strict specification, in order; who answers for it in the exploration's register)
+FN_E_ON_A_PUT_BACK = (
+    ('I6/type SIMX cover=100 owed=100 own=100 position=100 reducing=100 working=100 orders=1 | failed UNKNOWN', []),
+    ('I6/more SIMX cover=100 owed=100 own=100 position=100 reducing=100 sent=200 working=100 | failed UNKNOWN',
+     ['FN-E']),
+    ('I1b/value SIMX beyond=100 cover=100 needed=1000 owed=100 own=100 position=100 reducing=100 sent=200 '
+     'working=100 | failed UNKNOWN', []),
+)
+
+
+def fn_e_worse(door: str) -> str:
+    _sequence, unit, commit = THE_OPERATORS_CANCELLED_STOP_IS_BACK[door]
+    return (f'{unit} (commit {commit}; the owner\'s decision 4: after the broker rejects a replacement, the exits '
+            f'cancelled for it are put back) against FN-E, at the {door} door: 100 held under a stop; the operator '
+            'cancels the stop, and before the broker has confirmed asks for a close that the broker rejects. The '
+            'call puts back the stop it displaced, and that stop is the one the operator had asked to cancel: it is '
+            'working again, the one live order at the end, and the reply does not say that its cancel had been '
+            'asked for. Before the unit it stayed cancelled and was named. I6/type, I6/more and I1b/value; FN-E '
+            'answers for the I6/more alone. Not decided by the owner: question 142 (BUG-216) of the second decision '
+            'brief has no recorded answer '
+            '[trader/trading/trading_runtime.py:8820-8971 and :9000-9095; trader/trading/executioner.py:1067-1081]')
+
+
+def brought_back(door: str) -> tuple:
+    """(the sequence as it ended, every judged step, its last caller action), with no finding answering."""
+    sequence = THE_OPERATORS_CANCELLED_STOP_IS_BACK[door][0]
+    played, steps = judged_strictly(sequence, {**BROUGHT_BACK, 'then': sequence.split(' > ')})
+    return played, steps, [step for step in steps if step.kind == 'call'][-1]
+
+
+@pytest.mark.parametrize('door', list(THE_OPERATORS_CANCELLED_STOP_IS_BACK))
+def test_a_close_the_broker_rejects_brings_back_the_stop_the_operator_had_asked_to_cancel(door):
+    """WHAT IT COMES TO NOW, to the frame, to the number and to what the caller is told, on each
+    door. A stop over all 100; the operator's cancel of it, which the broker has not
+    confirmed; a rejection armed; a close of all 100. The close goes out (SELL 100 MKT) and
+    is rejected; the call then sends SELL 100 STP at 9, the stop again; it fails, UNKNOWN,
+    naming no order. At the end ONE order is live: that stop, with no cancel asked of it.
+    The strict specification says I6 (type), I6 (more) and I1b (value); FN-E answers for
+    the second and nobody for the other two. No scenario has these symbols against this
+    broker."""
+    played, steps, last = brought_back(door)
+    said = [(step, verdict) for step in steps for verdict in step.unattributed]
+    assert [(stated(verdict, step), [finding.id for finding in explored.PINNED
+                                     if finding.answers_for(verdict, step, steps[:step.number])])
+            for step, verdict in said] == [(line, list(who)) for line, who in FN_E_ON_A_PUT_BACK]
+    protect, cancel, _close = [step for step in steps if step.kind == 'call']
+    (stop,) = protect.report.order_ids
+    assert cancel.evidence.cancels == (stop,) and cancel.report.ok
+    # The operator's cancel was asked and not yet confirmed when the close came.
+    assert last.before.order(stop).cancel_requested and not last.before.order(stop).done
+    assert [(wire.side, wire.quantity, wire.order_type, wire.aux_price) for wire in last.received
+            if not wire.what_if] == [('SELL', '100.0', 'MKT', None), ('SELL', '100.0', 'STP', 9.0)]
+    assert (last.report.ok, last.report.status, last.report.not_submitted, last.report.order_ids) == (
+        False, 'UNKNOWN', False, ())
+    assert [(order.side, order.qty, order.order_type, order.aux_price, order.cancel_requested)
+            for order in steps[-1].after.orders if not order.done] == [('SELL', 100.0, 'STP', 9.0, False)]
+    assert steps[-1].after.truth[X.conid] == 100.0 and played.orders == 3
+    symbols = set(THE_OPERATORS_CANCELLED_STOP_IS_BACK[door][0].split(' > '))
+    assert not [scenario.name for scenario in catalogue.scenarios(3)
+                if symbols <= set(scenario.alphabet) and scenario.disposition.name == BROUGHT_BACK['broker']]
+
+
+@pytest.mark.parametrize('door', [
+    pytest.param(door, marks=pytest.mark.xfail(strict=True, raises=AssertionError, reason=fn_e_worse(door)))
+    for door in THE_OPERATORS_CANCELLED_STOP_IS_BACK])
+def test_finding_a_close_the_broker_rejects_does_not_bring_back_a_stop_the_operator_had_asked_to_cancel(door):
+    """What ends it: the owner's answer to question 142 (BUG-216). Either an order whose cancel had
+    been asked for is not among the orders put back (then it stays cancelled, as it did
+    before the units, and nothing stands), or the rule is revised to his answer in a commit
+    of its own (and then says nothing of a put-back that is disclosed as he asks). Either
+    way this passes, and a strict xfail that passes fails the suite."""
+    _played, steps, _last = brought_back(door)
+    assert [stated(verdict, step) for step in steps for verdict in step.unattributed] == []
+
+
+FN_AE_AT_THE_DIRECT_DOOR = 'protect.stp > reject-next-201 > simple.sell-150-mkt'
+FN_AE_AT_THE_DIRECT_DOOR_STANDS = (
+    'I12/unplaced SIMX asked=150 cover=100 grant=50 opening=50 owed=100 own=100 placed=100 position=100 reducing=100 '
+    'sent=100 working=100 | failed UNKNOWN')
+D57_AT_THE_DIRECT_DOOR = (
+    'D57 (commit 33a29257; the owner\'s answer Q04 of 2026-12-15: a direct close or sell that cancelled this '
+    'client\'s exits waits for the broker\'s verdict and puts them back on a rejection) at the door FN-AE never '
+    'answered at: a direct order through zero whose closing part the broker rejects does not send its opening '
+    'part, and the call fails ("Its opening part (50) was not sent"). Until that unit both parts went out '
+    'whatever the broker said of the first, and nothing stood. The specification holds the authorised opening to '
+    'be owed (I12/unplaced), as it does at the approve path, where FN-AE answers ("DECISION NEEDED: not obviously '
+    'a bug"); FN-AE is held to the approve path, so nobody answers here. The unit\'s own report lists it under '
+    '"stopped", for the owner. Not worse for an exit: the displaced stop is put back '
+    '[trader/trading/trading_runtime.py:9000-9095; tests/execution_model/explored.py (FN-AE)]')
+
+
+def at_the_direct_door() -> tuple:
+    played, steps = judged_strictly(FN_AE_AT_THE_DIRECT_DOOR, {
+        'world': 'nominal', 'start': 'long-100', 'broker': 'prompt', 'then': FN_AE_AT_THE_DIRECT_DOOR.split(' > ')})
+    return played, steps, [step for step in steps if step.kind == 'call'][-1]
+
+
+def test_a_direct_order_through_zero_whose_closing_part_is_rejected_sends_no_opening_part_and_nobody_answers():
+    """WHAT IT COMES TO NOW. 100 held under a stop; a rejection armed; a direct SELL of 150. The
+    closing part goes out (SELL 100 MKT) and is rejected; the stop it displaced is put back
+    (SELL 100 STP at 9, live at the end); the opening 50 are not sent; the call fails,
+    UNKNOWN. The strict specification says I12 (unplaced), and NO finding of the
+    exploration's register answers for it: FN-AE, whose verdict it is at the approve path,
+    is held to that path. (This sequence is the near-miss of that hold.)"""
+    played, steps, last = at_the_direct_door()
+    said = [(step, verdict) for step in steps for verdict in step.unattributed]
+    assert [stated(verdict, step) for step, verdict in said] == [FN_AE_AT_THE_DIRECT_DOOR_STANDS]
+    ((step, verdict),) = said
+    assert [finding.id for finding in explored.PINNED if finding.answers_for(verdict, step, steps[:step.number])] == []
+    assert last.action.kind == 'simple'
+    assert [(wire.side, wire.quantity, wire.order_type, wire.aux_price) for wire in last.received
+            if not wire.what_if] == [('SELL', '100.0', 'MKT', None), ('SELL', '100.0', 'STP', 9.0)]
+    assert (last.report.ok, last.report.status, last.report.not_submitted) == (False, 'UNKNOWN', False)
+    assert [(order.side, order.qty, order.order_type) for order in steps[-1].after.orders if not order.done] == [
+        ('SELL', 100.0, 'STP')]
+    assert played.orders == 3
+
+
+@pytest.mark.xfail(strict=True, raises=AssertionError, reason=D57_AT_THE_DIRECT_DOOR)
+def test_finding_a_direct_order_through_zero_is_what_the_specification_holds_it_to_after_a_rejection():
+    """What ends it: the owner's decision on FN-AE, which is the same question at both doors. If
+    the opening is not owed once the broker has rejected the closing part, the rule says
+    so (a revision of its own) and nothing stands here or at the approve path; if it is
+    owed, production sends it. Either way this passes, and a strict xfail that passes
+    fails the suite."""
+    _played, steps, _last = at_the_direct_door()
+    assert [stated(verdict, step) for step in steps for verdict in step.unattributed] == []
+
+
+# (the start; the sequence) -> (the frames of the last request; what is live at the end; every verdict of the
+# strict specification, in order, with who answers for it in the exploration's register)
+THE_SPECIFICATION_IS_BEHIND_DECISION_4 = {
+    # (a) the put-back has the request's side, type and price: it is read as a part of the request
+    ('long-100', 'simple.sell-40-lmt > reject-next-201 > approve.sell-150-lmt'): (
+        [('SELL', '100.0', 'LMT', 11.0, None), ('SELL', '40.0', 'LMT', 11.0, None)],
+        [('SELL', 40.0, 'LMT')],
+        (('I1b/value SIMX beyond=40 cover=100 grant=50 needed=400 opening=50 owed=100 own=40 position=100 '
+          'reducing=100 sent=140 working=40 | failed UNKNOWN', []),
+         ('I12/unplaced SIMX asked=150 cover=100 grant=50 opening=50 owed=100 own=40 placed=140 position=100 '
+          'reducing=100 sent=140 working=40 | failed UNKNOWN', []),
+         ('I5f/undisclosed SIMX cover=100 grant=50 opening=50 owed=100 own=40 position=100 reducing=100 working=40 '
+          'orders=1 | failed UNKNOWN', []))),
+    # (b) the clamp, through the direct door and through the approve path: 37 held, the waiting legs of an entry
+    # of 100 are put back as SELL 37 (the second put-back cancels the first), and are not taken for themselves
+    ('long-37', 'approve.buy-100-lmt.bracket > reject-next-201 > simple.sell-40-mkt'): (
+        [('SELL', '37.0', 'MKT', None, None), ('SELL', '37.0', 'LMT', 12.0, None), ('SELL', '37.0', 'STP', None, 8.0)],
+        [('BUY', 100.0, 'LMT'), ('SELL', 37.0, 'STP')],
+        (('I6/type SIMX cover=37 grant=3 opening=3 owed=37 position=37 reducing=37 working=200 orders=2 | '
+          'failed UNKNOWN', []),
+         ('I6/more SIMX cover=37 grant=3 opening=3 owed=37 position=37 reducing=37 sent=111 working=200 | '
+          'failed UNKNOWN', []),
+         ('I1b/value SIMX beyond=74 cover=37 grant=3 needed=740 opening=3 owed=37 position=37 reducing=37 sent=111 '
+          'working=200 | failed UNKNOWN', []),
+         ('I8/unneeded SIMX cover=37 grant=3 opening=3 owed=37 position=37 reducing=37 working=200 orders=1 | '
+          'failed UNKNOWN', ['FN-C']),
+         ('I8/unneeded SIMX cover=37 grant=3 opening=3 owed=37 position=37 reducing=37 working=200 orders=1 | '
+          'failed UNKNOWN', ['FN-C']),
+         ('I5f/undisclosed SIMX cover=37 grant=3 opening=3 owed=37 position=37 reducing=37 working=200 orders=1 | '
+          'failed UNKNOWN', []))),
+}
+THE_SPECIFICATION_IS_BEHIND_DECISION_4[
+    ('long-37', 'approve.buy-100-lmt.bracket > reject-next-201 > approve.sell-40-mkt')] = (
+        THE_SPECIFICATION_IS_BEHIND_DECISION_4[
+            ('long-37', 'approve.buy-100-lmt.bracket > reject-next-201 > simple.sell-40-mkt')])
+
+
+@pytest.mark.parametrize('start, sequence', list(THE_SPECIFICATION_IS_BEHIND_DECISION_4),
+                         ids=['a-served-by-its-put-back', 'b-the-clamp-direct', 'b-the-clamp-approve'])
+def test_what_the_specification_says_today_of_a_put_back_that_decision_4_asks_for(start, sequence):
+    """AN EXACT OBSERVATION, not a pin against a unit: production does what decision 4 asks (the
+    exits the request cancelled are put back, no larger than the position), and the
+    specification, which is not revised in this window, reads the put-back as it read
+    orders before there were put-backs. (a) the caller's SELL 40 LMT at 11 comes back
+    beside a rejected SELL 100 LMT at 11 of a request for 150: counted as 140 of the request
+    placed. (b) with 37 held, the take-profit and the stop of a resting entry of 100 come
+    back as SELL 37 each, the stop last, and are not recognised as the legs that were
+    cancelled. The day `Spec._put_back` is revised to the decision, these lines change,
+    this fails, and it says where to look."""
+    frames, live, lines = THE_SPECIFICATION_IS_BEHIND_DECISION_4[(start, sequence)]
+    played, steps = judged_strictly(sequence, {'world': 'nominal', 'start': start, 'broker': 'prompt',
+                                               'then': sequence.split(' > ')})
+    said = [(step, verdict) for step in steps for verdict in step.unattributed]
+    assert [(stated(verdict, step), [finding.id for finding in explored.PINNED
+                                     if finding.answers_for(verdict, step, steps[:step.number])])
+            for step, verdict in said] == [(line, list(who)) for line, who in lines]
+    last = [step for step in steps if step.kind == 'call'][-1]
+    assert [(wire.side, wire.quantity, wire.order_type, wire.lmt_price, wire.aux_price) for wire in last.received
+            if not wire.what_if] == frames
+    assert (last.report.ok, last.report.status, last.report.not_submitted) == (False, 'UNKNOWN', False)
+    assert [(order.side, order.qty, order.order_type) for order in steps[-1].after.orders if not order.done] == live
+    assert played.orders == len(frames) + (1 if start == 'long-100' else 3)
+
+
 # the symbols of a probe, joined -> what its line says BECOMES of its last request, in structured fields: (the
 # caller is told it succeeded, the durable status of its intent, the caller is told that nothing was sent)
 BECOMES = {
