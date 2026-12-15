@@ -167,7 +167,8 @@ CHOKEPOINT_CALLERS = {
 RECORD_READERS = {
     ('trader/trading/trading_runtime.py', 'Trader._place_standalone_order'): 2,     # normal path and except branch
     ('trader/trading/trading_runtime.py', 'Trader.place_order_simple'): 1,          # the direct path, under its lock
-    ('trader/messaging/trader_service_api.py', 'TraderServiceApi.place_order_simple'): 1,   # its fallback (above)
+    # its fallback (above): in the placement the handler runs as a task and answers for at its deadline (D42)
+    ('trader/messaging/trader_service_api.py', 'TraderServiceApi.place_order_simple.placed'): 1,
     ('trader/trading/trading_runtime.py', 'Trader._report_displaced'): 1,           # the expressive path
     ('trader/trading/trading_runtime.py', 'Trader._resize_position'): 1,            # the trim, on either outcome
     ('trader/trading/trading_runtime.py', 'Trader._restore_displaced'): 1,          # what the restore itself cancelled

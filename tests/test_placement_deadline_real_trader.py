@@ -28,10 +28,12 @@ a 60 s stall costs no time.
 
 Plain tests: a placement that ends inside the deadline is answered with its own
 result; an exit that queued past the deadline is at the broker in the end, whatever
-its caller was told meanwhile. Strict xfails: BUG-67 for the direct path, whose
-deadline exists and never fires; the owner's decision 20 for an opening order that
-is sent long after it was asked for, and for the approve path and the protective
-path, which have no deadline at all.
+its caller was told meanwhile. The direct path's deadline fires since fix unit D42
+(BUG-67, the owner's decision 16a: the handler starts the placement as a task,
+answers UNKNOWN at the deadline and never cancels it), so its four tests are plain
+ones now and the description above is of the handler as it was. Strict xfails: the
+owner's decision 20 for an opening order that is sent long after it was asked for,
+and for the approve path and the protective path, which have no deadline at all.
 
 A reply is not the end of a placement. A deadline that fires answers the caller
 and may leave the order on its way - that is what its "MAY have been placed"
@@ -281,12 +283,12 @@ def test_an_exit_that_queued_for_a_minute_is_still_placed(contract, action, quan
 
 # --------------------------------------------------------------------------- BUG-67: the direct path
 
-_BUG_67 = ('BUG-67: the 27 s placement deadline never fires - the handler awaits the whole placement '
-           'before it starts its bounded wait (trader_service_api.py:229-252), so a stalled placement is '
-           'answered when it ends, or by the client\'s own 30 s transport timeout')
+# Strict xfails until fix unit D42 (the owner's decision 16a of 2026-12-13): the 27 s placement
+# deadline never fired - the handler awaited the whole placement before it started its bounded
+# wait, so a stalled placement was answered when it ended, or by the client's own 30 s transport
+# timeout. The handler now starts the placement as a task and answers at the deadline.
 
 
-@pytest.mark.xfail(strict=True, raises=AssertionError, reason=_BUG_67)
 def test_a_placement_stalled_at_the_broker_is_answered_unknown_within_the_deadline():
     async def main(loop):
         trader = book_trader(BOOK)
@@ -300,7 +302,6 @@ def test_a_placement_stalled_at_the_broker_is_answered_unknown_within_the_deadli
     run_on_virtual_clock(main)
 
 
-@pytest.mark.xfail(strict=True, raises=AssertionError, reason=_BUG_67)
 def test_a_placement_waiting_for_a_held_sidecar_is_answered_unknown_within_the_deadline(tmp_path):
     async def main(loop):
         trader = book_trader(BOOK, journal_dir=tmp_path)
@@ -314,8 +315,6 @@ def test_a_placement_waiting_for_a_held_sidecar_is_answered_unknown_within_the_d
     run_on_virtual_clock(main)
 
 
-@pytest.mark.xfail(strict=True, raises=AssertionError,
-                   reason=_BUG_67 + '. Here no single wait exceeds its bound: 3.9 + 7.9 + 7.9 + 7.9 = 27.6 s')
 def test_a_placement_whose_waits_each_end_inside_their_bound_is_still_answered_within_the_deadline(monkeypatch):
     async def main(loop):
         trader = book_trader(BOOK)
@@ -366,9 +365,6 @@ def test_a_close_queued_behind_another_closes_quote_wait_is_answered_within_the_
     run_on_virtual_clock(main)
 
 
-@pytest.mark.xfail(strict=True, raises=AssertionError, reason=(
-    _BUG_67 + '. The close ahead is stalled at the broker for a minute; the close queued behind it is '
-    'answered when that one ends, 59.9 s after it was asked for'))
 def test_a_close_queued_behind_a_close_stalled_at_the_broker_is_answered_within_the_deadline():
     async def main(loop):
         trader = book_trader(BOOK)

@@ -1022,6 +1022,26 @@ class RPCHandler:
         return rpcmethod(func)
 
 
+#: Tasks an RPC handler started and has stopped waiting for, until each ends.
+_HELD_UNTIL_DONE: set = set()
+
+
+def hold_until_done(task):
+    """Keep a strong reference to ``task`` until it ends; returns ``task``.
+
+    asyncio holds its tasks weakly. A handler that answers its caller and
+    leaves work running - a direct order's placement, answered UNKNOWN at its
+    deadline - must not leave that work held by nothing but whatever it
+    happens to be waiting on: collected, it simply stops ("Task was destroyed
+    but it is pending"), and the work here is an order on its way. The
+    reference is held in this module, not on the handler object (which holds
+    its service object and nothing else), and is dropped when the task ends.
+    The task is not waited for, cancelled or otherwise touched."""
+    _HELD_UNTIL_DONE.add(task)
+    task.add_done_callback(_HELD_UNTIL_DONE.discard)
+    return task
+
+
 # ---------------------------------------------------------------------------
 # Helper: return-type conversion.
 #
