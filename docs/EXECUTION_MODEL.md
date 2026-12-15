@@ -69,15 +69,22 @@ Around the exploration sit five supports. Each is a separate gate with its own c
    time, is named by the rule that names its harm: 81 rows, of which 71 are kills, 6 are
    declared gaps of the harness and 4 are controls. `scripts/execution_kill_matrix.py`.
 5. **The reach ledger.** Which branches of the ten placement functions the exploration
-   takes (395 of 640), and a signed line for each one it does not.
+   takes (431 of 750), and a signed line for each one it does not.
    `scripts/execution_reach.py`.
-   **The ledger on file is not of this tree.** It was taken on the tree the model was built
-   on. The fix units and the verification packages that have been merged since changed all
-   ten functions: 98 of their decisions are not in the ledger and 43 of the ledger's are
-   gone (`python scripts/execution_reach.py static` names them), so `check` fails and most
-   of `tests/test_execution_reach.py` is red until the ledger is taken again and the lines
-   of its new branches are written and signed (section 11). Until then this support says
-   nothing about the order path as it is.
+   **It is of the ten functions as they are on the trunk, and of nothing a function hands
+   on.** It was taken again on 2026-12-15, on the tree that holds the fix units and the
+   verification packages (it had been 395 of 640 on the tree the model was built on: 98
+   decisions came with the fix units and 43 went). Twenty-two of the decisions that went
+   were moved by the verification packages out of five placement functions into pure
+   kernels: what an opening order is valued at, what a resize may send, whether a gate
+   record authorises an opening, which working orders are alternatives of one another. **The
+   ledger does not follow them.** What a function decides about a kernel's answer is
+   measured; which way the kernel went inside is not. Those decisions are held by another
+   kind of evidence (their `deal` contracts, CrossHair, a property file each under
+   `tests/invariants/`, and the seeds of the kill matrix that are made inside them; not by
+   the mutation floor, which lists none of the four modules). The script says which
+   decisions and why they are not added (`scripts/execution_reach.py`, "WHAT LEFT THE TEN
+   FUNCTIONS"), and `tests/test_execution_reach.py` holds what it says to the tree.
 
 **So a green run carries verdicts of the strict specification in three ways, and a tally
 counts only the first under `answered`**: answered for by a predicate (the exploration, and
@@ -159,12 +166,20 @@ Read this before quoting a green run to anyone.
 * **Six rows of the kill matrix are declared gaps.** One defect nothing sees (D2), and five
   the harness goes red on without naming the rule (R6, P2, P5, P5b, P13). Each says why in
   `tests/execution_model/seeds.py`.
-* **245 branches of the placement functions are taken by no sequence.** Each has a line in
+* **319 branches of the placement functions are taken by no sequence.** Each has a line in
   `scripts/execution_reach_baseline.json` saying what it needs or why it is out of scope.
   A branch no sequence takes is a branch the model says nothing about, however green it is.
-  That count is the ledger's, and the ledger is of the tree before the fix units were
-  merged: how many branches of the ten functions as they are NOW no sequence takes has not
-  been measured.
+  102 of them wait for something that is not built (a storage fault, a kill point inside a
+  call, a second caller, a broker read that is no number), and nothing can hold such a line
+  to what it names. 130 of the 319 lines were written, or written again, when the ledger
+  was taken on the trunk, from reading the code, and have been tried against far less than
+  the lines of the ledger before: every cell of the single-step product and of the
+  chokepoint table, one symbol more after each sequence the ledger held, and some sixty
+  requests made by hand, where the lines of 2026-12-12 had some 65,000 sequences and
+  requests tried against them. Four of the lines that were carried from that ledger, of
+  three decisions, were untrue of the trunk and were found so, by a request: a carried line
+  is carried by the name of its decision, and a name can outlive what it named. And the ledger is of the ten
+  functions: the decisions that were moved into kernels are not in it (section 1).
 * **The soak samples.** Tier 3's walks see what they happen to draw.
 * **The specification is code and can be wrong.** It was, in every prototype of this
   harness, several times. Its teeth tests and the kill matrix bound that risk; they do not
@@ -1084,14 +1099,15 @@ Stated so that nothing above is read as covering them.
 * **Replay of a recorded paper-gateway session against the simulated gateway.** Until it
   exists every verdict that turns on broker semantics rests on documentation. Recording is
   an operator act on the paper stack.
-* **The reach ledger of the trunk.** `python scripts/execution_reach.py record` (tier 2
-  under the instrument), then a line, written and signed by a person, for every branch of
-  the ten placement functions that no sequence takes and that has none: the 196 branches
-  of the 98 decisions the merged units added, less the ones a sequence takes, and the lines
-  the record does not carry because their decision changed. Then the pins of
-  `tests/test_execution_reach.py` (what the ledger comes to, the requests made by hand and
-  the branches each takes). Its findings that the units closed or changed are already
-  brought along (FN-AK of the ledger; FN-AL's pins).
+* **Predicates for what BUG-69 made worse.** The two exits that are refused for good while
+  a first setup is owed (section 10, "Made worse by a merged unit") are pinned by their
+  lines. In a record FN-I's and FN-A's predicates answer for them, because the record of a
+  step does not say why a link is down or why no position was reported. Telling them apart
+  takes the record of the steps before (was the socket dropped by the broker, or by the
+  process; has this process ever been reported the position), and the judge's own tests of
+  every condition of those two predicates.
+* **The owner's reading of the reach ledger's lines.** Every line says it has not been
+  reviewed by the owner; the 130 of the trunk say so too.
 * **Triage of the findings.** Each is to be fixed, with its own regression test, or signed
   off as a decision. Either way its xfail and its entry go in that change.
 * **Structured answers in production** (`SuccessFail.displaced`, `never_sent` for refusals at

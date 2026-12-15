@@ -513,8 +513,10 @@ def test_the_figures_of_the_product_the_table_the_matrix_and_the_ledger_are_the_
             'P5b, P13)')
     # The reach ledger: the baseline.
     ledger = json.loads((REPOSITORY / 'scripts' / 'execution_reach_baseline.json').read_text())
-    assert (ledger['reached'], ledger['branches'], len(ledger['functions'])) == (395, 640, 10)
-    says(1, 'the ten placement functions the exploration takes (395 of 640)')
+    assert (ledger['reached'], ledger['branches'], len(ledger['functions'])) == (431, 750, 10)
+    says(1, 'the ten placement functions the exploration takes (431 of 750)',
+         '**It is of the ten functions as they are on the trunk, and of nothing a function hands on.**',
+         '**The ledger does not follow them.**')
     says(2, f'**{ledger["branches"] - ledger["reached"]} branches of the placement functions are taken by no '
             f'sequence.**')
 
