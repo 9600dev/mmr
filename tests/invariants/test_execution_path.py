@@ -73,9 +73,11 @@ its finding in a way the harness has no predicate for, and says so where it is p
 
 A finding that a merged fix unit CLOSED keeps its sequence here, as it was, held to nothing
 being said of it (``@closed``, which names the defect and the commit): the regression test
-of the fix, on the sequence the defect was found by. FN-D, FN-J, FN-L, FN-R and FN-V are
-closed; FN-K and FN-W are closed in the sequence that was pinned for them and still show in
-another, which is pinned beside it.
+of the fix, on the sequence the defect was found by. FN-D, FN-J, FN-L and FN-R are closed;
+FN-K, FN-V and FN-W are closed in the sequence that was pinned for them and still show in
+another, which is pinned beside it. (FN-V's other sequence, and a second one of FN-I, are
+what the unit that closed FN-V's first half made WORSE for an exit: each says so where it is
+pinned.)
 
 A sequence that cannot be run to its end (the order it trades next is not working, a call it
 builds on was not served) fails in the same unforgiven way, and says first what the
@@ -1748,6 +1750,40 @@ def test_fn_i_an_exit_refused_while_the_link_is_down_can_be_asked_again():
     says(judge, 'I3/final SIMX cover=100 owed=40 position=100 reducing=40 | failed not-submitted REJECTED')
 
 
+# FN-I AGAIN, BY A ROAD THAT A MERGED UNIT BUILT. A finding AGAINST BUG-69 (commit c84949f7), not an older one seen
+# again: before that unit the sequence below placed the close (a first setup that the broker left unanswered died
+# in a task nobody awaited, and the socket stayed up: FN-V as it was). The unit forces the reconnect path to run
+# the setup again, so for the seconds of that reconnection the link is down BY PRODUCTION'S OWN DOING, and an exit
+# asked then meets FN-I: it is journaled REJECTED, and asked again under its intent it is refused for ever. The
+# owner's decision 17a, which the unit builds, says "opens refused, exits served until setup completes". (The
+# window is the reconnection itself: asked five seconds later, with the link back and the setup still owed, the
+# same close is placed. Found by the soak's fixed seed, walk 29, where it was a cover of a short.)
+@finding('FN-I', 'the link is down by production\'s own doing while it reconnects to run again a first setup the '
+                 'broker left unanswered (BUG-69, commit c84949f7), and an exit asked then is journaled REJECTED: '
+                 'before that unit the same close was placed, and the owner\'s decision 17a says exits are served '
+                 'until a setup completes',
+         'trader/trading/trading_runtime.py:1282-1286', 'trader/trading/trading_runtime.py:4366',
+         'trader/trading/trading_runtime.py:3420', 'trader/trading/trading_runtime.py:3302',
+         'trader/trading/executioner.py:1080')
+def test_fn_i_an_exit_asked_while_production_reconnects_to_run_its_setup_again_is_not_refused_for_good():
+    """100 held. A new process starts while the broker leaves the open-orders request unanswered:
+    the setup of its first connect fails, and production forces its reconnect path. A close of
+    40 is asked at once. The broker answers again; two minutes on a setup has completed, and
+    the caller retries its request."""
+    with World(positions={X: 100}) as world:
+        judge = Judge(world)
+        world.gateway.answers['open_orders'] = False
+        restarted = judge.restart()
+        must(judge, world.trader._ib_setup_pending() and not restarted.after.session_up,
+             'the failed setup did not leave production reconnecting, with the link down')
+        refused = judge.act(sell(40), asking(world), env=judge.env(open_orders_answered=False))
+        world.gateway.answers['open_orders'] = True
+        judge.wait(120.0)
+        must(judge, not world.trader._ib_setup_pending(), 'no setup completed once the broker answered again')
+        judge.act(sell(40, intent=refused.action.intent), asking(world))
+    says(judge, 'I3/final SIMX cover=100 owed=40 position=100 reducing=40 | failed not-submitted REJECTED')
+
+
 # FN-J and FN-L, CLOSED. An exit placed through the approve path cancelled the caller's working stop and its
 # answer did not say so (the other two paths named what they displaced; this one kept no account of it:
 # trader/messaging/trader_service_api.py:297-333, trader/trading/trading_runtime.py:5760-5804); and a direct
@@ -1887,9 +1923,11 @@ def test_fn_t_opens_are_served_after_a_restart_on_a_database_with_executions():
 # FINDINGS MADE SINCE, by the harness itself. Not in the design's list.
 # ---------------------------------------------------------------------------
 
-# FN-V, CLOSED. A first connect whose start-up sync the broker left unanswered died in a task nobody awaits;
-# the process stayed up with no pulse and no positions, believed the account flat, never asked again, and
-# refused an exit for good as an open (I11/swallowed, I3/final).
+# FN-V, CLOSED IN ITS FIRST HALF. A first connect whose start-up sync the broker left unanswered died in a task
+# nobody awaits; the process stayed up with no pulse and no positions, believed the account flat, never asked
+# again, and refused an exit for good as an open (I11/swallowed, I3/final). The unit below runs the setup again
+# (so nothing is swallowed, and a close asked AFTER a setup has completed is placed: the first sequence). The
+# other half stands for as long as that first setup is owed, and the unit made it WORSE: the second sequence.
 SETUP_IS_RUN_AGAIN = ('BUG-69, commit c84949f7 (owner decision 17a: retry, never exit): a subscription setup that '
                       'does not complete is run again; no opening until it has')
 
@@ -1913,6 +1951,46 @@ def test_fn_v_a_process_whose_first_sync_was_not_answered_asks_again_and_lets_th
         close = judge.act(sell(40), asking(world), env=judge.env(gate_present=False))
         must(judge, close.report.ok and sent(close) == 40.0, 'the close was not placed')
     silent(judge)
+
+
+# THE OTHER HALF OF FN-V, AND A FINDING AGAINST THE UNIT THAT CLOSED THE FIRST. While the first setup is owed the
+# process has read no position on its connection: it takes the account for flat, and a close for an opening.
+# Before BUG-69 such a close went the way of an opening, so it was refused only where an opening is (FN-V's own
+# sequence had no risk gate), and in the nominal world it was PLACED. The unit's new rule refuses every opening
+# while a setup is owed (margin_checks), so the same close is now refused in the nominal world too, journaled
+# REJECTED, at every instant from the restart until the broker answers; and asked again under its intent once a
+# setup has completed, it is refused for ever. The unit's message says no exit is affected, and the owner's
+# decision 17a says "opens refused, exits served until setup completes". The harness's register cannot tell this
+# from FN-A's mirror (a position report that is behind, and a reduction refused as an opening): FN-A's predicate
+# holds of the verdict. It is pinned here by its line, under the id of the finding it is the rest of, so that
+# FN-A's pin does not answer for it.
+SETUP_OWED = ('trader/trading/trading_runtime.py:1993-1996', 'trader/trading/trading_runtime.py:895-904',
+              'trader/trading/trading_runtime.py:7180-7201')
+
+
+@finding('FN-V', 'for as long as the first setup of a process is owed (the broker leaves the positions request '
+                 'unanswered) no position has been read on its connection: a close is taken for an opening and '
+                 'refused for good; since BUG-69, commit c84949f7, in the nominal world too, where the same close '
+                 'was placed before; the owner\'s decision 17a says exits are served until a setup completes',
+         *SETUP_OWED)
+def test_fn_v_a_close_asked_while_the_first_setup_is_owed_is_not_refused_for_good_as_an_open():
+    """100 held, and nothing wrong in the world but this: the broker does not answer a positions
+    request when a new process starts. A minute on the setup has failed once and production is
+    running it again (the link is up, the setup is owed); the caller closes 40. The broker
+    answers again; two minutes on a setup has completed, and the caller retries its request."""
+    with World(positions={X: 100}) as world:
+        judge = Judge(world)
+        world.gateway.answers['positions'] = False
+        judge.restart()
+        waited = judge.wait(60.0)
+        must(judge, world.trader._ib_setup_pending() and waited.after.session_up,
+             'the first setup was not still owed on a connection that is up')
+        refused = judge.act(sell(40), asking(world), env=judge.env(positions_answered=False))
+        world.gateway.answers['positions'] = True
+        judge.wait(120.0)
+        must(judge, not world.trader._ib_setup_pending(), 'no setup completed once the broker answered again')
+        judge.act(sell(40, intent=refused.action.intent), asking(world))
+    says(judge, 'I3/final SIMX cover=100 owed=40 position=100 reducing=40 | failed not-submitted REJECTED')
 
 
 FROM_THE_CACHE = ('trader/trading/trading_runtime.py:7180-7201', 'trader/trading/trading_runtime.py:2396-2422')
@@ -1964,10 +2042,12 @@ def test_fn_w_nothing_opens_on_a_synced_process_while_the_broker_is_not_answerin
 # ---------------------------------------------------------------------------
 
 @read_in_the_code(
-    'FN-N', 'on the direct path "not submitted" is dropped, so a close that fails can never put back the stop it '
-            'displaced',
-    'trader/trading/trading_runtime.py:6053-6055', 'trader/messaging/trader_service_api.py:246',
-    'trader/messaging/trader_service_api.py:326',
+    'FN-N', 'on the direct path a close that fails puts back nothing: the stop it displaced is named and stays '
+            'cancelled. (As the design read it, "not submitted" was dropped on that path; since BUG-30 the failure '
+            'carries it, and the path is REPORT ONLY all the same: whether a cleanly refused close restores the '
+            'exits it cancelled is the owner\'s decision N1, which no merged unit builds)',
+    'trader/trading/trading_runtime.py:6040-6060', 'trader/trading/trading_runtime.py:3141-3142',
+    'trader/messaging/trader_service_api.py:316-328',
     silent_because='I5f asks that a stop cancelled for the caller be put back OR named, and the direct path names '
                    'it. No sequence of the model makes a direct close fail after its stop is gone and before '
                    'anything is sent; the one that comes nearest (the broker rejects the close inside the call) '
@@ -2230,12 +2310,20 @@ def test_every_finding_is_pinned_as_a_strict_xfail_that_expects_only_itself_or_s
     assert set(SILENT) == {'FN-N', 'FN-O', 'FN-P', 'FN-Q'}
     # A finding that a merged fix unit closed is pinned no more: its sequence is here as a green one, which
     # says by which defect and which commit. The ones the harness's register calls closed are closed here;
-    # and the two that are closed AND pinned are closed in one sequence and still show in another (FN-K: named
-    # on the direct path and for a protective order, not on the approve path; FN-W: nothing opens while a
-    # reconnect's setup is owed, and an open is still placed on a process that had synced).
+    # and the three that are closed AND pinned are closed in one sequence and still show in another (FN-K:
+    # named on the direct path and for a protective order, not on the approve path; FN-W: nothing opens while
+    # a reconnect's setup is owed, and an open is still placed on a process that had synced; FN-V: the setup is
+    # run again and a close asked after one has completed is placed, and a close asked while the first is owed
+    # is refused for good).
     assert set(register.DESIGN) - set(CLOSED) <= set(PINS) and set(register.CLOSED) <= set(CLOSED) - set(PINS)
     assert set(CLOSED) == {'FN-D', 'FN-J', 'FN-K', 'FN-L', 'FN-R', 'FN-V', 'FN-W'}
-    assert set(CLOSED) & set(PINS) == {'FN-K', 'FN-W'}
+    assert set(CLOSED) & set(PINS) == {'FN-K', 'FN-V', 'FN-W'}
+    # What a merged unit made WORSE for an exit is pinned, and says which unit: two sequences, both of BUG-69.
+    against = {test.__name__ for pins in PINS.values() for test, harm, _where in pins
+               if 'BUG-69, commit c84949f7' in harm}
+    assert against == {'test_fn_i_an_exit_asked_while_production_reconnects_to_run_its_setup_again_is_not_refused_'
+                       'for_good', 'test_fn_v_a_close_asked_while_the_first_setup_is_owed_is_not_refused_for_good_'
+                       'as_an_open'}
     for identity, sequences in CLOSED.items():
         for name, by in sequences:
             assert name.startswith(f'test_{identity.lower().replace("-", "_")}_') and callable(globals().get(name))
