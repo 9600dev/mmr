@@ -115,6 +115,30 @@ def test_what_was_raised_is_printed_as_text_whatever_the_console_would_read_into
     assert f'could not be read (OSError: {words})' in result.flat
 
 
+class _CannotBeSaid(Exception):
+    """An exception that cannot be turned into words: its ``__str__`` raises."""
+
+    def __str__(self) -> str:
+        raise RuntimeError('this exception has no words')
+
+
+def test_a_cancel_all_whose_exception_cannot_be_put_into_words_still_ends_nothing():
+    """The line of rule 1 is built from the exception's own words. When they cannot be had the
+    line is lost and nothing else is: the closes go out, the exit status is 1 and the closing
+    line names what was raised by its type. Without the guard around that line the command ends
+    where the line is built - before any close, which is the defect of the unit."""
+    rpc = _nothing_cancelled()
+    rpc.answers['cancel_all'] = _raises(_CannotBeSaid())
+    result = _liquidate(rpc)
+    assert Counter(rpc.orders) == CLOSES
+    assert rpc.more_than_reads == ['cancel_all', 'place_order_simple', 'place_order_simple']
+    assert 'cancel-all did not answer (' not in result.flat         # the line itself could not be made
+    assert ('The cancel-all step raised (_CannotBeSaid) and was not asked for again: whether it cancelled '
+            'the working orders is unknown; 2 order(s) left working (listed above).') in result.flat
+    assert _named(result) == [1088, 1093]
+    assert result.returncode == 1
+
+
 # --------------------------------------------------------------------------- rule 3
 
 def test_the_orders_left_working_are_named_one_line_each_after_the_closes():
@@ -158,6 +182,76 @@ def test_the_closes_this_command_has_just_placed_are_not_orders_left_working():
     assert len(rpc.resting_closes) == 2 and {order.order_id for order in rpc.working} >= set(rpc.resting_closes)
     assert _named(result) == [1088, 1093]                # both stops were displaced by their closes
     assert not set(_named(result)) & set(rpc.resting_closes)
+
+
+EXECUTOR_CLOSE = 9500           # the order id of the close a strategy's executor sends for F
+
+
+def _a_strategy_holds(quantity: float, report=None, **fake):
+    """The account of this file, but F is not protected by a stop of ours: ``orb_f`` attributes
+    ``quantity`` of F to itself and has a stop for it, so a full close of F is handed to its
+    executor (``close_strategy_holding``). The cancel-all raised and cancelled nothing. The
+    executor cancels its stop, sends a market SELL that is HELD - it is working, under
+    ``EXECUTOR_CLOSE``, when the orders are read - and answers with ``report``: by default its
+    own report, which names that order id."""
+    its_stop = Resting(1094, F.con_id, 'F', 'SELL', 'STP', quantity, order_ref='orb_f|mmr:5f0d', own_exit=False)
+    rpc = AccountRpc(BOOK, working=(GOOGL_BID, its_stop, T_STOP, ORB_STOP),
+                     cancel_all=_raises(TimeoutError(TIMED_OUT)), **fake)
+
+    def holdings(conid=None):
+        return [dict(strategy='orb_f', conid=F.con_id, quantity=quantity, protective_order_id=None)
+                ] if conid == F.con_id else []
+
+    def executor_closes(strategy, conid, reason=''):
+        rpc.working.remove(its_stop)
+        rpc.working.append(Resting(EXECUTOR_CLOSE, int(conid), 'F', 'SELL', 'MKT', quantity, status='PreSubmitted',
+                                   order_ref='orb_f|mmr:c105e', own_exit=False))
+        said = dict(strategy=strategy, conid=int(conid), quantity=quantity, status='SUBMITTED',
+                    order_ids=[EXECUTOR_CLOSE], intent_id='c105e', emergency_pending=False, detail='')
+        return SuccessFail.success(obj=said if report is None else report[0])
+
+    rpc.answers['list_strategy_holdings'] = holdings
+    rpc.answers['close_strategy_holding'] = executor_closes
+    return rpc
+
+
+@pytest.mark.parametrize('held_by_the_strategy, sent_directly', [(100.0, None), (60.0, 40.0)],
+                         ids=['the whole holding', 'part of it, the rest closed directly'])
+def test_the_close_a_strategys_executor_has_just_sent_is_not_an_order_left_working(held_by_the_strategy,
+                                                                                   sent_directly):
+    """Rule 3 on the executor's path, the twin of the direct close above. F is closed THROUGH
+    the strategy that holds it: the order is the executor's, its id comes back in the close's
+    reply (``strategy_closes[..]['order_ids']``), and held outside the session it is working
+    when the list is read. It is a close of this command, not an order the cancel-all left."""
+    rpc = _a_strategy_holds(held_by_the_strategy, closes_rest=True)
+    result = _liquidate(rpc)
+    f_directly = [] if sent_directly is None else [SentOrder(F.con_id, 'F', 'SELL', sent_directly, True, None)]
+    assert Counter(rpc.orders) == Counter([*f_directly, SentOrder(T.con_id, 'T', 'BUY', 34.0, True, None)])
+    assert rpc.names.count('close_strategy_holding') == 1
+    working = {order.order_id for order in rpc.working}
+    assert EXECUTOR_CLOSE in working and set(rpc.resting_closes) <= working      # all of them still work
+    assert len(rpc.resting_closes) == len(rpc.orders)
+    assert EXECUTOR_CLOSE not in _named(result)
+    assert _named(result) == [1088, 1093]                # the stops of F and of T ended with their closes
+    assert f'order {EXECUTOR_CLOSE}' not in result.flat
+    assert 'Close F: submitted' in result.flat and '2 order(s) left working (listed above)' in result.flat
+    assert result.returncode == 1
+
+
+@pytest.mark.parametrize('report', ['SUBMITTED', None, 7, ['9500'], {'order_ids': 7}],
+                         ids=['a word', 'nothing', 'a number', 'a list', 'ids that are no list'])
+def test_an_executors_report_that_cannot_be_read_for_order_ids_fails_no_close(report):
+    """Reading the reply for the order ids to leave out must cost nothing: the executor took the
+    close and said so (a success), whatever it sent as its report. F is reported as submitted -
+    not as UNKNOWN, and not among the positions not confirmed closed - and T is closed."""
+    rpc = _a_strategy_holds(100.0, report=[report])
+    result = _liquidate(rpc)
+    assert Counter(rpc.orders) == Counter([SentOrder(T.con_id, 'T', 'BUY', 34.0, True, None)])
+    assert rpc.more_than_reads == ['cancel_all', 'close_strategy_holding', 'place_order_simple']
+    assert 'Close F: submitted' in result.flat and 'Close T: submitted' in result.flat
+    assert 'Close F: UNKNOWN' not in result.flat and 'NOT confirmed closed' not in result.flat
+    assert 'close-all-positions: the close of each of the 2 position(s) was answered as submitted.' in result.flat
+    assert rpc.names.count('get_trades') == 1 and result.returncode == 1
 
 
 def test_the_reply_was_lost_and_everything_had_been_cancelled_nothing_is_named():
