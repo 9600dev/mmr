@@ -1592,3 +1592,119 @@ class TestPinnedRegressions:
         assert stops.asked == 1 and stops.working == [1090]
         assert rpc.more_than_reads == ['cancel_all', 'place_order_simple', 'place_order_simple']
         assert 'Failed to cancel: [1090]' in result.flat and result.returncode == 0
+
+
+# --------------------------------------------------------------------------- the cancel-all raised: go on, and say what is left
+#
+# Statement 6, added with the owner's decision 5b of 2026-12-13 ("carry on to the
+# closes, report the step that raised, name orders left working"): a cancel-all
+# that RAISES - however the client ends the call - does not end the liquidation
+# (the property in TestOneFailureNeverStrandsTheRest, whose marker went when
+# this was decided), and whether it cancelled anything is then unknown. So,
+# whatever it did cancel before it raised - nothing, some, everything:
+#
+# * every non-zero position gets its close attempt, each once, after the ONE
+#   cancel-all; besides its reads the command asks trader_service for nothing
+#   else - no second cancel-all, no cancel of a single order, no second close;
+# * what it reports names EXACTLY the orders still working when the closes are
+#   done: an order the close of its instrument displaced has ended and is not
+#   named, an order nothing displaced (a resting opening order, another owner's
+#   stop, the stop of a position whose close was refused or not answered) is,
+#   and the closes this command has itself just placed - working too, when the
+#   venue holds a market order - are not;
+# * the exit status is 1, whatever the closes answered.
+#
+# The orders are the fake's (``Resting``): ``get_trades`` answers with what is
+# working when it is asked. Of the report's wording one thing is used: an order
+# left working is named on a line of its own that begins "order <id>:".
+
+from agent_surface_harness import Resting   # noqa: E402
+import re                                   # noqa: E402
+
+_WORKING_STATUS = st.sampled_from(['Submitted', 'PreSubmitted', 'PendingSubmit', 'PendingCancel'])
+_ORDER_TYPE = st.sampled_from(['STP', 'TRAIL', 'LMT', 'STP LMT'])
+_OWNER = st.sampled_from(['', 'manual', 'orb_wds|mmr:5f0c2a', 'proposal_41'])
+
+
+@st.composite
+def _working_orders(draw, book):
+    """Up to six working orders, each with an id of its own: the caller's own exits
+    of open positions, which the close of the instrument displaces when it is
+    placed - and orders no close displaces, on a position's instrument or on
+    another one (a resting opening order, another owner's)."""
+    open_rows = [h for h in book if h.position != 0]
+    orders = []
+    for order_id in draw(st.lists(st.integers(min_value=1, max_value=8000), max_size=6, unique=True)):
+        if draw(st.booleans()):
+            held = draw(st.sampled_from(open_rows))
+            orders.append(Resting(order_id, held.con_id, held.symbol, 'SELL' if held.position > 0 else 'BUY',
+                                  draw(_ORDER_TYPE), abs(held.position), draw(_WORKING_STATUS), own_exit=True))
+        else:
+            con_id = draw(st.sampled_from([h.con_id for h in book] + [900_000_001]))
+            orders.append(Resting(order_id, con_id, 'XOM', draw(st.sampled_from(['BUY', 'SELL'])), draw(_ORDER_TYPE),
+                                  draw(_magnitude), draw(_WORKING_STATUS), order_ref=draw(_OWNER), own_exit=False))
+    return orders
+
+
+def _named_as_left_working(result) -> list:
+    return sorted(int(order_id) for order_id in re.findall(r'^\s*order (\d+): ', result.text, flags=re.M))
+
+
+class TestTheCancelAllRaised:
+    @_SETTINGS
+    @given(book=_books(min_open=1), data=st.data(), held_by_the_venue=st.booleans())
+    def test_every_position_is_still_closed_once_and_exactly_the_orders_left_working_are_named(
+            self, book, data, held_by_the_venue):
+        """Any book, any working orders, any subset of them cancelled before the
+        cancel-all raised (in any way the client ends a call), any subset of the
+        closes refused and any other subset not answered."""
+        open_ids = [h.con_id for h in book if h.position != 0]
+        working = data.draw(_working_orders(book))
+        cancelled = set(data.draw(st.lists(st.sampled_from([order.order_id for order in working]), unique=True))
+                        if working else [])
+        ending = data.draw(_ENDS_UNANSWERED).of('cancel_all')
+        silent = data.draw(st.dictionaries(st.sampled_from(open_ids), _NOT_ANSWERED))
+        refused = set(data.draw(st.lists(st.sampled_from(open_ids), unique=True))) - set(silent)
+        rpc = AccountRpc(book, working=working, closes_rest=held_by_the_venue, refuses=refused, raises=silent)
+
+        def raised_having_cancelled_those():
+            rpc.working[:] = [order for order in rpc.working if order.order_id not in cancelled]
+            raise ending
+
+        rpc.answers['cancel_all'] = raised_having_cancelled_those
+        result = _liquidate(rpc, '--yes')
+
+        assert Counter(rpc.orders) == _closes(book)                       # each non-zero row, once
+        assert _cancelled_before_any_close(rpc)
+        assert sorted(rpc.more_than_reads) == ['cancel_all'] + ['place_order_simple'] * len(open_ids)
+        still_working = sorted({order.order_id for order in rpc.working} - set(rpc.resting_closes))
+        assert _named_as_left_working(result) == still_working
+        assert result.returncode == 1
+
+    @pytest.mark.parametrize('ending', UNANSWERED, ids=lambda ending: ending.how)
+    def test_the_list_of_working_orders_is_not_answered_either_and_every_close_was_still_attempted(self, ending):
+        """Walked: the cancel-all and the one read after the closes both end the way
+        the client ends a call that gets no answer. Every position was still sent
+        its close, once; nothing else was asked for; no order is named; exit 1."""
+        stop = Resting(1090, 9599491, 'F', 'SELL', 'STP', 100.0)
+        rpc = AccountRpc(_READABLE, working=[stop], cancel_all=_never_answers(ending.of('cancel_all')),
+                         get_trades=_never_answers(ending.of('get_trades')))
+        result = _liquidate(rpc, '--yes')
+        assert Counter(rpc.orders) == _closes(_READABLE)
+        _nothing_twice_and_nothing_else(rpc, _READABLE, result)
+        assert rpc.names.count('get_trades') == 1 and _named_as_left_working(result) == []
+
+    def test_a_stop_displaced_by_its_close_is_not_named_and_an_opening_order_left_resting_is(self):
+        """The property above on a book a person can read. Nothing was cancelled. F's
+        stop (1090) is displaced when F's close is placed; the short's trailing
+        stop (1091) stays, because the short's close is refused; the bid for
+        another instrument (1088) is an opening order no close touches."""
+        working = [Resting(1088, 208813719, 'GOOGL', 'BUY', 'LMT', 10.0, own_exit=False),
+                   Resting(1090, 9599491, 'F', 'SELL', 'STP', 100.0),
+                   Resting(1091, 4036812, 'BHP', 'BUY', 'TRAIL', 340.0)]
+        rpc = AccountRpc(_READABLE, working=working, refuses={4036812},
+                         cancel_all=_never_answers(TimeoutError('RPC cancel_all timed out after 30s; outcome UNKNOWN')))
+        result = _liquidate(rpc, '--yes')
+        assert Counter(rpc.orders) == _closes(_READABLE)
+        assert rpc.more_than_reads == ['cancel_all'] + ['place_order_simple'] * 3
+        assert _named_as_left_working(result) == [1088, 1091] and result.returncode == 1
