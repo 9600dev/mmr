@@ -411,11 +411,13 @@ async def _staged(stack, path, contract, action, quantity, *, limit, label, inte
         market_order=limit is None, algo_name=label, client_intent_id=intent)
 
 
-def _listed_late(stack, reads_behind=2):
+def _listed_late(stack, reads_behind=3):
     """A new connection still receiving its positions: the first
     ``reads_behind`` position reads list the OTHER holding and not yet this
-    one. Two is the server's classification of one order (the split, the
-    exit-class predicate); the read after that is the concentration check's."""
+    one. Three is the look an order is given before it takes the account
+    order lock and the server's classification of it under the lock (the
+    split, the exit-class predicate); the read after that is the
+    concentration check's."""
     listed = stack.trader.get_positions
     reads = []
 
