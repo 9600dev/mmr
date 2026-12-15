@@ -206,10 +206,6 @@ from trader.common.reactivex import SuccessFail
 
 _SETTINGS = settings(max_examples=150, deadline=None)
 
-CANCEL_UNANSWERED = pytest.mark.xfail(strict=True, reason=(
-    'WP-29 finding (the BUG-76 family, no BUG id): a cancel-all that does not answer ends close-all-positions '
-    'before any close is sent - the handler carries on after a REFUSED cancel but not after one that raises'))
-
 NO_ANSWER_OBJECT = pytest.mark.xfail(strict=True, reason=(
     "NEW-WP-29-3: close-all-positions takes whatever the RPC client hands back for an answer - a cancel-all that "
     "comes back with no answer object (None when the handler returned nothing, a mapping, a word) raises "
@@ -369,7 +365,6 @@ class TestOneFailureNeverStrandsTheRest:
         assert result.returncode == 1
 
 
-    @CANCEL_UNANSWERED
     @_SETTINGS
     @given(book=_books(min_open=1))
     def test_a_cancel_all_that_never_answers_does_not_end_the_liquidation(self, book):
