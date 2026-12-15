@@ -166,6 +166,20 @@ class TestTheFileCountsAsApplied:
         assert current is not None and current is not strategy
         _holds_no_authority(runtime, strategy, generation)
 
+    def test_it_is_said_once_when_the_loader_runs_again_on_the_same_file(self, service, caplog):
+        """The loader runs again, on a file that has not changed, for ANOTHER
+        entry whose load is retried (a weekly bar: it fails inside the loader,
+        three attempts) - and meets the same refused entry every time."""
+        runtime, _, _ = _armed(service)
+        service.write([service.entry(class_name=...), service.entry(name='broken', bar_size='1 week')])
+        with caplog.at_level(logging.INFO):
+            for _ in range(5):
+                runtime._reconcile_sync()
+        assert sum('retrying failed strategy load' in r.getMessage() for r in caplog.records) == 2, (
+            'the loader ran three times on this file')
+        assert runtime._load_failures['broken']['attempts'] == 3 and runtime._refused_entries == {'review': LOADER}
+        assert len([line for line in _errors(caplog) if 'entry review is REFUSED' in line]) == 1
+
     def test_an_entry_that_was_waiting_for_a_load_retry_is_not_retried_once_it_is_refused(self, service, caplog):
         """It failed inside the loader (a bounded retry was pending) and was
         then edited into something the loader cannot be offered."""
@@ -219,6 +233,27 @@ class TestTheReloadAnswer:
         assert all(isinstance(line, str) for line in answer.warnings), 'plain text: it crosses the wire as it is'
         assert runtime.get_strategy('review').ctx.auto_execute is False, 'the disarm behind it landed'
         _holds_no_authority(runtime, strategy, generation)
+
+    def test_what_it_applied_is_subscribed_by_the_same_call(self, tmp_path):
+        """The reload's reconcile runs whatever the load answered. After a
+        clean load only, the strategy behind a refused entry would be loaded
+        and deaf until the next 30 s pass."""
+        stack = Stack(tmp_path)
+        try:
+            trader = stack.runtime.trader_client = _Trader()
+            stack.entries = {'beta': stack.entry('beta', class_name=''), 'alpha': stack.entry('alpha')}
+            stack.write()
+
+            answer = asyncio.run(StrategyServiceApi(stack.runtime).reload_strategies())
+
+            assert answer.is_success(), answer
+            assert refused_entries_in(answer.warnings) == {'beta': LOADER}
+            alpha = stack.runtime.get_strategy('alpha')
+            assert alpha is not None
+            assert sorted(trader.published) == sorted(LISTINGS), 'asked of the trader by this call'
+            assert all(alpha in stack.runtime.strategies[conid] for conid in LISTINGS)
+        finally:
+            stack.close()
 
     def test_a_sound_file_answers_with_no_warning(self, service):
         runtime, _, _ = _armed(service)
