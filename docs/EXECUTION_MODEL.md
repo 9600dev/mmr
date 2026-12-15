@@ -458,7 +458,21 @@ runs, and the file:line anchors, which are reason strings): 668 tests, 611 passe
 failed as pinned, none red, no fault; 221,206 judgments in 20,418 worlds with 55,242 frames;
 **both digests are the thirteenth's**, and `answered`, `over` and `stood` are its to the
 count. The commits after it are the pins of four rows of the kill matrix, this manual and
-its tests. (The first run on the merged
+its tests. **The fifteenth is the run of the revision that answers the review of this
+pass**, on `8fbfff97`, with nothing uncommitted: after row P6 of the kill matrix was
+declared again and FN-AE was held to the approve path, which is the one change of the
+revision in a file that a tier is judged with. 668 tests, 611 passed and 57 failed as
+pinned, none red, no fault; 221,176 judgments in 20,412 worlds with 55,230 frames;
+**both digests are the thirteenth's**, and `answered`, `over` and `stood` are its to the
+count. So holding FN-AE to the approve path moved nothing that a tier plays (it answers
+for one verdict in tier 2, on the approve path). The commits after `8fbfff97` are the pins
+of the two reviews in the reach ledger's file, a comment in the soak's file, this manual
+and its tests, and the merge of the reach ledger: no file that a tier runs or is judged
+with. (The counts of judgments, worlds and frames are not a function of the tree: the
+thirteenth's and the fourteenth's differ only in `tests/test_execution_model_bridge.py`,
+whose real-time test retries under load, and neither digest carries them. The review of
+this pass measured that; the difference between those two runs is not the six commits
+between them.) (The first run on the merged
 tree, before anything was adapted, was RED in 266 of 671 tests: the simulated gateway did
 not type a quote, and every opening was refused. Section 10, "What the third trunk
 changed".) **A tally that is the same to
@@ -1070,7 +1084,13 @@ the fill before it is behind goes out for more than is left, where it waited; an
 asked beside a resting exit the broker has not acknowledged is deferred, where it was
 placed** (the same
 section, "The extent of it": found by setting the two trees side by side over what no
-tier plays).
+tier plays). **Since D41 a protective stop that was kept is cancelled, too, where no quote
+is to be had** (the same place; found by the second review of that account, over an
+alphabet its sweeps did not have). **And on the final trunk two units bring back a stop
+the operator had asked to cancel, when the broker rejects the close that displaced it**
+(D57, commit `33a29257`, and D36, commit `1a8aa2d7`, against FN-E, on the direct and the
+approve door: the same section; found by the review of the first account of that trunk,
+with a sweep outside the catalogue, and pinned strictly against both units).
 
 `tests/test_execution_model_docs.py` holds this list to the tree: every finding id that
 appears in the harness is a row here, and every row is an id that appears there.
@@ -1717,7 +1737,9 @@ is replayed for good), and each pin holds both.
 **Still pinned as the second trunk left them, and nothing on this trunk repairs any:** the
 findings against D41 (the probe's world in both directions, and the seven sequences where
 no quote is to be had) and the one against BUG-182. Their strict xfails were run on this
-trunk and none passed.
+trunk and none passed. (Six more sequences of the finding against D41, in which a stop
+that was kept is cancelled, and two against a fourth broker were pinned after that, from
+the second review of that pass: "The extent of it", under "Made worse by a merged unit".)
 
 **Made worse on it, IN THE CATALOGUE: nothing that a rule names; and one walk in which two
 pinned findings answer for more. OUTSIDE IT: FN-E on two more doors** (the paragraph after
