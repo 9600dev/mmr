@@ -42,7 +42,7 @@ from trader.trading import reservation_release
 from trader.trading import quote_usability
 from trader.trading.ib_farms import FarmStatus
 from trader.trading.order_identity import order_identity, placed_by
-from trader.trading.reduction_capacity import WorkingOrder, exits_exceeding_position
+from trader.trading.reduction_capacity import WorkingOrder, exits_exceeding_position, restorable_quantity
 from trader.trading.order_reference import order_owner, split_order_reference
 from trader.trading.order_split import SplitPlan, split_order
 from trader.trading.order_structure import rejection_for_order
@@ -194,6 +194,62 @@ _POSITION_AS_READ: ContextVar[Optional[Tuple[int, Optional[float]]]] = ContextVa
 # counted (one failed check is one line and one count per placement). A split
 # contract that fails at the look is therefore not said there.
 _LOOK_BEFORE_THE_LOCK: ContextVar[bool] = ContextVar('mmr_order_look', default=False)
+
+
+# True while an expressive placement is served for an OPERATOR command (the
+# operator's `approve`): when the broker REJECTS its closing entry, the
+# working exits that entry cancelled are put back, each no larger than the
+# position held at that moment (owner decision 4 of 2026-12-13: "after an IB
+# rejection on an operator command the cancelled exits are put back no larger
+# than the live position ... executor and emergency closes only report").
+# Set by the RPC boundary around the call it makes for such an order
+# (``put_back_on_rejection``) and so inherited by the halves of a
+# position-crossing order; False everywhere else - the executor's approve,
+# the emergency close, every other path - so they report what they cancelled,
+# as before. Not an argument of any call: what the boundary hands to
+# ``Trader.place_expressive_order`` is what it was, and no intent fingerprint
+# changes.
+_PUT_BACK_ON_REJECTION: ContextVar[bool] = ContextVar('mmr_order_put_back_on_rejection', default=False)
+
+
+@contextmanager
+def put_back_on_rejection(owner_name: Any) -> Iterator[None]:
+    """For the placement made inside it: whether a broker REJECTION of its
+    closing entry puts the working exits it cancelled back (owner decision
+    4). The door is told by the order's OWNER name as the request gave it -
+    the operator class ('', global, proposal, manual) is the operator's
+    `approve`; a strategy's name is the executor's - and never by a word of
+    a reply. An owner name that cannot be read states nothing: the order is
+    then handled exactly as before and only reports."""
+    try:
+        operator_command = TradeExecutioner._owner_class(owner_name) == 'operator'
+    except Exception:
+        operator_command = False
+    stated = _PUT_BACK_ON_REJECTION.set(operator_command)
+    try:
+        yield
+    finally:
+        _PUT_BACK_ON_REJECTION.reset(stated)
+
+
+class _PutBack(tuple):
+    """What ``Trader._restore_displaced`` answers: ``(restored, lost)``, the
+    pair it always was to a caller that unpacks two lists, with two more
+    lists for the reader that words the reply (``_account_for_displaced``).
+
+    ``not_held``: the ids of exits that were NOT re-placed because the
+    position is gone - flat, or on the side the order would add to.
+    ``unread``: the ids of exits that were NOT re-placed because the position
+    could not be read, on the door that put nothing back before (the
+    operator's approve)."""
+    not_held: list
+    unread: list
+
+    def __new__(cls, restored: list, lost: list, not_held: list, unread: list):
+        put_back = super().__new__(cls, (restored, lost))
+        put_back.not_held = not_held
+        put_back.unread = unread
+        return put_back
 
 
 def _split_at_the_look(trader: Any, contract: Any, action: str, quantity: Any) -> SplitPlan:
@@ -4592,8 +4648,13 @@ class Trader():
         on the other two paths. Nothing was, or it is not known: ONE sentence
         naming the cancelled order ids is appended to the error.
 
-        REPORT ONLY. This places no order and cancels none; whether a
-        cancelled exit is put back on this path is the owner's decision (N1).
+        REPORT ONLY. This places no order and cancels none. (Whether a
+        cancelled exit is put back on this path was the owner's decision N1,
+        answered 2026-12-13 as decision 4: only after the broker REJECTED the
+        closing entry of an operator command, and that is done where the
+        rejection is seen - ``_place_expressive_order`` reads the record
+        there, and this report then finds nothing. The executor's approve and
+        the emergency close end here and only report.)
         The appended sentence makes no statement about the outcome (the reply
         it is appended to already does), so it adds none of the words a
         reader files a reply by: a refusal stays a refusal and an UNKNOWN
@@ -7440,9 +7501,40 @@ class Trader():
                         # status='); what follows it says what the status word
                         # alone hides: a fill that stands, and the cancel just
                         # sent for the legs of an entry that had filled.
-                        return SuccessFail.fail(
-                            error=f'Order rejected by IB (entry status={reason})'
-                                  f'{_ended_entry_fill_note(trades)}')
+                        rejection = (f'Order rejected by IB (entry status={reason})'
+                                     f'{_ended_entry_fill_note(trades)}')
+                        if is_exit and _PUT_BACK_ON_REJECTION.get():
+                            # Owner decision 4: "after an IB rejection on an
+                            # operator command the cancelled exits are put
+                            # back no larger than the live position". The
+                            # broker has refused this closing entry, so the
+                            # working exits it cancelled to make room for
+                            # itself are re-placed, each sized by the position
+                            # read at that moment (_restore_displaced). HERE,
+                            # inside the intent that cancelled them and the
+                            # same hold of the order lock: the re-placed
+                            # orders are reserved under that intent, and the
+                            # report that follows the placement finds the
+                            # record read and adds nothing.
+                            #
+                            # Only for an entry that was itself placed as an
+                            # exit: nothing is cancelled for an opening one,
+                            # and the record an opening HALF finds is its
+                            # closing half's, which is at the broker - an exit
+                            # put back beside it would displace it. Only on
+                            # the operator's door (see _PUT_BACK_ON_REJECTION):
+                            # the executor's approve and the emergency close
+                            # report, as before. And only on this verdict: an
+                            # answer that has not come is not a rejection.
+                            executioner = getattr(self, 'executioner', None)
+                            cancelled_for_it = (executioner.pop_displaced()
+                                                if hasattr(executioner, 'pop_displaced') else [])
+                            if isinstance(cancelled_for_it, list) and cancelled_for_it:
+                                put_back_note = await self._displaced_note(
+                                    cancelled_for_it, getattr(contract, 'symbol', '?'), restore=True)
+                                if put_back_note:
+                                    rejection = f"{rejection.rstrip('.')}.{put_back_note}"
+                        return SuccessFail.fail(error=rejection)
                     # The entry stands. A protective leg the broker has
                     # already ended unfilled is reported - UNKNOWN, never a
                     # bare success - and nothing is cancelled, sent or waited
@@ -7922,7 +8014,11 @@ class Trader():
         coordination cancelled to make room for it; '' when there were none.
 
         ``restore=True`` re-places them (the replacement provably is not
-        working: IB rejected it, or nothing was sent). ``restore=False`` only
+        working: IB rejected it, or nothing was sent), each no larger than
+        the position held at that moment; an exit with no position left to
+        close is not re-placed and is named with that reason, never as
+        UNPROTECTED (owner decision 4; ``_restore_displaced``).
+        ``restore=False`` only
         reports — the replacement's outcome is unknown, and a re-placed stop
         would cancel it if it IS working (coordination displaces the caller's
         own reductions). Either way the caller is told; until 2026-11-14 only
@@ -7974,13 +8070,30 @@ class Trader():
                     f'{symbol} if it is still held.')
             logging.error('%s%s', symbol, text)
             return text + not_ours
-        restored, lost = await self._restore_displaced(displaced)
+        put_back = await self._restore_displaced(displaced)
+        restored, lost = put_back
         text = ''
         if restored:
             text += f' Previous protective order(s) re-placed as {restored}.'
         if lost:
             text += (f' PREVIOUS PROTECTION {lost} WAS CANCELLED AND COULD NOT BE '
                      f'RESTORED — {symbol} IS UNPROTECTED.')
+        # An exit that was not put back because there is no position left for
+        # it to close (owner decision 4: "no larger than the live position").
+        # Said as what it is: a position that is gone is not UNPROTECTED.
+        not_held = list(getattr(put_back, 'not_held', None) or [])
+        if not_held:
+            text += f' Previous protective order(s) {not_held} not re-placed: {symbol} is no longer held.'
+        # An exit whose position could not be read on the door that put
+        # nothing back before: named in the sentence that door always used
+        # for an exit it did not put back.
+        unread = list(getattr(put_back, 'unread', None) or [])
+        if unread:
+            sentence = (f' Working exit order(s) {unread} were CANCELLED to make room for this placement and '
+                        f'were NOT re-placed: check `mmr orders` and re-protect '
+                        f'{symbol} if it is still held.')
+            logging.error('%s%s', symbol, sentence)
+            text += sentence
         return text + not_ours
 
     async def _displaced_note(self, displaced: list, symbol: str, *, restore: bool,
@@ -8005,7 +8118,21 @@ class Trader():
 
     async def _restore_displaced(self, displaced: list) -> tuple:
         """Re-place protective orders that coordination cancelled for a
-        replacement the broker then rejected. Returns (restored_ids, lost_ids).
+        replacement the broker then rejected. Returns (restored_ids, lost_ids)
+        - a ``_PutBack``, which also carries the ids of the exits that were
+        not re-placed because no position is left for them (``not_held``) or
+        because it could not be read (``unread``).
+
+        NO LARGER THAN THE POSITION (owner decision 4 of 2026-12-13): each
+        exit is sized by ``reduction_capacity.restorable_quantity`` from what
+        was left of it and the position read just before it is re-placed -
+        what was left when that much is held, the position when less is, and
+        not at all when nothing is held or the order would add to what is.
+        Until then the old size went back unread: the chokepoint looks at the
+        position only when something else is working beside the order, so a
+        SELL STP 100 was re-placed over the 40 shares that were left, or over
+        none. A position that cannot be read: `protect` re-places what was
+        left, as it did; the operator's approve re-places nothing, as it did.
 
         Each re-placement is itself a placement through the chokepoint, so its
         reduction coordination can cancel the caller's own working exits that
@@ -8027,6 +8154,8 @@ class Trader():
         """
         from trader.trading.order_acceptance import ACCEPTED, UNCONFIRMED, await_acceptance
         restored, lost = [], []
+        not_held: list = []        # not re-placed: no position is left for the exit to close
+        unread: list = []          # not re-placed: the position could not be read (the operator's approve)
         replaces: dict = {}        # the id an exit was re-placed under -> the id it had before
         from trader.trading.executioner import CancelNotConfirmed, describe_displaced, split_displaced
         displaced, elsewhere, outstanding = split_displaced(
@@ -8053,8 +8182,50 @@ class Trader():
                 # Keep the owner (attribution) but drop the old intent's broker
                 # reference; the current intent stamps its own on reservation.
                 clone.orderRef = split_order_reference(getattr(d_order, 'orderRef', ''))[0]
-                if remaining and remaining > 0:
-                    set_order_number(clone, 'totalQuantity', remaining)
+                # What was left of it: the remaining quantity on the record,
+                # or the order's own when none was recorded.
+                left = remaining if remaining and remaining > 0 else None
+                own = num(clone.totalQuantity)
+                # ... and never more than the position held NOW (owner
+                # decision 4). One read per exit, just before it is re-placed;
+                # the read is the only evidence - no fill arithmetic. An order
+                # with no believable quantity or side fails the rule's own
+                # precondition and lands in the arm below, as not restored.
+                symbol = getattr(d_contract, 'symbol', '?')
+                held = self._signed_position(int(getattr(d_contract, 'conId', 0) or 0))
+                quantity = restorable_quantity(left, own, held, str(clone.action).upper())
+                if quantity is None:
+                    # The position cannot be read, so "no larger than the
+                    # position" cannot be established. Each door does what it
+                    # did before the clamp existed.
+                    if _PUT_BACK_ON_REJECTION.get():
+                        # The operator's approve put nothing back.
+                        logging.error(
+                            'displaced protective order %s (%s %s %s) is NOT re-placed: the position of %s could '
+                            'not be read, so it cannot be sized', old_id, clone.orderType, clone.action, symbol,
+                            symbol)
+                        unread.append(old_id)
+                        continue
+                    # `protect` re-placed what was left.
+                    logging.warning(
+                        'displaced protective order %s (%s %s %s) is re-placed for what was left of it: the '
+                        'position of %s could not be read, so it could not be sized by it', old_id,
+                        clone.orderType, clone.action, symbol, symbol)
+                    quantity = left
+                elif quantity <= 0:
+                    logging.warning(
+                        'displaced protective order %s (%s %s %s) is NOT re-placed: the position of %s is now '
+                        '%g, and nothing of it is left for this order to close', old_id, clone.orderType,
+                        clone.action, symbol, symbol, held)
+                    not_held.append(old_id)
+                    continue
+                elif quantity < (left if left is not None else own):
+                    logging.warning(
+                        'displaced protective order %s (%s %s %s) is re-placed for %g, not for the %g that was '
+                        'left of it: %g of %s is held now', old_id, clone.orderType, clone.action, symbol,
+                        quantity, left if left is not None else own, quantity, symbol)
+                if quantity is not None and (left is not None or quantity != own):
+                    set_order_number(clone, 'totalQuantity', quantity)
                 obs = await self.executioner.subscribe_place_order_direct(
                     mint_approved_order(d_contract, clone, is_exit=True,
                                         exit_reason=ExitReason.VALIDATED_STANDALONE))
@@ -8097,7 +8268,7 @@ class Trader():
                         getattr(order, 'action', '?'))
         except Exception as ex:
             logging.error('could not read what restoring the displaced protective orders cancelled: %s', ex)
-        return restored, lost
+        return _PutBack(restored, lost, not_held, unread)
 
     @log_method
     async def place_order_simple(

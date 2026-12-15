@@ -2786,6 +2786,10 @@ _IMPORTED_INSIDE: Dict[type, FrozenSet[str]] = {
         'trader.trading.executioner.describe_displaced',            # wording for a result
         'trader.trading.executioner.TradeExecutioner',              # for one static constant, in _placement_deadline_s
         'trader.trading.trading_runtime.Action',                    # an enum
+        # a context manager that sets one flag for the call made inside it: whether a broker
+        # rejection of an operator's closing order puts the exits it cancelled back (fix unit
+        # D36, owner decision 4). It takes a bool and hands out nothing.
+        'trader.trading.trading_runtime.put_back_on_rejection',
     }),
     StrategyServiceApi: frozenset(),
     DataServiceApi: frozenset(),

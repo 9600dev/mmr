@@ -115,6 +115,12 @@ TARGETS = [
     # D47 (owner decision 20): which instruments hold working exits larger
     # than the position. Report only - it decides nothing about an order.
     ("trader.trading.reduction_capacity.exits_exceeding_position", 20),
+    # D36 (owner decision 4): the quantity a cancelled exit is put back for -
+    # never above the position, never above what was left of it, None only
+    # for a position that cannot be read. It takes numbers and one string
+    # that is compared with two literals; a body without the minimum is found
+    # at once (tried when the unit was built).
+    "trader.trading.reduction_capacity.restorable_quantity",
     # WP-04. Both take only booleans and numbers and are CONFIRMED over all
     # paths (not merely "no counterexample in the budget"); the text-level
     # comparison beside them is deliberately not contracted, because CrossHair

@@ -936,16 +936,27 @@ class TraderServiceApi(RPCHandler):
                     # Refused before the trader is asked: no intent claimed,
                     # no exit cancelled, no order reserved (BUG-182).
                     return SuccessFail.never_sent(error=f'Opening authorization refused: {reason}')
-        result = await self.trader.place_expressive_order(
-            contract=contract,
-            action=action,
-            quantity=quantity,
-            execution_spec=execution_spec,
-            algo_name=algo_name,
-            approver_key=approver_key,
-            client_intent_id=client_intent_id,
-            allow_open=allow_open,
-        )
+        # Owner decision 4 of 2026-12-13: "after an IB rejection on an operator
+        # command the cancelled exits are put back no larger than the live
+        # position ... executor and emergency closes only report". The door is
+        # told by the order's OWNER name - the operator class ('', global,
+        # proposal, manual) is the operator's `approve`; a strategy's name is
+        # the executor's - and never by a word of any reply. Stated AROUND
+        # the call, not in it: what is handed to the trader is what it was,
+        # so no intent fingerprint changes; nothing is added to the wire; and
+        # the emergency close below states nothing.
+        from trader.trading.trading_runtime import put_back_on_rejection
+        with put_back_on_rejection(algo_name):
+            result = await self.trader.place_expressive_order(
+                contract=contract,
+                action=action,
+                quantity=quantity,
+                execution_spec=execution_spec,
+                algo_name=algo_name,
+                approver_key=approver_key,
+                client_intent_id=client_intent_id,
+                allow_open=allow_open,
+            )
         return result
 
     @rpcmethod

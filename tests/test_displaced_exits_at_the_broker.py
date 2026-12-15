@@ -98,6 +98,32 @@ So the totals are 133 orders (one fewer: F02's re-placement) and 53 cancels
 cancelled that it left working, and no reply changes its success. G08 and G09
 (a refused close, then the same close again) end as they did: the stop is
 cancelled once - by the second close now, not by the refused one.
+
+RE-RECORDED FOR FIX UNIT D36 (owner decision 4, 2026-12-13: "after an IB
+rejection on an operator command the cancelled exits are put back no larger
+than the live position ... executor and emergency closes only report"). Two
+scenarios differ from the tree before the unit, in one direction only - an
+order is SENT that was not: the operator's approve close that the broker
+rejected puts the stop it had cancelled back, as a new order on its old terms,
+for the 100 shares that are held.
+
+  * E06: before, the position was left without its stop and the reply named
+    it. Now the stop is working again.
+  * G03: the same close, followed by a refused request for another
+    instrument. That request still sends nothing; the stop that is working at
+    the end was put back by the rejected close itself, inside its own
+    placement - not replayed by the later request, which is what the tree
+    before the repairs did (``replayed_before``) and the reason the scenario
+    exists.
+
+So the totals are 135 orders (two more) and 53 cancels (unchanged). No cancel
+is made that the tree before did not make, no reply changes its success, and
+the 66 other scenarios - every exit through the direct door, every executor
+and emergency close, every `protect` (each restores into a position at least
+as large as what was left) - are identical in everything the broker saw.
+What a put-back is sized by when the position has shrunk, and the doors that
+only report, are tests/test_exits_put_back_no_larger_than_the_position.py and
+tests/test_exits_put_back_differential.py.
 """
 import asyncio
 import datetime as dt
@@ -553,7 +579,9 @@ async def _(run):
 
 
 @scenario('E06 approve close rejected by the broker', held=100, cancels=[1, 2], replies=[True, False],
-          sent=[stp('AUDIT', 'SELL', 100, 8.25), mkt('AUDIT', 'SELL', 100, owner='proposal')])
+          sent=[stp('AUDIT', 'SELL', 100, 8.25), mkt('AUDIT', 'SELL', 100, owner='proposal'),
+                stp('AUDIT', 'SELL', 100, 8.25)],                 # the stop, put back (owner decision 4)
+          working=[('AUDIT', 'SELL', 100.0, 'STP')])
 async def _(run):
     await run.protect(audit(), 'SELL', 100)
     run.broker.on_exchange(lambda sent: sent.order_type == 'MKT', run.broker.reject())
@@ -697,7 +725,9 @@ async def _(run):
 
 @scenario('G03 after an approve close the broker rejected: a refused protect elsewhere sends nothing',
           held=100, other_held=50, cancels=[1, 2], replies=[True, False, False],
-          sent=[stp('AUDIT', 'SELL', 100, 8.25), mkt('AUDIT', 'SELL', 100, owner='proposal')],
+          sent=[stp('AUDIT', 'SELL', 100, 8.25), mkt('AUDIT', 'SELL', 100, owner='proposal'),
+                stp('AUDIT', 'SELL', 100, 8.25)],                 # put back by the rejected close itself
+          working=[('AUDIT', 'SELL', 100.0, 'STP')],
           replayed_before=stp('AUDIT', 'SELL', 100, 8.25))
 async def _(run):
     await run.protect(audit(), 'SELL', 100)
@@ -862,7 +892,8 @@ def test_the_set_is_the_one_that_was_compared():
     assert len(SCENARIOS) == 68
     # 134 and 58 until fix unit D35: F02's re-placement is no longer sent, and five cancels
     # (E01, E02, E03, E08, F02) are no longer made (the module docstring's last section)
-    assert sum(len(sent) for _f, _k, sent, *_rest in SCENARIOS.values()) == 133
+    # 133 until fix unit D36: E06 and G03 put the stop back after the broker's rejection
+    assert sum(len(sent) for _f, _k, sent, *_rest in SCENARIOS.values()) == 135
     assert sum(len(cancels) for _f, _k, _s, cancels, *_rest in SCENARIOS.values()) == 53
     differing = sorted(name for name, row in SCENARIOS.items() if row[6] is not None)
     assert [name[:3] for name in differing] == ['G01', 'G02', 'G03', 'G04', 'G13']

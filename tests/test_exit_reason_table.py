@@ -153,7 +153,10 @@ CHOKEPOINT_CALLERS = {
     ('trader/trading/trading_runtime.py', 'Trader._place_expressive_order._place_and_wait'):
         (READS, 'in Trader._report_displaced, which the outermost Trader.place_expressive_order calls before '
                 'it releases the order lock (the halves of a flip leave the record to that call): approve, '
-                'the executor and the emergency close name what they cancelled; they put nothing back (N1)'),
+                'the executor and the emergency close name what they cancelled. One case reads it earlier, '
+                'in Trader._place_expressive_order itself: the closing entry of an OPERATOR command that the '
+                'broker rejected puts its exits back there, no larger than the position (owner decision 4 '
+                'of 2026-12-13, the former N1); the executor and the emergency close put nothing back'),
     ('trader/trading/trading_runtime.py', 'Trader._resize_position'):
         (READS, 'in the same function, after the placement returns and on either outcome, under the hold of '
                 'the order lock that produced the record: a trim that went out names what it cancelled in '
@@ -170,6 +173,9 @@ RECORD_READERS = {
     # its fallback (above): in the placement the handler runs as a task and answers for at its deadline (D42)
     ('trader/messaging/trader_service_api.py', 'TraderServiceApi.place_order_simple.placed'): 1,
     ('trader/trading/trading_runtime.py', 'Trader._report_displaced'): 1,           # the expressive path
+    # ... and where the broker's rejection of an operator's closing entry is seen: the exits it
+    # cancelled are put back there, inside its intent (fix unit D36, owner decision 4)
+    ('trader/trading/trading_runtime.py', 'Trader._place_expressive_order'): 1,
     ('trader/trading/trading_runtime.py', 'Trader._resize_position'): 1,            # the trim, on either outcome
     ('trader/trading/trading_runtime.py', 'Trader._restore_displaced'): 1,          # what the restore itself cancelled
     # Nobody's reader: at the start of every outermost hold of the order lock, a record the
