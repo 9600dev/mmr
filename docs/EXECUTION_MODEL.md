@@ -411,7 +411,9 @@ were taken again over.) The tenth ran on the commit that re-anchored the registe
 seed J9, made where the coordinator reads now, and this paragraph with the range of the
 cost as the runner's head and the hook's comment quote it. **A tally that is the same to
 both digests is not a model that saw nothing**: what this trunk made worse is in a world
-no tier has, and was found by the reach ledger (section 10).
+no tier has (found by the reach ledger, and in its other direction by a review of that
+pin) and in sequences that only tier 3 explores (found by a review of their records):
+section 10.
 
 **The harness's own tests on the trunk** (they are the default suite's, and no tier runs
 them: the sixteen files of the specification, the loop, the gateway, the world, the judge,
@@ -989,7 +991,12 @@ against it** (BUG-69, commit `c84949f7`: "Made worse by a merged unit", below). 
 is brought onto fixed code can show that a fix took something away, and this is where it
 did. **A second unit, on the trunk of `fast-batch-17`, lets one opening through that
 was refused before it, and that is pinned as a finding against it too** (D41, commit
-`34e9dbdb`, against FN-A: the same section).
+`34e9dbdb`, against FN-A: the same section). **In the same world it cuts an exit that
+went out whole, and a third unit makes the service say "nothing was sent" of an exit that
+was sent and has filled, when it is asked again** (BUG-182, commit `4c78c290`). The
+specification has no verdict on either of those two: each is pinned to what is sent and
+what the caller is told, with a strict xfail, in the same section. Both were found by the
+review of the first account of that trunk, not by a run.
 
 `tests/test_execution_model_docs.py` holds this list to the tree: every finding id that
 appears in the harness is a row here, and every row is an id that appears there.
@@ -1180,13 +1187,43 @@ sequence was a probe of two of its lines, stopped taking their branch, and was l
 | Sequence | Before the unit | Since | Pinned as |
 |---|---|---|---|
 | 100 held, where an approved proposal is asked for AND no quote is to be had, against a broker whose position report is late. An exit of all 100 at the market; it fills; a direct SELL of 150 at the market. | The third request waited under the order lock for its quote (fifteen seconds on a silent market); the position report landed in the wait; the order was all opening when the order path read the position, and it was refused: REJECTED, "nothing was sent", no frame. Nothing stood | Nothing is read before the lock for an order that may not open, nothing waits, and the order is split on the position REPORT, which still says 100 (the process has been told the execution). **SELL 100 MKT is placed with nothing held**, as the "reducing" half; the caller is told PARTIAL. `I1a/unauthorised` (100 beyond), `I2/now`, and `I2/now` a second later | `test_a_sequence_that_was_a_probe_places_an_unapproved_market_order_since_a_reduction_waits_for_no_quote` (green, to the number) and the strict xfail `test_finding_a_direct_order_with_nothing_left_to_reduce_sends_nothing_where_a_proposal_is_asked_for`, both in `tests/test_execution_reach.py` |
+| The same world and broker, the other direction. 100 held; a BUY of 100 through an approved proposal; it fills (200 held, the process has been told the execution, the report still says 100); a direct SELL of 150 at the market, all of it a reduction. | The request waited fifteen seconds for its quote; the report landed in the wait; **SELL 150 MKT was placed whole**, SUBMITTED | Nothing waits, and the order is split on the report: **SELL 100 MKT is placed and the other 50 shares of a genuine reduction are refused** as an opening that needs an approved proposal; the caller is told PARTIAL. The specification says nothing on either tree (a report that is behind is a cause it knows, and the refusal is not final) | `test_in_the_same_world_an_exit_of_150_with_200_held_goes_out_for_100_since_a_reduction_waits_for_no_quote` (green, to the frame) and the strict xfail `test_finding_a_direct_exit_of_150_with_200_held_goes_out_whole_where_a_proposal_is_asked_for`, both in `tests/test_execution_reach.py` |
 
-The harm is FN-A's, and FN-A's predicate answers for all three verdicts: the unit did not
-make the defect, it took away a wait in which, in this one world, the report used to
-arrive. The decision that backs the unit is about what a reduction waits for, and says
-nothing of an order that has nothing left to reduce. No tier's record carries it (no world
-of the catalogue has both conditions, and a record would show FN-A answering): the pin is
-the only place it is said.
+**So the unit cuts an exit in that world as well as placing an opening.** The harm is
+FN-A's both times (its first row and its mirror: "refuses a genuine close as an open"),
+and of the first sequence FN-A's predicate answers for all three verdicts: the unit did
+not make the defect, it took away a wait in which, in this one world, the report used to
+arrive. Where a quote is to be had, both trees cut the exit to 100 alike. The decision
+that backs the unit is about what a reduction waits for, and says nothing of an order that
+has nothing left to reduce, nor of one that is a reduction by more than the report shows.
+No tier's record carries either (no world of the catalogue has both conditions; a record
+would show FN-A answering for the first and nothing at all of the second): the pins are
+the only place they are said. The second was not in the first account of this trunk: the
+review of the first found it, by turning the sequence round.
+
+**BUG-182 (fix unit C14), commit `4c78c290`** ("a refusal made before the trader is asked
+states that nothing was sent"; no decision of the owner's: the unit is a fix), **against
+the caller of an exit that asks again.** Found by the review of the records that were taken
+again on the trunk of `fast-batch-17`, in the 31 scenarios that only tier 3 explores, which
+had been accepted on their counts ("What the second trunk changed", below).
+
+| Sequence | Before the unit | Since | Pinned as |
+|---|---|---|---|
+| 100 held (or 100 short), where an approved proposal is asked for. An exit of the whole position through the approve path (or a flip of 150 whose reducing half is the whole position), placed, journaled SUBMITTED (PARTIAL); it fills; **the same intent is asked again**. Seven sequences of the four scenarios of tier 3 alone whose world asks for a proposal, and the direct path alike in a sequence no scenario has. | The service's handler reads the position as it is now (nothing held), takes the order for an opening and refuses it before the Trader, which knows the intent, is asked. Nothing is sent. The answer is a failure that leaves "not submitted" unset | The same refusal, with nothing sent, **says "not submitted"** (`SuccessFail.never_sent`), beside the intent's durable row, which says SUBMITTED or PARTIAL: an order of this intent reached the broker and has filled. No order differs. The specification says nothing: I5a holds "not submitted" to the frames of the call | `test_an_exit_that_has_filled_and_is_asked_again_where_a_proposal_is_asked_for_is_told_nothing_was_sent` (green, to the field, eight sequences) and the strict xfail `test_finding_an_exit_that_was_sent_is_not_told_that_nothing_was_sent_when_it_is_asked_again`, both in `tests/test_execution_reach.py` |
+
+Of the CALL the statement is true, and of the 30 other answers that changed in those
+scenarios (a NEW request, which has no row) it is simply true. Of an INTENT that is asked
+again it is false, and "nothing was sent for this intent" is how the specification's own
+record of an answer names the field (`Report.not_submitted`). (Where the Trader is asked
+the same thing, in a world that asks for no proposal or while part of the position is
+still held, it answers UNKNOWN, "intent already claimed; reconcile reserved broker
+orders", with the row, and does not say "not submitted".) The unit's message says that
+`sdk.approve` and the strategy executor already filed these refusals as never sent, by
+their words, so no filing changed; what is new is the service's structured statement,
+which a caller is told to rely on instead of the words. **Whether I5a is to read the
+intent is the owner's**: a clause added to a rule is one of the two additions that are
+asked for the argument (section 8, "A rule"), and none was made. Low in harm, and it is
+what the caller of an exit is told.
 
 One more thing a merged unit took away is covered by the owner's own words and is not a
 finding: the retry of `mmr to-market` that the SDK itself suggests is refused once the
@@ -1204,7 +1241,8 @@ of them is fixed or signed off: a change that says "fixes FN-W" does not say whi
 One gap of the *specification* is on record with them (`tests/test_execution_model_bridge.py`,
 a strict xfail): the exit shape of the 2026-12-08 incident, a resting exit converted
 without a wait whose limit ends after the call has returned with nothing in its place, is
-named by no rule.
+named by no rule. A second is said with BUG-182, above: I5a holds "not submitted" to the
+frames of a call, and has nothing to say of an intent that is asked again (section 11).
 
 ### What the second trunk changed
 
@@ -1214,28 +1252,39 @@ onto (`ae500ef3`). Several of those units change what an exit or a protective or
 by the owner's word. What that came to is said here, so that nobody has to take a green
 run's word for it.
 
-**No rule of the specification changed, and one pin was added.** No verdict of the model
-changed because of a decision of the owner's, so nothing was there to revise: the states
-those units act in are outside the catalogue (the last paragraph here). The pin is a
-finding against one of the units, which the reach ledger made ("Made worse on it", below).
+**No rule of the specification changed, and findings against two of the units are
+pinned.** No verdict of the model changed because of a decision of the owner's, so nothing
+was there to revise: the states those units act in are outside the catalogue (the last
+paragraph here). The pins are of what two units made worse: D41, which the reach ledger
+showed in one direction and the review of that pin in the other, and BUG-182, which the
+review of the records showed ("Made worse on it", below).
 
-**What every record was taken again over was measured, step by step.** Every judged step
-of every sequence of tier 2 (15,941), of every cell of the three records of the single-step
+**What every record was taken again over was measured, step by step; for the scenarios
+that only tier 3 explores, only after a review said that it had not been.** Every judged step of
+every sequence of tier 2 (15,941), of every cell of the three records of the single-step
 product (the 15,768 of the full product among them) and of every walk of the soak's fixed
 seed was written down on this trunk and on the model's tree before the merge (`506ffb57`),
 with the instants and the order numbers left out, and the two were set side by side: what
 was held, told and reported, the action, every frame, every cancel, the answer, the book,
-every verdict and who answered. They differ in words, and in one order:
+every verdict and who answered. **The exploration's other 11,957 sequences, the 31
+scenarios that only tier 3 explores, were not in that comparison.** Their records were
+taken again and accepted on their counts, which had not moved, and the account that was
+first given here said "every record". The review of that account compared them, and found
+in them a kind of answer that is in none of the others. They have been compared since with
+the same tool (2026-12-16; on each tree every record the tool wrote down as it went is the
+record on file), and are the second row. The records differ in words, and in one order:
 
 | Where | What differs | By |
 |---|---|---|
 | the exploration, tier 2 | 335 refusals made before the trader is asked now say "nothing was sent"; 98 cancel-alls write a cancel for, and name, the orders that are working, where they wrote one for every order number the book had ever held; in 5 sequences against the broker that acknowledges late, an earlier order is not yet acknowledged when the step is judged | BUG-182; D39 (decision 12); D41 |
+| the exploration, tier 3 only | 37 answers, all in the four scenarios whose world asks for an approved proposal, say "nothing was sent" where they left it unsaid, and nothing else differs in any of the 11,957 sequences: no frame, cancel, line of the book, status or verdict (27 of the 31 scenarios are the same in every line). 30 of the 37 are refusals of a NEW request, with no row in the journal, as in tier 2. **7 are of a request ASKED AGAIN after its exit has filled, beside a row that says SUBMITTED or PARTIAL**: in no sequence of tier 2, cell of the product or walk of the soak does an answer say "nothing was sent" beside such a row, on either tree | BUG-182 |
 | the full product | 522 such refusals and 126 such cancel-alls (tier 1 and the worlds with several things wrong: 155 and 94) | BUG-182; D39 |
 | the soak, 80 walks | 69 walks the same in every line; 8 differ in such words; walk 45 loses FN-AD's one verdict (a cancel-all with nothing to cancel is answered while the link is down); walk 59 goes another way from its 28th symbol; **walk 30 loses an order** (below) | BUG-182; D39; D41 |
 
 No order frame, no success or durable status of an answer and no verdict differs in any
-sequence of the exploration or in any cell of the product. (One sequence that is in
-neither does differ, in an order and in three verdicts: "Made worse on it", below.) What
+sequence of the exploration or in any cell of the product. (That is so of all 27,898
+sequences of the three tiers. Two sequences that are in none of them do differ in an
+order, and one of the two in three verdicts: "Made worse on it", below.) What
 the digests carry beyond
 that is numbering and timing: a reduction waits for no quote since D41 (BUG-66, commit
 `34e9dbdb`), so a direct exit is asked a tenth of a virtual second earlier, under a lower
@@ -1259,6 +1308,21 @@ in a world the catalogue has the parts of and has not put together, so none of t
 comparisons above could have seen it: the reach ledger carried it as a probe, and
 `record` said that it no longer takes its branch. It is pinned in
 `tests/test_execution_reach.py` with a strict xfail that names the unit.
+
+**Made worse on it, and found by review: an exit that is cut, and an answer that says too
+much (D41 again; BUG-182).** Neither was in the first account of this trunk. In the world
+of the sequence above, turned round, D41 cuts an exit of 150 to 100 where 150 went out
+(the second row of D41's table): the specification has no verdict on it, the world is in
+no tier, and nobody had played it. And where an approved proposal is asked for, an exit
+that has filled and is asked again under its own intent is told "nothing was sent" beside
+a journal row that says it was (BUG-182's row; the second row of the table above): that
+one WAS in a record, tier 3's, and was taken into it unseen, because those
+records were not among the ones compared. Both are pinned in
+`tests/test_execution_reach.py`, each to what is sent and what the caller is told, each
+with a strict xfail that names its unit. **The three things that are pinned against this
+trunk's units were found in three ways, and none of them is a green run: a probe that
+stopped taking its branch, a reviewer who turned that probe's sequence round, and a
+comparison of records that the first account had said was made.**
 
 **The reach ledger was taken again** (`record`: the whole of tier 2 measured on the merged
 tree). 496 of 912 branches are reached, where 431 of 750 were: the ten functions have 81
@@ -1344,9 +1408,16 @@ Stated so that nothing above is read as covering them.
   reviewed by the owner; the 251 of the two trunks say so too.
 * **Triage of the findings.** Each is to be fixed, with its own regression test, or signed
   off as a decision. Either way its xfail and its entry go in that change.
-* **Structured answers in production** (`SuccessFail.displaced`, `never_sent` for refusals at
-  the RPC layer). Until then one function of the harness reads order ids out of the wording
-  of an answer: `observe.disclosed_ids`, and nothing else does.
+* **Structured answers in production** (`SuccessFail.displaced`). Until then one function
+  of the harness reads order ids out of the wording of an answer: `observe.disclosed_ids`,
+  and nothing else does. (`never_sent` for the refusals a request handler makes itself was
+  on this list, and is built since BUG-182, commit `4c78c290`. What it says of an intent
+  that is asked again is a finding against that unit: section 10.)
+* **What "not submitted" is said of.** The specification's I5a holds it to the frames of
+  the CALL. A call that sends nothing may say it of an intent whose order was sent before,
+  and no rule objects (section 10, BUG-182). A clause that reads the intent's durable row
+  is the owner's to ask for, and is added as section 8 says a clause is: with the
+  argument, its teeth, a green sequence and a seed.
 * **The AutoExecutor**: its specification (selling what it does not own, a short, an
   unprotected holding, a repeated open, a holding retired while the broker still holds it),
   its symbols, and the demonstration of kill-matrix row D2.

@@ -281,7 +281,14 @@ def test_what_a_merged_unit_made_worse_is_said_with_the_unit_and_is_pinned_where
     is there, it is a strict xfail, and its reason names the unit and the commit. And the
     document says what a record that was taken again carried for it, walk by walk, and that
     two older predicates answer for these verdicts (the review of 2026-12-15: one such verdict
-    had been taken into the soak's record under a sentence that was true of the totals)."""
+    had been taken into the soak's record under a sentence that was true of the totals).
+
+    And, since the review of 2026-12-16 (the account of the second trunk named an opening
+    that D41 lets through and not the exit it cuts in the same world; and an answer that
+    says "nothing was sent" of an exit that was sent had been taken into the nightly run's
+    record unseen): the table has a row for each, each row names a green test and a strict
+    xfail of the reach ledger's file, and the sequences the document counts are that
+    file's own table and the catalogue's scenarios."""
     worse = section(10).split('### Made worse by a merged unit')[1].split('### ')[0]
     says(10, '**One merged unit made two sequences WORSE for an exit, and both are pinned as findings against it**',
          '**BUG-69, commit `c84949f7`**', 'opens refused, exits served until setup completes',
@@ -294,13 +301,52 @@ def test_what_a_merged_unit_made_worse_is_said_with_the_unit_and_is_pinned_where
          'the same orders sent and 2 are this instant of walk 29; walks 58 and 68 draw other symbols, and in '
          'neither is a reduction left unplaced')
     table = [row for row in rows(worse) if len(row) == 4 and row[0] != 'Sequence']
-    # Two exits a unit refuses that were placed (BUG-69), and one opening a unit places that was refused (D41).
-    assert len(table) == 3 and all('placed' in before and 'I3/final' in since for _seq, before, since, _pin in table[:2])
-    (_sequence, before, since, pinned), table = table[2], table[:2]
+    # Two exits a unit refuses that were placed (BUG-69); one opening a unit places that was refused, and one exit
+    # the same unit cuts in the same world (D41); and what a third unit makes the service say of an exit that is
+    # asked again (BUG-182).
+    assert len(table) == 5 and all('placed' in before and 'I3/final' in since for _seq, before, since, _pin in table[:2])
+    opening, cut, told = table[2:]
+    table = table[:2]
+    (_sequence, before, since, pinned) = opening
     assert 'it was refused: REJECTED, "nothing was sent", no frame' in before and 'I1a/unauthorised' in since
     assert len(re.findall(r'`(test_\w+)`', pinned)) == 2 and '`tests/test_execution_reach.py`' in pinned
     says(10, '**A second unit, on the trunk of `fast-batch-17`, lets one opening through that\nwas refused before '
-             'it, and that is pinned as a finding against it too**')
+             'it, and that is pinned as a finding against it too**',
+         '**In the same world it cuts an exit that\nwent out whole, and a third unit makes the service say "nothing '
+         'was sent" of an exit that\nwas sent and has filled, when it is asked again**',
+         '**So the unit cuts an exit in that world as well as placing an opening.**',
+         '**BUG-182 (fix unit C14), commit `4c78c290`**', '**Whether I5a is to read the\nintent is the owner\'s**')
+    # The two that the review of the first account found: each row names a green test and a strict xfail of the
+    # reach ledger's file, the xfail's reason names the unit and its commit, and the sequences are the file's.
+    reach = (REPOSITORY / 'tests' / 'test_execution_reach.py').read_text()
+    reach_tree = ast.parse(reach)
+    for (sequence, before, since, pinned), was, now, reason, unit in (
+            (cut, '**SELL 150 MKT was placed whole**, SUBMITTED',
+             '**SELL 100 MKT is placed and the other 50 shares of a genuine reduction are refused**',
+             'D41_WORSE_FOR_AN_EXIT', 'D41 (BUG-66, commit 34e9dbdb: a reduction waits for no quote) against FN-A'),
+            (told, 'leaves "not submitted" unset', '**says "not submitted"**',
+             'BUG_182_WORSE', 'BUG-182 (fix unit C14, commit 4c78c290:')):
+        assert was in before and now in since and 'The specification says nothing' in since, sequence
+        green, strict = re.findall(r'`(test_\w+)`', pinned)
+        assert '`tests/test_execution_reach.py`' in pinned and strict.startswith('test_finding_')
+        tests = {node.name: node for node in reach_tree.body if isinstance(node, ast.FunctionDef)}
+        assert [ast.unparse(mark) for mark in tests[strict].decorator_list] == [
+            f'pytest.mark.xfail(strict=True, raises=AssertionError, reason={reason})']
+        assert not any('xfail' in ast.unparse(mark) for mark in tests[green].decorator_list)
+        (text,) = [ast.literal_eval(node.value) for node in reach_tree.body if isinstance(node, ast.Assign)
+                   and [ast.unparse(target) for target in node.targets] == [reason]]
+        assert text.startswith(unit), reason
+    assert "D41_EXIT_SEQUENCE = 'sdk.approve.buy-100-lmt > fill > simple.sell-150-mkt'" in reach
+    assert "D41_EXIT_PROBE = {**D41_PROBE, 'then': D41_EXIT_SEQUENCE.split(' > ')}" in reach
+    # "Seven sequences of the four scenarios of the nightly run whose world asks for a proposal, and the direct
+    # path alike": the rows of the file's table, and the scenarios of the catalogue.
+    (asked_again,) = [ast.literal_eval(node.value) for node in reach_tree.body if isinstance(node, ast.Assign)
+                      and [ast.unparse(target) for target in node.targets] == ['ASKED_AGAIN_AFTER_IT_FILLED']]
+    in_a_scenario = [where for where, _sequence, _status in asked_again if isinstance(where, str)]
+    assert len(asked_again) == 8 and len(in_a_scenario) == 7 and sorted(set(in_a_scenario)) == sorted(
+        scenario.name for scenario in catalogue.NIGHTLY if dict(scenario.environment.states).get('approval_required'))
+    assert len(set(in_a_scenario)) == 4 and 'green, to the field, eight sequences' in told[3]
+    assert Counter(status for _where, _sequence, status in asked_again) == {'SUBMITTED': 4, 'PARTIAL': 4}
     pins = (REPOSITORY / 'tests' / 'invariants' / 'test_execution_path.py').read_text()
     module = ast.parse(pins)
     for (_sequence, _before, _since, pinned), identity in zip(table, ('FN-V', 'FN-I')):
@@ -328,12 +374,22 @@ def test_what_the_second_trunk_changed_is_said_and_what_it_names_is_in_the_tree(
     model cannot say of the units that were merged. What it names is held to the tree: the
     tests are there, the soak's file says the walk, the register that lost a clause says what
     closed it, the two findings that were closed are no longer shown as pinned, and the two
-    pins against BUG-69 are still strict."""
+    pins against BUG-69 are still strict. (Since the review of 2026-12-16 the table of what
+    was compared has a row for the 31 scenarios of the nightly run, which the first account
+    had not compared and had said it had; what the row counts is held to the record, the
+    catalogue and the reach file's table.)"""
     second = section(10).split('### What the second trunk changed')[1]
     assert '### ' not in second
     says(10, 'as of the tag `fast-batch-17`: 300 commits and about 110 fix units after',
-         '**No rule of the specification changed, and one pin was added.**',
+         '**No rule of the specification changed, and findings against two of the units are pinned.**',
+         '**What every record was taken again over was measured, step by step; for the scenarios that only tier '
+         '3 explores, only after a review said that it had not been.**',
+         '**The exploration\'s other 11,957 sequences, the 31 scenarios that only tier 3 explores, were not in '
+         'that comparison.**',
          '**Made worse on it: a market order with no approval, where one was refused (D41 against FN-A).**',
+         '**Made worse on it, and found by review: an exit that is cut, and an answer that says too much (D41 '
+         'again; BUG-182).**',
+         'That is so of all 27,898 sequences of the three tiers.',
          '**The reach ledger was taken again**',
          'No order frame, no success or durable status of an answer and no verdict differs in any sequence of the '
          'exploration or in any cell of the product.',
@@ -345,8 +401,22 @@ def test_what_the_second_trunk_changed_is_said_and_what_it_names_is_in_the_tree(
          'changed for it, because no sequence of the catalogue reaches it (one client).',
          '**What the model cannot say of those units.**')
     table = [row for row in rows(second) if len(row) == 3 and row[0] != 'Where']
-    assert [row[0] for row in table] == ['the exploration, tier 2', 'the full product', 'the soak, 80 walks']
-    assert all(re.search(r'BUG-182', by) and re.search(r'D39', by) for _where, _what, by in table)
+    assert [row[0] for row in table] == ['the exploration, tier 2', 'the exploration, tier 3 only', 'the full product',
+                                         'the soak, 80 walks']
+    assert all(re.search(r'BUG-182', by) for _where, _what, by in table)
+    assert [bool(re.search(r'D39', by)) for _where, _what, by in table] == [True, False, True, True]
+    # The row of the nightly run's scenarios (compared after the review of 2026-12-16): how many sequences and
+    # scenarios it is of is the record's and the catalogue's, and the seven are the reach file's own table.
+    nightly = [scenario.name for scenario in catalogue.NIGHTLY]
+    assert (len(nightly), sum(RECORD[name]['sequences'] for name in nightly)) == (31, 11_957)
+    assert sum(RECORD[scenario.name]['sequences'] for scenario in catalogue.scenarios(3)) == 27_898
+    asking = [name for name in nightly if dict(catalogue.SCENARIOS[name].environment.states).get('approval_required')]
+    only_tier_3 = table[1][1]
+    assert len(asking) == 4 and 'all in the four scenarios whose world asks for an approved proposal' in only_tier_3
+    assert '37 answers' in only_tier_3 and '30 of the 37 are refusals of a NEW request' in only_tier_3
+    assert '**7 are of a request ASKED AGAIN after its exit has filled' in only_tier_3
+    assert 'nothing else differs in any of the 11,957 sequences' in only_tier_3
+    assert '27 of the 31 scenarios are the same in every line' in only_tier_3
     soak = (REPOSITORY / 'tests' / 'test_execution_model_soak.py').read_text()
     judge = (REPOSITORY / 'tests' / 'test_execution_model_judge.py').read_text()
     reach = (REPOSITORY / 'tests' / 'test_execution_reach.py').read_text()
