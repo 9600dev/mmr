@@ -77,8 +77,8 @@ import asyncio
 
 import pytest
 
-from order_lock_harness import (LONG, SHORT, UNHELD, Quotes, book_trader, close_trader, named, run_on_virtual_clock,
-                                use_virtual_monotonic)
+from order_lock_harness import (LONG, SHORT, UNHELD, Quotes, book_trader, close_trader, named, placements_over,
+                                run_on_virtual_clock, use_virtual_monotonic)
 from trader.messaging.trader_service_api import TraderServiceApi
 from trader.trading import trading_runtime as runtime_module
 from trader.trading.trading_runtime import Trader
@@ -210,6 +210,10 @@ def _run(monkeypatch, tmp_path, name, kind, queued):
                 _held, replies = await asyncio.gather(ahead, named('scenario', function(trader)))
             else:
                 replies = await named('scenario', function(trader))
+            # A reply is not the end of a placement: a DIRECT order that queued past the 23 s
+            # placement deadline was answered UNKNOWN then (D42, the owner's decision 16a) and
+            # is placed when its turn comes. What reached the broker is read once it is over.
+            await placements_over()
             seen['sent'] = [
                 (trade.contract.symbol, str(trade.order.action), float(trade.order.totalQuantity),
                  str(trade.order.orderType), _price(trade.order.lmtPrice), _price(trade.order.auxPrice),

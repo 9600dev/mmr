@@ -48,7 +48,7 @@ import asyncio
 import pytest
 
 from order_lock_harness import (CALLS, FOREIGN, LONG, SHORT, UNHELD, Quotes, book_trader, close_trader, full_quote,
-                                named, run_on_virtual_clock, use_virtual_monotonic)
+                                named, placements_over, run_on_virtual_clock, use_virtual_monotonic)
 from trader.messaging.trader_service_api import TraderServiceApi
 from trader.trading import trading_runtime as runtime_module
 from trader.trading.trading_runtime import PRELOCK_QUOTE_MAX_AGE_S, _QUOTE_HANDED_ON, _QuoteHandedOn
@@ -494,6 +494,10 @@ def _queued_for(monkeypatch, seconds, order, *, quotes=None):
             ahead = named('ahead', _another_order_holds_the_lock(trader, 0.1 + seconds))
             await asyncio.sleep(0.1)                 # the order is asked for, and its quote read, at 0.1 s
             _held, reply = await asyncio.gather(ahead, named('order', order(trader)))
+            # A reply is not the end of a placement: a DIRECT order that queued past the 23 s
+            # placement deadline was answered UNKNOWN then (D42, the owner's decision 16a) and
+            # is placed when its turn comes. What reached the broker is read once it is over.
+            await placements_over()
             seen.update(sent=_orders(trader), when=_when(trader), asked=list(trader.quotes.asked), reply=reply)
         finally:
             close_trader(trader)
@@ -517,7 +521,12 @@ def test_an_opening_whose_quote_aged_in_the_queue_is_refused_and_its_quote_is_no
     seen = _queued_for(monkeypatch, age, lambda trader: place(trader, UNHELD, 'BUY', 40))
     assert seen['asked'] == [(UNHELD.conId, 0.1)], f'asked again under the lock: {seen["asked"]}'
     assert seen['sent'] == ([('BUY', 40.0, UNHELD.conId)] if placed else [])
-    assert seen['reply'].is_success() is placed
+    if place is _direct:
+        # queued 59 s and more, the direct order's caller was answered at the 23 s deadline
+        # (D42): UNKNOWN, whatever then became of the order - which is the line above
+        assert not seen['reply'].is_success() and str(seen['reply'].error).startswith('UNKNOWN:')
+    else:
+        assert seen['reply'].is_success() is placed
 
 
 def test_the_reducing_part_of_a_direct_order_through_zero_is_placed_however_old_the_quote(monkeypatch):

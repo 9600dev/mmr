@@ -1477,15 +1477,22 @@ async def test_two_requests_at_once_each_account_for_the_exits_they_cancelled_th
         caplog.set_level(logging.ERROR)
 
         first = asyncio.create_task(the_other_request(stack))
-        # it takes the order lock in its first turn and then waits, inside it, for its journal
-        await _until(lambda: trader._order_lock_owner is first, first, 'the other request never took the order lock')
+        # it takes the order lock in its first turn and then waits, inside it, for its journal.
+        # A DIRECT order's placement is a task of its own since D42 (its handler answers at the
+        # placement deadline and the placement runs on): that task, which the request started in
+        # its first turn, is the one that owns the lock - not the request's own.
+        direct = held_by == 'a-direct-close'
+        await _until(lambda: trader._order_lock_owner is not None if direct else trader._order_lock_owner is first,
+                     first, 'the other request never took the order lock')
+        holder = trader._order_lock_owner
+        assert (holder is first) is not direct
         assert broker.cancels == [] and len(broker.sent) == 2
         starts = _watch_the_start(trader)
         second = asyncio.create_task(COVERS[door](stack))
         first_reply, cover = await asyncio.gather(first, second)
 
         # the hand-over: the cover was made while the other request's task owned the order lock
-        assert starts == [(first, second)]
+        assert starts == [(holder, second)]
         # the cover names the buy stop it cancelled, and nothing of AUDIT's
         assert cover.is_success(), cover.error
         (line,) = cover.warnings
