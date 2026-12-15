@@ -29,10 +29,10 @@ import pandas as pd
 import pytest
 
 from review.test_review_strategy_contract import FakeResult, TS, make_work
-from test_auto_executor import native_submit_owner  # noqa: F401 - the fixture
+from test_auto_executor import _native_submit_read_intents, native_submit_owner  # noqa: F401 - the fixture
 from test_intent_support import CONID, OWNER, SnapshotSDK, build_executor, clock as fake_clock, open_owned  # noqa: F401
-from test_intent_unknown_after_clean_refusal import (  # noqa: F401 - fixtures and the scenario
-    _a_cleanly_refused_open_whose_reply_was_lost, _need, _sells, clock, owner)
+from test_intent_unknown_after_clean_refusal import (  # noqa: F401 - fixtures
+    _need, _sells, clock, owner)
 from test_protective_unknown_reservation import CONID as STOP_CONID, OWNER as STOP_OWNER
 from test_protective_unknown_reservation import unknown_protection  # noqa: F401 - the fixture
 from trader.objects import Action
@@ -55,14 +55,57 @@ def _decision_rows(executor):
 
 # --------------------------------------------------------------------------- 1. behind an entry
 
+def _an_open_the_trader_has_not_reached_yet(ctx, monkeypatch, **work):
+    """An add whose reply was given up on while its request was still queued at
+    the trader: the executor files it UNKNOWN with no order ids, and the
+    trader's journal holds no claim for it and no order - nothing that proves
+    it was never sent (the state of ``test_an_open_the_trader_had_not_reached_
+    yet_is_not_taken_for_one_that_was_never_sent`` in the file the fixtures
+    come from). The request is never served here: the add stays as it is."""
+    place = ctx.rpc.place_expressive_order
+    queued = []
+    before = len(ctx.server.placed)
+
+    def given_up_on(**kwargs):
+        queued.append(kwargs)
+        raise TimeoutError('RPC place_expressive_order timed out after 30s; outcome UNKNOWN')
+
+    monkeypatch.setattr(ctx.rpc, 'place_expressive_order', given_up_on)
+    ctx.manager._process_signal(ctx.work(**work))
+    monkeypatch.setattr(ctx.rpc, 'place_expressive_order', place)
+    _need(len(queued) == 1 and len(ctx.server.placed) == before, 'the request was not left queued')
+    unknown = [i for i in _native_submit_read_intents(ctx) if i['status'] == 'UNKNOWN']
+    _need(len(unknown) == 1, 'the executor did not file exactly one UNKNOWN open')
+    intent = unknown[0]
+    _need(intent['kind'] == 'OPEN' and not intent['payload'].get('order_ids'), 'the executor recorded order ids')
+    broker_intent = intent['payload'].get('broker_intent_id') or intent['intent_id']
+    _need(ctx.server.server_order_journal().get(broker_intent) is None, 'the trader holds a claim for the add')
+    return intent
+
+
 def _a_stack_and_a_phantom_add(ctx, monkeypatch, clock):
+    """A filled first lot and an add with no broker order that the close waits
+    behind.
+
+    Integration, batch 15, for fix unit D10 (BUG-85; the owner's decisions 18
+    and 19: "open and close are resolved (the close retried) once the trader's
+    journal shows the claim ended with no reserved order"). The add was staged
+    as a CLEAN REFUSAL whose reply was lost - the trader's journal shows its
+    claim REJECTED with nothing reserved. D10 retires exactly that add on the
+    executor's next pass ("An exit of a pyramiding holding that waited behind
+    an add that never left now goes out on the next pass"), so a close behind
+    it no longer waits and there was nothing left for these tests to hear. The
+    add is now one the trader had NOT REACHED when its reply was given up on:
+    no claim, no order, no proof - the close still waits behind it, as D10
+    keeps it ("the trader shows nothing for it" is not proof). Every assertion
+    of the two tests that use this is the one it was."""
     ctx.manager._process_signal(ctx.work(quantity=4, pyramid_max_adds=2))
     opening, = ctx.server.placed
     ctx.fill(opening)
     ctx.manager.manage_positions()
     _need(ctx.manager.state.open_position(ctx.owner, ctx.contract.conId)['quantity'] == 4, 'no filled first lot')
     clock['now'] += pd.Timedelta(minutes=5)
-    add = _a_cleanly_refused_open_whose_reply_was_lost(
+    add = _an_open_the_trader_has_not_reached_yet(
         ctx, monkeypatch, quantity=4, pyramid_max_adds=2, bar_ts=TS + pd.Timedelta(minutes=5))
     clock['now'] += pd.Timedelta(minutes=5)
     return add
