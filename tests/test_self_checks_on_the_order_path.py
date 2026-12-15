@@ -77,6 +77,27 @@ SELF_CHECKS = {
     'trader/strategy/execution_intents.py': ('next_status',),
     'trader/trading/base_amount.py': ('local_amount', 'shares_for_base_amount'),
     'trader/trading/config_findings.py': ('usable_threshold', 'config_findings', 'held_findings', 'refusal_text'),
+    # contradictions, refusal_text, reading_notes - integration, batch 24 (D79; owner decision 6,
+    # BUG-01, BUG-02, BUG-77): which contradictions a direct order carries (it says market and states
+    # a limit price; it states a quantity of 0 and an amount), the words its OPENING part is not sent
+    # with, and the notes of a part that is placed. deal.safe on all three. contradictions: no
+    # precondition, three postconditions (each name exactly when the order builder's own test of it
+    # holds; only the two names, each once, in order). refusal_text and reading_notes: one
+    # precondition (`found` is an answer of contradictions) and postconditions about the text alone
+    # (words exactly for a contradiction, one sentence or note for each, no word a reply is filed by).
+    # ON THE PATH OF EVERY DIRECT ORDER, AN EXIT INCLUDED, and able to refuse none: asked in one
+    # place, Trader._place_order_simple, after the split against the position and before anything is
+    # built, inside one try of its own - a contract that fails (as anything else that raises there)
+    # is caught, said at ERROR ('could not judge whether ... contradicts itself ... it goes on as it
+    # did before that rule: an exit is unaffected') and the order goes on: with contradictions or
+    # refusal_text failing nothing is judged and the whole order is placed as before the unit; with
+    # reading_notes failing the notes are missing from the reply and the opening part keeps the
+    # decision already made. Because it is caught there it does NOT reach
+    # Trader._note_failed_self_check (no SELF-CHECK FAILED line, no pulse count): the ERROR above is
+    # its only report. Held by the unit's own test with each of the three made to raise
+    # (tests/test_direct_order_contradictions.py::test_a_judgement_that_fails_never_costs_an_exit:
+    # a close of the whole holding and the reduction of an order through zero still go out, whole).
+    'trader/trading/direct_order_request.py': ('contradictions', 'refusal_text', 'reading_notes'),
     'trader/trading/emergency_quantity.py': ('emergency_inventory', 'emergency_reduction_quantity'),
     # Integration, batch 18 (D24; owner decision 2, BUG-63): whose the executor's holdings are - the
     # account its two stores were written under against the one the trader states. Pure functions of
