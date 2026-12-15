@@ -8076,8 +8076,21 @@ class Trader():
         if restored:
             text += f' Previous protective order(s) re-placed as {restored}.'
         if lost:
-            text += (f' PREVIOUS PROTECTION {lost} WAS CANCELLED AND COULD NOT BE '
-                     f'RESTORED — {symbol} IS UNPROTECTED.')
+            sentence = (f' PREVIOUS PROTECTION {lost} WAS CANCELLED AND COULD NOT BE '
+                        f'RESTORED — {symbol} IS UNPROTECTED.')
+            if _PUT_BACK_ON_REJECTION.get():
+                # The operator's approve: the reply carries this sentence and
+                # nothing else writes it to the trader's log. Before exits
+                # were put back on this door, a close the broker rejected
+                # wrote one ERROR line naming every exit it had cancelled
+                # (_report_displaced); the put-back reads the record first, so
+                # that line is no longer written, and the position can be
+                # held with no stop. One ERROR line, then, naming the exits
+                # that are NOT working after the put-back. Not on `protect`,
+                # which writes its whole failure - this sentence included -
+                # at ERROR itself.
+                logging.error('%s%s', symbol, sentence)
+            text += sentence
         # An exit that was not put back because there is no position left for
         # it to close (owner decision 4: "no larger than the live position").
         # Said as what it is: a position that is gone is not UNPROTECTED.

@@ -615,25 +615,37 @@ async def test_a_crossing_order_whose_reduction_went_out_writes_the_warning_line
 
 
 @pytest.mark.asyncio
+@pytest.mark.parametrize('owner', [OPERATOR, STRATEGY])
 @pytest.mark.parametrize('failure', list(FAILURES))
 @pytest.mark.parametrize('door', list(EXPRESSIVE_DOORS))
 async def test_a_close_that_failed_writes_one_error_line_naming_every_exit_it_cancelled(
-        tmp_path, caplog, door, failure):
+        tmp_path, caplog, door, failure, owner):
     """The other side: nothing was placed, or it is not known. The position may be held with
     its exits gone, so the line is an ERROR - one, with every cancelled order id and the
     instrument, the sentence the reply carries - and there is no "cancelled working" warning,
-    which is what a close that went out writes."""
+    which is what a close that went out writes.
+
+    One cell differs (owner decision 4 of 2026-12-13): the OPERATOR's approve that the BROKER
+    REJECTED puts both exits back. They are working, so no ERROR line calls them cancelled
+    and not re-placed, or not restored. (The put-back that leaves an exit NOT working is the
+    next test.)"""
     stack = staged_stack(tmp_path, held=100, other_held=50)
     broker = stack.broker
     try:
-        before = await _place_book(stack, 'two-exits', STRATEGY)
+        before = await _place_book(stack, 'two-exits', owner)
         _fail_the_close(broker, failure)
         caplog.set_level(logging.WARNING)
         caplog.clear()
 
-        result = await EXPRESSIVE_DOORS[door](stack, STRATEGY)
+        result = await EXPRESSIVE_DOORS[door](stack, owner)
 
         assert not result.is_success()
+        if _puts_back(door, failure, owner):
+            assert _exits(stack) == sorted(before.values(), key=str) and 're-placed as' in result.error
+            assert _logged(caplog, logging.ERROR, 'Working exit order(s)') == []
+            assert _logged(caplog, logging.ERROR, 'COULD NOT BE RESTORED') == []
+            assert _logged(caplog, logging.WARNING, 'cancelled working') == []
+            return
         cancelled = [order_id for order_id in broker.cancels if order_id in before]
         (line,) = _logged(caplog, logging.ERROR, 'Working exit order(s)')
         assert line.startswith(f'AUDIT Working exit order(s) {cancelled} were CANCELLED')
@@ -642,6 +654,56 @@ async def test_a_close_that_failed_writes_one_error_line_naming_every_exit_it_ca
         row = stack.journal('the-close')
         said = f"UNKNOWN: intent the-close: {row['error']}" if row['status'] == 'UNKNOWN' else row['error']
         assert result.error == f"{said}.{line.removeprefix('AUDIT')}"
+    finally:
+        stack.close()
+
+
+# What the broker refuses of the put-back -> the exits of the 'two-exits' book left NOT working.
+PUT_BACKS_THAT_FAIL = {'the-stop-is-refused': ('STP',), 'both-are-refused': ('STP', 'LMT')}
+REPLACEMENTS = {
+    # door -> (the request whose order replaces the two exits, what that order is at the broker)
+    'approve': (EXPRESSIVE_DOORS['approve'], 'MKT'),
+    'protect': (lambda stack, owner: stack.api.place_standalone_order(
+        audit(), 'SELL', 100, 'TRAIL', trailing_percent=4.5, order_ref=owner), 'TRAIL'),
+}
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize('refused', list(PUT_BACKS_THAT_FAIL))
+@pytest.mark.parametrize('door', list(REPLACEMENTS))
+async def test_a_put_back_that_leaves_an_exit_not_working_says_so_once_at_error(tmp_path, caplog, door, refused):
+    """The broker rejects the operator's close AND the exit put back for it: 100 shares are
+    held and the stop that covered them is gone. The reply says so ("COULD NOT BE RESTORED -
+    AUDIT IS UNPROTECTED"), and so does the trader's log, at ERROR, naming exactly the exits
+    that are not working - where, before exits were put back on this door, the same request
+    wrote one ERROR line naming every exit it had cancelled. Once: `protect` writes its whole
+    failure at ERROR, that sentence included, and gets no second line."""
+    request, replacement = REPLACEMENTS[door]
+    stack = staged_stack(tmp_path, held=100, other_held=50)
+    broker = stack.broker
+    try:
+        before = await _place_book(stack, 'two-exits', OPERATOR)
+        broker.on_exchange(lambda sent: sent.order_type == replacement, broker.reject())
+        for order_type in PUT_BACKS_THAT_FAIL[refused]:
+            broker.on_exchange(lambda sent, order_type=order_type: sent.order_type == order_type, broker.reject())
+        caplog.set_level(logging.WARNING)
+        caplog.clear()
+
+        result = await request(stack, OPERATOR)
+
+        assert not result.is_success()
+        not_working = [order_id for order_id, (order_type, *_terms) in before.items()
+                       if order_type in PUT_BACKS_THAT_FAIL[refused]]
+        assert [s.order_type for s in broker.working(audit())] == [
+            order_type for order_type, *_terms in before.values() if order_type not in PUT_BACKS_THAT_FAIL[refused]]
+        sentence = f' PREVIOUS PROTECTION {not_working} WAS CANCELLED AND COULD NOT BE RESTORED — AUDIT IS UNPROTECTED.'
+        assert sentence in result.error
+        (line,) = _logged(caplog, logging.ERROR, 'COULD NOT BE RESTORED')
+        assert sentence in line
+        if door == 'approve':
+            assert line == f'AUDIT{sentence}'
+        assert _logged(caplog, logging.ERROR, 'Working exit order(s)') == []
+        assert _record(stack) == [] and _lock_is_free(stack)
     finally:
         stack.close()
 
