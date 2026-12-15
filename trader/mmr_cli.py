@@ -47,8 +47,41 @@ class _ExitAwareConsole(Console):
                 _set_exit_code(1)
         return super().print(*objects, **kwargs)
 
+    def on_broken_pipe(self) -> None:
+        """A write found the output stream closed (the reader of the pipe is gone).
+
+        Everywhere but in one place this ends the command, as Rich's own method
+        does and as it always did: status 1, at the write. The one place is
+        `close-all-positions` past its confirmation (the owner's decision 5a of
+        2026-12-13: "close-all no longer dies at the helper's timeout"). There
+        the working orders - the stops - are cancelled first and the closes go
+        out one after another, so a command that ended at its next write left
+        every position after that write open and unprotected: an agent helper
+        that stopped waiting and ended its `docker exec`, a `| head`. With
+        ``_finish_despite_closed_output`` set, the console goes quiet, the exit
+        status is 1 and the command goes on to its last close."""
+        _set_exit_code(1)
+        if not _finish_despite_closed_output:
+            super().on_broken_pipe()             # quiet, stdout to devnull, SystemExit(1): as it was
+            return
+        self.quiet = True
+        try:
+            # What Rich does before it exits, so that the interpreter's own
+            # flush at the end of the process does not fail a second time.
+            devnull = os.open(os.devnull, os.O_WRONLY)
+            os.dup2(devnull, sys.stdout.fileno())
+            os.close(devnull)
+        except (OSError, ValueError, AttributeError):
+            pass                                 # a stream with no descriptor: quiet is enough
+
 
 console = _ExitAwareConsole()
+
+# True only while `close-all-positions` is between its confirmation and its
+# last close: see _ExitAwareConsole.on_broken_pipe. Set by the handler, put
+# back by _closed_output_ends_nothing_after_consent whatever the handler did -
+# the next command of a REPL session ends at a closed stream like every other.
+_finish_despite_closed_output = False
 
 # Module-level flag set per dispatch() call
 _json_mode = False
@@ -5044,7 +5077,39 @@ def _report_orders_left_working(mmr: MMR, placed_by_this_command=()) -> Optional
         return None
 
 
+def _closed_output_ends_nothing_after_consent(handler):
+    """For the handler of `close-all-positions`: whatever it did - returned,
+    raised, was ended - ``_finish_despite_closed_output`` is False afterwards.
+    The handler sets it once it has its confirmation."""
+    import functools
+
+    @functools.wraps(handler)
+    def handled(*args, **kwargs):
+        global _finish_despite_closed_output
+        try:
+            return handler(*args, **kwargs)
+        finally:
+            _finish_despite_closed_output = False
+    return handled
+
+
+def _status_despite_closed_output(message, success=True) -> None:
+    """``print_status`` for `close-all-positions` past its confirmation: a
+    status that cannot be written - the stream is closed, the write failed -
+    ends nothing. In text mode the console deals with a closed pipe itself;
+    this is for the plain ``print`` of --json, which is written out here so
+    that the failure is met here and not at the interpreter's exit."""
+    try:
+        print_status(message, success=success)
+        if _json_mode:
+            sys.stdout.flush()
+    except OSError:                              # BrokenPipeError is one
+        console.on_broken_pipe()
+
+
+@_closed_output_ends_nothing_after_consent
 def _handle_close_all(mmr: MMR, args: Optional[argparse.Namespace] = None):
+    global _finish_despite_closed_output
     assume_yes = bool(getattr(args, 'yes', False))
     dry_run = bool(getattr(args, 'dry_run', False))
     # Under --json the lines below go to standard error (the dispatcher routes
@@ -5101,6 +5166,12 @@ def _handle_close_all(mmr: MMR, args: Optional[argparse.Namespace] = None):
     if not ok:
         console.print('[dim]Cancelled[/dim]')
         return
+
+    # From here to the last close a closed output stream ends nothing (the
+    # owner's decision 5a): the working orders are about to be cancelled, and
+    # a command that died at its next write would leave positions open without
+    # their stops. See _ExitAwareConsole.on_broken_pipe.
+    _finish_despite_closed_output = True
 
     # Cancel all open orders first (stops, trailing stops, etc.)
     #
@@ -5222,11 +5293,19 @@ def _handle_close_all(mmr: MMR, args: Optional[argparse.Namespace] = None):
     if not cancel_raised:
         if _json_mode:
             # ONE document: `print_status` would print a second one (BUG-358).
-            _close_all_document(records, cancel_report, not_confirmed,
-                                closes_said or f'close-all-positions: the close of each of {len(df)} '
-                                               f'position(s) was sent')
+            # Like the two statuses of this section (D78, decision 5a), it is
+            # flushed where it is printed and a stream found closed is met
+            # here, after the last close: left in the buffer, the write fails
+            # at the interpreter's exit (status 120 and a traceback).
+            try:
+                _close_all_document(records, cancel_report, not_confirmed,
+                                    closes_said or f'close-all-positions: the close of each of {len(df)} '
+                                                   f'position(s) was sent')
+                sys.stdout.flush()
+            except OSError:                      # BrokenPipeError is one
+                console.on_broken_pipe()
         elif not_confirmed:
-            print_status(closes_said, success=False)
+            _status_despite_closed_output(closes_said, success=False)
         return
     # The cancel-all raised: ONE read of the trader's orders, after the last
     # close, names what is still working. Nothing is cancelled or sent again,
@@ -5242,10 +5321,11 @@ def _handle_close_all(mmr: MMR, args: Optional[argparse.Namespace] = None):
         # With --json the lines above went to stderr: the document names the orders itself.
         how_many = f'{len(listed)} order(s) left working' + (
             '' if not listed else f': {"; ".join(listed)}' if _json_mode else ' (listed above)')
-    print_status((closes_said or f'close-all-positions: the close of each of the {len(df)} position(s) was '
-                                 f'answered as submitted.')
-                 + f' The cancel-all step raised ({cancel_raised}) and was not asked for again: whether it '
-                   f'cancelled the working orders is unknown; {how_many}.', success=False)
+    _status_despite_closed_output(
+        (closes_said or f'close-all-positions: the close of each of the {len(df)} position(s) was '
+                        f'answered as submitted.')
+        + f' The cancel-all step raised ({cancel_raised}) and was not asked for again: whether it '
+          f'cancelled the working orders is unknown; {how_many}.', success=False)
 
 
 def _words_of(value) -> Optional[str]:
