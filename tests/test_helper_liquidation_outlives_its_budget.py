@@ -28,7 +28,12 @@ that prints, takes longer than the helper waits, and prints again:
   that is not a broken pipe - what a full volume, or one that went away, does -
   and leaves a pipe alone. With the stub; and with the REAL
   `close-all-positions --yes` over the harness's recording RPC, where every
-  close the command sends when it is typed by hand is still sent.
+  close the command sends when it is typed by hand is still sent;
+* the answer is the command's own to its last line also when the command has
+  ended before the copier is up (the helper waits for the copier's last write
+  before it reads the file), and an output file that cannot be READ - it went
+  away under the command - is said, when the command has ended and at the end
+  of the budget: never `It printed nothing` for a closing report that is lost.
 
 Because it starts a process it does not use the agent-surface harness (whose
 tests are sealed against exactly that): the helper module is loaded here, by
@@ -591,3 +596,114 @@ def test_a_temporary_volume_that_does_not_answer_does_not_hold_the_command_back(
             if thread.name == 'mmr-liquidation-output-file':
                 thread.join(15)
     assert list(place.iterdir()) == []                   # ... and the file that arrived then is not left behind
+
+
+# --------------------------------------------------------------------------- the last of a command's output
+
+@pytest.fixture
+def quick_stub(tmp_path):
+    """A stand-in for a liquidation that has nothing to do and says so at once:
+    it has ended before the copier's interpreter is up."""
+    path = tmp_path / 'quick_liquidation.sh'
+    path.write_text('#!/bin/sh\n'
+                    'echo "All open orders cancelled"\n'
+                    'echo "Closing report: 1 of 3 positions was NOT closed: BHP"\n'
+                    'exit 1\n')
+    path.chmod(0o755)
+    return str(path)
+
+
+def _threads_but_not(name: str):
+    """`threading` for a helper module in which the thread called ``name`` cannot
+    be started; every other thread, lock and event is the real one."""
+    class Thread(threading.Thread):
+        def start(self):
+            if self.name == name:
+                raise RuntimeError("can't start new thread")
+            super().start()
+    return type('threading', (), {'Thread': Thread, 'Lock': threading.Lock, 'Event': threading.Event})
+
+
+@pytest.mark.parametrize('behind_the_copier', ['a thread of the helper', 'no thread to be had'])
+def test_a_command_that_ends_at_once_is_answered_with_its_last_line(quick_stub, monkeypatch, tmp_path,
+                                                                    behind_the_copier):
+    """The command has ended; what it printed is in the pipe, and the copier - a
+    process that is still coming up - has not written it to the file. The
+    helper waits for the copier's last write before it reads the file (for its
+    thread behind the copier; with no thread to be had, for the copier itself).
+    Without that wait it read an empty file and answered `It printed nothing`
+    after a liquidation whose closing report said that a position was NOT
+    closed. Ten times: the answer is the command's own, to its last line."""
+    module = _helpers_over_the_real_subprocess(quick_stub)
+    place = tmp_path / 'outputs'
+    place.mkdir()
+    monkeypatch.setattr(tempfile, 'tempdir', str(place))
+    if behind_the_copier == 'no thread to be had':
+        monkeypatch.setattr(module, 'threading', _threads_but_not('mmr-liquidation-output'))
+    answers = [module._run_cli_to_completion('close-all-positions', '--yes', timeout=30) for _ in range(10)]
+    assert answers == ['All open orders cancelled\nClosing report: 1 of 3 positions was NOT closed: BHP'] * 10
+    assert list(place.iterdir()) == [] and module._LEFT_RUNNING == []
+
+
+# --------------------------------------------------------------------------- an output file that cannot be READ
+
+@pytest.fixture
+def stub_whose_output_file_goes(tmp_path):
+    """A stand-in command under which the output file goes away (its volume was
+    detached, somebody cleaned the temporary directory): ``(path of the stub, the
+    directory the file is made in)``. The copier's writes succeed - it has the
+    file open - and the helper is the one that cannot read it."""
+    place = tmp_path / 'outputs'
+    place.mkdir()
+    path = tmp_path / 'liquidation_whose_output_file_goes.sh'
+    path.write_text('#!/bin/sh\n'
+                    f'rm -f "{place}"/mmr-*.out\n'
+                    'echo "All open orders cancelled"\n'
+                    'sleep "${MMR_D78_STUB_SLEEP:-0}"\n'
+                    'echo "Closing report: 1 of 3 positions was NOT closed: BHP"\n'
+                    'exit 1\n')
+    path.chmod(0o755)
+    return str(path), place
+
+
+def test_an_output_file_that_cannot_be_read_when_the_command_has_ended_is_said(stub_whose_output_file_goes,
+                                                                                monkeypatch):
+    """The command ended with status 1 and a closing report; the file that report
+    is in cannot be read. Answered `... exit status 1 ... It printed nothing`,
+    the agent would take a liquidation that left a position open for one that
+    had nothing to say. The answer says that the output is lost, and why."""
+    stub, place = stub_whose_output_file_goes
+    module = _helpers_over_the_real_subprocess(stub)
+    monkeypatch.setattr(tempfile, 'tempdir', str(place))
+    answer = module._run_cli_to_completion('close-all-positions', '--yes', timeout=30)
+    assert answer.startswith('`close-all-positions` was started and has ended with exit status 1 (0: it reported no '
+                             f'failure). Its output is LOST or incomplete: the output file {place}')
+    assert 'could not be read (FileNotFoundError' in answer and 'It printed nothing' not in answer
+    assert 'look at `orders`, `trades` and `portfolio`' in answer
+    assert answer.endswith('Nothing of its output was kept.')
+    assert list(place.iterdir()) == [] and module._LEFT_RUNNING == []
+
+
+def test_an_output_file_that_cannot_be_read_at_the_end_of_the_budget_is_said(stub_whose_output_file_goes,
+                                                                              monkeypatch):
+    """The same file when the helper stops waiting: the answer does not send the
+    agent to a file that is not there - it says that the output is not kept."""
+    stub, place = stub_whose_output_file_goes
+    module = _helpers_over_the_real_subprocess(stub)
+    monkeypatch.setattr(tempfile, 'tempdir', str(place))
+    monkeypatch.setenv('MMR_D78_STUB_SLEEP', '3')
+    answer = module._run_cli_to_completion('close-all-positions', '--yes', timeout=1.0)
+    ((process, sink),) = module._LEFT_RUNNING
+    try:
+        assert answer.startswith('UNKNOWN: `close-all-positions` timed out after 1.0s in the helper, ')
+        assert (f'The helper did NOT end the command: it runs on to its end. What it prints is NOT being kept any '
+                f'more: {sink.name} could not be read (FileNotFoundError') in answer
+        assert 'everything it prints is in' not in answer and 'do not start the command again' in answer
+        assert answer.endswith('Its output until then:\n(nothing)')
+        assert process.poll() is None, 'the command was ended by the helper'
+        assert process.wait(15) == 1
+    finally:
+        if process.poll() is None:
+            process.kill()
+            process.wait(5)
+        sink.close()
