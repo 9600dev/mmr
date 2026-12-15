@@ -41,6 +41,7 @@ ROOTS = ('trader', 'web', 'pycron', 'scripts', 'strategies', 'skills', 'research
 EXECUTIONER = 'trader/trading/executioner.py'
 RUNTIME = 'trader/trading/trading_runtime.py'
 IBRX = 'trader/listeners/ibreactive.py'
+REACH = 'scripts/execution_reach.py'
 
 # door -> {(file, enclosing scope): number of references}. A reference is the
 # attribute or the bare name, called or not: `f = ib.placeOrder` is a door too.
@@ -102,6 +103,15 @@ MENTIONS: Dict[str, Dict[Tuple[str, str], int]] = {
     'whatIfOrder': {
         (RUNTIME, 'Trader._margin_impact_or_refusal'): 2,             # "whatIfOrder failed": the leverage refusal
         (RUNTIME, 'Trader.check_order_margin'): 3,                    # the margin preview's own errors
+    },
+    # NOT prose: the execution model's reach ledger names the placement functions it measures.
+    # One of the two is a name in a table (which kernel helper belongs to which function). The
+    # other IS resolved: the instrument looks the chokepoint up BY NAME to take its code object
+    # for the branch measurement (sys.monitoring) - a door reached through a string, which is
+    # what this table exists to make someone look at. It is held to that use by
+    # test_the_reach_ledgers_instrument_takes_a_placement_functions_code_and_never_calls_it.
+    'subscribe_place_order_direct': {
+        (REACH, '<module>'): 2,
     },
 }
 
@@ -241,6 +251,38 @@ def test_the_chokepoint_has_exactly_one_way_out():
     assert sum(_REFERENCES['subscribe_place_order_direct'].values()) == 5
     assert sum(_REFERENCES['cancelOrder'].values()) == 3
     assert sum(_REFERENCES['whatIfOrderAsync'].values()) == 1
+
+
+def test_the_reach_ledgers_instrument_takes_a_placement_functions_code_and_never_calls_it():
+    """``scripts/execution_reach.py`` resolves each placement function by the name in its table -
+    the chokepoint among them - so that it can count which branches a run of the model takes.
+    That is a lookup of a door through a string (``MENTIONS`` above). What it may do with what
+    it finds is held here: ONE function of the script looks a name up in a class's namespace,
+    it hands back the CODE OBJECT of what it found and nothing else, and nothing in the script
+    calls what that function returns. A second lookup, or a use of the function itself, fails
+    this until someone has looked at it."""
+    tree = ast.parse((REPO / REACH).read_text())
+    lookups = [node for node in ast.walk(tree)
+               if isinstance(node, ast.Subscript) and isinstance(node.value, ast.Call)
+               and isinstance(node.value.func, ast.Name) and node.value.func.id == 'vars']
+    assert len(lookups) == 1, 'a second lookup of a name in a namespace: look at what it reaches'
+    resolvers = [node for node in ast.walk(tree)
+                 if isinstance(node, (ast.FunctionDef, ast.AsyncFunctionDef))
+                 and any(inner is lookups[0] for inner in ast.walk(node))]
+    assert [node.name for node in resolvers] == ['_running']
+    returns = [node for node in ast.walk(resolvers[0]) if isinstance(node, ast.Return)]
+    assert len(returns) == 1
+    handed_back = returns[0].value
+    assert isinstance(handed_back, ast.Attribute) and handed_back.attr == '__code__', (
+        'the resolver hands back something other than the code object of what it found')
+    for node in ast.walk(tree):
+        if isinstance(node, ast.Call) and isinstance(node.func, ast.Call):
+            called = node.func.func
+            assert not (isinstance(called, ast.Name) and called.id == '_running'), 'what _running returns is called'
+        if isinstance(node, ast.Call) and isinstance(node.func, ast.Name) and node.func.id in ('getattr', 'attrgetter'):
+            named = [arg.value for arg in node.args[1:] if isinstance(arg, ast.Constant) and isinstance(arg.value, str)]
+            assert not any(door in name for name in named for door in DOORS), (
+                f'{REACH} reaches a door by a literal name: {named}')
 
 
 def test_the_rpc_and_web_layers_hold_no_door_at_all():
