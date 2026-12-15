@@ -96,6 +96,7 @@ def _tier_trader(threshold, key, *, tick=None, is_exit=False):
     ))
 
     client = MagicMock()
+    client._md_lost_at = None        # no loss of market data is on record (a Mock attribute is no instant)
     client.get_snapshot = live_at_each_read(
         AsyncMock(return_value=(tick if tick is not None else _Tick(100.0))))
     t.client = client
@@ -279,6 +280,7 @@ def _direct_trader(threshold, key, *, positions=None):
         portfolio_value=1_000_000.0, portfolio_value_evaluable=True,
     ))
     client = MagicMock()
+    client._md_lost_at = None        # no loss of market data is on record (a Mock attribute is no instant)
     client.get_snapshot = live_at_each_read(AsyncMock(return_value=_Tick(100.0)))
     client.subscribe_place_order = AsyncMock(return_value=rx.from_iterable([MagicMock()]))
     t.client = client
@@ -348,6 +350,7 @@ def test_place_order_simple_threads_approver_key_to_executioner():
         return_value=ContractOrderPair(_contract(), _DirectOrder('BUY', 20)))
     t.executioner = ex
     client = MagicMock()
+    client._md_lost_at = None        # no loss of market data is on record (a Mock attribute is no instant)
     client.get_snapshot = live_at_each_read(AsyncMock(return_value=_Tick(100.0)))
     t.client = client
 
@@ -432,6 +435,7 @@ def _flip_trader(threshold, key, held_long):
     t.approver_key = key
     t.get_positions = MagicMock(return_value=[_Position(4391, 'AMD', held_long)])
     client = MagicMock()
+    client._md_lost_at = None        # no loss of market data is on record (a Mock attribute is no instant)
     client.get_snapshot = live_at_each_read(AsyncMock(return_value=_Tick(100.0)))
     t.client = client
     return t

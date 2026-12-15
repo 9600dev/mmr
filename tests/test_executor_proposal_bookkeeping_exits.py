@@ -109,6 +109,7 @@ import pytest
 from ib_async import Contract, Position
 
 from executor_model_broker import ALPHA, BRAVO, ExecutorHarness
+from quote_support import live_now
 from stale_state_support import Clock, executor_environment, native_stack
 from test_approve_exit_orders import cancelled, placed, record_the_wire
 from test_auto_executor import TS, native_submit_owner  # noqa: F401  (a fixture: the real SDK, store and Trader)
@@ -1013,7 +1014,9 @@ def _a_short_in_a_second_instrument(ctx, quantity):
                                     Position(server.ib_account, other, held[0], 10)]
     server.client.ib.reqPositionsAsync = mock.AsyncMock(side_effect=lambda: server.get_positions())
     server.client.ib.tickers = lambda: list(quotes.values())
-    server.client.get_snapshot = mock.AsyncMock(side_effect=lambda contract, *args, **kwargs: quotes[contract.conId])
+    # received at this read, live (tests/quote_support.py): the trader values an opening on it
+    server.client.get_snapshot = mock.AsyncMock(
+        side_effect=lambda contract, *args, **kwargs: live_now(quotes[contract.conId]))
     ctx.rpc.get_snapshot = lambda contract, generic: quotes[contract.conId]
     ctx.rpc.resolve_contract = lambda wanted: [contract for contract in both.values()
                                                if wanted.symbol == contract.symbol or wanted.conId == contract.conId]

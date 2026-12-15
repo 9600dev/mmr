@@ -65,6 +65,7 @@ from trader_connect_harness import PAPER_ACCOUNT, Gateway, Stage
 # Ids of the messages a gateway SENDS (ib_async/decoder.py).
 _TICK_PRICE, _TICK_SIZE, _ORDER_STATUS, _OPEN_ORDER, _ACCOUNT_VALUE, _SNAPSHOT_END, _POSITION, _POSITION_END, _PNL = (
     1, 2, 3, 5, 6, 57, 61, 62, 94)
+_MARKET_DATA_TYPE = 58
 
 AMD, MSFT, AAPL, EUR, NVDA = 4391, 272093, 265598, 12087792, 4815747
 # What the account holds: (conId, symbol, security type, listing / venue, currency, quantity, average cost).
@@ -150,6 +151,12 @@ class Broker(Gateway):
             if quote is None or not request.snapshot:
                 return
             bid, ask, last = quote
+            # IBKR says of what type the data of a request is, before its first tick: live (1).
+            # An order path asks (owner decision 7): a quote of no stated type is not known to
+            # be live, and no opening is sized or valued on it.
+            from ib_async._pb import MarketDataType_pb2
+            yield proto_frame(_MARKET_DATA_TYPE, MarketDataType_pb2.MarketDataType(
+                reqId=request.reqId, marketDataType=1))
             for tick_type, price in ((1, bid), (2, ask), (4, last), (9, last)):         # 9: the previous close
                 yield proto_frame(_TICK_PRICE, TickPrice_pb2.TickPrice(
                     reqId=request.reqId, tickType=tick_type, price=price, size='100'))
