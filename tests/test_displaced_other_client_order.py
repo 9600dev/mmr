@@ -143,7 +143,16 @@ async def test_a_rejected_protect_never_places_a_copy_of_another_clients_order(d
     assert _written(d, before) == [('SELL', Decimal(100), 'TRAIL')], (
         f'after the rejection MMR placed {_written(d, before)[1:]}: a copy of API client 9\'s order as its own')
     assert 're-placed as' not in result.error, result.error
-    assert f'order {THEIRS} belongs to API client {OTHER_CLIENT} and was not re-placed' in result.error, result.error
+    if book == 'staged':
+        assert f'order {THEIRS} belongs to API client {OTHER_CLIENT} and was not re-placed' in result.error, result.error
+    else:
+        # Integration, batch 12 (unit D37b, decision 12, rule 3: "ONE all-clients open-order read is made -
+        # before anything is cancelled"): the coordinator's first wait, where this case tells the session
+        # that client 9 ended its order (``_once_coordination_has_begun``), is now that read and no longer
+        # the cancel wait. Its answer no longer lists order 55, so nothing is cancelled for the trailing stop
+        # and there is no order of client 9's for the reply to speak of. (This case held, as the staged one
+        # still does: the reply says whose order 55 is.)
+        assert f'order {THEIRS}' not in result.error, result.error
     assert 'UNPROTECTED' not in result.error, result.error      # nothing of ours was lost: none was cancelled
 
 
