@@ -161,7 +161,12 @@ class Gateway:
     holds and has working. ``silent`` names the requests that are never answered
     (``'positions'``, ``'openOrders'``, ``'completedOrders'``, ``'executions'``);
     ``silent_times`` bounds that to the first N requests of each name. ``requests`` is every
-    request received, in order, over every connection.
+    request received, in order, over every connection. ``left_unanswered`` is every request
+    that will NEVER be answered - one named ``silent`` when it arrived, or one this gateway has
+    no answer for - with the connection it arrived on: the moment a request is in that list,
+    its fate is known (``Stage.shorten_request_bounds`` reads it). An answer arrives on the
+    loop's next turn; ``answers_after`` makes that turn come so many seconds of real time
+    later, which is what a loaded machine does to a stage.
     """
 
     def __init__(self, managed: Iterable[str], positions: Iterable[tuple] = (), orders: Iterable[dict] = (),
@@ -172,6 +177,8 @@ class Gateway:
         self.silent = set(silent)
         self.silent_times = silent_times
         self.requests: list[str] = []
+        self.left_unanswered: list[tuple[IB, str]] = []
+        self.answers_after = 0.0
         self.connections = 0
         self.accepted: list[IB] = []             # every IB object a connection was made for
 
@@ -210,9 +217,11 @@ class Gateway:
         name = _REQUESTS.get(wire_id - PROTOBUF_MSG_ID, f'message {wire_id - PROTOBUF_MSG_ID}')
         self.requests.append(name)
         if name in self.silent and (self.silent_times is None or self.requests.count(name) <= self.silent_times):
+            self.left_unanswered.append((ib, name))
             return
         replies = list(self._replies(name, body[4:]))
         if not replies:
+            self.left_unanswered.append((ib, name))
             return
 
         def deliver() -> None:
@@ -221,9 +230,14 @@ class Gateway:
                     ib.client._onSocketHasData(reply)
 
         try:                                    # as a socket would: on a later turn of the loop
-            asyncio.get_running_loop().call_soon(deliver)
+            loop = asyncio.get_running_loop()
         except RuntimeError:
             deliver()
+        else:
+            if self.answers_after > 0:          # ... one that comes this much real time later
+                loop.call_later(self.answers_after, deliver)
+            else:
+                loop.call_soon(deliver)
 
     def _replies(self, name: str, payload: bytes):
         if name == 'positions':
@@ -515,12 +529,36 @@ class Stage:
 
     def shorten_request_bounds(self, seconds: float = 0.2) -> None:
         """The 30 s that ``single_flight`` waits for positions and for open orders become
-        ``seconds``. The requests, the bound's mechanism and what a timeout does are unchanged."""
+        ``seconds`` - for a request the gateway will NEVER answer, counted from the moment the
+        gateway has it. There a test's statement is that the bound expires, and no reply races
+        it. A request the gateway answers keeps production's bound: the answer comes on a later
+        turn of the loop, and how long that takes is not what any test on a stage is about.
+
+        Until 2026-12-15 EVERY read had the short bound, answered or not. On a loaded machine
+        the turn of the loop that delivers an answer can be more than ``seconds`` of real time
+        after the request (the process is not scheduled; another callback of the same turn is
+        slow): the timer is then due in the turn the answer arrives in, the read is given up
+        although it was answered, and a clean start reads as a failed first setup
+        (tests/test_trader_connect_harness.py holds both halves of the rule).
+
+        ib_async writes a request inside the call that asks for it, before that call returns,
+        so the gateway has said whether it will answer by the time the wait begins. (A caller
+        that joins a request already in flight writes nothing and keeps production's bound.)
+        The requests, the bound's mechanism (``asyncio.wait_for``; ``single_flight`` hears the
+        ``TimeoutError`` as its own) and what a timeout does are unchanged."""
         import trader.listeners.ibreactive as ibreactive
-        real = ibreactive.single_flight
+        real, stage = ibreactive.single_flight, self
 
         async def bounded(ib, key, call, timeout=10.0):
-            return await real(ib, key, call, min(timeout, seconds))
+            def asked():
+                left = stage.gateway.left_unanswered
+                already = len(left)
+                answer = call()
+                if any(connection is ib for connection, _name in left[already:]):
+                    return asyncio.wait_for(answer, min(timeout, seconds))
+                return answer
+
+            return await real(ib, key, asked, timeout)
 
         self.monkeypatch.setattr(ibreactive, 'single_flight', bounded)
         self.monkeypatch.setattr(trading_runtime, 'single_flight', bounded)
