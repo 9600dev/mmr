@@ -485,9 +485,17 @@ ENDINGS = {
         'DEFERRED: a working reduction of 11 is owned elsewhere'),
     # the server's own read, under its order lock, finds nothing to reduce: the
     # positions read this client believed was a remembered one
+    # Adapted at integration (batch 14) for fix unit C71 (BUG-238): a close that sent nothing
+    # because nothing is held is said in a close's own terms (the SDK's ``nothing_to_close``) -
+    # one sentence now stands between "nothing was sent." and the trader's answer. Before C71
+    # this read 'nothing was sent. The trader answered: no share of this order reduces the
+    # position held now'. The trader's words are still the end of it.
     'the server finds no position': (
         _refused('no share of this order reduces the position held now'),
-        'nothing was sent. The trader answered: no share of this order reduces the position held now'),
+        "nothing was sent. The 11 that were listed are not confirmed by the trader's own read of the position "
+        "(compare `mmr positions`); with nothing held, an order for them would open the other side - it is not "
+        "a trade to put through a proposal. The trader answered: no share of this order reduces the position "
+        "held now"),
     'the order is not answered': (
         _not_answered,
         'UNKNOWN: close SELL 11 AMD: RPC place_order_simple timed out after 30s; the order MAY have been placed'),

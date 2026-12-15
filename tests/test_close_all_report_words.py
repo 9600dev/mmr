@@ -125,7 +125,22 @@ def test_the_end_of_run_line_under_json_names_the_same_symbols():
 
     assert rpc.orders == [SentOrder(9599491, 'F[/x]', 'SELL', 100.0, True, None), COVER_T]
     said = json.loads(result.stdout.strip().splitlines()[-1])
+    # Adapted at integration (batch 14) for fix unit C71 (BUG-358): "When a close is not
+    # confirmed, the one document that was printed (success false, the summary in `message`)
+    # is now this document with the same two fields and the rest" - what the cancel-all
+    # answered, every position with its outcome, the positions not confirmed. Before C71 the
+    # document was the first two fields alone; they are as they were.
     assert said == {'success': False, 'message': (
         'close-all-positions: 1 of 2 position(s) NOT confirmed closed: F[/x]. '
-        'Check `mmr orders` and `mmr portfolio` before closing again.')}
+        'Check `mmr orders` and `mmr portfolio` before closing again.'),
+        'cancel_all': {'success': True, 'error': None},
+        'positions': [
+            {'symbol': 'F[/x]', 'conId': 9599491, 'size': 100.0, 'side': 'LONG', 'outcome': 'unknown',
+             'confirmed': False, 'not_submitted': False,
+             'error': ('UNKNOWN: close SELL 100 F[/x]: RPC place_order_simple timed out after 30s; the order MAY '
+                       'have been placed - check `mmr orders` before closing again')},
+            {'symbol': 'T', 'conId': 37018770, 'size': 34.0, 'side': 'SHORT', 'outcome': 'submitted',
+             'confirmed': True, 'order_id': None}],
+        'not_confirmed': ['F[/x]']}
+    assert len([line for line in result.stdout.splitlines() if line.strip()]) == 1      # ONE document
     assert result.returncode == 1
