@@ -7,6 +7,13 @@ that are merged: one entry per fix unit. "The trunk" is the integration branch a
 `8a2a44a7`, 2026-12-16), a fixed tree and the last one of the fix units: the build is closed and nothing is queued
 behind it. What was planned and never built is listed under [Not built](#not-built).
 
+"The final tree" is that tag with the end-to-end execution model merged into it (2026-12-16; the model's manual is
+[`docs/EXECUTION_MODEL.md`](EXECUTION_MODEL.md)). The merge adds the model's tests, three scripts with the reach
+ledger's file, a manual-stage hook and the manual, and changes nothing under `trader/`: every entry below is of the same production code on both
+trees. What the model says of the merged units has a section of its own after the units
+([What the execution model says of the merged units](#what-the-execution-model-says-of-the-merged-units)), and what
+it found that no unit and no decision covers heads the open questions.
+
 The record was written in four passes, and an entry says which tree it was read on. The first six sections describe
 the tree at commit `829fd8d9`, an earlier state of the same branch. The five sections after them were read on the tag
 `fast-batch-12` (`9655681a`). The three sections after those - forty units, merged in batches 13 to 23 - were read on
@@ -23,12 +30,14 @@ Three units that the record of the tag `fast-batch-12` listed as merged and take
 (batch 14), D15 and D41 (batch 15), each brought back with one change that its entry names. The units that stood on
 them are on it too (D10, D11, D42, D44, C71, C72, C58), and so is D24 (batch 18).
 
-The last run of the whole suite on record here is of the tag `fast-batch-25` (`f64c1d40`, 2026-12-16, 1,103 files in
-eight processes, 28.1 minutes): 87,441 passed, 24 skipped, 557 expected failures, no failure, and every process ended
-with status 0. A serial run of the whole suite was not made. The five commits after that tag were run with their
-neighbours and the static gates (4,304 passed, 19 expected failures); a run of the whole suite on the tag
-`fast-batch-26` itself is not recorded in this document. The type gate on the tag `fast-batch-26`: kernel 0, advisory
-84, none beyond its baseline.
+The last two runs of the whole suite, both of 2026-12-16 and both without a failure, every process ending with
+status 0: the tag `fast-batch-25` (`f64c1d40`; 1,103 files in eight processes, 28.1 minutes): 87,441 passed, 24
+skipped, 557 expected failures; and the tag `fast-batch-26`, in the form in which it is published (1,108 files in six
+processes, 51.7 minutes on a loaded machine): 87,506 passed, 24 skipped, 569 expected failures. The second is the last
+whole run of the fix units. Both were made before the execution model was merged; the model's default-tier tests run
+in the ordinary suite. A serial run of the whole suite was not made. The five commits between the two tags were also
+run with their neighbours and the static gates (4,304 passed, 19 expected failures). The type gate on the tag
+`fast-batch-26`: kernel 0, advisory 84, none beyond its baseline.
 
 The operator's summary of the same changes is the section "Behaviours changed 2026-12-13 to 2026-12-16" of
 `CLAUDE.md`; where the two differ in detail, this record is the fuller one.
@@ -66,17 +75,20 @@ today's behaviour and the strict expected failures. Several of those repairs cam
 owner's answers of 2026-12-15; they are the units whose number ends in `b` or `c`, and the old entry's **Since:** line
 names them.
 
-Seven things follow the units: [Places where two units were merged by hand](#places-where-two-units-were-merged-by-hand)
+Eight things follow the units: [Places where two units were merged by hand](#places-where-two-units-were-merged-by-hand)
 (the seven places, each with the verdict of the review that read it again),
+[What the execution model says of the merged units](#what-the-execution-model-says-of-the-merged-units) (the findings
+the units closed, the ones still pinned, what the units made worse, and what the model cannot say),
 [Checks on the paper account](#checks-on-the-paper-account) (the measurements that were taken on the paper gateway,
 and the ones still owed), [Not merged](#not-merged) (parts of units that are not on the trunk),
 [Not built](#not-built) (the units of the plan that were never started, each with what it waits for),
 [Test and spec revisions the owner has not signed](#test-and-spec-revisions-the-owner-has-not-signed),
 [Answered 2026-12-15](#answered-2026-12-15) (the sixteen questions the owner answered that day, each with the unit
 that builds the answer and whether that unit is on the tag), and
-[Open questions for the owner](#open-questions-for-the-owner), which is at the end of this document: first the one
-question the review of the hand-made merges left, then every "Not built / handed back" line that still holds on the
-tag, one line each, grouped by area, and last the checks that are owed before the trunk is deployed.
+[Open questions for the owner](#open-questions-for-the-owner), which is at the end of this document: first what the
+execution model found that no unit and no decision covers, then the one question the review of the hand-made merges
+left, then every "Not built / handed back" line that still holds on the tag, one line each, grouped by area, and last
+the checks that are owed before the trunk is deployed.
 
 "Strict xfail" and "strict expected failure" are the same thing: a test marked `xfail(strict=True)`, which fails the
 suite on the day the behaviour it asks for exists and its marker has not been removed.
@@ -2485,6 +2497,8 @@ the false WARNING (decision 6's order).
 `tests/test_exit_quote_wait.py`, `tests/test_refusal_commands_parse.py`.
 
 ### C91 - The spec guard reads git the same way on every machine, guards a spec module that is not a test file, and treats a renamed property file as removed
+
+**Since:** on the final tree `tests/invariants/execution_spec.py` exists (it came with the execution model), so the 22 tests of `tests/test_invariants_guard_judge_rules.py` that were skipped for want of it are no longer skipped.
 
 **Defects:** BUG-453, BUG-454, BUG-455. No owner decision.
 
@@ -6373,18 +6387,140 @@ driven through the real order path over the test suite's broker (nothing was run
 | M1 | `TradeExecutioner._coordinate_reduction` | D03b, D37b; then D38, C27 | A gap of words. In 41 cells the order of the rules, what is cancelled and what is sent held; an exit that waits whole behind unreleased shares did not say that the all-clients re-read had not completed. Repaired on the tag `fast-batch-26`: `e3d7c608`, "an exit that waits whole behind shares held for an unrecorded release says when the all-clients re-read did not complete". |
 | M2 | `mmr_cli` `close` / `close-all-positions` (`_handle_close`, `_handle_close_all`) | C71, D64, D77, D78 | A gap of words, in the report only. Every position gets its close attempt once and the exit status is each unit's; where the cancel-all step raised, `--json` printed two fields and not the per-position document. Repaired on the tag: `de433556`, "`mmr --json close-all-positions` prints the whole document when the cancel-all step raised". |
 | M3 | `TraderServiceApi.place_order_simple` | D42, C27; then D57, D79 | A gap of words. In 17 runs the exit that reached the broker, its size, the cancels and the put-backs are each unit's; the one log line for a direct order that ended after its 27 s answer named the size asked and neither the cut nor the reading it got. Repaired on the tag: `c8f4adeb`, "the log line of a direct order that ended after its deadline names the cut and the reading it got". |
-| M4 | `Trader._place_expressive_order` and `Trader._place_order_simple`, the opening-only branch (the conflict resolved by hand is in `_place_order_simple`; the difference found is in both) | C13, D41; then D60, D36 | A real difference for a close, NOT repaired. C13's rule and D60's rule read a position row that states no size differently, and a physical close beside such a row is refused on an unusable quote and filed final for its request id, where the trees before D60 placed it. Held as found by a tests-only commit (`75fb6014`) and put to the owner: it is the first of the open questions. In seven of the review's ten scenarios no exit is refused, delayed or shrunk against the trees before D41 and before C13; an eighth reproduces a refusal already listed for the owner (the split reads a holding and the classifier's read does not). |
+| M4 | `Trader._place_expressive_order` and `Trader._place_order_simple`, the opening-only branch (the conflict resolved by hand is in `_place_order_simple`; the difference found is in both) | C13, D41; then D60, D36 | A real difference for a close, NOT repaired. C13's rule and D60's rule read a position row that states no size differently, and a physical close beside such a row is refused on an unusable quote and filed final for its request id, where the trees before D60 placed it. Held as found by a tests-only commit (`75fb6014`) and put to the owner: it heads the open questions, after what the execution model found. In seven of the review's ten scenarios no exit is refused, delayed or shrunk against the trees before D41 and before C13; an eighth reproduces a refusal already listed for the owner (the split reads a holding and the classifier's read does not). |
 | M5 | `AutoExecutor.manage_positions` | D76 beside the per-holding isolation; D24, D72, D48 | Sound. In the pass in which one holding's stop repair raises, the other holdings' exit policies are now recorded, and a time exit is sent after a restart where D76's own tree deferred it: nothing is refused, delayed or shrunk. No commit. |
 | M6 | `Trader._run_order_intent` | D07b, with C13's `journal_status` | A gap of a label. Thirteen exits through the service and five through the executor are placed once at the repeat; after a re-claim whose second journal write was not made, the replayed refusal said `REJECTED` beside a row that held RETRYABLE. Repaired on the tag: `8a2a44a7`, "a replayed refusal states the status the journal row holds after a re-claim that was not made". |
 | M7 | `TraderServiceApi.place_expressive_order` | D95, D36 | Sound. D95's refusal returns under the lock before anything is staged, reserved or cancelled and only for a part that is not an exit; D36's put-back runs only for an entry placed as an exit. A put-back under a re-spelled proposal id is placed, and a D95 refusal cancels nothing (235 and 40 cells on three trees). No commit. |
 
 The four repairs and the tests-only commit have their entries in the section before this one. Each repair was
 compared with the file before it, and was run with its neighbours and the static gates (4,304 passed, 19 expected
-failures); the whole suite was last run on the tag `fast-batch-25`, before them.
+failures); the whole suite was then run on the tag `fast-batch-26`, with the five commits in it (87,506 passed, 24
+skipped, 569 expected failures, no failure).
+
+Nothing more was changed in any of the seven places after that tag: the four repairs are the only commits under
+`trader/` since `fast-batch-25`, and the merge of the execution model adds none. The repair of M4 that is one line in
+`Trader._signed_position` (a row that states no size is called "not read") is on no tree. Its cost, as the tests-only
+commit states it: it lets real openings beside such a row go out on an unusable quote again (29 measured cells; 13
+with a late judgement), which is the owner's to weigh against the close it sends.
+
+The execution model's sequences run through five of the seven places (`TradeExecutioner._coordinate_reduction`,
+the two order handlers, the two order paths and `Trader._run_order_intent`: M1, M3, M4, M6, M7). Its gate was GREEN on
+the final tree, and twelve rows of its kill matrix were run there, eight of them defects seeded in the reduction
+coordinator, the reader it asks and the two order paths: each was killed by the rule it is held to. That says nothing
+of the states the review found something in, which the model does not reach: a second API client and shares held for
+a release that cannot be recorded (M1), a position row with no size beside an unusable quote (M4), a journal claim
+that fails (M6), a proposal id that is not an int (M7). `mmr_cli` (M2) and `AutoExecutor.manage_positions` (M5) are
+outside the model.
 
 No landed test holds the two combinations found sound: D76's record made in a pass whose stop repair raised or in
 which an intent could not be reconciled (M5), and a rejected exit put back under a proposal id that is not an int
 (M7). The scenarios that showed them were not committed.
+
+## What the execution model says of the merged units
+
+The execution model boots the real `trader.sdk.MMR`, RPC handlers, `Trader`, `TradeExecutioner`, risk gate, journals and `ib_async` against a simulated IB gateway, drives every sequence of a stated alphabet of caller actions and broker events to a stated depth, and judges each step at the broker's socket by a specification that imports none of that code (`tests/invariants/execution_spec.py`). Its manual is [`docs/EXECUTION_MODEL.md`](EXECUTION_MODEL.md), cited below as "the manual". A finding of the model is a place where the code leaves the specification. Each is pinned - a strict expected failure, or a green test that states what happens where the specification is silent - so the model is green with its findings suppressed, and a repair makes the pin fail until the pin is removed with it.
+
+The model was built on the tree before the fix units and brought onto the trunk three times: on 2026-12-15 onto the trunk as it stood after batch 9 and onto the tag `fast-batch-17`, and on 2026-12-16 onto the tags `fast-batch-25` and `fast-batch-26`. Each time its own tests and its gate were run on the merged tree before anything of the model was changed: a pin that passes there is a finding a unit closed, and what is newly red is something a unit changed. No rule of the specification was changed in any of the three passes, and nothing under `trader/` was changed by the model's work. **Nothing in this section was tried against the paper gateway.** Every finding rests on the simulated gateway; where its broker is late, the position report comes 0.5 s after the event and the execution report and the acknowledgement 0.3 s after it.
+
+### The gate on the final tree
+
+- **Tier 2, the gate** (15,940 sequences in 121 scenarios, three steps deep where opening is allowed and two under a world that refuses new exposure; `scripts/run_execution_model.sh`) was run twice on the final tree's production code, each time GREEN by its own tally and with both digests identical in the two runs. The second run, on the files every tier runs as they are on the final tree: 668 tests, 611 passed and 57 failed as they are pinned to, none red; 221,206 judged steps in 20,418 worlds, 55,242 order frames on the wire.
+- **GREEN is green with the findings suppressed.** In that run 2,975 verdicts of the strict specification were answered for by a pinned finding's exact predicate, 5,535 more stood in tests that passed (findings pinned by a record or held by a green test of their own, and the model's own teeth), and 110 stood in tests that failed as pinned. The manual's sections 5 and 10 say how to read each figure.
+- **The first run on the merged tree, before anything was adapted, was RED in 266 of 671 tests**, and not for the order path: with D60 on the trunk every opening of the model was refused, because the simulated gateway did not state a quote's market-data type. The gateway now types every quote LIVE and a world reads a quote's age on one clock. The consequence is under "What the model cannot say": no world has a quote that is old, delayed, frozen, halted or untyped.
+- **The kill matrix** (81 rows: seeded defects put back into a copy of the tree one at a time, and controls) was run in part on the final tree: twelve rows and the unmodified control, each as declared (11 killed, 2 quiet). Eight of the twelve (J1, P9, J9, D6, P7, R1, D1b, JS1) are defects seeded in the reduction coordinator, the reader it asks and the two order paths; four (D9a, S8, J3, N2) had lost their place to units of the last batches and were made again at the same place. The whole matrix was last run on the tree of `fast-batch-17`: 80 rows as declared, and J9 not killed - its edit still applied, in a reader the coordinator had stopped asking since D37; made in the reader it asks now, it is killed. The other 69 rows were not run on the final tree.
+- **The reach ledger** (`scripts/execution_reach.py`, `scripts/execution_reach_baseline.json`) says which branches of the ten placement functions the exploration takes and carries a signed line for each branch it does not, saying what the branch needs or why it is out of scope; `tests/test_execution_reach.py` holds the ledger to the source. A branch no sequence takes is a branch the model says nothing about. Its figures are in the manual (sections 1, 2 and 10).
+
+### Findings the fix units closed
+
+No pin is left for any of these; the sequence that showed each is an ordinary test now, and fails if the behaviour comes back.
+
+| Finding | What it was | Closed by |
+|---|---|---|
+| FN-D | The direct path valued a short-opening SELL limit at its limit (`SELL 20000 LMT 1` on a $10 stock passed a 10 % cap); with no quote it still opened. | U26 (BUG-01) |
+| FN-J | An exit placed through the approve path did not say which working exits it cancelled. | U19 (BUG-05, BUG-55), U05 for the SDK's half |
+| FN-L | A direct flip that places both halves lost the record of the exits its reduction cancelled. | U19 (BUG-55) |
+| FN-R | A refusal's diagnosis printed the IB flag and the storage flag under each other's names. | C59 (BUG-430) |
+| FN-AI | An answer made of an exception inside a placement carried no intent id and did not say "not submitted" where the journal says REJECTED with no order reserved. | U19 and the narrowing of the exception arm (BUG-30) |
+| FN-AJ | `mmr to-market N` asked again converted the order again, whatever had become of it. | D50 (BUG-32, decision 39) |
+| FN-AK (the reach ledger's) | The record of the exits a call displaced outlived the call: the next refused protective order put the earlier call's stop back, which cancelled the caller's working close. | U19 (BUG-05) |
+| FN-AC | Two alternatives that a rejected protective order displaced were put back one after the other, the second cancelling the first, and both were reported as re-placed. | U19 (BUG-05): the answer is true (the one that is cancelled again is reported as not restored). D36 (decision 4): each is put back no larger than the position. Two alternatives are still put back one after the other. |
+| FN-AF | An exit through the approve path that the broker rejects inside the call had cancelled the caller's working orders; they were not put back and not named. | U19 (BUG-05): named. D36 (decision 4): put back. Of the two waiting legs of a bracket the stop comes back as an order of its own and the take-profit is named as lost. |
+| FN-AM | A leg whose price is IBKR's "no value" number passed validation: the entry was previewed and staged before the leg was refused, and its intent ended UNKNOWN. | C30, the BUG-246 half |
+| FN-AP | A trailing-stop amount that is the "no value" number was placed on a SELL entry as a TRAIL leg stating no distance. | C30, the BUG-246 half |
+| FN-N | A direct close that failed put back nothing: the stop it displaced was named and stayed cancelled, and a close the broker rejected inside the call was answered as a success. | D57 (decision 4, answer Q04). Not built: a close refused cleanly after its stop is gone and before anything is sent. |
+| FN-AO | Whether a refusal was journaled RETRYABLE or REJECTED, and the status of a flip's opening half, was read off the wording of the refusal, which carries the caller's text. | C13 (BUG-180) |
+
+One of the ways the soak had found FN-A is closed as well: a direct exit that took its room from a position report landing during its quote wait and went out beside working exits (D41; FN-A itself stands).
+
+Closed in part, and still pinned for the rest:
+
+- **FN-K** - a cancel that is not confirmed in time is named on the direct path and for a protective order (C26, BUG-207); on the approve path it is not.
+- **FN-W** - every opening is refused until a set-up has completed on the connection (D07), so an opening asked while a reconnect's set-up waits for the positions is refused; on a process that had completed a set-up before the broker went quiet the opening is still placed.
+- **FN-AH** - `approve` sends the quantity that was reviewed (U05, BUG-06); the instrument is still taken from the proposal's metadata.
+- **FN-AD** - the conversion to market of an order that opens, asked with the link down, is answered with a refusal (D61); a cancel asked alone, and the conversion of an exit, still end in an exception.
+- **FN-V, and FN-AK as the soak named the same start-up** - a first connect whose start-up read the broker left unanswered is run again and nothing is swallowed (D07, BUG-69). What the same unit made worse is the first row of the next table.
+
+### What the units made worse, and what became of each
+
+| Unit | What changed for an exit or a protective order | State on the final tree |
+|---|---|---|
+| D07 (BUG-69, decision 17a: "opens refused, exits served until setup completes") | Two exits that the tree before the unit placed were refused for good. (1) A close asked while a process's first set-up is owed (the broker leaves the positions request unanswered; the link is up; no position has been read on the connection) is taken for an opening and refused, journaled REJECTED, and the refusal is replayed for ever under its intent id. (2) A close asked in the seconds in which the service has the link down to run a failed set-up again is journaled REJECTED and refused for ever under its id. | **Repaired by D07b within the life of a process, and pinned for the rest.** Run first on the final tree, both pins still fail as pinned, on the same line: the exit is still refused at the first asking and journaled REJECTED, where decision 17a says exits are served. What D07b changes is what follows: the process that refused it places the exit (SELL 40 MKT, SUBMITTED) when the same intent is asked again after a set-up has completed. After a restart of the process the refusal is replayed for good, with the link up and every read answered. Each pin now holds the first in one world and the second in another. |
+| D41 (BUG-66, decision 16a: a reduction waits for no quote) | The unit did what the decision says. It took away a wait - fifteen seconds on a silent market, under the order lock - in which, with market data dark, the broker's reports used to arrive. So where no quote is to be had a direct order is now read before the broker has caught up, as it always was on both trees where a quote is readable (FN-A, FN-AB, FN-B). Against a late position report: after an exit of the whole position has filled (a direct exit, an approved one or the protective stop), a direct SELL 100 goes out with nothing held, where it was refused - a short at the market in a world that refuses an opening at the market for want of a quote; a SELL 100 goes out with 60 held where SELL 60 went; a SELL 40 goes out beside the working rest of a part-filled exit where that rest was cancelled first. Where an approved proposal is required as well, a direct SELL 150 after the position has gone places SELL 100 with nothing held and no approval, and in the other direction a SELL 150 with 200 held goes out for 100 where it went out whole. Against a late execution report: SELL 100 goes out with 60 held. Against a late acknowledgement: an exit beside its owner's unacknowledged resting exit is DEFERRED where it was placed, and a resting exit that was not in the way is cancelled. | **Not repaired; each row pinned** in `tests/test_execution_reach.py`: a green test that holds the row to the frame and a strict expected failure that names the unit. All of them were run on the final tree and none passed. Three sweeps outside the model (26 worlds that refuse new exposure against nine brokers, 38,718 sequences) were played on the final tree and on the tree of `fast-batch-17`: no order, cancel, answer or verdict differs, and on both every difference from the tree before D41 is in the ten worlds in which no quote is to be had. No tier's record carries any of it, because no scenario pairs a world that refuses with a late broker; one of the verdicts (the late execution report, in a world that refuses an opening) has no finding's shape, and would stand in the first scenario that paired the two. |
+| D41, again | A protective stop over the whole position asked a twentieth of a second after a direct exit is refused where it was placed (walk 30 of the soak's fixed seed): the exit before it no longer spends a tenth of a second on a quote, so the stop falls where the execution of the earlier fill has not been delivered. | FN-AB met sooner, not a new behaviour: the same stop in the same state is refused on both trees. No pin of its own. |
+| C14 (BUG-182; no owner decision) | No order differs. Where an approved proposal is required, an exit that was placed and has filled, asked again under its intent id, is taken for an opening at the service's door (nothing is held any more) and refused before the trader, which knows the intent, is asked. Since the unit that refusal says "not submitted", beside the intent's journal row, which says SUBMITTED or PARTIAL. Of the call the statement is true; of the intent it is false. | **Not repaired; pinned** in `tests/test_execution_reach.py`. Where the trader is asked the same thing it answers UNKNOWN, "intent already claimed; reconcile reserved broker orders", which is what decisions 62 and 71 say a repeated exit intent is answered. The specification's rule (I5a) holds "not submitted" to the frames of the call and is silent. |
+| D36 (decision 4) | In one walk of the soak's fixed seed (walk 43) two pinned findings answer for more than they did. A cover the broker rejects had displaced a working cover, which is now put back where it was lost. In the book that leaves, a later cover meets three covers of the caller's, takes them for the whole short and cancels all three (FN-C), and a cover asked with the link down, which had been deferred, has room, goes on, is refused for want of a link and is journaled REJECTED (FN-I). | Not a new pin: both are the findings as they are pinned, met in the book a put-back leaves. It was not confirmed by replaying that book on the earlier tree. |
+| D50 (BUG-32, decision 39) | The retry of `mmr to-market` that the SDK itself suggests after it gave up is refused once the broker has cancelled the limit: the position has no working exit until `mmr close`. | Not a finding: the decision says "Refuse both: also when the re-issue would reduce a position". A green test states it. |
+
+Two further consequences of D41 where no quote is to be had were measured by a review of the second pass on the tree of `fast-batch-17`, and neither is held by a test on the final tree nor listed in the manual there. With a BUY that carries an attached stop filled (200 held, the report still saying 100), a direct SELL 100 at once cancels the stop, names it and is placed, where it went out beside the stop and the stop stayed: after the exit fills the rest of the position has no stop. And a direct exit asked right after the operator cancelled another owner's stop, before the broker has confirmed that cancel, is DEFERRED where it was placed; the stop then goes and the position has no stop and no exit until the exit is asked again. Where a quote is readable both happen on both trees.
+
+One cost the model cannot weigh: since D57 a direct `close` or `sell` that cancelled the caller's exits waits for the broker's verdict under the account-wide order lock (at most 4 s; the owner's answer Q04 accepts it). In the model it shows only as orders acknowledged sooner; two callers contending for the lock are not modelled.
+
+### Findings still pinned
+
+None has been signed off and none has been tried against the paper gateway. The manual's section 10 has the sequence, the rule and the code for each. FN-A, FN-AB and FN-B are the first of the open questions at the end of this document.
+
+- **FN-A** - between a fill and the position report that reflects it, an order is classified and sized on the old position: a second close goes out as an exit and opens a short; in the other direction a genuine close is refused, or cut, as an opening.
+- **FN-AB** - the same before the execution report of a fill has arrived: a request is read against the position as it was before the fill.
+- **FN-B** - an order the broker has not acknowledged is counted twice, as a working order and as an unconfirmed send: an exit that fits beside it cancels it, or is deferred behind its own owner's order.
+- **FN-C** - the attached legs of an entry that has not filled are counted as working reductions: an unrelated exit cancels them and the entry later fills with no stop; another owner's resting bracket cuts a close.
+- **FN-E** - a failed replacement re-places an order whose cancellation the operator had already requested.
+- **FN-F** - an exit is refused for the exit legs it would have dropped, because the legs are validated before the order is classified; where a start-up read is unanswered that refusal is final.
+- **FN-G** - `to-market` re-creates a stop leg that had ended: a stop the operator cancelled comes back attached to the market order.
+- **FN-H** - a protective leg is bound to its entry's fill, not to the position: a flip's stop can wake before the position has crossed, and a stop outlives the position its entry opened. A decision.
+- **FN-I** - an exit attempted while the socket is down is journaled REJECTED: asked again under the same id with the link back, the refusal is replayed.
+- **FN-K** - on the approve path a cancel requested and not confirmed in time is not named in the failure.
+- **FN-M** - with a turnover cap on (it is off by default), one MARKET opening on an instrument without a live stream is recorded as unvaluable, and every later opening is refused until it trades.
+- **FN-T** - after a restart on a database with execution history, if the start-up replay finishes before the event store is attached, every opening is refused until the 30 s replay retry, and the refusal is journaled REJECTED.
+- **FN-U** - a working order that another API client placed after this process last listed all open orders is invisible to reduction coordination: a close goes out in full beside it. It rests on a broker behaviour nobody has measured, and is outside the model's one-client catalogue.
+- **FN-V and the soak's FN-AK** - what D07b leaves of the two exits above.
+- **FN-W** - while the broker leaves positions or open-orders requests unanswered, a process that has completed a set-up on its connection places new exposure as where nothing is wrong: the order path reads the session's cache. A decision.
+- **FN-W, the chokepoint's** (a second finding under the same id) - a US stock whose contract names one US venue as its route and another as its listing is sent to the first directly, not through SMART. A decision.
+- **FN-Y** - the chokepoint sends what the specification's rule for an order frame refuses: a contract with no conId, a number held as a binary float, an unknown order type, a trailing stop that states no trail (a caller can reach the last through `place_standalone_order`).
+- **FN-AA** - the chokepoint's check of an opening token's gate record is a denylist of two words where the specification's rule is an allowlist: a check in a state nobody declared would be taken for one that passed. No path writes one today. A decision.
+- **FN-AD** - a cancel asked while the socket is down ends in an exception where every other request made then is handed a refusal; so does the conversion to market of an exit.
+- **FN-AE** - the opening half of a position-crossing request is not sent once the broker has rejected, inside the call, the half that reduces. A decision, not obviously a defect.
+- **FN-AG** - the SDK refuses to approve a PENDING proposal past its time to live in every world; the specification's policy table refuses it only where an approved proposal is required. A decision (most likely the table lacks a row).
+- **FN-AH** - `approve` takes the instrument of its order from the proposal's metadata in preference to the field that was reviewed.
+- **FN-AL** (provisional) - the chokepoint's structural check reads the order and not the contract: a contract the encoder cannot write passes it, the send raises, the intent ends UNKNOWN, and for thirty seconds its reservation defers every other exit of the instrument; a stop cancelled to make room is not put back.
+- **FN-AN** (provisional) - forex is exempt from the margin check and the concentration check, and what is forex is read off `secType` as the caller states it.
+- **Against D41 and against C14** - the rows of the table above. They are pinned in `tests/test_execution_reach.py` and have no finding id.
+- FN-O, FN-P, FN-Q and FN-S are on record where the specification is silent or the matter is not an order (manual, section 10).
+
+The ids are not unique: FN-V, FN-W and FN-AK each name two different findings in different files. The manual says so, and that the findings need one register with one id each before any is fixed or signed off: a change that says "fixes FN-W" does not say which.
+
+### What the model cannot say
+
+A green model says nothing of the following. The manual's sections 2 and 11 are the full list.
+
+- **It is bounded**: three steps where opening is allowed, two instruments, three order quantities against four starting positions, one thing wrong in a world (a few pairs). A defect that needs a fourth step, a third instrument or a fractional quantity is not found.
+- **Its broker is a model.** A model that is wrong about IBKR in the direction the code is wrong passes. No recorded paper session has been replayed against it; the paper smoke test stays necessary.
+- **One request at a time, and a graceful restart only.** Two requests racing for the order lock, and a process killed in the middle of a call, are not explored. Storage and journal faults are not modelled: the commit of the review of the hand-made merges that acts after a failed journal claim (M6) was not exercised.
+- **Outside the loop altogether**: the AutoExecutor (its never-oversell clamp, its protective stop, attribution), the strategy service, the command line, the skill helpers, market-data streams, position sizing, FX, options, futures, amount-sized orders, instruments not in USD.
+- **No world has a quote that is old, delayed, frozen, halted or untyped.** The model says nothing of what decision 7 refuses (D60, D61), except in the one world whose quote is IBKR's "no value" number. That a real quote is typed LIVE rests on a unit's report of its paper check.
+- **No scenario pairs a world that refuses new exposure with a late broker.** That is why no record carries what D41 uncovered, and why it was found by sweeps outside the model.
+- **One API client.** What decision 12 does around another client's order (D37, D37b, D37c, D38, D39, D40) is held by the units' own tests and by one test of the model's judge; the specification still knows an order's owner by the name it carries, where the decision goes by who placed it.
+- **States the merged units act in and the model does not reach**: shares held for a release whose record cannot be written (D03b); a fill inside a protective order's acceptance wait (D52b); refusals made before any cancel (D35); a currency pair whose position cannot be read (D130b); an order another client staged and did not transmit (D38); a configuration finding that refuses every opening (decision 15: a world is held to having none); a direct order that contradicts itself (D79); a proposal id that is not exactly an int (D95); a login that does not manage the account after a reconnect (D29); the ended row of another client's order (D37c); the owner an opening is counted under for the turnover cap (D87); the words of a failed put-back (C29); and everything the strategy executor does (D10, D11, D15, U29b, D24, D25c, D26, D48, D51, D68, D70, D72, D75, D76). Those rest on the units' own tests.
+- **Not run on the final tree**: the whole kill matrix (twelve rows and the control were); tier 3 as a whole through its runner (its exploration record was taken again, its 31 scenarios explored again, and the soak's file run at tier 3); a step-by-step comparison of the full single-step product with the tree before (its counts are identical; tier 1's product and the worlds with several things wrong were compared in every line).
 
 ## Checks on the paper account
 
@@ -6736,9 +6872,21 @@ that ends in a question mark waits for an answer; the others are decided and not
 nobody has been asked about. The entry has the measured case. A question the owner answered on 2026-12-15 is in the
 table above and is listed here only for what its unit left. A line that names a batch was added after the tag
 `fast-batch-12`: it is a part a unit of batches 13 to 25 handed back, an item the integrator of that batch marked for
-the owner, or (batch 26) a note of the review of the hand-made merges.
+the owner, or (batch 26) a note of the review of the hand-made merges. The first heading is not a hand-back of any
+unit: it is what the execution model found on the final tree.
 
-### First: a close refused on an unusable quote beside a position row that states no size
+### Found by the execution model
+
+Three things, each pinned and none repaired. The section
+[What the execution model says of the merged units](#what-the-execution-model-says-of-the-merged-units) has the
+sequences; the model's manual (`docs/EXECUTION_MODEL.md`, section 10) has the rule each breaks and the code. None was
+tried against the paper gateway.
+
+- **The stale picture after a fill (FN-A, FN-AB, FN-B).** Between a fill and the broker's position report, execution report or acknowledgement that reflects it, the trader classifies and sizes the next order on the picture it had before. A second close sent right after the first has filled - or right after the protective stop has filled - is read against a position that is no longer there: it goes out as an "exit", ungated, and opens a short. In the other direction a genuine close is refused or cut as an opening, and an exit beside its owner's resting exit that the broker has not acknowledged is deferred, or cancels that exit without need. No unit and no decision covers it. It is on the tree before the fix units and on the final tree alike wherever a quote is readable, and since D41 (a reduction waits for no quote) also where no quote is to be had: until then a silent market made every direct order wait fifteen seconds for its quote, and by then the broker had caught up. The window is the report's lag: in the model 0.5 s for a position report and 0.3 s for an execution report or an acknowledgement; on the paper gateway a complete position read 0.38 s after a fill did not list the position (2026-12-09). Is the order path to wait for, or ask for, the report before it classifies an order that follows a fill of its own, or is the window accepted? Each row of what D41 uncovered is pinned against that unit; a repair of the three findings is theirs, not D41's. [the execution model; D41]
+- **An exit that has filled, asked again, is told that nothing was sent.** Where an approved proposal is required, an exit that was placed and has filled, asked again under its intent id, is refused at the service's door as an opening (nothing is held any more) before the trader, which knows the intent, is asked. Nothing is sent, which is right. Since C14 that refusal says "not submitted" beside the intent's journal row, which says SUBMITTED or PARTIAL. Where the trader is asked it answers UNKNOWN, "intent already claimed; reconcile reserved broker orders" (decisions 62 and 71). Is "not submitted" a statement about the call, as the specification's rule reads it, or about the intent, as a caller who asks again will read it? [the execution model; C14]
+- **What D07b leaves of the two exits refused while a set-up is owed.** A close asked while a process's first set-up is owed, or in the seconds in which the service has the link down to run a failed set-up again, is still refused at the first asking and journaled REJECTED, where decision 17a says "exits served until setup completes". The process that refused it places it when the same intent is asked again after a set-up has completed. After a restart of trader_service the refusal is replayed for good under that id, with the link up and every read answered. The unit's own two lines are under "Orders and exits" below: a mark that outlives the process needs a journal write that a property of the spec does not allow. Serve the exit at the first asking, revise the property, or accept "ask under a new id"? [the execution model; D07, D07b]
+
+### Found by the review of the hand-made merges: a close refused on an unusable quote beside a position row that states no size
 
 Found on 2026-12-16 by the review of the places where two units were merged by hand (M4). It is NOT repaired; a
 tests-only commit holds it as found (`tests/test_close_beside_a_row_without_size_and_an_unusable_quote.py`), with the
@@ -6909,7 +7057,7 @@ The reviewers' other notes for the owner, one line each:
 - May `track_position` refuse a side that is not LONG / SHORT, a non-positive entry, a wrong-signed threshold or a symbol that is not text? Should a NaN threshold be named, and is an infinite threshold the way to say "no target"? With a symbol that is not text tracked, the cycle pass and `start()` still raise. [U18]
 - A helper's child that dies silently still hands back `''` or `Failed to parse JSON`; `propose` keeps a 30 s budget equal to its RPC's; a caller-supplied intent id (decision 29) is not built, so a blind retry still places twice. [U25]
 - `MMRHelpers.ib_data_farms` still calls `_py_prefix()` on the event loop, which can run a blocking container probe; a caller's cancellation releases its launch slot while the command is still running. `MMRHelpers.close_all_positions()` and `resize_positions()` still send nothing: they pass no `--yes` and the CLI refuses to ask a pipe. Acting only on an explicit `confirm=True` (decision 5a, BUG-65) is not built - landed tests require today's no-argument call; until it is, an agent liquidates through `cli('close-all-positions --yes')`. [C65, D78 batch 19]
-- When the cancel-all step RAISED, `mmr --json close-all-positions` prints the whole document since batch 26 (M2), with `cancel_all` = `{success: null, error}`: what that key should say for a call that raised is still not decided (it is among the first questions above). An executor report that names no status is printed `strategy None: None, NOT sent yet` and counted as not sent: is that the wanted reading? [C71 batch 14, M2 batch 26]
+- When the cancel-all step RAISED, `mmr --json close-all-positions` prints the whole document since batch 26 (M2), with `cancel_all` = `{success: null, error}`: what that key should say for a call that raised is still not decided (it is among the reviewers' notes above). An executor report that names no status is printed `strategy None: None, NOT sent yet` and counted as not sent: is that the wanted reading? [C71 batch 14, M2 batch 26]
 - The command `protect` names for a position the summary does not list is a bare-ticker command: if the catalogue resolves the ticker to another listing than the held one, the server's exit-only endpoint refuses it. A `--conid` for `protect` (decision 38) would let the reply name the conId. Should `protect` match a ticker whatever its case? A summary row whose size is NaN still goes on to the SDK with a NaN quantity. [C72, batch 14]
 - `universe create NAME` over a stored name still writes an empty universe over it (the other half of decision 9): the refusal needs a landed fixture step revised. May it be? `universe remove` from an unknown universe still answers `is empty`; with `--conid`, a universe that has no rows answers `is empty`, exit 0; `universe show` of a stored universe with no rows prints a plain line under `--json`. [D99, C78]
 - The end-of-batch summary of `approve --all` (executed / refused / UNKNOWN / not attempted) is decision 116, not asked. A word between colons that names an emoji is still replaced on lines outside the two proposals screens (the one-line repair is held back by a strict xfail); table titles, and two configured paths that `data backup` prints inside markup, are outside the scan. [C69, C1]
@@ -6960,13 +7108,14 @@ The reviewers' other notes for the owner, one line each:
 - `tests/reconnect_harness.py` sends no market-data type with a snapshot and its trader reads a virtual clock: any world of that harness that sends an OPENING valued on a quote is refused since D60 unless it states its quote as two tests now do. Three fake RPC surfaces (`tests/stale_state_support.py`, `tests/test_approve_exit_orders.py`, `tests/test_auto_executor.py`) hand out a quote and do not answer `get_opening_quote`; whether a test through one of them now passes on the missing attribute instead of on its own reason was not examined. [D60 batch 20, D61 batch 21]
 - The sharded runner's verdict is by failing tests: a run in which every process ends with status 1 for the configuration guard (as in batch 16, when the MMR container was restarted during the run) still reads green. One line in the runner would say so. [batch 16]
 - Handed back by the tests-only work: two ids that failed while the operator's live `trader.yaml` changed during a run; the event loops other synchronous IB-harness tests leave open; the remaining real-time bounds of `tests/test_first_connect_setup.py` and `tests/test_exits_while_a_connection_setup_is_pending.py`. About thirty docstrings of `tests/test_approve_exit_orders.py` and two places of `tests/test_approve_refusal_flag.py` still say "BUG-51 is with the owner"; three reasons in `tests/invariants/test_signal_codec.py` describe a consequence that no longer happens; the executor module's docstring still says `paper_only` strategies "refuse to trade in live mode". [T02 batch 21, D12 batch 17, D73 batch 13, D26 batch 20]
-- 22 tests of `tests/test_invariants_guard_judge_rules.py` are skipped until `tests/invariants/execution_spec.py` exists; a property file moved into a directory pytest does not search passes the hook (the suite's wiring test catches it); the sentences for `tests/invariants/README.md` are the owner's to add. [C91]
+- The 22 tests of `tests/test_invariants_guard_judge_rules.py` that were skipped until `tests/invariants/execution_spec.py` existed are no longer skipped on the final tree (the file came with the execution model); a property file moved into a directory pytest does not search passes the hook (the suite's wiring test catches it); the sentences for `tests/invariants/README.md` are the owner's to add. [C91]
 - The private-values guard: the commit that replaces every number in the tracked files is not made; the push hook is not installed in the main checkout; the account-shaped string in the two reconnect test files waits for the owner's look. [C99]
 - Stale markers and texts: the comment in the exception arm of `Trader._run_order_intent` and the strict xfail in `tests/test_executor_raised_refusal_filing.py` still read "decision needed: new" although decisions 18 and 19 are taken; one strict xfail with an out-of-date reason stays in `tests/test_setup_subscriptions_wiring.py`; the docstring of `tests/invariants/test_stop_price_tick.py` still says "xfail"; `tests/test_runtime_disable_retry.py` still says a disable waits 32 opens. [the narrowing of the exception arm, D07, D110, C48]
 - Module- or session-scoped fixtures that place opening limit orders can fail between 20:00 and 04:00 New York, because the pinned order instant is set per test function; one such fixture was repaired. One test that fails only under load is left as it was: `tests/invariants/test_panel.py::TestExposureScalingOnlyEverReduces::test_an_underinvested_book_is_left_underinvested` (the owner's spec; a filter health check under load). The sibling counting test of `tests/test_loop_engine_exits.py`, which T01 left, was repaired by T02 (batch 21). [C19, T01, T02]
 - One test failed once in a shard of batch 24's run and passed alone, in its file's serial re-run and on the next head: `tests/test_exits_asked_while_a_setup_is_owed_are_not_refused_for_good.py::TestTheRefusalOfAnExitIsNotKeptForGood::test_the_same_intent_asked_again_after_a_setup_has_completed_is_placed` (one parameter; `got['setup_completed'] is True`). The cause was not looked for; no commit of the batch touches the file or its harness. [D07b; batch 24]
 - No review of D29 is on record. D37c and D29 were not read again after their merge. [batch 25]
 - A WARNING that cannot be written costs an exit under the test runner: with standard output replaced by a closed Python file object the trader's WARNING about unreleased shares raised `ValueError` and the exit was answered `REJECTED: ... I/O operation on closed file` (a broken pipe does not do this). The same before and after M1; not checked in a running service. [M1, batch 26]
+- The execution model on the final tree: the whole kill matrix (81 rows) was not run there - twelve rows and the control were - and tier 3 was not run as a whole. Nothing runs tier 2, tier 3 or the kill matrix on a schedule: they are meant to run nightly, and where that is wired is the owner's decision (manual, section 4). The findings have no single register: three ids each name two findings, and the ones against D41 and C14 have no id. A scenario that pairs a world that refuses new exposure with a late broker, a second API client, a quote an opening is refused for, a replay of a recorded paper session and the AutoExecutor are not built (manual, section 11). [the execution model]
 
 ### Owed before the trunk is deployed
 
