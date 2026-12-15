@@ -3952,7 +3952,7 @@ def _handle_propose(mmr: MMR, args: argparse.Namespace):
             _stored = mmr.proposal_detail(proposal_id)
             _said = ((_stored or {}).get('metadata') or {}).get('sizing_result')
             if isinstance(_said, dict) and _said.get('advice'):
-                console.print(f'[yellow]  NOT SIZED: {UNSIZED_NON_STOCK_ADVICE}[/yellow]')
+                console.print(f'[yellow]  NOT SIZED: {escape(str(UNSIZED_NON_STOCK_ADVICE))}[/yellow]')
         except Exception as ex:
             logging.debug('propose: the stored proposal could not be read back: %s', ex)
 
@@ -8789,7 +8789,7 @@ def _handle_strategy_pnl(args: argparse.Namespace):
         console.print('[dim]every figure is in the currency of its row; nothing is converted or '
                       'added across currencies.[/dim]')
     if any(row.get('currency', UNKNOWN) == UNKNOWN for row in rows):
-        console.print(f"[dim]currency {UNKNOWN} for {'some' if stated else 'these'} fills: recorded "
+        console.print(f"[dim]currency {escape(str(UNKNOWN))} for {'some' if stated else 'these'} fills: recorded "
                       'before 2026-12 with a conId that is in no universe, or in universes of two '
                       "currencies. Their figures are in the instruments' own currencies, "
                       'unconverted.[/dim]')
