@@ -8129,13 +8129,24 @@ class Trader():
                         exit_reason=ExitReason.VALIDATED_STANDALONE))
             observable.pipe(ops.take(1)).subscribe(Observer(on_next=on_next, on_error=on_error, on_completed=lambda: None))
             await task.wait()
-            displaced = self.executioner.pop_displaced() if hasattr(self.executioner, 'pop_displaced') else []
+            # A record that cannot be READ must not cost the reply of an
+            # order that is accepted (BUG-224): the error is kept, and only a
+            # placement that FAILED raises it again, to be answered by the
+            # handler at the end exactly as before.
+            unread: Optional[Exception] = None
+            try:
+                read = self.executioner.pop_displaced() if hasattr(self.executioner, 'pop_displaced') else []
+                displaced = read if isinstance(read, list) else []
+            except Exception as ex:
+                unread = ex
             # Whether THIS protective order went out smaller than asked
             # (BUG-206). Read here, before any put-back below passes through
             # the chokepoint again, and reported by the accepted branch only.
             cuts = take_cuts(getattr(self, 'executioner', None))
 
             if not result_trade:
+                if unread is not None:
+                    raise unread
                 # Coordination may already have cancelled the working stop this
                 # order was to replace. Returning the bare error left the
                 # position unprotected without saying so (AUDIT_2026-11-14 B1.9).
@@ -8184,6 +8195,8 @@ class Trader():
             from trader.trading.order_acceptance import ENDED, REJECTED, UNCONFIRMED, await_acceptance
             verdict, detail = await await_acceptance(
                 result_trade, timeout=getattr(self, 'ACCEPTANCE_TIMEOUT_S', 4.0))
+            if unread is not None and verdict in (ENDED, REJECTED):
+                raise unread
             if verdict == ENDED:
                 # Over, and not by IB's word against it (order_acceptance):
                 # some of it traded before it ended, or a cancel that was
@@ -8202,21 +8215,39 @@ class Trader():
                 logging.error(msg)
                 return SuccessFail.fail(error=msg)
             if verdict != REJECTED:
-                if verdict == UNCONFIRMED:
-                    # Kept on no verdict at all. If the broker ends it later
-                    # without its ever having worked, that is said (once).
-                    from trader.trading.executioner import split_displaced
-                    cancelled_for_it = split_displaced(
-                        displaced, getattr(self, 'trading_runtime_ib_client_id', None))[0]
-                    self._watch_kept_protective(
-                        result_trade, getattr(contract, 'symbol', '?'),
-                        [getattr(order, 'orderId', '?') for _contract, order, _remaining in cancelled_for_it])
+                # The order is placed and this is its reply. The bookkeeping
+                # from here on - the watch, and the list of the working exits
+                # it cancelled - is extra information on that reply: when it
+                # fails the reply goes out as the success it is, with ONE
+                # warning that exits may have been cancelled and could not be
+                # listed, and the failure is logged at ERROR (BUG-224; the
+                # direct order door does the same). It used to turn a placed,
+                # accepted stop into an UNKNOWN failure.
                 ok = SuccessFail.success(obj=result_trade)
-                if displaced:
-                    from trader.trading.executioner import describe_displaced
-                    ok.warnings = describe_displaced(displaced)
-                    for line in ok.warnings:
-                        logging.warning('place_standalone_order: %s', line)
+                try:
+                    if verdict == UNCONFIRMED:
+                        # Kept on no verdict at all. If the broker ends it later
+                        # without its ever having worked, that is said (once).
+                        from trader.trading.executioner import split_displaced
+                        cancelled_for_it = split_displaced(
+                            displaced, getattr(self, 'trading_runtime_ib_client_id', None))[0]
+                        self._watch_kept_protective(
+                            result_trade, getattr(contract, 'symbol', '?'),
+                            [getattr(order, 'orderId', '?') for _contract, order, _remaining in cancelled_for_it])
+                    if displaced:
+                        from trader.trading.executioner import describe_displaced
+                        lines = describe_displaced(displaced)
+                        for line in lines:
+                            logging.warning('place_standalone_order: %s', line)
+                        ok.warnings = lines
+                except Exception as ex:
+                    unread = ex
+                if unread is not None:
+                    logging.error(
+                        'place_standalone_order: could not list the working exits this order cancelled (its '
+                        'result stands as it is): %s: %s', type(unread).__name__, unread)
+                    ok.warnings = ['working exit order(s) may have been cancelled to make room for this order '
+                                   'and could not be listed: check `mmr orders`']
                 if cuts:
                     # The stop covers less than was asked: other working
                     # orders, or an earlier send IB has not confirmed, hold
@@ -8472,7 +8503,19 @@ class Trader():
             return await self._account_for_displaced(displaced, symbol, restore=restore)
         except Exception as ex:
             logging.error('could not account for displaced exits of %s: %s', symbol, ex)
-            return (f' Working exit order(s) were CANCELLED to make room for this placement and '
+            # The sentence names the orders, in the bracketed form of the
+            # others: this place holds the list and printed no ids (BUG-224).
+            # An entry that cannot be read is named '?'.
+            cancelled_ids = []
+            try:
+                for item in displaced:
+                    try:
+                        cancelled_ids.append(getattr(item[1], 'orderId', '?'))
+                    except Exception:
+                        cancelled_ids.append('?')
+            except Exception:
+                cancelled_ids = ['?']
+            return (f' Working exit order(s) {cancelled_ids} were CANCELLED to make room for this placement and '
                     f'could not be accounted for ({type(ex).__name__}: {ex}): check `mmr orders` '
                     f'and re-protect {symbol} if it is still held.')
 

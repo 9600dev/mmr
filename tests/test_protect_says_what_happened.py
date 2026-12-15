@@ -538,3 +538,110 @@ async def test_the_words_of_an_unexpected_error_do_not_change_how_the_request_is
         assert stack.broker.sent == []
     finally:
         stack.close()
+
+
+# ---------------------------------------------------------------------------
+# 5. BUG-224 (the protect half): the bookkeeping itself fails
+# ---------------------------------------------------------------------------
+
+NOT_LISTED = ('working exit order(s) may have been cancelled to make room for this order and could not be '
+              'listed: check `mmr orders`')
+
+
+def _the_read_fails(stack):
+    def unreadable():
+        raise RuntimeError('the record cannot be read')
+
+    stack.trader.executioner.pop_displaced = unreadable
+
+
+def _describing_fails(monkeypatch):
+    import trader.trading.executioner as executioner
+
+    def undescribable(displaced):
+        raise RuntimeError('the record cannot be described')
+
+    monkeypatch.setattr(executioner, 'describe_displaced', undescribable)
+
+
+def _lock_is_free(stack):
+    lock = stack.trader._order_lock
+    return stack.trader._order_lock_owner is None and (lock is None or not lock.locked())
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize('broken', ['the record cannot be read', 'the record cannot be described'])
+@pytest.mark.parametrize('answer', ['working', 'no-word-yet'])
+async def test_an_accepted_protect_is_answered_as_placed_when_its_bookkeeping_fails(
+        tmp_path, monkeypatch, caplog, broken, answer):
+    """The trailing stop replaced the stop and the broker took it (or has said nothing yet,
+    which is kept). Then the record of the exits it cancelled cannot be read, or cannot be
+    described. That used to turn a placed, accepted stop into a failure - which the operator
+    might answer by sending it again. The reply is the success it is: it names the order, with
+    ONE warning that exits may have been cancelled and could not be listed; the failure is
+    logged at ERROR; the order lock is free and nothing else was sent."""
+    stack = staged_stack(tmp_path, held=100, other_held=50)
+    broker = stack.broker
+    try:
+        stop_id = await _a_working_stop(stack)
+        if answer == 'no-word-yet':
+            broker.on_exchange(lambda sent: sent.order_type == 'TRAIL', broker.silent)
+        if broken == 'the record cannot be read':
+            _the_read_fails(stack)
+        else:
+            _describing_fails(monkeypatch)
+        with caplog.at_level(logging.ERROR):
+            result = await stack.api.place_standalone_order(audit(), 'SELL', 100, 'TRAIL', trailing_percent=5.5)
+
+        assert result.is_success(), result.error
+        assert result.obj.order.orderType == 'TRAIL' and float(result.obj.order.totalQuantity) == 100.0
+        assert result.warnings == [NOT_LISTED] and result.journal_status == 'SUBMITTED'
+        assert [(s.order_type, s.quantity) for s in broker.sent] == [('STP', 100.0), ('TRAIL', 100.0)]
+        assert broker.cancels == [stop_id] and _lock_is_free(stack)
+        (line,) = _errors(caplog, 'could not list the working exits')
+        assert f'RuntimeError: {broken}' in line
+    finally:
+        stack.close()
+
+
+@pytest.mark.asyncio
+async def test_control_a_rejected_protect_whose_record_cannot_be_read_is_still_a_failure(tmp_path):
+    """Only an accepted order's reply is kept. A replacement the broker rejected, with a
+    record that cannot be read, is answered by the handler as before: a failure (worded since
+    BUG-223), and nothing is placed for exits nobody can list."""
+    stack = staged_stack(tmp_path, held=100, other_held=50)
+    broker = stack.broker
+    try:
+        stop_id = await _a_working_stop(stack)
+        broker.on_exchange(lambda sent: sent.order_type == 'TRAIL', broker.reject())
+        _the_read_fails(stack)
+
+        result = await stack.api.place_standalone_order(audit(), 'SELL', 100, 'TRAIL', trailing_percent=5.5)
+
+        assert not result.is_success() and 'RuntimeError: the record cannot be read' in result.error
+        assert len(broker.sent) == 2 and broker.cancels == [stop_id] and broker.working(audit()) == []
+    finally:
+        stack.close()
+
+
+def test_the_fallback_sentence_names_the_orders_it_holds():
+    """When the accounting of a FAILED order's cancelled exits itself raises, the failure
+    gains the fallback sentence - which held the list and printed no ids. It names them, in
+    the bracketed form of the other sentences; an entry that cannot be read is '?'."""
+    from types import SimpleNamespace
+
+    from trader.trading.trading_runtime import Trader
+
+    class Runtime:
+        _displaced_note = Trader._displaced_note
+
+        async def _account_for_displaced(self, displaced, symbol, *, restore, outcome_known=False):
+            raise RuntimeError('ledger down')
+
+    record = [(SimpleNamespace(symbol='AUDIT'), SimpleNamespace(orderId=41), 60.0),
+              (SimpleNamespace(symbol='AUDIT'), SimpleNamespace(orderId=42), 40.0), None]
+    for kwargs in ({}, {'outcome_known': True}):
+        note = asyncio.run(Runtime()._displaced_note(record, 'AUDIT', restore=False, **kwargs))
+        assert note == (" Working exit order(s) [41, 42, '?'] were CANCELLED to make room for this placement and "
+                        "could not be accounted for (RuntimeError: ledger down): check `mmr orders` and re-protect "
+                        "AUDIT if it is still held.")
