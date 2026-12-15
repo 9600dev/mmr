@@ -41,6 +41,7 @@ from trader.trading import reservation_release
 from trader.trading import quote_usability
 from trader.trading.ib_farms import FarmStatus
 from trader.trading.order_identity import order_identity, placed_by
+from trader.trading.reduction_capacity import WorkingOrder, exits_exceeding_position
 from trader.trading.order_reference import order_owner, split_order_reference
 from trader.trading.order_split import SplitPlan, split_order
 from trader.trading.order_structure import rejection_for_order
@@ -7863,7 +7864,10 @@ class Trader():
                 # Self-checks of the order path that failed while an order was
                 # being placed, since this start (_note_failed_self_check).
                 + (' failed_self_checks=%d' % _self_checks['count']
-                   if (_self_checks := _failed_self_checks_stated(self)) else ''),
+                   if (_self_checks := _failed_self_checks_stated(self)) else '')
+                # Working exits that can execute more than the position holds
+                # (it shrank with no order of ours). Reported, never corrected.
+                + self._exits_over_pulse_text(),
             )
             self._say_farm_outage()
         except Exception as ex:
@@ -8753,6 +8757,112 @@ class Trader():
         except Exception as ex:
             logging.warning('ib.positions() failed, using cache: %s', ex)
         return [p for p in self.portfolio.get_positions() if p.account == self.ib_account]
+
+    def _exit_report_fields(self, trade) -> dict:
+        """What the report on working exits larger than the position reads
+        off one order (owner decision 20; ``reduction_capacity.
+        exits_exceeding_position``). Never raises: a field that cannot be
+        read is the value that counts the order as nothing (``remaining``
+        None) or as an order on its own (no group, no parent).
+
+        ``remaining`` is what reduction coordination would count the order
+        for - ``_working_reduction_quantity``, with its guards: a quantity
+        that cannot be believed is unreadable, never a number.
+        """
+        order = getattr(trade, 'order', trade)
+
+        def whole(name: str) -> int:
+            try:
+                return int(getattr(order, name, 0) or 0)
+            except (TypeError, ValueError, OverflowError):
+                return 0
+
+        try:
+            remaining: Optional[float] = float(_working_reduction_quantity(trade))
+        except Exception:
+            remaining = None
+        group = getattr(order, 'ocaGroup', '')
+        group = group if isinstance(group, str) else ''
+        return {
+            'remaining': remaining,
+            'ocaGroup': group,
+            'ocaType': whole('ocaType') if group else 0,
+            'parentId': whole('parentId'),
+        }
+
+    def _exits_over_position(self) -> Optional[Dict[int, str]]:
+        """conId -> ``<working>/<held>`` for every instrument whose working
+        exits can execute more than the pinned account holds, or that has a
+        stop working over no position - or None when that cannot be said.
+
+        Local reads only (``get_positions`` and ib_async's own list of open
+        trades): this runs in the pulse. The orders judged are the pinned
+        account's that have not ended elsewhere (``ended_elsewhere``); the
+        attached child of an order that is still listed is left out by the
+        rule itself. None - nothing is said - unless the socket is
+        connected, this connection has completed a positions sync and the
+        open trades could be listed: "no position" must be an answer, not a
+        table that has not been filled yet.
+        """
+        ib = self.client.ib
+        if ib.isConnected() is not True or getattr(self, '_positions_synced_ib', None) is not ib:
+            return None
+        trades = ib.openTrades()
+        if not isinstance(trades, (list, tuple)):
+            return None
+        held = []
+        for position in self.get_positions() or []:
+            contract = getattr(position, 'contract', None)
+            if contract is None:
+                continue
+            held.append((int(getattr(contract, 'conId', 0) or 0), float(num(position.position, float('nan')))))
+        orders = []
+        for trade in trades:
+            order = trade.order
+            if (getattr(order, 'account', '') != self.ib_account
+                    or trade.orderStatus.status in self._TERMINAL_STATUSES
+                    or self.ended_elsewhere(trade) is True):
+                continue
+            fields = self._exit_report_fields(trade)
+            orders.append(WorkingOrder(
+                con_id=int(getattr(trade.contract, 'conId', 0) or 0),
+                order_id=int(getattr(order, 'orderId', 0) or 0),
+                action=str(getattr(order, 'action', '') or '').upper(),
+                quantity=fields['remaining'], oca_group=fields['ocaGroup'], oca_type=fields['ocaType'],
+                stop=str(getattr(order, 'orderType', '') or '').upper() in self._STOP_ORDER_TYPES,
+                parent_id=fields['parentId']))
+        return {found.con_id: f'{found.working:g}/{found.position:g}'
+                for found in exits_exceeding_position(held, orders)}
+
+    _STOP_ORDER_TYPES = frozenset({'STP', 'STP LMT', 'TRAIL', 'TRAIL LIMIT'})
+
+    def _exits_over_pulse_text(self) -> str:
+        """`` exits_over=[<conId>:<working>/<held>,...]`` while working exits
+        can execute more than the position holds, '' otherwise (owner
+        decision 20: "operator exits never touched, mismatch reported in
+        reconcile and the pulse"). Reports; places and cancels nothing.
+
+        An instrument is named only when the PREVIOUS pulse saw it too: IB
+        reports an execution before the position it creates (0.38 s measured
+        2026-12-09), and a stop placed in that gap is not a finding. A pulse
+        at which the question could not be asked remembers nothing, so the
+        next one starts the count again. Never raises: an exception escaping
+        the pulse ends the pulse for good.
+        """
+        try:
+            now = self._exits_over_position()
+        except Exception as ex:
+            now = None
+            said = f'{type(ex).__name__}: {ex}'
+            if getattr(self, '_exits_over_failure_said', None) != said:
+                self._exits_over_failure_said = said
+                logging.warning('pulse: working exits could not be compared with the positions (%s); '
+                                'exits_over is not reported meanwhile', said)
+        before = getattr(self, '_exits_over_last_pulse', None) or {}
+        self._exits_over_last_pulse = now
+        found = now or {}
+        standing = [f'{con_id}:{found[con_id]}' for con_id in sorted(found) if con_id in before]
+        return f' exits_over=[{",".join(standing)}]' if standing else ''
 
     async def reconcile_with_broker(self) -> dict:
         """Cross-check recent proposals + positions against live IB truth.
