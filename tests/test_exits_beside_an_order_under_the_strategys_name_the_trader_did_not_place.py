@@ -13,7 +13,15 @@ is not adopted, no cancel is asked for it, and the close is deferred on the exec
 prediction while that order covers the whole position and otherwise goes to the trader, which
 cuts it around the order (D38).
 
-THIS FILE runs the same nine exits on the tree before the unit and on the tree with it and
+NOT every order under the strategy's name that another client placed is foreign for that
+PREDICTION: only a STOP is - the order that used to be adopted, behind which no close ever
+left. A sell LIMIT another client placed under that name was never adopted and never
+predicted behind: the close goes to the trader, which defers it while the order works and,
+asked again, places it once the order has ended (the trader reads every client's open orders
+anew; the snapshot a prediction is made from goes on listing such an order after it has
+ended - D37 rule 6 is not built). That close is as it was: ``ends`` below.
+
+THIS FILE runs the same twelve exits on the tree before the unit and on the tree with it and
 states what reaches the broker. Run it on the tree before with ``MMR_D40_TREE=before`` (a
 scratch worktree of the base commit; the file imports nothing the unit adds).
 
@@ -28,6 +36,11 @@ scratch worktree of the base commit; the file imports nothing the unit adds).
     partial-close    the operator sells 30 of the 104 directly, beside client 77's stop for 4
     crossing         the operator sells 150 against 104 held, beside client 77's stop for 4:
                      the reduction half
+    ends             a strategy's close, its own 8% stop working, beside an order for all 104
+                     UNDER THE STRATEGY'S NAME that then ENDS where it was placed - gone from
+                     the open orders, the trader's client told nothing, so the trader's
+                     snapshot still lists it as Submitted: client 77's sell LIMIT, a sell
+                     limit typed into TWS, client 77's STOP
 
   through the real AutoExecutor over the model broker (tests/executor_model_broker.py) with
   the trader as it is since D38 modelled on top (its snapshot states its client id, it cuts
@@ -66,6 +79,17 @@ protective orders", G1) that accepts it:
   plain, partial-close, crossing
                    identical. "G4, every book without such orders: identical"; the direct
                    orders do not pass through the executor.
+  ends             the two sell LIMITs: IDENTICAL on both trees. While the order works the
+                   close is deferred by the TRADER (the strategy's own stop cancelled for the
+                   attempt); once it has ended, the close asked again, SELL 4 MKT is sent.
+                   (Predicted behind such an order, that close waited for good on the row the
+                   snapshot still lists: the review of this unit found it, and the part of the
+                   brief's rule 2 that predicts behind a non-stop order under the strategy's
+                   name is handed back with D37.)
+                   client 77's STOP: nothing is sent on either tree, while it works or after
+                   it has ended - before, the order is adopted and the close waits on it;
+                   now it waits on the prediction, the strategy's own stop left working. No
+                   close that the tree before sent is withheld. Sentence as for ``whole``.
 
 In no cell is an exit that the tree before sent refused, delayed, cut or resized, and no
 protective order that stayed working there is cancelled.
@@ -195,6 +219,99 @@ def test_a_strategys_close_through_the_real_stack(native, book):
     the_strategy_closes(ctx)
 
     assert what_reached_the_broker(ctx, asked) == REAL[book][TREE]
+
+
+def an_order_under_the_strategys_name_that_can_end(ctx, kind, typed):
+    """A working SELL for all 104 under the strategy's name that the trader's client did not
+    place - API client 77's, or (``typed``) one typed into TWS: no API order id. It is among
+    the session's open orders while its status is Submitted, and reported to the tracker
+    once."""
+    number, client, permanent = (0, 0, TYPED_PERM_ID) if typed else (THEIRS, OTHER_CLIENT, THEIR_PERM_ID)
+    total = Decimal(104)
+    order = Order(orderId=number, clientId=client, permId=permanent, action='SELL', totalQuantity=total,
+                  orderType=kind, lmtPrice=30.0 if kind == 'LMT' else None, auxPrice=8.0 if kind == 'STP' else None,
+                  account=ctx.server.ib_account, tif='GTC', orderRef=NATIVE_OWNER)
+    trade = Trade(HELD, order, OrderStatus(orderId=number, permId=permanent, clientId=client, status='Submitted',
+                                           filled=Decimal(0), remaining=total))
+    own = ctx.server.client.ib.openTrades
+    ctx.server.client.ib.openTrades = lambda: [*([trade] if trade.orderStatus.status == 'Submitted' else []), *own()]
+    reported(ctx, trade)
+    return trade
+
+
+def the_strategy_says_sell(ctx, minute):
+    ctx.manager._process_signal(make_work(strategy_name=NATIVE_OWNER, conid=HELD.conId, action=Action.SELL,
+                                          bar_ts=TS + pd.Timedelta(minutes=minute)))
+    for _pass in range(3):
+        ctx.manager.manage_positions()
+
+
+def sent_after_the_entry(ctx, asked):
+    reached = what_reached_the_broker(ctx, asked)
+    return dict(orders=[(trade.order.action, float(trade.order.totalQuantity), trade.order.orderType)
+                        for trade in ctx.server.placed[1:]],
+                own_stop=ctx.server.placed[1].orderStatus.status, cancels_written=reached['cancels_written'],
+                close=reached['close'], deferred=reached['deferred'], names=reached['names'])
+
+
+def _left_to_the_trader(names):
+    """A sell LIMIT under the strategy's name, on BOTH trees: deferred by the trader while it
+    works; sold once it has ended."""
+    return dict(
+        while_it_works=dict(orders=[('SELL', 4.0, 'STP')], own_stop='Cancelled', cancels_written=[2],
+                            close='WAITING', deferred='by the trader', names=names),
+        after_it_ended=dict(orders=[('SELL', 4.0, 'STP'), ('SELL', 4.0, 'MKT')], own_stop='Cancelled',
+                            cancels_written=[2], close='WORKING', deferred=None, names=''))
+
+
+_BY_CLIENT_77 = f'[{THEIRS} (owner {NATIVE_OWNER}) placed by API client {OTHER_CLIENT}]'
+_NOTHING_SENT_ADOPTED = dict(orders=[('SELL', 4.0, 'STP')], own_stop='Submitted', cancels_written=[],
+                             close='WAITING', deferred=None, names='')
+_NOTHING_SENT_PREDICTED = dict(orders=[('SELL', 4.0, 'STP')], own_stop='Submitted', cancels_written=[],
+                               close='WAITING', deferred='predicted', names=_BY_CLIENT_77)
+
+ENDS = {
+    'client-77s-limit': ('LMT', False, dict(before=_left_to_the_trader(_BY_CLIENT_77),
+                                            now=_left_to_the_trader(_BY_CLIENT_77))),
+    'a-limit-typed-into-tws': ('LMT', True, dict(
+        before=_left_to_the_trader(f'[manual order (permId {TYPED_PERM_ID}; owner {NATIVE_OWNER})]'),
+        now=_left_to_the_trader(f'[manual order (permId {TYPED_PERM_ID}; owner {NATIVE_OWNER})]'))),
+    'client-77s-stop': ('STP', False, dict(
+        before=dict(while_it_works=_NOTHING_SENT_ADOPTED, after_it_ended=_NOTHING_SENT_ADOPTED),
+        now=dict(while_it_works=_NOTHING_SENT_PREDICTED, after_it_ended=_NOTHING_SENT_PREDICTED))),
+}
+
+
+@pytest.mark.parametrize('book', list(ENDS))
+def test_a_strategys_close_beside_an_order_under_its_name_that_then_ends_where_it_was_placed(
+        native, monkeypatch, book):
+    """``ends``. 104 held, 4 of them the strategy's with its own 8% stop working (order 2).
+    An order for all 104 under the strategy's name that the trader's client did not place;
+    the strategy says SELL; that order then ends where it was placed and the trader's client
+    is told nothing - its snapshot goes on listing the order as Submitted - and the strategy
+    says SELL on each of the next three bars."""
+    from test_exchange_rate_rows_exit_differential import _a_holding_of_four
+    kind, typed, expected = ENDS[book]
+    ctx = native
+    _a_holding_of_four(ctx, monkeypatch, with_its_stop=True)
+    asked = cancels_reach_the_trader(ctx)
+    theirs = an_order_under_the_strategys_name_that_can_end(ctx, kind, typed)
+    ctx.manager.manage_positions()
+    assert [(trade.order.orderId, trade.order.orderType, trade.orderStatus.status)
+            for trade in ctx.server.placed[1:]] == [(2, 'STP', 'Submitted')], 'premise: its own stop is working'
+
+    the_strategy_says_sell(ctx, minute=1)
+    while_it_works = sent_after_the_entry(ctx, asked)
+
+    theirs.orderStatus.status = 'Cancelled'      # ended at the broker; the tracker is told nothing
+    listed = [(row['clientId'], row['orderId'], row['status'])
+              for row in asyncio.run(ctx.api.execution_snapshot())['orders']
+              if row.get('permId') == theirs.order.permId]
+    assert listed == [(theirs.order.clientId, theirs.order.orderId, 'Submitted')], 'premise: the snapshot is stale'
+    for minute in (2, 3, 4):
+        the_strategy_says_sell(ctx, minute)
+
+    assert dict(while_it_works=while_it_works, after_it_ended=sent_after_the_entry(ctx, asked)) == expected[TREE]
 
 
 @pytest.mark.parametrize('exit_, sold', [('partial-close', [('MKT', 30.0)]), ('crossing', [('MKT', 100.0)])])

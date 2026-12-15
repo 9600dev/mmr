@@ -14,8 +14,13 @@ THE RULES (the brief's numbers; rule 5 is tests/test_executor_keeps_a_stop_cut_a
   1. a row is the strategy's OWN protective order iff it carries the strategy's name, is a
      working SELL stop on the instrument, and does not show that the trader's client did not
      place it;
-  2. a row is FOREIGN for the deferral prediction when it carries another owner's name OR
-     shows that the trader's client did not place it;
+  2. a row is FOREIGN for the deferral prediction when it carries another owner's name, OR
+     is a STOP under the strategy's name that shows the trader's client did not place it
+     (the order that used to be taken for the holding's own stop: no close ever left behind
+     it). HANDED BACK with D37: an order under the strategy's name that the trader's client
+     did not place and that is NOT a stop. The close is not predicted behind it; it goes to
+     the trader, as it always did
+     (``test_an_order_under_the_strategys_name_that_is_not_a_stop_is_left_to_the_trader``);
   3. the predicted DEFERRED sentence names the order as the trader names it since D38, and a
      deferral the executor predicted is examined by the row it names - by its number, or by
      its permanent id when it has no API order id;
@@ -27,7 +32,10 @@ an API order id under another client's id, or is a working order with no API ord
 that states no client id shows nothing and is read by its name, as before.
 
 NOT BUILT, handed back: a verdict of the TRADER that names a manual order is not waited on by
-its permanent id (see ``test_a_verdict_of_the_trader_is_examined_as_it_always_was``).
+its permanent id (see ``test_a_verdict_of_the_trader_is_examined_as_it_always_was``); and the
+part of rule 2 named above. Both for one reason: the trader's snapshot goes on listing an
+order its client did not place after that order has ended (D37 rule 6 is not built), and only
+the trader, asked again, reads every client's open orders.
 """
 from types import SimpleNamespace
 
@@ -125,6 +133,46 @@ def test_which_rows_show_that_the_traders_client_did_not_place_them(fields, else
     row = stop_row(OWNER, BY_CLIENT_77, **fields)
     assert AutoExecutor._placed_elsewhere(row, TRADER) is elsewhere
     assert AutoExecutor._is_owned_protective(row, OWNER, CONID, TRADER) is (not elsewhere)
+
+
+@pytest.mark.parametrize('kind', ['LMT', 'MKT', 'MOC'])
+@pytest.mark.parametrize('placed_by', [BY_CLIENT_77, TYPED_INTO_TWS])
+def test_an_order_under_the_strategys_name_that_is_not_a_stop_is_left_to_the_trader(placed_by, kind):
+    """HANDED BACK with D37. Another client's sell LIMIT under the strategy's name, for the
+    whole position. It is not the strategy's protective order (it never was: it is no stop)
+    and the executor never predicted a deferral behind it: the close goes to the trader,
+    which defers it while that order works and - asked again on the backoff - places it once
+    the order has ended. Predicted behind it, the close would be examined from the trader's
+    snapshot, which goes on listing the order after it has ended: it waited for good where
+    it is sent today (the differential file of this unit, ``ends where it was placed``).
+
+    The same row as a STOP is foreign for the prediction: that is the order the executor used
+    to take for the holding's own stop, behind which no close ever left."""
+    row = stop_row(OWNER, placed_by, orderType=kind)
+    executor = bare_executor([row])
+    intent = dict(strategy=OWNER, conid=CONID)
+    predicted_behind_it = (
+        'DEFERRED: SELL 140 not placed: all 140 held are reserved by working reductions owned elsewhere '
+        f'[{AutoExecutor._names_foreign_row(row, TRADER)}]; that owner must retire them (or cancel them explicitly) '
+        f'before this close {_PREDICTED_DEFERRAL_ENDING}')
+
+    assert AutoExecutor._placed_elsewhere(row, TRADER) is True, 'premise: it is not the trader\'s client\'s'
+    assert AutoExecutor._is_owned_protective(row, OWNER, CONID, TRADER) is False
+    assert AutoExecutor._foreign_for_prediction(row, OWNER, CONID, TRADER) is False
+    assert AutoExecutor._covering_foreign_row(OWNER, CONID, HELD, [row], TRADER) is None
+    assert AutoExecutor._foreign_cover(OWNER, CONID, HELD, [row], TRADER) is None
+    assert AutoExecutor._foreign_reductions_reserve_all(OWNER, CONID, HELD, [row], TRADER) is False
+    assert executor._foreign_reservation_covering(OWNER, CONID, HELD, [row]) is None
+    assert executor._named_orders_working(intent, predicted_behind_it) is False
+
+    stop = dict(row, orderType='STP')
+    assert AutoExecutor._foreign_for_prediction(stop, OWNER, CONID, TRADER) is True
+    assert AutoExecutor._covering_foreign_row(OWNER, CONID, HELD, [stop], TRADER) is not None
+    assert bare_executor([stop])._named_orders_working(intent, predicted_behind_it) is True
+    # ... and under another name every working SELL is foreign, a stop or not, as it always was:
+    for name in (ANOTHER, NOBODY):
+        assert AutoExecutor._foreign_for_prediction(dict(row, orderRef=name), OWNER, CONID, TRADER) is True
+        assert AutoExecutor._foreign_for_prediction(dict(row, orderRef=name), OWNER, CONID, None) is True
 
 
 # ---------------------------------------------------------------------------

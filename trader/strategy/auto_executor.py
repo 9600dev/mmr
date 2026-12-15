@@ -3797,8 +3797,7 @@ class AutoExecutor:
         order has no API order id, by IB's permanent id (``manual order
         (permId <p>; owner <name>)``; a permId is never taken for an order
         number, nor a number for a permId), and the row it names is foreign
-        when it carries another owner's name OR shows that the trader's
-        client did not place it (_placed_elsewhere).
+        as it was for that prediction (_foreign_for_prediction).
 
         A verdict of the TRADER is examined exactly as it always was: by the
         numbers it names, among the rows under another owner's name. The
@@ -3824,8 +3823,7 @@ class AutoExecutor:
                     or (row.get('permId') in manual and not has_api_order_id(row.get('orderId'))))
                    and int(row.get('conId', 0) or 0) == int(intent['conid'])
                    and str(row.get('action', '')).upper() == 'SELL'
-                   and (split_order_reference(row.get('orderRef'))[0] != intent['strategy']
-                        or self._placed_elsewhere(row, trader_client_id))
+                   and self._foreign_for_prediction(row, intent['strategy'], intent['conid'], trader_client_id)
                    and any(row.get(field) in _WORKING_STATUSES for field in ('status', 'brokerStatus'))
                    and row.get('operatorReleased') is not True   # the operator settled it: it holds nothing
                    for row in rows)
@@ -3843,8 +3841,7 @@ class AutoExecutor:
         together = 0.0
         for row in rows:
             if (int(row.get('conId', 0) or 0) != int(conid) or str(row.get('action', '')).upper() != 'SELL'
-                    or (split_order_reference(row.get('orderRef'))[0] == strategy
-                        and not AutoExecutor._placed_elsewhere(row, trader_client_id))
+                    or not AutoExecutor._foreign_for_prediction(row, strategy, conid, trader_client_id)
                     or not any(row.get(field) in _WORKING_STATUSES for field in ('status', 'brokerStatus'))
                     or row.get('operatorReleased') is True):   # the operator settled it: no reservation
                 continue
@@ -3870,13 +3867,14 @@ class AutoExecutor:
         so this can only predict deferrals the server would issue anyway.
 
         FOREIGN (owner decision 12: "the executor recognises a foreign order
-        by client, not by owner name"): a row under another owner's name, OR
-        one that shows the trader's client did not place it - another API
-        client's order, or one typed into TWS or the mobile app, under
-        whatever name (_placed_elsewhere). ``trader_client_id`` is the client
-        id the trader's snapshot states; a caller that does not pass it has
-        the snapshot of this pass read for it. A snapshot that states none
-        (an older trader_service) is read as before: by the owner name alone.
+        by client, not by owner name"; _foreign_for_prediction): a row under
+        another owner's name, OR a STOP under the strategy's own name that
+        shows the trader's client did not place it - another API client's, or
+        one typed into TWS or the mobile app (_placed_elsewhere).
+        ``trader_client_id`` is the client id the trader's snapshot states; a
+        caller that does not pass it has the snapshot of this pass read for
+        it. A snapshot that states none (an older trader_service) is read as
+        before: by the owner name alone.
 
         The order is named as the trader names it in its own verdict
         (TradeExecutioner._names_competing_order): a numbered row as it always
@@ -3898,6 +3896,38 @@ class AutoExecutor:
                 f"owned elsewhere [{AutoExecutor._names_foreign_row(row, trader_client_id)}]; that owner must retire "
                 f"them (or cancel them explicitly) before this close{elsewhere} (predicted before cancelling own "
                 f"protection)")
+
+    @staticmethod
+    def _foreign_for_prediction(row, strategy, conid, trader_client_id) -> bool:
+        """Is this row of the trader's snapshot FOREIGN for the executor's own
+        prediction of a DEFERRED verdict?
+
+        Yes when it carries another owner's name (the rule there always was),
+        and - owner decision 12 - when it carries the strategy's OWN name, is
+        a SELL stop on the instrument and shows that the trader's client did
+        not place it (_placed_elsewhere). That is the order the executor took
+        for the holding's own stop while it told own from foreign by the name
+        alone: a close asked for its cancel first, the trader never cancels
+        an order its client did not place, and so no close ever left behind
+        it. Predicting the deferral there withholds nothing that was sent.
+
+        NOT foreign here, although it is not the strategy's either: an order
+        under the strategy's name that the trader's client did not place and
+        that is NOT a stop (a sell limit another client or TWS placed under
+        that name). The executor never predicted behind such an order: the
+        close goes to the trader, which defers it while that order works and
+        - asked again on the backoff - places it once the order has ended,
+        because the trader reads every client's open orders anew. A
+        prediction is made again from the trader's snapshot, which goes on
+        listing an order its client did not place after it has ended; made
+        behind such an order it would keep a close waiting that is sent
+        today. Until the snapshot retires those rows (D37, rule 6) that order
+        is left to the trader's verdict.
+        """
+        if split_order_reference(row.get('orderRef'))[0] != strategy:
+            return True
+        return (AutoExecutor._placed_elsewhere(row, trader_client_id)
+                and AutoExecutor._is_owned_protective(row, strategy, int(conid)))
 
     @staticmethod
     def _names_foreign_row(row, trader_client_id) -> str:
@@ -3936,8 +3966,7 @@ class AutoExecutor:
         foreign = []
         for row in rows:
             if (int(row.get('conId', 0) or 0) != int(conid) or str(row.get('action', '')).upper() != 'SELL'
-                    or (split_order_reference(row.get('orderRef'))[0] == strategy
-                        and not AutoExecutor._placed_elsewhere(row, trader_client_id))
+                    or not AutoExecutor._foreign_for_prediction(row, strategy, conid, trader_client_id)
                     or not any(row.get(field) in _WORKING_STATUSES for field in ('status', 'brokerStatus'))
                     or row.get('operatorReleased') is True):   # the operator settled it: no reservation
                 continue
@@ -6492,8 +6521,9 @@ class AutoExecutor:
         completed order without one, this client's own included).
 
         The one statement of it: which stop is the strategy's own
-        (_is_owned_protective), which order is foreign for the deferral
-        prediction (_covering_foreign_row, _foreign_reductions_reserve_all,
+        (_is_owned_protective), which stop under the strategy's name is
+        foreign for the deferral prediction (_foreign_for_prediction, asked by
+        _covering_foreign_row, _foreign_reductions_reserve_all and
         _named_orders_working) and which orders keep a cut stop short
         (_orders_not_ours) all ask this.
         """
