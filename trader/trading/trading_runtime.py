@@ -3350,9 +3350,24 @@ class Trader():
 
         Not a read: a position read that fails, a size that is not a number
         (NaN, an infinity), a conId, an action or a quantity that cannot be
-        judged. A second read of the position, made by the caller in the
-        same synchronous stretch as its classification; it decides nothing
-        about whether the order is refused or sent.
+        judged - and a row of the instrument that states NO size. The exit
+        classifier counts such a row as 0.0 (no order becomes an exit by
+        it), so a close of that holding is in this branch too; to an opening
+        the position is unknown, "what a position read that FAILS already
+        gives" (owner decision 72), and it is the row the cache serves
+        before a connection's first positions sync. Read as "nothing held",
+        its after-hours refusal was stated final where the tree before the
+        unit sent the close under the same id once the row stated its size
+        (second review of fix unit C13).
+
+        A second read of the position, made by the caller in the same
+        synchronous stretch as its classification; it decides nothing about
+        whether the order is refused or sent. ONE read, and the rows are
+        gone through here: the read, the row filter and the sum are
+        ``_signed_position``'s, line for line, and a row with no size ends
+        it. The opening side's own reader (``_opening_position``) gives the
+        same answer and is not called: it stays the concentration check's
+        alone (tests/test_opening_position_order_paths.py holds that).
         """
         try:
             conid = int(getattr(contract, 'conId', 0) or 0)
@@ -3362,8 +3377,21 @@ class Trader():
         act = str(action).strip().upper()
         if conid <= 0 or act not in ('BUY', 'SELL') or not math.isfinite(qty) or qty <= 0:
             return False
-        held = self._signed_position(conid)
-        if held is None or not math.isfinite(held):
+        try:
+            positions = self.get_positions()
+        except Exception as ex:
+            logging.warning('could not read broker positions for exit-class check: %s', ex)
+            return False
+        held = 0.0
+        for p in positions or []:
+            c = getattr(p, 'contract', None)
+            # get_positions owns account filtering at the broker/cache boundary.
+            if c is not None and int(getattr(c, 'conId', 0) or 0) == conid:
+                size = getattr(p, 'position', 0.0)
+                if size is None:
+                    return False                    # a row with no size: not a read
+                held += float(size or 0.0)
+        if not math.isfinite(held):
             return False
         return not reduces_exposure(act, held, qty)
 

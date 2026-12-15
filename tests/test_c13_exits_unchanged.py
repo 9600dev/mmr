@@ -464,3 +464,169 @@ async def test_the_same_close_under_an_ordinary_owner_is_filed_as_it_was(monkeyp
         assert not again.is_success() and 'daily turnover cap for orb_wds:' in str(again.error), again.error
         assert d.sent() == [] and d.cancels == []
         assert _filed(d) == ('REJECTED', 0)
+
+
+# ---------------------------------------------------------------------------
+# A close whose position row states NO SIZE, refused after hours
+# ---------------------------------------------------------------------------
+#
+# A position row can state no size: it is what MMR's cache keeps when the
+# last position message for the instrument carried none, and what
+# ``get_positions`` serves before a connection's first positions sync. The
+# exit classifier counts such a row as 0.0 - no order becomes an exit by it -
+# so a physical close of that holding is in the opening-only branch, like one
+# whose read failed. To an opening that position is UNKNOWN (owner decision
+# 72: "what a position read that FAILS already gives"). After hours it is
+# refused in the opening's sentence, which begins with the contract's symbol;
+# for a contract called UNKNOWN or DEFERRED those words have always filed the
+# request "may be asked again", and the SAME request id went out once the
+# position was readable. The read behind the after-hours class statement
+# took the classifier's 0.0 for a read of "nothing held", stated the class,
+# and these cells were filed REJECTED with their refusal replayed for ever
+# (the second review of the unit: the only cells in which the orders at the
+# broker differed from the tree before it). A row with no size is not a read.
+
+NO_SIZE = 'a row with no size'
+
+
+def _first_asking_reads(answer):
+    """As ``_reads_of_the_first_asking``, with a row that states NO_SIZE, and
+    for a holding of either sign (the rows are the desk's own)."""
+    def arrange(d):
+        readable = d.server.get_positions
+        asked = {'calls': 0}
+
+        def read():
+            asked['calls'] += 1
+            what = answer(asked['calls'])
+            if what == FAILS:
+                raise RuntimeError('probe: the positions cannot be read')
+            if what == NO_SIZE:
+                return [Position(row.account, row.contract, None, row.avgCost) for row in readable()]
+            return readable()
+
+        d.server.get_positions = read
+        return lambda: setattr(d.server, 'get_positions', readable)
+    return arrange
+
+
+SIZE_NOT_STATED = {
+    'every read answers a row with no size': _first_asking_reads(lambda n: NO_SIZE),
+    # The reads of the classification fail (one on the direct path, two on
+    # the approve path) and the read made at the refusal has no size.
+    'the first read fails, the next ones answer a row with no size':
+        _first_asking_reads(lambda n: FAILS if n <= 1 else NO_SIZE),
+    'the first two reads fail, the next ones answer a row with no size':
+        _first_asking_reads(lambda n: FAILS if n <= 2 else NO_SIZE),
+}
+# name -> (the position held, how it is asked, the orders it puts at the broker)
+SIZELESS_CLOSES = {
+    'the approve path': (100, lambda d, c: d.expressive('SELL', 100, INTENT, contract=c), [('SELL', 100.0)]),
+    'the approve path, a limit order': (
+        100, lambda d, c: d.expressive('SELL', 100, INTENT, contract=c, spec=LIMIT), [('SELL', 100.0)]),
+    'the RPC handler': (100, lambda d, c: d.rpc_expressive('SELL', 100, INTENT, contract=c), [('SELL', 100.0)]),
+    'the direct door, at market': (100, lambda d, c: d.simple('SELL', 100, INTENT, contract=c), [('SELL', 100.0)]),
+    'the direct door, a limit order': (
+        100, lambda d, c: d.simple('SELL', 100, INTENT, contract=c, limit=9.5), [('SELL', 100.0)]),
+    'a partial close (approve path)': (
+        100, lambda d, c: d.expressive('SELL', 40, INTENT, contract=c), [('SELL', 40.0)]),
+    'a partial close (direct path)': (100, lambda d, c: d.simple('SELL', 40, INTENT, contract=c), [('SELL', 40.0)]),
+    'a short covered (approve path)': (
+        -100, lambda d, c: d.expressive('BUY', 100, INTENT, contract=c), [('BUY', 100.0)]),
+    'a short covered (direct path)': (-100, lambda d, c: d.simple('BUY', 100, INTENT, contract=c), [('BUY', 100.0)]),
+}
+# name -> (the position held, how it is asked, its closing part)
+SIZELESS_CROSSING = {
+    'a crossing sell (approve path)': (
+        100, lambda d, c: d.expressive('SELL', 150, INTENT, contract=c), ('SELL', 100.0)),
+    'a crossing sell (direct path)': (100, lambda d, c: d.simple('SELL', 150, INTENT, contract=c), ('SELL', 100.0)),
+    'a crossing buy (approve path)': (
+        -100, lambda d, c: d.expressive('BUY', 150, INTENT, contract=c), ('BUY', 100.0)),
+    'a crossing buy (direct path)': (-100, lambda d, c: d.simple('BUY', 150, INTENT, contract=c), ('BUY', 100.0)),
+}
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize('symbol', ['UNKNOWN', 'DEFERRED'])
+@pytest.mark.parametrize('reads', list(SIZE_NOT_STATED))
+@pytest.mark.parametrize('close', list(SIZELESS_CLOSES))
+async def test_a_close_whose_position_row_states_no_size_goes_out_under_the_same_id_once_it_does(
+        monkeypatch, close, reads, symbol):
+    """A holding whose row states no size, closed after hours, a contract
+    whose symbol is a marker word. Refused in the opening's words, nothing
+    sent, filed RETRYABLE - never final. Once the row states its size the
+    same request id is claimed again, the order is an exit, and it goes out."""
+    held, ask, at_the_broker = SIZELESS_CLOSES[close]
+    with desk({100: held}) as d:
+        _after_hours(d, monkeypatch)
+        readable_again = SIZE_NOT_STATED[reads](d)
+
+        refused = await ask(d, _named(symbol))
+
+        assert not refused.is_success() and AFTER_HOURS in str(refused.error), refused.error
+        assert d.sent() == [] and d.cancels == []
+        assert _filed(d) == ('RETRYABLE', 0)
+
+        readable_again()
+        again = await ask(d, _named(symbol))
+
+        assert again.is_success(), again.error
+        assert d.sent() == at_the_broker and d.cancels == []
+        assert _filed(d) == ('SUBMITTED', 1)
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize('symbol', ['UNKNOWN', 'DEFERRED'])
+@pytest.mark.parametrize('reads', list(SIZE_NOT_STATED))
+@pytest.mark.parametrize('crossing', list(SIZELESS_CROSSING))
+async def test_a_crossing_order_whose_position_row_states_no_size_places_its_closing_part_under_the_same_id(
+        monkeypatch, crossing, reads, symbol):
+    """An order through zero against the same holding. The first asking is
+    refused whole in the opening's words and filed RETRYABLE; asked again
+    under the same id once the row states its size, the closing 100 go out
+    (the opening 50 are refused after hours, as an opening is)."""
+    held, ask, closing_part = SIZELESS_CROSSING[crossing]
+    with desk({100: held}) as d:
+        _after_hours(d, monkeypatch)
+        readable_again = SIZE_NOT_STATED[reads](d)
+
+        refused = await ask(d, _named(symbol))
+
+        assert not refused.is_success() and AFTER_HOURS in str(refused.error), refused.error
+        assert d.sent() == [] and d.cancels == []
+        assert _filed(d) == ('RETRYABLE', 0)
+
+        readable_again()
+        await ask(d, _named(symbol))
+
+        assert d.sent() == [closing_part] and d.cancels == []
+        assert _filed(d)[0] in ('PARTIAL', 'UNKNOWN') and _filed(d)[1] == 1
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize('reads', list(SIZE_NOT_STATED))
+@pytest.mark.parametrize('close', list(SIZELESS_CLOSES))
+async def test_the_same_close_of_an_ordinary_contract_whose_row_states_no_size_is_filed_as_it_was(
+        monkeypatch, close, reads):
+    """AS FOUND, on the tree before the unit and after it: the twin for a
+    contract with an ordinary symbol holds no marker word, is filed REJECTED,
+    and the same request id is answered with the stored refusal - nothing is
+    sent when the row states its size again. What the unit leaves alone, not
+    what is right."""
+    held, ask, _ = SIZELESS_CLOSES[close]
+    with desk({100: held}) as d:
+        _after_hours(d, monkeypatch)
+        readable_again = SIZE_NOT_STATED[reads](d)
+
+        refused = await ask(d, _named('AUDIT'))
+
+        assert not refused.is_success() and AFTER_HOURS in str(refused.error), refused.error
+        assert d.sent() == [] and d.cancels == []
+        assert _filed(d) == ('REJECTED', 0)
+
+        readable_again()
+        again = await ask(d, _named('AUDIT'))
+
+        assert not again.is_success() and AFTER_HOURS in str(again.error), again.error
+        assert d.sent() == [] and d.cancels == []
+        assert _filed(d) == ('REJECTED', 0)
