@@ -28,7 +28,10 @@ positions read that list is MMR's memory). Nothing is sized from it and nothing 
     5. every one of them     exit status 1, with and without --json, as for `close`
     6. a row that answers    one read, as before; so with --quantity
 
-Whether `protect` should take its size from the positions read is the owner's (decision 178).
+It also carries the words (only) of BUG-366: `protect amd` beside a held AMD says "no position
+is called amd; AMD is held". Whether `protect` should match a ticker whatever its case is the
+owner's (decision 209), and whether it should take its size from the positions read is too
+(decision 178).
 
 Real: the CLI parser and dispatcher and ``trader.sdk.MMR``; every RPC call is bound against the
 real ``TraderServiceApi`` signature and recorded (tests/command_harness.py).
@@ -354,6 +357,37 @@ class TestAProtectThatHasItsSizeAsksNothingMore:
         assert said.changes == [('place_standalone_order', 'BUY', 40.0)]
 
 
+# --------------------------------------------------------------------------
+# The words of BUG-366: a ticker typed in another case
+# --------------------------------------------------------------------------
+
+class TestATickerThatDiffersOnlyInCase:
+    @BOTH_MODES
+    @pytest.mark.parametrize('typed, held', [('amd', 'AMD'), ('Amd', 'AMD'), ('shop', 'SHOP')],
+                             ids=['amd', 'Amd', 'held in the positions read alone'])
+    def test_the_reply_names_the_held_one(self, typed, held, capsys, monkeypatch, json_mode):
+        said = protect(_valued_amd_only(), f'protect {typed} --stop 120', capsys, monkeypatch, json_mode=json_mode)
+
+        assert said.changes == []                                   # words only: nothing is matched or placed
+        assert said.message == f'{typed}: no position is called {typed}; {held} is held. Nothing was placed.'
+        assert said.exit_code == 1
+
+    def test_a_flat_row_in_another_case_is_not_called_held(self, capsys, monkeypatch):
+        desk = Desk(holdings=[Holding(AMD, 0, 150.0), Holding(SHOP, -40, 90.0)])
+        said = protect(desk, 'protect amd --stop 120', capsys, monkeypatch, json_mode=True)
+        assert said.message == f'amd: {OLD_SENTENCE}' and said.exit_code == 1
+
+    def test_the_held_one_is_named_when_the_positions_read_fails(self, capsys, monkeypatch):
+        desk = _valued_amd_only()
+        desk.get_positions = lambda: (_ for _ in ()).throw(RuntimeError('no answer'))
+        said = protect(desk, 'protect amd --stop 120', capsys, monkeypatch, json_mode=True)
+        assert said.message == 'amd: no position is called amd; AMD is held. Nothing was placed.'
+
+    def test_the_ticker_as_it_is_held_is_still_protected(self, capsys, monkeypatch):
+        said = protect(_valued_amd_only(), 'protect AMD --stop 120', capsys, monkeypatch, json_mode=True)
+        assert said.changes == [('place_standalone_order', 'SELL', 11.0)]
+
+
 def test_none_of_the_new_sentences_has_a_word_a_caller_files_replies_by(capsys, monkeypatch):
     """Rule R9. (The reason a read failed is the service's own text and is quoted as it is.)"""
     two = Desk(holdings=[Holding(BHP_ASX, 300, 45.0, in_summary=False), Holding(BHP_ADR, -20, 60.0, in_summary=False)])
@@ -361,7 +395,8 @@ def test_none_of_the_new_sentences_has_a_word_a_caller_files_replies_by(capsys, 
     for desk, argv in ((_valued_amd_only(), 'protect SHOP --stop 99 --action BUY'),
                        (_a_flat_row_of_shop(), 'protect SHOP --take-profit 70 --action BUY'),
                        (two, 'protect BHP --stop 40'),
-                       (unreadable, 'protect SHOP --stop 99')):
+                       (unreadable, 'protect SHOP --stop 99'),
+                       (_valued_amd_only(), 'protect amd --stop 120')):
         said = protect(desk, argv, capsys, monkeypatch, json_mode=True)
         assert said.exit_code == 1 and OLD_SENTENCE not in said.message
         assert not [word for word in FILING_WORDS if word.lower() in said.message.lower()], said.message

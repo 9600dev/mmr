@@ -5147,6 +5147,12 @@ def _protect_placed_nothing(mmr: MMR, args: argparse.Namespace, order_type: str,
     nothing leaves the old sentence; one that cannot be made is said to be
     that. ``pos_size`` / ``row_con_id`` / ``mark`` are what the handler took
     from the summary's row (None: no row, or the row did not say).
+
+    Words only (BUG-366): `protect` matches the ticker as typed, so `protect
+    amd` beside a held AMD found nothing and said there was no position. When
+    neither read has a position called what was typed and a held one differs
+    only in the case of its letters, the reply names it. Nothing is matched
+    whatever its case: whether `protect` should do that is decision 209.
     """
     import math
     symbol = str(args.symbol)
@@ -5159,12 +5165,20 @@ def _protect_placed_nothing(mmr: MMR, args: argparse.Namespace, order_type: str,
 
     listed: Dict[Any, list] = {}        # the positions read, under the ticker as typed: conId -> [currency, size]
     in_summary = set()                  # the conIds of the summary's rows under the ticker as typed
+    names = set()                       # every OTHER name either read shows held
     unread = ''                         # why the positions read gave no answer
     try:
-        if not portfolio.empty and {'symbol', 'conId'} <= set(portfolio.columns):
-            for name, con_id in zip(portfolio['symbol'], portfolio['conId']):
+        if not portfolio.empty and {'symbol', 'position'} <= set(portfolio.columns):
+            con_ids = portfolio['conId'] if 'conId' in portfolio.columns else [None] * len(portfolio)
+            for name, size, con_id in zip(portfolio['symbol'], portfolio['position'], con_ids):
                 if str(name) == symbol:
                     in_summary.add(con_id)
+                    continue
+                try:
+                    if is_held(float(size)):
+                        names.add(str(name))
+                except (TypeError, ValueError):
+                    pass                # a row without a size is not a held name
     except Exception:
         pass                            # the handler has read the summary; this is for the words only
     try:
@@ -5179,6 +5193,8 @@ def _protect_placed_nothing(mmr: MMR, args: argparse.Namespace, order_type: str,
             if str(con['symbol']) == symbol:
                 entry = listed.setdefault(con['conId'], [str(con.get('currency') or ''), 0.0])
                 entry[1] += size
+            elif is_held(size):
+                names.add(str(con['symbol']))
     except Exception as ex:
         listed = {}
         unread = f'the positions read could not be made ({type(ex).__name__}: {ex})'
@@ -5221,6 +5237,12 @@ def _protect_placed_nothing(mmr: MMR, args: argparse.Namespace, order_type: str,
                f'at once)' if no_price else '')
         return f'{found}: protect takes its size from the portfolio row. To place it: `mmr protect {tail}`{why}'
 
+    # No position is called what was typed. One that differs only in the case
+    # of its letters is named (BUG-366): `protect` matches the ticker as typed.
+    in_another_case = sorted(name for name in names if name.upper() == symbol.upper())
+    if pos_size is None and not listed and in_another_case:
+        return (f'{symbol}: no position is called {symbol}; {" / ".join(in_another_case)} is held. '
+                f'Nothing was placed.')
     if unread:
         return (f'{symbol}: no open position found in the portfolio summary, and whether the positions read '
                 f'lists one could not be checked - {unread}. Nothing was placed.')
