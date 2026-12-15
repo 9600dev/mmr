@@ -412,3 +412,24 @@ async def test_the_budget_match_keeps_its_words_when_the_quote_is_usable_and_the
         assert sent == [] and 'does not match the exact submitted contract, quantity and execution' in refusal
     finally:
         stack.close()
+
+
+@pytest.mark.asyncio
+async def test_what_the_budget_match_found_about_a_quote_is_one_placements_and_goes_with_it(tmp_path):
+    """The finding travels from the valuation to the placement of THAT order beside the
+    call (the authority to open is part of the durable intent's fingerprint and must not
+    depend on the quote). It is taken by that placement and is gone with it: the next order
+    of the instrument, with no approved amount behind it, is not refused for it."""
+    stack = _stack(tmp_path)
+    try:
+        stack.trader.require_proposal_approval = True
+        _quotes_are(stack, _halted)
+        sent, refusal = await _approved_amount(stack, 400)
+        assert sent == [] and f'AUDIT: {REFUSED} - the approved amount cannot be compared' in refusal, refusal
+        assert refusal.rstrip().endswith('Nothing was placed.'), refusal
+
+        stack.trader.require_proposal_approval = False          # the quote is still halted
+        sent, refusal, _ = await _send(stack, 'expressive', staged_broker.audit(), 'BUY', quantity=SHARES, limit=9.4)
+        assert sent == [('BUY', float(SHARES), 'LMT')], refusal
+    finally:
+        stack.close()

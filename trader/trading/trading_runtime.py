@@ -65,11 +65,11 @@ from trader.trading.executioner import POSITION_UNREAD, OpeningPositionUnreadErr
 from trader.trading.executioner import take_cuts
 from trader.trading.portfolio import Portfolio
 from trader.trading.strategy import Strategy, StrategyConfig, StrategyState
-from typing import Any, Callable, cast, Dict, List, NamedTuple, Optional, Tuple, Union
+from typing import Any, Callable, cast, Dict, Iterator, List, NamedTuple, Optional, Tuple, Union
 
 import asyncio
 import copy
-from contextlib import asynccontextmanager
+from contextlib import asynccontextmanager, contextmanager
 import backoff
 import datetime as dt
 import deal
@@ -197,25 +197,81 @@ def _split_at_the_look(trader: Any, contract: Any, action: str, quantity: Any) -
         _LOOK_BEFORE_THE_LOCK.reset(look)
 
 
-class _QuoteNotUsable(Exception):
-    """The quote read for the tier's valuation is not one an opening may be
-    valued on. Raised and caught inside ``Trader._tier_notional`` only: it
-    lands in the arm every other "no live price" lands in."""
+class _Valued(Tuple[float, bool]):
+    """``Trader._tier_notional``'s answer for a quote that WAS read and is not
+    one an opening may be valued on (owner decision 7): the tuple
+    ``(notional, evaluable)`` it always was - the valuation on that quote as
+    it stands, equal to the plain tuple and unpacked like it - that also
+    carries ``why``, the sentence of the rule's clause that failed.
 
+    The VALUE is not changed by the quote's state, on purpose. One of the
+    two callers - the RPC handler's budget match of an approved amount -
+    turns it into ``allow_open``, which is part of what a durable intent is
+    fingerprinted over: were "not usable" answered as "not evaluable" there,
+    the repeat of an approved order under its intent id would be "another
+    payload" whenever the quote was usable at one attempt and not at the
+    other, and its REDUCING part would be refused with it. So the finding
+    rides beside the value, and is applied where an opening part is refused:
+    by the approver tier at once (``enforce_approver_tier``), and for the
+    budget match by the placement that follows it (``_QUOTE_GAP_FOUND``).
 
-class _NotEvaluable(Tuple[float, bool]):
-    """``Trader._tier_notional``'s answer "not evaluable" - the tuple
-    ``(0.0, False)`` it always was, equal to it and unpacked like it - that
-    also says WHY when the reason is the quote: ``why`` is the sentence of
-    the rule's clause that failed (owner decision 7), and '' in every other
-    case (no quote at all, no rate, a field that is no number).
-
-    The reason rides on the answer so that ``_tier_notional`` keeps its
-    signature and its two values: its callers, and everything that stands
-    in for it, are as they were. A caller that wants the words reads
-    ``why`` off the answer (``Trader._tier_notional_why``; the RPC
-    handler's budget match), and finds none on a plain tuple."""
+    It rides on the answer so that ``_tier_notional`` keeps its signature
+    and its two values: its callers, and everything that stands in for it,
+    are as they were. A plain tuple carries no finding."""
     why: str = ''
+
+
+# What the budget match of an approved amount found about the quote it
+# compared the amount on (owner decision 7), from the valuation to the
+# placement of that order, in two steps:
+#
+#   _QUOTE_GAP_FOUND      (conId, the sentence) - or None: nothing found -
+#                         left by the LAST Trader._tier_notional this task
+#                         made on its own account. The RPC handler values the
+#                         order and, in the same synchronous stretch, asks
+#                         for the placement.
+#   _QUOTE_GAP_HANDED_ON  what the outermost Trader.place_expressive_order
+#                         TOOK from there at its first line - a finding is
+#                         one placement's, and is cleared as it is taken -
+#                         for as long as that placement lasts.
+#
+# Beside _QUOTE_HANDED_ON, and like it NOT an argument of the call a durable
+# intent is fingerprinted over: no fingerprint knows it exists. The handler
+# names nothing for it: it asks for the valuation and for the placement, as
+# it always did. Read by Trader._place_expressive_order where an OPENING part
+# is valued, and nowhere else; the approver tier's own valuation, made inside
+# a placement, leaves nothing behind (Trader._tier_notional_why).
+_QuoteGap = Optional[Tuple[Optional[int], str]]
+_QUOTE_GAP_FOUND: ContextVar[_QuoteGap] = ContextVar('mmr_order_quote_gap_found', default=None)
+_QUOTE_GAP_HANDED_ON: ContextVar[_QuoteGap] = ContextVar('mmr_order_quote_gap', default=None)
+
+
+@contextmanager
+def _quote_gap_taken_for_the_placement(take: bool) -> Iterator[None]:
+    """Entered by ``Trader.place_expressive_order``. ``take`` is True for the
+    OUTERMOST call: what the valuation before it found is taken - and
+    cleared, whatever it is - and stands for as long as the placement lasts.
+    A call made under the lock this task already holds (one half of an order
+    through zero) takes nothing and inherits what its outer call took."""
+    if not take:
+        yield
+        return
+    found = _QUOTE_GAP_FOUND.get()
+    _QUOTE_GAP_FOUND.set(None)
+    token = _QUOTE_GAP_HANDED_ON.set(found)
+    try:
+        yield
+    finally:
+        _QUOTE_GAP_HANDED_ON.reset(token)
+
+
+def _quote_gap_handed_on_for(contract: Any) -> Optional[str]:
+    """What the budget match found about the quote OF THIS INSTRUMENT, or
+    None when nothing was handed on for it."""
+    handed = _QUOTE_GAP_HANDED_ON.get()
+    if handed is None or handed[0] != _conid_or_none(contract):
+        return None
+    return handed[1]
 
 
 def opening_quote_refusal(symbol: Any, gap: str, *, placed_nothing: bool = True) -> str:
@@ -3847,19 +3903,17 @@ class Trader():
             # The quote read for this order before it took the account order
             # lock; requested here only when nothing was handed on.
             tick = await self._quote_for_order(contract)
-            # A quote that was read and is not one an opening may be valued
-            # on (owner decision 7: old, older than a recorded loss of market
-            # data, not live data, halted) is "no live price", like the three
-            # states named above. Every caller is an opening's: the tier,
-            # which returned before this for an order that reduces, and the
-            # budget match of an approved amount, which authorises an opening
-            # and nothing else. The answer says why (_NotEvaluable.why). An
-            # answer that is no quote object at all (None) was not read, and
-            # is not judged: it ends in the arm below as it always did.
+            # Whether that quote is one an opening may be valued on (owner
+            # decision 7: its last tick within the bound and after any
+            # recorded loss of market data, live data, no halt) is FOUND here
+            # and carried beside the answer (_Valued.why); the valuation
+            # itself is made on the quote as it stands, as it always was.
+            # What the finding refuses is each caller's: an opening, where it
+            # is refused - see _Valued. An answer that is no quote object at
+            # all (None) was not read, and nothing is found about it: it ends
+            # in the arm below as it always did.
             if tick is not None:
                 quote_gap = self._opening_quote_gap(tick)
-                if quote_gap is not None:
-                    raise _QuoteNotUsable(quote_gap)
             # Only the side the order trades against is read; the other stays
             # None. A snapshot object that lacks the other side is still a
             # quote for this order, as it was when the walk was inline here.
@@ -3889,19 +3943,31 @@ class Trader():
             bid, ask, last, close, act, order_type, limit_price, quantity, multiplier,
             anchor=anchor, limit_pushes_up=limit_pushes_up)
         converted = self.convert_notional(notional, contract.currency, target_currency) if evaluable else None
-        if converted is not None:
-            return (converted, True)
-        not_evaluable = _NotEvaluable((0.0, False))
-        not_evaluable.why = quote_gap or ''
-        return not_evaluable
+        answer = (converted, True) if converted is not None else (0.0, False)
+        # Left for the placement that follows (see _QUOTE_GAP_FOUND), and
+        # None when nothing was found: every valuation replaces the last.
+        _QUOTE_GAP_FOUND.set((_conid_or_none(contract), quote_gap) if quote_gap else None)
+        if not quote_gap:
+            return answer
+        found = _Valued(answer)
+        found.why = quote_gap
+        return found
 
     async def _tier_notional_why(self, *args: Any, **kwargs: Any) -> Tuple[float, bool, str]:
-        """``_tier_notional``'s two answers and a third: when the notional is
-        not evaluable because the quote that was read is not one an opening
-        may be valued on, the sentence that says why (else ''). The same
-        arguments, the same one read: it asks ``_tier_notional`` and reads
-        the reason off its answer."""
-        answer = await self._tier_notional(*args, **kwargs)
+        """``_tier_notional``'s two answers and a third: when the quote that
+        was read is not one an opening may be valued on, the sentence that
+        says why (else ''). The same arguments, the same one read: it asks
+        ``_tier_notional`` and reads the finding off its answer. The first
+        two are the valuation on the quote as it stands; what the third
+        refuses is the caller's."""
+        # The tier asks inside a placement and applies the finding itself:
+        # what this valuation leaves for "the placement that follows" is
+        # put back as it was, so that nothing of it outlives this call.
+        before = _QUOTE_GAP_FOUND.set(None)
+        try:
+            answer = await self._tier_notional(*args, **kwargs)
+        finally:
+            _QUOTE_GAP_FOUND.reset(before)
         notional, evaluable = answer
         why = getattr(answer, 'why', '')
         return notional, evaluable, (why if isinstance(why, str) else '')
@@ -3980,6 +4046,12 @@ class Trader():
             return TIER_REFUSAL
         notional, evaluable, quote_gap = await self._tier_notional_why(
             contract, action, quantity, order_type, limit_price)
+        if quote_gap:
+            # The quote WAS read and is not one an opening may be valued on
+            # (owner decision 7): "no live price" for the tier, like a
+            # snapshot that failed. This is an opening - the exit exemption
+            # returned above.
+            evaluable = False
         if not evaluable:
             return (
                 'approver notional tier is active but the order notional '
@@ -4381,13 +4453,19 @@ class Trader():
         # hashed call: no fingerprint changes.
         uses_a_quote = not nested and self._expressive_order_uses_a_quote(
             contract, action, quantity, execution_spec, force_open, allow_open)
-        async with self._quote_read_before_the_lock(contract, uses_a_quote), self.serialized_orders():
-            result = await self._run_order_intent('expressive', client_intent_id,
-                                                 self._place_expressive_order, args, kwargs)
-            if not nested:
-                # Still under the lock hold that produced the record.
-                await self._report_displaced(result, getattr(contract, 'symbol', '?'))
-            return result
+        # What the budget match of an approved amount found about the quote
+        # it compared the amount on is taken HERE, at the first line that
+        # can, and stands for this placement (see _QUOTE_GAP_FOUND): its
+        # OPENING part is refused for it where it is valued. Like the quote
+        # above, not an argument of the hashed call.
+        with _quote_gap_taken_for_the_placement(not nested):
+            async with self._quote_read_before_the_lock(contract, uses_a_quote), self.serialized_orders():
+                result = await self._run_order_intent('expressive', client_intent_id,
+                                                     self._place_expressive_order, args, kwargs)
+                if not nested:
+                    # Still under the lock hold that produced the record.
+                    await self._report_displaced(result, getattr(contract, 'symbol', '?'))
+                return result
 
     async def _report_displaced(self, result: SuccessFail, symbol: str) -> None:
         """Say, in ``result``, which of the caller's working exits this
@@ -6780,25 +6858,40 @@ class Trader():
             # The snapshot is only requested for an order that needs it.
             live: Optional[float] = None
             reference: Optional[float] = None
+            quote_gap: Optional[str] = None
             if opening_needs_live_price(action, spec.order_type, spec.limit_price):
                 live, reference, quote_gap = await self._opening_quote_and_reference(contract, action)
-                if quote_gap is not None:
-                    # The quote WAS read, and is not one an opening may be
-                    # valued on (owner decision 7: its last tick is older
-                    # than the bound or than a recorded loss of market data,
-                    # IBKR does not report it as live data, or a halt is
-                    # reported). Opens only: this is the non-exit branch, and
-                    # for the opening part of an order through zero the
-                    # reducing part has already been placed and stands - which
-                    # is why its sentence does not say that nothing was.
-                    # Nothing has been reserved or sent for this part.
-                    logging.warning(
-                        'opening order not sent: %s %s %s (conId %s): the quote it would be valued on '
-                        'is not usable for an opening (%s)',
-                        action, quantity, getattr(contract, 'symbol', '?'), getattr(contract, 'conId', '?'),
-                        quote_gap)
-                    return SuccessFail.fail(error=opening_quote_refusal(
-                        contract.symbol, quote_gap, placed_nothing=not force_open))
+            if quote_gap is None:
+                # The budget match of an approved amount compared this
+                # order's size with the amount on a quote that is not one an
+                # opening may be valued on, and the placement took that
+                # finding (_QUOTE_GAP_FOUND; not an argument of the hashed
+                # call). It refuses the opening part HERE, where the other quote is
+                # judged, and not by withholding the authority to open: that
+                # authority is hashed into the durable intent, and withheld
+                # for the quote it made the repeat of an approved close
+                # "another payload" whenever the quote was usable at one
+                # attempt and not at the other - reducing part included.
+                matched_on = _quote_gap_handed_on_for(contract)
+                if matched_on is not None:
+                    quote_gap = f'the approved amount cannot be compared with a current price: {matched_on}'
+            if quote_gap is not None:
+                # The quote WAS read, and is not one an opening may be
+                # valued on (owner decision 7: its last tick is older
+                # than the bound or than a recorded loss of market data,
+                # IBKR does not report it as live data, or a halt is
+                # reported). Opens only: this is the non-exit branch, and
+                # for the opening part of an order through zero the
+                # reducing part has already been placed and stands - which
+                # is why its sentence does not say that nothing was.
+                # Nothing has been reserved or sent for this part.
+                logging.warning(
+                    'opening order not sent: %s %s %s (conId %s): the quote it would be valued on '
+                    'is not usable for an opening (%s)',
+                    action, quantity, getattr(contract, 'symbol', '?'), getattr(contract, 'conId', '?'),
+                    quote_gap)
+                return SuccessFail.fail(error=opening_quote_refusal(
+                    contract.symbol, quote_gap, placed_nothing=not force_open))
 
             # Exit-leg geometry of a MARKET entry, against the quote: a stop
             # or a target that the market is already through fires the moment

@@ -34,6 +34,19 @@ THE RESULT (2026-12-15), the same in all four quote states:
 
 This file states both trees' rows (``BEFORE`` / ``WITH``) and picks by whether the tree has
 the unit, so that the comparison can be repeated on either.
+
+THE REPEAT OF AN APPROVED ORDER (second half of the file). With proposal approval required,
+the size of an order approved as an AMOUNT is compared with the amount at the server's own
+quote, and the verdict is the authority to open that the placement is handed - which is part
+of what the durable intent is fingerprinted over. So what the quote says of itself must not
+change that verdict: an approved close that was DEFERRED behind another owner's stop and is
+sent again under its intent id (what a second ``approve`` does) has to be the same request
+at both attempts, whatever the quote was at each. Three approved orders, each deferred once
+and repeated, with the quote usable at one attempt and not at the other, in both orders: a
+close inside the holding, a sale through zero (the owner's case of 2026-12-15, approved as
+an amount) and a cover through zero at a limit. On both trees the repeat places the same
+REDUCING order; the only difference is the opening part behind it, absent with the unit
+when the quote of the repeat is not usable, and named in the reply.
 """
 
 from __future__ import annotations
@@ -208,3 +221,90 @@ def test_the_only_difference_between_the_trees_is_the_opening_part_that_is_absen
         assert sent_with == sent_before[:1] == [CLOSE] and sent_before[1:] == [EXCESS]
         assert working_with == working_before[:1]
         assert (cancels_with, asked_with) == (cancels_before, asked_before)
+
+
+# =========================================================================== the repeat of an approved order
+def _usable(quote):
+    quote.time = dt.datetime.fromtimestamp(time.time(), dt.timezone.utc)
+    quote.marketDataType, quote.halted, quote.delayedHalted = 1, math.nan, math.nan
+
+
+def _approved_as_an_amount(stack, side, quantity, spec):
+    """An APPROVED proposal to trade ``quantity`` shares' worth, stated as an amount at the
+    staged last trade of 10.00, and the request ``approve`` sends for it."""
+    from trader.data.proposal_store import ProposalStore
+    from trader.trading.proposal import ExecutionSpec, TradeProposal
+    audit = staged_broker.audit()
+    execution = ExecutionSpec(**spec)
+    store = ProposalStore(stack.trader.duckdb_path)
+    proposal_id = store.add(TradeProposal(symbol=audit.symbol, action=side, amount=quantity * 10.0,
+                                          execution=execution, metadata={'con_id': audit.conId}))
+    assert store.try_transition(proposal_id, 'PENDING', 'APPROVED')
+
+    def send():
+        return stack.api.place_expressive_order(
+            audit, side, float(quantity), execution.to_dict(), algo_name='proposal',
+            client_intent_id=f'proposal:{proposal_id}', proposal_id=proposal_id)
+
+    return f'proposal:{proposal_id}', send
+
+
+LIMIT = {'order_type': 'LIMIT', 'limit_price': 10.3}
+
+# name -> (held, side, quantity, spec, the reducing order, the opening order behind it or None)
+APPROVED = {
+    'a close inside the holding': (HELD, 'SELL', 230, MARKET, ('SELL', 230.0, 'MKT', 0), None),
+    'a sale through zero': (HELD, 'SELL', 900, MARKET, CLOSE, ('SELL', 160.0, 'MKT', 0)),
+    'a cover through zero at a limit': (-HELD, 'BUY', 900, LIMIT, ('BUY', 740.0, 'LMT', 0), ('BUY', 160.0, 'LMT', 0)),
+}
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize('usable_at', ['the first attempt', 'the repeat'])
+@pytest.mark.parametrize('state', list(QUOTE_STATES))
+@pytest.mark.parametrize('name', list(APPROVED))
+async def test_the_repeat_of_a_deferred_approved_order_places_its_reducing_part_whatever_the_quote_was(
+        tmp_path, name, state, usable_at):
+    held, side, quantity, spec, reducing, opening = APPROVED[name]
+    judged, said = QUOTE_STATES[state]
+    first_quote, repeat_quote = (_usable, judged) if usable_at == 'the first attempt' else (judged, _usable)
+    stack = staged_stack(tmp_path, held=held, other_held=30, gate=True)
+    try:
+        stack.trader.require_proposal_approval = True
+        # another owner's stop covers the whole holding: the approved order is deferred behind it
+        stop = await stack.api.place_standalone_order(
+            staged_broker.audit(), side, abs(held), 'STP', aux_price=7.35 if side == 'SELL' else 13.2,
+            order_ref='orb_audit')
+        assert stop.is_success(), stop.error
+        intent, send = _approved_as_an_amount(stack, side, quantity, spec)
+
+        _quotes_are(stack, first_quote)
+        first = await send()
+        assert not first.is_success() and 'DEFERRED' in str(first.error), first.error
+        assert stack.journal(intent)['status'] == 'RETRYABLE'
+        assert len(stack.broker.sent) == 1, 'the first attempt sent nothing'
+
+        for trade in list(stack.broker.open_trades()):         # the other owner's stop goes
+            stack.trader.client.ib.cancelOrder(trade.order)
+        _quotes_are(stack, repeat_quote)
+        again = await send()
+
+        sent = _rows(stack.broker.sent[1:])
+        assert 'intent ID reused' not in str(again.error), again.error
+        # the reducing part goes out on the repeat, first and whole, on both trees
+        assert sent[:1] == [reducing], (sent, again.error)
+        refused = WITH_THE_UNIT and opening is not None and usable_at == 'the first attempt'
+        assert sent[1:] == ([] if opening is None or refused else [opening]), (sent, again.error)
+        assert stack.journal(intent)['status'] == ('PARTIAL' if refused else 'SUBMITTED')
+        assert again.is_success() is not refused, again.error
+        if refused:
+            # the opening part is named with the clause of the rule that failed
+            part = again.obj['opening']
+            assert (part['status'], part['quantity']) == ('REJECTED', 160.0), part
+            assert 'no quote this opening can be sized or valued on' in part['error'] and said in part['error'], part
+            assert 'Nothing was placed' not in part['error'] + str(again.error), 'the reduction WAS placed'
+            if spec is LIMIT:
+                # a BUY limit takes no value from a quote of its own: it is the budget match's quote
+                assert 'the approved amount cannot be compared with a current price' in part['error'], part
+    finally:
+        stack.close()
