@@ -1963,6 +1963,11 @@ def test_finding_a_direct_exit_of_150_with_200_held_goes_out_whole_where_a_propo
 # these sequences, and the unit's own message says that `sdk.approve` and the strategy executor already filed
 # these refusals as never sent, by their words: what is new is the service's structured statement.
 #
+# WHAT THE OWNER HAS DECIDED OF A REPEATED EXIT INTENT, wherever the question was put to him, is the Trader's
+# answer and not the door's: "repeats answered already-claimed" (decision 62, an exit intent re-sent while the
+# journal is down) and "UNKNOWN reply, claim kept" (decision 71, a direct exit sent again after a restart); "a
+# retry with it is the same order" (decision 29). No decision is about the door, and the unit cites none.
+#
 # SEVEN SEQUENCES of four scenarios of the nightly run are that: every one the comparison of the two trees
 # found, among the 11,957 sequences of those 31 scenarios (37 answers differ there, all in this one field; the
 # other 30 are refusals of a NEW request, which has no row, and of which "nothing was sent" is true). And the
@@ -1990,7 +1995,8 @@ BUG_182_WORSE = (
     'filled, asked again under its own intent id, is refused at the service\'s door as an opening (nothing is held '
     'any more) on both trees; since the unit that refusal says "not submitted", of an intent whose row in the '
     'server\'s order journal says SUBMITTED or PARTIAL and whose order reached the broker and filled. Before the '
-    'unit the field was unset '
+    'unit the field was unset. (Where the owner decided what a repeated exit intent is answered, it is "already '
+    'claimed", UNKNOWN, the claim kept: decisions 62 and 71. That is what the Trader answers where it is asked) '
     '[trader/messaging/trader_service_api.py:257-259 (the direct path) and :925-927 (the approve path); '
     'trader/common/reactivex.py (SuccessFail.never_sent)]')
 

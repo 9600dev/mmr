@@ -1217,7 +1217,10 @@ again it is false, and "nothing was sent for this intent" is how the specificati
 record of an answer names the field (`Report.not_submitted`). (Where the Trader is asked
 the same thing, in a world that asks for no proposal or while part of the position is
 still held, it answers UNKNOWN, "intent already claimed; reconcile reserved broker
-orders", with the row, and does not say "not submitted".) The unit's message says that
+orders", with the row, and does not say "not submitted". That is also what the owner
+decided a repeated exit intent is answered, wherever the question was put to him:
+"repeats answered already-claimed" (decision 62), "UNKNOWN reply, claim kept" (decision
+71). No decision is about the door.) The unit's message says that
 `sdk.approve` and the strategy executor already filed these refusals as never sent, by
 their words, so no filing changed; what is new is the service's structured statement,
 which a caller is told to rely on instead of the words. **Whether I5a is to read the
