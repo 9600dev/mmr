@@ -781,11 +781,22 @@ Reads:
   retried within 30 s)`, and a replay that was read in full but not acknowledged
   is one WARNING per connection (`... the order tracker did NOT acknowledge it:
   <why>`).
-- `unsettled_reservations` **> 0 with nothing working at IB** → a send that
-  IB never acknowledged is holding exit capacity (no longer left behind by an
+- `unsettled_reservations` **> 0 with nothing working at IB** → read
+  `mmr reservations` before anything else. The count is of the journal's
+  reservation rows that are not settled yet, and the row of an order that has
+  ENDED (filled or cancelled) is settled the next time a reduction is
+  evaluated - the next exit or protective order - not when the order ends. So
+  after an ordinary fill the count stays above zero with nothing working (seen
+  on the paper stack 2026-12-16: 2 after a market buy - its own row and that of
+  a close made the day before - then 1 after the close that followed, and 1
+  from then on). Such a row is listed with `blocking: false` and the note
+  `retired on next evaluation: terminal-known-fill`; it holds nothing and needs
+  nothing. A row with `blocking: true` is the one that matters: a send that IB
+  never acknowledged is holding exit capacity (no longer left behind by an
   order that met a closed socket: that send is answered `order not sent` and its
-  reservation is released at once). `mmr reservations` names
-  it; Triage order step 5 says how to release it.
+  reservation is released at once), or the row's instrument, side or the
+  working orders beside it could not be read (its note says which). Triage
+  order step 5 says how to release the first kind.
 - **No pulse line for >2 intervals** → the service's loop is wedged
   (`last_pulse.sh` exits non-zero on this).
 
