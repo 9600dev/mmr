@@ -2687,6 +2687,36 @@ class AutoExecutor:
         return {'symbol': symbol, 'exchange': exchange, 'currency': currency,
                 'sec_type': sec_type}
 
+    def _held_contract(self, conid: int):
+        """The contract of the broker's own record of a position under exactly
+        ``conid``, or None.
+
+        Only from a COMPLETE position read that lists a finite, non-zero
+        position under that conId, and only where the trader's snapshot
+        carries the record's contract (of that same conId). Anything else -
+        an incomplete read, no such row, a zero or unreadable size, an SDK
+        without the snapshot, a read that raises - is None: the caller then
+        does what it did before there was a record to ask."""
+        try:
+            if not callable(getattr(self._get_sdk(), 'execution_snapshot', None)):
+                return None
+            snapshot = self._execution_snapshot()
+            if not snapshot.get('positions_complete', False):
+                return None
+            raw = snapshot.get('positions')
+            rows = raw.to_dict('records') if hasattr(raw, 'to_dict') else (raw or [])
+            for row in rows:
+                if int(row['conId']) != int(conid):
+                    continue
+                quantity = float(row['position'])
+                contract = row.get('contract')
+                if (math.isfinite(quantity) and quantity != 0
+                        and int(getattr(contract, 'conId', 0) or 0) == int(conid)):
+                    return contract
+        except Exception:
+            return None
+        return None
+
     # -- signal processing ------------------------------------------------------
 
     def _now_utc(self) -> dt.datetime:
@@ -5554,7 +5584,16 @@ class AutoExecutor:
         if key not in cache:
             definitions = self._get_sdk().resolve(key, sec_type='')
             if not definitions:
-                raise AutoExecutionError(f'conId {conid} not found in universe DB')
+                # No catalogue row (`portfolio` is emptied at every trader
+                # start): the venue is the held record's, when the broker lists
+                # the position (owner decision 46). Not remembered - a failed
+                # lookup never was, and this must not outlive the row's return.
+                held = self._held_contract(key)
+                if held is None:
+                    raise AutoExecutionError(f'conId {conid} not found in universe DB')
+                return order_calendar(getattr(held, 'exchange', '') or '',
+                                      getattr(held, 'primaryExchange', '') or '',
+                                      getattr(held, 'secType', '') or '')
             definition = definitions[0]
             cache[key] = order_calendar(getattr(definition, 'exchange', '') or '',
                                         getattr(definition, 'primaryExchange', '') or '',
