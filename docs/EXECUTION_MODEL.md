@@ -256,7 +256,7 @@ any import of `trader` does.
 | What | Command | Cost (section 4.1) |
 |---|---|---|
 | Tier 1, and the harness's own tests | the default suite: `uv run python -m pytest tests/ --timeout=60 -q --ignore=tests/test_ibrx_async.py` | part of the suite |
-| **Tier 2, with its tally: the gate** | `scripts/run_execution_model.sh` | 106 to 119 minutes of CPU; 27 to 75 minutes in four processes, by the load |
+| **Tier 2, with its tally: the gate** | `scripts/run_execution_model.sh` | 102 to 119 minutes of CPU; 25 to 75 minutes in four processes, by the load |
 | The same, through pre-commit | `uv run pre-commit run execution-model-tier2 --hook-stage manual --all-files --verbose` | the same |
 | Which process would run what | `scripts/run_execution_model.sh --plan` | none |
 | A part of a tier | `scripts/run_execution_model.sh tier2 --only tests/test_execution_model.py -- -k out-of-a-long` | by what is asked |
@@ -344,7 +344,7 @@ running.
 <!-- COST: measured -->
 | Run | Processes | Wall clock | CPU |
 |---|---|---|---|
-| Tier 2, whole, through `scripts/run_execution_model.sh` | 4 | 27 to 75 minutes each | 106 to 119 minutes between them |
+| Tier 2, whole, through `scripts/run_execution_model.sh` | 4 | 25 to 75 minutes each | 102 to 119 minutes between them |
 <!-- /COST -->
 
 Those are the whole runs that were measured. The CPU moves by a few minutes between them,
@@ -362,9 +362,11 @@ doing:
 | the seventh, on the trunk with the fix units merged (669 tests; the load read every minute) | 17 to 59 | 30 to 34 minutes | 107 minutes |
 | the eighth, the same tree three commits on (the seeds of the kill matrix and this manual: nothing a tier runs) | 24 to 61 | 37 to 40 minutes | 112 minutes |
 | the ninth, on the trunk with the two sequences that are pinned against BUG-69 and the reach ledger taken again (671 tests) | 13 to 73 | 27 to 30 minutes | 106 minutes |
+| the tenth, on the trunk of `fast-batch-17`, with every record taken again there (671 tests) | 31 to 75 | 46 to 48 minutes | 111 minutes |
+| the eleventh, the same tree 6 commits on (the reach ledger taken again and its tests, the tally's test of the hook, this manual and its tests: nothing a tier runs) | 11 to 88 | 25 to 26 minutes | 102 minutes |
 
 **Plan for an hour, and for an hour and a quarter on a busy machine; not for half an
-hour**, which is what the two shortest runs took, on the trunk, when the machine was doing
+hour**, which is what the three shortest runs took, on a trunk, when the machine was doing
 least. A run is 671 tests (the same five files are 513 tests in tier 1, as the default
 suite runs them). It was 669 and 511 until the two sequences that are pinned against BUG-69
 were added, and on the trunk, as 669 tests, it was 221,210 judgments in 20,420 worlds with
@@ -379,7 +381,7 @@ them. The runs on the trunk are of another tree: their digest is another, as it 
 be. The first two of them (the seventh and the eighth of the table) are of the same 669
 tests, and both digests are the same in both; the second judged 221,160 steps in 20,410
 worlds with 55,194 frames.
-**The ninth is the run of the model as it stands**: 671 tests, 613 passed and 58 failed as
+**The ninth was the run of the model as it stood on that trunk**: 671 tests, 613 passed and 58 failed as
 they are pinned to, none red; 221,168 judgments in 20,411 worlds with 55,192 frames. Its
 digest is another than the eighth's, as it has to be with two tests more. What was said
 differs by those two tests and by nothing else: 108 verdicts stood in tests that failed as
@@ -393,6 +395,24 @@ added up over the four processes, the exploration is 96 to 231 minutes (64 to 90
 trunk), the single-step product 27 to 61 (41 to 54), the chokepoint table 8 to 15 (5 to
 9), and the pinned sequences and the SDK bridge under a minute each.
 
+**The tenth and the eleventh are the runs of the model as it stands, on the trunk of
+`fast-batch-17`**: 671 tests, 613 passed and 58 failed as they are pinned to, none red; 221,183 judgments
+in 20,414 worlds with 55,198 frames in the tenth, and 221,168 in 20,411 with 55,192 in the
+eleventh. **Both digests of both are the ninth's**, though the tree under them is 300
+commits of production code further on: the same 671 tests ended the same way, and what
+was said (`answered`, `over`, `stood`) is the same to the count, finding by finding and
+file by file. That is what "only the digests of the records moved" comes to in a tally:
+over the tier no finding answers for one verdict more or fewer, and nothing more stands
+in any file. (The first run on the merged tree, before anything was adapted, was RED: 202
+of the 671 tests failed, each held to a record that was no longer its record, and no new
+verdict stood in any; section 10, "What the second trunk changed", says what the records
+were taken again over.) The tenth ran on the commit that re-anchored the registers
+(`32ed7f0e`), the eleventh on `57c63dfc`; the commits after it are the kill matrix's
+seed J9, made where the coordinator reads now, and this paragraph with the range of the
+cost as the runner's head and the hook's comment quote it. **A tally that is the same to
+both digests is not a model that saw nothing**: what this trunk made worse is in a world
+no tier has, and was found by the reach ledger (section 10).
+
 **The harness's own tests on the trunk** (they are the default suite's, and no tier runs
 them: the sixteen files of the specification, the loop, the gateway, the world, the judge,
 the pinned sequences, the product and the chokepoint table, the exploration, the SDK
@@ -402,7 +422,12 @@ for a judge, and this manual's), at the default tier on the same commit as the n
 ledger's file is among them (210 passed, 5 pinned): it was the one red file of the model
 on the trunk (148 failures) until the ledger was taken again. The soak's file at tier 3,
 which plays every walk of the fixed seed, was run one commit before that one (a commit of
-this manual alone): 174 passed, 10 pinned.
+this manual alone): 174 passed, 10 pinned. **On the trunk of `fast-batch-17`**, on the
+eleventh run's commit: 2,385 tests, 2,314 passed and 71 failed as they are pinned to, none
+red. The reach ledger's file is 218 passed and 4 pinned there (it was red in 147 tests
+until the ledger was taken again; two of its pins went with BUG-246, and one came, against
+D41). The soak's file at tier 3 was run on the commit that took its record again
+(`786b3402`; nothing it reads has changed since): 171 passed, 9 pinned.
 
 The design sized tier 2 at six to ten thousand sequences and three to five minutes in four
 shards. It is sixteen thousand sequences and ten to fifteen times that, for reasons the files that
@@ -420,6 +445,23 @@ to be** (71 killed; the six declared gaps as they are declared, five red with th
 unnamed and one that nothing sees; the 4 controls quiet). It ran on a copy of the tree as it was eight commits before the one that put this
 sentence here; none of the seven between them touches a file a run of the matrix reads
 (they are the reach ledger and its tests, the soak, and this manual and its tests).
+
+**On the trunk of `fast-batch-17` the whole matrix found a row that was no longer what it
+is declared to be, and nothing else would have.** Four seeds had lost their anchors to
+that trunk's units and were refused by the matrix until each was made where its line is
+now (J1, P9, P7 and the control N1: `ALIASES` says what differs). Then the whole matrix
+was run, on a copy of the tree as it was at `32ed7f0e`: 91 minutes with four runs at a
+time, at a load of 10 to 75. Eighty rows were what they are declared to be (70 killed, the
+six gaps, the four controls). **J9 was NOT KILLED**, with every test it is held in green
+on the seeded tree: its edit takes the conId clause out of the filter of
+`Trader.working_trades`, which the reduction coordinator read until D37 and no longer
+does (it reads `Trader.every_working_order`, one row an order; `working_trades` keeps the
+same lines for its other readers). The seed still applied, to the letter, so no test of
+the wiring could notice. Made in the reader the coordinator asks, it is killed as it was
+declared (I8 `unneeded` first, in 4 of 4 tests of tier 1 and in its scenario of tier 2;
+the unmodified control quiet). The matrix was not run whole again after that: the row
+was run alone, as its pin asks. **A seed that still applies is not a seed that still
+re-breaks what it names; only a run of the matrix says which.**
 
 **The reach ledger's check on the trunk** (`scripts/execution_reach.py check`: the whole
 of tier 2 measured again, branch by branch, and each of the ledger's 38 probes played) took

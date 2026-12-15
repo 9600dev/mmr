@@ -53,8 +53,8 @@
 # A run of a part of a tier (--only, arguments for pytest) is held to the same, says in its first line
 # that it is a part, and is never the gate.
 #
-# WHAT IT COSTS (2026-12-13 and 2026-12-15, a shared sixteen-core machine): tier 2 in four processes is 106 to
-# 119 minutes of CPU between them, and 27 to 75 minutes of wall clock each by what else the machine is doing;
+# WHAT IT COSTS (2026-12-13 and 2026-12-15, a shared sixteen-core machine): tier 2 in four processes is 102 to
+# 119 minutes of CPU between them, and 25 to 75 minutes of wall clock each by what else the machine is doing;
 # docs/EXECUTION_MODEL.md says what was measured. It is no hook of a commit: it is the manual-stage hook
 # `execution-model-tier2` of .pre-commit-config.yaml. Nothing runs it on a schedule. And nothing ends it but
 # its tests ending, or whoever started it: every test is bounded (pytest's --timeout, 900 s), and the run
