@@ -176,6 +176,76 @@ def test_an_order_under_the_strategys_name_that_is_not_a_stop_is_left_to_the_tra
 
 
 # ---------------------------------------------------------------------------
+# Rule 2 at a retry: a predicted deferral is examined by who placed the orders
+# ---------------------------------------------------------------------------
+
+def deferred_close(rows, named, held=HELD):
+    """A close the executor deferred on its own prediction behind ``named``, at a due retry:
+    the real ``_deferral_still_holds`` over this pass's position and order snapshot. Returns
+    (does the deferral still hold?, what was written to the close's record)."""
+    executor = bare_executor(rows)
+    written = []
+    executor.state = SimpleNamespace(open_position=lambda strategy, conid: dict(quantity=held))
+    executor._close_entry_matches = lambda intent, position: True
+    executor._position_snapshot = lambda: ({CONID: held}, True)
+    executor.intents = SimpleNamespace(update=lambda intent, **fields: written.append(fields))
+    reason = (f'DEFERRED: SELL {held:g} not placed: all {held:g} held are reserved by working reductions owned '
+              f'elsewhere [{AutoExecutor._names_foreign_row(named, TRADER)}]; that owner must retire them (or '
+              f'cancel them explicitly) before this close {_PREDICTED_DEFERRAL_ENDING}')
+    intent = dict(intent_id='close-1', strategy=OWNER, conid=CONID, payload=dict(
+        deferred_predicted=True, deferred_reason=reason, deferred_at=1.0, deferred_count=1))
+    return executor._deferral_still_holds(intent), written
+
+
+def test_a_predicted_deferral_goes_on_holding_behind_another_clients_stop_under_the_strategys_name():
+    """The single covering row. Client 77's stop under the strategy's name for all 140: the
+    deferral holds and nothing is re-armed - no count, no clock, no ``deferred_ahead_of``.
+    (Read by the name alone at the retry, the close was released "ahead of" its deferral and
+    deferred again on every due retry: a count, an audit row and a WARNING each time.)"""
+    theirs = stop_row(OWNER, BY_CLIENT_77)
+
+    assert deferred_close([theirs], named=theirs) == (True, [])
+    # ... a stop typed into TWS under that name alike:
+    typed = stop_row(OWNER, TYPED_INTO_TWS)
+    assert deferred_close([typed], named=typed) == (True, [])
+
+
+def test_a_deferral_whose_order_has_gone_holds_while_another_clients_stop_covers_the_position():
+    """The prediction named another strategy's stop; that order has gone, and client 77's
+    stop under the strategy's name now covers all 140. The position is still covered by a
+    foreign order: the deferral holds, by the prediction made again on this pass's book.
+    (With that prediction made by the name alone the close left the deferral here - to be
+    predicted behind client 77's order, and counted and said again, a moment later.)"""
+    gone = stop_row(ANOTHER, BY_THE_TRADER, orderId=55, permId=9055)
+    theirs = stop_row(OWNER, BY_CLIENT_77)
+
+    assert deferred_close([theirs], named=gone) == (True, [])
+    # premise: with nothing foreign left in the book, that close leaves its deferral
+    assert deferred_close([stop_row(OWNER, BY_THE_TRADER)], named=gone) == (False, [])
+
+
+def test_a_deferral_holds_while_orders_reserve_the_position_only_together_one_of_them_foreign_by_client_alone():
+    """The order the prediction named was cut to 100 of 140; client 77's stop under the
+    strategy's name holds the other 40. No single order covers the position and TOGETHER
+    they reserve all of it: the trader would defer, so the close is examined as it always
+    was, by the order its deferral names - which still works. It is not released.
+    (With client 77's order left out of the sum the 40 read as free: the close was released
+    ahead of its deferral, its own stop cancelled for the attempt.)"""
+    named = stop_row(ANOTHER, BY_THE_TRADER, orderId=55, permId=9055)
+    cut = dict(named, totalQuantity=100.0)
+    theirs = stop_row(OWNER, BY_CLIENT_77, 40)
+
+    assert deferred_close([cut, theirs], named=named) == (True, [])
+    # premise: the same 40 under the strategy's name by the TRADER's client is the strategy's
+    # own stop and reserves nothing against its close - that close is released ahead:
+    still, written = deferred_close([cut, stop_row(OWNER, BY_THE_TRADER, 40)], named=named)
+    assert still is False and [sorted(fields) for fields in written] == [['deferred_ahead_of']]
+    # ... and a sell LIMIT of client 77's under the strategy's name is left to the trader:
+    still, written = deferred_close([cut, stop_row(OWNER, BY_CLIENT_77, 40, orderType='LMT')], named=named)
+    assert still is False and [sorted(fields) for fields in written] == [['deferred_ahead_of']]
+
+
+# ---------------------------------------------------------------------------
 # Rule 3: the words, and the row they name
 # ---------------------------------------------------------------------------
 
@@ -347,6 +417,74 @@ def test_another_clients_stop_under_the_strategys_name_is_not_the_holdings_stop(
                    if theirs in (intent['payload'].get('order_ids') or [])]
         assert adopted == [], 'another client\'s order was adopted as the holding\'s protection'
         assert broker.orders[theirs]['status'] == 'Submitted'
+
+
+def adopted_by_stop_adoption(rows, tracked, client_id=TRADER):
+    """The real ``_adopt_observed_protectives`` for one holding of OWNER's whose recorded
+    stop is order ``tracked``, over a snapshot of ``rows``: the order numbers it adopts as
+    the holding's protective intents."""
+    executor = bare_executor(rows, client_id=client_id)
+    adopted = []
+    holding = dict(quantity=HELD, ownership_epoch='epoch', ownership_started_at=1.0)
+    executor.state = SimpleNamespace(all_open=lambda: [(OWNER, CONID, HELD, '2026-03-03T15:00:00+00:00', tracked)],
+                                     open_position=lambda strategy, conid: holding)
+    executor.intents = SimpleNamespace(
+        all=lambda **filters: [],
+        adopt_protective=lambda owner, conid, row, entry, **fields: adopted.append(row['orderId']) or dict(
+            intent_id=f"adopt-{row['orderId']}", strategy=owner, conid=conid, kind='PROTECTIVE', payload={}))
+    executor._adopt_observed_protectives(OWNER, CONID)
+    return adopted
+
+
+TRACKED = 41
+CANDIDATES = {
+    # the three lists stop adoption gathers its candidates from, one row that only that list finds
+    'a-working-stop': dict(orderId=58),
+    'the-recorded-stops-number': dict(orderId=TRACKED, orderType='LMT'),
+    'an-ended-stop': dict(orderId=58, status='Cancelled', brokerStatus='Cancelled'),
+}
+
+
+@pytest.mark.parametrize('found_by', list(CANDIDATES))
+def test_stop_adoption_takes_no_order_another_client_placed_from_any_of_its_three_lists(found_by):
+    """``_adopt_observed_protectives`` gathers candidates three ways: the working stops under
+    the strategy's name, any SELL under that name that carries the NUMBER of the holding's
+    recorded stop (order numbers are per client: client 77's order 41 is not the trader's
+    order 41), and the stops under that name that have ENDED. From none of them is another
+    client's order adopted as the holding's protection - ended, it was filed as the
+    strategy's own cancelled or filled stop."""
+    fields = CANDIDATES[found_by]
+
+    assert adopted_by_stop_adoption([stop_row(OWNER, BY_CLIENT_77, **fields)], TRACKED) == []
+    # premise: the same row placed by the trader's client is adopted, and so is client 77's
+    # when the snapshot states no client id (rule 4: read by the name, as before)
+    assert adopted_by_stop_adoption([stop_row(OWNER, BY_THE_TRADER, **fields)], TRACKED) == [fields['orderId']]
+    assert adopted_by_stop_adoption([stop_row(OWNER, BY_CLIENT_77, **fields)], TRACKED,
+                                    client_id=None) == [fields['orderId']]
+
+
+def test_another_clients_ended_stop_under_the_strategys_name_is_not_filed_as_the_strategys():
+    """Through the real executor over the model broker: 140 held with the strategy's own
+    stop working; client 77's stop for 40 under the strategy's name is cancelled where it
+    was placed. It is not adopted. (By the name alone it became a CANCELLED protective
+    intent of the strategy's - and a filled one would have been attributed the same way.)"""
+    with executor_under('8') as (harness, _heard):
+        trader_cuts_stops_around_orders_not_ours(harness)
+        open_holding(harness)
+        broker = harness.broker
+        theirs = broker.stop_placed_elsewhere(OWNER, CONID, 40, 90.0)
+        broker.orders[theirs]['clientId'] = OTHER_CLIENT
+        broker.broker_cancels(theirs)
+
+        for _second in range(4):
+            harness.advance(1)
+            harness.manage()
+
+        assert broker.orders[theirs]['status'] == 'Cancelled', 'premise'
+        adopted = [(intent['status'], intent['payload'].get('order_ids'))
+                   for intent in harness.intents(strategy=OWNER, conid=CONID, kind='PROTECTIVE')
+                   if theirs in (intent['payload'].get('order_ids') or [])]
+        assert adopted == []
 
 
 def test_an_attestation_binds_only_a_stop_the_traders_client_placed():
