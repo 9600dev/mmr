@@ -158,10 +158,28 @@ class StrategyServiceApi(RPCHandler):
         try:
             # Explicit reload is an application acknowledgment, independent
             # of filesystem timestamp resolution or periodic reconciliation.
-            await asyncio.to_thread(self.strategy.config_loader, self.strategy.strategy_config_file)
-            await self.strategy._reconcile()
-            return SuccessFail.success(
+            warnings = []
+            try:
+                await asyncio.to_thread(self.strategy.config_loader, self.strategy.strategy_config_file)
+            except ValueError as ex:
+                # The loader's StrategyEntriesRefused (owner decision 22): the
+                # file WAS applied. The answer is the applied snapshot, and
+                # the entries the runtime refused - each retired - are named
+                # in `warnings`. A failure here would make every deploy /
+                # undeploy of ANOTHER strategy read "unconfirmed" although the
+                # runtime applied it. It is known by the lines it carries, so
+                # that this endpoint names nothing outside `self.strategy`;
+                # every other ValueError is a file refused WHOLE: a failure.
+                warnings = getattr(ex, 'refused_entry_warnings', None)
+                if warnings is None:
+                    raise
+            finally:
+                # What was applied is subscribed whatever the load answered.
+                await self.strategy._reconcile()
+            result = SuccessFail.success(
                 [StrategyConfig.from_strategy(s) for s in self.strategy.get_strategies()]
             )
+            result.warnings = list(warnings)
+            return result
         except Exception as ex:
             return SuccessFail.fail(error=str(ex) or type(ex).__name__, exception=ex)

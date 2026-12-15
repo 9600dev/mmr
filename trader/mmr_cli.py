@@ -5786,7 +5786,15 @@ def _handle_strategies(mmr: MMR, args: argparse.Namespace):
     elif action == 'reload':
         result = mmr.reload_strategies()
         if result.is_success():
-            print_status('Strategies reloaded')
+            from trader.trading.strategy import refused_entries_in
+            refused = refused_entries_in(getattr(result, 'warnings', None))
+            if refused and _json_mode:
+                print(_json_dumps({'success': True, 'message': 'Strategies reloaded',
+                                   'refused_entries': refused}))
+            else:
+                print_status('Strategies reloaded')
+                for name, reason in refused.items():
+                    _say_refused_entry(name, reason)
         else:
             print_status(f'Reload failed: {result.error}', success=False)
     elif action == 'adopt':
@@ -7592,6 +7600,18 @@ def _write_strategy_config(config_path, config):
             os.unlink(temporary)
 
 
+def _say_refused_entry(name, reason) -> None:
+    """One entry of strategy_runtime.yaml the runtime refused while it applied
+    the rest: a warning, not this command's failure. With ``--json`` it goes to
+    stderr, so that stdout stays the one document the command answers with."""
+    line = (f'Warning: strategy_runtime.yaml entry {name} is REFUSED by the runtime ({reason}); '
+            f'its deployment is retired and every other entry was applied')
+    if _json_mode:
+        print(line, file=sys.stderr)
+    else:
+        _print_words(line, 'yellow')
+
+
 def _ack_strategy_config(mmr, name, present, expected=None, source_hash=None):
     if mmr is None:
         print_status(f'Configuration saved for {name}; runtime application pending', success=False)
@@ -7600,6 +7620,17 @@ def _ack_strategy_config(mmr, name, present, expected=None, source_hash=None):
         result = mmr.reload_strategies()
         if not result.is_success():
             raise RuntimeError(result.error)
+        # A successful reload can name entries the runtime REFUSED while it
+        # applied the rest (owner decision 22). This acknowledgment judges its
+        # own entry: another entry's refusal is said and does not make this
+        # one unconfirmed; its own is the failure, with the runtime's reason.
+        from trader.trading.strategy import refused_entries_in
+        refused = refused_entries_in(getattr(result, 'warnings', None))
+        for other, reason in refused.items():
+            if other != name:
+                _say_refused_entry(other, reason)
+        if name in refused:
+            raise RuntimeError(f'the runtime REFUSED the entry and retired its deployment: {refused[name]}')
         strategies = result.obj
         if not isinstance(strategies, list):
             raise RuntimeError('runtime did not return an applied deployment snapshot')

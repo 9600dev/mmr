@@ -18,12 +18,15 @@ disable; an edit of the file or of the source is neither.
 Real ``StrategyRuntime`` loader, reconcile, enable / disable and persistence over
 temporary files and a temporary DuckDB. No broker, no socket, no child process.
 
-One regression is pinned as ``xfail(strict)`` and names its defect: BUG-15 (one
-malformed entry stops every later entry, including a disarm; an emptied file is
-a silent no-op). BUG-15 is about an entry that RAISES out of the loader. An
-entry that fails inside it is recorded and the pass goes on; that the entries
-behind such an entry are applied is pinned here as working behaviour, for every
-way the loader can fail.
+BUG-15 (one malformed entry stops every later entry, including a disarm; an
+emptied file is a silent no-op) was pinned here as ``xfail(strict)``. It was
+about an entry that RAISES out of the loader. Since the owner's decision 22 such
+an entry is a REFUSED ENTRY - named, its deployment retired, every other entry
+applied - and a file with no ``strategies`` list is refused like an unparseable
+one (tests/test_runtime_refused_entries.py has the rest). An entry that fails
+inside the loader is recorded and the pass goes on; that the entries behind
+such an entry are applied is pinned here as working behaviour, for every way
+the loader can fail.
 
 BUG-14 was pinned the same way (a disable whose persistence write fails was
 reported as done, and undone by a restart - or, with no restart at all, by the
@@ -673,8 +676,11 @@ class TestAConfigurationFileIsAppliedWhole:
         assert runtime.get_strategy('review').ctx.auto_execute is False
         _holds_no_authority(runtime, strategy, generation)
 
+    # A file that cannot be attributed entry by entry. ('no bar_size' stood in
+    # this list until the owner's decision 22: such an entry is now a REFUSED
+    # ENTRY and the rest of the file is applied - the test after these two.)
     STRUCTURALLY_BAD = ['not a list', 'an entry that is not a mapping', 'duplicate names', 'an empty name',
-                        'a name that is not a string', 'no bar_size', 'strategies key with no value']
+                        'a name that is not a string', 'strategies key with no value']
 
     def _document(self, service, label):
         good = service.entry(name='second')
@@ -714,6 +720,28 @@ class TestAConfigurationFileIsAppliedWhole:
         assert runtime._config_mtime != applied
         assert runtime.get_strategy('review').ctx.auto_execute is False
 
+    def test_an_entry_without_bar_size_is_refused_and_the_rest_of_the_file_is_applied(self, service, caplog):
+        """Decision 22. The document lists 'second' (sound) and 'third' (no
+        bar_size), and not 'review': 'second' is applied, 'third' is named, and
+        'review' is retired as for any applied file that no longer lists it."""
+        runtime, strategy, generation = _armed(service)
+        applied = runtime._config_mtime
+        service.write_text(yaml.safe_dump(self._document(service, 'no bar_size')))
+        with pytest.raises(ValueError) as refused:
+            runtime.config_loader(str(service.config))
+        assert refused.value.refused == {'third': 'strategy third requires bar_size'} and refused.value.applied == 1
+        assert runtime.get_strategy('second') is not None, 'the sound entry was applied'
+        assert runtime.get_strategy('third') is None
+        assert runtime.get_strategy('review') is None and strategy in runtime._retired_strategies
+        _holds_no_authority(runtime, strategy, generation)
+
+        with caplog.at_level(logging.ERROR):
+            runtime._reconcile_sync()
+        assert runtime._config_mtime != applied, 'the file counts as applied'
+        said = [record.getMessage() for record in caplog.records if record.levelno >= logging.ERROR]
+        assert any('entry third is REFUSED' in line and 'requires bar_size' in line for line in said)
+        assert not any('failed to reload strategy config' in line for line in said)
+
     def test_control_a_file_that_lists_no_strategies_retires_them_all(self, service):
         runtime, strategy, generation = _armed(service)
         service.write_text('strategies: []\n')
@@ -730,10 +758,11 @@ class TestAConfigurationFileIsAppliedWhole:
         _holds_no_authority(runtime, strategy, generation)
 
     # An entry can fail in two places. One without module / class_name RAISES out
-    # of the loader and stops the pass: BUG-15, below. Every other failure
-    # happens INSIDE the loader, which records it for a bounded retry and
-    # returns - and then the only thing between that entry and BUG-15's outcome
-    # is that the pass goes on to the entries behind it.
+    # of the loader: it used to stop the pass (BUG-15, below) and is now a
+    # refused entry. Every other failure happens INSIDE the loader, which
+    # records it for a bounded retry and returns - and then the only thing
+    # between that entry and BUG-15's outcome is that the pass goes on to the
+    # entries behind it.
     FAILS_INSIDE_THE_LOADER = {**BEFORE_THE_PRE_VALIDATION_RETIRE, **AFTER_THE_PRE_VALIDATION_RETIRE}
 
     @pytest.mark.parametrize('breakage', sorted(FAILS_INSIDE_THE_LOADER))
@@ -833,9 +862,9 @@ class TestAConfigurationFileIsAppliedWhole:
         assert sorted(loaded) == ['second', 'third']
         assert [loaded[name].ctx.auto_execute for name in ('second', 'third')] == [True, False]
 
-    @pytest.mark.xfail(strict=True, reason=(
-        'BUG-15: load_strategy raises for an entry without module / class_name before its try, '
-        'config_loader stops mid-file, and every later entry - here a disarm - is never applied'))
+    # BUG-15, first half: load_strategy raises for an entry without module /
+    # class_name before its try; config_loader stopped mid-file, and every
+    # later entry - here a disarm - was never applied.
     @pytest.mark.parametrize('missing', ['class_name', 'module'])
     def test_a_disarm_lands_when_an_earlier_entry_cannot_load(self, service, missing):
         runtime, strategy, generation = _armed(service)
@@ -846,9 +875,9 @@ class TestAConfigurationFileIsAppliedWhole:
         assert current is None or current.ctx.auto_execute is False
         assert not runtime._opening_authorized('review', generation)
 
-    @pytest.mark.xfail(strict=True, reason=(
-        'BUG-15: a file that is emptied, comment-only or has lost its strategies key is a WARNING '
-        'and a no-op with the mtime advanced; armed strategies stay RUNNING and authorized'))
+    # BUG-15, second half: a file that is emptied, comment-only or has lost its
+    # strategies key was a WARNING and a no-op with the mtime advanced; armed
+    # strategies stayed RUNNING and authorized.
     @pytest.mark.parametrize('text', ['', '# every strategy removed\n', 'other: 1\n'])
     def test_an_emptied_file_is_not_silently_accepted_while_strategies_keep_trading(self, service, text, caplog):
         """Either nothing it no longer lists can open, or the file is refused out

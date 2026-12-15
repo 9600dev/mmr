@@ -394,3 +394,33 @@ class StrategyConfig():
             source_hash=strategy._source_hash,
             requested_params=strategy._requested_params,
         )
+
+
+# What `reload_strategies` answers, in ``SuccessFail.warnings``, for an entry of
+# strategy_runtime.yaml that the runtime REFUSED while it applied the rest of
+# the file (owner decision 22). One line per entry, written and read here and
+# nowhere else: the name is JSON-quoted so that any name reads back exactly.
+_REFUSED_ENTRY = 'strategy_runtime.yaml entry refused, its deployment retired, every other entry applied - '
+
+
+def refused_entry_warning(name: str, reason: str) -> str:
+    import json
+    return '{}{}: {}'.format(_REFUSED_ENTRY, json.dumps(str(name)), reason)
+
+
+def refused_entries_in(warnings: Optional[List[Any]]) -> Dict[str, str]:
+    """The refused entries a reload's warnings name: {name: reason}. A line
+    that is not one of ``refused_entry_warning``'s is not an entry."""
+    import json
+    refused: Dict[str, str] = {}
+    for line in warnings or []:
+        if not isinstance(line, str) or not line.startswith(_REFUSED_ENTRY):
+            continue
+        try:
+            name, end = json.JSONDecoder().raw_decode(line[len(_REFUSED_ENTRY):])
+        except ValueError:
+            continue
+        rest = line[len(_REFUSED_ENTRY) + end:]
+        if isinstance(name, str) and rest.startswith(': '):
+            refused[name] = rest[2:]
+    return refused
