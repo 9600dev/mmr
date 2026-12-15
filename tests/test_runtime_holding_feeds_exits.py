@@ -199,9 +199,18 @@ class TestATraderRestartWhileTheFileCannotBeReloaded:
         assert _sold(stack), _seen(stack)
 
     def test_only_the_holdings_feed_is_asked_for_there(self, running):
-        """The strategies' other subscriptions wait for the file, as before."""
+        """The loaded strategy's other subscriptions are asked for with it. (As D74 wrote it:
+        "The strategies' other subscriptions wait for the file, as before.")
+
+        Adapted at integration (batch 14) for fix unit D30 (BUG-15, the owner's decision 22):
+        "After ANY refusal ... the reconcile pass goes on: the trader-boot check, the
+        re-subscription of every loaded strategy, the holdings' exit feeds" - the pass that
+        returned before it re-subscribed one strategy feed was the defect D30 repairs. The
+        file of this state is refused for ONE entry ('broken': no class_name); 'alpha' stays
+        loaded and its three instruments are asked of the new trader with the holding's.
+        Before D30 this read ``trader.publishing == {HELD}``."""
         stack, trader = self._state(running, max_hold_bars=3)
-        assert trader.publishing == {HELD}
+        assert trader.publishing == {1111, HELD, 3333}
 
     def test_the_strategys_own_sell_on_a_bar_of_the_holding(self, running):
         """The strategy's close: its SELL for the bar the new trader publishes.
