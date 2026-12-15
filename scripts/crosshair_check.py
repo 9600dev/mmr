@@ -112,6 +112,9 @@ TARGETS = [
     "trader.trading.reduction_capacity.is_blocking",
     "trader.trading.reduction_capacity.working_quantity",
     "trader.trading.reduction_capacity.reserved_capacity",
+    # D47 (owner decision 20): which instruments hold working exits larger
+    # than the position. Report only - it decides nothing about an order.
+    ("trader.trading.reduction_capacity.exits_exceeding_position", 20),
     # WP-04. Both take only booleans and numbers and are CONFIRMED over all
     # paths (not merely "no counterexample in the budget"); the text-level
     # comparison beside them is deliberately not contracted, because CrossHair
