@@ -16,6 +16,13 @@ helper's WAIT. On expiry nothing is killed, and the answer is the UNKNOWN
 verdict of a command that places orders, the path of the file and the output so
 far.
 
+The command does not write to that file itself: it writes to a pipe, and a
+process of its own - the copier - writes the file for as long as the file takes
+it. A file that was made and cannot be WRITTEN (its volume full, or gone) is
+then a matter of the helper's answer and of nothing else: the liquidation makes
+the requests it makes typed by hand, and the answer says that its output was
+lost - it is never empty.
+
 Here: the helper module over the recording subprocess layer - what is started,
 with what, and what is done to it. The same runner over the real ``subprocess``,
 with a stub command that outlives its budget, is
@@ -24,17 +31,20 @@ tests/test_helper_liquidation_outlives_its_budget.py.
 from __future__ import annotations
 
 import asyncio
+import builtins
+import errno
 import os
 import stat
 import subprocess
+import sys
 import tempfile
 from types import SimpleNamespace
 
 import pytest
 
 from agent_surface_harness import (PARSER, AccountRpc, Holding, InProcessMmr, Resting,  # noqa: F401 (fixtures)
-                                   load_helpers, no_role_from_the_shell, nothing_leaves_the_process,
-                                   outlives_its_budget, run_mmr, sdk_over)
+                                   end_the_commands_left_running, load_helpers, no_role_from_the_shell,
+                                   nothing_leaves_the_process, outlives_its_budget, run_mmr, sdk_over)
 
 _AN_ORDER = (' The command MAY HAVE BEEN EXECUTED and may still be running: an order may be working or filled at the '
              'broker. Do NOT retry blindly — reconcile first (`orders`, `trades`, `portfolio`; `proposals` for an '
@@ -69,6 +79,7 @@ def nothing_is_left_in_the_temporary_directory():
     mine = f'-{os.getpid()}-'
     before = {name for name in os.listdir(tempfile.gettempdir()) if name.startswith('mmr-') and mine in name}
     yield
+    end_the_commands_left_running()                      # a stand-in command a test left "running" ends here
     for name in os.listdir(tempfile.gettempdir()):
         if name.startswith('mmr-') and mine in name and name not in before:
             os.unlink(os.path.join(tempfile.gettempdir(), name))
@@ -78,15 +89,15 @@ def nothing_is_left_in_the_temporary_directory():
 
 @pytest.mark.parametrize('line', TOLD_TO_ACT)
 def test_a_liquidation_that_was_told_to_act_is_started_to_run_to_its_end(line):
-    """Its own session, no standard input, both streams to one file that only its
-    owner can read, in the temporary directory, named with this process's id -
-    and no budget anywhere in what it is started with."""
+    """Its own session, no standard input, both streams - through a pipe and the
+    copier at its other end - to one file that only its owner can read, in the
+    temporary directory, named with this process's id; and no budget anywhere
+    in what it is started with."""
     module, fake = load_helpers()
     seen = {}
 
     def while_it_runs(run):
-        sink = run.kwargs['stdout']
-        seen.update(path=sink.name, mode=stat.S_IMODE(os.stat(sink.name).st_mode))
+        seen.update(path=run.output_file, mode=stat.S_IMODE(os.stat(run.output_file).st_mode))
         return subprocess.CompletedProcess(run.argv, 0, stdout='\x1b[32mClose F: submitted\x1b[0m\n',
                                            stderr='  note: 1 working exit left\n\n')
     fake.respond = while_it_runs
@@ -95,9 +106,25 @@ def test_a_liquidation_that_was_told_to_act_is_started_to_run_to_its_end(line):
     assert run.started_with == 'Popen' and run.cli_argv == line.split()
     assert run.argv == module._py_prefix() + ['python', '-m', 'trader.mmr_cli'] + line.split()
     kwargs = dict(run.kwargs)
-    kwargs.pop('stdout')
+    # Not the file: a pipe. What becomes of the file cannot reach the command.
+    assert isinstance(kwargs.pop('stdout'), int) and run.kwargs['stdout'] >= 0
     assert kwargs == {'stdin': subprocess.DEVNULL, 'stderr': subprocess.STDOUT, 'start_new_session': True,
                       'cwd': module._STARTED_IN, 'env': module._child_env()}
+    # The copier: this interpreter, alone (no site, no environment variable of
+    # Python's, no directory of the caller's on its path), the helper's program
+    # and nothing else on its standard input, a session of its own; it is passed
+    # the command's pipe, writes the file, and says a lost output on a pipe.
+    (copier,) = fake.copiers
+    (passed,) = copier.kwargs['pass_fds']
+    assert copier.argv == [sys.executable, '-I', '-S', '-', str(module._OUTPUT_LOST),
+                           str(module._COPIER_LAST_WRITE_S), str(passed)]
+    assert run.copier.program == module._COPIER
+    assert module._COPIER_LAST_WRITE_S < module._COPIER_GRACE_S      # the helper hears what became of a last write
+    assert copier.kwargs['stdout'].name == seen['path'] and copier.kwargs['start_new_session'] is True
+    assert sorted(copier.kwargs) == ['env', 'pass_fds', 'start_new_session', 'stderr', 'stdin', 'stdout']
+    assert copier.kwargs['env'] == module._child_env()
+    assert isinstance(copier.kwargs['stdin'], int) and isinstance(copier.kwargs['stderr'], int)
+    assert len({copier.kwargs['stdin'], copier.kwargs['stderr'], passed, run.kwargs['stdout']}) == 4
     assert os.path.dirname(seen['path']) == os.path.realpath(tempfile.gettempdir()) or \
         os.path.dirname(seen['path']) == tempfile.gettempdir()
     assert f'-{os.getpid()}-' in os.path.basename(seen['path']) and seen['mode'] == 0o600
@@ -116,10 +143,8 @@ def test_at_the_end_of_its_budget_nothing_is_killed_and_the_answer_names_the_fil
     seen = {}
 
     def still_running(run):
-        sink = run.kwargs['stdout']
-        seen['path'] = sink.name
-        sink.write('\x1b[32mAll open orders cancelled\x1b[0m\nClose F: submitted\n')
-        sink.flush()
+        seen['path'] = run.output_file
+        run.says('\x1b[32mAll open orders cancelled\x1b[0m\nClose F: submitted\n')
         raise subprocess.TimeoutExpired(run.argv, run.timeout)
     fake.respond = still_running
     answer = asyncio.run(module.MMRHelpers.cli(line))
@@ -129,10 +154,15 @@ def test_at_the_end_of_its_budget_nothing_is_killed_and_the_answer_names_the_fil
     assert answer.startswith(verdict + ' The helper did NOT end the command')
     assert seen['path'] in answer and 'do not start the command again' in answer
     assert answer.endswith('Its output so far:\nAll open orders cancelled\nClose F: submitted')
-    # The file is there for the command to go on writing to, and was not closed under it.
+    # The file is there for the command's output to go on being written to, and was not
+    # closed; the command's end of the pipe is open and the copier is at the other.
     assert os.path.exists(seen['path'])
     assert [sink.closed for _, sink in module._LEFT_RUNNING] == [False]
     assert [process.run for process, _ in module._LEFT_RUNNING] == [run]
+    assert run.stream.closed is False and run.copier.poll() is None
+    run.says('Close GOOGL: submitted\n')                 # ... and what it prints after that is in the file
+    with open(seen['path']) as written:
+        assert written.read().endswith('Close F: submitted\nClose GOOGL: submitted\n')
 
 
 def test_an_expiry_before_the_command_printed_anything_says_so():
@@ -191,17 +221,22 @@ def test_every_spelling_of_the_consent_the_parser_takes_counts(command):
 
 def test_a_command_that_cannot_be_started_raises_as_before_and_leaves_no_file():
     """No `uv`, no `docker`: FileNotFoundError out of the helper, as from
-    `subprocess.run` - and the output file that was made for the command is gone."""
+    `subprocess.run` - and the output file that was made for the command is gone,
+    and so is the copier that was started for it (its pipe has ended)."""
     module, fake = load_helpers()
-    made = []
+    start, copiers = fake.Popen, []
 
     def no_such_program(cmd, **kwargs):
-        made.append(kwargs['stdout'].name)
+        if cmd[0] == sys.executable:                     # the copier: it is there
+            copiers.append(start(cmd, **kwargs))
+            return copiers[-1]
         raise FileNotFoundError(2, 'No such file or directory', cmd[0])
     fake.Popen = no_such_program
     with pytest.raises(FileNotFoundError):
         asyncio.run(module.MMRHelpers.cli('close-all-positions --yes'))
-    assert made and not os.path.exists(made[0]) and module._LEFT_RUNNING == []
+    (made,) = [copier.kwargs['stdout'].name for copier in fake.copiers]
+    assert not os.path.exists(made) and module._LEFT_RUNNING == []
+    assert copiers[0].wait(10) == 0
 
 
 def test_in_container_mode_the_arguments_are_translated_and_dockers_own_words_are_not():
@@ -249,9 +284,51 @@ def _read_only(module, monkeypatch, tmp_path) -> None:
     _the_helpers_temporary_directory_is(module, monkeypatch, place)
 
 
+class _NoRoomAfter:
+    """A file on a volume with room for ``room`` more characters: a write up to
+    there is taken, and the write that goes past it fails as a full volume's
+    does - once what fitted has been written."""
+
+    def __init__(self, file, room: int):
+        self._file, self._room = file, room
+
+    def write(self, text):
+        fits = text[:self._room]
+        self._file.write(fits)
+        self._room -= len(fits)
+        if len(fits) < len(text):
+            self._file.flush()
+            raise OSError(errno.ENOSPC, 'No space left on device')
+        return len(text)
+
+    def __getattr__(self, name):
+        return getattr(self._file, name)
+
+
+def _the_output_file_has_room_for(module, monkeypatch, room: int) -> None:
+    """The file is MADE (the real ``mkstemp``, the real ``open``), and what is
+    written to it afterwards meets :class:`_NoRoomAfter`. Reading it is as it was."""
+    def opened(path, mode='r', *args, **kwargs):
+        file = builtins.open(path, mode, *args, **kwargs)
+        return _NoRoomAfter(file, room) if mode == 'w' else file
+    monkeypatch.setattr(module, 'open', opened, raising=False)      # the module's own `open` only
+
+
+def _made_and_full(module, monkeypatch, tmp_path) -> None:
+    _the_output_file_has_room_for(module, monkeypatch, 0)
+
+
+def _full_part_way(module, monkeypatch, tmp_path) -> None:
+    _the_output_file_has_room_for(module, monkeypatch, ROOM_PART_WAY)
+
+
+ROOM_PART_WAY = 60
 # The temporary directory when the helper is called -> what is done to it first.
-OUTPUT_FILE = {'a place for the output file': None, 'the temporary directory is gone': _gone,
-               'the temporary directory is read-only': _read_only}
+NO_FILE = {'the temporary directory is gone': _gone, 'the temporary directory is read-only': _read_only}
+# The output file was MADE -> what becomes of it while the command writes.
+NOT_WRITTEN = {'the output file is made and nothing can be written to it': _made_and_full,
+               'a write to the output file fails part-way': _full_part_way}
+OUTPUT_FILE = {'a place for the output file': None, **NO_FILE, **NOT_WRITTEN}
 
 
 @pytest.mark.parametrize('mode', ['host', 'container'])
@@ -266,10 +343,12 @@ def test_through_the_helper_the_liquidation_makes_the_requests_it_makes_typed_by
     made the same requests through `subprocess.run`: the route decides who may
     END the command, not what it asks for.)
 
-    And in the state the route added: a temporary directory that cannot take the
-    output file. The tree before the unit needed no file and sent the
-    liquidation; so does this one - the same requests, with nothing but the
-    helper's ANSWER different (there is no text to give back: it says so)."""
+    And in the states the route added: a temporary directory that cannot take the
+    output file, and an output file that was made and cannot be WRITTEN (its
+    volume full from the first line, or from somewhere in the middle). The tree
+    before the unit needed no file and sent the liquidation; so does this one -
+    the same requests, with nothing but the helper's ANSWER different (the text
+    is not there to give back, or not all of it: it says so, and is not empty)."""
     if place == 'the temporary directory is read-only' and os.geteuid() == 0:
         pytest.skip('root writes into a read-only directory')
     by_hand = AccountRpc(BOOK, working=STOPS, refuses=set(refuses))
@@ -286,11 +365,23 @@ def test_through_the_helper_the_liquidation_makes_the_requests_it_makes_typed_by
     if OUTPUT_FILE[place] is None:
         assert answer == typed.text.strip()
         return
+    ended = f'`close-all-positions` was started and has ended with exit status {typed.returncode} '
+    if place in NOT_WRITTEN:
+        # The command wrote to its pipe to the last word; the copier is what met the file.
+        assert isinstance(fake.last.kwargs['stdout'], int) and fake.last.copier.poll() == module._OUTPUT_LOST
+        assert answer.startswith(ended + '(0: it reported no failure). Its output is LOST or incomplete: the '
+                                         f'output file {fake.last.output_file} could not be written (')
+        assert 'look at `orders`, `trades` and `portfolio`' in answer and 'do not start it again blindly' in answer
+        kept = typed.text[:ROOM_PART_WAY].strip() if place.endswith('part-way') else ''
+        assert answer.endswith(f'What was kept of its output:\n{kept}' if kept
+                               else 'Nothing of its output was kept.')
+        assert not os.path.exists(fake.last.output_file) and module._LEFT_RUNNING == []
+        return
     # Its own session, no standard input, and both streams to nowhere - not to a pipe.
     kwargs = fake.last.kwargs
     assert kwargs['stdout'] == subprocess.DEVNULL and kwargs['stderr'] == subprocess.STDOUT
     assert kwargs['stdin'] == subprocess.DEVNULL and kwargs['start_new_session'] is True
-    assert answer.startswith(f'`close-all-positions` was started and has ended with exit status {typed.returncode} ')
+    assert answer.startswith(ended)
     assert 'There is NO output file' in answer and module._LEFT_RUNNING == []
 
 
@@ -307,3 +398,109 @@ def test_with_no_output_file_an_expiry_ends_nothing_and_says_that_nothing_is_kep
                                        'output file: the helper could not make one (FileNotFoundError')
     assert 'do not start the command again' in answer and 'Its output so far' not in answer
     assert [(process.run, sink) for process, sink in module._LEFT_RUNNING] == [(run, None)]
+
+
+# --------------------------------------------------------------------------- an output file that cannot be written
+
+@pytest.mark.parametrize('line', ['close-all-positions --yes', 'resize-positions --max-bound 4000 --yes'])
+@pytest.mark.parametrize('room, until_then', [(0, '(nothing)'), (26, 'All open orders cancelled')],
+                         ids=['from its first line', 'after the cancel-all'])
+def test_at_the_end_of_its_budget_an_output_file_that_cannot_be_written_is_said_and_ends_nothing(
+        line, room, until_then, monkeypatch):
+    """The command is still running when the helper stops waiting, and its output
+    file has stopped taking what it prints. Nothing is done to the command; its
+    end of the pipe is open and is read on; and the answer does not send the
+    agent to a file that is not being written - it says that the output is not
+    kept any more, and what there was of it."""
+    module, fake = load_helpers()
+    _the_output_file_has_room_for(module, monkeypatch, room)
+
+    def still_running(run):
+        run.says('All open orders cancelled\n')
+        run.says('Close F: submitted\n')
+        raise subprocess.TimeoutExpired(run.argv, run.timeout)
+    fake.respond = still_running
+    answer = asyncio.run(module.MMRHelpers.cli(line))
+    (run,) = fake.runs
+    assert run.signals == [] and run.waited == [120]
+    verdict = _OPENING.format(command=line.split()[0], budget=120) + _AN_ORDER
+    assert answer.startswith(verdict + ' The helper did NOT end the command: it runs on to its end. What it prints '
+                                       f'is NOT being kept any more: {run.output_file} could not be written (')
+    assert 'do not start the command again' in answer and 'everything it prints is in' not in answer
+    assert answer.endswith(f'Its output until then:\n{until_then}')
+    # The command goes on printing into its pipe, and nothing comes back at it.
+    assert run.stream.closed is False and run.copier.poll() is None
+    run.says('Close GOOGL: submitted\n' * 5000)
+    assert [process.run for process, _ in module._LEFT_RUNNING] == [run]
+
+
+@pytest.mark.parametrize('line', ['close-all-positions --yes', 'resize-positions --max-bound 4000 --yes'])
+def test_a_command_that_printed_nothing_is_not_answered_with_nothing(line):
+    """An agent that gets the empty string after a liquidation knows nothing - not
+    even that it ran. A command that ended without a word is answered with that."""
+    module, fake = load_helpers(respond=lambda run: subprocess.CompletedProcess(run.argv, 1, stdout='', stderr=''))
+    answer = asyncio.run(module.MMRHelpers.cli(line))
+    assert answer == (f'`{line.split()[0]}` was started and has ended with exit status 1 (0: it reported no '
+                      f'failure). It printed nothing.')
+    assert not os.path.exists(fake.last.output_file)
+
+
+def test_with_no_thread_to_stand_behind_the_copier_the_command_is_started_and_answered_for(monkeypatch):
+    """The helper's thread behind the copier is started AFTER the command. One
+    that cannot be started (the process is out of threads) is no reason to
+    answer a liquidation that is running with an exception."""
+    module, fake = load_helpers(respond=lambda run: subprocess.CompletedProcess(
+        run.argv, 0, stdout='All open orders cancelled\nClose F: submitted\n', stderr=''))
+
+    class NoThread:
+        def __init__(self, *args, **kwargs):
+            pass
+
+        def start(self):
+            raise RuntimeError("can't start new thread")
+    monkeypatch.setattr(module, 'threading', SimpleNamespace(Thread=NoThread))
+    answer = asyncio.run(module.MMRHelpers.cli('close-all-positions --yes'))
+    assert fake.last.started_with == 'Popen' and fake.last.signals == [] and fake.last.waited == [120]
+    assert answer == 'All open orders cancelled\nClose F: submitted'
+
+
+def test_the_copiers_program_is_one_constant_of_the_file_and_nothing_of_a_callers():
+    """tests/test_helper_vendor_programs.py holds that every program the helpers
+    start with `python -c` - in the service's virtualenv - is put together from
+    constants and ``repr()`` of a parameter, and that `-c` is written in one
+    place. The copier is a second program and takes another door (its own
+    interpreter's standard input), so the same is held for it here, read from
+    the helper's source: ``_COPIER`` is bound once, at module level, to a plain
+    string literal; what is written into the pipe the copier reads its program
+    from is ``_COPIER.encode()`` and nothing else; and its command line carries
+    module-level constants and the number of a descriptor."""
+    import ast
+    from agent_surface_harness import HELPERS_PATH
+    tree = ast.parse(HELPERS_PATH.read_text())
+    bound = [node for node in ast.walk(tree) if isinstance(node, (ast.Assign, ast.AnnAssign, ast.AugAssign))
+             and any(isinstance(name, ast.Name) and name.id == '_COPIER'
+                     for target in (node.targets if isinstance(node, ast.Assign) else [node.target])
+                     for name in ast.walk(target))]
+    (binding,) = bound
+    assert binding in tree.body and isinstance(binding.value, ast.Constant) and type(binding.value.value) is str
+    (starts,) = [node for node in tree.body if isinstance(node, ast.FunctionDef)
+                 and node.name == '_a_stream_that_cannot_fail']
+    assert [ast.unparse(node) for node in ast.walk(starts)
+            if isinstance(node, ast.Name) and node.id == '_COPIER'] == ['_COPIER']
+    (text,) = [node for node in ast.walk(starts) if isinstance(node, ast.Assign)
+               and ast.unparse(node.targets[0]) == 'text']
+    assert ast.unparse(text.value) == '_COPIER.encode()'
+    assert [ast.unparse(node) for node in ast.walk(starts) if isinstance(node, ast.Call)
+            and ast.unparse(node.func) == 'os.write'] == ['os.write(to_program, text)']
+    (started,) = [node for node in ast.walk(starts) if isinstance(node, ast.Call)
+                  and ast.unparse(node.func) == 'subprocess.Popen']
+    assert ast.unparse(started.args[0]) == ("[sys.executable, '-I', '-S', '-', str(_OUTPUT_LOST), "
+                                            "str(_COPIER_LAST_WRITE_S), str(read_end)]")
+    # ... and the program reads nothing but its three words and the pipe it is passed.
+    module, _ = load_helpers()
+    program = ast.parse(module._COPIER)
+    assert sorted(alias.name for node in ast.walk(program) if isinstance(node, ast.Import)
+                  for alias in node.names) == ['os', 'queue', 'signal', 'sys', 'threading']
+    assert not [node for node in ast.walk(program) if isinstance(node, ast.ImportFrom)]
+    assert not [node for node in ast.walk(program) if isinstance(node, ast.Call)
+                and ast.unparse(node.func) in ('open', 'exec', 'eval', '__import__', 'os.system', 'os.popen')]

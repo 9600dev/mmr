@@ -14,7 +14,17 @@ that prints, takes longer than the helper waits, and prints again:
 * the output file is not a condition of STARTING the command: with a temporary
   directory that is gone, read-only, or not there at all, the liquidation and
   the resize are started all the same (the route before this one started them)
-  and the answer says that there is no output file.
+  and the answer says that there is no output file;
+* and it is not a condition of CARRYING IT OUT: a file that was made and that
+  takes no write - from the first line, or from somewhere after the cancel-all -
+  ends nothing. The command writes to a pipe; the process that copies the pipe
+  to the file meets the failure, reads on, and the answer says that the output
+  was lost. Here with real processes and a real failing ``write(2)``: no file
+  may grow (``RLIMIT_FSIZE``), which fails a write to a file with an ``OSError``
+  that is not a broken pipe - what a full volume, or one that went away, does -
+  and leaves a pipe alone. With the stub; and with the REAL
+  `close-all-positions --yes` over the harness's recording RPC, where every
+  close the command sends when it is typed by hand is still sent.
 
 Because it starts a process it does not use the agent-surface harness (whose
 tests are sealed against exactly that): the helper module is loaded here, by
@@ -24,16 +34,34 @@ Nothing of the stack can be reached: the only command is the stub.
 from __future__ import annotations
 
 import asyncio
+import contextlib
 import importlib.util
+import json
 import os
+import resource
+import signal
 import stat
+import sys
 import tempfile
+import threading
 import time
 from pathlib import Path
 
 import pytest
 
 HELPERS_PATH = Path(__file__).resolve().parent.parent / 'skills' / 'mmr-skill' / 'scripts' / 'mmr_helpers.py'
+CHILD = Path(__file__).resolve().parent / 'close_all_closed_output_child.py'
+REPO = CHILD.parent.parent
+
+
+def _the_output_is_in_the_file(before: set, within: float = 15.0) -> None:
+    """The helper's thread that stands behind the copier has ended: the copier
+    has, and with it the last write to the output file. ``before``: the threads
+    there were before the helper was called (another test's are not this one's)."""
+    for thread in set(threading.enumerate()) - before:
+        if thread.name == 'mmr-liquidation-output':
+            thread.join(within)
+            assert not thread.is_alive(), 'the copier did not end with the command'
 
 
 def _helpers_over_the_real_subprocess(stub_path: str):
@@ -68,6 +96,7 @@ def test_a_real_command_that_outlives_its_budget_is_alive_afterwards_and_finishe
     printed AFTER the helper returned is in the file."""
     module = _helpers_over_the_real_subprocess(stub)
     budget = 0.5
+    threads = set(threading.enumerate())
     started = time.monotonic()
     answer = module._run_cli_to_completion('close-all-positions', '--yes', timeout=budget)
     took = time.monotonic() - started
@@ -81,6 +110,7 @@ def test_a_real_command_that_outlives_its_budget_is_alive_afterwards_and_finishe
         assert process.poll() is None, 'the command was ended by the helper'
         assert os.getsid(process.pid) != os.getsid(0)
         assert process.wait(15) == 0
+        _the_output_is_in_the_file(threads)
         with open(sink.name) as written:
             assert written.read() == 'All open orders cancelled\nClose F: submitted\n'
         assert stat.S_IMODE(os.stat(sink.name).st_mode) == 0o600
@@ -207,3 +237,296 @@ def test_a_file_that_was_made_and_cannot_be_opened_is_removed_and_the_command_is
     assert started.exists() and ended.exists()
     assert 'There is NO output file' in answer and 'No space left on device' in answer
     assert list(place.iterdir()) == []
+
+
+# --------------------------------------------------------------------------- a file that was made and takes no write
+
+@contextlib.contextmanager
+def _no_file_grows_past(size: int):
+    """For this process and every process started inside the block: a write that
+    would make a regular file larger than ``size`` bytes fails (the part up to
+    ``size`` is written). A pipe is not a file. The limit is the soft one and is
+    put back; a process that does not ignore the signal of it - a shell - is
+    ended by the write."""
+    soft, hard = resource.getrlimit(resource.RLIMIT_FSIZE)
+    resource.setrlimit(resource.RLIMIT_FSIZE, (size, hard))
+    try:
+        yield
+    finally:
+        resource.setrlimit(resource.RLIMIT_FSIZE, (soft, hard))
+
+
+@pytest.fixture
+def wordless_marks_stub(tmp_path):
+    """Like ``marked_stub``, for a world in which no file takes a write: its marks
+    are directories. ``(path of the stub, the started mark, the ended mark)``.
+    ``MMR_D78_STUB_LINES`` more lines are printed between the cancel-all and the close."""
+    started, ended = tmp_path / 'started', tmp_path / 'ended'
+    path = tmp_path / 'liquidation_on_a_full_volume.sh'
+    path.write_text('#!/bin/sh\n'
+                    f'mkdir "{started}"\n'
+                    'echo "All open orders cancelled"\n'
+                    'sleep "${MMR_D78_STUB_SLEEP:-0}"\n'
+                    'i=0\n'
+                    'while [ "$i" -lt "${MMR_D78_STUB_LINES:-0}" ]; do\n'
+                    '  echo "Close $i: submitted, and a line of about a hundred characters to fill the pipe with '
+                    '.............."\n'
+                    '  i=$((i+1))\n'
+                    'done\n'
+                    'echo "Close F: submitted"\n'
+                    f'mkdir "{ended}"\n'
+                    'exit 1\n')
+    path.chmod(0o755)
+    return str(path), started, ended
+
+
+# what the output file has room for -> what the answer ends with
+ROOM = {'nothing can be written to it': (0, 'Nothing of its output was kept.'),
+        'a write fails after the cancel-all': (len('All open orders cancelled\n'),
+                                               'What was kept of its output:\nAll open orders cancelled')}
+
+
+@pytest.mark.parametrize('line', ACTING)
+@pytest.mark.parametrize('room', ROOM)
+def test_an_output_file_that_was_made_and_takes_no_write_does_not_end_the_command(wordless_marks_stub, monkeypatch,
+                                                                                    tmp_path, room, line):
+    """The pin. The file is made - an empty file fits on a full volume - and a
+    write to it fails. Until the command was given a pipe, its standard output
+    WAS the file: it ended at that write (here: the shell is ended by the
+    signal; the real command by an OSError its console does not answer), after
+    the cancel-all and before the closes, and the helper answered with the
+    empty string. The command runs to its end, and the answer says what became
+    of its output and what there is of it."""
+    stub, started, ended = wordless_marks_stub
+    module = _helpers_over_the_real_subprocess(stub)
+    place = tmp_path / 'outputs'
+    place.mkdir()
+    monkeypatch.setattr(tempfile, 'tempdir', str(place))
+    size, kept = ROOM[room]
+    with _no_file_grows_past(size):
+        answer = asyncio.run(module.MMRHelpers.cli(line))
+    assert started.exists(), 'the command was never started'
+    assert ended.exists(), f'the command did not run to its end: {answer!r}'
+    command = line.split()[0]
+    assert answer.startswith(f'`{command}` was started and has ended with exit status 1 (0: it reported no '
+                             f'failure). Its output is LOST or incomplete: the output file {place}')
+    assert 'could not be written (a write to it failed' in answer and 'do not start it again blindly' in answer
+    assert answer.endswith(kept)
+    assert list(place.iterdir()) == [] and module._LEFT_RUNNING == []
+
+
+def test_at_the_end_of_its_budget_a_file_that_takes_no_write_is_said_and_the_command_runs_on(wordless_marks_stub,
+                                                                                              monkeypatch, tmp_path):
+    """The same file and no time: UNKNOWN, nothing done to the command, and the
+    answer says that its output is not being kept - while the command prints
+    more than a pipe holds, and runs to its end."""
+    stub, started, ended = wordless_marks_stub
+    module = _helpers_over_the_real_subprocess(stub)
+    place = tmp_path / 'outputs'
+    place.mkdir()
+    monkeypatch.setattr(tempfile, 'tempdir', str(place))
+    monkeypatch.setenv('MMR_D78_STUB_SLEEP', '2')
+    monkeypatch.setenv('MMR_D78_STUB_LINES', '3000')
+    with _no_file_grows_past(0):
+        answer = module._run_cli_to_completion('close-all-positions', '--yes', timeout=1.0)
+    ((process, sink),) = module._LEFT_RUNNING
+    try:
+        assert answer.startswith('UNKNOWN: `close-all-positions` timed out after 1.0s in the helper, ')
+        assert f'What it prints is NOT being kept any more: {sink.name} could not be written (' in answer
+        assert answer.endswith('Its output until then:\n(nothing)')
+        assert process.poll() is None, 'the command was ended by the helper'
+        assert process.wait(30) == 1
+        assert started.exists() and ended.exists()
+    finally:
+        if process.poll() is None:
+            process.kill()
+            process.wait(5)
+        sink.close()
+        os.unlink(sink.name)
+
+
+@pytest.mark.parametrize('line', ACTING)
+def test_a_copier_that_is_gone_does_not_end_the_command_while_the_helper_lives(wordless_marks_stub, monkeypatch,
+                                                                              tmp_path, line):
+    """The copier is one more process, and may not be one more way for a
+    liquidation to end. It dies as it comes up (here: its program is replaced by
+    one that exits) and the command prints more than a pipe holds: with nobody
+    at the other end that is a broken pipe at the next line - the stops
+    cancelled, the closes not sent. The helper keeps its own end and reads it
+    from the moment the copier is gone; the command runs to its end, and the
+    answer says that its output was not written."""
+    stub, started, ended = wordless_marks_stub
+    module = _helpers_over_the_real_subprocess(stub)
+    monkeypatch.setattr(module, '_COPIER', 'import sys\nsys.exit(7)\n')
+    monkeypatch.setenv('MMR_D78_STUB_SLEEP', '1')            # the copier is gone before the lines come
+    monkeypatch.setenv('MMR_D78_STUB_LINES', '3000')         # about 300 kB: more than any pipe holds
+    answer = asyncio.run(module.MMRHelpers.cli(line))
+    assert started.exists(), 'the command was never started'
+    assert ended.exists(), f'the command did not run to its end: {answer!r}'
+    assert answer.startswith(f'`{line.split()[0]}` was started and has ended with exit status 1 ')
+    assert 'Its output is LOST or incomplete' in answer
+    assert 'was not written to its end (the process that writes it ended early, with status 7)' in answer
+    assert module._LEFT_RUNNING == []
+
+
+def test_the_copier_reads_on_while_a_write_to_the_file_does_not_come_back(tmp_path):
+    """A volume that HANGS: the write neither fails nor returns (here the "file"
+    is a FIFO that nobody reads, and that is full after a few kilobytes). A
+    copier that writes where it reads stands still in that write, the pipe
+    behind it fills, and the liquidation stands still at its next line. It
+    reads on - every write of the command is taken - and when the command has
+    ended it gives the write up, says that the output is lost and ends."""
+    module = _helpers_over_the_real_subprocess('not-started')
+    hangs = tmp_path / 'a-file-on-a-volume-that-hangs'
+    os.mkfifo(hangs)
+    never_read = os.open(hangs, os.O_RDWR)               # open for writing at once, and never read
+    module._COPIER_LAST_WRITE_S = 1.0
+    copier, write_end, kept, hears = module._a_stream_that_cannot_fail(never_read)
+    os.close(kept)                                       # the copier's end is the only one
+    os.set_blocking(hears, True)
+    taken = []
+
+    def the_command_prints():
+        for _ in range(3000):
+            taken.append(os.write(write_end, b'Close F: submitted' + b'.' * 81 + b'\n'))
+    try:
+        writer = threading.Thread(target=the_command_prints, daemon=True)
+        writer.start()
+        writer.join(30)
+        assert not writer.is_alive(), 'the copier stopped reading: the command stands still at a full pipe'
+        assert taken == [100] * 3000
+        assert copier.poll() is None
+        os.close(write_end)
+        write_end = None
+        assert copier.wait(15) == module._OUTPUT_LOST
+        assert os.read(hears, 100) == b'lost\n'
+    finally:
+        if write_end is not None:
+            os.close(write_end)
+        os.close(hears)
+        os.close(never_read)
+        if copier.poll() is None:
+            copier.kill()
+            copier.wait(5)
+
+
+def test_the_copier_reads_to_the_commands_last_word_whatever_becomes_of_the_file(tmp_path):
+    """The copier alone, as the process it is, and NOBODY else at its pipe (a
+    helper whose process has ended): the file takes ten bytes and no more; the
+    signals that end a session are sent to it; and the writer - the command -
+    goes on to print more than a pipe holds. Every one of its writes is taken
+    (a copier that ended at the failed write, or at a signal, is a broken pipe
+    under the liquidation; one that stopped reading is a liquidation that
+    stands still). It says that the output is lost, and ends when the writer
+    does, with the status for a lost output."""
+    module = _helpers_over_the_real_subprocess('not-started')
+    out = tmp_path / 'out'
+    with open(out, 'w') as output, _no_file_grows_past(10):
+        copier, write_end, kept, hears = module._a_stream_that_cannot_fail(output)
+    os.close(kept)                                       # the copier's end is the only one
+    os.set_blocking(hears, True)
+    taken = []
+
+    def the_command_prints():
+        for _ in range(3000):
+            taken.append(os.write(write_end, b'Close F: submitted' + b'.' * 81 + b'\n'))
+    try:
+        os.write(write_end, b'0123456789')
+        deadline = time.monotonic() + 15
+        while out.stat().st_size < 10 and time.monotonic() < deadline:
+            time.sleep(0.01)                             # it is up, and past the lines that ignore the signals
+        assert out.read_bytes() == b'0123456789'
+        for sent in (signal.SIGHUP, signal.SIGINT, signal.SIGTERM):
+            os.kill(copier.pid, sent)
+        writer = threading.Thread(target=the_command_prints, daemon=True)
+        writer.start()
+        writer.join(30)
+        assert not writer.is_alive(), 'the copier stopped reading: the command stands still at a full pipe'
+        assert taken == [100] * 3000, 'a write of the command failed: the copier is gone'
+        assert copier.poll() is None
+        os.close(write_end)
+        write_end = None
+        assert copier.wait(15) == module._OUTPUT_LOST == 3
+        assert os.read(hears, 100) == b'lost\n'
+        assert out.read_bytes() == b'0123456789'
+    finally:
+        if write_end is not None:
+            os.close(write_end)
+        os.close(hears)
+        if copier.poll() is None:
+            copier.kill()
+            copier.wait(5)
+
+
+def test_the_copier_copies_everything_and_ends_with_0_when_the_file_takes_it(tmp_path):
+    module = _helpers_over_the_real_subprocess('not-started')
+    out = tmp_path / 'out'
+    with open(out, 'w') as output:
+        copier, write_end, kept, hears = module._a_stream_that_cannot_fail(output)
+    os.close(kept)
+    try:
+        for _ in range(200):
+            os.write(write_end, b'All open orders cancelled\n' * 100)
+        os.close(write_end)
+        assert copier.wait(30) == 0
+        assert os.read(hears, 100) == b''                # ... and it said nothing
+    finally:
+        os.close(hears)
+        if copier.poll() is None:
+            copier.kill()
+            copier.wait(5)
+    assert out.read_bytes() == b'All open orders cancelled\n' * 20000
+
+
+def test_with_no_copier_to_start_the_command_is_started_all_the_same(marked_stub, monkeypatch, tmp_path):
+    """No interpreter to start a copier with: no output file, and the command -
+    as with no place for the file."""
+    stub, started, ended = marked_stub
+    module = _helpers_over_the_real_subprocess(stub)
+    place = tmp_path / 'outputs'
+    place.mkdir()
+    monkeypatch.setattr(tempfile, 'tempdir', str(place))
+    monkeypatch.setattr(sys, 'executable', str(Path(stub).parent / 'no-such-interpreter'))
+    answer = asyncio.run(module.MMRHelpers.cli('close-all-positions --yes'))
+    assert started.exists() and ended.exists() and module._LEFT_RUNNING == []
+    assert answer.startswith('`close-all-positions` was started and has ended with exit status 1 ')
+    assert 'There is NO output file: the helper could not make one (FileNotFoundError' in answer
+    assert list(place.iterdir()) == []                   # the file that was made for it is not left behind
+
+
+# --------------------------------------------------------------------------- the real command, the real helper
+
+CLOSES = sorted([['F', 'SELL', 100.0], ['BHP', 'BUY', 34.0], ['GOOGL', 'SELL', 7.5]])    # one per position, no other
+NO_FILE_TAKES_A_WRITE = ['no file takes a write from the first line', 'no file takes a write from the cancel-all']
+
+
+@pytest.mark.parametrize('scenario', ['every file takes a write'] + NO_FILE_TAKES_A_WRITE)
+def test_the_real_liquidation_sends_every_close_when_no_file_takes_a_write(tmp_path, monkeypatch, scenario):
+    """The exit differential of the route, with the real command: the helper's own
+    `Popen` starts the real ``main()`` of `close-all-positions --yes` (a process;
+    the harness's recording RPC under it; a long, a short, a fractional position
+    and two working stops) and, from the first request or from the cancel-all, no
+    write to a FILE succeeds in that process. Typed by hand - and through the
+    route before this one, which read the command's pipe - that changes nothing:
+    one cancel-all, one close per position. With the output file for standard
+    output the command ended at its next line: before the cancel-all in the
+    first case, and in the second AFTER it, with no close sent. The same
+    requests, and the command's own words for an answer (the copier is another
+    process: the file takes ITS writes)."""
+    result_file = tmp_path / 'asked.json'
+    home = tmp_path / 'home'
+    home.mkdir()
+    for name, value in {'MMR_PYTEST': '1', 'MMR_NO_CONTAINER_PROXY': '1', 'COLUMNS': '400', 'HOME': str(home),
+                        'MMR_LOG_DIR': str(tmp_path / 'logs'), 'PYTHONPATH': str(REPO)}.items():
+        monkeypatch.setenv(name, value)
+    monkeypatch.delenv('MMR_ROLE', raising=False)
+    module = _helpers_over_the_real_subprocess(sys.executable)
+    module._py_prefix = lambda: [sys.executable, str(CHILD), str(result_file), scenario]
+    module._STARTED_IN = str(REPO)
+    answer = asyncio.run(module.MMRHelpers.cli('close-all-positions --yes'))
+    assert result_file.exists(), f'the command did not get as far as its handler:\n{answer[-3000:]}'
+    asked = json.loads(result_file.read_text())
+    assert sorted(asked['orders']) == CLOSES, answer[-3000:]
+    assert asked['names'].count('cancel_all') == 1
+    assert asked['names'].index('cancel_all') < asked['names'].index('place_order_simple')
+    assert 'All open orders cancelled' in answer and module._LEFT_RUNNING == []
