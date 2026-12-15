@@ -1708,3 +1708,80 @@ class TestTheCancelAllRaised:
         assert Counter(rpc.orders) == _closes(_READABLE)
         assert rpc.more_than_reads == ['cancel_all'] + ['place_order_simple'] * 3
         assert _named_as_left_working(result) == [1088, 1091] and result.returncode == 1
+
+
+# --------------------------------------------------------------------------- a book a strategy owns part of
+#
+# (Numbered 7 at integration, batch 14: statement 6 is the cancel-all that raised, above.)
+# ADDED (fix unit C71, BUG-236). The scope paragraph of the module docstring leaves books a
+# strategy owns out of statements 2 to 5: such a holding is closed through its strategy's
+# executor, not by a direct market order. What that hand-over may NOT cost is stated here.
+#
+# 7. *A strategy's holding is handed over once, and a close that was not sent is not called
+#    sent.* For every book, whichever of its open positions a strategy holds, and whatever
+#    each executor answers (SUBMITTED, CLOSED, DEFERRED, PENDING): the working orders are
+#    cancelled once, first; each holding a strategy owns is handed to that strategy's
+#    executor exactly once and gets NO direct order; every other open position gets its
+#    own closing order exactly once, as in statement 2 - whatever the executors answered;
+#    nothing else is asked of trader_service; and the exit status is 1 exactly when some
+#    executor answered that its close was not sent (DEFERRED, PENDING). Until BUG-236 was
+#    repaired the status was 0, and the line "Close X: submitted", for such a holding -
+#    whose stop the cancel-all had just cancelled.
+
+_EXECUTOR_SAYS = st.sampled_from(['SUBMITTED', 'CLOSED', 'DEFERRED', 'PENDING'])
+_SENT_BY_THE_EXECUTOR = ('SUBMITTED', 'CLOSED')
+
+
+def _owned_by_strategies(book, statuses) -> AccountRpc:
+    """``book`` with the holdings in ``statuses`` (conId -> what its executor answers)
+    attributed, whole, to a strategy of their own."""
+    def holdings(conid=None):
+        return [dict(strategy=f'strategy_{h.con_id}', conid=h.con_id, quantity=abs(h.position),
+                     protective_order_id=None)
+                for h in book if h.con_id in statuses and (conid is None or conid == h.con_id)]
+
+    def executor(strategy, conid, reason=''):
+        status = statuses[conid]
+        return SuccessFail.success(obj=dict(
+            strategy=strategy, conid=conid, quantity=next(abs(h.position) for h in book if h.con_id == conid),
+            status=status, order_ids=[7001] if status == 'SUBMITTED' else [], intent_id='close-1',
+            emergency_pending=False, detail='' if status in _SENT_BY_THE_EXECUTOR else 'waiting'))
+
+    return AccountRpc(book, list_strategy_holdings=holdings, close_strategy_holding=executor)
+
+
+def _handed_over_once_and_the_rest_closed(rpc, book, statuses, result) -> None:
+    handed = Counter(call.args[1] for call in rpc.made('close_strategy_holding'))
+    assert handed == Counter(list(statuses)), 'a strategy holding was not handed to its executor exactly once'
+    assert Counter(rpc.orders) == _closes([h for h in book if h.con_id not in statuses])
+    assert rpc.more_than_reads[:1] == ['cancel_all'] and rpc.more_than_reads.count('cancel_all') == 1
+    assert set(rpc.more_than_reads) <= {'cancel_all', 'place_order_simple', 'close_strategy_holding'}
+    not_sent = any(status not in _SENT_BY_THE_EXECUTOR for status in statuses.values())
+    assert result.returncode == (1 if not_sent else 0)
+
+
+class TestABookAStrategyOwnsPartOf:
+    @_SETTINGS
+    @given(book=_books(min_open=1), data=st.data())
+    def test_each_strategy_holding_is_handed_over_once_and_a_close_not_sent_is_not_called_sent(self, book, data):
+        open_positions = [h.con_id for h in book if h.position != 0]
+        owned = data.draw(st.lists(st.sampled_from(open_positions), unique=True, min_size=1),
+                          label='held by a strategy')
+        statuses = {con_id: data.draw(_EXECUTOR_SAYS, label=f'the executor of {con_id} answers') for con_id in owned}
+        rpc = _owned_by_strategies(book, statuses)
+        result = _liquidate(rpc, '--yes')
+        _handed_over_once_and_the_rest_closed(rpc, book, statuses, result)
+
+    @pytest.mark.parametrize('status', ['SUBMITTED', 'CLOSED', 'DEFERRED', 'PENDING'])
+    @pytest.mark.parametrize('alone', [True, False], ids=['alone', 'beside an operator-owned position'])
+    def test_one_strategy_holding_whose_executor_answers_each_status_in_turn(self, status, alone):
+        """The property above on a book a person can read: F is a strategy's, the short in
+        BHP is the operator's."""
+        book = [Holding('F', 9599491, 100.0, primary='NYSE', daily_pnl=14.0)] + ([] if alone else [
+            Holding('BHP', 4036812, -340.0, currency='AUD', exchange='ASX', primary='ASX', daily_pnl=-9.0)])
+        rpc = _owned_by_strategies(book, {9599491: status})
+        result = _liquidate(rpc, '--yes')
+        _handed_over_once_and_the_rest_closed(rpc, book, {9599491: status}, result)
+        assert rpc.orders == ([] if alone else [_ITS_CLOSE])
+        assert f'strategy strategy_9599491: {status}' in result.flat and 'Close F: submitted' not in result.flat
+        assert ('NOT confirmed closed: F.' in result.flat) is (status not in _SENT_BY_THE_EXECUTOR)
