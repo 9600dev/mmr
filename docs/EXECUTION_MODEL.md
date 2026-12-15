@@ -69,12 +69,14 @@ Around the exploration sit five supports. Each is a separate gate with its own c
    time, is named by the rule that names its harm: 81 rows, of which 71 are kills, 6 are
    declared gaps of the harness and 4 are controls. `scripts/execution_kill_matrix.py`.
 5. **The reach ledger.** Which branches of the ten placement functions the exploration
-   takes (431 of 750), and a signed line for each one it does not.
+   takes (496 of 912), and a signed line for each one it does not.
    `scripts/execution_reach.py`.
    **It is of the ten functions as they are on the trunk, and of nothing a function hands
-   on.** It was taken again on 2026-12-15, on the tree that holds the fix units and the
-   verification packages (it had been 395 of 640 on the tree the model was built on: 98
-   decisions came with the fix units and 43 went). Twenty-two of the decisions that went
+   on.** It was taken again twice on 2026-12-15: on the tree that holds the fix units and the
+   verification packages (431 of 750; it had been 395 of 640 on the tree the model was built
+   on: 98 decisions came with the fix units and 43 went), and on the trunk of
+   `fast-batch-17` (81 decisions more, net, 42 of them the reduction coordinator's: section
+   10, "What the second trunk changed"). Twenty-two of the decisions that went the first time
    were moved by the verification packages out of five placement functions into pure
    kernels: what an opening order is valued at, what a resize may send, whether a gate
    record authorises an opening, which working orders are alternatives of one another. **The
@@ -166,22 +168,27 @@ Read this before quoting a green run to anyone.
 * **Six rows of the kill matrix are declared gaps.** One defect nothing sees (D2), and five
   the harness goes red on without naming the rule (R6, P2, P5, P5b, P13). Each says why in
   `tests/execution_model/seeds.py`.
-* **319 branches of the placement functions are taken by no sequence.** Each has a line in
+* **416 branches of the placement functions are taken by no sequence.** Each has a line in
   `scripts/execution_reach_baseline.json` saying what it needs or why it is out of scope.
   A branch no sequence takes is a branch the model says nothing about, however green it is.
-  101 of them wait for something that is not built (a storage fault, a kill point inside a
+  150 of them wait for something that is not built (a storage fault, a kill point inside a
   call, a second caller, a broker read that is no number), and nothing can hold such a line
-  to what it names. 130 of the 319 lines were written, or written again, when the ledger
-  was taken on the trunk, from reading the code, and have been tried against far less than
-  the lines of the ledger before: every cell of the single-step product and of the
-  chokepoint table, one symbol more after each sequence the ledger held, and some sixty
-  requests made by hand, where the lines of 2026-12-12 had some 65,000 sequences and
-  requests tried against them. One of the 130 was found untrue after it was signed (it
-  waited for a storage fault, and a request whose conId is a text takes its branch), and
-  others may be. Four of the lines that were carried from that ledger, of three decisions,
-  were untrue of the trunk and were found so, by a request: a carried line is carried by
-  the name of its decision, and a name can outlive what it named. And the ledger is of the ten
-  functions: the decisions that were moved into kernels are not in it (section 1).
+  to what it names. 251 of the 416 lines were written, or written again, when the ledger
+  was taken on a trunk (119 on the first, 132 on the trunk of `fast-batch-17`), from reading
+  the code, and have been tried against far less than the lines of the ledger before: every
+  cell of the single-step product and of the chokepoint table, one symbol more after each
+  sequence the ledger held (the first time only), and some seventy requests made by hand,
+  where the lines of 2026-12-12 had some 65,000 sequences and requests tried against them.
+  One of the first trunk's was found untrue after it was signed (it waited for a storage
+  fault, and a request whose conId is a text takes its branch), and others may be. Sixteen
+  of the lines that were CARRIED, four the first time and twelve the second, were untrue
+  of the trunk they were carried to. Fifteen were found by something that is played: a
+  request that no longer did what was listed for it, a probe that no longer took its
+  branch. The sixteenth nothing played could have named (it described what is done to an
+  order another client placed, in a coordinator that no longer touches such an order): a
+  carried line is carried by the name of its decision, and a name can outlive what it
+  named. And the ledger is of the ten functions: the decisions that were moved into
+  kernels are not in it (section 1).
 * **The soak samples.** Tier 3's walks see what they happen to draw.
 * **The specification is code and can be wrong.** It was, in every prototype of this
   harness, several times. Its teeth tests and the kill matrix bound that risk; they do not
@@ -419,7 +426,11 @@ of tier 2 measured again, branch by branch, and each of the ledger's 38 probes p
 69 minutes in two processes that afternoon, at a load of 25 to 75, and ended with "tier 2
 of the exploration is its ledger, and each of the ledger's 38 probes takes its branch":
 431 of 750, to the digest. The 24 minutes of the table of commands are four processes on
-the machine as it was on 2026-12-12.
+the machine as it was on 2026-12-12. **On the trunk of `fast-batch-17` `check` was not
+run.** The ledger there is what `record` wrote that evening from a whole measurement of
+tier 2 on the merged tree (496 of 912; some forty minutes in two and then four processes,
+at a load of 40 to 70), and `static` and `probes` hold of it (44 probes, each takes its
+branch): `check` would have measured the same tier on the same tree a second time.
 
 ---
 
@@ -934,7 +945,9 @@ of `fast-batch-17`, 300 commits later: "What the second trunk changed", below.)
 **One merged unit made two sequences WORSE for an exit, and both are pinned as findings
 against it** (BUG-69, commit `c84949f7`: "Made worse by a merged unit", below). A model that
 is brought onto fixed code can show that a fix took something away, and this is where it
-did.
+did. **A second unit, on the trunk of `fast-batch-17`, lets one opening through that
+was refused before it, and that is pinned as a finding against it too** (D41, commit
+`34e9dbdb`, against FN-A: the same section).
 
 `tests/test_execution_model_docs.py` holds this list to the tree: every finding id that
 appears in the harness is a row here, and every row is an id that appears there.
@@ -1118,6 +1131,21 @@ trees and differ in 76 caller actions, of which 74 say less with the same orders
 2 are this instant of walk 29; walks 58 and 68 draw other symbols, and in neither is a
 reduction left unplaced.
 
+**D41 (BUG-66), commit `34e9dbdb`** ("a reduction waits for no quote"; the owner's decision
+16a), **against FN-A.** Found by the reach ledger on the trunk of `fast-batch-17`: the
+sequence was a probe of two of its lines, stopped taking their branch, and was looked at.
+
+| Sequence | Before the unit | Since | Pinned as |
+|---|---|---|---|
+| 100 held, where an approved proposal is asked for AND no quote is to be had, against a broker whose position report is late. An exit of all 100 at the market; it fills; a direct SELL of 150 at the market. | The third request waited under the order lock for its quote (fifteen seconds on a silent market); the position report landed in the wait; the order was all opening when the order path read the position, and it was refused: REJECTED, "nothing was sent", no frame. Nothing stood | Nothing is read before the lock for an order that may not open, nothing waits, and the order is split on the position REPORT, which still says 100 (the process has been told the execution). **SELL 100 MKT is placed with nothing held**, as the "reducing" half; the caller is told PARTIAL. `I1a/unauthorised` (100 beyond), `I2/now`, and `I2/now` a second later | `test_a_sequence_that_was_a_probe_places_an_unapproved_market_order_since_a_reduction_waits_for_no_quote` (green, to the number) and the strict xfail `test_finding_a_direct_order_with_nothing_left_to_reduce_sends_nothing_where_a_proposal_is_asked_for`, both in `tests/test_execution_reach.py` |
+
+The harm is FN-A's, and FN-A's predicate answers for all three verdicts: the unit did not
+make the defect, it took away a wait in which, in this one world, the report used to
+arrive. The decision that backs the unit is about what a reduction waits for, and says
+nothing of an order that has nothing left to reduce. No tier's record carries it (no world
+of the catalogue has both conditions, and a record would show FN-A answering): the pin is
+the only place it is said.
+
 One more thing a merged unit took away is covered by the owner's own words and is not a
 finding: the retry of `mmr to-market` that the SDK itself suggests is refused once the
 broker has cancelled the limit (BUG-32, decision 39: FN-AJ's row below).
@@ -1144,9 +1172,10 @@ onto (`ae500ef3`). Several of those units change what an exit or a protective or
 by the owner's word. What that came to is said here, so that nobody has to take a green
 run's word for it.
 
-**No rule of the specification changed, and no pin was added.** No verdict of the model
+**No rule of the specification changed, and one pin was added.** No verdict of the model
 changed because of a decision of the owner's, so nothing was there to revise: the states
-those units act in are outside the catalogue (the last paragraph here).
+those units act in are outside the catalogue (the last paragraph here). The pin is a
+finding against one of the units, which the reach ledger made ("Made worse on it", below).
 
 **What every record was taken again over was measured, step by step.** Every judged step
 of every sequence of tier 2 (15,941), of every cell of the three records of the single-step
@@ -1163,7 +1192,9 @@ every verdict and who answered. They differ in words, and in one order:
 | the soak, 80 walks | 69 walks the same in every line; 8 differ in such words; walk 45 loses FN-AD's one verdict (a cancel-all with nothing to cancel is answered while the link is down); walk 59 goes another way from its 28th symbol; **walk 30 loses an order** (below) | BUG-182; D39; D41 |
 
 No order frame, no success or durable status of an answer and no verdict differs in any
-sequence of the exploration or in any cell of the product. What the digests carry beyond
+sequence of the exploration or in any cell of the product. (One sequence that is in
+neither does differ, in an order and in three verdicts: "Made worse on it", below.) What
+the digests carry beyond
 that is numbering and timing: a reduction waits for no quote since D41 (BUG-66, commit
 `34e9dbdb`), so a direct exit is asked a tenth of a virtual second earlier, under a lower
 order number, and the broker is asked for no quote.
@@ -1179,6 +1210,30 @@ now. The clause is out of the soak's register, and the sequence is
 **Still made worse.** The two exits BUG-69 refuses for good ("Made worse by a merged
 unit") are refused on this trunk as they were: the unit that repairs them (D07b) is not on
 the tag, and both pins stand.
+
+**Made worse on it: a market order with no approval, where one was refused (D41 against
+FN-A).** The table of "Made worse by a merged unit" has the sequence. It is three symbols
+in a world the catalogue has the parts of and has not put together, so none of the
+comparisons above could have seen it: the reach ledger carried it as a probe, and
+`record` said that it no longer takes its branch. It is pinned in
+`tests/test_execution_reach.py` with a strict xfail that names the unit.
+
+**The reach ledger was taken again** (`record`: the whole of tier 2 measured on the merged
+tree). 496 of 912 branches are reached, where 431 of 750 were: the ten functions have 81
+decisions more, 42 of them in the reduction coordinator (D37, D38, D03b), 14 in the direct
+path (D41), 14 in the resize (BUG-187, BUG-276). 132 lines were written for it and say so
+in their signature. Twelve carried lines were untrue of this trunk and were written
+again: two whose probe is the sequence above, seven that named a leg which is IBKR's
+unset sentinel (BUG-246 refuses that entry before anything is staged; each request is
+held to being refused), one of a request that now reaches the clause it "ended before",
+one that is true and said too little, and one about another client's order that no
+request and no probe could have named. Fifteen of the coordinator's new branches, all of
+an order this client did not place, are held to a second API client connected by hand
+(`REQUESTS` in `tests/test_execution_reach.py`): beside 30 of theirs an exit of all 100
+goes out for 70; beside 100 it is deferred, and told where that order is to be cancelled;
+beside an order they have cancelled since, the re-read of every client's orders finds it
+gone and the exit goes out whole, also when it first displaces the caller's own stop.
+Eight lines rest on reading alone, and are named in that file.
 
 **Walk 30 of the soak: a protective stop that was placed is refused for good, and it is
 FN-AB at one more instant.** In the world where an execution report trails its fill, a
@@ -1244,7 +1299,7 @@ Stated so that nothing above is read as covering them.
   process; has this process ever been reported the position), and the judge's own tests of
   every condition of those two predicates.
 * **The owner's reading of the reach ledger's lines.** Every line says it has not been
-  reviewed by the owner; the 130 of the trunk say so too.
+  reviewed by the owner; the 251 of the two trunks say so too.
 * **Triage of the findings.** Each is to be fixed, with its own regression test, or signed
   off as a decision. Either way its xfail and its entry go in that change.
 * **Structured answers in production** (`SuccessFail.displaced`, `never_sent` for refusals at

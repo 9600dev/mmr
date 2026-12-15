@@ -294,7 +294,13 @@ def test_what_a_merged_unit_made_worse_is_said_with_the_unit_and_is_pinned_where
          'the same orders sent and 2 are this instant of walk 29; walks 58 and 68 draw other symbols, and in '
          'neither is a reduction left unplaced')
     table = [row for row in rows(worse) if len(row) == 4 and row[0] != 'Sequence']
-    assert len(table) == 2 and all('placed' in before and 'I3/final' in since for _seq, before, since, _pin in table)
+    # Two exits a unit refuses that were placed (BUG-69), and one opening a unit places that was refused (D41).
+    assert len(table) == 3 and all('placed' in before and 'I3/final' in since for _seq, before, since, _pin in table[:2])
+    (_sequence, before, since, pinned), table = table[2], table[:2]
+    assert 'it was refused: REJECTED, "nothing was sent", no frame' in before and 'I1a/unauthorised' in since
+    assert len(re.findall(r'`(test_\w+)`', pinned)) == 2 and '`tests/test_execution_reach.py`' in pinned
+    says(10, '**A second unit, on the trunk of `fast-batch-17`, lets one opening through that\nwas refused before '
+             'it, and that is pinned as a finding against it too**')
     pins = (REPOSITORY / 'tests' / 'invariants' / 'test_execution_path.py').read_text()
     module = ast.parse(pins)
     for (_sequence, _before, _since, pinned), identity in zip(table, ('FN-V', 'FN-I')):
@@ -326,7 +332,9 @@ def test_what_the_second_trunk_changed_is_said_and_what_it_names_is_in_the_tree(
     second = section(10).split('### What the second trunk changed')[1]
     assert '### ' not in second
     says(10, 'as of the tag `fast-batch-17`: 300 commits and about 110 fix units after',
-         '**No rule of the specification changed, and no pin was added.**',
+         '**No rule of the specification changed, and one pin was added.**',
+         '**Made worse on it: a market order with no approval, where one was refused (D41 against FN-A).**',
+         '**The reach ledger was taken again**',
          'No order frame, no success or durable status of an answer and no verdict differs in any sequence of the '
          'exploration or in any cell of the product.',
          '**Still made worse.**', 'the unit that repairs them (D07b) is not on the tag, and both pins stand',
@@ -356,6 +364,24 @@ def test_what_the_second_trunk_changed_is_said_and_what_it_names_is_in_the_tree(
         assert held in where, held
     for test in re.findall(r'`(test_\w+)`', second):
         assert f'def {test}' in soak + judge + reach, test
+    # The finding against D41: its two tests are in the reach file, one of them a strict xfail that names the
+    # unit, and the table of what merged units made worse has its row.
+    worse = section(10).split('### Made worse by a merged unit')[1].split('### ')[0]
+    says(10, '**D41 (BUG-66), commit `34e9dbdb`**', '**SELL 100 MKT is placed with nothing held**')
+    for test in ('test_a_sequence_that_was_a_probe_places_an_unapproved_market_order_since_a_reduction_waits_for_'
+                 'no_quote',
+                 'test_finding_a_direct_order_with_nothing_left_to_reduce_sends_nothing_where_a_proposal_is_asked_'
+                 'for'):
+        assert f'`{test}`' in worse and f'def {test}():' in reach, test
+    assert "@pytest.mark.xfail(strict=True, raises=AssertionError, reason=D41_WORSE)" in reach
+    assert 'D41 (BUG-66, commit 34e9dbdb: a reduction waits for no quote) against FN-A' in reach
+    # ... and what the section says the ledger came to is what the ledger and its file say.
+    ledger = json.loads((REPOSITORY / 'scripts' / 'execution_reach_baseline.json').read_text())
+    assert (ledger['reached'], ledger['branches']) == (496, 912)
+    says(10, '496 of 912 branches are reached, where 431 of 750 were', '132 lines were written for it',
+         'Eight lines rest on reading alone')
+    assert 'SECOND_TRUNK_LINES = (11, 59, 30, 0, 32)' in reach and sum((11, 59, 30, 0, 32)) == 132
+    assert "'an exit beside an order another client placed, for part of the position': Request(" in reach
     # The two that were closed are shown by no pin any more, and the three that are left of that file are.
     module = ast.parse(reach)
     (shown,) = [node.value for node in module.body if isinstance(node, ast.Assign)
@@ -581,8 +607,8 @@ def test_the_figures_of_the_product_the_table_the_matrix_and_the_ledger_are_the_
             'P5b, P13)')
     # The reach ledger: the baseline.
     ledger = json.loads((REPOSITORY / 'scripts' / 'execution_reach_baseline.json').read_text())
-    assert (ledger['reached'], ledger['branches'], len(ledger['functions'])) == (431, 750, 10)
-    says(1, 'the ten placement functions the exploration takes (431 of 750)',
+    assert (ledger['reached'], ledger['branches'], len(ledger['functions'])) == (496, 912, 10)
+    says(1, 'the ten placement functions the exploration takes (496 of 912)',
          '**It is of the ten functions as they are on the trunk, and of nothing a function hands on.**',
          '**The ledger does not follow them.**')
     says(2, f'**{ledger["branches"] - ledger["reached"]} branches of the placement functions are taken by no '
