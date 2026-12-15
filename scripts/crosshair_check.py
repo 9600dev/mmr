@@ -586,6 +586,15 @@ TARGETS = [
     # other text-taking targets (the nine statuses, pair by pair, are a table
     # in tests/test_execution_intents_rules.py).
     ("trader.strategy.execution_intents.next_status", 10),
+    # D10 (owner decisions 18 and 19; BUG-85, BUG-41): what the trader's
+    # journal proves about an executor intent that has no broker order. Never
+    # anything but unproven unless the claim ended REJECTED or RETRYABLE
+    # with no reserved order and no order is shown; the two exact answers
+    # (never sent, resume) are stated clause by clause. Two strings in:
+    # capped like the other text-taking targets (the whole table is in
+    # tests/test_open_resolved_by_the_traders_journal.py and, as properties,
+    # in tests/invariants/test_submission_outcome.py).
+    ("trader.trading.submission_outcome.trader_proof", 10),
 ]
 
 
