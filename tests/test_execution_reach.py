@@ -49,7 +49,7 @@ that does not take the half hour:
   probe is played here, takes its branch, and takes no branch whose line says otherwise. The
   five sequences among them that nobody else plays are JUDGED as well, strictly, and nothing
   stands in any. (A sixth, in which a finding stood until a fix unit closed it, is no probe
-  any more and is kept as that finding's regression test.) 67 more lines name a REQUEST no
+  any more and is kept as that finding's regression test.) 68 more lines name a REQUEST no
   symbol makes (an
   intent id that is malformed, a leg whose price is IBKR's unset sentinel, an exit on a
   contract the wire encoder cannot write, a flip whose refusal has a word of the caller's
@@ -66,7 +66,7 @@ that does not take the half hour:
   does not do, or how the last request of its probe ends, is held to that where it can be
   (three such sentences were false, in lines whose own claim about their branch stood, and
   two more were loose).
-* WHAT CANNOT BE HELD TO ANYTHING IS COUNTED BY WHAT IT IS, NOT BY ITS WORDS. 102 lines say, in
+* WHAT CANNOT BE HELD TO ANYTHING IS COUNTED BY WHAT IT IS, NOT BY ITS WORDS. 101 lines say, in
   a field, which later component is to bring what they need; nothing that is played here
   takes one. NINE rest on reading alone, and are named.
 * WHAT LOOKING FOR REACH FOUND IS NOT PASSED OVER. A file about reach judges nothing. But four
@@ -113,10 +113,12 @@ for; 130 were written, or written again, from reading the trunk's code, and say 
 signature. What was tried against those 130: every cell of the single-step product and of
 the chokepoint table, one symbol more after each of the 91 sequences the ledger then held
 (``suggest --deep``: 36 of the 319 branches are taken by something that was tried, and
-each of them carries what takes it), and the requests of these tables, eight of which were
+each of them carries what takes it), and the requests of these tables, nine of which were
 made for them. That is a few thousand worlds and some sixty requests, not sixty-five
-thousand. Four of the lines that were CARRIED, of three decisions, were untrue of the
-trunk, and were found by a request: both ways of a clause that had the name of another
+thousand. One of the 130 was found untrue after it was signed, by the rule of this file
+that a decision on the WORDING of an error is no fault's: it waited for a storage fault,
+and a conId that is a text takes it. Others may be. Four of the lines that were CARRIED,
+of three decisions, were untrue of the trunk, and were found by a request: both ways of a clause that had the name of another
 clause (the one they were written for is in a kernel now); a branch that waited for a
 storage fault which a plain request makes; and a branch that an earlier call's record used
 to take, which a fix unit closed. A carried line is carried by the NAME of its decision,
@@ -490,9 +492,9 @@ COMES_TO = [
 # catalogue can spell (played); what a later component is to bring (the line says which, in a field); a symbol
 # nobody has planned (a request no symbol makes, a broker the simulated gateway is not); a cell of the chokepoint
 # table (played); out of scope, and taken by nothing in the model.
-LINES = (23, 102, 76, 15, 103)
+LINES = (23, 101, 77, 15, 103)
 # ... and, of those, the 130 that were written (or written again) when the ledger was taken on the trunk.
-TRUNK_LINES = (5, 65, 32, 1, 27)
+TRUNK_LINES = (5, 64, 33, 1, 27)
 # One number for the reached half: every branch that ran, in how many scenarios, first in which sequence
 # (``reach.reach_digest``). It is what `check` prints of a whole measurement, and what the whole measurement of
 # 2026-12-15 came to: so a count or a first sequence that is edited in the file, anywhere, is a number somebody
@@ -2103,6 +2105,14 @@ REQUESTS = {
     'a resize to the other side of zero': Request(
         _asked('resize_position', catalogue.contract(X), -50.0), (),
         also=(T + '_resize_position :: if plan.verdict != resize_rule.TRIM #1 -> true',)),
+    # THE WORD OF A CALLER, AGAIN, in a line that was written for the ledger of the trunk and said "a storage
+    # fault": whether a refusal that RAISED is filed RETRYABLE is read off its wording, the wording of what int()
+    # raises for a conId that is a text is that text, and so a resize on such a contract is asked the question
+    # that follows a RETRYABLE refusal which raised (is "nothing was sent" said of it? on the direct path only).
+    # The rule of this file found it: a decision that hangs on the wording of an error is no fault's.
+    'a resize on a contract whose conId is a text with the word DEFERRED: in it': Request(
+        _asked('resize_position', _nameless(conId='DEFERRED: x'), 50.0),
+        (T + "_run_order_intent :: if operation == 'simple' #1 -> false",)),
     'a resize on a contract that names no conId': Request(
         _asked('resize_position', catalogue.contract(X, 'no-conid'), 50.0),
         (T + '_resize_position :: if int(contract.conId or 0) <= 0 #1 -> true',
@@ -2704,8 +2714,8 @@ def test_the_lines_that_nothing_plays_are_counted_by_what_holds_them():
     """Every branch that did not run, by the kind of line it has; and of the two kinds that carry
     no probe, what holds each line.
 
-    WHAT A LATER COMPONENT IS TO BRING: 102 lines, each of which says so in a field (``waits``)
-    and not only in its words: 98 name the faults component (a storage fault, a kill point
+    WHAT A LATER COMPONENT IS TO BRING: 101 lines, each of which says so in a field (``waits``)
+    and not only in its words: 97 name the faults component (a storage fault, a kill point
     inside a call, a second caller) and 5 the executor component (one names both). Nothing
     can hold them to what they name before it exists. What CAN be held is that nothing which
     is played takes one: no request here (above: a request takes nothing but what is listed
@@ -2715,17 +2725,18 @@ def test_the_lines_that_nothing_plays_are_counted_by_what_holds_them():
     56 that were left were untrue all the same, which a second review found: each said "the
     link dying inside the call" of a branch that is decided by the WORDING of a refusal, and
     a caller's own text takes it. (No line that waits is of such a branch now: its own test.)
-    They are 102 on the trunk, where they were 53, and 65 of them were written when the
+    They are 101 on the trunk, where they were 53, and 64 of them were written when the
     ledger was taken there: most are of branches the fix units added that only a storage
     fault, or a socket that closes inside a call, takes (what is answered when the journal
     fails AFTER a placement has returned, BUG-185; what is done when ib_async refuses a
-    hand-over, the one proof that an order was not sent). And one line that was carried
-    from the ledger before waited for a storage fault that a plain request makes on the
-    trunk, and is that request's now: an exit whose submission cannot be put on record is
-    sent all the same, and a multiplier that is an integer too large for a float does that
-    with no fault.
+    hand-over, the one proof that an order was not sent). Two lines that waited for a
+    storage fault were untrue, and are a request's now: one that was carried from the ledger
+    before (an exit whose submission cannot be put on record is sent all the same, and a
+    multiplier that is an integer too large for a float does that with no fault), and one
+    that was written for the trunk (a refusal that raised and is filed RETRYABLE by a word
+    of the caller's: a conId that is a text).
 
-    A SYMBOL NOBODY HAS PLANNED: 76 lines. 67 are held to the request they name, by the tests
+    A SYMBOL NOBODY HAS PLANNED: 77 lines. 68 are held to the request they name, by the tests
     above. NINE rest on reading alone, and are named here so that they are a list and not a
     feeling: each needs something the simulated gateway does not have (a second account, a
     second client, an order it reports in an OCA group, an order that has ended in its
@@ -2743,12 +2754,12 @@ def test_the_lines_that_nothing_plays_are_counted_by_what_holds_them():
     _spelt, waiting, unplanned, table, apart, none = (of[kind] for kind in reach.KINDS)
     assert tuple(len(of[kind]) for kind in reach.KINDS[:5]) == LINES and none == set()
     assert {component: sum(1 for name in waiting if component in lines[name]['waits'])
-            for component in reach.LATER} == {'C17': 5, 'C18': 98}
+            for component in reach.LATER} == {'C17': 5, 'C18': 97}
     by_request = {branch for request in REQUESTS.values() for branch in request.takes}
     by_hand = {branch for request in OUT_OF_THE_LOOP.values() for branch in request.takes}
     assert not (by_request | by_hand) & waiting
     assert by_request - unplanned == {E + 'subscribe_place_order_direct :: if ensure_tif(order) #1 -> true'} <= table
-    assert len(by_request & unplanned) == 67
+    assert len(by_request & unplanned) == 68
     assert [name for name in lines if name in unplanned and name not in by_request] == [
         'Trader._place_expressive_order :: if dead_legs #1 -> true',
         "Trader._resize_position :: if p.account == self.ib_account #1 -> false",
