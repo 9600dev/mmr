@@ -156,7 +156,7 @@ live `plan` and `propose` refuse (`ORDERS_WORKING`): reconcile again once they
 finish.
 
 **A FAILED proposal's submitted reduction is journaled too** (BUG-37, decision
-44; on the trunk after the tree `docs/REMEDIATION_2026-12.md` describes). An
+44; unit D124 in `docs/REMEDIATION_2026-12.md`). An
 approved order that crosses the account's position goes out as a reduction and
 an opening remainder; when the remainder is refused the proposal ends FAILED
 with the reduction placed. Read as "not EXECUTED", the shares it sold stayed
@@ -175,7 +175,7 @@ executions as they were executed and IB's position is in today's shares, so
 each row is multiplied by the recorded splits of its ticker (`corporate_splits`
 in the history database, kept by `scripts/fetch_splits.py`) executed strictly
 after its trade date and on or before the plan's date (BUG-19, decision 44;
-on the trunk after the tree the remediation record describes). 25 bought, a
+unit D125 in the remediation record). 25 bought, a
 2-for-1 split, IB 50: the sleeve holds 50 and buys nothing, where it counted 25
 and bought 25 more. The count is exact (45 shares after a 7-for-5 split are
 63), one `WARN:` line names each ticker a split changed (`AAPL: 25 journaled

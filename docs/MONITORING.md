@@ -893,8 +893,8 @@ none is an escalation by itself):
   a percentage that can be priced makes the next management pass re-size the
   stop; `mmr close` exits the holding. Said once per state per service start.
 - `auto-executor: CLOSE <id> for <strategy> conId <n> is WAITING and has NOT
-  been sent: …` — a strategy's exit that is not going out (on the trunk after
-  the tree `docs/REMEDIATION_2026-12.md` describes; unit C40 there). One
+  been sent: …` — a strategy's exit that is not going out (unit C40 in
+  `docs/REMEDIATION_2026-12.md`). One
   WARNING per close and cause; the sentence says what the close waits for,
   whether the holding still has a stop, and the commands (`mmr strategies
   intents`, `mmr strategies resolve-intent <id> --reason "..." --attest`). An

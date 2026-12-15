@@ -1216,7 +1216,7 @@ tests only (D25: decision 36 was built, withdrawn and is NOT in the code). Three
 **What the system does now** (`run_setup` in `start_mmr.sh`):
 - The answer is read whole, trimmed (space, tab, CR, VT, FF) and its ASCII letters lowered. `paper` and `live` in any casing are written lower-case.
 - Any other word is not written: `'<answer>' is not a trading mode: the wizard accepts paper or live and nothing else. Nothing was written - answer paper or live.`, and the question is asked again.
-- Enter stands for the mode the prompt offers. Under `--setup`, and on a first run started with no mode flag, that is the file's mode when it is one of the two, written back lower-case; on a line with no value it writes `paper`; on a line holding any other text it is asked again. On a FIRST run started with `--paper` or `--live` the prompt offers the flag's mode, so Enter writes the flag's mode and not the file's (unit D22, decision 68, on the trunk after this record's tree; a first run whose wizard answer is not the mode the launcher would start now starts nothing and exits 1).
+- Enter stands for the mode the prompt offers. Under `--setup`, and on a first run started with no mode flag, that is the file's mode when it is one of the two, written back lower-case; on a line with no value it writes `paper`; on a line holding any other text it is asked again. On a FIRST run started with `--paper` or `--live` the prompt offers the flag's mode, so Enter writes the flag's mode and not the file's (unit D22, decision 68; a first run whose wizard answer is not the mode the launcher would start now starts nothing and exits 1).
 - Input that ends with the question open: status 1, the file byte for byte what it was, no backup beside it.
 
 **Newly refused or reported:** every answer other than the two words, including a quoted mode, a prefix, and one containing `/` or `&`; Enter on a line whose value is not a mode (a quoted `"live"` included). The summary line always shows the mode lower-case.
@@ -5210,16 +5210,15 @@ which D117 was written to run with).
 ## Answered 2026-12-15
 
 The owner answered sixteen questions on 2026-12-15 (Q01 to Q16). Each line gives the question, the answer, the unit
-that builds it, and whether that unit is on the tag. An answer whose unit is not on the tag is decided and NOT built:
-the system behaves as the "today" of the question says.
+that builds it, and whether that unit is on the tag. An answer whose unit is not on the tag is decided and NOT built.
 
 | | Question | Answer | Unit | On the tag |
 |---|---|---|---|---|
-| Q01 | MMR must place or re-place a protective stop while an order typed into TWS covers the position: what happens to the stop? | It waits or shrinks, like any exit: it covers only the shares the manual order leaves free, is not placed when none are, is said once at ERROR and retried; a working stop is not touched. | D38 | No. The stop is still placed in full beside the manual order. |
-| Q02 | An exit for 100 whose position has shrunk to 60, beside a hand-typed sell for 10: what goes out? | What is free: 50. Today's rule beside an MMR order, widened to every order; the cut is a WARNING. | D38 | No. Beside a hand-typed order the exit still goes out in full. |
+| Q01 | MMR must place or re-place a protective stop while an order typed into TWS covers the position: what happens to the stop? | It waits or shrinks, like any exit: it covers only the shares the manual order leaves free, is not placed when none are, is said once at ERROR and retried; a working stop is not touched. | D38 | No. |
+| Q02 | An exit for 100 whose position has shrunk to 60, beside a hand-typed sell for 10: what goes out? | What is free: 50. Today's rule beside an MMR order, widened to every order; the cut is a WARNING. | D38 | No. |
 | Q03 | A strategy's stop is on record and the broker no longer reports it after a restart: what must the operator state to release it for the executor? | The filled quantity (0 if it was cancelled); that fill is booked to the holding first. | D06 | Yes. |
 | Q04 | `mmr close` / `mmr sell` cancelled the operator's stop, answered, and IB then rejected the sell: how is the stop put back? | Only when the command cancelled one of the caller's exits it waits for IB's verdict (at most 4 s) and the reply says which; on a rejection the stop is back. | D57 | No. Nothing is put back except by `protect`. |
-| Q05 | An approved close for 100 with 60 left and a stale quote: what happens to the other 40? | The 60 are sold; the 40 are refused and the reply names the stale quote. | D60 | No. The 40 are valued on whatever quote is on record (the fresh-quote rule is called by no order path: D58). |
+| Q05 | An approved close for 100 with 60 left and a stale quote: what happens to the other 40? | The 60 are sold; the 40 are refused and the reply names the stale quote. | D60 | No. The fresh-quote rule itself is called by no order path (D58). |
 | Q06 | Shares held for a send the broker never reported, whose release record cannot be written: what does an exit that meets them do? | It waits whole and cancels nothing until the record can be written or the operator settles; an exit that fits still goes out. | D03b | Yes. |
 | Q07 | An emergency SELL goes out beside the holding's working stop: what happens to the stop? | Cancelled once the SELL is seen filled; the cancel is waited for. | D25b | Yes. |
 | Q08 | When is the own SELL of a strategy that is not RUNNING executed (decision 36)? | After the units that repair a refused send and a lost reply; the two cases they leave are accepted as for a running strategy. | - | No. Such a SELL is still skipped. |
@@ -5412,7 +5411,7 @@ is listed here only for what its unit left.
 - 22 tests of `tests/test_invariants_guard_judge_rules.py` are skipped until `tests/invariants/execution_spec.py` exists; a property file moved into a directory pytest does not search passes the hook (the suite's wiring test catches it); the sentences for `tests/invariants/README.md` are the owner's to add. [C91]
 - The private-values guard: the commit that replaces every number in the tracked files is not made; the push hook is not installed in the main checkout; the account-shaped string in the two reconnect test files waits for the owner's look. [C99]
 - Stale markers and texts: the comment in the exception arm of `Trader._run_order_intent` and the strict xfail in `tests/test_executor_raised_refusal_filing.py` still read "decision needed: new" although decisions 18 and 19 are taken; one strict xfail with an out-of-date reason stays in `tests/test_setup_subscriptions_wiring.py`; the docstring of `tests/invariants/test_stop_price_tick.py` still says "xfail"; `tests/test_runtime_disable_retry.py` still says a disable waits 32 opens. [the narrowing of the exception arm, D07, D110, C48]
-- Module- or session-scoped fixtures that place opening limit orders can fail between 20:00 and 04:00 New York, because the pinned order instant is set per test function; one such fixture was repaired. Four of the five ids of the list of known flaky tests are repaired and are still listed; one id of `tests/invariants/test_panel.py` is open. [C19, T01]
+- Module- or session-scoped fixtures that place opening limit orders can fail between 20:00 and 04:00 New York, because the pinned order instant is set per test function; one such fixture was repaired. Two tests that fail only under load or in a certain order are left as they were: `tests/invariants/test_panel.py::TestExposureScalingOnlyEverReduces::test_an_underinvested_book_is_left_underinvested` (the owner's spec) and the sibling counting test of `tests/test_loop_engine_exits.py`. [C19, T01]
 
 ### Owed before the trunk is deployed
 
