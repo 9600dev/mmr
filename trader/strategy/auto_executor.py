@@ -3310,20 +3310,7 @@ class AutoExecutor:
                 return
             # An opening the trader deferred was, by contract, never sent: it
             # is a clean refusal too, not a reservation that blocks the key.
-            explicit_rejection = outcome == REJECTED
-            self.intents.update(intent, status='REJECTED' if explicit_rejection else 'UNKNOWN', error=error)
-            self.state.log_decision(intent['strategy'], intent['conid'],
-                                    dt.datetime.fromisoformat(payload['bar_ts']), action,
-                                    'open_failed' if action == 'BUY' else 'close_failed', error)
-            logging.error('auto-executor: %s for %s conId %s (%s): %s',
-                          'OPEN failed' if action == 'BUY' else 'CLOSE FAILED - position remains OPEN',
-                          intent['strategy'], intent['conid'],
-                          'refused, nothing sent' if explicit_rejection else 'outcome UNKNOWN', error)
-            if explicit_rejection:
-                self._append_event(EventType.ORDER_REJECTED, intent['strategy'], intent['conid'],
-                                   action, payload.get('quantity') or 0.0, error)
-                if action == 'SELL':
-                    self._retry_failed('close', intent['strategy'], intent['conid'])
+            self._file_failed_submission(intent, action, error, outcome == REJECTED)
             return
         obj = result.obj
         order_ids = obj.get('order_ids', []) if isinstance(obj, dict) else (obj or [])
@@ -3367,6 +3354,36 @@ class AutoExecutor:
                             proposal_id, intent['strategy'], intent['conid'], line)
         self._last_exec[(intent['strategy'], intent['conid'])] = time.time()
         self._reconcile_intent(intent)
+
+    def _file_failed_submission(self, intent: dict, action: str, error: str, explicit_rejection: bool) -> None:
+        """File a submission that was answered with a failure and left no broker order.
+
+        ``explicit_rejection``: nothing was sent - a clean refusal. The intent
+        is REJECTED, the refusal is an ORDER_REJECTED event, and a close arms
+        its retry backoff (the durable exit request stays; the next attempt is
+        a new intent). Otherwise the outcome is not known and the intent is
+        UNKNOWN. Either way: one decision row and one ERROR line.
+
+        These are the statements _submit_intent has always filed a failed
+        approval with. They live here so that the one other place that files a
+        clean refusal - a close the trader's journal proves was never sent
+        (_refile_unsent_close) - files it with the same statements and the two
+        cannot drift.
+        """
+        payload = intent['payload']
+        self.intents.update(intent, status='REJECTED' if explicit_rejection else 'UNKNOWN', error=error)
+        self.state.log_decision(intent['strategy'], intent['conid'],
+                                dt.datetime.fromisoformat(payload['bar_ts']), action,
+                                'open_failed' if action == 'BUY' else 'close_failed', error)
+        logging.error('auto-executor: %s for %s conId %s (%s): %s',
+                      'OPEN failed' if action == 'BUY' else 'CLOSE FAILED - position remains OPEN',
+                      intent['strategy'], intent['conid'],
+                      'refused, nothing sent' if explicit_rejection else 'outcome UNKNOWN', error)
+        if explicit_rejection:
+            self._append_event(EventType.ORDER_REJECTED, intent['strategy'], intent['conid'],
+                               action, payload.get('quantity') or 0.0, error)
+            if action == 'SELL':
+                self._retry_failed('close', intent['strategy'], intent['conid'])
 
     def _say_opening_stopped_before_approval(self, intent: dict, proposal_id, why: str) -> None:
         """One WARNING and one decision row for an opening stopped between its
