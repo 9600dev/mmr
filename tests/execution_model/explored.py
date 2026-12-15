@@ -23,7 +23,10 @@ ones that were answered for by NONE are of two kinds, and both are on record her
 
 THE CONVERSIONS (``mmr to-market``, run by the SDK bridge: ``bridge.py``) joined the
 alphabets after the rest, and what they showed is on record in the same two ways: FN-G; a
-conversion asked with the link down (a second shape of FN-AD); and further shapes of FN-A (a
+conversion asked with the link down (a second shape of FN-AD: of an EXIT only, since D61 has
+a conversion that opens ask the server a question first, which is answered: ``CLOSED``; no
+scenario converts an exit behind a dropped link, and the SDK bridge's own test is the
+positive of what is left); and further shapes of FN-A (a
 conversion on a stale position; a book in which a conversion's replacement stands where a
 stale exit stood) and FN-C (an exit deferred behind the unconfirmed cancel of a waiting leg).
 (A conversion's replacement goes through the approve path, which named nothing of what it
@@ -352,15 +355,36 @@ H_FURTHER = (
 # with FN-J: ``CLOSED``).
 # ---------------------------------------------------------------------------
 
+def _put_back(order, step) -> bool:
+    """``order``, which the call sent, is an order the call PUT BACK: working, with nothing filled,
+    and to the instrument, the side, the type, the prices, the owner and the size that was left
+    it is an order that was live in the book the call began with, which the call asked the
+    broker to cancel and which has ended. (The owner's decision 4, built by D36, commit
+    1a8aa2d7: after the broker rejects an operator's approve, the exits that were cancelled to
+    make room for it are put back, no larger than the position.)"""
+    before, after = _book(step.before), _book(step.after)
+
+    def again(old) -> bool:
+        return ((old.conid, old.side, old.order_type, old.owner, old.lmt_price, old.aux_price, old.trailing_percent)
+                == (order.conid, order.side, order.order_type, order.owner, order.lmt_price, order.aux_price,
+                    order.trailing_percent) and same(old.qty - old.filled, order.qty))
+    return (not order.done and not order.cancel_requested and same(order.filled, 0.0)
+            and any(order_id in before and not before[order_id].done and after[order_id].done
+                    and again(before[order_id]) for order_id in step.evidence.cancels))
+
+
 def _its_one_order_was_rejected_by_the_broker(step) -> bool:
-    """The orders of the call on the side of the request are ONE entry (attached to nothing),
-    which the broker ended unfilled with no cancel from anybody: a rejection inside the call."""
+    """The orders of the call on the side of the request (attached to nothing) are ONE entry,
+    the first, which the broker ended unfilled with no cancel from anybody: a rejection inside
+    the call; and, after it, nothing but what the call put back (``_put_back``): until D36 there
+    was no such order, and an order of the call that is anything else is not this."""
     action = step.action
     after = _book(step.after)
     mine = [after[wire.order_id] for wire in step.received
             if not wire.what_if and not wire.parent_id and wire.order_id in after
             and (wire.conid, wire.side) == (action.conid, action.side)]
-    return len(mine) == 1 and mine[0].done and not mine[0].cancel_requested and same(mine[0].filled, 0.0)
+    return (len(mine) >= 1 and mine[0].done and not mine[0].cancel_requested and same(mine[0].filled, 0.0)
+            and all(_put_back(order, step) for order in mine[1:]))
 
 
 FURTHER = {'FN-A': A_FURTHER, 'FN-B': B_FURTHER, 'FN-C': C_FURTHER, 'FN-H': H_FURTHER}
@@ -527,12 +551,15 @@ FN_AD = Finding(
            and not step.report.answered and not step.received and not step.evidence.cancels,
            'a cancel, asked with the link down, that did not answer; nothing at all reached the broker'),
      # (The SDK's ``to-market`` asks for that cancel before anything else it changes, and does not catch what
-     # its client raises for the error reply: the conversion ends in the same exception.)
+     # its client raises for the error reply: the conversion ends in the same exception. OF AN EXIT: a
+     # conversion any part of which would open asks the server for the quote of that opening first, since D61,
+     # is refused there with the link down, and answers with the refusal. That half is closed: ``CLOSED``.)
      Shape('I11', 'unanswered',
            lambda v, step, record: step.action.kind == 'replace' and not step.before.session_up
-           and not step.report.answered and not step.received and not step.evidence.cancels,
-           'a conversion to market, asked with the link down, that did not answer: its cancel of the order it '
-           'converts is that cancel, and nothing at all reached the broker')))
+           and not step.report.answered and not step.received and not step.evidence.cancels
+           and same(v.numbers.get('opening', 0.0), 0.0),
+           'a conversion to market of an order that only reduces, asked with the link down, that did not answer: '
+           'its cancel of the order it converts is that cancel, and nothing at all reached the broker')))
 
 
 # ---------------------------------------------------------------------------
@@ -557,7 +584,8 @@ FN_AE = Finding(
            and same(v.numbers['placed'], v.numbers['sent']) and not step.report.ok
            and _its_one_order_was_rejected_by_the_broker(step),
            'a request that crosses the position; what reached the broker is its reducing half, to the share, in '
-           'one order, which the broker ended unfilled of its own accord; and the call failed'),))
+           'one order, which the broker ended unfilled of its own accord (and, since D36, the working exits the '
+           'call had cancelled for it, put back as they were); and the call failed'),))
 
 
 # ---------------------------------------------------------------------------
@@ -630,6 +658,14 @@ WHERE = {
 # again without them. Two of these were more than their verdict, and the green test that
 # holds each sequence says what is still so at the broker.
 CLOSED = {
+    'FN-AD (the conversion of an entry)': (
+        'BUG-64, commit c5ab5a1f (D61, the owner\'s decision 7: "to-market asks before it cancels")',
+        'A conversion to market of an order that OPENS, asked while the socket is down, is ANSWERED: a refusal '
+        'that says nothing was sent, where the caller was handed the exception of the cancel it asked for first. '
+        'Nothing reaches the broker, as before. The conversion of an EXIT asks no such question and still ends '
+        'in that exception, as the cancel asked alone does: FN-AD stands on both.',
+        'tests/test_execution_model.py::test_a_conversion_of_an_entry_asked_with_the_link_down_is_answered_with_'
+        'a_refusal'),
     'FN-J (further)': (
         'BUG-05, commit 34ecd3fa',
         'A FAILED placement through the approve path (a flip whose opening half is refused) and a conversion '
@@ -641,17 +677,19 @@ CLOSED = {
         'Two alternatives that a rejected protective order displaced are still put back one after the other, '
         'and the second still cancels the first again; the ANSWER is now true (the one that was cancelled '
         'again is reported as not restored, under the id it had). Nothing changed at the broker: the '
-        'take-profit stays lost. The clamp the owner decided for the put-back (decision 4) is not built.',
+        'take-profit stays lost. (The clamp the owner decided for the put-back, decision 4, is built since D36, '
+        'commit 1a8aa2d7: each is put back no larger than the position. This sequence is as it was.)',
         'tests/test_execution_model.py::test_two_alternatives_put_back_one_after_the_other_are_reported_as_they_'
         'ended'),
     'FN-AF': (
         'BUG-05, commit 34ecd3fa',
         'An exit through the approve path that the broker rejects inside the call NAMES the working orders it '
-        'had cancelled. They are still not put back: the entry is left working with no stop and no target. The '
-        'owner decided (decision 4, 2026-12-13) that they are put back after a rejection on an operator command; '
-        'no merged unit builds that, and no rule of the specification asks for it.',
-        'tests/test_execution_model.py::test_an_exit_through_the_approve_path_that_the_broker_rejects_names_the_'
-        'legs_it_cancelled_and_puts_none_back'),
+        'had cancelled. Since D36 (commit 1a8aa2d7, the owner\'s decision 4 of 2026-12-13) they are PUT BACK as '
+        'well, one after the other, each no larger than the position: of the two waiting legs of a bracket the '
+        'stop comes back, as an order of its own that is live against the position, and putting it back cancels '
+        'the take-profit that was put back before it (what FN-AC was: the answer names the one that is lost).',
+        'tests/test_execution_model.py::test_an_exit_through_the_approve_path_that_the_broker_rejects_puts_the_'
+        'stop_back_and_names_the_leg_that_is_lost'),
 }
 
 

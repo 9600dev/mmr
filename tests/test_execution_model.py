@@ -91,7 +91,7 @@ THROUGH THE SDK. The conversions (``mmr to-market``) and the approvals of a prop
 have them (the conversions; the proposals, where an approved one is asked for), they are
 two classes of the pair matrix, and one request of each is in the four scenarios that
 complete it. What they showed on the unmodified code is on record with everything else the
-exploration found: further shapes of FN-A, FN-AD and FN-C (and of FN-J, which is closed), and
+exploration found: further shapes of FN-A and FN-C (and of FN-J and FN-AD, which are closed), and
 the predicate of the design's FN-G, which only a conversion can show.
 
 WHAT IS NOT HERE. "Every sequence" is every
@@ -547,13 +547,21 @@ TIER_1 = (26, 538, 917, 867, 69)
 # (On the trunk, 2026-12-15: one sequence fewer than on the code the model was built on, with two symbols, fifteen
 # order frames and a dead prefix the other way. All of it is one scenario, the concentration cap from flat: a
 # direct short over the cap is refused now (FN-D, closed), so nothing of it is there to fill.)
-TIER_2 = (121, 15941, 40303, 34391, 1842)
-TIER_3 = (152, 27898, 74537, 58065, 3502)
+# (Taken again on the trunk of fast-batch-26, they are one sequence fewer and 22 order frames more than on the
+# trunk of fast-batch-17, in tier 2 as in tier 3. The sequence: in the slow-broker family against the broker that
+# acknowledges late, `protect.stp > simple.sell-40-mkt > ack` is no sequence any more, because a direct exit that
+# displaced the caller's stop waits for the broker's verdict on its order (D57), and by then the order is
+# acknowledged and there is nothing left for `ack` to acknowledge. The frames: an exit that was cancelled for an
+# order the broker then rejects is put back (D36, D57: the owner's decision 4), in 21 sequences of four
+# scenarios; and the one sequence that is gone had two.)
+TIER_2 = (121, 15940, 40300, 34413, 1843)
+TIER_3 = (152, 27897, 74534, 58087, 3503)
 # finding -> the verdicts it answers for, over the whole of tier 2; and over what the nightly run adds to it.
 # (They were 4,718 and 7,108 while FN-D, FN-J, FN-L, FN-AC and FN-AF stood and FN-K was of every path: those
 # answered for 2,266 of tier 2 between them, FN-K for 147 more than it does, and FN-J for 5,074 of the nightly
 # run's. No finding answers for more than it did.)
-ANSWERED = {'FN-A': 534, 'FN-AB': 4, 'FN-AD': 2, 'FN-AE': 1, 'FN-B': 320, 'FN-C': 286, 'FN-G': 3, 'FN-H': 342,
+# (FN-AD answered for 2 until D61: the conversion of an entry asked with the link down is answered now.)
+ANSWERED = {'FN-A': 534, 'FN-AB': 4, 'FN-AD': 1, 'FN-AE': 1, 'FN-B': 320, 'FN-C': 286, 'FN-G': 3, 'FN-H': 342,
             'FN-I': 47, 'FN-K': 42, 'FN-M': 112, 'FN-T': 11, 'FN-W': 601}
 ANSWERED_NIGHTLY = {'FN-W': 2034}
 # The three scenarios the second review added to tier 2 (the 142 records of before are as they were, to the
@@ -562,7 +570,7 @@ ANSWERED_NIGHTLY = {'FN-W': 2034}
 # same requests show wherever they wait unacknowledged (FN-B) or are asked with the link down (FN-I). (And,
 # until they were closed, wherever they displaced one another: FN-J 76, FN-AF 3.)
 ADDED = {
-    'asked-again/nominal/long-100/prompt/d3': (314, 895, 492, 73, {}),
+    'asked-again/nominal/long-100/prompt/d3': (314, 895, 497, 73, {}),       # (492 frames until D36 and D57)
     'asked-again/nominal/long-100/ack-held/d3': (255, 726, 381, 69, {'FN-B': 68}),
     'link-and-process/no-gate/long-100/prompt/d2': (46, 86, 28, 10, {'FN-I': 2}),
 }
@@ -583,8 +591,8 @@ THROUGH_THE_SDK = {
     'proposals/approval-required/long-100/prompt/d2': (69, 131, 74, 11, {}),
 }
 COMPLETING = {
-    'every-class/nominal/long-100/prompt/d2': (750, 1473, 2524, 6, {
-        'FN-AD': 2, 'FN-AE': 1, 'FN-C': 9, 'FN-H': 144, 'FN-I': 7}),
+    'every-class/nominal/long-100/prompt/d2': (750, 1473, 2527, 6, {         # (2,524 frames, and FN-AD 2, until D36
+        'FN-AD': 1, 'FN-AE': 1, 'FN-C': 9, 'FN-H': 144, 'FN-I': 7}),             # and D61)
     'every-class.unacknowledged/nominal/long-100/ack-held/d2': (503, 984, 1864, 3, {
         'FN-B': 19, 'FN-C': 6, 'FN-H': 126}),
     'every-class.cancel-outstanding/nominal/long-100/cancel-held/d2': (500, 978, 1416, 6, {'FN-H': 2}),
@@ -641,8 +649,10 @@ def test_what_the_three_tiers_come_to():
     assert set(COMPLETING) == {scenario.name for scenario in catalogue.PAIR_MATRIX}
     by_the_bridge = sum(sequences for sequences, *_rest in THROUGH_THE_SDK.values())
     assert by_the_bridge == 613 + 30 and sum(sequences for sequences, *_rest in ADDED.values()) == 615
-    # (14,332: one sequence fewer than the 14,333 of before, where a short over the cap is no longer there to fill.)
-    assert TIER_2[1] == 14_332 + 615 + by_the_bridge + 351 and TIER_1[1] == 492 + 16 + 30
+    # (14,332: one sequence fewer than the 14,333 of before, where a short over the cap is no longer there to fill.
+    # And 14,331 since D57: against the broker that acknowledges late, a direct exit that displaced the caller's
+    # stop has been acknowledged when it answers, so `protect.stp > simple.sell-40-mkt > ack` is no sequence.)
+    assert TIER_2[1] == 14_331 + 615 + by_the_bridge + 351 and TIER_1[1] == 492 + 16 + 30
     # The nightly run is as much again as tier 2 is by itself, less a fifth: 31 scenarios of some 390 sequences.
     assert TIER_3[1] - TIER_2[1] == 11_957
 
@@ -2010,15 +2020,6 @@ _shown('FN-AD: a cancel asked while the socket is down is not answered', 'FN-AD'
        [('the link was up', 0, _before(session_up=True), []),
         ('a cancel did reach the broker', 0, _evidence(cancels=(5,)), []),
         ('not a cancel', 0, _action(kind='simple'), [])])
-_shown('FN-AD: ... and so is a conversion to market, whose first act is that cancel', 'FN-AD',
-       'with the link down the SDK\'s to-market asks for the cancel of the order it converts, the service answers '
-       'with an error, and the conversion ends in the exception its client raises for it',
-       'every-class/nominal/long-100/prompt/d2', 'drop to-market',
-       [('I11/unanswered SIMX opening=100 position=100 | failed no-row', 'FN-AD')],
-       [('the link was up', 0, _before(session_up=True), []),
-        ('a cancel did reach the broker', 0, _evidence(cancels=(5,)), []),
-        ('the conversion answered', 0, _report(answered=True), []),
-        ('neither a conversion nor a cancel', 0, _action(kind='simple'), [])])
 _shown('FN-AE: the half of a flip that opens is not sent once the broker has rejected the half that reduces', 'FN-AE',
        'the broker rejects a flip\'s reduction inside the call, and production stops there; the specification '
        'holds the authorised opening to be owed all the same (DECISION NEEDED: not obviously a bug)',
@@ -2026,6 +2027,10 @@ _shown('FN-AE: the half of a flip that opens is not sent once the broker has rej
        [('I12/unplaced SIMX asked=150 cover=100 grant=50 opening=50 owed=100 own=40 placed=100 position=100 '
          'reducing=100 sent=100 working=40 | failed UNKNOWN', 'FN-AE')],
        [('the call took the reduction back itself', 0, _orders('after', cancel_requested=True), []),
+        # (Since D36 the call puts back the exit it had cancelled for the reduction: a second order of the call.)
+        ('the second order of the call is not the exit it had cancelled, again: it is for one share more', 0,
+         _step(lambda step: _its_own(step, qty=41.0)), []),
+        ('the call cancelled no exit that its second order could be', 0, _evidence(cancels=()), []),
         ('the call succeeded', 0, _report(ok=True), []),
         ('part of what opens went out too', 0, _numbers(sent=120.0, placed=120.0), []),
         ('the request does not cross the position', 0, _numbers(opening=0.0), [])])
@@ -2175,27 +2180,55 @@ def test_two_alternatives_put_back_one_after_the_other_are_reported_as_they_ende
     assert [order.order_id for order in working(book, side='BUY')] == [entry.order_id]
 
 
-def test_an_exit_through_the_approve_path_that_the_broker_rejects_names_the_legs_it_cancelled_and_puts_none_back():
+def test_an_exit_through_the_approve_path_that_the_broker_rejects_puts_the_stop_back_and_names_the_leg_that_is_lost():
     """What FN-AF was, as it is now. An exit through the approve path cancels both waiting legs
-    of a bracket to make room, and the broker rejects the exit inside the call. The failure
-    NAMES both legs (BUG-05, commit 34ecd3fa), which ends the verdict: I5f is satisfied by an
-    answer that names the orders and restores none of them.
+    of a bracket to make room, and the broker rejects the exit inside the call. Until D36 the
+    failure NAMED both legs (BUG-05, commit 34ecd3fa) and put neither back: the entry was left
+    working with no stop and no target, and this test said that the change which builds the
+    owner's decision 4 would change it.
 
-    What stands behind it has not changed, and is said here because no rule says it: the
-    legs are gone, nothing took their place, and the entry is left working with no stop and
-    no target. FN-AF asked for a decision before its verdict went (put back, as the
-    protective path does, or only say so). The owner has made it (decision 4 of 2026-12-13:
-    after an IB rejection on an operator command the cancelled exits are put back, no larger
-    than the live position); no merged unit builds it. The change that does changes this
-    test."""
+    D36 (commit 1a8aa2d7) builds it: after an IB rejection on an operator's approve the
+    cancelled exits are put back, no larger than the position. Both legs are put back, one
+    after the other, as orders of their own (nothing attaches them to the entry any more):
+    the take-profit first, then the stop, and putting the stop back cancels the take-profit
+    again (200 shares of exits against 100 held: what FN-AC was). What is left: the stop, live
+    against the 100 that are held, and the entry; the failure names the take-profit, which is
+    lost. I5f is satisfied as it was: every order cancelled for the caller is put back or
+    named. No rule says anything of the entry's legs being orders of their own now."""
     played, exit_, book = as_it_is_now('attached-legs/nominal/long-100/prompt/d3',
                                        'approve.buy-100-mkt.bracket reject-next-201 approve.sell-100-lmt.trail')
     assert played.stands == () and set(played.answered) == {('FN-C', 'I8/unneeded')}
     assert (exit_.report.ok, exit_.report.status) == (False, 'UNKNOWN')
     (entry,) = working(exit_.before, side='BUY')
-    legs = sorted(order.order_id for order in exit_.before.orders if order.parent_id == entry.order_id)
-    assert len(legs) == 2 and exit_.report.disclosed == tuple(legs)
-    assert working(book, side='SELL') == [] and [order.order_id for order in working(book)] == [entry.order_id]
+    target, stop = sorted((order for order in exit_.before.orders if order.parent_id == entry.order_id),
+                          key=lambda order: order.order_id)
+    assert (target.order_type, stop.order_type) == ('LMT', 'STP') and exit_.report.disclosed == (target.order_id,)
+    # The call sent its exit (rejected), the take-profit again and the stop again, each for the 100 held.
+    assert [(wire.side, wire.quantity, wire.order_type, wire.parent_id) for wire in exit_.received
+            if not wire.what_if] == [('SELL', '100.0', 'LMT', 0)] * 2 + [('SELL', '100.0', 'STP', 0)]
+    (back,) = working(book, side='SELL')
+    assert (back.order_type, back.qty, back.aux_price, back.parent_id) == ('STP', 100.0, stop.aux_price, 0)
+    assert sorted(order.order_id for order in working(book)) == sorted([entry.order_id, back.order_id])
+
+
+def test_a_conversion_of_an_entry_asked_with_the_link_down_is_answered_with_a_refusal():
+    """What the second shape of FN-AD was of an ENTRY, as it is now. With the link down the SDK's
+    to-market asked for the cancel of the order it converts before anything else, the service
+    answered that with an error, and the conversion ended in the exception its client raised
+    for it: I11, unanswered. Since D61 (BUG-64, commit c5ab5a1f: "to-market asks before it
+    cancels") a conversion that would OPEN first asks the server for the quote of that
+    opening, which is refused with the link down, and the conversion ANSWERS with that
+    refusal: nothing was sent, no cancel was asked for, and the entry it would have converted
+    is working as it was. (The cancel asked alone still raises: FN-AD's own positive, above.
+    So does the conversion of an EXIT, which asks no such question: the SDK bridge's
+    ``test_an_error_reply_is_the_services_answer_and_the_sdks_to_handle``.)"""
+    played, conversion, book = as_it_is_now('every-class/nominal/long-100/prompt/d2', 'drop to-market')
+    assert played.stands == () and played.answered == ()
+    assert conversion.action.kind == 'replace' and conversion.action.side == 'BUY' and not conversion.before.session_up
+    assert (conversion.report.answered, conversion.report.ok, conversion.report.not_submitted) == (True, False, True)
+    assert not conversion.received and not conversion.evidence.cancels
+    converted = {order.order_id: order for order in book.orders}[conversion.action.order_id]
+    assert not converted.done and not converted.cancel_requested
 
 
 def test_what_was_found_is_tagged_with_what_nobody_has_measured_of_the_broker():
@@ -2254,8 +2287,11 @@ def test_the_register_of_the_exploration_is_the_findings_own_and_what_was_found(
     assert {finding.id: len(finding.shapes) for finding in explored.FOUND} == {
         'FN-W': 3, 'FN-AB': 2, 'FN-AD': 2, 'FN-AE': 1, 'FN-G': 1}
     # What was on record here and is closed is neither: it has its green test above, named where it is closed.
-    assert set(explored.CLOSED) == {'FN-J (further)', 'FN-AC', 'FN-AF'}
-    assert not {identity.split()[0] for identity in explored.CLOSED} & {finding.id for finding in explored.PINNED}
+    # (FN-AD is closed for the conversion of an ENTRY, which its second shape no longer holds of, and stands
+    # on a cancel and on the conversion of an exit.)
+    assert set(explored.CLOSED) == {'FN-AD (the conversion of an entry)', 'FN-J (further)', 'FN-AC', 'FN-AF'}
+    assert {identity.split()[0] for identity in explored.CLOSED} & {finding.id for finding in explored.PINNED} == {
+        'FN-AD'}
     for identity, (closed_by, what, held_by) in explored.CLOSED.items():
         file, _, test = held_by.partition('::')
         assert re.search(r'BUG-\d+, commit [0-9a-f]{8}', closed_by) and len(what) > 80, identity
@@ -2269,7 +2305,16 @@ def test_the_register_of_the_exploration_is_the_findings_own_and_what_was_found(
     shown = {(finding, index) for key in SHOWN
              for (verdict, step, record), (_line, finding) in zip(standing(key), SHOWN[key].pins)
              for index in shapes_that_hold(finding, verdict, step, record)}
-    assert shown == declared, (sorted(declared - shown), sorted(shown - declared))
+    # ONE shape on record has no positive in this file since D61: the conversion of an EXIT asked with the link
+    # down (FN-AD's second). The one sequence of the catalogue that showed it converted an entry, which is
+    # answered now, and no scenario converts an exit behind a dropped link. Its positive is the SDK bridge's:
+    # tests/test_execution_model_bridge.py::test_an_error_reply_is_the_services_answer_and_the_sdks_to_handle,
+    # which holds the verdict to the number and that this register answers for it, by this finding alone.
+    held_by_the_bridge = {('FN-AD', 1)}
+    assert shown == declared - held_by_the_bridge, (sorted(declared - shown), sorted(shown - declared))
+    bridge_tests = (REPOSITORY / 'tests' / 'test_execution_model_bridge.py').read_text()
+    assert 'def test_an_error_reply_is_the_services_answer_and_the_sdks_to_handle():' in bridge_tests
+    assert "if finding.answers_for(verdict, step, record[:step.number])] == ['FN-AD']" in bridge_tests
     assert {shown.finding for shown in SHOWN.values()} == set(explored.FURTHER) | set(explored.WHERE)
     # ... and it is what ``explore`` and ``play`` judge with unless they are told otherwise.
     assert explorer.explore.__kwdefaults__['pinned'] is explored.PINNED is explorer.play.__kwdefaults__['pinned']
