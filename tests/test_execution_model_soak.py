@@ -4362,7 +4362,13 @@ if MINE:
 #                sequence) and are journaled REJECTED behind a dropped link (FN-I's), and no sequence of tier 2
 #                that drops the link or attaches legs differs between the trees but for the put-backs
 #                themselves. NOT REPLAYED on the tree before in the book of this trunk: that is an argument
-#                from the two findings' own sequences, and is said as one.
+#                from the two findings' own sequences, and is said as one. FOR SYMBOL 25 IT IS ALSO A
+#                MEASUREMENT (the review of this pass): the tier-2 sequence `simple.sell-40-mkt >
+#                approve.buy-100-mkt.bracket > simple.sell-40-mkt` of rejections/nominal/long-100/prompt/d3 has
+#                FN-C answering for three I8/unneeded, one of them the caller's genuine working exit (SELL 40
+#                MKT, cancelled with the two waiting legs though the new exit fits beside it), and every judged
+#                line of it is the same on the trunk of fast-batch-17 and on this one. That shape was on record
+#                before D36; what the put-back changed in this walk is the book it met.
 #
 # No walk has a verdict that stands, on either tree. In ONE walk findings answer for more than they did (walk
 # 43: FN-C by three, FN-I by one), and the totals show it this time. Reported with the adaptation.
