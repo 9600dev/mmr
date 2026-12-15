@@ -24,7 +24,7 @@ import logging
 import pytest
 
 from executor_model_broker import ALPHA, BRAVO
-from test_executor_stop_coverage_report import said
+from test_executor_stop_coverage_report import said, the_position_read_turns_incomplete_behind_the_entry
 from test_executor_unpriceable_stop import OTHER, OWNER, executor_under, listening, open_holding
 from trader.strategy.auto_executor import AutoExecutor
 
@@ -120,10 +120,15 @@ def test_a_later_wait_is_said_again():
 
 def test_a_holding_that_waits_for_its_first_stop_is_told_and_gets_the_stop_when_the_read_completes():
     """The wait that costs most: bought while the read is incomplete, the holding has NO stop
-    until the read completes."""
+    until the read completes.
+
+    Integration (batch 19), for fix unit D68 (owner decision 59): an entry is not sent on a
+    position read that says it is incomplete, so the read turns incomplete behind the entry -
+    where its proposal is made, before its fill and before the stop is planned - and no
+    longer before the buy. A re-staging; every assertion is as it was."""
     with executor_under('8') as (harness, heard):
         broker, conid = harness.broker, ALPHA.conid
-        broker.snapshot_fault = 'positions_incomplete'
+        the_position_read_turns_incomplete_behind_the_entry(broker)
         harness.buy(OWNER, conid, 140)
         harness.manage()
         passes(harness, MINUTE + 10)
