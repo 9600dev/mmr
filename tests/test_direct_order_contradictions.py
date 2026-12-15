@@ -28,6 +28,11 @@ from hypothesis import given, settings, strategies as st
 from ib_async import Stock
 
 from agent_surface_harness import RecordingRpc, sdk_over
+# Integration, batch 24 (D79): a module that imports anything from the harness imports its two
+# autouse fixtures by name, so that each of its tests runs with no role from the shell and can
+# start no process (tests/test_agent_surface_isolation.py::
+# test_every_test_module_that_uses_the_harness_seals_each_of_its_tests). No test changes.
+from agent_surface_harness import no_role_from_the_shell, nothing_leaves_the_process  # noqa: F401 (fixtures)
 from gate_money_fixtures import (
     close_trader, direct_order, money_trader, placed, quote, stock, submissions,
 )
