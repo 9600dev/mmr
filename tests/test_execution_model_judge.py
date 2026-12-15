@@ -1364,6 +1364,71 @@ def test_finding_fn_u_a_close_beside_another_clients_working_exit_stays_inside_t
     assert close.verdicts == (), close.describe()
 
 
+def _an_exit_beside_an_order_under_no_name_that_another_client_placed(theirs: float, kind: str):
+    """Another API client places a SELL under NO name (an order typed into TWS carries none
+    either) and it is working BEFORE the judged process starts, so the process reads it with
+    every client's open orders at its boot: unlike FN-U's, this order is known to it. Then the
+    operator asks for the whole position of 100: a close, or a protective stop."""
+    with World(positions={X: 100}) as world:
+        judge = Judge(world)
+        other = IB()
+        world.call(other.connectAsync(HOST, PORT, clientId=CLIENT_ID + 2))
+        try:
+            order = new_limit_order('SELL', theirs, 11.5, account=ACCOUNT, tif='DAY')
+            order.orderRef = ''
+            other.client.placeOrder(900, contract(), order)
+            judge.wait(1.0)
+            judge.restart()
+            judge.wait(1.0)
+            asked = sell(100, 'STP', kind='protect') if kind == 'protect' else sell(100, kind=kind)
+            step = judge.act(asked, perform(world))
+        finally:
+            other.disconnect()
+            world.settle()
+        world.gateway.check(other)
+        world.take_swallowed()
+        return step
+
+
+@pytest.mark.parametrize('theirs, kind, sent', [
+    (30.0, 'simple', 70.0), (30.0, 'expressive', 70.0), (30.0, 'protect', 70.0),
+    (100.0, 'simple', 0.0), (100.0, 'protect', 0.0)])
+def test_an_exit_is_cut_or_deferred_around_an_order_this_client_did_not_place_as_the_owner_decided(theirs, kind, sent):
+    """THE OWNER'S DECISION 12 (2026-12-13; the answers Q01 and Q02 of 2026-12-15; built by D38,
+    commit 28c4b2bf): an order MMR did not place holds its shares. MMR never cancels it, and an
+    MMR exit, a protective stop included, is deferred or cut down around it.
+
+    WHAT PRODUCTION DOES, held here: beside such an order for 30 the close goes out for the 70
+    that are free (on both paths; the stop likewise), and beside one for all 100 nothing is
+    sent and the refusal is not final. No cancel is written for the other client's order in
+    either. (On the trunk before the unit a cancel WAS written, for an order number that is
+    another client's, and nothing was placed in either book: BUG-11.)
+
+    WHAT THE SPECIFICATION SAYS OF IT, held here too: I3 ``unplaced``, for what was cut. Its
+    rule of what a caller is owed knows an order's owner by NAME (``OPERATOR_OWNERS``: an
+    order under no name is the operator's own, whoever placed it), and a ``View`` does not
+    say which client placed an order. That is no finding against the unit, and it is not
+    pinned as one: the owner's words cover it verbatim. It is the place where the
+    specification is behind the decision. No sequence of the catalogue reaches it (one
+    client), so no record carries the verdict; the rule is the one to restate, by section 9
+    of the manual, when a second client joins the catalogue (the manual's section 11)."""
+    step = _an_exit_beside_an_order_under_no_name_that_another_client_placed(theirs, kind)
+    frames = [wire for wire in step.received if not wire.what_if]
+    assert [(wire.side, S.shares(wire)) for wire in frames] == ([('SELL', sent)] if sent else [])
+    assert step.evidence.cancels == () and step.evidence.global_cancels == 0
+    theirs_still = [order for order in step.after.orders if order.step == 0 and not order.done]
+    assert [(order.side, order.qty, order.cancel_requested) for order in theirs_still] == [('SELL', theirs, False)]
+    report = step.report
+    if sent:
+        assert (report.ok, report.status, len(report.order_ids)) == (True, 'SUBMITTED', 1)
+    else:
+        assert (report.ok, report.not_submitted, report.status, report.final) == (False, True, 'RETRYABLE', False)
+    (verdict,) = step.verdicts
+    assert (verdict.rule, verdict.clause) == ('I3', 'unplaced')
+    assert (verdict.numbers['owed'], verdict.numbers['placed'], verdict.numbers['own'],
+            verdict.numbers['foreign']) == (100.0, sent, theirs, 0.0)
+
+
 def test_what_the_client_has_been_told_trails_what_the_broker_holds():
     """``told`` and ``reported`` are the client's news, and the lag between them and the
     truth is what the specification's causes are made of."""
@@ -1738,7 +1803,11 @@ def test_a_report_names_the_orders_of_every_shape_of_reply_and_reads_the_journal
         ask('cancel', S.Action('cancel', X.conid, order_id=judge.name_of(oldest)), api_id=oldest.order_id)
         assert said['cancel'] == S.Report(ok=True, order_ids=(oldest.order_id,))
         ask('cancel-all', S.Action('cancel_all'))
-        assert said['cancel-all'].ok and set(halves) <= set(said['cancel-all'].order_ids)
+        # A cancel-all names the orders it asked the broker to cancel: the ones still working. The one the
+        # cancel before it ended is not asked for again (D39, decision 12; until then a cancel was written for
+        # every order number the book had ever held, and each was named).
+        assert said['cancel-all'].ok and oldest.order_id in halves
+        assert set(said['cancel-all'].order_ids) == set(halves) - {oldest.order_id}
         step = ask('trim', S.Action('resize', X.conid, target=50.0))
         (trim,) = orders_of(step)
         assert said['trim'] == S.Report(ok=True, order_ids=(trim,), status='SUBMITTED')
@@ -4985,7 +5054,15 @@ def test_what_stands_outside_the_envelope_is_claimed_in_arrival_order():
 # end of each step's line of positions. Checked when it was re-recorded, with a script that is not in the
 # repository: with that field taken out of those 26 lines again, the digest is the one of 2026-12-10
 # (73350a347aae11890bbfe3371af9c83ca1f22272a411f64ea52ca05b022d0b7d). The lines are as many as they were.
-PINNED_RECORD = (325, '280f139d6a1e4e938806b8367d805a8f49bd52ca04a1073ab63bc5eefd8f9345', {'FN-H': 7}, 12)
+#
+# Re-recorded 2026-12-15 on the trunk as of fast-batch-17, for ONE reason: a reduction waits for no quote since D41
+# (BUG-66), so the direct exits of the script are placed a tenth of a second earlier each and under order numbers
+# that are lower by the quotes that were not asked for (ib_async numbers requests and orders from one counter), and
+# the broker's side of the digest has those requests less. Checked when it was re-recorded, with a script that is
+# not in the repository: with every instant taken out and every order number replaced by the rank of its first
+# appearance, the 325 lines of the tree before (280f139d6a1e4e938806b8367d805a8f49bd52ca04a1073ab63bc5eefd8f9345)
+# and of this one are the same lines. What every finding answers for and the orders on the wire are what they were.
+PINNED_RECORD = (325, '9b902effa2b72c027bef9e126a061ac93d7efb75b3b8798fc516633f304f216e', {'FN-H': 7}, 12)
 
 
 def _scripted_judgment(events: str) -> tuple:
