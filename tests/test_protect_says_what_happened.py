@@ -241,3 +241,106 @@ def test_the_end_of_the_lost_sentence_brings_in_no_word_a_reply_is_filed_by():
 
     for no_evidence in (limit, other_side, SimpleNamespace(every_working_order=unreadable), SimpleNamespace()):
         assert _after_a_failed_put_back(no_evidence, record, 'AUDIT') == ' — AUDIT IS UNPROTECTED.'
+
+
+# ---------------------------------------------------------------------------
+# 2. BUG-221: an order called rejected that is still open in MMR's book
+# ---------------------------------------------------------------------------
+
+STRATEGY = 'orb_audit'
+
+
+def _refused_and_still_counted(broker):
+    """REJECTED for `protect` and live for everything else: status ``ValidationError`` behind a
+    hard validation message (tests/test_displaced_record_one_placement.py has the same)."""
+    return broker.reject(status='ValidationError', code=321,
+                         message="Error validating request.-'PlaceOrder(3)' : cause - Missing order exchange")
+
+
+def _still_open(order_id, status='ValidationError'):
+    return (f' Order {order_id} has not ended as far as this service knows (status {status}): it still reserves '
+            f'its shares here and may be working at IB - look at `mmr orders` before placing another exit for '
+            f'AUDIT.')
+
+
+@pytest.mark.asyncio
+async def test_an_order_called_rejected_that_has_not_ended_is_said_to_be_still_open(tmp_path, caplog):
+    """A strategy's trailing stop for 100 is answered 'IB REJECTED' while its status is the
+    order library's marker: nothing cancels it and it goes on counting as a working exit.
+    The operator's close of the same 100 shares is then DEFERRED behind it - an order whose
+    owner was told IB had rejected it, in a reply that did not say it still stood.
+
+    The reply and its ERROR line now say that the order has not ended, still reserves its
+    shares and may be working at IB. They do not say to cancel it (it may be the only stop),
+    no cancel is sent, and the close is deferred behind it exactly as before."""
+    stack = staged_stack(tmp_path, held=100, other_held=50)
+    broker = stack.broker
+    try:
+        broker.on_exchange(lambda sent: sent.order_type == 'TRAIL', _refused_and_still_counted(broker))
+        caplog.set_level(logging.ERROR)
+
+        result = await stack.api.place_standalone_order(
+            audit(), 'SELL', 100, 'TRAIL', trailing_percent=5.5, order_ref=STRATEGY)
+
+        (trail,) = broker.sent
+        assert not result.is_success()
+        assert f'IB REJECTED protective TRAIL SELL 100 AUDIT (order {trail.order_id})' in result.error
+        assert result.error.endswith(_still_open(trail.order_id))
+        assert 'cancel' not in result.error.lower()
+        assert _files_by(_still_open(trail.order_id)) == []
+        (line,) = _errors(caplog, 'IB REJECTED protective TRAIL')
+        assert line.endswith(_still_open(trail.order_id))
+        # report only: the order is where it was, and nothing was cancelled or sent for it
+        assert broker.status(trail.order_id) == 'ValidationError' and broker.cancels == [] and len(broker.sent) == 1
+
+        # ... and it still holds the shares: the operator's close waits behind it, as before
+        close = await stack.api.place_order_simple(
+            audit(), 'SELL', equity_amount=None, quantity=100, limit_price=None, market_order=True)
+        assert not close.is_success() and 'DEFERRED' in str(close.error)
+        assert f'owned elsewhere [{trail.order_id} (owner {STRATEGY})]' in str(close.error)
+        assert len(broker.sent) == 1 and broker.cancels == []
+    finally:
+        stack.close()
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize('ended_by', ['the-put-back', 'the-broker'])
+async def test_an_order_the_put_back_ended_is_not_said_to_be_open(tmp_path, ended_by):
+    """The scene of ``test_a_restore_that_cancels_an_order_it_had_not_placed_says_so_and_leaves_
+    nothing_behind``: the operator's stop is put back, and its room-making cancels the refused
+    trailing stop. The order called rejected HAS ended by the time the reply is written - the
+    status is read after the put-back - so the sentence must not appear. Nor does it for a
+    replacement the broker ended itself."""
+    verdict = _refused_and_still_counted if ended_by == 'the-put-back' else (lambda broker: broker.reject())
+    stack = staged_stack(tmp_path, held=100, other_held=50)
+    broker = stack.broker
+    try:
+        stop = await stack.api.place_standalone_order(audit(), 'SELL', 100, 'STP', aux_price=8.25)
+        assert stop.is_success(), stop.error
+        broker.on_exchange(lambda sent: sent.order_type == 'TRAIL', verdict(broker))
+
+        result = await stack.api.place_standalone_order(audit(), 'SELL', 100, 'TRAIL', trailing_percent=5.5)
+
+        (trail,) = [s for s in broker.sent if s.order_type == 'TRAIL']
+        assert not result.is_success() and 'IB REJECTED protective TRAIL' in result.error
+        assert broker.status(trail.order_id) == ('Cancelled' if ended_by == 'the-put-back' else 'Inactive')
+        assert 'has not ended' not in result.error and 're-placed as [' in result.error
+    finally:
+        stack.close()
+
+
+def test_the_still_open_sentence_names_a_cancel_that_is_outstanding_and_survives_a_trade_it_cannot_read():
+    from types import SimpleNamespace
+
+    from trader.trading.trading_runtime import _called_rejected_and_still_open
+
+    def trade(status):
+        return SimpleNamespace(order=SimpleNamespace(orderId=31), orderStatus=SimpleNamespace(status=status))
+
+    assert _called_rejected_and_still_open(trade('ValidationError'), 'AUDIT') == _still_open(31)
+    pending = _called_rejected_and_still_open(trade('PendingCancel'), 'AUDIT')
+    assert pending == _still_open(31, 'PendingCancel; a cancel was requested for it and its end has not been seen')
+    assert _files_by(pending) == []
+    for ended in ('Cancelled', 'ApiCancelled', 'Inactive', 'Filled'):
+        assert _called_rejected_and_still_open(trade(ended), 'AUDIT') == ''
+    assert _called_rejected_and_still_open(object(), 'AUDIT') == ''

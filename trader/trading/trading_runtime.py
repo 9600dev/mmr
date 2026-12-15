@@ -322,6 +322,43 @@ def _after_a_failed_put_back(trader: Any, displaced: list, symbol: str) -> str:
     return unprotected
 
 
+def _called_rejected_and_still_open(trade: Any, symbol: str) -> str:
+    """The sentence an 'IB REJECTED' reply of the protective path adds when
+    the order it calls rejected has NOT ended as far as this service knows;
+    '' when it has (BUG-221).
+
+    The verdict "rejected" is also given to an order that is live under the
+    marker of a warning that is no notice (``order_acceptance.classify``).
+    Nothing cancels that order, and until its status is one that ends an
+    order it goes on counting as a working exit: seen after a strategy's
+    rejected trailing stop for 100, the operator's close of the same 100
+    shares was answered 'DEFERRED ... reserved by working reductions owned
+    elsewhere' - behind an order whose owner had been told IB rejected it,
+    in a reply that did not say the order still stood. Under the installed
+    order library a marker status usually means the broker is still working
+    the order.
+
+    The sentence says so and sends the reader to `mmr orders`. It does NOT
+    say to cancel the order: it may be a live protective stop, possibly the
+    only one. REPORT ONLY - no cancel is sent and nothing stops counting;
+    whether MMR should do either is the owner's. It brings in none of the
+    words a reply is filed by.
+    """
+    try:
+        status = str(trade.orderStatus.status)
+        if status in Trader._TERMINAL_STATUSES:
+            return ''
+        asked = ('; a cancel was requested for it and its end has not been seen'
+                 if status == 'PendingCancel' else '')
+        return (f' Order {trade.order.orderId} has not ended as far as this service knows (status {status}'
+                f'{asked}): it still reserves its shares here and may be working at IB - look at `mmr orders` '
+                f'before placing another exit for {symbol}.')
+    except Exception as ex:
+        logging.error('could not read whether the order called rejected has ended (%s): the reply goes out '
+                      'without that sentence: %s', symbol, ex)
+        return ''
+
+
 def _split_at_the_look(trader: Any, contract: Any, action: str, quantity: Any) -> SplitPlan:
     """``trader.split_for_order(contract, action, quantity)``, asked for the
     look before the order lock: the same resolver, the same answer and the
@@ -8172,6 +8209,9 @@ class Trader():
             msg = (f'IB REJECTED protective {order_type} {action} {quantity:g} {symbol} '
                    f'(order {result_trade.order.orderId}): {detail}.')
             msg += await self._account_for_displaced(displaced, symbol, restore=True)
+            # Read AFTER any put-back: its room-making may have ended the
+            # order this reply calls rejected (BUG-221; a read, nothing more).
+            msg += _called_rejected_and_still_open(result_trade, symbol)
             logging.error(msg)
             return SuccessFail.fail(error=msg)
 
