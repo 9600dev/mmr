@@ -31,6 +31,8 @@ from trader.trading.base_amount import NO_RATE, local_amount
 from trader.trading.config_findings import (
     MARKET_DATA_TYPE, NOT_A_MARKET_DATA_TYPE, NOT_A_QUOTE_AGE, QUOTE_AGE, TIER_REFUSAL, Finding, held_findings, refusal_text, usable_threshold,
 )
+from trader.trading.direct_order_request import contradictions, reading_notes
+from trader.trading.direct_order_request import refusal_text as contradiction_refusal
 from trader.trading.exit_class import reduces_exposure
 from trader.trading.gate_decision import is_forex
 from trader.trading.gate_valuation import (
@@ -117,6 +119,13 @@ def _is_secret_argument(name: str) -> bool:
 
 _CURRENT_INTENT: ContextVar[Optional[str]] = ContextVar('mmr_order_intent', default=None)
 _CURRENT_JOURNAL: ContextVar[Any] = ContextVar('mmr_order_journal', default=None)
+# Which reading a direct order that contradicts itself got (it says market and
+# states a limit; a quantity of 0 with an amount - the owner's decision 6 of
+# 2026-12-13): Trader.place_order_simple puts an empty list here before the
+# placement, _place_order_simple appends the notes, and the list goes on the
+# reply of an order that was placed. Beside _CURRENT_INTENT, and like it NOT an
+# argument of the call a durable intent is fingerprinted over.
+_REQUEST_NOTES: ContextVar[Optional[List[str]]] = ContextVar('mmr_order_request_notes', default=None)
 
 # How old a quote that was read for an order BEFORE it took the account order
 # lock may be when the order, at its turn, values an opening part from it
@@ -8843,13 +8852,22 @@ class Trader():
         # that wait (BUG-66). Not an argument of the hashed call: no
         # fingerprint changes.
         uses_a_quote = self._direct_order_uses_a_quote(contract, action, quantity, allow_open)
+        # Filled by _place_order_simple for a request that contradicts itself
+        # (decision 6), and handed over on the observable of an order that
+        # was built: `request_notes`. Empty - and not handed over - for every
+        # other request.
+        request_notes: List[str] = []
+        _REQUEST_NOTES.set(request_notes)
         async with self._quote_read_before_the_lock(contract, uses_a_quote), self.serialized_orders():
             intent_id = client_intent_id
             if not intent_id and not isinstance(getattr(self, 'duckdb_path', None), str):
-                return await self._place_order_simple(
+                unjournalled = await self._place_order_simple(
                     contract, action, equity_amount, quantity, limit_price,
                     market_order, stop_loss_percentage, algo_name, debug,
                     skip_risk_gate, approver_key, allow_open, allow_overnight)
+                if request_notes:
+                    setattr(unjournalled, 'request_notes', request_notes)
+                return unjournalled
             result = await self._run_order_intent('simple', intent_id,
                                                  self._place_order_simple, args, kwargs)
             # The working exits reduction coordination cancelled for THIS
@@ -8923,6 +8941,9 @@ class Trader():
             if unlisted:
                 # ... and that the list could not be read: one warning.
                 setattr(observable, 'displaced_unlisted', True)
+            if request_notes:
+                # Which reading a contradictory request got (decision 6).
+                setattr(observable, 'request_notes', request_notes)
             return observable
 
     async def _place_order_simple(
@@ -9170,6 +9191,52 @@ class Trader():
         # part is judged.)
         whole_order_is_read_as_opening = (
             plan.open_qty > 0 and not plan.is_flip and self._position_was_read_for(contract))
+        # A DIRECT ORDER THAT CONTRADICTS ITSELF (the owner's decision 6 of
+        # 2026-12-13: "refused ... when the order would open exposure; an
+        # order that only reduces keeps today's reading and the reply says
+        # which"). It says market AND states a limit price (the builder made
+        # a market order and the limit was not used), or it states a quantity
+        # of 0 AND an amount (the builder sized it from the amount, which is
+        # not converted when a quantity is stated). Which of the two, the
+        # words and the notes are the pure, contracted direct_order_request.
+        #
+        # ``opening_not_sent``: the words the OPENING part is not sent with -
+        # empty for every order that does not contradict itself, so nothing
+        # below changes for one. Only where all of this holds: the request
+        # carries the authority to open (without it, today's refusals stand
+        # in today's words); the split READ the position (an order whose
+        # position could not be read is "opening" too and may be a close: it
+        # keeps what it had); and this connection has completed its positions
+        # sync (before that, a holding that is not listed yet reads as flat,
+        # and a close of it is an order that only reduces). Asked here, in
+        # the same synchronous stretch as the split and never after an await,
+        # and no position read is added. The part that REDUCES is built and
+        # placed below exactly as it was.
+        #
+        # This runs for every direct order, an exit as much as an opening, so
+        # it is total: whatever goes wrong in here is logged and the order
+        # goes on as it did before the rule. It may leave an opening unjudged;
+        # it must never fail an exit.
+        opening_not_sent = ''
+        try:
+            found = contradictions(market_order, limit_price, quantity, equity_amount)
+            if found:
+                synced = getattr(self, '_positions_synced_ib', None)
+                if (allow_open and plan.open_qty > 0 and (_conid_or_none(contract) or 0) > 0
+                        and self._position_was_read_for(contract)
+                        and synced is not None and synced is self.client.ib):
+                    opening_not_sent = contradiction_refusal(found, limit_price, equity_amount)
+                # Which reading the order got, for the reply of whatever part
+                # of it is placed (nothing reads the list when nothing is).
+                said = _REQUEST_NOTES.get()
+                if said is not None:
+                    said.extend(reading_notes(
+                        found, limit_price, equity_amount, getattr(contract, 'currency', ''), final_qty))
+        except Exception as ex:
+            logging.error(
+                'could not judge whether %s %s contradicts itself (%s: %s); it goes on as it did before '
+                'that rule: an exit is unaffected',
+                action, getattr(contract, 'symbol', '?'), type(ex).__name__, ex)
         if plan.is_flip:
             logging.warning(
                 'flip split (direct path): %s %s %s crosses zero — reduction %s '
@@ -9208,6 +9275,14 @@ class Trader():
             if overnight:
                 # The reduction above stands; only the opening half is refused.
                 outcome['opening'] = {'status': 'REJECTED', 'quantity': plan.open_qty, 'error': overnight}
+            elif opening_not_sent:
+                # The reduction above stands, placed with the reading it
+                # always got; the opening half of a request that contradicts
+                # itself is not built (decision 6).
+                logging.warning(
+                    'flip split (direct path): the opening part of %s %s %s is not sent: %s',
+                    action, final_qty, contract.symbol, opening_not_sent)
+                outcome['opening'] = {'status': 'REJECTED', 'quantity': plan.open_qty, 'error': opening_not_sent}
             elif allow_open:
                 # The closing part is reserved; anything reserved from here
                 # on is the opening part's.
@@ -9300,6 +9375,17 @@ class Trader():
                 'Opening exposure requires an approved proposal '
                 '(this request carries no authority to open): '
                 'no share of this order reduces the position held now'))
+
+        if opening_not_sent and plan.reduce_qty <= 0:
+            # The whole order opens, by a position the server read, and it
+            # contradicts itself (decision 6): nothing is reserved or sent.
+            # After the refusal above, which keeps its words, and before
+            # every other check of an opening.
+            logging.warning(
+                'direct order not sent: %s %s %s (conId %s) opens exposure and contradicts itself: %s',
+                action, final_qty, getattr(contract, 'symbol', '?'), getattr(contract, 'conId', '?'),
+                opening_not_sent)
+            return rx.throw(ValueError(opening_not_sent))
 
         if plan.open_qty > 0:
             # Every order this path builds carries the outside-regular-hours

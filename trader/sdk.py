@@ -446,6 +446,15 @@ def account_trading_mode(account: Any) -> Optional[str]:
     return 'paper' if account.startswith('D') else 'live'
 
 
+def _server_notes(result) -> list:
+    """The ``notes`` a reply carries, as a list of the lines that are text;
+    empty when it carries none (or something that is no list)."""
+    notes = getattr(result, 'notes', None)
+    if not isinstance(notes, (list, tuple)):
+        return []
+    return [note for note in notes if isinstance(note, str)]
+
+
 def _cut_of(result) -> list:
     """What a placement's reply says about an exit that was SENT SMALLER
     than it was asked for (BUG-206): the server's ``cut`` field, a list of
@@ -1659,7 +1668,11 @@ class MMR:
                 exception=ex)
         result.client_intent_id = intent_id
         if market and result.is_success():
-            result.notes = self._market_order_notes(contract)
+            # The server's own notes are kept (which reading a request that
+            # contradicts itself got - the owner's decision 6 of 2026-12-13:
+            # until then this line replaced them) and the note about a market
+            # order sent outside the session is added to them.
+            result.notes = [*_server_notes(result), *self._market_order_notes(contract)]
         return self._direct_order_outcome(result, intent_id)
 
     @staticmethod
@@ -1700,6 +1713,13 @@ class MMR:
             cuts = _cut_of(result)
             if cuts:
                 partial.cut = cuts
+            # ... and the notes of the reply: the reduction half was PLACED,
+            # and for a request that contradicts itself the server says which
+            # reading it was placed with (decision 6). A new failure object
+            # dropped them too.
+            notes = _server_notes(result)
+            if notes:
+                partial.notes = notes
             return partial
         return result
 

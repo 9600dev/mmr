@@ -415,6 +415,15 @@ class TraderServiceApi(RPCHandler):
             if (result is not None and result.is_success() and isinstance(cuts, list)
                     and cuts and all(isinstance(cut, dict) for cut in cuts)):
                 result.cut = cuts
+            # Which reading a request that contradicts itself got (it says
+            # market and states a limit; a quantity of 0 with an amount - the
+            # owner's decision 6 of 2026-12-13): on the reply of an order that
+            # was PLACED, in whole or in part, as `notes`. The trader hands
+            # the list over for such a request and for no other.
+            request_notes = getattr(observable, 'request_notes', None)
+            if (result is not None and result.is_success() and isinstance(request_notes, list)
+                    and request_notes and all(isinstance(note, str) for note in request_notes)):
+                result.notes = list(request_notes)
             # The one warning a PLACED direct order carries when the working exits it
             # cancelled could not be read or described (BUG-224).
             exits_not_listed = ('working exit order(s) may have been cancelled to make room for this order and '

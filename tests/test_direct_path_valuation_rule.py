@@ -78,6 +78,10 @@ from trader.trading.gate_valuation import opening_valuation
 
 TOO_CONCENTRATED = 'position concentration too high'
 NO_PRICE = 'no price available to value the position'
+# The owner's decision 6 of 2026-12-13 (fix unit D79): a direct order that says
+# MARKET and states a limit price is not sent where it opens exposure - it is
+# not valued at all - and is placed as it always was where it only reduces.
+SAYS_BOTH = 'this order says market and states a limit price of'
 USD_IN_CAD = 1.40
 
 
@@ -171,12 +175,15 @@ ROWS = [
     ('market/over', 'BUY', 'market', None, {}, 708, False, False),
     ('sell-market/fits', 'SELL', 'market', None, {}, 721, True, True),
     ('sell-market/over', 'SELL', 'market', None, {}, 722, False, False),
-    # 6. MARKET with a low limit riding along: the market. BUG-01: the direct
-    #    path placed the "over" rows (valued at 0.01 a share)
-    ('market+low-limit/fits', 'BUY', 'market+limit', 0.01, {}, 707, True, True),
+    # 6. MARKET with a low limit riding along: the market on the expressive
+    #    path. BUG-01: the direct path placed the "over" rows (valued at 0.01
+    #    a share). Since decision 6 (D79) the direct path sends NO opening that
+    #    says market and states a limit - the rows that fit included - and
+    #    says why in the contradiction's words (SAYS_BOTH), not the gate's.
+    ('market+low-limit/fits', 'BUY', 'market+limit', 0.01, {}, 707, False, True),
     ('market+low-limit/over', 'BUY', 'market+limit', 0.01, {}, 708, False, False),
     ('sell-market+low-limit/over', 'SELL', 'market+limit', 0.01, {}, 722, False, False),
-    ('market+low-limit/no-ask-a-last-trade/fits', 'BUY', 'market+limit', 0.01, dict(ask=NAN), 714, True, True),
+    ('market+low-limit/no-ask-a-last-trade/fits', 'BUY', 'market+limit', 0.01, dict(ask=NAN), 714, False, True),
     ('market+low-limit/no-ask-a-last-trade/over', 'BUY', 'market+limit', 0.01, dict(ask=NAN), 715, False, False),
     # 7. MARKET with a limit and no price at all: not evaluable. BUG-01: placed
     ('market+limit/dark-quote', 'BUY', 'market+limit', 0.01, DARK, 5, False, False),
@@ -228,13 +235,26 @@ async def test_the_valuation_table_on_both_paths(
         assert placed(trader) == [_expected_order(action, kind, limit, quantity)]
     else:
         assert not result.is_success()
-        assert TOO_CONCENTRATED in result.error or NO_PRICE in result.error
+        if path == 'direct' and kind == 'market+limit':
+            # decision 6: the request contradicts itself and would open. It
+            # is not valued; the words are the contradiction's.
+            assert SAYS_BOTH in result.error
+            assert TOO_CONCENTRATED not in result.error and NO_PRICE not in result.error
+        else:
+            assert TOO_CONCENTRATED in result.error or NO_PRICE in result.error
         assert trader.placed == [] and submissions(trader) == []
 
 
 def test_the_paths_agree_on_every_row_but_the_owners():
-    assert all(direct == expressive for *_, direct, expressive in ROWS)
-    # ... and where they do not, it is the direct path that refuses
+    says_both = [(direct, expressive) for _, _, kind, *_, direct, expressive in ROWS + THE_OWNERS_ROWS
+                 if kind == 'market+limit']
+    assert all(direct == expressive for _, _, kind, *_, direct, expressive in ROWS if kind != 'market+limit')
+    # ... the rows on which the paths differ BY DECISION (6): the direct path
+    # sends no opening that says market and states a limit, whatever the
+    # expressive path makes of the market order (it places the ones that fit)
+    assert says_both and all(not direct for direct, _ in says_both)
+    assert any(expressive for _, expressive in says_both)
+    # ... and where they do not agree, it is the direct path that refuses
     assert all((direct, expressive) == (False, True) for *_, direct, expressive in THE_OWNERS_ROWS)
 
 
@@ -245,6 +265,8 @@ def test_the_paths_agree_on_every_row_but_the_owners():
 OPTION_ROWS = [
     ('sell-limit-lowball/fits', 'SELL', 'limit', 0.05, {}, 14, True),
     ('sell-limit-lowball/over', 'SELL', 'limit', 0.05, {}, 15, False),       # BUG-01: 15 x 0.05 x 100 = 75 USD
+    # placed on the EXPRESSIVE path; on the direct path an opening that says
+    # market and states a limit is not sent at all (decision 6, D79)
     ('market+low-limit/fits', 'BUY', 'market+limit', 0.05, {}, 14, True),
     ('market+low-limit/over', 'BUY', 'market+limit', 0.05, {}, 15, False),   # BUG-01
     ('sell-limit/dark-quote', 'SELL', 'limit', 0.05, DARK, 1, False),        # BUG-01
@@ -261,7 +283,12 @@ async def test_the_valuation_of_an_option_carries_its_multiplier_on_both_paths(
     book = {200: quote(option(), **{**dict(bid=4.90, ask=5.10, last=5.00, close=4.50), **unset})}
     trader = desk(quotes=book)
     result = await _send(trader, path, option(), action, kind, limit, contracts)
-    if goes_out:
+    if path == 'direct' and kind == 'market+limit':
+        # decision 6: not sent and not valued, whether or not it would fit
+        assert not result.is_success()
+        assert SAYS_BOTH in result.error
+        assert trader.placed == [] and submissions(trader) == []
+    elif goes_out:
         assert result.is_success(), result.error
         assert placed(trader) == [_expected_order(action, kind, limit, contracts)]
     else:
@@ -589,7 +616,18 @@ def test_the_gate_is_never_handed_less_than_the_rule_gives_the_same_order_on_the
         ``opening_valuation`` gives it on the same quote (in the account's
         currency) - and at no less than the direct path's old figure;
       * an order the rule cannot value was never called evaluable, and its
-        opening part did not reach the broker."""
+        opening part did not reach the broker.
+
+    An order that says MARKET and states a limit is drawn apart (the owner's
+    decision 6, fix unit D79): its opening part is not sent and never reaches
+    the gate - nothing is valued - and the reducing half of one that crosses
+    a position goes out as it always did."""
+    if order['kind'] == 'market+limit':
+        handed, orders = _what_the_gate_was_handed(order)
+        event('market+limit: the opening part is not sent, and not valued')
+        assert handed is None, 'an opening that says market and states a limit reached the gate'
+        assert orders == ([(order['action'], float(abs(order['held'])))] if order['shape'] == 'cross' else [])
+        return
     _, multiplier = _INSTRUMENTS[order['name']]
     fields = order['fields']
     marketable = fields['ask'] if order['action'] == 'BUY' else fields['bid']

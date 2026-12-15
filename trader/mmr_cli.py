@@ -3768,6 +3768,12 @@ def _print_trade_result(result, action: str, symbol: str):
             if outcome is not None:
                 data['reduction_order_ids'] = reduction_ids
                 data['replaced'] = replaced
+                # The reduction half WAS placed: what the reply notes about
+                # it (which reading a request that contradicts itself got -
+                # the owner's decision 6 of 2026-12-13) is said for a PARTIAL
+                # reply as for a success.
+                if notes:
+                    data['notes'] = notes
                 with_cut(data)
         print(_json_dumps(data))
         return
@@ -3801,6 +3807,8 @@ def _print_trade_result(result, action: str, symbol: str):
                 _print_words(f'  replaced: {line}', 'yellow')
             for line in cut_lines:
                 _print_words(f'  cut: {line}', 'yellow')
+            for line in notes:
+                _print_words(f'  note: {line}', 'yellow')
 
 
 def _print_to_market_result(order_id: int, result) -> None:
