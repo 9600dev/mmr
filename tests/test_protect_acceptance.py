@@ -334,7 +334,28 @@ class TestAccountForDisplaced:
         text = await runtime._account_for_displaced(self._displaced(41) + self._displaced(42), 'X', restore=True)
         assert len(calls) == 1 and len(calls[0]) == 2
         assert 're-placed as [99]' in text and '[42] WAS CANCELLED AND COULD NOT BE RESTORED' in text
+        # No order book to read here: nothing withdraws the alarm.
         assert 'X IS UNPROTECTED' in text
+
+    @pytest.mark.asyncio
+    async def test_a_stop_that_came_back_is_named_as_working_not_as_unprotected(self):
+        """Revised with fix unit C29 (BUG-220): the same put-back - 99 came
+        back, 42 did not - on a runtime whose order book shows 99 working as
+        a stop (a filled bracket whose take-profit could not go back beside
+        its stop). The sentence used to end "X IS UNPROTECTED" whatever was
+        working; it names the stop."""
+        from types import SimpleNamespace
+        runtime, calls = self._runtime(restored=[99], lost=[42])
+        came_back = SimpleNamespace(
+            contract=_stock(), orderStatus=SimpleNamespace(status='Submitted'),
+            order=SimpleNamespace(orderId=99, action='SELL', orderType='STP', totalQuantity=100.0,
+                                  auxPrice=8.0, lmtPrice=None))
+        runtime.every_working_order = lambda contract: [came_back]
+        record = [(_stock(), SimpleNamespace(orderId=order_id, action='SELL'), 100.0) for order_id in (41, 42)]
+        text = await runtime._account_for_displaced(record, 'X', restore=True)
+        assert len(calls) == 1
+        assert text == (' Previous protective order(s) re-placed as [99]. PREVIOUS PROTECTION [42] WAS CANCELLED '
+                        'AND COULD NOT BE RESTORED. Working for X now: order 99 (STP SELL 100 AUDIT stop 8).')
 
 
 # --------------------------------------------------------------------------

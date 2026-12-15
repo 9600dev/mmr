@@ -61,7 +61,15 @@ SELF_CHECKS = {
                                     'closed_against_lot', 'merged_exit', 'summed_pnl', '_paired'),
     'trader/data/proposal_expiry.py': ('proposal_ttl', 'is_expired'),
     'trader/data/server_order_journal.py': ('_reservation_metadata',),
-    'trader/strategy/auto_executor.py': ('kept_close_by_time',),
+    # position_read_gap - integration, batch 19 (D68; owner decision 59, the U24 rider): why an ENTRY
+    # may not be judged on a position read. deal.safe and one postcondition on a total function of a
+    # dict of sizes and a flag: a reason exactly when the read says it is incomplete or a row's size
+    # is not a finite number. Asked in one place, AutoExecutor._execute_open, before anything of the
+    # entry is resolved, recorded or proposed: a failure of the contract is raised there and the
+    # entry is not sent. NOT on the path of an exit - no close, stop or emergency close reads it
+    # (the unit's AST walk, tests/test_executor_position_read_gap.py::
+    # test_only_the_entry_reads_what_the_position_read_said, holds that).
+    'trader/strategy/auto_executor.py': ('position_read_gap', 'kept_close_by_time'),
     # next_status (D15, decision 64): three postconditions on a total function of two
     # strings - the result is one of its arguments, a finished status stays finished,
     # nothing asked keeps what is stored. Met in every status write of the executor's
@@ -69,7 +77,46 @@ SELF_CHECKS = {
     'trader/strategy/execution_intents.py': ('next_status',),
     'trader/trading/base_amount.py': ('local_amount', 'shares_for_base_amount'),
     'trader/trading/config_findings.py': ('usable_threshold', 'config_findings', 'held_findings', 'refusal_text'),
+    # contradictions, refusal_text, reading_notes - integration, batch 24 (D79; owner decision 6,
+    # BUG-01, BUG-02, BUG-77): which contradictions a direct order carries (it says market and states
+    # a limit price; it states a quantity of 0 and an amount), the words its OPENING part is not sent
+    # with, and the notes of a part that is placed. deal.safe on all three. contradictions: no
+    # precondition, three postconditions (each name exactly when the order builder's own test of it
+    # holds; only the two names, each once, in order). refusal_text and reading_notes: one
+    # precondition (`found` is an answer of contradictions) and postconditions about the text alone
+    # (words exactly for a contradiction, one sentence or note for each, no word a reply is filed by).
+    # ON THE PATH OF EVERY DIRECT ORDER, AN EXIT INCLUDED, and able to refuse none: asked in one
+    # place, Trader._place_order_simple, after the split against the position and before anything is
+    # built, inside one try of its own - a contract that fails (as anything else that raises there)
+    # is caught, said at ERROR ('could not judge whether ... contradicts itself ... it goes on as it
+    # did before that rule: an exit is unaffected') and the order goes on: with contradictions or
+    # refusal_text failing nothing is judged and the whole order is placed as before the unit; with
+    # reading_notes failing the notes are missing from the reply and the opening part keeps the
+    # decision already made. Because it is caught there it does NOT reach
+    # Trader._note_failed_self_check (no SELF-CHECK FAILED line, no pulse count): the ERROR above is
+    # its only report. Held by the unit's own test with each of the three made to raise
+    # (tests/test_direct_order_contradictions.py::test_a_judgement_that_fails_never_costs_an_exit:
+    # a close of the whole holding and the reduction of an order through zero still go out, whole).
+    'trader/trading/direct_order_request.py': ('contradictions', 'refusal_text', 'reading_notes'),
     'trader/trading/emergency_quantity.py': ('emergency_inventory', 'emergency_reduction_quantity'),
+    # Integration, batch 18 (D24; owner decision 2, BUG-63): whose the executor's holdings are - the
+    # account its two stores were written under against the one the trader states. Pure functions of
+    # markers, flags and sets of account ids (deal.safe; one precondition: the three tuples are one
+    # length, and the executor always hands over two stores). ON THE PATH OF AN EXIT: the executor
+    # asks them inside AutoExecutor._snapshot_read, the one place the trader's execution snapshot is
+    # read - readable_account at every read; account_verdict (which asks journal_record and
+    # store_verdict), journal_record and store_account until a verdict stands for the stated account
+    # and at each re-read while the executor is frozen; names_one_other only in account_verdict's
+    # postconditions. A failure is raised out of that read like a snapshot that could not be read: at
+    # the head of a pass (AutoExecutor._account_refusal) it is caught and reads "the trader cannot be
+    # asked", which refuses nothing; at a later read of the same pass it reaches the reader, and a
+    # close, a stop placement or repair, or the emergency retry that needs the snapshot waits for the
+    # next pass - an exit included (seen by the unit's own engineer with the body made to disagree
+    # with its contract: "protection repair deferred" / "reconciliation pending"). No verdict is kept
+    # from a failed call, so the next read asks again. Held by the unit's table of every cell
+    # (tests/test_executor_account_verdict.py) and six CrossHair targets.
+    'trader/trading/executor_account.py': ('readable_account', 'store_account', 'journal_record',
+                                           'names_one_other', 'store_verdict', 'account_verdict'),
     'trader/trading/exit_class.py': ('reduces_exposure',),
     'trader/trading/gate_decision.py': ('coerce_limit', 'open_orders_check', 'daily_loss_check',
                                         'concentration_check', 'order_rate_check', 'account_order_rate_check',
@@ -94,8 +141,20 @@ SELF_CHECKS = {
     # exits_exceeding_position: integration, batch 12 (D47, decision 20). Report only - asked
     # by the pulse and by reconcile (Trader._exits_over_position, which never raises), by no
     # placement.
+    # restorable_quantity: integration, batch 21 (D36; owner decision 4, BUG-05, BUG-30). The size a
+    # cancelled exit is put back for: deal.safe, two preconditions (what was left of the order is a
+    # quantity above zero; its side is BUY or SELL) and five postconditions on a total function of
+    # three numbers and a string - None exactly for a position that cannot be read, never more than
+    # is held, never more than was left, something exactly when the order still reduces the
+    # position, and always what was left, the position, or nothing. ON the path of an exit's
+    # PUT-BACK and of nothing else: asked in one place,
+    # Trader._restore_displaced, once per cancelled exit, after the broker rejected the replacement
+    # those exits were cancelled for (`protect`, the operator's approve). It is asked inside that
+    # loop's own try: a contract that fails is caught there, said at ERROR ('could not restore
+    # displaced protective order N') and that ONE exit is reported as not restored - the other
+    # exits of the loop are still put back, and no new placement, close or stop meets it.
     'trader/trading/reduction_capacity.py': ('is_blocking', 'working_quantity', 'reserved_capacity',
-                                             'exits_exceeding_position'),
+                                             'exits_exceeding_position', 'restorable_quantity'),
     'trader/trading/reservation_release.py': ('operator_settlement_refusal',),
     'trader/trading/resize_plan.py': ('resize_plan',),
     # is_finite_number, first_non_finite: integration, batch 13 (C43; BUG-319, BUG-321, BUG-322). On

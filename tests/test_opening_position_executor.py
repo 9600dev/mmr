@@ -230,8 +230,22 @@ def test_an_entry_beside_a_size_less_row_is_refused_and_the_next_signal_opens_on
     _passes(ctx, 2)
 
     assert wire == []
-    assert _intents(ctx) == [['OPEN', 'REJECTED', 1, None]]
-    assert _decided(ctx) == [('BUY', 'open_failed', UNEVALUABLE)]
+    if the_executor_is_told == 'no size either':
+        # Integration (batch 19), for fix unit D68 (owner decision 59, the U24
+        # rider: "the executor sends no entry on a position read that ... lists
+        # a row with no finite size ... Nothing proposed, no intent, one
+        # `refused` bar-log row per bar"). The executor's OWN read lists the
+        # size-less row here, so the entry is refused by the executor before
+        # the server is asked: it was filed [['OPEN', 'REJECTED', 1, None]]
+        # and decided ('BUY', 'open_failed', UNEVALUABLE) - the server's
+        # refusal - and is the executor's now. Nothing is sent either way, and
+        # the next signal opens once the size is stated, as asserted below.
+        assert _intents(ctx) == []
+        assert _decided(ctx) == [('BUY', 'refused', 'a position row has no size that can be read: an automated '
+                                                    'entry is not sent on it')]
+    else:
+        assert _intents(ctx) == [['OPEN', 'REJECTED', 1, None]]
+        assert _decided(ctx) == [('BUY', 'open_failed', UNEVALUABLE)]
 
     ctx.server.get_positions = real
     ctx.manager._process_signal(ctx.work(quantity=40, bar_ts=TS + pd.Timedelta(minutes=1)))

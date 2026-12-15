@@ -62,6 +62,24 @@ def covered_by(broker, strategy=OWNER, conid=ALPHA.conid):
     return sum(broker.remainder(stop) for stop in broker.working_stops(strategy, conid))
 
 
+def the_position_read_turns_incomplete_behind_the_entry(broker):
+    """Integration (batch 19), for fix unit D68 (owner decision 59, the U24 rider: "the
+    executor sends no entry on a position read that says it is incomplete"). A holding can
+    no longer be BOUGHT, or added to, while the read is incomplete - which is how the cells
+    below were built (``snapshot_fault`` set before the buy). The read turns incomplete where
+    the next entry's proposal is made instead: after that entry's own position read, before
+    its fill and before anything is read for the holding's stop. That is every read the
+    earlier staging made incomplete but the entry's own; what is asserted is unchanged."""
+    propose = broker.propose
+
+    def proposing(**kwargs):
+        broker.propose = propose
+        broker.snapshot_fault = 'positions_incomplete'
+        return propose(**kwargs)
+
+    broker.propose = proposing
+
+
 def stack_with_a_stop_for_its_first_lot(harness, *, strategy=OWNER, instrument=ALPHA, first=140, add=140):
     """A stop placed for the first lot while it could be priced (8%); the service then runs
     under 100% and a pyramid add fills: the stop covers ``first`` of ``first + add``."""
@@ -95,6 +113,8 @@ def bring_about(harness, covered, why):
     def the_reason_sets_in(first_fill=False):
         if why == PRICE:
             os.environ[PCT] = '100'                         # restored by the harness
+        elif why == INCOMPLETE and covered in (NOTHING, PART):
+            the_position_read_turns_incomplete_behind_the_entry(broker)     # an entry follows (D68)
         elif why == INCOMPLETE:
             broker.snapshot_fault = 'positions_incomplete'
         elif why == NOT_LISTED and first_fill:
@@ -223,7 +243,7 @@ def test_a_position_the_broker_cannot_show_does_not_silence_a_price_that_is_reas
         assert said(heard) == [(logging.ERROR, coverage_line(OWNER, ALPHA.conid, 140.0, 280.0, 100.0, '100',
                                                              stop['orderId']))] * 2
     with executor_under('100') as (harness, heard):
-        harness.broker.snapshot_fault = 'positions_incomplete'
+        the_position_read_turns_incomplete_behind_the_entry(harness.broker)     # was set before the buy (D68)
         open_holding(harness)
         harness.manage()
         assert said(heard) == [(logging.WARNING, report_line(OWNER, ALPHA.conid, 100.0, '100'))]

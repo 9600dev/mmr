@@ -1,4 +1,4 @@
-"""A conId in strategy_runtime.yaml that is not an integer (BUG-22): the defect, pinned.
+"""A conId in strategy_runtime.yaml that is not an integer (BUG-22): the defect, pinned, and the part of it that is closed.
 
 ``strategy_runtime.yaml`` reaches the loader untyped, and the resolver decides
 what a value means by its TYPE: an ``int`` is a conId, a ``str`` is a TICKER.
@@ -15,20 +15,29 @@ Tokyo listing whose ticker is '4391':
 and, separately, the first row of a resolver's answer is subscribed - and its
 history backfilled - without comparing its conId with the one that was asked.
 
-NOT FIXED: the owner's decision. Three shapes of a repair were built in the
-2026-12 remediation (unit U11) and each was taken out again, because the wrong
-subscription is also what asks for a feed, and backfills a history, that time
-exits depend on today - tests/test_runtime_conid_exits.py states those exits,
-second by second. What is pinned here, as ``xfail(strict)`` reasoned 'decision
-needed', is the defect itself:
+THE HARM IS CLOSED (owner decision 58, unit D75, the part of it that could be
+built): the reconcile pass and the service's start subscribe a strategy only to
+the row whose conId is the one it declared, so no bar of the listing that
+answers a quoted number reaches its code, and nothing is bought. The rest is
+NOT FIXED and still pinned ``xfail(strict)``: the loader loads such an entry,
+the resolver is asked the value as it was written, and the history backfill
+fetches the history of whatever answers. Decision 58 is "decouple exits, THEN
+strict", and one half of the decoupling - a holding's own history backfill -
+was handed back by D74: the bars that formed while the service was down reach
+a holding only through the fetch its loaded strategy makes, so refusing the
+entry, or comparing the row in the backfill, sends a ``max_hold_bars`` exit
+later after a restart (tests/test_runtime_conid_exits.py, part 2, states those
+seconds). Three shapes of a repair had been built in the 2026-12 remediation
+(unit U11) and each was taken out again for exits of that kind.
 
-* THE HARM, end to end with a real executor: a BUY the strategy's code answers
-  for a bar of the listing whose ticker the quoted number is opens a position
-  on an instrument nobody declared;
-* the history backfill fetches that listing's history. (The other two places
-  that take the first row of an answer are pinned where they were found: the
-  reconcile pass in tests/invariants/test_tick_routing.py, the service's
-  startup in tests/test_runtime_executor_composition.py.)
+* THE HARM, end to end with a real executor - closed, and these three pass: a
+  BUY the strategy's code answers for a bar of the listing whose ticker the
+  quoted number is opened a position on an instrument nobody declared;
+* the history backfill fetches that listing's history - still pinned. (The
+  other two places that took the first row of an answer were pinned where
+  they were found, and both pins hold now: the reconcile pass in
+  tests/invariants/test_tick_routing.py, the service's startup in
+  tests/test_runtime_executor_composition.py.)
 * the loader accepts an entry whose conids are not all integers, the resolver
   is asked the value as it was written, and nothing is said about it.
 
@@ -262,9 +271,6 @@ def _its_code_answers(stack, trader, conid, action, bars=2):
 
 
 class TestAQuotedConIdOpensAPositionOnTheListingWhoseTickerItIs:
-    @pytest.mark.xfail(strict=True, reason=_DECISION + (
-        'The strategy is subscribed to the listing whose TICKER the quoted number is: its code is handed that '
-        "listing's bars, and a BUY it answers opens a position on an instrument nobody declared"))
     @pytest.mark.parametrize('sequence', sorted(SEQUENCES))
     def test_no_bar_of_that_listing_reaches_the_strategys_code_and_nothing_is_bought(self, running, sequence):
         stack, trader = running(numeric_ticker=True)

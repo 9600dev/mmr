@@ -27,12 +27,20 @@ two ends - the process boundary between helper and CLI, and the RPC client
 (contract resolution answers with the instrument it was asked for).
 
 BUG-77: the contradictory request - ``market=True`` together with a limit price -
-is sent, with both flags, and the server builds a market order from it. That
-property is xfail(strict) until a layer refuses the pair (owner decision 22 is
-which one).
-The option helpers send the same pair the same way; BUG-77 is registered for
-``buy`` / ``sell``, so for them the property is xfail(strict) under a marker of
-its own.
+is sent, with both flags, and the server built a market order from it. Until fix
+unit D79 this file demanded that such a request sends NOTHING, as a strict
+expected failure waiting for the owner to say which layer refuses the pair.
+
+DECIDED 2026-12-13 (decision 6, question 22c): "Refuse openings only: refused at
+every layer when the order would open exposure; an order that only reduces keeps
+today's reading and the reply says which". A helper cannot know whether the order
+it is handed opens or reduces - only the server reads the position - so a helper
+that sent nothing would refuse a close. The property is restated: a request that
+names both price types reaches the trader as ONE request carrying both statements,
+unchanged, and the SERVER refuses it where it opens
+(tests/test_direct_order_contradictions.py; what it does to an exit:
+tests/test_direct_order_contradiction_exit_differential.py). The option helpers
+send the same pair the same way, and are held to the same statement.
 """
 from __future__ import annotations
 
@@ -50,11 +58,6 @@ from agent_surface_harness import nothing_leaves_the_process  # noqa: F401 (fixt
 from trader.common.reactivex import SuccessFail
 
 _SETTINGS = settings(max_examples=120, deadline=None)
-
-BUG_77 = pytest.mark.xfail(strict=True, reason=(
-    'BUG-77: buy / sell with market=True and a limit price sends both flags; nothing refuses the pair and '
-    'the order path builds a market order with no limit'))
-
 
 class _OrderEntry:
     """One agent session: the helper module, and what it made trader_service see."""
@@ -148,23 +151,30 @@ class TestTheOrderNamedIsTheOrderSent:
         price = data.draw(st.just({}) if size else st.one_of(st.just({}), _price))
         assert _OrderEntry().ask(side, symbol, **size, **price, **hints) == []
 
-    @BUG_77
     @_SETTINGS
     @given(side=_sides, symbol=_tickers, size=_size, limit_price=_prices, hints=_hints)
-    def test_a_request_that_names_both_price_types_sends_nothing(self, side, symbol, size, limit_price, hints):
+    def test_a_request_that_names_both_price_types_reaches_the_trader_as_one_request_carrying_both(
+            self, side, symbol, size, limit_price, hints):
         """market=True AND a limit price contradict each other. Whichever the caller
-        meant, sending either is a guess: the limit is the price the caller was
-        prepared to pay, and a market order does not honour it."""
-        assert _OrderEntry().ask(side, symbol, market=True, limit_price=limit_price, **size, **hints) == []
+        meant, a helper that picks one is guessing, and one that sends nothing
+        refuses a close it cannot tell from an opening: the request goes to the
+        trader ONCE, saying both, with its size and its instrument as named - and
+        the trader, which reads the position, refuses it where it opens."""
+        orders = _OrderEntry().ask(side, symbol, market=True, limit_price=limit_price, **size, **hints)
+        assert len(orders) == 1, f'{len(orders)} orders for one request'
+        assert _is_the_order_named(orders[0], side, symbol, market=True, limit_price=float(limit_price),
+                                   **{unit: float(value) for unit, value in size.items()}, **hints)
 
 
 class TestPinnedRegressions:
-    @BUG_77
     @pytest.mark.parametrize('side', ['buy', 'sell'])
     def test_market_true_with_a_limit_of_90_on_ten_shares(self, side):
         """The reproduction of BUG-77: MMRHelpers.buy('AMD', market=True, limit_price=90,
-        quantity=10) reached the order entry as market_order=True beside limit_price=90."""
-        assert _OrderEntry().ask(side, 'AMD', market=True, limit_price=90, quantity=10) == []
+        quantity=10) reaches the order entry as market_order=True beside limit_price=90 -
+        one request, both statements on it, neither dropped (decision 6: the trader
+        refuses it where it opens and places it at the market where it only reduces)."""
+        (order,) = _OrderEntry().ask(side, 'AMD', market=True, limit_price=90, quantity=10)
+        assert _is_the_order_named(order, side, 'AMD', quantity=10.0, market=True, limit_price=90.0)
 
     @pytest.mark.parametrize('side', ['buy', 'sell'])
     def test_the_two_requests_the_pair_is_made_of_are_each_sent_as_named(self, side):
@@ -177,11 +187,6 @@ class TestPinnedRegressions:
 
 
 # --------------------------------------------------------------------------- the option helpers
-
-BUG_77_OPTIONS = pytest.mark.xfail(strict=True, reason=(
-    'BUG-77, through the option helpers (WP-29 finding): buy_option / sell_option with market=True and a limit '
-    'price send both flags exactly as buy / sell do; nothing refuses the pair and a market order is built'))
-
 
 class _OptionEntry:
     """One agent session placing option orders, and what it made trader_service see."""
@@ -258,16 +263,19 @@ class TestTheOptionOrderNamedIsTheOptionOrderSent:
         """Half an order is no order: neither market nor limit."""
         assert _OptionEntry().ask(helper, underlying, expiration, strike, right, quantity) == []
 
-    @BUG_77_OPTIONS
     @_SETTINGS
     @given(helper=_option_helpers, underlying=_underlyings, expiration=_expiries, strike=_strikes, right=_rights,
            quantity=_contracts, limit_price=_prices)
-    def test_a_request_that_names_both_price_types_sends_nothing(self, helper, underlying, expiration, strike,
-                                                                 right, quantity, limit_price):
-        """market=True AND a limit price, for an option as for a share: whichever the
-        caller meant, sending either is a guess."""
-        assert _OptionEntry().ask(helper, underlying, expiration, strike, right, quantity, market=True,
-                                  limit_price=limit_price) == []
+    def test_a_request_that_names_both_price_types_reaches_the_trader_as_one_request_carrying_both(
+            self, helper, underlying, expiration, strike, right, quantity, limit_price):
+        """market=True AND a limit price, for an option as for a share: the helper
+        neither picks one nor sends nothing - one request, both statements, for the
+        option that was named; the trader refuses it where it opens."""
+        orders = _OptionEntry().ask(helper, underlying, expiration, strike, right, quantity, market=True,
+                                    limit_price=limit_price)
+        assert len(orders) == 1, f'{len(orders)} orders for one request'
+        assert _is_the_option_order_named(orders[0], helper, underlying, expiration, strike, right, quantity,
+                                          market=True, limit_price=float(limit_price))
 
 
 class TestPinnedOptionRegressions:
@@ -284,10 +292,11 @@ class TestPinnedOptionRegressions:
         assert _is_the_option_order_named(market, helper, 'AAPL', '2027-01-15', 245.0, right, 5, market=True)
         assert _is_the_option_order_named(limit, helper, 'AAPL', '2027-01-15', 245.0, right, 5, limit_price=2.85)
 
-    @BUG_77_OPTIONS
     @pytest.mark.parametrize('helper', ['buy_option', 'sell_option'])
     def test_market_true_with_a_limit_of_2_85_on_five_contracts(self, helper):
         """BUG-77's pair through the option helpers: MMRHelpers.buy_option('AAPL',
         '2027-01-15', 245.0, 'P', 5, market=True, limit_price=2.85) reaches the order
-        entry as market_order=True beside limit_price=2.85."""
-        assert _OptionEntry().ask(helper, 'AAPL', '2027-01-15', 245.0, 'P', 5, market=True, limit_price=2.85) == []
+        entry as market_order=True beside limit_price=2.85 - one request, both on it."""
+        (order,) = _OptionEntry().ask(helper, 'AAPL', '2027-01-15', 245.0, 'P', 5, market=True, limit_price=2.85)
+        assert _is_the_option_order_named(order, helper, 'AAPL', '2027-01-15', 245.0, 'P', 5,
+                                          market=True, limit_price=2.85)

@@ -175,7 +175,14 @@ async def test_the_reply_is_the_one_the_placement_gave_before_the_report_existed
         reply = await _exit(stack, path)
         error = reply.error
         if path == 'standalone' and broken == 'structure':
-            assert error is None and isinstance(reply.exception, deal.PostContractError)
+            # Integration, batch 24 (fix unit C29, BUG-223: "the handler at the end ... always
+            # words the failure as `<error type>: <text>`"; "the exception stays in its field
+            # where it was"). Measured before C29 this reply had NO words - `error is None`,
+            # which `protect` printed as "Failed to place protective order: None"; since C29
+            # they are the exception's own type and text. Everything else is as measured: the
+            # exception is in its field, and (the test above) nothing was sent.
+            assert isinstance(reply.exception, deal.PostContractError)
+            assert error == f'PostContractError: {reply.exception}' and rule in error
         elif broken == 'capacity' and path != 'direct':
             assert error.startswith('place_order()\n') and "<class 'deal.PostContractError'>: " in error
         elif broken == 'capacity':

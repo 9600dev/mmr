@@ -149,6 +149,8 @@ class Floor:
         self._script = None                             # None: no command is waiting on a cancel
         self.unreadable = False
         self.positions_unreadable = False               # True: the service does not answer the positions read
+        # '' while the instrument's quote is one an opening may be valued on; else the server's reason.
+        self.quote_unusable = ''
         self.mmr, self.rpc = sdk_over(self)
 
     # -- the broker ------------------------------------------------------------
@@ -221,6 +223,14 @@ class Floor:
         if self.positions_unreadable:
             raise TimeoutError('get_positions timed out')
         return self.api.get_positions()
+
+    def get_opening_quote(self, contract):
+        """The server's word on the instrument's quote (owner decision 7): the SDK asks it
+        before it cancels an order whose market replacement would open."""
+        prices = {'last': 100.0, 'bid': 99.9, 'ask': 100.1, 'close': 99.5}
+        if self.quote_unusable:
+            return {'usable': False, 'reason': self.quote_unusable, 'age_s': 3725.0, **prices}
+        return {'usable': True, 'reason': '', 'age_s': 0.4, **prices}
 
     def get_trades(self):
         if self._script is not None:                    # a read made while waiting on the cancel
@@ -372,7 +382,13 @@ class ToMarketMachine(RuleBasedStateMachine):
         held = floor.positions.get(order.contract.conId, 0)
         # What the SDK can know: a position it cannot read is not one the order reduces.
         reduces = (held > 0 if order.side == 'SELL' else held < 0) and not floor.positions_unreadable
-        refused_up_front = order.order_type == 'MKT' or (floor.approval_required and not reduces)
+        # A replacement that would OPEN is valued on the instrument's quote, and the server is
+        # asked about that quote before anything is cancelled (owner decision 7). Asked only
+        # when the position is known and the order does not reduce it: an order whose position
+        # cannot be read may be an exit, and is converted as it always was.
+        no_quote_to_open_on = bool(floor.quote_unusable) and not reduces and not floor.positions_unreadable
+        refused_up_front = (order.order_type == 'MKT' or (floor.approval_required and not reduces)
+                            or no_quote_to_open_on)
         cancels_before, placed_before = len(floor.cancel_requests), len(floor.replacements)
 
         result = floor.to_market(order, before_cancel=before_cancel, script=script)
@@ -397,6 +413,9 @@ class ToMarketMachine(RuleBasedStateMachine):
             # Nothing is cancelled for a replacement that could not be placed.
             assert not result.is_success() and new_cancels == [] and placed == []
             assert order.status == was_status
+            if no_quote_to_open_on and order.order_type != 'MKT' and not floor.approval_required:
+                assert result.not_submitted and 'was NOT cancelled' in result.error
+                assert floor.quote_unusable in result.error
             return
         # A replacement is placed exactly when the broker confirmed that the
         # original ended with shares unfilled, and every read of that succeeded.
@@ -469,6 +488,17 @@ class ToMarketOfAnyOrderMachine(ToMarketMachine):
     @rule(answers=st.booleans())
     def the_positions_read_answers_or_does_not(self, answers):
         self.floor.positions_unreadable = not answers
+
+    # The quote is one an opening may be valued on three times in four: the conversions that
+    # PLACE a replacement are where the arithmetic is (see the first machine's note on the
+    # approval policy). When it is not, a conversion that would open cancels nothing - the
+    # server is asked about the quote before the cancel (owner decision 7, 2026-12-13). The
+    # counts in the docstring above were measured before this rule existed.
+    @precondition(lambda self: self.floor is not None)
+    @rule(usable=st.sampled_from([True, True, True, False]))
+    def the_quote_is_one_an_opening_may_use_or_is_not(self, usable):
+        self.floor.quote_unusable = ('' if usable else
+                                     'the last tick arrived 3725s ago; an opening needs one within 60s')
 
 
 ToMarketOfAnyOrderMachine.TestCase.settings = settings(

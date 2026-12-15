@@ -147,13 +147,20 @@ CHOKEPOINT_CALLERS = {
     ('trader/trading/executioner.py', 'TradeExecutioner.place_order'):
         (READS, 'in Trader.place_order_simple, after the placement returns and before the order lock is '
                 'released; TraderServiceApi.place_order_simple reads it only for a trader that handed '
-                'nothing over (one without a durable journal), and then only reports'),
+                'nothing over (one without a durable journal), and then only reports. One case reads it '
+                'earlier, in Trader._rejected_after_displacing, inside the intent: a direct order that '
+                'cancelled one of the caller\'s exits waits for the broker\'s verdict, and one the broker '
+                'REJECTED puts those exits back there, no larger than the position (owner decision 4, '
+                'and the answer of 2026-12-15 about `mmr close` / `mmr sell`; fix unit D57)'),
     ('trader/trading/trading_runtime.py', 'Trader._place_standalone_order'):
         (READS, 'in the same function, on every outcome'),
     ('trader/trading/trading_runtime.py', 'Trader._place_expressive_order._place_and_wait'):
         (READS, 'in Trader._report_displaced, which the outermost Trader.place_expressive_order calls before '
                 'it releases the order lock (the halves of a flip leave the record to that call): approve, '
-                'the executor and the emergency close name what they cancelled; they put nothing back (N1)'),
+                'the executor and the emergency close name what they cancelled. One case reads it earlier, '
+                'in Trader._place_expressive_order itself: the closing entry of an OPERATOR command that the '
+                'broker rejected puts its exits back there, no larger than the position (owner decision 4 '
+                'of 2026-12-13, the former N1); the executor and the emergency close put nothing back'),
     ('trader/trading/trading_runtime.py', 'Trader._resize_position'):
         (READS, 'in the same function, after the placement returns and on either outcome, under the hold of '
                 'the order lock that produced the record: a trim that went out names what it cancelled in '
@@ -167,9 +174,15 @@ CHOKEPOINT_CALLERS = {
 RECORD_READERS = {
     ('trader/trading/trading_runtime.py', 'Trader._place_standalone_order'): 2,     # normal path and except branch
     ('trader/trading/trading_runtime.py', 'Trader.place_order_simple'): 1,          # the direct path, under its lock
+    # ... and where the broker's rejection of a direct order that cancelled the caller's exits is
+    # seen: they are put back there, inside its intent (fix unit D57, owner decision 4)
+    ('trader/trading/trading_runtime.py', 'Trader._rejected_after_displacing'): 1,
     # its fallback (above): in the placement the handler runs as a task and answers for at its deadline (D42)
     ('trader/messaging/trader_service_api.py', 'TraderServiceApi.place_order_simple.placed'): 1,
     ('trader/trading/trading_runtime.py', 'Trader._report_displaced'): 1,           # the expressive path
+    # ... and where the broker's rejection of an operator's closing entry is seen: the exits it
+    # cancelled are put back there, inside its intent (fix unit D36, owner decision 4)
+    ('trader/trading/trading_runtime.py', 'Trader._place_expressive_order'): 1,
     ('trader/trading/trading_runtime.py', 'Trader._resize_position'): 1,            # the trim, on either outcome
     ('trader/trading/trading_runtime.py', 'Trader._restore_displaced'): 1,          # what the restore itself cancelled
     # Nobody's reader: at the start of every outermost hold of the order lock, a record the

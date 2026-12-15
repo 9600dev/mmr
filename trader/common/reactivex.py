@@ -61,6 +61,15 @@ class PrintObserver(AnonymousObserver):
         )
 
 
+# The class of a refusal (``SuccessFail.refusal_class``, or the attribute of
+# that name on a raised refusal): what kind of "no" it is, said by the code
+# that words it and not read back out of its words.
+REFUSAL_PLAIN = 'PLAIN'                 # final for its request id
+REFUSAL_DEFERRED = 'DEFERRED'           # other orders hold the shares right now
+REFUSAL_UNEVALUABLE = 'UNEVALUABLE'     # an input could not be read
+REFUSAL_CLASSES = (REFUSAL_PLAIN, REFUSAL_DEFERRED, REFUSAL_UNEVALUABLE)
+
+
 class SuccessFail(Generic[TSource]):
     def __init__(self, success_fail: SuccessFailEnum, error=None, exception=None, obj: Optional[TSource] = None, disposable=None):
         self.success_fail = success_fail
@@ -76,6 +85,23 @@ class SuccessFail(Generic[TSource]):
         # order). Callers that must tell "refused" from "unknown" read this
         # instead of guessing from the wording of the error.
         self.not_submitted: bool = False
+        # What the trader FILED for the request this reply answers: the
+        # status it has just written to its order journal - 'SUBMITTED',
+        # 'PARTIAL' (the closing part of an order through zero placed, its
+        # opening part refused), 'UNKNOWN', 'RETRYABLE' (refused; the same
+        # request id may be asked again) or 'REJECTED'. None: the reply
+        # states none (a reply that never came from the intent journal - a
+        # lost reply, a timeout, a refusal made before a request id was
+        # claimed), and a reader falls back on what it did before the field
+        # existed. Readers take this before any word of ``error`` (BUG-180).
+        self.journal_status: Optional[str] = None
+        # The class of a refusal, stated by the code that WORDS it:
+        # REFUSAL_PLAIN, REFUSAL_DEFERRED or REFUSAL_UNEVALUABLE. None: not
+        # stated, and the trader reads the refusal's words as before. It is
+        # stated where a refusal's sentence holds text the caller supplied (a
+        # contract's symbol, an owner's name), which must never be read as
+        # the trader's own marker.
+        self.refusal_class: Optional[str] = None
 
     @staticmethod
     def never_sent(error=None, exception=None) -> 'SuccessFail':

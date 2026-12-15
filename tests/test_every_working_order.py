@@ -806,10 +806,17 @@ class TestWhatCoordinationReads:
     def test_the_new_reader_has_two_callers_the_concentration_check_and_reduction_coordination(self):
         """It is named in ``aggregate_position_value`` and - since owner
         decision 12 (D38) - in reduction coordination's two reads, and
-        nowhere else."""
+        nowhere else that decides anything. (Integration, batch 24: one
+        REPORT names it as well since fix unit C29, BUG-220 - see the row.)"""
         assert _scopes_that_name('every_working_order') == {
             (RUNTIME, 'Trader.aggregate_position_value'): 1,
             (EXECUTIONER, 'TradeExecutioner._coordinate_reduction'): 2,       # the first pass and the recount
+            # Integration, batch 24 (C29; BUG-220): the sentence that ends "COULD NOT BE RESTORED"
+            # names the stops that are working for the instrument at that moment instead of
+            # saying UNPROTECTED whatever is working. A report: the module-level function reads
+            # the book once, inside its own try, after the put-back has failed; it places,
+            # cancels and waits for nothing, and a read that fails ends the sentence as before.
+            (RUNTIME, '_after_a_failed_put_back'): 1,
         }
 
     def test_the_old_list_has_the_readers_it_had(self):

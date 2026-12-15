@@ -16,10 +16,12 @@ two ends for closes, which no test did:
 The clock is the executor module's own ``time`` with ``monotonic`` under the
 test's control: nothing here waits and nothing depends on how long a pass takes.
 
-BUG-42 (strict xfail below): a close whose ``propose`` RAISES is filed REJECTED
-by the exception path, which never arms the backoff. Reproduced by
-/tmp/mmr_verify/skeptic_S11/exp/exp_close_storm.py: six passes, six CLOSE
-intents, six cancels, six stop placements.
+BUG-42 (fixed; the owner's decision 47): a close whose ``propose`` RAISES was
+filed REJECTED by the exception path, which never armed the backoff - six
+passes, six CLOSE intents, six cancels, six stop placements, and no exit. It
+now counts as a failed close for the spacing, is retried once at once, and when
+that retry cannot create a proposal either the exit is handed to the emergency
+close (the last test below; tests/test_close_without_a_proposal.py has the rest).
 """
 import time as _time
 
@@ -285,28 +287,66 @@ def test_the_first_refusal_after_an_unknown_close_is_still_retried_at_once(tmp_p
     assert sdk.broker[CONID] == 140 and executor.state.open_position(OWNER, CONID)['quantity'] == 140
 
 
-@pytest.mark.xfail(strict=True, reason='BUG-42: a close whose propose raises is filed REJECTED without arming '
-                                       'the close backoff, so it is retried - stop cancelled and re-placed - '
-                                       'on every management pass')
-def test_a_close_whose_propose_raises_is_spaced_like_any_other_refusal(tmp_path, monkeypatch, clock):
+def _emergency_endpoint(sdk, calls):
+    """The trader's journal-independent reduce-only endpoint: the SELL is accepted and fills."""
+    def emergency_close_position(**kwargs):
+        calls.append(kwargs)
+        sdk.broker[CONID] -= kwargs['quantity']
+        sdk.accepted.append(dict(orderId=7700 + len(calls), orderRef=kwargs['strategy_name'], conId=CONID,
+                                 action='SELL', status='Filled', totalQuantity=kwargs['quantity'],
+                                 filled=kwargs['quantity'], avgFillPrice=sdk.avg_cost,
+                                 clientIntentId=kwargs['client_intent_id']))
+        return FakeResult(obj=[7700 + len(calls)])
+    return emergency_close_position
+
+
+def test_a_close_whose_proposal_cannot_be_created_is_retried_once_then_handed_to_the_emergency_close(
+        tmp_path, monkeypatch, clock):
+    """BUG-42, and the owner's decision 47: "Back off, then emergency close after
+    the first failed retry".
+
+    ``propose`` raises for every SELL (the proposal store is locked). Before the
+    fix the exception path filed the close REJECTED without arming the backoff:
+    six passes were six CLOSE intents, six cancels and six stop placements, and
+    the exit never went out. Now: two proposal attempts - the second at once,
+    the existing table's first step - then ONE emergency close, which needs no
+    proposal store, and no third proposal."""
     executor, sdk = _holding(tmp_path, monkeypatch)
     original = sdk.propose
+    attempts = []
 
     def propose(**kwargs):
         if kwargs['action'] == 'SELL':
+            attempts.append(kwargs)
             raise OSError('proposal store unavailable')
         return original(**kwargs)
 
     monkeypatch.setattr(sdk, 'propose', propose)
+    emergency = []
+    monkeypatch.setattr(sdk, 'emergency_close_position', _emergency_endpoint(sdk, emergency), raising=False)
+
     _signal(executor, monkeypatch, minutes=1, action=Action.SELL)
+    # Attempt 1: the stop is cancelled, propose raises, the close is filed REJECTED.
+    assert _counts(executor, sdk) == dict(closes=1, statuses=['REJECTED'], sells=0, cancels=1, stops=1)
+    assert len(attempts) == 1 and emergency == [], 'one failure is not handed over'
+    assert _armed(executor), 'it counts as a failed close for the retry spacing'
+    assert executor._retry_blocked('close', OWNER, CONID) is False, 'and its first retry is immediate'
+
     executor.manage_positions()          # the immediate retry, as for a refused result
-    closes = len(executor.intents.all(strategy=OWNER, kind='CLOSE'))
-    cancels, stops = len(sdk.cancel_calls), len(sdk.protective_calls)
-    assert (closes, cancels, stops) == (2, 1, 2)
+    # Attempt 2 fails the same way: the exit goes out through the emergency close.
+    assert len(attempts) == 2
+    assert [(call['con_id'], call['quantity'], call['strategy_name']) for call in emergency] == [(CONID, 140, OWNER)]
+    assert sdk.broker[CONID] == 0, 'the exit that never went out before is at the broker'
 
     for _ in range(6):
         executor.manage_positions()
 
-    assert len(executor.intents.all(strategy=OWNER, kind='CLOSE')) == closes, 'a new CLOSE intent on every pass'
-    assert len(sdk.cancel_calls) == cancels, 'the stop is cancelled on every pass'
-    assert len(sdk.protective_calls) == stops, 'and re-placed on every pass'
+    assert len(attempts) == 2, 'no third proposal'
+    assert len(emergency) == 1, 'exactly one emergency close'
+    # Two durable attempts, both REJECTED, and the emergency SELL restored as the close that FILLED.
+    closes = executor.intents.all(strategy=OWNER, kind='CLOSE')
+    assert sorted(close['status'] for close in closes) == ['FILLED', 'REJECTED', 'REJECTED']
+    assert [bool(close['payload'].get('emergency')) for close in closes if close['status'] == 'FILLED'] == [True]
+    # The stop was cancelled once (by the first attempt; the second found none) and never re-placed.
+    assert (len(sdk.cancel_calls), len(sdk.protective_calls), list(sdk.active_stops)) == (1, 1, [])
+    assert executor.state.open_position(OWNER, CONID) is None

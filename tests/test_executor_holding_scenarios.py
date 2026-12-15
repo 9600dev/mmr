@@ -60,10 +60,15 @@ operator resolves it), and an exit whose emergency request never reached the
 trader (left to the next signal; the instrument reserved until a restart).
 
 One defect is pinned as strict xfails (tests/invariants/README.md, policy 2):
-BUG-16 (an external retirement cancels only the tracked stop: three routes to an
-order left working with no holding behind it, and two consequences - the next
-entry adopts it, another strategy's entry is sold by it; one route and one
-consequence were found by the lifecycle machine). BUG-54 (a disaster stop that
+what is left of BUG-16 (an external retirement cancelled only the tracked stop:
+three routes to an order left working with no holding behind it, and two
+consequences - the next entry adopts it, another strategy's entry is sold by it;
+one route and one consequence were found by the lifecycle machine). Since owner
+decision 20 the executor cancels every STOP it owns for the instrument before it
+retires a holding as closed externally and waits for each cancel: routes (a) and
+(b) and the adoption are ordinary tests now. Route (c), the holding's resting
+CLOSE order, and its consequence are not covered by that answer and stay strict
+xfails ('decision needed: 20'). BUG-54 (a disaster stop that
 cannot be priced was silently absent) was pinned the same way until it was
 fixed; its tests are ordinary tests now. So was BUG-121, which the lifecycle
 machine found on unmodified code: an exit that was deferred while its own
@@ -415,9 +420,6 @@ def stop_whose_reply_was_lost(harness):
     return stop
 
 
-@pytest.mark.xfail(strict=True, raises=AssertionError,
-                   reason='BUG-16: an external retirement cancels only the tracked stop - a stop '
-                          'whose placement reply was lost stays working with no position behind it')
 def test_no_stop_outlives_an_external_retirement_when_its_placement_reply_was_lost(
         harness, stop_whose_reply_was_lost):
     assert _own_sells(harness) == [], (
@@ -446,9 +448,6 @@ def two_stops_for_one_holding(harness):
     return halves
 
 
-@pytest.mark.xfail(strict=True, raises=AssertionError,
-                   reason='BUG-16: an external retirement cancels only the tracked stop - the other '
-                          'half of a two-stop protection stays working')
 def test_no_stop_outlives_an_external_retirement_when_the_holding_had_two(harness, two_stops_for_one_holding):
     assert _own_sells(harness) == []
 
@@ -477,9 +476,7 @@ def close_order_resting_when_the_position_is_sold_elsewhere(harness):
 
 
 @pytest.mark.xfail(strict=True, raises=AssertionError,
-                   reason='BUG-16: an external retirement cancels only the tracked stop - the '
-                          'holding\'s own resting close order stays working and sells short when '
-                          'it executes')
+                   reason="decision needed: 20 (a retired holding's resting close order)")
 def test_no_close_order_outlives_an_external_retirement(
         harness, close_order_resting_when_the_position_is_sold_elsewhere):
     assert _own_sells(harness) == [], (
@@ -504,8 +501,7 @@ def another_strategy_enters_beside_an_orphan_close(
 
 
 @pytest.mark.xfail(strict=True, raises=AssertionError,
-                   reason="BUG-16: the retired holding's resting close order executes later and sells "
-                          "the shares ANOTHER strategy has bought since")
+                   reason="decision needed: 20 (a retired holding's resting close order)")
 def test_another_strategys_entry_is_never_sold_by_an_order_left_from_a_retired_holding(
         harness, another_strategy_enters_beside_an_orphan_close):
     broker = harness.broker
@@ -529,9 +525,6 @@ def reentry_beside_an_orphan_stop(harness, stop_whose_reply_was_lost):
     return held
 
 
-@pytest.mark.xfail(strict=True, raises=AssertionError,
-                   reason='BUG-16: the orphan stop of the earlier holding is adopted by the next '
-                          'entry by quantity alone - a stop ABOVE the new entry price')
 def test_a_new_entry_is_never_protected_by_a_stop_priced_off_an_earlier_holding(
         harness, reentry_beside_an_orphan_stop):
     cost = reentry_beside_an_orphan_stop['avg_cost']

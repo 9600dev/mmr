@@ -26,10 +26,17 @@ BUG-30 is repaired as far as it has one answer too: the direct path accounts
 for what it cancelled under its own hold of the order lock, its refusal carries
 the trader's statement that nothing was sent, and its sentence no longer calls
 the outcome of such an order unknown (tests/test_direct_close_accounting.py).
-Stated here as strict xfails is what is left: the cells
-that ask for cancelled exits to be PUT BACK on the doors where they are only
-named, which is the owner's decision N1. What the shape gets right was pinned
-for one path and one shape; the rest - the remaining
+Whether a cancelled exit is PUT BACK on the doors where it was only named was
+the owner's decision N1, answered 2026-12-13 (decision 4): after a broker
+rejection the operator's `approve` puts its exits back, as `protect` does,
+each no larger than the position held at that moment; the executor's close and
+the emergency close only name what they cancelled (the matrix below; the sizes
+are tests/test_exits_put_back_no_larger_than_the_position.py). The direct door
+(`mmr close`, `mmr sell`) answered at the receipt and saw no rejection; since
+the owner's answer of 2026-12-15 it waits for IB's verdict when it cancelled
+one of the caller's exits, and puts them back after a rejection as well (the
+'close' cells of the matrix; tests/test_direct_close_waits_for_the_verdict.py). What the shape
+gets right was pinned for one path and one shape; the rest - the remaining
 quantity of a part-filled stop, the warnings of a successful `protect`, the
 reset of the record, the exit claim under which a stop is restored - could be
 changed with the suite green (register gap G08; S01 mutants M10, M10b, M55,
@@ -60,18 +67,6 @@ from staged_broker import TERMINAL, audit, names_order, other, staged_stack
 
 OPERATOR = ''                 # `mmr protect` sends no owner name: the operator class
 STRATEGY = 'orb_audit'        # a strategy is its own owner class
-
-# BUG-05 and BUG-30 as far as they are NOT fixed. Every door now reads the record under its
-# own hold of the order lock and NAMES what it cancelled - on success in the warnings, on
-# failure in the error; the direct path's failure carries the trader's statement that
-# nothing was sent (not_submitted) and no longer calls a refused order's outcome unknown;
-# and the record no longer outlives the placement. What no door but `protect` does is put
-# a cancelled exit back.
-N1_PUT_BACK = ('decision needed: N1 (the part of BUG-05 / BUG-30 that is not fixed) - after a refusal that '
-               'provably sent nothing, or a broker rejection, this cell asks for the exits the close cancelled '
-               'to be WORKING again, as `protect` leaves them. On this door the failed reply now NAMES them '
-               'and nothing is put back: whether a cancelled exit is put back, on which doors and under which '
-               'checks, is the owner\'s decision, not an oversight')
 
 
 def _reducing(stack, contract=None):
@@ -695,22 +690,26 @@ async def test_a_record_that_was_reported_is_not_applied_again(tmp_path):
 
 _PATHS = ('protect', 'close', 'approve', 'emergency')
 _FAILURES = ('refused', 'lost', 'rejected')
+# The doors on which a broker rejection puts the cancelled exits back (owner decision 4 of
+# 2026-12-13: "after an IB rejection on an operator command the cancelled exits are put back
+# no larger than the live position ... executor and emergency closes only report").
+# The direct door (`mmr close`, `mmr sell`) is among them since the owner's answer of 2026-12-15
+# ("Wait for IB's verdict ... on a rejection the stop is back"): a direct order that cancelled
+# one of the caller's exits waits for IB's verdict on it, where it used to answer at the receipt.
+_PUT_BACK_AFTER_A_REJECTION = ('protect', 'close', 'approve')
 
 
 def _lost_silently_cells():
     for path in _PATHS:
         for failure in _FAILURES:
-            if path == 'close' and failure == 'rejected':
-                continue        # the direct path returns the receipt; it does not wait for a verdict
             for book in BOOKS:
-                marks = ()
-                if path != 'protect' and failure == 'rejected':
-                    # 'lost' asks only that what is gone is NAMED, and it is (BUG-05, fixed);
-                    # 'refused' holds on every door since nothing is cancelled before a refusal
-                    # that can be known in advance (owner decision 4, first sentence);
-                    # 'rejected' asks for it back, which only `protect` does
-                    marks = (pytest.mark.xfail(strict=True, reason=N1_PUT_BACK),)
-                yield pytest.param(path, failure, book, marks=marks, id=f'{path}-{failure}-{book}')
+                # 'lost' asks only that what is gone is NAMED, and it is (BUG-05, fixed);
+                # 'refused' holds on every door since nothing is cancelled before a refusal
+                # that can be known in advance (owner decision 4, first sentence);
+                # 'rejected' asks for it back on `protect`, the direct door and the operator's
+                # approve, and for every cancelled exit to be named, with nothing sent, on the
+                # emergency close
+                yield pytest.param(path, failure, book, id=f'{path}-{failure}-{book}')
 
 
 @pytest.mark.asyncio
@@ -724,6 +723,11 @@ async def test_a_failed_replacement_never_loses_protection_silently(tmp_path, pa
       lost      no receipt: outcome unknown -> nothing more is sent (an exit put back would
                                                cancel a replacement that IS working), and
                                                every exit that is gone is named in the reply
+
+    One door differs, by the owner's decision 4 of 2026-12-13 ("executor and emergency closes
+    only report"): the emergency close the broker REJECTED sends nothing after the rejection
+    and names every exit it cancelled, as a lost one does. (These two cells asked for the
+    exits back, as strict xfails, until that answer.)
 
     Stated as the OUTCOME, so that it holds for any way of getting there: whether an exit
     was cancelled and put back or never cancelled at all is not this test's business (how it
@@ -744,10 +748,16 @@ async def test_a_failed_replacement_never_loses_protection_silently(tmp_path, pa
         result = await _replace(stack, path)
 
         assert not result.is_success()
-        if failure == 'lost':
-            assert broker.sent[len(before):] == [], (
-                f'{path}: the outcome of the replacement is unknown and '
-                f'{[(s.order_type, s.quantity) for s in broker.sent[len(before):]]} was sent after it')
+        report_only = failure == 'rejected' and path not in _PUT_BACK_AFTER_A_REJECTION
+        if failure == 'lost' or report_only:
+            # nothing but the replacement itself, which reached the exchange only when it was
+            # rejected there
+            after = [(s.order_type, s.quantity) for s in broker.sent[len(before):]]
+            assert after == ([('MKT', 100.0)] if report_only else []), (
+                f'{path}: the replacement was {failure} and {after} was sent')
+            if report_only:
+                # the close did cancel them: what is named below is what is gone
+                assert all(broker.status(order_id) in TERMINAL for order_id in before) and _exits(stack) == []
             unaccounted = [terms for order_id, terms in before.items()
                            if broker.status(order_id) in TERMINAL and not names_order(result, order_id)]
             assert unaccounted == [], (

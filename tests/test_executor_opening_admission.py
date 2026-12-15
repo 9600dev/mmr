@@ -135,8 +135,6 @@ def _holding_then_sell(tmp_path, monkeypatch, state):
     return executor, sdk
 
 
-@pytest.mark.xfail(strict=True, reason='BUG-39: a strategy\'s own SELL for a held position is skipped when the '
-                                       'strategy is not RUNNING (or is paper_only on a live service)')
 @pytest.mark.parametrize('state', ['not-running', 'paper-only-on-live'])
 def test_a_strategys_own_sell_closes_its_holding_whatever_the_strategys_state(tmp_path, monkeypatch, state):
     executor, sdk = _holding_then_sell(tmp_path, monkeypatch, state)
@@ -148,8 +146,9 @@ def test_TODAY_the_same_sell_is_acted_on_while_the_entry_order_is_still_working(
     """PINNED AS FOUND (register G57 / owner decision 8). With the entry order
     still working the SELL goes straight to the close path and never meets the
     RUNNING gate: 40 of 140 had filled, the remainder is cancelled and the 40
-    are sold. The moment the entry completes, the same signal from the same
-    strategy is skipped (the xfail above). One of the two is wrong."""
+    are sold. Once the entry has completed, the same signal from the same
+    strategy closes the holding as well (the `not-running` case above, since
+    owner decision 36): the two answers agree."""
     executor, sdk = _executor(tmp_path, monkeypatch)
     sdk.fill_next = 40.0
     executor._process_signal(make_work(quantity=140))

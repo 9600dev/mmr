@@ -406,3 +406,81 @@ def _position_by_instrument(positions: Sequence[Tuple[int, float]]) -> dict:
     for con_id, quantity in positions:
         held[con_id] = held.get(con_id, 0.0) + quantity
     return held
+
+
+# ---------------------------------------------------------------------------
+# How much of a cancelled exit is put back (owner decision 4)
+# ---------------------------------------------------------------------------
+#
+# Reduction coordination cancels the caller's own working exits to make room
+# for a new one. When the broker then REJECTS the new one, the cancelled exits
+# are put back - and until 2026-12 at the size they had, with no look at the
+# position: a SELL STP 100 over the 40 shares that were left, or over a flat
+# position, where it opens a short when it triggers (the chokepoint reads the
+# position only when something else is working beside the order). The owner's
+# decision 4 of 2026-12-13: "after an IB rejection on an operator command the
+# cancelled exits are put back no larger than the live position; `protect`
+# restore gets the same clamp". This is that size. It places nothing.
+
+def _was_left(left: Optional[float], total: float) -> float:
+    """What was left of a cancelled order: the remaining quantity its last
+    status reported when that is a number above zero, the order's own
+    quantity when none was recorded (None, zero, not a number)."""
+    return left if left is not None and left > 0 else total
+
+
+@deal.safe
+@deal.pre(
+    lambda left, total, held, action: _was_left(left, total) > 0,
+    message='what was left of the cancelled order must be a quantity above zero')
+@deal.pre(
+    lambda left, total, held, action: action in ('BUY', 'SELL'),
+    message="the cancelled order's side must be BUY or SELL")
+# None is "the position cannot be read", and nothing else.
+@deal.ensure(
+    lambda _: (_.result is None) == (_.held is None or not math.isfinite(_.held)),
+    message='None must be answered for a position that cannot be read, and only for one')
+# Never more than is held ...
+@deal.ensure(
+    lambda _: _.result is None or 0 <= _.result <= abs(_.held),
+    message='an exit must never be put back larger than the position')
+# ... and never more than there was to put back.
+@deal.ensure(
+    lambda _: _.result is None or _.result <= _was_left(_.left, _.total),
+    message='an exit must never be put back larger than what was left of it')
+# Something goes back exactly when the order still reduces the position: a
+# SELL over a long one, a BUY over a short one. Flat, or on the side the order
+# would ADD to, is nothing.
+@deal.ensure(
+    lambda _: _.result is None or (_.result > 0) == (
+        (_.action == 'SELL' and _.held > 0) or (_.action == 'BUY' and _.held < 0)),
+    message='an exit is put back exactly when it still reduces the position')
+# It is one of the two numbers, never something in between: an exit that
+# fits goes back for all that was left of it.
+@deal.ensure(
+    lambda _: _.result is None or _.result in (0.0, abs(_.held), _was_left(_.left, _.total)),
+    message='the quantity put back is what was left, the position, or nothing')
+def restorable_quantity(left: Optional[float], total: float, held: Optional[float],
+                        action: str) -> Optional[float]:
+    """The quantity a cancelled exit is put back for.
+
+    ``left`` is the remaining quantity recorded when the order was cancelled
+    (None or 0.0: none was recorded), ``total`` the order's own quantity,
+    ``held`` the signed position read at the moment of the restore (None: it
+    could not be read) and ``action`` the cancelled order's side.
+
+      * None  - the position cannot be read (None, NaN, an infinity): "no
+        larger than the position" cannot be established, and what is done
+        then is the caller's;
+      * 0.0   - nothing is held, or what is held is on the side the order
+        would ADD to (a SELL over a short position): it is not put back;
+      * otherwise ``min(what was left, |held|)``.
+
+    The position read is the only evidence: no fill arithmetic is done.
+    """
+    if held is None or not math.isfinite(held):
+        return None
+    reducible = held if action == 'SELL' else -held
+    if reducible <= 0:
+        return 0.0
+    return min(_was_left(left, total), reducible)

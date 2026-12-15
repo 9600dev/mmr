@@ -1506,10 +1506,11 @@ _calls = st.fixed_dictionaries({
 })
 
 
-def test_the_calls_drawn_below_return_and_raise_in_numbers():
+def test_the_calls_drawn_below_return_and_raise_in_numbers(monkeypatch):
     """A property that says "raises exactly when ..." is worth its strategy only if
     that draws calls that return AND calls that raise, in numbers. Counted on the
     transcription, over a fixed sample of the same strategy."""
+    _a_sample_that_is_the_same_in_every_process(monkeypatch)
     ended = []
 
     @settings(max_examples=300, deadline=None, database=None, derandomize=True)

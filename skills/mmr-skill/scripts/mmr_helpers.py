@@ -5,6 +5,8 @@ import os
 import re
 import subprocess
 import sys
+import tempfile
+import threading
 import time
 from pathlib import Path
 from typing import Any, Callable, Dict, List, Optional, Sequence, Tuple, Union
@@ -253,11 +255,17 @@ def _dockers_own_words(cmd: List[str]) -> int:
     return 0
 
 
-def _invoke(cmd: List[str], timeout: int) -> subprocess.CompletedProcess:
-    """Run a subprocess; caller handles TimeoutExpired."""
+def _invoke(cmd: List[str], timeout: Optional[int], start: Optional[Callable[[List[str]], Any]] = None) -> Any:
+    """Run a subprocess; caller handles TimeoutExpired.
+
+    With ``start`` (_run_cli_to_completion: a command the helper must not end)
+    the line - translated here, in the one place a line is translated - is
+    handed to it instead, and what it returns is returned."""
     if _exec_mode() == "container":
         own = _dockers_own_words(cmd)
         cmd = [*cmd[:own], *_translate_paths(cmd[own:])]
+    if start is not None:
+        return start(cmd)
     return subprocess.run(
         cmd, capture_output=True, text=True,
         cwd=_STARTED_IN, timeout=timeout, env=_child_env(),
@@ -453,6 +461,412 @@ def _run_cli_sync(*args: str, timeout: int = 30) -> str:
     return _ANSI_RE.sub('', (result.stdout + result.stderr).strip())
 
 
+# The commands that place one order after another, and what tells them to act.
+_ONE_ORDER_AFTER_ANOTHER = ("close-all-positions", "resize-positions", "resize")
+_CONSENT = "--yes"
+_CONSENT_SHORT = "-y"
+# Commands a helper stopped waiting for and did not end: (the process, its
+# output file). Kept so that neither is collected while the command runs on.
+_LEFT_RUNNING: List[Tuple[Any, Any]] = []
+
+# What stands between such a command and its output file: a process of its own
+# that reads the command's output from a pipe and writes it to the file - for as
+# long as the file takes it. It never stops READING: what becomes of the file
+# may not come back at the command as a stream it cannot write to (which would
+# end it) or as a pipe that is full (at which it would stand still). So the
+# writing is done beside the reading; a write that FAILS (the volume is full,
+# or went away) ends the writing and nothing else; and a write that does not
+# come back (a volume that hangs) is given up when the command has ended. Then
+# it SAYS that the output is lost where the helper can hear it while both live
+# (a word on its standard error, a pipe of the helper's; nobody listening is
+# nothing to it) and ends with status _OUTPUT_LOST. It is its own session and
+# ignores the signals that end a session: it ends when the command does, and
+# not before.
+#
+# The program is this constant and nothing else - no value of a caller's is in
+# it - and it is handed to this process's own interpreter on its standard
+# input: it is not one of the programs that run in the service's virtualenv
+# (`python -c`, _run_sdk_script_sync), has no part of MMR on its path (`-I -S`)
+# and can reach nothing but the two descriptors it is given. Its words: the
+# status for a lost output, the seconds it gives a last write, the descriptor
+# of the command's pipe.
+_OUTPUT_LOST = 3
+_COPIER = r"""
+import os, queue, signal, sys, threading
+for name in ("SIGHUP", "SIGINT", "SIGTERM"):
+    try:
+        signal.signal(getattr(signal, name), signal.SIG_IGN)
+    except Exception:
+        pass
+source = int(sys.argv[3])
+printed = queue.Queue()
+lost = []
+def say_lost():
+    if not lost:
+        lost.append(int(sys.argv[1]))
+        try:
+            os.write(2, b"lost\n")
+        except OSError:
+            pass
+def write():
+    while True:
+        chunk = printed.get()
+        if chunk is None:
+            return
+        try:
+            while chunk and not lost:
+                chunk = chunk[os.write(1, chunk):]
+        except OSError:
+            say_lost()
+writer = threading.Thread(target=write, daemon=True)
+writer.start()
+while True:
+    try:
+        chunk = os.read(source, 65536)
+    except OSError:
+        break
+    if not chunk:
+        break
+    printed.put(chunk)
+printed.put(None)
+writer.join(float(sys.argv[2]))
+if writer.is_alive():
+    say_lost()
+os._exit(lost[0] if lost else 0)
+"""
+# How long the copier waits, once the command has ENDED, for a write to the
+# file that has not come back; and how long the helper then waits for the
+# copier - longer, so that it hears what became of that write.
+_COPIER_LAST_WRITE_S = 3.0
+_COPIER_GRACE_S = 5.0
+# How long the helper waits for the temporary volume to answer when it asks it
+# for the output file. A volume that neither fails nor answers (a network mount
+# that hangs, a disk that is spinning up) may not hold a liquidation back: after
+# this long the command is started with no output file, and the answer says so.
+_OUTPUT_FILE_WAIT_S = 2.0
+
+
+def _asked_of_the_temporary_volume(work: Callable[[], Any],
+                                   late: Optional[Callable[[Any], Any]] = None) -> Tuple[Any, str]:
+    """(what ``work`` returned, '') - or (None, why there is nothing).
+
+    ``work`` is something asked of the temporary volume (make the output file,
+    remove it). It runs in a thread of its own and is waited for
+    _OUTPUT_FILE_WAIT_S at most: the thread that starts the command never
+    stands in a call the volume may not answer. What ``work`` returns after the
+    wait was given up is handed to ``late`` in that thread (a file that arrives
+    late is removed there) and nothing else is done with it. With no thread to
+    be had, nothing is asked."""
+    decided = threading.Lock()
+    answered = threading.Event()
+    answer: List[Tuple[Any, str]] = []
+    given_up: List[bool] = []
+
+    def ask() -> None:
+        try:
+            result, why_not = work(), ""
+        except Exception as ex:
+            result, why_not = None, f"{type(ex).__name__}: {ex}"
+        with decided:
+            if not given_up:
+                answer.append((result, why_not))
+                answered.set()
+                return
+        if late is not None and not why_not:
+            late(result)
+
+    try:
+        threading.Thread(target=ask, name="mmr-liquidation-output-file", daemon=True).start()
+    except RuntimeError as ex:                   # no thread to be had
+        return None, f"{type(ex).__name__}: {ex}"
+    answered.wait(_OUTPUT_FILE_WAIT_S)
+    with decided:
+        if answer:
+            return answer[0]
+        given_up.append(True)
+    return None, f"the temporary directory did not answer within {_OUTPUT_FILE_WAIT_S:g}s"
+
+
+def _make_the_output_file(name: str) -> Tuple[Any, str]:
+    """(the output file of a command the helper must not end, open for writing;
+    its path). In the temporary directory, readable by its owner only, with this
+    process's id in its name. Raises when it cannot be made - then nothing is
+    left of it."""
+    handle, path = tempfile.mkstemp(prefix=f"mmr-{name}-{os.getpid()}-", suffix=".out",
+                                    dir=tempfile.gettempdir())            # created with mode 0600
+    try:
+        os.close(handle)
+        return open(path, "w"), path             # the same file, by its name: `output.name` is the path
+    except BaseException:
+        _remove_quietly(path)                    # made and then not opened: nothing is left of it
+        raise
+
+
+def _drop_the_output_file(made: Tuple[Any, str]) -> None:
+    """An output file that was made and is not used: closed and removed."""
+    output, path = made
+    try:
+        output.close()
+    except OSError:
+        pass
+    _remove_quietly(path)
+
+
+def _is_consent(word: str) -> bool:
+    """Whether one word of a command line tells the command to act: `--yes`,
+    `-y`, or an abbreviation of `--yes`. The CLI's parser reads a prefix of a
+    long option as the option (`--ye` and `--y` ARE `--yes` to it), so a line
+    that carries one acts - and counts here."""
+    word = str(word)
+    return word == _CONSENT_SHORT or (len(word) > 2 and _CONSENT.startswith(word))
+
+
+def _runs_to_its_end(args: Sequence[str]) -> bool:
+    """Whether a command line is a liquidation or a resize that was told to act
+    (`--yes`, however it is spelt): the commands _run_cli_to_completion is for."""
+    return _command_words(args)[0] in _ONE_ORDER_AFTER_ANOTHER and any(_is_consent(word) for word in args)
+
+
+def _a_stream_that_cannot_fail(output: Any) -> Tuple[Any, int, int, int]:
+    """(the copier, the end of a pipe the command writes to, the end of it the
+    helper keeps, where the copier says that the output is lost): see _COPIER.
+    Raises when no copier can be started - then nothing was started and nothing
+    is left open."""
+    if not sys.executable or getattr(sys, "frozen", False):
+        raise RuntimeError("this interpreter cannot be started a second time")
+    opened: List[int] = []
+    try:
+        program, to_program = os.pipe()
+        opened += [program, to_program]
+        read_end, write_end = os.pipe()
+        opened += [read_end, write_end]
+        hears, says = os.pipe()
+        opened += [hears, says]
+        os.set_blocking(hears, False)
+        os.set_blocking(to_program, False)       # a pipe takes the program whole and at once, or there is no copier
+        text = _COPIER.encode()
+        if os.write(to_program, text) != len(text):
+            raise RuntimeError("the copier's program did not fit into a pipe")
+        opened.remove(to_program)
+        os.close(to_program)                     # the program ends here: the interpreter reads it to its end
+        copier = subprocess.Popen(
+            [sys.executable, "-I", "-S", "-", str(_OUTPUT_LOST), str(_COPIER_LAST_WRITE_S), str(read_end)],
+            stdin=program, stdout=output, stderr=says, pass_fds=(read_end,), start_new_session=True,
+            env=_child_env())
+    except BaseException:
+        for end in opened:
+            os.close(end)
+        raise
+    os.close(program)                            # the copier has its own, and its own of `says`
+    os.close(says)
+    return copier, write_end, read_end, hears
+
+
+def _the_copier_said_lost(hears: int) -> bool:
+    """Whether the copier has said - so far - that the output file does not
+    take what the command prints. Never waits. Closes the helper's end: asked
+    once."""
+    try:
+        return os.read(hears, 4) == b"lost"
+    except OSError:                              # nothing said yet (BlockingIOError is one)
+        return False
+    finally:
+        try:
+            os.close(hears)
+        except OSError:
+            pass
+
+
+def _read_on_when_the_copier_is_gone(copier: Any, read_end: int) -> None:
+    """Runs in a thread of the helper for as long as the copier lives. The
+    helper keeps its own end of the command's pipe open until then, so a copier
+    that died - it could not come up, something ended it - does not leave the
+    command writing to a pipe nobody reads (which would END it at that write):
+    from the copier's end this thread reads what the command prints, and drops
+    it. With a copier that ended as it should - after the command - there is
+    nothing to read."""
+    try:
+        copier.wait()
+    except Exception:
+        pass                                     # whatever became of it: read on
+    try:
+        while os.read(read_end, 65536):
+            pass
+    except OSError:
+        pass
+    finally:
+        try:
+            os.close(read_end)
+        except OSError:
+            pass
+
+
+def _run_cli_to_completion(*args: str, timeout: int) -> str:
+    """Run an mmr command that the helper must never end: a confirmed
+    `close-all-positions` or `resize-positions`. (The owner's decision 5a of
+    2026-12-13: "close-all no longer dies at the helper's timeout".)
+
+    `close-all-positions --yes` cancels every working order - the stops - and
+    then closes the positions one after another. `subprocess.run` KILLS its
+    child when the budget runs out; a liquidation killed between the cancel-all
+    and its last close leaves positions open and unprotected. So the budget
+    here only decides when the helper stops WAITING:
+
+    * the command is started in a session of its own (a signal to the agent's
+      process group does not reach it), with no standard input and with both
+      output streams going to a file;
+    * when it ends within the budget, the answer is what it printed, as from
+      every other helper, and the file is removed;
+    * when it does not, nothing is killed: the answer is the UNKNOWN verdict
+      of a command that places orders, the path of the file and the output so
+      far. The command runs on to its end.
+
+    The file is in the temporary directory, readable by its owner only, and
+    carries this process's id in its name.
+
+    Nothing about that file is a condition of the command - neither of
+    STARTING it nor of CARRYING IT OUT:
+
+    * A temporary directory that is gone (a volume that went away under a
+      long-lived agent: `tempfile` remembers its directory for the life of the
+      process), read-only or full, or none at all, used to stop a liquidation
+      before it was started - an exit that the route before this one sent.
+      Then the command is started all the same, in its own session, with what
+      it prints going nowhere, and the answer says that there is no output
+      file and why.
+    * A temporary volume that neither fails nor ANSWERS (a mount that hangs)
+      held the command back for as long as that lasted - for good, if it never
+      answered: the file was made in the thread that starts the command. It
+      is asked for in a thread of its own (_asked_of_the_temporary_volume) and
+      waited for _OUTPUT_FILE_WAIT_S at most; then the command is started with
+      no output file, as above, and a file that arrives later is removed.
+      Nothing is asked of that volume in this thread before the command is
+      started - a file that was made and is not used (no copier) is removed
+      afterwards.
+    * The command does not write to the file. Until 2026-12-15 it did, and a
+      file that was made and then could not be WRITTEN - the volume filled, or
+      went away while the cancel-all was carried out - ended the command at
+      its next line with an OSError: the stops cancelled, no close sent, and
+      an empty answer. (The route before this one gave it a pipe the helper
+      read, which no volume can fail.) It writes to a pipe, and a process of
+      its own copies the pipe to the file for as long as the file takes it
+      (_COPIER), and reads on whatever the file does; should that process be
+      gone while this one lives, this one reads the pipe
+      (_read_on_when_the_copier_is_gone). What happens to the file is then a
+      matter of the ANSWER only, which says when the output was lost, and is
+      never empty."""
+    cmd = _py_prefix() + ["python", "-m", "trader.mmr_cli"] + list(args)
+    name = _command_words(args)[0] or "command"
+    output, path = None, None
+    copier, stream, kept, hears = None, None, None, None
+    unused = None
+    # No directory, no permission, no space, no answer: no file. (Not asked in this thread.)
+    made, no_file = _asked_of_the_temporary_volume(lambda: _make_the_output_file(name), late=_drop_the_output_file)
+    if made is not None:
+        try:
+            copier, stream, kept, hears = _a_stream_that_cannot_fail(made[0])
+            output, path = made
+        except Exception as ex:                  # no copier: no file
+            no_file = f"{type(ex).__name__}: {ex}"
+            unused = made                        # made and then not used: removed once the command is started
+    try:
+        process = _invoke(cmd, None, start=lambda line: subprocess.Popen(
+            line, stdin=subprocess.DEVNULL, stdout=subprocess.DEVNULL if stream is None else stream,
+            stderr=subprocess.STDOUT, start_new_session=True, cwd=_STARTED_IN, env=_child_env(),
+        ))
+    except BaseException:
+        for end in (stream, kept, hears):        # the copier reads the end of its input, and ends
+            if end is not None:
+                os.close(end)
+        if output is not None:
+            output.close()
+        _remove_quietly(path)
+        if unused is not None:
+            _drop_the_output_file(unused)
+        raise
+    if unused is not None:                       # the command is running: nothing is left of the file
+        _asked_of_the_temporary_volume(lambda: _drop_the_output_file(unused))
+    reader = None
+    if stream is not None:
+        os.close(stream)                         # the command has its own: the pipe ends when the command does
+        reader = threading.Thread(target=_read_on_when_the_copier_is_gone, args=(copier, kept),
+                                  name="mmr-liquidation-output", daemon=True)
+        try:
+            reader.start()
+        except RuntimeError:                     # no thread to be had: the command is running, and is answered
+            reader = None                        # for (the helper's end stays open as long as this process lives)
+    try:
+        process.wait(timeout)
+    except subprocess.TimeoutExpired:
+        # NOT killed, and nothing of its output stream is closed: the command goes on writing.
+        _LEFT_RUNNING.append((process, output))
+        ran_on = f"{_unknown_verdict(args, timeout)} The helper did NOT end the command: it runs on to its end"
+        if output is None:
+            return (f"{ran_on}. There is NO output file: the helper could not make one ({no_file}) and started "
+                    f"the command all the same, so nothing it prints is kept - look at `orders`, `trades` and "
+                    f"`portfolio` to see what it did, and do not start the command again.")
+        so_far, unread = _text_of(path)
+        so_far = _ANSI_RE.sub('', so_far.strip())
+        lost = unread or _why_the_copier_lost_it(copier.poll(), _the_copier_said_lost(hears))
+        if lost:
+            return (f"{ran_on}. What it prints is NOT being kept any more: {path} {lost} - look at `orders`, "
+                    f"`trades` and `portfolio` to see what it did, and do not start the command again. Its "
+                    f"output until then:\n{so_far or '(nothing)'}")
+        return (f"{ran_on}, and everything it prints is in {path} - read that file to see what it did, and do "
+                f"not start the command again. Its output so far:\n{so_far or '(nothing yet)'}")
+    ended = (f"`{name}` was started and has ended with exit status {process.returncode} (0: it reported no "
+             f"failure).")
+    if output is None:
+        return (f"{ended} There is NO output file: the helper could not make one ({no_file}) and started the "
+                f"command all the same, so what it printed is lost - look at `orders`, `trades` and `portfolio` "
+                f"to see what it did before anything else, and do not start it again blindly.")
+    if reader is not None:
+        reader.join(_COPIER_GRACE_S)             # the command has ended: the last of its output, into the file
+    else:
+        try:
+            copier.wait(_COPIER_GRACE_S)
+        except subprocess.TimeoutExpired:
+            pass
+    output.close()
+    text, unread = _text_of(path)
+    text = _ANSI_RE.sub('', text.strip())
+    _remove_quietly(path)
+    lost = unread or _why_the_copier_lost_it(copier.poll(), _the_copier_said_lost(hears))
+    if lost:
+        return (f"{ended} Its output is LOST or incomplete: the output file {path} {lost} - look at `orders`, "
+                f"`trades` and `portfolio` to see what it did before anything else, and do not start it again "
+                f"blindly. " + (f"What was kept of its output:\n{text}" if text else "Nothing of its output was kept."))
+    return text or f"{ended} It printed nothing."
+
+
+def _why_the_copier_lost_it(status: Optional[int], said_lost: bool) -> str:
+    """'' while the copier copies and when it ended as it should; otherwise
+    what became of the output, as the rest of a sentence about the output file."""
+    if said_lost or status == _OUTPUT_LOST:
+        return "could not be written (a write to it failed or did not return: its volume is full, or gone)"
+    if status is None or status == 0:
+        return ""
+    return f"was not written to its end (the process that writes it ended early, with status {status})"
+
+
+def _remove_quietly(path: Optional[str]) -> None:
+    if path:
+        try:
+            os.unlink(path)
+        except OSError:
+            pass
+
+
+def _text_of(path: str) -> Tuple[str, str]:
+    """(what the file holds, '') - or ('', why it could not be read, as the
+    rest of a sentence about the file)."""
+    try:
+        with open(path, "r", errors="replace") as written:
+            return written.read(), ""
+    except OSError as ex:
+        return "", f"could not be read ({type(ex).__name__}: {ex})"
+
+
 def _run_cli_json_sync(*args: str, timeout: int = 30) -> dict:
     """Run mmr CLI with --json; parse stdout only (stderr carries uv / logging
     noise that would break json.loads)."""
@@ -486,6 +900,12 @@ def _run_sdk_script_sync(script: str, timeout: int = 30) -> str:
 async def _run_cli(*args: str, timeout: int = 30) -> str:
     async with _CLI_SLOTS:
         return await asyncio.to_thread(_run_cli_sync, *args, timeout=timeout)
+
+
+async def _run_cli_unended(*args: str, timeout: int) -> str:
+    """_run_cli for a command the helper must not end: see _run_cli_to_completion."""
+    async with _CLI_SLOTS:
+        return await asyncio.to_thread(_run_cli_to_completion, *args, timeout=timeout)
 
 
 async def _run_cli_json(*args: str, timeout: int = 30) -> dict:
@@ -4199,4 +4619,8 @@ class MMRHelpers:
         args = shlex.split(command)
         # The budget of the helper named after the command: `cli("approve 3")` on a
         # fixed 30 s undid the precaution approve() takes (BUG-75). A read keeps 30 s.
+        if _runs_to_its_end(args):
+            # A liquidation or a resize that was told to act: the budget ends the
+            # helper's wait and never the command (see _run_cli_to_completion).
+            return await _run_cli_unended(*args, timeout=_budget_for(args))
         return await _run_cli(*args, timeout=_budget_for(args))

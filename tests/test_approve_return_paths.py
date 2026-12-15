@@ -356,6 +356,21 @@ def _(ctx):
     return _approve(ctx, proposal_id)
 
 
+def _the_quotes_arrived_six_hours_ago(rpc: RecordingRpc) -> None:
+    """Every quote of this world was received six hours ago: it is read, it has prices,
+    and the server does not call it usable for an opening (owner decision 7)."""
+    rpc.received = rpc.received - dt.timedelta(hours=6)
+
+
+@path('no quote an opening may be sized on', **_NEVER_SENT)
+def _(ctx):
+    # An amount whose entry does not reduce a position is sized only on a quote the
+    # SERVER calls usable (get_opening_quote): otherwise nothing is sent, FAILED.
+    proposal_id = ctx.amount_proposal(NVDA, 'BUY', 7_400.0)
+    _the_quotes_arrived_six_hours_ago(ctx.rpc)
+    return _approve(ctx, proposal_id)
+
+
 @path('fx rate missing', **_NEVER_SENT)
 def _(ctx):
     proposal_id = ctx.amount_proposal(BHP, 'BUY', 80_000.0)
@@ -491,6 +506,66 @@ def _partial_reply(**kwargs):
 def _(ctx):
     proposal_id = ctx.quantity_proposal()
     ctx.rpc.place = _partial_reply
+    return _approve(ctx, proposal_id)
+
+
+# BUG-180: the trader states what it filed for the request (``journal_status``)
+# and approve reads that before any word of the refusal.
+
+def _filed_unknown_in_other_words(**kwargs):
+    reply = SuccessFail.fail(
+        error=f"intent {kwargs['client_intent_id']}: the outcome of the placement could not be confirmed")
+    reply.journal_status = 'UNKNOWN'
+    return reply
+
+
+@path('filed UNKNOWN by the trader in a text without the word', success=False, flagged=False,
+      status='APPROVED', requests=1, orders=None)
+def _(ctx):
+    """An order may be working: never FAILED / never sent against the
+    trader's own status, however the reply is worded."""
+    proposal_id = ctx.quantity_proposal()
+    ctx.rpc.place = _filed_unknown_in_other_words
+    return _approve(ctx, proposal_id)
+
+
+_BOOK_UNREADABLE = ('Risk gate: concentration unevaluable — UNKNOWN: working orders unreadable: the quantity '
+                    'of a working order on this side cannot be read')
+
+
+def _partial_reply_whose_refusal_holds_the_word(**kwargs):
+    reply = SuccessFail.fail(error='PARTIAL: flip split: reduction 2 submitted, but the opening remainder of 5 '
+                                   f'was refused: {_BOOK_UNREADABLE}')
+    reply.obj = {'reduction': dict(_PARTIAL['reduction']),
+                 'opening': {'status': 'REJECTED', 'quantity': 5.0, 'error': _BOOK_UNREADABLE}}
+    reply.journal_status = 'PARTIAL'
+    return reply
+
+
+@path('opening half refused in words that hold UNKNOWN:, filed PARTIAL by the trader', success=False,
+      flagged=False, status='FAILED', requests=1, orders=None)
+def _(ctx):
+    """The closing part is at the broker and the opening part was cleanly
+    refused: FAILED with the closing order's ids, as for any other refusal of
+    the opening part (it stayed APPROVED with no ids)."""
+    proposal_id = ctx.quantity_proposal()
+    ctx.rpc.place = _partial_reply_whose_refusal_holds_the_word
+    return _approve(ctx, proposal_id)
+
+
+def _the_same_reply_from_a_trader_that_states_no_status(**kwargs):
+    reply = _partial_reply_whose_refusal_holds_the_word(**kwargs)
+    reply.journal_status = None
+    return reply
+
+
+@path('opening half refused in words that hold UNKNOWN:, no status stated', success=False, flagged=False,
+      status='APPROVED', requests=1, orders=None)
+def _(ctx):
+    """The control: a reply that states no status is read by its words,
+    exactly as before."""
+    proposal_id = ctx.quantity_proposal()
+    ctx.rpc.place = _the_same_reply_from_a_trader_that_states_no_status
     return _approve(ctx, proposal_id)
 
 
@@ -804,6 +879,14 @@ def _(ctx):
     proposal_id = ctx.amount_proposal()
     assert ctx.store.try_transition(proposal_id, 'PENDING', 'APPROVED')
     ctx.rpc.quote = Quote(last=NAN, ask=-1.0, bid=0.0)
+    return _approve(ctx, proposal_id, resume=True)
+
+
+@path('resume: never on the wire, no quote an opening may be sized on', **_NEVER_ON_THE_WIRE)
+def _(ctx):
+    proposal_id = ctx.amount_proposal(NVDA, 'BUY', 7_400.0)
+    assert ctx.store.try_transition(proposal_id, 'PENDING', 'APPROVED')
+    _the_quotes_arrived_six_hours_ago(ctx.rpc)
     return _approve(ctx, proposal_id, resume=True)
 
 
@@ -1563,3 +1646,30 @@ def test_the_executor_files_a_refusal_before_the_claim_unknown(name, tmp_duckdb_
         assert classify_submission(kind, True, False, words, flag, False) == UNKNOWN, (kind, words)
         assert classify_submission(kind, True, False, words, True, False) == REJECTED, (
             f'{kind}: the flag is not what decides the filing of {words!r}')
+
+
+# --------------------------------------------------------------------------
+# The trader's own status is read before the words (BUG-180)
+# --------------------------------------------------------------------------
+
+def test_a_partial_flip_the_trader_filed_keeps_the_reduction_on_the_books_whatever_the_refusal_says(
+        tmp_duckdb_path):
+    """The refusal of the opening part holds 'UNKNOWN:' (the working orders
+    could not be read). The trader filed the request PARTIAL: the row is
+    FAILED and carries the closing order's id, as for any other refusal of
+    the opening part. It stayed APPROVED with no order id."""
+    ctx, attempt = _run('opening half refused in words that hold UNKNOWN:, filed PARTIAL by the trader',
+                        tmp_duckdb_path)
+    row = ctx.store.get(attempt.proposal_id)
+    assert row.status == 'FAILED' and row.order_ids == [91]
+    assert row.metadata['submission_outcome']['reduction'] == _PARTIAL['reduction']
+    assert 'UNKNOWN:' in str(attempt.reply.error) and attempt.reply.not_submitted is False
+
+
+def test_a_reply_the_trader_filed_unknown_is_never_answered_never_sent(tmp_duckdb_path):
+    """Its text does not hold the word: the status decides. The proposal
+    stays APPROVED for reconciliation and the reply is the trader's own."""
+    ctx, attempt = _run('filed UNKNOWN by the trader in a text without the word', tmp_duckdb_path)
+    assert ctx.store.get(attempt.proposal_id).status == 'APPROVED'
+    assert 'UNKNOWN:' not in str(attempt.reply.error)
+    assert attempt.reply.journal_status == 'UNKNOWN' and attempt.reply.not_submitted is False

@@ -106,6 +106,7 @@ from __future__ import annotations
 
 import argparse
 import asyncio
+import atexit
 import contextlib
 import datetime as dt
 import errno
@@ -582,9 +583,47 @@ STATE_CHANGING_COMMANDS = frozenset(
 
 @dataclass
 class Run:
-    """One command a helper handed to ``subprocess.run``."""
+    """One command a helper handed to ``subprocess.run`` - or started with
+    ``subprocess.Popen`` (:attr:`started_with` says which): then :attr:`kwargs` are
+    ``Popen``'s, :attr:`waited` is every budget the helper gave ``wait``, and
+    :attr:`signals` is everything it did to END the command (``kill``,
+    ``terminate``, ``send_signal``)."""
     argv: list
     kwargs: dict
+    started_with: str = 'run'
+    waited: list = field(default_factory=list)
+    signals: list = field(default_factory=list)
+    # For a command started with ``Popen``: what it writes its output to (None:
+    # nowhere), and the stand-in for the helper's copier behind a pipe.
+    stream: Any = None
+    copier: Any = None
+    _said: int = 0
+
+    def says(self, text: str) -> None:
+        """The command prints ``text`` - now, while it "runs". Behind a pipe this
+        returns when the copier has taken it out of the pipe (and written it to
+        the output file, if the file took it): what a helper reads back a moment
+        later is then what a real one reads after seconds."""
+        if self.stream is None or not text:
+            return
+        self.stream.write(text)
+        self.stream.flush()
+        if self.copier is not None:
+            self._said += len(text.encode())
+            self.copier.has_taken(self._said)
+
+    def ends(self) -> None:
+        """The command's process is gone: its end of the pipe with it."""
+        if self.copier is not None and self.stream is not None and not self.stream.closed:
+            self.stream.close()
+
+    @property
+    def output_file(self) -> Optional[str]:
+        """The file the command's output is kept in: the one its copier writes,
+        or the one it was given itself."""
+        sink = self.copier.run.kwargs.get('stdout') if self.copier is not None else self.kwargs.get('stdout')
+        name = getattr(sink, 'name', None)
+        return name if isinstance(name, str) else None
 
     @property
     def env(self) -> Optional[dict]:
@@ -596,6 +635,10 @@ class Run:
 
     @property
     def timeout(self):
+        """The budget the helper gave the command: ``run``'s ``timeout``, or the
+        one it last gave ``wait`` for a command it started with ``Popen``."""
+        if self.started_with == 'Popen':
+            return self.waited[-1] if self.waited else None
         return self.kwargs.get('timeout')
 
     @property
@@ -620,15 +663,173 @@ class Run:
         return [options[i + 1] for i, part in enumerate(options[:-1]) if part in ('-e', '--env')]
 
 
+# The output files helpers gave to commands they started with ``Popen``. A helper
+# LEAVES such a file when its command outlives the budget (the command goes on
+# writing to it, and the agent is told to read it); under test nothing goes on,
+# so what is left is removed when the interpreter ends. A test can still look at
+# the file while it runs.
+_OUTPUT_FILES_OF_FAKE_COMMANDS: list = []
+
+
+def _remove_the_output_files_of_fake_commands() -> None:
+    while _OUTPUT_FILES_OF_FAKE_COMMANDS:
+        with contextlib.suppress(OSError):
+            os.unlink(_OUTPUT_FILES_OF_FAKE_COMMANDS.pop())
+
+
+atexit.register(_remove_the_output_files_of_fake_commands)
+
+# The commands a ``respond`` left running behind a pipe (it raised
+# ``TimeoutExpired``): their end of the pipe is open, as a running command's is,
+# and a thread of the helper and one of the harness wait at the other.
+_COMMANDS_LEFT_RUNNING: list = []
+
+
+def end_the_commands_left_running() -> None:
+    """Every stand-in command that outlived its helper's wait ends now: its end
+    of the pipe is closed, and the threads that read the pipe end with it. Done
+    whenever a helper module is loaded (:func:`load_helpers`: the commands of the
+    module before it) and when the interpreter ends; a test may do it itself."""
+    while _COMMANDS_LEFT_RUNNING:
+        with contextlib.suppress(OSError, ValueError):
+            _COMMANDS_LEFT_RUNNING.pop().ends()
+
+
+atexit.register(end_the_commands_left_running)
+
+
+class FakeCopier:
+    """Stands in for the process a helper puts between a command it must not end
+    and the file that command's output is kept in (``_COPIER`` in the helper
+    module): a thread of this process that reads the pipe the helper passed it
+    (``pass_fds``) and writes to the file the helper gave it as standard output.
+    What the helper handed it on standard input - the program - is :attr:`program`.
+    The rule is the program's: a write that FAILS ends the writing and nothing
+    else - it says so on its standard error (a pipe of the helper's), reads on
+    to the end of the pipe and "exits" with the status the helper named for a
+    lost output (the first word of its command line after ``-``), 0 otherwise.
+    (The program itself is run, as a process, by
+    tests/test_helper_liquidation_outlives_its_budget.py.)"""
+
+    def __init__(self, run: Run):
+        self.run, self.args, self.pid, self.returncode = run, run.argv, 4243, None
+        self._source = os.dup(run.kwargs['pass_fds'][0])     # as a child has its own
+        with os.fdopen(os.dup(run.kwargs['stdin']), 'rb') as handed:
+            self.program = handed.read().decode()            # to its end: the helper has closed its side
+        self._sink = run.kwargs.get('stdout')
+        says = run.kwargs.get('stderr')
+        self._says = os.dup(says) if isinstance(says, int) and says >= 0 else None
+        self._lost = int(run.argv[run.argv.index('-') + 1])
+        self._taken = 0
+        self._moved = threading.Condition()
+        threading.Thread(target=self._copy, name='fake-copier', daemon=True).start()
+
+    def _copy(self) -> None:
+        status = 0
+        try:
+            while True:
+                chunk = os.read(self._source, 65536)
+                if not chunk:
+                    break
+                if not status:
+                    try:
+                        self._sink.write(chunk.decode('utf-8', 'replace'))
+                        self._sink.flush()
+                    except (OSError, ValueError):
+                        status = self._lost
+                        if self._says is not None:
+                            with contextlib.suppress(OSError):
+                                os.write(self._says, b'lost\n')
+                with self._moved:
+                    self._taken += len(chunk)
+                    self._moved.notify_all()
+        finally:
+            os.close(self._source)
+            if self._says is not None:
+                os.close(self._says)
+            with self._moved:
+                self.returncode = status
+                self._moved.notify_all()
+
+    def has_taken(self, so_many: int, within: float = 10.0) -> None:
+        with self._moved:
+            assert self._moved.wait_for(lambda: self._taken >= so_many or self.returncode is not None, within), \
+                'the stand-in copier did not read what the command printed'
+
+    def wait(self, timeout=None):
+        with self._moved:
+            if not self._moved.wait_for(lambda: self.returncode is not None, timeout):
+                raise subprocess.TimeoutExpired(self.run.argv, timeout)
+        return self.returncode
+
+    def poll(self):
+        return self.returncode
+
+
+class FakeProcess:
+    """What :meth:`FakeSubprocess.Popen` hands back. The command "runs" when the
+    helper waits for it: ``respond`` is asked then, once, with the budget of that
+    wait on the :class:`Run`. What the command printed - stdout, then stderr - is
+    written to what the helper gave it as its standard output, as a real child
+    would have (:attr:`Run.stream`: a file, or a pipe with a :class:`FakeCopier`
+    at its other end); a ``respond`` that raises ``TimeoutExpired`` is a command
+    still running when the wait ends (``poll()`` stays None, its end of a pipe
+    stays open), and what the helper then does to it is in :attr:`Run.signals`."""
+
+    def __init__(self, run: Run, respond: Optional[Callable[[Run], Any]]):
+        self.run, self.respond = run, respond
+        self.args, self.pid, self.returncode = run.argv, 4242, None
+        self._asked = False
+
+    def wait(self, timeout=None):
+        self.run.waited.append(timeout)
+        if self.returncode is not None:
+            return self.returncode
+        if self._asked:                                  # it outlived one wait already: still running
+            raise subprocess.TimeoutExpired(self.run.argv, timeout)
+        self._asked = True
+        try:
+            result = (subprocess.CompletedProcess(self.run.argv, 0, stdout='', stderr='') if self.respond is None
+                      else self.respond(self.run))
+        except subprocess.TimeoutExpired:
+            if self.run.copier is not None:
+                _COMMANDS_LEFT_RUNNING.append(self.run)
+            raise
+        except BaseException:
+            self.run.ends()
+            raise
+        self.run.says((result.stdout or '') + (result.stderr or ''))
+        self.run.ends()
+        self.returncode = result.returncode
+        return self.returncode
+
+    def poll(self):
+        return self.returncode
+
+    def kill(self):
+        self.run.signals.append('kill')
+
+    def terminate(self):
+        self.run.signals.append('terminate')
+
+    def send_signal(self, signal):
+        self.run.signals.append(signal)
+
+
 class FakeSubprocess:
     """Stands in for the ``subprocess`` module inside a helper module."""
 
     TimeoutExpired = subprocess.TimeoutExpired
     CompletedProcess = subprocess.CompletedProcess
+    DEVNULL = subprocess.DEVNULL
+    STDOUT = subprocess.STDOUT
+    PIPE = subprocess.PIPE
 
     def __init__(self, respond: Optional[Callable[[Run], Any]] = None):
         self.runs: list = []
+        self.copiers: list = []
         self.respond = respond
+        self._copier = None
 
     def run(self, cmd, **kwargs):
         run = Run(list(cmd), dict(kwargs))
@@ -636,6 +837,28 @@ class FakeSubprocess:
         if self.respond is None:
             return subprocess.CompletedProcess(run.argv, 0, stdout='', stderr='')
         return self.respond(run)
+
+    def Popen(self, cmd, **kwargs):
+        """A command the helper starts and waits for itself (the liquidation and
+        the resize that were told to act: they are never ended by the helper)."""
+        run = Run(list(cmd), dict(kwargs), started_with='Popen')
+        written_to = getattr(kwargs.get('stdout'), 'name', None)
+        if isinstance(written_to, str):
+            _OUTPUT_FILES_OF_FAKE_COMMANDS.append(written_to)
+        if kwargs.get('pass_fds'):
+            # It is passed a pipe: not a command, but the copier a helper starts for
+            # the command it starts next. Kept in `copiers`, so that `runs` (and
+            # `last`) stay the COMMANDS the helper ran.
+            self.copiers.append(run)
+            self._copier = FakeCopier(run)
+            return self._copier
+        self.runs.append(run)
+        sink = kwargs.get('stdout')
+        if isinstance(sink, int) and sink >= 0:              # the pipe to the copier started before it
+            run.stream, run.copier = os.fdopen(os.dup(sink), 'w'), self._copier
+        elif hasattr(sink, 'write'):
+            run.stream = sink
+        return FakeProcess(run, self.respond)
 
     @property
     def last(self) -> Run:
@@ -665,6 +888,7 @@ def load_helpers(mode: str = 'host', respond: Optional[Callable[[Run], Any]] = N
     model "set before the skill was loaded", and between this and the helper call
     to model "set after": a command gets the environment as it is at the call
     (until fix unit D81 the module kept a copy from its load - BUG-101)."""
+    end_the_commands_left_running()                      # an earlier module's: their pipes and threads end here
     spec = importlib.util.spec_from_file_location(f'mmr_helpers_under_test_{next(_serial)}', HELPERS_PATH)
     module = importlib.util.module_from_spec(spec)
     with sealed():                                       # the module's own top-level code runs here

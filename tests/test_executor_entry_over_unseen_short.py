@@ -43,6 +43,14 @@ probability that is not a number being sized at FULL confidence is BUG-21
 order is, to the server, an exit that goes out today: a change that refuses or resizes it is
 the owner's to approve, and whoever lands it rewrites that test to what the owner decided.
 
+DECIDED 2026-12-13 (decision 59, the rider of that review): "Refuse the open (recommended);
+closes unaffected". The second of the two states is one the executor CAN know about: the read
+says of itself that it is incomplete. An entry is no longer sent on such a read (unit D68) -
+nothing proposed, nothing approved, no intent, one ``refused`` decision row - so the three
+tests of the unseen short are split: the short that appears AFTER a complete read keeps every
+assertion it had (no executor-side rule can see it), and the read that comes back incomplete
+has its own section, where nothing reaches the broker whatever the entry carries.
+
 The last section is the side that is NOT in question: an exit is never the exit rule's
 business - a SELL closes the holding whatever its own signal carries in an entry's fields.
 """
@@ -91,10 +99,12 @@ def _the_executors_position_read_comes_back_incomplete(ctx, monkeypatch, short):
     monkeypatch.setattr(ctx.rpc, 'execution_snapshot', unanswered_positions)
 
 
+# The short no executor-side rule can see: its read was complete and showed none.
 UNSEEN = {
     'the short appears after the executor read flat': _the_short_appears_after_the_executors_read,
-    "the executor's position read comes back incomplete": _the_executors_position_read_comes_back_incomplete,
 }
+# What the refused entry's decision row says (decision 59, unit D68).
+READ_INCOMPLETE = 'the position read is incomplete: an automated entry is not sent on it'
 
 # What the entry carries as its exit rule. The first can be kept; the others are the registered
 # values of BUG-08 / BUG-40 and the text the holding record would cast.
@@ -128,6 +138,14 @@ def decisions(ctx):
                                         fetch='all')
 
 
+def nothing_was_sent_on_the_incomplete_read(ctx, short):
+    """Nothing proposed, nothing approved, nothing at the broker, no intent; one refused row
+    that says why; the short is where it was."""
+    assert ctx.server.placed == [] and ctx.rpc_calls == [] and ctx.proposals.query(limit=10) == []
+    assert ctx.manager.intents.all() == [] and ctx.server.inventory == short
+    assert decisions(ctx) == [('BUY', 'refused', READ_INCOMPLETE)]
+
+
 # ---------------------------------------------------------------------------
 # The short the executor can see: its own rule, and nothing is sent.
 # ---------------------------------------------------------------------------
@@ -150,7 +168,8 @@ def test_an_entry_over_a_short_the_executor_can_see_is_refused_whatever_its_rule
 
 
 # ---------------------------------------------------------------------------
-# The short the executor did not see: the entry goes out, and the server calls it an exit.
+# The short the executor did not see, after a read that was complete: the entry goes out, and
+# the server calls it an exit.
 # ---------------------------------------------------------------------------
 
 @pytest.mark.parametrize('rule', sorted(ENTRY_RULES))
@@ -233,6 +252,55 @@ def test_TODAY_an_auto_sized_entry_whose_probability_is_not_a_number_is_a_full_s
     opening, = ctx.server.placed
     ctx.fill(opening)
     assert ctx.server.inventory == -400
+
+
+# ---------------------------------------------------------------------------
+# The short behind a read that SAYS it is incomplete: the entry is not sent (decision 59).
+# ---------------------------------------------------------------------------
+
+@pytest.mark.parametrize('rule', sorted(ENTRY_RULES))
+def test_an_entry_on_a_position_read_that_says_it_is_incomplete_is_not_sent_whatever_its_rule(
+        native_protection_owner, monkeypatch, rule):
+    """Short 50 all along, BUY 4, the executor's snapshot lists no row and says the positions
+    are incomplete. Until D68 this BUY went out and the Trader stamped it exit_class."""
+    ctx = native_protection_owner
+    _the_executors_position_read_comes_back_incomplete(ctx, monkeypatch, -50)
+    _at(ctx, monkeypatch, TS)
+
+    ctx.manager._process_signal(ctx.work(quantity=4, **ENTRY_RULES[rule]))
+
+    nothing_was_sent_on_the_incomplete_read(ctx, -50)
+
+
+@pytest.mark.parametrize('floor, probability', [(0.3, 1.0), (0.3, 0.5), (0.3, 0.0), (0.0, 1.0), (0.0, 0.0)],
+                         ids=['floor 0.3, certain', 'floor 0.3, even odds', 'floor 0.3, no confidence',
+                              'no floor, certain', 'no floor, no confidence'])
+def test_an_auto_sized_entry_on_a_position_read_that_says_it_is_incomplete_is_not_sent_whatever_its_confidence(
+        native_protection_owner, monkeypatch, floor, probability):
+    """The sizes of the table above - 100, 65, 30, 100 shares and none - are not reached: the
+    entry is refused before anything is proposed, so nothing is sized."""
+    ctx = native_protection_owner
+    _confidence_floor(monkeypatch, floor)
+    _the_executors_position_read_comes_back_incomplete(ctx, monkeypatch, -500)
+    _at(ctx, monkeypatch, TS)
+
+    ctx.manager._process_signal(ctx.work(quantity=0, probability=probability, max_hold_bars=5))
+
+    nothing_was_sent_on_the_incomplete_read(ctx, -500)
+
+
+@pytest.mark.parametrize('floor', [0.3, 0.0], ids=['floor 0.3', 'no floor'])
+def test_an_auto_sized_entry_whose_probability_is_not_a_number_is_not_sent_on_a_read_that_says_it_is_incomplete(
+        native_protection_owner, monkeypatch, floor):
+    """BUG-21's full-size order is not an exit here any more: there is no order."""
+    ctx = native_protection_owner
+    _confidence_floor(monkeypatch, floor)
+    _the_executors_position_read_comes_back_incomplete(ctx, monkeypatch, -500)
+    _at(ctx, monkeypatch, TS)
+
+    ctx.manager._process_signal(ctx.work(quantity=0, probability=float('nan'), max_hold_bars=5))
+
+    nothing_was_sent_on_the_incomplete_read(ctx, -500)
 
 
 # ---------------------------------------------------------------------------

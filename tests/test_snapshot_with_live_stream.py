@@ -28,6 +28,25 @@ from trader.listeners.ibreactive import IBAIORx
 AAPL = Contract(secType='STK', conId=265598, symbol='AAPL', exchange='SMART', currency='USD')
 
 
+@pytest.fixture
+def a_loop_for_the_thread():
+    """For a SYNCHRONOUS test that drives an ``IB`` object. ib_async asks eventkit for the
+    thread's event loop on every send; after an async test there is none, so eventkit makes
+    one, sets it for the thread - and nobody closes it: the next async test sets its own and
+    the one eventkit made is left, unclosed and in a reference cycle, for the cycle collector.
+    asyncio says 'unclosed event loop' when that frees it, in whatever test is running then.
+    On 2026-12-15 that was the compile of a file in tests/test_sources_compile_clean.py, the
+    next file of that process, which records every warning raised while a file compiles and
+    failed for it. So the loop such a test runs on is made HERE, and closed here."""
+    loop = asyncio.new_event_loop()
+    asyncio.set_event_loop(loop)
+    try:
+        yield loop
+    finally:
+        loop.close()
+        asyncio.set_event_loop(None)
+
+
 def _rx():
     rx = IBAIORx('127.0.0.1', 1, 1)
     make_ready(rx.ib)
@@ -110,7 +129,7 @@ async def test_an_unqualified_contract_does_not_fail_on_the_lookup():
     assert ticker is None and has_stream is False
 
 
-def test_the_request_id_is_only_claimed_when_a_request_was_sent():
+def test_the_request_id_is_only_claimed_when_a_request_was_sent(a_loop_for_the_thread):
     rx, sent = _rx()
     peeked = rx.ib.client._reqIdSeq
     assert rx._sent_req_id(peeked) == -2          # nothing sent since the peek
@@ -122,7 +141,7 @@ def test_the_request_id_is_only_claimed_when_a_request_was_sent():
     assert rx._sent_req_id(again) == -2
 
 
-def test_an_error_for_a_later_request_is_not_delivered_to_a_deduplicated_subscriber():
+def test_an_error_for_a_later_request_is_not_delivered_to_a_deduplicated_subscriber(a_loop_for_the_thread):
     from trader.listeners.ibreactive import IBAIORxError
     rx, sent = _rx()
     _stream(rx)

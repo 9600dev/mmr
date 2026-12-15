@@ -203,6 +203,13 @@ CENSUS = [
     ('Trader._restore_displaced', 'asyncio.wait_for(obs.pipe, timeout=8.0)', 1, 8.0, HERE),
     ('Trader._restore_displaced',
      "await_acceptance(timeout=getattr(self, 'ACCEPTANCE_TIMEOUT_S', 4.0))", 1, 4.0, HERE),
+    # IB's verdict on a direct order (`mmr close`, `mmr sell`), waited for ONLY when its placement
+    # cancelled one of the caller's own working exits: a rejection puts them back (owner decision 4,
+    # and the answer of 2026-12-15 about this door: "Wait for IB's verdict ... at most 4 s"; D57).
+    # A direct order that cancelled nothing never reaches the wait (section 3, and
+    # tests/test_direct_close_waits_for_the_verdict.py).
+    ('Trader._rejected_after_displacing',
+     "await_acceptance(timeout=getattr(self, 'ACCEPTANCE_TIMEOUT_S', 4.0))", 1, 4.0, HERE),
     ('Trader.check_order_margin',
      'asyncio.wait_for(self.client.ib.whatIfOrderAsync, timeout=self.WHATIF_TIMEOUT_S)', 1, 10.0, HERE),
     # the gate's order history, read in the gate's worker thread (owner decision 16a, D43): each
@@ -212,9 +219,12 @@ CENSUS = [
     ('Trader._place_expressive_order', 'self.risk_gate.evaluate_off_loop()', 1, 2 * 2.0, HERE),
     # ---- the sidecar, in a worker thread
     ('Trader._run_order_intent', 'asyncio.to_thread(self.server_order_journal)', 1, SIDECAR_S, SIDECAR),
-    ('Trader._run_order_intent', 'asyncio.to_thread(journal.claim)', 1, SIDECAR_S, SIDECAR),
+    # (one more claim and one more finish than a first request makes: the two writes that claim
+    # again the id of an EXIT refused while a connection's setup was owed, at the repeat of that
+    # id and nowhere else - owner decision 17a, D07b. The same store, the same busy wait.)
+    ('Trader._run_order_intent', 'asyncio.to_thread(journal.claim)', 2, SIDECAR_S, SIDECAR),
     ('Trader._run_order_intent', 'asyncio.to_thread(journal.get)', 3, SIDECAR_S, SIDECAR),
-    ('Trader._run_order_intent', 'asyncio.to_thread(journal.finish)', 2, SIDECAR_S, SIDECAR),
+    ('Trader._run_order_intent', 'asyncio.to_thread(journal.finish)', 3, SIDECAR_S, SIDECAR),
     ('Trader._floor_order_ids', 'asyncio.to_thread(self.server_order_journal)', 1, SIDECAR_S, SIDECAR),
     ('Trader._floor_order_ids', 'asyncio.to_thread(journal.max_order_id)', 1, SIDECAR_S, SIDECAR),
     ('Trader._load_reservations', 'asyncio.to_thread(self.server_order_journal)', 1, SIDECAR_S, SIDECAR),
@@ -261,10 +271,15 @@ CENSUS = [
     # the method handed to _run_order_intent, and the rx.of / rx.throw it returned
     ('Trader._run_order_intent', 'call()', 3, 0.0, INSIDE),
     ('Trader._run_order_intent', 'observable.pipe()', 1, 0.0, INSIDE),
+    # its own inner function (the two writes named above are its awaits, counted with the wrapper)
+    ('Trader._run_order_intent', 'reopened_for_an_exit()', 1, 0.0, INSIDE),
     # its own inner function, whose awaits are counted with it
     ('Trader._place_expressive_order', '_place_and_wait()', 8, 0.0, INSIDE),
     ('Trader._place_order_simple', 'reduce_obs.pipe()', 1, 0.0, INSIDE),
     ('Trader._place_order_simple', 'open_obs.pipe()', 1, 0.0, INSIDE),
+    # the receipt of a direct order that cancelled one of the caller's exits, taken where its
+    # verdict is then waited for (the row of Trader._rejected_after_displacing above)
+    ('Trader._place_order_simple', 'placed.pipe()', 1, 0.0, INSIDE),
     # an asyncio.Event the observer sets on subscribe
     ('Trader._place_standalone_order', 'task.wait()', 1, 0.0, INSIDE),
 ]

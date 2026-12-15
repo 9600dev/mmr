@@ -45,11 +45,13 @@ the gate with fixed inputs, and say so.)
 import asyncio
 import re
 import sqlite3
+import time as _real_time
 from types import SimpleNamespace
 from unittest.mock import AsyncMock, MagicMock
 
 import pytest
 
+from quote_support import live_now
 from reconnect_harness import CLIENT_ID, LinkWorld, stock
 from trader.common.ib_compat import OrderNotSent
 from trader.data.event_store import EventType
@@ -102,6 +104,21 @@ class World(LinkWorld):
         trader.check_order_margin = AsyncMock(return_value={
             'initMarginAfter': 100.0, 'equityWithLoanAfter': 1_000_000.0})
         trader.convert_notional = lambda value, currency, target='BASE': value
+        # (Integration of unit D60, batch 20; owner decision 7: an opening part is not placed on a quote
+        # that is not usable.) The quote is held fixed as well - received just now, live - because what
+        # the rule decides about a quote is another file's subject (tests/test_opening_quote_is_judged.py).
+        # As this harness hands it over it is neither: its gateway answers a snapshot with prices and no
+        # market-data type, and the trader's modules read a virtual ``time`` whose epoch is arbitrary
+        # while ib_async stamps a Ticker with the real clock - by the trader's reading the quote was a
+        # month old. So the age is read against the clock that stamped it, and each read is stamped as
+        # every other fixture quote is (tests/quote_support.py).
+        trader._quote_clock = _real_time.time
+        read = trader.client.get_snapshot
+
+        async def read_just_now_and_live(*args, **kwargs):
+            return live_now(await read(*args, **kwargs))
+
+        trader.client.get_snapshot = read_just_now_and_live
 
     # -- what the gateway received ---------------------------------------------------------------
     def frames(self, intent=None) -> list:

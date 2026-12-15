@@ -372,6 +372,64 @@ class IntentStore:
         return False
 
 
+class AccountRecord:
+    """The account the executor's intents in a sidecar were written under.
+
+    Owner decision 2 (BUG-63): the executor's stores belong to ONE account.
+    The marker is one row of ``executor_account`` in the same SQLite file as
+    the intents, so a backup or a restore of the sidecar carries it. The
+    table is the executor's own - the journal the services share is created
+    without it - and is made here, when an executor opens its stores.
+
+    Separate from ``IntentStore`` on purpose: it holds no intent and changes
+    none. What is outstanding is asked of the intent store (``all``), and a
+    finished intent is marked settled through its ``update``.
+    """
+
+    def __init__(self, journal: ExecutionJournal):
+        self.journal = journal
+        with self.journal.transaction() as conn:
+            conn.execute('CREATE TABLE IF NOT EXISTS executor_account '
+                         '(account TEXT NOT NULL, bound_at REAL NOT NULL, how TEXT NOT NULL)')
+
+    def account_marker(self) -> Optional[str]:
+        """The account this sidecar's intents were written under; None when it does not say."""
+        with self.journal.transaction() as conn:
+            row = conn.execute('SELECT account FROM executor_account LIMIT 1').fetchone()
+        return str(row['account']) if row else None
+
+    def bind_account(self, account: str, how: str) -> None:
+        """Record ``account`` as the one this sidecar's intents belong to (at most one row)."""
+        with self.journal.transaction() as conn:
+            conn.execute('DELETE FROM executor_account')
+            conn.execute('INSERT INTO executor_account VALUES (?, ?, ?)', [str(account), time.time(), str(how)])
+
+    def opened_under(self, intent_ids) -> dict:
+        """{intent id: account} as the TRADER journaled each of ``intent_ids``.
+
+        Read-only. ``server_order_intents`` is the trader's table in this same
+        sidecar: every order the executor sends is claimed there under the
+        executor's own intent id together with the account it went to. An id
+        the trader never claimed (or a sidecar the trader has never opened)
+        is simply absent from the answer.
+        """
+        wanted = sorted({str(intent_id) for intent_id in intent_ids if intent_id})
+        found: dict = {}
+        if not wanted:
+            return found
+        with self.journal.transaction() as conn:
+            if conn.execute("SELECT 1 FROM sqlite_master WHERE type='table' "
+                            "AND name='server_order_intents'").fetchone() is None:
+                return found
+            for start in range(0, len(wanted), 500):
+                chunk = wanted[start:start + 500]
+                marks = ','.join('?' for _ in chunk)
+                for row in conn.execute(
+                        f'SELECT intent_id, account FROM server_order_intents WHERE intent_id IN ({marks})', chunk):
+                    found[row['intent_id']] = row['account']
+        return found
+
+
 def timestamp_text(value) -> str:
     if hasattr(value, 'to_pydatetime'):
         value = value.to_pydatetime()

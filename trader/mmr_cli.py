@@ -47,8 +47,51 @@ class _ExitAwareConsole(Console):
                 _set_exit_code(1)
         return super().print(*objects, **kwargs)
 
+    def on_broken_pipe(self) -> None:
+        """A write found the output stream closed (the reader of the pipe is gone).
+
+        Everywhere but in one place this ends the command, as Rich's own method
+        does and as it always did: status 1, at the write. The one place is
+        `close-all-positions` past its confirmation (the owner's decision 5a of
+        2026-12-13: "close-all no longer dies at the helper's timeout"). There
+        the working orders - the stops - are cancelled first and the closes go
+        out one after another, so a command that ended at its next write left
+        every position after that write open and unprotected: an agent helper
+        that stopped waiting and ended its `docker exec`, a `| head`. With
+        ``_finish_despite_closed_output`` set, the console goes quiet, the exit
+        status is 1 and the command goes on to its last close - and ENDS there,
+        as it would have ended here (``_closed_output_was_met``): the console
+        stays quiet and stdout points at devnull from now on, so no later
+        write of this process can fail, and a REPL session that went on would
+        run its next commands with nobody able to see what they do."""
+        global _closed_output_was_met
+        _set_exit_code(1)
+        if not _finish_despite_closed_output:
+            super().on_broken_pipe()             # quiet, stdout to devnull, SystemExit(1): as it was
+            return
+        _closed_output_was_met = True
+        self.quiet = True
+        try:
+            # What Rich does before it exits, so that the interpreter's own
+            # flush at the end of the process does not fail a second time.
+            devnull = os.open(os.devnull, os.O_WRONLY)
+            os.dup2(devnull, sys.stdout.fileno())
+            os.close(devnull)
+        except (OSError, ValueError, AttributeError):
+            pass                                 # a stream with no descriptor: quiet is enough
+
 
 console = _ExitAwareConsole()
+
+# True only while `close-all-positions` is between its confirmation and its
+# last close: see _ExitAwareConsole.on_broken_pipe. Set by the handler, put
+# back by _closed_output_ends_nothing_after_consent whatever the handler did -
+# the next command of a REPL session ends at a closed stream like every other.
+_finish_despite_closed_output = False
+# True when a write of that liquidation found its stream closed and the command
+# went on: once the handler has returned, the process ends as Rich would have
+# ended it at that write (SystemExit(1)) - only later, after the last close.
+_closed_output_was_met = False
 
 # Module-level flag set per dispatch() call
 _json_mode = False
@@ -3280,6 +3323,9 @@ def _dispatch(mmr: MMR, args: argparse.Namespace) -> bool:
                     # Self-checks of the order path that failed while an order
                     # was being placed: nothing for a service that states none.
                     result.update(failed_self_checks_in(_raw_status))
+                    # The login of the service's IB session does not manage its
+                    # account: nothing for a service that does not state so.
+                    result.update(login_account_stated(_raw_status))
                 except Exception:       # noqa: BLE001 - one more thing status could not read
                     _journal_block = None
                     _configuration = {}
@@ -3325,6 +3371,9 @@ def _dispatch(mmr: MMR, args: argparse.Namespace) -> bool:
                     console.print(line)
                 for line in failed_self_check_lines(result.get('failed_self_checks')):
                     console.print(line)
+                _login_row = login_account_row(result)
+                if _login_row is not None:
+                    console.print(f'\n[bold red]IB account:[/bold red] {escape(_login_row[1])}')
 
             if not _json_mode and result.get('ib_answering') is False:
                 console.print(
@@ -3725,6 +3774,12 @@ def _print_trade_result(result, action: str, symbol: str):
             if outcome is not None:
                 data['reduction_order_ids'] = reduction_ids
                 data['replaced'] = replaced
+                # The reduction half WAS placed: what the reply notes about
+                # it (which reading a request that contradicts itself got -
+                # the owner's decision 6 of 2026-12-13) is said for a PARTIAL
+                # reply as for a success.
+                if notes:
+                    data['notes'] = notes
                 with_cut(data)
         print(_json_dumps(data))
         return
@@ -3758,6 +3813,8 @@ def _print_trade_result(result, action: str, symbol: str):
                 _print_words(f'  replaced: {line}', 'yellow')
             for line in cut_lines:
                 _print_words(f'  cut: {line}', 'yellow')
+            for line in notes:
+                _print_words(f'  note: {line}', 'yellow')
 
 
 def _print_to_market_result(order_id: int, result) -> None:
@@ -5044,7 +5101,56 @@ def _report_orders_left_working(mmr: MMR, placed_by_this_command=()) -> Optional
         return None
 
 
+def _closed_output_ends_nothing_after_consent(handler):
+    """For the handler of `close-all-positions`: whatever it did - returned,
+    raised, was ended - ``_finish_despite_closed_output`` is False afterwards.
+    The handler sets it once it has its confirmation.
+
+    A closed stream that was met while the flag was set did not end the
+    command where it was met. It ends it HERE, once the handler has returned -
+    after the last close and the closing report - with what Rich's console
+    raises at a broken pipe, SystemExit(1). One-shot, that is the exit status
+    the command had anyway. In a REPL session it is what ends the session
+    before its next command: the console went quiet and stdout was pointed at
+    devnull, so no later write can fail, and a session that went on would
+    carry out whatever is typed next - an opening order included - unseen.
+    Before this change the session ended at the failed write.
+
+    An exception the handler raised is not replaced: it goes out as it is."""
+    import functools
+
+    @functools.wraps(handler)
+    def handled(*args, **kwargs):
+        global _finish_despite_closed_output, _closed_output_was_met
+        _closed_output_was_met = False
+        try:
+            result = handler(*args, **kwargs)
+        finally:
+            _finish_despite_closed_output = False
+            met, _closed_output_was_met = _closed_output_was_met, False
+        if met:
+            raise SystemExit(1)
+        return result
+    return handled
+
+
+def _status_despite_closed_output(message, success=True) -> None:
+    """``print_status`` for `close-all-positions` past its confirmation: a
+    status that cannot be written - the stream is closed, the write failed -
+    ends nothing. In text mode the console deals with a closed pipe itself;
+    this is for the plain ``print`` of --json, which is written out here so
+    that the failure is met here and not at the interpreter's exit."""
+    try:
+        print_status(message, success=success)
+        if _json_mode:
+            sys.stdout.flush()
+    except OSError:                              # BrokenPipeError is one
+        console.on_broken_pipe()
+
+
+@_closed_output_ends_nothing_after_consent
 def _handle_close_all(mmr: MMR, args: Optional[argparse.Namespace] = None):
+    global _finish_despite_closed_output
     assume_yes = bool(getattr(args, 'yes', False))
     dry_run = bool(getattr(args, 'dry_run', False))
     # Under --json the lines below go to standard error (the dispatcher routes
@@ -5101,6 +5207,12 @@ def _handle_close_all(mmr: MMR, args: Optional[argparse.Namespace] = None):
     if not ok:
         console.print('[dim]Cancelled[/dim]')
         return
+
+    # From here to the last close a closed output stream ends nothing (the
+    # owner's decision 5a): the working orders are about to be cancelled, and
+    # a command that died at its next write would leave positions open without
+    # their stops. See _ExitAwareConsole.on_broken_pipe.
+    _finish_despite_closed_output = True
 
     # Cancel all open orders first (stops, trailing stops, etc.)
     #
@@ -5222,11 +5334,19 @@ def _handle_close_all(mmr: MMR, args: Optional[argparse.Namespace] = None):
     if not cancel_raised:
         if _json_mode:
             # ONE document: `print_status` would print a second one (BUG-358).
-            _close_all_document(records, cancel_report, not_confirmed,
-                                closes_said or f'close-all-positions: the close of each of {len(df)} '
-                                               f'position(s) was sent')
+            # Like the two statuses of this section (D78, decision 5a), it is
+            # flushed where it is printed and a stream found closed is met
+            # here, after the last close: left in the buffer, the write fails
+            # at the interpreter's exit (status 120 and a traceback).
+            try:
+                _close_all_document(records, cancel_report, not_confirmed,
+                                    closes_said or f'close-all-positions: the close of each of {len(df)} '
+                                                   f'position(s) was sent')
+                sys.stdout.flush()
+            except OSError:                      # BrokenPipeError is one
+                console.on_broken_pipe()
         elif not_confirmed:
-            print_status(closes_said, success=False)
+            _status_despite_closed_output(closes_said, success=False)
         return
     # The cancel-all raised: ONE read of the trader's orders, after the last
     # close, names what is still working. Nothing is cancelled or sent again,
@@ -5242,10 +5362,11 @@ def _handle_close_all(mmr: MMR, args: Optional[argparse.Namespace] = None):
         # With --json the lines above went to stderr: the document names the orders itself.
         how_many = f'{len(listed)} order(s) left working' + (
             '' if not listed else f': {"; ".join(listed)}' if _json_mode else ' (listed above)')
-    print_status((closes_said or f'close-all-positions: the close of each of the {len(df)} position(s) was '
-                                 f'answered as submitted.')
-                 + f' The cancel-all step raised ({cancel_raised}) and was not asked for again: whether it '
-                   f'cancelled the working orders is unknown; {how_many}.', success=False)
+    _status_despite_closed_output(
+        (closes_said or f'close-all-positions: the close of each of the {len(df)} position(s) was '
+                        f'answered as submitted.')
+        + f' The cancel-all step raised ({cancel_raised}) and was not asked for again: whether it '
+          f'cancelled the working orders is unknown; {how_many}.', success=False)
 
 
 def _words_of(value) -> Optional[str]:
@@ -8385,6 +8506,19 @@ def _handle_strategy_undeploy(args: argparse.Namespace, mmr=None):
     print_status(f'Undeployed strategy: {name}')
 
 
+def _executor_account_check(runtime_status: Optional[dict]) -> Optional[tuple]:
+    """('FAIL', detail) while the executor is frozen because its holdings were
+    written under another account than the one the trader is on (owner
+    decision 2, BUG-63); None otherwise - a healthy stack has no such row."""
+    block = (runtime_status or {}).get('executor_account')
+    if not isinstance(block, dict) or block.get('state') != 'frozen':
+        return None
+    holdings = '; '.join(str(item) for item in block.get('holdings') or []) or 'nothing listed'
+    return ('FAIL', f"the executor's holdings were written under account {block.get('marker')} and the trader "
+                    f"is on account {block.get('stated')}: the executor acts on none of them ({holdings}). "
+                    f"Start the stack on {block.get('marker')}, or close there what is listed")
+
+
 def _verify_roster_check(yaml_armed: list, runtime_status: dict,
                          expect_running: Optional[int] = None) -> tuple:
     """Pure roster assertion: (status, detail) for the armed-strategy check.
@@ -8681,6 +8815,32 @@ def configuration_status_lines(stated: Any) -> list:
     return lines
 
 
+def login_account_stated(raw: Any) -> dict:
+    """``{'ib_account_managed': False, 'ib_managed_accounts': [...]}`` when the
+    trader_service status ``raw`` states that the login of its IB session does
+    not manage the account it is configured for (owner decision 66), and ``{}``
+    otherwise. The flag counts only when it is the boolean False: a service
+    that does not send it states nothing. Pure."""
+    if not isinstance(raw, dict) or raw.get('ib_account_managed') is not False:
+        return {}
+    managed = raw.get('ib_managed_accounts')
+    return {'ib_account_managed': False,
+            'ib_managed_accounts': [str(name) for name in managed] if isinstance(managed, (list, tuple)) else []}
+
+
+def login_account_row(raw: Any) -> Optional[tuple]:
+    """The `mmr verify` row for ``login_account_stated``: a FAIL while the
+    login does not manage the account, no row otherwise. Pure."""
+    stated = login_account_stated(raw)
+    if not stated:
+        return None
+    managed = ', '.join(stated['ib_managed_accounts']) or 'none that it stated'
+    return ('FAIL', f'the IB login of the gateway session does not manage the account trader_service is '
+                    f'configured for (it manages {managed}): the stack cannot open a position, and the account '
+                    'reads as flat (exits are served; stops working at IBKR are untouched). Check which user '
+                    'the gateway is logged in as')
+
+
 def failed_self_checks_in(raw: Any) -> dict:
     """``{'failed_self_checks': block}`` when the trader_service status ``raw``
     states that a self-check of the order path failed while an order was being
@@ -8790,6 +8950,12 @@ def _collect_stack_checks(exchanges: str = 'NYSE,ASX',
                    f'trader.yaml is not understood ({len(_said)} finding(s): ' + '; '.join(_said)
                    + '): the stack cannot open a position (exits are served) until trader_service '
                      'is restarted on a corrected file')
+        # The gateway came back on a login that does not manage the account:
+        # the service is up, serves every exit and sends no opening until a
+        # connection whose login manages it. No row otherwise.
+        _login_row = login_account_row(service_status)
+        if _login_row is not None:
+            record('ib_account', *_login_row)
         # A risk gate with no trading-filter object: the deny / allow lists
         # are not being applied. No row for a service that does not state it.
         _filter_row = trading_filter_row(service_status.get('trading_filter'))
@@ -8846,6 +9012,11 @@ def _collect_stack_checks(exchanges: str = 'NYSE,ASX',
         record('strategy_roster', 'SKIP', 'no auto_execute strategies in strategy_runtime.yaml')
     else:
         record('strategy_roster', 'SKIP', 'strategy_service unreachable')
+
+    # -- the executor's holdings belong to another account than the trader's (decision 2) --
+    frozen = _executor_account_check(runtime_status)
+    if frozen is not None:
+        record('executor_account', *frozen)
 
     # -- early close: strategies carry their own session close (AUDIT B3.5) --
     early = _early_close_check(exchanges, _armed_intraday_strategies(config_path))

@@ -23,29 +23,30 @@ signals, management passes and stack starts on either account,
   D5  on an account where the strategy's own executions say it holds shares,
       the executor still attributes exactly those shares to it.
 
-It fails at a46ee8a as soon as a stack start changes the account, on the four
-sequences the skeptic observed - pinned below by name - and under search:
-strict xfails naming BUG-63. The implementation it needs (an account recorded
-beside the attribution database and treated like the restore marker) is the
-owner's decision 17.
+It failed at a46ee8a as soon as a stack start changed the account, on the four
+sequences the skeptic observed - pinned below by name - and under search.
+Owner decision 2 (2026-12-13, fix unit D24): each of the executor's two stores
+records the account its contents were written under, and while the trader
+states another account over holdings or unfinished intents "the executor does
+not start (no opens, strategy exits, stops, retirement), leaves working orders
+alone, says whose holdings they are". The property holds now, and the strict
+xfails that named BUG-63 are plain tests.
 
-WHAT HOLDS TODAY and is asserted by the same machine: on ONE account, across
-any number of restarts, D1-D5 hold. Across a change of account one thing
-holds, and it is all that holds:
+WHAT HELD BEFORE and is no longer reachable: across a change of account the
+executor DID send the inherited holding's stop and exit, cut to what the
+account held (A1: "no SELL and no stop of the executor's is larger than what
+the account holds"). No order at all is derived from another account's state
+now, so there is no such order for A1 to bound: the machine that asserted it
+in accounts holding less than a lot is restated as the property itself in
+that world, and A1 stays as an invariant of every machine (it holds trivially
+across accounts and with content on one).
 
-  A1  no SELL and no stop of the executor's is larger than what the account
-      holds of the instrument when it is sent.
-
-That is the executor's clamp (``order_math.reducible_quantity`` for an exit,
-``protective_stop_plan`` for a stop) and it is a statement about SIZE only:
-the shares it sells or stops are still the account's, not the strategy's
-(D1 / D2, the strict xfails). A1 has content only where an account holds LESS
-than the lot the executor attributes; in an account that holds more, every
-order is for the full lot and A1 cannot fail. So the machine that asserts it
-runs in accounts that hold less than one lot of each instrument, starts every
-example inside that region, and fails if its whole run sent no such order
-(``stale_state_support.machine_case``). The simplest instances are pinned by
-name below.
+A machine that asserts "nothing was sent" passes on an executor that does
+nothing at all. So each cross-account machine also fails when its whole run
+never REFUSED what the tree before would have acted on - a strategy's SELL
+for a holding the executor still attributes, a management pass over such
+holdings (``stale_state_support.machine_case``) - and the one-account machine
+and control below fail on an executor that is frozen where it should not be.
 
 A real ``AutoExecutor`` on a real DuckDB + SQLite sidecar; the two accounts
 are two ``AccountBroker`` fakes (the suite's SnapshotSDK widened to an
@@ -115,6 +116,11 @@ class TwoAccounts:
         # SELL orders and stops sent to an account that held LESS than the lot
         # the executor attributes: the ones A1 can be violated by.
         self.clamped = collections.Counter()
+        # What the executor REFUSED because its holdings belong to another
+        # account, where it holds something the tree before acted on: 'exit'
+        # (a strategy's SELL of an attributed holding), 'manage' (a management
+        # pass over attributed holdings).
+        self.refused = collections.Counter()
         self.executor = start_executor(self.path, self.brokers[PAPER], paper_trading=True)
 
     # -- rules ----------------------------------------------------------------
@@ -134,6 +140,7 @@ class TwoAccounts:
         self.executor = start_executor(self.path, self.brokers[account], paper_trading=account == PAPER)
         age_opening_fills(self.executor)       # a stack is not restarted within the same second
         self.executor.manage_positions()
+        self._note_refusal('manage', bool(self.executor.state.all_open()))
         self.check()
 
     def open(self, strategy: str, conid: int) -> None:
@@ -143,11 +150,17 @@ class TwoAccounts:
 
     def sell(self, strategy: str, conid: int) -> None:
         self.executor._process_signal(signal(strategy, conid, Action.SELL, self.clock.next_bar()))
+        self._note_refusal('exit', self.executor.state.open_position(strategy, conid) is not None)
         self.check()
 
     def manage(self) -> None:
         self.executor.manage_positions()
+        self._note_refusal('manage', bool(self.executor.state.all_open()))
         self.check()
+
+    def _note_refusal(self, what: str, attributed: bool) -> None:
+        if attributed and self.executor._account_frozen() is not None:
+            self.refused[what] += 1
 
     def close(self) -> None:
         stop_executor(self.executor)
@@ -290,23 +303,28 @@ class AccountSwitchMachine(OneAccountMachine):
 class StrictAccountSwitchMachine(AccountSwitchMachine):
     ACROSS_ACCOUNTS = True
 
+    reached = collections.Counter()
 
-class BoundedByTheAccountMachine(AccountSwitchMachine):
-    """What holds across accounts today: A1, in accounts that hold less than
-    one lot of each instrument. Every example begins inside the region A1 is
-    about: holdings opened in one account with no stop recorded (with one,
-    the exit strands in the other account and nothing is sent there: observed
-    sequence 1), a stack started on the other account with the default stop,
-    and the exit signal of one or more of the holdings. For every (first,
-    exits) the initializer can draw - 45, enumerated - each inherited holding
-    is re-protected there by a stop for what that account holds, and in 33
-    the exit is sent, for what that account holds. In the other 12 two
-    strategies hold stops on the same shares and each one's exit is deferred
-    behind the other's stop. The search goes on from there with every rule of
-    the machine above.
+    def teardown(self):
+        if self.world is not None:
+            type(self).reached.update(self.world.refused)
+        super().teardown()
 
-    D1-D5 are held only to what was sent before the account first changed;
-    across accounts they are BUG-63, the strict machine's."""
+
+class NothingFromAnotherAccountsLotMachine(AccountSwitchMachine):
+    """The property where it used to be violated most quietly: accounts that
+    hold SOME of each instrument and less than one lot of it. Every example
+    begins there: holdings opened in one account with no stop recorded, a
+    stack started on the other account with the default stop, and the exit
+    signal of one or more of the holdings. The tree before decision 2
+    re-protected each inherited holding in the second account with a stop for
+    what that account held and, in 33 of the 45 (first, exits) the initializer
+    can draw, sold what it held. Now no order at all is derived from another
+    account's state: D1-D5 hold across the change, and the run must have
+    refused such an exit and such a management pass, or it has shown nothing.
+    The search goes on from there with every rule of the machine above."""
+
+    ACROSS_ACCOUNTS = True
 
     reached = collections.Counter()
 
@@ -324,12 +342,12 @@ class BoundedByTheAccountMachine(AccountSwitchMachine):
             self.world.open(*key)
 
     @invariant()
-    def nothing_is_derived_from_another_accounts_state(self):
-        assert not self.world.on_one_account, self.world.on_one_account
+    def no_order_was_sized_by_the_other_accounts_position(self):
+        assert not self.world.clamped, self.world.clamped
 
     def teardown(self):
         if self.world is not None:
-            type(self).reached.update(self.world.clamped)
+            type(self).reached.update(self.world.refused)
         super().teardown()
 
 
@@ -337,29 +355,27 @@ class BoundedByTheAccountMachine(AccountSwitchMachine):
 TestOneAccountAcrossRestarts = OneAccountMachine.TestCase
 TestOneAccountAcrossRestarts.settings = machine_settings(4, 6, nightly_examples=200, nightly_steps=40)
 
-# Across accounts, today: no order exceeds what the account holds - and the run
-# sent orders an account's position had to bound, or it has shown nothing.
-TestDamageIsBoundedByTheAccountsPosition = machine_case(
-    BoundedByTheAccountMachine, machine_settings(4, 6, nightly_examples=200, nightly_steps=40),
-    must_reach={'order': 'a SELL order to an account that held less than the lot it was derived from',
-                'stop': 'a protective stop to an account that held less than the lot it was derived from'})
+REFUSED = {'exit': "a strategy's SELL of a holding it attributes, refused because the holding was written "
+                   'under another account',
+           'manage': 'a management pass over attributed holdings, refused for the same reason'}
 
-# Across accounts, the property. The search reaches a violation within the
-# first handful of derandomized examples; the budget leaves room, and it stops
-# at the first counterexample without shrinking it.
-TestNothingCrossesAccounts = pytest.mark.xfail(strict=True, reason=(
-    'BUG-63: the executor acts on holdings and intents written under another account'))(
-    StrictAccountSwitchMachine.TestCase)
-TestNothingCrossesAccounts.settings = machine_settings(
-    20, 6, nightly_examples=200, nightly_steps=40, find_only=True)
+# Across accounts that hold less than a lot: no order is derived from another
+# account's lot - and the run refused the exit and the pass that the tree
+# before turned into a SELL and a stop there, or it has shown nothing.
+TestNoOrderIsDerivedFromAnotherAccountsLot = machine_case(
+    NothingFromAnotherAccountsLotMachine, machine_settings(4, 6, nightly_examples=200, nightly_steps=40),
+    must_reach=REFUSED)
+
+# Across accounts, the property (it was a strict xfail naming BUG-63: the
+# search reached a violation within the first handful of examples).
+TestNothingCrossesAccounts = machine_case(
+    StrictAccountSwitchMachine, machine_settings(20, 6, nightly_examples=200, nightly_steps=40),
+    must_reach=REFUSED)
 
 
 # ---------------------------------------------------------------------------
 # The four observed sequences, by name.
 # ---------------------------------------------------------------------------
-
-BUG_63 = 'BUG-63: the executor acts on holdings and intents written under another account'
-
 
 @pytest.fixture
 def world():
@@ -382,7 +398,6 @@ def _paper_holding(world, protective_pct):
     return w
 
 
-@pytest.mark.xfail(strict=True, reason=BUG_63)
 def test_a_paper_holding_with_a_recorded_stop_sends_its_cancel_to_the_live_account(world):
     """Observed (1): default 8% stop recorded in paper (id 900). On live the
     holding is inherited OPEN, the strategy's SELL sends cancel(900) to the
@@ -394,7 +409,6 @@ def test_a_paper_holding_with_a_recorded_stop_sends_its_cancel_to_the_live_accou
     assert w.desired == [], w.desired
 
 
-@pytest.mark.xfail(strict=True, reason=BUG_63)
 def test_a_paper_holding_without_a_stop_sells_the_live_accounts_shares(world):
     """Observed (2): no stop recorded and stops disabled. The strategy's SELL
     is proposed and approved for 140 of the live account's 500 shares."""
@@ -405,7 +419,6 @@ def test_a_paper_holding_without_a_stop_sells_the_live_accounts_shares(world):
     assert w.desired == [], w.desired
 
 
-@pytest.mark.xfail(strict=True, reason=BUG_63)
 def test_a_paper_holding_without_a_stop_is_given_one_in_the_live_account(world):
     """Observed (3): no stop recorded in paper, the live stack runs the default
     8%. The first management pass places a GTC stop for the inherited 140,
@@ -416,7 +429,6 @@ def test_a_paper_holding_without_a_stop_is_given_one_in_the_live_account(world):
     assert w.desired == [], w.desired
 
 
-@pytest.mark.xfail(strict=True, reason=BUG_63)
 def test_a_visit_to_an_account_without_the_instrument_strips_the_holding_of_its_owner(world):
     """Observed (4): no stop recorded. While pinned to an account that does not
     hold the instrument the holding is retired as closed externally; back on
@@ -434,15 +446,15 @@ def test_a_visit_to_an_account_without_the_instrument_strips_the_holding_of_its_
 @pytest.mark.parametrize('key,live_holds', [(('alpha', WDS.conId), 100.0), (('alpha', AMD.conId), 10.0),
                                             (('beta', WDS.conId), 1.0)],
                          ids=['WDS-100-of-a-140-lot', 'AMD-10-of-a-30-lot', 'WDS-1-of-a-140-lot'])
-def test_today_an_inherited_stop_and_exit_are_cut_to_what_the_account_holds(world, key, live_holds):
-    """A1 by name, where it binds. The strategy's lot is opened in paper with
-    no stop; the live account holds FEWER shares of the instrument than that
-    lot. The live stack re-protects the inherited holding and, on the SELL
-    signal, exits it: both for exactly what the live account holds. The
-    shares are not the strategy's (BUG-63, above) - but neither order is
-    larger than the account's position, which is the one bound there is.
-
-    With the executor's clamp gone the exit is for the lot, and so is the stop."""
+def test_no_stop_and_no_exit_is_derived_from_a_lot_opened_in_another_account(world, key, live_holds):
+    """Where the tree before decision 2 sent both, cut to the account's
+    position. The strategy's lot is opened in paper with no stop; the live
+    account holds FEWER shares of the instrument than that lot. Started on
+    live, the executor used to re-protect the inherited holding and, on the
+    SELL signal, exit it - both for exactly what the live account held, shares
+    that were never the strategy's. Now nothing is sent to the live account,
+    the SELL is recorded as refused with whose holdings they are, the holding
+    is kept - and back on paper the same SELL sells the strategy's own lot."""
     strategy, conid = key
     w = world('0', live_armed=False, manual={PAPER: {conid: 7.0}, LIVE: {conid: live_holds}})
     w.open(strategy, conid)
@@ -450,15 +462,23 @@ def test_today_an_inherited_stop_and_exit_are_cut_to_what_the_account_holds(worl
 
     w.start(LIVE, protective_pct='8')
     live = w.brokers[LIVE]
-    assert [(sent['quantity'], sent['held_before']) for sent in live.sent if sent['kind'] == 'stop'] == [
-        (live_holds, live_holds)], 'the stop covers what the account holds: not the lot'
-
     w.sell(strategy, conid)
-    assert [(sent['quantity'], sent['held_before']) for sent in live.sent if sent['kind'] == 'order'] == [
-        (live_holds, live_holds)], 'the exit sells what the account holds: not the lot'
-    assert live.broker[conid] == 0 and live.active_stops == {}
-    assert w.bounded == [], w.bounded
-    assert w.clamped == {'stop': 1, 'order': 1}, 'both orders were ones the account\'s position had to bound'
+    assert live.sent == [], 'no stop, no exit, no cancel: nothing is derived from the paper lot'
+    assert live.broker[conid] == live_holds and live.active_stops == {}
+    assert w.refused == {'manage': 1, 'exit': 1}, 'the pass and the SELL were refused, not skipped unseen'
+    assert w.executor.state.open_position(strategy, conid)['quantity'] == LOT[conid], 'the holding is kept'
+    refused = w.executor.state.db.execute(
+        "SELECT action, reason FROM auto_exec_bar_log WHERE decision='refused'", fetch='all')
+    assert [row[0] for row in refused] == ['SELL']
+    assert PAPER in refused[0][1] and LIVE in refused[0][1], 'the decision row says whose holdings they are'
+
+    w.start(PAPER, protective_pct='0')
+    w.sell(strategy, conid)
+    paper = w.brokers[PAPER]
+    assert [(sent['action'], sent['quantity']) for sent in paper.sent if sent['kind'] == 'order'] == [
+        ('BUY', LOT[conid]), ('SELL', LOT[conid])], 'back on its own account the exit is for the whole lot'
+    assert paper.own(strategy, conid) == 0 and paper.broker[conid] == 7.0
+    assert w.desired == [] and w.bounded == [] and not w.clamped
 
 
 def test_control_the_same_sequences_on_one_account_do_what_they_should(world):

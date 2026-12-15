@@ -415,6 +415,15 @@ class TraderServiceApi(RPCHandler):
             if (result is not None and result.is_success() and isinstance(cuts, list)
                     and cuts and all(isinstance(cut, dict) for cut in cuts)):
                 result.cut = cuts
+            # Which reading a request that contradicts itself got (it says
+            # market and states a limit; a quantity of 0 with an amount - the
+            # owner's decision 6 of 2026-12-13): on the reply of an order that
+            # was PLACED, in whole or in part, as `notes`. The trader hands
+            # the list over for such a request and for no other.
+            request_notes = getattr(observable, 'request_notes', None)
+            if (result is not None and result.is_success() and isinstance(request_notes, list)
+                    and request_notes and all(isinstance(note, str) for note in request_notes)):
+                result.notes = list(request_notes)
             # The one warning a PLACED direct order carries when the working exits it
             # cancelled could not be read or described (BUG-224).
             exits_not_listed = ('working exit order(s) may have been cancelled to make room for this order and '
@@ -599,6 +608,17 @@ class TraderServiceApi(RPCHandler):
         # requests on that shape (321). Supply the routing venue at the boundary.
         contract = _routed(self.trader, contract)
         return await self.trader.client.get_snapshot(contract=contract, delayed=delayed)
+
+    @rpcmethod
+    async def get_opening_quote(self, contract: Contract) -> dict:
+        """The quote of ``contract`` and whether an OPENING may be sized or
+        valued on it, judged by this service (``Trader.opening_quote``; owner
+        decision 7). A read: ``MMR.approve`` asks it before it turns an
+        amount into shares for an entry that does not reduce a position, and
+        ``MMR.to_market`` before it cancels an order whose market replacement
+        would open. Routed like ``get_snapshot``."""
+        contract = _routed(self.trader, contract)
+        return await self.trader.opening_quote(contract)
 
     @rpcmethod
     async def get_market_depth(self, contract: Contract, num_rows: int = 5, is_smart_depth: bool = False) -> dict:
@@ -820,6 +840,10 @@ class TraderServiceApi(RPCHandler):
         # requests on that shape (321). Supply the routing venue at the boundary.
         contract = _routed(self.trader, contract)
         allow_open = True
+        # Why the trader may open nothing for a request the match authorises
+        # (a proposal named by something that is not exactly an int); ''
+        # for every other request.
+        opening_withheld = ''
         if getattr(self.trader, 'require_proposal_approval', False):
             # Passing an execution-spec dict is not evidence of review. The
             # server reads the approved row and compares the exact wire intent.
@@ -918,6 +942,37 @@ class TraderServiceApi(RPCHandler):
                     # the reason. A reduction is still forwarded below.
                     allow_open = False
                     reason = f'approved proposal could not be verified: {ex}'
+                if type(proposal_id) is not int:
+                    # The proposal that authorises an opening is named by
+                    # exactly an int, and by nothing else: the store answers
+                    # row 7 for 7.0, '7', ' 7 ' and True alike, and the
+                    # idempotency key the match expects is derived from the id
+                    # AS THE REQUEST SPELLS IT ('proposal:7.0',
+                    # 'proposal:True'), so one approval authorised one opening
+                    # per spelling of its number (BUG-123; owner decision 69
+                    # of 2026-12-13). Not isinstance: True is an int to
+                    # isinstance. Not int(): that is the conversion the store
+                    # already made.
+                    #
+                    # The rule is about OPENINGS, and what this handler knows
+                    # here is not whether the order is one: its own look at
+                    # the position, below, is made before the order lock, and
+                    # reads no reduction where the look under the lock finds
+                    # one (the broker reports a position after the execution
+                    # that made it; a position read fails). So the id is not
+                    # judged on that look. A request the match would have
+                    # authorised is handed to the trader exactly as it always
+                    # was - the same call, the same allow_open, the same
+                    # durable intent - and with it the sentence below: the
+                    # trader refuses, under the lock, the part it READS as
+                    # opening, and places every part that is an exit as it
+                    # did. A request the match does not authorise is answered
+                    # as it always was (a reduction this handler reads is
+                    # forwarded; anything else is refused before the trader is
+                    # asked), in this rule's words.
+                    reason = f'the proposal id must be an integer, got {type(proposal_id).__name__}'
+                    if allow_open:
+                        opening_withheld = reason
             if not allow_open:
                 logging.warning('proposal authorization refused opening remainder: %s', reason)
                 plan = self.trader.split_for_order(contract, action, quantity)
@@ -925,16 +980,32 @@ class TraderServiceApi(RPCHandler):
                     # Refused before the trader is asked: no intent claimed,
                     # no exit cancelled, no order reserved (BUG-182).
                     return SuccessFail.never_sent(error=f'Opening authorization refused: {reason}')
-        result = await self.trader.place_expressive_order(
-            contract=contract,
-            action=action,
-            quantity=quantity,
-            execution_spec=execution_spec,
-            algo_name=algo_name,
-            approver_key=approver_key,
-            client_intent_id=client_intent_id,
-            allow_open=allow_open,
-        )
+            elif opening_withheld:
+                logging.warning('proposal authorization refused opening remainder: %s', reason)
+        # Owner decision 4 of 2026-12-13: "after an IB rejection on an operator
+        # command the cancelled exits are put back no larger than the live
+        # position ... executor and emergency closes only report". The door is
+        # told by the order's OWNER name - the operator class ('', global,
+        # proposal, manual) is the operator's `approve`; a strategy's name is
+        # the executor's - and never by a word of any reply. Stated AROUND
+        # the call, not in it: what is handed to the trader is what it was,
+        # so no intent fingerprint changes; nothing is added to the wire; and
+        # the emergency close below states nothing.
+        from trader.trading.trading_runtime import put_back_on_rejection
+        with put_back_on_rejection(algo_name):
+            result = await self.trader.place_expressive_order(
+                contract=contract,
+                action=action,
+                quantity=quantity,
+                execution_spec=execution_spec,
+                algo_name=algo_name,
+                approver_key=approver_key,
+                client_intent_id=client_intent_id,
+                allow_open=allow_open,
+                # Stated only for a request that carries it: every other request
+                # reaches the trader with the arguments it always had.
+                **({'opening_withheld': opening_withheld} if opening_withheld else {}),
+            )
         return result
 
     @rpcmethod

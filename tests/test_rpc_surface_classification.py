@@ -206,6 +206,9 @@ TRADER_ENDPOINTS: Dict[str, Row] = {
     'get_orders': _row(READ, 'book.get_orders'),
     'get_pnl': _row(READ, 'get_pnl'),
     'get_snapshot': _row(READ, 'client.get_snapshot', 'routable_contract'),
+    # the quote and the server's verdict on it for an opening (owner decision 7): asked by approve before it
+    # sizes an amount, and by to-market before it cancels an order whose replacement would open
+    'get_opening_quote': _row(READ, 'opening_quote', 'routable_contract'),
     'get_snapshots_batch': _row(READ, 'get_snapshots_batch', 'routable_contract'),
     'get_market_depth': _row(READ, 'get_market_depth', 'routable_contract'),
     'get_published_contracts': _row(READ, 'zmq_pubsub_contracts.keys'),
@@ -293,7 +296,7 @@ def test_every_endpoint_is_classified(api_class):
 
 def test_the_surface_is_the_size_it_was_counted_at():
     assert {api.__name__: len(_walked(api)) for api in APIS} == {
-        'DataServiceApi': 4, 'StrategyServiceApi': 10, 'TraderServiceApi': 57}      # 56 + get_trading_identity (D23)
+        'DataServiceApi': 4, 'StrategyServiceApi': 10, 'TraderServiceApi': 58}      # 56 + get_trading_identity (D23) + get_opening_quote (D61)
 
 
 def test_exactly_two_endpoints_may_open_exposure():
@@ -2783,6 +2786,10 @@ _IMPORTED_INSIDE: Dict[type, FrozenSet[str]] = {
         'trader.trading.executioner.describe_displaced',            # wording for a result
         'trader.trading.executioner.TradeExecutioner',              # for one static constant, in _placement_deadline_s
         'trader.trading.trading_runtime.Action',                    # an enum
+        # a context manager that sets one flag for the call made inside it: whether a broker
+        # rejection of an operator's closing order puts the exits it cancelled back (fix unit
+        # D36, owner decision 4). It takes a bool and hands out nothing.
+        'trader.trading.trading_runtime.put_back_on_rejection',
     }),
     StrategyServiceApi: frozenset(),
     DataServiceApi: frozenset(),

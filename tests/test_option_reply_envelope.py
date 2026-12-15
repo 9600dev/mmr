@@ -305,34 +305,56 @@ def test_the_server_words_most_of_these_refusals_on_several_lines(method, tmp_pa
     (0, 'buy_option', 'BUY'), (0, 'sell_option', 'SELL'),
     (3, 'sell_option', 'SELL'), (-3, 'buy_option', 'BUY'),
 ], ids=['buy to open', 'sell to open', 'sell to reduce', 'buy to reduce'])
-def test_today_an_option_order_that_states_a_limit_and_market_is_at_the_broker_at_market(
+def test_an_option_order_that_states_a_limit_and_market_opens_nothing_and_reduces_at_market(
         held, method, action, tmp_path):
-    """Pin of today's behaviour, by name - not a statement of what is right.
-    The caller stated a limit of 1.00 AND market. Both reach the server, the
-    server builds a MARKET order, and the answer is a success: the limit
-    bounds nothing and nobody is told. Whether the pair is refused, and by
-    which layer, is the owner's decision 22."""
+    """The owner's decision 6 of 2026-12-13 (question 22c; fix unit D79),
+    restated from the pin of the behaviour before it ("... is at the broker at
+    market", all four ids placed).
+
+    The caller stated a limit of 1.00 AND market. Both reach the server, as
+    they always did. An order that OPENS is not sent - the server says that
+    it says both - and one that only REDUCES is placed as it always was: a
+    MARKET order, the limit not used, and the reply's notes say which reading
+    it got."""
     trader = coordinated_trader(tmp_path, option(), held=held, gate_enabled=True)
+    # This connection has completed its positions sync (what setup_subscriptions
+    # records): the position the server reads is the broker's answer. Before
+    # that the contradiction is not judged (see _synced below).
+    _synced(trader)
     service = _Service(trader, rows=[definition(**OPTION_ROW)])
 
     told = getattr(sdk_over(service), method)('AUDIT', '2026-12-18', 200.0, 'C', 2, limit_price=1.0, market=True)
 
     sent, = service.sent
     assert (sent['limit_price'], sent['market_order']) == (1.0, True)
+    if not held:
+        assert not told.is_success()
+        assert 'this order says market and states a limit price of 1.0' in told.error
+        assert placed_orders(trader) == []
+        return
     assert told.is_success(), told.error
     assert placed_orders(trader) == [(action, 2.0, 'MKT')]
     assert limits_at_the_broker(trader) == []
+    assert told.notes == ['placed as a MARKET order; the limit price 1.0 was not used']
 
 
-@pytest.mark.xfail(strict=True, reason='decision needed: 22 - (the option twin of BUG-77) an option order that '
-                                       'states a limit AND market=True is forwarded with both, the server builds '
-                                       'a market order and answers success')
+def _synced(trader) -> None:
+    """State that this Trader's connection has completed its positions sync,
+    as ``Trader.setup_subscriptions`` records it. The harness's Trader is
+    built without that record; the refusal of an opening that contradicts
+    itself (D79) is made only where it stands - while a connection is still
+    receiving its positions a holding that is not listed yet reads as flat,
+    and a close of it is an order that only reduces."""
+    trader._positions_synced_ib = trader.client.ib
+
+
 @pytest.mark.parametrize('method', ['buy_option', 'sell_option'])
 def test_an_opening_option_order_that_states_a_limit_and_market_is_not_placed(method, tmp_path):
     """Whichever layer refuses it - the command, the SDK, the server - an
     order whose price instruction contradicts itself opens nothing, and the
     caller is not told it succeeded."""
     trader = coordinated_trader(tmp_path, option(), held=0, gate_enabled=True)
+    _synced(trader)
     service = _Service(trader, rows=[definition(**OPTION_ROW)])
     try:
         told = getattr(sdk_over(service), method)('AUDIT', '2026-12-18', 200.0, 'C', 2, limit_price=1.0, market=True)

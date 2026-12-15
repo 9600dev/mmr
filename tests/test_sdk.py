@@ -15,6 +15,7 @@ PROJECT_ROOT = os.path.dirname(os.path.dirname(os.path.abspath(__file__)))
 if PROJECT_ROOT not in sys.path:
     sys.path.insert(0, PROJECT_ROOT)
 
+from opening_quote_support import opening_quote_answer
 from quote_support import live_now
 from trader.sdk import MMR, Subscription
 from trader.common.reactivex import SuccessFail, SuccessFailEnum
@@ -661,6 +662,8 @@ class TestToMarket:
         mock_client.rpc.return_value.cancel_order.side_effect = _cancel_ends(parent_trade)
         mock_client.rpc.return_value.place_expressive_order.return_value = SuccessFail.success()
         mock_client.rpc.return_value.get_status.return_value = {'require_proposal_approval': False}
+        # flat, so the replacement opens: the server is asked about the quote before the cancel
+        mock_client.rpc.return_value.get_opening_quote.return_value = {'usable': True, 'reason': ''}
 
         mmr = _make_mmr_with_mock(mock_client)
         result = mmr.to_market(36)
@@ -688,6 +691,7 @@ class TestToMarket:
         mock_client.rpc.return_value.cancel_order.side_effect = _cancel_ends(trade)
         mock_client.rpc.return_value.place_expressive_order.return_value = SuccessFail.success()
         mock_client.rpc.return_value.get_status.return_value = {'require_proposal_approval': False}
+        mock_client.rpc.return_value.get_opening_quote.return_value = {'usable': True, 'reason': ''}
 
         mmr = _make_mmr_with_mock(mock_client)
         result = mmr.to_market(10)
@@ -1725,6 +1729,9 @@ class TestApproveAmountConversion:
         ticker = FakeTicker()
         ticker.last = last_price
         mock_client.rpc.return_value.get_snapshot.return_value = live_now(ticker)
+        # ... and what the server says of that quote when an OPENING is to be sized on it: the
+        # call approve makes for an amount that does not reduce a position (owner decision 7).
+        mock_client.rpc.return_value.get_opening_quote.return_value = opening_quote_answer(ticker)
         mock_client.rpc.return_value.get_fx_rates.return_value = {'USD': 1.0}
 
     def test_amount_below_price_fails_proposal_never_bumps_to_one(self, tmp_duckdb_path):
@@ -1779,6 +1786,7 @@ class TestApproveAmountConversion:
         ticker = FakeTicker()
         ticker.last = premium
         mock_client.rpc.return_value.get_snapshot.return_value = live_now(ticker)
+        mock_client.rpc.return_value.get_opening_quote.return_value = opening_quote_answer(ticker)
         mock_client.rpc.return_value.get_fx_rates.return_value = {'USD': 1.0}
 
     def test_option_multiplier_prevents_100x_oversize(self, tmp_duckdb_path):

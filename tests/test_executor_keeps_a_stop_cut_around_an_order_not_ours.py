@@ -26,6 +26,9 @@ did not place, so the trader's snapshot goes on listing one that has been cancel
 filled: only the trader, asked to place, reads every client's open orders again. A kept stop is
 therefore asked for again every ``AutoExecutor.STOP_KEPT_REASK_S`` - one cancel and one
 placement - and the trader places the whole stop when the order has ended, or cuts it again.
+(Since D37 rule 6 the trader's snapshot itself reads every client's open orders while such an
+order is on record, and stops serving the row of one that has ended. The re-ask is what is
+left for the rows it cannot retire: on a connection that records no all-clients answer.)
 
 Held here against a REAL AutoExecutor over the model broker of tests/executor_model_broker.py,
 with the trader's cut modelled on top of it (``trader_cuts_stops_around_orders_not_ours``);
@@ -590,20 +593,26 @@ def _the_gateway_reports_the_position(d, quantity):
 
 
 @pytest.mark.asyncio
-@pytest.mark.parametrize('a_later_read_completed', [True, False],
-                         ids=['a-later-all-clients-read-no-longer-lists-it', 'no-all-clients-read-since'])
+@pytest.mark.parametrize('state', ['a-later-all-clients-read-no-longer-lists-it', 'no-all-clients-read-since',
+                                   'the-connection-records-no-all-clients-answer'])
 async def test_on_the_real_traders_snapshot_a_typed_order_that_ended_stops_keeping_the_stop_short(
-        desk, monkeypatch, a_later_read_completed):  # noqa: F811
+        desk, monkeypatch, state):  # noqa: F811
     """The state of the review (2026-12-15), on the real ``Trader`` over the real ib_async
     session: 140 held, a SELL 40 typed into TWS (client 0, no order id). The strategy's stop
     goes out as STP 100. The typed order is cancelled at the broker - this client is told
-    nothing. ``Trader.execution_snapshot()`` goes on serving its row as a working order, with
-    or without a later all-clients read (nothing retires it there: D37 rule 6 is not built).
+    nothing.
 
-    Read from THOSE rows, the executor keeps the stop at 100 of 140 - and no longer for good:
-    once ``STOP_KEPT_REASK_S`` have passed it answers "not kept", which is the pass that
-    cancels the stop and asks the trader for 140. And the trader, asked for 140 in that state,
-    places 140 in full: it reads every client's open orders before it cuts a stop."""
+    Since D37 rule 6 ``Trader.execution_snapshot()`` reads every client's open orders while
+    such an order is on record and no longer serves the row of one that has ended - whether
+    a later all-clients read of somebody else's showed it or the snapshot's own does. Read
+    from THOSE rows the executor does not keep the stop at 100 of 140: that is the pass that
+    cancels the stop and asks the trader for 140, and the trader places 140 in full.
+
+    On a connection that records no all-clients answer (a request was given up on it) nothing
+    can show that the order ended: the snapshot goes on serving its row, as it did before the
+    rule. There the executor keeps the stop at 100 of 140 - and not for good: once
+    ``STOP_KEPT_REASK_S`` have passed it answers "not kept" and asks the trader again, which
+    on that connection cuts the stop to 100 again."""
     clock = SimpleNamespace(now=1000.0)
     monkeypatch.setattr(auto_executor_module, 'time', SimpleNamespace(monotonic=lambda: clock.now))
     d = desk(aaa=140)
@@ -614,8 +623,12 @@ async def test_on_the_real_traders_snapshot_a_typed_order_that_ended_stops_keepi
     _require(placed.is_success() and d.gateway.placed_quantities() == [(AAA.conId, 'SELL', Decimal(100))],
              f'premise: the trader cuts the stop to the 100 the typed order leaves free ({placed.error})')
 
+    row_outlives_its_order = state == 'the-connection-records-no-all-clients-answer'
+    if row_outlives_its_order:
+        from test_exits_beside_orders_that_ended_elsewhere import _an_open_order_read_is_given_up
+        await _an_open_order_read_is_given_up(d)
     d.gateway.ends_elsewhere(typed)                     # cancelled in TWS; we are told nothing
-    if a_later_read_completed:
+    if state == 'a-later-all-clients-read-no-longer-lists-it':
         await d.connect_time_read()
         _require(d.trader.ended_elsewhere(next(t for t in d.ib.trades() if t.order.permId == typed.permId)),
                  'premise: the trader itself knows the order has ended')
@@ -623,8 +636,8 @@ async def test_on_the_real_traders_snapshot_a_typed_order_that_ended_stops_keepi
     snapshot = await d.trader.execution_snapshot()
     rows = snapshot['orders']
     _require(snapshot['complete'] is True and snapshot['positions_complete'] is True, f'premise: {snapshot}')
-    _require([(r['clientId'], r['orderId'], r['status']) for r in rows if r.get('permId') == typed.permId]
-             == [(0, 0, 'Submitted')], 'premise: the snapshot still serves the ended order as working')
+    assert [(r['clientId'], r['orderId'], r['status']) for r in rows if r.get('permId') == typed.permId] \
+        == ([(0, 0, 'Submitted')] if row_outlives_its_order else []), 'which rows the snapshot serves'
     own = AutoExecutor._protective_rows(rows, STRATEGY, AAA.conId)
     _require([r['totalQuantity'] for r in own] == [100.0], f'premise: the stop for 100 is working ({own})')
     executor, holding = AutoExecutor.__new__(AutoExecutor), dict(ownership_epoch='epoch-1')
@@ -633,10 +646,11 @@ async def test_on_the_real_traders_snapshot_a_typed_order_that_ended_stops_keepi
         return executor._stop_kept_beside_order_not_ours(STRATEGY, AAA.conId, holding, own, 100.0, 140.0, rows,
                                                          snapshot)
 
-    assert kept() is True, 'premise of the rule: a stop the trader cut is not re-placed on every pass'
-    clock.now += AutoExecutor.STOP_KEPT_REASK_S - 1
-    assert kept() is True
-    clock.now += 1
+    if row_outlives_its_order:
+        assert kept() is True, 'premise of the rule: a stop the trader cut is not re-placed on every pass'
+        clock.now += AutoExecutor.STOP_KEPT_REASK_S - 1
+        assert kept() is True
+        clock.now += 1
     assert kept() is False, 'the stop is kept at 100 of 140 for as long as the row is served'
 
     # ... and what that pass then does: cancel the stop, ask the trader for the plan.
@@ -647,7 +661,7 @@ async def test_on_the_real_traders_snapshot_a_typed_order_that_ended_stops_keepi
     before = len(d.gateway.placed)
     again = await d.exit(AAA, 140, STRATEGY, intent='the-stop-again', kind='STP')
     assert again.is_success(), again.error
-    assert d.gateway.placed_quantities(before) == [(AAA.conId, 'SELL', Decimal(140))]
+    assert d.gateway.placed_quantities(before) == [(AAA.conId, 'SELL', Decimal(100 if row_outlives_its_order else 140))]
 
 
 async def asyncio_settle():

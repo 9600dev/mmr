@@ -30,8 +30,11 @@ sequences of requests. This file holds what the repair itself could get wrong:
   1. the discard - for every door a later request can come in by, and whatever
      the discard itself runs into: an exit is placed all the same;
   2. the report on the expressive path - what a failed close says, that it
-     places NOTHING (whether cancelled exits are put back there is the owner's
-     decision N1), that the halves of a position-crossing order report once,
+     places NOTHING for the exits it cancelled - except the one case the
+     owner decided (decision 4 of 2026-12-13, the former N1): the operator's
+     approve that the BROKER REJECTED puts them back, no larger than the
+     position (tests/test_exits_put_back_no_larger_than_the_position.py) -
+     that the halves of a position-crossing order report once,
      that a report which fails never replaces the reply, and what the trader's
      log says either way;
   3. the sentence - it adds no word a reader files a reply by, checked on the
@@ -404,6 +407,13 @@ async def _place_book(stack, book, owner):
     return placed
 
 
+def _puts_back(door, failure, owner):
+    """Owner decision 4 of 2026-12-13: "after an IB rejection on an operator command the
+    cancelled exits are put back no larger than the live position ... executor and emergency
+    closes only report". The one cell of this section's matrix in which exits are put back."""
+    return door == 'approve' and failure == 'rejected' and owner == OPERATOR
+
+
 def _fail_the_close(broker, failure):
     is_the_close = (lambda sent: sent.order_type == 'MKT')
     if failure == 'unreadable':
@@ -437,10 +447,12 @@ async def test_a_failed_expressive_close_names_every_exit_it_cancelled_and_place
     lost on the way, or rejected by the broker. The reply is the failure it always was, plus ONE sentence that lists every
     cancelled order; the trader's own statements about the attempt (the intent id, whether
     anything was sent, the journal row) are what they were; and NO order is placed for the
-    cancelled exits. That last part is deliberate and is not this repair's to change: on
-    this door the exits are named, and whether they are put back is the owner's decision N1
-    (the cells that ask for them back are the strict xfails of
-    test_displaced_record_lifetime.py)."""
+    cancelled exits.
+
+    One cell differs, by the owner's decision 4 of 2026-12-13 (it was "the owner's decision
+    N1" here until then): the OPERATOR's approve that the BROKER REJECTED puts the exits back
+    - the reply is the failure it was, plus the sentence that lists the re-placed orders. A
+    strategy's close and the emergency close only report, as before."""
     status, reserved, states_not_sent = FAILURES[failure]
     stack = staged_stack(tmp_path, held=100, other_held=50)
     broker = stack.broker
@@ -454,12 +466,21 @@ async def test_a_failed_expressive_close_names_every_exit_it_cancelled_and_place
         cancelled = [order_id for order_id in broker.cancels if order_id in before]
         assert sorted(cancelled) == sorted(before)
         assert all(broker.status(order_id) == 'Cancelled' for order_id in before)
-        # the one sentence: every cancelled order, in the order they were cancelled
-        note = f' Working exit order(s) {cancelled} were CANCELLED to make room for this placement'
-        assert str(result.error).count(' Working exit order(s) ') == 1 and note in result.error
-        assert result.error.endswith(' and were NOT re-placed: check `mmr orders` and re-protect AUDIT '
-                                     'if it is still held.')
-        assert all(names_order(result, order_id) for order_id in before) and not result.warnings
+        put_back = _puts_back(door, failure, owner)
+        if put_back:
+            # the operator's approve, rejected by the broker: the sentence that lists the
+            # orders the exits were re-placed as - they are not "NOT re-placed"
+            back = broker.sent[len(before) + 1:]
+            assert result.error.endswith(
+                f' Previous protective order(s) re-placed as {[s.order_id for s in back]}.')
+            assert 'Working exit order(s)' not in result.error and not result.warnings
+        else:
+            # the one sentence: every cancelled order, in the order they were cancelled
+            note = f' Working exit order(s) {cancelled} were CANCELLED to make room for this placement'
+            assert str(result.error).count(' Working exit order(s) ') == 1 and note in result.error
+            assert result.error.endswith(' and were NOT re-placed: check `mmr orders` and re-protect AUDIT '
+                                         'if it is still held.')
+            assert all(names_order(result, order_id) for order_id in before) and not result.warnings
         # what the trader states about the attempt is what it stated before
         assert result.client_intent_id == 'the-close'
         assert result.not_submitted is states_not_sent
@@ -467,9 +488,16 @@ async def test_a_failed_expressive_close_names_every_exit_it_cancelled_and_place
         assert (row['status'], bool(row['orders'])) == (status, reserved)
         assert row['error'] in result.error and 'Working exit' not in row['error']
         assert str(result.error).startswith('UNKNOWN: intent the-close: ') is (status == 'UNKNOWN')
-        # NOTHING is placed for the cancelled exits, and nothing is left on record
-        assert _sent(stack, len(before)) == ([('AUDIT', 'MKT', 'SELL', 100.0)] if failure == 'rejected' else [])
-        assert _exits(stack) == [] and broker.working(other()) == []
+        if put_back:
+            # the exits are working again, each on its own terms, and nothing else was sent
+            assert _sent(stack, len(before)) == [('AUDIT', 'MKT', 'SELL', 100.0)] + [
+                ('AUDIT', kind, side, quantity) for kind, side, quantity, _stop, _limit in before.values()]
+            assert _exits(stack) == sorted(before.values(), key=str) and broker.working(other()) == []
+        else:
+            # NOTHING is placed for the cancelled exits
+            assert _sent(stack, len(before)) == ([('AUDIT', 'MKT', 'SELL', 100.0)] if failure == 'rejected' else [])
+            assert _exits(stack) == [] and broker.working(other()) == []
+        # ... and nothing is left on record
         assert _record(stack) == [] and _lock_is_free(stack)
     finally:
         stack.close()
@@ -587,25 +615,37 @@ async def test_a_crossing_order_whose_reduction_went_out_writes_the_warning_line
 
 
 @pytest.mark.asyncio
+@pytest.mark.parametrize('owner', [OPERATOR, STRATEGY])
 @pytest.mark.parametrize('failure', list(FAILURES))
 @pytest.mark.parametrize('door', list(EXPRESSIVE_DOORS))
 async def test_a_close_that_failed_writes_one_error_line_naming_every_exit_it_cancelled(
-        tmp_path, caplog, door, failure):
+        tmp_path, caplog, door, failure, owner):
     """The other side: nothing was placed, or it is not known. The position may be held with
     its exits gone, so the line is an ERROR - one, with every cancelled order id and the
     instrument, the sentence the reply carries - and there is no "cancelled working" warning,
-    which is what a close that went out writes."""
+    which is what a close that went out writes.
+
+    One cell differs (owner decision 4 of 2026-12-13): the OPERATOR's approve that the BROKER
+    REJECTED puts both exits back. They are working, so no ERROR line calls them cancelled
+    and not re-placed, or not restored. (The put-back that leaves an exit NOT working is the
+    next test.)"""
     stack = staged_stack(tmp_path, held=100, other_held=50)
     broker = stack.broker
     try:
-        before = await _place_book(stack, 'two-exits', STRATEGY)
+        before = await _place_book(stack, 'two-exits', owner)
         _fail_the_close(broker, failure)
         caplog.set_level(logging.WARNING)
         caplog.clear()
 
-        result = await EXPRESSIVE_DOORS[door](stack, STRATEGY)
+        result = await EXPRESSIVE_DOORS[door](stack, owner)
 
         assert not result.is_success()
+        if _puts_back(door, failure, owner):
+            assert _exits(stack) == sorted(before.values(), key=str) and 're-placed as' in result.error
+            assert _logged(caplog, logging.ERROR, 'Working exit order(s)') == []
+            assert _logged(caplog, logging.ERROR, 'COULD NOT BE RESTORED') == []
+            assert _logged(caplog, logging.WARNING, 'cancelled working') == []
+            return
         cancelled = [order_id for order_id in broker.cancels if order_id in before]
         (line,) = _logged(caplog, logging.ERROR, 'Working exit order(s)')
         assert line.startswith(f'AUDIT Working exit order(s) {cancelled} were CANCELLED')
@@ -614,6 +654,56 @@ async def test_a_close_that_failed_writes_one_error_line_naming_every_exit_it_ca
         row = stack.journal('the-close')
         said = f"UNKNOWN: intent the-close: {row['error']}" if row['status'] == 'UNKNOWN' else row['error']
         assert result.error == f"{said}.{line.removeprefix('AUDIT')}"
+    finally:
+        stack.close()
+
+
+# What the broker refuses of the put-back -> the exits of the 'two-exits' book left NOT working.
+PUT_BACKS_THAT_FAIL = {'the-stop-is-refused': ('STP',), 'both-are-refused': ('STP', 'LMT')}
+REPLACEMENTS = {
+    # door -> (the request whose order replaces the two exits, what that order is at the broker)
+    'approve': (EXPRESSIVE_DOORS['approve'], 'MKT'),
+    'protect': (lambda stack, owner: stack.api.place_standalone_order(
+        audit(), 'SELL', 100, 'TRAIL', trailing_percent=4.5, order_ref=owner), 'TRAIL'),
+}
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize('refused', list(PUT_BACKS_THAT_FAIL))
+@pytest.mark.parametrize('door', list(REPLACEMENTS))
+async def test_a_put_back_that_leaves_an_exit_not_working_says_so_once_at_error(tmp_path, caplog, door, refused):
+    """The broker rejects the operator's close AND the exit put back for it: 100 shares are
+    held and the stop that covered them is gone. The reply says so ("COULD NOT BE RESTORED -
+    AUDIT IS UNPROTECTED"), and so does the trader's log, at ERROR, naming exactly the exits
+    that are not working - where, before exits were put back on this door, the same request
+    wrote one ERROR line naming every exit it had cancelled. Once: `protect` writes its whole
+    failure at ERROR, that sentence included, and gets no second line."""
+    request, replacement = REPLACEMENTS[door]
+    stack = staged_stack(tmp_path, held=100, other_held=50)
+    broker = stack.broker
+    try:
+        before = await _place_book(stack, 'two-exits', OPERATOR)
+        broker.on_exchange(lambda sent: sent.order_type == replacement, broker.reject())
+        for order_type in PUT_BACKS_THAT_FAIL[refused]:
+            broker.on_exchange(lambda sent, order_type=order_type: sent.order_type == order_type, broker.reject())
+        caplog.set_level(logging.WARNING)
+        caplog.clear()
+
+        result = await request(stack, OPERATOR)
+
+        assert not result.is_success()
+        not_working = [order_id for order_id, (order_type, *_terms) in before.items()
+                       if order_type in PUT_BACKS_THAT_FAIL[refused]]
+        assert [s.order_type for s in broker.working(audit())] == [
+            order_type for order_type, *_terms in before.values() if order_type not in PUT_BACKS_THAT_FAIL[refused]]
+        sentence = f' PREVIOUS PROTECTION {not_working} WAS CANCELLED AND COULD NOT BE RESTORED — AUDIT IS UNPROTECTED.'
+        assert sentence in result.error
+        (line,) = _logged(caplog, logging.ERROR, 'COULD NOT BE RESTORED')
+        assert sentence in line
+        if door == 'approve':
+            assert line == f'AUDIT{sentence}'
+        assert _logged(caplog, logging.ERROR, 'Working exit order(s)') == []
+        assert _record(stack) == [] and _lock_is_free(stack)
     finally:
         stack.close()
 
@@ -651,30 +741,41 @@ async def test_the_expressive_path_reads_its_record_while_it_holds_the_order_loc
     placing task holds the order lock: the discard at the start, which finds nothing, and
     the report at the end, which finds what this placement cancelled. Read after the lock
     had been released, the record would be the next request's to find first. And nothing
-    is re-placed, whatever became of the close."""
+    is re-placed, whatever became of the close - except by the operator's approve that the
+    broker rejected (owner decision 4 of 2026-12-13): it reads the record where the rejection
+    is seen, puts the two exits back and reads what the put-back itself cancelled (nothing),
+    all of it under the same hold of the lock, and leaves the report nothing to find."""
     stack = staged_stack(tmp_path, held=100, other_held=50)
     trader = stack.trader
+    put_back = _puts_back(door, failure, OPERATOR)
     try:
         await _place_book(stack, 'two-exits', OPERATOR)
         if failure != 'placed':
             _fail_the_close(stack.broker, failure)
-        reads, read = [], trader.executioner.pop_displaced
+        reads, read, restore, restored = [], trader.executioner.pop_displaced, trader._restore_displaced, []
 
         def watched():
             record = read()
             reads.append((trader._order_lock_owner is asyncio.current_task(), len(record)))
             return record
 
-        async def no_restore(displaced):
-            raise AssertionError('the expressive path re-placed a cancelled exit')
+        async def watched_restore(displaced):
+            if not put_back:
+                raise AssertionError('the expressive path re-placed a cancelled exit')
+            restored.append((trader._order_lock_owner is asyncio.current_task(), len(displaced)))
+            return await restore(displaced)
 
         trader.executioner.pop_displaced = watched
-        trader._restore_displaced = no_restore
+        trader._restore_displaced = watched_restore
 
         result = await EXPRESSIVE_DOORS[door](stack, OPERATOR)
 
         assert result.is_success() is (failure == 'placed')
-        assert reads == [(True, 0), (True, 2)]
+        if put_back:
+            # the discard, the read where the rejection is seen, the put-back's own read, the report
+            assert reads == [(True, 0), (True, 2), (True, 0), (True, 0)] and restored == [(True, 2)]
+        else:
+            assert reads == [(True, 0), (True, 2)] and restored == []
         assert _record(stack) == [] and _lock_is_free(stack)
     finally:
         stack.close()
@@ -1396,6 +1497,7 @@ async def test_an_expressive_close_that_waited_for_the_lock_accounts_for_what_it
     server as the only condition)."""
     stack = staged_stack(tmp_path, held=100, other_held=50)
     trader, broker = stack.trader, stack.broker
+    put_back = _puts_back(door, outcome, OPERATOR)
     try:
         before = await _place_book(stack, 'two-exits', OPERATOR)
         if outcome != 'placed':
@@ -1423,6 +1525,15 @@ async def test_an_expressive_close_that_waited_for_the_lock_accounts_for_what_it
             assert result.is_success(), result.error
             assert len(result.warnings) == len(before)
             assert all(names_order(result.warnings, order_id) for order_id in before)
+        elif put_back:
+            # the operator's approve the broker rejected accounts for them by putting them
+            # back (owner decision 4 of 2026-12-13): both are working again and the reply
+            # lists the orders they were re-placed as
+            assert not result.is_success() and not result.warnings
+            assert _exits(stack) == sorted(before.values(), key=str)
+            assert result.error.endswith(' Previous protective order(s) re-placed as '
+                                         f'{sorted(s.order_id for s in broker.working(audit()))}.')
+            assert result.not_submitted is FAILURES[outcome][2]
         else:
             assert not result.is_success() and not result.warnings
             assert str(result.error).count(' Working exit order(s) ') == 1

@@ -44,6 +44,18 @@ check before the cancel, a field added to the answer): change
 ``_to_market_at_89411c5`` in the same commit and say so. A difference this
 file reports is otherwise an unintended change to how a working order is
 converted.
+
+CHANGED ON PURPOSE, ONCE (2026-12-15; owner decision 7, "openings only"): a
+working order whose market replacement would OPEN - the position was read, and
+the order does not reduce it - is converted only when the server calls the
+instrument's quote usable for an opening, and the server is asked BEFORE the
+cancel (``get_opening_quote``, a read). The same lines were added to
+``_to_market_at_89411c5``, which from that block on is no longer the text of
+89411c5. In this file the server's quote is always usable, so both functions
+make the same two extra reads and then do what they did; what the question
+changes is in tests/test_to_market_asks_before_it_cancels.py. A currency pair
+is not asked (the server does not value a pair given as a quantity on a
+quote): the two lines that say so are in the frozen copy as well.
 """
 import ast
 import collections
@@ -160,6 +172,20 @@ def _to_market_at_89411c5(self, order_id: int) -> SuccessFail:
                 f'require_proposal_approval is on, so a market replacement would be '
                 f'refused. Cancel it and re-propose at market instead '
                 f'(`mmr cancel {order_id}`, then `mmr propose ... --market`).'))
+        # (2026-12-15, changed on purpose with the method: see the docstring of this file.)
+        is_pair = str(getattr(contract, 'secType', '') or '').upper() == 'CASH'
+        held = None if is_pair else self._held_quantity(getattr(contract, 'conId', 0))
+        if held is not None and not (held > 0 if str(action).upper() == 'SELL' else held < 0):
+            try:
+                quote = self._opening_quote_for(contract)
+            except Exception as ex:
+                quote = {'usable': False, 'reason': (
+                    f'the trader service could not be asked ({type(ex).__name__}: {ex})')}
+            if not quote['usable']:
+                return SuccessFail.never_sent(error=(
+                    f'Order #{order_id} was NOT cancelled: its market replacement would open and '
+                    f'{getattr(contract, "symbol", "") or "the instrument"} has no quote it can be '
+                    f'valued on - {quote["reason"]}.'))
 
     # Cancel parent (IB auto-cancels bracket children) and REQUIRE the cancel
     # to be accepted before placing the market order — otherwise a cancel that

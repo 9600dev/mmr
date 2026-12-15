@@ -178,6 +178,13 @@ CATALOGUE = {
     ('trader/trading/trading_runtime.py', 'Trader.working_trades'): ['finished'],
     ('trader/trading/trading_runtime.py', 'Trader'): ['finished'],            # _TERMINAL_STATUSES
     ('trader/trading/trading_runtime.py', 'Trader._resize_position'): ['finished'],
+    # Integration, batch 24 (unit C29, BUG-220: after a put-back that failed, the reply names the stops
+    # that are working instead of saying UNPROTECTED whatever is working): a stop is NAMED AS WORKING
+    # only in a status by which the broker has confirmed it. A report - nothing is placed, cancelled
+    # or counted by this list; a stop in any other live status is not named, and the sentence then
+    # says a cancel was requested and not seen to end (PendingCancel, compared by itself) or
+    # UNPROTECTED as it did before.
+    ('trader/trading/trading_runtime.py', '_after_a_failed_put_back'): ['confirmed'],
 }
 
 

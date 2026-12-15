@@ -645,19 +645,29 @@ async def test_an_open_is_refused_when_the_position_cannot_be_read(desk):
 
 
 # ---------------------------------------------------------------------------
-# BUG-01, the harmless direction: left as it is for the owner (decision 22)
+# BUG-01, the harmless direction: decided (the owner's decision 6 of
+# 2026-12-13, question 22c; fix unit D79)
 # ---------------------------------------------------------------------------
 
 @pytest.mark.asyncio
-@pytest.mark.xfail(strict=True, raises=AssertionError, reason=(
-    'decision needed: 22 (the undecided part of BUG-01) - the direct path still values an opening '
-    'order at no less than the client\'s limit price, so a MARKET order carrying a stray limit ABOVE '
-    'the market is refused for a value it will never have; valuing it at the market PLACES an '
-    'order that is refused today'))
-async def test_a_market_order_is_valued_at_the_market_whatever_limit_rides_along(desk):
-    """`mmr buy X --market --limit 100 --quantity 700`: a market order (the
-    limit is not on it). At the ask it is 9,898.00 CAD - inside the cap."""
+async def test_an_opening_that_says_market_and_states_a_limit_is_refused_and_nothing_is_valued(desk):
+    """`mmr buy X --market --limit 100 --quantity 700` on a flat instrument.
+
+    Until D79 the builder made a market order of it and the direct path valued
+    it at no less than the stray limit (70,000 a share-lot it would never
+    cost), so it was refused for its concentration; this test asked for it to
+    be valued at the market and PLACED, and was a strict xfail for the owner.
+    The owner decided otherwise: an order that opens exposure must say one or
+    the other. It is not sent, in the contradiction's own words, and the
+    question of what to value it at is gone - the gate is never asked."""
     trader = desk()
+    asked = []
+    evaluate = trader.risk_gate.evaluate
+    trader.risk_gate.evaluate = lambda **kwargs: asked.append(kwargs) or evaluate(**kwargs)
     result = await direct_order(trader, stock(), 'BUY', 700, 100.00, market=True)
-    assert placed(trader) == [('BUY', 700.0, 'MKT', None)]
-    assert result.is_success()
+    assert not result.is_success()
+    assert 'this order says market and states a limit price of 100.0' in result.error
+    assert 'nothing was sent for the opening part' in result.error
+    assert 'position concentration too high' not in result.error
+    assert asked == [], 'an opening that contradicts itself was valued'
+    assert placed(trader) == [] and trader.placed == []

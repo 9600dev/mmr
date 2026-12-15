@@ -46,6 +46,7 @@ import pytest
 from ib_async import IB, util
 
 import trader.trader_service as trader_service
+import trader.trading.trading_runtime as trading_runtime
 from ib3_harness import make_ready
 from trader.common.exceptions import TraderConnectionException
 from trader.common.ib_compat import new_ib
@@ -495,3 +496,89 @@ class TestWhatAStageLeavesBehind:
         with a_loop_of_its_own() as loop:
             loop.run_until_complete(a_later_test())
         assert left.freed_when_asked and sorted(left.ran) == sorted(left.all_of_it)
+
+
+# --------------------------------------------------------------------------------------------
+# A request bound is short only where the gateway never answers
+# --------------------------------------------------------------------------------------------
+
+SHORT_BOUND_S = 0.2
+READS = ('positions', 'openOrders')
+EACH_READ = pytest.mark.parametrize('key, request_of, answered_with', [
+    ('positions', lambda ib: ib.reqPositionsAsync, len(POSITIONS)),
+    ('openOrders', lambda ib: ib.reqAllOpenOrdersAsync, len(WORKING_ORDERS)),
+], ids=['positions', 'open orders'])
+
+
+class TestARequestBoundIsShortOnlyWhereTheGatewayNeverAnswers:
+    """``Stage.shorten_request_bounds`` makes the 30 s MMR waits for the positions and for the
+    open orders short, so that a test about a read that is NOT answered does not take 30 s.
+    Until 2026-12-15 it made every such wait short, answered or not. The gateway answers on a
+    later turn of the loop; on a loaded machine that turn can come later than the short bound,
+    and then a read that was answered is given up: a clean start reads as a failed first setup
+    (tests/test_first_connect_setup.py), a clean reconnect as one on which a request was given
+    up (tests/test_disconnected_orders_resync.py). The load is a parameter here: the turn of the
+    loop that delivers an answer comes twice the short bound after the request
+    (``Gateway.answers_after``)."""
+
+    @staticmethod
+    def _reads_left_unanswered(stage) -> list:
+        return [name for _connection, name in stage.gateway.left_unanswered if name in READS]
+
+    def test_a_start_whose_answers_come_later_than_the_short_bound_is_a_clean_start(self, stage):
+        stage.shorten_request_bounds(SHORT_BOUND_S)
+        stage.shorten_runtime_sleeps()
+        stage.gateway.answers_after = 2 * SHORT_BOUND_S
+        trader = _started(stage)
+        ib = trader.client.ib
+        assert stage.settle(lambda: getattr(trader, '_setup_complete_ib', None) is ib)
+        assert stage.gateway.connections == 1 and not getattr(trader, '_reconnecting', False)
+        assert [name for name in stage.gateway.requests if name in READS] == list(READS)     # each asked once
+        assert self._reads_left_unanswered(stage) == []
+        assert trader._no_request_given_up(ib) is True
+        assert sorted(float(position.position) for position in trader.get_positions()) == [-40.0, 140.0]
+        assert trader.book.get_open_order_count() == len(WORKING_ORDERS)
+
+    @EACH_READ
+    def test_a_read_the_gateway_answers_keeps_productions_bound(self, stage, key, request_of, answered_with):
+        trader = _started(stage)
+        ib = trader.client.ib
+        stage.shorten_request_bounds(SHORT_BOUND_S)
+        stage.gateway.answers_after = 2 * SHORT_BOUND_S
+        answer = stage.run(trading_runtime.single_flight(ib, key, request_of(ib), 30.0))
+        assert len(answer) == answered_with
+        assert self._reads_left_unanswered(stage) == []
+
+    @EACH_READ
+    def test_so_does_a_read_whose_name_is_silent_for_earlier_requests_only(self, stage, key, request_of, answered_with):
+        """``silent_times``: the name is on the gateway's list and THIS request is answered.
+        What decides is what the gateway did with the request, not what the list says."""
+        trader = _started(stage)
+        ib = trader.client.ib
+        stage.shorten_request_bounds(SHORT_BOUND_S)
+        stage.gateway.silent, stage.gateway.silent_times = {key}, stage.gateway.requests.count(key)
+        stage.gateway.answers_after = 2 * SHORT_BOUND_S
+        answer = stage.run(trading_runtime.single_flight(ib, key, request_of(ib), 30.0))
+        assert len(answer) == answered_with
+        assert self._reads_left_unanswered(stage) == []
+
+    @EACH_READ
+    def test_a_read_the_gateway_never_answers_is_given_up_after_the_short_bound_and_withdrawn(
+            self, stage, key, request_of, answered_with):
+        """... counted from the moment the gateway has the request, and with everything a
+        timeout does in production: ``single_flight`` withdraws the request from ib_async, so
+        the next one - answered - is not discarded as the late answer of the one given up."""
+        trader = _started(stage)
+        ib, loop = trader.client.ib, stage.loop
+        stage.shorten_request_bounds(SHORT_BOUND_S)
+        stage.gateway.silent = {key}
+        asked = loop.time()
+        with pytest.raises(TimeoutError):
+            stage.run(trading_runtime.single_flight(ib, key, request_of(ib), 30.0))
+        waited = loop.time() - asked
+        assert stage.gateway.left_unanswered[-1] == (ib, key)
+        # Not before the short bound - and the 10 s only tell it from production's 30.
+        assert SHORT_BOUND_S * 0.9 <= waited < 10.0, waited
+        stage.gateway.silent = set()
+        answer = stage.run(trading_runtime.single_flight(ib, key, request_of(ib), 30.0))
+        assert len(answer) == answered_with

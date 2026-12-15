@@ -115,6 +115,12 @@ TARGETS = [
     # D47 (owner decision 20): which instruments hold working exits larger
     # than the position. Report only - it decides nothing about an order.
     ("trader.trading.reduction_capacity.exits_exceeding_position", 20),
+    # D36 (owner decision 4): the quantity a cancelled exit is put back for -
+    # never above the position, never above what was left of it, None only
+    # for a position that cannot be read. It takes numbers and one string
+    # that is compared with two literals; a body without the minimum is found
+    # at once (tried when the unit was built).
+    "trader.trading.reduction_capacity.restorable_quantity",
     # WP-04. Both take only booleans and numbers and are CONFIRMED over all
     # paths (not merely "no counterexample in the budget"); the text-level
     # comparison beside them is deliberately not contracted, because CrossHair
@@ -595,6 +601,34 @@ TARGETS = [
     # tests/test_open_resolved_by_the_traders_journal.py and, as properties,
     # in tests/invariants/test_submission_outcome.py).
     ("trader.trading.submission_outcome.trader_proof", 10),
+    # D24 (owner decision 2; BUG-63): whose the executor's holdings are. The
+    # verdict over the two stores' markers against the account the trader
+    # states: a mismatch exactly when something outstanding belongs to
+    # another account, never with nothing outstanding, nothing decided on
+    # an unreadable marker. Text and tuples in: capped (the whole table is
+    # written out in tests/test_executor_account_verdict.py).
+    ("trader.trading.executor_account.readable_account", 10),
+    ("trader.trading.executor_account.store_account", 10),
+    ("trader.trading.executor_account.store_verdict", 10),
+    ("trader.trading.executor_account.account_verdict", 10),
+    # D24, after its review: what the trader's journal names for the unmarked
+    # stores' outstanding state is asked of ALL of it together (read store by
+    # store, a holding of the stated account beside a stale intent of another
+    # was a mismatch on the holding's own account), and a record with no
+    # account in it is no record.
+    ("trader.trading.executor_account.journal_record", 10),
+    ("trader.trading.executor_account.names_one_other", 10),
+    # D79 (owner decision 6; BUG-01, BUG-02, BUG-77): a direct order that
+    # contradicts itself. Which of the two contradictions a request carries -
+    # each named exactly when the order builder's own test of it holds - and
+    # the words: none for no contradiction, one sentence or note for each, and
+    # no word a reply is filed by in any of them. Text out (and, for the
+    # notes, a currency in): capped like the other text-taking targets; the
+    # whole table of contradictions against the builder's branches, and the
+    # texts over generated values, are tests/test_direct_order_contradictions.py.
+    ("trader.trading.direct_order_request.contradictions", 10),
+    ("trader.trading.direct_order_request.refusal_text", 10),
+    ("trader.trading.direct_order_request.reading_notes", 10),
 ]
 
 

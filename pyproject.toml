@@ -459,6 +459,19 @@ only_mutate = [
     # `strategies pnl`, per currency. Report code - but a figure that adds an
     # AUD amount to a USD one is believed, and it carries contracts.
     "trader/data/currency_totals.py",
+    # D24 (owner decision 2, BUG-63): whose the executor's holdings are. A
+    # clause that is missed is an executor that acts on another account's
+    # holdings, or one that freezes with nothing outstanding and no release.
+    # No mutation pass was run for this unit and the baseline has no floor
+    # for the module yet.
+    "trader/trading/executor_account.py",
+    # D79 (owner decision 6; BUG-01, BUG-02, BUG-77): which contradictions a
+    # direct order carries, and the words. A clause that is missed is an
+    # opening that goes out at the market beside the limit its caller stated
+    # - or, wrongly named, a note that tells the operator a reading the
+    # builder did not apply. No mutation pass was run for this unit and the
+    # baseline has no floor for the module yet.
+    "trader/trading/direct_order_request.py",
 ]
 # The fast, deterministic oracle: the invariants spec + the focused kernel unit
 # tests + the deal-contract tests. mutmut maps each mutant to the covering
@@ -1124,4 +1137,8 @@ pytest_add_cli_args_test_selection = [
     # gives the figures of the code before, a second currency changes no
     # figure of the first, long and short apart, `unknown` its own bucket).
     "tests/test_currency_totals_properties.py",
+    # D24: the oracle for executor_account.py - every cell of stated account
+    # x marker per store x outstanding per store x journal accounts per
+    # unmarked store, written out.
+    "tests/test_executor_account_verdict.py",
 ]

@@ -75,11 +75,15 @@ def live_now(quote: Quote) -> Quote:
       writes it (``timestamp``, its float twin, on a real Ticker as well);
     * ``marketDataType``: LIVE.
 
-    Prices are not touched, and neither is a halt the quote states. One
-    stand-in needs more said: every attribute of a ``Mock`` that nobody set
-    is another Mock, which reads as the number 1 - a general halt. Where a
-    Mock quote states no halt it gets the value a Ticker has until IBKR
-    reports one (NaN).
+    Prices are not touched, and neither is a halt the quote states. A
+    stand-in that states NO halt gets the value a Ticker has until IBKR
+    reports one (NaN), in both of a Ticker's halt fields. Two kinds need it:
+    every attribute of a ``Mock`` that nobody set is another Mock, which
+    reads as the number 1 - a general halt; and a quote-shaped object with no
+    halt field at all (a ``SimpleNamespace`` of prices) is, to the server's
+    reader of a quote (``ib_compat.quote_facts``), an object whose halt
+    status cannot be read - which that reader answers as a halt, never as
+    "no halt". Every Ticker has both fields.
 
     A STAMP NEVER CHANGES WHAT A READ ANSWERS. A quote that takes no new
     attribute - a class with ``__slots__``, a namedtuple, a frozen dataclass,
@@ -96,10 +100,12 @@ def live_now(quote: Quote) -> Quote:
         if isinstance(target, Ticker):
             target.timestamp = received.timestamp()
         target.marketDataType = LIVE
-        if isinstance(target, mock.NonCallableMock):
-            for halt in ('halted', 'delayedHalted'):
-                if halt not in vars(target):
-                    setattr(target, halt, math.nan)
+        for halt in ('halted', 'delayedHalted'):
+            # A Mock "has" every attribute; what it STATES is what somebody set.
+            stated = (halt in vars(target) if isinstance(target, mock.NonCallableMock)
+                      else hasattr(target, halt))
+            if not stated:
+                setattr(target, halt, math.nan)
     except (AttributeError, TypeError):
         pass                                     # it cannot be written on: answered as it is
     return quote

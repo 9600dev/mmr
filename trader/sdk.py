@@ -446,6 +446,15 @@ def account_trading_mode(account: Any) -> Optional[str]:
     return 'paper' if account.startswith('D') else 'live'
 
 
+def _server_notes(result) -> list:
+    """The ``notes`` a reply carries, as a list of the lines that are text;
+    empty when it carries none (or something that is no list)."""
+    notes = getattr(result, 'notes', None)
+    if not isinstance(notes, (list, tuple)):
+        return []
+    return [note for note in notes if isinstance(note, str)]
+
+
 def _cut_of(result) -> list:
     """What a placement's reply says about an exit that was SENT SMALLER
     than it was asked for (BUG-206): the server's ``cut`` field, a list of
@@ -459,6 +468,30 @@ def _cut_of(result) -> list:
     if not isinstance(cuts, (list, tuple)):
         return []
     return [cut for cut in cuts if isinstance(cut, dict)]
+
+
+def names_instrument(typed: Any, symbol: Any, local_symbol: Any, sec_type: Any, currency: Any) -> bool:
+    """Does the text a caller ``typed`` name the instrument whose own symbol
+    is ``symbol`` (and whose ``localSymbol`` is ``local_symbol``)?
+
+    The typed text, stripped and compared without regard to case, equals the
+    instrument's symbol or its local symbol; for a currency pair (``CASH``)
+    also ``<symbol><currency>``, ``<symbol>.<currency>`` and
+    ``<symbol>/<currency>`` - IB names the pair EUR.USD by its base, EUR.
+    Nothing fuzzier: no prefix, no cut, no punctuation dropped, and a pair
+    spelling names no stock.
+    """
+    text = str(typed or '').strip().upper()
+    own = str(symbol or '').strip().upper()
+    local = str(local_symbol or '').strip().upper()
+    if not text:
+        return False
+    if (own and text == own) or (local and text == local):
+        return True
+    quote = str(currency or '').strip().upper()
+    if str(sec_type or '').strip().upper() == 'CASH' and own and quote:
+        return text in (f'{own}{quote}', f'{own}.{quote}', f'{own}/{quote}')
+    return False
 
 
 class MMR:
@@ -1117,6 +1150,51 @@ class MMR:
             return False
         return held > 0 if str(action).upper() == 'SELL' else held < 0
 
+    def _held_quantity(self, con_id: Any) -> Optional[float]:
+        """The signed broker position for ``con_id`` - three answers, where
+        ``_entry_reduces_position`` has two: a number when the positions read
+        ANSWERED (0.0 for flat), and None when the position is not known - no
+        usable conId, a read that failed, a row of this instrument whose size
+        is missing or is not a finite number.
+
+        For a caller that must tell "positively does not reduce" from "not
+        known": an entry whose position is not known may be a close, and is
+        handled as it was before any rule about openings existed."""
+        import math
+        try:
+            target = int(con_id or 0)
+            if target <= 0:
+                return None
+            held = 0.0
+            for position in self._rpc.rpc(return_type=list[Position]).get_positions():
+                contract = getattr(position, 'contract', None)
+                if int(getattr(contract, 'conId', 0) or 0) != target:
+                    continue
+                size = num_or_none(getattr(position, 'position', None))
+                if size is None or not math.isfinite(size):
+                    return None
+                held += size
+        except Exception:
+            return None
+        return held if math.isfinite(held) else None
+
+    def _opening_quote_for(self, contract: Any) -> dict:
+        """The trader's answer to "may an OPENING be sized or valued on this
+        instrument's quote" (``get_opening_quote``; owner decision 7): its
+        clock, its recorded loss of market data, its setting - never this
+        process's. Returned as ``{'usable', 'reason', 'last', 'ask', 'bid',
+        ...}``. An answer that is not that shape, or that does not say
+        ``usable`` with the boolean True, is not usable. A call that FAILS
+        raises: nothing has been sent, and the caller files it as it files
+        any failure before placement."""
+        answer = consume(self._rpc.rpc(return_type=dict).get_opening_quote(contract))
+        if not isinstance(answer, dict):
+            return {'usable': False, 'reason': 'the trader service gave no answer about the quote'}
+        if answer.get('usable') is not True:
+            reason = str(answer.get('reason') or '').strip() or 'the trader service did not say why'
+            return {**answer, 'usable': False, 'reason': reason}
+        return answer
+
     @staticmethod
     def _reference_price(snap: Optional[dict]) -> Optional[float]:
         """A current price from a snapshot dict: last, else the bid/ask mid.
@@ -1590,7 +1668,11 @@ class MMR:
                 exception=ex)
         result.client_intent_id = intent_id
         if market and result.is_success():
-            result.notes = self._market_order_notes(contract)
+            # The server's own notes are kept (which reading a request that
+            # contradicts itself got - the owner's decision 6 of 2026-12-13:
+            # until then this line replaced them) and the note about a market
+            # order sent outside the session is added to them.
+            result.notes = [*_server_notes(result), *self._market_order_notes(contract)]
         return self._direct_order_outcome(result, intent_id)
 
     @staticmethod
@@ -1631,6 +1713,13 @@ class MMR:
             cuts = _cut_of(result)
             if cuts:
                 partial.cut = cuts
+            # ... and the notes of the reply: the reduction half was PLACED,
+            # and for a request that contradicts itself the server says which
+            # reading it was placed with (decision 6). A new failure object
+            # dropped them too.
+            notes = _server_notes(result)
+            if notes:
+                partial.notes = notes
             return partial
         return result
 
@@ -1740,7 +1829,17 @@ class MMR:
         Nor is an order another API client placed: the book lists orders by
         their bare number, and when the newest order under this number is
         positively another client's, nothing is cancelled or placed and the
-        answer names that client (``_another_clients_order``)."""
+        answer names that client (``_another_clients_order``).
+
+        Nor is an order whose market replacement would OPEN, while the server
+        says the instrument's quote is not one an opening may be valued on
+        (owner decision 7): the server would refuse the replacement after the
+        cancel, so it is asked first (``get_opening_quote``) and nothing is
+        cancelled. Asked only when the position was read and the order does
+        not reduce it; an order that reduces a position, or whose position
+        could not be read, is converted as before. So is an order on a
+        currency pair: its replacement is a pair given as a quantity, which
+        the server does not value on a quote."""
         trades_raw: dict[int, list[Trade]] = self._rpc.rpc(
             return_type=dict[int, list[Trade]]
         ).get_trades()
@@ -1869,6 +1968,39 @@ class MMR:
                     f'require_proposal_approval is on, so a market replacement would be '
                     f'refused. Cancel it and re-propose at market instead '
                     f'(`mmr cancel {order_id}`, then `mmr propose ... --market`).'))
+            # ... and a market order that opens is VALUED on the instrument's
+            # quote: on one the server does not call usable (owner decision
+            # 7) it refuses the replacement - after the cancel, so the
+            # resting limit would simply be gone (the hazard of 2026-12-08 in
+            # another place). Asked here, of the server, before anything is
+            # cancelled. Asked only when the position is KNOWN and the
+            # replacement does not reduce it (flat, or held on the order's own
+            # side): an order whose position could not be read may be an
+            # exit, and is converted as it always was - the server judges
+            # what it classifies as opening.
+            #
+            # NOT asked of a currency pair. The replacement is a pair given
+            # as a QUANTITY, and that is the one opening the server does not
+            # value on a quote (`Trader._currency_pair_by_quantity_is_not_
+            # judged`: no gate values a pair, and the same order with no
+            # quote at all is placed): it would place the replacement, so
+            # "has no quote it can be valued on" would be false and a
+            # conversion that works would be withheld. With the approver
+            # tier on the server does value it; this process cannot read
+            # that setting, and that state is left exactly as it was.
+            is_pair = str(getattr(contract, 'secType', '') or '').upper() == 'CASH'
+            held = None if is_pair else self._held_quantity(getattr(contract, 'conId', 0))
+            if held is not None and not (held > 0 if str(action).upper() == 'SELL' else held < 0):
+                try:
+                    quote = self._opening_quote_for(contract)
+                except Exception as ex:
+                    quote = {'usable': False, 'reason': (
+                        f'the trader service could not be asked ({type(ex).__name__}: {ex})')}
+                if not quote['usable']:
+                    return SuccessFail.never_sent(error=(
+                        f'Order #{order_id} was NOT cancelled: its market replacement would open and '
+                        f'{getattr(contract, "symbol", "") or "the instrument"} has no quote it can be '
+                        f'valued on - {quote["reason"]}.'))
 
         # Cancel parent (IB auto-cancels bracket children) and REQUIRE the cancel
         # to be accepted before placing the market order — otherwise a cancel that
@@ -2447,6 +2579,16 @@ class MMR:
         # placed AMD. (Shallow: only top-level keys are set below.)
         metadata = dict(metadata) if metadata is not None else {}
 
+        # The symbol the ROW holds is the instrument's own - the catalogue's
+        # or IB's - whenever one is resolved here (owner decision 24): typed
+        # `EURUSD`, a pair is stored as `EUR`, which is what the server's
+        # match compares with the contract that is sent (stored as typed, the
+        # opening was refused at approval for its spelling). `symbol`, the
+        # text the caller typed, is NOT reassigned: sizing, quotes and the
+        # group registration below ask with it and its hints exactly as
+        # before.
+        stored_symbol = symbol
+
         # Resolve the contract now when trader_service is reachable: a symbol
         # that doesn't exist (or is ambiguous) is refused here, and a resolved
         # conId is pinned so approval trades exactly what was reviewed.
@@ -2467,6 +2609,12 @@ class MMR:
                 else:
                     if int(getattr(_contract, 'conId', 0) or 0) > 0:
                         metadata['con_id'] = int(_contract.conId)
+                        _own = getattr(_contract, 'symbol', '')
+                        if isinstance(_own, str) and _own.strip():
+                            stored_symbol = _own.strip()
+        if stored_symbol != symbol:
+            # What the caller typed is kept beside the symbol the row holds.
+            metadata['symbol_as_typed'] = symbol
 
         # Auto-size when neither quantity nor amount is provided
         _cached_snap = None  # reused below to avoid duplicate snapshot RPC
@@ -2663,7 +2811,7 @@ class MMR:
                 raise ValueError(f'Invalid execution spec: {"; ".join(geometry_errors)}')
 
         proposal = TradeProposal(
-            symbol=symbol,
+            symbol=stored_symbol,
             action=action,
             quantity=quantity,
             amount=amount,
@@ -2915,6 +3063,9 @@ class MMR:
             'rejection_reason': p.rejection_reason,
             'group': p.group,
         }
+        # The conId approval is pinned to, and what the local catalogue says
+        # that conId is - asked NOW, never read from the metadata (below).
+        detail['con_id'], detail['con_id_check'] = self._pinned_conid_review(p)
         if p.status == 'EXECUTED':
             detail['fill'] = self._proposal_fill_outcomes([p]).get(
                 p.id, {'outcome': 'unknown', 'filled_quantity': None,
@@ -2955,10 +3106,17 @@ class MMR:
         # an opening limit may trade in the thin overnight session - was that
         # field; tests/test_propose_review_surface.py holds the block to
         # dataclasses.fields(ExecutionSpec), so the next one cannot be
-        # forgotten. The pinned conId is deliberately NOT here: it lives in
-        # metadata, which is proposer-supplied (see `untrusted` below).
+        # forgotten. The pinned conId lives in metadata, which is
+        # proposer-supplied (see `untrusted` below) and which any writer of
+        # the store can merge into while the row is PENDING: it is shown here
+        # WITH `con_id_check`, what the local catalogue says that conId is at
+        # the moment this block is built (owner decision 24). A conId alone
+        # would be a number nobody checked whenever propose could not check
+        # it, or the key arrived later.
         detail['trusted'] = {
             'symbol': p.symbol,
+            'con_id': detail['con_id'],
+            'con_id_check': detail['con_id_check'],
             'action': p.action,
             'quantity': p.quantity,
             'amount': p.amount,
@@ -2988,6 +3146,46 @@ class MMR:
         }
 
         return detail
+
+    def _pinned_conid_review(self, proposal) -> tuple:
+        """``(con_id, con_id_check)`` for the review block of ``proposal``.
+
+        ``con_id`` is the pin as stored - the value approval reads - or None.
+        ``con_id_check`` is computed here, from the local catalogue, and never
+        read from a flag in the metadata (a flag is proposer-supplied text):
+
+          * ``'names <stored symbol>'`` - the catalogue resolves that conId to
+            exactly one instrument, and the stored symbol names it;
+          * ``'DIFFERS: conId <n> is <symbol> <secType> <currency>'`` - it
+            resolves to another instrument;
+          * ``'not checked: ...'`` - the conId is in no local universe, or the
+            catalogue could not be asked (no trader_service);
+          * ``'not an integer'`` - the pin is not a conId at all (approval
+            looks such a pin up as a TICKER);
+          * None - there is no pin.
+        """
+        metadata = proposal.metadata if isinstance(proposal.metadata, dict) else {}
+        pin = metadata.get('con_id', metadata.get('conId'))
+        if pin is None:
+            return None, None
+        if type(pin) is not int or pin <= 0:
+            return pin, 'not an integer'
+        try:
+            rows = consume(self._rpc.rpc(return_type=list[SecurityDefinition]).resolve_symbol(pin, '', '', ''))
+            listings = self._dedupe_venue_duplicates(
+                [row for row in (rows or []) if getattr(row, 'conId', None) == pin])
+        except Exception as ex:
+            return pin, f'not checked: the local catalogue could not be asked what conId {pin} is ({ex})'
+        if not listings:
+            return pin, f'not checked: conId {pin} is in no local universe'
+        named = [row for row in listings if names_instrument(
+            proposal.symbol, getattr(row, 'symbol', ''), getattr(row, 'localSymbol', ''),
+            getattr(row, 'secType', ''), getattr(row, 'currency', ''))]
+        if len(listings) == 1 and named:
+            return pin, f'names {proposal.symbol}'
+        other = next((row for row in listings if row not in named), listings[0])
+        return pin, (f"DIFFERS: conId {pin} is {getattr(other, 'symbol', '')} "
+                     f"{getattr(other, 'secType', '')} {getattr(other, 'currency', '')}")
 
     def reject(self, proposal_id: int, reason: str = '') -> bool:
         """Reject a proposal. No trader_service needed for PENDING rows.
@@ -3233,14 +3431,47 @@ class MMR:
                 qty = proposal.metadata.get('submission_quantity')
             if qty is None and proposal.amount is not None:
                 import math
-                ticker = consume(
-                    self._rpc.rpc(return_type=Ticker).get_snapshot(contract, False)
-                )
-                snap = {
-                    'last': getattr(ticker, 'last', float('nan')),
-                    'ask': getattr(ticker, 'ask', float('nan')),
-                    'bid': getattr(ticker, 'bid', float('nan')),
-                }
+                # WHOSE quote the amount becomes shares on (owner decision 7,
+                # "openings only"; BUG-64). Three answers about the entry:
+                #
+                # * it positively does NOT reduce a position - the positions
+                #   read answered: flat, or held on the entry's own side. It
+                #   is an opening, and it is sized only on a quote the SERVER
+                #   calls usable (its clock, its recorded loss of market
+                #   data, its setting), read and judged in ONE call, the
+                #   prices taken from the quote that was judged. Otherwise
+                #   nothing is sent and the proposal ends as an amount that
+                #   cannot be sized ends: FAILED, never sent, with the reason.
+                #   A limit BUY sized here is read against no quote by the
+                #   server, so nothing behind this line would stop it;
+                # * it REDUCES a position (the broker position is on the other
+                #   side), or
+                # * the position is NOT KNOWN (the read failed, or a row has
+                #   no usable size) - it may be a close:
+                #   the lines below, exactly as they were - the same
+                #   ``get_snapshot`` call, sized on the quote as it is. The
+                #   server judges whatever part it then classifies as opening.
+                held = self._held_quantity(getattr(contract, 'conId', 0))
+                reduces = held is not None and (
+                    held > 0 if str(proposal.action).upper() == 'SELL' else held < 0)
+                if held is not None and not reduces:
+                    quote = self._opening_quote_for(contract)
+                    if not quote['usable']:
+                        store.update_status(proposal_id, 'FAILED')
+                        return SuccessFail.never_sent(error=(
+                            f'Proposal #{proposal_id}: {getattr(contract, "symbol", "") or proposal.symbol} '
+                            f'has no quote an opening can be sized on - {quote["reason"]}. '
+                            f'Re-propose when it trades.'))
+                    snap = {'last': quote.get('last'), 'ask': quote.get('ask'), 'bid': quote.get('bid')}
+                else:
+                    ticker = consume(
+                        self._rpc.rpc(return_type=Ticker).get_snapshot(contract, False)
+                    )
+                    snap = {
+                        'last': getattr(ticker, 'last', float('nan')),
+                        'ask': getattr(ticker, 'ask', float('nan')),
+                        'bid': getattr(ticker, 'bid', float('nan')),
+                    }
                 # Pick the first valid (non-NaN, positive) price
                 price = None
                 for key in ('last', 'ask', 'bid'):
@@ -3420,9 +3651,32 @@ class MMR:
                     reply.cut = cuts
                 return reply
             else:
-                if 'UNKNOWN:' in str(result.error):
+                # The trader's own statements are read BEFORE any word of the
+                # refusal (BUG-180): the status it filed for the request
+                # (``journal_status``).
+                #
+                # * Filed UNKNOWN: an order may be working. The proposal
+                #   stays APPROVED and the reply is the trader's - never
+                #   "never sent" against it, however the text is worded.
+                # * Filed PARTIAL with the closing part's receipt: FAILED
+                #   with that order's ids, below, whatever the refusal of the
+                #   opening part says (it used to stay APPROVED, with no ids,
+                #   when that refusal held the word).
+                #
+                # Any other reply is read by its words, exactly as before -
+                # one that states no status (a trader that sets none), a
+                # refusal raised in UNKNOWN / DEFERRED words on this path,
+                # and also a refusal the trader MARKS "nothing was sent"
+                # whose words hold UNKNOWN: (it stays APPROVED; decision
+                # needed: BUG-180 part (c), the marked refusal -
+                # tests/test_executor_raised_refusal_filing.py pins that
+                # proposal APPROVED).
+                filed = getattr(result, 'journal_status', None)
+                partly_placed = isinstance(result.obj, dict) and 'reduction' in result.obj
+                if filed == 'UNKNOWN' or ('UNKNOWN:' in str(result.error)
+                                          and not (filed == 'PARTIAL' and partly_placed)):
                     return result
-                if isinstance(result.obj, dict) and 'reduction' in result.obj:
+                if partly_placed:
                     # A refused opening half does not erase the already
                     # submitted reduction or misrepresent its fill status.
                     store.update_metadata(proposal_id, {'submission_outcome': result.obj})

@@ -522,7 +522,17 @@ def format_pulse(status: dict) -> str:
             oos=oos,
             open=status.get('auto_exec_open', 0),
         )
-    ) + (' refused=[{}]'.format(','.join(sorted(str(name) for name in refused))) if refused else '')
+    ) + (' refused=[{}]'.format(','.join(sorted(str(name) for name in refused))) if refused else ''
+         ) + _executor_account_pulse(status)
+
+
+def _executor_account_pulse(status: dict) -> str:
+    """`` executor=frozen:<account>`` while the executor's holdings belong to
+    another account than the trader's (owner decision 2); nothing otherwise."""
+    block = status.get('executor_account')
+    if not isinstance(block, dict) or block.get('state') != 'frozen':
+        return ''
+    return f" executor=frozen:{block.get('marker')}"
 
 
 class StrategyRuntime():
@@ -1129,6 +1139,11 @@ class StrategyRuntime():
         )
         if executor is not None and hasattr(executor, 'status_metrics'):
             status['execution'] = executor.status_metrics()
+            # Whose holdings the executor's stores are: 'frozen' while the
+            # trader is on another account (the pulse and `mmr verify` say so).
+            account = status['execution'].get('account') if isinstance(status['execution'], dict) else None
+            if isinstance(account, dict):
+                status['executor_account'] = account
         status['deployments'] = {
             strategy.name: {
                 'generation': strategy.ctx.deployment_generation,
@@ -1940,8 +1955,18 @@ class StrategyRuntime():
         # where it used to be the other's. ``Strategy.state`` is a plain
         # attribute, assigned in ``Strategy.__init__`` and by this runtime, so
         # for a strategy the runtime holds the read cannot raise.
+        #
+        # ``retired``: a worker's result can arrive after its deployment was
+        # retired (an edit of its entry, removal from the file, an entry the
+        # loader refuses). Its strategy object is then DISABLED like one the
+        # operator disabled, and only this runtime can tell the two apart. The
+        # executor closes a holding on the SELL of a strategy that is not
+        # RUNNING, and skips that of a retired deployment as it always did
+        # (owner decisions 36 and 22). Identity, never equality: nothing a
+        # strategy object defines is asked.
+        retired = any(strategy is one for one in list(getattr(self, '_retired_strategies', ())))
         work = build_signal_work(signal, ctx, strategy.state, conId, last_bar,
-                                 name=strategy.name, bar_size=bar_size)
+                                 name=strategy.name, bar_size=bar_size, retired=retired)
         self.auto_executor.submit_signal(work)
 
     def _dispatch_management_bar(self, strategy, conId, frame):
@@ -1957,10 +1982,12 @@ class StrategyRuntime():
     def _refresh_management_contexts(self):
         records = self.auto_executor.managed_positions()
         contexts = {}
+        taken_from_loaded = []
         for record in records:
             name, conid = record['strategy_name'], record['conid']
             seconds = record.get('bar_size_seconds')
             session_tz = record.get('session_tz')
+            unrecorded = seconds is None or session_tz is None
             if seconds is None or session_tz is None:
                 # The holding predates recorded exit policy. Its rule can only
                 # run with the deployed strategy's real interval and session:
@@ -1968,8 +1995,19 @@ class StrategyRuntime():
                 # wrong time. Use the loaded strategy's context, else defer.
                 loaded = self.get_strategy(name)
                 if loaded is None:
-                    self._note_policy_unknown(name, conid)
-                    continue
+                    # Nothing is loaded under its name: its time exits are
+                    # deferred - unless an EARLIER process wrote the interval
+                    # and session it used into the holding's own record while
+                    # its strategy was loaded (owner decision 58). A strategy
+                    # that IS loaded is never overridden by that record.
+                    recorded = self._policy_recorded_with(record, name)
+                    if not recorded:
+                        if recorded is None:    # () = on record, and a load under its name is still being tried
+                            self._note_policy_unknown(name, conid)
+                        continue
+                    unrecorded = False
+                    seconds = recorded[0] if seconds is None else seconds
+                    session_tz = recorded[1] if session_tz is None else session_tz
                 if seconds is None:
                     seconds = pd.Timedelta(BarSize.to_pandas_freq(loaded.bar_size)).total_seconds()
                 if session_tz is None:
@@ -1991,11 +2029,64 @@ class StrategyRuntime():
             ))
             context.disable()
             contexts[(name, conid)] = context
+            if (unrecorded and record.get('recorded_bar_size_seconds') is None
+                    and record.get('recorded_session_tz') is None):     # one on record is never written again
+                taken_from_loaded.append((name, conid, record.get('ownership_epoch'), seconds, session_tz))
             if (name, conid) not in getattr(self, '_managed_contexts', {}):
                 self._invalidate_history(conid, bar_size)
         self._managed_contexts = contexts
         # Last, after the contexts are in place: it only reports.
         self._note_policy_known(records)
+        # And after that: the interval and session this pass USED for a holding
+        # that records none are the loaded strategy's, and are handed to the
+        # executor to be written into the holding's record once (owner decision
+        # 58), on ITS worker. Only values a context was built on get here -
+        # never a default, never an entry that did not load. A later START in
+        # which the strategy does not load then finds them recorded.
+        record_exit_policy = getattr(self.auto_executor, 'record_exit_policy', None)
+        if callable(record_exit_policy):        # an executor double that records nothing has none
+            for handed in taken_from_loaded:
+                record_exit_policy(*handed)
+
+    def _policy_recorded_with(self, record, name: str):
+        """(interval in seconds, session zone) written into the holding's own
+        record by an EARLIER process while its strategy was loaded (owner
+        decision 58) - or None, and the caller defers as it always did - or
+        (), and the caller waits without a word for a load that is still being
+        tried.
+
+        Read ONLY where a pass would otherwise leave the holding with no time
+        exit at all: the caller has found no strategy loaded under its name,
+        and
+        * the start-up load of strategy_runtime.yaml has returned (until then
+          no strategy is loaded for ANY holding and nobody knows which will
+          be: the holding waits, as before, for what loads);
+        * this process has retired no deployment of that name (one it retired
+          carries the rule of a holding on an instrument it declared itself,
+          on ITS interval and session, and the deferral is said - as before);
+        * no load under that name is in progress or still to be retried (a
+          load that failed is tried again by the next reconcile passes, three
+          attempts in all: the holding waits for the strategy that may load
+          on them, as before, and the record is read once they are spent).
+        So what a strategy loaded in this process declares, or declared, is
+        never replaced by the record: used beside a loaded strategy, a record
+        made on five-minute bars sent a time exit twelve minutes later than a
+        strategy since redeployed on one-minute bars does.
+        """
+        seconds, session_tz = record.get('recorded_bar_size_seconds'), record.get('recorded_session_tz')
+        if seconds is None or session_tz is None:
+            return None
+        if self.__dict__.get('_configuration_loaded_once') is False:
+            return None
+        for retired in list(getattr(self, '_retired_strategies', [])):
+            try:
+                if retired.name == name:
+                    return None
+            except Exception:
+                return None     # a retired deployment that cannot be asked its name: defer, as before
+        if name in getattr(self, '_loading_strategies', {}) or name in self._load_retry_pending():
+            return ()
+        return seconds, session_tz
 
     def _note_policy_unknown(self, name: str, conid: int) -> None:
         """Say, once per deferral, that a holding's time exits are deferred.
@@ -2812,6 +2903,9 @@ class StrategyRuntime():
                         for conId in strategy.conids:
                             security_definitions = self.trader_client.rpc().resolve_symbol(conId)
                             self._say_declared_conid(strategy, conId, security_definitions, reconciling=True)
+                            # Only the row whose conId is the one declared
+                            # (owner decision 58): never whatever answered.
+                            security_definitions = self._exact_definitions(security_definitions, conId)
                             if security_definitions:
                                 self.subscribe(strategy, SecurityDefinition.to_contract(security_definitions[0]))
 
@@ -2828,6 +2922,35 @@ class StrategyRuntime():
                 self._restore_exit_feeds()
         finally:
             self._retry_pending_disables()
+
+    @staticmethod
+    def _exact_definitions(rows, conid) -> list:
+        """The rows of a resolver's answer whose conId IS ``conid``, and no
+        others (owner decision 58, 2026-12-13: "... and a row that is not the
+        conId asked").
+
+        The reconcile pass and the service's start used to subscribe a
+        strategy to the FIRST row of the answer without comparing its conId
+        with the one declared: a quoted conId is looked up as a TICKER, so
+        ``conids: ["4391"]`` subscribed the strategy to - and with
+        ``auto_execute`` let it buy - the Tokyo listing whose ticker is 4391
+        instead of AMD (BUG-22). They subscribe what this returns, wherever
+        the row stands in the answer; an answer holding no such row is "no
+        definition" to them, and ``_say_declared_conid`` says what answered.
+
+        A ``conid`` that is not an integer matches no row: only an integer is
+        a conId (a ``bool`` is not one, and ``True == 1``).
+
+        NOT used by the history backfill, deliberately: a holding has an exit
+        feed of its own (``_restore_exit_feeds``) but no history backfill of
+        its own, so the bars that formed while the service was down reach a
+        holding on the row that answered only through the fetch its strategy
+        makes for it, and ``max_hold_bars`` counts them
+        (tests/test_runtime_conid_exits.py, part 2). Nothing trades on that
+        fetch: no bar of the row reaches the strategy's code."""
+        if type(conid) is not int:
+            return []
+        return [row for row in rows or [] if getattr(row, 'conId', None) == conid]
 
     def _say_declared_conid(self, strategy, declared, definitions, reconciling: bool = False) -> None:
         """Say, in THIS service's log, what the resolver answered for a conId a
@@ -2849,13 +2972,15 @@ class StrategyRuntime():
 
         ANOTHER INSTRUMENT ANSWERS, or the value is not an integer. The
         resolver decides what a value means by its type - a quoted conId is
-        looked up as a TICKER - and all three places take the first row of the
-        answer without comparing its conId with the one asked. ERROR once per
-        (strategy, declared value, conId that answered) per process, whichever
-        place sees it first. The row is still subscribed and backfilled
-        exactly as before: time exits depend on that feed today
-        (tests/test_runtime_conid_exits.py). An interim, until the strict
-        loader of the owner's decision 58 refuses such an entry.
+        looked up as a TICKER - so the answer may hold no row whose conId is
+        the one declared (``_exact_definitions``). ERROR once per (strategy,
+        declared value, conId that answered) per process, whichever place
+        sees it first. The strategy is NOT subscribed to such a row (owner
+        decision 58): it is handed none of its bars. The history backfill
+        still fetches it, as before - the bars of a downtime reach a holding
+        on that row through that fetch alone - and the loader still loads
+        the entry: refusing it, and the same rule in the backfill, wait for a
+        holding's own history backfill.
 
         The spellings that read as "no conIds at all" (0, false, an empty text,
         an empty mapping) never get here: nothing is asked for them."""
@@ -2884,22 +3009,23 @@ class StrategyRuntime():
                     logging.error('strategy %s declares conId %s and the resolver answered with nothing '
                                   '(said once)', name, written)
                 return
-            if key in unanswered:
-                unanswered.discard(key)
-                logging.warning(
-                    'strategy %s declares conId %s and the local catalogue answers for it again: it is '
-                    'subscribed from this pass on', name, written)
+            if self._exact_definitions(definitions, declared):
+                if key in unanswered:
+                    unanswered.discard(key)
+                    logging.warning(
+                        'strategy %s declares conId %s and the local catalogue answers for it again: it is '
+                        'subscribed from this pass on', name, written)
+                return
             row = definitions[0]
             answered = getattr(row, 'conId', None)
-            if integer and answered == declared:
-                return
             if key + (repr(answered),) in misanswered:
                 return
             misanswered.add(key + (repr(answered),))
             same_number = isinstance(declared, float) and answered == declared
             logging.error(
-                'strategy %s declares conId %s and the resolver answered with (conId %s, %s, %s): %s. This line '
-                'changes nothing: that row is subscribed and its history backfilled as before (said once)',
+                'strategy %s declares conId %s and the resolver answered with (conId %s, %s, %s): %s. The '
+                'strategy is NOT subscribed to that row and is handed none of its bars; the history backfill '
+                'still fetches it, as before (said once)',
                 name, written, answered, getattr(row, 'symbol', '?'),
                 getattr(row, 'primaryExchange', '') or getattr(row, 'exchange', '') or '?',
                 'the same number, but a conId is written as an integer' if same_number else 'not that instrument')
@@ -3598,8 +3724,20 @@ class StrategyRuntime():
                 for conId in strategy.conids:
                     security_definitions = self.trader_client.rpc().resolve_symbol(conId)
                     self._say_declared_conid(strategy, conId, security_definitions)
-                    if security_definitions:
-                        self.subscribe(strategy, SecurityDefinition.to_contract(security_definitions[0]))
+                    # Only the row whose conId is the one declared (owner
+                    # decision 58): never whatever answered. An answer that
+                    # holds only OTHER rows is said above and is not
+                    # subscribed, and the strategy carries on with its other
+                    # instruments, as in a reconcile pass. It is NOT put in
+                    # ERROR for it: that stays what the start does when
+                    # NOTHING answers - a strategy in ERROR is handed no bars
+                    # at all, so its own SELL of what it holds would stop
+                    # where it goes out today.
+                    exact_definitions = self._exact_definitions(security_definitions, conId)
+                    if exact_definitions:
+                        self.subscribe(strategy, SecurityDefinition.to_contract(exact_definitions[0]))
+                    elif security_definitions:
+                        pass
                     else:
                         logging.error('could not find security definition for conId {} for strategy {}. Disabling strategy.'
                                       .format(conId, strategy))

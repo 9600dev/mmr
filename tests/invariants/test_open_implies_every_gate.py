@@ -654,8 +654,6 @@ class TestAStrategysOwnExitIsNotGatedLikeAnOpen:
     all protection. The execution contract calls both gates OPENING gates.
     """
 
-    @pytest.mark.xfail(strict=True, reason='BUG-39: a strategy\'s own SELL for a held position is skipped when '
-                                           'the strategy is not RUNNING (or is paper_only on a live service)')
     @settings(max_examples=300, deadline=None)
     @given(held=st.floats(min_value=0.01, max_value=1e6, allow_nan=False, allow_infinity=False),
            running=st.booleans(), paper_only=st.booleans(), paper=st.booleans(), armed=st.booleans(),
@@ -674,3 +672,62 @@ class TestAStrategysOwnExitIsNotGatedLikeAnOpen:
                                   bar_age_seconds=bar_age, live_armed=armed)
         assert directive.kind == 'close', f'the exit of a held position was refused: {directive.reason}'
         assert directive.quantity == held
+
+
+class TestAStrategysOwnSellClosesWhetherOrNotItIsRunning:
+    """Owner decision 36 (2026-12-13, built 2026-12-15): the RUNNING half of BUG-39.
+
+    RUNNING is a gate on OPENS, as ``auto_execute`` already was. A strategy's
+    SELL against a holding the executor attributes to it closes exactly that
+    holding whether or not the strategy is RUNNING - still waiting for its
+    history, disabled or failed just after it computed the signal - because
+    being unable to exit is the harm this directory ranks above every other.
+    What stops it is what stops every signal: the kill switch and the per-bar
+    dedup.
+
+    It is said of a deployment the runtime has NOT retired (the work item's
+    ``deployment_retired`` is False, which is also what a work item says that
+    was told nothing). The SELL of a retired deployment - replaced, removed or
+    refused since it computed the signal - keeps its skip (owner decision 22:
+    "no more signals; time exits and stop remain"); this property says nothing
+    about it.
+
+    ``paper_only`` on a live service still stops the SELL as well. That half
+    waits for owner decision 37 (the executor bound to one account first) and
+    stays the strict xfail above; this property says nothing about it either.
+    """
+
+    @settings(max_examples=1000, deadline=None)
+    @given(held=st.floats(min_value=0.0, exclude_min=True, allow_nan=False, allow_infinity=False),
+           running=st.booleans(), auto_execute=st.booleans(), cooldown=st.booleans(), armed=st.booleans(),
+           # paper_only False, or paper_trading True
+           mode=st.sampled_from([(False, True), (False, False), (True, True)]),
+           bar_age=st.one_of(st.none(), _ANY_FLOAT))
+    # BUG-39's own counterexample: armed, on paper, not RUNNING.
+    @example(held=100.0, running=False, auto_execute=True, cooldown=False, armed=False, mode=(False, True),
+             bar_age=10.0)
+    # Disarmed AND not RUNNING: a strategy loaded disarmed that is still waiting for its history.
+    @example(held=100.0, running=False, auto_execute=False, cooldown=False, armed=False, mode=(False, True),
+             bar_age=10.0)
+    # A holding of one share or less is a holding.
+    @example(held=0.5, running=False, auto_execute=True, cooldown=False, armed=False, mode=(False, True),
+             bar_age=10.0)
+    @example(held=1.0, running=False, auto_execute=True, cooldown=False, armed=False, mode=(False, True),
+             bar_age=10.0)
+    # Everything that refuses an OPEN at once: live and unarmed, cooling, an undatable bar.
+    @example(held=100.0, running=False, auto_execute=False, cooldown=True, armed=False, mode=(False, False),
+             bar_age=None)
+    def test_a_sell_closes_exactly_the_attributed_holding_whether_or_not_the_strategy_is_running(
+            self, held, running, auto_execute, cooldown, armed, mode, bar_age):
+        paper_only, paper = mode
+        for work in (
+                SignalWork(strategy_name='s', conid=1, action=Action.SELL, bar_ts=_BAR, bar_size_seconds=60.0,
+                           auto_execute=auto_execute, state_running=running, paper_only=paper_only),
+                SignalWork(strategy_name='s', conid=1, action=Action.SELL, bar_ts=_BAR, bar_size_seconds=60.0,
+                           auto_execute=auto_execute, state_running=running, paper_only=paper_only,
+                           deployment_retired=False)):
+            directive = decide_signal(work, kill_switch=False, paper_trading=paper, held_qty=held,
+                                      already_executed_bar=False, cooldown_active=cooldown,
+                                      bar_age_seconds=bar_age, live_armed=armed)
+            assert directive.kind == 'close', f'the exit of a held position was refused: {directive.reason}'
+            assert directive.quantity == held

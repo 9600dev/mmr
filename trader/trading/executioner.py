@@ -16,6 +16,7 @@ from trader.common.ib_compat import (
     new_ticker, num, num_or_none, reported, set_order_number,
 )
 from trader.common.logging_helper import get_callstack, log_method, setup_logging
+from trader.common.reactivex import REFUSAL_PLAIN
 from trader.data.event_store import EventStore, EventType, TradingEvent
 from trader.data.universe import Universe, UniverseAccessor
 from trader.objects import Action, Basket, ContractOrderPair, ExecutorCondition
@@ -1289,6 +1290,18 @@ class TradeExecutioner():
         self._displaced = []
         return displaced
 
+    def displaced_so_far(self) -> list:
+        """A COPY of the record ``pop_displaced`` would hand over now. The
+        record itself stays exactly as it is - nothing is cleared, and the
+        placement that produced it still reads it (``pop_displaced``) before
+        it releases the order lock.
+
+        For the one caller that has to know whether its placement cancelled
+        anything BEFORE it decides to wait: the direct door waits for the
+        broker's verdict only on an order that cancelled one of the caller's
+        exits (``Trader._rejected_after_displacing``, owner decision 4)."""
+        return list(self.__dict__.get('_displaced', []))
+
     def _held_for_want_of_a_record(self) -> list:
         """The claims of the last unobserved-capacity evaluation that reserve
         ONLY because the record of their automatic release could not be
@@ -1535,6 +1548,13 @@ class TradeExecutioner():
             misread = asked() if callable(asked) else None
             if isinstance(misread, str) and misread:
                 return rx.throw(ValueError(misread))
+            # Nor does a session whose login does not manage the configured
+            # account (owner decision 66). For a non-exit token only: an exit
+            # is never asked. (getattr: as above.)
+            asked = getattr(self.trader, 'opening_login_error', None)
+            other_login = asked() if callable(asked) else None
+            if isinstance(other_login, str) and other_login:
+                return rx.throw(ValueError(other_login))
             # 'fail' is a check that ran and refused. 'unevaluable:' is a check
             # whose INPUT could not be read, which is equally disqualifying for
             # an opening order: the gate has no more idea than we do whether
@@ -1718,8 +1738,19 @@ class TradeExecutioner():
                 'place_order: skip_risk_gate=True is deprecated and IGNORED — '
                 'exit-class orders are detected server-side from the live broker position')
 
+        # Cleared, so that what is taken two lines down is this
+        # classification's own read or nothing (Trader._classified_as_opening).
+        self.trader._classified_as_opening = False
         is_exit = False if force_open else self.trader.order_reduces_exposure(
             contract, str(order.action), float(order.totalQuantity or 0))
+        # Whether the server has READ this order as opening: the part the
+        # caller split off as opening, or an order whose position the
+        # classifier just read as finite and not reduced by it. Taken here,
+        # from the classifier's own read, and never asked again after a wait:
+        # the gate's refusal below states its class by it. "Not an exit" is
+        # also the answer for an order whose position could not be read, and
+        # that order may be a physical close.
+        read_as_opening = force_open or self.trader._classified_as_opening is True
 
         if not allow_open and not is_exit:
             # The cost of this rule, by name: order_reduces_exposure answers
@@ -1844,8 +1875,28 @@ class TradeExecutioner():
             # is stamped with what stands before it, so that is the bucket
             # (asked for whole, as this site did before order_owner, such a
             # label named a bucket no row carries and was never rate-limited).
+            #
+            # And a label too long for the broker reference: under a durable
+            # intent Trader.reserve_broker_order cuts it to fit, the row is
+            # stamped with the owner of the CUT name, and asked for whole the
+            # label was never found again (212 bytes of label, four opens
+            # accepted at a limit of two; BUG-26, owner decision 27). The
+            # trader knows the request this order is sent under, so it is
+            # asked: Trader.stamped_owner cuts as the reservation will. A
+            # label the reference carries whole, and any label with no
+            # intent, is counted as it was.
+            #
+            # The trader is reached here as it is for the reservation: through
+            # self.trader, whatever stands there. Trader.stamped_owner always
+            # answers a name; a stand-in that answers anything else has not
+            # said under which name the row will be stamped, and a bucket is
+            # a name - so the opening is counted under order_owner(label),
+            # the name this site asked for until now.
+            owner = self.trader.stamped_owner(order_ref)
+            if not isinstance(owner, str):
+                owner = order_owner(order_ref)
             signal = Signal(
-                source_name=order_owner(getattr(order, 'orderRef', '')),
+                source_name=owner,
                 action=Action.BUY if str(order.action) == 'BUY' else Action.SELL,
                 probability=1.0,
                 risk=0.0,
@@ -1998,13 +2049,34 @@ class TradeExecutioner():
                     except Exception as ex:
                         unrecorded = _refusal_not_recorded(self.trader, ex, contract, order)
                 logging.warning(f'risk gate rejected order: {result.reason}')
-                return rx.throw(
-                    trader_exception(
-                        trader=self.trader,
-                        exception_type=TraderException,
-                        message=f'risk gate rejected: {result.reason}{unrecorded}'
-                    )
+                # The gate's reason can name the order's owner (the turnover
+                # cap: "daily turnover cap for <owner>: ..."), which the
+                # caller supplies, and holds no marker of its own. Its class
+                # is stated on the refusal, as on the approve path, so that
+                # an owner called UNKNOWN is refused as finally as any other
+                # (BUG-180; read by Trader._run_order_intent) - and, as
+                # there, only where the server READ the order as opening when
+                # it classified it. This branch also holds a physical close
+                # whose position was not read at classification; the margin
+                # preview's wait lies between that read and this line, and on
+                # a read that answers again the cap refuses the close in the
+                # owner's name. No class is stated for it: its words are read
+                # as they always were, and a refusal filed "may be asked
+                # again" goes out under the same id once the position is
+                # readable. Decided on the classifier's read
+                # (read_as_opening), never on one made here: the read made
+                # here can only WITHDRAW the statement (shares the broker had
+                # not reported at classification and reports during the wait
+                # make the order the close it always was).
+                gate_refusal = trader_exception(
+                    trader=self.trader,
+                    exception_type=TraderException,
+                    message=f'risk gate rejected: {result.reason}{unrecorded}'
                 )
+                if force_open or (read_as_opening and self.trader._read_as_opening(
+                        contract, str(order.action), float(order.totalQuantity or 0)) is True):
+                    setattr(gate_refusal, 'refusal_class', REFUSAL_PLAIN)
+                return rx.throw(gate_refusal)
             gate_checks = {**result.checks, **margin_result.checks}
 
         if condition == condition.SANITY_CHECK:
