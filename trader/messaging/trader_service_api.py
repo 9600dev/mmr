@@ -855,10 +855,22 @@ class TraderServiceApi(RPCHandler):
                 # owner decision 69 of 2026-12-13). Such a request carries no
                 # authority to open and the proposal is not read for it. Not
                 # isinstance: True is an int to isinstance. Not int(): that is
-                # the conversion the store already made. A request that
-                # reduces the position is forwarded below, as for any request
-                # without authority - what is withheld here is the opening.
-                reason = f'the proposal id must be an integer, got {type(proposal_id).__name__}'
+                # the conversion the store already made. A request that this
+                # handler READS as reducing the position is forwarded below,
+                # as for any request without authority - what is withheld here
+                # is the authority to open.
+                #
+                # The cost, by name: a close this handler does NOT read as one
+                # - the broker reports the position after the look below, or
+                # the position read fails there - is refused below like every
+                # other request without that authority, where the look under
+                # the order lock would have found the position. Before this
+                # rule such a close, named by a re-spelled id, went out on the
+                # authority to open that the spelling was given. Refused, it
+                # claims nothing and the row stays APPROVED: sent under its
+                # int it is placed. No shipped caller sends anything else.
+                # tests/test_proposal_id_exactly_an_int.py states both states.
+                reason =f'the proposal id must be an integer, got {type(proposal_id).__name__}'
             elif proposal_id is not None:
                 try:
                     from trader.data.proposal_store import ProposalStore

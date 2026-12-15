@@ -16,19 +16,45 @@ acknowledges every order and fills none):
 1. an id that is exactly an int is judged as it always was;
 2. any other id that is not None - a float, text, a bool, a numpy integer, a Decimal, a
    subclass of int - carries no authority to open; the proposal is not read for it; the
-   words are "the proposal id must be an integer, got <type name>"; a request that reduces
-   the position is still forwarded - the reduction placed, an opening part refused;
+   words are "the proposal id must be an integer, got <type name>"; a request that the
+   handler reads as reducing the position is still forwarded - the reduction placed, an
+   opening part refused - exactly as for any request without authority;
 3. no id: "an approved proposal ID is required", as before;
 4. with the requirement off the handler does not read the id, as before.
 
 The second half of the file is the unit's differential of exits: every exit below is sent
 in the very state the change is about - proposals required, an APPROVED row that names the
 request exactly, the id re-spelled - and what the broker is handed AS AN EXIT, and which
-working orders are cancelled for it, is stated field for field. That half names nothing the
-unit added, so the same tests run on the tree before the unit, where they state the same;
-with ``MMR_D95_EXIT_DUMP`` set to a path every state appends its record to that file, and
-the two trees' files are compared byte for byte. The one thing the change takes away is in
-the first half and is an OPENING: the part of a request that lies beyond the position.
+working orders are cancelled for it, is stated field for field. With ``MMR_D95_EXIT_DUMP``
+set to a path every state appends its record to that file, and the two trees' files are
+compared.
+
+Eleven of those exits are ones the handler READS as reducing the position. Their test names
+nothing the unit added, so it runs on the tree before the unit, where it states the same,
+and the two trees' records of them are the same byte for byte. What the change takes away
+there is in the first half and is an OPENING: the part of a request that lies beyond the
+position.
+
+THE COST OF THE RULE, by name, is the last part of the file, and it is an order the tree
+before the unit sent AS AN EXIT. The handler forwards a request without authority only
+when its OWN look at the position reads a reduction. In two states that look reads none
+where the look under the order lock finds one: the broker reports the position after the
+handler has looked (IB reports an execution before the position it creates), and the
+handler's position read fails. There a request with no authority to open - no id, a row
+that is not APPROVED or does not match - was and is refused before the trader is asked. An
+approved close named by a re-spelled id used to be different: the spelling was given the
+authority to open, the order was forwarded on it, and the look under the lock placed it as
+the exit it was. Decision 69 withdraws exactly that authority ("Refuse an opening whose
+proposal id is not exactly an int"; rule 2 above: "exactly as for any request without
+authority"), so in these two states such a close is now answered as every other request
+without authority always was there: refused, nothing sent, nothing cancelled, no intent
+claimed, the row left APPROVED - and placed at once when it is sent under its int. The two
+trees' records of these states differ in exactly those orders, and
+``test_the_cost_a_close_the_handler_does_not_read_as_one_needs_its_int`` states each one.
+No shipped caller sends anything but an int. Whether a request with a re-spelled id that
+the handler does not read as reducing should instead be handed to the look under the lock
+(which claims an intent for it) is a question for the owner, beside the plan's T14 /
+E.N-13j, and is not built here.
 """
 import json
 import os
@@ -40,7 +66,8 @@ import pytest
 
 from review.test_review_order_contract import _stock
 from test_direct_exits_in_the_refusing_states import _a_working_stop, _cancelled
-from test_direct_gate_opening_authority import _at_the_broker, servers  # noqa: F401  (a fixture)
+from test_direct_gate_opening_authority import (  # noqa: F401  (servers is a fixture)
+    _at_the_broker, _the_position_read_fails, servers)
 from test_proposal_match_wiring import NOW, _clock, _store
 from trader.data.proposal_store import ProposalStore
 from trader.messaging.trader_service_api import TraderServiceApi
@@ -399,3 +426,105 @@ async def test_an_exit_goes_out_however_the_request_names_its_proposal(servers, 
     assert all(order['exit'] is True for order in exits if order['orderType'] != 'STP'), exits
     assert _cancelled(server) == cancelled
     assert server.client.ib.cancelOrder.call_count == len(cancelled)
+
+
+# --------------------------------------------------------------------------- the cost of the rule
+#
+# The states in which the handler's own look reads no reducible position and the look under the
+# order lock does. The eleven exits above are forwarded because the handler reads a reduction;
+# here it reads none, and what sent the close on the tree before the unit was the authority to
+# OPEN that a re-spelled id was given. That authority is what decision 69 withdraws. Stated per
+# spelling, with both controls: the int (placed as the exit, on both trees) and no id (refused,
+# on both trees).
+
+
+def _reported_after_the_handlers_look(servers):
+    """Flat at the first position read - the handler's - and long 100 at every later one: IB
+    reports an execution before the position it creates."""
+    return servers(0.0, 100.0)
+
+
+def _unreadable_at_the_handlers_look(servers):
+    """Long 100, and the first position read - the handler's - raises."""
+    server = servers(100.0)
+    _the_position_read_fails(server, 1)
+    return server
+
+
+NOT_READ_AS_AN_EXIT = {
+    'the position is reported after the handler has looked': _reported_after_the_handlers_look,
+    'the position read fails at the handler\'s look': _unreadable_at_the_handlers_look,
+}
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize('spelled', sorted(IDS))
+@pytest.mark.parametrize('state', sorted(NOT_READ_AS_AN_EXIT))
+async def test_the_cost_a_close_the_handler_does_not_read_as_one_needs_its_int(servers, monkeypatch, state, spelled):
+    """SELL 100 MARKET is APPROVED as row 1 and sent as approved, the id spelled each way.
+
+    Under its int it is placed, as the exit it is. Under no id it is refused, as it always
+    was in these states. Under any other spelling it is refused in rule 2's words - where the
+    tree before the unit placed it, stamped exit-class, on the authority to open that the
+    spelling was given (measured with ``MMR_D95_EXIT_DUMP`` on both trees: 14 of these 20
+    records differ, seven spellings in two states, each ``SELL 100 MKT exit=True`` before
+    and nothing now; a numpy integer was refused before as well, in other words, because
+    the store raises on it). Nothing is sent, cancelled, claimed or read for it, and the
+    same request under its int goes out at once: the refusal strands nothing.
+    """
+    server = NOT_READ_AS_AN_EXIT[state](servers)
+    pid, approved = _approved(server, 'SELL', 100.0)
+    named = IDS[spelled](pid)
+    request = dict(approved, proposal_id=named)
+    if named is not None:
+        request['client_intent_id'] = f'proposal:{named}'
+    reads = _StoreReads(monkeypatch)
+    api = TraderServiceApi(server)
+    with _clock(NOW):
+        result = await api.place_expressive_order(**request)
+    _record(f'{state} / {spelled}', server)
+
+    if spelled == 'the int':
+        assert result.is_success(), result.error
+        assert _sent(server) == [('SELL', 100.0, 'MKT', True)]
+        assert server.client.ib.cancelOrder.call_count == 0
+        return
+
+    said = ('Opening authorization refused: an approved proposal ID is required' if named is None
+            else _refusal(SPELLINGS[spelled][1]))
+    assert result.error == said, result.error
+    assert not result.is_success() and result.not_submitted is True
+    assert server.placed == [] and server.client.subscribe_place_order.await_count == 0
+    assert server.client.ib.cancelOrder.call_count == 0 and _cancelled(server) == []
+    assert server.server_order_journal().get(request['client_intent_id']) is None
+    assert reads.untouched, (reads.built, reads.read)
+    assert _status(server, pid) == 'APPROVED'
+
+    with _clock(NOW):
+        by_its_int = await api.place_expressive_order(**approved)
+    assert by_its_int.is_success(), by_its_int.error
+    assert _sent(server) == [('SELL', 100.0, 'MKT', True)]
+    assert server.client.ib.cancelOrder.call_count == 0
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize('state', sorted(NOT_READ_AS_AN_EXIT))
+async def test_in_those_states_a_close_without_authority_was_never_sent_whatever_its_id(servers, state):
+    """The control for the cost: the same close under its INT, its row no longer APPROVED.
+
+    Refused before the trader is asked, on the tree before the unit as on this one: that the
+    handler withholds a close it does not read as one from a request without authority is
+    older than the unit. The unit changes which requests carry the authority.
+    """
+    server = NOT_READ_AS_AN_EXIT[state](servers)
+    pid, approved = _approved(server, 'SELL', 100.0)
+    assert ProposalStore(server.duckdb_path).try_transition(pid, 'APPROVED', 'REJECTED')
+    with _clock(NOW):
+        result = await TraderServiceApi(server).place_expressive_order(**approved)
+    _record(f'{state} / the int, its row REJECTED', server)
+
+    assert result.error == ('Opening authorization refused: proposal is not APPROVED or does not match '
+                            'the exact submitted contract, quantity and execution'), result.error
+    assert not result.is_success() and result.not_submitted is True
+    assert server.placed == [] and server.client.ib.cancelOrder.call_count == 0
+    assert server.server_order_journal().get(approved['client_intent_id']) is None
