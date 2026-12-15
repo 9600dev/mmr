@@ -307,6 +307,39 @@ def test_an_order_list_that_cannot_be_read_at_all_does_not_keep_the_holding_open
 
 
 # ---------------------------------------------------------------------------
+# Rule 1's third set: a stop known only by the number its PROTECTIVE intent carries.
+# ---------------------------------------------------------------------------
+
+def test_a_stop_only_its_protective_intent_names_is_asked_to_cancel_and_the_holding_retired_once_it_ended(harness):
+    """The placement reply was lost (the holding tracks no stop) and the trader's tracker cannot
+    say how much of the order has filled, so its row in the account-wide list reads 'Unknown' -
+    not a working status, not listed as one of the strategy's working stops. The stop is still
+    at the broker. The executor's active PROTECTIVE intent carries its number: it is asked to
+    cancel by that, the holding waits while the trader cannot say that it ended, and is retired
+    when it can."""
+    broker = harness.broker
+    (stop,), tracked = _lost_reply(harness)
+    assert tracked is None
+    broker.lose_track_of_fills(stop)
+    _sold_elsewhere(harness)
+
+    harness.manage()
+
+    attempt, = harness.intents(strategy=OWNER, conid=ALPHA.conid, kind='PROTECTIVE', active=True)
+    assert attempt['payload']['order_ids'] == [stop]
+    assert broker.cancel_calls == [stop], 'the stop its PROTECTIVE intent carries by number is asked to cancel'
+    assert broker.orders[stop]['brokerStatus'] == 'Cancelled'
+    assert _statuses(harness) == ['OPEN'], 'the trader cannot say yet that the order ended'
+
+    broker.orders[stop]['fillQuantityKnown'] = True     # the tracker has the order's outcome again
+    harness.manage()
+
+    assert _statuses(harness) == ['CLOSED_EXTERNALLY'] and harness.holding(OWNER, ALPHA.conid) is None
+    assert harness.intents(strategy=OWNER, conid=ALPHA.conid, kind='PROTECTIVE', active=True) == []
+    assert _own_sells(harness) == [] and broker.violations == []
+
+
+# ---------------------------------------------------------------------------
 # Rule 3: a stop that exists only as a journal row with no order number.
 # ---------------------------------------------------------------------------
 
