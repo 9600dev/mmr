@@ -3462,6 +3462,21 @@ class AutoExecutor:
         # trader.trading.submission_outcome: an opening or a close.
         kind = 'OPEN' if action == 'BUY' else 'CLOSE'
         ident = payload['ident']
+        if kind == 'CLOSE':
+            # The close spacing this function arms for a close that failed
+            # before approval (BUG-42, in the handler below) is the HOLDING's
+            # whose close failed, as the count beside it is. A holding sold by
+            # the emergency close never has an accepted SELL of its own to
+            # clear it, so the failures stayed counted against the next
+            # holding of the strategy and instrument: its first close that the
+            # trader refused cleanly was retried ten seconds later (up to a
+            # minute), where it was retried at the next pass. The close of
+            # another holding starts without them.
+            spaced_for = self._volatile('_close_spacing_epoch', dict)
+            spaced_key = (intent['strategy'], int(intent['conid']))
+            if spaced_key in spaced_for and spaced_for[spaced_key] != payload.get('ownership_epoch'):
+                del spaced_for[spaced_key]
+                self._retry_cleared('close', intent['strategy'], intent['conid'])
         self.intents.update(intent, status='SUBMITTING', submitted_at=time.time())
         if intent['status'] in TERMINAL:
             # The store holds this intent as finished and keeps it finished
@@ -3650,6 +3665,9 @@ class AutoExecutor:
                 # stop - once a second for as long as the cause lasted.
                 strategy, conid = intent['strategy'], intent['conid']
                 self._retry_failed('close', strategy, conid)
+                # ... for this holding: the close of another one clears it (top).
+                self._volatile('_close_spacing_epoch', dict)[(strategy, int(conid))] = (
+                    intent['payload'].get('ownership_epoch'))
                 if proposal_id is None:
                     # No proposal could even be created (the proposal store is
                     # locked or unreadable). Owner decision 47: "Back off, then

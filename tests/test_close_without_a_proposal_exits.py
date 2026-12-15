@@ -28,7 +28,8 @@ is changed by the unit.)
 
 ``NOW`` holds the exits that differ, with the record the tree gives now and the
 sentence that accepts the difference. Every other exit is sent, cancelled and
-filed exactly as before.
+filed exactly as before - and so is the close of the NEXT holding of the
+strategy and instrument, however the one before it ended (the last section).
 """
 import time as _time
 from collections import Counter
@@ -37,7 +38,7 @@ import pandas as pd
 import pytest
 
 from review.test_review_strategy_contract import TS, make_work
-from test_intent_support import CONID, OWNER, FakeResult, SnapshotSDK, build_executor
+from test_intent_support import CONID, OWNER, FakeResult, SnapshotSDK, age_opening_fills, build_executor
 from trader.objects import Action
 from trader.strategy import auto_executor as auto_executor_module
 
@@ -384,3 +385,123 @@ def test_the_one_exit_that_goes_out_later_goes_out_whole_and_ends_the_same():
     assert all(step['emergency'] == [] for step in record), 'never handed over with a proposal in hand'
     # While it waits the holding is protected: the stop placed after the second failure works.
     assert record[2]['working_stops'] == [901] and record[2]['holding'] == 140.0
+
+
+# -- the holding AFTER one whose close could not be proposed ---------------------------
+#
+# The spacing the unit arms is the holding's whose close failed, as its count is. The holding
+# before this one met a proposal store that failed twice: before the unit it was sold by its
+# third attempt (an accepted SELL has always cleared the spacing); now it is sold by the
+# emergency close at the second failure, which is not an accepted SELL of the durable close. Left
+# armed, the two failures would be counted against the NEXT holding of the strategy and
+# instrument: its first close that the trader refuses cleanly would be retried ten seconds
+# later, where it was retried at the next pass.
+
+def _refuse_the_next_sell_once(sdk):
+    """The trader refuses the next SELL it is asked to approve and states that nothing was sent."""
+    approve = sdk.approve
+    left = dict(refusals=1)
+
+    def refusing(pid, **kwargs):
+        if sdk.propose_calls[-1]['action'] != 'SELL' or not left['refusals']:
+            return approve(pid)
+        left['refusals'] -= 1
+        sdk.approve_calls.append(pid)
+        result = FakeResult(ok=False, error='No valid quantity')
+        result.not_submitted = True
+        return result
+
+    sdk.approve = refusing
+
+
+def _sold_while_the_proposal_store_failed(sdk, executor, clock, failures):
+    """The first holding: ``failures`` proposals for its close cannot be created."""
+    _open(executor)
+    sdk.store_down = failures
+    _sell(executor)
+    _passes(executor, clock, 3)
+    assert sdk.sell_attempts >= failures
+
+
+def _sold_elsewhere_with_a_proposal_in_hand(sdk, executor, clock):
+    """The first holding: twice a proposal for its close is created and its number cannot be
+    written. Before the third attempt the shares are sold outside MMR."""
+    _open(executor)
+    update = executor.intents.update
+
+    def number_not_written(intent, **fields):
+        if intent['kind'] == 'CLOSE' and fields.get('proposal_id') is not None:
+            raise OSError('intent journal busy')
+        return update(intent, **fields)
+
+    executor.intents.update = number_not_written
+    _sell(executor)
+    _passes(executor, clock, 1)
+    assert sdk.sell_attempts == 2 and sdk.emergency_calls == []
+    sdk.broker[CONID] = 0.0
+    age_opening_fills(executor)
+    _passes(executor, clock, 6)
+    executor.intents.update = update
+
+
+def _the_close_of_the_next_holding_refused_once_by_the_trader(sdk, executor, clock):
+    """What happens to the SECOND holding, counted from the moment it is opened: its close is
+    asked for and refused once; then the next pass; then nine more (ten seconds in all)."""
+    assert executor.state.open_position(OWNER, CONID) is None and sdk.broker[CONID] == 0, 'the first holding is sold'
+    clock.advance(600.0)
+    # (The cooldown between executions compares the real wall clock with the executor's record,
+    # which was written on this test's clock: not the subject here.)
+    executor._last_exec.clear()
+    executor._process_signal(make_work(quantity=60, bar_ts=TS + pd.Timedelta(minutes=2)))
+    assert executor.state.open_position(OWNER, CONID)['quantity'] == 60
+    proposed, approved, emergencies = len(sdk.propose_calls), len(sdk.approve_calls), len(sdk.emergency_calls)
+
+    def seen():
+        holding = executor.state.open_position(OWNER, CONID)
+        return dict(sells_proposed=[call.get('quantity') for call in sdk.propose_calls[proposed:]],
+                    approvals_asked=len(sdk.approve_calls) - approved,
+                    emergency=[call['quantity'] for call in sdk.emergency_calls[emergencies:]],
+                    account=sdk.broker.get(CONID), holding=holding['quantity'] if holding else None,
+                    working_stops=len(sdk.active_stops))
+
+    _refuse_the_next_sell_once(sdk)
+    _sell(executor, minutes=3)
+    asked = seen()
+    _passes(executor, clock, 1)
+    next_pass = seen()
+    _passes(executor, clock, 9)
+    return [asked, next_pass, seen()]
+
+
+REFUSED_ONCE = dict(sells_proposed=[60.0], approvals_asked=1, emergency=[], account=60.0, holding=60.0, working_stops=0)
+SOLD_AT_THE_NEXT_PASS = dict(sells_proposed=[60.0, 60.0], approvals_asked=2, emergency=[], account=0.0, holding=None,
+                             working_stops=0)
+#: What the tree BEFORE the unit did (8872f274): the same whatever the holding before it met.
+NEXT_HOLDING_BEFORE = [REFUSED_ONCE, SOLD_AT_THE_NEXT_PASS, SOLD_AT_THE_NEXT_PASS]
+
+
+#: How the holding before it ended, and the emergency closes that took NOW (BEFORE the unit:
+#: none, and the third of these was sold by its third attempt). The last one is the spacing
+#: armed with a proposal in hand, which is never handed over: it ends with the holding too.
+FIRST_HOLDINGS = {
+    'sold by its durable close, the proposal store working': (
+        lambda sdk, executor, clock: _sold_while_the_proposal_store_failed(sdk, executor, clock, 0), 0),
+    'sold by its durable close at the retry': (
+        lambda sdk, executor, clock: _sold_while_the_proposal_store_failed(sdk, executor, clock, 1), 0),
+    'sold by the emergency close after the hand-over': (
+        lambda sdk, executor, clock: _sold_while_the_proposal_store_failed(sdk, executor, clock, 2), 1),
+    'sold elsewhere while its close was spaced with a proposal in hand': (_sold_elsewhere_with_a_proposal_in_hand, 0),
+}
+
+
+@pytest.mark.parametrize('first', list(FIRST_HOLDINGS))
+def test_after_a_hand_over_sold_the_holding_a_later_holdings_first_refused_close_is_retried_at_the_next_pass(
+        first, tmp_path, monkeypatch, clock):
+    """... as before the unit, and so after every other end of the holding before it."""
+    sdk = _Broker()
+    executor, _ = build_executor(tmp_path, sdk, monkeypatch)
+    executor.cooldown_seconds = 0
+    first_holding, hand_overs = FIRST_HOLDINGS[first]
+    first_holding(sdk, executor, clock)
+    assert len(sdk.emergency_calls) == hand_overs
+    assert _the_close_of_the_next_holding_refused_once_by_the_trader(sdk, executor, clock) == NEXT_HOLDING_BEFORE

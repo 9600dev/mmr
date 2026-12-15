@@ -16,7 +16,9 @@ for a CLOSE that failed by raising BEFORE approval began:
 
 Rules 1, 2 and the first half of 3 are pinned in tests/test_executor_close_backoff.py
 (the test that was BUG-42's strict xfail); what reaches the broker, before and
-after, in tests/test_close_without_a_proposal_exits.py. The rest is here.
+after, in tests/test_close_without_a_proposal_exits.py - and there, that the
+SPACING of rule 1 ends with the holding as the count of rule 4 does (the close
+of the next holding is retried as before the unit). The rest is here.
 """
 import logging
 
@@ -198,9 +200,9 @@ def test_the_count_ends_with_the_holding(tmp_path, monkeypatch, clock, caplog):
     assert sdk.sell_attempts == attempts + 1
     assert len(sdk.emergency_calls) == 1 and len(_hand_overs(caplog)) == 1, 'one failure is not handed over'
 
-    # (How long the durable retry waits is the spacing's business, not this test's: a minute is
-    # its longest step.)
-    _passes(executor, clock, 1, seconds=60.0)
+    # The spacing ends with the holding as the count does: this is a first failure for the
+    # spacing too, and its retry is the immediate one - the next pass, not ten seconds on.
+    _passes(executor, clock, 1)
     assert sdk.sell_attempts == attempts + 2
     assert [(call['quantity'], call['strategy_name']) for call in sdk.emergency_calls] == [
         (140.0, OWNER), (60.0, OWNER)]
