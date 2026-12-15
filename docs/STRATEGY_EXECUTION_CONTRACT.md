@@ -182,7 +182,12 @@ raises after the closing part was placed, the reply (still `UNKNOWN: intent
 ...`) and the journal's outcome name the closing order and say whether an
 order of the opening part was reserved. A reply of the trader's intent wrapper
 states the journal status it has just written (`journal_status`), and SDK
-approval reads that before the words of a refusal.
+approval reads that before the words of a refusal. A refusal replayed for a
+repeated request id states the status its row holds: `REJECTED`, or
+`RETRYABLE` when the re-claim of an exit refused while a connection's setup
+was owed finished the row and could not then claim it (the same id is granted
+at the next repeat). SDK approval answers both alike: never sent, the
+proposal `FAILED`.
 
 SDK approval saves a successful split outcome while the proposal is still
 `APPROVED`, before committing `EXECUTED`; terminal rows remain immutable.
@@ -207,7 +212,7 @@ from another order cannot supply its acceptance or rejection. Provisional
 receipts require the actual observed Trade; ambiguous legacy numeric lookups
 remain unknown.
 
-RPC deadlines include lock acquisition, send and reply wait. A direct order (`buy`, `sell`, `close`) is answered `UNKNOWN` by the server when its placement has not ended 27 s after its handler was entered, and the placement runs on to its end; `approve`, the emergency close and `protect` have no server deadline and answer when the placement ends. A timeout does not
+RPC deadlines include lock acquisition, send and reply wait. A direct order (`buy`, `sell`, `close`) is answered `UNKNOWN` by the server when its placement has not ended 27 s after its handler was entered, and the placement runs on to its end (one line in trader_service's log then says what became of it: the order number, the exits it cancelled, and, when the reply has them, that the exit was sent smaller than asked and which reading a self-contradicting request got); `approve`, the emergency close and `protect` have no server deadline and answer when the placement ends. A timeout does not
 cancel a dispatched server handler. A legacy caller that discards its returned
 intent identity cannot safely implement retries by sending a new request. During an order-journal outage an intent id still deduplicates within one trader process: a repeat of an id under which that process already reserved an order is answered UNKNOWN. After a restart during the outage it does not.
 
@@ -231,7 +236,21 @@ evidence of no fill.
 
 Numeric order lookups select the current broker client. An explicit intent
 lookup retains its reserved client identities, and the global order snapshot
-retains all observed physical orders. Adopted protective orders with distinct
+retains all observed physical orders, with one exception: the working row of
+an order this client did not place is left out once a complete all-clients
+open-order answer of the current connection has listed that order and the
+latest one does not. While the trader's records hold such a working order of
+the pinned account, and an all-clients answer of the connection would be
+recorded, the snapshot's one open-order read is the all-clients form. A
+finished row, a row under an intent reference, an order this client placed and
+an order no recorded answer of this connection listed are always served; a
+read that fails, and a connection on which a request was given up, change
+nothing. An order another client placed since the last all-clients read is
+seen from the next one on - a connect, a reconcile, a re-read at the point of
+deferral, or a snapshot taken while another such order is on record - and
+holds its shares from then. After a reconnect or a restart the row of an order
+of another client that ended on an earlier connection is served again: no
+all-clients answer of the new connection ever listed it. Adopted protective orders with distinct
 proven native identities keep separate fill checkpoints when numeric IDs recur.
 An aliasless legacy checkpoint still requires its exact historical identity;
 permanent-ID enrichment alone cannot authorize a new adoption or recount.
@@ -243,7 +262,7 @@ account, permanent broker ID and numeric order ID; they omit client ID.
 `executions_complete` reports broker-history replay readiness. Strategy
 attribution uses the intent-matched cumulative fill evidence in `orders`.
 
-An intent-scoped snapshot states `never_sent`: true exactly when the trader's durable journal answered, the claim for the intent ended REJECTED or RETRYABLE, and no claim row the trader can read lists a reserved order. No claim at all, an unfinished claim and a journal that cannot be read are not this. `intent_claim` carries the claim's `status` and `reserved_orders` (none when there is no claim or the journal did not answer). `retry_safe` keeps its meaning, and the two can differ: a close deferred while the journal could not take its claim is `retry_safe` and not `never_sent` while the journal stays unreachable. The executor reads both (`AutoExecutor._traders_statement`): with the rows the snapshot lists for the intent they are the proof by which it retires a never-submitted OPEN and files a never-submitted CLOSE as a refusal that is retried under a new intent ("Operator release of a deferred state", below, has the rules: which claim status counts in the process that sent the order and which after a restart). From a trader that does not state `never_sent` it reads `retry_safe`, as before.
+An intent-scoped snapshot states `never_sent`: true exactly when the trader's durable journal answered, the claim for the intent ended REJECTED or RETRYABLE, and no claim row the trader can read lists a reserved order. No claim at all, an unfinished claim and a journal that cannot be read are not this. `intent_claim` carries the claim's `status` and `reserved_orders` (none when there is no claim or the journal did not answer). `retry_safe` keeps its meaning, and the two can differ: a close deferred while the journal could not take its claim is `retry_safe` and not `never_sent` while the journal stays unreachable. The executor reads `never_sent` and `intent_claim` (`AutoExecutor._traders_statement`): with the rows the snapshot lists for the intent they are the proof by which it retires a never-submitted OPEN and files a never-submitted CLOSE as a refusal that is retried under a new intent ("Operator release of a deferred state", below, has the rules: which claim status counts in the process that sent the order and which after a restart). From a trader that does not state `never_sent` it reads `retry_safe`, as before.
 
 An intent-scoped snapshot accounts for every reserved physical order, including
 both legs of a split. It waits for an in-flight parent placement to finish
@@ -518,7 +537,15 @@ late older data does not retroactively advance a timer.
 Policy limits, proposal requirements and arming never refuse a genuine reduction.
 This does not promise an immediate physical close: identity, inventory and
 competing-order uncertainty can require reconciliation before a safe order can
-be submitted. A journal outage refuses opens. An already-owned exit can use a
+be submitted. One such state ends in a refusal, not a deferral, and is a known
+limit open with the owner: a closing order whose position row states no size
+when the server classifies it (the row the cache serves before a connection's
+first positions sync) is in the opening branch; when its quote is one no
+opening may use (halted, stale) and the row states its size during the
+placement's waits, it is refused `no quote this opening can be sized or valued
+on` and its request id is journaled `REJECTED`. A new request made once the row
+states its size is a reduction and is placed
+(`tests/test_close_beside_a_row_without_size_and_an_unusable_quote.py`). A journal outage refuses opens. An already-owned exit can use a
 broker-facing recovery path when cached confirmed ownership, fresh complete
 broker positions and competing-order capacity remain evaluable. The server
 can use a previously complete reservation census during a later outage, with
@@ -621,9 +648,10 @@ the end of the DEFERRED reply of an exit for which every share held is
 reserved (`the open-order re-read did not complete; orders that have ended
 may still be counted`). For an exit that is then cut down and placed it is
 said only in trader_service's `reduction ... clamped` WARNING: the reply of
-the placed exit does not carry it, and neither does the DEFERRED reply of an
-exit that waits at its full size behind shares held for want of their release
-record. An answer is recorded only on a connection on which no request
+the placed exit does not carry it. The DEFERRED reply of an exit that waits at
+its full size behind shares held for want of their release record ends with
+the same sentence when the re-read of that pass did not complete. An answer is
+recorded only on a connection on which no request
 has been given up before its answer came (the own-orders and all-clients
 requests share one request key and IB's answer names no request); from then
 until the next connection an order of another client that ends keeps holding

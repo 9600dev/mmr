@@ -900,6 +900,19 @@ none is an escalation by itself):
 **Escalate immediately on**:
 - `auto-executor: CLOSE FAILED … position remains OPEN` — an unmanaged
   position; verify against IB (`mmr orders` / `mmr portfolio`) before anything else.
+- `IB REJECTED protective ... Order N has not ended as far as this service
+  knows (status S): it still reserves its shares here and may be working at
+  IB` (trader log at ERROR, and the reply of the `protect`) — the order the
+  reply calls rejected is still open. MMR does not cancel it (it may be the
+  only live stop), and a later close by another owner is DEFERRED behind it
+  until it ends: look at `mmr orders` before placing another exit.
+- `PREVIOUS PROTECTION [ids] WAS CANCELLED AND COULD NOT BE RESTORED ...`
+  (trader log at ERROR, and the reply of the `protect`, `approve`, `close` or
+  `sell` that IB rejected) — read the end of the sentence. `— X IS
+  UNPROTECTED.`: no stop is working, or the order book could not be read;
+  re-protect by hand. `Working for X now: order N (...)`: that stop is
+  working. `... whether X has a working stop is NOT CONFIRMED - check `mmr
+  orders``: a cancel is outstanding for the only stop on that side.
 - `auto-executor: the protective stop of … covers C of H held and cannot be
   re-sized` — part of a strategy holding has no broker-side stop (C < H), or
   its stops would sell more than it holds (C > H), and the executor will not
@@ -919,16 +932,18 @@ none is an escalation by itself):
   at `mmr orders` for stop N - if it no longer works, the holding has neither
   a stop nor an exit until it is resolved by hand (`mmr close`). The PENDING
   answer of `mmr --json close` carries the same sentence in `waits_for`.
-- `PREVIOUS PROTECTION [ids] WAS CANCELLED AND COULD NOT BE RESTORED — X IS UNPROTECTED.` (trader log
-  at ERROR, and in the reply of the `protect`, `approve`, `close` or `sell` that IB rejected) — the
-  put-back after a rejected order failed: re-protect by hand. `Previous protective order(s) re-placed
-  as [ids].` means they are working again (possibly smaller: a WARNING gives the size) and `... not
-  re-placed: X is no longer held.` needs no action.
+- `Previous protective order(s) re-placed as [ids].` (in the reply of the `protect`, `approve`,
+  `close` or `sell` that IB rejected) — the exits the command cancelled are working again (possibly
+  smaller: a WARNING gives the size). `... not re-placed: X is no longer held.` needs no action. A
+  put-back that failed is the `PREVIOUS PROTECTION ...` line above: read how it ends.
 - `place_order_simple: the direct order ..., answered UNKNOWN at its deadline (intent ...), has ENDED:
   it was NOT placed as asked: ...` (ERROR; also `its placement FAILED with ...`, `was CANCELLED before
   it finished`, `its outcome could not be read`) — check `mmr orders` and re-protect if a stop was
   cancelled. The WARNING `... has ENDED: it was PLACED as order N` is the order at the broker, with
-  the working exits it cancelled.
+  the working exits it cancelled. Its head names the size ASKED: when the exit was sent smaller
+  around other working orders the line ends `. Cut: SELL X: only 20 of the 100 asked for were sent
+  - ...`, and when the request said two things `. Notes: placed as a MARKET order; the limit price
+  ... was not used`. Read the whole line before concluding that a position is closed.
 - `auto-executor: OPEN failed` / `open_failed` — a signal that should have
   traded didn't; check the proposal trail (`mmr proposals --all`).
 - `auto-executor: CLOSE <id> for <strategy> conId <n> is WAITING and has NOT been
@@ -1168,6 +1183,17 @@ none is an escalation by itself):
   probe, because a dead link could not deliver IB's "restored" either.)
 - `raised on_prices … disabling it` — a strategy crashed and was disabled;
   it will NOT re-enable itself.
+- `the IB login of this connection does not manage the configured account
+  <account> (it manages <list>). trader_service keeps running: every OPENING
+  is refused ...` (trader log, ERROR, once per connection; `mmr verify` FAIL
+  row `ib_account`; `mmr status` line `IB account:`) — after a reconnect the
+  gateway is logged in as a user that does not manage the account. Nothing
+  can be opened, the account reads as flat (so a sale of shares it really
+  holds is refused as an opening), exits the server can classify are served
+  and stops working at IBKR are untouched. Check which user the gateway is
+  logged in as (VNC, `.env`) and restart the gateway on the right login; `the
+  IB login of this connection manages account <account> again` (WARNING)
+  closes it.
 - `auto-executor: NO protective stop can be placed for <strategy> conId <n>:
   ...; the holding has no broker-side disaster stop` (WARNING, once per
   holding per process) — `MMR_PROTECTIVE_STOP_PCT` is 100 or more, or the
@@ -1236,7 +1262,15 @@ none is an escalation by itself):
 5. **A deferred exit is a triage item, not a retry item.** Since the
    September 2026 execution contract an exit is never *refused* by a policy
    gate, but it can be *deferred* while capacity or identity is uncertain, and
-   a deferral has no natural end. Four states hold a block. The first three each have one
+   a deferral has no natural end. (One refusal of a physical close is known and
+   is not a deferral: `<SYMBOL>: no quote this opening can be sized or valued on
+   - ...` for a close typed as `sell --quantity` or approved from a proposal in
+   the first moments of a connection, while the instrument's position row states
+   no size and its quote is halted or stale. That request id is filed REJECTED
+   for good and nothing was sent or cancelled: ask again as a NEW request once
+   the position reads with its size - it is then an exit and goes out. Open with
+   the owner; `tests/test_close_beside_a_row_without_size_and_an_unusable_quote.py`
+   holds it as found.) Four states hold a block. The first three each have one
    operator tool, all of which require `--attest` and record an audit event:
    - `DEFERRED: ... reserved by ... unconfirmed earlier sends` → `mmr reservations`
      shows the server-side capacity ledger, oldest first (by the time the order
@@ -1318,7 +1352,9 @@ none is an escalation by itself):
      API client's, holds the shares. MMR has no release for it and `mmr cancel` cannot reach it: cancel
      it where it was placed and ask again. A strategy's stop cut around such an order is one ERROR,
      `the protective stop of <strategy> conId <n> covers N of M held and is left at that size`, and
-     is brought back to the whole holding within five minutes of the order ending.
+     is brought back to the whole holding at the executor's next pass once an all-clients read of
+     the current connection no longer lists the order - and within five minutes of the order ending
+     after a reconnect or a restart, or on a connection on which a request was given up.
    Never script the three attested releases; each one releases a fail-closed block that exists
    because broker truth was uncertain at the time.
 
