@@ -8440,6 +8440,131 @@ class Trader():
             logging.error('could not read what restoring the displaced protective orders cancelled: %s', ex)
         return _PutBack(restored, lost, not_held, unread)
 
+    def _exits_cancelled_so_far(self) -> list:
+        """The exits of THIS client that reduction coordination has cancelled
+        for the placement in progress: a LOOK at the executioner's record
+        (``TradeExecutioner.displaced_so_far``, a copy), which stays exactly
+        as it is for the reader that accounts for it (``pop_displaced`` is
+        the read that ends it).
+
+        Only entries that are exits known to be cancelled count
+        (``split_displaced``): an order whose cancel was requested and not
+        confirmed, and another API client's order, are not exits this
+        placement took away. Never raises; a record that cannot be looked at
+        - an executioner that offers no look - is "nothing was cancelled",
+        which is what every direct order was answered on before anything
+        asked."""
+        try:
+            look = getattr(getattr(self, 'executioner', None), 'displaced_so_far', None)
+            record = look() if callable(look) else None
+            if not isinstance(record, list) or not record:
+                return []
+            from trader.trading.executioner import split_displaced
+            return list(split_displaced(record, getattr(self, 'trading_runtime_ib_client_id', None))[0])
+        except Exception as ex:
+            logging.error('could not look at the working exits this placement cancelled (%s: %s); the '
+                          'order is answered at its receipt', type(ex).__name__, ex)
+            return []
+
+    async def _rejected_after_displacing(self, trade: Trade, contract: Contract,
+                                         opening_part: Optional[float] = None) -> Optional[str]:
+        """For a direct order (`mmr close`, `mmr sell`) whose receipt is in
+        hand: when reduction coordination cancelled one of the caller's own
+        working exits to make room for it, wait for IB's verdict on it, and
+        when IB REJECTED it put those exits back. Answers the failure's text
+        then, and None for everything else - the order is answered as it
+        always was.
+
+        The owner's decision 4 of 2026-12-13 ("after an IB rejection on an
+        operator command the cancelled exits are put back no larger than the
+        live position") and the answer of 2026-12-15 about this door: "Wait
+        for IB's verdict. Only when the command cancelled one of your exits,
+        it waits for IB to accept or reject (usually 0.3 s, at most 4 s) and
+        the reply says which; on a rejection the stop is back. Cost: other
+        orders, exits included, queue behind it for that time." Until then
+        the direct door answered at the receipt: a close that had cancelled
+        the operator's stop and that IB then rejected was answered as
+        submitted, and the position was left with no stop (BUG-05, BUG-30).
+
+          * Nothing cancelled: no wait at all, and None.
+          * The wait is the one `protect` makes (``await_acceptance``, up to
+            ACCEPTANCE_TIMEOUT_S), HERE: inside the intent that cancelled the
+            exits and the same hold of the order lock, so the orders that
+            are put back are reserved under that intent.
+          * Only REJECTED puts anything back. An order IB took, one it has
+            not answered when the wait ends, and one that is over without
+            IB's word against it (it traded, or a cancel that was asked for
+            ended it) are answered as before, and the record is left for
+            the reader that names what was cancelled.
+          * ... and only for an order that is OVER at the broker. The
+            acceptance rule also answers REJECTED for an order that has
+            never worked and carries a warning that is no notice about a
+            live order (110, 434, a 399 text that is not the hold): the
+            broker has not ended that order and may still take it. An exit
+            put back beside it would not fit, and the put-back's own
+            reduction coordination would cancel it to make room - the close
+            itself, cancelled on a reading of a warning. On `protect` that
+            is the replacement stop making way for the old one; here it
+            would be the exit the operator asked for. So such an order is
+            answered as before - placed, the cancelled exits named - and
+            nothing is put back or cancelled; a WARNING says so.
+          * What is put back is sized by ``_restore_displaced``: no larger
+            than the position read then, not at all on a position that is
+            flat or on the other side. A position that cannot be read puts
+            nothing back, as this door never did, and the exits are named.
+
+        ``opening_part``: the quantity of the opening part when ``trade`` is
+        the closing part of an order through zero. The record is that
+        closing part's (an opening part cancels nothing) and only its
+        verdict is asked. After a rejection the opening part is not sent -
+        as it is not sent after a closing part whose placement failed.
+
+        The wait and the look at the record never cost an order that is at
+        the broker its answer: whatever fails in them is logged, and the
+        order is answered at its receipt, as before."""
+        try:
+            if not self._exits_cancelled_so_far():
+                return None
+            from trader.trading.order_acceptance import REJECTED, await_acceptance, is_over
+            verdict, detail = await await_acceptance(
+                trade, timeout=getattr(self, 'ACCEPTANCE_TIMEOUT_S', 4.0))
+            if verdict != REJECTED:
+                return None
+            order = trade.order
+            symbol = getattr(contract, 'symbol', '?')
+            if not is_over(trade):
+                logging.warning(
+                    'direct order %s %s %s (order %s) cancelled working exits and carries a broker warning '
+                    'that is no notice about a live order (%s), but the broker has not ended it: it may '
+                    'still be taken, so it is answered as placed and the exits it cancelled are NOT put '
+                    'back - check `mmr orders`, and re-protect %s if the order is not working',
+                    getattr(order, 'action', '?'), f'{num(order.totalQuantity):g}', symbol,
+                    getattr(order, 'orderId', '?'), detail, symbol)
+                return None
+            text = (f"IB REJECTED {getattr(order, 'action', '?')} {num(order.totalQuantity):g} {symbol} "
+                    f"(order {getattr(order, 'orderId', '?')})"
+                    f"{', the closing part of an order through zero' if opening_part else ''}: {detail}.")
+            displaced = self.executioner.pop_displaced()
+        except Exception as ex:
+            logging.error(
+                'direct order %s: IB\'s verdict on it could not be waited for after it cancelled working '
+                'exits (%s: %s); it is answered at its receipt and nothing is put back - check `mmr orders`',
+                getattr(contract, 'symbol', '?'), type(ex).__name__, ex)
+            return None
+        if isinstance(displaced, list) and displaced:
+            # This door is the operator's (`mmr close`, `mmr sell`): what a
+            # put-back does when the position cannot be read, and where its
+            # failure is said, is what the operator's approve does.
+            stated = _PUT_BACK_ON_REJECTION.set(True)
+            try:
+                text += await self._displaced_note(displaced, symbol, restore=True)
+            finally:
+                _PUT_BACK_ON_REJECTION.reset(stated)
+        if opening_part:
+            text += f' Its opening part ({opening_part:g}) was not sent.'
+        logging.error(text)
+        return text
+
     @log_method
     async def place_order_simple(
         self, contract: Contract, action: Action, equity_amount: Optional[float],
@@ -8516,9 +8641,14 @@ class Trader():
                 error = str(result.error)
                 not_submitted = getattr(result, 'not_submitted', False) is True
                 if displaced:
-                    # REPORT ONLY: nothing is put back on this path (whether a
-                    # cleanly refused close restores the exits it cancelled is
-                    # the owner's decision N1). When the intent reserved no
+                    # REPORT ONLY: nothing is put back HERE. The one failure
+                    # after which this door puts the cancelled exits back is
+                    # IB's rejection of the order, and that is done inside the
+                    # intent, where the verdict is waited for
+                    # (_rejected_after_displacing; the owner's decision 4) -
+                    # the record has been read there and is empty here. What
+                    # is left for this branch is a placement that failed some
+                    # other way. When the intent reserved no
                     # broker order the sentence does not claim an unknown
                     # outcome: nothing was sent, and the reply says so.
                     note = await self._displaced_note(
@@ -8812,6 +8942,14 @@ class Trader():
                 reduction = await reduce_obs.pipe(ops.take(1))
             except Exception as ex:
                 return rx.throw(ex)
+            # The closing part cancelled one of the caller's working exits to
+            # make room for itself: IB's verdict on it is waited for here,
+            # and when IB rejected it those exits are put back and the order
+            # has failed (the owner's decision 4; _rejected_after_displacing).
+            # Nothing cancelled: no wait, and the order goes on as before.
+            rejected = await self._rejected_after_displacing(reduction, contract, opening_part=plan.open_qty)
+            if rejected is not None:
+                return rx.throw(RuntimeError(rejected))
             outcome = {
                 'reduction': {'status': 'SUBMITTED', 'quantity': num(reduction.order.totalQuantity),
                               'order_ids': [reduction.order.orderId]},
@@ -8967,13 +9105,33 @@ class Trader():
                     quote_gap)
                 return rx.throw(ValueError(opening_quote_refusal(contract.symbol, quote_gap)))
 
-        return await self.executioner.place_order(
+        placed = await self.executioner.place_order(
             contract_order=contract_order,
             condition=ExecutorCondition.SANITY_CHECK,
             skip_risk_gate=skip_risk_gate,
             position_value_hint=position_value_hint,
             approver_key=approver_key,
         )
+        if not self._exits_cancelled_so_far():
+            # Nothing of the caller's was cancelled for this order: it is
+            # answered at its receipt, exactly as before. No wait is added.
+            return placed
+        # The order cancelled one of the caller's own working exits to make
+        # room for itself (a `close` beside the operator's stop). Its receipt
+        # is taken here, and IB's verdict on it waited for - only in this
+        # state: when IB REJECTED it, the exits are put back, inside this
+        # intent and this hold of the order lock, and the answer is that
+        # failure (the owner's decision 4; _rejected_after_displacing).
+        try:
+            receipt = await placed.pipe(ops.take(1))
+        except Exception:
+            # The placement itself failed: answered as it always was, by the
+            # reader that accounts for the record under this lock hold.
+            return placed
+        rejected = await self._rejected_after_displacing(receipt, contract)
+        if rejected is not None:
+            return rx.throw(RuntimeError(rejected))
+        return placed
 
     @log_method
     def cancel_order(self, order_id: int) -> Optional[Trade]:

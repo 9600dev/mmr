@@ -31,7 +31,11 @@ the owner's decision N1, answered 2026-12-13 (decision 4): after a broker
 rejection the operator's `approve` puts its exits back, as `protect` does,
 each no larger than the position held at that moment; the executor's close and
 the emergency close only name what they cancelled (the matrix below; the sizes
-are tests/test_exits_put_back_no_larger_than_the_position.py). What the shape
+are tests/test_exits_put_back_no_larger_than_the_position.py). The direct door
+(`mmr close`, `mmr sell`) answered at the receipt and saw no rejection; since
+the owner's answer of 2026-12-15 it waits for IB's verdict when it cancelled
+one of the caller's exits, and puts them back after a rejection as well (the
+'close' cells of the matrix; tests/test_direct_close_waits_for_the_verdict.py). What the shape
 gets right was pinned for one path and one shape; the rest - the remaining
 quantity of a part-filled stop, the warnings of a successful `protect`, the
 reset of the record, the exit claim under which a stop is restored - could be
@@ -689,20 +693,22 @@ _FAILURES = ('refused', 'lost', 'rejected')
 # The doors on which a broker rejection puts the cancelled exits back (owner decision 4 of
 # 2026-12-13: "after an IB rejection on an operator command the cancelled exits are put back
 # no larger than the live position ... executor and emergency closes only report").
-_PUT_BACK_AFTER_A_REJECTION = ('protect', 'approve')
+# The direct door (`mmr close`, `mmr sell`) is among them since the owner's answer of 2026-12-15
+# ("Wait for IB's verdict ... on a rejection the stop is back"): a direct order that cancelled
+# one of the caller's exits waits for IB's verdict on it, where it used to answer at the receipt.
+_PUT_BACK_AFTER_A_REJECTION = ('protect', 'close', 'approve')
 
 
 def _lost_silently_cells():
     for path in _PATHS:
         for failure in _FAILURES:
-            if path == 'close' and failure == 'rejected':
-                continue        # the direct path returns the receipt; it does not wait for a verdict
             for book in BOOKS:
                 # 'lost' asks only that what is gone is NAMED, and it is (BUG-05, fixed);
                 # 'refused' holds on every door since nothing is cancelled before a refusal
                 # that can be known in advance (owner decision 4, first sentence);
-                # 'rejected' asks for it back on `protect` and the operator's approve, and for
-                # every cancelled exit to be named, with nothing sent, on the emergency close
+                # 'rejected' asks for it back on `protect`, the direct door and the operator's
+                # approve, and for every cancelled exit to be named, with nothing sent, on the
+                # emergency close
                 yield pytest.param(path, failure, book, id=f'{path}-{failure}-{book}')
 
 

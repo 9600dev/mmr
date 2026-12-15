@@ -1290,6 +1290,18 @@ class TradeExecutioner():
         self._displaced = []
         return displaced
 
+    def displaced_so_far(self) -> list:
+        """A COPY of the record ``pop_displaced`` would hand over now. The
+        record itself stays exactly as it is - nothing is cleared, and the
+        placement that produced it still reads it (``pop_displaced``) before
+        it releases the order lock.
+
+        For the one caller that has to know whether its placement cancelled
+        anything BEFORE it decides to wait: the direct door waits for the
+        broker's verdict only on an order that cancelled one of the caller's
+        exits (``Trader._rejected_after_displacing``, owner decision 4)."""
+        return list(self.__dict__.get('_displaced', []))
+
     def _held_for_want_of_a_record(self) -> list:
         """The claims of the last unobserved-capacity evaluation that reserve
         ONLY because the record of their automatic release could not be

@@ -203,6 +203,13 @@ CENSUS = [
     ('Trader._restore_displaced', 'asyncio.wait_for(obs.pipe, timeout=8.0)', 1, 8.0, HERE),
     ('Trader._restore_displaced',
      "await_acceptance(timeout=getattr(self, 'ACCEPTANCE_TIMEOUT_S', 4.0))", 1, 4.0, HERE),
+    # IB's verdict on a direct order (`mmr close`, `mmr sell`), waited for ONLY when its placement
+    # cancelled one of the caller's own working exits: a rejection puts them back (owner decision 4,
+    # and the answer of 2026-12-15 about this door: "Wait for IB's verdict ... at most 4 s"; D57).
+    # A direct order that cancelled nothing never reaches the wait (section 3, and
+    # tests/test_direct_close_waits_for_the_verdict.py).
+    ('Trader._rejected_after_displacing',
+     "await_acceptance(timeout=getattr(self, 'ACCEPTANCE_TIMEOUT_S', 4.0))", 1, 4.0, HERE),
     ('Trader.check_order_margin',
      'asyncio.wait_for(self.client.ib.whatIfOrderAsync, timeout=self.WHATIF_TIMEOUT_S)', 1, 10.0, HERE),
     # the gate's order history, read in the gate's worker thread (owner decision 16a, D43): each
@@ -270,6 +277,9 @@ CENSUS = [
     ('Trader._place_expressive_order', '_place_and_wait()', 8, 0.0, INSIDE),
     ('Trader._place_order_simple', 'reduce_obs.pipe()', 1, 0.0, INSIDE),
     ('Trader._place_order_simple', 'open_obs.pipe()', 1, 0.0, INSIDE),
+    # the receipt of a direct order that cancelled one of the caller's exits, taken where its
+    # verdict is then waited for (the row of Trader._rejected_after_displacing above)
+    ('Trader._place_order_simple', 'placed.pipe()', 1, 0.0, INSIDE),
     # an asyncio.Event the observer sets on subscribe
     ('Trader._place_standalone_order', 'task.wait()', 1, 0.0, INSIDE),
 ]

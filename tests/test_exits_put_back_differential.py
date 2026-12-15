@@ -43,8 +43,18 @@ the same form, at the same size, on both trees, and no exit that is working on t
 cancelled here. The direct door, the executor's approve and the emergency close are the
 same to the letter ("executor and emergency closes only report").
 
+THE DIRECT DOOR SINCE (unit D57: the same sentence of the owner's answer, and the answer of
+2026-12-15 about `mmr close` / `mmr sell`: "Wait for IB's verdict ... on a rejection the
+stop is back"). Unit D36 left the direct door as it was: it answered at the receipt, so its
+six rejected cells read "ok" with the stop gone. A direct order that cancelled one of the
+caller's exits now waits for IB's verdict on it, and after a rejection the stop goes back,
+no larger than the position. ``SEEN`` states that; ``BEFORE_D57`` is what those six cells
+were on unit D36's tree and on its base alike (the differential of unit D57 itself, with
+its own exits and states, is tests/test_direct_close_waits_for_the_verdict.py).
+
 To repeat the comparison: copy this file into a worktree of the base and run it there with
-MMR_D36_DIFFERENTIAL=base (it then expects ``AT_BASE`` in those eleven cells).
+MMR_D36_DIFFERENTIAL=base (it then expects ``AT_BASE`` in those eleven cells, and
+``BEFORE_D57`` in the six of the direct door).
 """
 import os
 
@@ -145,17 +155,17 @@ SEEN = {
         'stop-cancelled', (('MKT', 'SELL', 100.0),),
         ('ok', 'replaced')),
     ('plain-close', 'rejected'): (
-        (('MKT', 'SELL', 100.0, 'global'),),
-        'stop-cancelled', (),
-        ('ok', 'replaced')),
+        (('MKT', 'SELL', 100.0, 'global'), ('STP', 'SELL', 100.0, 'proposal')),
+        'stop-cancelled', (('STP', 'SELL', 100.0),),
+        ('unknown', 'ib-rejected', 're-placed')),
     ('plain-close', 'rejected-halved'): (
-        (('MKT', 'SELL', 100.0, 'global'),),
-        'stop-cancelled', (),
-        ('ok', 'replaced')),
+        (('MKT', 'SELL', 100.0, 'global'), ('STP', 'SELL', 50.0, 'proposal')),
+        'stop-cancelled', (('STP', 'SELL', 50.0),),
+        ('unknown', 'ib-rejected', 're-placed')),
     ('plain-close', 'rejected-flat'): (
         (('MKT', 'SELL', 100.0, 'global'),),
         'stop-cancelled', (),
-        ('ok', 'replaced')),
+        ('unknown', 'ib-rejected', 'no-longer-held')),
     ('plain-close', 'silent'): (
         (('MKT', 'SELL', 100.0, 'global'),),
         'stop-cancelled', (('MKT', 'SELL', 100.0),),
@@ -165,17 +175,17 @@ SEEN = {
         'stop-cancelled', (('MKT', 'SELL', 40.0),),
         ('ok', 'replaced')),
     ('partial-close', 'rejected'): (
-        (('MKT', 'SELL', 40.0, 'global'),),
-        'stop-cancelled', (),
-        ('ok', 'replaced')),
+        (('MKT', 'SELL', 40.0, 'global'), ('STP', 'SELL', 100.0, 'proposal')),
+        'stop-cancelled', (('STP', 'SELL', 100.0),),
+        ('unknown', 'ib-rejected', 're-placed')),
     ('partial-close', 'rejected-halved'): (
-        (('MKT', 'SELL', 40.0, 'global'),),
-        'stop-cancelled', (),
-        ('ok', 'replaced')),
+        (('MKT', 'SELL', 40.0, 'global'), ('STP', 'SELL', 50.0, 'proposal')),
+        'stop-cancelled', (('STP', 'SELL', 50.0),),
+        ('unknown', 'ib-rejected', 're-placed')),
     ('partial-close', 'rejected-flat'): (
         (('MKT', 'SELL', 40.0, 'global'),),
         'stop-cancelled', (),
-        ('ok', 'replaced')),
+        ('unknown', 'ib-rejected', 'no-longer-held')),
     ('partial-close', 'silent'): (
         (('MKT', 'SELL', 40.0, 'global'),),
         'stop-cancelled', (('MKT', 'SELL', 40.0),),
@@ -351,6 +361,17 @@ AT_BASE = {
         ('unknown', 'ib-rejected', 're-placed')), 'P3'),
 }
 
+# The direct door's rejected cells as they were before unit D57 - on unit D36's tree and on its
+# base: the reply at the receipt, the stop gone and nothing put back.
+BEFORE_D57 = {
+    (name, outcome): (
+        (('MKT', 'SELL', quantity, 'global'),),
+        'stop-cancelled', (),
+        ('ok', 'replaced'))
+    for name, quantity in (('plain-close', 100.0), ('partial-close', 40.0))
+    for outcome in ('rejected', 'rejected-halved', 'rejected-flat')
+}
+
 
 @pytest.mark.asyncio
 @pytest.mark.parametrize('name, outcome', _cells(), ids=['-'.join(cell) for cell in _cells()])
@@ -361,7 +382,8 @@ async def test_what_reaches_the_broker_for_an_exit_beside_its_owners_stop(tmp_pa
         return
     cell = (name, outcome)
     on_base = os.environ.get('MMR_D36_DIFFERENTIAL') == 'base'
-    expected = AT_BASE[cell][0] if on_base and cell in AT_BASE else SEEN[cell]
+    expected = (AT_BASE[cell][0] if on_base and cell in AT_BASE
+                else BEFORE_D57[cell] if on_base and cell in BEFORE_D57 else SEEN[cell])
     assert seen == expected
 
 
@@ -403,3 +425,16 @@ def test_the_two_trees_differ_only_where_the_owners_answer_says_so():
     assert all(cell not in AT_BASE for cell in _cells()
                if cell[0] in ('plain-close', 'partial-close', 'strategy-close', 'emergency-close')
                or cell[1] in ('accepted', 'silent'))
+    # ... and the direct door's six rejected cells, which unit D36 left alone, are the ones unit
+    # D57 changed since: the exit itself is the same order, the stop was cancelled for it as
+    # before, and what follows the rejection is the stop put back no larger than the position
+    # (nothing sent, and the stop named with that reason, when nothing is held)
+    assert set(BEFORE_D57) == {(name, outcome) for name in ('plain-close', 'partial-close')
+                               for outcome in rejections} and not set(BEFORE_D57) & set(AT_BASE)
+    for cell, before in BEFORE_D57.items():
+        here = SEEN[cell]
+        assert here != before and here[0][:1] == before[0][:1] and here[1] == before[1] == 'stop-cancelled'
+        held = {'rejected': 100.0, 'rejected-halved': 50.0, 'rejected-flat': 0.0}[cell[1]]
+        assert here[0][1:] == ((('STP', 'SELL', held, OPERATOR),) if held else ())
+        assert here[2] == ((('STP', 'SELL', held),) if held else ())
+        assert ('re-placed' in here[3]) is bool(held) and ('no-longer-held' in here[3]) is (not held)
