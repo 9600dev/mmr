@@ -82,6 +82,7 @@ from trader.trading.order_math import reducible_quantity
 from trader.trading.protective_stop import protective_stop_plan
 from trader.trading.signal_codec import close_by_time_note
 from trader.trading.signal_decision import decide, opening_rules
+from trader.trading.order_identity import has_api_order_id
 from trader.trading.order_reference import split_order_reference
 from trader.trading.submission_outcome import (
     DEFERRED, NEVER_APPROVED, NEVER_PROPOSED, ORDER_IDS_RECORDED, PROPOSAL_MISSING, REJECTED, RETRYABLE,
@@ -5703,6 +5704,12 @@ class AutoExecutor:
             if own and abs(coverage - plan.quantity) < 1e-9:
                 self.state.set_protective(strategy, conid, int(own[0]['orderId']))
                 return
+            if own and self._stop_kept_beside_order_not_ours(strategy, conid, pos, own, coverage, plan.quantity,
+                                                             rows, snapshot):
+                # The trader cut this stop around an order MMR may not cancel:
+                # while that order is listed, the stop IS the plan.
+                self.state.set_protective(strategy, conid, int(own[0]['orderId']))
+                return
             for row in own:
                 if not self._cancel_protective(strategy, conid, int(row['orderId']), 'resize protective to actual fills'):
                     return
@@ -5969,6 +5976,94 @@ class AutoExecutor:
             '(MMR_PROTECTIVE_STOP_PCT); working stop order(s) %s left as they are',
             strategy, conid, covered, held, position.get('avg_cost'), pct,
             ', '.join(str(row.get('orderId')) for row in own))
+
+    @staticmethod
+    def _order_not_ours_holding(rows, conid, trader_client_id, shortfall) -> Optional[dict]:
+        """The working SELL order on ``conid`` that the trader's client did NOT
+        place and that still holds at least ``shortfall``, or None.
+
+        "Did not place" is said only of a row that shows it: it has no API
+        order id (typed into TWS or the mobile app; ``order_identity``: such
+        an order is nobody's API order, whatever client id it carries), or it
+        carries another client's id. A row that does not state either, and a
+        snapshot that does not state the trader's client id, show nothing:
+        None, and the caller plans as it always did. The largest such order
+        alone is compared - as ``_foreign_cover`` does - which is a lower
+        bound on what the trader holds back for it under any OCA grouping.
+        """
+        if isinstance(trader_client_id, bool) or not isinstance(trader_client_id, int):
+            return None
+        found: Optional[dict] = None
+        for row in rows:
+            if (int(row.get('conId', 0) or 0) != int(conid) or str(row.get('action', '')).upper() != 'SELL'
+                    or not any(row.get(field) in _WORKING_STATUSES for field in ('status', 'brokerStatus'))):
+                continue
+            number, client = row.get('orderId'), row.get('clientId')
+            if isinstance(number, bool) or not isinstance(number, int):
+                continue
+            another = isinstance(client, int) and not isinstance(client, bool) and client != trader_client_id
+            if has_api_order_id(number) and not another:
+                continue
+            try:
+                remaining = max(0.0, float(row.get('totalQuantity', 0) or 0) - float(row.get('filled', 0) or 0))
+            except (TypeError, ValueError):
+                continue
+            if not math.isfinite(remaining) or remaining < shortfall - 1e-9:
+                continue
+            if found is None or remaining > found['holds']:
+                named = (f'order {number} of API client {client}' if has_api_order_id(number)
+                         else f'manual order (permId {row.get("permId")})')
+                found = dict(holds=remaining, named=named,
+                             identity=(client, number) if has_api_order_id(number) else ('permId', row.get('permId')))
+        return found
+
+    def _stop_kept_beside_order_not_ours(self, strategy, conid, position, own, coverage, planned, rows,
+                                         snapshot) -> bool:
+        """Is a working stop that covers LESS than the plan to be kept as it is?
+
+        Yes while the snapshot lists a working SELL order on the instrument
+        that the trader's client did not place and that holds at least the
+        shortfall. Since owner decision 12 the trader places a protective
+        stop only for the shares such an order leaves free (the owner's
+        answer of 2026-12-15: "the stop covers only the shares the manual
+        order leaves free") and answers success. Cancelling that stop to
+        place the planned quantity again would have the trader cut it again:
+        one cancel, one all-clients read under the account order lock and
+        one placement on every management pass, the holding with no stop
+        between each cancel and its confirmation. So the cut stop IS the plan
+        for as long as that order is listed; when it no longer is, the next
+        pass plans as it always did.
+
+        Said once per (holding, order) at ERROR: covered, held, and the order
+        that holds the rest. "Held" is what the stop is planned for - the
+        attributed quantity, no more than the broker reports.
+
+        Anything that cannot be read here answers False: the pass then does
+        what it did before this rule existed. A stop that covers MORE than
+        the plan is never kept by it.
+        """
+        try:
+            shortfall = float(planned) - float(coverage)
+            if not shortfall > 1e-9:
+                return False
+            holder = self._order_not_ours_holding(rows, conid, snapshot.get('client_id'), shortfall)
+            if holder is None:
+                return False
+            self._warn_once(
+                ('stop-kept-beside-order-not-ours', strategy, int(conid), position.get('ownership_epoch'),
+                 holder['identity']),
+                logging.error,
+                'auto-executor: the protective stop of %s conId %s covers %s of %s held and is left at that size: '
+                'the other %s are held by %s, a working SELL order for %s that the trader did not place and MMR '
+                'never cancels (cancel it where it was placed); working stop order(s) %s left as they are while '
+                'that order is listed',
+                strategy, conid, f'{coverage:g}', f'{planned:g}', f'{shortfall:g}', holder['named'],
+                f'{holder["holds"]:g}', ', '.join(str(row.get('orderId')) for row in own))
+            return True
+        except Exception as ex:
+            logging.debug('auto-executor: stop of %s conId %s beside an order not ours not assessed: %r',
+                          strategy, conid, ex)
+            return False
 
     # How long a stop repair that cannot go ahead stays quiet before it says
     # so. Stop repair runs in the very work item that applied a fill, and both
