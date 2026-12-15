@@ -44,6 +44,7 @@ from trader.trading import reservation_release
 from trader.trading import quote_usability
 from trader.trading.ib_farms import FarmStatus
 from trader.trading.order_identity import order_identity, placed_by
+from trader.trading.order_status import ACTIVE as _WORKING_ROW_STATUSES
 from trader.trading.reduction_capacity import WorkingOrder, exits_exceeding_position, restorable_quantity
 from trader.trading import order_reference
 from trader.trading.order_reference import split_order_reference, stamped_owner
@@ -88,6 +89,7 @@ import reactivex as rx
 import reactivex.operators as ops
 import threading
 import time
+from types import SimpleNamespace
 import trader.messaging.strategy_service_api as strategy_bus
 import trader.messaging.trader_service_api as bus
 import uuid
@@ -3519,6 +3521,74 @@ class Trader():
         except Exception:
             return False
 
+    def _snapshot_reads_every_client(self) -> bool:
+        """Is ``execution_snapshot``'s open-order read to be the all-clients
+        form (D37 rule 6)? Yes when both hold:
+
+          * the lifecycle tracker's rows of the pinned account hold an order
+            that shows a working status and that this client did not place -
+            the only kind of row an all-clients answer can retire. With none
+            on record the read is the own-orders read it always was;
+          * an all-clients answer of this connection would be recorded
+            (``_no_request_given_up``). On a connection on which a request
+            has been given up, or whose counters cannot be read, such an
+            answer may be another request's and records nothing: it could
+            retire no row, so the read stays the one it always was.
+
+        No - the own-orders read - also when this trader's client id is not
+        a whole number (no order can then be told apart) and when the rows
+        cannot be read at all. Never raises: the snapshot's read must not
+        fail for the question of which form to ask.
+        """
+        try:
+            own = getattr(self, 'trading_runtime_ib_client_id', None)
+            if isinstance(own, bool) or not isinstance(own, int):
+                return False
+            if not any(row.get('account') == self.ib_account and row.get('status') in _WORKING_ROW_STATUSES
+                       and not placed_by(row.get('clientId'), row.get('orderId'), own)
+                       for row in self._tracker_rows()):
+                return False
+            return self._no_request_given_up(self.client.ib) is True
+        except Exception:
+            return False
+
+    def _ended_elsewhere_row(self, row: dict) -> bool:
+        """Is this tracker row the WORKING row of an order this client did
+        not place that has ended at the broker (``ended_elsewhere``)?
+        ``execution_snapshot`` does not serve such a row (owner decision 12:
+        "so an order that has ended stops holding shares"; D37 rule 6): the
+        executor predicts deferrals and keeps short stops from the snapshot,
+        and IB never tells this client that the order is gone.
+
+        Only a row that shows a working status and carries no intent
+        reference (``clientIntentId`` - as served: a row of the asked
+        intent's own journal legs has just been given it). Everything else
+        is served as it always was:
+
+          * a finished row, whoever placed it. IB reports a completed order
+            with order id 0, this client's own included; by ``placed_by``
+            that row is "not ours" and no open-order answer lists it, and
+            it is the only evidence of a fill whose reply was lost;
+          * a row under an intent reference: evidence for that intent;
+          * a row whose identity is ambiguous: it makes the snapshot
+            incomplete, and leaving it out would make it complete;
+          * an order this client placed, one no complete all-clients answer
+            of the current connection ever listed, a view of another
+            connection, and anything that cannot be read
+            (``ended_elsewhere`` answers False for each).
+
+        Only the bool True of ``ended_elsewhere`` says "ended".
+        """
+        try:
+            if (row.get('status') not in _WORKING_ROW_STATUSES or row.get('clientIntentId')
+                    or row.get('identityAmbiguous', False)):
+                return False
+            order = SimpleNamespace(clientId=row.get('clientId'), orderId=row.get('orderId'),
+                                    permId=row.get('permId'))
+            return self.ended_elsewhere(SimpleNamespace(order=order)) is True
+        except Exception:
+            return False
+
     def _live_submitted_trades(self) -> list:
         """Locally submitted trades that can still be believed.
 
@@ -6806,11 +6876,25 @@ class Trader():
                 or tracker is not None and tracker.health['replay_required'])
                 and not self._replay_left_to_the_retry()):
             await self._replay_broker_executions()
+        # While the records hold a working order this client did not place,
+        # the open-order read is the all-clients form: the same request key
+        # and the same 5 s, no added request (owner decision 12; D37 rule 6).
+        # IB tells this client nothing about such an order, so only that
+        # answer can show it has ended (`_ended_elsewhere_row`, below). The
+        # tracker is handed what the own-orders answer would have listed -
+        # this client's orders - and hears of the others as it always did,
+        # from their order-status events.
+        every_client = self._snapshot_reads_every_client()
         try:
-            fresh_trades = await single_flight(
-                self.client.ib, 'openOrders', self.client.ib.reqOpenOrdersAsync, 5.0)
+            if every_client:
+                fresh_trades = await self.reread_all_open_orders(5.0)
+            else:
+                fresh_trades = await single_flight(
+                    self.client.ib, 'openOrders', self.client.ib.reqOpenOrdersAsync, 5.0)
             if tracker is not None:
                 for trade in fresh_trades:
+                    if every_client and getattr(trade.order, 'clientId', None) != self.trading_runtime_ib_client_id:
+                        continue
                     tracker.on_trade(trade)
             orders_complete = self.client.ib.isConnected()
         except Exception as ex:
@@ -6851,6 +6935,8 @@ class Trader():
                 if key in expected:
                     row['clientIntentId'] = intent_id
             elif ids and key not in expected:
+                continue
+            if self._ended_elsewhere_row(row):
                 continue
             orders.append(row)
             if isinstance(observed_reference, str) and observed_reference:
