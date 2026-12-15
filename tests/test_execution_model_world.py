@@ -790,15 +790,16 @@ def _sets_on_others(source: str) -> set:
     return found
 
 
-def test_the_harness_sets_nothing_on_production_but_through_the_runtime_and_four_seams():
+def test_the_harness_sets_nothing_on_production_but_through_the_runtime_and_five_seams():
     """``REPLACED`` is held to what goes through ``Runtime.patch`` / ``tap`` / ``setenv``. A
     plain assignment would walk round that. So the two modules of the world are held to
     this too: they assign to nothing that is not their own, but for the Runtime's one
     ``setattr`` (and the ``delattr`` / ``setattr`` that undo it), its one write of the
-    environment, and the four seams the World sets on the Trader it has just built."""
+    environment, and the five seams the World sets on the Trader it has just built."""
     assert _sets_on_others(HARNESS[0].read_text()) == {
         ('World.__init__', 'World.current'), ('World.close', 'World.current'),
-        ('World.boot', 'trader._order_instant'), ('World.boot', 'trader._startup_reconciled'),
+        ('World.boot', 'trader._order_instant'), ('World.boot', 'trader._quote_clock'),
+        ('World.boot', 'trader._startup_reconciled'),
         ('World.boot', 'trader.executioner._audit_timeout'),
         ('World.boot', 'trader.executioner._cancel_log_clock')}
     assert _sets_on_others(HARNESS[1].read_text()) == {
@@ -3554,7 +3555,14 @@ def test_the_memory_event_table_keeps_the_time_basis_of_the_duckdb_table_in_anot
 # journal and every row of the audit trail is what it was, under order numbers that are lower
 # by one for every quote that was not asked for before them (ib_async numbers its requests
 # and its orders from one counter).
-PINNED_TRANSCRIPT = (303, 'b80eb7c517d06fe934ed7d6b19f3304a0a2d41366bd6c91ac853d1eb7e027118')
+#
+# Taken again on 2026-12-16 on the trunk as of fast-batch-25. It was 303 lines. What came, and nothing else:
+# three lines, one before the first price of each of the three quotes the script still asks for (its three
+# openings), in which the simulated gateway now says the type of the data, LIVE, as IBKR does and as the order
+# path asks of a quote an opening is sized or valued on (D60, owner decision 7). Without those three lines the
+# transcript is the one that was pinned, to the digest: the test holds that too.
+PINNED_TRANSCRIPT = (306, '3495ecc383704b8351dee8596dfcae928bbf592b1b32bc6243d8facc76ecd519')
+AS_IT_WAS_ON_FAST_BATCH_17 = (303, 'b80eb7c517d06fe934ed7d6b19f3304a0a2d41366bd6c91ac853d1eb7e027118')
 
 
 def _scripted_world(events: str) -> tuple:
@@ -3627,6 +3635,8 @@ def test_the_same_script_gives_the_same_world_in_every_run_and_with_either_event
     assert len(audit) == 18 and elapsed == pytest.approx(225.85)
     digest = hashlib.sha256('\n'.join(lines).encode()).hexdigest()
     assert (len(lines), digest) == PINNED_TRANSCRIPT
+    untyped = [line for line in lines if ' MARKET_DATA_TYPE ' not in line]
+    assert (len(untyped), hashlib.sha256('\n'.join(untyped).encode()).hexdigest()) == AS_IT_WAS_ON_FAST_BATCH_17
 
 
 # ---------------------------------------------------------------------------

@@ -381,7 +381,7 @@ def test_every_frame_the_gateway_sends_is_one_ib_async_decodes():
         IN.CONTRACT_DATA: 'ContractData', IN.EXECUTION: 'ExecutionDetails', IN.MANAGED_ACCOUNTS: 'ManagedAccounts',
         IN.CURRENT_TIME: 'CurrentTime', IN.CONTRACT_DATA_END: 'ContractDataEnd', IN.OPEN_ORDERS_END: 'OpenOrdersEnd',
         IN.ACCOUNT_END: 'AccountDataEnd', IN.EXECUTIONS_END: 'ExecutionDetailsEnd', IN.SNAPSHOT_END: 'TickSnapshotEnd',
-        IN.COMMISSION: 'CommissionAndFeesReport', IN.POSITION: 'Position', IN.POSITION_END: 'PositionEnd',
+        IN.MARKET_DATA_TYPE: 'MarketDataType', IN.COMMISSION: 'CommissionAndFeesReport', IN.POSITION: 'Position', IN.POSITION_END: 'PositionEnd',
         IN.ACCOUNT_MULTI_END: 'AccountUpdateMultiEnd', IN.PNL: 'PnL', IN.COMPLETED_ORDER: 'CompletedOrder',
         IN.COMPLETED_END: 'CompletedOrdersEnd', IN.CONFIG: 'ConfigResponse',
     }
@@ -396,7 +396,7 @@ def test_every_frame_the_gateway_sends_is_one_ib_async_decodes():
     assert wire.OUT_NAMES[OUT.PLACE_ORDER] == 'PLACE_ORDER' and wire.IN_NAMES[IN.ORDER_STATUS] == 'ORDER_STATUS'
     assert 'PROTOBUF_MSG_ID' not in wire.OUT_NAMES.values() and wire.PROTOBUF_MSG_ID == OUT.PROTOBUF_MSG_ID == 200
     assert all(name.isupper() and isinstance(message_id, int) for message_id, name in wire.OUT_NAMES.items())
-    assert len(wire.IN_NAMES) == len(expected) == 24
+    assert len(wire.IN_NAMES) == len(expected) == 25
 
 
 def test_every_request_is_decoded_with_the_message_class_ib_async_encoded_it_with(bench):
@@ -1285,13 +1285,17 @@ def test_a_snapshot_is_bid_ask_last_close_and_volume_or_silence(bench):
     x, y = bench.loop.run(ib.reqTickersAsync(bench.contract(X), bench.contract(Y)))
     assert (x.bid, x.ask, x.last, x.close, x.volume) == (10.0, 10.0, 10.0, 10.0, 5000.0)
     assert (y.bid, y.last) == (20.0, 20.0)
-    one_burst = ['TICK_PRICE'] * 4 + ['TICK_SIZE', 'SNAPSHOT_END']
+    # ... each typed LIVE before its first price, which is what the order path asks of a quote an opening is
+    # sized or valued on (D60, owner decision 7): a quote the broker has not typed is not known to be live.
+    assert (x.marketDataType, y.marketDataType) == (1, 1)
+    one_burst = ['MARKET_DATA_TYPE'] + ['TICK_PRICE'] * 4 + ['TICK_SIZE', 'SNAPSHOT_END']
     assert bench.since(mark) == one_burst * 2                    # a snapshot ends with its marker ...
     mark = len(bench.gateway.transcript)
     streaming = ib.reqMktData(bench.contract(Y), '', False, False)
     bench.loop.settle()
     assert (streaming.bid, streaming.volume) == (20.0, 5000.0)
-    assert bench.since(mark) == ['TICK_PRICE'] * 4 + ['TICK_SIZE']       # ... and a stream has no end to mark
+    assert bench.since(mark) == ['MARKET_DATA_TYPE'] + ['TICK_PRICE'] * 4 + ['TICK_SIZE']   # ... a stream has no end
+    assert streaming.marketDataType == 1
     ib.cancelMktData(bench.contract(Y))
     assert (bench.gateway.exercised['quote.snapshot'], bench.gateway.exercised['quote.minus-one']) == (3, 0)
     bench.gateway.quotes = 'silent'
@@ -3766,7 +3770,7 @@ def test_two_clients_news_about_an_order_goes_to_the_client_that_owns_it(bench):
 # Determinism
 # ---------------------------------------------------------------------------
 
-PINNED_LENGTH, PINNED_DIGEST = 149, '73d8f1a142b75d98b6a9dc9ad99297a836656589fbf615e7af8755f1e2a48c8e'
+PINNED_LENGTH, PINNED_DIGEST = 150, 'f8aeee5fe67da81e96402e91cdb79966e216b6c5b82d4427decf75bcaddb87b3'
 
 
 def _scripted_session() -> SimGateway:
@@ -3823,7 +3827,11 @@ def test_the_same_script_gives_the_same_transcript_and_the_digest_is_pinned():
     assert first.digest() == second.digest()
     # The first 95 messages are the script as it was first recorded, and their digest is the
     # one recorded then: the fix changed nothing that the client or the broker saw in them.
-    assert hashlib.sha256('\n'.join(lines[:95]).encode()).hexdigest() == (
+    # (They are 96 since the gateway says the type of a quote's data before its first price, D60: one line
+    # more, the script's one quote, and without it the 95 are the 95 that were recorded, to the digest.)
+    typed = [line for line in lines[:96] if ' MARKET_DATA_TYPE ' in line]
+    assert typed == ['1.550000 < #1 MARKET_DATA_TYPE reqId: 9 marketDataType: 1']
+    assert hashlib.sha256('\n'.join(line for line in lines[:96] if line not in typed).encode()).hexdigest() == (
         '795e569b40700a43db14d78aac7c2c93f4521aea27a267cb164e449180d590a5')
     assert (len(lines), first.digest()) == (PINNED_LENGTH, PINNED_DIGEST)
     # ... and the part that was added did what it was written to exercise.

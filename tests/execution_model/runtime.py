@@ -1705,8 +1705,9 @@ WORLD_MODULES = (
     'trader.strategy.execution_intents', 'trader.strategy.execution_queue', 'trader.strategy.parameters',
     'trader.strategy.signal_handoff', 'trader.strategy.strategy_runtime', 'trader.trading',
     'trader.trading.approved_order', 'trader.trading.base_amount', 'trader.trading.book',
-    'trader.trading.config_findings', 'trader.trading.emergency_quantity', 'trader.trading.execution_replay',
-    'trader.trading.executioner', 'trader.trading.exit_class', 'trader.trading.gate_decision',
+    'trader.trading.config_findings', 'trader.trading.direct_order_request', 'trader.trading.emergency_quantity',
+    'trader.trading.execution_replay', 'trader.trading.executioner', 'trader.trading.executor_account',
+    'trader.trading.exit_class', 'trader.trading.gate_decision',
     'trader.trading.gate_evidence', 'trader.trading.gate_valuation', 'trader.trading.gateway_marker',
     'trader.trading.gateway_recovery', 'trader.trading.ib_farms', 'trader.trading.order_acceptance',
     'trader.trading.order_identity', 'trader.trading.order_lifecycle', 'trader.trading.order_math',
@@ -1730,8 +1731,8 @@ DEFERRED = (
     'trader.strategy.parameters', 'trader.strategy.signal_handoff', 'trader.strategy.strategy_runtime',
     # The executor's own pure rules: nothing but ``auto_executor`` imports them (``signal_codec`` is
     # the strategy callback worker's as well, and that is the strategy service's side too).
-    'trader.trading.emergency_quantity', 'trader.trading.order_status', 'trader.trading.signal_codec',
-    'trader.trading.signal_decision',
+    'trader.trading.emergency_quantity', 'trader.trading.executor_account', 'trader.trading.order_status',
+    'trader.trading.signal_codec', 'trader.trading.signal_decision',
 )
 
 # A clock read on ANY object (but ``asyncio``, whose sleep is the loop's): ``datetime.now``,

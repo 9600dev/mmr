@@ -101,7 +101,8 @@ from ib_async._pb import (
     ConfigRequest_pb2, ConfigResponse_pb2, Contract_pb2, ContractData_pb2, ContractDataEnd_pb2,
     ContractDataRequest_pb2, ContractDetails_pb2, CurrentTime_pb2, CurrentTimeRequest_pb2, ErrorMessage_pb2,
     Execution_pb2, ExecutionDetails_pb2, ExecutionDetailsEnd_pb2, ExecutionRequest_pb2, GlobalCancelRequest_pb2,
-    IdsRequest_pb2, ManagedAccounts_pb2, MarketDataRequest_pb2, MarketDataTypeRequest_pb2, NextValidId_pb2,
+    IdsRequest_pb2, ManagedAccounts_pb2, MarketDataRequest_pb2, MarketDataType_pb2, MarketDataTypeRequest_pb2,
+    NextValidId_pb2,
     OpenOrder_pb2, OpenOrdersEnd_pb2, OpenOrdersRequest_pb2, Order_pb2, OrderState_pb2, OrderStatus_pb2,
     PlaceOrderRequest_pb2, PnL_pb2, PnLRequest_pb2, PnLSingleRequest_pb2, Position_pb2, PositionEnd_pb2,
     PositionsRequest_pb2, StartApiRequest_pb2, TickPrice_pb2, TickSize_pb2, TickSnapshotEnd_pb2,
@@ -300,8 +301,8 @@ BEHAVIOURS = _behaviours(
      'start-up answers, not replayed as events.'),
     ('whatif.reply', 'A what-if order is answered with an OpenOrder carrying margins (a quarter of the notional); '
      'it can also be refused with 201, or not answered at all.'),
-    ('quote.snapshot', 'A market-data request is answered with bid, ask, last, close and volume in one burst (and '
-     'an end marker for a snapshot), or not at all.'),
+    ('quote.snapshot', 'A market-data request is answered with the type of its data (1: live) and then with bid, '
+     'ask, last, close and volume in one burst (and an end marker for a snapshot), or not at all.'),
     ('pnl.stream', 'An account PnL request is answered with a PnL frame, and again when the figure changes; the '
      'frame may carry no daily figure.'),
     ('account.no-netliq', 'The account stream may have no NetLiquidation row.'),
@@ -1021,8 +1022,10 @@ class SimGateway:
         if self.quotes == 'minus-one':
             self._note('quote.minus-one')
         price = -1.0 if self.quotes == 'minus-one' else instrument.price
-        frames = [(IN.TICK_PRICE, TickPrice_pb2.TickPrice(reqId=request.reqId, tickType=tick, price=price, size='100'))
-                  for tick in (1, 2, 4, 9)]                 # bid, ask, last, close
+        # The type of the data comes first, as IBKR sends it: 1, LIVE (quote.snapshot).
+        frames = [(IN.MARKET_DATA_TYPE, MarketDataType_pb2.MarketDataType(reqId=request.reqId, marketDataType=1))]
+        frames += [(IN.TICK_PRICE, TickPrice_pb2.TickPrice(reqId=request.reqId, tickType=tick, price=price, size='100'))
+                   for tick in (1, 2, 4, 9)]                # bid, ask, last, close
         frames.append((IN.TICK_SIZE, TickSize_pb2.TickSize(reqId=request.reqId, tickType=8, size='5000')))
         if request.snapshot:
             frames.append((IN.SNAPSHOT_END, TickSnapshotEnd_pb2.TickSnapshotEnd(reqId=request.reqId)))

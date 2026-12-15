@@ -33,10 +33,20 @@ What of ``trader_service.main()`` the World does in its own way, and only this:
                              the process is gone, and nothing of it may run later
 
 Everything that is replaced is replaced by ``runtime.Runtime`` and listed in
-``runtime.REPLACED``. Four more things are set on the ``Trader`` itself, through
+``runtime.REPLACED``. Five more things are set on the ``Trader`` itself, through
 seams production provides, between its construction and the end of ``connect()``:
 
     _order_instant        the session clock (the seam tests/conftest.py pins)
+    _quote_clock          the REAL process clock, for the age of a quote an opening is sized
+                          or valued on (D60, owner decision 7). Production reads that age
+                          as its process clock less the instant ib_async stamped the Ticker
+                          with, which is the same clock. In a World the module's name
+                          ``time`` is the world's clock and ib_async's stamps are not
+                          (``runtime``: its wall-clock reads are stamps), so a quote that
+                          had just arrived was a minute old after a minute of virtual
+                          waiting. The seam puts the two back on one clock. What it leaves
+                          out: a quote does not age with virtual time, and no world has a
+                          stream, a delayed type or a halt
     _startup_reconciled   True, unless ``reconcile=True``: the report-only reconciliation
                           eight seconds after connect is not on the order path
     executioner._audit_timeout
@@ -367,6 +377,7 @@ class World:
                 f'refused (326) and retries on the wall clock')
         trader = Trader(**self.constructor_arguments())
         trader._order_instant = self._order_instant
+        trader._quote_clock = _real_time.time
         if not self.reconcile:
             trader._startup_reconciled = True
         self.runtime.watch_tracker(trader.order_tracker)    # a tap: the waits production loses to the machine
