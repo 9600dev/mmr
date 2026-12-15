@@ -959,8 +959,15 @@ class TradeExecutioner():
                 requested = num(order.totalQuantity)
                 displaces_anyway = reserved - held_back + requested > abs(held)
                 if not displaces_anyway or abs(held) - untouchable < requested:
+                    # The words only: "reserved by other orders" may count an
+                    # order this client did not place, and when the re-read
+                    # made for it above did not complete this answer says so,
+                    # as the two DEFERRED answers below do (owner decision 12:
+                    # "the reply says so"). ``reread_note`` is '' in every
+                    # pass whose re-read completed or was not made.
                     raise RuntimeError(self._waits_whole(
-                        order, unrecorded, f'{abs(held):g} held, {reserved - held_back:g} reserved by other orders'))
+                        order, unrecorded, f'{abs(held):g} held, {reserved - held_back:g} reserved by other orders')
+                        + reread_note)
             if abs(held) - untouchable <= 0:
                 waiting = self._own_unacknowledged(own, unobserved) if not foreign and unobserved else []
                 if waiting:
