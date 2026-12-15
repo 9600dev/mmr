@@ -174,6 +174,28 @@ def _handed_on_for(contract: Any) -> Optional[_QuoteHandedOn]:
         return None
     return handed
 
+
+# True while the split resolver is asked for the LOOK an order is given before
+# it takes the account order lock (``_split_at_the_look``). The look is not
+# the placement's question: the placement asks the resolver again under the
+# lock, and THAT question is the one whose failed self-check is said and
+# counted (one failed check is one line and one count per placement). A split
+# contract that fails at the look is therefore not said there.
+_LOOK_BEFORE_THE_LOCK: ContextVar[bool] = ContextVar('mmr_order_look', default=False)
+
+
+def _split_at_the_look(trader: Any, contract: Any, action: str, quantity: Any) -> SplitPlan:
+    """``trader.split_for_order(contract, action, quantity)``, asked for the
+    look before the order lock: the same resolver, the same answer and the
+    same exceptions - only a failed contract of the split is not REPORTED
+    from here (see ``_LOOK_BEFORE_THE_LOCK``). What the caller does with a
+    look that could not be taken is the caller's, as before."""
+    look = _LOOK_BEFORE_THE_LOCK.set(True)
+    try:
+        return trader.split_for_order(contract, action, quantity)
+    finally:
+        _LOOK_BEFORE_THE_LOCK.reset(look)
+
 # notes
 # https://groups.io/g/insync/topic/using_reqallopenorders/27261173?p=,,,20,0,0,0::recentpostdate%2Fsticky,,,20,2,0,27261173
 # talks about trades/orders being tied to clientId, which means we'll need to always have a consistent clientid
@@ -3291,8 +3313,14 @@ class Trader():
             # and nothing else (_note_failed_self_check never raises, and says
             # one failed contract once however often it is met again); a
             # caller that is not a whole Trader is not asked.
+            #
+            # Not said for the look an order is given BEFORE the order lock
+            # (_split_at_the_look): the order request that follows asks this
+            # resolver again, under the lock and with its intent, and that
+            # failure is the one said and counted. Said at the look as well,
+            # one failed split was two lines and a count of two for one order.
             said = getattr(self, '_note_failed_self_check', None)
-            if callable(said):
+            if callable(said) and not _LOOK_BEFORE_THE_LOCK.get():
                 said(ex, 'the split resolver')
             raise
 
@@ -3405,7 +3433,7 @@ class Trader():
         if not allow_open:
             return False
         try:
-            return self.split_for_order(contract, str(action), quantity).open_qty > 0
+            return _split_at_the_look(self, contract, str(action), quantity).open_qty > 0
         except Exception as ex:
             logging.warning('could not look at %s %s %s before the order lock (%s: %s); its quote, if it '
                             'needs one, is read under the lock',
@@ -3450,7 +3478,7 @@ class Trader():
             if act not in ('BUY', 'SELL') or not allow_open:
                 return False
             if not force_open:
-                plan = self.split_for_order(contract, act, quantity)
+                plan = _split_at_the_look(self, contract, act, quantity)
                 if plan.open_qty <= 0 or plan.reduce_qty > 0:
                     return False
             from trader.trading.proposal import ExecutionSpec
