@@ -32,8 +32,9 @@ REAL ``ProposalStore``:
   opening that reached ``approve``, whatever the answer (the proposal is the approver's);
   an opening whose number was READ from the intent and not created by this attempt; a
   close.
-* WHAT THE HELPER ANSWERS - what it LEFT, as (proposal number, status) pairs. The refusal
-  between propose and approve files the opening by it (the owner's decision 18, "an open
+* WHAT THE HELPER ANSWERS - what it LEFT, as (proposal number, status) pairs. Both places
+  the withdrawal is called from - the refusal between propose and approve, and the step
+  after ``propose`` that FAILS - file the opening by it (the owner's decision 18, "an open
   stays unresolved while its proposal was claimed elsewhere"): a proposal of the intent
   that had already reached approval leaves the opening UNKNOWN, not REJECTED - its order
   may be on its way.
@@ -260,12 +261,12 @@ def error_line(opening, left, reason=REFUSAL):
             f"APPROVED an order may go out under this intent's id and will not be attributed")
 
 
-def refused_opening(tmp_path, monkeypatch, caplog, cause, world):
+def refused_opening(tmp_path, monkeypatch, caplog, cause, world, level=logging.ERROR):
     """Drive one cell of the table. Returns what a test can ask about."""
     executor, sdk, store = _world(tmp_path, monkeypatch, world)
     _arrange(cause, executor, sdk, monkeypatch)
     withdrawals = _spy_on_the_withdrawal(executor, monkeypatch)
-    with caplog.at_level(logging.ERROR):
+    with caplog.at_level(level):
         executor._process_signal(make_work(quantity=4, deployment_generation=GENERATION))
     monkeypatch.delenv('MMR_AUTO_EXECUTE_DISABLED', raising=False)
     opening, = executor.intents.all(kind='OPEN')
@@ -332,6 +333,61 @@ def test_an_opening_whose_proposal_reached_approval_before_the_withdrawal_stays_
         assert [intent['intent_id'] for intent in
                 seen.executor.intents.all(strategy=OWNER, conid=CONID, active=True)] == [seen.opening['intent_id']], \
             f"filed {seen.opening['status']} while its proposal is APPROVED: the order will never be attributed"
+    finally:
+        seen.executor.intents.journal.close()
+
+
+# The twin: the same two worlds when the opening is not REFUSED but FAILS between propose and
+# approve (the write of its number raises, or the authority check does). That arm withdraws the
+# proposal through the same helper and, until it read the helper's answer as the refusal does,
+# filed the opening REJECTED whatever was left. Measured through the real SDK and Trader
+# (tests/test_open_journal_resolution_exits.py, its last test): the rival's approval placed BUY 4
+# under the intent's id, the fill was never attributed, and the strategy's SELL left 4 shares at
+# the broker that no holding owned and no stop covered.
+@pytest.mark.parametrize('world', REACHED_APPROVAL)
+@pytest.mark.parametrize('cause', sorted(EXCEPTION_CAUSES))
+def test_an_opening_that_failed_before_approval_whose_proposal_reached_approval_stays_reserved(
+        tmp_path, monkeypatch, caplog, cause, world):
+    seen = refused_opening(tmp_path, monkeypatch, caplog, cause, world, level=logging.WARNING)
+    try:
+        opening = seen.opening
+        (number, status), = seen.proposals
+        assert status == 'APPROVED' and seen.sdk.approve_calls == []
+        # The helper found the proposal by identity - also when the write of its number failed.
+        recorded = None if cause == 'the id write raises' else number
+        assert opening['payload'].get('proposal_id') == recorded
+        assert seen.withdrawals == [(reason_of(cause), [(number, 'APPROVED')])]
+        assert [intent['intent_id'] for intent in
+                seen.executor.intents.all(strategy=OWNER, conid=CONID, active=True)] == [opening['intent_id']], \
+            f"filed {opening['status']} while its proposal is APPROVED: the order will never be attributed"
+        # UNKNOWN, with what failed and which proposal was claimed in its error; said once.
+        assert opening['status'] == 'UNKNOWN'
+        assert EXCEPTION_CAUSES[cause] in opening['payload']['error']
+        assert f'proposal #{number} is APPROVED' in opening['payload']['error']
+        said = [record for record in caplog.records
+                if 'claimed for approval elsewhere' in record.getMessage()]
+        assert [record.levelno for record in said] == [logging.WARNING]
+        assert opening['intent_id'] in said[0].getMessage() and f'proposal #{number} is APPROVED' in said[0].getMessage()
+        # No later opening goes out beside the one that may be on its way.
+        seen.executor._process_signal(make_work(quantity=4, deployment_generation=GENERATION,
+                                                bar_ts=TS + pd.Timedelta(minutes=10)))
+        assert [number for number, _status in _proposals_of(seen.store, opening['intent_id'])] == [number]
+        assert len(seen.executor.intents.all(kind='OPEN')) == 1 and seen.sdk.approve_calls == []
+    finally:
+        seen.executor.intents.journal.close()
+
+
+@pytest.mark.parametrize('world', sorted(set(WORLDS) - set(REACHED_APPROVAL)))
+@pytest.mark.parametrize('cause', sorted(EXCEPTION_CAUSES))
+def test_an_opening_that_failed_before_approval_is_rejected_whatever_else_the_withdrawal_left(
+        tmp_path, monkeypatch, caplog, cause, world):
+    """Every other answer of the helper - nothing left, a store that could not be read -
+    files the failed opening REJECTED with what failed, and says nothing new."""
+    seen = refused_opening(tmp_path, monkeypatch, caplog, cause, world, level=logging.WARNING)
+    try:
+        assert seen.opening['status'] == 'REJECTED' and seen.opening['payload']['error'] == error_of(cause)
+        assert seen.executor.intents.all(strategy=OWNER, conid=CONID, active=True) == []
+        assert not [record for record in caplog.records if 'claimed for approval elsewhere' in record.getMessage()]
     finally:
         seen.executor.intents.journal.close()
 

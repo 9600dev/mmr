@@ -3235,7 +3235,36 @@ class AutoExecutor:
                 # store that could not be written is not asked again ahead of
                 # the exits queued behind this opening. Never once approval
                 # began: that proposal is the approver's.
-                self._withdraw_unapproved_proposals(intent, f'opening failed before approval: {error}')
+                left = self._withdraw_unapproved_proposals(intent, f'opening failed before approval: {error}')
+                reached = [(number, status) for number, status in left
+                           if number is not None and status not in ('missing', 'unreadable')
+                           and approval_reached(status)]
+                if reached:
+                    # The same as for the opening REFUSED between propose and
+                    # approve (the BUY re-check above; owner decision 18: "an
+                    # open stays unresolved while its proposal was claimed
+                    # elsewhere"): the withdrawal came too late, an approver
+                    # has claimed a proposal of this intent, and its order may
+                    # be on its way under this intent's id. Filed REJECTED
+                    # here, that order was never attributed - measured: the
+                    # rival's approval bought 4, the strategy's SELL sold 4 of
+                    # its 8, and 4 shares stayed at the broker with no holding
+                    # and no stop. UNKNOWN: the order is adopted by its receipt
+                    # when it appears, and the intent is retired once the
+                    # trader's journal shows its claim ended with nothing
+                    # reserved (_resolve_unsubmitted_open).
+                    claimed = ', '.join(f'proposal #{number} is {status}' for number, status in reached)
+                    self.intents.update(
+                        intent, status='UNKNOWN',
+                        error=f'opening failed before approval ({error}), but {claimed}: claimed for approval '
+                              f'elsewhere, its order may be on its way')
+                    logging.warning('auto-executor: %s conId %s BUY - opening failed before approval (%s), but %s '
+                                    '(claimed for approval elsewhere): intent %s stays UNKNOWN and reserves the '
+                                    'instrument until that order appears or the trader\'s journal shows the '
+                                    'claim ended with nothing reserved',
+                                    intent['strategy'], intent['conid'], error, claimed, intent['intent_id'],
+                                    exc_info=True)
+                    return
             # Even a connection error may occur after server receipt. The
             # absence of a reply is never proof that the broker did nothing:
             # UNKNOWN once approval began, REJECTED before it.
