@@ -572,7 +572,10 @@ and no loaded strategy has its time exits deferred with one error line per defer
 again each time a strategy of that name stops being loaded, and one WARNING,
 "time exits are no longer deferred", when it is loaded again while the holding
 is still there), never
-run under a default interval or zone. The market-data feed a holding's time
+run under a default interval or zone. While a strategy is loaded under the
+holding's name its interval and session are written into the holding's record
+once; a later start of the service in which no strategy is loaded under that
+name runs the holding's time exits on that record. The market-data feed a holding's time
 exit is evaluated on is asked for the holding itself - its conId, by the exact
 catalogue row; where the catalogue has no row for it, by IB's own definition
 of exactly that conId (one INFO line, "the conId is in no universe; published
@@ -597,7 +600,9 @@ ownership. No automatic legacy ownership-reset workflow is introduced here.
 
 Run one authoritative trader service for an account. MMR cannot enforce
 cross-client reservations against simultaneous manual/TWS orders or another
-independent trader process. Broker positions can change between observation
+independent trader process: it counts the working orders it did not place
+when it places an exit of its own, and nothing stops such an order from being
+placed afterwards. Broker positions can change between observation
 and submission. Automatic corporate-action ownership adjustment, execution
 bust/correction accounting and arbitrary ownership transfers are not supported
 by this contract. A working exit that such a change leaves larger than the position is reported in the trader pulse (`exits_over`); it is not cancelled or resized. Such discrepancies require operator reconciliation; do not

@@ -1334,7 +1334,13 @@ none is an escalation by itself):
   row answers `this trader_service does not know reduce-only close; restart it
   on the current code, or use mmr sell X --quantity N --market` with nothing
   sent. Until the restart, `mmr sell X --quantity N --market` (`mmr buy` for a
-  short) is the way to exit.
+  short) is the way to exit. Two more commands need the services on the
+  current code first: `mmr strategies reload` sends an argument an older
+  strategy_service or trader_service refuses (`Reload failed: ...`, nothing
+  reloaded), and `mmr approve` of an opening proposal sized by AMOUNT asks the
+  trader whether the quote may size an opening (`get_opening_quote`) - an
+  older trader_service cannot answer, nothing is sent and the proposal is
+  FAILED.
 - **`close-all-positions` just after a connect:** while the server's positions
   read is still empty the command cancels this trader's working orders (its
   cancel step is `cancel-all`: the orders this trader placed, stops included;
