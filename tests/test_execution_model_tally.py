@@ -2430,8 +2430,12 @@ def test_the_hook_is_run_whether_or_not_a_file_is_staged_and_whatever_form_the_c
     # ... and with that one line taken out of the configuration, it is what it was until then: skipped, and green.
     config = hooked.root / '.pre-commit-config.yaml'
     line = '        pass_filenames: false\n        always_run: true\n        stages: [manual]\n'
-    assert config.read_text().count(line) == 1
-    config.write_text(config.read_text().replace(line, line.replace('        always_run: true\n', '')))
+    # (Of the gate's own hook: the trunk's manual-stage CrossHair hook says the same three lines since BUG-451,
+    # commit f904069e.)
+    text = config.read_text()
+    gate = text.index('      - id: execution-model-tier2\n')
+    assert text.count(line, gate) == 1 and text.count(line) == 2
+    config.write_text(text[:gate] + text[gate:].replace(line, line.replace('        always_run: true\n', '')))
     hooked.git('commit', '--quiet', '-am', 'the hook as it was')
     status, said, ran = hooked.run('execution-model-tier2', '--hook-stage', 'manual', '--verbose')
     assert status == 0 and ran is None and '(no files to check)Skipped' in said, said
