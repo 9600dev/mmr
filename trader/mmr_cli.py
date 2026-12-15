@@ -3614,6 +3614,33 @@ def _print_cancel_answer(answer: dict) -> None:
     print(_json_dumps(answer))
 
 
+def _cut_report(result) -> tuple:
+    """``(lines, quantity asked, quantity sent)`` for a reply whose exit went
+    out SMALLER than it was asked for, because other working orders (or an
+    earlier send IB has not confirmed) already hold part of the position;
+    ``([], None, None)`` for every other reply (BUG-206).
+
+    The server says it in the reply's ``cut`` - a field of its own, not
+    ``warnings``: those are the exits a placement CANCELLED and are printed
+    as "replaced". Each line names the size sent, the size asked and the
+    orders that hold the rest. The two quantities are the sums over the
+    reply's records (a reply has one, as a rule). A report only: a field
+    that cannot be read names nothing, and nothing here raises."""
+    lines: list = []
+    try:
+        cuts = getattr(result, 'cut', None)
+        records = [cut for cut in cuts if isinstance(cut, dict)] if isinstance(cuts, (list, tuple)) else []
+        if not records:
+            return [], None, None
+        lines = [str(cut['line']) for cut in records if cut.get('line')]
+        asked = sum(float(cut['quantity']) for cut in records)
+        sent = sum(float(cut['quantity_sent']) for cut in records)
+        return lines, asked, sent
+    except Exception:
+        # The sentence is kept when the figures beside it cannot be read.
+        return lines, None, None
+
+
 def _print_trade_result(result, action: str, symbol: str):
     status, ib_messages = _order_status(result.obj) if result.is_success() and result.obj else ('', [])
     # Working exits this order CANCELLED to stay within the position: a sell
@@ -3628,6 +3655,20 @@ def _print_trade_result(result, action: str, symbol: str):
     outcome = result.obj if (not result.is_success() and isinstance(result.obj, dict)
                              and 'reduction' in result.obj) else None
     reduction_ids = list((outcome or {}).get('reduction', {}).get('order_ids', []) or [])
+    # An exit that went out SMALLER than asked, behind other working orders
+    # (BUG-206): said under a label of its own - "replaced" is the word for
+    # an exit this order cancelled - and only for a reply that placed it.
+    cut_lines, cut_asked, cut_sent = (_cut_report(result) if result.is_success() or outcome is not None
+                                      else ([], None, None))
+
+    def with_cut(data: dict) -> dict:
+        if cut_lines:
+            data['cut'] = cut_lines
+        if cut_sent is not None:
+            data['quantity'] = cut_asked
+            data['quantity_sent'] = cut_sent
+        return data
+
     if _json_mode:
         if result.is_success():
             data = {
@@ -3641,6 +3682,7 @@ def _print_trade_result(result, action: str, symbol: str):
             }
             if notes:
                 data['notes'] = notes
+            with_cut(data)
         else:
             data = {
                 'success': False,
@@ -3651,6 +3693,7 @@ def _print_trade_result(result, action: str, symbol: str):
             if outcome is not None:
                 data['reduction_order_ids'] = reduction_ids
                 data['replaced'] = replaced
+                with_cut(data)
         print(_json_dumps(data))
         return
 
@@ -3667,6 +3710,8 @@ def _print_trade_result(result, action: str, symbol: str):
         # "[lower-case]" word was cut from the reason.
         for line in replaced:
             _print_words(f'  replaced: {line}', 'yellow')
+        for line in cut_lines:
+            _print_words(f'  cut: {line}', 'yellow')
         for line in notes:
             _print_words(f'  note: {line}', 'yellow')
     else:
@@ -3679,6 +3724,8 @@ def _print_trade_result(result, action: str, symbol: str):
             console.print(f'[yellow]  reduction order(s) working: {escape(str(reduction_ids))}[/yellow]')
             for line in replaced:
                 _print_words(f'  replaced: {line}', 'yellow')
+            for line in cut_lines:
+                _print_words(f'  cut: {line}', 'yellow')
 
 
 def _print_to_market_result(order_id: int, result) -> None:
@@ -4196,11 +4243,17 @@ def _approve_one(mmr: MMR, proposal_id: int, approver_key: Optional[str] = None)
     # that still placed (a PARTIAL flip, whose reduction went out). Folded
     # into the ONE status message, so that --json stays one document.
     replaced = [str(line) for line in (getattr(result, 'warnings', None) or [])]
+    # An exit that went out SMALLER than the proposal asked, behind other
+    # working orders (BUG-206). The reply carries it when something was
+    # placed; it is said under a word of its own - "Replaced" is for an exit
+    # the placement cancelled - in the same one message.
+    cut_lines, _cut_asked, _cut_sent = _cut_report(result)
 
     def said(message: str) -> str:
-        if not replaced:
-            return message
-        return f"{message}{'' if message.endswith('.') else '.'} Replaced: {'; '.join(replaced)}"
+        for label, lines in (('Replaced', replaced), ('Cut', cut_lines)):
+            if lines:
+                message = f"{message}{'' if message.endswith('.') else '.'} {label}: {'; '.join(lines)}"
+        return message
 
     succeeded = result.is_success()
     if succeeded:
@@ -5142,19 +5195,33 @@ def _handle_protect(mmr: MMR, args: argparse.Namespace):
     order_id = getattr(getattr(trade, 'order', None), 'orderId', None)
     broker_status, ib_messages = _order_status(trade)
     replaced = list(getattr(result, 'warnings', None) or []) if ok else []
+    # A protective order that went out SMALLER than asked, because other
+    # working orders already hold part of the position (BUG-206): the size
+    # PLACED is what is printed as placed, the size asked is named beside it,
+    # and the line that names the other orders gets a label of its own.
+    cut_lines, _cut_asked, cut_sent = _cut_report(result) if ok else ([], None, None)
+    placed_for = _size_in_full(qty) if cut_sent is None else f'{_size_in_full(cut_sent)} (of {_size_in_full(qty)} asked)'
     if _json_mode:
-        print(_json_dumps({'success': ok,
-                          'order_id': order_id,
-                          'broker_status': broker_status,
-                          'ib_messages': ib_messages,
-                          'replaced': replaced,
-                          'message': (f'{args.action} {order_type} ({desc}) for {_size_in_full(qty)} {symbol}'
-                                      if ok else getattr(result, 'error', 'failed'))}))
+        document = {'success': ok,
+                    'order_id': order_id,
+                    'broker_status': broker_status,
+                    'ib_messages': ib_messages,
+                    'replaced': replaced,
+                    'message': (f'{args.action} {order_type} ({desc}) for {placed_for} {symbol}'
+                                if ok else getattr(result, 'error', 'failed'))}
+        if cut_lines:
+            document['cut'] = cut_lines
+        if cut_sent is not None:
+            document['quantity'] = qty
+            document['quantity_sent'] = cut_sent
+        print(_json_dumps(document))
     elif ok:
         console.print(f'[green]Protective {escape(str(args.action))} {escape(str(order_type))} placed: {escape(str(desc))} '
-                      f'for {_size_in_full(qty)} {escape(str(symbol))} ({escape(str(args.tif))}) — order {escape(str(order_id))}, {escape(str(broker_status))}[/green]')
+                      f'for {escape(placed_for)} {escape(str(symbol))} ({escape(str(args.tif))}) — order {escape(str(order_id))}, {escape(str(broker_status))}[/green]')
         for line in replaced:
             console.print(f'[yellow]  ! {escape(str(line))}[/yellow]')
+        for line in cut_lines:
+            _print_words(f'  cut: {line}', 'yellow')
     else:
         console.print(f'[red]Failed to place protective order: {escape(str(getattr(result, "error", "unknown")))}[/red]')
     if not ok:

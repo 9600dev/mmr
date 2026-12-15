@@ -446,6 +446,21 @@ def account_trading_mode(account: Any) -> Optional[str]:
     return 'paper' if account.startswith('D') else 'live'
 
 
+def _cut_of(result) -> list:
+    """What a placement's reply says about an exit that was SENT SMALLER
+    than it was asked for (BUG-206): the server's ``cut`` field, a list of
+    records - ``quantity`` (asked), ``quantity_sent``, ``line`` (the
+    sentence, naming the orders that hold the rest), ``held_by``.
+
+    A REPORT: it never decides what a caller answers. Anything that is
+    not a list of records reads as naming nothing, and nothing here
+    raises."""
+    cuts = getattr(result, 'cut', None)
+    if not isinstance(cuts, (list, tuple)):
+        return []
+    return [cut for cut in cuts if isinstance(cut, dict)]
+
+
 class MMR:
     """Synchronous Python SDK for the MMR trader_service.
 
@@ -1608,8 +1623,21 @@ class MMR:
             # used to drop them, so the caller never learned the stop was gone
             # (found live 2026-12-08).
             partial.warnings = list(getattr(result, 'warnings', None) or [])
+            # ... and it may have gone out smaller than the part that closes,
+            # behind other working orders (BUG-206): handed on the same way.
+            # Read through the module's function, never through the name
+            # `MMR`: this is a staticmethod, and a caller's world may have
+            # put something else under that name.
+            cuts = _cut_of(result)
+            if cuts:
+                partial.cut = cuts
             return partial
         return result
+
+    @staticmethod
+    def _cut_of(result) -> list:
+        """The reply's ``cut`` records (the module's ``_cut_of``)."""
+        return _cut_of(result)
 
     @staticmethod
     def _order_instant() -> dt.datetime:
@@ -3171,6 +3199,9 @@ class MMR:
         # soon as its reply arrives, beside the receipt, for whichever reply is
         # built from here on (BUG-343).
         replaced: list = []
+        # ... and what it says about an exit that went out smaller than asked
+        # (BUG-206), taken the same way and for the same replies.
+        cuts: list = []
         try:
             contract = self._resolve_contract(
                 recorded['con_id'] if recorded is not None
@@ -3345,6 +3376,7 @@ class MMR:
                     'is not a list - read as naming none. What approve answers does not depend on it; look at '
                     '`mmr orders` for a protective order that is no longer working',
                     proposal_id, named)
+            cuts = self._cut_of(result)
             if result.is_success():
                 if result.obj:
                     for t in result.obj:
@@ -3382,6 +3414,10 @@ class MMR:
                 # this new success object used to drop them, so the caller
                 # never learned the stop was gone.
                 reply.warnings = list(replaced)
+                # An exit that went out smaller than asked, behind other
+                # working orders: its own field, not `warnings` (BUG-206).
+                if cuts:
+                    reply.cut = cuts
                 return reply
             else:
                 if 'UNKNOWN:' in str(result.error):
@@ -3425,6 +3461,8 @@ class MMR:
                 # success reply above - named the order and not the stop
                 # (BUG-343). How the reply is classified does not change.
                 reply.warnings = list(replaced)
+                if cuts:
+                    reply.cut = cuts
                 return reply
             # Pre-order failures (contract resolution, price snapshot, quantity):
             # no order was placed, so FAILED is the correct terminal state.

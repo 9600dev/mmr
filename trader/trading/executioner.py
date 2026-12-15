@@ -349,6 +349,68 @@ def describe_displaced(displaced: list) -> list:
                      f"(order {getattr(order, 'orderId', '?')}) — reducing orders may not exceed the position")
     return lines
 
+
+def cut_line(cut: dict) -> str:
+    """The one line a reply carries about an exit that was SENT SMALLER than
+    it was asked for (``cut`` is one record of ``pop_cuts()``).
+
+    It names the size asked, the size sent, and what holds the difference:
+    every working order on that side (its number, type, size and owner, and
+    the API client that placed it when that is not this one) and what earlier
+    sends that IB has not confirmed still hold.
+
+    It brings none of the words a reply is filed by (UNKNOWN, DEFERRED,
+    PARTIAL, 'unknown', 'timeout', 'timed out', 'connection', 'reject',
+    'refus', 'risk gate', 'margin', 'leverage'): the reply it rides on is a
+    placement that went out, and is filed as it was (BUG-206).
+    """
+    holders = []
+    for holder in cut.get('held_by') or []:
+        client = holder.get('client_id')
+        holders.append(
+            f"working order {holder.get('order_id', '?')} ({holder.get('order_type', '?')} "
+            f"{cut.get('action', '?')} {float(holder.get('quantity') or 0):g}, owner {holder.get('owner') or 'operator'}"
+            + (f', placed by API client {client}' if client is not None else '') + ')')
+    pending = float(cut.get('unconfirmed') or 0)
+    if pending:
+        sends = ', '.join(
+            f"{send.get('intent_id', '?')}/{send.get('client_id', '?')}/{send.get('order_id', '?')} "
+            f"({float(send.get('quantity') or 0):g})" for send in cut.get('unconfirmed_sends') or [])
+        holders.append(f'{pending:g} by earlier send(s) that IB has not confirmed' + (f' [{sends}]' if sends else ''))
+    held_by = '; '.join(holders) if holders else 'other working orders on that side'
+    return (f"{cut.get('action', '?')} {cut.get('symbol', '?')}: only {float(cut.get('quantity_sent') or 0):g} of the "
+            f"{float(cut.get('quantity') or 0):g} asked for were sent - of the {float(cut.get('held') or 0):g} held, "
+            f"{float(cut.get('reserved') or 0):g} are already held by: {held_by}. Reducing orders may not exceed "
+            f"the position; this order does not cover what those hold")
+
+
+def take_cuts(executioner) -> list:
+    """The record of the exits the current placement sent SMALLER than it
+    was asked (``TradeExecutioner._record_cut``), read and cleared: a list of
+    plain records, each with its own sentence, or [].
+
+    For the placement that made the cut, under the lock hold that produced
+    it. A reply that PLACED the order carries the list as its field ``cut``,
+    beside ``warnings`` and not in it: ``warnings`` is where the exits a
+    placement CANCELLED are named, and the command line prints them as
+    "replaced" (BUG-206).
+
+    Never raises, and never returns anything but a list of dicts: the record
+    is extra information on an answer and must not replace it. An executioner
+    that keeps no such record (a stand-in, None) names nothing.
+    """
+    try:
+        pop = getattr(executioner, 'pop_cuts', None)
+        if not callable(pop):
+            return []
+        cuts = pop()
+        return [cut for cut in cuts if isinstance(cut, dict)] if isinstance(cuts, list) else []
+    except Exception as ex:
+        logging.error('could not read the record of an exit that was sent smaller than asked (the answer '
+                      'goes out without it; the WARNING of the cut has the two sizes): %s', ex)
+        return []
+
+
 class WorkingOrdersUnreadableError(RuntimeError):
     """The broker's working-order set could not be read.
 
@@ -966,14 +1028,24 @@ class TradeExecutioner():
         held = self.trader._signed_position(int(contract.conId or 0))
         if held is None or not math.isfinite(held):
             raise RuntimeError('UNKNOWN: broker inventory unreadable after cancellation')
-        remaining = unobserved + capacity([t for t in self.trader.every_working_order(contract)
-                                          if t.order.action == order.action and counted(t)])
+        holding = [t for t in self.trader.every_working_order(contract)
+                   if t.order.action == order.action and counted(t)]
+        remaining = unobserved + capacity(holding)
         available = max(0.0, abs(held) - remaining)
         correct_direction = (order.action == 'SELL' and held > 0) or (order.action == 'BUY' and held < 0)
         if not correct_direction or available <= 0:
             raise RuntimeError('UNKNOWN: reduction already filled or reserved; reconcile intent')
         requested = num(order.totalQuantity)
         if available < requested:
+            # The cut itself is the rule there was. What is new is that it is
+            # put on record for the placement that made it, naming the orders
+            # that hold the difference, so that the reply can say so: the
+            # exit used to be answered as a plain success, with this line -
+            # two numbers and no order - as its only trace (BUG-206). The
+            # line itself is left as it is: its exact words are held by
+            # landed tests of two later units (the re-read's note at its end;
+            # the cut beside an order typed into TWS).
+            self._record_cut(contract, order, requested, available, held, remaining, holding, unobserved)
             logging.warning(
                 'reduction %s %g clamped to %g: %g reserved by other working reductions or unconfirmed sends%s',
                 order.action, requested, available, remaining, reread_note)
@@ -1034,6 +1106,74 @@ class TradeExecutioner():
             return False
         after = getattr(self.trader, '_all_clients_view', None)
         return after is not None and after is not before
+
+    def _record_cut(self, contract: Contract, order: Order, requested: float, sent: float,
+                    held: float, reserved: float, holding: list, unobserved: float) -> Optional[dict]:
+        """Put on record that this placement's exit goes out SMALLER than it
+        was asked for: the size asked, the size sent, and what holds the
+        difference - every working order on that side (number, type, size,
+        owner, and the placing API client when it is not this one) and the
+        earlier sends IB has not confirmed.
+
+        The record is plain values only (it crosses the wire on the reply)
+        and carries its own sentence (``line``). It is kept like the record
+        of cancelled exits: for the placement that made it, which reads it
+        (``pop_cuts``) before it releases the order lock.
+
+        REPORT ONLY, and it never raises: the order is cut and sent exactly
+        as it was whatever happens here. Returns the record, or None when it
+        could not be made (said at ERROR; the reply then names no cut)."""
+        try:
+            own_client_id = getattr(self.trader, 'trading_runtime_ib_client_id', None)
+            held_by = [{
+                'order_id': trade.order.orderId,
+                'order_type': str(trade.order.orderType),
+                'owner': split_order_reference(trade.order.orderRef)[0] or 'operator',
+                'client_id': other_clients_id(trade.order, own_client_id),
+                'quantity': float(_working_reduction_quantity(trade)),
+            } for trade in holding]
+            sends = []
+            detail = getattr(self.trader, '_unobserved_reservation_detail', None)
+            if unobserved and isinstance(detail, list):
+                sends = [{'intent_id': str(item.get('intent_id')), 'client_id': item.get('client_id'),
+                          'order_id': item.get('order_id'), 'quantity': float(item.get('quantity') or 0)}
+                         for item in detail if isinstance(item, dict)]
+            cut = {
+                'symbol': str(getattr(contract, 'symbol', '?')),
+                'con_id': int(getattr(contract, 'conId', 0) or 0),
+                'action': str(order.action),
+                'order_type': str(order.orderType),
+                'quantity': float(requested),
+                'quantity_sent': float(sent),
+                'held': abs(float(held)),
+                'reserved': float(reserved),
+                'held_by': held_by,
+                'unconfirmed': float(unobserved or 0),
+                'unconfirmed_sends': sends,
+            }
+            cut['line'] = cut_line(cut)
+            self.__dict__.setdefault('_cuts', []).append(cut)
+            return cut
+        except Exception as ex:
+            logging.error('could not record that %s %s goes out for less than was asked (the order is sent as '
+                          'cut all the same): %s', getattr(order, 'action', '?'), getattr(contract, 'symbol', '?'), ex)
+            return None
+
+    def pop_cuts(self) -> list:
+        """The exits of the current serialized placement that went out SMALLER
+        than asked (``_record_cut``), and clears the record.
+
+        Kept like the record of cancelled exits (``pop_displaced``): the
+        placement that produced it reads it before it releases the order
+        lock, and a record nobody read is thrown away when the next workflow
+        takes the lock (``Trader._discard_unread_cuts``), so that no later
+        request is ever told about another request's cut. A record is made
+        when the order is cut, BEFORE it is sent: only a reply that placed
+        the order may report it.
+        """
+        cuts = self.__dict__.get('_cuts', [])
+        self._cuts = []
+        return cuts
 
     def _record_unconfirmed_cancel(self, trade: Trade) -> None:
         """Put the order whose cancel was requested and not confirmed on the
