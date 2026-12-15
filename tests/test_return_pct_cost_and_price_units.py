@@ -205,6 +205,38 @@ def test_the_table_of_stocks_alone_is_the_table_it_was(capsys):
     assert 'n/a' not in printed
 
 
+def _last_cells_as_drawn(printed):
+    """The last cell of every numbered row of the table, with the blanks it was drawn with."""
+    cells = []
+    for line in printed.splitlines():
+        drawn = re.split('[│┃|]', re.sub(r'\x1b\[[0-9;?]*[A-Za-z]', '', line))[1:-1]
+        if drawn and drawn[0].strip().isdigit():
+            cells.append(drawn[-1])
+    return cells
+
+
+def test_the_return_column_stays_a_column_of_numbers_when_a_row_has_none(operator, capsys):
+    """"n/a" makes the column one of text and figures. It is still drawn as the figures
+    always were - against the right edge - so a stock row's figure stands where it stood
+    (the control: the table of stocks alone)."""
+    def against_the_right_edge(cell):
+        return cell == cell.strip().rjust(len(cell) - 1) + ' ' and cell.startswith('  ')
+
+    with no_role_and_no_key(), a_wide_screen():
+        stocks, _rpc = sdk_over(Desk(holdings=_desk().holdings[:2]))
+        assert run_cli(stocks, ['portfolio', '--table'], json_mode=False) is True
+    control = _last_cells_as_drawn(capsys.readouterr().out)
+    assert [cell.strip() for cell in control] == ['+10.00%', '+25.00%']
+    assert all(against_the_right_edge(cell) for cell in control), control
+
+    mmr, _rpc = operator
+    with a_wide_screen():
+        assert run_cli(mmr, ['portfolio', '--table'], json_mode=False) is True
+    cells = _last_cells_as_drawn(capsys.readouterr().out)
+    assert [cell.strip() for cell in cells] == ['+10.00%', '+25.00%', 'n/a']
+    assert all(against_the_right_edge(cell) for cell in cells), cells
+
+
 def _card_of(frame, **kwargs):
     cli = _the_cli()
     out = io.StringIO()
