@@ -2952,11 +2952,21 @@ class AutoExecutor:
         for intent in marked:
             self._isolated('stop after emergency fill', intent, self._stop_after_emergency_fill)
         for strategy, conid, _qty, _entry, _protective in self.state.all_open():
-            self._ensure_protective(strategy, int(conid))
+            try:
+                self._ensure_protective(strategy, int(conid))
+            except Exception:
+                logging.exception('auto-executor: stop repair failed for %s/%s; other holdings continue',
+                                  strategy, conid)
         self._load_open_view()
 
     def _isolated(self, what: str, intent: dict, step: Callable[[dict], Any]) -> None:
         try:
+            if ((intent.get('strategy'), intent.get('conid'))
+                    in self._volatile('_reconcile_failed_keys', set)):
+                # An intent of this key could not be reconciled in this pass
+                # (_reconcile_intents). The pass used to stop there: nothing is
+                # advanced, finished or cancelled for the key here now either.
+                return
             step(intent)
         except Exception:
             logging.exception('auto-executor: %s failed for %s/%s (intent %s); other holdings continue',
@@ -3032,7 +3042,10 @@ class AutoExecutor:
             return
         if not complete:
             return
+        failed_keys = self._volatile('_reconcile_failed_keys', set)
         for strategy, conid, qty, _entry, protective_id in open_rows:
+            if (strategy, int(conid)) in failed_keys:
+                continue    # an intent of this key could not be reconciled in this pass: not retired on a read
             held = broker.get(int(conid), 0.0)
             if not math.isfinite(held):
                 continue
@@ -6025,6 +6038,13 @@ class AutoExecutor:
         now = time.time()
         observed: Optional[list] = None      # global rows, fetched at most once per call
         observed_failed = False
+        # The pass over ALL intents (owner decision 8): one intent that cannot
+        # be reconciled is reported and the next is read. A call for ONE key
+        # raises, as it always did - what that means is its caller's decision.
+        every_intent = strategy is None and conid is None
+        failed_keys = self._volatile('_reconcile_failed_keys', set)
+        if every_intent:
+            failed_keys.clear()
         for intent in self.intents.all(strategy=strategy, conid=conid):
             if intent['status'] in ('REJECTED', 'RESOLVED'):
                 continue
@@ -6046,22 +6066,37 @@ class AutoExecutor:
                         observed_failed = True
                 if observed is None or self._observation_fingerprint(intent, observed) == entry['fingerprint']:
                     continue  # nothing new to see before the next scheduled read
-            before = (intent['status'], intent['payload'].get('cumulative_filled'),
-                      tuple(intent['payload'].get('order_ids', []) or []))
-            self._reconcile_intent(intent)
-            self._resolve_unsubmitted_open(intent)
-            after = (intent['status'], intent['payload'].get('cumulative_filled'),
-                     tuple(intent['payload'].get('order_ids', []) or []))
-            step = 0 if (entry is None or before != after) else min(entry['step'] + 1,
-                                                                    len(RECONCILE_BACKOFF_SECONDS) - 1)
-            if observed is None and not observed_failed:
-                try:
-                    observed = self._records(self._execution_snapshot().get('orders', []))
-                except Exception:
-                    observed_failed = True
-            schedule[intent['intent_id']] = dict(
-                due=now + RECONCILE_BACKOFF_SECONDS[step], step=step,
-                fingerprint=self._observation_fingerprint(intent, observed) if observed is not None else None)
+            try:
+                before = (intent['status'], intent['payload'].get('cumulative_filled'),
+                          tuple(intent['payload'].get('order_ids', []) or []))
+                self._reconcile_intent(intent)
+                self._resolve_unsubmitted_open(intent)
+                after = (intent['status'], intent['payload'].get('cumulative_filled'),
+                         tuple(intent['payload'].get('order_ids', []) or []))
+                step = 0 if (entry is None or before != after) else min(entry['step'] + 1,
+                                                                        len(RECONCILE_BACKOFF_SECONDS) - 1)
+                if observed is None and not observed_failed:
+                    try:
+                        observed = self._records(self._execution_snapshot().get('orders', []))
+                    except Exception:
+                        observed_failed = True
+                schedule[intent['intent_id']] = dict(
+                    due=now + RECONCILE_BACKOFF_SECONDS[step], step=step,
+                    fingerprint=self._observation_fingerprint(intent, observed) if observed is not None else None)
+            except ExecutorAccountMismatch:
+                raise       # an account switch is not one intent's failure: the pass stops, as before
+            except Exception as exc:
+                if not every_intent:
+                    raise
+                # Its schedule entry is left as it was. The key is remembered
+                # for this pass: not retired on a position read, and nothing
+                # is advanced for it by management (_reconcile_once, _isolated).
+                failed_keys.add((intent['strategy'], int(intent['conid'])))
+                text = f'{type(exc).__name__}: {exc}'
+                self._warn_once(('reconcile', intent['intent_id'], text), logging.error,
+                                'auto-executor: intent %s of %s/%s cannot be reconciled (%s); its holding is left '
+                                'as recorded and its key stays closed to entries; other holdings continue',
+                                intent['intent_id'], intent['strategy'], intent['conid'], text)
 
     def _observation_fingerprint(self, intent: dict, rows: list) -> tuple:
         """What the global snapshot currently says about this intent's orders.
