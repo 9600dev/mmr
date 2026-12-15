@@ -206,15 +206,24 @@ def test_whatever_stalls_the_answer_is_unknown_at_the_deadline_and_the_exit_is_a
 
 
 def test_a_receipt_that_never_comes_in_time_is_still_one_order_at_the_broker(monkeypatch, tmp_path):
-    """Two of the operator's own stops whose cancels are each confirmed after 7.9 s and a broker
+    """Three of the operator's own stops whose cancels are each confirmed after 7.9 s and a broker
     receipt 7.9 s after the hand-off: every wait ends inside its own bound and together they are
-    23.7 s. The answer at 23 s is UNKNOWN; the close went to the broker at 15.8 s, once."""
+    31.6 s. The answer at the deadline (27 s) is UNKNOWN; the close went to the broker at 23.7 s,
+    once.
+
+    Integration, batch 15: the unit (D42) staged this with two stops - 23.7 s in all - against the
+    23 s deadline of its base. Fix unit D37, on the trunk since, made the deadline 27 s (it adds
+    the 4 s an exit's re-read of every client's open orders may take; owner decision 12), so two
+    stops and a receipt end inside it and are answered with the placement's own reply. A third
+    stop of the operator's own puts the sum of the waits beyond the deadline again; the close is
+    therefore handed over one cancel later, at 23.7 s where it was 15.8 s. Every assertion is the
+    one the unit wrote."""
     async def main(loop):
         use_virtual_monotonic(monkeypatch, loop, executioner_module)
         trader = book_trader(BOOK)
         try:
-            for _ in range(2):
-                stop = await trader.place_standalone_order(LONG, 'SELL', 50, 'STP', aux_price=8.0)
+            for shares in (50, 25, 25):
+                stop = await trader.place_standalone_order(LONG, 'SELL', shares, 'STP', aux_price=8.0)
                 assert stop.is_success(), stop.error
 
             def slow_cancel(order):
@@ -245,7 +254,7 @@ def test_a_receipt_that_never_comes_in_time_is_still_one_order_at_the_broker(mon
             _is_the_deadlines_answer(reply)
             await placements_over()
             closes = [order for order in trader.sent if order[:2] == ('SELL', 100.0)]
-            assert len(closes) == 1 and closes[0][3] - started == pytest.approx(15.8, abs=0.11)
+            assert len(closes) == 1 and closes[0][3] - started == pytest.approx(23.7, abs=0.11)
         finally:
             close_trader(trader)
 
