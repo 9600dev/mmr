@@ -81,22 +81,25 @@ A book drawn order by order seldom holds two such groups with the exit at
 the size their sum decides, so property 1a states the same clauses over
 books that always do.
 
-Two parts of the statement do not hold today and are stated as strict
-xfails, each with its pinned counterexamples:
+Two parts of the statement did not hold until the owner's decision 12 of
+2026-12-13 was built (fix unit D38) and were stated as strict xfails, each
+with its pinned counterexamples. They are plain statements now (sections 4
+and 5): an order this client did not place holds its shares and is never
+cancelled.
 
-  * BUG-10 -- an order reported WITHOUT an order id is invisible to the
-    coordinator's first pass, so an exit is placed in full beside it.
-  * BUG-11 -- the orders to displace are chosen by owner class alone, so an
-    order ANOTHER CLIENT placed under the same owner name is sent a cancel
+  * BUG-10 -- an order reported WITHOUT an order id was invisible to the
+    coordinator's first pass, so an exit was placed in full beside it.
+  * BUG-11 -- the orders to displace were chosen by owner class alone, so an
+    order ANOTHER CLIENT placed under the same owner name was sent a cancel
     (which IB applies to our own order of that number).
 
-Everything else is stated on the domain where it holds: every working order
-on the exit's side carries an order id, and those of the exit's own owner
-were placed by this client.
+Everything else is stated on the domain where it always held: every working
+order on the exit's side carries an order id, and those of the exit's own
+owner were placed by this client.
 
-A strict xfail expects an ``AssertionError`` about the harm. Building the
-book is checked with ``_require``, which raises ``HarnessError``: a case
-whose book could not be built is an error, never the expected failure.
+Building the book is checked with ``_require``, which raises
+``HarnessError``: a case whose book could not be built is an error, never a
+failure of the statement.
 """
 import asyncio
 import tempfile
@@ -1087,9 +1090,6 @@ def test_a_strategy_displaces_only_orders_stamped_with_its_own_name(mine, theirs
 # 4. BUG-10: orders reported without an order id
 # ---------------------------------------------------------------------------
 
-@pytest.mark.xfail(strict=True, raises=AssertionError, reason=(
-    'BUG-10: a working order reported with order id 0 (a manual TWS / mobile order) is dropped from '
-    'the competing set, so an exit is placed in full beside it'))
 @pytest.mark.parametrize('case', [
     pytest.param(_case(100, 100, 'global', _stop('orb_googl', 100, client_id=TWS, numbered=False, status='Submitted')),
                  id='C-strategy-order-without-an-id-operator-close'),
@@ -1116,10 +1116,6 @@ def test_an_exit_is_not_placed_in_full_beside_an_order_that_has_no_order_id(case
         f'{executable:g} can execute against {abs(case.held)} held\n{_describe(case, outcome)}')
 
 
-@pytest.mark.xfail(strict=True, raises=AssertionError, reason=(
-    'BUG-10: orders reported with order id 0 are invisible to the first pass of reduction '
-    'coordination (and collapse into one row per client), so working reductions can exceed the '
-    'position by the whole size of the exit'))
 @settings(max_examples=200, **_XFAIL_SETTINGS)
 @given(case=_cases(id_less_competitors=True, competitors=(1, 2, 2, 3, 4)))
 def test_working_reductions_never_exceed_the_position_whoever_else_is_working(case):
@@ -1136,10 +1132,6 @@ def test_working_reductions_never_exceed_the_position_whoever_else_is_working(ca
 # 5. BUG-11: an order another client placed under the exit's own owner name
 # ---------------------------------------------------------------------------
 
-@pytest.mark.xfail(strict=True, raises=AssertionError, reason=(
-    "BUG-11: the orders to displace are picked by owner class only, so another client's working "
-    'order under the same owner name is sent a cancel; IB applies the bare order id to OUR order '
-    'of that number, and the exit then fails UNKNOWN'))
 @pytest.mark.parametrize('case', [
     pytest.param(_case(100, 100, 'global', _stop('', 100, client_id=OTHER_CLIENT, status='Submitted')),
                  id='operator-close-beside-client-9s-blank-orderref-order'),
@@ -1159,9 +1151,6 @@ def test_no_cancel_is_sent_for_an_order_another_client_placed(case):
     assert outcome.refusal is None or 'UNKNOWN' not in outcome.refusal, what
 
 
-@pytest.mark.xfail(strict=True, raises=AssertionError, reason=(
-    'BUG-11: reduction coordination cancels by owner class without a client-id test, so an order '
-    'this client did not place can be sent a cancel'))
 @settings(max_examples=200, **_XFAIL_SETTINGS)
 @given(case=_cases(other_clients_in_the_exits_class=True, competitors=(1, 2, 2, 3, 4)))
 def test_every_order_an_exit_cancels_is_one_this_client_placed(case):
