@@ -106,6 +106,7 @@ from __future__ import annotations
 
 import argparse
 import asyncio
+import atexit
 import contextlib
 import datetime as dt
 import errno
@@ -631,6 +632,23 @@ class Run:
         return [options[i + 1] for i, part in enumerate(options[:-1]) if part in ('-e', '--env')]
 
 
+# The output files helpers gave to commands they started with ``Popen``. A helper
+# LEAVES such a file when its command outlives the budget (the command goes on
+# writing to it, and the agent is told to read it); under test nothing goes on,
+# so what is left is removed when the interpreter ends. A test can still look at
+# the file while it runs.
+_OUTPUT_FILES_OF_FAKE_COMMANDS: list = []
+
+
+def _remove_the_output_files_of_fake_commands() -> None:
+    while _OUTPUT_FILES_OF_FAKE_COMMANDS:
+        with contextlib.suppress(OSError):
+            os.unlink(_OUTPUT_FILES_OF_FAKE_COMMANDS.pop())
+
+
+atexit.register(_remove_the_output_files_of_fake_commands)
+
+
 class FakeProcess:
     """What :meth:`FakeSubprocess.Popen` hands back. The command "runs" when the
     helper waits for it: ``respond`` is asked then, once, with the budget of that
@@ -700,6 +718,9 @@ class FakeSubprocess:
         the resize that were told to act: they are never ended by the helper)."""
         run = Run(list(cmd), dict(kwargs), started_with='Popen')
         self.runs.append(run)
+        written_to = getattr(kwargs.get('stdout'), 'name', None)
+        if isinstance(written_to, str):
+            _OUTPUT_FILES_OF_FAKE_COMMANDS.append(written_to)
         return FakeProcess(run, self.respond)
 
     @property
