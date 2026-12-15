@@ -169,16 +169,18 @@ Read this before quoting a green run to anyone.
 * **319 branches of the placement functions are taken by no sequence.** Each has a line in
   `scripts/execution_reach_baseline.json` saying what it needs or why it is out of scope.
   A branch no sequence takes is a branch the model says nothing about, however green it is.
-  102 of them wait for something that is not built (a storage fault, a kill point inside a
+  101 of them wait for something that is not built (a storage fault, a kill point inside a
   call, a second caller, a broker read that is no number), and nothing can hold such a line
   to what it names. 130 of the 319 lines were written, or written again, when the ledger
   was taken on the trunk, from reading the code, and have been tried against far less than
   the lines of the ledger before: every cell of the single-step product and of the
   chokepoint table, one symbol more after each sequence the ledger held, and some sixty
   requests made by hand, where the lines of 2026-12-12 had some 65,000 sequences and
-  requests tried against them. Four of the lines that were carried from that ledger, of
-  three decisions, were untrue of the trunk and were found so, by a request: a carried line
-  is carried by the name of its decision, and a name can outlive what it named. And the ledger is of the ten
+  requests tried against them. One of the 130 was found untrue after it was signed (it
+  waited for a storage fault, and a request whose conId is a text takes its branch), and
+  others may be. Four of the lines that were carried from that ledger, of three decisions,
+  were untrue of the trunk and were found so, by a request: a carried line is carried by
+  the name of its decision, and a name can outlive what it named. And the ledger is of the ten
   functions: the decisions that were moved into kernels are not in it (section 1).
 * **The soak samples.** Tier 3's walks see what they happen to draw.
 * **The specification is code and can be wrong.** It was, in every prototype of this
