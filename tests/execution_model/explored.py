@@ -611,8 +611,9 @@ FOUND = (FN_W, FN_AB, FN_AD, FN_AE, FN_G)
 
 # id -> where each finding found here is pinned as a sequence, and by what name elsewhere.
 WHERE = {
-    'FN-W': 'tests/invariants/test_execution_path.py::test_fn_w_nothing_opens_while_the_broker_is_not_answering_for_'
-            'the_positions (the single-step product, tests/test_execution_model_table.py, records it as FN-V)',
+    'FN-W': 'tests/invariants/test_execution_path.py::test_fn_w_nothing_opens_on_a_synced_process_while_the_broker_'
+            'is_not_answering_for_the_positions (the single-step product, tests/test_execution_model_table.py, records '
+            'it as FN-V)',
     'FN-AB': 'tests/test_execution_model.py (made by the exploration: the lag family, execution reports late)',
     'FN-AD': 'tests/test_execution_model.py (made by the exploration: one request of every class, after a drop)',
     'FN-AE': 'tests/test_execution_model.py (made by the exploration: one request of every class, a rejection '
