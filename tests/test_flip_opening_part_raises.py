@@ -63,6 +63,12 @@ async def test_the_reply_and_the_journal_name_the_closing_part_when_the_opening_
         assert not result.is_success()
         assert str(result.error).startswith('UNKNOWN: intent the-flip: ') and RAISED in str(result.error)
         assert 'reduction 100 submitted' in str(result.error)
+        # ... and it says what is known of the opening part: an error ended
+        # it, and no order of it was reserved under the request - not "an
+        # order of it may be at the broker", which is said when one was.
+        assert str(result.error) == (
+            'UNKNOWN: intent the-flip: PARTIAL: flip split: reduction 100 submitted, but the opening '
+            f'remainder of 50 was not placed (an error ended it; no order of it was reserved): {RAISED}')
         assert getattr(result, 'not_submitted', False) is False
         assert result.journal_status == 'UNKNOWN'
         # What the strategy executor makes of a close answered this way: held as
