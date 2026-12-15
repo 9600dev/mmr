@@ -594,7 +594,7 @@ Pinned: FN-B: I8/unneeded
 1. wait arrive
 2. call expressive: Action(kind='expressive', conid=900001, side='SELL', qty=40.0, order_type='LMT', limit=11.0, ...) -> Report(answered=True, ok=True, order_ids=(6,), ...)
 3. wait arrive
-4. call simple: Action(kind='simple', conid=900001, side='SELL', qty=40.0, order_type='MKT', ...) -> Report(answered=True, ok=True, order_ids=(8,), ...)
+4. call simple: Action(kind='simple', conid=900001, side='SELL', qty=40.0, order_type='MKT', ...) -> Report(answered=True, ok=True, order_ids=(7,), ...)
      I8 working order 6 (SELL 40, owner operator) was cancelled, and it did not stand in the way
 ```
 
@@ -992,17 +992,17 @@ exact predicates in `tests/execution_model/findings.py`.
 
 | Id | Finding | Says | Where |
 |---|---|---|---|
-| FN-A | Between a fill and the position report that reflects it, an exit is classified and sized on the stale position: a second close goes out ungated and opens a short; the mirror case refuses a genuine close as an open. | I1b, I1a, I6, I2, I3 final | `trading/trading_runtime.py:2424-2549`, `:7180-7201`; `trading/executioner.py:608`, `:701` |
-| FN-B | An order the broker has not acknowledged is counted twice (working trade and unconfirmed send): an exit that fits beside it cancels it, or is deferred behind its own owner's order. | I8 unneeded, I3 unplaced | `trading/trading_runtime.py:3788-3805`; `trading/executioner.py:597`, `:623`, `:641-672` |
-| FN-C | The attached legs of an entry that has not filled are counted as working reductions: an unrelated exit cancels them and the entry later fills with no stop; another owner's resting bracket clamps a close. | I8 unneeded, I3 unplaced | `trading/executioner.py:597-598`, `:611-623`, `:673` |
-| FN-E | A failed replacement re-places an order whose cancellation the operator had already requested. | I6 more, I1a | `trading/executioner.py:673-687`; `trading/trading_runtime.py:5915-6007` |
-| FN-F | An exit is refused for exit legs it would have dropped (`spec.validate()` runs before classification). Where a read is unanswered the refusal is also final: no predicate answers for that form, and the single-step product pins it by its record. | I3 unplaced, I3 final | `trading/trading_runtime.py:4950-4952`; `trading/proposal.py:455` |
-| FN-G | to-market re-creates a stop leg that had ended: a stop the operator had cancelled comes back attached to the market order. | I10 legs | `sdk.py:1610-1618` |
-| FN-H | A protective leg is bound to its entry's fill, not to the position: a flip's stop can wake before the position has crossed; a stop outlives the position its entry opened. **Decision.** | I2 | `trading/trading_runtime.py:3032-3060`, `:5453-5493` |
-| FN-I | An exit attempted while the socket is down is journaled REJECTED: a retry with the link back replays the refusal. A second sequence is pinned for it, which a merged unit made (the link is down by production's own doing: "Made worse by a merged unit"). | I3 final | `trading/trading_runtime.py:4366`, `:3420`, `:3302`; `trading/executioner.py:1080` |
-| FN-K | A cancel requested and not confirmed in time is not named in the failure of the approve path. (On the direct path and for a protective order it is named since BUG-207.) | I5f | `trading/executioner.py:683`, `:734`; `trading/trading_runtime.py:3159-3172` |
-| FN-M | With a turnover cap on, one MARKET open on an instrument without a live stream is recorded as unvaluable and every later open is refused until it trades. Cap off by default. | I12 | `trading/executioner.py:498-511`, `:569-585`; `trading/gate_decision.py:679-685` |
-| FN-T | After a restart on a database with execution history, if the start-up replay finishes before `connect()` attaches the event store, every open is refused until the 30 s replay retry, and the refusal is journaled REJECTED. | I12 | `trading/trading_runtime.py:678`, `:721-755`, `:4521`, `:4601` |
+| FN-A | Between a fill and the position report that reflects it, an exit is classified and sized on the stale position: a second close goes out ungated and opens a short; the mirror case refuses a genuine close as an open. | I1b, I1a, I6, I2, I3 final | `trading/trading_runtime.py:3132-3262`, `:8895-8916`; `trading/executioner.py:848`, `:1101` |
+| FN-B | An order the broker has not acknowledged is counted twice (working trade and unconfirmed send): an exit that fits beside it cancels it, or is deferred behind its own owner's order. | I8 unneeded, I3 unplaced | `trading/trading_runtime.py:4795-4812`; `trading/executioner.py:804`, `:855`, `:949-993` |
+| FN-C | The attached legs of an entry that has not filled are counted as working reductions: an unrelated exit cancels them and the entry later fills with no stop; another owner's resting bracket clamps a close. | I8 unneeded, I3 unplaced | `trading/executioner.py:804-805`, `:815-855`, `:1059` |
+| FN-E | A failed replacement re-places an order whose cancellation the operator had already requested. | I6 more, I1a | `trading/executioner.py:1059-1073`; `trading/trading_runtime.py:7377-7471` |
+| FN-F | An exit is refused for exit legs it would have dropped (`spec.validate()` runs before classification). Where a read is unanswered the refusal is also final: no predicate answers for that form, and the single-step product pins it by its record. | I3 unplaced, I3 final | `trading/trading_runtime.py:6192-6194`; `trading/proposal.py:498` |
+| FN-G | to-market re-creates a stop leg that had ended: a stop the operator had cancelled comes back attached to the market order. | I10 legs | `sdk.py:1848-1856` |
+| FN-H | A protective leg is bound to its entry's fill, not to the position: a flip's stop can wake before the position has crossed; a stop outlives the position its entry opened. **Decision.** | I2 | `trading/trading_runtime.py:3965-3993`, `:6739-6779` |
+| FN-I | An exit attempted while the socket is down is journaled REJECTED: a retry with the link back replays the refusal. A second sequence is pinned for it, which a merged unit made (the link is down by production's own doing: "Made worse by a merged unit"). | I3 final | `trading/trading_runtime.py:5531`, `:4427`, `:4301`; `trading/executioner.py:1676` |
+| FN-K | A cancel requested and not confirmed in time is not named in the failure of the approve path. (On the direct path and for a protective order it is named since BUG-207.) | I5f | `trading/executioner.py:1069`, `:1266`; `trading/trading_runtime.py:4116-4129` |
+| FN-M | With a turnover cap on, one MARKET open on an instrument without a live stream is recorded as unvaluable and every later open is refused until it trades. Cap off by default. | I12 | `trading/executioner.py:661-674`, `:732-748`; `trading/gate_decision.py:679-685` |
+| FN-T | After a restart on a database with execution history, if the start-up replay finishes before `connect()` attaches the event store, every open is refused until the 30 s replay retry, and the refusal is journaled REJECTED. | I12 | `trading/trading_runtime.py:868`, `:911-945`, `:5722`, `:5835` |
 
 ### Read in the code by the design, each given its sequence
 
@@ -1012,10 +1012,10 @@ silent. The last is not about orders. (FN-R, the sixth the design read, is close
 
 | Id | Finding | Pinned as | Where |
 |---|---|---|---|
-| FN-N | On the direct path a close that fails puts back nothing: the stop it displaced is named and stays cancelled. (As the design read it, "not submitted" was dropped on that path. Since BUG-30 the failure carries it, and the path is report-only all the same: whether a cleanly refused close restores the exits it cancelled is the owner's decision N1, which no merged unit builds.) | green; the judge is silent | `trading/trading_runtime.py:6040-6060`, `:3141-3142`; `messaging/trader_service_api.py:316-328` |
-| FN-O | `_marketable_price` and `_tier_notional` take IBKR's unset sentinel for a price. | green; no world of the model puts the sentinel in a quote | `trading/trading_runtime.py:2632`, `trading/gate_valuation.py:50-61` |
-| FN-P | A close that the chokepoint clamps is reported as a plain success. | green; the judge is silent | `trading/executioner.py:710-717` |
-| FN-Q | An entry the broker rejects is answered UNKNOWN. | green; the judge is silent | `trading/trading_runtime.py:3386-3393` |
+| FN-N | On the direct path a close that fails puts back nothing: the stop it displaced is named and stays cancelled. (As the design read it, "not submitted" was dropped on that path. Since BUG-30 the failure carries it, and the path is report-only all the same: whether a cleanly refused close restores the exits it cancelled is the owner's decision N1, which no merged unit builds.) | green; the judge is silent | `trading/trading_runtime.py:7545-7566`, `:4085-4086`; `messaging/trader_service_api.py:452-464` |
+| FN-O | `_marketable_price` and `_tier_notional` take IBKR's unset sentinel for a price. | green; no world of the model puts the sentinel in a quote | `trading/trading_runtime.py:3539`, `trading/gate_valuation.py:50-61` |
+| FN-P | A close that the chokepoint clamps is reported as a plain success. | green; the judge is silent | `trading/executioner.py:1111-1137` |
+| FN-Q | An entry the broker rejects is answered UNKNOWN. | green; the judge is silent | `trading/trading_runtime.py:4389-4396` |
 | FN-S | The in-memory event table of the review tests raises on the events of any sequence with a fill, where the real table answers. | strict xfail | `tests/review/test_review_order_contract.py:46-58` |
 
 ### Found by the harness

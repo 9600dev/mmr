@@ -531,10 +531,10 @@ SEVERAL = [environment.name for environment in catalogue.environments(2) if envi
 # The findings this product made (see the module docstring), and the worlds they stand in.
 FN_V = ('FN-V: while the broker does not answer a positions or an open-orders request, new exposure is placed '
         'all the same. The policy refuses it there; nothing on the open path asks the broker for either (the '
-        'position and the working orders are read from the session\'s cache: trading_runtime.py:1744-1791, '
-        ':4861-4882), so only a resize notices (:3867-3872). Found by the single-step product.')
+        'position and the working orders are read from the session\'s cache: trading_runtime.py:3104-3151, '
+        ':8895-8916), so only a resize notices (:6866-6871). Found by the single-step product.')
 FN_F_FINAL = ('FN-F, in a world with a cause: a MARKET close asked with a trailing stop is refused for good before '
-              'it is classified (trading_runtime.py:3334-3336). Where a read is unanswered the specification '
+              'it is classified (trading_runtime.py:6192-6194). Where a read is unanswered the specification '
               'calls that I3 final, and the pinned predicate of FN-F answers only for I3 unplaced.')
 UNANSWERED = ('positions-unanswered', 'open-orders-unanswered')
 STANDING = {name: ('I1a/unauthorised', 'I2/entry-fills', 'I2/now', 'I3/final') for name in UNANSWERED}
@@ -986,11 +986,11 @@ def test_finding_fn_f_a_close_asked_with_a_trailing_stop_is_not_refused_for_good
 FN_W_CALLER = ('FN-W: a US stock whose contract names one US venue as its route and ANOTHER as its listing (ARCA / '
                'NYSE) is sent to the first directly, through the entry point `mmr sell` uses as at the chokepoint: '
                'the RPC boundary and the chokepoint share the predicate that leaves that shape alone '
-               '(common/ib_compat.py:556-585, messaging/trader_service_api.py:46-48, trading/executioner.py:861). '
+               '(common/ib_compat.py:642-671, messaging/trader_service_api.py:47-49, trading/executioner.py:1448). '
                'The specification holds every US stock order to SMART (I4 route). Which gives way is a decision.')
 FN_Y_CALLER = ('FN-Y: a protective trailing stop asked with NO TRAIL (neither a percent nor an amount) is built as a '
                'TRAIL order that states none, sent, and answered as placed. place_standalone_order builds it '
-               '(trading/trading_runtime.py:5710-5723), and the chokepoint\'s structural check does not look at a '
+               '(trading/trading_runtime.py:7071-7084), and the chokepoint\'s structural check does not look at a '
                'trailing stop\'s parameters (trading/order_structure.py: "TRAIL orders are checked for action and '
                'quantity only"). `mmr protect --trail 0` is refused by the CLI unless --force; the service refuses '
                'nothing. The specification: a request no broker could act on puts nothing on the wire (I4 '

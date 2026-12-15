@@ -425,8 +425,8 @@ FN_W = Finding(
             'is where nothing is wrong: the order path never asks the broker for either, and reads the session\'s '
             'cache. The policy table refuses an open there. DECISION NEEDED. (The single-step product records the '
             'same thing as FN-V.)',
-    ('trading/trading_runtime.py:7180-7201', 'trading/trading_runtime.py:2396-2443',
-     'trading/trading_runtime.py:5580-5585 (a resize asks, and is deferred)'),
+    ('trading/trading_runtime.py:8895-8916', 'trading/trading_runtime.py:3104-3151',
+     'trading/trading_runtime.py:6866-6871 (a resize asks, and is deferred)'),
     (Shape('I1a', 'unauthorised',
            lambda v, step, record: _opened_while_a_read_was_unanswered(step) and _gated_as_where_nothing_is_wrong(step)
            and not more(v.numbers['beyond'], v.numbers['opening']),
@@ -498,8 +498,8 @@ FN_AB = Finding(
              'a protective order for the position as it now is, is refused for good as an opening. DECISION '
              'NEEDED (no client knows of a fill it has not been told of), and it rests on an unmeasured broker '
              'behaviour: an execution report that trails its fill.',
-    ('trading/trading_runtime.py:2424-2549', 'trading/trading_runtime.py:7180-7201', 'trading/executioner.py:608',
-     'trading/executioner.py:701', 'trading/trading_runtime.py:5674-5692'),
+    ('trading/trading_runtime.py:3132-3262', 'trading/trading_runtime.py:8895-8916', 'trading/executioner.py:848',
+     'trading/executioner.py:1101', 'trading/trading_runtime.py:7035-7053'),
     (Shape('I1b', 'value', lambda v, step, record: _gate_saw_what_opens_before_the_fill(v, step),
            'an execution had not been delivered when the call began, the whole order went out, and the risk gate '
            'was shown what opens against the REPORTED position (nothing, where nothing does)'),
@@ -521,7 +521,7 @@ FN_AD = Finding(
     'FN-AD', 'A cancel asked while the socket is down is not answered: the handler raises, and the caller is '
              'handed an exception where every other request made then is handed a refusal. DECISION NEEDED '
              '(is an error reply an answer?).',
-    ('messaging/trader_service_api.py:343-355', 'trading/trading_runtime.py:6308-6309'),
+    ('messaging/trader_service_api.py:577-589', 'trading/trading_runtime.py:7901-7902'),
     (Shape('I11', 'unanswered',
            lambda v, step, record: step.action.kind in ('cancel', 'cancel_all') and not step.before.session_up
            and not step.report.answered and not step.received and not step.evidence.cancels,
@@ -551,7 +551,7 @@ FN_AE = Finding(
     'FN-AE', 'The half of a position-crossing request that opens is not sent once the broker has rejected, inside '
              'the call, the half that reduces. The specification holds the authorised opening to be owed '
              'whatever became of the reduction. DECISION NEEDED: not obviously a bug.',
-    ('trading/trading_runtime.py:3048-3055 ("Do NOT place the opening half on top of an unknown position")',),
+    ('trading/trading_runtime.py:3981-3988 ("Do NOT place the opening half on top of an unknown position")',),
     (Shape('I12', 'unplaced',
            lambda v, step, record: findings._crosses(v.numbers) and same(v.numbers['sent'], v.numbers['reducing'])
            and same(v.numbers['placed'], v.numbers['sent']) and not step.report.ok
@@ -601,7 +601,7 @@ FN_G = Finding(
     'FN-G', 'to-market re-creates a stop leg that had ended: it reads any trade whose parent is the order it '
             'converts, whatever its status, so a stop the operator had cancelled (or one an exit had displaced) '
             'comes back unasked, attached to the market order that replaces the entry.',
-    ('sdk.py:1610-1618',),
+    ('sdk.py:1848-1856',),
     (Shape('I10', 'legs', lambda v, step, record: _the_stop_that_had_ended_is_sent_again(v, step),
            'a conversion to market of an order that had no working stop; the one attached order it sent is a '
            'stop for all of what opens, and is a stop of that order that had ended when the call began, again: '
