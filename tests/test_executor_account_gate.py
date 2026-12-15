@@ -16,10 +16,14 @@ import logging
 
 import pytest
 
-from stale_state_support import LIVE, PAPER, WDS
-from test_executor_account_exits import ALPHA, BUY_LOT, LOT, SELL_LOT, STOP_LOT, Stack
+from stale_state_support import AMD, LIVE, PAPER, WDS, signal
+from test_executor_account_exits import (
+    ALPHA, BUY_LOT, EMERGENCY_LOT, LOT, SELL_LOT, STOP_LOT, Stack, _holdings_store_down, _journal_down,
+    journal_names, stale_intent_of, trader_moves_to)
+from test_intent_support import age_opening_fills
+from trader.objects import Action
 from trader.strategy import auto_executor as auto_executor_module
-from trader.strategy.auto_executor import AutoExecutor, ExecutorAccountMismatch
+from trader.strategy.auto_executor import AutoExecutor, BarWork, ExecutorAccountMismatch
 
 
 @pytest.fixture
@@ -368,3 +372,504 @@ def test_the_operator_acts_on_a_frozen_executor_are_refused_with_the_reason(stac
     assert PAPER in str(refused.value) and LIVE in str(refused.value)
     assert s.executor.intents.get(stop['intent_id'])['status'] == 'WORKING'
     assert s.wire()[LIVE] == []
+
+
+# ====================================================================================
+# After the review of 2026-12-15
+# ====================================================================================
+
+def _stores(s):
+    """Everything in the executor's two stores that a pass can change: the intents, the
+    bars counted, the holdings and the decisions."""
+    with s.executor.intents.journal.transaction() as conn:
+        intents = [tuple(row) for row in conn.execute(
+            'SELECT intent_id, strategy, conid, kind, status, payload FROM execution_intents ORDER BY intent_id')]
+        bars = [tuple(row) for row in conn.execute(
+            'SELECT * FROM execution_bar_progress ORDER BY strategy, conid, entry_bar_ts')]
+    database = s.executor.state.db
+    holdings = database.execute(
+        'SELECT strategy, conid, quantity, status, closed_reason FROM auto_exec_positions ORDER BY 1, 2', fetch='all')
+    decisions = database.execute(
+        'SELECT strategy, conid, bar_ts, action, decision FROM auto_exec_bar_log ORDER BY 1, 2, 3, 4, 5', fetch='all')
+    return intents, bars, holdings, decisions
+
+
+class Switching:
+    """The SDK of a trader that is restarted on the live account in the MIDDLE of a pass:
+    the paper account answers until ``when(request)`` is true of a snapshot request, the
+    live account that request and everything after it."""
+
+    def __init__(self, stack, when):
+        self._stack, self._when, self.moved = stack, when, False
+
+    def _answering(self):
+        return self._stack.brokers[LIVE if self.moved else PAPER]
+
+    def __getattr__(self, name):
+        return getattr(self._answering(), name)
+
+    def execution_snapshot(self, **request):
+        if not self.moved and self._when(request):
+            self.moved = True
+        return self._answering().execution_snapshot(**request)
+
+
+# -- rules 7a and 7b over BOTH stores -------------------------------------------------
+
+def test_unmarked_stores_the_journal_gives_to_two_accounts_are_not_bound_and_the_holding_is_exited(stack, caplog):
+    """The first start after the upgrade. The trader journaled the holding's opening under
+    the paper account and a stale unfinished intent of another strategy under the live
+    one. Read store by store that was a MISMATCH on the holding's own account, with a
+    different marker written into each store: frozen on paper, frozen on live, frozen on
+    paper again, and `resolve-intent` of the stale intent refused - no release. The records
+    name two accounts: nothing is bound, it is said once, and the executor acts as it did."""
+    s = stack('0')
+    s.buy()
+    journal_names(s, PAPER)
+    stale = stale_intent_of(s, LIVE)
+    s.forget_markers()
+    with caplog.at_level(logging.WARNING):
+        s.start(PAPER)
+        # decided at the first pass, on the records as the upgrade found them (no close exists yet)
+        assert s.executor.status_metrics()['account']['state'] == 'unbound'
+        assert s.executor._account_frozen() is None
+        assert [row['strategy_name'] for row in s.executor.managed_positions()] == [ALPHA]
+        said = [r.getMessage() for r in caplog.records if 'carry no account marker' in r.getMessage()]
+        assert len(said) == 1 and stale['intent_id'] in said[0] and f'{ALPHA}/{WDS.conId} 140' in said[0]
+        s.sell()
+        s.manage()
+    assert s.wire() == {PAPER: [BUY_LOT, SELL_LOT], LIVE: []}
+    assert _markers(s) == (None, None), 'no marker: two markers naming two accounts have no release'
+    assert s.executor.status_metrics()['account']['state'] == 'unbound'
+    assert s.executor._account_frozen() is None
+    assert len([r for r in caplog.records if 'carry no account marker' in r.getMessage()]) == 1, 'once per start'
+    # ... and the stale intent can be resolved by the operator, as before
+    s.executor.resolve_execution_intent(stale['intent_id'], 'an entry of the other era; nothing is working')
+    assert s.executor.intents.get(stale['intent_id'])['status'] == 'RESOLVED'
+
+
+def test_unmarked_stores_with_a_stop_working_are_given_no_marker_either_and_the_stop_is_placed(stack):
+    s = stack('0')
+    s.buy()
+    journal_names(s, PAPER)
+    stale_intent_of(s, LIVE)
+    s.forget_markers()
+    s.start(PAPER, protective_pct='8')
+    assert s.wire() == {PAPER: [BUY_LOT, STOP_LOT], LIVE: []}
+    assert [row['strategy_name'] for row in s.executor.managed_positions()] == [ALPHA]
+    assert _markers(s) == (None, None)
+
+
+def test_a_holding_with_no_record_is_not_frozen_by_a_stale_intent_the_journal_gives_to_another_account(stack):
+    s = stack('0')
+    s.buy()
+    stale_intent_of(s, LIVE)
+    s.forget_markers()
+    s.start(PAPER)
+    assert s.executor.status_metrics()['account']['state'] == 'unbound', 'at the first pass'
+    s.sell()
+    assert s.wire() == {PAPER: [BUY_LOT, SELL_LOT], LIVE: []}
+    assert _markers(s) == (None, None) and s.executor.status_metrics()['account']['state'] == 'unbound'
+
+
+def test_an_opening_record_with_no_account_in_it_is_no_record(stack):
+    """Damaged or hand-edited data. It was read as 'exactly one other account': a mismatch
+    that could write no marker, said 'written under account another account', and stood
+    after a restart on the same account."""
+    s = stack('0')
+    s.buy()
+    journal_names(s, '')
+    s.forget_markers()
+    s.start(PAPER)
+    assert s.executor.status_metrics()['account']['state'] == 'unbound', 'at the first pass'
+    s.sell()
+    assert s.wire() == {PAPER: [BUY_LOT, SELL_LOT], LIVE: []}
+    assert _markers(s) == (None, None) and s.executor.status_metrics()['account']['state'] == 'unbound'
+
+
+def test_a_mismatch_writes_no_marker_that_would_leave_the_stores_naming_two_accounts(stack):
+    """The holdings database is marked paper (and holds the lot); the sidecar lost its
+    marker and its one unfinished intent is the live account's by the trader's journal.
+    That is a mismatch on paper as the stores stand - but the sidecar is NOT marked 'live'
+    from it: two markers naming two accounts are frozen on both for good."""
+    s = stack('0')
+    s.buy()
+    stale_intent_of(s, LIVE)
+    with s.executor.intents.journal.transaction() as conn:
+        conn.execute('DELETE FROM executor_account')
+    s.start(PAPER)
+    assert s.executor._account_frozen()['marker'] == LIVE
+    assert _markers(s) == (PAPER, None)
+
+
+# -- rule 6: the mismatch ends when the trader states the holdings' account again -------
+
+@pytest.mark.parametrize('down', ['the intent journal is locked', 'the holdings database cannot be read'])
+def test_back_on_the_holdings_account_the_mismatch_ends_although_a_store_cannot_be_read(stack, monkeypatch, down):
+    """Frozen while the trader was on live. It states paper again while a marker cannot be
+    read: the latch ended only on a verdict, an unreadable marker gives none, and the SELL
+    was refused and dropped where the tree before sent it through the journal-independent
+    path. Nothing is written while frozen, so the account the holdings were found to
+    belong to still stands."""
+    monkeypatch.setattr(AutoExecutor, 'ACCOUNT_RECHECK_SECONDS', 0.0)
+    s = stack('0', manual={LIVE: {WDS.conId: 500.0}})
+    s.buy()
+    trader_moves_to(s, LIVE)
+    s.manage()
+    assert s.executor._account_frozen()['owners'] == [PAPER]
+    trader_moves_to(s, PAPER)
+    (_journal_down if down.startswith('the intent') else _holdings_store_down)(s)
+    s.sell()
+    assert s.executor._account_frozen() is None
+    assert s.wire() == {PAPER: [BUY_LOT, EMERGENCY_LOT], LIVE: []}
+    assert s.executor.status_metrics()['account']['state'] == 'unread', 'compared again when the store reads'
+
+
+def test_a_mismatch_over_two_accounts_does_not_end_on_a_store_that_cannot_be_read(stack, monkeypatch):
+    """The other side of the rule above: the outstanding state was found to belong to TWO
+    accounts (each store marked with one). Stating one of them again with a store
+    unreadable proves nothing about the other's - the executor stays as it was."""
+    monkeypatch.setattr(AutoExecutor, 'ACCOUNT_RECHECK_SECONDS', 0.0)
+    s = stack('0', manual={LIVE: {WDS.conId: 500.0}})
+    s.buy()
+    stale_intent_of(s, LIVE)
+    s.executor.account_record.bind_account(LIVE, 'a restored copy')
+    trader_moves_to(s, LIVE)
+    s.manage()
+    assert s.executor._account_frozen()['owners'] == [PAPER, LIVE]
+    trader_moves_to(s, PAPER)
+    _journal_down(s)
+    s.sell()
+    assert s.executor._account_frozen() is not None
+    assert s.wire() == {PAPER: [BUY_LOT], LIVE: []}
+
+
+def test_when_the_mismatch_ends_the_executor_reads_and_reconciles_afresh(stack, monkeypatch):
+    monkeypatch.setattr(AutoExecutor, 'ACCOUNT_RECHECK_SECONDS', 0.0)
+    s = stack('0')
+    s.buy()
+    trader_moves_to(s, LIVE)
+    s.manage()
+    assert s.executor._account_frozen() is not None
+    s.executor._snapshot_cache = {('', ()): {'account': LIVE}}     # anything read before
+    s.executor._reconciled = True
+    trader_moves_to(s, PAPER)
+    assert s.executor._account_refusal() is None
+    assert s.executor._snapshot_cache is None and s.executor._reconciled is False
+
+
+# -- a switch found INSIDE a pass is raised, by every reader, and is no storage failure ---
+
+def _partly_filled_entry(stack_factory):
+    """A lot whose opening order is still working for its remainder: a close cancels that
+    order first - asking the trader about it alone - inside ``_advance_close``'s own try."""
+    s = stack_factory('0', manual={LIVE: {WDS.conId: 500.0}})
+    s.broker.fill_next = 100.0
+    s.buy()
+    s.broker.fill_next = None
+    (opening,) = s.executor.intents.all(kind='OPEN', active=True)
+    (order_id,) = opening['payload']['order_ids']
+    return s, order_id
+
+
+def test_a_switch_first_seen_inside_a_close_is_raised_and_files_no_emergency_exit(stack, monkeypatch):
+    """The head of the pass and everything before the close read the paper account; the
+    close's own question about the entry order is answered by live. ``_advance_close``
+    files every exception as a storage failure - "local durability is degraded" - and
+    hands the exit to the journal-independent endpoint. Not this one: back on paper the
+    close is the durable one."""
+    monkeypatch.setattr(AutoExecutor, 'ACCOUNT_RECHECK_SECONDS', 0.0)
+    s, order_id = _partly_filled_entry(stack)
+    s.executor._sdk = moving = Switching(s, lambda request: request == dict(order_ids=[order_id]))
+    with pytest.raises(ExecutorAccountMismatch):
+        s.sell()
+    assert moving.moved, 'the switch was first seen by the close'
+    assert s.executor._emergency_exits == {}
+    assert s.wire() == {PAPER: [BUY_LOT], LIVE: []}
+    trader_moves_to(s, PAPER)
+    s.manage()
+    assert s.wire() == {PAPER: [BUY_LOT, ('cancel', order_id, 'known'), ('order', 'SELL', WDS.conId, 100.0)],
+                        LIVE: []}, 'the durable close, not emergency_close_position'
+
+
+def test_a_switch_first_seen_inside_an_overflow_exit_is_raised_and_files_no_emergency_exit(stack, monkeypatch):
+    monkeypatch.setattr(AutoExecutor, 'ACCOUNT_RECHECK_SECONDS', 0.0)
+    s, order_id = _partly_filled_entry(stack)
+    key = (ALPHA, WDS.conId)
+    s.executor._exit_overflow[key] = signal(ALPHA, WDS.conId, Action.SELL, s.clock.next_bar())
+    s.executor._sdk = moving = Switching(s, lambda request: request == dict(order_ids=[order_id]))
+    with pytest.raises(ExecutorAccountMismatch):
+        s.executor._snapshot_cache = None
+        s.executor._claim_overflow_exits()
+    assert moving.moved
+    assert s.executor._emergency_exits == {}
+    assert key in s.executor._exit_overflow, 'the SELL is still waiting'
+    assert s.wire() == {PAPER: [BUY_LOT], LIVE: []}
+    trader_moves_to(s, PAPER)
+    s.manage()
+    s.manage()
+    assert s.wire() == {PAPER: [BUY_LOT, ('cancel', order_id, 'known'), ('order', 'SELL', WDS.conId, 100.0)],
+                        LIVE: []}
+
+
+def test_reconcile_intent_raises_the_switch_it_finds_and_changes_nothing(stack):
+    s = stack('8', manual={LIVE: {WDS.conId: 500.0}})
+    s.buy()
+    s.manage()
+    (stop,) = s.executor.intents.all(kind='PROTECTIVE', active=True)
+    before = _stores(s)
+    trader_moves_to(s, LIVE)
+    s.executor._snapshot_cache = None
+    with pytest.raises(ExecutorAccountMismatch):
+        s.executor._reconcile_intent(stop)
+    assert _stores(s) == before
+    assert s.wire() == {PAPER: [BUY_LOT, STOP_LOT], LIVE: []}
+
+
+def test_reconcile_once_raises_the_switch_its_position_read_finds_and_retires_nothing(stack):
+    """The trader does not answer until the reconcile's own position read, and is on live
+    then - an account that does not hold the instrument. Nothing is retired."""
+    s = stack('0')
+    s.buy()
+    live, answers = s.brokers[LIVE], []
+
+    class Late:
+        def __getattr__(self, name):
+            return getattr(live, name)
+
+        def execution_snapshot(self, **request):
+            if not answers:
+                raise ConnectionError('the trader does not answer')
+            return live.execution_snapshot(**request)
+
+    position_read = s.executor._position_snapshot
+
+    def from_here_the_trader_answers():
+        answers.append(True)
+        return position_read()
+
+    s.executor._position_snapshot = from_here_the_trader_answers
+    s.executor._sdk = Late()
+    s.executor._snapshot_cache, s.executor._reconciled = None, False
+    age_opening_fills(s.executor)
+    before = _stores(s)
+    with pytest.raises(ExecutorAccountMismatch):
+        s.executor._reconcile_once()
+    assert answers and _stores(s) == before
+    assert s.executor.state.open_position(ALPHA, WDS.conId)['quantity'] == LOT
+
+
+def test_the_question_a_cancel_asks_first_compares_the_account(stack):
+    """``_cancel_order`` asks whether the order has ended and sends the cancel right after.
+    That read went to the SDK directly: the answer of an account that does not know the
+    order is 'not ended', and the cancel for the paper account's stop id went to live."""
+    s = stack('8', manual={LIVE: {WDS.conId: 500.0}})
+    s.buy()
+    s.manage()
+    (order_id,) = s.broker.active_stops
+    trader_moves_to(s, LIVE)
+    with pytest.raises(ExecutorAccountMismatch):
+        s.executor._cancel_order(order_id)
+    assert s.wire() == {PAPER: [BUY_LOT, STOP_LOT], LIVE: []}
+
+
+def test_the_proof_an_emergency_retry_asks_for_compares_the_account(stack):
+    """An emergency SELL that was attempted and not answered is retried only on the
+    trader's proof that nothing was sent. That question went to the SDK directly."""
+    s = stack('0', manual={LIVE: {WDS.conId: 500.0}})
+    s.buy()
+
+    def unanswered(**kwargs):
+        raise ConnectionError('the trader does not answer')
+
+    s.broker.emergency_close_position = unanswered
+    s.executor._remember_emergency_exit(ALPHA, WDS.conId, s.clock.next_bar(), 'SELL signal (local state unavailable)')
+    s.executor._snapshot_cache = None
+    s.executor._retry_emergency_exits()
+    del s.broker.emergency_close_position
+    (emergency,) = s.executor._emergency_exits.values()
+    assert emergency['attempted'] and s.wire() == {PAPER: [BUY_LOT], LIVE: []}
+    s.executor._sdk = moving = Switching(s, lambda request: request == dict(intent_id=emergency['intent_id']))
+    s.executor._snapshot_cache = None
+    s.executor._retry_emergency_exits()
+    assert moving.moved, 'the proof was asked of the live account'
+    assert s.executor._account_frozen() is not None and s.executor._account_frozen()['marker'] == PAPER
+    assert s.wire() == {PAPER: [BUY_LOT], LIVE: []}
+
+
+def test_adopt_reads_the_trader_afresh_before_it_does_anything(stack):
+    """An operator act is a pass of its own: its first read is this pass's, not a snapshot
+    an earlier pass left behind (taken on the account the trader has since left)."""
+    s = stack('0', manual={LIVE: {WDS.conId: 500.0}})
+    s.buy()
+    s.executor._snapshot_cache = None
+    assert s.executor._execution_snapshot()['account'] == PAPER      # left in the cache by the last pass
+    trader_moves_to(s, LIVE)
+    with pytest.raises(ExecutorAccountMismatch):
+        s.executor.adopt_legacy_holding(ALPHA, WDS.conId)
+
+
+# -- frozen: nothing through the SDK, nothing kept, nothing changed in the stores ---------
+
+def test_nothing_is_read_or_sent_through_the_sdk_while_frozen_whatever_path_asks(stack):
+    s = stack('0', manual={LIVE: {WDS.conId: 500.0}})
+    s.buy()
+    s.start(LIVE)
+    asked = []
+    s.brokers[LIVE].positions = lambda *args, **kwargs: asked.append('positions')
+    with pytest.raises(ExecutorAccountMismatch):
+        s.executor._get_sdk()
+    with pytest.raises(ExecutorAccountMismatch):
+        s.executor._broker_positions()           # a read that compares nothing by itself
+    assert asked == []
+
+
+def test_a_sell_the_queue_refuses_is_kept_in_no_mailbox_while_frozen(stack):
+    s = stack('0', manual={LIVE: {WDS.conId: 500.0}})
+    s.buy()
+    key = (ALPHA, WDS.conId)
+    s.executor._queue.admit = lambda work: 'the execution queue is full'
+    # one account: the owned exit waits in the overflow mailbox, as it always did
+    assert s.executor.submit_signal(signal(ALPHA, WDS.conId, Action.SELL, s.clock.next_bar())) is True
+    assert key in s.executor._exit_overflow
+    s.executor._exit_overflow.clear()
+    trader_moves_to(s, LIVE)
+    s.manage()
+    assert s.executor._account_frozen() is not None
+    assert s.executor.submit_signal(signal(ALPHA, WDS.conId, Action.SELL, s.clock.next_bar())) is False
+    assert s.executor._exit_overflow == {} and s.executor._emergency_exits == {}
+
+
+def test_a_frozen_bar_counts_no_bar_and_begins_no_close(stack):
+    """State 7: 'no bar was counted'. A due time exit on the other account leaves no CLOSE
+    request behind that the holding's own account would later find."""
+    s = stack('0', manual={LIVE: {WDS.conId: 500.0}})
+    s.buy(max_hold_bars=2)
+    entry = s.executor.state.open_position(ALPHA, WDS.conId)['entry_bar_ts']
+    s.start(LIVE)
+    before = _stores(s)
+    first, second = s.clock.next_bar(), s.clock.next_bar()
+    s.executor._process_bar(BarWork(ALPHA, WDS.conId, second, 2, entry_bar_ts=entry,
+                                    observed_bar_timestamps=[first, second]))
+    s.bar(2)
+    assert _stores(s) == before
+    assert s.wire() == {PAPER: [BUY_LOT], LIVE: []}
+
+
+def _frozen_over_a_stop_record_alone(stack):
+    """Nothing held. The sidecar, marked paper, holds one unfinished stop record that names
+    no holding - the kind reconciliation marks UNKNOWN and unresolved WITHOUT asking the
+    trader anything. The trader is on live."""
+    s = stack('0')
+    record = s.executor.intents.create('beta', AMD.conId, 'PROTECTIVE', dict(
+        bar_ts='2026-03-03T11:15:00', order_ids=[4242]), status='WORKING')
+    s.executor.state.bind_account(PAPER, 'as written')
+    s.executor.account_record.bind_account(PAPER, 'as written')
+    s.start(LIVE)
+    assert s.executor._account_frozen() is not None
+    return s, record
+
+
+def test_a_frozen_reconcile_changes_no_intent(stack):
+    s, record = _frozen_over_a_stop_record_alone(stack)
+    before = _stores(s)
+    s.executor._reconciled = False
+    s.executor._reconcile_once()
+    assert _stores(s) == before
+    assert s.executor.intents.get(record['intent_id'])['status'] == 'WORKING'
+    assert s.executor._reconciled is False, 'nothing was reconciled'
+
+
+def test_a_frozen_operator_close_changes_no_intent(stack):
+    s, record = _frozen_over_a_stop_record_alone(stack)
+    before = _stores(s)
+    with pytest.raises(ExecutorAccountMismatch):
+        s.executor.operator_close('beta', AMD.conId, 'requested by the operator')
+    assert _stores(s) == before
+    assert s.executor.intents.get(record['intent_id'])['status'] == 'WORKING'
+
+
+def test_a_frozen_claim_of_the_overflow_mailbox_begins_no_close_and_keeps_the_exit(stack):
+    s = stack('0', manual={LIVE: {WDS.conId: 500.0}})
+    s.buy()
+    key = (ALPHA, WDS.conId)
+    trader_moves_to(s, LIVE)
+    s.manage()
+    assert s.executor._account_frozen() is not None
+    s.executor._exit_overflow[key] = signal(ALPHA, WDS.conId, Action.SELL, s.clock.next_bar())
+    before = _stores(s)
+    s.executor._claim_overflow_exits()
+    assert _stores(s) == before and key in s.executor._exit_overflow
+    assert s.executor._emergency_exits == {} and s.wire() == {PAPER: [BUY_LOT], LIVE: []}
+
+
+def test_a_frozen_emergency_retry_does_nothing_and_says_nothing_about_durability(stack, caplog):
+    s = stack('0', manual={LIVE: {WDS.conId: 500.0}})
+    s.buy()
+    s.executor._remember_emergency_exit(ALPHA, WDS.conId, s.clock.next_bar(), 'SELL signal (local state unavailable)')
+    trader_moves_to(s, LIVE)
+    s.manage()
+    assert s.executor._account_frozen() is not None
+    pending = dict(s.executor._emergency_exits)
+    with caplog.at_level(logging.WARNING):
+        caplog.clear()
+        s.executor._retry_emergency_exits()
+    assert not [r for r in caplog.records if 'emergency reduction' in r.getMessage()]
+    assert s.executor._emergency_exits == pending and not next(iter(pending.values()))['attempted']
+    assert s.wire() == {PAPER: [BUY_LOT], LIVE: []}
+
+
+# -- said by the service: runtime_status, the pulse, `mmr verify` -------------------------
+
+def test_runtime_status_and_the_pulse_carry_the_frozen_executor(stack):
+    from trader.strategy.strategy_runtime import StrategyRuntime, format_pulse
+    s = stack('0')
+    s.buy()
+    runtime = StrategyRuntime.__new__(StrategyRuntime)
+    runtime.streams, runtime._last_dispatched_bar, runtime._oos_bars = {}, {}, {}
+    runtime.strategies, runtime.strategy_implementations = {}, []
+    runtime._live_bar_buffers = {}
+    runtime.auto_executor = s.executor
+    status = runtime.runtime_status()
+    assert status['executor_account']['state'] == 'bound' and 'executor=' not in format_pulse(status)
+    s.start(LIVE)
+    runtime.auto_executor = s.executor
+    status = runtime.runtime_status()
+    assert status['executor_account'] == dict(state='frozen', marker=PAPER, stated=LIVE,
+                                              holdings=[f'{ALPHA}/{WDS.conId} 140'])
+    assert status['auto_exec_open'] == 0
+    assert format_pulse(status).endswith(f' executor=frozen:{PAPER}')
+
+
+def test_verify_has_a_failing_row_while_the_executor_is_frozen(monkeypatch, tmp_path):
+    import socket
+    from types import SimpleNamespace
+    from unittest.mock import AsyncMock, Mock
+
+    from trader import mmr_cli, sdk
+    from trader.container import Container
+    from trader.messaging import clientserver
+
+    trader_side = Mock()
+    trader_side.connect.return_value = trader_side
+    trader_side.get_service_status.return_value = {'ib_connected': True, 'ib_upstream_connected': True}
+    trader_side.ping_ib.return_value = {'ok': True, 'ib_server_time': 'test time'}
+    trader_side.market_hours.return_value = []
+    monkeypatch.setattr(sdk, 'MMR', Mock(return_value=trader_side))
+    monkeypatch.setattr(Container, 'instance', staticmethod(lambda: SimpleNamespace(config=lambda: {})))
+    monkeypatch.setattr(mmr_cli, '_strategy_config_path', lambda: tmp_path / 'absent.yaml')
+    monkeypatch.setattr(socket, 'create_connection', Mock(side_effect=ConnectionRefusedError('test only')))
+
+    def rows(runtime_status):
+        strategy_side = SimpleNamespace(
+            connect=AsyncMock(), rpc=lambda **kwargs: SimpleNamespace(runtime_status=lambda: runtime_status))
+        monkeypatch.setattr(clientserver, 'RPCClient', lambda **kwargs: strategy_side)
+        return {row['check']: row for row in mmr_cli._collect_stack_checks()}
+
+    assert 'executor_account' not in rows({})
+    assert 'executor_account' not in rows(dict(executor_account=dict(
+        state='bound', marker='DUM000001', stated='DUM000001', holdings=[])))
+    row = rows(dict(executor_account=dict(
+        state='frozen', marker='DUM000001', stated='U11111111', holdings=['alpha/1111 140'])))['executor_account']
+    assert row['status'] == 'FAIL'
+    assert 'DUM000001' in row['detail'] and 'U11111111' in row['detail'] and 'alpha/1111 140' in row['detail']

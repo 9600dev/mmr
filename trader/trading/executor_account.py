@@ -70,7 +70,59 @@ def store_account(marker: Optional[str], outstanding: bool,
     if outstanding is False or opened_under is None or len(opened_under) != 1:
         return None
     named = tuple(opened_under)[0]
-    return named if isinstance(named, str) and named != '' else None
+    return named if readable_account(named) else None
+
+
+@deal.safe
+@deal.pre(lambda markers, outstanding, opened_under: len(markers) == len(outstanding) == len(opened_under))
+@deal.ensure(
+    lambda _: _.result is None or (len(_.result) >= 1 and all(readable_account(named) for named in _.result)),
+    message='a record names at least one account, and only accounts')
+@deal.ensure(
+    lambda _: _.result is None or all(
+        opened is not None and all(named in _.result for named in opened)
+        for marker, held, opened in zip(_.markers, _.outstanding, _.opened_under)
+        if held is not False and not (isinstance(marker, str) and marker != '')),
+    message='the record holds every account named for anything outstanding in an unmarked store')
+def journal_record(
+    markers: Tuple[Optional[str], ...],
+    outstanding: Tuple[bool, ...],
+    opened_under: Tuple[Optional[FrozenSet[str]], ...],
+) -> Optional[FrozenSet[str]]:
+    """The accounts the trader's journal names for EVERYTHING outstanding in
+    the stores that carry no marker - taken together, not store by store.
+
+    "The opening intents of every outstanding holding and every unfinished
+    intent name ONE account" is asked of all of it at once: read per store, a
+    holding the journal gives to one account beside a stale intent it gives
+    to another was a mismatch on the holding's OWN account, and the markers
+    written from it (one account in each store) froze the executor on both
+    accounts with no release.
+
+    None when no unmarked store holds anything outstanding, or when some
+    item has no record - a record whose account is not readable text (an
+    empty one) is no record.
+    """
+    named: FrozenSet[str] = frozenset()
+    asked = False
+    for marker, held, opened in zip(markers, outstanding, opened_under):
+        if held is False or (isinstance(marker, str) and marker != ''):
+            continue
+        if opened is None or len(opened) == 0 or not all(readable_account(account) for account in opened):
+            return None
+        asked = True
+        named = named | frozenset(opened)
+    return named if asked else None
+
+
+@deal.safe
+@deal.ensure(lambda _: _.result == (
+    _.record is not None and len(_.record) == 1 and all(readable_account(named) for named in _.record)
+    and _.stated not in _.record))
+def names_one_other(stated: str, record: Optional[FrozenSet[str]]) -> bool:
+    """The record names exactly ONE account, and it is not the stated one."""
+    return (record is not None and len(record) == 1 and all(readable_account(named) for named in record)
+            and stated not in record)
 
 
 @deal.safe
@@ -81,6 +133,10 @@ def store_verdict(stated: str, marker: Optional[str], outstanding: bool,
 
     ``outstanding`` is whether the store holds an OPEN holding or an intent
     that can still produce an order; anything but False counts as "it does".
+    ``opened_under`` is what the trader's journal names for an unmarked
+    store's outstanding contents - for ``account_verdict`` the record of ALL
+    unmarked outstanding state (``journal_record``). A record that names an
+    account which is not readable text is no record.
     """
     if isinstance(marker, str) and marker != '':
         if marker == stated:
@@ -88,7 +144,8 @@ def store_verdict(stated: str, marker: Optional[str], outstanding: bool,
         return REBIND if outstanding is False else MISMATCH
     if outstanding is False:
         return BIND
-    if opened_under is None or len(opened_under) != 1:
+    if (opened_under is None or len(opened_under) != 1
+            or not all(readable_account(named) for named in opened_under)):
         return UNBOUND
     return BIND if stated in opened_under else MISMATCH
 
@@ -106,11 +163,12 @@ def store_verdict(stated: str, marker: Optional[str], outstanding: bool,
         readable_account(_.stated) and not any(marker == UNREADABLE for marker in _.markers)
         and any(held is not False and (
             (isinstance(marker, str) and marker != '' and marker != _.stated)
-            or (not (isinstance(marker, str) and marker != '') and opened is not None
-                and len(opened) == 1 and _.stated not in opened))
-            for marker, held, opened in zip(_.markers, _.outstanding, _.opened_under))),
+            or (not (isinstance(marker, str) and marker != '') and names_one_other(
+                _.stated, journal_record(_.markers, _.outstanding, _.opened_under))))
+            for marker, held in zip(_.markers, _.outstanding))),
     message='MISMATCH exactly when some store holds something outstanding under a marker that names another '
-            'account or - with no marker - under exactly one journal account that is another')
+            'account or - with no marker - when the journal names exactly one account, another, for '
+            'everything outstanding in the unmarked stores together')
 @deal.ensure(
     lambda _: _.result != MISMATCH or any(held is not False for held in _.outstanding),
     message='never a mismatch with nothing outstanding: a marker alone freezes nothing')
@@ -119,14 +177,26 @@ def store_verdict(stated: str, marker: Optional[str], outstanding: bool,
         readable_account(_.stated) and not any(marker == UNREADABLE for marker in _.markers)
         and not any(held is not False and (
             (isinstance(marker, str) and marker != '' and marker != _.stated)
-            or (not (isinstance(marker, str) and marker != '') and opened is not None
-                and len(opened) == 1 and _.stated not in opened))
-            for marker, held, opened in zip(_.markers, _.outstanding, _.opened_under))
+            or (not (isinstance(marker, str) and marker != '') and names_one_other(
+                _.stated, journal_record(_.markers, _.outstanding, _.opened_under))))
+            for marker, held in zip(_.markers, _.outstanding))
         and any(held is not False and not (isinstance(marker, str) and marker != '')
-                and (opened is None or len(opened) != 1)
-                for marker, held, opened in zip(_.markers, _.outstanding, _.opened_under))),
-    message='UNBOUND exactly when nothing is a mismatch and some unmarked store holds something outstanding '
-            'for which the journal has no record, or records naming more than one account')
+                for marker, held in zip(_.markers, _.outstanding))
+        and not names_one_other(_.stated, journal_record(_.markers, _.outstanding, _.opened_under))
+        and not names_one_other('', journal_record(_.markers, _.outstanding, _.opened_under))),
+    message='UNBOUND exactly when nothing is a mismatch and the unmarked stores hold something outstanding '
+            'for which - all of it together - the journal has no record, or records naming more than one '
+            'account')
+@deal.ensure(
+    lambda _: _.result != MISMATCH or any(
+        held is not False and isinstance(marker, str) and marker != '' and marker != _.stated
+        for marker, held in zip(_.markers, _.outstanding)) or not any(
+        opened is not None and _.stated in opened
+        for marker, held, opened in zip(_.markers, _.outstanding, _.opened_under)
+        if held is not False and not (isinstance(marker, str) and marker != '')),
+    message='with no marker naming another account, never a mismatch on an account the journal names for '
+            'something outstanding: a holding the trader opened under the stated account is not frozen '
+            'by a stale intent of another')
 @deal.ensure(
     lambda _: _.result != MATCH or all(marker == _.stated for marker in _.markers),
     message='MATCH only when every store is marked with the stated account: nothing is left to write')
@@ -149,7 +219,10 @@ def account_verdict(
                          to name and no release.
     ``opened_under[i]``  for a store with no marker and something outstanding:
                          the accounts the trader's order journal names for it,
-                         or None when some item has no record there.
+                         or None when some item has no record there. The
+                         unmarked stores are judged on these TOGETHER
+                         (``journal_record``): one account for all of it, or
+                         nothing is bound.
 
     The words, strongest first:
 
@@ -174,8 +247,8 @@ def account_verdict(
         return UNREAD
     if any(marker == UNREADABLE for marker in markers):
         return UNREAD
-    each = tuple(store_verdict(stated, marker, held, opened)
-                 for marker, held, opened in zip(markers, outstanding, opened_under))
+    record = journal_record(markers, outstanding, opened_under)
+    each = tuple(store_verdict(stated, marker, held, record) for marker, held in zip(markers, outstanding))
     if MISMATCH in each:
         return MISMATCH
     if UNBOUND in each:

@@ -1397,20 +1397,26 @@ class AutoExecutor:
         markers, outstanding, opened_under, items = self._account_facts()
         verdict = executor_account.account_verdict(stated, markers, outstanding, opened_under)
         if verdict == executor_account.UNREAD:
-            if frozen is not None:
+            if frozen is not None and not self._account_latch_ends(gate, frozen, stated):
                 raise ExecutorAccountMismatch(frozen['sentence'])
             return
-        owners = [executor_account.store_account(marker, held, opened)
-                  for marker, held, opened in zip(markers, outstanding, opened_under)]
+        # What the trader's journal names for the unmarked stores' outstanding
+        # state, taken TOGETHER: one account for all of it, or nobody's.
+        record = executor_account.journal_record(markers, outstanding, opened_under)
+        owners = [executor_account.store_account(marker, held, record)
+                  for marker, held in zip(markers, outstanding)]
         if verdict == executor_account.MISMATCH:
             other = next((owner for owner, held in zip(owners, outstanding)
                           if held and owner is not None and owner != stated), 'another account')
             try:
                 # Bound from the trader's own record (never by guess): the
-                # account the journal names for everything outstanding.
-                for store, marker, owner in zip((self.state, self.account_record), markers, owners):
-                    if marker is None and owner is not None:
-                        store.bind_account(owner, 'journal')
+                # account the journal names for everything outstanding. Never
+                # when that would leave the two stores naming different
+                # accounts - such stores are frozen on both, with no release.
+                if len({owner for owner in owners if owner is not None}) == 1:
+                    for store, marker, owner in zip((self.state, self.account_record), markers, owners):
+                        if marker is None and owner is not None:
+                            store.bind_account(owner, 'journal')
             except Exception:
                 logging.debug('auto-executor: the account marker could not be written', exc_info=True)
             sentence = (
@@ -1422,6 +1428,8 @@ class AutoExecutor:
             first = frozen is None or (frozen['marker'], frozen['stated']) != (other, stated)
             gate.update(judged=stated, state='frozen', marker=other, stated=stated, asked_at=time.time(), frozen=dict(
                 marker=other, stated=stated, holdings=list(items), sentence=sentence,
+                # every account the outstanding state was found to belong to (see _account_latch_ends)
+                owners=sorted({owner for owner, held in zip(owners, outstanding) if held and owner is not None}),
                 said_at=None if first else frozen['said_at']))
             self._say_account_frozen()
             raise ExecutorAccountMismatch(sentence)
@@ -1457,7 +1465,7 @@ class AutoExecutor:
             except Exception:
                 # Not written: nothing is decided, and it is asked again at the next read.
                 logging.debug('auto-executor: the account marker could not be written', exc_info=True)
-                if frozen is not None:
+                if frozen is not None and not self._account_latch_ends(gate, frozen, stated):
                     raise ExecutorAccountMismatch(frozen['sentence'])
                 return
         gate.update(judged=stated, state=state, marker=stated if state == 'bound' else None, stated=stated,
@@ -1468,6 +1476,29 @@ class AutoExecutor:
                             stated, frozen['marker'])
             self._snapshot_cache = None
             self._reconciled = False
+
+    def _account_latch_ends(self, gate: dict, frozen: dict, stated: str) -> bool:
+        """The trader states the holdings' own account again while a store
+        cannot be read or written: does the latch end? It does when that
+        account is the ONLY one the outstanding state was found to belong to.
+
+        Nothing is written while the executor is frozen, so what was read of
+        the stores when it froze still stands, and a store that fails now
+        cannot change whose the holdings are. Kept latched, a SELL on the
+        holdings' own account was refused and dropped for as long as the
+        journal was locked - the pass in which the tree before sent it
+        through the journal-independent path. Nothing is recorded as judged:
+        the stores are compared again at the next read that can.
+        """
+        if frozen.get('owners') != [stated]:
+            return False
+        gate.update(judged=None, state='unread', marker=None, stated=stated, frozen=None)
+        logging.warning('auto-executor: the trader is on account %s again, the account the outstanding holdings '
+                        'and intents were written under: the executor manages them again (a store could not be '
+                        'read or written at this pass; the accounts are compared again when it can)', stated)
+        self._snapshot_cache = None
+        self._reconciled = False
+        return True
 
     def _say_account_frozen(self) -> None:
         """One ERROR at detection and every ACCOUNT_SAY_SECONDS while it lasts."""

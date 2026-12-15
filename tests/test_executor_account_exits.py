@@ -22,11 +22,15 @@ an emergency close with the intent journal down, the same with either store
 down before the process has compared anything, a SELL in a pass in which the
 trader cannot be asked (remembered, and sent when it answers), a restart in
 the middle, and
-stores that carry no marker (the first start after the upgrade). That is the
+stores that carry no marker (the first start after the upgrade) - also when
+the trader's own journal gives a stale unfinished intent of another strategy
+to the OTHER account, has no record of the holding, or holds a record with no
+account in it: such stores are nobody's to bind, and the holding's stop and
+exit go out as they did. That is the
 control: a frozen executor that does nothing fails every row of it.
 
 ON TWO ACCOUNTS (the holding written under the first, the trader on the
-second) six scenarios differ, each as the owner's answer says - "on a mismatch
+second) seven scenarios differ, each as the owner's answer says - "on a mismatch
 the executor does not start (no opens, strategy exits, stops, retirement),
 leaves working orders alone, says whose holdings they are; `mmr close` stays":
 
@@ -43,11 +47,19 @@ leaves working orders alone, says whose holdings they are; `mmr close` stays":
 * an operator's close THROUGH THE EXECUTOR sold the second account's shares
   under the strategy's name; now the executor refuses it and lists no
   holdings, so `mmr close` closes the pinned account's own position directly
-  through the trader ("`mmr close` stays").
+  through the trader ("`mmr close` stays");
+* a SELL waiting in the overflow mailbox while the trader visits the second
+  account was claimed there and sold that account's shares; now it waits, and
+  is sent on the holding's own account when the trader is back ("no ...
+  strategy exits").
 
-One two-account scenario does not differ: flatten on the first account, start
-on the second and open there. A cancelled-stop record is not "outstanding",
+Three two-account scenarios do not differ. Flatten on the first account, start
+on the second and open there: a cancelled-stop record is not "outstanding",
 or the ordinary way of changing the mode would freeze the executor for good.
+And the trader back on the holding's own account while the intent journal, or
+the holdings database, cannot be read: the SELL goes out through the
+journal-independent path as it did - the executor is not kept frozen by a
+store it cannot read.
 
 Not in this file: the reduction half of a position-crossing order and every
 other order an operator sends through the trader. The trader's order path is
@@ -67,7 +79,7 @@ from stale_state_support import (
 from test_intent_support import age_opening_fills, inline_worker
 from trader.data.duckdb_store import DuckDBConnection
 from trader.objects import Action
-from trader.strategy.auto_executor import AutoExecutionError, BarWork
+from trader.strategy.auto_executor import AutoExecutionError, AutoExecutor, BarWork
 
 ALPHA = 'alpha'
 LOT = 140.0
@@ -305,7 +317,126 @@ def stores_without_a_marker_exit_and_stop(new):
     s.sell()
 
 
+def journal_names(stack, account, intent_ids=None):
+    """The trader's own order journal, in the same sidecar, names ``account`` for these
+    intent ids - by default the intents whose fills opened the OPEN holdings - as
+    trading_runtime journals every order it sends."""
+    from trader.data.server_order_journal import ServerOrderJournal
+    if intent_ids is None:
+        rows = stack.executor.state.db.execute(
+            "SELECT DISTINCT e.intent_id FROM auto_exec_cost_events e JOIN auto_exec_positions p "
+            "ON p.ownership_epoch = e.ownership_epoch WHERE p.status='OPEN' AND e.attributed_delta > 0",
+            fetch='all')
+        intent_ids = [row[0] for row in rows]
+    assert intent_ids
+    journal = ServerOrderJournal(str(stack.path))
+    for intent_id in intent_ids:
+        journal.claim(intent_id, 'fingerprint', account)
+    journal.journal.close()
+    return list(intent_ids)
+
+
+def stale_intent_of(stack, account):
+    """An unfinished intent of ANOTHER strategy and instrument that the trader journaled
+    under ``account``: an entry whose outcome was never learned."""
+    stale = stack.executor.intents.create('beta', AMD.conId, 'OPEN', dict(
+        bar_ts='2026-03-03T11:15:00', quantity=25.0, proposal_id=6120), status='UNKNOWN')
+    journal_names(stack, account, [stale['intent_id']])
+    return stale
+
+
+def unmarked_stores_and_a_stale_intent_of_the_other_account(new):
+    s = new('0')
+    s.buy()
+    journal_names(s, PAPER)                         # the holding was opened under this account
+    stale_intent_of(s, LIVE)
+    s.forget_markers()
+    s.start(PAPER)
+    s.sell()
+    s.manage()
+
+
+def unmarked_stores_a_stale_intent_of_the_other_account_stop_then_exit(new):
+    s = new('0')
+    s.buy()
+    journal_names(s, PAPER)
+    stale_intent_of(s, LIVE)
+    s.forget_markers()
+    s.start(PAPER, protective_pct='8')              # stops are on: the holding is given its stop
+    s.bar(1)
+    s.sell()
+
+
+def unmarked_stores_no_record_of_the_holding_and_a_stale_intent_of_the_other_account(new):
+    s = new('0')
+    s.buy()
+    stale_intent_of(s, LIVE)
+    s.forget_markers()
+    s.start(PAPER)
+    s.sell()
+    s.manage()
+
+
+def unmarked_stores_and_an_opening_record_with_no_account(new):
+    s = new('0')
+    s.buy()
+    journal_names(s, '')                            # damaged data: no trader build writes it
+    s.forget_markers()
+    s.start(PAPER)
+    s.sell()
+    s.manage()
+
+
 # -- two accounts -----------------------------------------------------------------
+
+def trader_moves_to(stack, account):
+    """trader_service is restarted on another account under a RUNNING strategy_service: the
+    executor, its stores and its SDK object stay; what the SDK reaches is another account."""
+    stack.account = account
+    stack.executor._sdk = stack.brokers[account]
+
+
+def _no_wait_between_questions(stack):
+    """A frozen executor asks the trader again at most every 30 s; a scenario does not wait.
+    (The tree before the change has no such figure.)"""
+    stack.patch.setattr(AutoExecutor, 'ACCOUNT_RECHECK_SECONDS', 0.0, raising=False)
+
+
+def back_on_its_own_account_with_the_journal_down(new):
+    s = new('0', manual={LIVE: {WDS.conId: 500.0}})
+    _no_wait_between_questions(s)
+    s.buy()
+    trader_moves_to(s, LIVE)
+    s.manage()
+    trader_moves_to(s, PAPER)
+    _journal_down(s)
+    s.sell()
+
+
+def back_on_its_own_account_with_the_holdings_store_down(new):
+    s = new('0', manual={LIVE: {WDS.conId: 500.0}})
+    _no_wait_between_questions(s)
+    s.buy()
+    trader_moves_to(s, LIVE)
+    s.manage()
+    trader_moves_to(s, PAPER)
+    _holdings_store_down(s)
+    s.sell()
+
+
+def exit_waiting_in_the_mailbox_through_a_visit(new):
+    s = new('0', manual={LIVE: {WDS.conId: 500.0}})
+    _no_wait_between_questions(s)
+    s.buy()
+    s.manage()
+    # the queue was full when the strategy's SELL arrived: it waits in the overflow mailbox
+    s.executor._exit_overflow[(ALPHA, WDS.conId)] = signal(ALPHA, WDS.conId, Action.SELL, s.clock.next_bar())
+    trader_moves_to(s, LIVE)
+    s.manage()
+    trader_moves_to(s, PAPER)
+    s.manage()
+    s.manage()
+
 
 def sell_on_the_other_account(new):
     s = new('0', manual={LIVE: {WDS.conId: 500.0}})
@@ -377,6 +508,14 @@ ONE_ACCOUNT = {
     'the trader cannot be asked for a pass, then answers': trader_cannot_be_asked_for_a_pass_then_answers,
     'restart, then exit beside the stop': restart_then_exit_beside_the_stop,
     'stores without a marker: stop and exit': stores_without_a_marker_exit_and_stop,
+    'stores without a marker, a stale intent of the other account: exit':
+        unmarked_stores_and_a_stale_intent_of_the_other_account,
+    'stores without a marker, a stale intent of the other account: stop and exit':
+        unmarked_stores_a_stale_intent_of_the_other_account_stop_then_exit,
+    'stores without a marker, no record of the holding, a stale intent of the other account: exit':
+        unmarked_stores_no_record_of_the_holding_and_a_stale_intent_of_the_other_account,
+    'stores without a marker, an opening record with no account: exit':
+        unmarked_stores_and_an_opening_record_with_no_account,
 }
 TWO_ACCOUNTS = {
     'strategy SELL on the other account': sell_on_the_other_account,
@@ -388,6 +527,9 @@ TWO_ACCOUNTS = {
     'operator close through the executor on the other account':
         operator_close_through_the_executor_on_the_other_account,
     'flatten, then open on the other account': flatten_then_open_on_the_other_account,
+    'back on its own account with the journal down': back_on_its_own_account_with_the_journal_down,
+    'back on its own account with the holdings store down': back_on_its_own_account_with_the_holdings_store_down,
+    'exit waiting in the mailbox through a visit': exit_waiting_in_the_mailbox_through_a_visit,
 }
 SCENARIOS = {**ONE_ACCOUNT, **TWO_ACCOUNTS}
 
@@ -433,6 +575,11 @@ WIRE_BEFORE = {
     'the trader cannot be asked for a pass, then answers': {PAPER: [BUY_LOT, EMERGENCY_LOT], LIVE: []},
     'restart, then exit beside the stop': {PAPER: BESIDE_A_STOP, LIVE: []},
     'stores without a marker: stop and exit': {PAPER: BESIDE_A_STOP, LIVE: []},
+    'stores without a marker, a stale intent of the other account: exit': {PAPER: [BUY_LOT, SELL_LOT], LIVE: []},
+    'stores without a marker, a stale intent of the other account: stop and exit': {PAPER: BESIDE_A_STOP, LIVE: []},
+    'stores without a marker, no record of the holding, a stale intent of the other account: exit': {
+        PAPER: [BUY_LOT, SELL_LOT], LIVE: []},
+    'stores without a marker, an opening record with no account: exit': {PAPER: [BUY_LOT, SELL_LOT], LIVE: []},
     'strategy SELL on the other account': {PAPER: [BUY_LOT], LIVE: [SELL_LOT]},
     'time exit on the other account': {PAPER: [BUY_LOT], LIVE: [SELL_LOT]},
     'stop for a holding of the other account': {PAPER: [BUY_LOT], LIVE: [STOP_LOT]},
@@ -442,9 +589,12 @@ WIRE_BEFORE = {
     'operator close through the executor on the other account': {PAPER: [BUY_LOT], LIVE: [SELL_LOT]},
     'flatten, then open on the other account': {
         PAPER: BESIDE_A_STOP, LIVE: [('order', 'BUY', AMD_ID, 30.0), ('stop', 'SELL', AMD_ID, 30.0)]},
+    'back on its own account with the journal down': {PAPER: [BUY_LOT, EMERGENCY_LOT], LIVE: []},
+    'back on its own account with the holdings store down': {PAPER: [BUY_LOT, EMERGENCY_LOT], LIVE: []},
+    'exit waiting in the mailbox through a visit': {PAPER: [BUY_LOT], LIVE: [SELL_LOT]},
 }
 
-# What they receive now: WIRE_BEFORE, except for the six two-account scenarios the docstring lists.
+# What they receive now: WIRE_BEFORE, except for the seven two-account scenarios the docstring lists.
 WIRE = dict(WIRE_BEFORE)
 WIRE.update({
     'strategy SELL on the other account': {PAPER: [BUY_LOT], LIVE: []},
@@ -453,6 +603,7 @@ WIRE.update({
     "cancel of the other account's stop": {PAPER: [BUY_LOT, STOP_LOT], LIVE: []},
     'visit to an account without the instrument, then the exit at home': {PAPER: [BUY_LOT, SELL_LOT], LIVE: []},
     'operator close through the executor on the other account': {PAPER: [BUY_LOT], LIVE: []},
+    'exit waiting in the mailbox through a visit': {PAPER: [BUY_LOT, SELL_LOT], LIVE: []},
 })
 
 DIFFERS = {
@@ -462,7 +613,11 @@ DIFFERS = {
     "cancel of the other account's stop": 'leaves working orders alone',
     'visit to an account without the instrument, then the exit at home': 'no ... retirement',
     'operator close through the executor on the other account': '`mmr close` stays',
+    'exit waiting in the mailbox through a visit': 'no ... strategy exits',
 }
+# ... of which these end with the exit sent on the holding's OWN account, where before it was not.
+SENT_AT_HOME = {'visit to an account without the instrument, then the exit at home',
+                'exit waiting in the mailbox through a visit'}
 
 
 @pytest.mark.parametrize('name', list(SCENARIOS))
@@ -482,16 +637,25 @@ def test_on_one_account_no_exit_differs_from_the_tree_before():
         assert any(row[0] in ('order', 'emergency', 'stop') and row[1] == 'SELL' for row in WIRE[name][PAPER]), name
 
 
-def test_on_two_accounts_exactly_the_six_stated_scenarios_differ():
+def test_on_two_accounts_exactly_the_seven_stated_scenarios_differ():
     assert {name for name in SCENARIOS if WIRE[name] != WIRE_BEFORE[name]} == set(DIFFERS)
     assert WIRE['flatten, then open on the other account'] == WIRE_BEFORE['flatten, then open on the other account']
-    for name in DIFFERS:
-        if name.startswith('visit'):
-            continue
+    for name in SENT_AT_HOME:
+        assert WIRE[name] == {PAPER: [BUY_LOT, SELL_LOT], LIVE: []}, name
+    for name in set(DIFFERS) - SENT_AT_HOME:
         # Nothing at all reaches the account the holding was never in, and nothing more reaches its own.
         assert WIRE[name][LIVE] == [], name
         assert WIRE[name][PAPER] == WIRE_BEFORE[name][PAPER], name
         assert WIRE_BEFORE[name][LIVE] != [], name
+
+
+@pytest.mark.parametrize('store', ['journal', 'holdings store'])
+def test_back_on_its_own_account_a_store_that_cannot_be_read_does_not_keep_the_exit_back(store):
+    """States 7 and 9: frozen while the trader visited the other account, and back on the
+    holding's own account a marker cannot be read. The SELL goes out through the
+    journal-independent path, as in the tree before - it was refused and dropped."""
+    name = f'back on its own account with the {store} down'
+    assert WIRE[name] == WIRE_BEFORE[name] == {PAPER: [BUY_LOT, EMERGENCY_LOT], LIVE: []}
 
 
 def test_back_on_its_own_account_the_holding_is_exited_in_full():
