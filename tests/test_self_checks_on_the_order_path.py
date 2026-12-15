@@ -61,7 +61,15 @@ SELF_CHECKS = {
                                     'closed_against_lot', 'merged_exit', 'summed_pnl', '_paired'),
     'trader/data/proposal_expiry.py': ('proposal_ttl', 'is_expired'),
     'trader/data/server_order_journal.py': ('_reservation_metadata',),
-    'trader/strategy/auto_executor.py': ('kept_close_by_time',),
+    # position_read_gap - integration, batch 19 (D68; owner decision 59, the U24 rider): why an ENTRY
+    # may not be judged on a position read. deal.safe and one postcondition on a total function of a
+    # dict of sizes and a flag: a reason exactly when the read says it is incomplete or a row's size
+    # is not a finite number. Asked in one place, AutoExecutor._execute_open, before anything of the
+    # entry is resolved, recorded or proposed: a failure of the contract is raised there and the
+    # entry is not sent. NOT on the path of an exit - no close, stop or emergency close reads it
+    # (the unit's AST walk, tests/test_executor_position_read_gap.py::
+    # test_only_the_entry_reads_what_the_position_read_said, holds that).
+    'trader/strategy/auto_executor.py': ('position_read_gap', 'kept_close_by_time'),
     # next_status (D15, decision 64): three postconditions on a total function of two
     # strings - the result is one of its arguments, a finished status stays finished,
     # nothing asked keeps what is stored. Met in every status write of the executor's
