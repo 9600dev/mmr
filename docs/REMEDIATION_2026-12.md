@@ -797,7 +797,7 @@ against `reconcile/trial`.
 **Exits and protective orders** 6 states x 19 exits (114 placements, 132 order frames, 18 cancels), a reconcile in flight during every placement: no difference in any field.
 
 **Not built / handed back**
-- No upper bound on a proposal's order events when IB re-issues the number (decision 50, N14 in the markers); unit D16 is not on the trunk.
+- Not built by this unit: an upper bound on a proposal's order events when IB re-issues the number (decision 50, N14 in the markers). Built since by unit D16 (`proposal_outcome.submission_span`), which is on the trunk.
 - Shares the broker's cumulative figure reports beyond the rows read leave the average that of the rows read (13e, not asked).
 
 **Tests** `tests/test_reconcile_unreadable_broker.py`, `tests/test_reconcile_incomplete_report.py`, `tests/invariants/test_fill_outcome_average.py`, `tests/test_fill_outcome_average_rule.py`, `tests/test_proposal_outcome_bounds.py`, `tests/test_proposal_outcome_table.py`.
@@ -2770,7 +2770,7 @@ Held by `tests/test_quote_support.py` and `tests/test_order_fixture_quotes.py` (
 **What the system does now:**
 - Where an exit does not fit and an order this client did not place competes, one all-clients read is made before anything is cancelled, bounded by `TradeExecutioner.OPEN_ORDER_REREAD_TIMEOUT_S` (4 s, under the order lock). `placement_deadline_s` is 27 s (was 23).
 - Nothing read before the wait is believed after it: the competing orders, their remaining quantities and the position are read again, and when the set of competing orders changed the pass starts again once.
-- A read that fails, times out or is not recorded retires nothing; the reply ends `the open-order re-read did not complete; orders that have ended may still be counted`.
+- A read that fails, times out or is not recorded retires nothing. A DEFERRED reply (every share held reserved) then ends `the open-order re-read did not complete; orders that have ended may still be counted`; for an exit that is cut and placed the sentence is in the trader's `reduction ... clamped` WARNING only, not in the reply.
 - No read in any other pass.
 
 **Newly refused or reported:** nothing refused. The sentence above on a DEFERRED answer and on the `reduction ... clamped` WARNING.
