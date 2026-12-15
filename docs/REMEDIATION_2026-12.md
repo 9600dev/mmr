@@ -3551,8 +3551,7 @@ tests pin that wire shape. Which pins may be revised? Until then the server igno
 
 ## Repairs of the second and third triage passes, first group (C12 to C50, with C30)
 
-The trunk is the tag `fast-batch-12`. All nineteen units of this section are on it; C30, at its end, is on it in part. Every statement below was read in
-the code or a test at that tag. "The same exits were compared" means: the named exits were sent
+Every statement below was read in the code or a test of the tag `fast-batch-12` (9655681a). All nineteen units of this section are on it; C30, at its end, is on it in part. "The same exits were compared" means: the named exits were sent
 through the real handlers / Trader / executioner (or the real AutoExecutor) on the tree before the change and on the tree
 after it, and what reached the broker was compared order for order.
 
@@ -5767,8 +5766,9 @@ Tests: `tests/test_placement_deadline_real_trader.py` (three strict xfails becam
 
 ## The strategy runtime, replies and the command line, backups, and tests-only work (D30 to T02)
 
-Every statement below was read on the tag `fast-batch-23` (33a29257). All twelve units are on it and none was
-taken out after its merge. D73 and T02 carry tests only. "Decision N" is the owner's answer N of 2026-12-13. The
+Every statement below was read on the tag `fast-batch-23` (33a29257). All twelve units are on it. C27 was
+taken out in batch 12 and is on this tag since batch 14, without its log line; none of the other eleven was taken
+out after its merge. D73 and T02 carry tests only. "Decision N" is the owner's answer N of 2026-12-13. The
 numbers 173, 175, 176, 209 and N2 named below are questions of the fix plan that are not among the owner's
 answers: each is open.
 
@@ -6096,7 +6096,8 @@ No unit that was merged is off the trunk at the tag `fast-batch-23`. The three t
 - **D41** (a reduction waits for no quote; an opening's quote is read before the order lock) - on the tag since batch
   15. The first build asked the split resolver once more per order before the lock, so one failed self-check was said
   and counted twice for a placement (five tests of C98). The build that came back asks that question through
-  `Trader._split_at_the_look`, which does not report a failed split: the order's own question, under the lock, is the
+  `trading_runtime._split_at_the_look` (a module-level function, called by `Trader._direct_order_uses_a_quote` and
+  `Trader._expressive_order_uses_a_quote`), which does not report a failed split: the order's own question, under the lock, is the
   one that is said and counted. It also judges the order's specification before it reads the position. One staging
   line of a landed test was changed (`tests/test_order_owner_bucket.py`).
 
