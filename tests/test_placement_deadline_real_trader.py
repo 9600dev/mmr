@@ -31,9 +31,12 @@ result; an exit that queued past the deadline is at the broker in the end, whate
 its caller was told meanwhile. The direct path's deadline fires since fix unit D42
 (BUG-67, the owner's decision 16a: the handler starts the placement as a task,
 answers UNKNOWN at the deadline and never cancels it), so its four tests are plain
-ones now and the description above is of the handler as it was. Strict xfails: the
-owner's decision 20 for an opening order that is sent long after it was asked for,
-and for the approve path and the protective path, which have no deadline at all.
+ones now and the description above is of the handler as it was. The approve path
+and the protective path have no server deadline, and that is decided (the owner's
+decision 75, fix unit D46; BUG-153, BUG-154): their tests are plain ones too, of the
+answer those paths give - the placement's own result, when the placement ends.
+Strict xfail: the owner's decision 20 for an opening order that is sent long after
+it was asked for.
 
 A reply is not the end of a placement. A deadline that fires answers the caller
 and may leave the order on its way - that is what its "MAY have been placed"
@@ -416,42 +419,81 @@ def test_an_opening_order_is_not_sent_once_its_caller_has_given_up_on_it(path):
     run_on_virtual_clock(main)
 
 
-# --------------------------------------------------------------------------- owner decision 20: the other paths
+# --------------------------------------------------------------------------- owner decision 75: the other paths
 
-_NO_DEADLINE = ('decision needed: 20 - place_expressive_order (approve, the auto-executor, emergency closes) '
-                'and place_standalone_order (protect) have no placement deadline at all: a stalled placement '
-                'holds the RPC, and the account order lock, until it ends')
+# No server deadline, by decision (75, of 2026-12-13; fix unit D46 - BUG-153 and BUG-154 are closed as
+# decided behaviour). TraderServiceApi.place_expressive_order (approve, the auto-executor's close),
+# emergency_close_position and place_standalone_order (`protect`, the executor's disaster stop) await
+# the placement and answer with its own result when it ends. The caller's 30 s RPC timeout is their
+# bound, and each caller files that as unknown: approve leaves the proposal APPROVED, the executor
+# files UNKNOWN, `protect` answers "UNKNOWN: protective intent ...". The tests below were strict
+# xfails that asked for an answer inside the direct path's deadline; they state the decided answer.
+
+#: The caller's own RPC timeout (the SDK's default): later than the direct path's deadline, and the
+#: only bound these doors have.
+CALLERS_RPC_TIMEOUT = 30.0
+STALL = 60.0
 
 
-@pytest.mark.xfail(strict=True, raises=AssertionError, reason=_NO_DEADLINE)
+async def _answered_with_its_own_result_when_the_placement_ends(loop, trader, request, placed):
+    """``request`` was asked at 0 s, with every broker hand-off taking ``STALL``.
+
+    Nothing answers it at the direct path's deadline, nor at its caller's own
+    RPC timeout. When the hand-off returns it is answered with the placement's
+    own result - success, the order - and ``placed`` is at the broker once."""
+    action, quantity, contract = placed
+    assert DEADLINE < CALLERS_RPC_TIMEOUT < STALL
+    await asyncio.sleep(DEADLINE + 0.5)
+    assert not request.done(), (
+        f"answered {loop.time():g} s after it was asked: the direct path's {DEADLINE:g} s deadline "
+        f'is not this door\'s (the owner\'s decision 75)')
+    await asyncio.sleep(CALLERS_RPC_TIMEOUT - loop.time())
+    assert not request.done(), "answered before its caller's own 30 s RPC timeout, the placement still stalled"
+    assert trader.sent == [], 'nothing is at the broker while the hand-off has not returned'
+    result = await request
+    assert loop.time() == STALL, f'answered at {loop.time():g} s; the placement ended at {STALL:g} s'
+    assert result.is_success(), result.error
+    assert not result.error, f'a placement that succeeded was answered with: {result.error}'
+    # The approve path answers with the list of the trades it placed, `protect` with the one trade.
+    trades = result.obj if isinstance(result.obj, list) else [result.obj]
+    assert [(trade.order.action, float(trade.order.totalQuantity), trade.contract.conId) for trade in trades] == [
+        (action, float(quantity), contract.conId)], 'the reply is the placement\'s own: the one order it placed'
+    assert trades[0] is trader.placed[-1], 'the order in the reply is the order at the broker'
+    await placements_over()
+    assert trader.sent == [(action, float(quantity), contract.conId, STALL)], 'the order, at the broker once'
+
+
 @pytest.mark.parametrize('contract, action, quantity', [
     pytest.param(LONG, 'SELL', 100, id='close the long'),
     pytest.param(SHORT, 'BUY', 40, id='cover the short'),
 ])
-def test_an_exit_on_the_approve_path_stalled_at_the_broker_is_answered_within_the_deadline(
+def test_an_exit_on_the_approve_path_stalled_at_the_broker_is_answered_with_its_own_result_when_the_placement_ends(
         contract, action, quantity):
     async def main(loop):
         trader = book_trader(BOOK)
         try:
-            _broker_takes(trader, 60.0)
-            result = await named('close', TraderServiceApi(trader).place_expressive_order(
+            _broker_takes(trader, STALL)
+            request = named('close', TraderServiceApi(trader).place_expressive_order(
                 contract, action, quantity, {'order_type': 'MARKET'}))
-            _answered_as_the_deadline_promises(result, loop.time())
+            await _answered_with_its_own_result_when_the_placement_ends(
+                loop, trader, request, (action, quantity, contract))
         finally:
             close_trader(trader)
 
     run_on_virtual_clock(main)
 
 
-@pytest.mark.xfail(strict=True, raises=AssertionError, reason=_NO_DEADLINE)
-def test_a_protective_stop_stalled_at_the_broker_is_answered_within_the_deadline():
+def test_a_protective_stop_stalled_at_the_broker_is_answered_with_its_own_result_when_the_placement_ends():
     async def main(loop):
         trader = book_trader(BOOK)
         try:
-            _broker_takes(trader, 60.0)
-            result = await named('protect', TraderServiceApi(trader).place_standalone_order(
+            _broker_takes(trader, STALL)
+            request = named('protect', TraderServiceApi(trader).place_standalone_order(
                 LONG, 'SELL', 100, 'STP', aux_price=8.0))
-            _answered_as_the_deadline_promises(result, loop.time())
+            await _answered_with_its_own_result_when_the_placement_ends(
+                loop, trader, request, ('SELL', 100, LONG))
+            stop = trader.placed[-1].order
+            assert (stop.orderType, float(stop.auxPrice)) == ('STP', 8.0)
         finally:
             close_trader(trader)
 
