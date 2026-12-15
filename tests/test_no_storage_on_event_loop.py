@@ -98,7 +98,6 @@ BOOK = {LONG: 100, SHORT: -40, UNHELD: 0}
 
 # <the storage method that opens the transaction> < <the component that calls it>
 ORDER_HISTORY = 'EventStore.query_since < RiskGate'             # the order rate, and the day's turnover
-PROPOSAL_STORE = 'ProposalStore.__init__ < TraderServiceApi'    # built per request, before the order is classified
 
 
 def _trader(tmp_path):
@@ -219,8 +218,10 @@ ON_THE_LOOP = {
     _through_zero_direct: set(),                            # the opening half is gated
     _through_zero_approve_path: set(),
     _open_under_a_turnover_cap: set(),
-    _exit_with_a_proposal_id: {PROPOSAL_STORE},
-    _open_with_a_proposal_id: {PROPOSAL_STORE},
+    # (Shrunk by owner decision 16a, fix unit D44: the proposal store is built in a worker thread,
+    # like the read of the row.)
+    _exit_with_a_proposal_id: set(),
+    _open_with_a_proposal_id: set(),
     _reconcile: {
         'ProposalStore.__init__ < Trader',
         'ProposalStore.query < Trader',
@@ -286,10 +287,11 @@ async def test_with_nobody_else_holding_the_file_nothing_sleeps_on_the_event_loo
 
 @pytest.mark.xfail(strict=True, raises=AssertionError, reason=(
     'BUG-68, what owner decision 16a did not include: blocking DuckDB reads that are still made on '
-    'trader_service\'s event loop - the ProposalStore constructor (trader_service_api.py:535), '
+    'trader_service\'s event loop - '
     'reconcile\'s reads (trading_runtime.py:4945-4971) and get_universes (trader_service_api.py:86-88). '
     'The risk gate\'s order-rate and turnover history, which were the reads inside the account order '
-    'lock, left the loop with D43 (the opening operations are no longer in this list)'))
+    'lock, left the loop with D43 (the opening operations are no longer in this list), and the '
+    'ProposalStore constructor of the approve handler with D44'))
 @pytest.mark.asyncio
 @pytest.mark.parametrize('operation', _BLOCKING_TODAY)
 async def test_no_storage_call_runs_on_the_event_loop_at_all(tmp_path, monkeypatch, operation):

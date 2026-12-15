@@ -15,8 +15,11 @@ What is true today and must stay true (plain tests): an unreadable, missing,
 unapproved or mismatched proposal never REFUSES an exit, and never authorises
 an open; an order through zero sends its reduction and not its opening half;
 with the setting off the store is not touched; with nobody holding the file
-nothing sleeps on the loop. What fails today (strict xfail, BUG-93): the exit
-reaches the broker without waiting for the store.
+nothing sleeps on the loop. Since 2026-12-15 (fix unit D44, the first half of
+BUG-93) the store is BUILT in a worker thread, like the read of the row, so the
+event loop no longer stands still for it - a strict xfail until then. What
+still fails (strict xfail, the other half of BUG-93): the exit reaches the
+broker without waiting for the store.
 """
 import asyncio
 
@@ -276,9 +279,11 @@ async def test_with_nobody_holding_the_file_nothing_sleeps_on_the_event_loop_whi
 # --------------------------------------------------------------------------- BUG-93
 
 _BUG_93 = ('BUG-93: with require_proposal_approval on, a pure exit waits for the proposal store - the '
-           'ProposalStore constructor on the event loop and the read in a worker thread both come before '
-           'the order is classified (trader_service_api.py:527-587). Measured: constructor 0.4 s + read '
-           '0.8 s -> the exit at the broker after 1.25 s, an event-loop gap of 0.45 s')
+           'store is opened and the row read (in a worker thread since D44) before the order is '
+           'classified. Measured: 0.4 s to open the store + 0.8 s to read the row -> the exit at the '
+           'broker after 1.2 s. decision needed: C15 of the stage D plan (owner decisions 16a / 16b) - '
+           'reading the proposal only for an opening remainder is built and held back, because it '
+           'changes the durable intent fingerprint of a close whose proposal does not authorise')
 
 
 @pytest.mark.xfail(strict=True, raises=AssertionError, reason=_BUG_93)
@@ -300,7 +305,6 @@ def test_a_pure_exit_reaches_the_broker_without_waiting_for_the_proposal_store(
     run_on_virtual_clock(main)
 
 
-@pytest.mark.xfail(strict=True, raises=AssertionError, reason=_BUG_93)
 @pytest.mark.parametrize('contract, action, quantity', EXITS)
 def test_an_exit_does_not_stall_the_event_loop_on_the_proposal_store(
         tmp_path, monkeypatch, contract, action, quantity):

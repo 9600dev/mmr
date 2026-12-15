@@ -825,7 +825,14 @@ class TraderServiceApi(RPCHandler):
                 try:
                     from trader.data.proposal_store import ProposalStore
                     from trader.trading import proposal_authorization as authorization
-                    store = ProposalStore(self.trader.duckdb_path)
+                    # The store is BUILT in a worker thread, like the read
+                    # that follows. Its constructor is a DDL transaction on
+                    # the shared DuckDB file: made on this event loop, it
+                    # stood still - and with it every fill, every RPC and
+                    # every other order - for as long as another process
+                    # held the file (BUG-93; owner decision 16a of
+                    # 2026-12-13).
+                    store = await asyncio.to_thread(lambda: ProposalStore(self.trader.duckdb_path))
                     proposal = await asyncio.to_thread(store.get, proposal_id)
                     # The decision itself is pure and lives in
                     # trader.trading.proposal_authorization: where the request
