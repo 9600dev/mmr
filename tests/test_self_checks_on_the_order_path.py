@@ -120,8 +120,20 @@ SELF_CHECKS = {
     # exits_exceeding_position: integration, batch 12 (D47, decision 20). Report only - asked
     # by the pulse and by reconcile (Trader._exits_over_position, which never raises), by no
     # placement.
+    # restorable_quantity: integration, batch 21 (D36; owner decision 4, BUG-05, BUG-30). The size a
+    # cancelled exit is put back for: deal.safe, two preconditions (what was left of the order is a
+    # quantity above zero; its side is BUY or SELL) and five postconditions on a total function of
+    # three numbers and a string - None exactly for a position that cannot be read, never more than
+    # is held, never more than was left, something exactly when the order still reduces the
+    # position, and always what was left, the position, or nothing. ON the path of an exit's
+    # PUT-BACK and of nothing else: asked in one place,
+    # Trader._restore_displaced, once per cancelled exit, after the broker rejected the replacement
+    # those exits were cancelled for (`protect`, the operator's approve). It is asked inside that
+    # loop's own try: a contract that fails is caught there, said at ERROR ('could not restore
+    # displaced protective order N') and that ONE exit is reported as not restored - the other
+    # exits of the loop are still put back, and no new placement, close or stop meets it.
     'trader/trading/reduction_capacity.py': ('is_blocking', 'working_quantity', 'reserved_capacity',
-                                             'exits_exceeding_position'),
+                                             'exits_exceeding_position', 'restorable_quantity'),
     'trader/trading/reservation_release.py': ('operator_settlement_refusal',),
     'trader/trading/resize_plan.py': ('resize_plan',),
     # is_finite_number, first_non_finite: integration, batch 13 (C43; BUG-319, BUG-321, BUG-322). On
