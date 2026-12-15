@@ -6052,7 +6052,8 @@ sends a client no status for an order it did not place, and ib_async never retir
 first seen on 2026-12-10; D37 and D37b (on the tag, not deployed on that stack) are its repair on the order path. The
 view cleared when the MMR container was restarted at 18:02:53. That restart rewrote the mode line of
 `~/.config/mmr/trader.yaml`, which is why every process of the suite run in progress at that moment (batch 16) ended
-with the configuration guard's report although no test had failed.
+with the configuration guard's report: no test of a unit failed, and the two tests that assert the guard is quiet
+failed in that run and passed alone.
 
 ### Still owed
 
