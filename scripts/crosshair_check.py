@@ -595,6 +595,16 @@ TARGETS = [
     # tests/test_open_resolved_by_the_traders_journal.py and, as properties,
     # in tests/invariants/test_submission_outcome.py).
     ("trader.trading.submission_outcome.trader_proof", 10),
+    # D24 (owner decision 2; BUG-63): whose the executor's holdings are. The
+    # verdict over the two stores' markers against the account the trader
+    # states: a mismatch exactly when something outstanding belongs to
+    # another account, never with nothing outstanding, nothing decided on
+    # an unreadable marker. Text and tuples in: capped (the whole table is
+    # written out in tests/test_executor_account_verdict.py).
+    ("trader.trading.executor_account.readable_account", 10),
+    ("trader.trading.executor_account.store_account", 10),
+    ("trader.trading.executor_account.store_verdict", 10),
+    ("trader.trading.executor_account.account_verdict", 10),
 ]
 
 
