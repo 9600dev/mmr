@@ -922,6 +922,12 @@ class Trader():
         # the order journal cannot be asked (_run_order_intent); it is never
         # cleared, and it is gone at a restart.
         self._intents_with_reserved_orders: dict[str, set[int]] = {}
+        # intent id -> the checksum of the request, for a refusal that
+        # reserved no broker order and was made while a connection's setup
+        # was owed (_setup_refusal_is_not_final). It lets the same request be
+        # claimed again under its id when it is an exit (_run_order_intent);
+        # an entry ends with that claim, and all of them at a restart.
+        self._setup_owed_refusals: dict[str, str] = {}
         # Operator settlements taken while the order journal could not record
         # them, by physical key: what the journal will be told (``record``),
         # the claim as it was read (``row``) and whether a write of it is in
@@ -1388,13 +1394,35 @@ class Trader():
         complete = getattr(self, '_setup_complete_ib', None)
         return complete is None or complete is not self.client.ib
 
-    def _setup_refusal_is_not_final(self, contract: Any, action: Any, quantity: Any) -> bool:
-        """Is a refusal made NOW, with no broker order reserved, one that the
-        order journal must not keep for good - because a connection's setup is
+    def _request_is_an_exit_by_direction(self, arguments: Any) -> bool:
+        """Does the request - the bound arguments of an order entry point -
+        ask for an order the server classifies as an exit, judged by its
+        DIRECTION against the position held now? ``order_reduces_exposure``
+        is asked, the classifier itself. A request sized by an amount states
+        no quantity (``mmr sell X --amount N``); the classifier is
+        direction-aware and not size-clamped, and answers False for a
+        quantity that is not positive, so such a request is asked with a
+        nominal one. Local reads only; never raises."""
+        try:
+            contract, quantity = arguments.get('contract'), arguments.get('quantity', 0)
+            if not quantity and arguments.get('equity_amount'):
+                quantity = 1.0
+            return contract is not None and self.order_reduces_exposure(
+                contract, str(arguments.get('action', '')), quantity) is True
+        except Exception as ex:
+            logging.warning('whether a request refused while a connection setup is owed is an exit could not '
+                            'be read (%s); it is treated as an opening', _named(ex))
+            return False
+
+    def _setup_refusal_is_not_final(self, arguments: Any) -> bool:
+        """Is a refusal made NOW, with no broker order reserved, one that must
+        not stand for good under its intent - because a connection's setup is
         owed (owner decision 17a: "opens refused, exits served until setup
-        completes")? ``_run_order_intent`` asks, for a refusal it would file
-        REJECTED; True files it RETRYABLE, so the same intent id asked again
-        is claimed again and judged afresh. The reply is not touched.
+        completes")? ``_run_order_intent`` asks, for a refusal it has filed
+        REJECTED; True makes this process REMEMBER the intent. The row's
+        status, and so everything a caller is told about the intent, is not
+        touched: the memory only lets the same intent id be claimed again
+        when the request is an exit at the time it is repeated.
 
         Two states, and no other:
 
@@ -1402,20 +1430,19 @@ class Trader():
           account's positions have not been read. The process cannot tell an
           exit from an opening there: it takes the account for flat, a close
           for an opening, and the shared opening policy refuses it
-          (margin_checks). Kept REJECTED, that refusal was replayed under the
-          intent after the setup had read the positions - a close refused for
-          good as an opening, which the tree before the setup was retried had
-          placed.
+          (margin_checks). That refusal was replayed under the intent after
+          the setup had read the positions - a close refused for good as an
+          opening, which the tree before the setup was retried had placed.
         * the link is DOWN because this service closed it to run a failed
-          setup again (connected_event), and the order is one the server
-          classifies as an exit - by ``order_reduces_exposure``, the
-          classifier itself - or no positions were read on the IB object in
-          force (the first state, with the link down). Before the retry
-          existed the socket stayed up there and the exit was placed.
+          setup again (connected_event), and the request is an exit by its
+          direction (``_request_is_an_exit_by_direction``) - or no positions
+          were read on the IB object in force (the first state, with the link
+          down). Before the retry existed the socket stayed up there and the
+          exit was placed.
 
         A link that is down for any other reason, a connection whose setup
-        has completed, and an opening refused with the positions read keep
-        their REJECTED row. Local reads only; never raises."""
+        has completed, and an opening refused with the positions read are not
+        remembered. Local reads only; never raises."""
         try:
             if not self._ib_setup_pending():
                 return False
@@ -1425,8 +1452,7 @@ class Trader():
                 return False
             if getattr(self, '_positions_synced_ib', None) is not ib:
                 return True
-            return (not connected and contract is not None
-                    and self.order_reduces_exposure(contract, str(action), quantity) is True)
+            return not connected and self._request_is_an_exit_by_direction(arguments)
         except Exception as ex:
             logging.warning('whether a refusal made while a connection setup is owed may be asked again could '
                             'not be read (%s); it is filed as it was', _named(ex))
@@ -4870,38 +4896,80 @@ class Trader():
                 reply.journal_status = filed
                 return reply
 
-            def refusal_kept_as(status: str, same_journal: bool) -> str:
-                # The status the journal KEEPS for this attempt. It is the one
-                # computed, with one exception: a refusal that reserved no
-                # broker order (REJECTED is computed only then) and was made
-                # while a connection's setup is owed, in one of the two states
-                # of _setup_refusal_is_not_final, is kept RETRYABLE. A
-                # REJECTED row replays its stored refusal on every repeat of
-                # the intent id: a close asked before this connection had
-                # read the positions (taken for an opening, refused by the
-                # opening policy), or while this service had the link down to
-                # run a failed setup again, stayed refused under its intent
-                # after the setup had completed (owner decision 17a: "opens
-                # refused, exits served until setup completes"). Only what is
-                # KEPT differs: the reply - its words, its `not_submitted` -
-                # is built from the computed status, as before.
+            def remember_a_refusal_made_while_a_setup_is_owed(status: str) -> None:
+                # Called where an attempt has been filed. Nothing is written
+                # differently: the status, the reply and everything a caller
+                # reads about the intent (execution_snapshot's claim,
+                # `retry_safe`, `never_sent`) are what they were. With one
+                # exception, the attempt is only REMEMBERED, in this process:
+                # a refusal that reserved no broker order (REJECTED is
+                # computed only then) and was made while a connection's setup
+                # is owed, in one of the two states of
+                # _setup_refusal_is_not_final. A REJECTED row replays its
+                # stored refusal on every repeat of the intent id: a close
+                # asked before this connection had read the positions (taken
+                # for an opening, refused by the opening policy), or while
+                # this service had the link down to run a failed setup again,
+                # stayed refused under its intent after the setup had
+                # completed (owner decision 17a: "opens refused, exits served
+                # until setup completes"). The memory is what lets that id be
+                # claimed again - for an exit, see reopened_for_an_exit.
                 #
-                # Never for a status that is not REJECTED (an order reserved,
-                # an outcome that is not known, a submission), and only when
-                # the journal that was read is the one the intent started
-                # with: after a fallback to the in-memory journal "no order
-                # here" is not "nothing was sent" (see the exception arm), and
-                # a row that can be claimed again is a second send.
-                if status != 'REJECTED' or not same_journal:
-                    return status
-                # (Asked through getattr: fixtures run this wrapper on objects
+                # The row is NOT kept RETRYABLE: an opening's RETRYABLE claim
+                # reads "unproven" to the AutoExecutor where REJECTED reads
+                # "never sent", and a holding's exits then waited behind an
+                # add that had been refused. And it is not a mark in the
+                # journal: every write of that store is part of the
+                # two-connections specification (tests/invariants/
+                # test_sidecar_two_connections.py), which is the owner's. So
+                # the memory ends with this process: after a restart of
+                # trader_service the row replays, as it always did.
+                #
+                # (Read through getattr: fixtures run this wrapper on objects
                 # that are not a whole Trader, and they owe no setup.)
                 not_final = getattr(self, '_setup_refusal_is_not_final', None)
-                arguments = bound.arguments
-                if callable(not_final) and not_final(
-                        arguments.get('contract'), arguments.get('action', ''), arguments.get('quantity', 0)) is True:
-                    return 'RETRYABLE'
-                return status
+                if status != 'REJECTED' or not callable(not_final) or not_final(bound.arguments) is not True:
+                    return
+                remembered = getattr(self, '_setup_owed_refusals', None)
+                if remembered is None:
+                    remembered = self._setup_owed_refusals = {}
+                remembered[intent_id] = fingerprint
+
+            async def reopened_for_an_exit(journal: Any, prior: dict) -> bool:
+                # The repeat of an intent whose row is REJECTED. True when the
+                # row was claimed again, and the request then goes on to be
+                # judged afresh like a first one. All of:
+                #  * this process remembers the refusal as made while a
+                #    connection's setup was owed, for this same request;
+                #  * the row is the durable journal's and lists no order (the
+                #    in-memory journal is in force for an id it holds: a claim
+                #    or a reservation that could not be written durably, where
+                #    "no order here" is not "nothing was sent");
+                #  * the request is an exit by its direction NOW - the
+                #    positions have been read by a setup, or were held all
+                #    along.
+                # Everything else - an opening, a request that still cannot
+                # be told from one, a refusal made in any other state - is
+                # the stored refusal, as before. The row is claimed again
+                # with the journal's own two writes for a refusal that may be
+                # asked again (RETRYABLE, then the claim), under the order
+                # lock this wrapper holds; a journal that cannot be written
+                # leaves the stored refusal standing.
+                remembered = getattr(self, '_setup_owed_refusals', None)
+                is_exit = getattr(self, '_request_is_an_exit_by_direction', None)
+                if (not remembered or remembered.get(intent_id) != fingerprint or journal is emergency
+                        or prior['orders'] or not callable(is_exit) or is_exit(bound.arguments) is not True):
+                    return False
+                try:
+                    await asyncio.to_thread(journal.finish, intent_id, 'RETRYABLE', prior['error'], prior['outcome'])
+                    again = await asyncio.to_thread(journal.claim, intent_id, fingerprint, self.ib_account) is True
+                except Exception as ex:
+                    logging.warning('intent %s was refused while a connection setup was owed and could not be '
+                                    'claimed again (%s); the stored refusal stands', intent_id, _named(ex))
+                    return False
+                if again:
+                    remembered.pop(intent_id, None)
+                return again
 
             try:
                 emergency = getattr(self, '_emergency_order_journal', None)
@@ -4959,7 +5027,11 @@ class Trader():
                                 f"orders {[leg.get('orderId') for leg in prior['orders']]} ({taken})",
                                 filed='UNKNOWN')
                         return answered_before_any_placement(str(taken))
-                    if prior and prior['status'] == 'REJECTED':
+                    if prior and prior['status'] == 'REJECTED' and await reopened_for_an_exit(journal, prior):
+                        # Claimed again (the journal has the row CLAIMED): the
+                        # request goes on below as a first one does.
+                        pass
+                    elif prior and prior['status'] == 'REJECTED':
                         # The stored refusal, replayed. It repeats "nothing was
                         # sent" - which the first answer carried - when the
                         # record holds no reserved order and the in-memory
@@ -4973,9 +5045,10 @@ class Trader():
                         # to send again.
                         return answered_before_any_placement(
                             prior['error'], not prior['orders'] and journal is not emergency, filed='REJECTED')
-                    return answered_before_any_placement(
-                        f'UNKNOWN: intent {intent_id} already claimed; reconcile reserved broker orders {prior}',
-                        filed='UNKNOWN')
+                    else:
+                        return answered_before_any_placement(
+                            f'UNKNOWN: intent {intent_id} already claimed; reconcile reserved broker orders {prior}',
+                            filed='UNKNOWN')
             except ValueError as ex:
                 return answered_before_any_placement(str(ex))
             except Exception as ex:
@@ -5055,8 +5128,8 @@ class Trader():
                           'UNKNOWN' if reserved and reserved['orders'] else
                           'RETRYABLE' if _is_transient_refusal(
                               result.error, getattr(result, 'refusal_class', None)) else 'REJECTED')
-                await asyncio.to_thread(journal.finish, intent_id, refusal_kept_as(status, journal is started),
-                                        str(result.error or ''), outcome)
+                await asyncio.to_thread(journal.finish, intent_id, status, str(result.error or ''), outcome)
+                remember_a_refusal_made_while_a_setup_is_owed(status)
                 result.client_intent_id = intent_id
                 # The status just written, on the reply: its readers take the
                 # outcome from here and not from a word of the text (BUG-180).
@@ -5094,8 +5167,8 @@ class Trader():
                     reserved = await asyncio.to_thread(journal.get, intent_id)
                     status = ('UNKNOWN' if reserved and reserved['orders'] else
                               'RETRYABLE' if _is_transient_refusal(ex) else 'REJECTED')
-                    await asyncio.to_thread(journal.finish, intent_id,
-                                            refusal_kept_as(status, journal is started), str(ex))
+                    await asyncio.to_thread(journal.finish, intent_id, status, str(ex))
+                    remember_a_refusal_made_while_a_setup_is_owed(status)
                 except Exception as storage_error:
                     self._journal_degraded = str(storage_error)
                     status = 'UNKNOWN'
