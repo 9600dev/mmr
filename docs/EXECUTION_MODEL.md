@@ -554,8 +554,12 @@ says so before it uses them), and `check`, asked with the same directory, used t
 "tier 2 of the exploration is its ledger, and each of the ledger's 54 probes takes its
 branch", 583 of 1,104, to the digest. Tier 2 was not measured a second time for it. (The
 ledger has 55 probes since: a line that rested on reading alone was given the sequence
-that takes its branch, the same day, and `probes` plays it. `check` was not asked again
-for it: the branch was on record as not reached, and is.)
+that takes its branch, the same day, and `probes` plays it. For it `check` was asked
+again on the in-memory event table only (`--events memory`, the quick look: a whole
+measurement of tier 2 on that table, which comes to the ledger branch for branch and
+count for count, to the same digest, and plays the 55). The DuckDB measurement was not
+taken again: the kept one is of another tree, and the branch was on record as not
+reached, and is.)
 
 ---
 
@@ -1882,7 +1886,8 @@ again.
 twelve pins as the ledger was taken, and 273 passed with 21 strict pins once the pins of
 the two reviews are beside it (six more against D41, two for FN-E's two doors, one for the
 direct door); 274 with the eleventh probe judged, under which `static` and `probes` hold
-(55 of 55) and `check` has not been asked again.
+(55 of 55) and `check` holds on the in-memory event table (the DuckDB measurement was not
+taken again).
 
 **What the model cannot say of these units.** A green model on this trunk says nothing of
 the states most of them act in. Everything the strategy executor does is outside the loop:
