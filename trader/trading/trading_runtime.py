@@ -1281,9 +1281,29 @@ class Trader():
         # Through the Trader's one all-clients read, so that what this answer
         # lists is what "an order another client placed is still working"
         # means on this connection (owner decision 12; ended_elsewhere).
+        ib = self.client.ib
         orders = await self.reread_all_open_orders(30.0)
-        for o in orders:
-            self.book.on_next(o)
+        # The book takes the answer in. When the answer is a COMPLETE read of
+        # this connection, an order the previous session left `Disconnected`
+        # that it does not list stops counting as open (owner decision 11:
+        # "old-session Disconnected orders stop counting once the new
+        # session's read completes"). Complete is what it is for the
+        # all-clients view (_record_all_clients_answer): the socket the answer
+        # arrived on is still this connection's and connected, and the answer
+        # is certainly this request's. Anything else releases nothing - the
+        # orders are fed as they always were (a read that raised never gets
+        # here).
+        if ib is self.client.ib and ib.isConnected() is True and self._no_request_given_up(ib):
+            released = self.book.resync(orders)
+            if released:
+                logging.info(
+                    '%d order(s) the previous session left Disconnected are not among the broker\'s open '
+                    'orders and are no longer counted as open: %s', len(released),
+                    ', '.join(f'permId {key[1]}' if key[0] == 'permId' else f'{key[1]} (client {key[0]})'
+                              for key in released))
+        else:
+            for o in orders:
+                self.book.on_next(o)
 
         # ensure that pnl is getting pumped out of zmq
         if self.scheduler is None:

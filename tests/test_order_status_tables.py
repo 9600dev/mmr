@@ -78,9 +78,6 @@ WORKING_TODAY = frozenset({'PendingSubmit', 'ApiPending', 'PreSubmitted', 'Submi
 
 BUG_46_MARKER = ('BUG-46: ValidationError and ApiUpdate - a live order carrying a warning, such as the 2109 '
                  'every MKT / STP order draws - are not in this list of working statuses')
-BUG_46_OUTAGE = ('BUG-46: an order that ended while the socket was down stays Disconnected in the book '
-                 'and is counted open until restart (the test replays the resync of Trader.setup_subscriptions '
-                 'by hand: a fix made there has to be made in the replay too before this marker can expire)')
 BUG_46_KEY = 'BUG-46: the book keys orders by order id alone, so orders of different clients collapse into one'
 
 # Source-text tests are meaningless on mutmut's generated trampolines.
@@ -411,7 +408,6 @@ class TestTheOpenOrderCount:
         assert stop.isActive()
         assert book.get_open_order_count() == 1
 
-    @pytest.mark.xfail(strict=True, raises=AssertionError, reason=BUG_46_OUTAGE)
     def test_an_order_that_ended_while_the_socket_was_down_is_not_counted_after_the_resync(self):
         events = lambda ib: [ib.orderStatusEvent, ib.orderModifyEvent, ib.newOrderEvent, ib.cancelOrderEvent, ib.openOrderEvent]
         book = BookSubject()
@@ -429,17 +425,16 @@ class TestTheOpenOrderCount:
         # `ended` fills during the outage. The reconnect builds a fresh IB,
         # the same book subscribes to it, and the open-orders sync lists the
         # one order the broker still has. This is Trader.setup_subscriptions
-        # written out by hand (the book's five events, then book.on_next for
-        # every order of reqAllOpenOrdersAsync): no test drives that method
-        # yet, so a fix placed THERE - rather than in the book - will not turn
-        # this test green until the replay below is replaced by the real call.
+        # written out by hand (the book's five events, then book.resync with
+        # the orders of reqAllOpenOrdersAsync - BUG-46's outage half, owner
+        # decision 11; tests/test_disconnected_orders_resync.py drives the
+        # method itself).
         new, new_gateway = real_ib()
         asyncio.run(book.subscribe_to_eventkit_event(events(new)))
         new_gateway.open_order_rows.append((survivor_request, 'PreSubmitted', survivor.orderStatus.permId, 7))
 
         async def sync():
-            for trade in await new.reqAllOpenOrdersAsync():
-                book.on_next(trade)
+            book.resync(await new.reqAllOpenOrdersAsync())
         asyncio.run(sync())
 
         assert [t.order.orderId for t in new.openTrades()] == [survivor.order.orderId]

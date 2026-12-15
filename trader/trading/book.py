@@ -11,7 +11,7 @@ from trader.trading.order_identity import order_identity
 
 logging = setup_logging(module_name='book')
 
-from typing import Callable, Dict, List, Optional, Tuple, Union
+from typing import Callable, Dict, Iterable, List, Optional, Set, Tuple, Union
 
 
 class BookSubject(EventSubject[Union[Trade, Order]]):
@@ -29,6 +29,12 @@ class BookSubject(EventSubject[Union[Trade, Order]]):
         # nothing here crosses the wire.
         self._order_by_identity: Dict[tuple, Order] = {}
         self._trade_by_identity: Dict[tuple, Trade] = {}
+        # The orders a dropped socket left `Disconnected` that a completed
+        # open-order read of a later connection did not list (``resync``;
+        # owner decision 11 of 2026-12-13). They no longer count as open, and
+        # that is ALL this set means: the orders stay in the book with their
+        # `Disconnected` record, and nothing else reads it.
+        self._released: Set[tuple] = set()
         super().__init__()
 
     @staticmethod
@@ -54,11 +60,65 @@ class BookSubject(EventSubject[Union[Trade, Order]]):
             key = self._identity_key(order.order)
             self._order_by_identity[key] = order.order
             self._trade_by_identity[key] = order
+            # Observed again with any status but the one a dropped socket
+            # writes: the order counts by its status from here (``resync``).
+            if getattr(getattr(order, 'orderStatus', None), 'status', None) != 'Disconnected':
+                self._released.discard(key)
 
         if type(order) is Order:
             if order.orderId not in self.orders: self.orders[order.orderId] = []
             self.orders[order.orderId] = [order] + self.orders[order.orderId]
-            self._order_by_identity[self._identity_key(order)] = order
+            key = self._identity_key(order)
+            self._order_by_identity[key] = order
+            self._released.discard(key)
+
+    def resync(self, listed: Iterable[Union[Trade, Order]]) -> list:
+        """Take in a COMPLETED open-order read of the current connection.
+
+        Every listed order is fed through ``on_next`` (what the connect-time
+        read always did). Then every order whose latest Trade says
+        `Disconnected` - the status ib_async 3 writes on each live order when
+        the socket drops - and which the read does not list stops counting
+        toward ``get_open_order_count``: the broker has just said which
+        orders are open, and that one is not among them (it filled or was
+        cancelled during the outage). Until 2026-12 it was counted open until
+        the service restarted, and ``max_open_orders`` filled with orders that
+        no longer existed (BUG-46; owner decision 11: "old-session
+        Disconnected orders stop counting once the new session's read
+        completes").
+
+        Returns the identities released by THIS call.
+
+        It changes the count and nothing else. A released order stays in the
+        book and in ``get_orders`` / ``get_trades`` with its `Disconnected`
+        record, ``latest_by_identity`` still returns it (``cancel-all`` reads
+        that, and still sends its cancel), and it counts again the moment the
+        book sees it with any other status (``add_update_trade``).
+
+        "Lists" is by identity (``order_identity``): a listed order of
+        another client that shares a number with ours neither keeps ours
+        counted nor is taken for it. An order nothing names (no identity) is
+        never released: without a name, "not in the list" cannot be said.
+
+        The CALLER answers for the read being complete and being this
+        connection's: a read that failed, timed out or may be another
+        request's answer must not be passed here.
+        """
+        named = set()
+        for item in listed:
+            order = item.order if isinstance(item, Trade) else item if isinstance(item, Order) else None
+            if order is not None:
+                named.add(self._identity_key(order))
+            self.on_next(item)
+        released = []
+        for key, trade in self._trade_by_identity.items():
+            if key in named or key in self._released or key[0] == 'orderId':
+                continue
+            if getattr(getattr(trade, 'orderStatus', None), 'status', None) != 'Disconnected':
+                continue
+            self._released.add(key)
+            released.append(key)
+        return released
 
     # IB order statuses that mean the order is still working (can still fill).
     # Everything else — Filled, Cancelled, ApiCancelled, Inactive — is terminal
@@ -79,7 +139,9 @@ class BookSubject(EventSubject[Union[Trade, Order]]):
     #
     # `Disconnected` is ib_async 3's status for an order that was live when
     # the socket dropped: it may still be working at the broker, so it counts
-    # as open (ib_async 2.1 left such an order `Submitted`, which counted).
+    # as open (ib_async 2.1 left such an order `Submitted`, which counted) -
+    # until a completed open-order read of the next connection does not list
+    # it (`resync`).
     _ACTIVE_STATUSES = frozenset({
         'PendingSubmit', 'ApiPending', 'PreSubmitted', 'Submitted', 'PendingCancel',
         'ValidationError', 'ApiUpdate',
@@ -108,6 +170,10 @@ class BookSubject(EventSubject[Union[Trade, Order]]):
         login manages); an order that states no account still counts. None or
         '' counts every account, as before.
 
+        An order ``resync`` released - left `Disconnected` by a dropped socket
+        and not listed by the next connection's completed open-order read -
+        is not counted while `Disconnected` is still its latest status.
+
         ``ended_elsewhere``: asked of an order's latest Trade when it would
         count; True means it has ended at the broker although its status here
         never moved (``Trader.ended_elsewhere``: an order this client did not
@@ -127,6 +193,10 @@ class BookSubject(EventSubject[Union[Trade, Order]]):
                 continue
             status = getattr(getattr(trade, 'orderStatus', None), 'status', None)
             if status is not None and status not in self._ACTIVE_STATUSES:
+                continue
+            if status == 'Disconnected' and key in self._released:
+                # Left `Disconnected` by a dropped socket and not among the
+                # open orders the broker listed afterwards (``resync``).
                 continue
             if ended_elsewhere is not None and ended_elsewhere(trade) is True:
                 continue
