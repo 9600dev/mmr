@@ -336,6 +336,7 @@ doing:
 | the second review's, through pre-commit as the table above gives the command | 60 to 100 | 73 to 75 minutes | 116 minutes |
 | the sixth, on the commit that answers that review (the load is the one-minute average, read every minute) | 34 to 164 | 72 to 74 minutes | 119 minutes |
 | the seventh, on the trunk with the fix units merged (669 tests; the load read every minute) | 17 to 59 | 30 to 34 minutes | 107 minutes |
+| the eighth, the same tree three commits on (the seeds of the kill matrix and this manual: nothing a tier runs) | 24 to 61 | 37 to 40 minutes | 112 minutes |
 
 **Plan for an hour, and for an hour and a quarter on a busy machine; not for half an
 hour.** A run is 669 tests (the same five files are 511 tests in tier 1, as the default
@@ -347,8 +348,10 @@ handful between runs of one tree and by nothing else.) Every one of those six ru
 tally was kept (all but the second) has the same digest, from the first to the last, under
 other hash seeds and another HOME; and what was *said* (the counts under `answered`,
 `over` and `stood`, and so the second digest: section 5) was the same in every one of
-them. The run on the trunk is one run of another tree: its digest is another, as it has to
-be, and no second run of it has been compared with it. Of the tests' own elapsed time,
+them. The runs on the trunk are of another tree: their digest is another, as it has to
+be. There are two of them (the seventh and the eighth of the table), and both digests are
+the same in both; the second judged 221,160 steps in 20,410 worlds with 55,194 frames. Of
+the tests' own elapsed time,
 added up over the four processes, the exploration is 96 to 231 minutes (81 on the trunk),
 the single-step product 27 to 61 (41), the chokepoint table 8 to 15 (5), and the pinned
 sequences and the SDK bridge under a minute each.
@@ -358,7 +361,10 @@ shards. It is sixteen thousand sequences and ten to fifteen times that, for reas
 measured them give (`tests/test_execution_model.py`, "COST"; `tests/test_execution_model_table.py`).
 That is why it is no gate of a commit. Tier 3 adds about 45 minutes of CPU of exploration
 and the soak's walks (two to five minutes); the kill matrix is 81 rows (71 kills, 6
-declared gaps and 4 controls) and 91 runs.
+declared gaps and 4 controls) and 91 runs. On the trunk the whole matrix took 163 minutes
+with four runs at a time, at a load of 30 to 100 (2026-12-15): every row was what it is
+declared to be but one, S11, whose seed had been re-anchored in a function the risk gate
+reads as well; made at the chokepoint's own rule, it is killed.
 
 ---
 
