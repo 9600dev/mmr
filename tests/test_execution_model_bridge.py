@@ -2425,9 +2425,12 @@ def test_what_a_bridge_reaches_of_the_sdk_is_reviewed_and_so_is_every_clock_it_r
     assert reached == (
         'MMR.to_market', 'MMR.approve', 'MMR.cancel', 'MMR._entry_reduces_position', 'MMR._approval_required',
         'MMR._rpc', 'MMR._another_clients_order', 'MMR._proposal_store', 'MMR._proposal_ttl',
-        'MMR._recorded_request', 'MMR._resolve_contract', 'MMR._to_base', 'MMR._record_request', 'MMR._fx_rates',
-        'MMR._lost_final_transition', 'MMR.execution_snapshot', 'MMR.resolve', 'MMR._dedupe_venue_duplicates',
-        'MMR._refuse_numeric_symbol_that_is_a_conid')
+        'MMR._recorded_request', 'MMR._resolve_contract', 'MMR._cut_of', 'MMR._to_base', 'MMR._record_request',
+        'MMR._fx_rates', 'MMR._lost_final_transition', 'MMR.execution_snapshot', 'MMR.resolve',
+        'MMR._dedupe_venue_duplicates', 'MMR._listing_text', '_cut_of', 'MMR._refuse_numeric_symbol_that_is_a_conid')
+    # (Three joined on the trunk of fast-batch-17, and none reads a clock: what an approval says of an exit that
+    # was cut down around other working orders, BUG-206, a method and the module's function; and how a listing is
+    # named where a ticker has several, D100b.)
     source = Path(bridging.sdk_module.__file__).read_text()
     reads, _names, _bare = fakes.clock_reads(source)
     found = {name: counts['time'] + counts['other'] for name, counts in reads.items() if name in reached}
@@ -2563,7 +2566,11 @@ def test_a_life_with_the_sdk_imports_nothing_of_trader_in_mid_life_and_reaches_f
 # (Taken again the same day, when its conversion came to be judged under the intent id its replacement is made
 # under: two lines of the transcript are another, the conversion's action, which states the id, and what its
 # caller was told, which now says SUBMITTED of it where it said nothing. The world's time is as it was.)
-LIFE = ('9dbab4c5d5579f170f3905c8c5d2701b143f53c966f48bd0c1072fcd6139e2dd', 61.70000000001164)
+# (Taken again on 2026-12-15 on the trunk as of fast-batch-17: the exit that rests before the conversion is
+# placed a tenth of a second earlier and under a lower number, because a reduction waits for no quote since D41,
+# BUG-66. With every instant taken out and every order number replaced by the rank of its first appearance the
+# judge's transcript is the one of the tree before, line for line; what the SDK asked and slept is what it was.)
+LIFE = ('14507f22f8376b3890a92dbc11d26974026a603ab8eff9ab18e70bc9ef871832', 61.60000000000582)
 
 
 def test_a_run_through_the_sdk_is_the_same_run_every_time():
