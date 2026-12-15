@@ -53,7 +53,9 @@ cancel (``get_opening_quote``, a read). The same lines were added to
 ``_to_market_at_89411c5``, which from that block on is no longer the text of
 89411c5. In this file the server's quote is always usable, so both functions
 make the same two extra reads and then do what they did; what the question
-changes is in tests/test_to_market_asks_before_it_cancels.py.
+changes is in tests/test_to_market_asks_before_it_cancels.py. A currency pair
+is not asked (the server does not value a pair given as a quantity on a
+quote): the two lines that say so are in the frozen copy as well.
 """
 import ast
 import collections
@@ -171,7 +173,8 @@ def _to_market_at_89411c5(self, order_id: int) -> SuccessFail:
                 f'refused. Cancel it and re-propose at market instead '
                 f'(`mmr cancel {order_id}`, then `mmr propose ... --market`).'))
         # (2026-12-15, changed on purpose with the method: see the docstring of this file.)
-        held = self._held_quantity(getattr(contract, 'conId', 0))
+        is_pair = str(getattr(contract, 'secType', '') or '').upper() == 'CASH'
+        held = None if is_pair else self._held_quantity(getattr(contract, 'conId', 0))
         if held is not None and not (held > 0 if str(action).upper() == 'SELL' else held < 0):
             try:
                 quote = self._opening_quote_for(contract)

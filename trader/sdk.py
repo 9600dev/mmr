@@ -1793,7 +1793,9 @@ class MMR:
         cancel, so it is asked first (``get_opening_quote``) and nothing is
         cancelled. Asked only when the position was read and the order does
         not reduce it; an order that reduces a position, or whose position
-        could not be read, is converted as before."""
+        could not be read, is converted as before. So is an order on a
+        currency pair: its replacement is a pair given as a quantity, which
+        the server does not value on a quote."""
         trades_raw: dict[int, list[Trade]] = self._rpc.rpc(
             return_type=dict[int, list[Trade]]
         ).get_trades()
@@ -1932,7 +1934,18 @@ class MMR:
             # side): an order whose position could not be read may be an
             # exit, and is converted as it always was - the server judges
             # what it classifies as opening.
-            held = self._held_quantity(getattr(contract, 'conId', 0))
+            #
+            # NOT asked of a currency pair. The replacement is a pair given
+            # as a QUANTITY, and that is the one opening the server does not
+            # value on a quote (`Trader._currency_pair_by_quantity_is_not_
+            # judged`: no gate values a pair, and the same order with no
+            # quote at all is placed): it would place the replacement, so
+            # "has no quote it can be valued on" would be false and a
+            # conversion that works would be withheld. With the approver
+            # tier on the server does value it; this process cannot read
+            # that setting, and that state is left exactly as it was.
+            is_pair = str(getattr(contract, 'secType', '') or '').upper() == 'CASH'
+            held = None if is_pair else self._held_quantity(getattr(contract, 'conId', 0))
             if held is not None and not (held > 0 if str(action).upper() == 'SELL' else held < 0):
                 try:
                     quote = self._opening_quote_for(contract)
