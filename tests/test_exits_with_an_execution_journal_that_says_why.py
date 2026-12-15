@@ -33,6 +33,7 @@ compared on 2026-12-15 and are identical in every record but the WORDS of the
 refused remainder (the stated change).
 """
 import asyncio
+import datetime as dt
 import json
 import os
 
@@ -135,10 +136,24 @@ def drive(tmp_path, state: str, name: str) -> dict:
         trader.order_tracker.close(timeout=1)
 
 
+# The instant tests/conftest.py judges orders at (its ORDER_INSTANT: a Tuesday,
+# 15:00 New York). conftest pins it for each test FUNCTION; ``driven`` is
+# module-scoped, so it sent its orders before that pin, on the wall clock, and
+# with the US extended session closed (20:00 to 04:00 New York) the HEALTHY
+# service refused the opening remainder of the position-crossing order for the
+# overnight rule: the two tests of that order passed by day and failed by
+# night, on the tree before batch 11 as on the tree with it (found by the
+# integration of batch 11; no assertion is changed).
+ORDER_INSTANT = dt.datetime(2026, 12, 8, 20, 0, tzinfo=dt.timezone.utc)
+
+
 @pytest.fixture(scope='module')
 def driven(tmp_path_factory):
-    records = {(state, name): drive(tmp_path_factory.mktemp('exits'), state, name)
-               for state in ENTER for name in list(EXITS) + [CROSSING]}
+    from trader.trading import trading_runtime
+    with pytest.MonkeyPatch.context() as pinned:
+        pinned.setattr(trading_runtime.Trader, '_order_instant', staticmethod(lambda: ORDER_INSTANT))
+        records = {(state, name): drive(tmp_path_factory.mktemp('exits'), state, name)
+                   for state in ENTER for name in list(EXITS) + [CROSSING]}
     out = os.environ.get('MMR_C19_EXITS_OUT')
     if out:
         with open(out, 'w') as handle:
