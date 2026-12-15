@@ -1388,6 +1388,50 @@ class Trader():
         complete = getattr(self, '_setup_complete_ib', None)
         return complete is None or complete is not self.client.ib
 
+    def _setup_refusal_is_not_final(self, contract: Any, action: Any, quantity: Any) -> bool:
+        """Is a refusal made NOW, with no broker order reserved, one that the
+        order journal must not keep for good - because a connection's setup is
+        owed (owner decision 17a: "opens refused, exits served until setup
+        completes")? ``_run_order_intent`` asks, for a refusal it would file
+        REJECTED; True files it RETRYABLE, so the same intent id asked again
+        is claimed again and judged afresh. The reply is not touched.
+
+        Two states, and no other:
+
+        * the setup is owed on a connection that is UP and on which the
+          account's positions have not been read. The process cannot tell an
+          exit from an opening there: it takes the account for flat, a close
+          for an opening, and the shared opening policy refuses it
+          (margin_checks). Kept REJECTED, that refusal was replayed under the
+          intent after the setup had read the positions - a close refused for
+          good as an opening, which the tree before the setup was retried had
+          placed.
+        * the link is DOWN because this service closed it to run a failed
+          setup again (connected_event), and the order is one the server
+          classifies as an exit - by ``order_reduces_exposure``, the
+          classifier itself - or no positions were read on the IB object in
+          force (the first state, with the link down). Before the retry
+          existed the socket stayed up there and the exit was placed.
+
+        A link that is down for any other reason, a connection whose setup
+        has completed, and an opening refused with the positions read keep
+        their REJECTED row. Local reads only; never raises."""
+        try:
+            if not self._ib_setup_pending():
+                return False
+            ib = self.client.ib
+            connected = ib.isConnected() is True
+            if not connected and getattr(self, '_setup_rerun_forced', False) is not True:
+                return False
+            if getattr(self, '_positions_synced_ib', None) is not ib:
+                return True
+            return (not connected and contract is not None
+                    and self.order_reduces_exposure(contract, str(action), quantity) is True)
+        except Exception as ex:
+            logging.warning('whether a refusal made while a connection setup is owed may be asked again could '
+                            'not be read (%s); it is filed as it was', _named(ex))
+            return False
+
     def __update_positions(self, positions: Union[List[Position], Position]):
         logging.debug('__update_positions')
         if type(positions) is Position:
@@ -1609,6 +1653,7 @@ class Trader():
         # Last, and nowhere earlier: the setup ran to its end on this IB
         # object. Until then every opening is refused (_ib_setup_pending).
         self._setup_complete_ib = self.client.ib
+        self._setup_rerun_forced = False    # a setup completed: no forced re-run is under way
 
     def _watch_ib_status(self) -> None:
         """Follow what IB says about its own connectivity: the error stream
@@ -1835,6 +1880,10 @@ class Trader():
                     'IB subscription setup did not complete on this connection (%s): reconnecting to run it '
                     'again. New exposure is refused until a setup completes; exits are still served.',
                     ('%s: %s' % (type(ex).__name__, ex)).rstrip(': '))
+                # From here until a setup completes, a link that is down is
+                # down by this service's own doing: an exit refused meanwhile
+                # is not kept refused for good (_setup_refusal_is_not_final).
+                self._setup_rerun_forced = True
                 self._schedule_reconnect()
                 return
 
@@ -4821,6 +4870,39 @@ class Trader():
                 reply.journal_status = filed
                 return reply
 
+            def refusal_kept_as(status: str, same_journal: bool) -> str:
+                # The status the journal KEEPS for this attempt. It is the one
+                # computed, with one exception: a refusal that reserved no
+                # broker order (REJECTED is computed only then) and was made
+                # while a connection's setup is owed, in one of the two states
+                # of _setup_refusal_is_not_final, is kept RETRYABLE. A
+                # REJECTED row replays its stored refusal on every repeat of
+                # the intent id: a close asked before this connection had
+                # read the positions (taken for an opening, refused by the
+                # opening policy), or while this service had the link down to
+                # run a failed setup again, stayed refused under its intent
+                # after the setup had completed (owner decision 17a: "opens
+                # refused, exits served until setup completes"). Only what is
+                # KEPT differs: the reply - its words, its `not_submitted` -
+                # is built from the computed status, as before.
+                #
+                # Never for a status that is not REJECTED (an order reserved,
+                # an outcome that is not known, a submission), and only when
+                # the journal that was read is the one the intent started
+                # with: after a fallback to the in-memory journal "no order
+                # here" is not "nothing was sent" (see the exception arm), and
+                # a row that can be claimed again is a second send.
+                if status != 'REJECTED' or not same_journal:
+                    return status
+                # (Asked through getattr: fixtures run this wrapper on objects
+                # that are not a whole Trader, and they owe no setup.)
+                not_final = getattr(self, '_setup_refusal_is_not_final', None)
+                arguments = bound.arguments
+                if callable(not_final) and not_final(
+                        arguments.get('contract'), arguments.get('action', ''), arguments.get('quantity', 0)) is True:
+                    return 'RETRYABLE'
+                return status
+
             try:
                 emergency = getattr(self, '_emergency_order_journal', None)
                 journal = (emergency if emergency is not None and emergency.get(intent_id)
@@ -4973,7 +5055,8 @@ class Trader():
                           'UNKNOWN' if reserved and reserved['orders'] else
                           'RETRYABLE' if _is_transient_refusal(
                               result.error, getattr(result, 'refusal_class', None)) else 'REJECTED')
-                await asyncio.to_thread(journal.finish, intent_id, status, str(result.error or ''), outcome)
+                await asyncio.to_thread(journal.finish, intent_id, refusal_kept_as(status, journal is started),
+                                        str(result.error or ''), outcome)
                 result.client_intent_id = intent_id
                 # The status just written, on the reply: its readers take the
                 # outcome from here and not from a word of the text (BUG-180).
@@ -5011,7 +5094,8 @@ class Trader():
                     reserved = await asyncio.to_thread(journal.get, intent_id)
                     status = ('UNKNOWN' if reserved and reserved['orders'] else
                               'RETRYABLE' if _is_transient_refusal(ex) else 'REJECTED')
-                    await asyncio.to_thread(journal.finish, intent_id, status, str(ex))
+                    await asyncio.to_thread(journal.finish, intent_id,
+                                            refusal_kept_as(status, journal is started), str(ex))
                 except Exception as storage_error:
                     self._journal_degraded = str(storage_error)
                     status = 'UNKNOWN'
