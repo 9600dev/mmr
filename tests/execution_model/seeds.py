@@ -1343,15 +1343,14 @@ SEEDS = _table(
                also=('I2/entry-fills',))),
          sources=('J5:S10',)),
     Seed('S11', 'the chokepoint accepts an opening token whose gate record holds a check that could not be read', (
+        # The CHOKEPOINT's reading of a record (`record_refusal`), and not `disqualifies`, which it calls: since
+        # BUG-407 the risk gate's own decision reads a check through `disqualifies` too, and a seed there is another
+        # defect (the gate's contracts raise on every check that could not be read, and every open is refused).
         Edit(EVIDENCE,
-             "    return str(value).split(':', 1)[0] in ('fail', 'unevaluable')\n",
-             "    return str(value).split(':', 1)[0] in ('fail',)\n"),
-        # ... and the three places in which the contracts of the rule say what disqualifies a record.
-        Edit(EVIDENCE,
-             "        str(_.value) in ('fail', 'unevaluable')\n"
-             "        or str(_.value).startswith(('fail:', 'unevaluable:'))),\n",
-             "        str(_.value) in ('fail',)\n"
-             "        or str(_.value).startswith(('fail:',))),\n"),
+             '    failed = sorted(name for name, state in recorded.items() if disqualifies(state))\n',
+             "    failed = sorted(name for name, state in recorded.items()\n"
+             "                    if str(state).split(':', 1)[0] in ('fail',))\n"),
+        # ... and the three clauses of its contract that say what a record may not hold.
         Edit(EVIDENCE,
              "str(state) in ('fail', 'unevaluable') or str(state).startswith(('fail:', 'unevaluable:'))",
              "str(state) in ('fail',) or str(state).startswith(('fail:',))", count=3)),
@@ -2065,8 +2064,9 @@ ALIASES = {
     'J4:JS9': 'the valuation is gate_valuation.opening_valuation: the same factor there, and in the clause of its '
               'contract that states the bound',
     'FS:JS9': 'as J4:JS9',
-    'J5:S11': 'the rule is gate_evidence.disqualifies: the same tuple there, and in the three places its contracts '
-              'restate what disqualifies a record',
+    'J5:S11': 'the chokepoint\'s rule is gate_evidence.record_refusal: the same tuple there, where it reads a '
+              'record (not in `disqualifies`, which the risk gate\'s decision calls as well since BUG-407), and in '
+              'the three clauses of its contract that say what a record may not hold',
     'J5:S12': 'the arithmetic is reduction_capacity.reserved_capacity: the same sum made a maximum there, and in the '
               'three clauses of its contract that state the sum',
     'J6:J6': 'the refusal is resize_plan.resize_plan, which the owner\'s decision 63 rewrote as two comparisons: the '
