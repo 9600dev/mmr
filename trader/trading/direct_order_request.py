@@ -85,6 +85,26 @@ def _only_known_in_order(found: Tuple[str, ...]) -> bool:
     return found in ((), (MARKET_AND_LIMIT,), (ZERO_QUANTITY_WITH_AMOUNT,), KNOWN)
 
 
+def _words_only_for_a_contradiction(found: Tuple[str, ...], text: str) -> bool:
+    """Contract clause: the text is empty exactly when nothing was found."""
+    return (text == '') == (not found)
+
+
+def _says_each(found: Tuple[str, ...], text: str) -> bool:
+    """Contract clause: a market-and-limit request is told that it says both,
+    a zero-quantity-with-amount request that it states both."""
+    if MARKET_AND_LIMIT in found and 'says market and states a limit price' not in text:
+        return False
+    if ZERO_QUANTITY_WITH_AMOUNT in found and 'states a quantity of 0 and an amount' not in text:
+        return False
+    return True
+
+
+def _one_note_each(found: Tuple[str, ...], notes: Tuple[str, ...]) -> bool:
+    """Contract clause: one note for each contradiction named, none without one."""
+    return len(notes) == len(found)
+
+
 def _number(value: Optional[float]) -> str:
     """A number as the caller stated it, for a sentence. A value that is no
     number (the wire carries what it was sent) is printed only when its text
@@ -126,14 +146,12 @@ def contradictions(
 
 @deal.pre(lambda _: _only_known_in_order(_.found),
           message='found is the answer of contradictions(): the two names, each at most once, in order')
-@deal.ensure(lambda _: (_.result == '') == (not _.found),
+@deal.ensure(lambda _: _words_only_for_a_contradiction(_.found, _.result),
              message='no contradiction has no words, and a contradiction always has some')
 @deal.ensure(lambda _: free_of_classifying_words(_.result),
              message='the words an opening is not sent with hold a word a caller files replies by')
-@deal.ensure(lambda _: MARKET_AND_LIMIT not in _.found or 'says market and states a limit price' in _.result,
-             message='a market-and-limit request is told that it says both')
-@deal.ensure(lambda _: ZERO_QUANTITY_WITH_AMOUNT not in _.found or 'states a quantity of 0 and an amount' in _.result,
-             message='a zero-quantity-with-amount request is told that it states both')
+@deal.ensure(lambda _: _says_each(_.found, _.result),
+             message='each contradiction named is told what it says or states twice')
 @deal.safe
 def refusal_text(
     found: Tuple[str, ...], limit_price: Optional[float], equity_amount: Optional[float],
@@ -157,7 +175,7 @@ def refusal_text(
 
 @deal.pre(lambda _: _only_known_in_order(_.found),
           message='found is the answer of contradictions(): the two names, each at most once, in order')
-@deal.ensure(lambda _: len(_.result) == (MARKET_AND_LIMIT in _.found) + (ZERO_QUANTITY_WITH_AMOUNT in _.found),
+@deal.ensure(lambda _: _one_note_each(_.found, _.result),
              message='one note for each contradiction named, and none without one')
 @deal.ensure(lambda _: all(free_of_classifying_words(note) for note in _.result),
              message='a note holds a word a caller files replies by')

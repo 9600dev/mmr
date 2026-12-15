@@ -465,6 +465,13 @@ only_mutate = [
     # No mutation pass was run for this unit and the baseline has no floor
     # for the module yet.
     "trader/trading/executor_account.py",
+    # D79 (owner decision 6; BUG-01, BUG-02, BUG-77): which contradictions a
+    # direct order carries, and the words. A clause that is missed is an
+    # opening that goes out at the market beside the limit its caller stated
+    # - or, wrongly named, a note that tells the operator a reading the
+    # builder did not apply. No mutation pass was run for this unit and the
+    # baseline has no floor for the module yet.
+    "trader/trading/direct_order_request.py",
 ]
 # The fast, deterministic oracle: the invariants spec + the focused kernel unit
 # tests + the deal-contract tests. mutmut maps each mutant to the covering

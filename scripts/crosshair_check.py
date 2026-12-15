@@ -618,6 +618,17 @@ TARGETS = [
     # account in it is no record.
     ("trader.trading.executor_account.journal_record", 10),
     ("trader.trading.executor_account.names_one_other", 10),
+    # D79 (owner decision 6; BUG-01, BUG-02, BUG-77): a direct order that
+    # contradicts itself. Which of the two contradictions a request carries -
+    # each named exactly when the order builder's own test of it holds - and
+    # the words: none for no contradiction, one sentence or note for each, and
+    # no word a reply is filed by in any of them. Text out (and, for the
+    # notes, a currency in): capped like the other text-taking targets; the
+    # whole table of contradictions against the builder's branches, and the
+    # texts over generated values, are tests/test_direct_order_contradictions.py.
+    ("trader.trading.direct_order_request.contradictions", 10),
+    ("trader.trading.direct_order_request.refusal_text", 10),
+    ("trader.trading.direct_order_request.reading_notes", 10),
 ]
 
 
