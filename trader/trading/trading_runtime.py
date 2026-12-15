@@ -470,7 +470,8 @@ def _quote_gap_handed_on_for(contract: Any) -> Optional[str]:
 # That part is refused there, under the order lock, on the read the placement
 # is made from. A part the server reads as reducing the position never meets
 # it, and neither does an order that is "not an exit" only because its
-# position could not be read.
+# position could not be read - a read that failed, a size that is no number,
+# a row of the instrument that states no size (Trader._read_as_opening).
 #
 # Beside _QUOTE_GAP_HANDED_ON, and for its reason NOT an argument of the call
 # a durable intent is fingerprinted over, and not ``allow_open`` withheld:
@@ -7302,8 +7303,23 @@ class Trader():
         # zero has been placed before it and stands. An order that is "not
         # an exit" because its position could not be read may be a close: it
         # is not read as opening and goes on as it did.
+        #
+        # READ, strictly: the classifier's own record AND _read_as_opening,
+        # asked in the same synchronous stretch (no await since the
+        # classification). The record alone is not enough: the classifier
+        # counts a row of the instrument that states NO size as 0.0, so it
+        # records the close of that holding - the row the cache serves
+        # before a connection's first positions sync - as "not reduced by a
+        # finite position". To an opening that position is unknown (owner
+        # decision 72), and the order went on, through the gates, to the
+        # broker once the row stated its size; refused here for the spelling
+        # of its id, a close the tree before the rule sent was withheld.
+        # The second read is made only for a request that carries the
+        # sentence and that the classifier recorded as opening: no other
+        # request reads the position once more.
         opening_withheld = _OPENING_WITHHELD.get()
-        if not is_exit and read_as_opening and opening_withheld:
+        if not is_exit and opening_withheld and (
+                force_open or (read_as_opening and self._read_as_opening(contract, action, quantity))):
             return SuccessFail.fail(error=f'Opening authorization refused: {opening_withheld}')
 
         # Set below, for an opening MARKET entry with exit legs only.

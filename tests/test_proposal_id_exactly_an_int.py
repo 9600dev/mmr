@@ -49,6 +49,17 @@ cannot be read under the lock is "not an exit" to the classifier and is not READ
 opening - it may be a close. The server does not refuse such an order for its id; it goes
 on as it did before the unit, under a re-spelled id as under an int
 (``test_an_order_whose_position_cannot_be_read_under_the_lock_is_left_as_it_was``).
+
+"Cannot be read" is ``Trader._read_as_opening``'s: a read that fails, a size that is no
+number - and a row of the instrument that states NO size, the row the cache serves before
+a connection's first positions sync. The exit classifier counts that row as 0.0 and so
+records the close of that holding as "not reduced by a finite position"; to an opening the
+position is unknown (owner decision 72). Judged on the classifier's record alone, the rule
+refused that close for the spelling of its id where the tree before the unit sent it. It
+is judged on the strict read as well, and the close goes on as it did
+(``test_a_close_of_a_holding_whose_row_states_no_size_is_left_as_it_was``; its records are
+in the differential with every order the broker was handed, because that order goes
+through the opening gates and is not stamped exit-class on either tree).
 """
 import json
 import os
@@ -57,6 +68,8 @@ from decimal import Decimal
 
 import numpy as np
 import pytest
+
+from ib_async import Position
 
 from review.test_review_order_contract import _stock
 from test_direct_exits_in_the_refusing_states import _a_working_stop, _cancelled
@@ -392,6 +405,110 @@ async def test_an_order_whose_position_cannot_be_read_under_the_lock_is_left_as_
     assert result.is_success(), result.error
     assert [(action, quantity, kind) for action, quantity, kind, _exit in _sent(server)] == [('SELL', 100.0, 'MKT')]
     assert server.client.ib.cancelOrder.call_count == 0
+
+
+
+def _a_row_with_no_size_until_the_gates(server, before_the_lock):
+    """The holding is long 100 and its row states NO size - the row the cache serves before
+    a connection's first positions sync - until the placement's first wait after it has
+    classified the order (the margin preview of an opening). The sync arrives during that
+    wait: from then on the row states 100. ``before_the_lock`` is what the one read made
+    before the order lock sees: the size, or the row without one.
+
+    Told by the wait and not by a count of reads: the split and the classifier read in one
+    synchronous stretch under the lock and see the same row, however many reads are made
+    there, and the gates read after the wait."""
+    synced, reads, preview = [False], [], server.margin_checks
+
+    def positions():
+        reads.append(None)
+        sized = synced[0] or (before_the_lock == 'its size' and len(reads) == 1)
+        return [Position(server.ib_account, _stock(), 100.0 if sized else None, 10)]
+
+    async def previewed(contract, order):
+        synced[0] = True
+        return await preview(contract, order)
+
+    server.get_positions, server.margin_checks = positions, previewed
+    return synced
+
+
+def _record_everything(state, server, result):
+    """As ``_record``, with every order the broker was handed - not only those stamped
+    exit-class: the order of these states goes through the opening gates on both trees."""
+    path = os.environ.get('MMR_D95_EXIT_DUMP')
+    if path:
+        with open(path, 'a') as dump:
+            dump.write(json.dumps({'state': state, 'at_the_broker': _sent(server),
+                                   'placed': bool(result.is_success()),
+                                   'cancelled': _cancelled(server),
+                                   'cancel_requests': server.client.ib.cancelOrder.call_count},
+                                  sort_keys=True, default=str) + '\n')
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize('stop', [False, True], ids=['no working stop', 'beside its owner\'s working stop'])
+@pytest.mark.parametrize('before_the_lock', ['its size', 'no size'])
+@pytest.mark.parametrize('spelled', ['a float', 'text', 'True', 'the int'])
+async def test_a_close_of_a_holding_whose_row_states_no_size_is_left_as_it_was(
+        servers, spelled, before_the_lock, stop):
+    """Long 100. The instrument's row states NO size at the split's and the classifier's read
+    under the lock, and states 100 at the gates' read after the waits. SELL 100 is APPROVED
+    as row 1 and sent as approved.
+
+    The exit classifier counts a row with no size as 0.0 - no order becomes an exit by it -
+    and so records the order as "not reduced by a finite position". That is not a read: to
+    an opening such a position is unknown (owner decision 72: "what a position read that
+    FAILS already gives"), and the order is the close of that holding. The rule refuses what
+    the server has READ as opening - on a read in which every row of the instrument states
+    its size (``Trader._read_as_opening``) - and nothing else, so this order goes on exactly
+    as it did before the unit, under a re-spelled id as under its int: through the gates,
+    which read the position again, and to the broker. Judged on the classifier's record
+    alone, the close was refused for the spelling of its id (and under '1', the row's own
+    key, the refusal was filed where the int request that followed was answered with it).
+    A working stop of the same owner is not touched, on either tree.
+    """
+    server = servers(100.0)
+    if stop:
+        await _a_working_stop(server, 100.0, 'proposal')
+    pid, request = _approved(server, 'SELL', 100.0)
+    synced = _a_row_with_no_size_until_the_gates(server, before_the_lock)
+    named = IDS[spelled](pid)
+    with _clock(NOW):
+        result = await TraderServiceApi(server).place_expressive_order(
+            **dict(request, proposal_id=named, client_intent_id=f'proposal:{named}'))
+    _record_everything(f'a row with no size under the lock, {before_the_lock} before it'
+                       f'{", beside a working stop" if stop else ""} / {spelled}', server, result)
+
+    assert synced == [True]                     # the order did reach the gates' wait
+    assert result.is_success(), result.error
+    sent = [(action, quantity, kind) for action, quantity, kind, _exit in _sent(server)]
+    assert sent == ([('SELL', 100.0, 'STP')] if stop else []) + [('SELL', 100.0, 'MKT')]
+    assert server.client.ib.cancelOrder.call_count == 0 and _cancelled(server) == []
+    assert _claim(server, f'proposal:{named}') == ('SUBMITTED', 1)
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize('spelled', ['a float', 'text', 'True', 'the int', 'no id'])
+async def test_a_row_that_never_states_its_size_is_refused_by_the_gates_whatever_the_id(servers, spelled):
+    """The control: the row states no size at EVERY read. The order is sent on neither tree -
+    under its int and under a re-spelled id the gates refuse it (they cannot value the
+    position), and without an id it has no authority - and never in this rule's words: the
+    rule had nothing to say about an order the server has not read as opening."""
+    server = servers(100.0)
+    pid, request = _approved(server, 'SELL', 100.0)
+    server.get_positions = lambda: [Position(server.ib_account, _stock(), None, 10)]
+    named = IDS[spelled](pid)
+    request = dict(request, proposal_id=named)
+    if named is not None:
+        request['client_intent_id'] = f'proposal:{named}'
+    with _clock(NOW):
+        result = await TraderServiceApi(server).place_expressive_order(**request)
+    _record_everything(f'a row with no size at every read / {spelled}', server, result)
+
+    assert not result.is_success()
+    assert 'the proposal id must be an integer' not in str(result.error), result.error
+    assert server.placed == [] and server.client.ib.cancelOrder.call_count == 0
 
 
 # --------------------------------------------------------------------------- 3. no id
