@@ -218,6 +218,16 @@ Don't mix time-based exits with a manual "if bar.time >= close_by: emit
 SELL" check in the same strategy — the synthesized exit already handles
 it, and doubling up just fires two SELL signals on the same position.
 
+Live, give `close_by_time` as a `datetime.time` WITHOUT tzinfo, on the
+strategy's `SESSION_TZ` clock. Nothing about the exit rule or the probability
+refuses or resizes an entry; what cannot be kept is dropped and logged once per
+strategy, instrument and value. An empty or zero value (`''`, `0`, `False`) is
+read as NO rule: the entry opens with no time exit (ERROR). A named zone
+(`ZoneInfo`, pytz, dateutil) is dropped and the time is read on the session
+clock (ERROR when that is another instant, WARNING when it is the same). A
+probability that is not a finite number, when it is what sizes the entry, is
+sized at full confidence (ERROR). Validate these in the strategy.
+
 ## StrategyContext
 
 After `install()`, access via `self.ctx`:

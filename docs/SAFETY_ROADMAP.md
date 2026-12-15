@@ -239,7 +239,9 @@ Files: `trader/data/gauntlet_store.py` (new),
   (or any other value than unset, empty or `0`; one that is not exactly `1` is
   also an ERROR line) flips it to enforcing: an unverified `auto_execute` strategy
   loads **DISARMED** — still able to close attributed positions, never able
-  to open.
+  to open. A PASS recorded afterwards arms it only when the operator runs
+  `mmr strategies enable NAME` or `mmr strategies reload` (a replacement load
+  under a new generation); the reconcile pass never arms it.
 - **Roster smoke status** (host run, 2026-07-23): OpeningRangeBreakout and
   KeltnerBreakout **PASS**; SMICrossOver **FAILS S1** (imports `ib_async`)
   and needs that import removed before it can ever be armed again.
@@ -1026,6 +1028,8 @@ done, in order:
    (strategies RUNNING with auto_execute on) and that unverified strategies
    load DISARMED, not dead — they must still be able to close.
 5. **From then on, every source edit changes the hash**: re-run the gauntlet
-   after any strategy change or the next reconcile/restart disarms it. Make
+   after any strategy change or the next reconcile/restart disarms it. Once it
+   has been disarmed, the new PASS arms it only through `mmr strategies enable
+   NAME` or `mmr strategies reload`. Make
    gauntlet-then-deploy the only path (it already is in the CLI — deploy and
    enable refuse without the PASS).

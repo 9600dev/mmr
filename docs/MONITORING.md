@@ -690,7 +690,13 @@ absence. The pulses make liveness positively visible:
   and exits are served.)
 - `strategy_service` every 30s (reconcile tick):
   `pulse strategies=5/5 ticks_60s=[208813719:42,…] bar_age_s=[208813719:75,…]
-  trade_age_s=[208813719:61,…] oos_bars=[…] auto_exec_open=1`
+  trade_age_s=[208813719:61,…] oos_bars=[…] auto_exec_open=1`, followed by
+  ` refused=[name,…]` while `strategy_runtime.yaml` holds an entry the runtime
+  refused (its deployment is retired; the ERROR naming it and its reason is
+  said once per file timestamp)
+  (followed by ` executor=frozen:<account>` while the executor's holdings were
+  written under another account than the one the trader is on: it acts on none
+  of them until the stack runs on that account again)
 
 Reads:
 - `ticks_60s` **all zero while a traded market is open** → the feed is dead
@@ -805,6 +811,15 @@ Out of session, an absent `trade_age_s` is normal and expected.
   (`ibrx farm status:` INFO lines, code 2103/2105/2119 — G2) when they
   resolve within a few minutes.
 - Single reconcile-RPC timeouts while trader_service restarts.
+- `auto-executor: refused <strategy> conId <n>: <VENUE> regular session closed
+  at HH:MM; a market order sent at HH:MM <zone> is held until the next session`
+  (WARNING) — an entry whose bar ended inside the session and was acted on at
+  or after the bell. Correct behavior: one `refused` row, no order at IB; a
+  SELL or a time exit at the same instant still goes out.
+- `auto-executor: the exit policy of <strategy> conId <n> is recorded with
+  the holding` (INFO) — an adopted holding's bar interval and session, written
+  once while its strategy is loaded; a later start without the strategy runs
+  its time exits on them.
 - `exit feed for NAME conId N: the conId is in no universe; published from
   IB's own definition of it` (INFO) — a holding whose catalogue row is not
   back yet after a trader start; its bars are published and its time exit
@@ -904,6 +919,16 @@ none is an escalation by itself):
   at `mmr orders` for stop N - if it no longer works, the holding has neither
   a stop nor an exit until it is resolved by hand (`mmr close`). The PENDING
   answer of `mmr --json close` carries the same sentence in `waits_for`.
+- `PREVIOUS PROTECTION [ids] WAS CANCELLED AND COULD NOT BE RESTORED — X IS UNPROTECTED.` (trader log
+  at ERROR, and in the reply of the `protect`, `approve`, `close` or `sell` that IB rejected) — the
+  put-back after a rejected order failed: re-protect by hand. `Previous protective order(s) re-placed
+  as [ids].` means they are working again (possibly smaller: a WARNING gives the size) and `... not
+  re-placed: X is no longer held.` needs no action.
+- `place_order_simple: the direct order ..., answered UNKNOWN at its deadline (intent ...), has ENDED:
+  it was NOT placed as asked: ...` (ERROR; also `its placement FAILED with ...`, `was CANCELLED before
+  it finished`, `its outcome could not be read`) — check `mmr orders` and re-protect if a stop was
+  cancelled. The WARNING `... has ENDED: it was PLACED as order N` is the order at the broker, with
+  the working exits it cancelled.
 - `auto-executor: OPEN failed` / `open_failed` — a signal that should have
   traded didn't; check the proposal trail (`mmr proposals --all`).
 - `auto-executor: CLOSE <id> for <strategy> conId <n> is WAITING and has NOT been
@@ -947,6 +972,30 @@ none is an escalation by itself):
   intent per process.
 - Any `refused` conId round-trip line — a strategy tried to trade a stale
   identifier.
+- `strategy_runtime.yaml: entry NAME is REFUSED (reason). Its deployment is
+  retired ...` (strategy_service, once per file timestamp) or ` refused=[...]`
+  in the strategy pulse — the entry opens nothing until the file is corrected;
+  what it holds keeps its time exits, its stop and `mmr close`. `failed to
+  reload strategy config (will retry next cycle)` repeated every 30 s, or
+  `failed to load strategy config at start (will retry next cycle)`, is a file
+  refused WHOLE (unparseable, empty, no `strategies` list): nothing of it is
+  applied until it is repaired, and the strategies already loaded go on.
+- `close_by_time=<value> is not a time of day: the holding has no time exit`
+  (`auto-executor: <strategy> conId <n>: ... (once for this value)`, or
+  `strategy <name> conId <n>: ... (said by the strategy's process, where the
+  value was whole; once for this value)` on the `strategy_runtime` logger) —
+  the strategy wrote `''`, `0` or `False` as its close-by time and the entry
+  opened with NO time exit. Fix the strategy; close the holding by hand if it
+  was meant to be flat by the close.
+- `close_by_time=15:45:00 carried the time zone <zone>, which is dropped: the
+  time exit is read on the session clock (<SESSION_TZ>), NhMM earlier|later
+  than the instant the strategy named on <date>` at ERROR (WARNING when it
+  ends `the same instant on <date>`) — the exit will fire at another instant
+  than the strategy wrote. Write the time without a zone, on the session clock.
+- `probability=nan is not a finite number: the entry states no quantity and
+  no fixed amount and is sized as confidence 1.0` — an in-process strategy
+  returned a NaN or infinite probability and the entry was auto-sized from it
+  at full confidence.
 - `SELF-CHECK FAILED while an order was being placed (...)` (ERROR, trader
   log; ` failed_self_checks=N` in the trader pulse; `Self-checks:` in `mmr
   status`) — one of the code's own runtime contracts failed on the order path
@@ -993,6 +1042,31 @@ none is an escalation by itself):
   attributed to the strategy.
 - `ticks_60s` all zero (or pulses absent) during market hours, persisting
   past one reconcile cycle.
+- `auto-executor: NOT STARTED - the executor's holdings and intents in this
+  database were written under account A and the trader is on account B ...`
+  (at detection and every 30 minutes; ` executor=frozen:A` on the strategy
+  pulse; a FAIL row `executor_account` in `mmr verify` / `preflight`) — the
+  executor sends no open, no strategy or time exit and no stop, and cancels
+  and retires nothing. Start the stack on the named account, or close there
+  what the line lists. After the trader is back on that account the executor
+  asks again within 30 s; a strategy SELL processed inside that window is
+  recorded `refused`.
+- `auto-executor: intent <id> of <strategy>/<conId> cannot be reconciled
+  (<Type>: <text>); its holding is left as recorded and its key stays closed
+  to entries; other holdings continue` — once per intent and cause. While it
+  lasts that holding's stop is not repaired, a waiting close of it is not
+  advanced and it is not retired; its strategy's SELL goes out through the
+  emergency path. Look at it with `mmr strategies intents --strategy NAME
+  --conid N`.
+- `auto-executor: refused <strategy> conId <n>: the position read is
+  incomplete: an automated entry is not sent on it (said once until a
+  position read without the gap)` — entries are refused on every bar while the
+  trader's position read is incomplete (one `refused` row each); closes are
+  not. Check `mmr status` for the link to IB.
+- `auto-executor: CLOSE of <strategy> conId <n> - no proposal could be
+  created, twice (...): the exit is handed to the emergency close` — the
+  proposal store is locked or unreadable; one emergency SELL of the holding
+  follows. Verify against IB.
 - `ib_upstream=False` outside the nightly restart window, or `mmr verify`'s
   `ib_socket` check failing (live round-trip — trust it over the flags).
   With the socket still up (` gateway=lost:Ns` in the pulse) an ARMED gateway
@@ -1162,7 +1236,7 @@ none is an escalation by itself):
 5. **A deferred exit is a triage item, not a retry item.** Since the
    September 2026 execution contract an exit is never *refused* by a policy
    gate, but it can be *deferred* while capacity or identity is uncertain, and
-   a deferral has no natural end. Three states hold a block and each has one
+   a deferral has no natural end. Four states hold a block. The first three each have one
    operator tool, all of which require `--attest` and record an audit event:
    - `DEFERRED: ... reserved by ... unconfirmed earlier sends` → `mmr reservations`
      shows the server-side capacity ledger, oldest first (by the time the order
@@ -1188,7 +1262,18 @@ none is an escalation by itself):
      `mmr --json close` carries the same sentence as `waits_for`); an intent with no order ids and no
      broker order is resolved with
      `mmr strategies resolve-intent <id> --reason "..." --attest`. The server
-     refuses to resolve one whose order is live. (A protective intent whose stop
+     refuses to resolve one whose order is live. The executor ends two of these
+     states itself on its next pass, from the trader's journal: an UNKNOWN open
+     whose claim ended REJECTED with nothing reserved is retired (after a
+     restart also one that ended RETRYABLE), and a close in that state is
+     filed `CLOSE FAILED ... (refused, nothing sent): nothing was sent for this
+     close: ...` - a line that can now follow an `(outcome UNKNOWN)` line for
+     the same holding - and retried under a new intent. What still waits for
+     the operator: an attempt the trader holds no claim for, an open of the
+     running process whose claim ended RETRYABLE, and an opening whose
+     proposal was claimed for approval elsewhere and never reached the trader
+     (`... cannot be proven unsent (proposal #N in the proposal store was not
+     created for this intent)` is a new reason text of the first kind). (A protective intent whose stop
      the trader knows from its journal alone - the broker has not reported it on
      this connection - is released with `--stop-filled QTY` added, the shares that
      stop sold while MMR was not listening, 0 if it was cancelled: look the order
@@ -1227,7 +1312,14 @@ none is an escalation by itself):
      with its stop on record but not tied to it. `mmr strategies adopt NAME
      CONID --attest` ties the stop (it prints `Tied protective order N ...`)
      and the close goes out; a full `mmr close` is sent without it.
-   Never script these; each one releases a fail-closed block that exists
+   - `DEFERRED: ... reserved by working reductions owned elsewhere [manual order (permId N; owner X)]`
+     (or `[<order id> (owner X) placed by API client N]`), with `MMR never cancels an order it did
+     not place: cancel it where it was placed` → an order typed into TWS or the mobile app, or another
+     API client's, holds the shares. MMR has no release for it and `mmr cancel` cannot reach it: cancel
+     it where it was placed and ask again. A strategy's stop cut around such an order is one ERROR,
+     `the protective stop of <strategy> conId <n> covers N of M held and is left at that size`, and
+     is brought back to the whole holding within five minutes of the order ending.
+   Never script the three attested releases; each one releases a fail-closed block that exists
    because broker truth was uncertain at the time.
 
 ## Sharp edges
