@@ -361,7 +361,12 @@ class TestAKeptStopThatNeverWorkedAndIsThenEnded:
        displaced and that the instrument has no stop from that request.
        Nothing is placed or cancelled.
     7. No ERROR, and the watch is over, when the order works or trades, or
-       ends after a cancel was requested."""
+       ends after a cancel was requested.
+
+    "Ended" is over at the broker: Cancelled, ApiCancelled or Inactive. An
+    order that is still live under the marker of a warning that is no notice
+    (434, a 399 text that is not the hold) has not been ended, whatever
+    ``classify`` calls it: nothing is said and the watch goes on."""
 
     @pytest.mark.parametrize('says', [None, '2109', '404', '399, the hold'])
     @pytest.mark.parametrize('dead', ['Cancelled', 'Inactive'])
@@ -418,6 +423,84 @@ class TestAKeptStopThatNeverWorkedAndIsThenEnded:
             gateway.status(trade.order.orderId, 'PendingSubmit')
             gateway.drop_socket()                                            # 'Disconnected': no verdict either
         assert trade.orderStatus.status == 'Disconnected'
+        assert _no_stop_lines(caplog) == []
+
+    def test_the_watch_goes_on_through_every_event_that_carries_no_verdict(self, caplog):
+        # One more notice and a PendingSubmit status after the wait: neither is a verdict, and neither ends
+        # the watch - the ending that follows is still said. (A watch that stopped at the first status event
+        # with no verdict would say nothing here.)
+        ib, gateway, trade = _kept()
+        with caplog.at_level(logging.ERROR):
+            gateway.error(trade.order.orderId, *SAYS['404'])
+            gateway.status(trade.order.orderId, 'PendingSubmit')
+            assert oa.classify(trade)[0] == UNCONFIRMED and _no_stop_lines(caplog) == []
+            gateway.status(trade.order.orderId, 'Cancelled')
+        (line,) = _no_stop_lines(caplog)
+        assert 'the broker has now ended it (Cancelled)' in line
+
+    def test_an_order_whose_log_says_it_worked_is_never_said_to_have_never_worked(self, caplog):
+        # The order worked and fell back to PendingSubmit between two polls of the wait, so it was kept with
+        # no verdict; the broker then ends it. `classify` calls that a rejection; the line would say "It
+        # never worked" about an order the broker had reported working. Nothing is said, as for any order
+        # that worked.
+        ib, gateway, trade = _placed('2109')
+        gateway.accept(trade.order.orderId, 'Submitted')
+        gateway.status(trade.order.orderId, 'PendingSubmit')
+        assert oa.classify(trade) == (UNCONFIRMED, 'PendingSubmit') and oa.ever_worked(trade)
+        Trader._watch_kept_protective(SimpleNamespace(), trade, 'AAA', [100])
+        with caplog.at_level(logging.ERROR):
+            gateway.status(trade.order.orderId, 'Cancelled')
+        assert oa.classify(trade) == (REJECTED, 'Cancelled')
+        assert _no_stop_lines(caplog) == []
+
+    @pytest.mark.parametrize('late', ['434', '399, another text'])
+    def test_a_warning_that_is_no_notice_about_a_kept_order_that_is_still_live_is_not_an_ending(self, caplog, late):
+        # `classify` reads a marker that is no notice on an order that never worked as REJECTED while the
+        # order is still LIVE (decision 48 left that reading alone). The broker has not ended the order: the
+        # line would say "the broker has now ended it" about an order that can still be taken.
+        ib, gateway, trade = _kept()
+        with caplog.at_level(logging.ERROR):
+            gateway.error(trade.order.orderId, *SAYS[late])
+            assert trade.orderStatus.status == 'ValidationError' and trade.isActive()
+            assert oa.classify(trade)[0] == REJECTED and not oa.is_over(trade)
+            assert _no_stop_lines(caplog) == []
+            # ... and the watch is not over: when the broker does end the order, that is said, with its reason.
+            gateway.status(trade.order.orderId, 'Cancelled')
+            assert oa.is_over(trade)
+            (line,) = _no_stop_lines(caplog)
+            assert f'the broker has now ended it (Cancelled: Warning {SAYS[late][0]}, ' in line
+            gateway.status(trade.order.orderId, 'Inactive')
+            assert len(_no_stop_lines(caplog)) == 1                          # once
+
+    @pytest.mark.parametrize('late', ['434', '399, another text'])
+    def test_a_kept_order_that_draws_such_a_warning_and_is_then_taken_is_a_working_order(self, caplog, late):
+        ib, gateway, trade = _kept()
+        with caplog.at_level(logging.ERROR):
+            gateway.error(trade.order.orderId, *SAYS[late])
+            gateway.accept(trade.order.orderId, 'PreSubmitted')
+            gateway.status(trade.order.orderId, 'Cancelled')                 # a working order like any other
+        assert _no_stop_lines(caplog) == []
+
+    @pytest.mark.parametrize('late', ['434', '399, another text'])
+    @pytest.mark.asyncio
+    async def test_on_the_real_stack_a_kept_stop_that_draws_a_warning_after_the_wait_and_is_then_taken(
+            self, tmp_path, caplog, late):
+        # `protect` replaces STP SELL 100 with TRAIL SELL 100; the trailing stop draws 2109 and is kept when
+        # the wait ends at 4 s; IB says 434 (or a 399 text that is not the hold) at 5 s and takes the order
+        # half a second later. It said, at ERROR, that the broker had ended a stop that is working - and the
+        # watch was over, so a real ending afterwards would not have been said.
+        with caplog.at_level(logging.ERROR), pytest.MonkeyPatch.context() as patch:
+            clock = _WaitClock(patch)
+
+            def later(api, gateway):                        # called one second into the wait
+                order_id = [r.orderId for r in gateway.place_requests() if r.order.orderType == 'TRAIL'][-1]
+                clock.at(clock.now + 4.0, lambda: gateway.error(order_id, *SAYS[late]))       # 1 s after the wait
+                clock.at(clock.now + 4.5, lambda: gateway.accept(order_id, 'PreSubmitted'))   # and IB takes it
+                return None
+
+            seen = await _reprotect(tmp_path, clock, _says('2109'), TAKEN, operator=later, until=LATER + 1.0)
+        assert seen.protected.is_success()
+        assert [kind for _, kind, _, _ in seen.working] == ['TRAIL']          # the trailing stop IS working
         assert _no_stop_lines(caplog) == []
 
     @pytest.mark.parametrize('replacement', [_says('404', 'ended', LATER), _says('2109', 'ended', LATER),

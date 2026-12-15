@@ -6836,8 +6836,15 @@ class Trader():
         operator's `cancel`, the executor's own, coordination's - the ending
         was asked for). The watch is on this connection's Trade object: a
         connection that is rebuilt ends it without a word, as before.
+
+        ENDED means over at the broker (Cancelled / ApiCancelled /
+        Inactive). ``classify`` also answers REJECTED for an order that is
+        still LIVE under the marker of a warning that is no notice (434, a
+        399 text that is not the hold): the broker has not ended that order
+        and can still take it, so nothing is said and the watch goes on, as
+        it does while there is no verdict.
         """
-        from trader.trading.order_acceptance import REJECTED, UNCONFIRMED, classify, ever_worked
+        from trader.trading.order_acceptance import REJECTED, UNCONFIRMED, classify, ever_worked, is_over
         try:
             event = trade.statusEvent
 
@@ -6845,6 +6852,8 @@ class Trader():
                 try:
                     verdict, detail = classify(trade)
                     if verdict == UNCONFIRMED:
+                        return
+                    if verdict == REJECTED and not is_over(trade):
                         return
                     event.disconnect(on_status)
                     if verdict != REJECTED or ever_worked(trade):

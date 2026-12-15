@@ -124,6 +124,14 @@ def ever_worked(trade: Any) -> bool:
     return _ever_working(getattr(trade, 'log', ()) or ()) or traded_quantity(trade) > 0.0
 
 
+def is_over(trade: Any) -> bool:
+    """Is the order over at the broker (Cancelled / ApiCancelled / Inactive)?
+    ``classify`` also answers REJECTED for an order that is still LIVE under
+    the marker of a warning that is no notice: a reader that must not call a
+    live order ended asks this as well."""
+    return str(getattr(getattr(trade, 'orderStatus', None), 'status', '') or '') in _DEAD
+
+
 def _cancel_requested(log: Iterable[Any]) -> bool:
     """Was a cancel asked for? ``PendingCancel`` is the status of an order
     whose cancel has been requested and not yet confirmed: ib_async logs it
