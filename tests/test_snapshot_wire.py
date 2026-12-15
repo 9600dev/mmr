@@ -271,8 +271,9 @@ def _relays(wire: Wire) -> list:
 def test_the_callers_own_subscription_is_released_when_the_quote_is_answered():
     """A quote request listens to the instrument's ticks through a relay of its
     own. When the answer is in, the request stops listening to that relay.
-    (The relay itself and the request's error filter stay subscribed - that is
-    BUG-106, pinned in tests/invariants/test_quote_request_leaves_feed.py.)"""
+    (The relay itself and the request's error filter are ended with it since
+    BUG-106 was repaired: tests/invariants/test_quote_request_leaves_feed.py
+    and tests/test_quote_request_releases_subscriptions.py.)"""
     async def main():
         wire = Wire()
         relays = _relays(wire)
@@ -288,11 +289,12 @@ def test_the_callers_own_subscription_is_released_when_the_quote_is_answered():
 
 
 def test_the_callers_own_subscription_is_released_when_the_quote_is_given_up_on():
-    """... and when no answer comes. The relay of a request stays subscribed
-    to the shared tick stream for the life of the connection (BUG-106), so a
-    request that was given up on and kept listening to its relay would be
-    called again by every later tick of that instrument - one more dead
-    listener for each quote that timed out."""
+    """... and when no answer comes. (Until BUG-106 was repaired the relay of
+    a request stayed subscribed to the shared tick stream for the life of the
+    connection, so a request that was given up on and kept listening to its
+    relay was called again by every later tick of that instrument. The relay
+    is ended with the request now; this statement about the caller's own
+    subscription stands by itself.)"""
     async def main():
         wire = Wire()
         relays = _relays(wire)
