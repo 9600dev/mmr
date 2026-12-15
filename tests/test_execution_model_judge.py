@@ -5062,7 +5062,13 @@ def test_what_stands_outside_the_envelope_is_claimed_in_arrival_order():
 # not in the repository: with every instant taken out and every order number replaced by the rank of its first
 # appearance, the 325 lines of the tree before (280f139d6a1e4e938806b8367d805a8f49bd52ca04a1073ab63bc5eefd8f9345)
 # and of this one are the same lines. What every finding answers for and the orders on the wire are what they were.
-PINNED_RECORD = (325, '9b902effa2b72c027bef9e126a061ac93d7efb75b3b8798fc516633f304f216e', {'FN-H': 7}, 12)
+#
+# Re-recorded 2026-12-16 on the trunk as of fast-batch-25, for ONE reason, which is the harness's own: the simulated
+# gateway says the type of a quote's data before its first price (the order path asks it of a quote an opening is
+# sized or valued on: D60, owner decision 7), so the broker's side of the digest has one line more for every quote.
+# Checked when it was re-recorded, with a script that is not in the repository: the 325 lines of the judge's own
+# transcript are the lines of the tree before, to the character, instants and order numbers included.
+PINNED_RECORD = (325, '193443c6f89e32668cb6ee034043ba7b67921d8ce266abe9732b254280174d22', {'FN-H': 7}, 12)
 
 
 def _scripted_judgment(events: str) -> tuple:
