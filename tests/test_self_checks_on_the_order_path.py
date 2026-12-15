@@ -93,6 +93,13 @@ SELF_CHECKS = {
                                              'exits_exceeding_position'),
     'trader/trading/reservation_release.py': ('operator_settlement_refusal',),
     'trader/trading/resize_plan.py': ('resize_plan',),
+    # is_finite_number, first_non_finite: integration, batch 13 (C43; BUG-319, BUG-321, BUG-322). On
+    # the list because the executor now imports signal_codec for close_by_time_note - which carries
+    # no contract, never raises, and is asked by a report inside a try/except
+    # (AutoExecutor._say_exit_rule_note). These two are the contracted forms CrossHair and the tests
+    # call; nothing under trader/ calls them (signal_from_wire runs the plain forms), so no
+    # placement meets them.
+    'trader/trading/signal_codec.py': ('is_finite_number', 'first_non_finite'),
     'trader/trading/signal_decision.py': ('decide', 'opening_rules'),
     'trader/trading/submission_outcome.py': ('deferral_text', 'submission_outcome', 'classify_submission',
                                              'approval_reached', 'predates_process', 'never_submitted_verdict',
