@@ -136,6 +136,16 @@ OPERATOR_WORK_TIMEOUT_SECONDS = 45.0
 # found, or the trader's RETRYABLE proof) before it may submit itself.
 EMERGENCY_HANDOFF_SECONDS = 120.0
 _DEFERRED_ORDER_ID = re.compile(r'(\d+) \(owner ')
+# An order with no API order id (typed into TWS or the mobile app) has no
+# number to be named by: a DEFERRED verdict names it by IB's permanent id, in
+# a form the pattern above does not match, so that a permId is never taken
+# for an order number (TradeExecutioner._names_competing_order).
+_DEFERRED_MANUAL_ORDER = re.compile(r'manual order \(permId (\d+); owner ')
+# "Read the trader's client id from the snapshot of this pass"
+# (AutoExecutor._foreign_reservation_covering).
+_AS_THE_SNAPSHOT_STATES = object()
+# What a DEFERRED verdict adds when an order it names is not this client's.
+_NOT_OURS_TO_CANCEL = '; MMR never cancels an order it did not place: cancel it where it was placed'
 # How the executor's own prediction of a DEFERRED verdict ends
 # (AutoExecutor._foreign_reservation_covering). A deferral stored before
 # deferrals recorded who made them is a predicted one exactly when its reason
@@ -2063,7 +2073,8 @@ class AutoExecutor:
             return []
         try:
             self._snapshot_cache = None
-            rows = self._records(self._execution_snapshot().get('orders', []))
+            snapshot = self._execution_snapshot()
+            rows = self._records(snapshot.get('orders', []))
         except Exception as exc:
             logging.warning('auto-executor: adopted %s/%s but its tracked protective %s could not be observed '
                             '(%s); that stop stays attribution-unresolved until reconciliation can see it',
@@ -2071,7 +2082,7 @@ class AutoExecutor:
             return []
         observed = [row for row in rows
                     if int(row.get('orderId', 0) or 0) == int(tracked)
-                    and self._is_owned_protective(row, strategy, conid)
+                    and self._is_owned_protective(row, strategy, conid, snapshot.get('client_id'))
                     and any(row.get(field) in _WORKING_STATUSES for field in ('status', 'brokerStatus'))]
         if not observed:
             logging.warning('auto-executor: adopted %s/%s but its tracked protective %s is not observed as a '
@@ -3740,9 +3751,10 @@ class AutoExecutor:
                 held = broker.get(conid, 0.0)
                 if held > 0:
                     rows = self._records(snapshot.get('orders'))
-                    if self._foreign_reservation_covering(strategy, conid, held, rows) is not None:
+                    if self._foreign_reservation_covering(strategy, conid, held, rows,
+                                                          snapshot.get('client_id')) is not None:
                         return True
-                    if self._foreign_reductions_reserve_all(strategy, conid, held, rows):
+                    if self._foreign_reductions_reserve_all(strategy, conid, held, rows, snapshot.get('client_id')):
                         # No single foreign order covers the position and
                         # together they still reserve all of it: the trader
                         # would defer. The owner's answer does not speak of
@@ -3778,24 +3790,49 @@ class AutoExecutor:
         The rule every deferral was examined by before deferrals recorded who
         made them. No order id named: no. A book that cannot be read: yes
         (keep waiting rather than churn protection).
+
+        A sentence the EXECUTOR predicted - it ends with the words every
+        prediction of its own ends with - is read as that prediction was made
+        (owner decision 12): it names an order by its number or, when the
+        order has no API order id, by IB's permanent id (``manual order
+        (permId <p>; owner <name>)``; a permId is never taken for an order
+        number, nor a number for a permId), and the row it names is foreign
+        when it carries another owner's name OR shows that the trader's
+        client did not place it (_placed_elsewhere).
+
+        A verdict of the TRADER is examined exactly as it always was: by the
+        numbers it names, among the rows under another owner's name. The
+        trader's snapshot goes on listing an order its client did not place
+        after that order has ended, and only the trader, asked again, reads
+        every client's open orders: such a close is asked for again on its
+        backoff and is not made to wait on a row that may have outlived its
+        order.
         """
-        named = {int(match) for match in _DEFERRED_ORDER_ID.findall(str(reason or ''))}
-        if not named:
+        text = str(reason or '')
+        own_prediction = text.endswith(_PREDICTED_DEFERRAL_ENDING)
+        named = {int(match) for match in _DEFERRED_ORDER_ID.findall(text)}
+        manual = ({int(match) for match in _DEFERRED_MANUAL_ORDER.findall(text)} - {0}) if own_prediction else set()
+        if not named and not manual:
             return False
         try:
-            rows = self._records(self._execution_snapshot().get('orders', []))
+            snapshot = self._execution_snapshot()
+            rows = self._records(snapshot.get('orders', []))
         except Exception:
             return True  # cannot see the book; keep waiting rather than churn protection
-        return any(int(row.get('orderId', 0) or 0) in named
+        trader_client_id = snapshot.get('client_id') if own_prediction else None
+        return any((int(row.get('orderId', 0) or 0) in named
+                    or (row.get('permId') in manual and not has_api_order_id(row.get('orderId'))))
                    and int(row.get('conId', 0) or 0) == int(intent['conid'])
                    and str(row.get('action', '')).upper() == 'SELL'
-                   and split_order_reference(row.get('orderRef'))[0] != intent['strategy']
+                   and (split_order_reference(row.get('orderRef'))[0] != intent['strategy']
+                        or self._placed_elsewhere(row, trader_client_id))
                    and any(row.get(field) in _WORKING_STATUSES for field in ('status', 'brokerStatus'))
                    and row.get('operatorReleased') is not True   # the operator settled it: it holds nothing
                    for row in rows)
 
     @staticmethod
-    def _foreign_reductions_reserve_all(strategy: str, conid: int, held: float, rows: list) -> bool:
+    def _foreign_reductions_reserve_all(strategy: str, conid: int, held: float, rows: list,
+                                        trader_client_id=None) -> bool:
         """Do the foreign working SELLs on this conId TOGETHER reserve ``held``?
 
         The trader adds foreign working reductions up (blocking OCA groups
@@ -3806,7 +3843,8 @@ class AutoExecutor:
         together = 0.0
         for row in rows:
             if (int(row.get('conId', 0) or 0) != int(conid) or str(row.get('action', '')).upper() != 'SELL'
-                    or split_order_reference(row.get('orderRef'))[0] == strategy
+                    or (split_order_reference(row.get('orderRef'))[0] == strategy
+                        and not AutoExecutor._placed_elsewhere(row, trader_client_id))
                     or not any(row.get(field) in _WORKING_STATUSES for field in ('status', 'brokerStatus'))
                     or row.get('operatorReleased') is True):   # the operator settled it: no reservation
                 continue
@@ -3820,7 +3858,8 @@ class AutoExecutor:
             together += max(0.0, total - filled)
         return held - together <= 0
 
-    def _foreign_reservation_covering(self, strategy: str, conid: int, held: float, rows: list) -> Optional[str]:
+    def _foreign_reservation_covering(self, strategy: str, conid: int, held: float, rows: list,
+                                      trader_client_id=_AS_THE_SNAPSHOT_STATES) -> Optional[str]:
         """A DEFERRED verdict the trader is certain to return, predicted locally.
 
         The trader defers an exit when foreign working reductions reserve the
@@ -3829,25 +3868,76 @@ class AutoExecutor:
         stands. Only the single largest foreign reduction is compared, which is
         a lower bound on the server's reserved capacity under any OCA grouping,
         so this can only predict deferrals the server would issue anyway.
+
+        FOREIGN (owner decision 12: "the executor recognises a foreign order
+        by client, not by owner name"): a row under another owner's name, OR
+        one that shows the trader's client did not place it - another API
+        client's order, or one typed into TWS or the mobile app, under
+        whatever name (_placed_elsewhere). ``trader_client_id`` is the client
+        id the trader's snapshot states; a caller that does not pass it has
+        the snapshot of this pass read for it. A snapshot that states none
+        (an older trader_service) is read as before: by the owner name alone.
+
+        The order is named as the trader names it in its own verdict
+        (TradeExecutioner._names_competing_order): a numbered row as it always
+        was, ``<orderId> (owner <name>)``, followed by `` placed by API client
+        <n>`` for another API client's; one with no API order id as ``manual
+        order (permId <p>; owner <name>)``.
         """
-        cover = AutoExecutor._foreign_cover(strategy, conid, held, rows)
-        if cover is None:
+        if trader_client_id is _AS_THE_SNAPSHOT_STATES:
+            try:
+                trader_client_id = self._execution_snapshot().get('client_id')
+            except Exception:
+                trader_client_id = None  # nothing states it: read as before
+        found = AutoExecutor._covering_foreign_row(strategy, conid, held, rows, trader_client_id)
+        if found is None:
             return None
+        row = found[1]
+        elsewhere = _NOT_OURS_TO_CANCEL if AutoExecutor._placed_elsewhere(row, trader_client_id) else ''
         return (f"DEFERRED: SELL {held:g} not placed: all {held:g} held are reserved by working reductions "
-                f"owned elsewhere [{cover['order_id']} (owner {cover['owner']})]; that owner must retire "
-                f"them (or cancel them explicitly) before this close (predicted before cancelling own protection)")
+                f"owned elsewhere [{AutoExecutor._names_foreign_row(row, trader_client_id)}]; that owner must retire "
+                f"them (or cancel them explicitly) before this close{elsewhere} (predicted before cancelling own "
+                f"protection)")
 
     @staticmethod
-    def _foreign_cover(strategy: str, conid: int, held: float, rows: list) -> Optional[dict]:
+    def _names_foreign_row(row, trader_client_id) -> str:
+        """How a predicted DEFERRED sentence names the order that holds the
+        shares: the words of TradeExecutioner._names_competing_order, from a
+        row of the trader's snapshot. A row that does not show that the
+        trader's client did not place it - and every row of a snapshot that
+        states no client id - is named as it always was, by its number."""
+        name = split_order_reference(row.get('orderRef'))[0] or 'operator'
+        number = row.get('orderId')
+        if not AutoExecutor._placed_elsewhere(row, trader_client_id):
+            return f"{int(number or 0)} (owner {name})"
+        if not has_api_order_id(number):
+            return f"manual order (permId {row.get('permId', 0)}; owner {name})"
+        return f"{number} (owner {name}) placed by API client {row.get('clientId')}"
+
+    @staticmethod
+    def _foreign_cover(strategy: str, conid: int, held: float, rows: list, trader_client_id=None) -> Optional[dict]:
         """The figures _foreign_reservation_covering predicts from, or None.
 
         ``held`` as it was read, and the single largest foreign working SELL
         that covers it: its order id, its owner and what it still reserves.
         """
+        found = AutoExecutor._covering_foreign_row(strategy, conid, held, rows, trader_client_id)
+        if found is None:
+            return None
+        largest, row = found
+        owner = split_order_reference(row.get('orderRef'))[0] or 'operator'
+        return dict(held=float(held), order_id=int(row.get('orderId', 0) or 0), owner=owner, reserves=float(largest))
+
+    @staticmethod
+    def _covering_foreign_row(strategy: str, conid: int, held: float, rows: list,
+                              trader_client_id=None) -> Optional[tuple]:
+        """The single largest foreign working SELL when it covers ``held``:
+        (what it still reserves, its row); else None."""
         foreign = []
         for row in rows:
             if (int(row.get('conId', 0) or 0) != int(conid) or str(row.get('action', '')).upper() != 'SELL'
-                    or split_order_reference(row.get('orderRef'))[0] == strategy
+                    or (split_order_reference(row.get('orderRef'))[0] == strategy
+                        and not AutoExecutor._placed_elsewhere(row, trader_client_id))
                     or not any(row.get(field) in _WORKING_STATUSES for field in ('status', 'brokerStatus'))
                     or row.get('operatorReleased') is True):   # the operator settled it: no reservation
                 continue
@@ -3864,8 +3954,7 @@ class AutoExecutor:
         largest, row = max(foreign, key=lambda item: item[0])
         if largest <= 0 or held - largest > 0:
             return None
-        owner = split_order_reference(row.get('orderRef'))[0] or 'operator'
-        return dict(held=float(held), order_id=int(row.get('orderId', 0) or 0), owner=owner, reserves=float(largest))
+        return largest, row
 
     @staticmethod
     def _prediction_words(payload: dict) -> Optional[str]:
@@ -5849,13 +5938,18 @@ class AutoExecutor:
                         logging.error('auto-executor: recovered emergency %s has no unique durable parent', recovered_id)
                 restored = self.intents.restore_exit(recovered_id, owner, int(instrument), payload)
                 existing.append(restored)
-            candidates = self._protective_rows(orders, owner, int(instrument))
+            # Only what the trader's client placed is the strategy's (owner
+            # decision 12): another client's order under the strategy's name
+            # is never adopted as the holding's protection.
+            trader_client_id = snapshot.get('client_id')
+            candidates = self._protective_rows(orders, owner, int(instrument), trader_client_id)
             candidates.extend(row for row in orders if tracked
                               and int(row.get('orderId', 0) or 0) == int(tracked)
                               and split_order_reference(row.get('orderRef'))[0] == owner and row.get('action') == 'SELL'
-                              and int(row.get('conId', 0) or 0) == int(instrument))
+                              and int(row.get('conId', 0) or 0) == int(instrument)
+                              and not self._placed_elsewhere(row, trader_client_id))
             candidates.extend(row for row in orders
-                              if self._is_owned_protective(row, owner, int(instrument))
+                              if self._is_owned_protective(row, owner, int(instrument), trader_client_id)
                               and row.get('orderType')
                               and any(row.get(field) in ('Filled', 'Cancelled', 'ApiCancelled', 'Inactive')
                                       for field in ('status', 'brokerStatus')))
@@ -6070,7 +6164,8 @@ class AutoExecutor:
             rows = snapshot.get('orders', [])
             if hasattr(rows, 'to_dict'):
                 rows = rows.to_dict('records')
-            own = self._unreleased(self._protective_rows(rows, strategy, conid), strategy, conid)
+            own = self._unreleased(self._protective_rows(rows, strategy, conid, snapshot.get('client_id')),
+                                   strategy, conid)
             self._say_stops_not_reported(strategy, conid, own)
             sdk = self._get_sdk()
             # Whether there is anything to cover, and how much: asked on every
@@ -6138,7 +6233,8 @@ class AutoExecutor:
             rows = snapshot.get('orders', [])
             if hasattr(rows, 'to_dict'):
                 rows = rows.to_dict('records')
-            if self._unreleased(self._protective_rows(rows, strategy, conid), strategy, conid):
+            if self._unreleased(self._protective_rows(rows, strategy, conid, snapshot.get('client_id')),
+                                strategy, conid):
                 return  # a replacement appeared while cancellation was in flight
             plan = self._protective_plan(conid, pos, snapshot, tick=None)
             if plan is None:
@@ -6378,6 +6474,39 @@ class AutoExecutor:
     STOP_KEPT_REASK_S = 300.0
 
     @staticmethod
+    def _placed_elsewhere(row, trader_client_id) -> bool:
+        """Does this row of the trader's snapshot SHOW that the trader's
+        client did not place the order? (Owner decision 12: "the executor
+        recognises a foreign order by client, not by owner name".)
+
+        Yes when the snapshot states the trader's client id and the row
+        carries an API order id under ANOTHER client's id, or is a working
+        order with no API order id (typed into TWS or the mobile app;
+        ``order_identity``: such an order is nobody's API order, whatever
+        client id it carries).
+
+        No for everything that shows nothing: a snapshot that states no
+        client id (an older trader_service - every row is then read by the
+        rule there was, the owner name), a row whose client id or order id
+        cannot be read, and an ENDED row with no API order id (IB reports a
+        completed order without one, this client's own included).
+
+        The one statement of it: which stop is the strategy's own
+        (_is_owned_protective), which order is foreign for the deferral
+        prediction (_covering_foreign_row, _foreign_reductions_reserve_all,
+        _named_orders_working) and which orders keep a cut stop short
+        (_orders_not_ours) all ask this.
+        """
+        if isinstance(trader_client_id, bool) or not isinstance(trader_client_id, int):
+            return False
+        number, client = row.get('orderId'), row.get('clientId')
+        if isinstance(number, bool) or not isinstance(number, int):
+            return False
+        if has_api_order_id(number):
+            return isinstance(client, int) and not isinstance(client, bool) and client != trader_client_id
+        return any(row.get(field) in _WORKING_STATUSES for field in ('status', 'brokerStatus'))
+
+    @staticmethod
     def _orders_not_ours(rows, conid, trader_client_id) -> list:
         """Every working SELL order on ``conid`` that the trader's client did
         NOT place and that still holds shares: what each holds, how it is
@@ -6391,19 +6520,14 @@ class AutoExecutor:
         trader's client id, show nothing: such a row is left out, so what the
         list holds is never more than what those orders hold.
         """
-        if isinstance(trader_client_id, bool) or not isinstance(trader_client_id, int):
-            return []
         found = []
         for row in rows:
             if (int(row.get('conId', 0) or 0) != int(conid) or str(row.get('action', '')).upper() != 'SELL'
                     or not any(row.get(field) in _WORKING_STATUSES for field in ('status', 'brokerStatus'))):
                 continue
+            if not AutoExecutor._placed_elsewhere(row, trader_client_id):
+                continue
             number, client = row.get('orderId'), row.get('clientId')
-            if isinstance(number, bool) or not isinstance(number, int):
-                continue
-            another = isinstance(client, int) and not isinstance(client, bool) and client != trader_client_id
-            if has_api_order_id(number) and not another:
-                continue
             try:
                 remaining = max(0.0, float(row.get('totalQuantity', 0) or 0) - float(row.get('filled', 0) or 0))
             except (TypeError, ValueError):
@@ -6631,15 +6755,27 @@ class AutoExecutor:
             logging.debug('auto-executor: stop repair read of %s conId %s not assessed: %r', strategy, conid, ex)
 
     @staticmethod
-    def _is_owned_protective(row, strategy, conid):
+    def _is_owned_protective(row, strategy, conid, trader_client_id=None):
+        """Is this row a protective order of the strategy's OWN?
+
+        It carries the strategy's name, is a SELL stop on the instrument, and
+        does not show that the trader's client did not place it
+        (_placed_elsewhere; owner decision 12). Another API client's stop
+        under the strategy's name, or one typed into TWS, is not the
+        strategy's protection: the trader never cancels it, so a close that
+        waited for its cancel waited for ever (BUG-11, the executor's half).
+        ``trader_client_id`` is the client id the trader's snapshot states;
+        without one the owner name decides alone, as it always did.
+        """
         return (split_order_reference(row.get('orderRef'))[0] == strategy
                 and int(row.get('conId', 0) or 0) == conid
                 and str(row.get('action', '')).upper() == 'SELL'
-                and str(row.get('orderType', '')).upper() in ('STP', 'STP LMT', 'TRAIL', 'TRAIL LIMIT'))
+                and str(row.get('orderType', '')).upper() in ('STP', 'STP LMT', 'TRAIL', 'TRAIL LIMIT')
+                and not AutoExecutor._placed_elsewhere(row, trader_client_id))
 
     @classmethod
-    def _protective_rows(cls, rows, strategy, conid):
-        return [row for row in rows if cls._is_owned_protective(row, strategy, conid)
+    def _protective_rows(cls, rows, strategy, conid, trader_client_id=None):
+        return [row for row in rows if cls._is_owned_protective(row, strategy, conid, trader_client_id)
                 and str(row.get('status', '')) in ('PendingSubmit', 'ApiPending', 'PreSubmitted', 'Submitted', 'PendingCancel')]
 
     def _own_live_protectives(self, sdk, strategy: str, conid: int) -> list:
@@ -6650,7 +6786,8 @@ class AutoExecutor:
         if hasattr(rows, 'to_dict'):
             rows = rows.to_dict('records')
         return [int(row['orderId'])
-                for row in self._unreleased(self._protective_rows(rows, strategy, conid), strategy, conid)]
+                for row in self._unreleased(self._protective_rows(rows, strategy, conid, snapshot.get('client_id')),
+                                            strategy, conid)]
 
     def _say_stops_not_reported(self, strategy: str, conid: int, own: list) -> None:
         """Report only: the holding's stop is counted from a row the broker
