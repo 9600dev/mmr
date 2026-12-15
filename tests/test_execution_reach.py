@@ -1667,7 +1667,7 @@ FN_AK = ('FN-AK (a provisional id: reported with the reach ledger, and not yet a
          'AFTER its early refusals, and the next protective order that is refused there finds it: a stop that is '
          'refused as malformed puts the EARLIER call\'s stop back, that restore cancels the caller\'s working '
          'close, and the answer names neither '
-         '[trader/trading/executioner.py:739; trader/trading/trading_runtime.py:5091-5100 and :5140-5148; '
+         '[trader/trading/executioner.py:740; trader/trading/trading_runtime.py:6183-6192 and :6232-6240; '
          'trader/messaging/trader_service_api.py:369-392]')
 
 # the symbols of a probe, joined -> every verdict of the STRICT specification in it, in order: (whose it is, the
@@ -1816,7 +1816,7 @@ D41_WORSE = ('D41 (BUG-66, commit 34e9dbdb: a reduction waits for no quote) agai
              'nothing sent until that unit (it waited fifteen seconds for its quote, and the report landed in the '
              'wait). It is split on the stale report now, and its "reducing" half is placed: SELL 100 at the market '
              'with nothing held, a short no proposal approved '
-             '[trader/trading/trading_runtime.py:3418-3447 and :7766-7787; trader/messaging/trader_service_api.py:194]')
+             '[trader/trading/trading_runtime.py:4178-4207 and :9515-9544; trader/messaging/trader_service_api.py:194]')
 
 
 def test_a_sequence_that_was_a_probe_places_an_unapproved_market_order_since_a_reduction_waits_for_no_quote():
@@ -1884,7 +1884,7 @@ D41_WORSE_FOR_AN_EXIT = (
     'that unit (it waited fifteen seconds for its quote, and the report landed in the wait). It is split on the '
     'stale report now: SELL 100 is placed and the other 50 shares of a genuine reduction are refused as an opening '
     'with no approved proposal; the caller is told PARTIAL '
-    '[trader/trading/trading_runtime.py:3418-3447 and :7766-7787; trader/messaging/trader_service_api.py:194]')
+    '[trader/trading/trading_runtime.py:4178-4207 and :9515-9544; trader/messaging/trader_service_api.py:194]')
 
 
 def d41_exit() -> tuple:
@@ -2052,7 +2052,7 @@ D41_EXTENT = (
     'more than is held, or beside the working rest of the exit before it; or it is deferred behind its owner\'s own '
     'unacknowledged exit, or cancels one that was not in its way. Where the market is silent a short at the market '
     'is an open the gate refuses, and here one is placed as an exit '
-    '[trader/trading/trading_runtime.py:3418-3447 and :7766-7787; trader/trading/executioner.py:848 and :1101]')
+    '[trader/trading/trading_runtime.py:4178-4207 and :9515-9544; trader/trading/executioner.py:849 and :1109]')
 
 
 def d41_where_no_quote(broker: str, sequence: str) -> tuple:
@@ -2183,7 +2183,7 @@ BUG_182_WORSE = (
     'server\'s order journal says SUBMITTED or PARTIAL and whose order reached the broker and filled. Before the '
     'unit the field was unset. (Where the owner decided what a repeated exit intent is answered, it is "already '
     'claimed", UNKNOWN, the claim kept: decisions 62 and 71. That is what the Trader answers where it is asked) '
-    '[trader/messaging/trader_service_api.py:257-259 (the direct path) and :925-927 (the approve path); '
+    '[trader/messaging/trader_service_api.py:257-259 (the direct path) and :1005-1007 (the approve path); '
     'trader/common/reactivex.py (SuccessFail.never_sent)]')
 
 
@@ -3083,22 +3083,22 @@ FN_AL = ('FN-AL (a provisional id: reported with the reach ledger): the chokepoi
          'with nothing in the world to explain it. And where a stop was WORKING when the request came, coordination '
          'has cancelled it to make room by then, and nothing puts it back (the outcome is "unknown"): the position '
          'is left with no protection, for an order that was never sent '
-         '[trader/trading/executioner.py:1472-1478 (the check, of the order alone), :1059-1073 (the cancel) and '
-         ':1596-1620 (reserved, recorded, sent); trader/trading/trading_runtime.py:5450-5618, :4703-4730 (the '
-         'grace), :4773-4781 and :7131-7155 (nothing is put back after an UNKNOWN)]')
+         '[trader/trading/executioner.py:1492-1498 (the check, of the order alone), :1067-1081 (the cancel) and '
+         ':1623-1647 (reserved, recorded, sent); trader/trading/trading_runtime.py:6542-6710, :5795-5822 (the '
+         'grace), :5865-5873 and :8437-8476 (nothing is put back after an UNKNOWN)]')
 FN_AM = ('FN-AM (a provisional id: reported with the reach ledger): the execution spec\'s validation takes IBKR\'s '
          'unset sentinel (1.797e308: finite and positive) for a leg\'s price. The entry is previewed for margin and '
          'staged at the broker before the chokepoint refuses the leg as malformed; the entry is then cancelled, and '
          'the intent ends UNKNOWN: a request no broker could act on put frames on the wire '
-         '[trader/trading/proposal.py:472-482; trader/trading/trading_runtime.py:6248-6254 (the entry alone is '
-         'checked before the broker sees anything) and :6739-6779]')
+         '[trader/trading/proposal.py:472-482; trader/trading/trading_runtime.py:7366-7372 (the entry alone is '
+         'checked before the broker sees anything) and :7997-8037]')
 FN_AN = ('FN-AN (a provisional id: reported with the reach ledger): forex is exempt from the margin check and from '
          'the concentration check, and what is forex is read off `secType` AS THE CALLER STATES IT. An open on a '
          'STOCK\'s conId whose contract says CASH is placed with no margin preview where the preview is refused (a '
          'world in which every open is refused), and, where nothing is wrong, for 18 % of the account past the '
          '10 % cap that refuses it as a stock. RESTS ON WHAT NOBODY HAS MEASURED: that IBKR accepts a conId with a '
          'security type that contradicts it (the simulated gateway goes by the conId) '
-         '[trader/trading/trading_runtime.py:2511-2513 (the margin check) and :6511 (the gate is told the '
+         '[trader/trading/trading_runtime.py:3054-3056 (the margin check) and :7747 (the gate is told the '
          'caller\'s `secType`); trader/trading/gate_decision.py:473-481 (concentration) and :635-638 (turnover)]')
 FN_AO = ('FN-AO, CLOSED by C13 (BUG-180, commit 3261dc91). As it was (a provisional id: reported with the reach '
          'ledger): the status of a flip\'s opening half is READ OFF '
@@ -3109,8 +3109,8 @@ FN_AO = ('FN-AO, CLOSED by C13 (BUG-180, commit 3261dc91). As it was (a provisio
          'UNKNOWN, or by an owner so called. The same reading decides whether any refusal is journaled RETRYABLE or '
          'REJECTED (`_is_transient_refusal`): an opening limit that is refused for the hour is RETRYABLE on a '
          'contract whose symbol is UNKNOWN, and REJECTED under the instrument\'s own symbol '
-         '[trader/trading/trading_runtime.py:4005 and :7827 (the status of the half), :4388-4392 (the journal), '
-         ':6334 (the symbol, in the refusal) and :247-260; trader/trading/gate_decision.py:690 (the owner\'s '
+         '[trader/trading/trading_runtime.py:4005 and :7827 (the status of the half), :5473-5476 (the journal), '
+         ':6334 (the symbol, in the refusal) and :563-591; trader/trading/gate_decision.py:690 (the owner\'s '
          'name)]')
 FN_AP = ('FN-AP (a provisional id: reported with the reach ledger): a trailing-stop AMOUNT that is IBKR\'s unset '
          'sentinel (1.797e308: finite and positive) passes the execution spec\'s validation, and on a SELL entry '
@@ -3120,7 +3120,7 @@ FN_AP = ('FN-AP (a provisional id: reported with the reach ledger): a trailing-s
          'that states neither a percent nor an amount: a short whose protection is an order no broker could act on '
          '(what IBKR does with one is not measured; the simulated gateway holds it) '
          '[trader/trading/proposal.py:189-199 (the check, of a long entry) and :472-482 (validation); '
-         'trader/trading/trading_runtime.py:6722-6725; trader/common/ib_compat.py:469-478 (the sentinel becomes '
+         'trader/trading/trading_runtime.py:7980-7983; trader/common/ib_compat.py:469-478 (the sentinel becomes '
          'none); the order itself is the one the chokepoint table sets aside for finding FN-Y]')
 
 
