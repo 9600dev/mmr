@@ -8,7 +8,8 @@ Both verdicts decide whether an instrument is FREE for another order:
   filed ``UNKNOWN`` the key stays reserved until the trader proves nothing was
   sent; ``DEFERRED`` keeps one close request waiting behind another owner's
   working order;
-* an OPEN intent left without a broker order by a crash is retired as "never
+* an OPEN intent left without a broker order - by a crash, or by a submission
+  call of the running process that returned without one - is retired as "never
   submitted" - key freed, no cooldown - or kept as a reservation.
 
 THE HARMS
@@ -53,6 +54,7 @@ from trader.trading.submission_outcome import (
     PROPOSAL_MISSING, PROTECTIVE, REJECTED, RETRYABLE, UNKNOWN, UNPROVEN, approval_reached, classify_submission,
     deferral_text, never_submitted_verdict, predates_process, submission_outcome,
 )
+from trader.trading.submission_outcome import CLAIM_STATUSES, NEVER_SENT, PROOFS, RESUME, trader_proof
 
 _SETTINGS = settings(max_examples=500, deadline=None)
 
@@ -351,9 +353,9 @@ _STATUSES = _NEVER_APPROVED + _REACHED
 _STATUS_LISTS = [combination for length in range(4) for combination in itertools.product(_STATUSES, repeat=length)]
 _LADDER = [
     dict(proposal_recorded=recorded, proposal_statuses=statuses, order_ids_recorded=ids,
-         trader_asked=asked, retry_safe=retry_safe, order_observed=observed)
+         trader_asked=asked, never_sent=never_sent, order_observed=observed)
     for recorded in (False, True) for statuses in _STATUS_LISTS for ids in (False, True)
-    for asked in (False, True) for retry_safe in (None, False, True) for observed in (False, True)
+    for asked in (False, True) for never_sent in (None, False, True) for observed in (False, True)
 ]
 
 
@@ -367,6 +369,16 @@ def _reached(facts):
     return any(status in _REACHED for status in facts['proposal_statuses'])
 
 
+def _gone(facts):
+    """The intent recorded a proposal and the store no longer has it (or the
+    row that carries its number was not created for the intent)."""
+    return facts['proposal_recorded'] and not facts['proposal_statuses']
+
+
+def _only_the_trader_can_say(facts):
+    return _reached(facts) or _gone(facts)
+
+
 class TestAnOpeningIsDeclaredNeverSentOnlyOnProof:
     def test_every_combination_is_enumerated(self):
         assert len(_STATUS_LISTS) == 1 + 7 + 49 + 343 and len(_LADDER) == 400 * 2 * 2 * 2 * 3 * 2
@@ -376,20 +388,20 @@ class TestAnOpeningIsDeclaredNeverSentOnlyOnProof:
         own it, and the next BUY buys the same shares again."""
         for facts, verdict in _verdicts():
             if verdict in NEVER_SUBMITTED:
-                assert (not _reached(facts)
-                        or (facts['trader_asked'] and facts['retry_safe'] is True
+                assert (not _only_the_trader_can_say(facts)
+                        or (facts['trader_asked'] and facts['never_sent'] is True
                             and not facts['order_observed'])), facts
 
     def test_the_absence_of_the_traders_affirmation_is_never_the_affirmation(self):
-        for facts, verdict in _verdicts(lambda f: _reached(f) and f['retry_safe'] is not True):
+        for facts, verdict in _verdicts(lambda f: _only_the_trader_can_say(f) and f['never_sent'] is not True):
             assert verdict not in NEVER_SUBMITTED, facts
 
     def test_an_affirmation_nobody_read_is_not_one(self):
-        for facts, verdict in _verdicts(lambda f: _reached(f) and not f['trader_asked']):
+        for facts, verdict in _verdicts(lambda f: _only_the_trader_can_say(f) and not f['trader_asked']):
             assert verdict not in NEVER_SUBMITTED, facts
 
     def test_an_order_for_the_intent_contradicts_the_affirmation(self):
-        for facts, verdict in _verdicts(lambda f: _reached(f) and f['order_observed']):
+        for facts, verdict in _verdicts(lambda f: _only_the_trader_can_say(f) and f['order_observed']):
             assert verdict not in NEVER_SUBMITTED, facts
 
     def test_order_ids_the_proposal_kept_outrank_the_trader(self):
@@ -398,8 +410,21 @@ class TestAnOpeningIsDeclaredNeverSentOnlyOnProof:
             assert verdict == ORDER_IDS_RECORDED, facts
 
     def test_a_recorded_proposal_the_store_no_longer_has_proves_nothing(self):
-        for facts, verdict in _verdicts(lambda f: f['proposal_recorded'] and not f['proposal_statuses']):
-            assert verdict == PROPOSAL_MISSING, facts
+        """The store's silence is never proof. Only the trader can say (owner
+        decision 18): it is asked, and the opening is retired on its statement
+        with no order shown - never on less; without it the proposal is
+        "missing" and the reservation stays."""
+        for facts, verdict in _verdicts(_gone):
+            if facts['order_ids_recorded']:
+                assert verdict == PROPOSAL_MISSING, facts
+            elif not facts['trader_asked']:
+                assert verdict == ASK_TRADER, facts
+            elif facts['never_sent'] is True and not facts['order_observed']:
+                assert verdict == RETRYABLE, facts
+            else:
+                assert verdict == PROPOSAL_MISSING, facts
+        for facts, verdict in _verdicts(lambda f: not _gone(f)):
+            assert verdict != PROPOSAL_MISSING, facts
 
     def test_an_unheard_of_status_counts_as_having_reached_approval(self):
         assert approval_reached('A_STATUS_NOBODY_HAS_HEARD_OF') is True
@@ -421,18 +446,20 @@ class TestAnOpeningThatProvablyWasNotSentIsRetired:
             assert verdict == NEVER_APPROVED, facts
 
     def test_the_traders_proof(self):
-        for facts, verdict in _verdicts(lambda f: _reached(f) and not f['order_ids_recorded'] and f['trader_asked']
-                                        and f['retry_safe'] is True and not f['order_observed']):
+        for facts, verdict in _verdicts(lambda f: _only_the_trader_can_say(f) and not f['order_ids_recorded']
+                                        and f['trader_asked']
+                                        and f['never_sent'] is True and not f['order_observed']):
             assert verdict == RETRYABLE, facts
 
     def test_the_trader_is_asked_exactly_when_only_it_can_answer(self):
         for facts, verdict in _verdicts():
-            needed = _reached(facts) and not facts['order_ids_recorded'] and not facts['trader_asked']
+            needed = (_only_the_trader_can_say(facts) and not facts['order_ids_recorded']
+                      and not facts['trader_asked'])
             assert (verdict == ASK_TRADER) == needed, facts
 
     def test_everything_else_stays_reserved(self):
         for facts, verdict in _verdicts(lambda f: _reached(f) and not f['order_ids_recorded'] and f['trader_asked']
-                                        and not (f['retry_safe'] is True and not f['order_observed'])):
+                                        and not (f['never_sent'] is True and not f['order_observed'])):
             assert verdict == UNPROVEN, facts
 
     def test_unread_facts_default_to_what_resolves_nothing(self):
@@ -441,11 +468,17 @@ class TestAnOpeningThatProvablyWasNotSentIsRetired:
         # the affirmation was read but the order rows were not: still nothing is resolved
         assert never_submitted_verdict(True, ('APPROVED',), False, True, True) == UNPROVEN
         assert never_submitted_verdict(False, ()) == NEVER_PROPOSED
-        assert never_submitted_verdict(True, ()) == PROPOSAL_MISSING
+        assert never_submitted_verdict(True, ()) == ASK_TRADER
+        assert never_submitted_verdict(True, (), False, True) == PROPOSAL_MISSING
+        assert never_submitted_verdict(True, (), False, True, True) == PROPOSAL_MISSING
 
 
-class TestOnlyAnIntentOfAnEarlierProcessIsJudged:
-    """A submission of THIS process may still be in flight on another thread."""
+class TestOnlyAnIntentOfAnEarlierProcessIsPutToTheLadder:
+    """A submission of THIS process may still be in flight on another thread,
+    and the proposals of this process may still be moving: its intents are
+    never put to the proposal-store ladder. One whose own submission call has
+    returned without a broker order is judged by the trader's journal alone
+    (``TestWhatTheTradersJournalProves``)."""
 
     @pytest.mark.parametrize('started_at,created_at,earlier', [
         (1000.0, 999.9, True),
@@ -468,3 +501,95 @@ class TestOnlyAnIntentOfAnEarlierProcessIsJudged:
     @given(started=st.floats(allow_nan=False), created=st.floats(allow_nan=False))
     def test_for_readable_times_it_is_strictly_earlier(self, started, created):
         assert predates_process(started, created) is (created < started)
+
+
+# ---------------------------------------------------------------------------
+# trader_proof: what the trader's journal proves about an intent with no order
+# ---------------------------------------------------------------------------
+
+_PROOF_CASES = [
+    dict(kind=kind, same_process=same, claim_status=status, reserved_orders=reserved, order_observed=observed)
+    for kind in (OPEN, CLOSE, PROTECTIVE, 'SOMETHING_ELSE') for same in (False, True)
+    for status in (None,) + CLAIM_STATUSES + ('A_STATUS_NOBODY_HAS_HEARD_OF',)
+    for reserved in (None, 0, 1, 2) for observed in (False, True)
+]
+
+
+def _proofs(condition=lambda case: True):
+    chosen = [(case, trader_proof(**case)) for case in _PROOF_CASES if condition(case)]
+    assert chosen, 'the condition selects no case: the property would be vacuous'
+    return chosen
+
+
+def _ended_with_nothing_reserved(case):
+    return (case['claim_status'] in ('REJECTED', 'RETRYABLE') and case['reserved_orders'] == 0
+            and not case['order_observed'])
+
+
+class TestWhatTheTradersJournalProves:
+    """Owner decision 18: an executor intent with no broker evidence is
+    resolved "once the trader's journal shows the claim ended with no reserved
+    order" - and on nothing less. Declared unsent wrongly, the order that DID
+    go out fills with no holding to own it and the next signal sends another.
+
+    One cell is deliberately NOT stated here: an OPEN of the RUNNING process
+    whose claim ended RETRYABLE. Decision 18's recommendation ("in the same
+    process for REJECTED only") and decision 19 ("resolved by decision 18's
+    journal rule on the executor's next pass") answer it differently; it is
+    the owner's to decide, and is pinned as built in
+    ``tests/test_open_resolved_by_the_traders_journal.py``."""
+
+    def test_every_combination_is_enumerated(self):
+        assert len(_PROOF_CASES) == 4 * 2 * 9 * 4 * 2
+
+    def test_the_answer_is_one_of_three(self):
+        for case, proof in _proofs():
+            assert proof in PROOFS and PROOFS == (NEVER_SENT, RESUME, UNPROVEN), case
+
+    def test_no_claim_and_a_claim_that_has_not_ended_prove_nothing(self):
+        """"The trader shows nothing for it" is not proof: the request may
+        still be queued. Nor is a claim still CLAIMED or SUBMITTING, one that
+        ended with an order, or a status nobody has heard of."""
+        for case, proof in _proofs(lambda c: c['claim_status'] not in ('REJECTED', 'RETRYABLE')):
+            assert proof == UNPROVEN, case
+
+    def test_a_claim_that_reserved_an_order_or_whose_orders_were_not_counted_proves_nothing(self):
+        for case, proof in _proofs(lambda c: c['reserved_orders'] != 0):
+            assert proof == UNPROVEN, case
+
+    def test_an_order_shown_for_the_intent_outweighs_its_claim(self):
+        for case, proof in _proofs(lambda c: c['order_observed']):
+            assert proof == UNPROVEN, case
+
+    def test_only_an_open_and_a_close_are_resolved_by_it(self):
+        for case, proof in _proofs(lambda c: c['kind'] not in (OPEN, CLOSE)):
+            assert proof == UNPROVEN, case
+
+    def test_a_claim_that_ended_rejected_with_nothing_reserved_ends_the_attempt(self):
+        """BUG-85: the clean refusal whose reply was lost. In the process
+        that sent it and in a later one, for an opening and for a close."""
+        for case, proof in _proofs(lambda c: c['kind'] in (OPEN, CLOSE) and c['claim_status'] == 'REJECTED'
+                                   and _ended_with_nothing_reserved(c)):
+            assert proof == NEVER_SENT, case
+
+    def test_a_close_whose_claim_ended_retryable_may_be_sent_again(self):
+        for case, proof in _proofs(lambda c: c['kind'] == CLOSE and c['claim_status'] == 'RETRYABLE'
+                                   and _ended_with_nothing_reserved(c)):
+            assert proof == RESUME, case
+        for case, proof in _proofs(lambda c: not (c['kind'] == CLOSE and c['claim_status'] == 'RETRYABLE')):
+            assert proof != RESUME, case
+
+    def test_an_open_an_earlier_process_left_is_retired_on_a_retryable_claim_too(self):
+        """As before the trader stated the proof in a field of its own: the
+        executor never re-enters an opening's claim."""
+        for case, proof in _proofs(lambda c: c['kind'] == OPEN and not c['same_process']
+                                   and c['claim_status'] == 'RETRYABLE' and _ended_with_nothing_reserved(c)):
+            assert proof == NEVER_SENT, case
+
+    def test_unread_facts_resolve_nothing(self):
+        """Order rows nobody read count as an order; a count nobody read is
+        not zero."""
+        assert trader_proof(OPEN, False, 'REJECTED', 0, None) == UNPROVEN
+        assert trader_proof(OPEN, False, 'REJECTED', None, False) == UNPROVEN
+        assert trader_proof(OPEN, False, None, 0, False) == UNPROVEN
+        assert trader_proof(OPEN, False, 'REJECTED', 0, False) == NEVER_SENT
