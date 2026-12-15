@@ -8224,6 +8224,19 @@ class Trader():
                 # direct order door does the same). It used to turn a placed,
                 # accepted stop into an UNKNOWN failure.
                 ok = SuccessFail.success(obj=result_trade)
+                # The time in force the order was PLACED with, as a field of
+                # the reply (the report-only part of decision 150, BUG-242):
+                # an order that arrives with none is given DAY by the last
+                # check before the send, with a WARNING in the trader's log
+                # only, and a DAY stop is gone at the close while the reply
+                # read "protected". What an empty value should become is the
+                # owner's; this states what it became. A field of its own:
+                # `warnings` is where cancelled exits are named.
+                try:
+                    setattr(ok, 'time_in_force', str(getattr(result_trade.order, 'tif', '') or ''))
+                except Exception as ex:
+                    logging.error('place_standalone_order: could not state the time in force of the order '
+                                  '(its result stands as it is): %s', ex)
                 try:
                     if verdict == UNCONFIRMED:
                         # Kept on no verdict at all. If the broker ends it later

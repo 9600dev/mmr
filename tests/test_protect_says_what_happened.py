@@ -645,3 +645,26 @@ def test_the_fallback_sentence_names_the_orders_it_holds():
         assert note == (" Working exit order(s) [41, 42, '?'] were CANCELLED to make room for this placement and "
                         "could not be accounted for (RuntimeError: ledger down): check `mmr orders` and re-protect "
                         "AUDIT if it is still held.")
+
+
+# ---------------------------------------------------------------------------
+# 6. The report-only part of decision 150 (BUG-242): the time in force that was applied
+# ---------------------------------------------------------------------------
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize('asked, placed', [('GTC', 'GTC'), ('', 'DAY'), ('DAY', 'DAY')])
+async def test_a_placed_protective_order_states_the_time_in_force_it_was_placed_with(tmp_path, asked, placed):
+    """A protective order that reaches the server with an empty time in force is given DAY by
+    the last check before the send - a stop that is gone at the close - and the reply said
+    nothing of it. What an empty value should become is the owner's (decision 150); the reply
+    now states what it became, in a field of its own. The order sent is what it was."""
+    stack = staged_stack(tmp_path, held=100, other_held=50)
+    try:
+        result = await stack.api.place_standalone_order(audit(), 'SELL', 100, 'STP', aux_price=8.25, tif=asked)
+
+        assert result.is_success(), result.error
+        (sent,) = stack.broker.sent
+        assert sent.tif == placed and result.time_in_force == placed
+        assert result.warnings == []
+    finally:
+        stack.close()
