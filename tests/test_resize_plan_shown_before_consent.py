@@ -74,7 +74,7 @@ class _Stage:
 
     def __init__(self, trader, ib, gateway, rpc, mmr):
         self.trader, self.ib, self.gateway, self.rpc, self.mmr = trader, ib, gateway, rpc, mmr
-        self._start = len(gateway.sent)
+        self._start = self._origin = len(gateway.sent)
 
     async def run(self, argv: str, *, json_mode: bool = True):
         out, status = await asyncio.to_thread(_run, self.mmr, argv, json_mode=json_mode)
@@ -101,6 +101,9 @@ class _Stage:
 
     def sent(self) -> list:
         return _sent(self.trader, _traffic(self.gateway, self._start))
+
+    def sent_from_the_start(self) -> list:
+        return _sent(self.trader, _traffic(self.gateway, self._origin))
 
     def asked(self, method: str) -> list:
         return [call for call in self.rpc.calls if call.method == method]
