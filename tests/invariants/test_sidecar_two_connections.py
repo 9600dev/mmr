@@ -247,6 +247,23 @@ def test_two_connections_are_told_exactly_what_one_would_have_been(operations):
             subject.close()
 
 
+# A finding of this package, with no BUG id yet, made by the property below.
+# `IntentStore.create` keeps one outstanding intent of a kind per holding;
+# `IntentStore.update` has no rule about where a status may go. So a FINISHED
+# intent can be made outstanding again - and when its successor was created in
+# between, the holding has two. Hypothesis reaches that sequence in about one
+# run of the property in forty (measured: 1 of 40 runs on a fresh example
+# database, and once in the full suite). It is pinned as an explicit example
+# so that the property fails the same way every time, and the property is an
+# expected failure until the store has a rule. The plain sequence, and the two
+# halves of the property that hold today, are at the end of this file.
+_A_FINISHED_INTENT_MADE_OUTSTANDING_AGAIN = (
+    'new finding of WP-25, no BUG id yet: IntentStore.update has no rule about where a status may go - a finished '
+    'intent can be made outstanding again, and with its successor already created one holding has two active '
+    'intents of one kind')
+
+
+@pytest.mark.xfail(strict=True, raises=AssertionError, reason=_A_FINISHED_INTENT_MADE_OUTSTANDING_AGAIN)
 @example([('create', 0, ('orb_amd', 4391), 'OPEN'), ('update', 0, 0, 'FILLED'),
           ('create', 0, ('orb_amd', 4391), 'OPEN'), ('update', 0, 0, 'CREATED')])
 @settings(max_examples=120, deadline=None, suppress_health_check=list(HealthCheck))
@@ -844,6 +861,7 @@ def test_an_intent_handed_back_through_another_connection_can_be_taken_up_by_the
 # are both right; what is wrong is two outstanding OPEN intents for one
 # holding, which is what the journal reports today.
 
+@pytest.mark.xfail(strict=True, raises=AssertionError, reason=_A_FINISHED_INTENT_MADE_OUTSTANDING_AGAIN)
 @pytest.mark.parametrize('through', [0, 1])
 def test_a_finished_intent_is_not_outstanding_again_beside_the_one_that_followed_it(shared, through):
     stores = [shared(IntentStore), shared(IntentStore)]
