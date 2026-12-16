@@ -102,6 +102,10 @@ class Picture:
         self.reads += 1
         if self.unreadable:
             raise ConnectionError('positions unavailable')
+        return self.rows()
+
+    def rows(self) -> list:
+        """The rows the trader has been told (not counted as a read of the Trader's)."""
         rows = []
         for conid, quantity in self.told.items():
             contract, _held, cost = self.broker.positions[conid]
@@ -145,6 +149,23 @@ class Picture:
         trader._setup_owed, trader._setup_complete_ib, trader._positions_synced_ib = True, None, None
         self.told = {conid: 0 for conid in self.told}
 
+    def unread_but_listed(self) -> None:
+        """A set-up is owed on the connection in force and MMR's own positions read has not
+        completed - but the connection's own list already holds the account's rows, with their
+        sizes: ib_async's connect loads the positions before ``connectedEvent``, and that list
+        is what the Trader's position read answers from meanwhile. The state of every connect
+        and reconnect, between the connect and the set-up's own read."""
+        trader = self.trader
+        trader._setup_owed, trader._setup_complete_ib, trader._positions_synced_ib = True, None, None
+        trader.client.ib.positions = lambda account=None: self.rows()
+
+    def flag_after(self, seconds: float) -> None:
+        """... and the set-up's own positions read completes ``seconds`` from now: the rows are
+        what they were; the set-up is still owed."""
+        trader = self.trader
+        asyncio.get_running_loop().call_later(
+            seconds, lambda: setattr(trader, '_positions_synced_ib', trader.client.ib))
+
     def read_after(self, seconds: float, *, completes_the_setup: bool = False) -> None:
         """... and the set-up's positions read is answered ``seconds`` of the loop's clock from
         now. The set-up itself is still owed afterwards, unless stated. No event is delivered:
@@ -157,6 +178,19 @@ class Picture:
             if completes_the_setup:
                 trader._setup_complete_ib = trader.client.ib
         asyncio.get_running_loop().call_later(seconds, read)
+
+
+def send_times(broker) -> list:
+    """The instant (the event loop's clock) at which each order reaches the broker from now on,
+    in the order of ``broker.sent``."""
+    times, accept = [], broker._accept
+
+    def accepted(contract, order, record):
+        times.append(round(asyncio.get_running_loop().time(), 6))
+        return accept(contract, order, record)
+
+    broker._accept = accepted
+    return times
 
 
 def sent_rows(broker, since: int = 0) -> list:

@@ -4476,7 +4476,13 @@ class Trader():
             if not waiter.done():
                 waiter.set_result(None)
 
-        for waiter in list(waiters):
+        # In the order the waits BEGAN (one place per order, kept for the
+        # whole wait): the order asked first looks first, and so reaches the
+        # order lock first.
+        for place in list(waiters):
+            waiter = place[0]
+            if waiter is None:
+                continue
             loop = waiter.get_loop()
             if loop is running:
                 wake(waiter)
@@ -4607,6 +4613,7 @@ class Trader():
         (its waiter is removed). Never raises but for a cancellation: a wait
         that fails is a wait that was not made."""
         waited_for, ended, began, ends = '', 'it is there', 0.0, math.inf
+        place: Optional[List[Any]] = None
         loop = asyncio.get_running_loop()
         try:
             conid = contract if type(contract) is int else _conid_or_none(contract)
@@ -4634,7 +4641,11 @@ class Trader():
                         self._position_picture_changed()
                     break
                 waiter = loop.create_future()
-                waiters.append(waiter)
+                if place is None:
+                    place = [waiter]
+                    waiters.append(place)       # once: this order's place in the line
+                else:
+                    place[0] = waiter
                 # The next instant of the poll: on a grid counted from the
                 # start of the wait, not from the last waking (no drift), and
                 # never later than the end of the order's one wait.
@@ -4645,19 +4656,28 @@ class Trader():
                 except TimeoutError:
                     pass
                 finally:
-                    if waiter in waiters:
-                        waiters.remove(waiter)
+                    place[0] = None
                 if self.client.ib is not ib or ib.isConnected() is not True:
                     ended = 'the connection it was awaited on is gone'
                     break
                 read_rows = read_rows or gap == 'unread'
                 gap = self._position_picture_gap(conid, read_rows)
+                if not gap and waiters and waiters[0] is not place:
+                    # The picture is there, and orders that began to wait
+                    # BEFORE this one are still in the line (this one looked
+                    # first only because its own look-again came first): they
+                    # look now, and go first.
+                    self._position_picture_changed()
+                    await asyncio.sleep(0)
         except asyncio.CancelledError:
             ended = 'the request was cancelled inside the wait'
             raise
         except Exception as ex:     # noqa: BLE001 - see the docstring
             ended = f'the wait failed ({_named(ex)})'
         finally:
+            line = self.__dict__.get('_position_picture_waiters')
+            if place is not None and line and place in line:
+                line.remove(place)
             # One line per wait that was made. An order whose bound was
             # already spent where it came by (at the service's door) has said
             # its line there.

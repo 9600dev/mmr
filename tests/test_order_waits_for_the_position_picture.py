@@ -37,11 +37,14 @@ on the tree before the rule, is ``tests/test_position_picture_exit_differential.
 from __future__ import annotations
 
 import asyncio
+import logging
+from types import SimpleNamespace
+from unittest.mock import MagicMock
 
 import pytest
 
 from order_lock_harness import run_on_virtual_clock
-from position_picture_support import Picture, sent_rows
+from position_picture_support import Picture, send_times, sent_rows
 from staged_broker import audit, other, staged_stack
 from trader.trading.trading_runtime import Trader
 
@@ -598,3 +601,63 @@ def test_no_order_waits_for_positions_on_a_link_that_is_down(tmp_path):
         return made, loop.time()
 
     assert _run(tmp_path, scenario) == ([], 0.0)
+
+
+# ---------------------------------------------------------------------------
+# 7. The line of orders that wait; one bound per order; what stamps a fill; a new IB object
+#    (added after the review of the unit as first built)
+# ---------------------------------------------------------------------------
+
+def _two_orders_on_one_instrument(tmp_path, state, arrives, second_at):
+    """An exit of AUDIT asked at 0 and an opening of AUDIT asked ``second_at`` later, both in
+    ``state``; the picture arrives at ``arrives``. The broker stays silent about the opening,
+    so whichever order takes the order lock first holds the other out for the verdict wait
+    (6 s here). Returns [(side, seconds after the exit was asked)] in the order sent."""
+    async def main(loop):
+        stack = staged_stack(tmp_path, held=100, other_held=30, gate=True, verdict_wait=6.0)
+        picture = Picture(stack, lag=arrives if state == 'fill' else None)
+        try:
+            if state == 'fill':
+                stack.broker.on_exchange(lambda sent: sent.action == 'BUY', stack.broker.filled)
+                assert (await _approve(stack, 'BUY', 100)).is_success()
+                picture.lag = None
+            elif state == 'row':
+                picture.no_size(audit().conId)
+                picture.sizes_after(arrives, audit().conId)
+            else:
+                picture.unread()
+                picture.read_after(arrives, completes_the_setup=True)
+            stack.broker.on_exchange(lambda sent: sent.action == 'BUY', stack.broker.silent)
+            first, times, asked = len(stack.broker.sent), send_times(stack.broker), loop.time()
+
+            async def opening():
+                await asyncio.sleep(second_at)
+                return await _approve(stack, 'BUY', 10)
+
+            await asyncio.gather(_direct(stack, 'SELL', 100), opening())
+            return [(sent.action, round(at - asked, 6)) for sent, at in zip(stack.broker.sent[first:], times)]
+        finally:
+            stack.close()
+
+    return run_on_virtual_clock(main)
+
+
+@pytest.mark.parametrize('arrives, second_at', [(0.42, 0.05), (0.5, 0.05), (0.38, 0.03), (0.33, 0.07), (0.27, 0.09)])
+@pytest.mark.parametrize('state', ['fill', 'row', 'unread'])
+def test_orders_that_wait_go_on_in_the_order_they_were_asked(tmp_path, state, arrives, second_at):
+    """Each order keeps ONE place in the line of orders that wait, taken when its wait begins.
+    The exit asked first is the first sent when the picture arrives - where a message tells
+    the trader (a position report), at that instant; where none does (a row's size, a positions
+    read with no event here), at the first look-again of either order - and never behind the
+    order asked after it. (As first built, a waiter was put at the END of the line after each
+    look-again: the opening asked second took the order lock first in most of these timings,
+    and the exit was sent a whole verdict wait later - 6.42 s where the tree before the rule
+    sent it at once.)"""
+    sent = _two_orders_on_one_instrument(tmp_path, state, arrives, second_at)
+
+    assert [side for side, _at in sent] == ['SELL', 'BUY']
+    exit_at = sent[0][1]
+    if state == 'fill':
+        assert exit_at == pytest.approx(arrives)                 # the report itself wakes the line
+    else:
+        assert arrives <= exit_at <= arrives + Trader.POSITION_PICTURE_POLL_S + 1e-9
