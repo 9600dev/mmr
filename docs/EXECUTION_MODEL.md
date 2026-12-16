@@ -2036,21 +2036,25 @@ since, with the failure counted. The owner's answer C is about exits.)
 exactly as often as its seed says (the wiring test), though twenty rows are made in
 functions the units changed. Ten of those rows were run, with the unmodified control, in a copy of the tree
 at `44d00ad3` (what a run of the matrix reads is as it is there, but for the reason
-string of FN-E's pin, which was re-worded after it). **Six rows and
-the control were judged by the matrix, in two runs of it, and each is what it is declared
-to be**: S8 (the put-back's disclosure, made in the function that words W2's sentence) is
-KILLED with I5f `undisclosed` first, 9 tests red, as on the final trunk; J3 (the
-overnight rule on both order paths) with I3 `unplaced`, 55, as there; R1 (the reduction
-clamp, in the coordinator) with I2 `now`, 15; P10 (a leg of twice the entry, on the
-approve path) with I10 `attached`, 59; J1 (the clamp that ignores other owners'
-reductions, in the coordinator) with I2 `now`, 15; S3 (trades frozen by a reconnect, made
-in `Trader._live_submitted_trades`, which W4 gave a second way out) with I3 `unplaced`,
-in both of its tiers; the control is QUIET each time. **Four more ran to their ends and
-were NOT judged**: D1b, D7, D9a and JS10 (29, 84, 128 and 2 tests red at tier 1) were among
-the first rows of a matrix that this pass stopped before its last four, to free the
-machine for the gate (J1 and S3 were among them too, and were run again). A matrix that
-did not end writes no record of the tree it ran on, and what it recorded is not read
-back: that is the matrix's own rule, and it was kept.
+string of FN-E's pin, which was re-worded after it). **Eight rows and the control were
+judged by the matrix, in three runs of it, and each is what it is declared to be**: S8
+(the put-back's disclosure, made in the function that words W2's sentence) is KILLED
+with I5f `undisclosed` first, 9 tests red, as on the final trunk; J3 (the overnight rule
+on both order paths) with I3 `unplaced`, 55, as there; R1 (the reduction clamp, in the
+coordinator) with I2 `now`, 15; P10 (a leg of twice the entry, on the approve path) with
+I10 `attached`, 59; J1 (the clamp that ignores other owners' reductions, in the
+coordinator) with I2 `now`, 15; S3 and JS10 (trades frozen by a reconnect, both made in
+`Trader._live_submitted_trades`, which W4 gave a second way out) with I3 `unplaced`, each
+in both of its tiers; D9a (an exit on the opening route of the approve path) with I3
+`unplaced`, 128, as on the final trunk; the control is QUIET each time. **Two more ran to
+their ends and were NOT judged**: D1b and D7 (29 and 84 tests red at tier 1) were among the
+first rows of a matrix that this pass stopped before its last rows, to free the machine
+for the gate. A matrix that did not end writes no record of the tree it ran on, and what
+it recorded is not read back: that is the matrix's own rule, and it was kept. The other
+rows of that matrix were run again and are among the eight. The matrix that was to run
+these two again started nothing: its unmodified control was red in one test, the SDK
+bridge's conversion that is held to real time (127 ms where 100 are allowed, on a loaded
+machine: the last row of the table in section 7), which passes alone.
 
 **The reach ledger was taken again, and no decision came or went.** The source of
 `Trader._place_order_simple` and `Trader._place_expressive_order` changed (W3) and that
