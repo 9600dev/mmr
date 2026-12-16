@@ -786,9 +786,12 @@ Reads:
 - `unsettled_reservations` **> 0 with nothing working at IB** → read
   `mmr reservations` before anything else. Since 2026-12-16 (the owner's answer
   of that day, "Count only blocking rows") the count, in the pulse and in
-  `status`, is of the reservation rows that HOLD exit capacity now - the rows
-  `mmr reservations` lists with `blocking: true` - and one judgement makes the
-  listing and the count. Until then it was of the journal's rows not settled
+  `status`, is of the reservation rows that HOLD exit capacity now, by the
+  judgement that marks a row `blocking: true` in `mmr reservations` (one
+  function judges for both; the count is made on the journal's rows the trader
+  has cached - see the end of this entry for the one state in which the listing
+  shows a blocking row the count does not). Until then it was of the journal's
+  rows not settled
   yet, and the row of an order that has ENDED (filled or cancelled) is settled
   the next time a reduction is evaluated - the next exit or protective order -
   not when the order ends: after an ordinary fill the count stayed above zero
@@ -816,11 +819,21 @@ Reads:
   or could not judge them - one WARNING per reason, `the reservations that hold
   exit capacity could not be counted (...): the pulse and status carry
   unsettled_reservations=None until they can; `mmr reservations` lists the
-  rows`. It is never a smaller number than what may be holding an exit: a row
-  whose working orders or quantities cannot be read is counted. The count is
-  made on the rows the trader already holds and reads no journal, where
-  `mmr reservations` reads the journal afresh: between two complete reads the
-  count can be higher than the listing, not lower.
+  rows`. A row whose working orders or quantities cannot be read is counted;
+  the count is None, never a smaller number, when the rows cannot be judged.
+  It can be smaller than what holds an exit in three states: a reservation
+  held in memory after a journal outage (below), a release that could not be
+  recorded once a later evaluation has overwritten its mark, and a send past
+  its 30 s that no evaluation has tried to release. The count is made on the
+  journal's rows the trader has cached. A reservation taken in memory while
+  the order journal could not be written (an exit or protective order reserved
+  during a journal outage: ERROR `DURABILITY DEGRADED: reserved emergency exit
+  <intent>/<order> in memory: ...`) is counted only until the next journal
+  read that succeeds; from then on `mmr reservations` still lists it - as
+  blocking while it holds capacity - and the pulse and `status` do not count
+  it. **After a journal outage (`DURABILITY DEGRADED` in the trader log) read
+  `mmr reservations`, not the count.** Otherwise the count is not lower than
+  the listing.
 - **No pulse line for >2 intervals** → the service's loop is wedged
   (`last_pulse.sh` exits non-zero on this).
 
@@ -978,7 +991,8 @@ none is an escalation by itself):
   when the placement displaced it: ... cancel order N if it is still not wanted (`mmr cancel N`)`) —
   an exit whose cancel had been asked for (by the operator, or by an earlier command whose own cancel
   of it was left unconfirmed) is back under a new id, because IB rejected the order that displaced it
-  and the position is still held. The position is protected again. Check `mmr orders`; run
+  and the position is still held. The exit is back: accepted by IB, or kept without IB's verdict at
+  the end of the 4 s wait - `mmr orders` shows which. Run
   `mmr cancel N` only if that stop is still not wanted - the position then has no stop. The sentence
   is said only when the trader's own record of the order read `PendingCancel` at that moment: a
   cancel asked for before a reconnect is not named, so after any rejected order still read `mmr
@@ -1069,13 +1083,16 @@ none is an escalation by itself):
   (`guarded: the order went on` in that entry of `mmr status`) is a failed
   contract whose order went on without the check - five functions are asked
   that way: the three that judge whether a direct order says two things at
-  once, and the two that state the owner an opening is counted under. There is
-  nothing to look for at the broker, and it is still a defect to report. When
-  the failed check is the one that finds the contradiction or the one that
-  words its refusal, the opening part of an order that says market and states
-  a limit (or a quantity of 0 and an amount) is not judged and goes out as it
-  did before that rule. `a guarded self-check could not be asked while an
-  order was being placed (...)` (ERROR) is an error in such a check that is not
+  once, and the two that state the owner an opening is counted under. Such a
+  line did not stop its order and is a defect to report. When the check it
+  names is `direct_order_request.contradictions` or `refusal_text`, an OPENING
+  that says two things at once - a pure opening as well as the opening part of
+  an order through zero - was not refused and may be at the broker (at market
+  with its limit unused; sized from the amount in the instrument's currency),
+  answered as placed: read the order's reply and `mmr orders`. For the other
+  three (`reading_notes`, `checked_broker_reference`, `checked_stamped_owner`)
+  the order is the one it would have been. `a guarded self-check could not be
+  asked while an order was being placed (...)` (ERROR) is an error in such a check that is not
   a failed contract: the order went on the same way, and it is not counted.
 - `mmr verify` / `preflight` row `trading_filter` FAIL (`the risk gate has NO
   trading filter attached: the deny / allow lists are not being applied to any
