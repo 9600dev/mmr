@@ -1514,8 +1514,8 @@ def test_an_intent_refused_before_the_journal_is_claimable_again_and_is_placed_o
 # Paths are from the repository. None of these has been tried against the paper gateway.
 # ---------------------------------------------------------------------------
 
-REPORT_WINDOW = ('trader/trading/trading_runtime.py:3804-3953', 'trader/trading/trading_runtime.py:10752-10773',
-                 'trader/trading/executioner.py:849', 'trader/trading/executioner.py:1109')
+REPORT_WINDOW = ('trader/trading/trading_runtime.py:3832-3981', 'trader/trading/trading_runtime.py:10979-11000',
+                 'trader/trading/executioner.py:944', 'trader/trading/executioner.py:1213')
 
 
 @finding('FN-A', 'between a fill and the position report that reflects it an exit is classified and sized on the '
@@ -1548,8 +1548,8 @@ def test_fn_a_a_close_of_shares_just_bought_is_not_refused_as_an_open():
     says(judge, 'I3/final SIMX cover=100 owed=100 position=100 reducing=100 | failed not-submitted REJECTED')
 
 
-COUNTED_TWICE = ('trader/trading/trading_runtime.py:5887-5904', 'trader/trading/executioner.py:805',
-                 'trader/trading/executioner.py:856', 'trader/trading/executioner.py:950-1001')
+COUNTED_TWICE = ('trader/trading/trading_runtime.py:5952-5969', 'trader/trading/executioner.py:900',
+                 'trader/trading/executioner.py:951', 'trader/trading/executioner.py:1045-1096')
 
 
 @finding('FN-B', 'an order the broker has not acknowledged yet is counted twice (as a working trade and as an '
@@ -1579,8 +1579,8 @@ def test_fn_b_an_exit_is_not_deferred_behind_its_own_owners_unacknowledged_order
                 'working=100 | failed not-submitted RETRYABLE')
 
 
-WAITING_LEGS = ('trader/trading/executioner.py:805-806', 'trader/trading/executioner.py:816-856',
-                'trader/trading/executioner.py:1067')
+WAITING_LEGS = ('trader/trading/executioner.py:900-901', 'trader/trading/executioner.py:911-951',
+                'trader/trading/executioner.py:1162')
 
 
 @finding('FN-C', 'the attached legs of an entry that has not filled are counted as working reductions of the '
@@ -1612,8 +1612,8 @@ def test_fn_c_a_close_is_not_clamped_by_another_owners_resting_bracket():
 
 # FN-D, CLOSED. The direct path valued a short-opening SELL limit at its own limit: SELL 20000 LMT 1 on a
 # 10.00 stock, a 200,000 short, passed the 10 % cap that refuses it on the approve path, and with no quote at
-# all it still opened. It was pinned to trader/trading/trading_runtime.py:9378-9383 and
-# trader/trading/executioner.py:1922-1960; the valuation is trader/trading/gate_valuation.py now.
+# all it still opened. It was pinned to trader/trading/trading_runtime.py:9550-9555 and
+# trader/trading/executioner.py:2026-2064; the valuation is trader/trading/gate_valuation.py now.
 FN_D_CLOSED_BY = ('BUG-01, commit 94a48c31: the direct path values an opening order no lower than the documented '
                   'rule (a SELL that opens a short at the higher of its limit and the live price; no quote, not '
                   'evaluable)')
@@ -1648,7 +1648,7 @@ def test_fn_d_a_short_does_not_open_on_the_direct_path_when_there_is_no_quote():
 
 @finding('FN-E', 'a replacement stop the broker rejects brings back the stop it displaced, although the operator '
                  'had already asked for that stop to be cancelled: an order the operator cancelled is working again',
-         'trader/trading/executioner.py:1067-1081', 'trader/trading/trading_runtime.py:8820-8971')
+         'trader/trading/executioner.py:1162-1181', 'trader/trading/trading_runtime.py:8963-9132')
 def test_fn_e_a_failed_replacement_does_not_bring_back_an_order_the_operator_had_cancelled():
     """100 held under a stop. The operator cancels the stop (the broker takes 0.3 s to confirm),
     and meanwhile asks for a new one, which the broker rejects."""
@@ -1667,7 +1667,7 @@ def test_fn_e_a_failed_replacement_does_not_bring_back_an_order_the_operator_had
 
 @finding('FN-F', 'an exit is refused for good over exit legs that a closing entry never carries: the execution '
                  'spec is validated before the order is classified',
-         'trader/trading/trading_runtime.py:7310-7312', 'trader/trading/proposal.py:498')
+         'trader/trading/trading_runtime.py:7432-7434', 'trader/trading/proposal.py:498')
 def test_fn_f_a_close_is_not_refused_for_a_trailing_stop_it_would_have_dropped():
     """100 held; a MARKET close through the approve path, asked with a trailing stop."""
     with World(positions={X: 100}) as world:
@@ -1692,7 +1692,7 @@ def test_fn_g_a_conversion_to_market_does_not_bring_back_a_stop_the_operator_can
     says(judge, 'I10/legs SIMX grant=100 opened=100 opening=100 orders=1 | ok no-row')
 
 
-BOUND_TO_THE_ENTRY = ('trader/trading/trading_runtime.py:4891-4926', 'trader/trading/trading_runtime.py:7997-8037')
+BOUND_TO_THE_ENTRY = ('trader/trading/trading_runtime.py:4919-4954', 'trader/trading/trading_runtime.py:8121-8161')
 
 
 @finding('FN-H', 'a protective leg is bound to its entry\'s fill and not to the position: the stop of a SELL that '
@@ -1736,8 +1736,8 @@ def test_fn_h_a_stop_does_not_outlive_the_position_its_entry_opened():
 
 @finding('FN-I', 'an exit attempted while the socket is down is journaled REJECTED: the same request made again '
                  'when the link is back is answered with the old refusal, and never reaches the broker',
-         'trader/trading/trading_runtime.py:6623', 'trader/trading/trading_runtime.py:5517',
-         'trader/trading/trading_runtime.py:5381', 'trader/trading/executioner.py:1703')
+         'trader/trading/trading_runtime.py:6736', 'trader/trading/trading_runtime.py:5582',
+         'trader/trading/trading_runtime.py:5446', 'trader/trading/executioner.py:1807')
 def test_fn_i_an_exit_refused_while_the_link_is_down_can_be_asked_again():
     """100 held. The socket drops, a close of 40 is asked and refused; ten seconds later the
     process has reconnected and the caller retries its request."""
@@ -1782,9 +1782,9 @@ def _said(judge) -> list:
                  'until a setup completes. Since D07b (commit b24be8c8) the same process places it when it is '
                  'asked again after a setup has completed; it is still not served at the first asking, and after '
                  'a restart of the process the refusal is replayed for good',
-         'trader/trading/trading_runtime.py:2071-2079', 'trader/trading/trading_runtime.py:6623',
-         'trader/trading/trading_runtime.py:5517', 'trader/trading/trading_runtime.py:5381',
-         'trader/trading/executioner.py:1703')
+         'trader/trading/trading_runtime.py:2093-2101', 'trader/trading/trading_runtime.py:6736',
+         'trader/trading/trading_runtime.py:5582', 'trader/trading/trading_runtime.py:5446',
+         'trader/trading/executioner.py:1807')
 def test_fn_i_an_exit_asked_while_production_reconnects_to_run_its_setup_again_is_not_refused_for_good():
     """100 held. A new process starts while the broker leaves the open-orders request unanswered:
     the setup of its first connect fails, and production forces its reconnect path. A close of
@@ -1825,9 +1825,9 @@ def test_fn_i_an_exit_asked_while_production_reconnects_to_run_its_setup_again_i
 
 # FN-J and FN-L, CLOSED. An exit placed through the approve path cancelled the caller's working stop and its
 # answer did not say so (the other two paths named what they displaced; this one kept no account of it:
-# trader/messaging/trader_service_api.py:401-489, trader/trading/trading_runtime.py:8426-8555); and a direct
+# trader/messaging/trader_service_api.py:401-489, trader/trading/trading_runtime.py:8550-8679); and a direct
 # SELL that crossed the position and placed both halves lost the record of the stop its reduction cancelled
-# (the second placement reset it: trader/trading/executioner.py:740).
+# (the second placement reset it: trader/trading/executioner.py:835).
 FN_J_CLOSED_BY = ('BUG-05, commit b03a1e9c: exits a placement cancelled are accounted for by that placement, on '
                   'every path (and, for a flip with both halves placed, BUG-55, commit cf00564f)')
 
@@ -1874,8 +1874,8 @@ def test_fn_j_a_close_through_the_approve_path_that_the_broker_rejects_does_not_
 
 
 # FN-K: closed on two doors, and pinned on the third.
-UNCONFIRMED_CANCEL = ('trader/trading/executioner.py:1077', 'trader/trading/executioner.py:1274',
-                      'trader/trading/trading_runtime.py:5096-5109')
+UNCONFIRMED_CANCEL = ('trader/trading/executioner.py:1177', 'trader/trading/executioner.py:1378',
+                      'trader/trading/trading_runtime.py:5124-5137')
 
 
 @closed('FN-K', 'BUG-207, commit 258e35f6: a cancel that was requested and not confirmed in time is named in the '
@@ -1927,7 +1927,7 @@ def test_fn_l_a_direct_flip_names_the_stop_its_reduction_cancelled():
 
 @finding('FN-M', 'with a turnover cap on, one MARKET open on an instrument without a live stream is recorded as '
                  'unvaluable and every later open is refused until it trades (cap off by default)',
-         'trader/trading/executioner.py:662-675', 'trader/trading/executioner.py:733-749',
+         'trader/trading/executioner.py:757-770', 'trader/trading/executioner.py:828-844',
          'trader/trading/gate_decision.py:679-685')
 def test_fn_m_an_open_the_audit_trail_could_not_value_does_not_block_the_next_open():
     """Flat; ``max_daily_open_notional`` is 5,000. BUY 10 at market (100.00 worth), and again."""
@@ -1944,8 +1944,8 @@ def test_fn_m_an_open_the_audit_trail_could_not_value_does_not_block_the_next_op
 @finding('FN-T', 'after a restart on a database with execution history, if the start-up replay ends before '
                  'connect() has attached the event store, every open is refused for up to 30 s and each refusal '
                  'is journaled REJECTED',
-         'trader/trading/trading_runtime.py:1239', 'trader/trading/trading_runtime.py:1282-1316',
-         'trader/trading/trading_runtime.py:6824', 'trader/trading/trading_runtime.py:6937')
+         'trader/trading/trading_runtime.py:1261', 'trader/trading/trading_runtime.py:1304-1338',
+         'trader/trading/trading_runtime.py:6946', 'trader/trading/trading_runtime.py:7059')
 def test_fn_t_opens_are_served_after_a_restart_on_a_database_with_executions():
     """An exit fills and the process is restarted, with ZMQ servers that take two seconds each to
     start: longer than the one REAL second production gives the tracker after the replay, so
@@ -2009,8 +2009,8 @@ def test_fn_v_a_process_whose_first_sync_was_not_answered_asks_again_and_lets_th
 # from FN-A's mirror (a position report that is behind, and a reduction refused as an opening): FN-A's predicate
 # holds of the verdict. It is pinned here by its line, under the id of the finding it is the rest of, so that
 # FN-A's pin does not answer for it.
-SETUP_OWED = ('trader/trading/trading_runtime.py:3044-3047', 'trader/trading/trading_runtime.py:1545-1554',
-              'trader/trading/trading_runtime.py:10752-10773')
+SETUP_OWED = ('trader/trading/trading_runtime.py:3066-3069', 'trader/trading/trading_runtime.py:1567-1576',
+              'trader/trading/trading_runtime.py:10979-11000')
 
 
 #
@@ -2067,7 +2067,7 @@ def test_fn_v_a_close_asked_while_the_first_setup_is_owed_is_not_refused_for_goo
     says(judge, REFUSED_WHILE_A_SETUP_WAS_OWED)
 
 
-FROM_THE_CACHE = ('trader/trading/trading_runtime.py:10752-10773', 'trader/trading/trading_runtime.py:3776-3802')
+FROM_THE_CACHE = ('trader/trading/trading_runtime.py:10979-11000', 'trader/trading/trading_runtime.py:3804-3830')
 
 
 @closed('FN-W', SETUP_IS_RUN_AGAIN)
@@ -2158,7 +2158,7 @@ def test_fn_n_a_direct_close_the_broker_rejects_names_the_stop_it_displaced():
 @read_in_the_code(
     'FN-O', '_marketable_price and _tier_notional take IBKR\'s unset sentinel (1.797e308: finite and positive) '
             'for a price',
-    'trader/trading/trading_runtime.py:4339', 'trader/trading/gate_valuation.py:50-61',
+    'trader/trading/trading_runtime.py:4367', 'trader/trading/gate_valuation.py:50-61',
     silent_because='no world of the model puts the sentinel in a quote: an unset field of a ticker is NaN (as MMR '
                    'sets ib_async 3), and the "no quote" a broker really sends is no ticks at all, or -1. So this '
                    'sequence shows nothing about the sentinel itself: that waits for a world that injects it. (Put '
@@ -2226,7 +2226,7 @@ def test_fn_o_with_no_readable_quote_no_price_is_made_up_for_the_tier_or_for_the
 
 @read_in_the_code(
     'FN-P', 'a close that the chokepoint clamps is reported as a plain success: the clamp is only logged',
-    'trader/trading/executioner.py:1119-1145',
+    'trader/trading/executioner.py:1223-1249',
     silent_because='what is owed is what other owners\' orders leave free (I3), and that much was placed; the '
                    'answer names exactly the order the broker received (I5b). No clause of I5 asks a success to '
                    'say that it placed less than was asked')
@@ -2253,7 +2253,7 @@ def test_fn_p_a_close_cut_to_what_another_owners_stop_leaves_places_all_that_is_
 @read_in_the_code(
     'FN-Q', 'an entry the broker rejects is answered UNKNOWN: "it may have been placed, reconcile", for an order '
             'the broker has ended',
-    'trader/trading/trading_runtime.py:5474-5486',
+    'trader/trading/trading_runtime.py:5539-5551',
     silent_because='the call did its part (the order reached the broker, and a rejection is the broker\'s answer: '
                    'I3 and I12 count it as placed), the failure does not say "not submitted" (I5a), and a durable '
                    'record that says something MAY be outstanding claims nothing that is false (I5c forbids only '
@@ -2615,7 +2615,7 @@ def test_a_pinned_sequence_is_held_to_the_mechanism_the_harness_keeps_for_its_fi
     registered = len(PINS['FN-C'])
     try:
         unheld = finding('FN-C', 'a test that says it shows its finding and handed no sequence over for a verdict',
-                         'trader/trading/executioner.py:1067')(raises_it_itself)
+                         'trader/trading/executioner.py:1162')(raises_it_itself)
         with pytest.raises(AssertionError, match='^FN-C: `Pinned` was raised, and no verdict of a sequence') as bare:
             unheld()
         assert not isinstance(bare.value, Pinned)
