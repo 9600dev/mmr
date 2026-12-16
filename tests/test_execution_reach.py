@@ -2596,16 +2596,26 @@ def test_finding_an_exit_that_was_sent_is_not_told_that_nothing_was_sent_when_it
 # the prompt broker; none after an operator's cancel, none clamped, none of a direct order through zero, none
 # whose put-back has the request's own type and price. Outside those, four things:
 #
-# 1. FN-E ON TWO MORE DOORS: WORSE, a finding against both units. The stop that comes back is one the OPERATOR
-#    HAD ASKED TO CANCEL (the broker had not confirmed yet). It is working again at the end, the one live order,
-#    and the reply ("Previous protective order(s) re-placed as [8].") has no word that its cancel had been asked
-#    for. The strict specification says I6 (type), I6 (more) and I1b (value) of it on both doors; on the model at
-#    fast-batch-17 the same sequences are silent (direct: SUBMITTED, the order named, nothing live; approve: a
-#    failure, "Working exit order(s) [6] were CANCELLED ... NOT re-placed"). FN-E's predicate answers for the
-#    I6/more and for nothing else: two of the three stand under the exploration's own register. The owner has not
-#    decided it: question 142 (BUG-216) of the second decision brief ("Once decision 4 is built, the same question
-#    arises after a rejected close or approval") has no recorded answer, the sentence its recommended answer asks
-#    for is not built (C29, "stopped"), and neither unit's report has the case.
+# 1. FN-E ON TWO MORE DOORS: a finding against both units when it was found, AND DECIDED BY THE OWNER SINCE. The
+#    stop that comes back is one the OPERATOR HAD ASKED TO CANCEL (the broker had not confirmed yet). It is
+#    working again at the end, the one live order. The strict specification says I6 (type), I6 (more) and I1b
+#    (value) of it on both doors; on the model at fast-batch-17 the same sequences are silent (direct: SUBMITTED,
+#    the order named, nothing live; approve: a failure, "Working exit order(s) [6] were CANCELLED ... NOT
+#    re-placed"). FN-E's predicate answers for the I6/more and for nothing else: two of the three stand under the
+#    exploration's own register.
+#    WHEN IT WAS PINNED the reply ("Previous protective order(s) re-placed as [8].") had no word that the cancel
+#    of that stop had been asked for, and the owner had not decided it: question 142 (BUG-216) of the second
+#    decision brief had no recorded answer. HE ANSWERED IT ON 2026-12-16 (his answer B): "Restore it and say so".
+#    The stop comes back, because the position is still open, and the reply names it as an order whose
+#    cancellation had been asked for, so that it can be cancelled again. UNIT W2 (commit 08f42216) builds the
+#    saying, and changes nothing that reaches the broker: "Order 8 replaces order 6, whose cancellation had been
+#    asked for and not yet confirmed when this placement displaced it: cancel order 8 if that exit is still not
+#    wanted (`mmr cancel 8`)." So of the two things the pin said, ONE IS CLOSED: what the caller is told, held
+#    below as an ordinary test, to the sentence and to the two order numbers, with its near-miss (a stop nobody
+#    had asked to cancel is put back by the same close and nothing of the kind is said of it). THE OTHER STANDS,
+#    and is what the strict pin holds now: the RULE as it is written (`Spec._put_back`: "`displaced` never holds
+#    an order whose cancellation the caller had itself asked for"), which is behind the owner's answer and is NOT
+#    revised here. Restating it is a four-point revision of its own, with teeth.
 #
 # 2. FN-AE'S HARM AT THE DIRECT DOOR (D57). A direct order through zero whose closing part the broker rejects:
 #    the opening part is not sent, the displaced stop is put back, the call fails. Until D57 both parts went out
@@ -2641,16 +2651,20 @@ FN_E_ON_A_PUT_BACK = (
 )
 
 
-def fn_e_worse(door: str) -> str:
+def behind_answer_b(door: str) -> str:
     _sequence, unit, commit = THE_OPERATORS_CANCELLED_STOP_IS_BACK[door]
-    return (f'{unit} (commit {commit}; the owner\'s decision 4: after the broker rejects a replacement, the exits '
-            f'cancelled for it are put back) against FN-E, at the {door} door: 100 held under a stop; the operator '
-            'cancels the stop, and before the broker has confirmed asks for a close that the broker rejects. The '
-            'call puts back the stop it displaced, and that stop is the one the operator had asked to cancel: it is '
-            'working again, the one live order at the end, and the reply does not say that its cancel had been '
-            'asked for. Before the unit it stayed cancelled and was named. I6/type, I6/more and I1b/value; FN-E '
-            'answers for the I6/more alone. Not decided by the owner: question 142 (BUG-216) of the second decision '
-            'brief has no recorded answer '
+    return (f'FN-E at the {door} door, where {unit} (commit {commit}; the owner\'s decision 4: after the broker '
+            'rejects a replacement, the exits cancelled for it are put back) carried it: 100 held under a stop; '
+            'the operator cancels the stop, and before the broker has confirmed asks for a close that the broker '
+            'rejects. The call puts back the stop it displaced, and that stop is the one the operator had asked to '
+            'cancel: it is working again, the one live order at the end. Before the unit it stayed cancelled and '
+            'was named. DECIDED BY THE OWNER on 2026-12-16 (his answer B, "Restore it and say so"): the stop is '
+            'restored, and since unit W2 (commit 08f42216) the reply names it as an order whose cancellation had '
+            'been asked for, with the command that cancels it again. What this pin holds is the RULE as it is '
+            'written: the specification owes no put-back to an order whose cancellation the caller had itself '
+            'asked for (Spec._put_back), and says I6/type, I6/more and I1b/value of the stop that is restored; '
+            'FN-E answers for the I6/more alone. The rule is behind the answer and is not revised here: restating '
+            'it is a four-point revision of its own '
             '[trader/trading/trading_runtime.py:8963-9132 and :9172-9267; trader/trading/executioner.py:1162-1181]')
 
 
@@ -2693,15 +2707,93 @@ def test_a_close_the_broker_rejects_brings_back_the_stop_the_operator_had_asked_
                 if symbols <= set(scenario.alphabet) and scenario.disposition.name == BROUGHT_BACK['broker']]
 
 
+# What a failed placement says, after "Previous protective order(s) re-placed as [..].", of an order it put back
+# in the stead of one whose cancellation had been asked for (W2, commit 08f42216: the owner's answer B of
+# 2026-12-16). The model reads no wording (`Report` has structured fields only), so the reply is taken here as
+# the caller received it, whole, on its way to the observer.
+RESTORED_AND_SAID = re.compile(
+    r'Previous protective order\(s\) re-placed as \[(?P<new>\d+)\]\. Order (?P=new) replaces order (?P<old>\d+), '
+    r'whose cancellation had been asked for and not yet confirmed when this placement displaced it: cancel order '
+    r'(?P=new) if that exit is still not wanted \(`mmr cancel (?P=new)`\)\.')
+RESTORED = re.compile(r'Previous protective order\(s\) re-placed as \[(?P<new>\d+)\]\.')
+# The three doors that put an exit back: the two of the pins above, and the door FN-E was found at and is pinned
+# at in tests/invariants/test_execution_path.py (a replacement PROTECTIVE order the broker rejects).
+SAID_AT = {**{door: sequence for door, (sequence, _unit, _commit) in THE_OPERATORS_CANCELLED_STOP_IS_BACK.items()},
+           'protect': 'protect.stp > cancel.oldest > reject-next-201 > protect.trail'}
+
+
+def told_in_words(sequence: str) -> tuple:
+    """(every judged step of the sequence, the reply of its last caller action as the caller
+    received it, the observer of its world): played as ``brought_back`` plays it, strictly,
+    with every reply noted on its way to the observer and none of them changed."""
+    from execution_model import observe
+    handed: list = []
+    report = observe.Observer.report
+
+    def noting(self, reply, intent, answered=True):
+        handed.append((self, reply))
+        return report(self, reply, intent, answered)
+
+    with pytest.MonkeyPatch.context() as patch:
+        patch.setattr(observe.Observer, 'report', noting)
+        _played, steps = judged_strictly(sequence, {**BROUGHT_BACK, 'then': sequence.split(' > ')})
+    observer, reply = handed[-1]
+    return steps, reply, observer
+
+
+@pytest.mark.parametrize('door', list(SAID_AT))
+def test_the_reply_of_a_request_that_brings_back_a_stop_whose_cancellation_had_been_asked_for_says_so(door):
+    """WHAT THE CALLER IS TOLD, since unit W2 (the owner's answer B of 2026-12-16: "Restore it and
+    say so"), on each of the three doors that put an exit back: a direct close, an approved
+    close (the same sequences as above, and the same frames) and a replacement protective
+    order (FN-E's own door). The stop the operator had asked to cancel is back. The failure
+    names the order it came back as, says that it replaces the order whose cancellation
+    had been asked for and not yet confirmed when the placement displaced it, and gives
+    the command that cancels it again: to the sentence, and the two numbers are the stop
+    the operator cancelled and the one order that is live at the end. THE NEAR-MISS: the
+    same request, rejected, after the same stop with NO cancel asked. The stop is put back
+    all the same (decision 4), the reply names the order it came back as, and nothing is
+    said of a cancellation: the sentence is said of an order whose cancel was outstanding,
+    and of no other."""
+    sequence = SAID_AT[door]
+    steps, reply, observer = told_in_words(sequence)
+    protect, _cancel, close = [step for step in steps if step.kind == 'call']
+    assert close.action.kind == {'direct': 'simple', 'approve': 'expressive', 'protect': 'protect'}[door]
+    (stop,) = protect.report.order_ids
+    assert close.before.order(stop).cancel_requested and not close.before.order(stop).done
+    (back,) = [order for order in steps[-1].after.orders if not order.done]
+    said = RESTORED_AND_SAID.search(str(reply.error))
+    assert said, reply.error
+    assert (int(said['old']), int(said['new'])) == (observer.names.api_id(stop), observer.names.api_id(back.order_id))
+    assert back.order_id != stop and (back.side, back.qty, back.order_type, back.aux_price) == ('SELL', 100.0, 'STP', 9.0)
+    assert not reply.is_success() and str(reply.error).count('whose cancellation had been asked for') == 1
+    # The near-miss: no cancel was asked of the stop before the close displaced it.
+    unasked = sequence.replace('cancel.oldest > ', '')
+    assert unasked != sequence
+    steps, reply, observer = told_in_words(unasked)
+    protect, close = [step for step in steps if step.kind == 'call']
+    (stop,) = protect.report.order_ids
+    assert not close.before.order(stop).cancel_requested and not close.before.order(stop).done
+    (back,) = [order for order in steps[-1].after.orders if not order.done]
+    assert (back.side, back.qty, back.order_type, back.aux_price) == ('SELL', 100.0, 'STP', 9.0) and back.order_id != stop
+    said = RESTORED.search(str(reply.error))
+    assert said and int(said['new']) == observer.names.api_id(back.order_id), reply.error
+    assert not reply.is_success() and 'cancellation had been asked for' not in str(reply.error)
+
+
 @pytest.mark.parametrize('door', [
-    pytest.param(door, marks=pytest.mark.xfail(strict=True, raises=AssertionError, reason=fn_e_worse(door)))
+    pytest.param(door, marks=pytest.mark.xfail(strict=True, raises=AssertionError, reason=behind_answer_b(door)))
     for door in THE_OPERATORS_CANCELLED_STOP_IS_BACK])
 def test_finding_a_close_the_broker_rejects_does_not_bring_back_a_stop_the_operator_had_asked_to_cancel(door):
-    """What ends it: the owner's answer to question 142 (BUG-216). Either an order whose cancel had
-    been asked for is not among the orders put back (then it stays cancelled, as it did
-    before the units, and nothing stands), or the rule is revised to his answer in a commit
-    of its own (and then says nothing of a put-back that is disclosed as he asks). Either
-    way this passes, and a strict xfail that passes fails the suite."""
+    """What ends it: the rule, revised to the owner's answer. He answered what was question 142
+    (BUG-216) on 2026-12-16, answer B: "Restore it and say so". Production does both since
+    unit W2 (the test above this one holds the saying), so the order that comes back is no
+    defect of the order path any more, and no unit is expected to change it. What is behind
+    is `Spec._put_back`, which owes no put-back to an order whose cancellation the caller
+    had itself asked for and so reads the restored stop as a new order of another type,
+    beyond the request, that the gate was not shown. When the rule is restated to the
+    answer, in a commit of its own with the four points and its teeth, nothing stands here,
+    this passes, and a strict xfail that passes fails the suite."""
     _played, steps, _last = brought_back(door)
     assert [stated(verdict, step) for step in steps for verdict in step.unattributed] == []
 
