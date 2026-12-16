@@ -661,3 +661,71 @@ def test_orders_that_wait_go_on_in_the_order_they_were_asked(tmp_path, state, ar
         assert exit_at == pytest.approx(arrives)                 # the report itself wakes the line
     else:
         assert arrives <= exit_at <= arrives + Trader.POSITION_PICTURE_POLL_S + 1e-9
+
+
+def _reported_order(stack, order_id, filled, *, client=None, account=None):
+    trader = stack.trader
+    return SimpleNamespace(
+        contract=audit(),
+        order=SimpleNamespace(orderId=order_id, account=trader.ib_account if account is None else account,
+                              clientId=trader.trading_runtime_ib_client_id if client is None else client),
+        orderStatus=SimpleNamespace(filled=filled))
+
+
+def test_a_fill_seen_on_an_earlier_connection_makes_no_order_wait_on_the_next(tmp_path):
+    """A fill is 'not reported' only on a connection that has completed its positions read:
+    position reports are subscribed with that read, and the read reflects every fill seen
+    before it. On a new connection whose own list already holds the instrument, the mark of a
+    fill seen on the connection before is not consulted - before the read, and after it."""
+    async def scenario(stack, picture, loop):
+        trader = stack.trader
+        trader._own_order_reported(_reported_order(stack, 74, 50.0))
+        before = trader._position_picture_behind(audit())
+        picture.unread_but_listed()                               # a new connection, the holding listed
+        inside = trader._position_picture_behind(audit())
+        trader._positions_synced_ib = trader.client.ib
+        trader._note_positions_read()                             # ... and its positions read completes
+        return before, inside, trader._position_picture_behind(audit())
+
+    assert _run(tmp_path, scenario, lag=None) == (True, False, False)
+
+
+# ---------------------------------------------------------------------------
+# 8. (c) is the state of an instrument the CONNECTION has not listed
+# ---------------------------------------------------------------------------
+
+@pytest.mark.parametrize('flag', ['0.4 s later', 'never'])
+@pytest.mark.parametrize('request_name', list(EXITS_AT_CONNECT))
+def test_an_exit_of_a_holding_the_connection_has_listed_does_not_wait_for_the_setups_own_read(
+        tmp_path, request_name, flag):
+    """In production ib_async's own connect loads the account's positions BEFORE the set-up
+    begins; MMR's flag for "positions read on this connection" is set later, after the
+    execution replay and the set-up's own request. In between - after every connect and
+    reconnect - the classifier reads the listed holding, and an exit is placed at once while
+    the set-up is owed (owner decision 17a). It still is: the order waits for nothing, whether
+    the flag comes a moment later or never. (As first built, state (c) was read off the flag
+    alone and every such exit waited for it - up to 2 s, per order.)"""
+    async def scenario(stack, picture, loop):
+        picture.unread_but_listed()
+        if flag != 'never':
+            picture.flag_after(LAG)
+        made = _waits(stack)
+        reply = await EXITS_AT_CONNECT[request_name](stack)
+        return reply, made, sent_rows(stack.broker), loop.time(), stack.trader._ib_setup_pending()
+
+    reply, made, sent, took, still_owed = _run(tmp_path, scenario)
+    assert reply.is_success(), reply.error
+    assert made == [] and took == 0.0 and still_owed is True
+    assert [row[:3] for row in sent] == [('STP' if request_name == 'protective stop' else 'MKT', 'SELL', 100.0)]
+
+
+def test_an_order_on_an_instrument_the_connection_has_not_listed_still_waits_for_the_read(tmp_path):
+    """The connection lists OTHER and not AUDIT: an order of AUDIT is in state (c) - the
+    account reads flat for it, or is answered from the rows the cache remembers, which only
+    the set-up's read settles - and an order of OTHER is not."""
+    async def scenario(stack, picture, loop):
+        picture.unread_but_listed()
+        picture.told[audit().conId] = 0                           # the connection lists no AUDIT row
+        return stack.trader._position_picture_behind(audit()), stack.trader._position_picture_behind(other())
+
+    assert _run(tmp_path, scenario) == (True, False)

@@ -110,3 +110,37 @@ async def test_an_order_that_waits_is_woken_by_the_position_message(tmp_path):
         assert loop.time() - began < trader.POSITION_PICTURE_POLL_S
         assert trader.__dict__['_position_picture_waiters'] == []
         assert trader._position_picture_behind(AAA) is False
+
+
+@pytest.mark.asyncio
+async def test_inside_the_setup_an_exit_of_a_holding_the_connect_has_listed_is_in_no_state(tmp_path):
+    """ib_async's own connect loads the account's positions before ``connectedEvent``; the
+    Trader's flag for "positions read on this connection" is set later, inside the set-up
+    (after the execution replay and the set-up's own positions request). Looked at in between,
+    on the production objects: the Trader's position read lists the holding, the classifier
+    calls its sale an exit - and the rule does not make that order wait. An instrument the
+    connection has NOT listed is in the state: the account reads flat for it until the read."""
+    not_held = stock('CCC', 333)
+    async with broker_stack(tmp_path, [ACCOUNT, MASTER]) as stack:
+        script_book(stack.gateway)
+        trader, seen = stack.trader, {}
+        replay = trader._replay_broker_executions
+
+        async def replay_and_look():
+            seen['rows'] = sorted((row.contract.symbol, float(row.position)) for row in trader.get_positions())
+            seen['flag'] = getattr(trader, '_positions_synced_ib', None) is trader.client.ib
+            seen['owed'] = trader._ib_setup_pending()
+            seen['an exit'] = trader.order_reduces_exposure(AAA, 'SELL', 100)
+            seen['listed'] = (trader._connection_lists_a_holding(AAA.conId),
+                              trader._connection_lists_a_holding(not_held.conId))
+            seen['behind'] = (trader._position_picture_behind(AAA), trader._position_picture_behind(not_held))
+            return await replay()
+
+        trader._replay_broker_executions = replay_and_look
+        await stack.connect()
+        await stack.settled()
+
+        assert seen == {'rows': [('AAA', 100.0), ('BBB', 30.0)], 'flag': False, 'owed': True, 'an exit': True,
+                        'listed': (True, False), 'behind': (False, True)}
+        # ... and once the set-up has run, neither is: the read is on record
+        assert (trader._position_picture_behind(AAA), trader._position_picture_behind(not_held)) == (False, False)

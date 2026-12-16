@@ -4539,10 +4539,52 @@ class Trader():
                 return True
         return False
 
-    def _positions_unread_while_setup_owed(self) -> bool:
-        """A set-up is owed on the connection in force and the account's
-        positions have not been read on it."""
-        return self._ib_setup_pending() and getattr(self, '_positions_synced_ib', None) is not self.client.ib
+    def _connection_lists_a_holding(self, conid: int) -> bool:
+        """Does the position list of the IB object in force - the list
+        ib_async's own connect loads before connectedEvent, and what
+        ``get_positions`` answers before it falls back to the cache - hold a
+        row of ``conid`` in the pinned account that states a size other than
+        zero? A local list; asked only while a set-up is owed and its
+        positions read has not completed (``_positions_unread_while_setup_
+        owed``). What cannot be read is "not listed": the order waits, at
+        most its bound."""
+        try:
+            ib = self.client.ib
+            account = getattr(self, 'ib_account', None)
+            rows = ib.positions(account=account) if account else ib.positions()
+            if not isinstance(rows, (list, tuple)):
+                return False
+            for row in rows:
+                contract = getattr(row, 'contract', None)
+                if (contract is None or getattr(row, 'account', None) != account
+                        or int(getattr(contract, 'conId', 0) or 0) != conid):
+                    continue
+                size = num_or_none(getattr(row, 'position', None))
+                if size is not None and math.isfinite(size) and size != 0.0:
+                    return True
+        except Exception:           # noqa: BLE001 - see the docstring
+            pass
+        return False
+
+    def _positions_unread_while_setup_owed(self, conid: int) -> bool:
+        """A set-up is owed on the connection in force, the account's
+        positions have not been read on it - and the connection itself has
+        not listed a holding of ``conid``.
+
+        The last clause is what the order is judged on meanwhile. ib_async's
+        own connect loads the account's positions before the set-up begins,
+        and the classifier reads that list: where it holds the instrument
+        with its size, an exit is classified as an exit and placed while the
+        set-up is still owed (owner decision 17a) - it was placed at once
+        before this rule and waits for nothing now. The picture is missing
+        only where the connection lists no holding of the instrument: the
+        account then reads flat for it, or is answered from the rows the
+        cache remembers from an earlier connection (a position closed while
+        disconnected is still among them), and an order waits for the read
+        that settles it."""
+        return (self._ib_setup_pending()
+                and getattr(self, '_positions_synced_ib', None) is not self.client.ib
+                and not self._connection_lists_a_holding(conid))
 
     def _position_picture_gap(self, conid: int, read_rows: bool) -> str:
         """Which state of ``_position_picture_behind`` holds for ``conid``
@@ -4554,7 +4596,7 @@ class Trader():
             return ''
         if self._own_fill_not_reported(conid) is not None:
             return 'fill'
-        if self._positions_unread_while_setup_owed():
+        if self._positions_unread_while_setup_owed(conid):
             return 'unread'         # asked before the rows: while they are unread, none is read
         if self._a_row_states_no_size(conid) if read_rows else _ROW_WITHOUT_SIZE.get() == conid:
             return 'row'
@@ -4574,12 +4616,16 @@ class Trader():
           position row of the instrument that states no size (what the cache
           serves before a connection's first positions sync, and when the
           live read fails);
-        * POSITIONS UNREAD: a set-up is owed on the connection and the
-          account's positions have not been read on it.
+        * POSITIONS UNREAD: a set-up is owed on the connection, the
+          account's positions have not been read on it, and the connection
+          itself lists no holding of the instrument (where it does, the
+          order is judged on that row, as it was before this rule).
 
         ``contract`` is a contract or a conId. Local and synchronous: no
-        await, no broker request and NO position read - an order in none of
-        the states pays a few dictionary and attribute reads. Never raises;
+        await, no broker request and no position read - but for one look at
+        the connection's own position list while a set-up is owed and its
+        positions read has not completed. An order asked at any other time
+        pays a few dictionary and attribute reads. Never raises;
         what cannot be told is "not behind", which is the behaviour before
         this rule existed."""
         try:
