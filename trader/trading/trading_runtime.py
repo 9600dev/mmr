@@ -8845,7 +8845,7 @@ class Trader():
         asked for and not confirmed when this placement displaced it
         (``CancelAskedBeforeDisplaced``: the session's record of the order
         read PendingCancel just before coordination wrote its own cancel
-        request), is put back like any other - the position is still held -
+        request), is put back like any other - same rule, same size -
         and the text says so after the sentence that names the put-back:
         which order it replaces, and the command that cancels it again (the
         owner's answer B of 2026-12-16: "Restore it and say so"). Until then
@@ -9138,9 +9138,8 @@ class Trader():
         for new_id, old_id in cancel_asked.items():
             logging.warning(
                 'displaced protective order %s is re-placed as %s, and its cancellation had been asked for and '
-                'not yet confirmed when the placement displaced it: the position is still held and the order '
-                'that was to replace it is not working, so the exit is back - cancel order %s if it is still '
-                'not wanted (`mmr cancel %s`)', old_id, new_id, new_id, new_id)
+                'not yet confirmed when the placement displaced it - cancel order %s if it is still not wanted '
+                '(`mmr cancel %s`)', old_id, new_id, new_id, new_id)
         return _PutBack(restored, lost, not_held, unread, cancel_asked)
 
     def _exits_cancelled_so_far(self) -> list:

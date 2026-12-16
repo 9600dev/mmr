@@ -304,6 +304,45 @@ async def test_an_exit_that_is_not_put_back_is_not_named_as_an_order_to_cancel(t
 
 
 @pytest.mark.asyncio
+async def test_the_log_line_claims_nothing_about_a_position_the_put_back_could_not_read(tmp_path, caplog):
+    """`protect`, and the position cannot be read when the rejection comes: the stop goes back for
+    what was left of it, and the trader says in so many words that the position was not read.
+    The line about the cancel that had been asked for is said all the same - it is a fact about
+    the ORDER - and says nothing about the position: on that pass no line may say it is held."""
+    request, own_type = DOORS['protect']
+    stack = staged_stack(tmp_path, held=100, gate=True)
+    broker = stack.broker
+    try:
+        stop_id = await _a_stop_the_operator_asks_to_cancel(stack, 'cancel-asked')
+
+        def verdict(trade):
+            broker._dark_reads = 1            # the put-back's read of the position fails
+            broker.reject()(trade)
+        broker.on_exchange(lambda sent: sent.order_type == own_type, verdict)
+        with caplog.at_level(logging.WARNING):
+            result = await request(stack)
+
+        (back,) = broker.working(audit())
+        assert (back.order_type, back.action, back.quantity, back.aux_price) == ('STP', 'SELL', 100.0, 7.75)
+        said = [record.getMessage() for record in caplog.records]
+        # the pass says that it did not read the position ...
+        (unread,) = [line for line in said if 'is re-placed for what was left of it' in line]
+        assert f'displaced protective order {stop_id} ' in unread and 'could not be read' in unread
+        # ... and names the order whose cancellation had been asked for, in the log and in the reply
+        (line,) = [line for line in said if LOGGED.search(line)]
+        assert [int(number) for number in LOGGED.search(line).groups()] == [stop_id, back.order_id]
+        assert line.endswith(f'- cancel order {back.order_id} if it is still not wanted '
+                             f'(`mmr cancel {back.order_id}`)')
+        (sentence,) = SAYS.finditer(str(result.error))
+        assert [int(number) for number in sentence.groups()] == [back.order_id, stop_id, back.order_id, back.order_id]
+        # ... and nothing on that pass asserts what was not read
+        assert not [line for line in said if 'is still held' in line or 'exit is back' in line]
+        assert 'is still held' not in sentence.group(0)
+    finally:
+        stack.close()
+
+
+@pytest.mark.asyncio
 async def test_a_put_back_that_a_later_re_placement_cancelled_again_is_lost_and_not_named(tmp_path, caplog):
     """A stop for 60 and a take-profit for 40 on 100 shares; the operator asks to cancel the stop;
     a close displaces both and the broker rejects it, 30 of the shares having been sold
