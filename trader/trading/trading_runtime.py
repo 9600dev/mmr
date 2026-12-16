@@ -265,14 +265,22 @@ class _PutBack(tuple):
     position is gone - flat, or on the side the order would add to.
     ``unread``: the ids of exits that were NOT re-placed because the position
     could not be read, on the door that put nothing back before (the
-    operator's approve)."""
+    operator's approve).
+    ``cancel_asked``: for every RESTORED exit whose cancellation had already
+    been asked for, and not confirmed, when the placement displaced it
+    (``executioner.CancelAskedBeforeDisplaced``): the id it was re-placed
+    under -> the id it had before. For the words of the reply only (the
+    owner's answer B of 2026-12-16)."""
     not_held: list
     unread: list
+    cancel_asked: dict
 
-    def __new__(cls, restored: list, lost: list, not_held: list, unread: list):
+    def __new__(cls, restored: list, lost: list, not_held: list, unread: list,
+                cancel_asked: Optional[dict] = None):
         put_back = super().__new__(cls, (restored, lost))
         put_back.not_held = not_held
         put_back.unread = unread
+        put_back.cancel_asked = dict(cancel_asked or {})
         return put_back
 
 
@@ -8782,10 +8790,23 @@ class Trader():
         order may still be working, so it is never re-placed and never
         called cancelled. The failure names it - a stop can be gone a moment
         later with nothing having said that a stop was touched (BUG-207).
+
+        An exit that IS put back, and whose cancellation had already been
+        asked for and not confirmed when this placement displaced it
+        (``CancelAskedBeforeDisplaced``: the session's record of the order
+        read PendingCancel just before coordination wrote its own cancel
+        request), is put back like any other - the position is still held -
+        and the text says so after the sentence that names the put-back:
+        which order it replaces, and the command that cancels it again (the
+        owner's answer B of 2026-12-16: "Restore it and say so"). Until then
+        the stop the operator had just asked to cancel was working again
+        and the reply did not say that it was that stop. Words only; an
+        order of which the record does not say it is not mentioned.
         """
         if not displaced:
             return ''
-        from trader.trading.executioner import outstanding_cancel_sentence, split_displaced
+        from trader.trading.executioner import (
+            outstanding_cancel_sentence, restored_after_cancel_asked_sentence, split_displaced)
         own_id = getattr(self, 'trading_runtime_ib_client_id', None)
         displaced, elsewhere, outstanding = split_displaced(displaced, own_id)
         # What is said about the entries that are not cancelled exits: the
@@ -8815,6 +8836,12 @@ class Trader():
         text = ''
         if restored:
             text += f' Previous protective order(s) re-placed as {restored}.'
+            # An exit that is back and whose cancellation had been asked for
+            # before this placement displaced it: said, with the command that
+            # cancels it again (the owner's answer B of 2026-12-16: "Restore
+            # it and say so"). Words only, none of them one a reply is filed
+            # by; `_restore_displaced` writes the same to the trader's log.
+            text += restored_after_cancel_asked_sentence(getattr(put_back, 'cancel_asked', None))
         if lost:
             # What is working NOW decides the end of the sentence, not the
             # list of lost ids alone (BUG-220; a read, nothing more).
@@ -8918,13 +8945,28 @@ class Trader():
         live order of MMR's own beside that client's original. It is in
         neither list - it is not protection this client lost - and
         ``_account_for_displaced`` names it in the reply.
+
+        An entry recorded as ``CancelAskedBeforeDisplaced`` - a cancel for
+        the order was outstanding when the placement displaced it - is put
+        back, sized, lost or left out exactly as a plain entry. When it IS
+        back at the end, the answer's ``cancel_asked`` names it (the id it
+        was re-placed under -> the id it had) and one WARNING says so: the
+        reply and the log tell the operator that the exit whose cancellation
+        had been asked for is back, and how to cancel it again (the owner's
+        answer B of 2026-12-16).
         """
         from trader.trading.order_acceptance import ACCEPTED, UNCONFIRMED, await_acceptance
         restored, lost = [], []
         not_held: list = []        # not re-placed: no position is left for the exit to close
         unread: list = []          # not re-placed: the position could not be read (the operator's approve)
         replaces: dict = {}        # the id an exit was re-placed under -> the id it had before
-        from trader.trading.executioner import CancelNotConfirmed, describe_displaced, split_displaced
+        # ... and, of those, the ones whose cancellation had already been asked
+        # for when the placement displaced them. Read off the record and
+        # handed to the reader that words the reply; nothing here is decided
+        # by it (the owner's answer B of 2026-12-16).
+        asked_before: dict = {}
+        from trader.trading.executioner import (
+            CancelAskedBeforeDisplaced, CancelNotConfirmed, describe_displaced, split_displaced)
         displaced, elsewhere, outstanding = split_displaced(
             displaced, getattr(self, 'trading_runtime_ib_client_id', None))
         for line in describe_displaced(outstanding):
@@ -8936,7 +8978,8 @@ class Trader():
                 'displaced record: order %s belongs to API client %s, not to this client (%s): it is NOT '
                 're-placed', getattr(order, 'orderId', '?'), getattr(order, 'clientId', '?'),
                 getattr(self, 'trading_runtime_ib_client_id', '?'))
-        for d_contract, d_order, remaining in displaced:
+        for item in displaced:
+            d_contract, d_order, remaining = item
             old_id = getattr(d_order, 'orderId', '?')
             try:
                 clone = copy.copy(d_order)
@@ -9001,6 +9044,8 @@ class Trader():
                 if verdict in (ACCEPTED, UNCONFIRMED):
                     restored.append(trade.order.orderId)
                     replaces[trade.order.orderId] = old_id
+                    if isinstance(item, CancelAskedBeforeDisplaced):
+                        asked_before[trade.order.orderId] = old_id
                     if verdict == UNCONFIRMED:
                         self._watch_kept_protective(trade, getattr(d_contract, 'symbol', '?'), [])
                 else:
@@ -9035,7 +9080,18 @@ class Trader():
                         getattr(order, 'action', '?'))
         except Exception as ex:
             logging.error('could not read what restoring the displaced protective orders cancelled: %s', ex)
-        return _PutBack(restored, lost, not_held, unread)
+        # The exits that ARE back (not the ones a later re-placement cancelled
+        # again) and whose cancellation had been asked for before the
+        # placement displaced them: one line each in the trader's log, and
+        # the same in the reply (_account_for_displaced).
+        cancel_asked = {new_id: old_id for new_id, old_id in asked_before.items() if new_id in restored}
+        for new_id, old_id in cancel_asked.items():
+            logging.warning(
+                'displaced protective order %s is re-placed as %s, and its cancellation had been asked for and '
+                'not yet confirmed when the placement displaced it: the position is still held and the order '
+                'that was to replace it is not working, so the exit is back - cancel order %s if it is still '
+                'not wanted (`mmr cancel %s`)', old_id, new_id, new_id, new_id)
+        return _PutBack(restored, lost, not_held, unread, cancel_asked)
 
     def _exits_cancelled_so_far(self) -> list:
         """The exits of THIS client that reduction coordination has cancelled

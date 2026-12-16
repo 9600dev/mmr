@@ -210,6 +210,67 @@ class CancelNotConfirmed(tuple):
     __slots__ = ()
 
 
+class CancelAskedBeforeDisplaced(tuple):
+    """An entry of the displaced record that IS an exit this client cancelled
+    - ``(contract, order, remaining_qty)``, like a plain entry, and handled
+    like one by every reader - and for which a cancel had ALREADY been
+    requested, and not confirmed, when reduction coordination displaced it.
+
+    A cancel is a request until the broker answers (about 0.3 s), and an
+    order whose cancel is outstanding still holds its shares. So a close sent
+    in that moment displaces the stop the operator has just asked to cancel;
+    when the broker then rejects the close, the put-back of owner decision 4
+    places that stop again, and the reply read "Previous protective order(s)
+    re-placed as [N]" with no word that its cancellation had been asked for
+    (the owner's answer B of 2026-12-16: "Restore it and say so").
+
+    The type is that word, kept with the record: ``Trader._restore_displaced``
+    reads it and ``Trader._account_for_displaced`` says it. NOTHING is decided
+    by it - the entry is put back, sized, lost or named exactly as a plain
+    one (``split_displaced`` files it with the cancelled exits).
+
+    The evidence is ``cancel_outstanding``, asked of the session's record of
+    the order in the instant before coordination writes its own cancel
+    request. An order for which that cannot be said is a plain entry, and
+    nothing is said of it.
+    """
+    __slots__ = ()
+
+
+def cancel_outstanding(trade) -> bool:
+    """Does the session's record of this order say, NOW, that a cancel for it
+    has been requested and not yet confirmed (status ``PendingCancel``)?
+
+    ib_async writes that status when THIS client asks for a cancel, and IB
+    reports it for a cancel asked for elsewhere; the broker's next word about
+    the order replaces it. It is read, never inferred: an order whose record
+    says anything else - also one whose cancel was asked for before a
+    reconnect built a new record of it - answers False, and so does a record
+    that cannot be read. Never raises: the caller is reduction coordination,
+    on the path of an exit.
+    """
+    try:
+        status = trade.orderStatus.status
+        return isinstance(status, str) and status == 'PendingCancel'
+    except Exception:
+        return False
+
+
+def noting_a_cancel_asked_before(entry: tuple, asked_before: bool) -> tuple:
+    """``entry`` as the displaced record keeps it: the entry itself, or - for
+    the plain entry of an exit this client cancelled, when a cancel for it
+    was already outstanding (``asked_before`` is the bool True) - the same
+    three values as a ``CancelAskedBeforeDisplaced``.
+
+    An entry that is already of a kind of its own (another API client's
+    order: never put back, never called cancelled) stays that kind: what is
+    said of it does not change. Nothing but the entry's TYPE is touched.
+    """
+    if asked_before is True and type(entry) is tuple:
+        return CancelAskedBeforeDisplaced(entry)
+    return entry
+
+
 def other_clients_id(order, own_client_id) -> Optional[int]:
     """The API client id ``order`` carries when it is NOT ``own_client_id``;
     None for an order this client placed.
@@ -305,6 +366,40 @@ def outstanding_cancel_sentence(outstanding: list, symbol: str, own_client_id=No
     if ours:
         text += (f' Check `mmr orders`, then repeat the command, or `mmr protect` {symbol} if it is left '
                  f'without its exit.')
+    return text
+
+
+def restored_after_cancel_asked_sentence(cancel_asked) -> str:
+    """What a FAILED placement adds, after "Previous protective order(s)
+    re-placed as [..].", about every order its put-back placed in the stead
+    of one whose cancellation had ALREADY been asked for, and not confirmed,
+    when the placement displaced it (``CancelAskedBeforeDisplaced``); ''
+    when there is none.
+
+    ``cancel_asked``: ``{the id the exit was re-placed under: the id it had
+    before}``. One sentence per order: which order it replaces, that the
+    cancellation of that one had been asked for, and the command that
+    cancels the new one. The exit is back because the position is still
+    held and the order that was to close it is not working (the owner's
+    answer B of 2026-12-16: "Restore it and say so ... so that it can be
+    cancelled again"). Words only.
+
+    It brings none of the words a reply is filed by (UNKNOWN, DEFERRED,
+    PARTIAL, RETRYABLE, 'unknown', 'timeout', 'timed out', 'connection',
+    'reject', 'refus', 'risk gate', 'margin', 'leverage', 'not re-placed'):
+    the failure it is appended to keeps the words it is filed by, and gains
+    none. Never raises: what cannot be read is not said.
+    """
+    text = ''
+    try:
+        for new_id, old_id in (cancel_asked.items() if isinstance(cancel_asked, dict) else ()):
+            text += (f' Order {new_id} replaces order {old_id}, whose cancellation had been asked for and not '
+                     f'yet confirmed when this placement displaced it: cancel order {new_id} if that exit is '
+                     f'still not wanted (`mmr cancel {new_id}`).')
+    except Exception as ex:
+        logging.error('could not say which re-placed orders replace one whose cancellation had been asked '
+                      'for (the reply goes out without that sentence): %s: %s', type(ex).__name__, ex)
+        return ''
     return text
 
 
@@ -1065,6 +1160,11 @@ class TradeExecutioner():
                     return
                 own = displaced_on(working, unobserved, held)
         for trade in own:
+            # Whether a cancel for this order was ALREADY outstanding - read
+            # before the request below, which makes it so for every order.
+            # A word for the reply of a put-back, and nothing else: the
+            # order is cancelled, waited for and recorded as it always was.
+            asked_before = cancel_outstanding(trade)
             self.trader.client.ib.cancelOrder(trade.order)
             deadline = time.monotonic() + getattr(self, '_cancel_wait_timeout', self.CANCEL_WAIT_TIMEOUT_S)
             while trade.orderStatus.status not in {'Cancelled', 'ApiCancelled', 'Filled', 'Inactive'}:
@@ -1088,7 +1188,11 @@ class TradeExecutioner():
                     # reported as cancelled (BUG-217). A client id that
                     # cannot be read keeps the rule there was.
                     entry = CancelRequestForAnotherClientsOrder(entry)
-                self.__dict__.setdefault('_displaced', []).append(entry)
+                # The same entry and, for an exit of this client's, the fact
+                # that its cancellation had been asked for before this order
+                # displaced it: a put-back that restores it says so (the
+                # owner's answer B of 2026-12-16).
+                self.__dict__.setdefault('_displaced', []).append(noting_a_cancel_asked_before(entry, asked_before))
         # Own reductions have been cancelled above, so from here an unreadable
         # broker view is UNKNOWN (the book has been touched), not DEFERRED.
         unobserved = await self.trader.unobserved_reduction_quantity(contract, order.action)
