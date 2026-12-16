@@ -4610,8 +4610,14 @@ class Trader():
         Trader has connected and its socket is up):
 
         * OWN FILL, REPORT BEHIND: a fill of this service's own order on the
-          instrument has been seen and the broker's position report that
-          reflects it has not arrived (about 0.4 s on the paper gateway);
+          instrument has been seen and no position message for the
+          instrument has arrived since. KNOWN LIMIT, not repaired: the state
+          ends at the FIRST such message, whatever size it carries. On the
+          four paper fills on record (2026-12-14 / 15, one share, from flat
+          and to flat) that message came within 16 ms of the fill and still
+          carried the OLD size; the size that reflects an opening fill came
+          1.4 to 1.5 s after it. There the wait ends before the picture is
+          true and the order is judged as it was before this rule;
         * A ROW WITH NO SIZE: the classifier's last read of this task met a
           position row of the instrument that states no size (what the cache
           serves before a connection's first positions sync, and when the

@@ -13,7 +13,17 @@ was incomplete or behind:
   (b) A POSITION ROW WITH NO SIZE - what the cache serves before a connection's first positions
       sync. The exit classifier counts it 0.0, so the sale of that holding was an opening.
   (c) POSITIONS UNREAD ON THIS CONNECTION while its set-up is owed: the account looks flat, an
-      exit is an opening, and the opening policy of a set-up that is owed refuses it.
+      exit is an opening, and the opening policy of a set-up that is owed refuses it. (The
+      state of an INSTRUMENT the connection itself has not listed: section 8.)
+
+WHAT STATE (a) IS NOT. It ends at the FIRST position message for the instrument after the
+fill. Here, and on the execution model's broker, that message is the report that reflects the
+fill. On the four paper fills on record (2026-12-14 / 15) it was not: a message with the OLD
+size followed the fill within 16 ms, and the size that reflects an opening fill came 1.4 to
+1.5 s later. On such a sequence the wait ends within those milliseconds and the order is
+judged on the old picture, as before the rule. Sections 1 and 2 show what the rule does when
+the report IS the next message; they are not evidence that the stale picture after a fill is
+closed on the gateway.
 
 THE RULE. In exactly these states, and in no other, an order WAITS - before it takes the order
 lock, never under it - until the picture is there, for at most ``Trader.POSITION_PICTURE_WAIT_S``
@@ -26,7 +36,8 @@ up): a Trader that never connected - the Trader of the suite's harnesses - never
 
 Sections: 1 (a) the report arrives; 2 (a) it never arrives; 3 an order in no state; 4 what
 every state shares - what wakes a wait, the bound, a cancelled order, a socket that drops, the
-order lock; 5 state (b); 6 state (c).
+order lock; 5 state (b); 6 state (c); 7 the line of orders that wait, one bound per order,
+what stamps a fill, a new IB object, the trim; 8 state (c) is an instrument's.
 
 The real Trader, executioner, gate, coordinator, durable intent journal and RPC handlers run
 throughout (``tests/staged_broker.py``) on a virtual clock (``tests/order_lock_harness.py``);
