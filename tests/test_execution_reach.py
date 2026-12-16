@@ -196,6 +196,20 @@ else plays is, shows a verdict: the harm of a pinned finding (FN-AE), on the dir
 where nobody answers for it. The probe that was put on that line afterwards shows one too,
 and it is a pinned finding's own: FN-I's, of the close that is refused while production
 reconnects to run its setup again.
+
+AND THE LEDGER WITH THE UNITS OF 2026-12-16 ON THE TREE (W4, W2, W3: three of the four units
+that build the owner's answers of that day; the fourth, W1, is not on it). The same 1,104
+branches, the same 583 reached, by the same sequences: no unit put a decision into any of
+the ten functions (W3 asks its checks through ``Trader._asked_guarded``, which is not one
+of them, and hands it lambdas; W2 marks an entry in a helper beside the coordinator), and
+every decision is on another line, which is what the ledger was taken again for. All 521
+lines were carried by identity. ONE CARRIED LINE WAS UNTRUE OF THIS TREE, and nothing
+played could have named it: the clause around the judgement of a direct order that
+contradicts itself was on record as taken by the kernel's own contract failing, and since
+W3 such a failure is caught where the check is asked. It was found by reading the unit,
+written again, and is held by a test that makes a real contract fail
+(``test_a_contract_that_fails_where_a_direct_order_is_judged_does_not_reach_the_clause_whose_line_named_it``).
+Nothing else was tried against the lines in that pass: no ``suggest``, no sweep.
 """
 from __future__ import annotations
 
@@ -582,11 +596,18 @@ COMES_TO = [
 LINES = (40, 168, 133, 15, 165)
 # ... and, of those, the 100 that were written (or written again) when the ledger was taken on the first trunk
 # and still stand (they were 130, and 119 on the second), the 118 that were written (or written again) when it
-# was taken on the trunk of fast-batch-17 and still stand (they were 132), and the 156 that were written (153) or
-# written again (3) when it was taken on the trunk of fast-batch-26.
+# was taken on the trunk of fast-batch-17 and still stand (they were 132), the 155 that were written (153) or
+# written again (3) when it was taken on the trunk of fast-batch-26 and still stand (they were 156), and the one
+# that was written again when it was taken with the units of 2026-12-16 on the tree (W4, W2, W3: no decision came
+# or went, every line was carried, and one carried line was untrue: since W3 a contract that fails where a direct
+# order is judged for contradicting itself is caught where it is asked, and does not reach the clause whose line
+# named it).
 TRUNK_LINES = (2, 53, 21, 1, 23)
 SECOND_TRUNK_LINES = (10, 54, 26, 0, 28)
-THIRD_TRUNK_LINES = (18, 32, 58, 0, 48)
+THIRD_TRUNK_LINES = (18, 32, 57, 0, 48)
+UNITS_OF_2026_12_16_LINES = (0, 0, 1, 0, 0)
+# The one line of that pass, and what it may no longer say.
+GUARDED_SINCE_W3 = 'Trader._place_order_simple :: except Exception #3 -> caught'
 # One number for the reached half: every branch that ran, in how many scenarios, first in which sequence
 # (``reach.reach_digest``). It is what `check` prints of a whole measurement, and what the whole measurement of
 # 2026-12-16 on the trunk of fast-batch-26 came to: so a count or a first sequence that is edited in the file,
@@ -1298,7 +1319,9 @@ def test_whoever_has_read_every_line_signs_them_all_as_they_stand(tmp_path, monk
                           'C13 review fixes, round 2, 2026-12-12 (not yet reviewed by the owner)': 1,
                           'the ledger of the trunk, 2026-12-15 (not yet reviewed by the owner)': 100,
                           'the ledger of the trunk of fast-batch-17, 2026-12-15 (not yet reviewed by the owner)': 118,
-                          'the ledger of the trunk of fast-batch-26, 2026-12-16 (not yet reviewed by the owner)': 156}
+                          'the ledger of the trunk of fast-batch-26, 2026-12-16 (not yet reviewed by the owner)': 155,
+                          'the ledger with the units of 2026-12-16 (W4, W2, W3), 2026-12-16 (not yet reviewed by '
+                          'the owner)': 1}
     assert reach.main(['sign', '--all', '--by', ' the owner, 2026-12-14 ']) == 0
     assert capsys.readouterr().out.strip() == 'signed; 0 branches that did not run have no line yet'
     signed = reach.read_ledger()
@@ -3713,6 +3736,48 @@ def test_what_a_line_says_a_request_does_not_do_is_held_to_the_request():
             assert scene.world.gateway.live_orders() == [], name
 
 
+def test_a_contract_that_fails_where_a_direct_order_is_judged_does_not_reach_the_clause_whose_line_named_it(
+        monkeypatch):
+    """THE ONE LINE THAT WAS WRITTEN AGAIN when the ledger was taken with the units of 2026-12-16
+    on the tree. The clause around the judgement of a direct order that contradicts itself
+    (``except Exception`` #3 of the direct path) was on record as taken by "the kernel's own
+    contract refusing what it is handed". Since unit W3 (the owner's answer C: "Yes, guarded
+    and counted") each of the kernel's three questions is asked through
+    ``Trader._asked_guarded``, and a contract that fails is caught THERE: the carried line
+    was untrue of this tree. Made here, with a real contract failing: a direct order at the
+    market that states a limit and only reduces, and the kernel's first answer made one
+    that the precondition of its third question refuses (the same contradiction named
+    twice). The clause is NOT taken; the failure is counted as a failed self-check that
+    did not stop its order; and the exit is placed. (On the published tree the kernel was
+    called inside that ``try`` with nothing between, so the same failure went to the
+    clause: read there, not played.) The line says what is left, and that it rests on
+    reading alone: nobody has made something that is no contract raise there."""
+    from trader.trading import trading_runtime
+    request = REQUESTS['a direct order at the market that states a limit, and only reduces']
+    named_twice = (trading_runtime.contradictions(True, 9.0, 40.0, None)[0],) * 2
+    monkeypatch.setattr(trading_runtime, 'contradictions', lambda *_asked: named_twice)
+    with reach.Instrument(reach.analyses(live=True)) as instrument:
+        with catalogue.Scene(catalogue.WORLDS[request.world], catalogue.STARTS[request.start]) as scene:
+            instrument.begin()
+            reply = request.make(scene.world)
+            took = set(instrument.taken())
+            failed = trading_runtime._failed_self_checks_stated(scene.world.trader) or {}
+            working = [(order.side, order.qty, order.order_type) for order in scene.judge.observer.view().orders
+                       if not order.done]
+    assert GUARDED_SINCE_W3 not in took and GUARDED_SINCE_W3.replace('caught', 'uncaught') not in took
+    assert T + '_place_order_simple :: if found #1 -> true' in took
+    assert T + '_place_order_simple :: if said is not None #1 -> true' in took
+    assert failed['count'] == 1
+    assert [(each['check'].rsplit('.', 1)[-1], each.get('went_on')) for each in failed['checks']] == [
+        ('reading_notes', True)]
+    assert reply.is_success() and working == [('SELL', 40.0, 'MKT')]
+    line = held_of(LEDGER)[GUARDED_SINCE_W3]
+    assert not line['scenarios'] and 'probe' not in line and 'waits' not in line
+    assert line['signed'].startswith('the ledger with the units of 2026-12-16 (W4, W2, W3), 2026-12-16')
+    assert 'Trader._asked_guarded' in line['why'] and 'Rests on reading alone' in line['why']
+    assert "the kernel's own contract refusing what it is handed" not in line['why'].split('Until that unit')[0]
+
+
 # What a line says of a sequence of the catalogue's symbols that is NOT the probe it carries: (the branch whose line
 # says it, the sequence, whether the line says the sequence TAKES the branch).
 SAID_OF_A_SEQUENCE = (
@@ -4187,7 +4252,8 @@ def test_the_lines_that_nothing_plays_are_counted_by_what_holds_them():
     leg it ends inside the call while the entry stands, a read of every client's orders
     that it answers at the boot and not later), a database the code under test did not make,
     or a configuration the service does not understand (no World has one). Twenty-eight
-    came with the trunk of fast-batch-26, and nobody has made what they name: an opening
+    came with the trunk of fast-batch-26 (one of them was written again with the units of
+    2026-12-16: the judging that raises, below), and nobody has made what they name: an opening
     half that RAISES after its reducing half was placed (BUG-184: ten lines, of which one
     is the journal's; no request that raises with no fault was found); a proposal named by
     something that is no integer (decision 69: six lines; the request needs an approved
@@ -4195,7 +4261,9 @@ def test_the_lines_that_nothing_plays_are_counted_by_what_holds_them():
     setup was owed and asked again once the positions have been read (decision 17a: three
     lines; the world that leaves the positions request unanswered does so for good); a
     direct order that contradicts itself before any connection has completed its positions
-    sync, or whose judging raises (three); the bookkeeping after an accepted stop raising
+    sync, or whose judging raises (three: since unit W3 what raises there is no contract
+    of the kernel, which is asked guarded, and the line says so); the bookkeeping after an
+    accepted stop raising
     (BUG-224: two); a login that does not manage the account (decision 66), a service
     whose start left a finding (decision 15), an
     order the gate refuses whose position the broker reports during the waits before the
@@ -4265,13 +4333,16 @@ def test_the_lines_that_nothing_plays_are_counted_by_what_holds_them():
     assert not by_hand & by_request
     # The lines that were written, or written again, when the ledger was taken on a trunk say so in their
     # signature: 100 of the 521 on the first (they were 130 of 319: eleven were written again, or their branches
-    # went, on the second, and nineteen more on the third), 118 on the trunk of fast-batch-17 (they were 132), and
-    # 156 on the trunk of fast-batch-26. Of those, by kind: what they are held by is the tables above.
+    # went, on the second, and nineteen more on the third), 118 on the trunk of fast-batch-17 (they were 132),
+    # 155 on the trunk of fast-batch-26 (they were 156) and one with the units of 2026-12-16. Of those, by kind:
+    # what they are held by is the tables above.
     for signature, count, by_kind in (('the ledger of the trunk, 2026-12-15', 100, TRUNK_LINES),
                                       ('the ledger of the trunk of fast-batch-17, 2026-12-15', 118,
                                        SECOND_TRUNK_LINES),
-                                      ('the ledger of the trunk of fast-batch-26, 2026-12-16', 156,
-                                       THIRD_TRUNK_LINES)):
+                                      ('the ledger of the trunk of fast-batch-26, 2026-12-16', 155,
+                                       THIRD_TRUNK_LINES),
+                                      ('the ledger with the units of 2026-12-16 (W4, W2, W3), 2026-12-16', 1,
+                                       UNITS_OF_2026_12_16_LINES)):
         trunk = [name for name, each in lines.items()
                  if not each['scenarios'] and each['signed'].startswith(signature)]
         assert len(trunk) == count == sum(by_kind)

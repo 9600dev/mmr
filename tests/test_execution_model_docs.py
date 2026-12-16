@@ -701,8 +701,12 @@ def test_what_the_third_trunk_changed_is_said_and_what_it_names_is_in_the_tree()
                             if name in decision)]
     lines = [outcome for outcome in held if not outcome['scenarios']]
     assert len(lines) == 521 and sum(1 for line in lines if 'probe' in line) == 55
-    assert sum(1 for line in lines if line['signed'].startswith('the ledger of the trunk of fast-batch-26')) == 156
-    assert 'THIRD_TRUNK_LINES = (18, 32, 58, 0, 48)' in reach and sum((18, 32, 58, 0, 48)) == 156
+    # (156 when that trunk's ledger was taken, as the section says: one of them was written again when the ledger
+    # was taken with the units of 2026-12-16 on the tree, and says so in its signature.)
+    assert sum(1 for line in lines if line['signed'].startswith('the ledger of the trunk of fast-batch-26')) == 155
+    assert sum(1 for line in lines if line['signed'].startswith('the ledger with the units of 2026-12-16')) == 1
+    assert 'THIRD_TRUNK_LINES = (18, 32, 57, 0, 48)' in reach and sum((18, 32, 57, 0, 48)) == 155
+    assert 'UNITS_OF_2026_12_16_LINES = (0, 0, 1, 0, 0)' in reach
     lost = {(decision['test'], name): decision[name]
             for decision in ledger['functions']['Trader._place_expressive_order']['decisions']
             for name in ('true', 'false')
