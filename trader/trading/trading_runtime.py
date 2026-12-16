@@ -243,18 +243,25 @@ _LOOK_BEFORE_THE_LOCK: ContextVar[bool] = ContextVar('mmr_order_look', default=F
 #                        share it. A handler opens it fresh
 #                        (position_picture_wait_begins); the Trader's entry,
 #                        the last place of an order that can wait, clears it.
+#   _ROW_WITHOUT_SIZE    the conId for which the LAST Trader._signed_position
+#                        of this task met a row that states no size, else
+#                        None. A note of a read the path already makes: no
+#                        read is added to learn it.
 #
 # Like _QUOTE_HANDED_ON, none of them is an argument of the call a durable
 # intent is fingerprinted over: no fingerprint knows they exist.
 _ARRIVALS = itertools.count(1)
 _PICTURE_WAIT_ENDS: ContextVar[Optional[float]] = ContextVar('mmr_order_picture_wait', default=None)
+_ROW_WITHOUT_SIZE: ContextVar[Optional[int]] = ContextVar('mmr_order_row_without_size', default=None)
 
 
 def position_picture_wait_begins() -> None:
     """Said by an RPC handler at its entry, for the order it is about to
     hand to the trader: this order's one wait for the position picture has
-    not begun. One assignment; nothing is read, awaited or decided."""
+    not begun, and no position read has been made for it. Two assignments;
+    nothing is read, awaited or decided."""
     _PICTURE_WAIT_ENDS.set(None)
+    _ROW_WITHOUT_SIZE.set(None)
 
 
 # True while an expressive placement is served for an OPERATOR command (the
@@ -3910,16 +3917,23 @@ class Trader():
         except Exception as ex:
             logging.warning('could not read broker positions for exit-class check: %s', ex)
             _POSITION_AS_READ.set((conid, None))
+            _ROW_WITHOUT_SIZE.set(None)
             return None
         total = 0.0
+        without_size = False
         for p in positions or []:
             c = getattr(p, 'contract', None)
             # get_positions owns account filtering at the broker/cache boundary.
             if c is not None and int(getattr(c, 'conId', 0) or 0) == conid:
+                without_size = without_size or getattr(p, 'position', 0.0) is None
                 total += float(getattr(p, 'position', 0.0) or 0.0)
         # What this read said, for a caller that asks in the same synchronous
         # stretch (_position_was_read_for). A note and nothing else.
         _POSITION_AS_READ.set((conid, total))
+        # ... and whether a row of the instrument stated NO size - counted 0.0
+        # above, as always. A second note of the same read, for the look an
+        # order is given before the order lock (_position_picture_behind).
+        _ROW_WITHOUT_SIZE.set(conid if without_size else None)
         return total
 
     def _opening_position(self, conid: int) -> Optional[float]:
@@ -4375,6 +4389,7 @@ class Trader():
 
     _PICTURE_WAITED_FOR = {
         'fill': "the broker's position report after a fill of this service's own order",
+        'row': 'a size for the position row of the instrument',
     }
 
     def _own_order_reported(self, trade: Any, fill: Any = None) -> None:
@@ -4502,14 +4517,33 @@ class Trader():
             return None
         return stamp
 
-    def _position_picture_gap(self, conid: int) -> str:
+    def _a_row_states_no_size(self, conid: int) -> bool:
+        """Does a position row of ``conid`` state no size NOW? One position
+        read (local), made only inside a wait. A read that fails is another
+        state - and today's: False."""
+        try:
+            positions = self.get_positions()
+        except Exception:           # noqa: BLE001 - unreadable is not "no size"
+            return False
+        for p in positions or []:
+            c = getattr(p, 'contract', None)
+            if (c is not None and int(getattr(c, 'conId', 0) or 0) == conid
+                    and getattr(p, 'position', 0.0) is None):
+                return True
+        return False
+
+    def _position_picture_gap(self, conid: int, read_rows: bool) -> str:
         """Which state of ``_position_picture_behind`` holds for ``conid``
-        now (a key of ``_PICTURE_WAITED_FOR``) - or '': none. Nothing is
-        read."""
+        now (a key of ``_PICTURE_WAITED_FOR``) - or '': none.
+
+        With ``read_rows`` False nothing is read: 'row' is then what the
+        last classifier read of this task noted (_ROW_WITHOUT_SIZE)."""
         if not self._connection_in_force():
             return ''
         if self._own_fill_not_reported(conid) is not None:
             return 'fill'
+        if self._a_row_states_no_size(conid) if read_rows else _ROW_WITHOUT_SIZE.get() == conid:
+            return 'row'
         return ''
 
     def _position_picture_behind(self, contract: Any) -> bool:
@@ -4521,7 +4555,11 @@ class Trader():
 
         * OWN FILL, REPORT BEHIND: a fill of this service's own order on the
           instrument has been seen and the broker's position report that
-          reflects it has not arrived (about 0.4 s on the paper gateway).
+          reflects it has not arrived (about 0.4 s on the paper gateway);
+        * A ROW WITH NO SIZE: the classifier's last read of this task met a
+          position row of the instrument that states no size (what the cache
+          serves before a connection's first positions sync, and when the
+          live read fails).
 
         ``contract`` is a contract or a conId. Local and synchronous: no
         await, no broker request and NO position read - an order in none of
@@ -4532,7 +4570,7 @@ class Trader():
             conid = contract if type(contract) is int else _conid_or_none(contract)
             if not conid or conid <= 0:
                 return False
-            return self._position_picture_gap(conid) != ''
+            return self._position_picture_gap(conid, False) != ''
         except Exception as ex:     # noqa: BLE001 - see the docstring
             logging.warning('whether the position picture of an order is behind could not be told (%s); the '
                             'order is judged on the picture there is, as before', _named(ex))
@@ -4571,8 +4609,11 @@ class Trader():
                 _PICTURE_WAIT_ENDS.set(begun)
             ends = begun
             ib = self.client.ib
+            # The rows are read inside the wait only where a row without a
+            # size is the state: it was noted by the look.
+            read_rows = _ROW_WITHOUT_SIZE.get() == conid
             waiters = self.__dict__.setdefault('_position_picture_waiters', [])
-            waited_for = gap = self._position_picture_gap(conid)
+            waited_for = gap = self._position_picture_gap(conid, read_rows)
             while gap:
                 if loop.time() >= ends:
                     ended = f'it had not come when the {self.POSITION_PICTURE_WAIT_S:g}s were up'
@@ -4598,7 +4639,7 @@ class Trader():
                 if self.client.ib is not ib or ib.isConnected() is not True:
                     ended = 'the connection it was awaited on is gone'
                     break
-                gap = self._position_picture_gap(conid)
+                gap = self._position_picture_gap(conid, read_rows)
         except asyncio.CancelledError:
             ended = 'the request was cancelled inside the wait'
             raise
@@ -5372,6 +5413,8 @@ class Trader():
         # lock, and is not held back for its opening part's quote, which is
         # read under the lock after it, as before. Not an argument of the
         # hashed call: no fingerprint changes.
+        if not nested:
+            _ROW_WITHOUT_SIZE.set(None)     # a note of THIS order's look, or none
         uses_a_quote = not nested and self._expressive_order_uses_a_quote(
             contract, action, quantity, execution_spec, force_open, allow_open)
         # The position picture (the owner's answer A of 2026-12-16): where the
@@ -8625,7 +8668,9 @@ class Trader():
         # executor's stop after its opening fill - used to be refused as "does
         # not reduce the live broker position" on the picture from before the
         # fill. It waits HERE, before the lock, for the report, at most
-        # POSITION_PICTURE_WAIT_S, and is then judged as before.
+        # POSITION_PICTURE_WAIT_S, and is then judged as before. No position
+        # is read before the lock on this path, so a row without a size is
+        # not looked for here.
         if (getattr(self, '_order_lock_owner', None) is not asyncio.current_task()
                 and self._position_picture_behind(contract)):
             await self._wait_for_the_position_picture(contract)
@@ -9682,6 +9727,7 @@ class Trader():
         # and every other order of the account, exits included, queued behind
         # that wait (BUG-66). Not an argument of the hashed call: no
         # fingerprint changes.
+        _ROW_WITHOUT_SIZE.set(None)         # a note of THIS order's look, or none
         uses_a_quote = self._direct_order_uses_a_quote(contract, action, quantity, allow_open)
         # The position picture (the owner's answer A of 2026-12-16): where the
         # trader knows it is incomplete or behind, the order waits HERE -

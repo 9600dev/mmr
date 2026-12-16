@@ -40,7 +40,7 @@ class Picture:
     def __init__(self, stack, *, lag: Optional[float] = 0.4):
         self.stack, self.broker, self.trader = stack, stack.broker, stack.trader
         self.lag = lag
-        #: conId -> the signed quantity the trader has been told
+        #: conId -> the signed quantity the trader has been told; None: a row that states no size
         self.told: dict = {conid: quantity for conid, (_contract, quantity, _cost) in self.broker.positions.items()}
         self.reads = 0                      # position reads the Trader made
         self.quote_reads = 0                # quote requests the Trader made
@@ -105,7 +105,7 @@ class Picture:
         rows = []
         for conid, quantity in self.told.items():
             contract, _held, cost = self.broker.positions[conid]
-            if quantity:
+            if quantity is None or quantity:
                 rows.append(Position(ACCOUNT, contract, quantity, cost))
         return rows
 
@@ -124,6 +124,18 @@ class Picture:
     def report_all(self) -> None:
         for conid in list(self.broker.positions):
             self.report(conid)
+
+    def no_size(self, conid: int) -> None:
+        """The trader's row of this instrument states no size (what the cache serves before a
+        connection's first positions sync)."""
+        self.told[conid] = None
+
+    def sizes_after(self, seconds: float, conid: int) -> None:
+        """... and states it ``seconds`` of the loop's clock from now. No event tells the trader:
+        the cache is replaced by the live rows, which is a state and not a message."""
+        def stated():
+            self.told[conid] = self.broker.positions[conid][1]
+        asyncio.get_running_loop().call_later(seconds, stated)
 
 
 def sent_rows(broker, since: int = 0) -> list:

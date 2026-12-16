@@ -1,16 +1,15 @@
-"""OPEN, FOR THE OWNER: a close whose position row states NO SIZE when the order is classified
-is judged on its quote as an opening - and refused on a quote no opening may use.
+"""A close whose position row states NO SIZE when it is asked, beside a quote no opening may use.
 
 Found 2026-12-16 in the independent review of the places where two fix units were merged by
 hand (C13 / BUG-180 with D41 / BUG-66 and D60 / BUG-64 in ``Trader._place_order_simple`` and
-``Trader._place_expressive_order``). Nothing in this file is a decision; it states what the
-system does today and what it did before, so that neither can change unnoticed.
+``Trader._place_expressive_order``), and held here as found until the owner answered it the
+same day (answer A: "Wait 2 s, then as today").
 
-The opening-only branch of both order paths also holds a physical close: the exit classifier
-fails closed, and a position row that states no size - what MMR's cache serves before a
-connection's first positions sync - counts 0.0 there, so the sale of that holding is "not an
-exit". Two rules of that branch ask whether the server has READ the order as opening, and
-answer differently for that row:
+WHAT WAS FOUND. The opening-only branch of both order paths also holds a physical close: the
+exit classifier fails closed, and a position row that states no size - what MMR's cache serves
+before a connection's first positions sync - counts 0.0 there, so the sale of that holding is
+"not an exit". Two rules of that branch ask whether the server has READ the order as opening,
+and answer differently for that row:
 
 * the class of an opening's refusal (C13): a row with no size is NOT a read
   (``Trader._read_as_opening``; owner decision 72, "what a position read that FAILS already
@@ -20,32 +19,31 @@ answer differently for that row:
   a row with no size is noted as a read of 0.0 (``Trader._position_was_read_for``), so that
   close IS judged.
 
-TODAY (held green below): 100 held, the row without a size when SELL 100 is classified and
-with it from the placement's first wait (the margin preview), the quote halted or seven
-hours old: nothing is sent, the reply is 'no quote this opening can be sized or valued on',
-and the request is filed REJECTED - final for that request id; a new request, made once the
-row states its size, is an exit and goes out. BEFORE the quote rule (measured on the tree
-before D60 and on the tree before D41) the same SELL 100 was placed in every one of these
-cells. While the row states no size through the whole request nothing is sent on any tree.
+So, with 100 held, the row without a size when SELL 100 was classified and the quote halted or
+seven hours old: nothing was sent, the reply was 'no quote this opening can be sized or valued
+on', and the request was filed REJECTED - final for that request id. Before the quote rule the
+same SELL 100 was placed. Two repairs of the two rules were measured and neither landed: each
+re-allowed real openings on an unusable quote beside such a row (29 measured cells; 13 with a
+late judgement).
 
-WHY IT IS NOT REPAIRED HERE. Two repairs were written and measured, and each re-allows
-openings that today's tree refuses, which is the owner's to weigh against the first rule:
+WHAT THE OWNER DECIDED, AND WHAT IS HELD HERE NOW. Neither rule is changed. An order whose
+classifier read met a row with no size WAITS - before the account order lock, at most
+``Trader.POSITION_PICTURE_WAIT_S`` (2.0 s) - for the row to state its size, and is then judged
+afresh exactly as before (``tests/test_order_waits_for_the_position_picture.py`` has the rule):
 
-* the note says "not read" for such a row (one line in ``Trader._signed_position``): the
-  close goes out; and 29 measured cells of REAL openings beside such a row are sent on an
-  unusable quote again, as before D60 - a market BUY valued at a stale price by the
-  concentration check and the turnover cap, an amount sized at twice its value, an approved
-  amount matched at a stale price, a direct order that says market and states a limit
-  (decision 6), and for a currency pair (no concentration check) a keyless BUY valued below
-  the approver tier on a seven-hour-old quote;
-* the same with a LATE judgement once a read states the size: 13 of the 29 remain, at the
-  cost of a judgement made after a wait and one more position read on that path.
-
-The strict expected failure below is the close going out. It is removed by the repair the
-owner chooses, together with the cells that state what that repair costs.
+1. the size comes a moment later (0.3 s): the close is an EXIT when it is judged, and goes
+   out whatever the quote says of itself - the twelve cells that were this file's strict
+   expected failures, now ordinary tests;
+2. the size comes only after the bound (staged, as this file always staged it, at the
+   placement's first wait under the lock - the margin preview): everything is as it was found,
+   to the letter, 2.0 s later. Nothing is sent or cancelled, the refusal is the quote's, the
+   request is filed REJECTED;
+3. the size never comes: nothing is sent, as on every tree;
+4. the control: an order the server has READ as opening is refused for its quote, at once.
 
 The real Trader, executioner, gate, coordinator and durable intent journal run throughout
-(``tests/staged_broker.py``); only the broker and market data are fakes.
+(``tests/staged_broker.py``), on a virtual clock (``tests/order_lock_harness.py``); only the
+broker and market data are fakes.
 """
 from __future__ import annotations
 
@@ -58,10 +56,15 @@ import pytest
 from ib_async import Position
 
 import staged_broker
+from order_lock_harness import run_on_virtual_clock
 from staged_broker import staged_stack
+from trader.trading.trading_runtime import Trader
 
 INTENT = 'the-exit'
 MARKET = {'order_type': 'MARKET'}
+BOUND = Trader.POSITION_PICTURE_WAIT_S
+A_MOMENT = 0.3
+AT_THE_MARGIN_PREVIEW = 'the margin preview'
 
 
 def _halted(quote):
@@ -88,27 +91,31 @@ def _quotes_are(stack, state):
     stack.trader.client.get_snapshot.side_effect = read
 
 
-def _rows_state_no_size_until_the_margin_preview(stack, afterwards='held'):
-    """Every position read answers the instrument's row with NO size until the placement's
-    first wait after classification; then ``afterwards``: the row with its size ('held'), or
-    still none ('no size')."""
+def _rows_state_no_size(stack, loop, until):
+    """Every position read answers the instrument's row with NO size until ``until``: a number
+    of seconds of the loop's clock from now (a moment later: the cache has been replaced by the
+    live rows), ``AT_THE_MARGIN_PREVIEW`` (the placement's first wait after classification,
+    under the order lock - after the order's wait for the picture has given up), or None:
+    never."""
     trader = stack.trader
     real_read, real_margin = trader.get_positions, trader.margin_checks
-    state = {'what': 'no size'}
+    state = {'sized': False}
 
     def read():
         rows = real_read()
-        if state['what'] == 'held':
+        if state['sized']:
             return rows
         return [Position(row.account, row.contract, None, row.avgCost) for row in rows]
 
     async def margin_checks(*args, **kwargs):
-        state['what'] = afterwards
+        if until == AT_THE_MARGIN_PREVIEW:
+            state['sized'] = True
         return await real_margin(*args, **kwargs)
 
     trader.get_positions = read
     trader.margin_checks = margin_checks
-    return lambda: state.__setitem__('what', 'held')
+    if isinstance(until, float):
+        loop.call_later(until, lambda: state.__setitem__('sized', True))
 
 
 def _direct(stack, action, quantity, limit):
@@ -136,92 +143,88 @@ def _rows(records):
     return [(record.action, record.quantity, record.order_type) for record in records]
 
 
-@pytest.mark.asyncio
+def _asked(tmp_path, path, limit, quote, *, held=100, size_until=None, rows_without_size=True):
+    """SELL 100 through ``path`` in the staged state: (reply, sent, cancels, the request's
+    journal row, the seconds of the loop's clock the call took)."""
+    async def main(loop):
+        stack = staged_stack(tmp_path, held=held, other_held=30, gate=True)
+        try:
+            # A connection in force, its set-up complete: what Trader.connect() leaves behind,
+            # and what every state an order waits in is a state of.
+            trader = stack.trader
+            trader._setup_owed = True
+            trader._setup_complete_ib = trader._positions_synced_ib = trader.client.ib
+            _quotes_are(stack, UNUSABLE[quote])
+            if rows_without_size:
+                _rows_state_no_size(stack, loop, size_until)
+
+            reply = await ASKED[path](stack, 'SELL', 100, limit)
+
+            return reply, _rows(stack.broker.sent), list(stack.broker.cancels), stack.journal(INTENT), loop.time()
+        finally:
+            stack.close()
+
+    return run_on_virtual_clock(main)
+
+
 @pytest.mark.parametrize('quote', list(UNUSABLE))
 @pytest.mark.parametrize('limit', [None, 9.5])
 @pytest.mark.parametrize('path', list(ASKED))
-async def test_today_a_close_whose_row_states_its_size_during_the_waits_is_refused_on_a_quote_no_opening_may_use(
+def test_a_close_whose_row_states_its_size_a_moment_later_goes_out_on_a_quote_no_opening_may_use(
         tmp_path, path, limit, quote):
-    """TODAY, to the letter: nothing reaches the broker, nothing is cancelled, the refusal is
+    """What the tree before the quote rule did, and what the first rule asks for: the order is
+    the close of the holding, and it is placed whatever the quote says of itself. It waits the
+    moment for the size - before the order lock - and is an exit when it is judged."""
+    reply, sent, cancels, filed, took = _asked(tmp_path, path, limit, quote, size_until=A_MOMENT)
+
+    assert reply.is_success(), reply.error
+    assert sent == [('SELL', 100, 'LMT' if limit else 'MKT')]
+    assert cancels == []
+    assert filed['status'] == 'SUBMITTED'
+    assert took == pytest.approx(A_MOMENT)
+
+
+@pytest.mark.parametrize('quote', list(UNUSABLE))
+@pytest.mark.parametrize('limit', [None, 9.5])
+@pytest.mark.parametrize('path', list(ASKED))
+def test_a_close_whose_row_states_its_size_only_after_the_bound_is_refused_on_its_quote_as_before(
+        tmp_path, path, limit, quote):
+    """AS IT WAS FOUND, to the letter, after exactly the bound: the row states no size while
+    the order waits its 2.0 s and when it is classified, and its size from the placement's
+    first wait under the lock. Nothing reaches the broker, nothing is cancelled, the refusal is
     the quote's, and the request is filed REJECTED with no order."""
-    stack = staged_stack(tmp_path, held=100, other_held=30, gate=True)
-    try:
-        _quotes_are(stack, UNUSABLE[quote])
-        _rows_state_no_size_until_the_margin_preview(stack)
+    reply, sent, cancels, filed, took = _asked(tmp_path, path, limit, quote, size_until=AT_THE_MARGIN_PREVIEW)
 
-        reply = await ASKED[path](stack, 'SELL', 100, limit)
-
-        assert not reply.is_success()
-        assert 'no quote this opening can be sized or valued on' in str(reply.error), reply.error
-        assert stack.broker.sent == [] and stack.broker.cancels == []
-        assert stack.journal(INTENT)['status'] == 'REJECTED'
-    finally:
-        stack.close()
+    assert not reply.is_success()
+    assert 'no quote this opening can be sized or valued on' in str(reply.error), reply.error
+    assert sent == [] and cancels == []
+    assert filed['status'] == 'REJECTED'
+    assert took == BOUND
 
 
-@pytest.mark.xfail(strict=True, reason=(
-    'OPEN, for the owner (found 2026-12-16, review of the hand-made merges; D60 / BUG-64 beside C13 / BUG-180): '
-    'a close whose position row states no size when it is classified, and its size from the first wait, is '
-    'refused on a quote no opening may use. Before D60 this SELL 100 was placed. Both measured repairs re-allow '
-    'openings on an unusable quote beside such a row (see the head of this file): the choice is the owner\'s.'))
-@pytest.mark.asyncio
-@pytest.mark.parametrize('quote', list(UNUSABLE))
-@pytest.mark.parametrize('limit', [None, 9.5])
-@pytest.mark.parametrize('path', list(ASKED))
-async def test_finding_a_close_whose_row_states_its_size_during_the_waits_goes_out_on_a_quote_no_opening_may_use(
-        tmp_path, path, limit, quote):
-    """What the tree before the quote rule did, and what the first rule asks for: the order
-    is the close of the holding, and it is placed whatever the quote says of itself."""
-    stack = staged_stack(tmp_path, held=100, other_held=30, gate=True)
-    try:
-        _quotes_are(stack, UNUSABLE[quote])
-        _rows_state_no_size_until_the_margin_preview(stack)
-
-        reply = await ASKED[path](stack, 'SELL', 100, limit)
-
-        assert reply.is_success(), reply.error
-        assert _rows(stack.broker.sent) == [('SELL', 100.0, 'LMT' if limit else 'MKT')]
-        assert stack.broker.cancels == []
-        assert stack.journal(INTENT)['status'] == 'SUBMITTED'
-    finally:
-        stack.close()
-
-
-@pytest.mark.asyncio
 @pytest.mark.parametrize('quote', list(UNUSABLE))
 @pytest.mark.parametrize('path', list(ASKED))
-async def test_the_same_close_while_the_row_still_states_no_size_sends_nothing(tmp_path, path, quote):
+def test_the_same_close_while_the_row_still_states_no_size_sends_nothing(tmp_path, path, quote):
     """On every tree (owner decision 72: a row with no size is unknown for opens): while no
-    read states the size, the order is refused and nothing is sent or cancelled. Only the
-    WORDS differ between the trees - the quote's today, the concentration check's before the
-    quote rule - and they are not held here."""
-    stack = staged_stack(tmp_path, held=100, other_held=30, gate=True)
-    try:
-        _quotes_are(stack, UNUSABLE[quote])
-        _rows_state_no_size_until_the_margin_preview(stack, afterwards='no size')
+    read states the size, the order is refused and nothing is sent or cancelled - after the
+    bound, here. Only the WORDS differ between the trees - the quote's today, the concentration
+    check's before the quote rule - and they are not held here."""
+    reply, sent, cancels, _filed, took = _asked(tmp_path, path, None, quote, size_until=None)
 
-        reply = await ASKED[path](stack, 'SELL', 100, None)
-
-        assert not reply.is_success()
-        assert stack.broker.sent == [] and stack.broker.cancels == []
-    finally:
-        stack.close()
+    assert not reply.is_success()
+    assert sent == [] and cancels == []
+    assert took == BOUND
 
 
-@pytest.mark.asyncio
 @pytest.mark.parametrize('quote', list(UNUSABLE))
 @pytest.mark.parametrize('path', list(ASKED))
-async def test_an_order_the_server_has_read_as_opening_is_refused_for_its_quote(tmp_path, path, quote):
+def test_an_order_the_server_has_read_as_opening_is_refused_for_its_quote(tmp_path, path, quote):
     """The control: nothing held and every row read - SELL 100 opens a short, and the quote
-    it would be valued on is not one an opening may use. Refused for the quote; nothing sent."""
-    stack = staged_stack(tmp_path, held=0, other_held=30, gate=True)
-    try:
-        _quotes_are(stack, UNUSABLE[quote])
+    it would be valued on is not one an opening may use. Refused for the quote, at once;
+    nothing sent."""
+    reply, sent, cancels, _filed, took = _asked(tmp_path, path, None, quote, held=0, rows_without_size=False)
 
-        reply = await ASKED[path](stack, 'SELL', 100, None)
-
-        assert not reply.is_success()
-        assert 'no quote this opening can be sized or valued on' in str(reply.error), reply.error
-        assert stack.broker.sent == [] and stack.broker.cancels == []
-    finally:
-        stack.close()
+    assert not reply.is_success()
+    assert 'no quote this opening can be sized or valued on' in str(reply.error), reply.error
+    assert sent == [] and cancels == []
+    assert took == 0.0

@@ -21,15 +21,15 @@ lock, never under it - until the picture is there, for at most ``Trader.POSITION
 picture has not come after the bound, everything is as it was (held here, to the letter). An
 order in none of the states awaits nothing and reads nothing it did not read before.
 
-THIS TREE BUILDS (a). An order in state (b) or (c) is judged as before; they follow in their
-own commits.
+THIS TREE BUILDS (a) AND (b). An order in state (c) is judged as before; (c) follows in its own
+commit.
 
 Every state is a state of a CONNECTION IN FORCE (the Trader has connected and its socket is
 up): a Trader that never connected - the Trader of the suite's harnesses - never waits.
 
 Sections: 1 (a) the report arrives; 2 (a) it never arrives; 3 an order in no state; 4 what
 every state shares - what wakes a wait, the bound, a cancelled order, a socket that drops, the
-order lock.
+order lock; 5 state (b).
 
 The real Trader, executioner, gate, coordinator, durable intent journal and RPC handlers run
 throughout (``tests/staged_broker.py``) on a virtual clock (``tests/order_lock_harness.py``);
@@ -421,3 +421,80 @@ def test_the_wait_is_not_among_the_waits_under_the_order_lock():
     assert ('Trader', '_place_order_simple') in scope            # the reader sees the placement path
     assert ('Trader', '_wait_for_the_position_picture') not in scope
     assert ('Trader', '_position_picture_behind') not in scope
+
+
+# ---------------------------------------------------------------------------
+# 5. (b) a position row that states no size
+# ---------------------------------------------------------------------------
+
+DOORS = {
+    'the direct door': lambda stack, quantity, limit: _direct(stack, 'SELL', quantity, limit, client_intent_id='the-exit'),
+    "the approve path, the operator's": lambda stack, quantity, limit: _approve(
+        stack, 'SELL', quantity, {'order_type': 'LIMIT', 'limit_price': limit} if limit else MARKET,
+        owner='manual', client_intent_id='the-exit'),
+    "the approve path, a strategy's close": lambda stack, quantity, limit: _approve(
+        stack, 'SELL', quantity, {'order_type': 'LIMIT', 'limit_price': limit} if limit else MARKET,
+        owner=STRATEGY, client_intent_id='the-exit'),
+}
+
+
+@pytest.mark.parametrize('approvals', [False, True], ids=['', 'proposals required'])
+@pytest.mark.parametrize('limit', [None, 9.5])
+@pytest.mark.parametrize('door', list(DOORS))
+def test_a_close_beside_a_row_that_states_its_size_a_moment_later_goes_out_as_an_exit(
+        tmp_path, door, limit, approvals):
+    """100 held; the row states no size when the close is asked and its size 0.4 s later. The
+    close was "an opening" (the classifier counts such a row 0.0). It waits for the size and
+    goes out as the exit it is: one order, the holding's size, and its request filed SUBMITTED."""
+    async def scenario(stack, picture, loop):
+        stack.trader.require_proposal_approval = approvals
+        picture.no_size(audit().conId)
+        picture.sizes_after(LAG, audit().conId)
+
+        reply = await DOORS[door](stack, 100, limit)
+
+        return reply, sent_rows(stack.broker), loop.time(), stack.journal('the-exit')
+
+    reply, sent, waited, filed = _run(tmp_path, scenario)
+    assert reply.is_success(), reply.error
+    assert [row[:3] for row in sent] == [('LMT' if limit else 'MKT', 'SELL', 100.0)]
+    assert waited == pytest.approx(LAG) and filed['status'] == 'SUBMITTED'
+
+
+@pytest.mark.parametrize('door', list(DOORS))
+def test_a_row_that_never_states_its_size_costs_exactly_the_bound_and_nothing_is_sent_as_before(tmp_path, door):
+    """While no read states the size nothing is sent, as on every tree (owner decision 72: a row
+    with no size is unknown for opens) - after exactly the bound."""
+    async def scenario(stack, picture, loop):
+        picture.no_size(audit().conId)
+        reply = await DOORS[door](stack, 100, None)
+        return reply, sent_rows(stack.broker), stack.broker.cancels, loop.time()
+
+    reply, sent, cancels, waited = _run(tmp_path, scenario)
+    assert not reply.is_success() and sent == [] and cancels == []
+    assert waited == BOUND
+
+
+def test_a_row_without_a_size_of_another_instrument_makes_no_order_wait(tmp_path):
+    async def scenario(stack, picture, loop):
+        picture.no_size(other().conId)
+        made = _waits(stack)
+        reply = await _direct(stack, 'SELL', 100)
+        return reply, made, loop.time()
+
+    reply, made, took = _run(tmp_path, scenario)
+    assert reply.is_success() and made == [] and took == 0.0
+
+
+def test_the_bound_is_for_every_state_together(tmp_path):
+    """One order in two states - a fill of its own whose report never comes, and a row that
+    never states its size: it waits 2.0 s, not 2.0 s for each."""
+    async def scenario(stack, picture, loop):
+        _fills_at_once(stack.broker, 'LMT')
+        assert (await _direct(stack, 'SELL', 10, limit=9.5)).is_success()
+        picture.no_size(audit().conId)
+        asked = loop.time()
+        await _direct(stack, 'SELL', 50)
+        return loop.time() - asked
+
+    assert _run(tmp_path, scenario, lag=None) == BOUND

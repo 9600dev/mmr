@@ -10,7 +10,7 @@ THE EXITS (eight): a plain close; the reduce-only `close`; a partial close at a 
 beside the operator's own working stop; the order through zero (its reducing part); a
 strategy's close beside its own stop; a protective stop; the emergency close.
 
-THE PICTURES (six), the state in which each exit is asked:
+THE PICTURES (eight), the state in which each exit is asked:
 
     current           nothing has filled: the trader's picture is the broker's
     bought-reported   a BUY 100 of this service has filled and its position report has arrived
@@ -19,6 +19,8 @@ THE PICTURES (six), the state in which each exit is asked:
     sold-behind       the position was sold (a close filled, or the stop itself) and the report
                       is 0.4 s behind (100 told, nothing held)
     sold-never        ... and the report never comes
+    no-size-behind    the row of the instrument states no size, and states it 0.4 s later
+    no-size-never     ... and never states it
 
 WHAT IS COMPARED, for every cell: every order that reached the broker for the exit (type, side,
 quantity, owner), the stop (cancelled / working / filled / none), what is working when the call
@@ -40,11 +42,15 @@ with the class of the difference, and the last test states the classes:
     TRUE    the wait was 0.4 s and the order was judged on the true picture, where the base
             judged it on the old one: an exit goes out WHOLE instead of cut down or split
             into an exit and an opening; a stop that fits beside the exit is not cancelled;
-            and an "exit" of a position that is gone is not sent (the base sent it, ungated,
-            and it opened a short).
+            an exit the base refused (the row stated no size) is
+            sent; and an "exit" of a position that is gone is not sent (the base sent it,
+            ungated, and it opened a short).
 
 In NO cell is an order that reduces the position the broker really holds refused, shrunk or
-resized where the base sent it, and no working exit that the base kept is cancelled.
+resized where the base sent it. A working stop that the base kept is cancelled in one kind of
+cell only: where the base REFUSED the close beside it and this tree sends that close. The
+close then displaces the caller's own stop to make room for itself and names it in its reply,
+exactly as the same close does in the ``current`` picture.
 """
 from __future__ import annotations
 
@@ -93,6 +99,8 @@ PICTURES = {
     'bought-never': ('BUY', None),
     'sold-behind': ('SELL', LAG),
     'sold-never': ('SELL', None),
+    'no-size-behind': ('no size', LAG),
+    'no-size-never': ('no size', None),
 }
 
 
@@ -133,6 +141,10 @@ def observe(tmp_path, name, picture_name):
                 broker.on_exchange(lambda sent: sent.order_type == 'MKT', broker.filled)
                 sold = await _direct(stack, 100)
                 assert sold.is_success(), sold.error
+            elif filled == 'no size':
+                picture.no_size(audit().conId)
+                if lag is not None:
+                    picture.sizes_after(lag, audit().conId)
             first, asked = len(broker.sent), loop.time()
             picture.reads = picture.quote_reads = 0
 
@@ -183,6 +195,14 @@ SEEN = {
         (('MKT', 'SELL', 100.0, 'manual'),),
         'no-stop', (('MKT', 'SELL', 100.0),),
         ('ok',), 2.0, 5, 0),
+    ('plain-close', 'no-size-behind'): (
+        (('MKT', 'SELL', 100.0, 'manual'),),
+        'no-stop', (('MKT', 'SELL', 100.0),),
+        ('ok',), 0.4, 10, 0),
+    ('plain-close', 'no-size-never'): (
+        (),
+        'no-stop', (),
+        ('never-sent',), 2.0, 27, 1),
     ('reduce-only-close', 'current'): (
         (('MKT', 'SELL', 100.0, 'manual'),),
         'no-stop', (('MKT', 'SELL', 100.0),),
@@ -207,6 +227,14 @@ SEEN = {
         (('MKT', 'SELL', 100.0, 'manual'),),
         'no-stop', (('MKT', 'SELL', 100.0),),
         ('ok',), 2.0, 3, 0),
+    ('reduce-only-close', 'no-size-behind'): (
+        (),
+        'no-stop', (),
+        ('never-sent',), 0.0, 2, 0),
+    ('reduce-only-close', 'no-size-never'): (
+        (),
+        'no-stop', (),
+        ('never-sent',), 0.0, 2, 0),
     ('partial-close-at-a-limit', 'current'): (
         (('LMT', 'SELL', 40.0, 'manual'),),
         'no-stop', (('LMT', 'SELL', 40.0),),
@@ -231,6 +259,14 @@ SEEN = {
         (('LMT', 'SELL', 40.0, 'manual'),),
         'no-stop', (('LMT', 'SELL', 40.0),),
         ('ok',), 2.0, 5, 0),
+    ('partial-close-at-a-limit', 'no-size-behind'): (
+        (('LMT', 'SELL', 40.0, 'manual'),),
+        'no-stop', (('LMT', 'SELL', 40.0),),
+        ('ok',), 0.4, 10, 0),
+    ('partial-close-at-a-limit', 'no-size-never'): (
+        (),
+        'no-stop', (),
+        ('never-sent',), 2.0, 27, 1),
     ('close-beside-own-stop', 'current'): (
         (('MKT', 'SELL', 100.0, 'manual'),),
         'stop-cancelled', (('MKT', 'SELL', 100.0),),
@@ -255,6 +291,14 @@ SEEN = {
         (('MKT', 'SELL', 100.0, 'manual'),),
         'stop-filled', (('MKT', 'SELL', 100.0),),
         ('ok',), 2.0, 5, 0),
+    ('close-beside-own-stop', 'no-size-behind'): (
+        (('MKT', 'SELL', 100.0, 'manual'),),
+        'stop-cancelled', (('MKT', 'SELL', 100.0),),
+        ('ok', 'replaced'), 0.4, 13, 0),
+    ('close-beside-own-stop', 'no-size-never'): (
+        (),
+        'stop-working', (('STP', 'SELL', 100.0),),
+        ('never-sent',), 2.0, 27, 1),
     ('through-zero', 'current'): (
         (('MKT', 'SELL', 100.0, 'manual'), ('MKT', 'SELL', 30.0, 'manual')),
         'no-stop', (('MKT', 'SELL', 30.0), ('MKT', 'SELL', 100.0)),
@@ -279,6 +323,14 @@ SEEN = {
         (('MKT', 'SELL', 100.0, 'manual'), ('MKT', 'SELL', 30.0, 'manual')),
         'no-stop', (('MKT', 'SELL', 30.0), ('MKT', 'SELL', 100.0)),
         ('ok',), 2.0, 6, 1),
+    ('through-zero', 'no-size-behind'): (
+        (('MKT', 'SELL', 100.0, 'manual'), ('MKT', 'SELL', 30.0, 'manual')),
+        'no-stop', (('MKT', 'SELL', 30.0), ('MKT', 'SELL', 100.0)),
+        ('ok',), 0.4, 11, 1),
+    ('through-zero', 'no-size-never'): (
+        (),
+        'no-stop', (),
+        ('never-sent',), 2.0, 27, 1),
     ('strategy-close-beside-its-stop', 'current'): (
         (('MKT', 'SELL', 100.0, 'orb_audit'),),
         'stop-cancelled', (('MKT', 'SELL', 100.0),),
@@ -303,6 +355,14 @@ SEEN = {
         (('MKT', 'SELL', 100.0, 'orb_audit'),),
         'stop-filled', (('MKT', 'SELL', 100.0),),
         ('ok',), 2.0, 5, 0),
+    ('strategy-close-beside-its-stop', 'no-size-behind'): (
+        (('MKT', 'SELL', 100.0, 'orb_audit'),),
+        'stop-cancelled', (('MKT', 'SELL', 100.0),),
+        ('ok', 'replaced'), 0.4, 13, 0),
+    ('strategy-close-beside-its-stop', 'no-size-never'): (
+        (),
+        'stop-working', (('STP', 'SELL', 100.0),),
+        ('never-sent',), 2.0, 27, 1),
     ('protective-stop', 'current'): (
         (('STP', 'SELL', 100.0, 'proposal'),),
         'no-stop', (('STP', 'SELL', 100.0),),
@@ -327,6 +387,14 @@ SEEN = {
         (('STP', 'SELL', 100.0, 'proposal'),),
         'no-stop', (('STP', 'SELL', 100.0),),
         ('ok',), 2.0, 2, 0),
+    ('protective-stop', 'no-size-behind'): (
+        (),
+        'no-stop', (),
+        ('never-sent', 'does-not-reduce'), 0.0, 2, 0),
+    ('protective-stop', 'no-size-never'): (
+        (),
+        'no-stop', (),
+        ('never-sent', 'does-not-reduce'), 0.0, 2, 0),
     ('emergency-close', 'current'): (
         (('MKT', 'SELL', 100.0, 'orb_audit'),),
         'no-stop', (('MKT', 'SELL', 100.0),),
@@ -351,6 +419,14 @@ SEEN = {
         (('MKT', 'SELL', 100.0, 'orb_audit'),),
         'no-stop', (('MKT', 'SELL', 100.0),),
         ('ok',), 2.0, 4, 0),
+    ('emergency-close', 'no-size-behind'): (
+        (),
+        'no-stop', (),
+        ('never-sent', 'no-inventory'), 0.0, 1, 0),
+    ('emergency-close', 'no-size-never'): (
+        (),
+        'no-stop', (),
+        ('never-sent', 'no-inventory'), 0.0, 1, 0),
 }
 
 # The cells in which the base differs: (what the base does, the class of the difference).
@@ -371,6 +447,14 @@ AT_BASE = {
         (('MKT', 'SELL', 100.0, 'manual'),),
         'no-stop', (('MKT', 'SELL', 100.0),),
         ('ok',), 0.0, 4, 0), 'WAIT'),
+    ('plain-close', 'no-size-behind'): ((
+        (),
+        'no-stop', (),
+        ('never-sent',), 0.0, 5, 1), 'TRUE'),
+    ('plain-close', 'no-size-never'): ((
+        (),
+        'no-stop', (),
+        ('never-sent',), 0.0, 5, 1), 'WAIT'),
     ('reduce-only-close', 'bought-behind'): ((
         (('MKT', 'SELL', 100.0, 'manual'),),
         'no-stop', (('MKT', 'SELL', 100.0),),
@@ -403,6 +487,14 @@ AT_BASE = {
         (('LMT', 'SELL', 40.0, 'manual'),),
         'no-stop', (('LMT', 'SELL', 40.0),),
         ('ok',), 0.0, 4, 0), 'WAIT'),
+    ('partial-close-at-a-limit', 'no-size-behind'): ((
+        (),
+        'no-stop', (),
+        ('never-sent',), 0.0, 5, 1), 'TRUE'),
+    ('partial-close-at-a-limit', 'no-size-never'): ((
+        (),
+        'no-stop', (),
+        ('never-sent',), 0.0, 5, 1), 'WAIT'),
     ('close-beside-own-stop', 'bought-behind'): ((
         (('MKT', 'SELL', 100.0, 'manual'),),
         'stop-cancelled', (('MKT', 'SELL', 100.0),),
@@ -419,6 +511,14 @@ AT_BASE = {
         (('MKT', 'SELL', 100.0, 'manual'),),
         'stop-filled', (('MKT', 'SELL', 100.0),),
         ('ok',), 0.0, 4, 0), 'WAIT'),
+    ('close-beside-own-stop', 'no-size-behind'): ((
+        (),
+        'stop-working', (('STP', 'SELL', 100.0),),
+        ('never-sent',), 0.0, 5, 1), 'TRUE'),
+    ('close-beside-own-stop', 'no-size-never'): ((
+        (),
+        'stop-working', (('STP', 'SELL', 100.0),),
+        ('never-sent',), 0.0, 5, 1), 'WAIT'),
     ('through-zero', 'bought-behind'): ((
         (('MKT', 'SELL', 100.0, 'manual'), ('MKT', 'SELL', 30.0, 'manual')),
         'no-stop', (('MKT', 'SELL', 30.0), ('MKT', 'SELL', 100.0)),
@@ -435,6 +535,14 @@ AT_BASE = {
         (('MKT', 'SELL', 100.0, 'manual'), ('MKT', 'SELL', 30.0, 'manual')),
         'no-stop', (('MKT', 'SELL', 30.0), ('MKT', 'SELL', 100.0)),
         ('ok',), 0.0, 5, 1), 'WAIT'),
+    ('through-zero', 'no-size-behind'): ((
+        (),
+        'no-stop', (),
+        ('never-sent',), 0.0, 5, 1), 'TRUE'),
+    ('through-zero', 'no-size-never'): ((
+        (),
+        'no-stop', (),
+        ('never-sent',), 0.0, 5, 1), 'WAIT'),
     ('strategy-close-beside-its-stop', 'bought-behind'): ((
         (('MKT', 'SELL', 100.0, 'orb_audit'),),
         'stop-cancelled', (('MKT', 'SELL', 100.0),),
@@ -451,6 +559,14 @@ AT_BASE = {
         (('MKT', 'SELL', 100.0, 'orb_audit'),),
         'stop-filled', (('MKT', 'SELL', 100.0),),
         ('ok',), 0.0, 4, 0), 'WAIT'),
+    ('strategy-close-beside-its-stop', 'no-size-behind'): ((
+        (),
+        'stop-working', (('STP', 'SELL', 100.0),),
+        ('never-sent',), 0.0, 5, 1), 'TRUE'),
+    ('strategy-close-beside-its-stop', 'no-size-never'): ((
+        (),
+        'stop-working', (('STP', 'SELL', 100.0),),
+        ('never-sent',), 0.0, 5, 1), 'WAIT'),
     ('protective-stop', 'bought-behind'): ((
         (('STP', 'SELL', 100.0, 'proposal'),),
         'no-stop', (('STP', 'SELL', 100.0),),
@@ -505,6 +621,9 @@ def test_the_two_trees_differ_only_as_the_owner_decided():
     the call took the report's 0.4 s, or the whole 2.0 s where the picture never comes. TRUE:
     the order was judged on the true picture after 0.4 s, and each cell is one of:
 
+      * an exit the base REFUSED - the row stated no size - is
+        sent, and is the same order as in the ``current`` picture (with it, what a close does
+        to the caller's own stop there: it is displaced to make room, and named);
       * 200 held and 100 told: the exit beside a stop that fits leaves the stop working, and
         the order "through zero" is one whole exit, not an exit of 100 and an opening of 30;
       * nothing held and 100 told: the reduce-only close, the protective stop and the emergency
@@ -522,7 +641,11 @@ def test_the_two_trees_differ_only_as_the_owner_decided():
             assert here[:4] == base[:4]
             continue
         assert difference == 'TRUE' and picture.endswith('behind')
-        if picture == 'bought-behind':
+        current = SEEN[(name, 'current')]
+        if picture == 'no-size-behind':
+            assert base[0] == () and 'never-sent' in base[3]    # the base sent nothing
+            assert here[:4] == current[:4]
+        elif picture == 'bought-behind':
             if name == 'through-zero':
                 assert [row[2] for row in base[0]] == [100.0, 30.0] and [row[2] for row in here[0]] == [130.0]
             else:
@@ -538,14 +661,20 @@ def test_the_two_trees_differ_only_as_the_owner_decided():
     # every cell of an order in none of the states is the same on both trees, to the read
     in_no_state = [cell for cell in _cells() if cell[1] in ('current', 'bought-reported')]
     assert in_no_state and all(cell not in AT_BASE for cell in in_no_state)
-    # ... and every other cell differs
-    assert {cell for cell in _cells() if cell not in AT_BASE} == set(in_no_state)
+    # the other cells that are the same: the doors that read no position before the order lock
+    # (the reduce-only close, the protective stop, the emergency close) do not look for a row
+    # without a size, and are answered at once, as on the base
+    same = {cell for cell in _cells() if cell not in AT_BASE} - set(in_no_state)
+    assert same <= {(name, picture) for name in ('reduce-only-close', 'protective-stop', 'emergency-close')
+                    for picture in ('no-size-behind', 'no-size-never')}
     # no exit of a position the broker really holds is refused or made smaller where the base
     # sent it: wherever the base sent something and this tree sends less, nothing was held
     for cell, (base, _difference) in AT_BASE.items():
         sent_here = sum(row[2] for row in SEEN[cell][0])
         if sent_here < sum(row[2] for row in base[0]):
             assert cell[1] == 'sold-behind', cell
-    # no working stop that the base kept is cancelled
-    assert not [cell for cell, (base, _difference) in AT_BASE.items()
-                if base[1] == 'stop-working' and SEEN[cell][1] != 'stop-working']
+    # a working stop that the base kept is cancelled only where the base refused the close beside
+    # it and this tree sends that close - which then does what it does in the ``current`` picture
+    for cell, (base, _difference) in AT_BASE.items():
+        if base[1] == 'stop-working' and SEEN[cell][1] != 'stop-working':
+            assert base[0] == () and SEEN[cell][:4] == SEEN[(cell[0], 'current')][:4], cell
