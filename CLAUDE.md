@@ -706,7 +706,8 @@ mmr                          # trader.mmr_cli:main
 status                       # Service connectivity check; under its table, when the service states them: trader.yaml findings,
                              #   limits changed on the running service, the policy files in force, a gate with no trading filter,
                              #   self-checks of the order path that failed (`--json`: config_findings, risk_limits_changed,
-                             #   policy_files, trading_filter, failed_self_checks)
+                             #   policy_files, trading_filter, failed_self_checks); a failed self-check that is guarded is
+                             #   marked `guarded: the order went on` (`went_on: true` in its entry)
 verify                       # Post-restart stack verification (services, live IB round-trip, the login's account after a reconnect, roster, tick flow); exits non-zero on FAIL
 verify --expect-running 5    # Also assert exactly 5 RUNNING strategies
 preflight                    # Same checks as verify, one OK/FAIL line + preflight.log append (pycron runs it ~30 min before each open)
@@ -735,7 +736,7 @@ strategies gauntlet strategies/orb.py --class OpeningRangeBreakout --min-psr 0.7
 strategies gauntlet strategies/orb.py --class OpeningRangeBreakout --min-dsr 0.95 # Make DSR a gate (S4/S5 are record-only by default; a PASS then carries edge_credible:false + warnings when PSR/DSR < 0.95)
 strategies intents [--strategy NAME] [--conid N] [--all]   # Executor intent journal: what blocks opens/exits per (strategy, conId) and why
 strategies resolve-intent ID --reason "..." --attest        # Operator resolution of an intent with NO broker order (refused if IB shows one). With --stop-filled QTY: release of a protective stop the trader lists from its journal alone (QTY = shares it sold while MMR was not listening, 0 if cancelled)
-reservations                 # Server-side physical order reservations (capacity held by working/unconfirmed sends), oldest first
+reservations                 # Server-side physical order reservations (capacity held by working/unconfirmed sends), oldest first; the rows marked blocking are what the pulse's unsettled_reservations counts
 reservations settle INTENT CLIENT_ID ORDER_ID --reason "..." --attest   # Release a reservation IB never acknowledged, or a journal row the broker has not reported on this connection (audit event recorded; taken in memory while the order journal is down)
 restore-ack --status         # Is a restore-time BROKER_RECONCILIATION_REQUIRED marker refusing opens?
 restore-ack --reason "..." --attest   # Acknowledge it after reconciling against IB (re-enables opening)
