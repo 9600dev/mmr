@@ -559,10 +559,15 @@ contract covers it and nothing repairs it
 ([the execution model's manual](EXECUTION_MODEL.md), section 10: FN-A, FN-AB,
 FN-B; `tests/invariants/test_execution_path.py`). On the paper gateway the
 old picture after an opening fill was measured to last about a second and a
-half (four fills of 2026-12-14 and 2026-12-15: a position message with the old
-size within 16 ms of the fill's status, the true size 1.42 s and 1.50 s after
-it). The owner answered both known limits on 2026-12-16 ("Wait 2 s, then as
-today"); the unit that builds the answer is built and held outside this tree
+half (the two opening fills among the four paper fills of 2026-12-14 and
+2026-12-15: a position message with the old size within 16 ms of the fill's
+status, the true size 1.42 s and 1.50 s after it; after the two fills that
+closed the position the new size was there just before the fill's own
+status). The owner answered the first limit, and of the second the position
+report after a fill (FN-A), on 2026-12-16 ("Wait 2 s, then as today"); a fill
+whose own execution report or status is behind (FN-AB) and an order the
+broker has not acknowledged (FN-B) are not covered by the answer. The unit
+that builds the answer is built and held outside this tree
 (the remediation record, the first group of "Open questions for the owner"),
 so both stand here as described. A journal outage refuses opens. An already-owned exit can use a
 broker-facing recovery path when cached confirmed ownership, fresh complete
