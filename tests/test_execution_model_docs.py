@@ -734,10 +734,17 @@ def test_what_the_units_of_2026_12_16_changed_is_said_and_what_it_names_is_in_th
     that is restored although its cancellation had been asked for) and what stands (the
     rule that reads a put-back, behind answer B: three strict pins whose reasons say so),
     what the kill matrix was run over, and what the reach ledger came to: no decision more
-    or fewer, and one carried line written again. What it names is held to the tree."""
+    or fewer, and one carried line written again. And that it was brought onto them twice:
+    as they were built, and in a last pass after their reviews had added six commits of
+    production code, one statement of which is inside a placement function. What it names
+    is held to the tree."""
     units = section(10).split('### What the units of 2026-12-16 changed')[1]
     assert '### ' not in units
-    says(10, '**No rule of the specification changed, and none had to.**',
+    says(10, '**The model was brought onto these three units twice that day, and every figure of this part is '
+             'the final tree\'s unless it says otherwise.**',
+         '**One statement of that is inside one of the ten placement functions**',
+         '**And the ledger was taken a second time that day, on the final tree, by `record` again.**',
+         '**No rule of the specification changed, and none had to.**',
          '**No judged step differs from the published tree\'s, in any record that was played, and no record was '
          'taken again.**',
          '**Both digests of the gate are the published tree\'s.**',
@@ -753,7 +760,13 @@ def test_what_the_units_of_2026_12_16_changed_is_said_and_what_it_names_is_in_th
     assert [row[1][:4] for row in table] == ['D: "', 'B: "', 'C: "']
     # Both digests of the gate are quoted whole, and no figure was left to be filled in.
     assert len(set(re.findall(r'`([0-9a-f]{64})`', units))) >= 2 and '@@' not in TEXT
-    says(4, '**The sixteenth is the run of the model with three units of 2026-12-16 on the tree**')
+    says(4, '**The seventeenth is the run of the model as it stands**',
+         '**The sixteenth was the run with those three units as they were built**')
+    # The six commits of the units' reviews are named. (The two ids the first account of this part quoted for
+    # the tree it ran on are not commits of this history, and are not quoted.)
+    for commit in ('a3d5327c', '20f20079', 'd94a5298', '9d6ecd86', '028a614f', '47266136'):
+        assert f'`{commit}`' in units, commit
+    assert 'bbaed518' not in TEXT and '44d00ad3' not in TEXT
     # The units' own differentials, which the section sends the reader to, are files of the tree.
     for name in ('tests/test_pulse_counts_blocking_reservations_exit_differential.py',
                  'tests/test_put_back_words_exits_unchanged.py',
@@ -789,7 +802,8 @@ def test_what_the_units_of_2026_12_16_changed_is_said_and_what_it_names_is_in_th
     # The rows of the kill matrix it names are rows.
     kill = units.split('**The kill matrix.**')[1].split('**The reach ledger was taken again')[0]
     named = re.findall(r'\b(?:D|J|JS|S|R|P|N)\d+[a-z]?\b', kill)
-    assert set(named) == {'S8', 'J3', 'R1', 'P10', 'D1b', 'D7', 'D9a', 'J1', 'JS10', 'S3'}
+    assert set(named) == {'S8', 'J3', 'R1', 'P10', 'D1b', 'D7', 'D9a', 'J1', 'JS10', 'S3',     # with the units as built
+                          'JS8', 'D6', 'JS11', 'P9', 'JS2'}                                   # more, on the final tree
     assert all(row in seeds.SEEDS for row in named), named
     # The ledger: the same branches and the same reach; one line is this pass's, and it is the clause the
     # section names. The guard a self-check is asked through is no function of the ten.
@@ -807,6 +821,15 @@ def test_what_the_units_of_2026_12_16_changed_is_said_and_what_it_names_is_in_th
     script = (REPOSITORY / 'scripts' / 'execution_reach.py').read_text()
     runtime = (REPOSITORY / 'trader' / 'trading' / 'trading_runtime.py').read_text()
     assert '_asked_guarded' not in script and '    def _asked_guarded(self, where: str, checked' in runtime
+    # The one statement the reviews' commits put into a placement function is the last thing that function does
+    # before it answers; the helper it calls is no function of the ten, and the function has the 23 lines the
+    # part says were read against it.
+    assert ('        self._note_releases_held_unrecorded(account, detail)\n        return total\n' in runtime
+            and runtime.count('self._note_releases_held_unrecorded(') == 1)
+    assert '_note_releases_held_unrecorded' not in script
+    assert 'Trader.unobserved_reduction_quantity' in ledger['functions']
+    noted = ledger['functions']['Trader.unobserved_reduction_quantity']
+    assert (noted['reached'], noted['branches']) == (31, 54) and 'The 23 lines of that function' in flat(units)
 
 
 def test_what_the_list_says_a_finding_says_is_what_its_register_keeps_the_shapes_of():
