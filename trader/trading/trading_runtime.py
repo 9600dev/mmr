@@ -199,6 +199,18 @@ _POSITION_AS_READ: ContextVar[Optional[Tuple[int, Optional[float]]]] = ContextVa
     'mmr_order_position_read', default=None)
 
 
+# True while the pulse / status() COUNT the reservations that hold exit
+# capacity (Trader._unsettled_reservation_count). The count asks the questions
+# the reservation listing asks, and one of them - which locally captured
+# trades can still be believed (Trader._live_submitted_trades) - also tidies
+# the list it reads and says what it dropped. A report on a timer must leave
+# what the order path holds exactly as the order path left it: under this flag
+# the answer is the same and nothing is written or logged. A context variable,
+# so that only the synchronous stretch of the count sees it - never an order
+# being placed on another task or thread at the same moment.
+_REPORT_ONLY_READ: ContextVar[bool] = ContextVar('mmr_report_only_read', default=False)
+
+
 # True while the split resolver is asked for the LOOK an order is given before
 # it takes the account order lock (``_split_at_the_look``). The look is not
 # the placement's question: the placement asks the resolver again under the
@@ -3764,12 +3776,18 @@ class Trader():
             live = {id(t) for t in session_trades}
             stale = [t for t in kept if id(t) not in live]
             if stale:
-                logging.warning(
-                    'dropping %d locally submitted trade(s) the current IB session does not '
-                    'track (orders %s) — captured before a reconnect, their status is frozen',
-                    len(stale), sorted({getattr(t.order, 'orderId', None) for t in stale},
-                                       key=lambda value: (value is None, value)))
+                if not _REPORT_ONLY_READ.get():
+                    logging.warning(
+                        'dropping %d locally submitted trade(s) the current IB session does not '
+                        'track (orders %s) — captured before a reconnect, their status is frozen',
+                        len(stale), sorted({getattr(t.order, 'orderId', None) for t in stale},
+                                           key=lambda value: (value is None, value)))
                 kept = [t for t in kept if id(t) in live]
+        if _REPORT_ONLY_READ.get():
+            # The pulse's count of blocking reservations: the same answer, and
+            # the list stays as the order path left it (it drops what it
+            # drops, and says so, at its own next read).
+            return kept
         self._submitted_trades = kept
         return kept
 
@@ -6115,6 +6133,88 @@ class Trader():
             logging.warning('open-order read for the release of reservation %s failed: %s', key, read['error'])
         return read
 
+    def _judged_reservations(self, account: str, rows: list[dict]) -> list[tuple]:
+        """Whether each of ``rows`` holds exit capacity NOW, in the order given:
+        ``(verdict, blocking, reserved_quantity, note)`` per row.
+
+        THE one judgement of "blocking". The operator's listing
+        (``list_order_reservations``) shows it row by row, and the pulse and
+        ``status()`` count it (``_unsettled_reservation_count``); both call
+        this, so the number and the list cannot come apart. It is the
+        classification the reduction coordinator uses
+        (``_classify_reservation``, ``_reserved_quantity``), read and never
+        acted on: nothing is settled, written or awaited here.
+
+        Not blocking: a row already settled; a row the classifier will retire
+        at the next evaluation (its order ended with a known fill, or it is a
+        send this session provably never made); a row matched to a working
+        order that reserves nothing beside it. Blocking: a row that reserves
+        executable capacity, a row whose instrument or direction cannot be
+        proven, a row whose working orders or quantities cannot be read -
+        unreadable defers an exit, exactly as the coordinator does - and a
+        row the last evaluation kept reserved because the record of its
+        release could not be written (it was listed as "retired on next
+        evaluation" while it held the exit that had just been deferred)."""
+        view = self._reservation_view(account, rows)
+        visible_cache: dict[tuple, Any] = {}
+        # The claims the last evaluation of a reduction kept reserved because
+        # the record of their release was not written
+        # (unobserved_reduction_quantity leaves its detail here). Read, never
+        # written: the classifier still says "will be retired" for them, and
+        # so it will be - by an evaluation that can write the record.
+        held_unrecorded = {
+            (item.get('intent_id'), item.get('client_id'), item.get('order_id')): item
+            for item in (getattr(self, '_unobserved_reservation_detail', None) or ())
+            if isinstance(item, dict) and item.get('release_unrecorded')}
+        judged = []
+        for reservation in rows:
+            key = (reservation['intent_id'], reservation['client_id'], reservation['order_id'])
+            verdict = self._classify_reservation(reservation, view)
+            blocking = False
+            reserved: Optional[float] = None
+            note: Optional[str] = None
+            if reservation.get('settlement_pending'):
+                note = 'settled by the operator in memory; not yet in the journal'
+            elif reservation.get('settled'):
+                note = 'settled'
+            elif verdict['settle'] and key in held_unrecorded:
+                # Only its absence would release this claim, and the LAST
+                # evaluation could not write the record of that release: it
+                # reserved there, an exit that did not fit beside it waited,
+                # and it does so again until an evaluation can write.
+                item = held_unrecorded[key]
+                blocking = True
+                reserved = item.get('quantity')
+                note = ('reserving executable capacity: only its absence from the broker would release it, and '
+                        f'the record of that release could not be written ({item["release_unrecorded"]}); '
+                        'the next evaluation that can write it retires the claim')
+            elif verdict['settle']:
+                note = f'retired on next evaluation: {verdict["settle_reason"]}'
+            elif verdict['scope_error']:
+                blocking = True
+                note = verdict['scope_error']
+            else:
+                scope = (verdict['conid'], verdict['side'])
+                try:
+                    if scope not in visible_cache:
+                        visible_cache[scope] = self._visible_working(Contract(conId=int(scope[0])), str(scope[1]))
+                    visible = visible_cache[scope]
+                    if isinstance(visible, Exception):
+                        raise visible
+                    reserved = self._reserved_quantity(verdict, visible)
+                    blocking = reserved > 0
+                    note = 'reserving executable capacity' if blocking else 'matched to a broker observation'
+                    if blocking and self._journal_only(verdict['observation']):
+                        note = (f'reserving executable capacity: {reservation_release.JOURNAL_ONLY_NOTE}. '
+                                'Nothing releases it automatically; if the order has ended, the operator '
+                                'releases it with `mmr reservations settle` and --attest')
+                except Exception as ex:
+                    visible_cache.setdefault(scope, ex)
+                    blocking = True  # unreadable defers, exactly as the coordinator does
+                    note = str(ex)
+            judged.append((verdict, blocking, reserved, note))
+        return judged
+
     async def list_order_reservations(self, account: Optional[str] = None,
                                       include_settled: bool = False) -> list[dict]:
         """Operator view of the physical reservation ledger.
@@ -6141,42 +6241,8 @@ class Trader():
         """
         account = account or self.ib_account
         rows, _journal, _emergency = await self._load_reservations(account, include_settled)
-        view = self._reservation_view(account, rows)
-        visible_cache: dict[tuple, Any] = {}
         result = []
-        for reservation in rows:
-            verdict = self._classify_reservation(reservation, view)
-            blocking = False
-            reserved: Optional[float] = None
-            note: Optional[str] = None
-            if reservation.get('settlement_pending'):
-                note = 'settled by the operator in memory; not yet in the journal'
-            elif reservation.get('settled'):
-                note = 'settled'
-            elif verdict['settle']:
-                note = f'retired on next evaluation: {verdict["settle_reason"]}'
-            elif verdict['scope_error']:
-                blocking = True
-                note = verdict['scope_error']
-            else:
-                scope = (verdict['conid'], verdict['side'])
-                try:
-                    if scope not in visible_cache:
-                        visible_cache[scope] = self._visible_working(Contract(conId=int(scope[0])), str(scope[1]))
-                    visible = visible_cache[scope]
-                    if isinstance(visible, Exception):
-                        raise visible
-                    reserved = self._reserved_quantity(verdict, visible)
-                    blocking = reserved > 0
-                    note = 'reserving executable capacity' if blocking else 'matched to a broker observation'
-                    if blocking and self._journal_only(verdict['observation']):
-                        note = (f'reserving executable capacity: {reservation_release.JOURNAL_ONLY_NOTE}. '
-                                'Nothing releases it automatically; if the order has ended, the operator '
-                                'releases it with `mmr reservations settle` and --attest')
-                except Exception as ex:
-                    visible_cache.setdefault(scope, ex)
-                    blocking = True  # unreadable defers, exactly as the coordinator does
-                    note = str(ex)
+        for reservation, (verdict, blocking, reserved, note) in zip(rows, self._judged_reservations(account, rows)):
             result.append(dict(
                 intent_id=reservation['intent_id'], client_id=reservation['client_id'],
                 order_id=reservation['order_id'], account=reservation.get('account', account),
@@ -10525,12 +10591,16 @@ class Trader():
             status['gateway_recovery'] = _recovery
             if _recovery.get('unanswered_s') is not None:
                 status['ib_upstream_down_s'] = _recovery['unanswered_s']
-        # Unsettled physical reservations known to this process — from the
-        # cache the last complete journal read left behind (maintained by
-        # reserve/unreserve/settle), NOT a fresh SQLite read: status() must
-        # stay cheap. None until a complete read has happened. A nonzero value
-        # with nothing working at the broker is the phantom-send signal;
-        # `mmr reservations` (list_order_reservations) says which rows block.
+        # The unsettled physical reservations that hold exit capacity now: the
+        # rows `mmr reservations` lists as blocking, by the listing's own
+        # judgement (_unsettled_reservation_count; owner's answer D of
+        # 2026-12-16). Computed on the cache the last complete journal read
+        # left behind (maintained by reserve/unreserve/settle) and the order
+        # tracker's view, NOT a fresh SQLite read: status() must stay cheap.
+        # None until a complete read has happened. A nonzero value with
+        # nothing working at the broker is the phantom-send signal;
+        # `mmr reservations` (list_order_reservations) lists every row, the
+        # ones that do not block included.
         status['unsettled_reservations'] = self._unsettled_reservation_count()
         status['dropped_ticks'] = getattr(self, 'zmq_pubsub_dropped_ticks', 0)
         # Policy a client needs BEFORE it does something irreversible (e.g.
@@ -10568,10 +10638,49 @@ class Trader():
         return status
 
     def _unsettled_reservation_count(self) -> Optional[int]:
+        """How many unsettled reservations hold exit capacity NOW: the number
+        of rows `mmr reservations` lists with ``blocking`` true (owner's
+        answer D of 2026-12-16). It is ``unsettled_reservations`` in the pulse
+        and in ``status()``.
+
+        It used to be the number of unsettled ROWS. The row of an order that
+        has ended is settled only when the next reduction on the account is
+        evaluated, so after an ordinary filled close it read 1 with nothing
+        working and nothing held.
+
+        The judgement is the listing's own (``_judged_reservations``), made on
+        what this process already holds: the rows the last complete journal
+        read left in the cache (kept current by reserve / unreserve / settle),
+        the order tracker's view and the session's trades. The journal is not
+        read, nothing is awaited and nothing is written - no row is settled
+        here, and the order path's own list of submitted trades is left as it
+        is (``_REPORT_ONLY_READ``). The pulse calls this from a timer on the
+        event loop.
+
+        None when it cannot be said: no complete read of this account's rows
+        yet, or the judgement itself failed. Never a number smaller than what
+        may be holding an exit - a row that cannot be judged for want of a
+        readable working-order set or quantity is blocking, as in the listing
+        and as the reduction coordinator treats it."""
         cached = getattr(self, '_server_reservation_cache', None)
-        if cached is None or cached[0] != getattr(self, 'ib_account', None):
+        account = getattr(self, 'ib_account', None)
+        if cached is None or account is None or cached[0] != account:
             return None
-        return len(cached[1])
+        token = _REPORT_ONLY_READ.set(True)
+        try:
+            return sum(1 for _verdict, blocking, _reserved, _note
+                       in self._judged_reservations(account, list(cached[1])) if blocking)
+        except Exception as ex:
+            # Said once per reason: the pulse asks every 30 seconds.
+            problem = '%s: %s' % (type(ex).__name__, ex)
+            if problem != getattr(self, '_reservation_count_problem', None):
+                self._reservation_count_problem = problem
+                logging.warning('the reservations that hold exit capacity could not be counted (%s): the pulse '
+                                'and status carry unsettled_reservations=None until they can; '
+                                '`mmr reservations` lists the rows', problem)
+            return None
+        finally:
+            _REPORT_ONLY_READ.reset(token)
 
     def get_unique_client_id(self) -> int:
         new_client_id = max(self.tws_client_ids) + 1

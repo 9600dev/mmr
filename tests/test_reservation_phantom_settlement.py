@@ -303,4 +303,7 @@ async def test_matched_working_reservation_is_listed_as_not_blocking(phantom_ser
     assert row['intent_id'] == 'working-stop'
     assert row['observation']['status'] == 'Submitted'
     assert row['blocking'] is False and row['reserved_quantity'] == 0
-    assert server.status()['unsettled_reservations'] == 1, 'unsettled is not the same as blocking'
+    # One row is unsettled and none holds an exit: the pulse and status count the rows that block
+    # (owner's answer D of 2026-12-16; they counted the rows, and read 1 here).
+    assert len(server._server_reservation_cache[1]) == 1
+    assert server.status()['unsettled_reservations'] == 0, 'unsettled is not the same as blocking'
