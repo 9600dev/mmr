@@ -32,7 +32,7 @@ of an independent review of the seven places where two units had been merged by 
 ([Places where two units were merged by hand](#places-where-two-units-were-merged-by-hand)). The section on the
 execution model was added in a fifth pass and was read on the final tree. On 2026-12-16 the owner answered six more
 questions ([Answered 2026-12-16](#answered-2026-12-16)), and three units built from the answers are on the trunk
-after the final tree; their section (W2 to W4) was read at `1496d309`, and the unit of answer A is not merged yet.
+after the final tree; their section (W2 to W4) was read at `1496d309` and, for W2 and W4, again at `47266136`, and the unit of answer A is not merged yet.
 Where a later unit
 changed what an earlier entry says, the earlier entry carries a line that
 begins **Since:** and names the unit; the entry is otherwise left as it was written, so its "Not built" lines are
