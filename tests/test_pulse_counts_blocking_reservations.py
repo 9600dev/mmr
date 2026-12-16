@@ -39,7 +39,10 @@ from hypothesis import HealthCheck, given, settings
 from hypothesis import strategies as st
 from ib_async import Order, OrderStatus, Trade
 
+from review.test_review_order_contract import _stock
 from staged_broker import ACCOUNT, CLIENT_ID, audit, other, staged_stack
+from test_phantom_settlement_audit import (  # noqa: F401  (clock and server are fixtures)
+    _raising, _send_that_never_arrived, clock, server)
 from trader.trading import trading_runtime
 from trader.trading.trading_runtime import Trader
 
@@ -224,6 +227,38 @@ async def test_a_judgement_that_fails_is_none_never_a_number_and_is_said_once(st
     assert len(said) == 1 and 'the tracker cannot be asked' in said[0].getMessage()      # once, not per pulse
     assert said[0].levelno == logging.WARNING
     assert ' unsettled_reservations=None ' in _pulse(trader, caplog)                     # and the pulse goes on
+
+
+@pytest.mark.asyncio
+async def test_a_release_whose_record_could_not_be_written_is_counted_and_listed_as_holding(
+        server, clock, monkeypatch):  # noqa: F811
+    # A send this session provably never made is released on its absence - durably, with its reason, or
+    # not at all. While the journal cannot record the release the claim reserves at every evaluation and
+    # an exit that does not fit beside it waits. The listing called it "retired on next evaluation" all
+    # the while; the count would have said 0 beside an exit that had just been deferred.
+    await _send_that_never_arrived(server, clock)
+    journal = server.server_order_journal()
+    row, = await server.list_order_reservations()
+    assert (row['blocking'], row['note']) == (False, 'retired on next evaluation: phantom-own-session')
+    assert server._unsettled_reservation_count() == 0
+
+    with monkeypatch.context() as patch:
+        patch.setattr(journal, 'record_settlement', _raising(OSError('database or disk is full')))
+        assert await server.unobserved_reduction_quantity(_stock(), 'SELL') == 40      # it held the exit
+        row, = await server.list_order_reservations()
+        assert server._unsettled_reservation_count() == 1
+
+    assert (row['blocking'], row['reserved_quantity'], row['settled']) == (True, 40, False)
+    assert row['note'] == ('reserving executable capacity: only its absence from the broker would release it, '
+                           'and the record of that release could not be written (database or disk is full); '
+                           'the next evaluation that can write it retires the claim')
+    assert server._unsettled_reservation_count() == 1
+
+    # ... and so it does, once.
+    assert await server.unobserved_reduction_quantity(_stock(), 'SELL') == 0
+    assert await server.list_order_reservations() == [] and server._unsettled_reservation_count() == 0
+    assert [(r['intent_id'], r['actor']) for r in journal.settlements(server.ib_account)] == [
+        ('uncertain-stop', 'trader_service:automatic')]
 
 
 # ---------------------------------------------------------------------------- it is a report
