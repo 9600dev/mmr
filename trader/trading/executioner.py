@@ -242,12 +242,12 @@ def cancel_outstanding(trade) -> bool:
     has been requested and not yet confirmed (status ``PendingCancel``)?
 
     ib_async writes that status when THIS client asks for a cancel, and IB
-    reports it for a cancel asked for elsewhere; the broker's next word about
-    the order replaces it. It is read, never inferred: an order whose record
-    says anything else - also one whose cancel was asked for before a
-    reconnect built a new record of it - answers False, and so does a record
-    that cannot be read. Never raises: the caller is reduction coordination,
-    on the path of an exit.
+    reports it for a cancel asked for elsewhere; the broker's next STATUS of
+    the order replaces it (a cancel IB refused leaves it until then). Read,
+    never inferred: an order whose record says anything else - also one
+    whose cancel was asked for before a reconnect built a new record of it -
+    answers False, and so does a record that cannot be read. Never raises:
+    the caller is reduction coordination, on the path of an exit.
     """
     try:
         status = trade.orderStatus.status

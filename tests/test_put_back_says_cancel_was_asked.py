@@ -425,7 +425,8 @@ def test_the_installed_order_library_writes_the_status_the_evidence_reads():
     """The REAL ``IB`` (ib_async, driven to API-ready with the gateway's own frames): this
     client's ``cancelOrder`` leaves the order's record ``PendingCancel`` until the broker
     answers; the broker's ``PendingCancel`` for a cancel asked for elsewhere does the same;
-    and the broker's next word about the order replaces it either way."""
+    the broker's next status of the order replaces it either way; and the broker's refusal of
+    the cancel, which is an error and not a status, leaves it until that next status."""
     ib, gateway = real_ib()
     contract = Stock('AAA', 'SMART', 'USD', conId=1)
 
@@ -447,6 +448,18 @@ def test_the_installed_order_library_writes_the_status_the_evidence_reads():
     assert cancel_outstanding(asked_elsewhere)
     gateway.status(asked_elsewhere.order.orderId, 'Submitted')  # the broker says it is working after all
     assert not cancel_outstanding(asked_elsewhere)
+
+    # A cancel the broker REFUSES (10148: "cannot be cancelled") is not a status: the record
+    # goes on reading PendingCancel until the broker's next status of the order. An exit put
+    # back in that moment is named as one whose cancel was "asked for and not yet confirmed" -
+    # true to the letter, of a cancel that was refused.
+    refused = a_working_stop()
+    ib.cancelOrder(refused.order)
+    gateway.error(refused.order.orderId, 10148, 'OrderId that needs to be cancelled can not be cancelled')
+    assert [entry.errorCode for entry in refused.log if entry.errorCode] == [10148]   # it reached the order
+    assert cancel_outstanding(refused)
+    gateway.status(refused.order.orderId, 'Submitted')
+    assert not cancel_outstanding(refused)
 
 
 def test_the_entry_is_a_plain_entry_to_every_reader_of_the_record():
