@@ -120,6 +120,37 @@ async def test_a_failing_judgement_of_a_direct_order_is_counted_and_the_exit_goe
         stack.close()
 
 
+MARKET_NOTE = 'placed as a MARKET order; the limit price 7.25 was not used'
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize(('broken', 'opening_sent', 'notes'), [
+    (None, False, [MARKET_NOTE]),                 # judged: the opening part is not sent, the closing part says how
+    ('contradictions', True, []),                 # nothing found: the whole order as before decision 6, no note
+    ('refusal_text', True, [MARKET_NOTE]),        # not refused - and what is placed still says which reading it got
+    ('reading_notes', False, []),                 # the decision already made stands; the notes are missing
+], ids=lambda value: value if isinstance(value, str) else None)
+async def test_what_an_order_through_zero_that_contradicts_itself_goes_on_with_when_a_judgement_fails(
+        tmp_path, monkeypatch, broken, opening_sent, notes):
+    """Held 5, SELL 8 saying market and stating a limit: the 5 that close go out first in
+    every row. What the order goes on with when one of the three contracts fails is what
+    it had before decision 6 for that question - nothing found, no opening refused, no
+    note - and the other two questions are still asked."""
+    stack = staged_stack(tmp_path, held=5, other_held=50, gate=True)
+    try:
+        stack.trader._positions_synced_ib = stack.trader.client.ib
+        if broken:
+            assert differential._break(monkeypatch, broken)
+        reply = await stack.api.place_order_simple(
+            staged_broker.audit(), 'SELL', equity_amount=None, quantity=8, limit_price=7.25,
+            market_order=True, algo_name='manual', client_intent_id='the-exit')
+        assert _sent(stack)[0] == ('SELL', 5.0, 'MKT', None)
+        assert _sent(stack)[1:] == ([('SELL', 3.0, 'MKT', None)] if opening_sent else [])
+        assert list(getattr(reply, 'notes', None) or []) == notes
+    finally:
+        stack.close()
+
+
 @pytest.mark.asyncio
 async def test_a_judgement_that_answers_is_not_counted_and_says_nothing(tmp_path, caplog):
     stack = staged_stack(tmp_path, held=1500, other_held=50, gate=True)
