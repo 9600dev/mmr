@@ -6425,7 +6425,10 @@ to make room, and when IB rejects the new order the put-back of decision 4 place
   cancellation had been asked for and not confirmed when the placement displaced it: `Order N replaces order M, whose
   cancellation had been asked for and not yet confirmed when this placement displaced it: cancel order N if that exit
   is still not wanted (`mmr cancel N`).` (`executioner.restored_after_cancel_asked_sentence`, appended in
-  `Trader._account_for_displaced`: the direct `close` / `sell`, the operator's `approve`, `protect`).
+  `Trader._account_for_displaced`: the direct `close` / `sell`, the operator's `approve`, `protect`). It follows
+  every put-back that restores such an exit: after an IB rejection on the three doors, and on `protect` also after
+  a protective order that was refused without an `UNKNOWN` outcome (other than a send refused on a closed socket),
+  which puts the displaced exits back as before the unit.
 - The trader's log has one WARNING per such order (`Trader._restore_displaced`): `displaced protective order M is
   re-placed as N, and its cancellation had been asked for and not yet confirmed when the placement displaced it -
   cancel order N if it is still not wanted (`mmr cancel N`)`. The line is about the order and the command and says
@@ -6631,11 +6634,14 @@ monitoring guide gave for a send the broker never acknowledged.
   for want of their release record (`Trader._note_releases_held_unrecorded`: no await, no journal, wrapped so that
   it cannot raise into the evaluation; nothing on the order path reads the note). `Trader._live_submitted_trades`
   reads a flag that is set only inside the count; with it unset, which is every placement, it does what it did.
-- `None` when it cannot be said: no complete read of this account's rows, no account, a claim the cached rows and
-  the in-memory journal state differently, or the judgement raised - then one WARNING per reason, `the reservations
-  that hold exit capacity could not be counted (...): the pulse and status carry unsettled_reservations=None until
-  they can; `mmr reservations` lists the rows`, said again when the same failure returns after a count that worked.
-  It never falls back to a smaller number.
+- `None` when it cannot be said. With no complete read of this account's rows (no cache yet, no account, or the
+  cache is another account's) the count answers `None` before anything is judged and nothing is logged: it is what
+  the pulse reads after every start of trader_service, until the journal's rows are first read whole - by the first
+  order reserved in the order journal, the first reduction evaluated, or `mmr reservations` (without `--all`). For
+  a claim the cached rows and the in-memory journal state differently, and for a judgement that raised, one WARNING
+  per reason, `the reservations that hold exit capacity could not be counted (...): the pulse and status carry
+  unsettled_reservations=None until they can; `mmr reservations` lists the rows`, said again when the same failure
+  returns after a count that worked. It never falls back to a smaller number.
 
 **Newly refused or reported.** Nothing refused. The number itself; the note and the blocking flag of the one row
 above in `mmr reservations`; the WARNING.
@@ -6654,12 +6660,17 @@ the tree before; the only difference is the number reported.
   an exit that had just been deferred. Keep it?
 - A send that never reached the broker is counted for its first 30 s only. After that its row reads `retired on
   next evaluation: phantom-own-session`, not blocking and not counted, as the listing has always said, although
-  nothing has released it yet. The next exit that is evaluated releases it; when the journal cannot write the
-  release, that exit is DEFERRED and from that evaluation on the row is counted and stays counted. So on a journal
-  that writes, the sign of such a send lasts about one pulse. Should it go on being counted after its 30 s while the
-  journal is known to be failing? Not built; the owner's to choose.
+  nothing has released it yet. When the journal can write the release, the next reduction that is evaluated, on
+  any instrument, releases it. When it cannot, the row is counted from the first evaluation of an exit on its own
+  instrument and side - that exit is DEFERRED when it does not fit beside the claim, and goes out when it does -
+  and stays counted. So on a journal that writes, the sign of such a send lasts about one pulse. Should it go on
+  being counted after its 30 s while the journal is known to be failing? Not built; the owner's to choose.
 - A claim on one instrument whose release an evaluation for ANOTHER instrument or side tried and could not write is
-  not remembered as held (it never held an exit); it is the case of the line above.
+  not remembered as held (it never held an exit); it is the case of the line above. So while the journal is
+  failing the count can read 0 through any number of exits on other instruments, beside a row that will defer the
+  next exit of its own instrument and side that does not fit beside it; each such evaluation writes the WARNING
+  `reservation intent ... stays reserved: only its absence from the broker would release it, and the record of
+  that release was not written (...)`.
 - The merge of the cached rows with the in-memory journal is written a second time for the count; the loader
   (`Trader._load_reservations`) is not touched. The two are held together by the property that runs the real loader
   against the count (`test_the_count_is_the_number_of_listed_rows_that_block`), a leg-count example and a test of
@@ -6992,7 +7003,8 @@ The three units of 2026-12-16 are on the trunk with these parts not built; each 
   reduction arithmetic, the exit predicate, the executor's account verdict, the put-back size) are not asked in the
   guarded form; no mutation pass for `order_reference.py`.
 - **W4** - no second field for the number of unsettled rows; a send that never reached the broker is not counted
-  between its 30 s and the next evaluation of an exit.
+  between its 30 s and the next evaluation of a reduction - while the journal cannot record its release, of an exit
+  on its own instrument and side.
 
 Units that were planned and never started have no entry in this record; they are listed in the next section. Those
 that entries above depend on: the hold on a restored position the broker contradicts and the attested "retire without
@@ -7210,7 +7222,7 @@ the question, the answer, and what is built of it. The units W2, W3 and W4 have 
 | A | The stale position picture: the trader judges an order on a position picture it knows is incomplete or behind - right after its own fill, before the broker's position report; beside a position row that states no size in the first moments of a connection; while positions are unread because a connection's set-up is owed. | "Wait 2 s, then as today": before it takes the account order lock an order waits up to 2 seconds for the position report, the row's size or the first positions read - in those three states only - and is then judged afresh. No new refusal, and no change to how a request is filed. Where the picture has not arrived in 2 s the behaviour is the one before, and stays pinned. Accepted cost: an order on an instrument that has just filled can be delayed by up to 2 s. | Built as unit W1, whose entry follows when it is merged. Until then the first heading of the open questions and the heading after it read as they did. |
 | B | A put-back restores a stop whose cancellation had been asked for and not yet confirmed (a close of the position is sent, IB rejects it, the put-back of decision 4 re-places the stop, and the reply did not say so). | "Restore it and say so": the stop comes back - the position is still open - and the reply names it as an order whose cancellation had been asked for, so that it can be cancelled again. Words only. | W2, on every door that puts exits back (a direct `close` / `sell`, the operator's `approve`, `protect`). Question 142 (BUG-216) is closed by the same sentence, in the unit's wording. The sentence says that the order was placed again, not that it is working or that the position is still held. |
 | C | May a runtime self-check sit on the path of an exit (the fix plan's question 94)? | "Yes, guarded and counted": allowed only where a failing check cannot stop the exit - caught, logged at ERROR, counted in the self-check report and shown by `mmr status`, and the exit proceeds. The three shipped checks (D79) become counted; the two withdrawn ones (D87) come back in the same form. | W3, for those five functions. The contracts that were on shared paths before the answer are not converted: an exit that meets a failed one of those is still not sent. |
-| D | The pulse's `unsettled_reservations` reads 1 after an ordinary filled order until the next exit is evaluated. | "Count only blocking rows": the pulse and `status` count only the reservations that hold exit capacity; `mmr reservations` still lists every row. Report-only: no order, cancel or journal write differs. | W4. One row is also listed differently (a release that could not be recorded is listed as blocking, and stays so until it is recorded or settled). Two order-path functions changed text and decide nothing on it: `Trader.unobserved_reduction_quantity` ends with one in-memory note for the report, and `Trader._live_submitted_trades` reads a flag that only the count sets. A reservation held in memory during a journal outage is counted. Not counted: a send that never reached the broker, between its 30 s and the next evaluation of an exit. |
+| D | The pulse's `unsettled_reservations` reads 1 after an ordinary filled order until the next exit is evaluated. | "Count only blocking rows": the pulse and `status` count only the reservations that hold exit capacity; `mmr reservations` still lists every row. Report-only: no order, cancel or journal write differs. | W4. One row is also listed differently (a release that could not be recorded is listed as blocking, and stays so until it is recorded or settled). Two order-path functions changed text and decide nothing on it: `Trader.unobserved_reduction_quantity` ends with one in-memory note for the report, and `Trader._live_submitted_trades` reads a flag that only the count sets. A reservation held in memory during a journal outage is counted. Not counted: a send that never reached the broker, between its 30 s and the next evaluation of a reduction - while the journal cannot record its release, of an exit on its own instrument and side. |
 | E | Housekeeping of the repository. | Chosen: "Archive, then delete old refs" - the working repository's earlier history is kept by the owner as one private archive outside the repository, and then its local branches and tags are deleted (nothing of it is in the published repository); "Translate the commit ids" - the ids quoted in documents become the published history's ids; and the local transcripts of two earlier audit runs are deleted. Not chosen: deleting the older of the two database backups - both backups stay. | The translation of commit ids is in the tree (`4ffb0d2c`: 120 files, 490 replacements; the five spec files it touched are under "Test and spec revisions"). Everything under `research/` and `tests/research/` and `docs/RESEARCH_LOG.md` keep the ids they were written with; a dated note at the end of the research log gives the published ids. The other two acts are outside the tree and are not recorded here. |
 | F | How the paper stack is finished. | "Deploy, verify, limit round trip": the paper stack is restarted on the build of the evening, `mmr verify` is run, and only if everything is in by 19:45 Sydney time one share is bought and sold with LIMIT orders in the US pre-market, the book left as found; if late, deploy and verify only. | Not a unit. |
 
@@ -7351,7 +7363,7 @@ The reviewers' other notes for the owner, one line each:
 
 ### Journals, reservations and reconnects
 
-- **The pulse counted reservation rows that hold nothing - answered 2026-12-16: "Count only blocking rows", see the unit W4.** `unsettled_reservations` in the trader's pulse and in `status` is now the number of rows that hold exit capacity, by the judgement that marks a row `blocking` in `mmr reservations`, and reads 0 after a filled close with nothing working; no settlement was added or moved and no row is retired earlier. What W4 left: one row is also LISTED differently - a reservation whose automatic release an evaluation could not record is listed as blocking until the record is written or the operator settles it, which goes beyond the answer: keep it? A send that never reached the broker is counted for its first 30 s only, then reads `retired on next evaluation: phantom-own-session` and is not counted until an exit is evaluated beside it (which releases it, or - the journal failing - is deferred behind it, and the row is counted from then on): should it go on being counted after its 30 s while the journal is known to be failing? The count is a report, and one in-memory note for it was added at the end of `Trader.unobserved_reduction_quantity`, where every reduction is evaluated; nothing on the order path reads it. There is no field for the number of unsettled rows. The cost of the count on the event loop at each pulse was not measured. [W4]
+- **The pulse counted reservation rows that hold nothing - answered 2026-12-16: "Count only blocking rows", see the unit W4.** `unsettled_reservations` in the trader's pulse and in `status` is now the number of rows that hold exit capacity, by the judgement that marks a row `blocking` in `mmr reservations`, and reads 0 after a filled close with nothing working; no settlement was added or moved and no row is retired earlier. What W4 left: one row is also LISTED differently - a reservation whose automatic release an evaluation could not record is listed as blocking until the record is written or the operator settles it, which goes beyond the answer: keep it? A send that never reached the broker is counted for its first 30 s only, then reads `retired on next evaluation: phantom-own-session` and is not counted until the next reduction is evaluated, which releases it - or, the journal failing, until an exit on its own instrument and side is evaluated (deferred behind it when it does not fit beside it, and the row is counted from then on; an exit on another instrument or side leaves it uncounted, so a count of 0 does not rule such a row out then): should it go on being counted after its 30 s while the journal is known to be failing? The count is a report, and one in-memory note for it was added at the end of `Trader.unobserved_reduction_quantity`, where every reduction is evaluated; nothing on the order path reads it. There is no field for the number of unsettled rows. The cost of the count on the event loop at each pulse was not measured. [W4]
 - **The `portfolio` universe gains instruments that are no longer held** (the same test). Before the test the universe held the fifteen instruments of the fifteen positions; after it, also the test's instrument and one that had been bought and sold the day before and is no longer held (it joined between 09:19 and 10:03 Sydney time, with no order for it in between). Both were removed by hand (`mmr universe remove portfolio X`). A market-data stream is kept for every member of that universe. Should an instrument whose position has gone to zero leave the universe - and should one that is reported with nothing held never join it?
 - The outage guard of decision 17b (`execution_snapshot` starts no replay on a disconnected socket) is not built: 108 rows of `tests/test_execution_snapshot_scope.py` require today's behaviour. May those rows be revised? [D01]
 - For an order that stays unreadable on every replay the degraded state does not end, the operator's settlement refuses and the answer names no release. The bound "after two refused replays the snapshot leaves the replay to the 30 s retry" is not a sentence of the owner's answer and can be dropped. [D02]

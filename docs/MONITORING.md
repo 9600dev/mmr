@@ -817,13 +817,18 @@ Reads:
   --attest`), whatever other exit is evaluated in between; after a new
   connection has replayed it is an ordinary reserving row, still blocking. The
   memory behind it is the running process's. `unsettled_reservations=None`
-  means the trader has no complete read of the account's reservation rows yet,
-  holds a claim that its cached rows and its in-memory journal state
-  differently, or could not judge the rows - one WARNING per reason, said
-  again when the same failure returns after a count that worked: `the
-  reservations that hold exit capacity could not be counted (...): the pulse
-  and status carry unsettled_reservations=None until they can; `mmr
-  reservations` lists the rows`. A row whose working orders or quantities
+  has three causes, and only two of them are logged. With no log line at all:
+  the trader has no complete read of the account's reservation rows yet. That
+  is what the pulse reads after every start of trader_service, until the
+  journal's rows are first read whole - by the first order reserved in the
+  order journal, the first reduction evaluated, or `mmr reservations` (without
+  `--all`); run that command to get a number. With one WARNING per reason,
+  said again when the same failure returns after a count that worked: the
+  trader holds a claim that its cached rows and its in-memory journal state
+  differently, or it could not judge the rows - `the reservations that hold
+  exit capacity could not be counted (...): the pulse and status carry
+  unsettled_reservations=None until they can; `mmr reservations` lists the
+  rows`. A row whose working orders or quantities
   cannot be read is counted; the count is None, never a smaller number, when
   the rows cannot be judged. A reservation taken in memory while the order
   journal could not be written (an exit or protective order reserved during a
@@ -833,12 +838,20 @@ Reads:
   what will hold an exit in one state: a send that never reached the broker is
   counted for its first 30 s only; after that its row reads `retired on next
   evaluation: phantom-own-session` and is not counted, although nothing has
-  released it yet. The next exit that is evaluated releases it - or, when the
-  order journal cannot record the release, is DEFERRED behind it, and the row
-  is counted again from then on. **So on a journal that writes, the sign of a
-  send the broker never acknowledged lasts about one pulse: a count that was
-  above zero for one line and fell back is still worth one `mmr
-  reservations`.**
+  released it yet. When the order journal can record the release, the next
+  reduction that is evaluated - on any instrument - releases it. When it
+  cannot, the row goes on reading `retired on next evaluation:
+  phantom-own-session` and is not counted until an exit on its OWN instrument
+  and side is evaluated: that exit is DEFERRED behind it when it does not fit
+  beside it (one that fits goes out), and from that evaluation on the row is
+  counted. An exit evaluated on another instrument or side meanwhile tries the
+  record, fails (WARNING `reservation intent ... stays reserved: only its
+  absence from the broker would release it, and the record of that release
+  was not written (...)`), and leaves the row uncounted. **So on a journal
+  that writes, the sign of a send the broker never acknowledged lasts about
+  one pulse: a count that was above zero for one line and fell back is still
+  worth one `mmr reservations`.** While the order journal is failing, a count
+  of 0 does not rule such a row out: read `mmr reservations`.
 - **No pulse line for >2 intervals** → the service's loop is wedged
   (`last_pulse.sh` exits non-zero on this).
 
@@ -998,7 +1011,9 @@ none is an escalation by itself):
   when the placement displaced it - cancel order N if it is still not wanted (`mmr cancel N`)`) —
   an exit whose cancel had been asked for (by the operator, by an earlier command whose own cancel
   of it was left unconfirmed, or a cancel IB refused, until IB's next status of the order) has been
-  placed again under a new id, because IB rejected the order that displaced it. The exit is back:
+  placed again under a new id, because the order that displaced it was rejected by IB (on `protect`
+  also: was refused without an `UNKNOWN` outcome, other than a send refused on a closed socket). The
+  exit is back:
   accepted by IB, or kept without IB's verdict at the end of the 4 s wait - `mmr orders` shows
   which. Neither line says anything about the position: read `mmr positions` as well. Run
   `mmr cancel N` only if that stop is still not wanted - the position then has no stop. The sentence
