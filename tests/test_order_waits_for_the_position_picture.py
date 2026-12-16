@@ -1,0 +1,423 @@
+"""An order waits up to 2 s, before the account order lock, for the broker's position picture.
+
+The owner's answer A of 2026-12-16: "Wait 2 s, then as today". Three open items of the
+December remediation had one cause - the trader judged an order on a position picture it KNEW
+was incomplete or behind:
+
+  (a) OWN FILL, REPORT BEHIND. One of this service's own orders on the instrument has filled
+      and the broker's position report that reflects it has not arrived (0.38 s measured on the
+      paper gateway). A second close went out as an "exit" and opened a short; an exit of 150
+      with 200 really held was cut to 100; a kept protective stop was cancelled without need;
+      the executor's stop right after its opening fill was refused as "does not reduce the live
+      broker position".
+  (b) A POSITION ROW WITH NO SIZE - what the cache serves before a connection's first positions
+      sync. The exit classifier counts it 0.0, so the sale of that holding was an opening.
+  (c) POSITIONS UNREAD ON THIS CONNECTION while its set-up is owed: the account looks flat, an
+      exit is an opening, and the opening policy of a set-up that is owed refuses it.
+
+THE RULE. In exactly these states, and in no other, an order WAITS - before it takes the order
+lock, never under it - until the picture is there, for at most ``Trader.POSITION_PICTURE_WAIT_S``
+(2.0 s) in total, and is then judged afresh exactly as before. Nothing else changes. When the
+picture has not come after the bound, everything is as it was (held here, to the letter). An
+order in none of the states awaits nothing and reads nothing it did not read before.
+
+THIS TREE BUILDS (a). An order in state (b) or (c) is judged as before; they follow in their
+own commits.
+
+Every state is a state of a CONNECTION IN FORCE (the Trader has connected and its socket is
+up): a Trader that never connected - the Trader of the suite's harnesses - never waits.
+
+Sections: 1 (a) the report arrives; 2 (a) it never arrives; 3 an order in no state; 4 what
+every state shares - what wakes a wait, the bound, a cancelled order, a socket that drops, the
+order lock.
+
+The real Trader, executioner, gate, coordinator, durable intent journal and RPC handlers run
+throughout (``tests/staged_broker.py``) on a virtual clock (``tests/order_lock_harness.py``);
+the broker, market data and the moment a position report arrives are the fakes
+(``tests/position_picture_support.py``). What reaches the broker for an EXIT, on this tree and
+on the tree before the rule, is ``tests/test_position_picture_exit_differential.py``.
+"""
+from __future__ import annotations
+
+import asyncio
+
+import pytest
+
+from order_lock_harness import run_on_virtual_clock
+from position_picture_support import Picture, sent_rows
+from staged_broker import audit, other, staged_stack
+from trader.trading.trading_runtime import Trader
+
+MARKET = {'order_type': 'MARKET'}
+STRATEGY = 'orb_audit'
+BOUND = Trader.POSITION_PICTURE_WAIT_S
+LAG = 0.4                               # a position report follows its fill by this much
+
+
+def _direct(stack, action, quantity, limit=None, contract=None, **more):
+    return stack.api.place_order_simple(
+        contract or audit(), action, None, quantity, limit, market_order=limit is None, algo_name='manual', **more)
+
+
+def _approve(stack, action, quantity, spec=None, owner='proposal', **more):
+    return stack.api.place_expressive_order(audit(), action, quantity, dict(spec or MARKET), algo_name=owner, **more)
+
+
+def _stop(stack, quantity, owner='proposal', **more):
+    return stack.api.place_standalone_order(audit(), 'SELL', quantity, 'STP', aux_price=7.25, order_ref=owner, **more)
+
+
+def _fills_at_once(broker, order_type='MKT'):
+    broker.on_exchange(lambda sent: sent.order_type == order_type, broker.filled)
+
+
+def _waits(stack) -> list:
+    """Every wait for the position picture the Trader makes from now on: (conId,)."""
+    trader, made = stack.trader, []
+    wait = trader._wait_for_the_position_picture
+
+    async def recorded(contract):
+        made.append(getattr(contract, 'conId', contract))
+        return await wait(contract)
+
+    trader._wait_for_the_position_picture = recorded
+    return made
+
+
+def _run(tmp_path, scenario, *, held=100, lag=LAG, approvals=False):
+    """Run ``scenario(stack, picture, loop)`` on a virtual clock and the real stack."""
+    async def main(loop):
+        stack = staged_stack(tmp_path, held=held, other_held=30, gate=True)
+        stack.trader.require_proposal_approval = approvals
+        picture = Picture(stack, lag=lag)
+        try:
+            return await scenario(stack, picture, loop)
+        finally:
+            stack.close()
+
+    return run_on_virtual_clock(main)
+
+
+def test_the_bound_is_two_seconds():
+    assert BOUND == 2.0
+
+
+# ---------------------------------------------------------------------------
+# 1. (a) the report arrives inside the bound: the order is judged on the true picture
+# ---------------------------------------------------------------------------
+
+def test_a_second_close_right_after_the_first_has_filled_opens_no_short(tmp_path):
+    """100 held, proposals required. SELL 100 fills; SELL 150 is asked at once. On the picture
+    from before the fill it was read as 100 that reduce and 50 that open: the 100 went out as
+    an exit, ungated, against a position that was gone - a short of 100. It waits for the
+    report now (0.4 s), finds nothing held, and is refused whole at the door."""
+    async def scenario(stack, picture, loop):
+        _fills_at_once(stack.broker)
+        first = await _direct(stack, 'SELL', 100)
+        assert first.is_success(), first.error
+        assert stack.broker.held(audit()) == 0 and picture.told[100] == 100     # filled; not yet reported
+        asked = loop.time()
+
+        second = await _direct(stack, 'SELL', 150)
+
+        return second, sent_rows(stack.broker, 1), loop.time() - asked, stack.broker.held(audit())
+
+    second, sent, waited, held = _run(tmp_path, scenario, approvals=True)
+    assert sent == [] and held == 0                         # nothing sent as an exit; no short
+    assert not second.is_success() and second.not_submitted is True
+    assert 'require_proposal_approval' in str(second.error)
+    assert waited == pytest.approx(LAG)
+
+
+def test_a_reduce_only_close_right_after_the_position_was_sold_sends_nothing(tmp_path):
+    """The same without the proposal requirement: `mmr close` (reduce-only) asked right after
+    the position was sold. On the old picture SELL 100 went out and opened a short."""
+    async def scenario(stack, picture, loop):
+        _fills_at_once(stack.broker)
+        assert (await _direct(stack, 'SELL', 100)).is_success()
+
+        second = await _direct(stack, 'SELL', 100, reduce_only=True)
+
+        return second, sent_rows(stack.broker, 1), loop.time()
+
+    second, sent, waited = _run(tmp_path, scenario)
+    assert sent == [] and not second.is_success() and second.not_submitted is True
+    assert waited == pytest.approx(LAG)
+
+
+def test_an_exit_asked_right_after_a_buy_fill_goes_out_whole(tmp_path):
+    """100 held. BUY 100 fills: 200 held, 100 reported. SELL 150, asked at once with proposals
+    required, was cut to the 100 of the old picture. It waits for the report and goes out
+    whole, as one exit."""
+    async def scenario(stack, picture, loop):
+        _fills_at_once(stack.broker)
+        bought = await _approve(stack, 'BUY', 100)
+        assert bought.is_success(), bought.error
+        stack.trader.require_proposal_approval = True
+        asked = loop.time()
+
+        sold = await _direct(stack, 'SELL', 150)
+
+        return sold, sent_rows(stack.broker, 1), loop.time() - asked
+
+    sold, sent, waited = _run(tmp_path, scenario)
+    assert sold.is_success(), sold.error
+    assert sent == [('MKT', 'SELL', 150.0, 'manual')]
+    assert waited == pytest.approx(LAG)
+
+
+def test_a_stop_that_fits_beside_the_exit_is_not_cancelled(tmp_path):
+    """100 held. An entry of 100 with an attached stop fills: 200 held, a stop for 100 working.
+    A direct SELL 100 asked at once fits beside the stop - and on the picture from before the
+    fill (100 held) it did not, so the stop was cancelled to make room and the 100 that were
+    left had none. It waits for the report; the stop is kept."""
+    async def scenario(stack, picture, loop):
+        _fills_at_once(stack.broker)
+        entry = await _approve(stack, 'BUY', 100, {
+            'order_type': 'MARKET', 'exit_type': 'STOP_LOSS', 'stop_loss_price': 8.25})
+        assert entry.is_success(), entry.error
+        stop = next(s for s in stack.broker.sent if s.order_type == 'STP')
+        asked = loop.time()
+
+        sold = await _direct(stack, 'SELL', 100)
+
+        return sold, stack.broker.cancels, stack.broker.status(stop.order_id), loop.time() - asked
+
+    sold, cancels, stop_status, waited = _run(tmp_path, scenario)
+    assert sold.is_success(), sold.error
+    assert cancels == [] and stop_status == 'Submitted'
+    assert not getattr(sold, 'warnings', None)
+    assert waited == pytest.approx(LAG)
+
+
+def test_the_executors_stop_right_after_its_opening_fill_is_placed(tmp_path):
+    """Nothing held. A strategy's BUY 100 fills, and its protective stop is asked at once -
+    what the executor does. On the picture from before the fill the stop "does not reduce the
+    live broker position" and was refused. It waits for the report and is placed."""
+    async def scenario(stack, picture, loop):
+        _fills_at_once(stack.broker)
+        opened = await _approve(stack, 'BUY', 100, owner=STRATEGY)
+        assert opened.is_success(), opened.error
+        asked = loop.time()
+
+        stop = await _stop(stack, 100, owner=STRATEGY)
+
+        return stop, sent_rows(stack.broker, 1), loop.time() - asked
+
+    stop, sent, waited = _run(tmp_path, scenario, held=0)
+    assert stop.is_success(), stop.error
+    assert sent == [('STP', 'SELL', 100.0, STRATEGY)]
+    assert waited == pytest.approx(LAG)
+
+
+def test_the_emergency_close_right_after_the_opening_fill_is_sent(tmp_path):
+    """The same for the emergency close, which reads the position at the service's door: on
+    the old picture 'emergency close has no confirmed broker inventory'."""
+    async def scenario(stack, picture, loop):
+        _fills_at_once(stack.broker)
+        assert (await _approve(stack, 'BUY', 100, owner=STRATEGY)).is_success()
+
+        closed = await stack.api.emergency_close_position(audit().conId, 100.0, STRATEGY, 'the-exit')
+
+        return closed, sent_rows(stack.broker, 1), loop.time()
+
+    closed, sent, waited = _run(tmp_path, scenario, held=0)
+    assert closed.is_success(), closed.error
+    assert sent == [('MKT', 'SELL', 100.0, STRATEGY)] and waited == pytest.approx(LAG)
+
+
+# ---------------------------------------------------------------------------
+# 2. (a) the report never arrives: exactly the bound, then as before
+# ---------------------------------------------------------------------------
+
+def test_a_report_that_never_comes_costs_exactly_the_bound_and_then_everything_is_as_it_was(tmp_path):
+    """The first scenario with a report that never comes. The order waits 2.0 s - once, at the
+    service's door; the Trader's entry behind it does not wait a second time - and is then
+    judged on the picture there is, as before the rule: the 100 that "reduce" go out. (That
+    this opens a short is the defect the rule exists for; where the report does not come
+    within the bound it stands, and stays pinned by the execution model.)"""
+    async def scenario(stack, picture, loop):
+        _fills_at_once(stack.broker)
+        assert (await _direct(stack, 'SELL', 100)).is_success()
+        made = _waits(stack)
+
+        second = await _direct(stack, 'SELL', 150)
+        waited = loop.time()
+        third = await _direct(stack, 'SELL', 150)           # the same fill is not waited for again
+
+        return second, third, sent_rows(stack.broker, 1), waited, loop.time() - waited, made
+
+    second, third, sent, waited, waited_again, made = _run(tmp_path, scenario, lag=None, approvals=True)
+    assert waited == BOUND and made == [100]
+    assert sent[0] == ('MKT', 'SELL', 100.0, 'manual')      # as before the rule
+    assert waited_again == 0.0
+
+
+def test_a_report_that_came_before_the_fills_own_event_costs_one_bounded_wait_and_no_more(tmp_path):
+    """The false "behind": the position report that reflects a fill can arrive BEFORE the
+    fill's own status event. No later report comes. The next order on the instrument waits out
+    its bound, once; it is then judged on the picture there is - which is the true one - and
+    the order after it does not wait."""
+    async def scenario(stack, picture, loop):
+        stack.broker.on_exchange(lambda sent: True, stack.broker.silent)
+        assert (await _direct(stack, 'SELL', 40, limit=9.5)).is_success()
+        resting = stack.broker.sent[0].order_id
+        stack.broker.fill(resting, notify=False)            # the exchange fills it ...
+        picture.report(audit().conId)                       # ... the position report arrives first ...
+        stack.trader.order_tracker.on_trade(stack.broker.trades[resting])   # ... and then its status
+        made = _waits(stack)
+
+        first = await _direct(stack, 'SELL', 60)
+        waited = loop.time()
+        second = await _direct(stack, 'BUY', 10)
+
+        return first, second, sent_rows(stack.broker, 1), waited, loop.time() - waited, made
+
+    first, second, sent, waited, waited_again, made = _run(tmp_path, scenario, lag=None)
+    assert first.is_success() and second.is_success()
+    assert sent == [('MKT', 'SELL', 60.0, 'manual'), ('MKT', 'BUY', 10.0, 'manual')]
+    assert waited == BOUND and waited_again == 0.0 and made == [100]
+
+
+# ---------------------------------------------------------------------------
+# 3. An order in none of the states: nothing is awaited
+# ---------------------------------------------------------------------------
+
+REQUESTS = {
+    'close': lambda stack: _direct(stack, 'SELL', 100),
+    'reduce-only close': lambda stack: _direct(stack, 'SELL', 100, reduce_only=True),
+    'partial close at a limit': lambda stack: _direct(stack, 'SELL', 40, limit=9.5),
+    'sell through zero': lambda stack: _direct(stack, 'SELL', 130),
+    'open': lambda stack: _direct(stack, 'BUY', 20),
+    'approved close': lambda stack: _approve(stack, 'SELL', 100, client_intent_id='the-exit'),
+    "a strategy's close": lambda stack: _approve(stack, 'SELL', 100, owner=STRATEGY, client_intent_id='the-exit'),
+    'protective stop': lambda stack: _stop(stack, 100),
+    'emergency close': lambda stack: stack.api.emergency_close_position(audit().conId, 100.0, STRATEGY, 'x'),
+    'resize': lambda stack: stack.api.resize_position(audit(), 60.0),
+}
+
+
+@pytest.mark.parametrize('before', ['nothing has filled', 'a fill that was reported',
+                                    'a fill on another instrument, not reported'])
+@pytest.mark.parametrize('approvals', [False, True], ids=['', 'proposals required'])
+@pytest.mark.parametrize('request_name', list(REQUESTS))
+def test_an_order_in_none_of_the_states_never_waits(tmp_path, request_name, approvals, before):
+    """No wait is made and no time passes - with nothing filled, with a fill whose report has
+    arrived, and with an unreported fill on ANOTHER instrument. (That the position reads and
+    the quote reads are the base's, to the count, is the ``current`` and ``bought-reported``
+    column of the exit differential.)"""
+    async def scenario(stack, picture, loop):
+        _fills_at_once(stack.broker, 'LMT')
+        if before == 'a fill that was reported':
+            picture.lag = 0
+            assert (await _direct(stack, 'SELL', 10, limit=9.5)).is_success()
+        elif before == 'a fill on another instrument, not reported':
+            picture.lag = None
+            assert (await _direct(stack, 'SELL', 10, limit=19.5, contract=other())).is_success()
+        stack.trader.require_proposal_approval = approvals
+        made, asked = _waits(stack), loop.time()
+
+        await REQUESTS[request_name](stack)
+
+        return made, loop.time() - asked, stack.trader.__dict__.get('_position_picture_waiters')
+
+    made, took, waiters = _run(tmp_path, scenario)
+    assert made == [] and took == 0.0 and not waiters
+
+
+def test_a_trader_that_never_connected_waits_for_nothing(tmp_path):
+    """Every state is a state of a connection in force. A Trader on which no connection was
+    ever made - the Trader of the suite's harnesses - receives no position report and waits
+    for none: with a fill of its own that no report followed it judges the next order at once,
+    as before the rule. (So no test that does not stage a connection pays for the rule.)"""
+    async def scenario(stack, picture, loop):
+        stack.trader._setup_owed = False                    # as the review harness builds it
+        _fills_at_once(stack.broker, 'LMT')
+        assert (await _direct(stack, 'SELL', 10, limit=9.5)).is_success()
+        made, asked = _waits(stack), loop.time()
+        reply = await _direct(stack, 'SELL', 50)
+        return reply, made, loop.time() - asked
+
+    reply, made, took = _run(tmp_path, scenario, lag=None)
+    assert reply.is_success() and made == [] and took == 0.0
+
+
+# ---------------------------------------------------------------------------
+# 4. What every state shares
+# ---------------------------------------------------------------------------
+
+def test_a_wait_is_ended_by_the_report_itself_not_by_a_poll(tmp_path):
+    """The report arrives 0.25 s after the fill, between two polls (every 0.1 s): the order goes
+    on at 0.25 exactly."""
+    async def scenario(stack, picture, loop):
+        _fills_at_once(stack.broker)
+        assert (await _approve(stack, 'BUY', 100)).is_success()
+        sold = await _direct(stack, 'SELL', 150)
+        return sold, loop.time()
+
+    sold, waited = _run(tmp_path, scenario, lag=0.25)
+    assert sold.is_success() and waited == 0.25
+
+
+def test_an_order_cancelled_inside_the_wait_leaves_nothing_behind(tmp_path):
+    """The request's task is cancelled 1.0 s into the wait: nothing was sent, nothing was filed
+    under its intent, no waiter is left, and the order lock is free for the next order."""
+    async def scenario(stack, picture, loop):
+        _fills_at_once(stack.broker)
+        assert (await _approve(stack, 'BUY', 100)).is_success()
+        waiting = asyncio.ensure_future(_approve(stack, 'SELL', 100, client_intent_id='cancelled'))
+        await asyncio.sleep(1.0)
+        waiting.cancel()
+        with pytest.raises(asyncio.CancelledError):
+            await waiting
+        left = (sent_rows(stack.broker, 1), stack.journal('cancelled'),
+                list(stack.trader.__dict__.get('_position_picture_waiters') or []),
+                getattr(stack.trader, '_order_lock_owner', None))
+        on_other = await _direct(stack, 'SELL', 10, contract=other())
+        return left, on_other, loop.time()
+
+    (sent, filed, waiters, lock_owner), on_other, ended = _run(tmp_path, scenario, lag=None)
+    assert sent == [] and filed is None and waiters == [] and lock_owner is None
+    assert on_other.is_success() and ended == 1.0
+
+
+def test_a_socket_that_drops_inside_the_wait_ends_it(tmp_path):
+    """No report comes on a link that is gone: the wait ends when the socket drops (0.5 s
+    here), and the order goes on as it does on a dropped link."""
+    async def scenario(stack, picture, loop):
+        _fills_at_once(stack.broker)
+        assert (await _approve(stack, 'BUY', 100)).is_success()
+        loop.call_later(0.5, lambda: setattr(stack.trader.client.ib, 'isConnected', lambda: False))
+        await _direct(stack, 'SELL', 150)
+        return loop.time()
+
+    assert _run(tmp_path, scenario, lag=None) == 0.5
+
+
+def test_a_wait_on_one_instrument_holds_no_other_instruments_order(tmp_path):
+    """The wait is made BEFORE the account order lock: while an order on one instrument waits
+    its two seconds, an order on another is placed at once."""
+    async def scenario(stack, picture, loop):
+        _fills_at_once(stack.broker)
+        assert (await _approve(stack, 'BUY', 100)).is_success()
+        waiting = asyncio.ensure_future(_direct(stack, 'SELL', 150))
+        await asyncio.sleep(0.5)
+        assert getattr(stack.trader, '_order_lock_owner', None) is None     # nobody holds the lock
+        on_other = await _direct(stack, 'SELL', 10, contract=other())
+        placed_at = loop.time()
+        await waiting
+        return on_other, placed_at, loop.time()
+
+    on_other, placed_at, ended = _run(tmp_path, scenario, lag=None)
+    assert on_other.is_success() and placed_at == 0.5 and ended == BOUND
+
+
+def test_the_wait_is_not_among_the_waits_under_the_order_lock():
+    """``tests/test_placement_await_budget.py`` reads off the source every function that can
+    run while the account order lock is held. The wait for the position picture is not one of
+    them, and that file's census is as it was."""
+    from test_placement_await_budget import _lock_scope
+    scope = _lock_scope()
+    assert ('Trader', '_place_order_simple') in scope            # the reader sees the placement path
+    assert ('Trader', '_wait_for_the_position_picture') not in scope
+    assert ('Trader', '_position_picture_behind') not in scope

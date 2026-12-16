@@ -118,6 +118,10 @@ class TraderServiceApi(RPCHandler):
         # 30 s RPC timeout (the owner's decision 16a of 2026-12-13).
         loop = asyncio.get_running_loop()
         entered = loop.time()
+        # This order's one wait for the position picture has not begun (the
+        # owner's answer A of 2026-12-16; see Trader._position_picture_behind).
+        from trader.trading.trading_runtime import position_picture_wait_begins
+        position_picture_wait_begins()
         # Position records carry exchange=''; IB rejects market-data and order
         # requests on that shape (321). Supply the routing venue at the boundary.
         contract = _routed(self.trader, contract)
@@ -217,12 +221,29 @@ class TraderServiceApi(RPCHandler):
                     equity_amount = None
                 except Exception as ex:
                     return SuccessFail.never_sent(error=f'Cannot resolve order quantity: {ex}')
-            try:
-                plan = self.trader.split_for_order(contract, _a, quantity)
-            except Exception as ex:
-                logging.warning(
-                    'proposal gate: split check failed (%s) — treating as an open', ex)
-                plan = None
+            def look():
+                try:
+                    return self.trader.split_for_order(contract, _a, quantity)
+                except Exception as ex:
+                    logging.warning(
+                        'proposal gate: split check failed (%s) — treating as an open', ex)
+                    return None
+
+            plan = look()
+            # The position picture (the owner's answer A of 2026-12-16).
+            # This look is the one that refuses at the front door, and it is
+            # made before the order lock: where the trader knows the picture
+            # it was made on is incomplete or behind (the states are
+            # Trader._position_picture_behind's: a fill of its own that the
+            # broker has not yet reported as a position is one), the order
+            # waits here, at most Trader.POSITION_PICTURE_WAIT_S in total,
+            # and the look is taken again. In no such state nothing is
+            # awaited and nothing is read. (A trader object that has no such
+            # question - a stand-in - knows of no such state.)
+            if (hasattr(self.trader, '_position_picture_behind')
+                    and self.trader._position_picture_behind(contract) is True):
+                await self.trader._wait_for_the_position_picture(contract)
+                plan = look()
             if plan is None or plan.open_qty > 0:
                 if plan is not None and plan.reduce_qty > 0:
                     # A flip: the reduction is a close and closes are never
@@ -590,6 +611,10 @@ class TraderServiceApi(RPCHandler):
         # nobody else holds would be collected in the middle of an exit
         # ("Task was destroyed but it is pending").
         placement = hold_until_done(asyncio.Task(placed(), loop=loop, eager_start=True))
+        # The placement has taken this order's wait for the position picture
+        # with it (a task copies the context it is made in): nothing of it is
+        # left behind in the context this handler was called in.
+        position_picture_wait_begins()
 
         # asyncio.wait, never wait_for: wait_for CANCELS what it waited for,
         # and a placement cancelled at the deadline is an exit that queued for
@@ -864,6 +889,10 @@ class TraderServiceApi(RPCHandler):
         # Position records carry exchange=''; IB rejects market-data and order
         # requests on that shape (321). Supply the routing venue at the boundary.
         contract = _routed(self.trader, contract)
+        # This order's one wait for the position picture has not begun (the
+        # owner's answer A of 2026-12-16).
+        from trader.trading.trading_runtime import position_picture_wait_begins
+        position_picture_wait_begins()
         allow_open = True
         # Why the trader may open nothing for a request the match authorises
         # (a proposal named by something that is not exactly an int); ''
@@ -1001,6 +1030,18 @@ class TraderServiceApi(RPCHandler):
             if not allow_open:
                 logging.warning('proposal authorization refused opening remainder: %s', reason)
                 plan = self.trader.split_for_order(contract, action, quantity)
+                # The position picture (the owner's answer A of 2026-12-16):
+                # this look refuses before the trader is asked, and is made
+                # before the order lock. Where the trader knows the picture
+                # it was made on is incomplete or behind, the order waits
+                # here - at most Trader.POSITION_PICTURE_WAIT_S in total -
+                # and the look is taken again. In no such state nothing is
+                # awaited and nothing is read.
+                # (A stand-in for the trader has no such question.)
+                if (hasattr(self.trader, '_position_picture_behind')
+                        and self.trader._position_picture_behind(contract) is True):
+                    await self.trader._wait_for_the_position_picture(contract)
+                    plan = self.trader.split_for_order(contract, action, quantity)
                 if plan.reduce_qty <= 0:
                     # Refused before the trader is asked: no intent claimed,
                     # no exit cancelled, no order reserved (BUG-182).
@@ -1043,6 +1084,8 @@ class TraderServiceApi(RPCHandler):
         # Position records carry exchange=''; IB rejects market-data and order
         # requests on that shape (321). Supply the routing venue at the boundary.
         contract = _routed(self.trader, contract)
+        from trader.trading.trading_runtime import position_picture_wait_begins
+        position_picture_wait_begins()              # this order's one wait for the position picture has not begun
         return await self.trader.resize_position(contract, target_quantity, client_intent_id)
 
     @rpcmethod
@@ -1051,6 +1094,19 @@ class TraderServiceApi(RPCHandler):
         """Reduction-only recovery path independent of proposal storage."""
         if type(con_id) is not int or con_id <= 0 or not math.isfinite(quantity) or quantity <= 0:
             return SuccessFail.never_sent(error='emergency close requires exact conId and finite positive quantity')
+        # The position picture (the owner's answer A of 2026-12-16): the read
+        # below sizes this close and can refuse it, and is made before the
+        # order lock. Where the trader knows that read is behind - right
+        # after a fill of this service's own that the broker has not yet
+        # reported as a position - the close waits here for it, at most
+        # Trader.POSITION_PICTURE_WAIT_S, and is then read as before. In no
+        # such state nothing is awaited.
+        from trader.trading.trading_runtime import position_picture_wait_begins
+        position_picture_wait_begins()
+        # (A stand-in for the trader has no such question.)
+        if (hasattr(self.trader, '_position_picture_behind')
+                and self.trader._position_picture_behind(con_id) is True):
+            await self.trader._wait_for_the_position_picture(con_id)
         positions = self.trader.get_positions()
         matching = [p for p in positions if p.contract.conId == con_id and p.account == self.trader.ib_account]
         held = sum(num(p.position) for p in matching)
@@ -1085,6 +1141,8 @@ class TraderServiceApi(RPCHandler):
         # Position records carry exchange=''; IB rejects market-data and order
         # requests on that shape (321). Supply the routing venue at the boundary.
         contract = _routed(self.trader, contract)
+        from trader.trading.trading_runtime import position_picture_wait_begins
+        position_picture_wait_begins()              # this order's one wait for the position picture has not begun
         return await self.trader.place_standalone_order(
             contract=contract,
             action=action,

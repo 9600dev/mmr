@@ -171,15 +171,21 @@ TRADER_ENDPOINTS: Dict[str, Row] = {
         'executioner.pop_displaced', '_account_for_displaced', 'routable_contract',
         # read, not handed on: is there a durable journal? Then an order sent without an intent id
         # is given the one the Trader would generate, so that the deadline's answer can name it (D42)
-        'duckdb_path'),
+        'duckdb_path',
+        # the owner's answer A of 2026-12-16: a local question (is the position picture this
+        # endpoint's own look was made on known to be incomplete or behind?) and, only then, a
+        # bounded wait before the look is taken again. Neither places, cancels or refuses anything.
+        '_position_picture_behind', '_wait_for_the_position_picture'),
     'place_expressive_order': _row(
         GATED_OPEN, 'require_proposal_approval', 'duckdb_path', '_tier_notional', 'proposal_ttl',
-        'split_for_order', 'place_expressive_order', 'routable_contract'),
+        'split_for_order', 'place_expressive_order', 'routable_contract',
+        '_position_picture_behind', '_wait_for_the_position_picture'),      # answer A, as above
     # -- reductions and cancels
     'place_standalone_order': _row(REDUCE_ONLY, 'place_standalone_order', 'routable_contract'),
     'resize_position': _row(REDUCE_ONLY, 'resize_position', 'routable_contract'),
     'emergency_close_position': _row(
-        REDUCE_ONLY, 'get_positions', 'ib_account', 'routable_contract', 'place_expressive_order'),
+        REDUCE_ONLY, 'get_positions', 'ib_account', 'routable_contract', 'place_expressive_order',
+        '_position_picture_behind', '_wait_for_the_position_picture'),      # answer A, as above
     'cancel_order': _row(REDUCE_ONLY, 'cancel_order', 'cancel_not_made'),       # the second is a read: the reason
     'cancel_all': _row(REDUCE_ONLY, 'cancel_all'),
     'close_strategy_holding': _row(REDUCE_ONLY, 'close_strategy_holding'),
@@ -2790,6 +2796,11 @@ _IMPORTED_INSIDE: Dict[type, FrozenSet[str]] = {
         # rejection of an operator's closing order puts the exits it cancelled back (fix unit
         # D36, owner decision 4). It takes a bool and hands out nothing.
         'trader.trading.trading_runtime.put_back_on_rejection',
+        # a function that clears two notes of the calling task (the owner's answer A of
+        # 2026-12-16): the order now being asked has not begun its one wait for the position
+        # picture, and no position read has been noted for it. It takes nothing and hands out
+        # nothing.
+        'trader.trading.trading_runtime.position_picture_wait_begins',
     }),
     StrategyServiceApi: frozenset(),
     DataServiceApi: frozenset(),

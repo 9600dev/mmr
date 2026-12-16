@@ -1,0 +1,131 @@
+"""The position picture as the trader is TOLD it, beside what the broker holds.
+
+Not a test module: the helper the tests about the position picture share
+(test_order_waits_for_the_position_picture, test_position_picture_exit_differential,
+test_close_beside_a_row_without_size_and_an_unusable_quote).
+
+``tests/staged_broker.py`` moves the position in the instant an order fills, and
+the Trader reads that position directly. The broker does not work that way: it
+reports an execution first and the position that execution made a moment later
+(0.38 s after a fill a complete read did not list the holding, measured on the
+paper gateway on 2026-12-09; the execution model uses 0.5 s). ``Picture`` puts
+that moment between the two:
+
+  * ``broker.positions`` stays what the broker HOLDS (it moves at the fill);
+  * ``picture.told`` is what the trader has been told: every position read of
+    the Trader answers from it, and it follows the broker only when a REPORT
+    arrives - ``lag`` seconds of the event loop's clock after each fill, at
+    once (``lag=0``), or never (``lag=None``);
+  * a report is delivered the way the adapter delivers one: to the Trader's own
+    positions observer (``Trader.__update_positions``), after the read answers
+    the new figure - as ib_async updates ``ib.positions()`` before it emits
+    ``positionEvent``.
+
+Nothing here decides anything about an order, and nothing here names a function
+of the rule under test: it runs unchanged on the tree before the rule (which is
+how the exit differential's base column was recorded).
+"""
+from __future__ import annotations
+
+import asyncio
+from types import SimpleNamespace
+from typing import Optional
+
+from ib_async import Position
+
+from staged_broker import ACCOUNT
+
+
+class Picture:
+    def __init__(self, stack, *, lag: Optional[float] = 0.4):
+        self.stack, self.broker, self.trader = stack, stack.broker, stack.trader
+        self.lag = lag
+        #: conId -> the signed quantity the trader has been told
+        self.told: dict = {conid: quantity for conid, (_contract, quantity, _cost) in self.broker.positions.items()}
+        self.reads = 0                      # position reads the Trader made
+        self.quote_reads = 0                # quote requests the Trader made
+        self.reports: list = []             # (loop time, conId, quantity) of every report delivered
+        self.unreadable = False             # every position read raises
+        self._install()
+        self.connected()
+
+    # ------------------------------------------------------------------ wiring
+    def _install(self):
+        trader, broker = self.trader, self.broker
+        # the cache the positions observer writes to: nothing reads it here
+        trader.portfolio = SimpleNamespace(add_position=lambda position: None, get_positions=lambda: [])
+        trader.get_positions = self.read
+        fill = broker.fill
+
+        def filled(order_id, quantity=None, *, notify=True):
+            fill(order_id, quantity, notify=notify)
+            conid = int(broker.trades[order_id].contract.conId)
+            if self.lag is None:
+                return
+            if self.lag == 0:
+                self.report(conid)
+            else:
+                asyncio.get_running_loop().call_later(self.lag, self.report, conid)
+
+        broker.fill = filled
+        # The broker's word about an order reaches the lifecycle tracker AND the Trader's own
+        # note of it: ``Trader.setup_subscriptions`` registers both on the same events. This
+        # stack hands the word to the tracker by hand, so the second registration is made here
+        # (the tree before the rule has no such note, and registers nothing).
+        told, note = trader.order_tracker.on_trade, getattr(trader, '_own_order_reported', None)
+
+        def both(trade, **more):
+            told(trade, **more)
+            if note is not None:
+                note(trade)
+
+        trader.order_tracker.on_trade = both
+        snapshot = trader.client.get_snapshot.side_effect
+
+        def counted(contract, *args, **kwargs):
+            self.quote_reads += 1
+            return snapshot(contract, *args, **kwargs)
+
+        trader.client.get_snapshot.side_effect = counted
+
+    def connected(self) -> None:
+        """The Trader has a connection in force: it connected, the set-up of that connection
+        completed, and with it the read of the account's positions (from which on position
+        reports arrive). What ``Trader.connect()`` leaves behind; the review harness's Trader
+        is built without one."""
+        trader = self.trader
+        trader._setup_owed = True
+        trader._setup_complete_ib = trader._positions_synced_ib = trader.client.ib
+
+    # ------------------------------------------------------------------ what the trader reads
+    def read(self) -> list:
+        self.reads += 1
+        if self.unreadable:
+            raise ConnectionError('positions unavailable')
+        rows = []
+        for conid, quantity in self.told.items():
+            contract, _held, cost = self.broker.positions[conid]
+            if quantity:
+                rows.append(Position(ACCOUNT, contract, quantity, cost))
+        return rows
+
+    # ------------------------------------------------------------------ what the broker tells it
+    def report(self, conid: int) -> None:
+        """The broker's position report for one instrument arrives."""
+        contract, quantity, cost = self.broker.positions[conid]
+        self.told[conid] = quantity
+        try:
+            now = asyncio.get_running_loop().time()
+        except RuntimeError:
+            now = None
+        self.reports.append((now, conid, quantity))
+        self.trader._Trader__update_positions(Position(ACCOUNT, contract, quantity, cost))
+
+    def report_all(self) -> None:
+        for conid in list(self.broker.positions):
+            self.report(conid)
+
+
+def sent_rows(broker, since: int = 0) -> list:
+    """(type, side, quantity, owner) of every order that reached the broker from ``since``."""
+    return [(s.order_type, s.action, s.quantity, s.owner) for s in broker.sent[since:]]
