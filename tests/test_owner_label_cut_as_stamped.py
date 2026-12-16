@@ -540,19 +540,20 @@ def test_building_a_reference_adds_no_self_check_to_the_path_of_an_exit():
     an order ``prepare_broker_order`` had passed. A runtime contract (a
     ``@deal`` decorator) on the function those statements became would be a
     self-check on the path of every exit: one that fails refuses the
-    placement (tests/test_self_checks_on_the_order_path.py; owner decision
-    94, still open). The unit's brief asked for contracts here and its exit
-    argument did not count that; they were NOT built, and what they would
-    have stated is held by the tests of this file instead, which can refuse
-    nothing.
+    placement (tests/test_self_checks_on_the_order_path.py).
 
-    So: ``order_reference`` imports no ``deal`` and decorates nothing with
-    it. A later unit that wants the contracts adds them WITH their entry in
-    that file's reviewed list, and revises this test in the same breath."""
+    Restated by unit W3 with the owner's answer of 2026-12-16 ("guarded and
+    counted"), as this test said a later unit would: the contracts this unit's
+    brief asked for exist now, on two forms of their own
+    (``checked_broker_reference``, ``checked_stamped_owner``), asked only where
+    an OPENING is counted and only in the guarded form (entered in that file's
+    reviewed list; tests/test_self_checks_guarded_and_counted.py). What this
+    test still holds: the functions the reservation and every other caller
+    reach - ``broker_reference``, ``stamped_owner``, ``order_owner``,
+    ``split_order_reference`` - are decorated with nothing."""
     tree = ast.parse((REPO / 'trader/trading/order_reference.py').read_text())
-    imported = [alias.name for node in ast.walk(tree) if isinstance(node, ast.Import) for alias in node.names]
-    imported += [node.module for node in ast.walk(tree) if isinstance(node, ast.ImportFrom)]
-    assert 'deal' not in imported
     decorated = {node.name: [ast.unparse(decorator) for decorator in node.decorator_list]
                  for node in ast.walk(tree) if isinstance(node, ast.FunctionDef) and node.decorator_list}
-    assert decorated == {}
+    assert set(decorated) == {'checked_broker_reference', 'checked_stamped_owner'}
+    plain = {node.name for node in tree.body if isinstance(node, ast.FunctionDef)} - set(decorated)
+    assert {'broker_reference', 'stamped_owner', 'order_owner', 'split_order_reference'} <= plain

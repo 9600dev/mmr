@@ -629,6 +629,18 @@ TARGETS = [
     ("trader.trading.direct_order_request.contradictions", 10),
     ("trader.trading.direct_order_request.refusal_text", 10),
     ("trader.trading.direct_order_request.reading_notes", 10),
+    # W3 (the owner's answer of 2026-12-16; D87's contracts, owner decision 27,
+    # BUG-26): the owner an opening is counted under by the risk gate. The
+    # reference the reservation will build - a label that names a request is
+    # sent as written, any other is cut by bytes, never through a character,
+    # and ends with the id of its request - and the owner read back from it:
+    # a name, never empty, and order_owner of what the reservation builds.
+    # Text in and text out (encode / decode of symbolic strings): capped like
+    # the other text-taking targets; the labels of one to four bytes a
+    # character, the bare delimiter and what no reference can be built from
+    # are tests/test_owner_label_contracts.py.
+    ("trader.trading.order_reference.checked_broker_reference", 10),
+    ("trader.trading.order_reference.checked_stamped_owner", 10),
 ]
 
 

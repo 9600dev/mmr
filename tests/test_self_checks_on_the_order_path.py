@@ -130,6 +130,25 @@ SELF_CHECKS = {
                                          'order_identity', 'placed_by'),
     'trader/trading/order_math.py': ('reducible_quantity', '_floor_shares_for_notional',
                                      'whole_shares_for_notional', 'order_notional'),
+    # checked_broker_reference, checked_stamped_owner - unit W3 (the owner's rule of 2026-12-16;
+    # D87's two contracts, back in the one form the rule allows; owner decision 27, BUG-26). The
+    # owner an OPENING is counted under by the risk gate: the reference the reservation will build
+    # (a label that names a request is sent as written; any other is cut by bytes, never through a
+    # character, keeps all the id leaves room for, fits the broker's 255 bytes and ends with the
+    # id of its request) and the owner read back from it (a name: never empty, no padding, no
+    # delimiter; order_owner of what the reservation will build, of the label where there is no
+    # request or none can be built). deal.safe on both; checked_broker_reference has one
+    # precondition (a reference can be built from the two). NOT ON THE PATH OF AN EXIT, and guarded
+    # all the same: asked in one place, Trader.stamped_owner, which the two gate sites
+    # (Trader._place_expressive_order, TradeExecutioner.place_order) call where an order is judged
+    # as an OPENING and nowhere else - no close, stop or reduction asks it
+    # (tests/test_self_checks_guarded_and_counted.py::
+    # test_no_exit_asks_for_the_owner_an_opening_is_counted_under). A contract that fails there is
+    # caught, said and counted as a failed self-check, and the opening is counted under what the
+    # plain stamped_owner answers and sent as without the contract. The plain broker_reference and
+    # stamped_owner carry NO contract: Trader.reserve_broker_order builds the reference of every
+    # order, an exit included, with the plain one.
+    'trader/trading/order_reference.py': ('checked_broker_reference', 'checked_stamped_owner'),
     'trader/trading/order_split.py': ('split_order',),
     'trader/trading/order_structure.py': ('structural_rejection',),
     'trader/trading/position_sizing.py': ('_confidence_scale', '_volatility_multiplier', 'compute_atr'),
