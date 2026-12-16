@@ -31,12 +31,12 @@ reconnect built a new record of the order, a status that cannot be read - NOTHIN
 of that order, rather than something that may be false.
 
 WHAT IS HELD HERE
-  1. every door that puts exits back (direct, the operator's approve, `protect`), in three
-     states of the stop when the order displaces it: cancel asked / not asked / asked, and
-     the record no longer says so. The sentence is in the reply and in the log in the first
-     and in neither of the other two;
-  2. in all three states the SAME orders reach the broker, in the same order, at the same
-     size, and the same cancels: nothing about what is restored depends on the word;
+  1. every door that puts exits back (direct, the operator's approve, `protect`), in the
+     states of the stop when the order displaces it: cancel asked / not asked (the record
+     reading Submitted, and PreSubmitted) / asked, and the record no longer says so. The
+     sentence is in the reply and in the log in the first and in none of the others;
+  2. in every one of those states the SAME orders reach the broker, in the same order, at
+     the same size, and the same cancels: nothing about what is restored depends on the word;
   3. the sentence holds none of the words a reply is filed by - the trader's own list, the
      executor's vocabularies, the SDK's markers - and the executor files each reply exactly
      as it files the same reply without the sentence;
@@ -82,7 +82,10 @@ DOORS = {
         audit(), 'SELL', 100, 'TRAIL', trailing_percent=4.5, order_ref=OPERATOR), 'TRAIL'),
 }
 # The stop when the request displaces it.
-STATES = ('cancel-asked', 'not-asked', 'asked-and-the-record-no-longer-says-so')
+STATES = ('cancel-asked', 'not-asked', 'not-asked-and-held-at-the-broker',
+          'asked-and-the-record-no-longer-says-so')
+# the states in which the operator wrote no cancel request
+NOT_ASKED = ('not-asked', 'not-asked-and-held-at-the-broker')
 
 SAYS = re.compile(r' Order (\d+) replaces order (\d+), whose cancellation had been asked for and not yet '
                   r'confirmed when this placement displaced it: cancel order (\d+) if that exit is still not '
@@ -113,6 +116,10 @@ async def _a_stop_the_operator_asks_to_cancel(stack, state, quantity=100):
     assert placed.is_success(), placed.error
     stop_id = placed.obj.order.orderId
     if state == 'not-asked':
+        return stop_id
+    if state == 'not-asked-and-held-at-the-broker':
+        # What IB reports for a stop it holds until its trigger: working, and no cancel asked.
+        broker.trades[stop_id].orderStatus.status = 'PreSubmitted'
         return stop_id
     _ask_to_cancel(stack, stop_id)
     if state == 'asked-and-the-record-no-longer-says-so':
@@ -183,9 +190,10 @@ async def test_a_put_back_of_a_stop_whose_cancel_had_been_asked_for_says_so_and_
 @pytest.mark.parametrize('state', [state for state in STATES if state != 'cancel-asked'])
 async def test_a_put_back_of_a_stop_whose_cancel_is_not_on_record_says_nothing_of_it(
         tmp_path, door, state, caplog):
-    """No cancel was asked for; or one was, and the session's record of the order no longer says
-    so (the status is the broker's "working" again). Nothing can be said that is known to be
-    true, so nothing is: the reply is the one there was."""
+    """No cancel was asked for - the record reads Submitted, or PreSubmitted as it does for a
+    stop the broker holds until its trigger; or one was, and the session's record of the order
+    no longer says so (the status is the broker's "working" again). Nothing can be said that is
+    known to be true, so nothing is: the reply is the one there was."""
     result, stop_id, broker = await play(tmp_path, door, state, caplog)
 
     (back,) = broker.working(audit())
@@ -205,15 +213,15 @@ async def test_a_put_back_of_a_stop_whose_cancel_is_not_on_record_says_nothing_o
 async def test_what_reaches_the_broker_does_not_depend_on_whether_a_cancel_had_been_asked_for(
         tmp_path, door, caplog):
     """The orders sent (type, side, size, price, owner), in order, and what is working at the
-    end are the same in all three states. The cancels differ by the operator's own request
+    end are the same in every state. The cancels differ by the operator's own request
     and by nothing else: coordination asks for the stop's cancel once in every state."""
     seen = {}
     for state in STATES:
         result, stop_id, broker = await play(tmp_path / state, door, state, caplog)
         seen[state] = (_frames(broker), [(s.order_type, s.quantity) for s in broker.working(audit())],
-                       broker.cancels[(0 if state == 'not-asked' else 1):],
+                       broker.cancels[(0 if state in NOT_ASKED else 1):],
                        SAYS.sub('', _words(result)))
-    assert seen['cancel-asked'] == seen['not-asked'] == seen['asked-and-the-record-no-longer-says-so']
+    assert all(seen[state] == seen['cancel-asked'] for state in STATES), seen
     frames, working, cancels, _said = seen['cancel-asked']
     own_type = DOORS[door][1]
     assert [frame[0] for frame in frames] == ['STP', own_type, 'STP'] and working == [('STP', 100.0)]
