@@ -1647,11 +1647,23 @@ def test_fn_d_a_short_does_not_open_on_the_direct_path_when_there_is_no_quote():
 
 
 @finding('FN-E', 'a replacement stop the broker rejects brings back the stop it displaced, although the operator '
-                 'had already asked for that stop to be cancelled: an order the operator cancelled is working again',
+                 'had already asked for that stop to be cancelled: an order the operator cancelled is working again. '
+                 'DECIDED BY THE OWNER on 2026-12-16 (his answer B, "Restore it and say so"): the stop is restored, '
+                 'and since unit W2 (commit 08f42216) the reply names it as an order whose cancellation had been '
+                 'asked for, with the command that cancels it again. What this pin holds is the rule as it is '
+                 'written (Spec._put_back owes no put-back to an order whose cancellation the caller had itself '
+                 'asked for), which is behind that answer and is not revised here',
          'trader/trading/executioner.py:1162-1181', 'trader/trading/trading_runtime.py:8963-9132')
 def test_fn_e_a_failed_replacement_does_not_bring_back_an_order_the_operator_had_cancelled():
     """100 held under a stop. The operator cancels the stop (the broker takes 0.3 s to confirm),
-    and meanwhile asks for a new one, which the broker rejects."""
+    and meanwhile asks for a new one, which the broker rejects.
+
+    The owner answered this on 2026-12-16 (answer B: "Restore it and say so"), and unit W2
+    builds the saying: the reply of the rejected request names the stop that is back as an
+    order whose cancellation had been asked for (tests/test_execution_reach.py holds the
+    sentence, on this door and on the two that D36 and D57 opened). So the stop that comes
+    back is his decision, and what ends this pin is the rule, restated to his answer by the
+    four-point protocol: not a change to the order path."""
     with World(positions={X: 100}, disposition=CANCEL_LATE) as world:
         judge = Judge(world)
         judge.act(sell(100, 'STP', kind='protect'), asking(world))
