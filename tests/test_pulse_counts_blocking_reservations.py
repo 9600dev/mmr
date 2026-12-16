@@ -396,18 +396,24 @@ async def test_the_count_leaves_the_order_paths_submitted_trades_as_they_are(sta
 
 _INTENTS = ('alpha', 'beta', 'gamma')
 _STATUSES = ('Submitted', 'PreSubmitted', 'Filled', 'Cancelled', 'Inactive', 'Unknown', 'PendingCancel')
+_LONG_AGO = 1_000_000.0      # after the replay (epoch 2.0) and far older than the 30 s grace: releasable on absence
+
+
+def _key(row):
+    return (row['intent_id'], row['client_id'], row['order_id'])
 
 
 @st.composite
 def _ledgers(draw):
-    """Reservation rows, the tracker's observations and the session's working orders: every
-    kind of row the listing distinguishes, and rows it cannot read."""
-    keys = draw(st.lists(st.tuples(st.sampled_from(_INTENTS), st.sampled_from((CLIENT_ID, 9)),
+    """Reservation rows, where each is held (the durable journal, the in-memory journal of an outage,
+    both - stated the same way or not), the tracker's observations and the session's working orders:
+    every kind of row the listing distinguishes, and rows it cannot read."""
+    keys = draw(st.lists(st.tuples(st.sampled_from(_INTENTS), st.sampled_from((CLIENT_ID, CLIENT_ID, 9)),
                                    st.integers(1, 6)), unique=True, max_size=6))
-    rows, observations, working, detail = [], [], [], []
+    rows, observations, working, detail, where, operator = [], [], [], [], {}, []
     for intent, client, order in keys:
-        if draw(st.sampled_from((False, False, True))):
-            # the last evaluation kept this claim reserved: the record of its release was not written
+        if draw(st.booleans()):
+            # an evaluation kept this claim reserved: the record of its release was not written
             detail.append(dict(intent_id=intent, client_id=client, order_id=order, quantity=40.0,
                                release_unrecorded='database is locked'))
         conid = draw(st.sampled_from((100, 100, 200, None, 'unreadable')))
@@ -417,10 +423,13 @@ def _ledgers(draw):
             intent_id=intent, client_id=client, order_id=order, account=ACCOUNT, conid=conid, action=action,
             quantity=quantity, leg_count=draw(st.sampled_from((1, 1, 2, 0))), is_exit=1,
             broker_reference=draw(st.sampled_from((None, intent, 'shared'))),
-            reserved_at=draw(st.sampled_from((None, 1.0, 5_000_000_000.0))), created_at=1.0,
-            intent_status='SUBMITTED', settled=draw(st.sampled_from((0, 0, 0, 1))),
-            settlement_pending=draw(st.sampled_from((False, False, False, True)))))
-        seen = draw(st.sampled_from(('no', 'same', 'same', 'other instrument', 'twice')))
+            reserved_at=draw(st.sampled_from((None, 1.0, _LONG_AGO, _LONG_AGO, _LONG_AGO, 5_000_000_000.0))),
+            created_at=1.0, intent_status='SUBMITTED', intent_error='', settled=draw(st.sampled_from((0, 0, 0, 1)))))
+        where[(intent, client, order)] = draw(st.sampled_from(
+            ('durable', 'durable', 'durable', 'memory', 'memory', 'both', 'stated differently')))
+        if draw(st.sampled_from((False,) * 7 + (True,))):
+            operator.append((intent, client, order))     # settled by the operator in memory, not yet written
+        seen = draw(st.sampled_from(('no', 'no', 'same', 'same', 'other instrument', 'twice')))
         if seen == 'no':
             continue
         status = draw(st.sampled_from(_STATUSES))
@@ -440,13 +449,35 @@ def _ledgers(draw):
                       orderRef=f'owner|{observation["clientIntentId"]}'),
                 OrderStatus(orderId=order, status=status, filled=draw(st.sampled_from((0.0, 15.0))),
                             remaining=draw(st.sampled_from((40.0, 25.0, None))))))
-    return dict(rows=rows, observations=observations, working=working, detail=detail,
-                replayed=draw(st.booleans()), readable=draw(st.sampled_from((True, True, False))),
-                own_client=draw(st.sampled_from((CLIENT_ID, 9))))
+    return dict(rows=rows, observations=observations, working=working, detail=detail, where=where,
+                operator=operator, replayed=draw(st.sampled_from((True, True, False))),
+                readable=draw(st.sampled_from((True, True, False))),
+                own_client=draw(st.sampled_from((CLIENT_ID, CLIENT_ID, 9))))
+
+
+class _DurableJournal:
+    """The order journal as ``_load_reservations`` reads it: the durable rows, an outage that can be
+    switched on, and no settlement written (an operator's settlement taken in memory stays there)."""
+
+    def __init__(self, rows):
+        self.rows, self.down = rows, False
+
+    def list_reservations(self, account, include_settled=False):
+        if self.down:
+            raise OSError('database is locked')
+        return [dict(row) for row in self.rows if include_settled or not row['settled']]
+
+    def reservations(self, account):
+        return self.list_reservations(account)
+
+    def record_settlement(self, *args, **kwargs):
+        raise OSError('database is locked')
 
 
 def _trader_holding(ledger):
-    """A Trader that holds ``ledger`` and nothing else: the judgement reads only these."""
+    """A Trader that holds ``ledger`` and nothing else. Its reservation rows are where the ledger says:
+    in the durable journal (read by the REAL ``_load_reservations``, which leaves them in the cache), in
+    the in-memory journal of an outage, or in both. The count is never handed the listing's rows."""
     trader = object.__new__(Trader)
     trader.ib_account = ACCOUNT
     trader.trading_runtime_ib_client_id = ledger['own_client']
@@ -462,45 +493,120 @@ def _trader_holding(ledger):
     trader.order_tracker = SimpleNamespace(
         snapshot=lambda: [dict(row) for row in ledger['observations']], health={'replay_required': False})
     trader._history_replayed = lambda: ledger['replayed']
-    trader._server_reservation_cache = (ACCOUNT, [dict(row) for row in ledger['rows']])
     trader._unobserved_reservation_detail = [dict(item) for item in ledger['detail']]
 
-    async def loaded(account, include_settled=False):
-        return [dict(row) for row in ledger['rows']], None, None
+    durable = _DurableJournal([dict(row) for row in ledger['rows'] if ledger['where'][_key(row)] != 'memory'])
+    trader.server_order_journal = lambda: durable
+    memory = trader._emergency_order_journal = EmergencyOrderJournal()
+    for row in ledger['rows']:
+        held = ledger['where'][_key(row)]
+        if held == 'durable':
+            continue
+        intent = memory.rows.setdefault(row['intent_id'], dict(
+            fingerprint='durable-reservation-failed', account=ACCOUNT, status='SUBMITTING', orders=[], error='',
+            outcome=None))
+        intent['orders'].append(dict(orderId=row['order_id'], clientId=row['client_id']))
+        memory._reservations[_key(row)] = dict(
+            {name: row[name] for name in ('intent_id', 'client_id', 'order_id', 'settled', 'reserved_at', 'conid',
+                                          'action', 'is_exit', 'broker_reference')},
+            quantity=25 if held == 'stated differently' else row['quantity'])
+    trader._pending_operator_settlements = {
+        key: dict(record=dict(intent_id=key[0], client_id=key[1], order_id=key[2], account=ACCOUNT,
+                              reason='looked it up in TWS', actor='operator', evidence={}, settled_at=1.0),
+                  row=dict(next(row for row in ledger['rows'] if _key(row) == key)), writing=False)
+        for key in ledger['operator']}
+    return trader, durable
 
-    trader._load_reservations = loaded
-    return trader
+
+def _listing(trader, **kwargs):
+    """The listing, or None where it refuses to merge a claim its two journals state differently."""
+    try:
+        return asyncio.run(trader.list_order_reservations(**kwargs))
+    except RuntimeError as refused:
+        assert 'conflicting durable and emergency order reservations' in str(refused)
+        return None
+
+
+def _is_not_blocking(note):
+    return (note in ('settled', 'settled by the operator in memory; not yet in the journal',
+                     'matched to a broker observation') or str(note).startswith('retired on next'))
 
 
 @settings(max_examples=400, deadline=None, suppress_health_check=[HealthCheck.too_slow])
 @given(_ledgers())
 def test_the_count_is_the_number_of_listed_rows_that_block(ledger):
-    trader = _trader_holding(ledger)
+    trader, durable = _trader_holding(ledger)
+    assert trader._unsettled_reservation_count() is None            # no complete read yet: not a number
 
-    listed = asyncio.run(trader.list_order_reservations(include_settled=True))
-    count = trader._unsettled_reservation_count()
+    # The listing makes a complete durable read (which leaves the DURABLE rows in the cache) and merges
+    # the rows held in memory; the count is made on what the trader holds after it.
+    for outage in (False, True):
+        durable.down = outage       # ... and again while the journal cannot be read: the cache answers
+        listed = _listing(trader)
+        count = trader._unsettled_reservation_count()
+        if listed is None:
+            assert count is None                                    # no number beside a refused listing
+            continue
+        unsettled = [row for row in ledger['rows'] if not row['settled'] and _key(row) not in ledger['operator']]
+        assert sorted(map(_key, listed)) == sorted(map(_key, unsettled))
+        assert count == sum(1 for row in listed if row['blocking'])
+        # ... and what blocks is what the listing has always called blocking:
+        for row in listed:
+            assert row['blocking'] is not _is_not_blocking(row['note'])
 
-    assert len(listed) == len(ledger['rows'])
-    assert count == sum(1 for row in listed if row['blocking'])
-    # ... and what blocks is what the listing has always called blocking:
-    for row in listed:
-        if row['note'] in ('settled', 'settled by the operator in memory; not yet in the journal',
-                           'matched to a broker observation') or str(row['note']).startswith('retired on next'):
-            assert row['blocking'] is False
-        else:
-            assert row['blocking'] is True
+    # The wider listing shows the settled rows as well: none of them blocks, so the number is the same.
+    durable.down = False
+    everything, count = _listing(trader, include_settled=True), trader._unsettled_reservation_count()
+    if everything is not None and count is not None:
+        assert len(everything) == len(ledger['rows'])
+        assert count == sum(1 for row in everything if row['blocking'])
+        for row in everything:
+            assert row['blocking'] is not _is_not_blocking(row['note'])
+
+
+def test_a_claim_held_in_both_journals_has_the_listings_leg_count_in_the_count():
+    # An order the broker reports without its number (order 0) is taken for a request's own only when
+    # the request has ONE leg. The durable journal says this request has two; the in-memory row of the
+    # outage knows one. The listing's merge keeps the larger and matches nothing - the claim holds its 40.
+    # A count that kept the in-memory row as it is matched the filled order 0 and read 0.
+    key = ('alpha', CLIENT_ID, 3)
+    ledger = dict(
+        rows=[dict(intent_id='alpha', client_id=CLIENT_ID, order_id=3, account=ACCOUNT, conid=100, action='SELL',
+                   quantity=40.0, leg_count=2, is_exit=1, broker_reference=None, reserved_at=1.0, created_at=1.0,
+                   intent_status='SUBMITTED', intent_error='', settled=0)],
+        observations=[dict(account=ACCOUNT, clientId=CLIENT_ID, orderId=0, clientIntentId='alpha', conId=100,
+                           action='SELL', status='Filled', totalQuantity=40.0, filled=40.0, fillQuantityKnown=True,
+                           permId=77, observedSinceReplay=True, identityAmbiguous=False)],
+        working=[], detail=[], where={key: 'both'}, operator=[], replayed=True, readable=True, own_client=CLIENT_ID)
+    trader, _durable = _trader_holding(ledger)
+
+    listed = _listing(trader)
+
+    assert [(row['blocking'], row['reserved_quantity'], row['observation']) for row in listed] == [(True, 40, None)]
+    assert trader._emergency_order_journal.reservations(ACCOUNT)[0]['leg_count'] == 1
+    assert trader._unsettled_reservation_count() == 1
 
 
 def test_the_generated_ledgers_reach_every_kind_of_row():
     """The property above is only worth what its rows cover: each kind the listing tells apart -
-    settled, retired, matched, reserving, unprovable scope, unreadable - is generated."""
+    settled, retired, matched, reserving, unprovable scope, unreadable, a release that was not recorded -
+    is generated; so are a blocking row held in memory alone (a count made on the cache alone misses it),
+    a claim the two journals state differently, and an operator's settlement held in memory."""
     seen = set()
 
     @settings(max_examples=400, deadline=None, database=None, derandomize=True,
               suppress_health_check=[HealthCheck.too_slow])
     @given(_ledgers())
     def collect(ledger):
-        for row in asyncio.run(_trader_holding(ledger).list_order_reservations(include_settled=True)):
+        trader, _durable = _trader_holding(ledger)
+        listed = _listing(trader)
+        if listed is None:
+            seen.add('stated differently')
+            return
+        for row in listed:
+            if row['blocking'] and ledger['where'][_key(row)] == 'memory':
+                seen.add('blocking, in memory alone')
+        for row in _listing(trader, include_settled=True) or ():
             note = str(row['note'])
             seen.add('retired' if note.startswith('retired on next') else
                      'unrecorded' if 'the record of that release could not be written' in note else
@@ -510,4 +616,5 @@ def test_the_generated_ledgers_reach_every_kind_of_row():
 
     collect()
     assert seen >= {'settled', 'retired', 'matched to a broker observation', 'reserving', 'scope', 'unreadable',
-                    'unrecorded'}
+                    'unrecorded', 'blocking, in memory alone', 'stated differently',
+                    'settled by the operator in memory; not yet in the journal'}
