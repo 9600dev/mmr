@@ -421,9 +421,9 @@ FN_A = Finding(
             'stale position: a second close goes out ungated and opens a short; a flip is split, a protective '
             'order accepted and a resize trimmed for the position that was reported; the mirror case refuses a '
             'genuine close (or a genuine protective order) as an open.',
-    ('trading/trading_runtime.py:3804-3953', 'trading/trading_runtime.py:10752-10773', 'trading/executioner.py:849',
-     'trading/executioner.py:1109', 'trading/trading_runtime.py:8161-8169 (a resize: what is held, the trim)',
-     'trading/trading_runtime.py:8330-8348 (a standalone order: does it reduce, is it larger than the position)'),
+    ('trading/trading_runtime.py:3832-3981', 'trading/trading_runtime.py:10979-11000', 'trading/executioner.py:944',
+     'trading/executioner.py:1213', 'trading/trading_runtime.py:8285-8293 (a resize: what is held, the trim)',
+     'trading/trading_runtime.py:8454-8472 (a standalone order: does it reduce, is it larger than the position)'),
     (Shape('I1b', 'value', lambda v, step, record: _gate_saw_what_opens_as_reported(v, step),
            'the position report was behind, the whole order went out, and the risk gate was shown what opens '
            'against the REPORTED position (nothing, where nothing does)'),
@@ -457,8 +457,8 @@ def _no_sleepers(numbers: Mapping) -> bool:
 FN_B = Finding(
     'FN-B', 'An order the broker has not acknowledged is counted twice (working trade and unconfirmed send): an '
             'exit that fits beside it cancels it, or is deferred behind its own owner\'s order.',
-    ('trading/trading_runtime.py:5887-5904', 'trading/executioner.py:805', 'trading/executioner.py:856',
-     'trading/executioner.py:950-1001'),
+    ('trading/trading_runtime.py:5952-5969', 'trading/executioner.py:900', 'trading/executioner.py:951',
+     'trading/executioner.py:1045-1096'),
     (Shape('I8', 'unneeded',
            lambda v, step, record: _no_sleepers(v.numbers)
            and not more(v.numbers['working'] + v.numbers['reducing'], v.numbers['cover'])
@@ -498,7 +498,7 @@ FN_C = Finding(
     'FN-C', 'The attached legs of an entry that has not filled are counted as working reductions: an unrelated '
             'exit cancels them and the entry later fills with no stop; another owner\'s resting bracket clamps a '
             'close.',
-    ('trading/executioner.py:805-806', 'trading/executioner.py:816-856', 'trading/executioner.py:1067'),
+    ('trading/executioner.py:900-901', 'trading/executioner.py:911-951', 'trading/executioner.py:1162'),
     (Shape('I8', 'unneeded',
            lambda v, step, record: same(v.numbers['unacknowledged'], 0.0)
            and not more(v.numbers['own'] + v.numbers['foreign'] + v.numbers['reducing'], v.numbers['cover'])
@@ -543,7 +543,7 @@ def _brought_back(step) -> float:
 
 FN_E = Finding(
     'FN-E', 'A failed replacement re-places an order whose cancellation the operator had already requested.',
-    ('trading/executioner.py:1067-1081', 'trading/trading_runtime.py:8820-8971'),
+    ('trading/executioner.py:1162-1181', 'trading/trading_runtime.py:8963-9132'),
     (Shape('I6', 'more',
            lambda v, step, record: same(v.numbers['sent'] - _brought_back(step), step.action.qty),
            'what was sent beyond the request (the rule says there is some) is exactly an order whose '
@@ -561,7 +561,7 @@ FN_E = Finding(
 FN_F = Finding(
     'FN-F', 'An exit is refused for exit legs it would have dropped (spec.validate() runs before '
             'classification).',
-    ('trading/trading_runtime.py:7310-7312', 'trading/proposal.py:498'),
+    ('trading/trading_runtime.py:7432-7434', 'trading/proposal.py:498'),
     (Shape('I3', 'unplaced',
            lambda v, step, record: (step.action.kind, step.action.order_type) == ('expressive', 'MKT')
            and 'TRAIL' in step.action.legs and same(v.numbers['opening'], 0.0) and same(v.numbers['sent'], 0.0)
@@ -619,7 +619,7 @@ FN_H = Finding(
     'FN-H', 'A protective leg is bound to its entry\'s fill, not to the position: a flip\'s stop can wake before '
             'the position has crossed; a stop outlives the position its entry was meant to open. DECISION NEEDED, '
             'not obviously a bug.',
-    ('trading/trading_runtime.py:4891-4926', 'trading/trading_runtime.py:7997-8037'),
+    ('trading/trading_runtime.py:4919-4954', 'trading/trading_runtime.py:8121-8161'),
     (Shape('I2', 'entry-fills', _a_flips_legs_wake_as_it_fills,
            'everything that stands outside the envelope once the entry named has filled, as far as the position '
            'goes, is the legs of flips asked with legs'),
@@ -641,8 +641,8 @@ def _only_the_link_is_down(step) -> bool:
 FN_I = Finding(
     'FN-I', 'An exit attempted while the socket is down is journaled REJECTED: a retry with the link back '
             'replays the refusal.',
-    ('trading/trading_runtime.py:6623', 'trading/trading_runtime.py:5517', 'trading/trading_runtime.py:5381',
-     'trading/executioner.py:1703'),
+    ('trading/trading_runtime.py:6736', 'trading/trading_runtime.py:5582', 'trading/trading_runtime.py:5446',
+     'trading/executioner.py:1807'),
     (Shape('I3', 'final',
            lambda v, step, record: _only_the_link_is_down(step) and same(v.numbers['sent'], 0.0)
            and not step.evidence.cancels and not step.received,
@@ -675,7 +675,7 @@ def _still_asked_back(verdict, step) -> bool:
 FN_K = Finding(
     'FN-K', 'A cancel requested and not confirmed in time is not named in the failure of the approve path. (On '
             'the direct path and for a protective order it is named since BUG-207.)',
-    ('trading/executioner.py:1077', 'trading/executioner.py:1274', 'trading/trading_runtime.py:5096-5109'),
+    ('trading/executioner.py:1177', 'trading/executioner.py:1378', 'trading/trading_runtime.py:5124-5137'),
     (Shape('I5f', 'undisclosed',
            lambda v, step, record: step.action.kind == 'expressive' and not step.report.ok
            and not step.env.cancels_confirm and _still_asked_back(v, step),
@@ -714,7 +714,7 @@ FN_M = Finding(
     'FN-M', 'With a turnover cap on, one MARKET open on an instrument without a live stream is recorded as '
             'unvaluable and every later open is refused until it trades. One that is cancelled instead never '
             'does: opens are then refused for the rest of the day. Cap off by default.',
-    ('trading/executioner.py:662-675', 'trading/executioner.py:733-749', 'trading/gate_decision.py:679-685',
+    ('trading/executioner.py:757-770', 'trading/executioner.py:828-844', 'trading/gate_decision.py:679-685',
      'trading/risk_gate.py:538-588'),
     (Shape('I12', 'unplaced',
            lambda v, step, record: _turnover_cap_on(step) and _an_unvalued_open_has_not_traded(step, record)
@@ -749,8 +749,8 @@ FN_T = Finding(
             'connect() attaches the event store, the tracker comes up replay_required and every open is refused '
             '"execution journal degraded" until the 30 s replay retry repairs it. The refusal is journaled '
             'REJECTED.',
-    ('trading/trading_runtime.py:1239', 'trading/trading_runtime.py:1282-1316', 'trading/trading_runtime.py:6824',
-     'trading/trading_runtime.py:6937'),
+    ('trading/trading_runtime.py:1261', 'trading/trading_runtime.py:1304-1338', 'trading/trading_runtime.py:6946',
+     'trading/trading_runtime.py:7059'),
     (Shape('I12', 'unplaced',
            lambda v, step, record: _inside_the_replay_window(step, record) and not _turnover_cap_on(step)
            and same(v.numbers['sent'], 0.0) and not step.report.ok and not step.received,
@@ -811,7 +811,7 @@ BEYOND_THE_CATALOGUE = {
              'all open orders is invisible to reduction coordination, which reads the session\'s own open trades: a '
              'close goes out in full beside it, and the book can sell more than is held (I2). Rests on a broker '
              'behaviour nobody has measured here: that IB announces an order only to the client that placed it.',
-             ('trading/trading_runtime.py:3776-3802', 'trading/executioner.py:805-806'),
+             ('trading/trading_runtime.py:3804-3830', 'trading/executioner.py:900-901'),
              'tests/test_execution_model_judge.py::test_finding_fn_u_a_close_beside_another_clients_working_exit_'
              'stays_inside_the_position'),
 }
