@@ -21,15 +21,12 @@ lock, never under it - until the picture is there, for at most ``Trader.POSITION
 picture has not come after the bound, everything is as it was (held here, to the letter). An
 order in none of the states awaits nothing and reads nothing it did not read before.
 
-THIS TREE BUILDS (a) AND (b). An order in state (c) is judged as before; (c) follows in its own
-commit.
-
 Every state is a state of a CONNECTION IN FORCE (the Trader has connected and its socket is
 up): a Trader that never connected - the Trader of the suite's harnesses - never waits.
 
 Sections: 1 (a) the report arrives; 2 (a) it never arrives; 3 an order in no state; 4 what
 every state shares - what wakes a wait, the bound, a cancelled order, a socket that drops, the
-order lock; 5 state (b).
+order lock; 5 state (b); 6 state (c).
 
 The real Trader, executioner, gate, coordinator, durable intent journal and RPC handlers run
 throughout (``tests/staged_broker.py``) on a virtual clock (``tests/order_lock_harness.py``);
@@ -498,3 +495,106 @@ def test_the_bound_is_for_every_state_together(tmp_path):
         return loop.time() - asked
 
     assert _run(tmp_path, scenario, lag=None) == BOUND
+
+
+# ---------------------------------------------------------------------------
+# 6. (c) the positions of this connection are unread while its set-up is owed
+# ---------------------------------------------------------------------------
+
+EXITS_AT_CONNECT = {
+    'close': lambda stack: _direct(stack, 'SELL', 100, client_intent_id='the-exit'),
+    'reduce-only close': lambda stack: _direct(stack, 'SELL', 100, reduce_only=True, client_intent_id='the-exit'),
+    'approved close': lambda stack: _approve(stack, 'SELL', 100, client_intent_id='the-exit'),
+    "a strategy's close": lambda stack: _approve(stack, 'SELL', 100, owner=STRATEGY, client_intent_id='the-exit'),
+    'protective stop': lambda stack: _stop(stack, 100, client_intent_id='the-exit'),
+    'emergency close': lambda stack: stack.api.emergency_close_position(audit().conId, 100.0, STRATEGY, 'the-exit'),
+}
+
+
+@pytest.mark.parametrize('request_name', list(EXITS_AT_CONNECT))
+def test_an_exit_asked_right_after_connect_is_placed_at_the_first_asking(tmp_path, request_name):
+    """A set-up is owed on the connection and its positions have not been read: the account
+    looks flat, the exit was an opening, and the opening policy of a set-up that is owed
+    refused it at the first asking (owner decision 17a said exits are served). The positions
+    are read 0.4 s later - the set-up is STILL owed then. The exit waits for the read, is an
+    exit, and is placed: the opening policy is not asked about an exit."""
+    async def scenario(stack, picture, loop):
+        picture.unread()
+        picture.read_after(LAG)
+
+        reply = await EXITS_AT_CONNECT[request_name](stack)
+
+        return (reply, sent_rows(stack.broker), loop.time(), stack.journal('the-exit'),
+                stack.trader._ib_setup_pending())
+
+    reply, sent, waited, filed, still_owed = _run(tmp_path, scenario)
+    assert reply.is_success(), reply.error
+    assert [row[:3] for row in sent] == [('STP' if request_name == 'protective stop' else 'MKT', 'SELL', 100.0)]
+    assert waited == pytest.approx(LAG) and filed['status'] == 'SUBMITTED' and still_owed is True
+
+
+def test_the_completed_positions_read_wakes_the_order_that_waits_for_it(tmp_path):
+    """The set-up's own line after its positions read (``Trader._note_positions_read``) ends
+    the wait at that instant - 0.25 s here, between two polls."""
+    async def scenario(stack, picture, loop):
+        picture.unread()
+        trader = stack.trader
+
+        def read():
+            picture.told = {conid: quantity for conid, (_c, quantity, _cost) in stack.broker.positions.items()}
+            trader._positions_synced_ib = trader.client.ib
+            trader._note_positions_read()
+
+        loop.call_later(0.25, read)
+        reply = await _direct(stack, 'SELL', 100)
+        return reply, loop.time()
+
+    reply, waited = _run(tmp_path, scenario)
+    assert reply.is_success() and waited == 0.25
+
+
+def test_positions_that_are_never_read_cost_exactly_the_bound_and_the_exit_is_refused_as_before(tmp_path):
+    """The read never comes: after exactly the bound the close is judged as before - an
+    opening, refused by the opening policy of a set-up that is owed, filed REJECTED, and
+    remembered so that the same request asked again after a set-up has completed is placed
+    (fix unit D07b: all of it as it was)."""
+    async def scenario(stack, picture, loop):
+        picture.unread()
+        first = await _direct(stack, 'SELL', 100, client_intent_id='the-exit')
+        waited, filed = loop.time(), stack.journal('the-exit')['status']
+        picture.read_after(0.0, completes_the_setup=True)
+        await asyncio.sleep(0.01)
+        again = await _direct(stack, 'SELL', 100, client_intent_id='the-exit')
+        return first, waited, filed, again, sent_rows(stack.broker)
+
+    first, waited, filed, again, sent = _run(tmp_path, scenario)
+    assert not first.is_success() and 'subscriptions are not set up' in str(first.error)
+    assert waited == BOUND and filed == 'REJECTED'
+    assert again.is_success() and sent == [('MKT', 'SELL', 100.0, 'manual')]
+
+
+def test_an_opening_asked_right_after_connect_waits_for_the_read_and_is_refused_as_before(tmp_path):
+    """The opening policy is not changed: an opening waits for the positions like any order,
+    and a set-up that is still owed then refuses it, as before."""
+    async def scenario(stack, picture, loop):
+        picture.unread()
+        picture.read_after(LAG)
+        reply = await _direct(stack, 'BUY', 20)
+        return reply, sent_rows(stack.broker), loop.time()
+
+    reply, sent, waited = _run(tmp_path, scenario)
+    assert not reply.is_success() and 'subscriptions are not set up' in str(reply.error)
+    assert sent == [] and waited == pytest.approx(LAG)
+
+
+def test_no_order_waits_for_positions_on_a_link_that_is_down(tmp_path):
+    """The state is "unread on a connection that is UP": with the socket down no read can
+    come, and the order is judged at once, as before."""
+    async def scenario(stack, picture, loop):
+        picture.unread()
+        stack.trader.client.ib.isConnected = lambda: False
+        made = _waits(stack)
+        await _direct(stack, 'SELL', 100)
+        return made, loop.time()
+
+    assert _run(tmp_path, scenario) == ([], 0.0)

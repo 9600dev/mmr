@@ -10,7 +10,7 @@ THE EXITS (eight): a plain close; the reduce-only `close`; a partial close at a 
 beside the operator's own working stop; the order through zero (its reducing part); a
 strategy's close beside its own stop; a protective stop; the emergency close.
 
-THE PICTURES (eight), the state in which each exit is asked:
+THE PICTURES (ten), the state in which each exit is asked:
 
     current           nothing has filled: the trader's picture is the broker's
     bought-reported   a BUY 100 of this service has filled and its position report has arrived
@@ -21,6 +21,9 @@ THE PICTURES (eight), the state in which each exit is asked:
     sold-never        ... and the report never comes
     no-size-behind    the row of the instrument states no size, and states it 0.4 s later
     no-size-never     ... and never states it
+    unread-behind     a set-up is owed on the connection and its positions have not been read
+                      (the account looks flat); they are read 0.4 s later, the set-up still owed
+    unread-never      ... and are never read
 
 WHAT IS COMPARED, for every cell: every order that reached the broker for the exit (type, side,
 quantity, owner), the stop (cancelled / working / filled / none), what is working when the call
@@ -42,7 +45,7 @@ with the class of the difference, and the last test states the classes:
     TRUE    the wait was 0.4 s and the order was judged on the true picture, where the base
             judged it on the old one: an exit goes out WHOLE instead of cut down or split
             into an exit and an opening; a stop that fits beside the exit is not cancelled;
-            an exit the base refused (the row stated no size) is
+            an exit the base refused (the row stated no size; the positions were unread) is
             sent; and an "exit" of a position that is gone is not sent (the base sent it,
             ungated, and it opened a short).
 
@@ -101,6 +104,8 @@ PICTURES = {
     'sold-never': ('SELL', None),
     'no-size-behind': ('no size', LAG),
     'no-size-never': ('no size', None),
+    'unread-behind': ('unread', LAG),
+    'unread-never': ('unread', None),
 }
 
 
@@ -111,6 +116,7 @@ def _reads(result):
         ('ok', None), ('never-sent', '\x00'), ('unknown', 'UNKNOWN:'), ('deferred', 'DEFERRED:'),
         ('partial', 'PARTIAL:'), ('approval-required', 'require_proposal_approval'),
         ('does-not-reduce', 'does not reduce'), ('no-inventory', 'no confirmed broker inventory'),
+        ('setup-owed', 'subscriptions are not set up'),
         ('opening-not-sent', 'Its opening part'), ('replaced', 'cancelled working'),
     ) if (result.is_success() if phrase is None
           else getattr(result, 'not_submitted', False) is True if phrase == '\x00' else phrase in text))
@@ -145,6 +151,10 @@ def observe(tmp_path, name, picture_name):
                 picture.no_size(audit().conId)
                 if lag is not None:
                     picture.sizes_after(lag, audit().conId)
+            elif filled == 'unread':
+                picture.unread()
+                if lag is not None:
+                    picture.read_after(lag)
             first, asked = len(broker.sent), loop.time()
             picture.reads = picture.quote_reads = 0
 
@@ -203,6 +213,14 @@ SEEN = {
         (),
         'no-stop', (),
         ('never-sent',), 2.0, 27, 1),
+    ('plain-close', 'unread-behind'): (
+        (('MKT', 'SELL', 100.0, 'manual'),),
+        'no-stop', (('MKT', 'SELL', 100.0),),
+        ('ok',), 0.4, 6, 0),
+    ('plain-close', 'unread-never'): (
+        (),
+        'no-stop', (),
+        ('never-sent', 'setup-owed'), 2.0, 4, 1),
     ('reduce-only-close', 'current'): (
         (('MKT', 'SELL', 100.0, 'manual'),),
         'no-stop', (('MKT', 'SELL', 100.0),),
@@ -235,6 +253,14 @@ SEEN = {
         (),
         'no-stop', (),
         ('never-sent',), 0.0, 2, 0),
+    ('reduce-only-close', 'unread-behind'): (
+        (('MKT', 'SELL', 100.0, 'manual'),),
+        'no-stop', (('MKT', 'SELL', 100.0),),
+        ('ok',), 0.4, 4, 0),
+    ('reduce-only-close', 'unread-never'): (
+        (),
+        'no-stop', (),
+        ('never-sent',), 2.0, 2, 0),
     ('partial-close-at-a-limit', 'current'): (
         (('LMT', 'SELL', 40.0, 'manual'),),
         'no-stop', (('LMT', 'SELL', 40.0),),
@@ -267,6 +293,14 @@ SEEN = {
         (),
         'no-stop', (),
         ('never-sent',), 2.0, 27, 1),
+    ('partial-close-at-a-limit', 'unread-behind'): (
+        (('LMT', 'SELL', 40.0, 'manual'),),
+        'no-stop', (('LMT', 'SELL', 40.0),),
+        ('ok',), 0.4, 6, 0),
+    ('partial-close-at-a-limit', 'unread-never'): (
+        (),
+        'no-stop', (),
+        ('never-sent', 'setup-owed'), 2.0, 4, 1),
     ('close-beside-own-stop', 'current'): (
         (('MKT', 'SELL', 100.0, 'manual'),),
         'stop-cancelled', (('MKT', 'SELL', 100.0),),
@@ -299,6 +333,14 @@ SEEN = {
         (),
         'stop-working', (('STP', 'SELL', 100.0),),
         ('never-sent',), 2.0, 27, 1),
+    ('close-beside-own-stop', 'unread-behind'): (
+        (('MKT', 'SELL', 100.0, 'manual'),),
+        'stop-cancelled', (('MKT', 'SELL', 100.0),),
+        ('ok', 'replaced'), 0.4, 9, 0),
+    ('close-beside-own-stop', 'unread-never'): (
+        (),
+        'stop-working', (('STP', 'SELL', 100.0),),
+        ('never-sent', 'setup-owed'), 2.0, 4, 1),
     ('through-zero', 'current'): (
         (('MKT', 'SELL', 100.0, 'manual'), ('MKT', 'SELL', 30.0, 'manual')),
         'no-stop', (('MKT', 'SELL', 30.0), ('MKT', 'SELL', 100.0)),
@@ -331,6 +373,14 @@ SEEN = {
         (),
         'no-stop', (),
         ('never-sent',), 2.0, 27, 1),
+    ('through-zero', 'unread-behind'): (
+        (('MKT', 'SELL', 100.0, 'manual'),),
+        'no-stop', (('MKT', 'SELL', 100.0),),
+        ('ok', 'partial', 'setup-owed'), 0.4, 6, 1),
+    ('through-zero', 'unread-never'): (
+        (),
+        'no-stop', (),
+        ('never-sent', 'setup-owed'), 2.0, 4, 1),
     ('strategy-close-beside-its-stop', 'current'): (
         (('MKT', 'SELL', 100.0, 'orb_audit'),),
         'stop-cancelled', (('MKT', 'SELL', 100.0),),
@@ -363,6 +413,14 @@ SEEN = {
         (),
         'stop-working', (('STP', 'SELL', 100.0),),
         ('never-sent',), 2.0, 27, 1),
+    ('strategy-close-beside-its-stop', 'unread-behind'): (
+        (('MKT', 'SELL', 100.0, 'orb_audit'),),
+        'stop-cancelled', (('MKT', 'SELL', 100.0),),
+        ('ok', 'replaced'), 0.4, 9, 0),
+    ('strategy-close-beside-its-stop', 'unread-never'): (
+        (),
+        'stop-working', (('STP', 'SELL', 100.0),),
+        ('never-sent', 'setup-owed'), 2.0, 4, 1),
     ('protective-stop', 'current'): (
         (('STP', 'SELL', 100.0, 'proposal'),),
         'no-stop', (('STP', 'SELL', 100.0),),
@@ -395,6 +453,14 @@ SEEN = {
         (),
         'no-stop', (),
         ('never-sent', 'does-not-reduce'), 0.0, 2, 0),
+    ('protective-stop', 'unread-behind'): (
+        (('STP', 'SELL', 100.0, 'proposal'),),
+        'no-stop', (('STP', 'SELL', 100.0),),
+        ('ok',), 0.4, 3, 0),
+    ('protective-stop', 'unread-never'): (
+        (),
+        'no-stop', (),
+        ('never-sent', 'does-not-reduce'), 2.0, 2, 0),
     ('emergency-close', 'current'): (
         (('MKT', 'SELL', 100.0, 'orb_audit'),),
         'no-stop', (('MKT', 'SELL', 100.0),),
@@ -427,6 +493,14 @@ SEEN = {
         (),
         'no-stop', (),
         ('never-sent', 'no-inventory'), 0.0, 1, 0),
+    ('emergency-close', 'unread-behind'): (
+        (('MKT', 'SELL', 100.0, 'orb_audit'),),
+        'no-stop', (('MKT', 'SELL', 100.0),),
+        ('ok',), 0.4, 5, 0),
+    ('emergency-close', 'unread-never'): (
+        (),
+        'no-stop', (),
+        ('never-sent', 'no-inventory'), 2.0, 1, 0),
 }
 
 # The cells in which the base differs: (what the base does, the class of the difference).
@@ -455,6 +529,14 @@ AT_BASE = {
         (),
         'no-stop', (),
         ('never-sent',), 0.0, 5, 1), 'WAIT'),
+    ('plain-close', 'unread-behind'): ((
+        (),
+        'no-stop', (),
+        ('never-sent', 'setup-owed'), 0.0, 3, 1), 'TRUE'),
+    ('plain-close', 'unread-never'): ((
+        (),
+        'no-stop', (),
+        ('never-sent', 'setup-owed'), 0.0, 3, 1), 'WAIT'),
     ('reduce-only-close', 'bought-behind'): ((
         (('MKT', 'SELL', 100.0, 'manual'),),
         'no-stop', (('MKT', 'SELL', 100.0),),
@@ -471,6 +553,14 @@ AT_BASE = {
         (('MKT', 'SELL', 100.0, 'manual'),),
         'no-stop', (('MKT', 'SELL', 100.0),),
         ('ok',), 0.0, 3, 0), 'WAIT'),
+    ('reduce-only-close', 'unread-behind'): ((
+        (),
+        'no-stop', (),
+        ('never-sent',), 0.0, 2, 0), 'TRUE'),
+    ('reduce-only-close', 'unread-never'): ((
+        (),
+        'no-stop', (),
+        ('never-sent',), 0.0, 2, 0), 'WAIT'),
     ('partial-close-at-a-limit', 'bought-behind'): ((
         (('LMT', 'SELL', 40.0, 'manual'),),
         'no-stop', (('LMT', 'SELL', 40.0),),
@@ -495,6 +585,14 @@ AT_BASE = {
         (),
         'no-stop', (),
         ('never-sent',), 0.0, 5, 1), 'WAIT'),
+    ('partial-close-at-a-limit', 'unread-behind'): ((
+        (),
+        'no-stop', (),
+        ('never-sent', 'setup-owed'), 0.0, 3, 1), 'TRUE'),
+    ('partial-close-at-a-limit', 'unread-never'): ((
+        (),
+        'no-stop', (),
+        ('never-sent', 'setup-owed'), 0.0, 3, 1), 'WAIT'),
     ('close-beside-own-stop', 'bought-behind'): ((
         (('MKT', 'SELL', 100.0, 'manual'),),
         'stop-cancelled', (('MKT', 'SELL', 100.0),),
@@ -519,6 +617,14 @@ AT_BASE = {
         (),
         'stop-working', (('STP', 'SELL', 100.0),),
         ('never-sent',), 0.0, 5, 1), 'WAIT'),
+    ('close-beside-own-stop', 'unread-behind'): ((
+        (),
+        'stop-working', (('STP', 'SELL', 100.0),),
+        ('never-sent', 'setup-owed'), 0.0, 3, 1), 'TRUE'),
+    ('close-beside-own-stop', 'unread-never'): ((
+        (),
+        'stop-working', (('STP', 'SELL', 100.0),),
+        ('never-sent', 'setup-owed'), 0.0, 3, 1), 'WAIT'),
     ('through-zero', 'bought-behind'): ((
         (('MKT', 'SELL', 100.0, 'manual'), ('MKT', 'SELL', 30.0, 'manual')),
         'no-stop', (('MKT', 'SELL', 30.0), ('MKT', 'SELL', 100.0)),
@@ -543,6 +649,14 @@ AT_BASE = {
         (),
         'no-stop', (),
         ('never-sent',), 0.0, 5, 1), 'WAIT'),
+    ('through-zero', 'unread-behind'): ((
+        (),
+        'no-stop', (),
+        ('never-sent', 'setup-owed'), 0.0, 3, 1), 'TRUE'),
+    ('through-zero', 'unread-never'): ((
+        (),
+        'no-stop', (),
+        ('never-sent', 'setup-owed'), 0.0, 3, 1), 'WAIT'),
     ('strategy-close-beside-its-stop', 'bought-behind'): ((
         (('MKT', 'SELL', 100.0, 'orb_audit'),),
         'stop-cancelled', (('MKT', 'SELL', 100.0),),
@@ -567,6 +681,14 @@ AT_BASE = {
         (),
         'stop-working', (('STP', 'SELL', 100.0),),
         ('never-sent',), 0.0, 5, 1), 'WAIT'),
+    ('strategy-close-beside-its-stop', 'unread-behind'): ((
+        (),
+        'stop-working', (('STP', 'SELL', 100.0),),
+        ('never-sent', 'setup-owed'), 0.0, 3, 1), 'TRUE'),
+    ('strategy-close-beside-its-stop', 'unread-never'): ((
+        (),
+        'stop-working', (('STP', 'SELL', 100.0),),
+        ('never-sent', 'setup-owed'), 0.0, 3, 1), 'WAIT'),
     ('protective-stop', 'bought-behind'): ((
         (('STP', 'SELL', 100.0, 'proposal'),),
         'no-stop', (('STP', 'SELL', 100.0),),
@@ -583,6 +705,14 @@ AT_BASE = {
         (('STP', 'SELL', 100.0, 'proposal'),),
         'no-stop', (('STP', 'SELL', 100.0),),
         ('ok',), 0.0, 2, 0), 'WAIT'),
+    ('protective-stop', 'unread-behind'): ((
+        (),
+        'no-stop', (),
+        ('never-sent', 'does-not-reduce'), 0.0, 2, 0), 'TRUE'),
+    ('protective-stop', 'unread-never'): ((
+        (),
+        'no-stop', (),
+        ('never-sent', 'does-not-reduce'), 0.0, 2, 0), 'WAIT'),
     ('emergency-close', 'bought-behind'): ((
         (('MKT', 'SELL', 100.0, 'orb_audit'),),
         'no-stop', (('MKT', 'SELL', 100.0),),
@@ -599,6 +729,14 @@ AT_BASE = {
         (('MKT', 'SELL', 100.0, 'orb_audit'),),
         'no-stop', (('MKT', 'SELL', 100.0),),
         ('ok',), 0.0, 4, 0), 'WAIT'),
+    ('emergency-close', 'unread-behind'): ((
+        (),
+        'no-stop', (),
+        ('never-sent', 'no-inventory'), 0.0, 1, 0), 'TRUE'),
+    ('emergency-close', 'unread-never'): ((
+        (),
+        'no-stop', (),
+        ('never-sent', 'no-inventory'), 0.0, 1, 0), 'WAIT'),
 }
 
 
@@ -621,7 +759,7 @@ def test_the_two_trees_differ_only_as_the_owner_decided():
     the call took the report's 0.4 s, or the whole 2.0 s where the picture never comes. TRUE:
     the order was judged on the true picture after 0.4 s, and each cell is one of:
 
-      * an exit the base REFUSED - the row stated no size - is
+      * an exit the base REFUSED - the row stated no size, or the positions were unread - is
         sent, and is the same order as in the ``current`` picture (with it, what a close does
         to the caller's own stop there: it is displaced to make room, and named);
       * 200 held and 100 told: the exit beside a stop that fits leaves the stop working, and
@@ -642,9 +780,14 @@ def test_the_two_trees_differ_only_as_the_owner_decided():
             continue
         assert difference == 'TRUE' and picture.endswith('behind')
         current = SEEN[(name, 'current')]
-        if picture == 'no-size-behind':
+        if picture in ('no-size-behind', 'unread-behind'):
             assert base[0] == () and 'never-sent' in base[3]    # the base sent nothing
-            assert here[:4] == current[:4]
+            if (name, picture) == ('through-zero', 'unread-behind'):
+                # its reducing part is placed; its opening part is refused by the set-up that is
+                # still owed, as every opening is
+                assert here[0] == current[0][:1] and here[3] == ('ok', 'partial', 'setup-owed')
+            else:
+                assert here[:4] == current[:4]
         elif picture == 'bought-behind':
             if name == 'through-zero':
                 assert [row[2] for row in base[0]] == [100.0, 30.0] and [row[2] for row in here[0]] == [130.0]

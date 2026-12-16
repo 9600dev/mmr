@@ -1810,8 +1810,8 @@ class Trader():
         self._positions_synced_ib = self.client.ib
         # ... and a complete read reflects every fill seen before it: it is a
         # position report for every instrument, listed or not (an instrument
-        # that is flat now has no row). An order waiting for the report
-        # after a fill is woken (_position_picture_behind).
+        # that is flat now has no row). An order waiting for this read, or
+        # for the report after a fill, is woken (_position_picture_behind).
         self._note_positions_read()
         self.disposables.append(positions_disposable)
 
@@ -4390,6 +4390,7 @@ class Trader():
     _PICTURE_WAITED_FOR = {
         'fill': "the broker's position report after a fill of this service's own order",
         'row': 'a size for the position row of the instrument',
+        'unread': "this connection's first read of the account's positions",
     }
 
     def _own_order_reported(self, trade: Any, fill: Any = None) -> None:
@@ -4532,6 +4533,11 @@ class Trader():
                 return True
         return False
 
+    def _positions_unread_while_setup_owed(self) -> bool:
+        """A set-up is owed on the connection in force and the account's
+        positions have not been read on it."""
+        return self._ib_setup_pending() and getattr(self, '_positions_synced_ib', None) is not self.client.ib
+
     def _position_picture_gap(self, conid: int, read_rows: bool) -> str:
         """Which state of ``_position_picture_behind`` holds for ``conid``
         now (a key of ``_PICTURE_WAITED_FOR``) - or '': none.
@@ -4542,6 +4548,8 @@ class Trader():
             return ''
         if self._own_fill_not_reported(conid) is not None:
             return 'fill'
+        if self._positions_unread_while_setup_owed():
+            return 'unread'         # asked before the rows: while they are unread, none is read
         if self._a_row_states_no_size(conid) if read_rows else _ROW_WITHOUT_SIZE.get() == conid:
             return 'row'
         return ''
@@ -4559,7 +4567,9 @@ class Trader():
         * A ROW WITH NO SIZE: the classifier's last read of this task met a
           position row of the instrument that states no size (what the cache
           serves before a connection's first positions sync, and when the
-          live read fails).
+          live read fails);
+        * POSITIONS UNREAD: a set-up is owed on the connection and the
+          account's positions have not been read on it.
 
         ``contract`` is a contract or a conId. Local and synchronous: no
         await, no broker request and NO position read - an order in none of
@@ -4610,7 +4620,8 @@ class Trader():
             ends = begun
             ib = self.client.ib
             # The rows are read inside the wait only where a row without a
-            # size is the state: it was noted by the look.
+            # size is, or may come to be, the state: it was noted by the
+            # look, or the positions of this connection are still unread.
             read_rows = _ROW_WITHOUT_SIZE.get() == conid
             waiters = self.__dict__.setdefault('_position_picture_waiters', [])
             waited_for = gap = self._position_picture_gap(conid, read_rows)
@@ -4639,6 +4650,7 @@ class Trader():
                 if self.client.ib is not ib or ib.isConnected() is not True:
                     ended = 'the connection it was awaited on is gone'
                     break
+                read_rows = read_rows or gap == 'unread'
                 gap = self._position_picture_gap(conid, read_rows)
         except asyncio.CancelledError:
             ended = 'the request was cancelled inside the wait'
@@ -8667,10 +8679,10 @@ class Trader():
         # protective order asked right after the fill it protects - the
         # executor's stop after its opening fill - used to be refused as "does
         # not reduce the live broker position" on the picture from before the
-        # fill. It waits HERE, before the lock, for the report, at most
-        # POSITION_PICTURE_WAIT_S, and is then judged as before. No position
-        # is read before the lock on this path, so a row without a size is
-        # not looked for here.
+        # fill. It waits HERE, before the lock, for the report (and for a
+        # connection's first positions read), at most POSITION_PICTURE_WAIT_S,
+        # and is then judged as before. No position is read before the lock
+        # on this path, so a row without a size is not looked for here.
         if (getattr(self, '_order_lock_owner', None) is not asyncio.current_task()
                 and self._position_picture_behind(contract)):
             await self._wait_for_the_position_picture(contract)

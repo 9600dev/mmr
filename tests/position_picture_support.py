@@ -138,6 +138,27 @@ class Picture:
         asyncio.get_running_loop().call_later(seconds, stated)
 
 
+    def unread(self) -> None:
+        """A set-up is owed on the connection in force and the account's positions have not been
+        read on it: the trader has no row at all, and takes the account for flat."""
+        trader = self.trader
+        trader._setup_owed, trader._setup_complete_ib, trader._positions_synced_ib = True, None, None
+        self.told = {conid: 0 for conid in self.told}
+
+    def read_after(self, seconds: float, *, completes_the_setup: bool = False) -> None:
+        """... and the set-up's positions read is answered ``seconds`` of the loop's clock from
+        now. The set-up itself is still owed afterwards, unless stated. No event is delivered:
+        the tree before the rule has none, and the rule looks again by itself."""
+        trader = self.trader
+
+        def read():
+            self.told = {conid: quantity for conid, (_contract, quantity, _cost) in self.broker.positions.items()}
+            trader._positions_synced_ib = trader.client.ib
+            if completes_the_setup:
+                trader._setup_complete_ib = trader.client.ib
+        asyncio.get_running_loop().call_later(seconds, read)
+
+
 def sent_rows(broker, since: int = 0) -> list:
     """(type, side, quantity, owner) of every order that reached the broker from ``since``."""
     return [(s.order_type, s.action, s.quantity, s.owner) for s in broker.sent[since:]]
