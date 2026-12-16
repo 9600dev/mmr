@@ -8768,13 +8768,10 @@ class Trader():
         split atomically either. Success means submitted; callers reconcile
         executions before treating the target as achieved.
         """
-        # The position picture (the owner's answer A of 2026-12-16): a trim
-        # asked right after a fill of this service's own waits HERE, before
-        # the lock, for the broker's report of it, at most
-        # POSITION_PICTURE_WAIT_S; the trim then reads the broker as before.
-        if self._position_picture_behind(contract):
-            await self._wait_for_the_position_picture(contract)
-        _PICTURE_WAIT_ENDS.set(None)
+        # A trim does NOT wait for the position picture (the owner's answer A
+        # of 2026-12-16 is built at the other order entries): under the lock
+        # it asks the broker for the account's positions itself - a round
+        # trip, not the list an event keeps - and is sized on that answer.
         return await self._run_order_intent(
             'resize', client_intent_id, self._resize_position,
             (contract, target_quantity), {})

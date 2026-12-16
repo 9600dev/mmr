@@ -690,6 +690,23 @@ def test_a_fill_seen_on_an_earlier_connection_makes_no_order_wait_on_the_next(tm
     assert _run(tmp_path, scenario, lag=None) == (True, False, False)
 
 
+def test_a_resize_trim_does_not_wait(tmp_path):
+    """A trim asks the broker for the account's positions itself, under the lock - a request,
+    not the list a position event keeps - and is sized on that answer whatever the picture
+    says: it waits for nothing. 100 bought, its report never comes: the trim is asked, and
+    answered, in the same instant."""
+    async def scenario(stack, picture, loop):
+        stack.broker.on_exchange(lambda sent: sent.order_type == 'MKT' and sent.owner != 'resize',
+                                 stack.broker.filled)
+        assert (await _approve(stack, 'BUY', 100)).is_success()
+        assert stack.trader._position_picture_behind(audit()) is True
+        made, asked = _waits(stack), loop.time()
+        await stack.api.resize_position(audit(), 60.0, 'the-trim')
+        return made, loop.time() - asked
+
+    assert _run(tmp_path, scenario, lag=None) == ([], 0.0)
+
+
 # ---------------------------------------------------------------------------
 # 8. (c) is the state of an instrument the CONNECTION has not listed
 # ---------------------------------------------------------------------------
