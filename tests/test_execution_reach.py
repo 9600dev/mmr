@@ -210,6 +210,16 @@ W3 such a failure is caught where the check is asked. It was found by reading th
 written again, and is held by a test that makes a real contract fail
 (``test_a_contract_that_fails_where_a_direct_order_is_judged_does_not_reach_the_clause_whose_line_named_it``).
 Nothing else was tried against the lines in that pass: no ``suggest``, no sweep.
+
+AND ONCE MORE THAT DAY, AFTER THE REVIEWS OF W2 AND W4 HAD ADDED SIX COMMITS OF PRODUCTION CODE. The
+same 1,104 branches and the same 583 reached, by the same sequences, to the same reach digest
+(``record``: the whole of tier 2 measured again on DuckDB). One statement came into one of the
+ten functions (``Trader.unobserved_reduction_quantity`` notes, for the reservation listing and
+the pulse's count, the claims it kept reserved for want of their release record: a call to a
+helper that is not one of the ten, and no decision), and 420 of the 552 decisions were on
+another line: every one in ``trading_runtime.py``. All 521 lines were carried by identity and
+none was written or written again: the 23 lines of that function were read against it as it
+stands. Nothing else was tried against the lines in that pass either.
 """
 from __future__ import annotations
 
