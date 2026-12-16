@@ -43,6 +43,7 @@ from review.test_review_order_contract import _stock
 from staged_broker import ACCOUNT, CLIENT_ID, audit, other, staged_stack
 from test_phantom_settlement_audit import (  # noqa: F401  (clock and server are fixtures)
     _raising, _send_that_never_arrived, clock, server)
+from trader.data.server_order_journal import EmergencyOrderJournal
 from trader.trading import trading_runtime
 from trader.trading.trading_runtime import Trader
 
@@ -188,6 +189,71 @@ async def test_only_the_rows_that_block_are_counted_among_several(stack):
     assert trader._unsettled_reservation_count() == 1
 
 
+@pytest.mark.asyncio
+async def test_an_exit_reserved_in_memory_during_a_journal_outage_is_counted_after_the_journal_answers_again(
+        stack, monkeypatch, caplog):
+    # While the order journal cannot be written an exit is reserved in memory (the emergency journal). The
+    # listing and every reduction read those rows merged with the durable ones; the first complete durable
+    # read after the outage puts the DURABLE rows alone in the cache. A count made on the cache alone read 0
+    # there, beside a row listed as blocking that went on holding 40 of the 100 held.
+    trader = stack.trader
+    await _stop(stack, 60)
+    journal = trader.server_order_journal()
+    stack.broker.lose_receipt(lambda sent: sent.order_type == 'LMT')
+    with monkeypatch.context() as outage:
+        outage.setattr(journal, 'reserve_order', _raising(OSError('database or disk is full')))
+        lost = await stack.api.place_standalone_order(audit(), 'SELL', 40, 'LMT', limit_price=12.0,
+                                                      client_intent_id='in-memory-exit')
+        assert not lost.is_success()
+        assert trader._unsettled_reservation_count() == 1
+    assert [r['intent_id'] for r in journal.reservations(ACCOUNT)] != ['in-memory-exit']    # never written
+
+    listing = await stack.api.list_order_reservations()                     # a complete durable read
+
+    held, = [r for r in listing if r['blocking']]
+    assert (held['intent_id'], held['reserved_quantity'], held['observation']) == ('in-memory-exit', 40, None)
+    assert 'in-memory-exit' not in [r['intent_id'] for r in trader._server_reservation_cache[1]]
+    assert trader._unsettled_reservation_count() == sum(1 for r in listing if r['blocking']) == 1
+    trader._status_cache_ts = 0.0
+    assert trader.status()['unsettled_reservations'] == 1
+    assert ' unsettled_reservations=1 ' in _pulse(trader, caplog)
+
+    # ... and it does hold the exit: the close of the 100 held goes out for the 60 it leaves free.
+    await _close(stack)
+    assert (stack.broker.sent[-1].order_type, stack.broker.sent[-1].quantity) == ('MKT', 60)
+    assert trader._unsettled_reservation_count() == 1
+
+
+@pytest.mark.asyncio
+async def test_rows_the_cache_and_the_memory_hold_differently_are_none_not_a_number(stack, monkeypatch, caplog):
+    # The listing refuses to merge a claim the durable rows and the in-memory journal state differently
+    # ("conflicting durable and emergency order reservations"). The count does not pick one: it is None.
+    trader = stack.trader
+    stack.broker.lose_receipt(lambda sent: sent.order_type == 'STP')
+    await stack.api.place_standalone_order(audit(), 'SELL', 40, 'STP', aux_price=7.5,
+                                           client_intent_id='never-acknowledged')
+    assert trader._unsettled_reservation_count() == 1
+    row, = trader._server_reservation_cache[1]
+    memory = trader._emergency_order_journal = EmergencyOrderJournal()
+    memory.claim('never-acknowledged', 'durable-reservation-failed', ACCOUNT)
+    memory.reserve_order('never-acknowledged', row['order_id'], row['client_id'], conid=row['conid'],
+                         action='SELL', quantity=25, is_exit=True, broker_reference=row['broker_reference'])
+
+    with pytest.raises(RuntimeError, match='conflicting durable and emergency order reservations'):
+        await stack.api.list_order_reservations()
+    with caplog.at_level(logging.WARNING):
+        assert trader._unsettled_reservation_count() is None
+    assert [r for r in caplog.records if 'could not be counted' in r.getMessage()
+            and 'conflicting durable and emergency' in r.getMessage()]
+
+    # The same claim, stated the same way in both, is one row: counted once.
+    del memory._reservations[('never-acknowledged', row['client_id'], row['order_id'])]
+    memory.reserve_order('never-acknowledged', row['order_id'], row['client_id'], conid=row['conid'],
+                         action='SELL', quantity=40, is_exit=True, broker_reference=row['broker_reference'])
+    assert len(await stack.api.list_order_reservations()) == 1
+    assert trader._unsettled_reservation_count() == 1
+
+
 # ---------------------------------------------------------------------------- when it cannot be said
 
 @pytest.mark.asyncio
@@ -227,6 +293,15 @@ async def test_a_judgement_that_fails_is_none_never_a_number_and_is_said_once(st
     assert len(said) == 1 and 'the tracker cannot be asked' in said[0].getMessage()      # once, not per pulse
     assert said[0].levelno == logging.WARNING
     assert ' unsettled_reservations=None ' in _pulse(trader, caplog)                     # and the pulse goes on
+
+    # Once it can be counted again the number is back; the same failure, later, is said again.
+    monkeypatch.undo()
+    assert trader._unsettled_reservation_count() == 1
+    monkeypatch.setattr(trader, '_tracker_rows', broken)
+    with caplog.at_level(logging.WARNING):
+        assert trader._unsettled_reservation_count() is None
+        assert trader._unsettled_reservation_count() is None
+    assert len([r for r in caplog.records if 'could not be counted' in r.getMessage()]) == 1
 
 
 @pytest.mark.asyncio

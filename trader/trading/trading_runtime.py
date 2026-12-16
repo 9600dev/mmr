@@ -10754,6 +10754,37 @@ class Trader():
         self._status_cache_ts = now
         return status
 
+    def _unsettled_rows_held(self, account: str, cached_rows: list) -> list[dict]:
+        """The unsettled reservation rows of ``account`` as this process holds
+        them, with no journal read: the rows the last complete read left in
+        the cache, merged with the rows reserved in memory while the order
+        journal could not be written (``EmergencyOrderJournal``, a dict in
+        this process), less the claims the operator settled in memory.
+
+        It is the merge ``_load_reservations`` makes for the listing and for
+        every reduction - the same key, the same refusal of a claim the two
+        hold differently, the same leg count - so that the pulse's count sees
+        the rows the listing sees. Without it an exit reserved in memory whose
+        send the broker never acknowledged left the count at the first
+        complete read after the outage (which caches the durable rows only),
+        while it was listed as blocking and went on holding its shares. It
+        raises what the merge raises; the count answers None then."""
+        merged = {(row['intent_id'], row['client_id'], row['order_id']): row for row in cached_rows}
+        emergency = getattr(self, '_emergency_order_journal', None)
+        for row in ([] if emergency is None else emergency.reservations(account)):
+            key = (row['intent_id'], row['client_id'], row['order_id'])
+            previous = merged.get(key)
+            if previous is not None and any(previous.get(field) != row.get(field)
+                                            for field in ('conid', 'action', 'quantity', 'broker_reference')):
+                raise RuntimeError('UNKNOWN: conflicting durable and emergency order reservations')
+            if previous is not None:
+                counts = (previous['leg_count'], row['leg_count'])
+                row = dict(row, leg_count=max(counts) if all(counts) else 0)
+            merged[key] = row
+        for key in list(self.__dict__.get('_pending_operator_settlements') or ()):
+            merged.pop(key, None)
+        return list(merged.values())
+
     def _unsettled_reservation_count(self) -> Optional[int]:
         """How many unsettled reservations hold exit capacity NOW: the number
         of rows `mmr reservations` lists with ``blocking`` true (owner's
@@ -10767,8 +10798,10 @@ class Trader():
 
         The judgement is the listing's own (``_judged_reservations``), made on
         what this process already holds: the rows the last complete journal
-        read left in the cache (kept current by reserve / unreserve / settle),
-        the order tracker's view and the session's trades. The journal is not
+        read left in the cache (kept current by reserve / unreserve / settle)
+        merged with the rows reserved in memory during a journal outage
+        (``_unsettled_rows_held``, the listing's merge), the order tracker's
+        view and the session's trades. The journal is not
         read, nothing is awaited and nothing is written - no row is settled
         here, and the order path's own list of submitted trades is left as it
         is (``_REPORT_ONLY_READ``). The pulse calls this from a timer on the
@@ -10785,8 +10818,11 @@ class Trader():
             return None
         token = _REPORT_ONLY_READ.set(True)
         try:
-            return sum(1 for _verdict, blocking, _reserved, _note
-                       in self._judged_reservations(account, list(cached[1])) if blocking)
+            count = sum(1 for _verdict, blocking, _reserved, _note
+                        in self._judged_reservations(account, self._unsettled_rows_held(account, cached[1]))
+                        if blocking)
+            self._reservation_count_problem = None     # the same failure, later, is said again
+            return count
         except Exception as ex:
             # Said once per reason: the pulse asks every 30 seconds.
             problem = '%s: %s' % (type(ex).__name__, ex)
