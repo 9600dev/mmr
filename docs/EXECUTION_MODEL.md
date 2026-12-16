@@ -78,7 +78,10 @@ Around the exploration sit five supports. Each is a separate gate with its own c
    `fast-batch-17` (81 decisions more, net, 42 of them the reduction coordinator's: section
    10, "What the second trunk changed"). And a third time on 2026-12-16, on the trunk of
    `fast-batch-26` (96 decisions more, 32 of them the direct path's: section 10, "What the
-   third trunk changed"). Twenty-two of the decisions that went the first time
+   third trunk changed"). And a fourth, the same day, with three units that build the
+   owner's answers of that day on the tree: no decision more or fewer, and every decision
+   on another line (section 10, "What the units of 2026-12-16 changed"). Twenty-two of the
+   decisions that went the first time
    were moved by the verification packages out of five placement functions into pure
    kernels: what an opening order is valued at, what a resize may send, whether a gate
    record authorises an opening, which working orders are alternatives of one another. **The
@@ -144,7 +147,13 @@ Read this before quoting a green run to anyone.
   order. The catalogue's 20 sequences with a put-back have neither, so the gate is green;
   three symbols outside them the rule says I6, I1b, I12 and I5f of what the decision asks
   for. Held as exact observations and not revised (section 10, "What a put-back brings
-  back"; section 11).
+  back"; section 11). **And it is behind his answer B of 2026-12-16 in the same rule**: a
+  stop whose cancellation the operator had asked for is restored when the request that
+  displaced it is rejected, and the reply says so; `Spec._put_back` owes such an order no
+  put-back, and says I6 and I1b (I1a at the protective door) of it. Three strict pins hold
+  that, on three doors: FN-E's own pinned sequence (a replacement protective order) and
+  two sequences in the reach ledger's file (a direct and an approved close). No scenario
+  of the catalogue has any of them (section 10, "What the units of 2026-12-16 changed").
 * **Tier 1 runs on an in-memory event table.** Its claim rests on tier 2 exploring the same
   scenarios on DuckDB and coming to the same record, to the digest.
 * **Not in the loop at all:** the RPC transport (the ZMQ socket, transport faults and the
@@ -188,25 +197,27 @@ Read this before quoting a green run to anyone.
   168 of them wait for something that is not built (a storage fault, a kill point inside a
   call, a second caller, a broker read that is no number), and nothing can hold such a line
   to what it names. 374 of the 521 lines were written, or written again, when the ledger
-  was taken on a trunk (100 on the first, 118 on the trunk of `fast-batch-17`, 156 on the
-  trunk of `fast-batch-26`), from reading
+  was taken again (100 on the first trunk, 118 on the trunk of `fast-batch-17`, 155 on the
+  trunk of `fast-batch-26`, and one with the units of 2026-12-16), from reading
   the code, and have been tried against far less than the lines of the ledger before: every
   cell of the single-step product and of the chokepoint table, one symbol more after each
   sequence the ledger held (the first time and the third), and some seventy requests made by hand,
   where the lines of 2026-12-12 had some 65,000 sequences and requests tried against them.
   One of the first trunk's was found untrue after it was signed (it waited for a storage
   fault, and a request whose conId is a text takes its branch), and others may be: 36 of
-  the lines that name a request rest on reading alone, 28 of them the third trunk's, and
+  the lines that name a request rest on reading alone, 28 of them the third trunk's (one of
+  those written again with the units of 2026-12-16), and
   `tests/test_execution_reach.py` lists them (they were 37 and 29: one said that no
-  sequence was known, and five symbols of the catalogue take its branch). Nineteen
-  of the lines that were CARRIED, four the first time, twelve the second and three the
-  third, were untrue
-  of the trunk they were carried to. Seventeen were found by something that is played: a
+  sequence was known, and five symbols of the catalogue take its branch). Twenty
+  of the lines that were CARRIED, four the first time, twelve the second, three the
+  third and one with the units of 2026-12-16, were untrue
+  of the tree they were carried to. Seventeen were found by something that is played: a
   request that no longer did what was listed for it, a probe that no longer took its
-  branch. Two nothing played could have named (one described what is done to an
+  branch. Three nothing played could have named (one described what is done to an
   order another client placed, in a coordinator that no longer touches such an order; one
   said that a close refused while a setup is owed is refused for good, of a wrapper that
-  remembers the refusal now): a
+  remembers the refusal now; one named a contract that fails as what takes a clause, on a
+  path whose contracts are asked guarded now and never get to it): a
   carried line is carried by the name of its decision, and a name can outlive what it
   named. And the ledger is of the ten functions: the decisions that were moved into
   kernels are not in it (section 1).
@@ -1098,7 +1109,12 @@ alphabet its sweeps did not have). **And on the final trunk two units bring back
 the operator had asked to cancel, when the broker rejects the close that displaced it**
 (D57, commit `3063fb2b`, and D36, commit `6cbfda59`, against FN-E, on the direct and the
 approve door: the same section; found by the review of the first account of that trunk,
-with a sweep outside the catalogue, and pinned strictly against both units).
+with a sweep outside the catalogue, and pinned strictly against both units). **The owner
+decided that one on 2026-12-16, and a unit of that day builds his answer** (answer B,
+"Restore it and say so"; W2, commit `08f42216`): the stop is restored, and the reply says
+which order it replaces and how to cancel it again. What the caller is told is held as an
+ordinary test now; the pins stand for the rule, which is behind the answer ("What the units
+of 2026-12-16 changed", the last part of this section).
 
 `tests/test_execution_model_docs.py` holds this list to the tree: every finding id that
 appears in the harness is a row here, and every row is an id that appears there.
@@ -1164,7 +1180,7 @@ exact predicates in `tests/execution_model/findings.py`.
 | FN-A | Between a fill and the position report that reflects it, an exit is classified and sized on the stale position: a second close goes out ungated and opens a short; the mirror case refuses a genuine close as an open. | I1b, I1a, I6, I2, I3 final | `trading/trading_runtime.py:3832-3981`, `:10979-11000`; `trading/executioner.py:944`, `:1213` |
 | FN-B | An order the broker has not acknowledged is counted twice (working trade and unconfirmed send): an exit that fits beside it cancels it, or is deferred behind its own owner's order. | I8 unneeded, I3 unplaced | `trading/trading_runtime.py:5952-5969`; `trading/executioner.py:900`, `:951`, `:1045-1096` |
 | FN-C | The attached legs of an entry that has not filled are counted as working reductions: an unrelated exit cancels them and the entry later fills with no stop; another owner's resting bracket clamps a close. | I8 unneeded, I3 unplaced | `trading/executioner.py:900-901`, `:911-951`, `:1162` |
-| FN-E | A failed replacement re-places an order whose cancellation the operator had already requested. | I6 more, I1a | `trading/executioner.py:1162-1181`; `trading/trading_runtime.py:8963-9132` |
+| FN-E | A failed replacement re-places an order whose cancellation the operator had already requested. **Decided by the owner on 2026-12-16** (answer B: "Restore it and say so"; the reply says so since W2). The pin holds the rule, which is behind the answer: "What the units of 2026-12-16 changed". | I6 more, I1a | `trading/executioner.py:1162-1181`; `trading/trading_runtime.py:8963-9132` |
 | FN-F | An exit is refused for exit legs it would have dropped (`spec.validate()` runs before classification). Where a read is unanswered the refusal is also final: no predicate answers for that form, and the single-step product pins it by its record. | I3 unplaced, I3 final | `trading/trading_runtime.py:7432-7434`; `trading/proposal.py:498` |
 | FN-G | to-market re-creates a stop leg that had ended: a stop the operator had cancelled comes back attached to the market order. | I10 legs | `sdk.py:1947-1955` |
 | FN-H | A protective leg is bound to its entry's fill, not to the position: a flip's stop can wake before the position has crossed; a stop outlives the position its entry opened. **Decision.** | I2 | `trading/trading_runtime.py:4919-4954`, `:8121-8161` |
@@ -1464,7 +1480,7 @@ under "What the third trunk changed").
 
 | Sequence | On the trunk of `fast-batch-17` | Since | Pinned as |
 |---|---|---|---|
-| 100 held under a stop, against a broker that confirms a cancel a third of a second late. The operator cancels the stop; before the broker has confirmed, a **direct close** of all 100 is asked, and the broker rejects it (`protect.stp > cancel.oldest > reject-next-201 > simple.sell-100-mkt`). | SELL 100 MKT sent, SUBMITTED on its receipt, the stop named as cancelled; nothing live at the end. No verdict | The close is rejected and the call **re-places the stop the operator had asked to cancel**: SELL 100 STP at 9, the one order live at the end. The reply ("Previous protective order(s) re-placed as [8].") has no word that its cancel had been asked for. `I6/type`, `I6/more`, `I1b/value` (D57) | `test_a_close_the_broker_rejects_brings_back_the_stop_the_operator_had_asked_to_cancel` (green, to the frame and to who answers) and the strict xfail `test_finding_a_close_the_broker_rejects_does_not_bring_back_a_stop_the_operator_had_asked_to_cancel`, both in `tests/test_execution_reach.py`, row `direct` |
+| 100 held under a stop, against a broker that confirms a cancel a third of a second late. The operator cancels the stop; before the broker has confirmed, a **direct close** of all 100 is asked, and the broker rejects it (`protect.stp > cancel.oldest > reject-next-201 > simple.sell-100-mkt`). | SELL 100 MKT sent, SUBMITTED on its receipt, the stop named as cancelled; nothing live at the end. No verdict | The close is rejected and the call **re-places the stop the operator had asked to cancel**: SELL 100 STP at 9, the one order live at the end. The reply ("Previous protective order(s) re-placed as [8].") had no word that its cancel had been asked for; since W2 it goes on "Order 8 replaces order 6, whose cancellation had been asked for and not yet confirmed when this placement displaced it: cancel order 8 if that exit is still not wanted (`mmr cancel 8`)." `I6/type`, `I6/more`, `I1b/value` (D57) | `test_a_close_the_broker_rejects_brings_back_the_stop_the_operator_had_asked_to_cancel` (green, to the frame and to who answers) and the strict xfail `test_finding_a_close_the_broker_rejects_does_not_bring_back_a_stop_the_operator_had_asked_to_cancel`, both in `tests/test_execution_reach.py`, row `direct` |
 | The same, and the close is asked **through the approve path** (`... > approve.sell-100-mkt`). | A failure: "Working exit order(s) [6] were CANCELLED ... NOT re-placed". Nothing live. No verdict | The same stop is back, with the same three verdicts (D36) | the same two tests, row `approve` |
 
 **It is FN-E, on the two doors the units opened, and FN-E's predicate answers for one of
@@ -1473,11 +1489,14 @@ caller had itself asked for (`Spec._put_back`: "`displaced` never holds an order
 cancellation the caller had itself asked for"), so the stop that comes back is a new order
 of another type than was asked (I6), beyond what the request needed (I6 `more`), that the
 gate was not shown (I1b). Under the exploration's own register the `I6/more` is answered
-by FN-E and the other two STAND. **The owner has not decided it**: it is question 142
-(BUG-216) of the second decision brief ("Once decision 4 is built, the same question
-arises after a rejected close or approval"), which has no recorded answer; the sentence
-its recommended answer asks for is not built (C29 lists it under what it stopped at); and
-neither D36's nor D57's report has the case. The catalogue cannot show it: every one of
+by FN-E and the other two STAND. **The owner had not decided it when it was pinned, and
+has since**: it was question 142 (BUG-216) of the second decision brief ("Once decision 4
+is built, the same question arises after a rejected close or approval"), and his answer B
+of 2026-12-16 is "Restore it and say so". Unit W2 (commit `08f42216`) builds the saying,
+on these two doors and on FN-E's own, and changes no frame: the stop still comes back,
+which is now what he decided, and the three verdicts are what a rule that is behind his
+answer says of it ("What the units of 2026-12-16 changed": what is closed, and what the
+two strict xfails hold since). The catalogue cannot show it: every one of
 its sequences with a rejection is against the prompt broker, where a cancel is confirmed
 at once. In the review's sweep 58 sequences against `cancel-late`, from a long and from a
 short, have it. Not tried against the paper gateway.
@@ -1906,6 +1925,148 @@ counted against the turnover cap (D87: one owner in the world that has a cap); a
 failed put-back says of the stops still working (C29: the model reads no wording). Those
 rest on the units' own tests.
 
+### What the units of 2026-12-16 changed
+
+On 2026-12-16 the owner answered four open questions, and three of the four units that
+build his answers were on the tree when the model was brought onto it. (The fourth, W1,
+builds answer A: before the order lock an order waits up to two seconds for the broker's
+position picture. It is adapted in a pass of its own, and nothing about FN-A, FN-AB, FN-B,
+FN-V, FN-I or the close beside a position row without a size was touched in this one.)
+
+| Unit | The owner's answer | What it changes | What the model can show of it |
+|---|---|---|---|
+| W4 (commits `18812334`, `cd6723ea`, `4f5688e8`) | D: "Count only blocking rows" | The pulse and `status()` count the reservation rows that hold exit capacity, by the listing's own judgement; a row whose release record could not be written is listed as blocking. A report | Nothing: no world reads the pulse, `status()` or the listing |
+| W2 (commits `08f42216`, `c2372063`, `addaeb80`) | B: "Restore it and say so" | After a put-back, the failure says of each restored order whose cancellation had been asked for which order it replaces and how to cancel it again; one WARNING for each. Words | The frames are what they were, and the sentence is held on three doors |
+| W3 (commits `d21d0789`, `25596487`, `90ef2192`, `1496d309`) | C: "Yes, guarded and counted" | A contracted function that is asked where an exit can pass is asked through `Trader._asked_guarded`: a contract that fails is caught, counted, and the order goes on with what the unchecked form answers. D79's three contracts are counted; D87's two are back, in that form | Nothing in a tier: no world of the catalogue has a contract that fails (one test of the reach ledger's file makes one fail by hand, for a line of the ledger). The source of two placement functions changed, by no decision |
+
+**No rule of the specification changed, and none had to.** The answers add a bounded
+wait, words, a count and guarded checks. Where the specification is behind one of them
+(answer B, in the rule that reads a put-back) the pins say so and the rule is as it was.
+
+**No judged step differs from the published tree's, in any record that was played, and no
+record was taken again.** A scenario's digest is over every judged line of every one of
+its sequences, and every digest that was played is the one on file: the 26 scenarios of tier 1, the 2,086 cells
+of the tier-1 product and the chokepoint table, in the model's sixteen files at the default
+tier, before anything was adapted; each of the 121 scenarios of tier 2 on DuckDB, 15,940
+sequences, held to its record while the reach ledger was measured. So the
+step-by-step comparison of the two passes before this one had nothing to set side by
+side. NOT played in this pass: tier 3 (the 31 scenarios that only it explores, and the
+soak's walks). That their records hold on this tree is expected (no step of the gate's
+121 scenarios, which tier 3 explores too, differs) and is not shown.
+
+**NOT in this account when it was written: the gate's own run on this tree.** Tier 2
+through its runner plays what nothing above played, the full product and the worlds
+with several things wrong, and its tally is what says GREEN. That run is
+recorded in section 4.1, with both of its digests, when it has ended; until it is there,
+nothing in this part is to be read as a green gate.
+
+**Closed on it: what the caller is told, which was one of the two things pinned against
+D57 and D36.** When FN-E was found on the direct and the approve door, the pin said two
+things: the stop the operator had asked to cancel comes back, and the reply has no word
+of it. The owner answered the question behind both (answer B: "Restore it and say so";
+as his answer is recorded, the stop comes back because the position is still open, and
+the reply names it as an order whose cancellation had been asked for, so that it can be
+cancelled again), and W2 builds the second: "Order 8 replaces order 6, whose cancellation had been asked for and not yet
+confirmed when this placement displaced it: cancel order 8 if that exit is still not
+wanted (`mmr cancel 8`)." That sentence is held now, to the letter and to the two order
+numbers, by an ordinary test on three doors, a direct close, an approved close and a
+replacement protective order, each with its near-miss: the same request, rejected, after
+the same stop with no cancel asked puts the stop back and says nothing of the kind
+(`test_the_reply_of_a_request_that_brings_back_a_stop_whose_cancellation_had_been_asked_for_says_so`,
+in `tests/test_execution_reach.py`). The model reads no wording, so the test takes the
+reply as the caller received it, on its way to the observer. No strict xfail passed: the
+pin's assertion was never about the words.
+
+**Re-worded, and still pinned: the rule.** What reaches the broker is what it was, frame
+for frame, so the specification says what it said: `I6/more` and `I1a/unauthorised` at
+the protective door (FN-E's own sequence, `test_fn_e_...` in
+`tests/invariants/test_execution_path.py`), `I6/type`, `I6/more` and `I1b/value` at the
+other two
+(`test_finding_a_close_the_broker_rejects_does_not_bring_back_a_stop_the_operator_had_asked_to_cancel`).
+All three are the strict xfails they were, on the same sequences and the same lines. What
+changed is what they are pins OF. Until the answer they held a defect nobody had decided;
+since it the stop that comes back is the owner's decision, and what they hold is
+`Spec._put_back` as it is written ("`displaced` never holds an order whose cancellation
+the caller had itself asked for"), which is behind the answer as it is behind decision 4
+in two other places ("What a put-back brings back", above). Each reason names the answer
+and the unit and says that the rule is not revised here. **Restating it is a four-point
+revision with teeth of its own, and it ends all three pins** (section 11).
+
+**Made worse on it: nothing that the model can see.** No step of the catalogue differs
+(above), and the three sequences outside it that W2's words are about send what they
+sent. Nothing else was swept outside the catalogue in this pass. What holds the exits of
+the three units is their own differentials, which are not the model's: seven exits in
+three runs with the pulse counting blocking rows
+(`tests/test_pulse_counts_blocking_reservations_exit_differential.py`), 68 cells of what
+is restored, in which size, in which order and how it is filed
+(`tests/test_put_back_words_exits_unchanged.py`), and what reaches the broker with each
+guarded check failing (`tests/test_guarded_self_checks_exit_differential.py`). One
+difference is on record there, in a failing state only: with the contract of
+`direct_order_request.refusal_text` failing, the notes of what is placed are still said.
+(And one thing that is NOT a difference, said because it is about an opening: where a
+check of that kernel fails, the opening part of an order through zero that contradicts
+itself is not judged, and goes out as it did before decision 6. That was so before the
+unit, when the clause around the judgement caught the failure and logged it; it is so
+since, with the failure counted. The owner's answer C is about exits.)
+
+**The kill matrix.** No seed lost its anchor to the units: every edit is in the tree
+exactly as often as its seed says (the wiring test), though twenty rows are made in
+functions the units changed. Ten of those rows were run, with the unmodified control, in a copy of the tree
+at `44d00ad3` (everything a run of the matrix reads is as it is there). **Four rows and
+the control were judged by the matrix, and each is what it is declared to be**, with the
+red counts it had on the final trunk: S8 (the put-back's disclosure, made in the function
+that words W2's sentence) is KILLED with I5f `undisclosed` first, 9 tests red; J3 (the
+overnight rule on both order paths) with I3 `unplaced`, 55; R1 (the reduction clamp, in
+the coordinator) with I2 `now`, 15; P10 (a leg of twice the entry, on the approve path)
+with I10 `attached`, 59; the control is QUIET. **Six more ran to their ends and were NOT
+judged**: D1b, D7, D9a, J1, JS10 and S3 (29, 84, 128, 15, 2 and 2 tests red at tier 1) were
+the first rows of a matrix that this pass stopped before its last four, to free the
+machine. A matrix that did not end writes no record of the tree it ran on, and what it
+recorded is not read back: that is the matrix's own rule, and it was kept. So of what W4
+changed in `Trader._live_submitted_trades`, where JS10 and S3 are made, no row is judged
+on this tree yet: both seeds apply, and both went red.
+
+**The reach ledger was taken again, and no decision came or went.** The source of
+`Trader._place_order_simple` and `Trader._place_expressive_order` changed (W3) and that
+of `TradeExecutioner._coordinate_reduction` (W2), and all 552 decisions of the ten
+functions moved by the lines the units added above them: the ledger was no longer of the
+source to the line, and three tests of its file said so. None of the three units put a
+decision into any of the ten: W2 marks an entry of the displaced record in a helper
+beside the coordinator; W3 asks its five questions through `Trader._asked_guarded`, which
+is not one of the ten, and hands it lambdas, which are code of their own with no decision
+in them; W4 is outside them. `record` measured the whole of tier 2 again on DuckDB (31
+minutes in three processes, at a load of 30 to 50; each of the 121 scenarios held to its
+record while it was measured) and came to the ledger there was, branch for branch and
+count for count: 583 of 1,104, to the same reach digest, with every one of the 521 lines
+carried by identity and no branch left without one. `static` and `probes` hold (55 of
+55). `check` was not run after it: it would have measured the same tier on the same tree
+a second time. **One carried line was untrue of this tree and was
+written again**: the `except` clause around the judgement of a direct order that
+contradicts itself (`Trader._place_order_simple :: except Exception #3 -> caught`) named
+"the kernel's own contract refusing what it is handed" as the first thing that takes it,
+and since W3 a contract of that kernel that fails is caught where it is asked and never
+gets there. The line says what is left (something that is no contract raising: a Trader
+with no client, a read that raises), rests on reading alone as it did, and says in its
+signature that it is of this pass. **What the ledger does not follow, again**: the guard
+itself. Whether a failing check lets the order go on is decided in
+`Trader._asked_guarded` (one `except`, one `if`), which is of the ten functions no more
+than a kernel is, and no sequence could take its failing way if it were: no world has a
+contract that fails. It rests on the unit's tests
+(`tests/test_self_checks_guarded_and_counted.py`, and the differential above).
+
+**What the model cannot say of these units.** Almost everything. W4 is a count on a
+timer and a column of a listing, and no world reads either. W3 acts only where a contract
+fails, in five functions: three of them judge a direct order that contradicts itself,
+which no symbol asks for (section 11), and two the owner an opening is counted under,
+where the one world with a cap has one owner. Of W2 the model holds the three sequences
+above and no more: the 68 cells of the unit's differential (a second displaced order, a
+clamp, a position that is gone, a put-back that fails) are not the model's, and the
+WARNING it logs is not seen at all (logging is off in a World). **W1 is not on this tree.**
+What the model says of the stale picture after a fill, of a position row without a size
+and of a setup that is owed (FN-A, FN-AB, FN-B, FN-V, FN-I, and the findings against D41
+and BUG-69) is what it said on the published tree, to the pin, until that unit is
+adapted.
+
 ---
 
 ## 11. Not built yet
@@ -1947,8 +2108,10 @@ Stated so that nothing above is read as covering them.
   it go: a family of rejections against `cancel-late` (FN-E on the direct and the approve
   door is pinned by two sequences and no record), from a long of 37 (the clamp), and with
   a direct order through zero (FN-AE's question at the direct door). Question 142
-  (BUG-216) is the owner's to answer first: what a put-back does with an order whose
-  cancel the operator had asked for.
+  (BUG-216), what a put-back does with an order whose cancel the operator had asked for,
+  is answered (2026-12-16, answer B: it is restored, and the reply says so; built by W2):
+  the restated rule owes that order its put-back too, and the three strict pins of FN-E
+  end with it (section 10, "What the units of 2026-12-16 changed").
 * **A direct order that contradicts itself (D79, decision 6), judged.** By the review's
   hand replay, not held by any test of the model: a direct SELL of 150 that states both
   market and a limit, 100 held, is placed for its reducing 100 and its opening part is not
@@ -1980,7 +2143,7 @@ Stated so that nothing above is read as covering them.
   where the nominal world used to place it. With no such quote in any world the model
   cannot see it.
 * **The owner's reading of the reach ledger's lines.** Every line says it has not been
-  reviewed by the owner; the 374 of the three trunks say so too.
+  reviewed by the owner; the 374 that were written when it was taken again say so too.
 * **Triage of the findings.** Each is to be fixed, with its own regression test, or signed
   off as a decision. Either way its xfail and its entry go in that change.
 * **Structured answers in production** (`SuccessFail.displaced`). Until then one function

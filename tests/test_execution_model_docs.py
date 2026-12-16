@@ -558,7 +558,7 @@ def test_what_the_reviews_of_the_last_two_passes_found_is_said_and_what_it_names
     declared on the final trunk. What it names is held to the tree."""
     reach = (REPOSITORY / 'tests' / 'test_execution_reach.py').read_text()
     worse = section(10).split('### Made worse by a merged unit')[1].split('### ')[0]
-    third = section(10).split('### What the third trunk changed')[1]
+    third = section(10).split('### What the third trunk changed')[1].split('### ')[0]
     # The second review of the second pass: D41, a seventh and an eighth shape, a fourth broker.
     says(10, '**Two more shapes and a fourth broker: the three sweeps had no entry with attached legs and no '
              'cancel.**',
@@ -570,7 +570,8 @@ def test_what_the_reviews_of_the_last_two_passes_found_is_said_and_what_it_names
     assert reach.count("'approve.buy-100-lmt.stop > ") == 6 + 1
     # The review of the third pass: FN-E on two more doors, pinned strictly against the two units.
     says(10, '**D57, commit `3063fb2b`, and D36, commit `6cbfda59`**', '**against FN-E, on two more doors.**',
-         '**re-places the stop the operator had asked to cancel**', '**The owner has not decided it**',
+         '**re-places the stop the operator had asked to cancel**',
+         '**The owner had not decided it when it was pinned, and has since**',
          '**And FN-AE\'s harm at the direct door (D57).**')
     assert "'direct': ('protect.stp > cancel.oldest > reject-next-201 > simple.sell-100-mkt', 'D57', '3063fb2b')" in reach
     assert "'approve': ('protect.stp > cancel.oldest > reject-next-201 > approve.sell-100-mkt', 'D36', '6cbfda59')" in reach
@@ -622,8 +623,9 @@ def test_what_the_third_trunk_changed_is_said_and_what_it_names_is_in_the_tree()
     and what the reach ledger came to when it was taken again there, in a pass of its own:
     how many branches, how many lines, and the reach that was lost. What it names is held
     to the tree."""
-    third = section(10).split('### What the third trunk changed')[1]
-    assert '### ' not in third
+    third, units = section(10).split('### What the third trunk changed')[1].split(
+        '### What the units of 2026-12-16 changed')
+    assert '### ' not in third and '### ' not in units
     says(10, '**No rule of the specification changed.**',
          '**The harness had two things to learn, and until it had, every opening of the model was refused.**',
          'in a World a quote does not age, and no world has a quote that is old, delayed, frozen, halted or not '
@@ -723,6 +725,87 @@ def test_what_the_third_trunk_changed_is_said_and_what_it_names_is_in_the_tree()
     assert ("'restart > simple.sell-40-mkt > long-wait > simple.buy-40-mkt > retry': (\n"
             "        ('FN-I', 'I3/final SIMX") in reach
     says(10, 'The eleventh was put on a line afterwards', 'a pinned finding answers for it: FN-I\'s')
+
+
+def test_what_the_units_of_2026_12_16_changed_is_said_and_what_it_names_is_in_the_tree():
+    """The model was brought onto the tree with three of the four units that build the owner's
+    answers of 2026-12-16 (W4, W2, W3). Of that the document says that no rule and no record
+    changed, both digests of the gate, what is closed (what the caller is told of a stop
+    that is restored although its cancellation had been asked for) and what stands (the
+    rule that reads a put-back, behind answer B: three strict pins whose reasons say so),
+    what the kill matrix was run over, and what the reach ledger came to: no decision more
+    or fewer, and one carried line written again. What it names is held to the tree."""
+    units = section(10).split('### What the units of 2026-12-16 changed')[1]
+    assert '### ' not in units
+    says(10, '**No rule of the specification changed, and none had to.**',
+         '**No judged step differs from the published tree\'s, in any record that was played, and no record was '
+         'taken again.**',
+         '**NOT in this account when it was written: the gate\'s own run on this tree.**',
+         '**Closed on it: what the caller is told, which was one of the two things pinned against D57 and D36.**',
+         '**Re-worded, and still pinned: the rule.**',
+         '**Made worse on it: nothing that the model can see.**',
+         '**The kill matrix.**',
+         '**The reach ledger was taken again, and no decision came or went.**',
+         '**One carried line was untrue of this tree and was written again**',
+         '**What the model cannot say of these units.**', '**W1 is not on this tree.**')
+    table = [row for row in rows(units) if len(row) == 4 and row[0] != 'Unit']
+    assert [row[0].split(' ')[0] for row in table] == ['W4', 'W2', 'W3']
+    assert [row[1][:4] for row in table] == ['D: "', 'B: "', 'C: "']
+    # No figure was left to be filled in.
+    assert '@@' not in TEXT
+    # The units' own differentials, which the section sends the reader to, are files of the tree.
+    for name in ('tests/test_pulse_counts_blocking_reservations_exit_differential.py',
+                 'tests/test_put_back_words_exits_unchanged.py',
+                 'tests/test_guarded_self_checks_exit_differential.py',
+                 'tests/test_self_checks_guarded_and_counted.py'):
+        assert f'`{name}`' in units and (REPOSITORY / name).is_file(), name
+    # What is closed is an ordinary test, on three doors, to the sentence production says.
+    reach = (REPOSITORY / 'tests' / 'test_execution_reach.py').read_text()
+    tests = {node.name: node for node in ast.parse(reach).body if isinstance(node, ast.FunctionDef)}
+    told = tests['test_the_reply_of_a_request_that_brings_back_a_stop_whose_cancellation_had_been_asked_for_says_so']
+    assert not any('xfail' in ast.unparse(mark) for mark in told.decorator_list)
+    assert "'protect': 'protect.stp > cancel.oldest > reject-next-201 > protect.trail'}" in reach
+    sentence = ('whose cancellation had been asked for and not yet confirmed when this placement displaced it: '
+                'cancel order')
+    assert sentence in flat(units) and "r'whose cancellation had been asked for and not yet confirmed when this " \
+        "placement displaced it: cancel order '" in reach
+    executioner = (REPOSITORY / 'trader' / 'trading' / 'executioner.py').read_text()
+    assert 'whose cancellation had been asked for and not ' in executioner
+    # What stands is three strict pins, and each reason names the answer and the unit and says the rule is as it was.
+    assert 'marks=pytest.mark.xfail(strict=True, raises=AssertionError, reason=behind_answer_b(door))' in reach
+    reason = ast.unparse(tests['behind_answer_b'])
+    assert 'answer B' in reason and 'W2 (commit 08f42216)' in reason and 'not revised here' in reason
+    pins = ast.parse((REPOSITORY / 'tests' / 'invariants' / 'test_execution_path.py').read_text())
+    (fn_e,) = [ast.unparse(mark) for node in pins.body
+               if isinstance(node, ast.FunctionDef) and node.name.startswith('test_fn_e_')
+               for mark in node.decorator_list]
+    assert fn_e.startswith("finding('FN-E'") and 'answer B' in fn_e and 'W2 (commit 08f42216)' in fn_e
+    assert 'not revised here' in fn_e
+    spec = (REPOSITORY / 'tests' / 'invariants' / 'execution_spec.py').read_text()
+    assert '(``displaced`` never holds an order whose cancellation the' in spec
+    says(2, '**And it is behind his answer B of 2026-12-16 in the same rule**')
+    says(11, 'is answered (2026-12-16, answer B: it is restored, and the reply says so; built by W2)')
+    # The rows of the kill matrix it names are rows.
+    kill = units.split('**The kill matrix.**')[1].split('**The reach ledger was taken again')[0]
+    named = re.findall(r'\b(?:D|J|JS|S|R|P|N)\d+[a-z]?\b', kill)
+    assert set(named) == {'S8', 'J3', 'R1', 'P10', 'D1b', 'D7', 'D9a', 'J1', 'JS10', 'S3'}
+    assert all(row in seeds.SEEDS for row in named), named
+    # The ledger: the same branches and the same reach; one line is this pass's, and it is the clause the
+    # section names. The guard a self-check is asked through is no function of the ten.
+    ledger = json.loads((REPOSITORY / 'scripts' / 'execution_reach_baseline.json').read_text())
+    assert (ledger['reached'], ledger['branches']) == (583, 1104)
+    own = [(function, decision['kind'], decision['test'], decision['nth'], name, decision[name]['why'])
+           for function, entry in ledger['functions'].items() for decision in entry['decisions']
+           for name in ('true', 'false', 'item', 'exhausted', 'caught', 'uncaught')
+           if name in decision and not decision[name]['scenarios']
+           and decision[name]['signed'].startswith('the ledger with the units of 2026-12-16')]
+    assert [each[:5] for each in own] == [('Trader._place_order_simple', 'except', 'Exception', 3, 'caught')]
+    assert 'Trader._asked_guarded' in own[0][5] and 'Rests on reading alone' in own[0][5]
+    assert '`Trader._place_order_simple :: except Exception #3 -> caught`' in units
+    assert "GUARDED_SINCE_W3 = 'Trader._place_order_simple :: except Exception #3 -> caught'" in reach
+    script = (REPOSITORY / 'scripts' / 'execution_reach.py').read_text()
+    runtime = (REPOSITORY / 'trader' / 'trading' / 'trading_runtime.py').read_text()
+    assert '_asked_guarded' not in script and '    def _asked_guarded(self, where: str, checked' in runtime
 
 
 def test_what_the_list_says_a_finding_says_is_what_its_register_keeps_the_shapes_of():
