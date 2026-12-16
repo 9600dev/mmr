@@ -788,10 +788,10 @@ Reads:
   of that day, "Count only blocking rows") the count, in the pulse and in
   `status`, is of the reservation rows that HOLD exit capacity now, by the
   judgement that marks a row `blocking: true` in `mmr reservations` (one
-  function judges for both; the count is made on the journal's rows the trader
-  has cached - see the end of this entry for the one state in which the listing
-  shows a blocking row the count does not). Until then it was of the journal's
-  rows not settled
+  function judges for both; the count is made on the rows the trader already
+  holds - those the last complete journal read left in its cache, merged with
+  those reserved in memory during a journal outage - and reads no journal).
+  Until then it was of the journal's rows not settled
   yet, and the row of an order that has ENDED (filled or cancelled) is settled
   the next time a reduction is evaluated - the next exit or protective order -
   not when the order ends: after an ordinary fill the count stayed above zero
@@ -806,34 +806,39 @@ Reads:
   reservation is released at once), or the row's instrument, side or the
   working orders beside it could not be read (its note says which). Triage
   order step 5 says how to release the first kind. A row whose automatic
-  release the last evaluation could not record is counted too, and is now
+  release an evaluation could not record is counted too, and is now
   listed as blocking with the note `reserving executable capacity: only its
   absence from the broker would release it, and the record of that release
   could not be written (<reason>); the next evaluation that can write it
   retires the claim` (it used to read `retired on next evaluation:
   phantom-own-session` while it held the exit that had just been deferred).
-  That mark is the LAST evaluation's only: after a later evaluation of another
-  instrument or side the row reads `retired on next evaluation` again and is
-  not counted, while its release is still unrecorded. `unsettled_reservations=None`
+  It reads so, and is counted, from the evaluation that kept it until the
+  record is written or the operator settles it (`mmr reservations settle ...
+  --attest`), whatever other exit is evaluated in between; after a new
+  connection has replayed it is an ordinary reserving row, still blocking. The
+  memory behind it is the running process's. `unsettled_reservations=None`
   means the trader has no complete read of the account's reservation rows yet,
-  or could not judge them - one WARNING per reason, `the reservations that hold
-  exit capacity could not be counted (...): the pulse and status carry
-  unsettled_reservations=None until they can; `mmr reservations` lists the
-  rows`. A row whose working orders or quantities cannot be read is counted;
-  the count is None, never a smaller number, when the rows cannot be judged.
-  It can be smaller than what holds an exit in three states: a reservation
-  held in memory after a journal outage (below), a release that could not be
-  recorded once a later evaluation has overwritten its mark, and a send past
-  its 30 s that no evaluation has tried to release. The count is made on the
-  journal's rows the trader has cached. A reservation taken in memory while
-  the order journal could not be written (an exit or protective order reserved
-  during a journal outage: ERROR `DURABILITY DEGRADED: reserved emergency exit
-  <intent>/<order> in memory: ...`) is counted only until the next journal
-  read that succeeds; from then on `mmr reservations` still lists it - as
-  blocking while it holds capacity - and the pulse and `status` do not count
-  it. **After a journal outage (`DURABILITY DEGRADED` in the trader log) read
-  `mmr reservations`, not the count.** Otherwise the count is not lower than
-  the listing.
+  holds a claim that its cached rows and its in-memory journal state
+  differently, or could not judge the rows - one WARNING per reason, said
+  again when the same failure returns after a count that worked: `the
+  reservations that hold exit capacity could not be counted (...): the pulse
+  and status carry unsettled_reservations=None until they can; `mmr
+  reservations` lists the rows`. A row whose working orders or quantities
+  cannot be read is counted; the count is None, never a smaller number, when
+  the rows cannot be judged. A reservation taken in memory while the order
+  journal could not be written (an exit or protective order reserved during a
+  journal outage: ERROR `DURABILITY DEGRADED: reserved emergency exit
+  <intent>/<order> in memory: ...`) is counted for as long as it holds
+  capacity, also after the journal answers again. The count is smaller than
+  what will hold an exit in one state: a send that never reached the broker is
+  counted for its first 30 s only; after that its row reads `retired on next
+  evaluation: phantom-own-session` and is not counted, although nothing has
+  released it yet. The next exit that is evaluated releases it - or, when the
+  order journal cannot record the release, is DEFERRED behind it, and the row
+  is counted again from then on. **So on a journal that writes, the sign of a
+  send the broker never acknowledged lasts about one pulse: a count that was
+  above zero for one line and fell back is still worth one `mmr
+  reservations`.**
 - **No pulse line for >2 intervals** → the service's loop is wedged
   (`last_pulse.sh` exits non-zero on this).
 
@@ -981,22 +986,25 @@ none is an escalation by itself):
   a stop nor an exit until it is resolved by hand (`mmr close`). The PENDING
   answer of `mmr --json close` carries the same sentence in `waits_for`.
 - `Previous protective order(s) re-placed as [ids].` (in the reply of the `protect`, `approve`,
-  `close` or `sell` that IB rejected) — the exits the command cancelled are working again (possibly
-  smaller: a WARNING gives the size). `... not re-placed: X is no longer held.` needs no action. A
+  `close` or `sell` that IB rejected) — the exits the command cancelled have been placed again
+  (possibly smaller: a WARNING gives the size). An exit is listed there when IB accepted the
+  re-placed order or gave no verdict on it inside the 4 s acceptance wait: `mmr orders` shows
+  whether it is working. `... not re-placed: X is no longer held.` needs no action. A
   put-back that failed is the `PREVIOUS PROTECTION ...` line above: read how it ends.
 - `Order N replaces order M, whose cancellation had been asked for and not yet confirmed when this
   placement displaced it: cancel order N if that exit is still not wanted (`mmr cancel N`).` (in the
   same reply, after `re-placed as [ids].`, since 2026-12-16; WARNING in the trader log: `displaced
   protective order M is re-placed as N, and its cancellation had been asked for and not yet confirmed
-  when the placement displaced it: ... cancel order N if it is still not wanted (`mmr cancel N`)`) —
-  an exit whose cancel had been asked for (by the operator, or by an earlier command whose own cancel
-  of it was left unconfirmed) is back under a new id, because IB rejected the order that displaced it
-  and the position is still held. The exit is back: accepted by IB, or kept without IB's verdict at
-  the end of the 4 s wait - `mmr orders` shows which. Run
+  when the placement displaced it - cancel order N if it is still not wanted (`mmr cancel N`)`) —
+  an exit whose cancel had been asked for (by the operator, by an earlier command whose own cancel
+  of it was left unconfirmed, or a cancel IB refused, until IB's next status of the order) has been
+  placed again under a new id, because IB rejected the order that displaced it. The exit is back:
+  accepted by IB, or kept without IB's verdict at the end of the 4 s wait - `mmr orders` shows
+  which. Neither line says anything about the position: read `mmr positions` as well. Run
   `mmr cancel N` only if that stop is still not wanted - the position then has no stop. The sentence
   is said only when the trader's own record of the order read `PendingCancel` at that moment: a
-  cancel asked for before a reconnect is not named, so after any rejected order still read `mmr
-  orders`.
+  cancel asked for before a reconnect is not named, nor one whose record has moved to another
+  status while the cancel was pending, so after any rejected order still read `mmr orders`.
 - `place_order_simple: the direct order ..., answered UNKNOWN at its deadline (intent ...), has ENDED:
   it was NOT placed as asked: ...` (ERROR; also `its placement FAILED with ...`, `was CANCELLED before
   it finished`, `its outcome could not be read`) — check `mmr orders` and re-protect if a stop was
