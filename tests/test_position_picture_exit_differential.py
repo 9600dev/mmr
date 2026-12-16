@@ -70,8 +70,13 @@ the true picture. What TRUE means, by picture:
 
   * the position GREW (200 held, 100 told): an exit goes out WHOLE instead of cut down or
     split into an exit and an opening; a stop that fits beside the exit is not cancelled;
-  * the position is GONE (nothing held, 100 told): an "exit" is not sent - the base sent it,
-    ungated, and it opened a position on the other side;
+  * the position is GONE (nothing held, 100 told): an order that may only reduce - the
+    reduce-only close, a protective stop, the emergency close - is not sent, where the base
+    sent it against a position that was gone and opened the other side. An order that may
+    open is the same order on both trees (these cells are WAIT): the base sent it ungated,
+    as an "exit"; here it is an opening and faces the gates, which pass it in this file
+    (with proposals required it is refused: the rule's own tests). The order through zero
+    is one gated opening of 130, not an "exit" of 100 and an opening of 30;
   * the position was HALVED (50 held, 100 told): an exit is sized to the 50 that are held,
     where the base sent 100 against them as one ungated exit. THAT INCLUDES ORDERS OF A
     POSITION THAT IS HELD WHICH THE BASE SENT AND THIS TREE SENDS SMALLER OR NOT AT ALL: the
@@ -1275,7 +1280,8 @@ def test_an_order_asked_during_the_wait_is_served_first(tmp_path):
     AUDIT's position report is 0.5 s behind an own fill; a close SELL 100 AUDIT is asked at 0.
     An opening BUY 10 OTHER is asked at 0.3 s - no state holds for OTHER, so it takes the
     order lock at once - and the broker stays silent about it, so its placement keeps the lock
-    for the verdict wait (6 s on this stack; 8 s in production, of a placement's 27 s). The
+    for the verdict wait (6 s on this stack; 8 s in production, and a placement's waits under
+    the lock can add up to 25 s). The
     close's wait ends at 0.5 s and it queues for the lock like an order asked then: it is sent
     at 6.3 s. The base sent it at 0.0 s. More than the wait's own 2 s, and only with a second
     order asked inside the wait whose time under the lock is long."""
