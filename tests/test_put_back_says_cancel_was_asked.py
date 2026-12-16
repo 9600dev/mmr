@@ -43,7 +43,10 @@ WHAT IS HELD HERE
   4. a put-back that is cancelled again by a later re-placement is LOST, and is not named
      as an order to cancel; an exit that is not put back (nothing held) is not named;
   5. the evidence function: only the status ``PendingCancel``, read off the record, says
-     yes; everything else, and a record that cannot be read, says no and never raises.
+     yes; everything else, and a record that cannot be read, says no and never raises. On
+     the REAL order library (ib_async's ``IB`` on the gateway's own frames) that status is
+     what this client's cancel request leaves on the order and what the broker reports for
+     a cancel asked for elsewhere, until the broker's next word about the order.
 
 The differential of exits - what reaches the broker on this tree and on the unit's base -
 is tests/test_put_back_words_exits_unchanged.py.
@@ -54,8 +57,11 @@ import re
 from types import SimpleNamespace
 
 import pytest
+from ib_async import Stock
 
+from ib_boundary_harness import real_ib
 from staged_broker import TERMINAL, audit, staged_stack
+from trader.common.ib_compat import new_stop_order
 from trader.trading import submission_outcome
 from trader.trading.executioner import (CancelAskedBeforeDisplaced, CancelNotConfirmed,
                                         CancelRequestForAnotherClientsOrder, cancel_outstanding,
@@ -366,6 +372,34 @@ class _StatusRaises:
 ])
 def test_a_cancel_is_outstanding_only_when_the_record_of_the_order_says_pending_cancel(trade, asked):
     assert cancel_outstanding(trade) is asked
+
+
+def test_the_installed_order_library_writes_the_status_the_evidence_reads():
+    """The REAL ``IB`` (ib_async, driven to API-ready with the gateway's own frames): this
+    client's ``cancelOrder`` leaves the order's record ``PendingCancel`` until the broker
+    answers; the broker's ``PendingCancel`` for a cancel asked for elsewhere does the same;
+    and the broker's next word about the order replaces it either way."""
+    ib, gateway = real_ib()
+    contract = Stock('AAA', 'SMART', 'USD', conId=1)
+
+    def a_working_stop():
+        trade = ib.placeOrder(contract, new_stop_order('SELL', 10, 9.0, account='DU_REVIEW_FAKE', tif='GTC'))
+        assert not cancel_outstanding(trade)                    # sent, no word from the broker yet
+        gateway.accept(trade.order.orderId, 'Submitted')
+        assert not cancel_outstanding(trade)                    # working
+        return trade
+
+    asked_here = a_working_stop()
+    ib.cancelOrder(asked_here.order)                            # what `mmr cancel` does
+    assert cancel_outstanding(asked_here)
+    gateway.status(asked_here.order.orderId, 'Cancelled')       # the broker confirms
+    assert not cancel_outstanding(asked_here)
+
+    asked_elsewhere = a_working_stop()
+    gateway.status(asked_elsewhere.order.orderId, 'PendingCancel')
+    assert cancel_outstanding(asked_elsewhere)
+    gateway.status(asked_elsewhere.order.orderId, 'Submitted')  # the broker says it is working after all
+    assert not cancel_outstanding(asked_elsewhere)
 
 
 def test_the_entry_is_a_plain_entry_to_every_reader_of_the_record():
