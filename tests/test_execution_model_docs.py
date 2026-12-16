@@ -740,7 +740,7 @@ def test_what_the_units_of_2026_12_16_changed_is_said_and_what_it_names_is_in_th
     says(10, '**No rule of the specification changed, and none had to.**',
          '**No judged step differs from the published tree\'s, in any record that was played, and no record was '
          'taken again.**',
-         '**NOT in this account when it was written: the gate\'s own run on this tree.**',
+         '**Both digests of the gate are the published tree\'s.**',
          '**Closed on it: what the caller is told, which was one of the two things pinned against D57 and D36.**',
          '**Re-worded, and still pinned: the rule.**',
          '**Made worse on it: nothing that the model can see.**',
@@ -751,8 +751,9 @@ def test_what_the_units_of_2026_12_16_changed_is_said_and_what_it_names_is_in_th
     table = [row for row in rows(units) if len(row) == 4 and row[0] != 'Unit']
     assert [row[0].split(' ')[0] for row in table] == ['W4', 'W2', 'W3']
     assert [row[1][:4] for row in table] == ['D: "', 'B: "', 'C: "']
-    # No figure was left to be filled in.
-    assert '@@' not in TEXT
+    # Both digests of the gate are quoted whole, and no figure was left to be filled in.
+    assert len(set(re.findall(r'`([0-9a-f]{64})`', units))) >= 2 and '@@' not in TEXT
+    says(4, '**The sixteenth is the run of the model with three units of 2026-12-16 on the tree**')
     # The units' own differentials, which the section sends the reader to, are files of the tree.
     for name in ('tests/test_pulse_counts_blocking_reservations_exit_differential.py',
                  'tests/test_put_back_words_exits_unchanged.py',

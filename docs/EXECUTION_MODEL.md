@@ -399,6 +399,7 @@ doing:
 | the twelfth, the same tree 5 commits on, after the review of the account of that trunk (two findings pinned in the reach ledger's file, this manual and its tests: nothing a tier runs) | 10 to 25 | 20 to 22 minutes | 95 minutes |
 | the thirteenth, on the final trunk, `fast-batch-26`, with every record of a tier taken again there (668 tests; a second gate, a part of the kill matrix and three sweeps were running beside it) | 33 to 61 | 36 to 37 minutes | 108 minutes |
 | the fourteenth, the same tree 6 commits on (the kill matrix's seeds, the judge's and the soak's records, the reach file's pin of FN-AO, and the file:line anchors of the registers and the pins: reason strings in files a tier runs, and no test) | 12 to 67 | 30 to 31 minutes | 104 minutes |
+| the sixteenth, on the published tree with three units of the owner's answers of 2026-12-16 on it (W4, W2, W3; 668 tests; in a copy of the tree at the commit, on a machine that four other jobs were using) | 16 to 78 | 34 to 38 minutes | 107 minutes |
 **Plan for an hour, and for an hour and a quarter on a busy machine; not for half an
 hour**, which is what the four shortest runs took, on a trunk, when the machine was doing
 least (the shortest of them twenty minutes, at a load of 10 to 25). A run is 668 tests (the same five files are 510 tests in tier 1, as the default
@@ -493,6 +494,18 @@ no tier has (found by the reach ledger, and in its other direction by a review o
 pin) and in sequences that only tier 3 explores (found by a review of their records):
 section 10.
 
+**The sixteenth is the run of the model with three units of 2026-12-16 on the tree** (W4,
+W2 and W3, which build the owner's answers D, B and C of that day: section 10, "What the
+units of 2026-12-16 changed"), on `bbaed518`, with nothing uncommitted: 668 tests, 611 passed and 57
+failed as pinned, none red, no fault; 221,181 judgments in 20,413 worlds with 55,232 frames;
+**both digests are the published tree's** (the thirteenth's, the fourteenth's and the
+fifteenth's), and `answered`, `over` and `stood` are theirs to the count, finding by finding
+and file by file (two tallies of whole runs on the published tree were kept, and this one
+was set beside them field by field). It ran in a copy of the tree at that commit, because
+the tree itself was being written in meanwhile (the reach ledger and this manual, which
+no tier runs). The commits after it are the reach ledger taken again and its tests, and
+this manual and its tests: no file that a tier runs or is judged with.
+
 **The harness's own tests on the trunk** (they are the default suite's, and no tier runs
 them: the sixteen files of the specification, the loop, the gateway, the world, the judge,
 the pinned sequences, the product and the chokepoint table, the exploration, the SDK
@@ -512,7 +525,12 @@ of that account**, on the commit before the one that put this sentence here (`95
 2,415 tests, 2,335 passed and 80 failed as they are pinned to, none red. The thirty more
 are the reach ledger's file's (239 passed, 13 pinned): the exit D41 cuts, the seven
 sequences of the extent of that finding with a strict xfail each, and what BUG-182 tells
-the caller of an exit that asks again.
+the caller of an exit that asks again. **With the units of 2026-12-16 on the tree**, on the
+commit that put this sentence here: 2,463 tests, 2,376 passed and 87 failed as they are
+pinned to, none red. They were 2,458 before that pass. Four of the five more are the reach
+ledger's file's (278 passed, 21 pinned): what a put-back says of a stop whose cancellation
+had been asked for, on three doors, and the one line of the ledger that was written again,
+held to a contract that really fails. The fifth is this manual's.
 
 The design sized tier 2 at six to ten thousand sequences and three to five minutes in four
 shards. It is sixteen thousand sequences and ten to fifteen times that, for reasons the files that
@@ -1948,17 +1966,22 @@ record was taken again.** A scenario's digest is over every judged line of every
 its sequences, and every digest that was played is the one on file: the 26 scenarios of tier 1, the 2,086 cells
 of the tier-1 product and the chokepoint table, in the model's sixteen files at the default
 tier, before anything was adapted; each of the 121 scenarios of tier 2 on DuckDB, 15,940
-sequences, held to its record while the reach ledger was measured. So the
+sequences, held to its record while the reach ledger was measured; and the gate, which
+plays the full product and the worlds with several things wrong as well. So the
 step-by-step comparison of the two passes before this one had nothing to set side by
 side. NOT played in this pass: tier 3 (the 31 scenarios that only it explores, and the
 soak's walks). That their records hold on this tree is expected (no step of the gate's
 121 scenarios, which tier 3 explores too, differs) and is not shown.
 
-**NOT in this account when it was written: the gate's own run on this tree.** Tier 2
-through its runner plays what nothing above played, the full product and the worlds
-with several things wrong, and its tally is what says GREEN. That run is
-recorded in section 4.1, with both of its digests, when it has ended; until it is there,
-nothing in this part is to be read as a green gate.
+**Both digests of the gate are the published tree's.** The sixteenth run (section 4.1) is of
+the same 668 tests, and every one of them ended as it did on the published tree: its
+digest is `8628c39ee1dfd15f04496a2bf34a7c0d525e2b26f8caaed55b7f4d456372c492`, the
+digest of the whole runs on that tree. What was said in it is the same to the count, finding by finding and file by
+file: `answered` 2,975, `over` FN-K 16, 5,535 verdicts in tests that passed and 110 in tests
+that failed as pinned; its second digest is
+`c7c581a18340afb240177e111de3bcb957c10070ec96882f56f5f38d189e5c18`, theirs
+again. So the three units moved nothing that the gate plays, in what was sent, in what
+was told in a structured field, or in what a finding answers for.
 
 **Closed on it: what the caller is told, which was one of the two things pinned against
 D57 and D36.** When FN-E was found on the direct and the approve door, the pin said two
@@ -2012,19 +2035,22 @@ since, with the failure counted. The owner's answer C is about exits.)
 **The kill matrix.** No seed lost its anchor to the units: every edit is in the tree
 exactly as often as its seed says (the wiring test), though twenty rows are made in
 functions the units changed. Ten of those rows were run, with the unmodified control, in a copy of the tree
-at `44d00ad3` (everything a run of the matrix reads is as it is there). **Four rows and
-the control were judged by the matrix, and each is what it is declared to be**, with the
-red counts it had on the final trunk: S8 (the put-back's disclosure, made in the function
-that words W2's sentence) is KILLED with I5f `undisclosed` first, 9 tests red; J3 (the
-overnight rule on both order paths) with I3 `unplaced`, 55; R1 (the reduction clamp, in
-the coordinator) with I2 `now`, 15; P10 (a leg of twice the entry, on the approve path)
-with I10 `attached`, 59; the control is QUIET. **Six more ran to their ends and were NOT
-judged**: D1b, D7, D9a, J1, JS10 and S3 (29, 84, 128, 15, 2 and 2 tests red at tier 1) were
+at `44d00ad3` (what a run of the matrix reads is as it is there, but for the reason
+string of FN-E's pin, which was re-worded after it). **Six rows and
+the control were judged by the matrix, in two runs of it, and each is what it is declared
+to be**: S8 (the put-back's disclosure, made in the function that words W2's sentence) is
+KILLED with I5f `undisclosed` first, 9 tests red, as on the final trunk; J3 (the
+overnight rule on both order paths) with I3 `unplaced`, 55, as there; R1 (the reduction
+clamp, in the coordinator) with I2 `now`, 15; P10 (a leg of twice the entry, on the
+approve path) with I10 `attached`, 59; J1 (the clamp that ignores other owners'
+reductions, in the coordinator) with I2 `now`, 15; S3 (trades frozen by a reconnect, made
+in `Trader._live_submitted_trades`, which W4 gave a second way out) with I3 `unplaced`,
+in both of its tiers; the control is QUIET each time. **Four more ran to their ends and
+were NOT judged**: D1b, D7, D9a and JS10 (29, 84, 128 and 2 tests red at tier 1) were among
 the first rows of a matrix that this pass stopped before its last four, to free the
-machine. A matrix that did not end writes no record of the tree it ran on, and what it
-recorded is not read back: that is the matrix's own rule, and it was kept. So of what W4
-changed in `Trader._live_submitted_trades`, where JS10 and S3 are made, no row is judged
-on this tree yet: both seeds apply, and both went red.
+machine for the gate (J1 and S3 were among them too, and were run again). A matrix that
+did not end writes no record of the tree it ran on, and what it recorded is not read
+back: that is the matrix's own rule, and it was kept.
 
 **The reach ledger was taken again, and no decision came or went.** The source of
 `Trader._place_order_simple` and `Trader._place_expressive_order` changed (W3) and that
