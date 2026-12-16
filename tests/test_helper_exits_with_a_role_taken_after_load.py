@@ -417,7 +417,7 @@ def test_the_table_has_orders_cancels_a_stop_and_a_strategys_close_in_it():
 
 # What trader_service is asked for by each exit when the command is the operator's.
 # The first ten rows are tests/test_helper_exits_at_the_order_entry.py's (written on
-# 28a4a459); the last two were written on 3de53de9, the tree before this change.
+# 5f00f521); the last two were written on 3de53de9, the tree before this change.
 AS_OPERATOR = {
     **order_entry.AT_THE_ORDER_ENTRY,
     'a stop put beside the position': [

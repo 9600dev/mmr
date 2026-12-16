@@ -16,7 +16,7 @@ number, so the entry is "read as flat" and its legs are judged.
 Measured through the real server door, a MARKET entry with a stop the market
 is through, the instrument's only position row stating no size:
 
-                     before the leg check (a4687dfe)      since (dced4ec7)
+                     before the leg check (71a941fb)      since (59f0fd79)
   a currency pair    sent, entry and stop                 'Invalid execution spec: ...'
   a stock            'Risk gate: aggregate position       'Invalid execution spec: ...'
                      could not be valued'

@@ -457,7 +457,7 @@
 #   calendar errors: "shut that day" and "lookup failed" were the same bare
 #   Optional, so one library exception suppressed every bar for every
 #   instrument, and failures were CACHED, pinning the wrong answer for the
-#   process lifetime. Fixed with the tri-state SessionLookup (548db31); the
+#   process lifetime. Fixed with the tri-state SessionLookup (0259c6c); the
 #   score moved 25.7% -> 63.7% from the semantics fix alone, with no
 #   assertions added for the purpose.
 #   Then two test-infrastructure findings:
@@ -527,9 +527,9 @@
 #   OutsideRegularSession refusal in _execute_open, the WARNING / ERROR switch
 #   in _process_signal_durable, _venue_calendar, _close_by_today, and the
 #   close-by shift in _process_bar). The module's recorded floor is from
-#   7d338b7, BEFORE this code, and no full pass has been run since (the module
+#   c1cffdc, BEFORE this code, and no full pass has been run since (the module
 #   alone is about 12 hours) - so `check` does not speak for these lines. A
-#   targeted pass over the five functions did (scratch worktree, e7b9cd7): 652
+#   targeted pass over the five functions did (scratch worktree, a12e160): 652
 #   mutants, 590 killed / 62 survived. 44 of the survivors are on lines the
 #   recorded pass had already measured (message text, False -> None flags, the
 #   session_tz default) and are part of the module's baselined 1,741. On the

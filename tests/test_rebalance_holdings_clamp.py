@@ -209,7 +209,7 @@ def test_control_the_same_name_with_a_readable_size_is_sold_in_full():
 # ---------------------------------------------------------------------------
 #
 # Handing the clamp to ``order_math.reducible_quantity`` was right, for the reason at the top of this
-# file, and it was not free. Until the contract fix R-01 (commit 4b463ed0) that function carried
+# file, and it was not free. Until the contract fix R-01 (commit dcc47357) that function carried
 # ``@deal.has()`` and ``@deal.pure``, and deal enforces them by replacing ``sys.stdout``, ``sys.stderr``
 # and ``socket.socket`` for the whole PROCESS while the call runs; the inline ``min()`` it replaced did
 # nothing of the kind. ``plan`` and ``propose`` therefore swapped the three once for every name the
@@ -232,7 +232,7 @@ def test_a_journal_that_holds_nothing_reaches_no_contracted_call_and_nothing_is_
     assert replaced_during(reconcile_holdings, ({}, {'AAPL': 25.0})) == []
 
 
-# NEW-WP-16-2: a strict xfail until the contract fix R-01 (4b463ed0) took the purity markers off reducible_quantity.
+# NEW-WP-16-2: a strict xfail until the contract fix R-01 (dcc47357) took the purity markers off reducible_quantity.
 def test_reconciling_a_sleeves_holdings_leaves_the_process_streams_and_the_socket_class_alone():
     journal, book = {'AAPL': 25.0, 'MSFT': 7.0, 'NVDA': 4.0}, {'AAPL': 30.0, 'MSFT': 5.0}
     # not an assertion: under the strict xfail this test was, it would have read as the defect
@@ -241,7 +241,7 @@ def test_reconciling_a_sleeves_holdings_leaves_the_process_streams_and_the_socke
     assert replaced_during(reconcile_holdings, (journal, book)) == []
 
 
-# NEW-WP-16-2: a strict xfail until the contract fix R-01 (4b463ed0) took them off the two sizing functions as well.
+# NEW-WP-16-2: a strict xfail until the contract fix R-01 (dcc47357) took them off the two sizing functions as well.
 def test_a_whole_plan_leaves_the_process_streams_and_the_socket_class_alone():
     """The clamp and the sizing together, as `plan` runs them (prices from a fake: the adapter's own
     marker was NEW-WP-16-1, pinned with the adapter)."""

@@ -238,7 +238,7 @@ class TestNotSeenFilledTheStopStays:
         s.server.inventory = 25
         s.deliver(Action.SELL)
         # As it was before this change: 25 leaves no room beside a stop of 40, so the trader's
-        # reduction coordination takes the stop out for the SELL. (Measured on 775ca930: the same rows.)
+        # reduction coordination takes the stop out for the SELL. (Measured on 05c81f0f: the same rows.)
         sell = [('cancel', 2), ('place', 3, 'SELL', 25.0, 'MKT', None, 'DAY', NAME)]
         assert failing.met > 0 and s.since() == sell and s.working() == [(3, 'MKT', 'SELL', 25.0)]
 
@@ -446,7 +446,7 @@ class TestExitsReachTheBrokerAsBefore:
     """Each exit, in a state this change acts in or beside one, and what
     crossed the IB adapter.
 
-    MEASURED against the tree without the change (775ca930, 2026-12-15, this
+    MEASURED against the tree without the change (05c81f0f, 2026-12-15, this
     file run there with ``THE_STOPS_CANCEL = []``). Every exit is sent on both
     trees, and none is smaller, later or refused on this one. What differs:
 

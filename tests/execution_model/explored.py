@@ -360,7 +360,7 @@ def _put_back(order, step) -> bool:
     and to the instrument, the side, the type, the prices, the owner and the size that was left
     it is an order that was live in the book the call began with, which the call asked the
     broker to cancel and which has ended. (The owner's decision 4, built by D36, commit
-    1a8aa2d7: after the broker rejects an operator's approve, the exits that were cancelled to
+    6cbfda59: after the broker rejects an operator's approve, the exits that were cancelled to
     make room for it are put back, no larger than the position.)"""
     before, after = _book(step.before), _book(step.after)
 
@@ -587,7 +587,7 @@ FN_AE = Finding(
            'a request that crosses the position, NOT through the direct door; what reached the broker is its '
            'reducing half, to the share, in one order, which the broker ended unfilled of its own accord (and, '
            'since D36, the working exits the call had cancelled for it, put back as they were); and the call '
-           'failed. (The direct door is held out since the review of 2026-12-16: until D57, commit 33a29257, a '
+           'failed. (The direct door is held out since the review of 2026-12-16: until D57, commit 3063fb2b, a '
            'direct order through zero sent both its parts whatever the broker said of the first, and this finding '
            'never answered there. Since that unit the direct door stops as the approve path does, and the '
            'allowance for a put-back, which D36 forces for the approve path, would have answered for it with no '
@@ -666,7 +666,7 @@ WHERE = {
 # holds each sequence says what is still so at the broker.
 CLOSED = {
     'FN-AD (the conversion of an entry)': (
-        'BUG-64, commit c5ab5a1f (D61, the owner\'s decision 7: "to-market asks before it cancels")',
+        'BUG-64, commit 2085429a (D61, the owner\'s decision 7: "to-market asks before it cancels")',
         'A conversion to market of an order that OPENS, asked while the socket is down, is ANSWERED: a refusal '
         'that says nothing was sent, where the caller was handed the exception of the cancel it asked for first. '
         'Nothing reaches the broker, as before. The conversion of an EXIT asks no such question and still ends '
@@ -674,24 +674,24 @@ CLOSED = {
         'tests/test_execution_model.py::test_a_conversion_of_an_entry_asked_with_the_link_down_is_answered_with_'
         'a_refusal'),
     'FN-J (further)': (
-        'BUG-05, commit 34ecd3fa',
+        'BUG-05, commit b03a1e9c',
         'A FAILED placement through the approve path (a flip whose opening half is refused) and a conversion '
         'to market name the working exits their placement cancelled.',
         'tests/test_execution_model.py::test_an_exit_through_the_approve_path_names_what_it_cancelled_whatever_'
         'it_then_answers'),
     'FN-AC': (
-        'BUG-05, commit 34ecd3fa',
+        'BUG-05, commit b03a1e9c',
         'Two alternatives that a rejected protective order displaced are still put back one after the other, '
         'and the second still cancels the first again; the ANSWER is now true (the one that was cancelled '
         'again is reported as not restored, under the id it had). Nothing changed at the broker: the '
         'take-profit stays lost. (The clamp the owner decided for the put-back, decision 4, is built since D36, '
-        'commit 1a8aa2d7: each is put back no larger than the position. This sequence is as it was.)',
+        'commit 6cbfda59: each is put back no larger than the position. This sequence is as it was.)',
         'tests/test_execution_model.py::test_two_alternatives_put_back_one_after_the_other_are_reported_as_they_'
         'ended'),
     'FN-AF': (
-        'BUG-05, commit 34ecd3fa',
+        'BUG-05, commit b03a1e9c',
         'An exit through the approve path that the broker rejects inside the call NAMES the working orders it '
-        'had cancelled. Since D36 (commit 1a8aa2d7, the owner\'s decision 4 of 2026-12-13) they are PUT BACK as '
+        'had cancelled. Since D36 (commit 6cbfda59, the owner\'s decision 4 of 2026-12-13) they are PUT BACK as '
         'well, one after the other, each no larger than the position: of the two waiting legs of a bracket the '
         'stop comes back, as an order of its own that is live against the position, and putting it back cancels '
         'the take-profit that was put back before it (what FN-AC was: the answer names the one that is lost).',

@@ -32,7 +32,7 @@ working stop, with a refused ``propose`` (the sentinel price), a refused ``recon
 unreadable fill) and the ledger's refusal in between - and what then reaches the broker when the
 SELLs are approved, against a world in which nothing was refused.
 
-The same exits were driven on the tree before the unit (425dc378, with this file copied into it)
+The same exits were driven on the tree before the unit (f9b5748e, with this file copied into it)
 and the records of the two trees compared as text: the nineteen exits beside the other account's
 stops and the same nineteen never reconciled (44 order frames, 6 cancels, the replies, the
 market-data requests), the two strategy closes, and the sleeve's orders with nothing refused -

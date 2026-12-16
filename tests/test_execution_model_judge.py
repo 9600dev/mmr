@@ -1395,7 +1395,7 @@ def _an_exit_beside_an_order_under_no_name_that_another_client_placed(theirs: fl
     (100.0, 'simple', 0.0), (100.0, 'protect', 0.0)])
 def test_an_exit_is_cut_or_deferred_around_an_order_this_client_did_not_place_as_the_owner_decided(theirs, kind, sent):
     """THE OWNER'S DECISION 12 (2026-12-13; the answers Q01 and Q02 of 2026-12-15; built by D38,
-    commit 28c4b2bf): an order MMR did not place holds its shares. MMR never cancels it, and an
+    commit a3b34186): an order MMR did not place holds its shares. MMR never cancels it, and an
     MMR exit, a protective stop included, is deferred or cut down around it.
 
     WHAT PRODUCTION DOES, held here: beside such an order for 30 the close goes out for the 70

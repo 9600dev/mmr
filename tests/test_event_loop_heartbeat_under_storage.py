@@ -8,7 +8,7 @@ ordinary connection), and the real Trader evaluates an opening order through
 the real risk gate on the real ``EventStore`` while a heartbeat task ticks on
 the same loop.
 
-Measured at a46ee8a (duckdb 2.0.1): a file held 2.5 s by a read-only attach ->
+Measured at bb94882 (duckdb 2.0.1): a file held 2.5 s by a read-only attach ->
 ``RiskGate.evaluate`` took 2.6-2.7 s and the loop was stalled for as long; the
 real backup of a 544 MB file -> 1.84 s; an exit queued behind the open was
 answered only when the read returned.

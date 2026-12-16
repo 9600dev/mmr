@@ -399,7 +399,7 @@ GATED_CROSSING = {
 # turnover cap is asked, in a sentence that holds nothing of the caller's, so
 # the request is filed REJECTED under any owner and its refusal is replayed.
 # Measured on the trunk with this unit's production files and with the ones
-# before it (882436d4): the same in every one of these cells, so they still
+# before it (d6e85202): the same in every one of these cells, so they still
 # say what this file is for - the unit changes no exit. What the cells were
 # written for (the cap's words under an owner called UNKNOWN / DEFERRED file
 # the request "may be asked again") is held by the approve path's cells and by

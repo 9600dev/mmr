@@ -482,7 +482,7 @@ def _reached(now, pct, threshold) -> str:
 
 # decision needed: should a threshold that is NaN be named, and is an infinite threshold the way to say no target / no stop?
 # Until that is decided, a threshold that is a number is compared AS IT STANDS, whatever number it is. Every answer
-# below is the one the check of 4bbe2ef gave for the same record and the same last trade, measured with that
+# below is the one the check of f9255e8 gave for the same record and the same last trade, measured with that
 # commit's engine file - which returned in every one of these cases.
 # (the record written into the watchlist, the last trade, the alerts)
 THRESHOLDS_COMPARED_AS_THEY_STAND = [
@@ -540,7 +540,7 @@ def test_a_threshold_that_is_a_number_is_compared_as_it_stands_as_it_was_before_
     a long tracked with a stop only (``add_pct=float("inf")``) and 4% down was
     "STOP-LOSS ... Consider closing" before and "cannot evaluate" after. Which
     answer is right is the owner's to say, so the answer here is the one the
-    check of 4bbe2ef gave: every row was measured with that commit's engine file,
+    check of f9255e8 gave: every row was measured with that commit's engine file,
     which RETURNED these alerts (it raised on none of the rows). The stop is
     compared first, as it stands; the target only when the stop did not fire, as
     it stands - so that a target which is no number at all is not even looked at
@@ -559,7 +559,7 @@ def test_without_a_price_a_threshold_is_not_looked_at_and_the_position_is_named_
     them, and without a price there is no move: a record whose threshold is no
     number - or not a finite one - is named as a position without a current
     price, like any other, not as a record that cannot be evaluated. That is
-    word for word what the check of 4bbe2ef answered for it (measured with that
+    word for word what the check of f9255e8 answered for it (measured with that
     commit's engine file: it looked at a record only once it had a price)."""
     engine = _engine_holding({'BHP': record}, {'data': []})
     assert check(engine) == [f'{NO_PRICE_LINE}BHP — stop-loss/target checks were SKIPPED for these positions this cycle '
@@ -575,7 +575,7 @@ def test_what_is_no_finite_number_is_nothing_and_not_a_zero(value):
     same), and a zero is refused by both like a None. It did show while a
     threshold was asked the same question, which this unit no longer does (a
     threshold is compared as it stands: ``_threshold``). So the function's own
-    word is pinned here, for whoever asks it next. (The engine of 4bbe2ef has
+    word is pinned here, for whoever asks it next. (The engine of f9255e8 has
     no such function: it read a price, an entry and a threshold as they stood.)"""
     assert load_loop_engine()._finite_number(value) is None
 
@@ -586,7 +586,7 @@ def test_the_other_pure_functions_say_nothing_with_none_too():
     price; a record ``track_position`` stores for a documented call has no
     problem; a threshold that is None is none - and, the other way, what is a
     number is that number and not None (a zero for a stop, a NaN, an integer too
-    large for a float). (4bbe2ef has none of the three.)"""
+    large for a float). (f9255e8 has none of the three.)"""
     engine = load_loop_engine()
     assert engine._current_price({'symbol': 'BHP', 'close': 50.0, 'last': None, 'bid': None}) is None
     assert engine._position_problem(_record()) is None
@@ -721,7 +721,7 @@ def test_whatever_a_record_holds_the_position_is_judged_or_named_and_nothing_is_
     comes to is no number at all, it is named in the "cannot evaluate" alert with
     that threshold. Never two of the three, never an exception.
 
-    (What the check of 4bbe2ef did with the same records: the same, for a record
+    (What the check of f9255e8 did with the same records: the same, for a record
     it could evaluate and a threshold that is a number - also one that is an
     infinity, a NaN or a bool. It raised where this one names: on a record that
     is no dict, on a side or an entry it could not compute with - or it judged
@@ -1101,7 +1101,7 @@ def test_with_no_configured_threshold_track_position_stores_the_engines_own_minu
     """TODAY, as it was before the repair: called without thresholds,
     ``track_position`` takes them from the configuration - and when the
     configuration has no such key (it can be assigned whole), from the engine's
-    own -1.5 and 2.0. The statement is 4bbe2ef's, word for word, and the unit
+    own -1.5 and 2.0. The statement is f9255e8's, word for word, and the unit
     leaves it. It was held until now only by the generated property over every
     call (tests/test_loop_engine_exits.py), which draws this case in some of its
     examples: in a pass of wrong changes over the engine, a default of -2.5 for
@@ -1122,7 +1122,7 @@ SHORT_AT_ITS_TARGET_AT_48 = ('TARGET-HIT BHP: SHORT 350@50.00, now 48.00 (+4.00%
 # decision needed: should a threshold that is NaN be named, and is an infinite threshold the way to say no target / no stop?
 # ``track_position`` stores float("inf"), float("-inf") and float("nan") - and the texts "inf" and "nan", which
 # float() reads - like any other number, as it always did, and the monitor compares what is stored as it stands.
-# Every answer below is the one the check of 4bbe2ef gave for the same call and the same last trade, measured with
+# Every answer below is the one the check of f9255e8 gave for the same call and the same last trade, measured with
 # that commit's engine file. (the call, the last trade, the alerts)
 TRACKED_WITH_A_THRESHOLD_THAT_IS_NOT_FINITE = [
     # a stop only: an infinite target
@@ -1163,7 +1163,7 @@ def test_today_a_threshold_that_is_not_finite_is_stored_and_compared_as_it_stand
     minus infinity leaves the target only; a NaN is never crossed. The repair as
     first built named such a position at every check and never judged it, which
     took away the STOP-LOSS the old check gave it on a current price. The
-    answers here are the old check's (the engine file of 4bbe2ef returned each
+    answers here are the old check's (the engine file of f9255e8 returned each
     of them), with the position beside it judged as ever, at this check and at
     the next."""
     quotes = {'data': [{'symbol': 'BHP', 'last': last}, {'symbol': 'CBA', 'last': 97.0}]}

@@ -26,7 +26,7 @@ WHAT THE UNIT LANDED, AND WHAT THIS FILE IS FOR
     feed of a holding is published from IB's own definition of its conId
     (tests/test_runtime_managed_dispatch.py). This file is the differential of
     exits for them: it names nothing the unit added, it passes as it stands on
-    the tree before the unit (edd89688), and with ``MMR_D97_EXIT_DUMP`` set to
+    the tree before the unit (eb00e312), and with ``MMR_D97_EXIT_DUMP`` set to
     a path every scenario appends what it observed there as one JSON line -
     the two trees' files were identical in all thirteen scenarios.
 

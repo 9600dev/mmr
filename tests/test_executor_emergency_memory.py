@@ -36,7 +36,7 @@ a recorder: it never fills.
 
 Nothing here imports the pure sizing module. The file states what the loop did
 while it stood inline in ``_retry_emergency_exits`` and passes, unchanged, on
-that code (a46ee8a: 31 passed). It is why the sizing, once extracted, is handed
+that code (bb94882: 31 passed). It is why the sizing, once extracted, is handed
 its facts on demand instead of having them gathered up front. Gathered up
 front (470e04d) 15 of the 31 fail: in five the exit that the loop sized is not
 sent, in one a reduction goes out that the loop refused, in three an obsolete

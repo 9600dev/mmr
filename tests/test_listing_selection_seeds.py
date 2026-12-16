@@ -3,7 +3,7 @@
 A ticker can have several listings (BHP in Sydney and as an ADR in New York;
 STM in Paris and Milan, both in EUR). An order must be for the ONE listing the
 caller named, or refused naming the candidates - never one of several picked
-by row order. At a46ee8a the refusal was pinned against a mock that returned two
+by row order. At bb94882 the refusal was pinned against a mock that returned two
 rows: the real service answering a ticker with its first row only, a collapse
 keyed by ticker, and two conjuncts of the listing predicate ('the conId is a
 positive int', 'the security type is the one asked for') could each be changed

@@ -8,7 +8,7 @@ through it in exactly the states those repairs touch and pins, order by order
 and cancel by cancel, what the broker receives.
 
 It was written as a DIFFERENTIAL: every scenario was run on the tree before
-the unit (9976c304) and on the tree after it.
+the unit (7e5c2f6f) and on the tree after it.
 
   * UNCHANGED - thirteen exits: a plain close, a partial close, an exit beside
     a working stop of its own owner, the reduction half and both halves of a

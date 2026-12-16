@@ -1,7 +1,7 @@
 {
   "review_date_local": "2026-09-08",
   "recorded_at_utc": "2026-09-09T03:38:30.300878+00:00",
-  "reviewed_commit": "e6918526d4915c44473996278322146188a8ce6a",
+  "reviewed_commit": "1366327ccdc9304286c27b8e145d5f9a8fdb562a",
   "environment": {
     "python": "3.12.13",
     "platform": "macOS-26.6.2-arm64-arm-64bit",

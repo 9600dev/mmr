@@ -283,7 +283,7 @@ def test_a_connection_error_while_the_client_says_it_is_connected_is_not_reworde
 # BUG-235: the command reads what happened to the order
 # ---------------------------------------------------------------------------
 #
-# As found (b983833c), for every one of the six cases below: "Cancelled order
+# As found (065f8e7e), for every one of the six cases below: "Cancelled order
 # 11", success true, exit status 0 - and one cancel request written to IB,
 # which is as it stays.
 
@@ -410,7 +410,7 @@ def test_control_the_servers_answer_for_a_finished_order_stays_a_success():
 # BUG-271 (the trader's half): the ERROR for one cancel asked again and again
 # ---------------------------------------------------------------------------
 #
-# As found (b983833c): one ERROR per request. The strategy executor asks for
+# As found (065f8e7e): one ERROR per request. The strategy executor asks for
 # the cancel of a holding's stop on every management pass, once a second.
 
 class _Clock:

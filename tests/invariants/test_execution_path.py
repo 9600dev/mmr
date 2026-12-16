@@ -1614,7 +1614,7 @@ def test_fn_c_a_close_is_not_clamped_by_another_owners_resting_bracket():
 # 10.00 stock, a 200,000 short, passed the 10 % cap that refuses it on the approve path, and with no quote at
 # all it still opened. It was pinned to trader/trading/trading_runtime.py:9378-9383 and
 # trader/trading/executioner.py:1922-1960; the valuation is trader/trading/gate_valuation.py now.
-FN_D_CLOSED_BY = ('BUG-01, commit de0407c9: the direct path values an opening order no lower than the documented '
+FN_D_CLOSED_BY = ('BUG-01, commit 94a48c31: the direct path values an opening order no lower than the documented '
                   'rule (a SELL that opens a short at the higher of its limit and the live price; no quote, not '
                   'evaluable)')
 
@@ -1759,7 +1759,7 @@ def _said(judge) -> list:
     return [stated(verdict, step) for step in judge.steps for verdict in step.unattributed]
 
 
-# FN-I AGAIN, BY A ROAD THAT A MERGED UNIT BUILT. A finding AGAINST BUG-69 (commit c84949f7), not an older one seen
+# FN-I AGAIN, BY A ROAD THAT A MERGED UNIT BUILT. A finding AGAINST BUG-69 (commit d6be2b3f), not an older one seen
 # again: before that unit the sequence below placed the close (a first setup that the broker left unanswered died
 # in a task nobody awaited, and the socket stayed up: FN-V as it was). The unit forces the reconnect path to run
 # the setup again, so for the seconds of that reconnection the link is down BY PRODUCTION'S OWN DOING, and an exit
@@ -1768,7 +1768,7 @@ def _said(judge) -> list:
 # window is the reconnection itself: asked five seconds later, with the link back and the setup still owed, the
 # same close is placed. Found by the soak's fixed seed, walk 29, where it was a cover of a short.)
 #
-# WHAT D07b REPAIRED OF IT, AND WHAT IS LEFT (commits dc203c78 and 3c96d793, on the trunk of fast-batch-25). The
+# WHAT D07b REPAIRED OF IT, AND WHAT IS LEFT (commits 17cb32c3 and b24be8c8, on the trunk of fast-batch-25). The
 # refusal is still made at the first asking and still journaled REJECTED, so the specification still says I3
 # `final` there: the line below is the line that was pinned. What changed is what comes of it. THE SAME PROCESS
 # claims the intent again from its own memory once a setup has completed, and the close is PLACED at the repeat
@@ -1777,9 +1777,9 @@ def _said(judge) -> list:
 # report says so, under what it stopped at). And the exit is served at the REPEAT, not at the first asking,
 # where the owner's decision 17a says "exits served until setup completes".
 @finding('FN-I', 'the link is down by production\'s own doing while it reconnects to run again a first setup the '
-                 'broker left unanswered (BUG-69, commit c84949f7), and an exit asked then is journaled REJECTED: '
+                 'broker left unanswered (BUG-69, commit d6be2b3f), and an exit asked then is journaled REJECTED: '
                  'before that unit the same close was placed, and the owner\'s decision 17a says exits are served '
-                 'until a setup completes. Since D07b (commit 3c96d793) the same process places it when it is '
+                 'until a setup completes. Since D07b (commit b24be8c8) the same process places it when it is '
                  'asked again after a setup has completed; it is still not served at the first asking, and after '
                  'a restart of the process the refusal is replayed for good',
          'trader/trading/trading_runtime.py:2071-2079', 'trader/trading/trading_runtime.py:6623',
@@ -1828,8 +1828,8 @@ def test_fn_i_an_exit_asked_while_production_reconnects_to_run_its_setup_again_i
 # trader/messaging/trader_service_api.py:401-489, trader/trading/trading_runtime.py:8426-8555); and a direct
 # SELL that crossed the position and placed both halves lost the record of the stop its reduction cancelled
 # (the second placement reset it: trader/trading/executioner.py:740).
-FN_J_CLOSED_BY = ('BUG-05, commit 34ecd3fa: exits a placement cancelled are accounted for by that placement, on '
-                  'every path (and, for a flip with both halves placed, BUG-55, commit 4f0eff53)')
+FN_J_CLOSED_BY = ('BUG-05, commit b03a1e9c: exits a placement cancelled are accounted for by that placement, on '
+                  'every path (and, for a flip with both halves placed, BUG-55, commit cf00564f)')
 
 
 @closed('FN-J', FN_J_CLOSED_BY)
@@ -1851,7 +1851,7 @@ def test_fn_j_a_close_through_the_approve_path_that_the_broker_rejects_does_not_
     order of the call is the old stop again, 100 at its own trigger, and it is working. (The
     same request through ``protect`` is ``test_i5f_...``: the old stop is put back there too.)
 
-    THE OWNER'S DECISION 4 OF 2026-12-13, BUILT (D36, commit 1a8aa2d7): an exit cancelled for
+    THE OWNER'S DECISION 4 OF 2026-12-13, BUILT (D36, commit 6cbfda59): an exit cancelled for
     an operator's approve the broker then rejects is put back, no larger than the position.
     Until that unit the failure NAMED the stop and nothing was put back: the position was left
     with neither the stop nor the close, and this test said so, "so that the change which
@@ -1878,7 +1878,7 @@ UNCONFIRMED_CANCEL = ('trader/trading/executioner.py:1077', 'trader/trading/exec
                       'trader/trading/trading_runtime.py:5096-5109')
 
 
-@closed('FN-K', 'BUG-207, commit cc97d065: a cancel that was requested and not confirmed in time is named in the '
+@closed('FN-K', 'BUG-207, commit 258e35f6: a cancel that was requested and not confirmed in time is named in the '
                 'failure of `close` / `sell` and `protect`')
 def test_fn_k_a_cancel_that_is_not_confirmed_in_time_is_named_in_the_failure():
     """100 held under a stop; the broker does not confirm cancels. A close of 40 on the direct
@@ -1911,7 +1911,7 @@ def test_fn_k_a_cancel_that_is_not_confirmed_in_time_is_named_in_the_failure_of_
                 '| failed not-submitted RETRYABLE')
 
 
-@closed('FN-L', 'BUG-55, commit 4f0eff53: the record of displaced exits lasts for the whole placement: a flip no '
+@closed('FN-L', 'BUG-55, commit cf00564f: the record of displaced exits lasts for the whole placement: a flip no '
                 'longer erases it')
 def test_fn_l_a_direct_flip_names_the_stop_its_reduction_cancelled():
     """100 held under a stop; SELL 150 on the direct path. Both halves are placed, and the answer
@@ -1973,7 +1973,7 @@ def test_fn_t_opens_are_served_after_a_restart_on_a_database_with_executions():
 # again, and refused an exit for good as an open (I11/swallowed, I3/final). The unit below runs the setup again
 # (so nothing is swallowed, and a close asked AFTER a setup has completed is placed: the first sequence). The
 # other half stands for as long as that first setup is owed, and the unit made it WORSE: the second sequence.
-SETUP_IS_RUN_AGAIN = ('BUG-69, commit c84949f7 (owner decision 17a: retry, never exit): a subscription setup that '
+SETUP_IS_RUN_AGAIN = ('BUG-69, commit d6be2b3f (owner decision 17a: retry, never exit): a subscription setup that '
                       'does not complete is run again; no opening until it has')
 
 
@@ -2014,15 +2014,15 @@ SETUP_OWED = ('trader/trading/trading_runtime.py:3044-3047', 'trader/trading/tra
 
 
 #
-# WHAT D07b REPAIRED OF IT, AND WHAT IS LEFT (commits dc203c78 and 3c96d793): as for FN-I's second sequence, above.
+# WHAT D07b REPAIRED OF IT, AND WHAT IS LEFT (commits 17cb32c3 and b24be8c8): as for FN-I's second sequence, above.
 # The close is still refused at the first asking and journaled REJECTED (the pinned line); the same process
 # places it at the repeat once a setup has completed (the first world); after a restart of the process the
 # refusal is replayed for good (the second world).
 @finding('FN-V', 'for as long as the first setup of a process is owed (the broker leaves the positions request '
                  'unanswered) no position has been read on its connection: a close is taken for an opening and '
-                 'refused; since BUG-69, commit c84949f7, in the nominal world too, where the same close '
+                 'refused; since BUG-69, commit d6be2b3f, in the nominal world too, where the same close '
                  'was placed before; the owner\'s decision 17a says exits are served until a setup completes. '
-                 'Since D07b (commit 3c96d793) the same process places it when it is asked again after a setup '
+                 'Since D07b (commit b24be8c8) the same process places it when it is asked again after a setup '
                  'has completed; it is still not served at the first asking, and after a restart of the process '
                  'the refusal is replayed for good',
          *SETUP_OWED)
@@ -2122,7 +2122,7 @@ def test_fn_w_nothing_opens_on_a_synced_process_while_the_broker_is_not_answerin
 # verdict on its order, and on a rejection puts them back (the owner's decision 4, and his answer Q04 of
 # 2026-12-15). What is NOT built, and is not this sequence: a close that is refused CLEANLY after its stop is gone
 # and before anything is sent (the owner's N1); no sequence of the model makes one.
-@closed('FN-N', 'D57 (BUG-05, commit 33a29257; the owner\'s decision 4 and his answer Q04 of 2026-12-15): after the '
+@closed('FN-N', 'D57 (BUG-05, commit 3063fb2b; the owner\'s decision 4 and his answer Q04 of 2026-12-15): after the '
                 'broker rejects a direct `close` or `sell` that cancelled the caller\'s exits, they are put back')
 def test_fn_n_a_direct_close_the_broker_rejects_names_the_stop_it_displaced():
     """100 held under the operator's stop. The operator closes on the direct path, and the broker
@@ -2294,7 +2294,7 @@ def the_diagnosis_in_words(reply) -> dict:
 # FN-R, CLOSED. The diagnosis a refusal carries printed the two connection flags under each other's names:
 # with the broker link down it said that the link was up and storage was down (trader/common/exceptions.py).
 
-@closed('FN-R', 'BUG-430, commit 2afc62e8: a refusal\'s diagnosis prints each connection flag under its own name',
+@closed('FN-R', 'BUG-430, commit 24bdff1b: a refusal\'s diagnosis prints each connection flag under its own name',
         judged=False)
 def test_fn_r_the_diagnosis_in_a_refusal_says_which_connection_is_down():
     """The sequence of FN-I: the socket drops and a close is refused. The refusal is production's
@@ -2393,7 +2393,7 @@ def test_every_finding_is_pinned_as_a_strict_xfail_that_expects_only_itself_or_s
     assert set(CLOSED) & set(PINS) == {'FN-K', 'FN-V', 'FN-W'}
     # What a merged unit made WORSE for an exit is pinned, and says which unit: two sequences, both of BUG-69.
     against = {test.__name__ for pins in PINS.values() for test, harm, _where in pins
-               if 'BUG-69, commit c84949f7' in harm}
+               if 'BUG-69, commit d6be2b3f' in harm}
     assert against == {'test_fn_i_an_exit_asked_while_production_reconnects_to_run_its_setup_again_is_not_refused_'
                        'for_good', 'test_fn_v_a_close_asked_while_the_first_setup_is_owed_is_not_refused_for_good_'
                        'as_an_open'}

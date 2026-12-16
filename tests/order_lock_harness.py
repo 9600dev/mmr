@@ -837,7 +837,7 @@ class Quotes:
     """``client.get_snapshot`` for the fake broker: per instrument, an answer and how long it takes.
 
     The waits are the ones the snapshot path really makes (measured with the
-    real ``IBAIORx.get_snapshot`` at a46ee8a, BUG-66): 4.1 s for a stream that
+    real ``IBAIORx.get_snapshot`` at bb94882, BUG-66): 4.1 s for a stream that
     has a last trade and no book, 6.1 s for an instrument that is quoted and
     never trades (a currency pair), 15.0 s of silence and then an error.
     And 17.0 s for a first tick that comes 0.1 s before the request would have

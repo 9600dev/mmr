@@ -67,7 +67,7 @@ def _identity(trade):
 # ---------------------------------------------------------------------------
 
 def _add_update_trade_as_it_was(orders, trades, order):
-    """``BookSubject.add_update_trade`` as it stood before this unit (89411c5)."""
+    """``BookSubject.add_update_trade`` as it stood before this unit (ee53b18)."""
     if type(order) is Trade:
         if order.order.orderId not in trades: trades[order.order.orderId] = []
         if order.order.orderId not in orders: orders[order.order.orderId] = []

@@ -36,7 +36,7 @@ the real risk gate, chokepoint, reduction coordination, the durable intent
 journal) over the recording broker.
 
 WHAT IS COMPARED WITH THE BASE TREE. ``AS_THE_BASE_TREE_SENT`` was recorded on
-the tree before the unit (f3ae013e, this file copied into a scratch worktree
+the tree before the unit (829144a5, this file copied into a scratch worktree
 of it; ``record_everything()``): for every state and every exit, the orders
 the exit put at the broker in every field the recorder keeps, the order ids
 it cancelled, what is left working, and whether it succeeded and with what
@@ -185,7 +185,7 @@ def record_everything():
     return {(state, exit_): _make(state, exit_) for state in STATES for exit_ in EXITS}
 
 
-# Recorded on the tree before the unit (f3ae013e): `record_everything()`.
+# Recorded on the tree before the unit (829144a5): `record_everything()`.
 # An order is (symbol, side, size, type, limit, stop, parent, transmit, time in force, owner, in the pinned account).
 AS_THE_BASE_TREE_SENT = {
     ('nothing before', 'a plain close'): {

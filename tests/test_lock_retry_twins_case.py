@@ -13,7 +13,7 @@ DuckDB quotes the name the directory really has: a damaged database under
 `blocker/`, reached as `BLOCKER/` (a `duckdb_path` typed in another case), was
 waited for 8 times by the backup and 12 times by the usage report, which then
 said "database stayed locked by another process" about a file that is not a
-database. Measured on f3ae013e.
+database. Measured on 829144a5.
 
 What holds now:
 

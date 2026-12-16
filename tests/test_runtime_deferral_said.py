@@ -28,7 +28,7 @@ and by the clock, the one beside a working broker stop, the retired
 deployment's, the operator's close, the close of what a sale outside left,
 the strategy's own SELL and the reduction of a SELL for more than is held -
 in the states the unit touches. Each of those tests passes unchanged on the
-tree before the unit (ae500ef3): same order, same size, same second.
+tree before the unit (c1be5015): same order, same size, same second.
 
 The harness is that of tests/test_runtime_conid_exits.py: the real
 ``StrategyRuntime`` and the real ``AutoExecutor``; ``_a_start`` is the real

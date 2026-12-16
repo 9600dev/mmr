@@ -12,7 +12,7 @@ proposal typed in another spelling, resolved by propose itself - and pins,
 order by order and cancel by cancel, what the broker receives.
 
 It was written as a DIFFERENTIAL: every scenario was run on the tree before
-the unit (856d0709) and on the tree with it.
+the unit (fc65ecbc) and on the tree with it.
 
   * UNCHANGED - eleven exits: a plain close, a partial close, an exit beside
     a working stop, the cover of a short, a strategy's close and an

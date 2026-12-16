@@ -28,7 +28,7 @@ tests/test_to_market_at_the_broker.py.
    the CLI has, typed as it is written, for the instrument of that order.
 
 3. WHAT DID NOT CHANGE. ``_to_market_at_89411c5`` below is ``MMR.to_market``
-   as it stood at commit 89411c5 (the same text at 4e44d43, the commit the
+   as it stood at commit ee53b18 (the same text at 9081610, the commit the
    repair was built on), verbatim. Two identical floors are built for every
    case; one is asked through the SDK as it is now, the other through the
    function as it was. For an order that is still working at the first look -
@@ -51,7 +51,7 @@ the order does not reduce it - is converted only when the server calls the
 instrument's quote usable for an opening, and the server is asked BEFORE the
 cancel (``get_opening_quote``, a read). The same lines were added to
 ``_to_market_at_89411c5``, which from that block on is no longer the text of
-89411c5. In this file the server's quote is always usable, so both functions
+ee53b18. In this file the server's quote is always usable, so both functions
 make the same two extra reads and then do what they did; what the question
 changes is in tests/test_to_market_asks_before_it_cancels.py. A currency pair
 is not asked (the server does not value a pair given as a quantity on a

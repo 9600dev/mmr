@@ -22,7 +22,7 @@ status for the request and the "nothing was sent" flag.
 
 It asserts nothing about the new sentences and imports nothing the unit
 added, so that it runs UNCHANGED on the tree before the unit: it passed
-there (ecfa2eff, a scratch worktree) and passes here, cell for cell. That is
+there (c5132cc4, a scratch worktree) and passes here, cell for cell. That is
 the comparison. The only cell in which the unit changes what is written to
 the broker is the last test of the first state: after a `protect` IB rejects, the copy of the
 other client's order is no longer placed - which is the repair, is not an

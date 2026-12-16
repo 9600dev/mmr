@@ -173,7 +173,7 @@ an exact predicate on the structured record, its positive (a short sequence thro
 stack that shows it, pinned to the verdict), its near-misses, and a strict xfail that names
 the finding.
 
-    FN-AK   CLOSED IN PART (BUG-69, commit c84949f7, the owner's decision 17a). It was NEW
+    FN-AK   CLOSED IN PART (BUG-69, commit d6be2b3f, the owner's decision 17a). It was NEW
             here: a process that STARTS while the broker leaves the positions or the
             open-orders request unanswered came up with its connect handler dead: the
             handler raised ``TimeoutError`` after the thirty seconds a start-up read is
@@ -206,7 +206,7 @@ the finding.
             report that has not arrived.
     FN-H    further: the flip whose reducing half another owner cut short still crosses
             the position, by less than its legs are for.
-    FN-L    CLOSED with FN-L itself (BUG-55, commit 4f0eff53). It was further: a direct
+    FN-L    CLOSED with FN-L itself (BUG-55, commit cf00564f). It was further: a direct
             flip AS REPORTED lost the record of what it cancelled.
 
     WHAT NAMED SEEDS LEFT STANDING is not pinned here: nobody has triaged it, and a walk of
@@ -1011,7 +1011,7 @@ def _a_reduction_sent_as_an_opening(order, call) -> bool:
 # the position as it was reported when the call RETURNED, because a position report (itself one
 # fill behind) landed while the call ran. The call that showed it was a direct exit, and what
 # it ran through was the tenth of a second it waited for a quote. A reduction waits for no
-# quote since D41 (BUG-66, commit 34e9dbdb), so nothing lands between its read and its send: in
+# quote since D41 (BUG-66, commit c7c5c6b8), so nothing lands between its read and its send: in
 # no walk of the fixed seed and in no sequence on record does that way answer for anything, and
 # a predicate that answers for nothing can only forgive something new. It is gone from the
 # register (``CLOSED``), and the sequence that showed it is a test of what happens now
@@ -1175,7 +1175,7 @@ FURTHER = {'FN-A': A_SOAKED, 'FN-AB': AB_SOAKED, 'FN-H': H_SOAKED, 'FN-I': I_SOA
 # tried again until the socket next dropped. (It was the mechanism of the pinned sequences'
 # FN-V, as the soak met it.)
 #
-# BUG-69 (commit c84949f7; the owner's decision 17a: "retry, never exit") closed it: a setup
+# BUG-69 (commit d6be2b3f; the owner's decision 17a: "retry, never exit") closed it: a setup
 # that does not complete on a first connect is said once at ERROR and production's own
 # reconnect path is forced, which awaits the handler and tries again on its backoff. Until a
 # setup has completed on the current connection every opening is refused.
@@ -1221,19 +1221,19 @@ WHERE: dict = {}
 
 # id -> (the defect and the commit that closed it, what it changed, the test that holds the sequence now).
 CLOSED = {
-    'FN-AK': ('BUG-69, commit c84949f7 (owner decision 17a)',
+    'FN-AK': ('BUG-69, commit d6be2b3f (owner decision 17a)',
               'A setup that does not complete on a first connect is run again by production\'s reconnect path; '
               'nothing is swallowed, and no opening is placed until a setup has completed. CLOSED IN PART: an '
               'exit asked while that first setup is owed is refused for good in two ways that the same unit '
               'made (AGAINST_THE_UNIT), where it was placed before.',
               'tests/test_execution_model_soak.py::test_a_process_that_starts_while_a_read_goes_unanswered_runs_'
               'its_setup_again'),
-    'FN-L (further)': ('BUG-55, commit 4f0eff53',
+    'FN-L (further)': ('BUG-55, commit cf00564f',
                        'A direct flip as REPORTED (the position report behind) names the working orders its '
                        'reduction cancelled, as a flip of the position that is held does.',
                        'tests/test_execution_model_soak.py::test_a_direct_flip_as_reported_names_what_it_cancelled'),
     'FN-A (further: a report that lands while the call runs)': (
-        'BUG-66, commit 34e9dbdb (D41, owner decision 16a)',
+        'BUG-66, commit c7c5c6b8 (D41, owner decision 16a)',
         'A direct exit waits for no quote, so no position report lands between its read of the position and its '
         'send: it is read on the report as it stood when it was asked, and where that leaves it no room beside '
         'the caller\'s working exits it takes their place and names them. The room it used to take from a report '
@@ -2331,7 +2331,7 @@ def test_a_start_up_read_left_unanswered_after_a_reconnection_is_asked_again_by_
 
 
 def test_a_process_that_starts_while_a_read_goes_unanswered_runs_its_setup_again():
-    """What FN-AK was, as it is now (BUG-69, commit c84949f7; the owner's decision 17a). The two
+    """What FN-AK was, as it is now (BUG-69, commit d6be2b3f; the owner's decision 17a). The two
     sequences that showed it: a process STARTS while the broker leaves the open-orders, or
     the positions, request unanswered. The setup of that first connect does not complete.
     Production no longer lets it die in a task nobody awaits: nothing is swallowed, nothing
@@ -2410,7 +2410,7 @@ def owed_setup(verdict, step, record) -> str:
 
 
 def test_an_exit_asked_while_a_first_setup_is_owed_is_refused_for_good_and_two_older_findings_answer_for_it():
-    """WHAT BUG-69 (commit c84949f7) MADE WORSE FOR AN EXIT, in a walk's own world, and WHO ANSWERS
+    """WHAT BUG-69 (commit d6be2b3f) MADE WORSE FOR AN EXIT, in a walk's own world, and WHO ANSWERS
     FOR IT. A process starts while the broker leaves a start-up read unanswered, 100 held, and
     a close of 40 is asked: at once, where it is the open-orders request (the link is down:
     production is reconnecting to run its setup again); a minute on, where it is the positions
@@ -2436,7 +2436,7 @@ def test_an_exit_asked_while_a_first_setup_is_owed_is_refused_for_good_and_two_o
         assert (close.before.reported[X.conid] == close.before.truth[X.conid] == 100.0) == (way == 'the link is down')
         judged = replay(scenario, names, pinned=PINNED)
         assert judged.stands == () and judged.answered == ((answers, 1),), (way, judged.answered)
-        assert f'def {pinned_as}():' in pins and 'BUG-69, commit c84949f7' in pins, way
+        assert f'def {pinned_as}():' in pins and 'BUG-69, commit d6be2b3f' in pins, way
         # ... and the detector that reads the steps before says which of the two ways it is. It says nothing
         # where the position has traded since the process started: that is FN-A as it was found (a position
         # report that is behind a fill), whatever restarted before it.
@@ -2463,7 +2463,7 @@ def test_an_exit_asked_while_a_first_setup_is_owed_is_refused_for_good_and_two_o
 
 
 def test_a_direct_flip_as_reported_names_what_it_cancelled():
-    """What the soak's further shape of FN-L was, as it is now (BUG-55, commit 4f0eff53). Between
+    """What the soak's further shape of FN-L was, as it is now (BUG-55, commit cf00564f). Between
     a fill and the position report that reflects it a direct order that only opens crosses
     the REPORTED position: both halves are placed, and the caller's working orders are
     cancelled for a reduction that reduces nothing. That is still so, and still FN-A's (the
@@ -2489,7 +2489,7 @@ def test_a_direct_exit_is_read_on_the_report_as_it_stood_when_it_was_asked_and_n
     exits of the approve path are working for all of them, the position report says 60, and a
     report that is one fill behind (160) is on its way when a direct exit of 40 is asked.
 
-    Until D41 (BUG-66, commit 34e9dbdb) the direct exit waited a tenth of a second for a
+    Until D41 (BUG-66, commit c7c5c6b8) the direct exit waited a tenth of a second for a
     quote, the late report landed in it, and the exit took its room from THAT position: it went
     out beside the two, and 140 could sell against 100 (two verdicts of I2, which only the soak's
     register answered for). A reduction waits for no quote now. The exit is read on the report
@@ -4074,7 +4074,7 @@ def test_a_finding_answers_in_a_walk_of_the_fixed_seed_for_what_is_on_record_for
 TAKEN_AGAIN_OVER = {
     29: (29, 'approve.buy-100-mkt.bracket', 'FN-I',
          'I3/final SIMX cover=290 owed=100 own=100 position=-290 reducing=100 working=100 '
-         '| failed not-submitted REJECTED', 'BUG-69, commit c84949f7'),
+         '| failed not-submitted REJECTED', 'BUG-69, commit d6be2b3f'),
 }
 
 
@@ -4272,7 +4272,7 @@ if MINE:
 #                it FN-D's in one, FN-K's in 5, FN-AF's in 1; three of the 74 are requests that only open).
 #     walk 29    in-from-flat/open-orders-unanswered. The other two, at one instant: right after the restart of
 #                symbol 28 the link is down, because production is reconnecting to run its setup again
-#                (BUG-69, commit c84949f7). An open asked then (symbol 27, after the restart before) is
+#                (BUG-69, commit d6be2b3f). An open asked then (symbol 27, after the restart before) is
 #                refused, where FN-W had answered for its placement. And AN EXIT IS REFUSED FOR GOOD THAT WAS
 #                PLACED BEFORE: symbol 29, a cover of 100 against a short of 290. FN-I answers for it (0 to 1
 #                in this walk, and in no other walk does any finding answer for more). That is a finding
@@ -4293,7 +4293,7 @@ if MINE:
 # taken again over another such verdict fails until that walk is on the list.
 #
 # AND WHAT IT WAS TAKEN AGAIN OVER THE SECOND TIME, WALK BY WALK (2026-12-15: the trunk as of fast-batch-17,
-# against the model as it stood on the trunk of ae500ef3, commit 506ffb57; every judged step of every walk
+# against the model as it stood on the trunk of c1be5015, commit 0060a8cf; every judged step of every walk
 # compared on both trees: what was held, told and reported, what was asked, every frame and every cancel, what
 # was said, every verdict and who answered, with the instants and the order numbers left out). In the totals
 # FN-A answers for 38 where it was 40 and FN-AD for 14 where it was 15, and nothing else moved. By walk:
@@ -4331,7 +4331,7 @@ if MINE:
 # last three of walk 59), ONE differs in what it put on the wire: the stop of walk 30, symbol 26.
 #
 # AND THE THIRD TIME, WALK BY WALK (2026-12-16: the final trunk, fast-batch-26, against the model as it stood on
-# the trunk of fast-batch-17, commit 1948baaa; every judged step of every walk on both trees, compared as the
+# the trunk of fast-batch-17, commit fc53e97d; every judged step of every walk on both trees, compared as the
 # second time). All 80 walks draw the same thirty symbols on both trees. The digest of 73 of them moved, for a
 # reason that is the harness's own: the simulated gateway says the type of a quote's data before its first
 # price (D60), a line more of the broker's side for every quote. In the totals: one order more (761), FN-AD

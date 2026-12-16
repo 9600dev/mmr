@@ -145,7 +145,7 @@ TWO_UNDER_ONE_ID = {
              ('tests/invariants/test_execution_chokepoint_table.py',
               "'FN-W: a US stock whose contract names one US venue as its route and ANOTHER as its listing")),
     'FN-AK': (('tests/test_execution_model_soak.py',                    # (closed in part by BUG-69, as FN-V is)
-               "'FN-AK': ('BUG-69, commit c84949f7 (owner decision 17a)',"),
+               "'FN-AK': ('BUG-69, commit d6be2b3f (owner decision 17a)',"),
               ('tests/test_execution_reach.py',
                "'FN-AK (a provisional id: reported with the reach ledger")),
 }
@@ -252,12 +252,12 @@ def test_the_designs_findings_are_the_rows_of_their_table_and_only_what_a_unit_c
     in_part = flat(section(10).split('**Closed in part, and still pinned for the rest.**')[1].split('### ')[0])
     assert re.findall(r'(FN-[A-Z]+)(?:, and FN-AK as the soak named the same start-up)?: ', in_part) == [
         'FN-K', 'FN-W', 'FN-AH', 'FN-V', 'FN-AD']
-    assert 'FN-AK as the soak named the same start-up' in in_part and '`c84949f7`' in in_part
+    assert 'FN-AK as the soak named the same start-up' in in_part and '`d6be2b3f`' in in_part
     assert {'FN-K', 'FN-W', 'FN-AH', 'FN-V', 'FN-AK', 'FN-AD'} <= set(pinned_rows)
     # (The sixth, on the final trunk: FN-AD is closed for the conversion of an entry, D61, and pinned on a cancel
     # and on the conversion of an exit. The exploration's register says which commit, and so does the paragraph.)
     assert set(explored.CLOSED) - {'FN-J (further)', 'FN-AC', 'FN-AF'} == {'FN-AD (the conversion of an entry)'}
-    assert 'c5ab5a1f' in explored.CLOSED['FN-AD (the conversion of an entry)'][0] and '`c5ab5a1f`' in in_part
+    assert '2085429a' in explored.CLOSED['FN-AD (the conversion of an entry)'][0] and '`2085429a`' in in_part
     for name, (_was, by, held) in closed.items():
         assert re.search(r'BUG-\d+, commits? `[0-9a-f]{8}`', by), (name, by)
         tests_named = re.findall(r'`(tests/[\w/]+\.py)` \(((?:`\w+(?:\.\.\.)?`(?:, )?)+)', held)
@@ -300,7 +300,7 @@ def test_what_a_merged_unit_made_worse_is_said_with_the_unit_and_is_pinned_where
     file's own table and the catalogue's scenarios."""
     worse = section(10).split('### Made worse by a merged unit')[1].split('### ')[0]
     says(10, '**One merged unit made two sequences WORSE for an exit, and both are pinned as findings against it**',
-         '**BUG-69, commit `c84949f7`**', 'opens refused, exits served until setup completes',
+         '**BUG-69, commit `d6be2b3f`**', 'opens refused, exits served until setup completes',
          'The unit\'s message says no exit is affected. Two are, and each was placed on the tree before the unit',
          '**Neither has a predicate of its own, and two older findings answer for them in a record.**',
          'Narrowing those two predicates is not done.',
@@ -327,7 +327,7 @@ def test_what_a_merged_unit_made_worse_is_said_with_the_unit_and_is_pinned_where
          '**In the same world it cuts an exit that\nwent out whole, and a third unit makes the service say "nothing '
          'was sent" of an exit that\nwas sent and has filled, when it is asked again**',
          '**So the unit cuts an exit in that world as well as placing an opening.**',
-         '**BUG-182 (fix unit C14), commit `4c78c290`**', '**Whether I5a is to read the\nintent is the owner\'s**')
+         '**BUG-182 (fix unit C14), commit `62c231c6`**', '**Whether I5a is to read the\nintent is the owner\'s**')
     # The two that the review of the first account found: each row names a green test and a strict xfail of the
     # reach ledger's file, the xfail's reason names the unit and its commit, and the sequences are the file's.
     reach = (REPOSITORY / 'tests' / 'test_execution_reach.py').read_text()
@@ -335,9 +335,9 @@ def test_what_a_merged_unit_made_worse_is_said_with_the_unit_and_is_pinned_where
     for (sequence, before, since, pinned), was, now, reason, unit in (
             (cut, '**SELL 150 MKT was placed whole**, SUBMITTED',
              '**SELL 100 MKT is placed and the other 50 shares of a genuine reduction are refused**',
-             'D41_WORSE_FOR_AN_EXIT', 'D41 (BUG-66, commit 34e9dbdb: a reduction waits for no quote) against FN-A'),
+             'D41_WORSE_FOR_AN_EXIT', 'D41 (BUG-66, commit c7c5c6b8: a reduction waits for no quote) against FN-A'),
             (told, 'leaves "not submitted" unset', '**says "not submitted"**',
-             'BUG_182_WORSE', 'BUG-182 (fix unit C14, commit 4c78c290:')):
+             'BUG_182_WORSE', 'BUG-182 (fix unit C14, commit 62c231c6:')):
         assert was in before and now in since and 'The specification says nothing' in since, sequence
         green, strict = re.findall(r'`(test_\w+)`', pinned)
         assert '`tests/test_execution_reach.py`' in pinned and strict.startswith('test_finding_')
@@ -410,7 +410,7 @@ def test_what_a_merged_unit_made_worse_is_said_with_the_unit_and_is_pinned_where
     assert 'marks=pytest.mark.xfail(strict=True, raises=AssertionError, reason=D41_EXTENT)' in reach
     (text,) = [ast.literal_eval(node.value) for node in reach_tree.body if isinstance(node, ast.Assign)
                and [ast.unparse(target) for target in node.targets] == ['D41_EXTENT']]
-    assert text.startswith('D41 (BUG-66, commit 34e9dbdb: a reduction waits for no quote) against FN-A, FN-AB and FN-B')
+    assert text.startswith('D41 (BUG-66, commit c7c5c6b8: a reduction waits for no quote) against FN-A, FN-AB and FN-B')
     refusing = [scenario for scenario in catalogue.scenarios(3) if scenario.environment.states]
     assert len(refusing) == 103 and {scenario.disposition.name for scenario in refusing} == {'prompt'}
     assert len(catalogue.scenarios(3)) == 152 and 'quote-silent' in catalogue.ENVIRONMENTS
@@ -423,7 +423,7 @@ def test_what_a_merged_unit_made_worse_is_said_with_the_unit_and_is_pinned_where
         assert pinned.startswith(identity) and name.startswith(f'test_{identity.lower().replace("-", "_")}_')
         (test,) = [node for node in module.body if isinstance(node, ast.FunctionDef) and node.name == name]
         (mark,) = [ast.unparse(each) for each in test.decorator_list]
-        assert mark.startswith(f"finding('{identity}', ") and 'BUG-69, commit c84949f7' in mark, name
+        assert mark.startswith(f"finding('{identity}', ") and 'BUG-69, commit d6be2b3f' in mark, name
     soak = (REPOSITORY / 'tests' / 'test_execution_model_soak.py').read_text()
     for held in ('AGAINST_THE_UNIT = (', 'TAKEN_AGAIN_OVER = {',
                  'WHAT THE RECORD BELOW WAS TAKEN AGAIN OVER, WALK BY WALK',
@@ -495,28 +495,28 @@ def test_what_the_second_trunk_changed_is_said_and_what_it_names_is_in_the_tree(
     for held, where in (
             ('def test_a_direct_exit_is_read_on_the_report_as_it_stood_when_it_was_asked_and_no_later():', soak),
             ("'FN-A (further: a report that lands while the call runs)': (", soak),
-            ('BUG-66, commit 34e9dbdb (D41, owner decision 16a)', soak),
+            ('BUG-66, commit c7c5c6b8 (D41, owner decision 16a)', soak),
             ('AND WHAT IT WAS TAKEN AGAIN OVER THE SECOND TIME, WALK BY WALK', soak),
             ('walk 30    lag/exec-late. The same thirty symbols, and ONE ORDER FEWER', soak),
             ('def test_an_exit_is_cut_or_deferred_around_an_order_this_client_did_not_place_as_the_owner_decided(',
              judge),
             ('def test_finding_an_opening_entry_whose_leg_is_the_unset_sentinel_is_refused_before_the_broker_is_asked_'
              'anything(', reach),
-            ('# CLOSED by BUG-246, commit f317eb34', reach)):
+            ('# CLOSED by BUG-246, commit a29a4062', reach)):
         assert held in where, held
     for test in re.findall(r'`(test_\w+)`', second):
         assert f'def {test}' in soak + judge + reach, test
     # The finding against D41: its two tests are in the reach file, one of them a strict xfail that names the
     # unit, and the table of what merged units made worse has its row.
     worse = section(10).split('### Made worse by a merged unit')[1].split('### ')[0]
-    says(10, '**D41 (BUG-66), commit `34e9dbdb`**', '**SELL 100 MKT is placed with nothing held**')
+    says(10, '**D41 (BUG-66), commit `c7c5c6b8`**', '**SELL 100 MKT is placed with nothing held**')
     for test in ('test_a_sequence_that_was_a_probe_places_an_unapproved_market_order_since_a_reduction_waits_for_'
                  'no_quote',
                  'test_finding_a_direct_order_with_nothing_left_to_reduce_sends_nothing_where_a_proposal_is_asked_'
                  'for'):
         assert f'`{test}`' in worse and f'def {test}():' in reach, test
     assert "@pytest.mark.xfail(strict=True, raises=AssertionError, reason=D41_WORSE)" in reach
-    assert 'D41 (BUG-66, commit 34e9dbdb: a reduction waits for no quote) against FN-A' in reach
+    assert 'D41 (BUG-66, commit c7c5c6b8: a reduction waits for no quote) against FN-A' in reach
     # ... and what the section says the ledger came to THEN is what the ledger's file says it was. (The ledger on
     # file is the third trunk's: its figures are held where that trunk's part of the section is. Of the 132 lines
     # that were written on the second trunk, 118 stand.)
@@ -537,7 +537,7 @@ def test_what_the_second_trunk_changed_is_said_and_what_it_names_is_in_the_tree(
     # ... and the two exits BUG-69 refuses are pinned still, strictly, as findings against it.
     pins = ast.parse((REPOSITORY / 'tests' / 'invariants' / 'test_execution_path.py').read_text())
     against = [node.name for node in pins.body if isinstance(node, ast.FunctionDef)
-               and any('BUG-69, commit c84949f7' in ast.unparse(mark) and ast.unparse(mark).startswith('finding(')
+               and any('BUG-69, commit d6be2b3f' in ast.unparse(mark) and ast.unparse(mark).startswith('finding(')
                        for mark in node.decorator_list)]
     assert sorted(against) == [
         'test_fn_i_an_exit_asked_while_production_reconnects_to_run_its_setup_again_is_not_refused_for_good',
@@ -569,11 +569,11 @@ def test_what_the_reviews_of_the_last_two_passes_found_is_said_and_what_it_names
     assert 'D41_AGAINST_A_STOP)' in reach and "D41_BEHIND_A_CANCEL_BROKER = 'cancel-late'" in reach
     assert reach.count("'approve.buy-100-lmt.stop > ") == 6 + 1
     # The review of the third pass: FN-E on two more doors, pinned strictly against the two units.
-    says(10, '**D57, commit `33a29257`, and D36, commit `1a8aa2d7`**', '**against FN-E, on two more doors.**',
+    says(10, '**D57, commit `3063fb2b`, and D36, commit `6cbfda59`**', '**against FN-E, on two more doors.**',
          '**re-places the stop the operator had asked to cancel**', '**The owner has not decided it**',
          '**And FN-AE\'s harm at the direct door (D57).**')
-    assert "'direct': ('protect.stp > cancel.oldest > reject-next-201 > simple.sell-100-mkt', 'D57', '33a29257')" in reach
-    assert "'approve': ('protect.stp > cancel.oldest > reject-next-201 > approve.sell-100-mkt', 'D36', '1a8aa2d7')" in reach
+    assert "'direct': ('protect.stp > cancel.oldest > reject-next-201 > simple.sell-100-mkt', 'D57', '3063fb2b')" in reach
+    assert "'approve': ('protect.stp > cancel.oldest > reject-next-201 > approve.sell-100-mkt', 'D36', '6cbfda59')" in reach
     assert 'marks=pytest.mark.xfail(strict=True, raises=AssertionError, reason=fn_e_worse(door))' in reach
     assert '@pytest.mark.xfail(strict=True, raises=AssertionError, reason=D57_AT_THE_DIRECT_DOOR)' in reach
     for test in re.findall(r'`(test_\w+)`', worse + third):
@@ -654,7 +654,7 @@ def test_what_the_third_trunk_changed_is_said_and_what_it_names_is_in_the_tree()
     assert answered['FN-AD'] == 1 and RECORD['slow-broker/nominal/long-100/ack-late/d3']['sequences'] == 276
     # What was closed is closed in the tree: no pin on FN-N's sequence or on FN-AO's, and the tests are there.
     pins = (REPOSITORY / 'tests' / 'invariants' / 'test_execution_path.py').read_text()
-    assert "@closed('FN-N', 'D57 (BUG-05, commit 33a29257;" in pins and "@read_in_the_code(\n    'FN-N'" not in pins
+    assert "@closed('FN-N', 'D57 (BUG-05, commit 3063fb2b;" in pins and "@read_in_the_code(\n    'FN-N'" not in pins
     reach = (REPOSITORY / 'tests' / 'test_execution_reach.py').read_text()
     reach_tree = ast.parse(reach)
     tests = {node.name: node for node in reach_tree.body if isinstance(node, ast.FunctionDef)}
@@ -671,9 +671,9 @@ def test_what_the_third_trunk_changed_is_said_and_what_it_names_is_in_the_tree()
     module = ast.parse(pins)
     against = {node.name: [ast.unparse(mark) for mark in node.decorator_list] for node in module.body
                if isinstance(node, ast.FunctionDef)
-               and any('BUG-69, commit c84949f7' in ast.unparse(mark) for mark in node.decorator_list)}
+               and any('BUG-69, commit d6be2b3f' in ast.unparse(mark) for mark in node.decorator_list)}
     assert len(against) == 2 and all(
-        mark.startswith('finding(') and 'Since D07b (commit 3c96d793)' in mark
+        mark.startswith('finding(') and 'Since D07b (commit b24be8c8)' in mark
         and 'after a restart of the process the refusal is replayed for good' in mark
         for marks in against.values() for mark in marks)
     assert pins.count('must(judge, again.report.ok and sent(again) == 40.0') == 2
@@ -708,7 +708,7 @@ def test_what_the_third_trunk_changed_is_said_and_what_it_names_is_in_the_tree()
             for name in ('true', 'false')
             if 'REACH LOST ON THE TRUNK OF fast-batch-26' in decision.get(name, {}).get('why', '')}
     assert sorted(lost) == [('converted is not None', 'false'), ('leg_errors', 'true')]
-    assert all('a9b70b92' in line['why'] and not line['scenarios'] for line in lost.values())
+    assert all('84efe2c3' in line['why'] and not line['scenarios'] for line in lost.values())
     assert sum(1 for line in lines if 'REACH LOST' in line['why']) == 2
     assert "'an opening entry at the market whose stop the market is already through': Request(" in reach
     assert "_LEGS_REFUSED_BY_THE_QUOTE = T + '_place_expressive_order :: if leg_errors #1 -> true'" in reach

@@ -4,7 +4,7 @@ The role gate became an allow-list, is asked before the container proxy, and the
 role travels with a proxied command. This system's first rule is that an exit is
 never refusable, and the gate stands at the front door every operator command
 passes - `close`, `protect`, `cancel` among them. So what reaches the broker was
-MEASURED on the tree before the change (191fe1bc) and on the tree with it, for
+MEASURED on the tree before the change (035dc3a8) and on the tree with it, for
 the operator, the proposer and the approver, and this file is that measurement
 with the orders written down: twenty-two scenarios, each under the three roles.
 

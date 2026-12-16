@@ -64,7 +64,7 @@ ASK, BID, LAST, CLOSE = 10.10, 9.90, 10.00, 9.50
 # ---------------------------------------------------------------------------
 
 def _today(limit_price, marketable, quantity, multiplier):
-    """trading_runtime.py@a46ee8a, Trader._place_order_simple, lines 4245-4263:
+    """trading_runtime.py@bb94882, Trader._place_order_simple, lines 4245-4263:
     the position-value hint as it was computed inline. ``quantity`` stands for
     ``num(contract_order.order.totalQuantity)``. None = no usable price."""
     position_value_hint = None
@@ -80,7 +80,7 @@ def _today(limit_price, marketable, quantity, multiplier):
 
 
 def _live(marketable, last, close):
-    """trading_runtime.py@a46ee8a, Trader._marketable_price, lines 1947-1959:
+    """trading_runtime.py@bb94882, Trader._marketable_price, lines 1947-1959:
     the price the expressive path values an order at - the side it trades
     against, then the last trade, then the close."""
     for candidate in (marketable, last, close):

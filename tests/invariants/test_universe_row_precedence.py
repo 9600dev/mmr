@@ -21,7 +21,7 @@ stock first, then option, then future, then the rest - so that a bare ticker
 means the stock - and that holds for an int conId too, should one be stored
 under two types.
 
-At a46ee8a nothing pinned this order: removing "portfolio first", removing the
+At bb94882 nothing pinned this order: removing "portfolio first", removing the
 four named universes, reversing the whole list or moving `portfolio` last each
 passed every test. The table below is the rule written LITERALLY - it is not
 imported from the implementation - and is checked for every pair of universe

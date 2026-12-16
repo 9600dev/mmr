@@ -15,7 +15,7 @@ Trader), each in the very states the four repairs newly report:
 
 What reaches the broker in each cell is stated in ``AT_THE_BROKER`` /
 ``STRATEGY_CLOSE``. The tables were recorded on the unit's base tree (a
-scratch worktree of e26c7fba, where the same file was run) and on its tip
+scratch worktree of 078e8fa7, where the same file was run) and on its tip
 with ``MMR_C12_EXIT_TRACE`` set: all 24 cells are the same on both, and so
 are the three cells of a strategy's close beside its working stop under a
 taken id that holds no order (the last test of this file). What
@@ -282,7 +282,7 @@ def test_a_strategys_close_reaches_the_broker_as_it_did(tmp_path, monkeypatch, c
 # stop BEFORE it sends the close, so a close that is answered UNKNOWN here -
 # with no order under the id to reconcile against - leaves the position held
 # with no stop and no exit, for good. A plain refusal is retried on the next
-# management pass. The cells were measured on the base tree e26c7fba: stop
+# management pass. The cells were measured on the base tree 078e8fa7: stop
 # cancelled, close filed REJECTED, SELL 4 on the next pass.
 # ---------------------------------------------------------------------------
 

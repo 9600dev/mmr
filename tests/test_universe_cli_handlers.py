@@ -1,7 +1,7 @@
 """`mmr universe ...`: every branch of the handler that writes the instrument catalogue.
 
 Why this file exists (G100): the catalogue decides what a bare symbol trades -
-`buy BHP` is answered by whichever BHP row is stored - and at a46ee8a no test
+`buy BHP` is answered by whichever BHP row is stored - and at bb94882 no test
 executed the handler that stores those rows (0 of 73 statements). A handler
 that raised on entry, stored the last listing instead of the first, dropped
 the hints or wrote into `portfolio` instead of the named universe passed every

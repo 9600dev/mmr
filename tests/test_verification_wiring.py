@@ -104,7 +104,7 @@ _ORACLE_EXCLUSIONS = {
     #       20 expected failures, each time).
     #   reduction_capacity.py  46 killed, 0 survived: nothing is left to kill.
     # For the other modules they execute nothing was measured this time
-    # (exit_class, order_split and risk_gate were, at a46ee8a: the paragraph
+    # (exit_class, order_split and risk_gate were, at bb94882: the paragraph
     # above). So they stay out, for the cost stated above
     # and more of it: 494 tests where there were 325, since the follow-up added
     # sections F and G to test_gates_both_paths.py, and 1.6 times the seconds

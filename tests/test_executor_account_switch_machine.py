@@ -23,7 +23,7 @@ signals, management passes and stack starts on either account,
   D5  on an account where the strategy's own executions say it holds shares,
       the executor still attributes exactly those shares to it.
 
-It failed at a46ee8a as soon as a stack start changed the account, on the four
+It failed at bb94882 as soon as a stack start changed the account, on the four
 sequences the skeptic observed - pinned below by name - and under search.
 Owner decision 2 (2026-12-13, fix unit D24): each of the executor's two stores
 records the account its contents were written under, and while the trader

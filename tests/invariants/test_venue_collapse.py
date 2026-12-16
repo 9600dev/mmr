@@ -9,7 +9,7 @@ refuses naming the candidates.
 
 The harm this spec forbids: two different instruments counted as "one listing"
 (an order goes out for whichever came first, with no ambiguity reported), or a
-listing lost from the answer. At a46ee8a a collapse keyed by ticker - or by
+listing lost from the answer. At bb94882 a collapse keyed by ticker - or by
 security type and currency alone, so that ANY two instruments of one type and
 currency were one listing - passed every test: every dual listing in the suite
 differed in currency.

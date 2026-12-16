@@ -10,7 +10,7 @@ were lifted out of ``trading_runtime.py`` unchanged. Three kinds of test here:
     answer IS for one.
 
   * EQUIVALENCE: each function against a transcription of the inline code it
-    replaced (``trading_runtime.py`` at a46ee8a, line numbers given), over
+    replaced (``trading_runtime.py`` at bb94882, line numbers given), over
     generated inputs that include everything a caller could hand in - None,
     NaN, infinity, IB's -1, zero, text, Decimal, a zero or negative
     multiplier - comparing value, flag, the I/O the caller is told it needs,
@@ -163,7 +163,7 @@ def test_a_deferred_resize_is_retryable_and_a_malformed_one_is_not():
 
 
 def _resize_inline(held, target):
-    """trading_runtime.py@a46ee8a, Trader._resize_position, lines 3863-3882
+    """trading_runtime.py@bb94882, Trader._resize_position, lines 3863-3882
     (the conId half of the first check and the broker reads left out).
 
     This is the OLD rule: "a grow" is ``held * target < 0 or abs(target) >
@@ -802,7 +802,7 @@ def test_which_opening_orders_need_a_live_price(action, order_type, limit, needs
 
 
 def _opening_inline(action, order_type, limit_price, marketable_price, quantity, multiplier):
-    """trading_runtime.py@a46ee8a, Trader._place_expressive_order, lines
+    """trading_runtime.py@bb94882, Trader._place_expressive_order, lines
     3509-3538. ``marketable_price`` stands for ``await self._marketable_price``
     and is only called where the original called it; returns the two values
     and whether the snapshot was asked for."""
@@ -910,7 +910,7 @@ def test_tier_valuation_examples(quote, order, expected):
 
 def _tier_inline(tick, action, order_type, limit_price, quantity, multiplier,
                  anchor='marketable', limit_pushes_up=True):
-    """trading_runtime.py@a46ee8a, Trader._tier_notional, lines 1928-1970 (the
+    """trading_runtime.py@bb94882, Trader._tier_notional, lines 1928-1970 (the
     snapshot request and the currency conversion left out)."""
     act = str(action).strip().upper()
     snapshot_price = None
@@ -1127,7 +1127,7 @@ def test_an_exposure_that_can_be_computed_is_readable(held, quantity):
 
 
 def _aggregate_inline(held, action, quantity, working, order_value):
-    """trading_runtime.py@a46ee8a, Trader.aggregate_position_value, lines
+    """trading_runtime.py@bb94882, Trader.aggregate_position_value, lines
     1689-1702. ``working`` stands for the working-order read and is only
     called where the original read the book."""
     if held is None or not math.isfinite(held) or quantity <= 0:
@@ -1234,7 +1234,7 @@ def test_the_refusal_text_is_the_one_the_order_path_reports():
 
 
 def _amount_inline(equity_amount, base_per_local):
-    """trading_runtime.py@a46ee8a, Trader._place_order_simple, lines 4227-4230."""
+    """trading_runtime.py@bb94882, Trader._place_order_simple, lines 4227-4230."""
     if base_per_local is None or base_per_local <= 0:
         return 'Cannot size base-currency amount: FX rate unavailable'
     return equity_amount / base_per_local
@@ -2008,7 +2008,7 @@ def _exposure_then(held, action, quantity, pending, order_value):
 
 
 # (held, action, quantity, pending, order_value) and what trading_runtime.py
-# @a46ee8a returned for it. In each the position is readable and the quantity
+# @bb94882 returned for it. In each the position is readable and the quantity
 # is "not above zero" without being "zero or below" - a NaN - so the function
 # computes, the first half of the clause is false, and the clause goes on to
 # ask math.isnan() of a result it cannot read.

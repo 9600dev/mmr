@@ -1263,3 +1263,45 @@ Code: `trader/data/share_basis.py` (`share_count_readings`,
 `plausible_share_counts`, `unbelievable_cap`, `MAX_DAYS_BETWEEN_FILINGS`),
 `scripts/fundamental_signals.py` (`prepare_rows`, `as_of_frames`,
 `contradicted_by_trading`).
+
+## 2026-12-16 - commit ids quoted above, and under research/
+
+The history of this repository was rewritten for privacy on 2026-12-15, so the commit ids quoted in the
+entries above are ids of the history before it and do not resolve in the published repository. They are
+left as they were written (this log is append-only). The same commits are, in the published history:
+
+- `fee9e31` is `410d140`
+- `c2e332e` is `59b3658`
+
+The documents, result files and trial ledgers under `research/lowfreq/`, and the test of the equity
+family's report rule (`tests/research/`), are left as they were written as well: a pre-registration is
+not edited after the fact (each family records the hash of its `PREREG.md` in `PROVENANCE.json`), and a
+result file states the commit it was computed on. The commits they quote, by their first ten characters,
+with the id the same commit has in the published history:
+
+- `dc1d60c3e2` is `0c61347bbe` (equity, reference, research/lowfreq/SUMMARY.md, xasset)
+- `92653bfba4` is `7c472566c3` (equity, tests/research/test_equity_report_rule.py)
+- `f41bc9adcf` is `b548930403` (equity)
+- `a75a485ee0` is `c8e2f5b07b` (equity)
+- `fee9e31224` is `410d140958` (equity, xasset)
+- `38954c8fcf` is `97b49afe70` (insider)
+- `f0658e5103` is `17b8866fda` (insider)
+- `a097b31dcb` is `c9e3ad9990` (insider)
+- `128e92b6d9` is `38c1a26de0` (insider)
+- `d98b12fd43` is `9745aba35b` (reference)
+- `36a8947b49` is `78d8ae88b5` (reference)
+- `9603bfefbf` is `e1dcbf930c` (reference)
+- `56e75b90c4` is `2306a1a9c5` (reference)
+- `7e21ae2ab1` is `9586d905d7` (reference)
+- `941e275772` is `eaa5377a14` (reference)
+- `750ab144f1` is `e84bbc16dd` (reference)
+- `3a80646531` is `ed13bc1c62` (reference)
+- `8def3dd8e5` is `b92d099e4b` (reference)
+- `e82afb3ded` is `97a9aca1f4` (xasset)
+- `3b435f5f36` is `62899a9ba8` (xasset)
+- `517708106d` is `015c2d2720` (xasset)
+- `1797ccacf7` is `5f4d5d4dfa` (xasset)
+
+Everywhere else in the repository (the other documents, the tests, the scripts) a commit id that was
+quoted from the earlier history was replaced on 2026-12-16 by the id the same commit has in the published
+history.

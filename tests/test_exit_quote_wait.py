@@ -4,7 +4,7 @@
 which asks market data for a snapshot before it does anything else - before it
 knows that the order opens nothing and so needs no price - and it asks while
 holding the account order lock. What the wait costs was measured with the real
-``IBAIORx.get_snapshot`` at a46ee8a:
+``IBAIORx.get_snapshot`` at bb94882:
 
     a stream with a last trade and no book ...... 4.1 s
     an instrument that is quoted and never trades  6.1 s   (a currency pair)

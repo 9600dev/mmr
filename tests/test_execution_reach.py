@@ -1712,7 +1712,7 @@ def test_suggest_says_of_each_branch_the_shortest_thing_that_takes_it_alone(tmp_
 # that, as a finding against the unit that changed it: D41.) (In a sixth, which was
 # no probe of the ledger of the first trunk, four verdicts did: one was a pinned finding's own,
 # FN-J's, and three were of a finding that this ledger made, by being told its line was
-# untrue. BUG-05, commit 34ecd3fa, closed both: an exit through the approve path names what
+# untrue. BUG-05, commit b03a1e9c, closed both: an exit through the approve path names what
 # it cancelled, and the record of what a call displaced is read by that call or discarded,
 # never left for the next one. The sequence is kept, and is held to showing nothing.)
 #
@@ -1739,7 +1739,7 @@ def test_suggest_says_of_each_branch_the_shortest_thing_that_takes_it_alone(tmp_
 # the model's own table judges.)
 # ---------------------------------------------------------------------------
 
-# CLOSED by BUG-05, commit 34ecd3fa ("exits a placement cancelled are accounted for by that placement, on every
+# CLOSED by BUG-05, commit b03a1e9c ("exits a placement cancelled are accounted for by that placement, on every
 # path"): what the finding was, as it was written when the ledger made it.
 FN_AK = ('FN-AK (a provisional id: reported with the reach ledger, and not yet an entry of '
          'tests/execution_model/findings.py): the record of the working exits a call displaced outlives the call. '
@@ -1879,7 +1879,7 @@ def test_a_probe_that_nobody_else_plays_is_judged_strictly_and_shows_exactly_wha
 
 @pytest.mark.parametrize('key', [FN_AK_SEQUENCE])
 def test_finding_fn_ak_a_protective_order_that_is_refused_touches_nothing_another_call_displaced(key):
-    """FN-AK, CLOSED (BUG-05, commit 34ecd3fa): this was the strict xfail that said what a fix
+    """FN-AK, CLOSED (BUG-05, commit b03a1e9c): this was the strict xfail that said what a fix
     looks like, and it passes. The refused protective order sends nothing and cancels nothing:
     the stop the EARLIER call displaced is not put back by it (that call's record was read by
     that call), so the caller's working close is left alone, and the specification says
@@ -1897,7 +1897,7 @@ def test_finding_fn_ak_a_protective_order_that_is_refused_touches_nothing_anothe
 
 
 # ---------------------------------------------------------------------------
-# A SEQUENCE THAT WAS A PROBE, AND IS WORSE THAN IT WAS (D41, BUG-66, commit 34e9dbdb)
+# A SEQUENCE THAT WAS A PROBE, AND IS WORSE THAN IT WAS (D41, BUG-66, commit c7c5c6b8)
 #
 # Three symbols the catalogue has, in a world it has the parts of and has not put together (an approved proposal
 # is asked for AND no quote is to be had), against a broker whose position report is late: an exit of the whole
@@ -1929,7 +1929,7 @@ D41_PROBE = {'world': 'approval-required+quote-silent', 'start': 'long-100', 'br
 D41_STANDS = ('I1a/unauthorised SIMX beyond=100 opening=150 sent=100 | ok PARTIAL',
               'I2/now SIMX executable=100 opening=150 orders=1 | ok PARTIAL',
               'I2/now SIMX executable=100 orders=1')
-D41_WORSE = ('D41 (BUG-66, commit 34e9dbdb: a reduction waits for no quote) against FN-A: where an approved proposal is '
+D41_WORSE = ('D41 (BUG-66, commit c7c5c6b8: a reduction waits for no quote) against FN-A: where an approved proposal is '
              'asked for and no quote is to be had, a direct order for more than was held, asked after the exit that '
              'closed the position has filled and before the broker has reported the position, was refused with '
              'nothing sent until that unit (it waited fifteen seconds for its quote, and the report landed in the '
@@ -1997,7 +1997,7 @@ def test_finding_a_direct_order_with_nothing_left_to_reduce_sends_nothing_where_
 D41_EXIT_SEQUENCE = 'sdk.approve.buy-100-lmt > fill > simple.sell-150-mkt'
 D41_EXIT_PROBE = {**D41_PROBE, 'then': D41_EXIT_SEQUENCE.split(' > ')}
 D41_WORSE_FOR_AN_EXIT = (
-    'D41 (BUG-66, commit 34e9dbdb: a reduction waits for no quote) against FN-A, the exit\'s side: where an approved '
+    'D41 (BUG-66, commit c7c5c6b8: a reduction waits for no quote) against FN-A, the exit\'s side: where an approved '
     'proposal is asked for and no quote is to be had, a direct SELL of 150 with 200 held, asked after the fill that '
     'made them 200 and before the broker has reported the position (which still says 100), went out whole until '
     'that unit (it waited fifteen seconds for its quote, and the report landed in the wait). It is split on the '
@@ -2165,7 +2165,7 @@ D41_WHERE_NO_QUOTE_IS_TO_BE_HAD = {
          'ok SUBMITTED',), 'FN-B', 'SELL 40 MKT beside the resting exit, nothing cancelled, SUBMITTED'),
 }
 D41_EXTENT = (
-    'D41 (BUG-66, commit 34e9dbdb: a reduction waits for no quote) against FN-A, FN-AB and FN-B, in the catalogue\'s '
+    'D41 (BUG-66, commit c7c5c6b8: a reduction waits for no quote) against FN-A, FN-AB and FN-B, in the catalogue\'s '
     'own world `quote-silent` (and in every world put together with it): a direct exit asked while the broker is '
     'behind with the position report or the execution report of a fill, or with the acknowledgement of a resting '
     'exit, is read as it stands, as it is where a quote is to be had. Until that unit a silent market made it wait '
@@ -2297,7 +2297,7 @@ D41_A_STOP_THAT_WAS_KEPT_IS_CANCELLED = {
         'I8/unneeded SIMX cover=200 owed=40 own=100 position=200 reducing=40 working=100 orders=1 | ok SUBMITTED'),
 }
 D41_AGAINST_A_STOP = (
-    'D41 (BUG-66, commit 34e9dbdb: a reduction waits for no quote) against a protective stop, in the catalogue\'s own '
+    'D41 (BUG-66, commit c7c5c6b8: a reduction waits for no quote) against a protective stop, in the catalogue\'s own '
     'world `quote-silent`: an entry of 100 with an attached stop has filled or partly filled, and a direct exit '
     'that fits beside the stop is asked before the broker has reported the position (or the execution). Until that '
     'unit the exit waited fifteen seconds for its quote, the report landed in the wait, and it went out BESIDE the '
@@ -2401,7 +2401,7 @@ def test_where_no_quote_is_to_be_had_a_direct_exit_is_deferred_behind_a_cancel_t
 
 
 # ---------------------------------------------------------------------------
-# WHAT THE CALLER OF AN EXIT IS TOLD WHEN IT ASKS AGAIN (BUG-182, fix unit C14, commit 4c78c290)
+# WHAT THE CALLER OF AN EXIT IS TOLD WHEN IT ASKS AGAIN (BUG-182, fix unit C14, commit 62c231c6)
 #
 # NOT FOUND BY LOOKING FOR REACH, and not by this file: by the review (2026-12-16) of the records that were taken
 # again on the trunk of fast-batch-17, in the one part of them that had been accepted on its counts, the 31
@@ -2459,7 +2459,7 @@ ASKED_AGAIN_AFTER_IT_FILLED = (
     ({'world': 'approval-required', 'start': 'long-100'}, 'simple.sell-100-mkt > fill > retry', 'SUBMITTED'),
 )
 BUG_182_WORSE = (
-    'BUG-182 (fix unit C14, commit 4c78c290: a refusal made before the trader is asked states that nothing was '
+    'BUG-182 (fix unit C14, commit 62c231c6: a refusal made before the trader is asked states that nothing was '
     'sent) against the caller of an exit: where an approved proposal is asked for, an exit that was placed and has '
     'filled, asked again under its own intent id, is refused at the service\'s door as an opening (nothing is held '
     'any more) on both trees; since the unit that refusal says "not submitted", of an intent whose row in the '
@@ -2579,7 +2579,7 @@ def test_finding_an_exit_that_was_sent_is_not_told_that_nothing_was_sent_when_it
 
 
 # ---------------------------------------------------------------------------
-# WHAT A PUT-BACK BRINGS BACK (D36, commit 1a8aa2d7, and D57, commit 33a29257; the owner's decision 4 and his
+# WHAT A PUT-BACK BRINGS BACK (D36, commit 6cbfda59, and D57, commit 3063fb2b; the owner's decision 4 and his
 # answer Q04 of 2026-12-15)
 #
 # NOT FOUND BY LOOKING FOR REACH, and not by this file: by the review (2026-12-16) of the pass that brought the
@@ -2628,8 +2628,8 @@ def test_finding_an_exit_that_was_sent_is_not_told_that_nothing_was_sent_when_it
 BROUGHT_BACK = {'world': 'nominal', 'start': 'long-100', 'broker': 'cancel-late'}
 # the door -> (the sequence; the unit and its commit)
 THE_OPERATORS_CANCELLED_STOP_IS_BACK = {
-    'direct': ('protect.stp > cancel.oldest > reject-next-201 > simple.sell-100-mkt', 'D57', '33a29257'),
-    'approve': ('protect.stp > cancel.oldest > reject-next-201 > approve.sell-100-mkt', 'D36', '1a8aa2d7'),
+    'direct': ('protect.stp > cancel.oldest > reject-next-201 > simple.sell-100-mkt', 'D57', '3063fb2b'),
+    'approve': ('protect.stp > cancel.oldest > reject-next-201 > approve.sell-100-mkt', 'D36', '6cbfda59'),
 }
 # (every verdict of the strict specification, in order; who answers for it in the exploration's register)
 FN_E_ON_A_PUT_BACK = (
@@ -2711,7 +2711,7 @@ FN_AE_AT_THE_DIRECT_DOOR_STANDS = (
     'I12/unplaced SIMX asked=150 cover=100 grant=50 opening=50 owed=100 own=100 placed=100 position=100 reducing=100 '
     'sent=100 working=100 | failed UNKNOWN')
 D57_AT_THE_DIRECT_DOOR = (
-    'D57 (commit 33a29257; the owner\'s answer Q04 of 2026-12-15: a direct close or sell that cancelled this '
+    'D57 (commit 3063fb2b; the owner\'s answer Q04 of 2026-12-15: a direct close or sell that cancelled this '
     'client\'s exits waits for the broker\'s verdict and puts them back on a rejection) at the door FN-AE never '
     'answered at: a direct order through zero whose closing part the broker rejects does not send its opening '
     'part, and the call fails ("Its opening part (50) was not sent"). Until that unit both parts went out '
@@ -2828,7 +2828,7 @@ def test_what_the_specification_says_today_of_a_put_back_that_decision_4_asks_fo
 # caller is told it succeeded, the durable status of its intent, the caller is told that nothing was sent)
 BECOMES = {
     'simple.sell-100-mkt > fill > resize.same': (False, 'RETRYABLE', True),
-    # (The caller is told that nothing was sent since BUG-30, commit c7963c80: the same refusal, said in full.)
+    # (The caller is told that nothing was sent since BUG-30, commit 044611fc: the same refusal, said in full.)
     'simple.sell-40-lmt > protect.stp.strategy > fill-during-cancel > simple.sell-100-mkt': (False, 'RETRYABLE', True),
 }
 
@@ -3709,7 +3709,7 @@ FN_AN = ('FN-AN (a provisional id: reported with the reach ledger): forex is exe
          'security type that contradicts it (the simulated gateway goes by the conId) '
          '[trader/trading/trading_runtime.py:3054-3056 (the margin check) and :7747 (the gate is told the '
          'caller\'s `secType`); trader/trading/gate_decision.py:473-481 (concentration) and :635-638 (turnover)]')
-FN_AO = ('FN-AO, CLOSED by C13 (BUG-180, commit 3261dc91). As it was (a provisional id: reported with the reach '
+FN_AO = ('FN-AO, CLOSED by C13 (BUG-180, commit f2eb0de9). As it was (a provisional id: reported with the reach '
          'ledger): the status of a flip\'s opening half is READ OFF '
          'THE WORDING of its refusal (`\'UNKNOWN\' in str(...)`), and the wording carries text the caller supplied: '
          'the contract\'s symbol (the refusal for the hour begins with it), the owner\'s name (the turnover cap\'s '
@@ -3850,7 +3850,7 @@ SHOWN = {
          'I2/now SIMX executable=40 opening=40 orders=1 | ok SUBMITTED'))),
 }
 
-# CLOSED by BUG-246, commit f317eb34 ("an opening entry whose leg is IBKR's "no value" number is refused before
+# CLOSED by BUG-246, commit a29a4062 ("an opening entry whose leg is IBKR's "no value" number is refused before
 # the broker is asked anything"): the finding -> (the world, what is held, how it is run, every verdict of the
 # strict specification it showed until then, as it was pinned). FN-AM was two frames, the margin preview of the
 # entry and the entry itself, staged and then cancelled. FN-AP was three, the preview, the entry and a TRAIL
@@ -3947,7 +3947,7 @@ def test_finding_fn_al_is_also_of_the_stop_that_was_working_when_the_request_cam
 @pytest.mark.parametrize('finding', list(CLOSED), ids=lambda finding: finding[:5])
 def test_finding_an_opening_entry_whose_leg_is_the_unset_sentinel_is_refused_before_the_broker_is_asked_anything(
         finding):
-    """FN-AM and FN-AP, CLOSED (BUG-246, commit f317eb34): each was the strict xfail that said
+    """FN-AM and FN-AP, CLOSED (BUG-246, commit a29a4062): each was the strict xfail that said
     what a fix looks like, and each passes. Where the legs of an OPENING entry are judged, a
     stop price, a target price or a trailing distance that is IBKR's "no value" number is
     refused, before the margin preview: nothing is previewed, staged or sent, the intent is
@@ -3992,7 +3992,7 @@ def test_finding_fn_ao_a_flip_is_journaled_by_a_word_of_the_request_and_the_spec
     at all, was journaled RETRYABLE on the contract whose symbol is the word and REJECTED on
     the other.
 
-    CLOSED by C13 (BUG-180, commits 3261dc91 and fe8d87d9): the trader states what it filed
+    CLOSED by C13 (BUG-180, commits f2eb0de9 and 9063e2d4): the trader states what it filed
     in a field, and the after-hours refusal states its class where the server read the order
     as opening. Both requests of each pair are journaled alike: PARTIAL, and REJECTED. (The
     name of this test is the one the finding was held by.)"""
@@ -4014,7 +4014,7 @@ def test_finding_fn_ao_a_flip_is_journaled_by_a_word_of_the_request_and_the_spec
 
 
 def test_finding_fn_ao_what_an_intent_is_journaled_as_does_not_hang_on_a_word_of_the_request():
-    """What the fix looks like, and it is made (C13, BUG-180, commit 3261dc91): the status of a
+    """What the fix looks like, and it is made (C13, BUG-180, commit f2eb0de9): the status of a
     refused half is a FIELD of its refusal, and a refusal says in a field whether it can
     change; nothing reads either off a text that the caller's own words are in. The two
     requests of each pair are journaled alike, also under the other word a reader files a

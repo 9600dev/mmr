@@ -12,7 +12,7 @@ statement measured, in that very state: a fill the position read lags, a cap of
 Every exit below was run through the real stack (``tests/staged_broker.py``:
 the RPC handler, the Trader, the real risk gate on a real event store, the
 chokepoint, reduction coordination and the durable intent journal are the real
-ones) on the tree before the repair (826ff6bf) and on the tree with it. Each
+ones) on the tree before the repair (d34c447b) and on the tree with it. Each
 row is one order as it crossed the IB adapter, in every field - the rows of
 tests/test_manual_orders_at_the_broker.py - with the cancels and the success
 of every reply. The file passes on both trees as it stands: nothing an exit

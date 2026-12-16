@@ -18,7 +18,7 @@ broker. What reached the broker is every order placed, with what the SERVER call
 
     'MKT SELL 120 for global [exit]'        'cancel 950'  (the caller's own stop)
 
-``BEFORE`` is what the tree before the unit sends (recorded on 3c96d793, the base of the
+``BEFORE`` is what the tree before the unit sends (recorded on b24be8c8, the base of the
 unit); this file uses nothing the unit added and passes there against that column, cell for
 cell. ``DECIDED`` lists the cells that differ on a tree with the unit, each with the sentence
 of the answer that accepts it. Passing on both trees is the differential; a difference that
@@ -144,7 +144,7 @@ def _traffic(tmp_path, scenario, requirement):
 CLOSE = [f'MKT SELL {HELD} for global [exit]']
 STOP_CANCELLED = [f'cancel {STOP_ID}']
 PLACED, NOT_SENT = 'placed', 'not sent'
-# (what reached the broker, the answer) on the tree BEFORE the unit: 3c96d793
+# (what reached the broker, the answer) on the tree BEFORE the unit: b24be8c8
 BEFORE = {
     ('a plain close', 'off'): (CLOSE, PLACED),
     ('a plain close', 'on'): (CLOSE, PLACED),

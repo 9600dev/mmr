@@ -39,7 +39,7 @@ The file has five parts:
    direct door, for ALL books and ALL of what a direct order can carry, what
    reaches the broker is what closes the position and nothing else;
 3. a differential check of the handler against a transcription of the
-   authorization block as it stood at a46ee8a - the evidence that moving the
+   authorization block as it stood at bb94882 - the evidence that moving the
    decision into ``trader.trading.proposal_authorization`` changed no
    verdict, no word of a refusal, nothing that is asked of the trader and
    nothing that is forwarded to the placement path (every argument of the
@@ -662,7 +662,7 @@ def _over_the_wire(request: Dict[str, Any]) -> Dict[str, Any]:
 
 
 async def _as_the_block_answered(trader, request: Dict[str, Any]):
-    """What the authorization block at a46ee8a decided for ``request`` on this trader and its store.
+    """What the authorization block at bb94882 decided for ``request`` on this trader and its store.
 
     ``(allow_open, reason, where it swallowed an exception)`` - the block is
     transcribed in part 3 of this file. The contract is routed first, as the
@@ -2094,7 +2094,7 @@ async def test_with_the_tier_asking_for_the_key_one_approval_is_still_one_order_
 async def _authorization_block_at_a46ee8a(trader, read_row, contract, action, quantity,
                                           execution_spec, algo_name, client_intent_id,
                                           proposal_id, now):
-    """``trader_service_api.py`` lines 526-582 as they stood at a46ee8a, transcribed.
+    """``trader_service_api.py`` lines 526-582 as they stood at bb94882, transcribed.
 
     Three substitutions, none of them a decision: the row is read through
     ``read_row`` (the store is I/O), ``dt.datetime.now()`` is ``now``, and the
@@ -2874,7 +2874,7 @@ async def test_a_refusal_is_worded_as_the_block_worded_it(trader, label):
 # that change was a stranger after it.
 
 async def _handled_as_at_a46ee8a(trader, request: Dict[str, Any]):
-    """``TraderServiceApi.place_expressive_order`` as it stood at a46ee8a, on the real trader:
+    """``TraderServiceApi.place_expressive_order`` as it stood at bb94882, on the real trader:
     route the contract, run the authorization block (transcribed above), refuse or forward."""
     contract = trader_service_api._routed(trader, request['contract'])
     allow_open, reason, _ = await _authorization_block_at_a46ee8a(

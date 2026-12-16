@@ -9,7 +9,7 @@ the review harness's Trader (real executioner, real ``opening_restore_error``,
 real ``margin_checks``, real risk gate, real lifecycle tracker) with only the
 IB adapter replaced.
 
-They pass on the code as it stood at a46ee8a and are the before/after net for
+They pass on the code as it stood at bb94882 and are the before/after net for
 moving the evidence rule into ``trader/trading/gate_evidence.py``: this file
 must pass, unedited, on the code before that extraction and after it (every
 revision of the file is run against both).
@@ -299,7 +299,7 @@ async def test_exit_token_is_sent_whatever_its_record_says(harness, held, action
 # ---------------------------------------------------------------------------
 
 def _refusal_as_written_at_a46ee8a(checks):
-    """executioner.py:530-549 at a46ee8a, verbatim, as the oracle.
+    """executioner.py:530-549 at bb94882, verbatim, as the oracle.
 
     Kept here so that the extraction is judged against the text it replaced,
     not against itself.
@@ -336,7 +336,7 @@ _RECORDS = st.one_of(st.none(), st.dictionaries(_NAMES, _VALUES, max_size=6))
 def test_the_sink_decides_exactly_as_the_inline_rule_did(record, which, reason):
     """Differential: for ALL records, and whatever reason the opening token
     states, the real sink sends an opening order iff the rule as written at
-    a46ee8a authorises it, and refuses with the same text."""
+    bb94882 authorises it, and refuses with the same text."""
     expected = _refusal_as_written_at_a46ee8a(record)
 
     async def run():

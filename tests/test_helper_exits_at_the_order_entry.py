@@ -20,7 +20,7 @@ recording trader_service under it - in two states:
 What is held is everything trader_service was asked for, in order, with every
 argument (:data:`AT_THE_ORDER_ENTRY`), and the command line and stdin the helper
 gave its command. The table was written on the tree BEFORE the repair
-(28a4a459) and this file passes there unchanged: nothing it asserts is about
+(5f00f521) and this file passes there unchanged: nothing it asserts is about
 what the helper returns or how long it waits. A row that moves is an exit that
 changed.
 """
@@ -205,12 +205,12 @@ STARTED = {
     'a cancel of everything': (['cancel-all'], None),
 }
 
-# Written on 28a4a459, the tree before the repair, and unchanged since - but for one
+# Written on 5f00f521, the tree before the repair, and unchanged since - but for one
 # keyword, which is not the helper's doing: since fix unit D34 (BUG-03, decision 25:
 # "`mmr close` may only reduce: the close tells the server so, in every
 # configuration") `close` and the typed liquidation send `reduce_only=True` with
 # their order. Action, quantity, contract and every other argument are as written
-# on 28a4a459; `sell` / `buy` and the option order do not carry the keyword.
+# on 5f00f521; `sell` / `buy` and the option order do not carry the keyword.
 AT_THE_ORDER_ENTRY = {
     'a plain close': [STATUS, _order('SELL', 100.0, F, market=True, **_TYPED)],
     'a partial close at a limit': [STATUS, _order('SELL', 2.5, GOOGL, market=False, limit=171.25, **_TYPED)],

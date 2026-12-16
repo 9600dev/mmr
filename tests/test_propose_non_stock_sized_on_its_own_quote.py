@@ -440,7 +440,7 @@ def _holding(instrument: Instrument, quantity: float) -> SimpleNamespace:
 
 
 def _a_visible_reduction(symbol: str, stock: int) -> list:
-    """Recorded on the base tree (775ca930) for a SELL with no size against
+    """Recorded on the base tree (05c81f0f) for a SELL with no size against
     500 held, the instrument pinned by the caller: these requests, without
     the first. ``stock`` is the conId of the stock that carries the symbol."""
     return [

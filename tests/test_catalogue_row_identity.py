@@ -6,7 +6,7 @@ subscriptions. This file follows a row from the writer that stores it to the
 contract an order is built from, one security type at a time (G100), and pins
 the accessor's own identity decisions - int vs text, the exchange and type
 filters, `TICKER.EXCHANGE`, one row per identical definition, the type ranking -
-which at a46ee8a no mutation run measured.
+which at bb94882 no mutation run measured.
 
 Each of those decisions compares WHOLE values, and that is stated separately
 (the NEAR MISSES sections): a text that is part of a stored ticker, venue,

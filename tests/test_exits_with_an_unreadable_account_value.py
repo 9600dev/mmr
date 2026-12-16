@@ -18,7 +18,7 @@ Through the real stack (``MMR.propose`` / ``approve``, the proposal store,
 intent journal and reduction coordination; a real ``AutoExecutor`` for the
 strategy's close; only the broker is a fake), each exit below is proposed and
 approved, and every order the broker receives and every cancel is compared
-with rows RECORDED BY RUNNING THIS SAME FILE ON THE UNIT'S BASE (e6584f75):
+with rows RECORDED BY RUNNING THIS SAME FILE ON THE UNIT'S BASE (1f7977e1):
 the file passes there and here, unchanged. What differs between the two trees
 is stated in ``tests/test_sdk_net_liquidation_unreadable.py`` and is not an
 order: the stored leverage estimate of a priced proposal.

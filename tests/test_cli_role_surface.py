@@ -241,7 +241,7 @@ def _verdict(command, namespace, role: str) -> str:
 
 
 def test_the_walk_finds_the_whole_surface():
-    """Guard the guard: 218 (command, sub-action) rows were counted at a46ee8a."""
+    """Guard the guard: 218 (command, sub-action) rows were counted at bb94882."""
     with_sub = [row for row in WALKED if row.sub is not None or row.dest is None]
     assert len(with_sub) == 218
     assert len({row.key for row in WALKED}) == 154

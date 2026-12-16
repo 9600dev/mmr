@@ -621,7 +621,7 @@ def _one_order(a, b):
 
 
 def _as_the_old_list(candidates):
-    """``Trader.working_trades`` as it stood at a46ee8a, written out: one row
+    """``Trader.working_trades`` as it stood at bb94882, written out: one row
     per (clientId, orderId); a later record takes the place of the earlier."""
     rows = {}
     for trade in candidates:

@@ -29,7 +29,7 @@ Properties of record:
   exit behind itself only - one reservation: its journal row adds nothing to
   what the live order holds - and ends when the broker says it ended.
 
-BUG-62 (gap G92) was pinned here as strict xfails (they fail at a46ee8a). The
+BUG-62 (gap G92) was pinned here as strict xfails (they fail at bb94882). The
 owner's decision 1 (question 17i) settled what counts as an observation "in
 this session": a hydrated, never re-observed row goes on reserving - nothing
 is automatic - but it is marked, and the operator's settlement (`mmr

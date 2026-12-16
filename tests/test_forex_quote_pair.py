@@ -1,7 +1,7 @@
 """`forex snapshot` / `forex quote` on the IB source: the pair quoted is the pair named (G101).
 
 Both functions label their answer with the pair the caller wrote. Neither IB
-path was executed by any test at a46ee8a (the vendor paths were). For a pair
+path was executed by any test at bb94882 (the vendor paths were). For a pair
 quoted in USD they were right, and that is pinned here. For any other quote
 currency they resolved the BASE currency alone, which the resolver completes
 with USD - so `forex snapshot EURGBP` returned the EUR.USD quote under the

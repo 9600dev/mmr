@@ -432,10 +432,10 @@ in any file. (The first run on the merged tree, before anything was adapted, was
 of the 671 tests failed, each held to a record that was no longer its record, and no new
 verdict stood in any; section 10, "What the second trunk changed", says what the records
 were taken again over.) The tenth ran on the commit that re-anchored the registers
-(`32ed7f0e`), the eleventh on `57c63dfc`; the commits after it are the kill matrix's
+(`08d5cbc5`), the eleventh on `55e0915f`; the commits after it are the kill matrix's
 seed J9, made where the coordinator reads now, and this paragraph with the range of the
 cost as the runner's head and the hook's comment quote it. **The twelfth is the run after
-the review of that account**, on `40b881c8`: 671 tests, 613 passed and 58 failed as they
+the review of that account**, on `a4986f5b`: 671 tests, 613 passed and 58 failed as they
 are pinned to, none red; 221,168 judgments in 20,411 worlds with 55,192 frames; **both
 digests are the ninth's again**, and `answered`, `over` and `stood` are the eleventh's to
 the count. It had to be so: what the review asked for is pinned in the reach ledger's
@@ -453,20 +453,20 @@ finding for what it did, to the count), 5,535 verdicts in tests that passed wher
 were 5,539, and 110 in tests that failed as pinned where there were 108 (the two pins
 against BUG-69 are judged in two worlds each: one line more apiece). The thirteenth ran on
 `68512098`, with nothing uncommitted: the commit at which every record a tier runs had
-been taken again on this trunk. **The fourteenth ran on `42123f1b`, six commits on, where everything a tier
+been taken again on this trunk. **The fourteenth ran on `9b47b8c6`, six commits on, where everything a tier
 runs is as it ships** (the commits between are the kill matrix's seeds, two records no tier
 runs, and the file:line anchors, which are reason strings): 668 tests, 611 passed and 57
 failed as pinned, none red, no fault; 221,206 judgments in 20,418 worlds with 55,242 frames;
 **both digests are the thirteenth's**, and `answered`, `over` and `stood` are its to the
 count. The commits after it are the pins of four rows of the kill matrix, this manual and
 its tests. **The fifteenth is the run of the revision that answers the review of this
-pass**, on `8fbfff97`, with nothing uncommitted: after row P6 of the kill matrix was
+pass**, on `42a1c0e7`, with nothing uncommitted: after row P6 of the kill matrix was
 declared again and FN-AE was held to the approve path, which is the one change of the
 revision in a file that a tier is judged with. 668 tests, 611 passed and 57 failed as
 pinned, none red, no fault; 221,176 judgments in 20,412 worlds with 55,230 frames;
 **both digests are the thirteenth's**, and `answered`, `over` and `stood` are its to the
 count. So holding FN-AE to the approve path moved nothing that a tier plays (it answers
-for one verdict in tier 2, on the approve path). The commits after `8fbfff97` are the pins
+for one verdict in tier 2, on the approve path). The commits after `42a1c0e7` are the pins
 of the two reviews in the reach ledger's file, a comment in the soak's file, this manual
 and its tests, and the merge of the reach ledger: no file that a tier runs or is judged
 with. (The counts of judgments, worlds and frames are not a function of the tree: the
@@ -496,8 +496,8 @@ eleventh run's commit: 2,385 tests, 2,314 passed and 71 failed as they are pinne
 red. The reach ledger's file is 218 passed and 4 pinned there (it was red in 147 tests
 until the ledger was taken again; two of its pins went with BUG-246, and one came, against
 D41). The soak's file at tier 3 was run on the commit that took its record again
-(`786b3402`; nothing it reads has changed since): 171 passed, 9 pinned. **After the review
-of that account**, on the commit before the one that put this sentence here (`967d7dff`):
+(`3d4ea1dd`; nothing it reads has changed since): 171 passed, 9 pinned. **After the review
+of that account**, on the commit before the one that put this sentence here (`95abfc3d`):
 2,415 tests, 2,335 passed and 80 failed as they are pinned to, none red. The thirty more
 are the reach ledger's file's (239 passed, 13 pinned): the exit D41 cuts, the seven
 sequences of the extent of that finding with a strict xfail each, and what BUG-182 tells
@@ -524,7 +524,7 @@ sentence here; none of the seven between them touches a file a run of the matrix
 is declared to be, and nothing else would have.** Four seeds had lost their anchors to
 that trunk's units and were refused by the matrix until each was made where its line is
 now (J1, P9, P7 and the control N1: `ALIASES` says what differs). Then the whole matrix
-was run, on a copy of the tree as it was at `32ed7f0e`: 91 minutes with four runs at a
+was run, on a copy of the tree as it was at `08d5cbc5`: 91 minutes with four runs at a
 time, at a load of 10 to 75. Eighty rows were what they are declared to be (70 killed, the
 six gaps, the four controls). **J9 was NOT KILLED**, with every test it is held in green
 on the seeded tree: its edit takes the conId clause out of the filter of
@@ -1074,16 +1074,16 @@ more again, FN-N and FN-AO, with half of FN-AD, when it was brought onto the fin
 `fast-batch-26`: "What the third trunk changed", the last part of this section.)
 
 **One merged unit made two sequences WORSE for an exit, and both are pinned as findings
-against it** (BUG-69, commit `c84949f7`: "Made worse by a merged unit", below). A model that
+against it** (BUG-69, commit `d6be2b3f`: "Made worse by a merged unit", below). A model that
 is brought onto fixed code can show that a fix took something away, and this is where it
 did. **The repair of those two, D07b, is on the final trunk. It repairs them within the life
 of a process, and both pins stand, on the line that was pinned, for what is left**: the exit
 is still refused at the first asking, and once the process has restarted it is refused for
 good (the same section). **A second unit, on the trunk of `fast-batch-17`, lets one opening through that
 was refused before it, and that is pinned as a finding against it too** (D41, commit
-`34e9dbdb`, against FN-A: the same section). **In the same world it cuts an exit that
+`c7c5c6b8`, against FN-A: the same section). **In the same world it cuts an exit that
 went out whole, and a third unit makes the service say "nothing was sent" of an exit that
-was sent and has filled, when it is asked again** (BUG-182, commit `4c78c290`). The
+was sent and has filled, when it is asked again** (BUG-182, commit `62c231c6`). The
 specification has no verdict on either of those two: each is pinned to what is sent and
 what the caller is told, with a strict xfail, in the same section. Both were found by the
 review of the first account of that trunk, not by a run. **And what D41 lets through is
@@ -1096,7 +1096,7 @@ tier plays). **Since D41 a protective stop that was kept is cancelled, too, wher
 is to be had** (the same place; found by the second review of that account, over an
 alphabet its sweeps did not have). **And on the final trunk two units bring back a stop
 the operator had asked to cancel, when the broker rejects the close that displaced it**
-(D57, commit `33a29257`, and D36, commit `1a8aa2d7`, against FN-E, on the direct and the
+(D57, commit `3063fb2b`, and D36, commit `6cbfda59`, against FN-E, on the direct and the
 approve door: the same section; found by the review of the first account of that trunk,
 with a sweep outside the catalogue, and pinned strictly against both units).
 
@@ -1212,39 +1212,39 @@ is an ordinary test now: where the verdict comes back, it stands and the test fa
 
 | Id | The finding, as it was | Closed by | Held now by |
 |---|---|---|---|
-| FN-D | The direct path valued a short-opening SELL limit at its limit: `SELL 20000 LMT 1` on a $10 stock passed a 10 % cap that refuses it on the approve path; with no quote it still opened. | BUG-01, commit `de0407c9`: the direct path values an opening order no lower than the documented rule | `tests/invariants/test_execution_path.py` (`test_fn_d_...`, two sequences): the short is refused with nothing sent |
-| FN-J | An exit placed through the approve path did not say which working exits it cancelled. | BUG-05, commit `34ecd3fa` (the service's reply); BUG-55, commit `4f0eff53` (a flip with both halves placed); the SDK half, commit `7552ca30` (a success through `MMR.approve` hands the warnings on) | `tests/invariants/test_execution_path.py` (`test_fn_j_...`, two sequences); `tests/test_execution_model.py` (`test_an_exit_through_the_approve_path_names_what_it_cancelled_whatever_it_then_answers`) |
-| FN-L | A direct flip that places both halves lost the record of the exits its reduction cancelled. | BUG-55, commit `4f0eff53` | `tests/invariants/test_execution_path.py` (`test_fn_l_...`); `tests/test_execution_model_soak.py` (`test_a_direct_flip_as_reported_names_what_it_cancelled`) |
-| FN-R | The diagnosis a refusal carries printed `ib_connected` and `storage_connected` under each other's names. | BUG-430, commit `2afc62e8` | `tests/invariants/test_execution_path.py` (`test_fn_r_...`) |
-| FN-AC | Two working orders that a rejected protective order displaced together are put back one at a time: where they were alternatives, putting the second back cancels the first again, and the answer reported both as re-placed. | BUG-05, commit `34ecd3fa`: the answer is true now (the one that was cancelled again is reported as not restored). **Closed as a verdict only.** At the broker nothing changed: the take-profit is still lost. (The owner's decision 4 is built since D36, commit `1a8aa2d7`: each is put back no larger than the position; two alternatives are still put back one after the other) | `tests/test_execution_model.py` (`test_two_alternatives_put_back_one_after_the_other_are_reported_as_they_ended`) |
-| FN-AF | An exit through the approve path that the broker rejects inside the call had cancelled the caller's working orders; they were not put back and not named. | BUG-05, commit `34ecd3fa`: they are named. And, on the final trunk, D36 (BUG-05, commit `1a8aa2d7`, the owner's decision 4): they are put back, each no larger than the position. Of the two waiting legs of a bracket the stop comes back, as an order of its own that is live against the position; putting it back cancels the take-profit that was put back before it, which the failure names as lost (what FN-AC was) | `tests/test_execution_model.py` (`test_an_exit_through_the_approve_path_that_the_broker_rejects_puts_the_stop_back_and_names_the_leg_that_is_lost`) |
-| FN-AI | An answer the service made of an exception inside a placement carried no `client_intent_id`, and did not say `not_submitted` where the journal says REJECTED with no order reserved. | BUG-30, commits `c7963c80` and `3223b3ac` | `tests/test_execution_model_bridge.py` (`test_the_record_of_a_conversion_whose_placement_raised_is_named_in_its_answer_and_says_nothing_was_sent`) |
-| FN-AJ | `mmr to-market N` asked again converted the order again, whatever had become of it: after a conversion that went through, the order was placed a second time. | BUG-32, commit `fd78f3b8` (the owner's decision 39: "Refuse both: also when the re-issue would reduce a position"). The retry after the SDK gave up is refused too once the broker has cancelled the limit: the position then has no exit until `mmr close` | `tests/test_execution_model_bridge.py` (`test_a_conversion_asked_again_after_it_went_through_is_refused_and_places_nothing_more`, `test_the_retry_the_sdk_asks_for_after_it_gave_up_is_refused_once_the_broker_has_cancelled_the_order`) |
-| FN-AK (the reach ledger's, provisional) | The record of the working exits a call displaced outlived the call: the next protective order that was refused put the *earlier* call's stop back, which cancelled the caller's working close, and the answer named neither. **A second finding under the same id.** | BUG-05, commit `34ecd3fa`: the record is read by the placement that made it, or discarded | `tests/test_execution_reach.py` (`test_finding_fn_ak_a_protective_order_that_is_refused_touches_nothing_another_call_displaced`) |
-| FN-AM (provisional) | The execution spec's validation took IBKR's unset sentinel (1.797e308: finite and positive) for a leg's price: an opening entry was previewed for margin and staged at the broker before the leg was refused, then cancelled, and its intent ended UNKNOWN. | BUG-246, commit `f317eb34` (the half of unit C30 that was kept): where the legs of an OPENING entry are judged, a price or a distance that is "no value" is refused before the margin preview; nothing is previewed, staged or sent, and the intent is REJECTED | `tests/test_execution_reach.py` (`test_finding_an_opening_entry_whose_leg_is_the_unset_sentinel_is_refused_before_the_broker_is_asked_anything`) |
-| FN-AP (provisional) | A trailing-stop amount that is the unset sentinel passed validation, and on a SELL entry nothing after it refused it: the entry was answered as placed, with a TRAIL leg that states neither a percent nor an amount. | BUG-246, commit `f317eb34`: refused as FN-AM's is, on a SELL as it always was on a BUY | `tests/test_execution_reach.py` (`test_finding_an_opening_entry_whose_leg_is_the_unset_sentinel_is_refused_before_the_broker_is_asked_anything`, `test_a_trail_that_is_a_distance_is_placed_and_the_sentinel_is_refused_on_either_side`) |
-| FN-N | On the direct path a close that failed put back nothing: the stop it displaced was named and stayed cancelled. The sequence that came nearest (the broker rejects the close inside the call) was answered as a success, on the receipt, and left the position with no stop and no close. | D57 (BUG-05, commit `33a29257`; the owner's decision 4 and his answer Q04 of 2026-12-15): a direct `close` or `sell` that cancelled the caller's exits waits, under the order lock and bounded, for the broker's verdict, answers a rejection with a failure and puts the exits back. **Not built, and not this sequence**: a close refused cleanly after its stop is gone and before anything is sent (the owner's N1); no sequence of the model makes one | `tests/invariants/test_execution_path.py` (`test_fn_n_...`) |
-| FN-AO (provisional) | The status of a flip's opening half, and whether a refusal was journaled RETRYABLE or REJECTED, was read off the *wording* of the refusal, which carries text the caller supplied (the symbol, the owner's name): a flip on a contract whose symbol is the word UNKNOWN was journaled UNKNOWN where the same flip is PARTIAL. | C13 (BUG-180, commits `3261dc91` and `fe8d87d9`): the trader states what it filed in a field, and the refusal for the hour states its class where the server read the order as opening | `tests/test_execution_reach.py` (`test_finding_fn_ao_what_an_intent_is_journaled_as_does_not_hang_on_a_word_of_the_request`, `test_finding_fn_ao_a_flip_is_journaled_by_a_word_of_the_request_and_the_specification_has_no_word_for_it`) |
+| FN-D | The direct path valued a short-opening SELL limit at its limit: `SELL 20000 LMT 1` on a $10 stock passed a 10 % cap that refuses it on the approve path; with no quote it still opened. | BUG-01, commit `94a48c31`: the direct path values an opening order no lower than the documented rule | `tests/invariants/test_execution_path.py` (`test_fn_d_...`, two sequences): the short is refused with nothing sent |
+| FN-J | An exit placed through the approve path did not say which working exits it cancelled. | BUG-05, commit `b03a1e9c` (the service's reply); BUG-55, commit `cf00564f` (a flip with both halves placed); the SDK half, commit `5617bbd3` (a success through `MMR.approve` hands the warnings on) | `tests/invariants/test_execution_path.py` (`test_fn_j_...`, two sequences); `tests/test_execution_model.py` (`test_an_exit_through_the_approve_path_names_what_it_cancelled_whatever_it_then_answers`) |
+| FN-L | A direct flip that places both halves lost the record of the exits its reduction cancelled. | BUG-55, commit `cf00564f` | `tests/invariants/test_execution_path.py` (`test_fn_l_...`); `tests/test_execution_model_soak.py` (`test_a_direct_flip_as_reported_names_what_it_cancelled`) |
+| FN-R | The diagnosis a refusal carries printed `ib_connected` and `storage_connected` under each other's names. | BUG-430, commit `24bdff1b` | `tests/invariants/test_execution_path.py` (`test_fn_r_...`) |
+| FN-AC | Two working orders that a rejected protective order displaced together are put back one at a time: where they were alternatives, putting the second back cancels the first again, and the answer reported both as re-placed. | BUG-05, commit `b03a1e9c`: the answer is true now (the one that was cancelled again is reported as not restored). **Closed as a verdict only.** At the broker nothing changed: the take-profit is still lost. (The owner's decision 4 is built since D36, commit `6cbfda59`: each is put back no larger than the position; two alternatives are still put back one after the other) | `tests/test_execution_model.py` (`test_two_alternatives_put_back_one_after_the_other_are_reported_as_they_ended`) |
+| FN-AF | An exit through the approve path that the broker rejects inside the call had cancelled the caller's working orders; they were not put back and not named. | BUG-05, commit `b03a1e9c`: they are named. And, on the final trunk, D36 (BUG-05, commit `6cbfda59`, the owner's decision 4): they are put back, each no larger than the position. Of the two waiting legs of a bracket the stop comes back, as an order of its own that is live against the position; putting it back cancels the take-profit that was put back before it, which the failure names as lost (what FN-AC was) | `tests/test_execution_model.py` (`test_an_exit_through_the_approve_path_that_the_broker_rejects_puts_the_stop_back_and_names_the_leg_that_is_lost`) |
+| FN-AI | An answer the service made of an exception inside a placement carried no `client_intent_id`, and did not say `not_submitted` where the journal says REJECTED with no order reserved. | BUG-30, commits `044611fc` and `078f303c` | `tests/test_execution_model_bridge.py` (`test_the_record_of_a_conversion_whose_placement_raised_is_named_in_its_answer_and_says_nothing_was_sent`) |
+| FN-AJ | `mmr to-market N` asked again converted the order again, whatever had become of it: after a conversion that went through, the order was placed a second time. | BUG-32, commit `cf9171d5` (the owner's decision 39: "Refuse both: also when the re-issue would reduce a position"). The retry after the SDK gave up is refused too once the broker has cancelled the limit: the position then has no exit until `mmr close` | `tests/test_execution_model_bridge.py` (`test_a_conversion_asked_again_after_it_went_through_is_refused_and_places_nothing_more`, `test_the_retry_the_sdk_asks_for_after_it_gave_up_is_refused_once_the_broker_has_cancelled_the_order`) |
+| FN-AK (the reach ledger's, provisional) | The record of the working exits a call displaced outlived the call: the next protective order that was refused put the *earlier* call's stop back, which cancelled the caller's working close, and the answer named neither. **A second finding under the same id.** | BUG-05, commit `b03a1e9c`: the record is read by the placement that made it, or discarded | `tests/test_execution_reach.py` (`test_finding_fn_ak_a_protective_order_that_is_refused_touches_nothing_another_call_displaced`) |
+| FN-AM (provisional) | The execution spec's validation took IBKR's unset sentinel (1.797e308: finite and positive) for a leg's price: an opening entry was previewed for margin and staged at the broker before the leg was refused, then cancelled, and its intent ended UNKNOWN. | BUG-246, commit `a29a4062` (the half of unit C30 that was kept): where the legs of an OPENING entry are judged, a price or a distance that is "no value" is refused before the margin preview; nothing is previewed, staged or sent, and the intent is REJECTED | `tests/test_execution_reach.py` (`test_finding_an_opening_entry_whose_leg_is_the_unset_sentinel_is_refused_before_the_broker_is_asked_anything`) |
+| FN-AP (provisional) | A trailing-stop amount that is the unset sentinel passed validation, and on a SELL entry nothing after it refused it: the entry was answered as placed, with a TRAIL leg that states neither a percent nor an amount. | BUG-246, commit `a29a4062`: refused as FN-AM's is, on a SELL as it always was on a BUY | `tests/test_execution_reach.py` (`test_finding_an_opening_entry_whose_leg_is_the_unset_sentinel_is_refused_before_the_broker_is_asked_anything`, `test_a_trail_that_is_a_distance_is_placed_and_the_sentinel_is_refused_on_either_side`) |
+| FN-N | On the direct path a close that failed put back nothing: the stop it displaced was named and stayed cancelled. The sequence that came nearest (the broker rejects the close inside the call) was answered as a success, on the receipt, and left the position with no stop and no close. | D57 (BUG-05, commit `3063fb2b`; the owner's decision 4 and his answer Q04 of 2026-12-15): a direct `close` or `sell` that cancelled the caller's exits waits, under the order lock and bounded, for the broker's verdict, answers a rejection with a failure and puts the exits back. **Not built, and not this sequence**: a close refused cleanly after its stop is gone and before anything is sent (the owner's N1); no sequence of the model makes one | `tests/invariants/test_execution_path.py` (`test_fn_n_...`) |
+| FN-AO (provisional) | The status of a flip's opening half, and whether a refusal was journaled RETRYABLE or REJECTED, was read off the *wording* of the refusal, which carries text the caller supplied (the symbol, the owner's name): a flip on a contract whose symbol is the word UNKNOWN was journaled UNKNOWN where the same flip is PARTIAL. | C13 (BUG-180, commits `f2eb0de9` and `9063e2d4`): the trader states what it filed in a field, and the refusal for the hour states its class where the server read the order as opening | `tests/test_execution_reach.py` (`test_finding_fn_ao_what_an_intent_is_journaled_as_does_not_hang_on_a_word_of_the_request`, `test_finding_fn_ao_a_flip_is_journaled_by_a_word_of_the_request_and_the_specification_has_no_word_for_it`) |
 
 **Closed in part, and still pinned for the rest.** FN-K: a cancel that is not confirmed in
 time is named on the direct path and for a protective order since BUG-207 (commit
-`cc97d065`); the unit did not build the approve path, and the pin is of that path now.
+`258e35f6`); the unit did not build the approve path, and the pin is of that path now.
 FN-W: BUG-69 refuses every opening until a setup has completed on the connection, so the
 open of the finding's first pinned sequence (asked while a reconnect's setup waits for the
 positions) is refused; on a process that had synced before the broker went quiet the open
 is still placed, and that sequence carries the pin. FN-AH: `MMR.approve` sends the quantity
-that was reviewed since BUG-06 (commit `7552ca30`); the instrument is still taken from the
+that was reviewed since BUG-06 (commit `5617bbd3`); the instrument is still taken from the
 proposal's metadata (the owner's decision 24 is not built). FN-V, and FN-AK as the soak
 named the same start-up: a first connect whose start-up sync the broker left unanswered
 died in a task nobody awaited, the process stayed up with no pulse and no positions, never
-asked again, and refused an exit for good as an open. BUG-69 (commit `c84949f7`, the
+asked again, and refused an exit for good as an open. BUG-69 (commit `d6be2b3f`, the
 owner's decision 17a) closed the first half: the setup is run again through the reconnect
 path, nothing is swallowed, and a close asked after a setup has completed is placed
 (`test_fn_v_a_process_whose_first_sync_was_not_answered_asks_again_and_lets_the_position_be_left`;
 in the soak, `test_a_process_that_starts_while_a_read_goes_unanswered_runs_its_setup_again`).
 The second half stands for as long as that first setup is owed, and the unit made it worse:
 the next paragraphs. FN-AD: the conversion to market of an order that OPENS, asked with the
-link down, is answered with a refusal since D61 (BUG-64, commit `c5ab5a1f`: "to-market asks
+link down, is answered with a refusal since D61 (BUG-64, commit `2085429a`: "to-market asks
 before it cancels"), where it ended in the exception of the cancel it asked for first
 (`test_a_conversion_of_an_entry_asked_with_the_link_down_is_answered_with_a_refusal`, in
 `tests/test_execution_model.py`); a cancel asked alone, and the conversion of an exit, still
@@ -1252,7 +1252,7 @@ end in it, and the finding is pinned on those.
 
 ### Made worse by a merged unit
 
-**BUG-69, commit `c84949f7`** ("a subscription setup that does not complete is run again; no
+**BUG-69, commit `d6be2b3f`** ("a subscription setup that does not complete is run again; no
 opening until it has"; the owner's decision 17a: "Retry, never exit: force the reconnect
 path with one ERROR; opens refused, exits served until setup completes"). The unit's message
 says no exit is affected. Two are, and each was placed on the tree before the unit, where
@@ -1289,7 +1289,7 @@ trees and differ in 76 caller actions, of which 74 say less with the same orders
 2 are this instant of walk 29; walks 58 and 68 draw other symbols, and in neither is a
 reduction left unplaced.
 
-**D07b (commits `dc203c78` and `3c96d793`, on the final trunk; the owner's decision 17a
+**D07b (commits `17cb32c3` and `b24be8c8`, on the final trunk; the owner's decision 17a
 again): what it repairs of the two, and what is left.** The unit does not change the first
 answer: an exit asked while the first setup is owed, or while the link is down for the
 reconnection the unit before it forces, is refused as it was and journaled REJECTED as it
@@ -1309,7 +1309,7 @@ against BUG-69 are narrower than they were and are not closed, and they are find
 D07b for what is left. Walk 29 of the soak's fixed seed is as it was: its cover is refused at
 the first asking, the walk does not ask again, and FN-I answers for it in the record.
 
-**D41 (BUG-66), commit `34e9dbdb`** ("a reduction waits for no quote"; the owner's decision
+**D41 (BUG-66), commit `c7c5c6b8`** ("a reduction waits for no quote"; the owner's decision
 16a), **against FN-A and FN-AB.** Found by the reach ledger on the trunk of `fast-batch-17`: the
 sequence was a probe of two of its lines, stopped taking their branch, and was looked at.
 It is of every world in which no quote is to be had, and not only of the probe's ("The
@@ -1426,7 +1426,7 @@ rule and no decision says what it should be instead
 (`test_where_no_quote_is_to_be_had_a_direct_exit_is_deferred_behind_a_cancel_the_broker_has_not_confirmed`).
 All in `tests/test_execution_reach.py`. No rule, predicate or record changed for either.
 
-**BUG-182 (fix unit C14), commit `4c78c290`** ("a refusal made before the trader is asked
+**BUG-182 (fix unit C14), commit `62c231c6`** ("a refusal made before the trader is asked
 states that nothing was sent"; no decision of the owner's: the unit is a fix), **against
 the caller of an exit that asks again.** Found by the review of the records that were taken
 again on the trunk of `fast-batch-17`, in the 31 scenarios that only tier 3 explores, which
@@ -1453,7 +1453,7 @@ intent is the owner's**: a clause added to a rule is one of the two additions th
 asked for the argument (section 8, "A rule"), and none was made. Low in harm, and it is
 what the caller of an exit is told.
 
-**D57, commit `33a29257`, and D36, commit `1a8aa2d7`** (the owner's decision 4 and his
+**D57, commit `3063fb2b`, and D36, commit `6cbfda59`** (the owner's decision 4 and his
 answer Q04 of 2026-12-15: after the broker rejects a replacement, the exits that were
 cancelled for it are put back, sized to the position; a direct close or sell waits for the
 broker's verdict), **against FN-E, on two more doors.** Found by the adversarial review of
@@ -1522,7 +1522,7 @@ frames of a call, and has nothing to say of an intent that is asked again (secti
 
 The model was brought onto the trunk a second time on 2026-12-15, as of the tag
 `fast-batch-17`: 300 commits and about 110 fix units after the trunk it was first brought
-onto (`ae500ef3`). Several of those units change what an exit or a protective order does
+onto (`c1be5015`). Several of those units change what an exit or a protective order does
 by the owner's word. What that came to is said here, so that nobody has to take a green
 run's word for it.
 
@@ -1537,7 +1537,7 @@ review of the records showed ("Made worse on it", below).
 that only tier 3 explores, only after a review said that it had not been.** Every judged step of
 every sequence of tier 2 (15,941), of every cell of the three records of the single-step
 product (the 15,768 of the full product among them) and of every walk of the soak's fixed
-seed was written down on this trunk and on the model's tree before the merge (`506ffb57`),
+seed was written down on this trunk and on the model's tree before the merge (`0060a8cf`),
 with the instants and the order numbers left out, and the two were set side by side: what
 was held, told and reported, the action, every frame, every cancel, the answer, the book,
 every verdict and who answered. **The exploration's other 11,957 sequences, the 31
@@ -1565,7 +1565,7 @@ kinds that the tree before has nowhere: "not submitted" beside SUBMITTED, and be
 PARTIAL. They are the seven answers of the second row. What
 the digests carry beyond
 that is numbering and timing: a reduction waits for no quote since D41 (BUG-66, commit
-`34e9dbdb`), so a direct exit is asked a tenth of a virtual second earlier, under a lower
+`c7c5c6b8`), so a direct exit is asked a tenth of a virtual second earlier, under a lower
 order number, and the broker is asked for no quote.
 
 **Closed on it.** FN-AM and FN-AP (BUG-246: the table above). And one of the ways the soak
@@ -1647,7 +1647,7 @@ file says it walk by walk (RECORDING).
 
 **Decision 12, and where the specification is behind it.** An order MMR did not place
 holds its shares: MMR never cancels it, and an exit or a protective stop is cut or
-deferred around it (D38, commit `28c4b2bf`; the owner's answers Q01 and Q02 of
+deferred around it (D38, commit `a3b34186`; the owner's answers Q01 and Q02 of
 2026-12-15). The specification knows whose an order is by its owner's NAME: an order under
 no name that another API client placed is the operator's own to it, and of an exit that is
 cut around one it says I3 `unplaced`. `tests/test_execution_model_judge.py`
@@ -1712,7 +1712,7 @@ sentinel, where the refusal now comes before the margin preview.
 
 **What every record was taken again over was measured, step by step, for the records a
 tier of the gate runs; and is said where it was not.** The same comparison as the second
-time, against the model as it stood on the trunk of `fast-batch-17` (`1948baaa`):
+time, against the model as it stood on the trunk of `fast-batch-17` (`fc53e97d`):
 
 | Where | What differs | By |
 |---|---|---|
@@ -1826,7 +1826,7 @@ were the whole story.
 **The kill matrix.** Four seeds had lost their anchors to units of this trunk and were made
 where their lines are now, each the same defect in the same place (D9a, S8, J3, N2).
 Twelve rows and the unmodified control were run on this trunk, three at a time (`scripts/run_execution_model.sh kill
-D9a S8 J3 N2 J1 P9 J9 D6 P7 R1 D1b JS1`, in a clone at `a36429a9`: 15 runs, 26 minutes):
+D9a S8 J3 N2 J1 P9 J9 D6 P7 R1 D1b JS1`, in a clone at `66f47220`: 15 runs, 26 minutes):
 every row is what it is declared to be, 11 KILLED and 2 QUIET (the control and N2, which is
 no defect). Of the four that were made again: D9a is KILLED with I3 `unplaced` first (128
 tests red, 126 on the trunk before), S8 with I5f `undisclosed` (9, where it was 3: the
@@ -1841,7 +1841,7 @@ quote before the gate that the seed corrupts is asked, so the seeded tree is gre
 and the matrix said NOT KILLED (exit 1), twice. Nobody had run the row on this trunk. It
 is declared again without that world (eight tests: `quote-silent` and `quote-minus-one`,
 where I1a still names it first in every one) and run: KILLED, the control QUIET, exit 0
-(`kill P6`, at `325a2db1`, 2.4 minutes). With that, every one of the 80 seeds and the
+(`kill P6`, at `1063b930`, 2.4 minutes). With that, every one of the 80 seeds and the
 control has been run on the final trunk: the 12 above (8 of them by nobody else); 14 by
 the review with the control (the four that were made again, once more, and ten others: 13
 KILLED, N2 quiet; 8.8 minutes); and the other 58 by the review in one run of 47 minutes
@@ -1862,7 +1862,7 @@ were untrue of this trunk were written again (two said that the status of a flip
 half is read off the wording of its refusal, which BUG-180 closed; one said that a close
 refused while a setup is owed is refused for good): 156 lines say in their signature that
 they are this trunk's, and 365 were carried. **Reach was really lost, in two branches, by
-one unit** (D60, `a9b70b92`: an opening is not valued on a quote that is not usable). In the
+one unit** (D60, `84efe2c3`: an opening is not valued on a quote that is not usable). In the
 world whose quote is IBKR's "no value" number tier 2 used to take the refusal of a
 bracket's legs against the quote (BUG-44; one scenario, and the only one that took it) and
 a value that no rate converts (five scenarios); that quote is refused one step earlier
@@ -1986,7 +1986,7 @@ Stated so that nothing above is read as covering them.
 * **Structured answers in production** (`SuccessFail.displaced`). Until then one function
   of the harness reads order ids out of the wording of an answer: `observe.disclosed_ids`,
   and nothing else does. (`never_sent` for the refusals a request handler makes itself was
-  on this list, and is built since BUG-182, commit `4c78c290`. What it says of an intent
+  on this list, and is built since BUG-182, commit `62c231c6`. What it says of an intent
   that is asked again is a finding against that unit: section 10.)
 * **What "not submitted" is said of.** The specification's I5a holds it to the frames of
   the CALL. A call that sends nothing may say it of an intent whose order was sent before,

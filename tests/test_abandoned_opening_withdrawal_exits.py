@@ -19,7 +19,7 @@ RPC handlers, the Trader's coordinator, journals and placement sink, and a real
 AutoExecutor, on one trading database; only the IB transport is a fake.
 
 THE COMPARISON WITH THE TREE BEFORE THE CHANGE. ``trace`` is everything a scenario leaves
-behind. This file, run in a tree of the commit before the withdrawal (775ca930), gives the
+behind. This file, run in a tree of the commit before the withdrawal (05c81f0f), gives the
 same orders and cancels on the wire, in the same order, the same exit-class stamps, the same
 calls for protection, the same cancel calls, the same inventory and holding, and the same
 row for every proposal but one: the abandoned add's own, which reads PENDING there and

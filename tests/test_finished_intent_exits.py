@@ -13,7 +13,7 @@ the rule touches - a strategy's close, an operator's close, a time exit, a
 partial close, a close sent again, each beside a working stop - and records
 what was proposed, approved and cancelled, the stops placed and working, the
 account position, the holding and the executor's intents. ``BEFORE`` is that
-record as produced by the tree BEFORE the unit (775ca930, a scratch worktree,
+record as produced by the tree BEFORE the unit (05c81f0f, a scratch worktree,
 the same scenario functions). (The executor is long-only and never sends an
 order that crosses a position; the intent store is the executor's alone, so
 no order the trader places for an operator passes through the rule.)
@@ -277,7 +277,7 @@ STOP_KEPT = dict(HELD, cancelled=[], stops_placed=1, tracked_stop=900, working_s
 HELD_UNRESOLVED = [OPENED, ('PROTECTIVE', 'UNKNOWN', [850]), ('PROTECTIVE', 'WORKING', [900])]
 KEPT_FINISHED = [OPENED, ('PROTECTIVE', 'CANCELLED', [850]), ('PROTECTIVE', 'WORKING', [900])]
 
-#: What the tree BEFORE the unit did (775ca930), scenario by scenario.
+#: What the tree BEFORE the unit did (05c81f0f), scenario by scenario.
 BEFORE = {
     "a strategy's close with nothing finished in the way": [CLOSE_SENT],
     "a strategy's close beside a stop re-placed after a cancel by hand": [

@@ -133,10 +133,10 @@ class TestLedgerExclusion:
 
     def test_reason_recorded_on_metadata(self, event_store):
         ids = self._seed_round_trip(event_store)
-        event_store.set_fill_exclusion(ids, True, 'UTC time-exit bug (3575f0d)')
+        event_store.set_fill_exclusion(ids, True, 'UTC time-exit bug (5848833)')
         for e in event_store.list_fills(strategy='s1'):
             assert e.metadata['excluded'] is True
-            assert '3575f0d' in e.metadata['exclude_reason']
+            assert '5848833' in e.metadata['exclude_reason']
 
     def test_non_fill_event_refused(self, event_store):
         event_store.append(_make_event(event_type=EventType.SIGNAL))

@@ -15,7 +15,7 @@ the broker (every order, its status, the cancels) is compared with ONE table:
 what the tree before decision 54's repair sent on healthy rows.
 
 The tests marked "as it did before" use nothing this repair added and pass
-unchanged on the tree before it (f3ae013e): passing on both trees is the
+unchanged on the tree before it (829144a5): passing on both trees is the
 differential. To see everything else an exit produces, old tree against new,
 run this file on each with ``MMR_EXIT_DIFFERENTIAL_DUMP=<file>`` and compare.
 Measured: the orders, their statuses and the cancels are identical in every

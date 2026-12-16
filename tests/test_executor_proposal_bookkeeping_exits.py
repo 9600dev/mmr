@@ -1044,7 +1044,7 @@ def test_a_close_whose_recorded_number_is_an_operators_unapproved_cover_of_a_sho
     waits for review. The strategy holds 4 of the first; its close was refused transiently,
     and the number it recorded is carried by that cover.
 
-    AS IT WAS - and on 4e44d43, the unit's base, where there is no check, measured in a
+    AS IT WAS - and on 9081610, the unit's base, where there is no check, measured in a
     tree of it: the same orders, stamps and rows - the executor's resume approved the
     operator's proposal: BUY 50 of the other instrument went out with nobody having approved
     it, stamped exit-class (it only reduces the short), and was filed as the close's order;
@@ -1158,7 +1158,7 @@ def test_a_close_whose_recorded_number_is_an_operators_approved_sell_that_was_ne
     trader refused the operator's own placement transiently (its claim ended with nothing
     reserved), or the approval never reached the trader.
 
-    AS IT WAS - and on 4e44d43, the unit's base, where there is no check, measured in a
+    AS IT WAS - and on 9081610, the unit's base, where there is no check, measured in a
     tree of it: the same orders, stamps and rows - the executor's resume RE-SENT the
     operator's proposal: SELL 10 went out, stamped exit-class, as the close's order; the
     account went 104 -> 94; the proposal ended EXECUTED; the strategy's own 4 were never
@@ -1233,7 +1233,7 @@ def test_an_operators_approved_sell_that_was_never_sent_stays_unsent_when_no_num
     is answered 'Proposal #N is APPROVED, not PENDING'. That is what "it stays unsent" means
     for the crossed number with the check: what happens to such an order anyway.
 
-    Identical with the check and as it was - and on 4e44d43, the unit's base, measured in a
+    Identical with the check and as it was - and on 9081610, the unit's base, measured in a
     tree of it: the same orders, stamps, rows and answers."""
     def run(bookkeeping):
         with contextlib.ExitStack() as stack:
@@ -1401,7 +1401,7 @@ def test_where_the_trader_refused_the_other_proposals_order_the_close_goes_out_n
     an operator's BUY the risk gate refuses, for want of a price (market data dark) or for
     its size. Beside the strategy's own stop.
 
-    AS IT WAS - and on 4e44d43, the unit's base, where there is no check, measured in a
+    AS IT WAS - and on 9081610, the unit's base, where there is no check, measured in a
     tree of it: the same counts after each pass, calls, rows and filings - the executor's
     resume put the OTHER proposal to the trader (one call under 'proposal:N'); the risk gate
     refused it and nothing was sent; that left the operator's proposal FAILED - spent by the
@@ -1495,7 +1495,7 @@ def test_a_close_still_goes_out_in_the_same_pass_when_the_drop_cannot_be_written
     neither happened - the number is still on the REJECTED attempt's record - and the exit
     went out all the same, under the second close.
 
-    AS IT WAS - and on 4e44d43, the unit's base, where there is no check, measured in a
+    AS IT WAS - and on 9081610, the unit's base, where there is no check, measured in a
     tree of it: the same orders, rows and filings - no such write is made: the executor
     approved the operator's BUY 9, which was placed and filed as the close's order, and the
     strategy's 4 were never sold - held with the stop already cancelled."""

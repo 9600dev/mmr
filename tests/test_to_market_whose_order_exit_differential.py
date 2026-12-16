@@ -11,7 +11,7 @@ a pair sits in the book.
 
 This file is the acceptance test for that. It is written against the rows
 the stack sends, and uses nothing the repair added: every test here passes,
-row for row, on the tree before the repair (826ff6bf) and on the tree with
+row for row, on the tree before the repair (d34c447b) and on the tree with
 it. Passing on both is the differential.
 
 The stack is that of tests/test_to_market_at_the_broker.py: the real ``MMR``

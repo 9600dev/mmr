@@ -376,7 +376,7 @@
     "elapsed_seconds": 3125.366038,
     "exit_code": 0,
     "finished_at_utc": "2026-09-09T13:03:29.913923+00:00",
-    "head": "e6918526d4915c44473996278322146188a8ce6a",
+    "head": "1366327ccdc9304286c27b8e145d5f9a8fdb562a",
     "started_at_utc": "2026-09-09T12:11:24.547885+00:00"
   },
   "separately_verified_invariant_files_excluded_from_mutation_oracle": [

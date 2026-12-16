@@ -25,7 +25,7 @@ limit - on the real stack of ``tests/reconnect_harness.py``:
   before.
 
 The same 152 scenarios, and 14 more with opening orders, were driven on the
-tree before the unit (4e44d43) and on the tree with it, and the two records
+tree before the unit (9081610) and on the tree with it, and the two records
 compared field by field: 116 identical, among them every scenario outside
 the cut; in the 38 cut scenarios the wire of the cut placement is identical
 (34 cancels on both trees), and after the reconnect 26 exits that were

@@ -26,7 +26,7 @@ Trader (real coordinator, real ``working_trades`` and position read, real
 reservation journal and lifecycle tracker), real ib_async ``Trade`` / ``Order``
 / ``OrderStatus`` objects carrying Decimals and ``None`` as ib_async 3 delivers
 them, and only the IB adapter replaced. It passes on the code as it stood at
-a46ee8a and is the before/after net for moving the arithmetic into
+bb94882 and is the before/after net for moving the arithmetic into
 ``trader/trading/reduction_capacity.py``: this file, unedited, must pass on
 both sides of that extraction.
 
@@ -191,7 +191,7 @@ def test_an_unbelievable_report_is_unknown_and_never_a_capacity(field, bad):
 
 
 def _quantity_as_written_at_a46ee8a(trade):
-    """executioner.py:116-126 at a46ee8a, verbatim, as the oracle."""
+    """executioner.py:116-126 at bb94882, verbatim, as the oracle."""
     try:
         total, filled, remaining = (num(trade.order.totalQuantity),
                                     reported(trade.orderStatus.filled),

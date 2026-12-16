@@ -16,7 +16,7 @@ wrong implementation would give - and the function is called under contract on e
 property tests generate, the unset sentinel included (``tests/test_rebalance_price_source.py``).
 
 One decorator on the function was not a postcondition and was a DEFECT, pinned here (NEW-WP-16-1)
-until the contract fix R-01 took it off (commit 589c5949): the package had put ``@deal.has()`` on it.
+until the contract fix R-01 took it off (commit adbc7929): the package had put ``@deal.has()`` on it.
 deal enforces "no side effects" by REPLACING ``sys.stdout``, ``sys.stderr`` and ``socket.socket`` for
 the whole process while the decorated call runs, so for that stretch every other thread of the process
 lives where a socket cannot be opened and a log line written through a handler that looks the stream up
@@ -32,7 +32,7 @@ only what is true either way.
 
 The same kind of marker reached the planner from outside the package (NEW-WP-16-2, in
 ``tests/test_rebalance_holdings_clamp.py``): ``plan.reconcile_holdings`` calls the kernel's
-``order_math.reducible_quantity`` - ``@deal.has()`` and ``@deal.pure`` until R-01 (commit 4b463ed0) -
+``order_math.reducible_quantity`` - ``@deal.has()`` and ``@deal.pure`` until R-01 (commit dcc47357) -
 once for every name the journal holds. What bounded the harm of both is stated at the end of this
 file, and still holds: the process the rebalancer runs in has ONE Python thread, the production SDK
 client included.
@@ -110,7 +110,7 @@ def test_the_function_carries_five_postconditions_and_refuses_no_input():
     assert set(_clauses()) == {POSITIVE, NO_SNAPSHOT, LAST_WINS, NEVER_REFUSED, FINITE}
     beside_them = [type(contract).__name__ for contract in contracts if not isinstance(contract, introspection.Ensure)]
     # No precondition and no `raises`: no input is refused. The one thing there could be beside the five
-    # postconditions was the purity marker - there was one until R-01 (589c5949): the defect that was
+    # postconditions was the purity marker - there was one until R-01 (adbc7929): the defect that was
     # pinned below.
     assert len(contracts) - len(beside_them) == 5 and beside_them in ([], ['Has'])
 
@@ -119,7 +119,7 @@ def test_the_function_carries_five_postconditions_and_refuses_no_input():
 # NEW-WP-16-1: the purity marker patched the process
 # ---------------------------------------------------------------------------
 
-# The decorator was taken off by the contract fix R-01 (589c5949), and the four strict xfails that
+# The decorator was taken off by the contract fix R-01 (adbc7929), and the four strict xfails that
 # carried this finding as their reason expired together: they are plain tests below. The finding was:
 # @deal.has() on price_from_snapshot made deal replace sys.stdout, sys.stderr and socket.socket for the
 # whole process while each snapshot was priced, against the project rule that a contract is deal.pre /
@@ -171,12 +171,12 @@ def test_the_watcher_sees_a_replacement_when_there_is_one_and_none_when_there_is
     assert replaced_during(patched, keywords={'x': 1}) == ['socket.socket', 'sys.stderr', 'sys.stdout']
 
 
-# NEW-WP-16-1: a strict xfail until the contract fix R-01 (589c5949) took @deal.has() off price_from_snapshot.
+# NEW-WP-16-1: a strict xfail until the contract fix R-01 (adbc7929) took @deal.has() off price_from_snapshot.
 def test_pricing_a_snapshot_leaves_the_process_streams_and_the_socket_class_alone():
     assert replaced_during(price_from_snapshot, (ALL_THREE,)) == []
 
 
-# NEW-WP-16-1: a strict xfail until the contract fix R-01 (589c5949) took @deal.has() off price_from_snapshot.
+# NEW-WP-16-1: a strict xfail until the contract fix R-01 (adbc7929) took @deal.has() off price_from_snapshot.
 def test_the_function_carries_no_contract_that_patches_the_process():
     kinds = [type(contract).__name__ for contract in introspection.get_contracts(price_from_snapshot)]
     assert 'Has' not in kinds
@@ -249,7 +249,7 @@ def _spelled_in_the_package() -> list[tuple[str, str]]:
             for where in _names_a_patching_decorator(ast.parse(path.read_bytes()))]
 
 
-# NEW-WP-16-1: a strict xfail until the contract fix R-01 (589c5949) took @deal.has() off price_from_snapshot.
+# NEW-WP-16-1: a strict xfail until the contract fix R-01 (adbc7929) took @deal.has() off price_from_snapshot.
 def test_nothing_in_the_package_names_a_decorator_that_patches_the_process():
     assert _spelled_in_the_package() == []
 
@@ -402,7 +402,7 @@ def test_a_field_that_converts_quietly_is_priced():
     assert price_from_snapshot({'last': _Converts(noisily=False), 'close': 90.0}) == 101.0
 
 
-# NEW-WP-16-1: a strict xfail (raises=deal.SilentContractError) until the contract fix R-01 (589c5949).
+# NEW-WP-16-1: a strict xfail (raises=deal.SilentContractError) until the contract fix R-01 (adbc7929).
 def test_a_field_whose_conversion_writes_to_a_stream_is_priced_like_any_other(capsys):
     """The one input for which the marker changed the function's ANSWER: with standard output swapped
     for the duration of the call, the write raised ``deal.SilentContractError`` where the undecorated

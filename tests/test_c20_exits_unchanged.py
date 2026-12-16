@@ -29,7 +29,7 @@ of 10**400, whose reader is not changed by what landed):
 on the direct path and the expressive one, and states for each the orders
 that reach the broker. It asserts nothing about records or log lines and
 imports nothing the unit added, so it runs UNCHANGED on the tree before the
-unit: it passed there (f3ae013e's production code under this file) and
+unit: it passed there (829144a5's production code under this file) and
 passes here, cell for cell. That is the comparison.
 
 The one cell that is not the same on both trees is not an exit and is not

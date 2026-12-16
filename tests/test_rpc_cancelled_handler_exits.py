@@ -22,7 +22,7 @@ chokepoint, the audit writer) - in the two states the repair newly reports:
 What reaches the broker (orders, their statuses, cancels), and what the caller
 is left with, is compared with one table, ``EXPECTED``.
 
-The table is what the tree BEFORE the repair does (0398077e): this file uses
+The table is what the tree BEFORE the repair does (ec19a4fd): this file uses
 nothing the repair added and passes there unchanged, cell for cell - there the
 caller's ``TimeoutError`` is its own, after ``CALLER_WAITS_S``. Passing on both
 trees is the differential. To compare everything else an exit leaves behind,

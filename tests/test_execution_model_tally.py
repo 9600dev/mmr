@@ -2431,7 +2431,7 @@ def test_the_hook_is_run_whether_or_not_a_file_is_staged_and_whatever_form_the_c
     config = hooked.root / '.pre-commit-config.yaml'
     line = '        pass_filenames: false\n        always_run: true\n        stages: [manual]\n'
     # (Of the gate's own hook: the trunk's manual-stage CrossHair hook says the same three lines since BUG-451,
-    # commit f904069e.)
+    # commit 6b2c2179.)
     text = config.read_text()
     gate = text.index('      - id: execution-model-tier2\n')
     assert text.count(line, gate) == 1 and text.count(line) == 2

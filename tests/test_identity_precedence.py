@@ -21,11 +21,11 @@ WHAT IS HERE
     * The lattice: (mode in the YAML) x TRADING_MODE x PAPER_TRADING x IB_ACCOUNT x
       IB_SERVER_PORT, 1,260 cells, each resolved through that same real path and compared with
       ``identity_lattice_14b.tsv``. Its ``identity`` column is the answers recorded at commit
-      a46ee8a, BEFORE ``trader/trading/service_identity.py`` existed - the evidence that the
+      bb94882, BEFORE ``trader/trading/service_identity.py`` existed - the evidence that the
       extraction changed nothing; a difference names the cell - in every cell where something
       NAMES a mode. The 72 cells where nothing does (no ``trading_mode`` line or the key with
       no value, and TRADING_MODE unset) were recorded again with owner decision 14b
-      (2026-12-13, "a mode that nothing names is paper"): each resolved live at a46ee8a and
+      (2026-12-13, "a mode that nothing names is paper"): each resolved live at bb94882 and
       is now, word for word, the cell with ``trading_mode: paper`` in the file. What the Trader and the runtime
       are BUILT with was recorded again with owner decision 14a (2026-12-15): PAPER_TRADING no
       longer replaces their paper flag, which moved 324 cells (every cell that resolves with
@@ -47,7 +47,7 @@ WHAT IS HERE
     Sections 1-8b pass on the unmodified code and are unchanged by the extraction. Section 9
     was added with the extracted module: the pure function against the same recorded table,
     cell by cell, and against an oracle of its own - the rule as config.py spelt it inline at
-    a46ee8a, written out here WITH THAT COMMIT'S DEFAULTS and itself held to the recorded
+    bb94882, written out here WITH THAT COMMIT'S DEFAULTS and itself held to the recorded
     table - for every generated file and environment; and a property that the function,
     from_yaml and the Container's write-back can never disagree. Since decision 14b the
     oracle is asked through ``the_rule_since_decision_14b``: the frozen rule itself wherever
@@ -803,7 +803,7 @@ class TestTheExecutorIsBuiltEveryTimeItIsAskedFor:
 
 
 # ═════════════════════════════════════════════════════════════════════════════════════════════
-# 7. The lattice against the answers recorded at a46ee8a
+# 7. The lattice against the answers recorded at bb94882
 # ═════════════════════════════════════════════════════════════════════════════════════════════
 
 def answer_through_the_real_stack(stack: Stack, path: str) -> str:
@@ -856,7 +856,7 @@ def read_recorded() -> dict:
 def render(answers: dict) -> str:
     head = ('# What each cell of the identity lattice resolves to, through the real MMRConfig.from_yaml,\n'
             '# Container, Trader and StrategyRuntime (tests/test_identity_precedence.py). The identity of\n'
-            '# every cell is as recorded at commit a46ee8a, BEFORE trader/trading/service_identity.py was\n'
+            '# every cell is as recorded at commit bb94882, BEFORE trader/trading/service_identity.py was\n'
             '# extracted. Re-recorded with owner decision 14a (BUG-86): PAPER_TRADING no longer replaces\n'
             '# the paper flag of the Trader or of the runtime - 324 cells moved in `trader ... paper=`,\n'
             '# `pin=` and `runtime paper=`, none in `identity`. Re-recorded with owner decision 14b\n'
@@ -934,7 +934,7 @@ class TestTheLatticeAgainstTheRecordedAnswers:
 
 
 # ═════════════════════════════════════════════════════════════════════════════════════════════
-# 8. Edge inputs the lattice does not have, with the answers of a46ee8a written out
+# 8. Edge inputs the lattice does not have, with the answers of bb94882 written out
 # ═════════════════════════════════════════════════════════════════════════════════════════════
 
 IDENTITY = 'identity'
@@ -1101,7 +1101,7 @@ class TestEdgeInputs:
 # whose paper account is missing less than once.
 #
 # Each row is everything the file says about identity (the base has no account or port line).
-# The answers are a46ee8a's: this section passes on that commit unchanged.
+# The answers are bb94882's: this section passes on that commit unchanged.
 
 BOTH_ACCOUNTS = f'ib_paper_account: {PAPER_ACCOUNT}\nib_live_account: {LIVE_ACCOUNT}\n'
 # config.py's own defaults, which a file with no port line gets (the host-side ports).
@@ -1472,16 +1472,16 @@ def the_inline_rule_at_a46ee8a(raw: dict, env: dict) -> tuple:
     """``MMRConfig.from_yaml`` as it stood before the extraction, as a function of the parsed
     file and an environment: (mode, account, port, paper flag), or the exception it raised.
 
-    The lines are that commit's - the key loop (trader/config.py 142-173 at a46ee8a) and the
+    The lines are that commit's - the key loop (trader/config.py 142-173 at bb94882) and the
     23 lines the extraction replaced by a call (192-214) - with ``os.getenv(NAME)`` written
     ``env.get(NAME)`` and nothing else changed. Left out: opening the file, the two API-key
     fallbacks and the path expansion, none of which reads a mode, an account or a port.
-    Compare with ``git show a46ee8a:trader/config.py``.
+    Compare with ``git show bb94882:trader/config.py``.
 
     FROZEN. The loop starts from the dataclass defaults, and those were that commit's:
     ``trading_mode = 'live'``, ``paper_trading = False``, ``ib.server_port = 7496``. They are
     written out below. While this copy took them from ``MMRConfig()`` it followed config.py:
-    the day the default mode changed (owner decision 14b) it answered paper where a46ee8a
+    the day the default mode changed (owner decision 14b) it answered paper where bb94882
     answered live, and every comparison with it went on passing - an oracle that moves with
     what it judges.
     """
@@ -1551,8 +1551,8 @@ def the_rule_since_decision_14b(raw: dict, env: dict) -> tuple:
     """What the configuration answers since owner decision 14b (2026-12-13), stated with the
     frozen rule and nothing else:
 
-      * something names a mode - exactly what a46ee8a answered (or refused);
-      * nothing does - what a46ee8a answered for the SAME file and environment with
+      * something names a mode - exactly what bb94882 answered (or refused);
+      * nothing does - what bb94882 answered for the SAME file and environment with
         ``trading_mode: paper`` written in the file. "A mode that nothing names is paper",
         and nothing else of the identity moves: the same account rule, the same port rule,
         the same refusals in the same order.
@@ -1564,7 +1564,7 @@ def the_rule_since_decision_14b(raw: dict, env: dict) -> tuple:
 
 class TestTheInlineRuleWrittenOutHereIsTheOneRecorded:
     """An oracle is only as good as its own evidence. The copy above is held to everything
-    that was recorded from a46ee8a through the real from_yaml: the 1,260-cell table and every
+    that was recorded from bb94882 through the real from_yaml: the 1,260-cell table and every
     example whose answer is written out in sections 8 and 8b - where something names a mode.
     Where nothing does it must answer LIVE, as that commit did (the copy is frozen), and the
     decided rule built from it must answer what is recorded today."""
@@ -1812,7 +1812,7 @@ class TestTheFunctionIsTheInlineRule:
             assert today == before
         elif len(today) == 4:
             # Nothing names one: paper, on the account and port the paper mode has - where
-            # a46ee8a answered live. An EMPTY variable is not "nothing" (names_a_mode).
+            # bb94882 answered live. An EMPTY variable is not "nothing" (names_a_mode).
             mode, account, port, paper = today
             assert (mode, paper) == ('paper', True) and before[0] == 'live'
             if not env.get('IB_ACCOUNT'):
@@ -1823,7 +1823,7 @@ class TestTheFunctionIsTheInlineRule:
             if env.get('IB_SERVER_PORT'):
                 assert port == int(env['IB_SERVER_PORT']) == before[2]  # and IB_SERVER_PORT the port
         else:
-            # ... or the refusal a46ee8a raised for the same input (a port that is no whole
+            # ... or the refusal bb94882 raised for the same input (a port that is no whole
             # number: read before the mode is judged).
             assert today == before
 

@@ -2165,15 +2165,15 @@ teaches, applied more thoroughly, catches the bug with no broker contact.
 
 | # | Bug (commit) | Findable? | What it would have taken |
 |---|---|---|---|
-| 1 | CLI resize plan crashed rendering float deltas (`7214dac`) | **Yes, trivially** | Any test that executed the render path. The CLI's render paths were in no test and no mutation scope. |
-| 2 | The *approver* role could propose (`3ea0947`) | **Yes** | The spec existed in the code's own capability table: "approver: approve, reject, reads". A test that enumerates every role × command pair against that table finds the missing branch at once. The example tests checked the denials that existed. Nothing could notice a denial that was absent. |
-| 3 | Forex contracts routed to SMART, IB error 200 (`1cbbe2f`) | **Yes** | CLAUDE.md states the rule: "forex pairs are constructed on IDEALPRO." That sentence was never turned into an assertion. One unit test on `_resolve_contract('EUR', sec_type='CASH')` catches it. |
-| 4 | Resize re-created stops without `orderRef` (`bef98e8`) | **Yes** | A round-trip property: a re-created protective equals the old order except quantity. `execute_resize_plan` had zero tests. Only its pure sibling `compute_resize_deltas` was verified. |
-| 5 | Executor tracking pointed at dead stop ids after resize (`bef98e8`) | **Yes, with composition** | Each side passed its own tests in isolation. The resize tests contained no executor. The executor tests contained no resize. Composing the two fake harnesses reproduces the bug exactly. The bug lived in the seam. |
-| 6 | A `Cancelled → Filled` status sequence dropped the fill from the ledger (`d23746d`) | **Plausibly** | A Hypothesis property over arbitrary status sequences ("any sequence that ends in Filled records a fill") finds it at once. Writing that property requires suspecting that IB's stream is non-monotonic. Sequence-fuzzing the environment model is a discipline, not a tool. |
-| 7 | 10197 recovery re-requested **0** subscriptions (`99c8adb`) | **Borderline** | Both ends are our code: the registry and the subscription path. An end-to-end wiring test could catch it. The unit test injected the registry state, so it tested the mock. |
-| 8 | `whatIfOrderAsync` returns a *list* for CASH (`fd4ddc8`) | **No** | ib_async's own types say `OrderState`. No property, contract, or stub could know that the real API hands back a list. This is an environment fact. |
-| 9 | IB returns *no* whatIf state at all for CASH (`fd4ddc8`) | **No** | Same. Only the real IB can tell you this. |
+| 1 | CLI resize plan crashed rendering float deltas (`5d0b887`) | **Yes, trivially** | Any test that executed the render path. The CLI's render paths were in no test and no mutation scope. |
+| 2 | The *approver* role could propose (`08a1a3f`) | **Yes** | The spec existed in the code's own capability table: "approver: approve, reject, reads". A test that enumerates every role × command pair against that table finds the missing branch at once. The example tests checked the denials that existed. Nothing could notice a denial that was absent. |
+| 3 | Forex contracts routed to SMART, IB error 200 (`d9637ca`) | **Yes** | CLAUDE.md states the rule: "forex pairs are constructed on IDEALPRO." That sentence was never turned into an assertion. One unit test on `_resolve_contract('EUR', sec_type='CASH')` catches it. |
+| 4 | Resize re-created stops without `orderRef` (`1f12fdf`) | **Yes** | A round-trip property: a re-created protective equals the old order except quantity. `execute_resize_plan` had zero tests. Only its pure sibling `compute_resize_deltas` was verified. |
+| 5 | Executor tracking pointed at dead stop ids after resize (`1f12fdf`) | **Yes, with composition** | Each side passed its own tests in isolation. The resize tests contained no executor. The executor tests contained no resize. Composing the two fake harnesses reproduces the bug exactly. The bug lived in the seam. |
+| 6 | A `Cancelled → Filled` status sequence dropped the fill from the ledger (`55a902f`) | **Plausibly** | A Hypothesis property over arbitrary status sequences ("any sequence that ends in Filled records a fill") finds it at once. Writing that property requires suspecting that IB's stream is non-monotonic. Sequence-fuzzing the environment model is a discipline, not a tool. |
+| 7 | 10197 recovery re-requested **0** subscriptions (`87c67fe`) | **Borderline** | Both ends are our code: the registry and the subscription path. An end-to-end wiring test could catch it. The unit test injected the registry state, so it tested the mock. |
+| 8 | `whatIfOrderAsync` returns a *list* for CASH (`6c0502d`) | **No** | ib_async's own types say `OrderState`. No property, contract, or stub could know that the real API hands back a list. This is an environment fact. |
+| 9 | IB returns *no* whatIf state at all for CASH (`6c0502d`) | **No** | Same. Only the real IB can tell you this. |
 
 Tally: six findable, one borderline, two that require the live environment.
 
@@ -2208,7 +2208,7 @@ environment-mismatch detector.
 Each door implies a discipline. The follow-up work ran the first two to
 completion; the results are themselves evidence.
 
-1. **Cover the found bugs first** (done, `1d21da4`). Auditing the nine bugs
+1. **Cover the found bugs first** (done, `20cea83`). Auditing the nine bugs
    against the toolchain found three coverage gaps. Closing one of them
    repeated the day's lesson at small scale: `order_lifecycle.py`, the module
    that writes the ledger rows, entered the mutation scope and scored 61.7%.
@@ -2216,7 +2216,7 @@ completion; the results are themselves evidence.
    row could be corrupted without a test noticing, because the tests asserted
    event types and never content. The row is now pinned field by field
    (78.1%).
-2. **Seam tests** (done, `83c01bf`). One shared fake broker that both
+2. **Seam tests** (done, `0c18cbd`). One shared fake broker that both
    components mutate for real: `execute_resize_plan` acts on it through a
    stubbed RPC, and the executor reads it through its SDK. The harness
    reproduces the live resize sequence end to end, including the

@@ -189,9 +189,9 @@ unambiguous proposal-status divergences remains a deliberate future opt-in.
 ## Cluster G — Discovered in live paper operation (2026-07-03)
 
 Found while running the ASX/US ORB+VWAP strategies live (paper). The live-trading
-path for bar-based strategies was rebuilt this session — see commits e2db6f3
-(ORB on_prices + exchange-aware session), e911fee (tick→bar resampling layer),
-e2b2fd1 (VwapReclaim on_prices). These are the residual robustness items.
+path for bar-based strategies was rebuilt this session — see commits c905427
+(ORB on_prices + exchange-aware session), 6ee8292 (tick→bar resampling layer),
+f6d48ff (VwapReclaim on_prices). These are the residual robustness items.
 
 ### G1 — mass-enable of strategies can time out the enable RPC under DB contention  (S, low risk)
 
@@ -307,7 +307,7 @@ e2b2fd1 (VwapReclaim on_prices). These are the residual robustness items.
   `zmq_messagebus_client.write('signal', signal)`) is the *entire* signal
   handling. Nothing anywhere subscribes to the `'signal'` topic. The
   `auto_execute` flag is loaded from YAML, surfaced in `strategies` output
-  (commit dabca4b), carried in StrategyConfig/StrategyContext — and never read
+  (commit 5e79c5a), carried in StrategyConfig/StrategyContext — and never read
   by any execution logic. `git log -S auto_execute` confirms no consumer was
   ever written; the strategy-side execution half was simply never built.
 - **Also missing live:** `Signal.max_hold_bars` / `close_by_time` time-exits
@@ -462,7 +462,7 @@ these replace what the list below used to assume from reading the code:
 | cumulative volume | restarts with the new trading day (PFE 4,360 at 21:14) |
 | IB 1-minute history (`useRTH=False`) | now includes the overnight bars |
 
-**Done (2026-12-09, commit `0b50f49`)**
+**Done (2026-12-09, commit `07df6b1`)**
 
 - **H1. "Protective stops are live overnight" — they are not, and never were.**
   IB ignores the outside-RTH attribute for STP and TRAIL orders, so a
@@ -682,7 +682,7 @@ the paper gateway, several should be answered before a live gateway is armed.
 - ~~**J11. The older kernel's `deal.pure` / `deal.has()` contracts run at order
   time** and patch `socket.socket` / `sys.stdout` process-wide around every
   call. `gateway_recovery` was written to avoid that; the existing modules were
-  not changed.~~ — **FIXED 2026-12-10** (`4b463ed0`, during the execution
+  not changed.~~ — **FIXED 2026-12-10** (`dcc47357`, during the execution
   verification; it is not one of the remediation's fix units): `@deal.has()` is
   removed and `@deal.pure` became `@deal.safe` on the 38 production functions
   that carried them, every pre / post / ensure contract is still evaluated, and

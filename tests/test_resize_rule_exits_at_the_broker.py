@@ -38,7 +38,7 @@ an order at the broker:
 
 WHAT IS COMPARED WITH THE BASE TREE
     ``AS_THE_BASE_TREE_SENT`` is the record of every exit made alone, taken on
-    the tree before the unit (191fe1bc, this file copied into a scratch
+    the tree before the unit (035dc3a8, this file copied into a scratch
     worktree of it) - orders with side, size, type and account, cancels, the
     exit-class stamp of each submission, and the reply. The first test holds
     this tree to it, record for record: 38 exits, no difference.
@@ -246,11 +246,11 @@ def record_every_exit_alone():
     return {name: _make(held, stop, exit_)[1] for name, (held, stop, exit_) in EXITS.items()}
 
 
-# Recorded on the tree before the unit (191fe1bc): `record_every_exit_alone()`.
+# Recorded on the tree before the unit (035dc3a8): `record_every_exit_alone()`.
 # An order is (side, size, type, in the pinned account, conId).
 #
 # Three records were changed afterwards, in 'ok' and 'said' ONLY, by fix unit
-# C38 (BUG-186): on 191fe1bc each of these trims went out and was then
+# C38 (BUG-186): on 035dc3a8 each of these trims went out and was then
 # answered "UNKNOWN: intent the-exit: Object of type int16 / int64 / int8 is
 # not JSON serializable". The order, its size, the cancels and the exit-class
 # stamp are the base tree's, untouched.

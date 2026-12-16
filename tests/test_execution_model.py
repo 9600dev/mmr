@@ -2136,7 +2136,7 @@ def working(book, **what) -> list:
 
 
 def test_an_exit_through_the_approve_path_names_what_it_cancelled_whatever_it_then_answers():
-    """The two further shapes FN-J had here, closed with it (BUG-05, commit 34ecd3fa). A flip
+    """The two further shapes FN-J had here, closed with it (BUG-05, commit b03a1e9c). A flip
     through the approve path whose opening half is refused: the FAILURE names the exit its
     reduction cancelled. And a conversion to market, whose replacement goes through that
     path: the answer names the waiting stop the market order displaced. (That stop claimed
@@ -2162,7 +2162,7 @@ def test_two_alternatives_put_back_one_after_the_other_are_reported_as_they_ende
     filled: FN-C, which still answers). Production puts them back one after the other, as
     independent orders, and putting the stop back cancels the take-profit it had just put
     back: NOTHING OF THAT HAS CHANGED. What has is the answer, which reported both as
-    re-placed and now names the take-profit as lost (BUG-05, commit 34ecd3fa): I5f asks that
+    re-placed and now names the take-profit as lost (BUG-05, commit b03a1e9c): I5f asks that
     an order cancelled for the caller be put back or NAMED, so the specification is silent.
 
     What is at the broker is said here because no rule says it: the entry is working with
@@ -2183,11 +2183,11 @@ def test_two_alternatives_put_back_one_after_the_other_are_reported_as_they_ende
 def test_an_exit_through_the_approve_path_that_the_broker_rejects_puts_the_stop_back_and_names_the_leg_that_is_lost():
     """What FN-AF was, as it is now. An exit through the approve path cancels both waiting legs
     of a bracket to make room, and the broker rejects the exit inside the call. Until D36 the
-    failure NAMED both legs (BUG-05, commit 34ecd3fa) and put neither back: the entry was left
+    failure NAMED both legs (BUG-05, commit b03a1e9c) and put neither back: the entry was left
     working with no stop and no target, and this test said that the change which builds the
     owner's decision 4 would change it.
 
-    D36 (commit 1a8aa2d7) builds it: after an IB rejection on an operator's approve the
+    D36 (commit 6cbfda59) builds it: after an IB rejection on an operator's approve the
     cancelled exits are put back, no larger than the position. Both legs are put back, one
     after the other, as orders of their own (nothing attaches them to the entry any more):
     the take-profit first, then the stop, and putting the stop back cancels the take-profit
@@ -2215,7 +2215,7 @@ def test_a_conversion_of_an_entry_asked_with_the_link_down_is_answered_with_a_re
     """What the second shape of FN-AD was of an ENTRY, as it is now. With the link down the SDK's
     to-market asked for the cancel of the order it converts before anything else, the service
     answered that with an error, and the conversion ended in the exception its client raised
-    for it: I11, unanswered. Since D61 (BUG-64, commit c5ab5a1f: "to-market asks before it
+    for it: I11, unanswered. Since D61 (BUG-64, commit 2085429a: "to-market asks before it
     cancels") a conversion that would OPEN first asks the server for the quote of that
     opening, which is refused with the link down, and the conversion ANSWERS with that
     refusal: nothing was sent, no cancel was asked for, and the entry it would have converted

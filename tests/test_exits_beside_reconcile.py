@@ -47,7 +47,7 @@ reconcile, a reconcile whose reads all failed, and an outcome read, compared
 with a second stack in which nothing was reconciled or read.
 
 The same exits in the same states were driven on the tree before the unit as
-well (4e44d43, with this file copied into it) and the two records compared:
+well (9081610, with this file copied into it) and the two records compared:
 114 placements, 132 order frames, 18 cancels and 132 replies, and the four
 strategy closes - identical in every field. What the reconcile and the SDK
 RETURNED differs between the trees, and only where the unit says.

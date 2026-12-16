@@ -363,7 +363,7 @@ STORE_FAILURES = [
 ]
 
 # What the handler spends on a store that fails at every use, counted on the tree before
-# the change (54fec27c: the control below passes there as it stands, and the pin fails
+# the change (07f966e5: the control below passes there as it stands, and the pin fails
 # there on the ERROR line alone). A BUY spends one use, the one that drops it ...
 STORE_USES_OF_A_BUY_BEFORE_THE_CHANGE = 1
 # ... and the worker has spent three when the exit queued behind a dropped add is attempted.
@@ -509,7 +509,7 @@ def test_control_an_exit_queued_behind_a_buy_the_failing_store_dropped_waits_no_
 
 
 # The same for the intent journal (SQLite, a 5 s busy timeout), counted on the tree before
-# the change (54fec27c), where both tests below pass as they stand: a BUY asks a held
+# the change (07f966e5), where both tests below pass as they stand: a BUY asks a held
 # journal once, and the worker has asked it JOURNAL_USES_BEFORE_THE_EXIT_BEFORE_THE_CHANGE
 # times when the exit queued behind a dropped add is attempted.
 JOURNAL_USES_OF_A_BUY_BEFORE_THE_CHANGE = 1
@@ -605,7 +605,7 @@ def test_control_an_exit_queued_behind_a_buy_the_held_journal_dropped_waits_no_l
 # BOTH files at once: what holds the executor's DuckDB can hold its journal. The store's
 # failure is what drops the BUY (it is used first), and whether the entry's record exists is
 # then answered from what the executor last saw of the journal, not from the journal's file:
-# counted on the tree before the change (54fec27c, where the control below passes as it
+# counted on the tree before the change (07f966e5, where the control below passes as it
 # stands), a BUY the store dropped asks the journal for no transaction at all, and the
 # worker has asked for JOURNAL_USES_BEFORE_THE_EXIT_WITH_THE_STORE_FAILING when the exit
 # queued behind a dropped add is attempted (the exit's own, after the add).

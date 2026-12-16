@@ -38,7 +38,7 @@ on how many market-data requests went before it), and which connection an
 order went out on (the newest one, always).
 
 The same nineteen exits in the same eight states were driven on the tree
-before the repair as well (0b6513f), and the two records compared: 152
+before the repair as well (dc9e153), and the two records compared: 152
 placements, 176 order frames and 24 cancels, identical in every field and in
 every reply. One thing differed, in the last state alone: every order's
 NUMBER was one lower, because the old tree's recovery pass had asked IB for

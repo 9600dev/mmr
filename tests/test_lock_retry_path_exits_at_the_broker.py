@@ -22,7 +22,7 @@ is about, with the trading database in a directory called `blocker`:
 and what the recording broker was sent - orders, cancels, and each request's
 answer - is written down per scenario.
 
-THE RESULT OF THE COMPARISON. On the tree before the repair (191fe1bc) and on
+THE RESULT OF THE COMPARISON. On the tree before the repair (035dc3a8) and on
 the tree with it, every scenario put exactly these orders and cancels at the
 broker and answered with the same success flags. What differs is only how
 often the store opened the damaged file and waited: 32 times per store call

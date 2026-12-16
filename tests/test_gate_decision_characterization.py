@@ -17,7 +17,7 @@ WHY THIS FILE EXISTS
 
     ``_evaluate_at_a46ee8a`` below is ``RiskGate.evaluate`` +
     ``_check_daily_turnover`` + ``_daily_open_notional`` exactly as they stood
-    at commit a46ee8a, with three globals made parameters: the event store, the
+    at commit bb94882, with three globals made parameters: the event store, the
     logger and the clock. The tests run the production gate and the frozen copy
     over the same inputs and require identical observations. Before the
     extraction this compares the code with a copy of itself; after it, it is
@@ -402,7 +402,7 @@ def _assert_same(monkeypatch, limits, make_store, instant, signal, kwargs):
     produced = _observe_production(monkeypatch, limits, make_store, instant, signal, kwargs)
     expected = _observe_reference(limits, make_store, instant, signal, kwargs)
     assert produced == expected, (
-        f'RiskGate.evaluate no longer behaves as it did at a46ee8a\n'
+        f'RiskGate.evaluate no longer behaves as it did at bb94882\n'
         f'  limits   {limits}\n  at       {instant}\n'
         f'  source   {getattr(signal, "source_name", signal)!r}\n'
         f'  inputs   {kwargs}\n  produced {produced}\n  expected {expected}')

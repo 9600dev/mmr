@@ -1,7 +1,7 @@
 """An exit proposed with NO size in an option or a future, under the sizing configuration the repository ships.
 
 The exits differential of unit D109b: what reaches the broker for such an
-exit on the tree before the unit (775ca930, and e587cf33 before it) and now.
+exit on the tree before the unit (05c81f0f, and e587cf33 before it) and now.
 
 ``MMR.propose`` with neither a quantity nor an amount lets the position sizer
 choose the amount. For an option, a future or a pair the sizer was fed the
@@ -99,7 +99,7 @@ def test_the_shipped_numbers_are_the_ones_this_file_reasons_with():
 
 # name -> (play() arguments, the quotes asked for, the orders the broker
 #          receives, the working orders that are cancelled)
-# Every row was measured on the base tree (775ca930; the first four on
+# Every row was measured on the base tree (05c81f0f; the first four on
 # e587cf33 as well). Sized on its own quote, each of them sent NOTHING.
 SENT_AS_BEFORE = {
     'a plain close: SELL against 500 long options': (

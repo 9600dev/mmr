@@ -13,7 +13,7 @@ attribute, and is outside the mutation oracle (it shells out to ``ty``), so
 
 This file pins those on the real module with real ib_async contracts and
 orders. Nothing here is a new rule: every test passes on the code as it stood
-at a46ee8a.
+at bb94882.
 
 Not asserted, on purpose: that ``object.__setattr__`` or ``object.__new__``
 cannot forge or alter a token. The module documents reflection as a residual

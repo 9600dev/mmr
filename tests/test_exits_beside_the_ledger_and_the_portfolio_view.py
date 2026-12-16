@@ -6,7 +6,7 @@ annotation on audit rows that ``strategies pnl`` and ``strategies fills`` read;
 the second fills a column that ``portfolio`` and ``watch`` print. "It is only a
 report" is an argument, and this system's first rule is that an exit is never
 refusable - so what reaches the broker was MEASURED on the tree before the two
-repairs (4bbe2ef) and on the tree with them, and this file is that measurement
+repairs (f9255e8) and on the tree with them, and this file is that measurement
 with the orders written down: 22 scenarios, 42 orders at the broker, 3 cancels,
 the same on both trees.
 

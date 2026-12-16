@@ -16,7 +16,7 @@ well - in each state of the USD rate row the repair treats differently, and
 what reaches the broker (orders, their statuses, cancels) is compared with one
 table, ``EXPECTED``.
 
-The table is what the tree BEFORE the repair sends (191fe1bc, where the rows
+The table is what the tree BEFORE the repair sends (035dc3a8, where the rows
 were read with ``float()``): this file uses nothing the repair added, and the
 tests that compare with the table pass there unchanged, cell for cell.
 Passing on both trees is the differential. To see everything else an exit

@@ -188,7 +188,7 @@ def test_a_number_that_names_another_proposal_is_dropped_and_the_close_proposes_
     ended (REJECTED, EXPIRED, EXECUTED, FAILED) is dropped like a PENDING one, and so is one
     its owner has APPROVED - which, resumed, the executor would send.
 
-    On 4e44d43, the unit's base, where there is no check (measured in a tree of it, for
+    On 9081610, the unit's base, where there is no check (measured in a tree of it, for
     these 24 rows): in every one the executor asks the SDK to approve the OTHER proposal's
     number, as a resume, and proposes nothing of its own - the strategy's 40 stay held. What
     that approval then does at the broker depends on the row's status; it is stated, through
@@ -331,7 +331,7 @@ def test_a_row_is_foreign_only_when_it_positively_carries_another_owner(tmp_path
     row. Somebody else's proposal is somebody else's when it has ended, and when its owner
     has approved it; the intent's own is its own in every status.
 
-    On 4e44d43, the unit's base, the question is not asked: AutoExecutor has no such method
+    On 9081610, the unit's base, the question is not asked: AutoExecutor has no such method
     (checked in a tree of it), and a recorded number is approved whatever row carries it."""
     executor, _sdk, store = _world(tmp_path, monkeypatch, 'same file')
     intent = executor.intents.create(OWNER, CONID, 'CLOSE', dict(bar_ts='2026-07-06T10:39:00', quantity=4))

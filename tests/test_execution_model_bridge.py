@@ -110,7 +110,7 @@ FINDINGS made here (on the report of this component; none is a change to product
          does. The specification is silent: an ``Action`` states what was asked of the
          service, and has no word for what a row was reviewed for. Read in the code and
          demonstrated; a green test here says what happens. (It was also the QUANTITY, read
-         from ``submission_quantity``: that half is closed by BUG-06, commit 7552ca30, and
+         from ``submission_quantity``: that half is closed by BUG-06, commit 5617bbd3, and
          ``approve`` sends the quantity that was reviewed. The owner's decision 24, refuse a
          pinned conId that is not the reviewed symbol's at propose, is not built.)
 
@@ -118,10 +118,10 @@ CLOSED since (each by a merged fix unit; what was a demonstration is its regress
 
   FN-AI  An answer the service makes of an EXCEPTION inside a placement carried no
          ``client_intent_id`` and did not say ``not_submitted`` where the journal says
-         REJECTED with no order reserved. Closed by BUG-30, commit c7963c80: it carries both.
+         REJECTED with no order reserved. Closed by BUG-30, commit 044611fc: it carries both.
   FN-AJ  ``mmr to-market N`` asked AGAIN converted the order again, whatever had become of it:
          after a conversion that went through, the order was placed a second time. Closed by
-         the owner's decision 39 ("refuse both"), built by BUG-32, commit fd78f3b8: an order
+         the owner's decision 39 ("refuse both"), built by BUG-32, commit cf9171d5: an order
          that has ended is not converted, nothing is cancelled and nothing is placed. That
          refuses the retry after a give-up as well, which used to put the one exit out,
          late: the position is then left with no exit until the operator asks for one with
@@ -650,7 +650,7 @@ def test_a_conversion_of_an_entry_with_its_stop_waits_for_the_cancel_and_only_th
     # sleeps of a fifth of a second, on the world's clock.
     assert bridge.clock.slept == [0.2, 0.2] and CANCEL_LATE.cancel == LATE == 0.3
     assert replaced - asked_back >= sum(bridge.clock.slept) > LATE
-    # (Since D61, commit c5ab5a1f, the conversion ASKS BEFORE IT CANCELS: what is held, again, and the server's
+    # (Since D61, commit 2085429a, the conversion ASKS BEFORE IT CANCELS: what is held, again, and the server's
     # quote for the opening it would place. Both are asked before the cancel; a conversion that could not be
     # placed on that quote leaves the limit working. The wait after the cancel is as it was.)
     assert bridge.asked == ['get_trades', 'get_positions', 'get_status', 'get_positions', 'get_opening_quote',
@@ -959,7 +959,7 @@ def test_a_conversion_whose_durable_record_says_nothing_is_outstanding_while_its
 
 def test_the_record_of_a_conversion_whose_placement_raised_is_named_in_its_answer_and_says_nothing_was_sent():
     """Why the id is STATED by the harness all the same. Production names the intent it made up
-    in the answer it makes of a placement, and since BUG-30 (commit c7963c80) also where the
+    in the answer it makes of a placement, and since BUG-30 (commit 044611fc) also where the
     placement RAISED (here it is made to: the service's own handler of that is what is looked
     at): the failure carries ``client_intent_id``, and says that nothing was sent where the
     journal says REJECTED with no order reserved. So the durable record of such a failure can
@@ -1057,11 +1057,11 @@ def test_the_id_a_conversion_is_stated_under_is_the_one_production_makes_up_and_
 # message asks for, which was the benign way of the two.
 #
 # The owner decided it on 2026-12-13 (decision 39: "Refuse both: also when the re-issue would reduce a
-# position"), and BUG-32 (commit fd78f3b8) builds it: an order whose status at the SDK's first look is
+# position"), and BUG-32 (commit cf9171d5) builds it: an order whose status at the SDK's first look is
 # Cancelled, ApiCancelled, Inactive or Filled is not converted. Nothing is cancelled and nothing is placed; the
 # answer says so, and names the command that exits a position now. The specification never had a word for the
 # conversion of an order that has ended (it refuses the statement), and production now refuses the command.
-FN_AJ_CLOSED_BY = 'decision 39 of 2026-12-13, built by BUG-32, commit fd78f3b8'
+FN_AJ_CLOSED_BY = 'decision 39 of 2026-12-13, built by BUG-32, commit cf9171d5'
 
 
 @contextlib.contextmanager

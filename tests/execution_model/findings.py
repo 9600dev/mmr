@@ -784,18 +784,18 @@ NOT_PINNED_HERE = {
 # regression test. A closed finding answers for nothing: where its verdict comes back, it
 # stands.
 CLOSED = {
-    'FN-D': ('BUG-01, commit de0407c9: the direct path values an opening order no lower than the documented rule',
+    'FN-D': ('BUG-01, commit 94a48c31: the direct path values an opening order no lower than the documented rule',
              'A direct SELL limit that opens a short is shown to the risk gate at the higher of its limit and the '
              'live price, as the approve path shows it; with no quote it is not evaluable and does not open.',
              'tests/invariants/test_execution_path.py::'
              'test_fn_d_a_short_is_valued_at_the_market_on_the_direct_path_too'),
-    'FN-J': ('BUG-05, commit 34ecd3fa (the service\'s reply), BUG-55, commit 4f0eff53 (a flip with both halves '
-             'placed) and BUG-05\'s SDK half, commit 7552ca30 (a success through MMR.approve)',
+    'FN-J': ('BUG-05, commit b03a1e9c (the service\'s reply), BUG-55, commit cf00564f (a flip with both halves '
+             'placed) and BUG-05\'s SDK half, commit 5617bbd3 (a success through MMR.approve)',
              'An exit placed through the approve path names every working exit its placement cancelled, in the '
              'warnings of a success and in the error of a failure, and MMR.approve hands the warnings on.',
              'tests/invariants/test_execution_path.py::'
              'test_fn_j_a_close_through_the_approve_path_names_the_stop_it_cancelled'),
-    'FN-L': ('BUG-55, commit 4f0eff53: the record of displaced exits lasts for the whole placement',
+    'FN-L': ('BUG-55, commit cf00564f: the record of displaced exits lasts for the whole placement',
              'A direct flip that places both halves names the exits its reduction cancelled: the pass of the half '
              'that opens no longer erases the record.',
              'tests/invariants/test_execution_path.py::'

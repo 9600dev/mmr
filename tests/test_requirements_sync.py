@@ -9,7 +9,7 @@ Two hand-maintained lists of the same thing, and the failure is silent in the
 worst possible place: the image builds fine, the container reports HEALTHY, and
 the service dies at first import of the missing module.
 
-This has now happened twice — `deal` + `pydantic` (fixed in 233e074, after a
+This has now happened twice — `deal` + `pydantic` (fixed in 8fd841f, after a
 code sync ModuleNotFoundError'd at service start) and `pandas-market-calendars`
 (2026-07-26, caught only because the deploy was verified by importing it inside
 the running container). Twice is a pattern, so it becomes a test.

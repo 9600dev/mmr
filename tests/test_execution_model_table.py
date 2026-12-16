@@ -303,7 +303,7 @@ def tier_1(name: str) -> Played:
 
 # ---------------------------------------------------------------------------
 # The record. Recorded 2026-12-11 on the unmodified code, and taken again on 2026-12-15 on the
-# integration trunk (ae500ef3); re-recording is a reviewed act
+# integration trunk (c1be5015); re-recording is a reviewed act
 # (``python tests/test_execution_model_table.py PINNED`` prints the tier-1 table; ``FULL``
 # and ``TOGETHER`` print the two of tier 2).
 #
@@ -319,7 +319,7 @@ def tier_1(name: str) -> Played:
 # Taken a third time the same day, on the trunk as of fast-batch-17, with the same tool. In all
 # three tables every world's cells, idle pairs, order frames, what each finding answers for and
 # what stands are the numbers that were there: ONLY THE DIGESTS MOVED, in all 46 records. What
-# they moved over, cell by cell against the model's tree before the merge (506ffb57; every
+# they moved over, cell by cell against the model's tree before the merge (0060a8cf; every
 # judged step of every cell on both trees, instants and order numbers left out): in the 2,086
 # cells of tier 1 and in the worlds with several things wrong, 155 refusals made before the
 # trader is asked now say "nothing was sent" (BUG-182: the worlds that ask for an approved

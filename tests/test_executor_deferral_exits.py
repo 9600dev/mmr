@@ -93,7 +93,7 @@ _WORKING_THEN = frozenset({'PendingSubmit', 'ApiPending', 'PreSubmitted', 'Submi
 
 
 def _deferral_still_holds_before_decision_67(self, intent):
-    """``AutoExecutor._deferral_still_holds`` at 4e44d43, the commit this decision was built
+    """``AutoExecutor._deferral_still_holds`` at 9081610, the commit this decision was built
     on, with its two module constants written out. Whoever made the deferral, it waits for as
     long as an order its reason names is still observed working."""
     named = {int(match) for match in _ORDER_ID_NAMED.findall(str(intent['payload'].get('deferred_reason') or ''))}

@@ -1873,7 +1873,7 @@ SEEDS = _table(
          '1', 'I1a', (
         # In two of the three worlds where the quote cannot be read, a MARKET open goes out through the direct
         # path. (Not in `quote-unset` since the trunk of fast-batch-25: there the quote ARRIVES, and it is the
-        # sentinel. Since D60 (a9b70b92, owner decision 7: no opening part is sized or valued on an unusable
+        # sentinel. Since D60 (84efe2c3, owner decision 7: no opening part is sized or valued on an unusable
         # quote) an opening in that world is refused ON ITS QUOTE, before the gate this edit corrupts is asked
         # - the 47 refusals made before the margin preview. The seeded tree is green in that world's three
         # tests, measured 2026-12-16 on the trunk of fast-batch-26: this row named them, was run by nobody,

@@ -180,7 +180,7 @@ only_mutate = [
     # refuses a close or re-opens the hole.
     "trader/trading/order_split.py",
     # The order-outcome recorder: the PnL ledger pairs the ORDER_FILLED events
-    # it writes, and the live Cancelled->Filled race (d23746d) proved a wrong
+    # it writes, and the live Cancelled->Filled race (55a902f) proved a wrong
     # record silently corrupts realized PnL. Small, pure-ish, high-consequence.
     "trader/trading/order_lifecycle.py",
     # The quality rules for stored bars. Nothing verified the DATA until

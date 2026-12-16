@@ -1,7 +1,7 @@
 """What reaches the broker once every attributed holding has its own exit feed (D74, rule 1).
 
 The differential of exits of the unit: the same scenarios were run on the tree
-before it (425dc378) and on the tree with it, in the states the unit changes -
+before it (f9b5748e) and on the tree with it, in the states the unit changes -
 a start of the service, a restart of the trader, a pass whose configuration
 cannot be reloaded - through the harness of tests/test_runtime_conid_exits.py:
 the real ``StrategyRuntime`` and the real ``AutoExecutor``, a trader stand-in

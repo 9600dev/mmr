@@ -5,7 +5,7 @@ improvements and final verification status are tracked in the
 [remediation report](REMEDIATION_2026-09-08.md). Findings below describe the
 reviewed commit; they are preserved as the original evidence.
 
-Reviewed commit: `e6918526d4915c44473996278322146188a8ce6a`.
+Reviewed commit: `1366327ccdc9304286c27b8e145d5f9a8fdb562a`.
 
 **MMR's pure safety kernel is substantially better verified than the protocol
 around it. The current system cannot reliably promise that a strategy trades

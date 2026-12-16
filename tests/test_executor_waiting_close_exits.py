@@ -10,7 +10,7 @@ those states - while it waits, and again once what it waited for is gone -
 and records what was proposed, approved and cancelled, the stops placed and
 working, the account position, the holding and the executor's intents.
 ``BEFORE`` is that record as produced by the tree BEFORE the unit
-(826ff6bf, a scratch worktree, the same scenario functions): the test is that
+(d34c447b, a scratch worktree, the same scenario functions): the test is that
 the tree as it is now produces the same.
 """
 import pandas as pd
@@ -173,7 +173,7 @@ FILED_UNKNOWN = [('CLOSE', 'UNKNOWN', []), OPENED, ('PROTECTIVE', 'CANCELLED', [
 DURABLE_REQUEST = ('the close is a durable request and is retried every management pass; '
                    '`mmr strategies intents --strategy orb_test` shows what it waits for')
 
-#: What the tree BEFORE the unit did (826ff6bf), scenario by scenario.
+#: What the tree BEFORE the unit did (d34c447b), scenario by scenario.
 BEFORE = {
     "a strategy's close with nothing in the way": [CLOSE_SENT],
     "a strategy's close whose stop cancel the trader refuses, then makes": [

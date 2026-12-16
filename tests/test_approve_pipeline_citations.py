@@ -93,7 +93,7 @@ def test_the_citations_the_package_was_written_with_are_among_those_found():
     # citation stood in the reason of the strict xfail on
     # test_approve_state_machine.py's
     # test_every_approve_flag_a_remedy_names_is_one_the_cli_accepts ("the CLI
-    # defines no such flag"), and fix unit U05 (commit 7552ca30, BUG-36 C: the
+    # defines no such flag"), and fix unit U05 (commit 5617bbd3, BUG-36 C: the
     # remedies name only commands that exist) removed that marker with the
     # defect. No reason, docstring or comment of the package points at the
     # parser now, so there is no true citation of it to expect. (Where the

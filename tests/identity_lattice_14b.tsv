@@ -1,6 +1,6 @@
 # What each cell of the identity lattice resolves to, through the real MMRConfig.from_yaml,
 # Container, Trader and StrategyRuntime (tests/test_identity_precedence.py). The identity of
-# every cell is as recorded at commit a46ee8a, BEFORE trader/trading/service_identity.py was
+# every cell is as recorded at commit bb94882, BEFORE trader/trading/service_identity.py was
 # extracted. Re-recorded with owner decision 14a (BUG-86): PAPER_TRADING no longer replaces
 # the paper flag of the Trader or of the runtime - 324 cells moved in `trader ... paper=`,
 # `pin=` and `runtime paper=`, none in `identity`. Re-recorded with owner decision 14b

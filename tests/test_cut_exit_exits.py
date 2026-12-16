@@ -10,7 +10,7 @@ the broker: every order sent (type, side, size, owner), every cancel, and the
 verdict of the reply.
 
 The table was measured on the tree BEFORE the repair (510c430e, and again on
-937432df, the trunk the repair was brought back onto) by running this very
+c245f68a, the trunk the repair was brought back onto) by running this very
 file there; it passes unchanged on both. A difference here is a
 change to an exit, which this unit must not make: the order placed, its size
 and the success verdict are today's.

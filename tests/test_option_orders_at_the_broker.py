@@ -12,7 +12,7 @@ Nothing about what is SENT was meant to change - the option orders' RPC call
 is the one it was, argument for argument - and an order that reduces a
 position is the last thing a change to a reply may touch. So one set of
 scenarios was run through the real stack on the tree before the repair
-(0b6513f) and on the tree with it, and what the recording broker was sent was
+(dc9e153) and on the tree with it, and what the recording broker was sent was
 compared. This file is that set, with the orders written down, so that the
 comparison can be repeated and goes on running.
 
@@ -78,7 +78,7 @@ half is lost (C04, C06, C09) and beside the position's own stop (C10, C11);
 and an exit whose reply is lost is at the broker once (D01, D02, D05).
 
 To repeat it for a later change to these paths: run this file before and
-after. Every scenario without ``told_before`` passes on 0b6513f as it does
+after. Every scenario without ``told_before`` passes on dc9e153 as it does
 here; the fifteen with it fail there on ``told`` alone (and with them the
 test of what a half-placed order's answer names, for its two scenarios).
 

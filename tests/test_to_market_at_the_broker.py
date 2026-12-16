@@ -13,7 +13,7 @@ command that exits now.
 
 That removes an order that used to go out, and where the dead order was on
 the reducing side the order removed is an EXIT. So one set of scenarios was
-run through the real stack on the tree before the repair (4e44d43) and on the
+run through the real stack on the tree before the repair (9081610) and on the
 tree with it, and what the recording broker was sent was compared. This file
 is that set, with the orders written down, so that the comparison can be
 repeated and goes on running.
@@ -95,7 +95,7 @@ WORKING order of the same instrument is still converted (X09); and after
 refusal names - exits the position (X10).
 
 To repeat it for a later change to these paths: run this file before and
-after. Every scenario without ``before`` passes on 4e44d43 as it does here;
+after. Every scenario without ``before`` passes on 9081610 as it does here;
 the sixteen with it fail there - fourteen on what reached the broker, E08 and
 E09 on ``told`` alone.
 """

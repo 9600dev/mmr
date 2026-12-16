@@ -109,7 +109,7 @@ it - frozen copies, their tables written out:
   executor's one worker, which waits for the reply - is held for the stop's
   acceptance wait when the stop draws one of the five and nothing more.
 
-The base tree (4e44d43) and the tree with the decision were also compared
+The base tree (9081610) and the tree with the decision were also compared
 directly, scenario by scenario, when the decision was built, again in real
 time with the production wait after its first review (the seconds quoted in
 ``TestAnExitThatArrivesDuringTheWait``), and by its second review, whose
@@ -1732,7 +1732,7 @@ class TestARequestJudgedWhenTheWaitEnds:
     request is judged against.
 
     Measured in real time with the production wait, the tree before the
-    decision (4e44d43) against the tree with it: a stop replaced by a
+    decision (9081610) against the tree with it: a stop replaced by a
     trailing stop that draws 404 / 481 and nothing more, a close of all 100
     requested 20 ms after the trailing stop's frame, and the broker reporting
     another position 2 s after that frame.

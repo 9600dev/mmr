@@ -441,7 +441,7 @@ _CAPACITY_GROUP_RESERVES_NOTHING = _capacity(_ADD, lambda best, quantity: 0.0)
 _CAPACITY_GROUP_TAKES_SMALLEST = _capacity(_ADD, lambda best, quantity: quantity if not best else min(best, quantity))
 _CAPACITY_COUNTS_TWICE = _capacity(lambda total, quantity: total + 2 * quantity, max)
 _CAPACITY_COMPENSATED_SUM = lambda orders: sum(q for q, _g, _t in orders)  # noqa: E731
-_CAPACITY_AS_IT_WAS_INLINE = _capacity(_ADD, max)       # executioner.py:284-296 at a46ee8a
+_CAPACITY_AS_IT_WAS_INLINE = _capacity(_ADD, max)       # executioner.py:284-296 at bb94882
 
 
 def _combine(combination):

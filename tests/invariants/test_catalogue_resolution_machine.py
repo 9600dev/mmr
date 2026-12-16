@@ -33,7 +33,7 @@ passes and its ``xfail(strict)`` expires.
    Beside each answer, the rows the catalogue served while it was made are
    compared with the model's - which stored rows, in which order - so the row
    behind an answer (the route an order by conId takes) is pinned as well.
-   This is the behaviour at a46ee8a, including its two defects, written down
+   This is the behaviour at bb94882, including its two defects, written down
    so that it cannot change unnoticed in EITHER direction. Every run starts
    where a running stack is - a catalogue another process filled and questions
    the service has answered from it - and passes through the things the

@@ -459,7 +459,7 @@ async def test_owner_decision_unsure_01_today_the_legs_of_a_gtd_entry_expire_wit
     Protective legs are good-till-cancelled so that a filled position keeps its stop from
     the next session on (2026-11-05). The one exception is a GTD entry: its legs inherit
     ``GTD`` AND the entry's date, so the stop of a position filled on the 17th is gone at
-    16:00 on the 18th. That is what the code does today (commit 6b88351 made it so
+    16:00 on the 18th. That is what the code does today (commit 752a0a9 made it so
     deliberately; the comment three lines above it says the opposite), and it had no test
     either way. Whichever way the owner decides, this test is the place to change.
     """

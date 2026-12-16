@@ -6,7 +6,7 @@ caller (the placement chokepoint, ``TradeExecutioner.subscribe_place_order_direc
 which takes only an ``ApprovedOrder``), and the chokepoint has five. Cancels
 are sent from three places. The global cancel lives in a method nothing calls.
 
-All of that is true of the source at a46ee8a and nothing said so: a second
+All of that is true of the source at bb94882 and nothing said so: a second
 ``ib.placeOrder``, a direct ``client.subscribe_place_order``, a raw cancel, a
 token-less sink and an RPC endpoint reaching ``reqGlobalCancel`` were added
 together and 3,000 tests and the type gate stayed green (gap register G01,

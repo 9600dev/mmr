@@ -21,7 +21,7 @@ real ``run_backup``) and restores (the real ``restore_snapshot``),
   D2  every protective stop likewise;
   D4  a strategy never opens on top of a lot it already bought.
 
-It fails at a46ee8a on the skeptic's sequence - pinned by name - and under
+It fails at bb94882 on the skeptic's sequence - pinned by name - and under
 search with the restore rule: strict xfails naming BUG-80.
 
 WHAT HOLDS TODAY and is asserted by the same machine: without a restore, on

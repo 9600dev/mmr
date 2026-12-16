@@ -49,7 +49,7 @@ today's behaviour for an exit beside an order IB has not acknowledged, and it
 is the same reply under both.
 
 "As it stood" is a frozen copy of ``order_acceptance.classify`` at the unit's
-base (775ca930) with the watch on a kept order switched off. Under that copy
+base (05c81f0f) with the watch on a kept order switched off. Under that copy
 the lines the unit added to ``Trader._place_standalone_order`` are never
 reached (the copy has no fourth verdict), so the stack is the base's.
 """
@@ -68,7 +68,7 @@ _DEAD = {'Cancelled', 'ApiCancelled', 'Inactive'}
 
 
 def _classify_at_base(trade):
-    """``order_acceptance.classify`` as it stood at 775ca930, with the two
+    """``order_acceptance.classify`` as it stood at 05c81f0f, with the two
     helpers it read written in."""
     status = str(getattr(getattr(trade, 'orderStatus', None), 'status', '') or '')
     log = getattr(trade, 'log', ()) or ()

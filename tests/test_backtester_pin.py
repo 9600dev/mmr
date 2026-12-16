@@ -2,7 +2,7 @@
 
 These pin the COMPLETE output — every trade, every signal, every equity
 point, every metric, bit for bit — of deterministic synthetic runs. They were
-recorded against the pre-optimisation loop (2026-11-05, commit 5fd7948) before
+recorded against the pre-optimisation loop (2026-11-05, commit 7d8ee74) before
 the per-bar pandas work was replaced with precomputed numpy arrays, so any
 behavioural drift in the fast loop fails here.
 
@@ -238,7 +238,7 @@ SCENARIOS = {
 }
 
 # --------------------------------------------------------------------------
-# Pins (recorded against the pre-optimisation loop at 5fd7948; the values the
+# Pins (recorded against the pre-optimisation loop at 7d8ee74; the values the
 # 2026-11-14 audit fixes moved were re-recorded — see the module docstring)
 # --------------------------------------------------------------------------
 

@@ -261,7 +261,7 @@ async def test_a_snapshot_request_that_fails_or_answers_nothing_is_no_live_price
 
 def _tier_notional_at_a46ee8a(trader, contract, action, quantity, order_type, limit_price,
                               target_currency='USD', anchor='marketable', limit_pushes_up=True):
-    """trading_runtime.py@a46ee8a, ``Trader._tier_notional``, lines 1926-1972,
+    """trading_runtime.py@bb94882, ``Trader._tier_notional``, lines 1926-1972,
     as it stood before any of it was extracted (``self`` is ``trader``; the
     snapshot is requested through the same client). Frozen: it is what
     "behaviour-preserving" is measured against."""
@@ -405,7 +405,7 @@ def test_the_tier_notional_is_what_the_inline_code_returned_for_any_snapshot(
         tier_server, bid, ask, last, close, mode, instrument, action, quantity, order_type, limit,
         target, anchor, pushes):
     """``Trader._tier_notional`` - the snapshot read, the pure valuation, the
-    currency conversion - against the method as it stood at a46ee8a, on
+    currency conversion - against the method as it stood at bb94882, on
     snapshots with missing attributes, fields that are not numbers and fields
     that cannot be coerced at all: the same value or the same exception, the
     same number of snapshot requests, the same warnings."""

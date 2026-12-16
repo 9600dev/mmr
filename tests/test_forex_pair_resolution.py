@@ -2,7 +2,7 @@
 
 `buy EURUSD --sectype CASH` has to be an order for EUR against USD and nothing
 else. The branch of ``MMR.resolve`` that decides this (it carries its own copy
-of the pair parser) was executed by no test at a46ee8a: a default quote of EUR,
+of the pair parser) was executed by no test at bb94882: a default quote of EUR,
 base and quote swapped, SMART instead of IDEALPRO and a stock instead of a pair
 all passed the suite.
 

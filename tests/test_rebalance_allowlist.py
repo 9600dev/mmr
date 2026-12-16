@@ -317,7 +317,7 @@ def test_only_the_gateway_imports_the_sdk_and_only_the_cli_imports_the_gateway()
 
 # One word the package is NOT allowed and that these lists leave out of what they compare: `deal.has`,
 # on sdk_gateway.price_from_snapshot. The package spelled it there until the contract fix R-01
-# (589c5949) took the decorator off. It was a production defect, pinned as NEW-WP-16-1 in
+# (adbc7929) took the decorator off. It was a production defect, pinned as NEW-WP-16-1 in
 # tests/test_rebalance_contracts.py: deal's purity markers replace sys.stdout, sys.stderr and
 # socket.socket for the whole PROCESS while the decorated call runs, which is why the project's rule
 # for contracts is `pre` / `ensure` / `safe` and never `has` or `pure`. These lists used to hold the

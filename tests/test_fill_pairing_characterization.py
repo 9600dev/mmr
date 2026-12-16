@@ -1,7 +1,7 @@
 """What the fill pairing answers, to the last bit, recorded BEFORE it was moved.
 
 `pair_fills_long_only`, `fill_price_or_none` and `fill_order_key` lived inline
-in trader/data/event_store.py at a46ee8a. They were moved to a pure module so
+in trader/data/event_store.py at bb94882. They were moved to a pure module so
 they could carry contracts and be mutation-tested. A move must not change an
 answer, so this file was written first, on the unmodified code, and records
 the answers:
@@ -44,7 +44,7 @@ from trader.data.event_store import (EventStore, EventType, TradingEvent, fill_o
 
 T0 = dt.datetime(2026, 1, 5, 9, 30)
 
-# Recorded at a46ee8a, before the extraction.
+# Recorded at bb94882, before the extraction.
 PAIRING_DIGEST = '7d6fbd17811201a787b2e0bcff2d72d2e3eeefb8c37008543fa9e6df9f79f6f9'
 STORE_DIGEST = 'fb9759b2706d9b2bbef16c1d92076a1e0bea18a2d7ee7b40e7e0a887cd5f923f'
 HELPERS_DIGEST = '66f2989e76392592ad961de26b6573e68f88f92b8d43261b7679392f10931eb7'

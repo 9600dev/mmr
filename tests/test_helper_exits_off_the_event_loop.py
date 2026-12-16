@@ -37,7 +37,7 @@ cancel of everything and the three closes of the typed liquidation.
 What is held is the table of that file, written on the tree before U25 and
 unchanged by this unit: every request trader_service received, in order, with
 every argument, and the command line and stdin the helper gave its command.
-This file passes unchanged on the tree before the change (ae500ef3): nothing in
+This file passes unchanged on the tree before the change (c1be5015): nothing in
 it is about how the helper waits. A row that moves is an exit that changed.
 """
 from __future__ import annotations

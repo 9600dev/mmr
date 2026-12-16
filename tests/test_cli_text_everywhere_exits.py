@@ -16,7 +16,7 @@ rounded (7.5, 12345.67, 1234567 shares).
 ``test_what_an_exit_asks_of_trader_service_is_what_it_was`` looks only at
 what was asked of trader_service - whatever the command printed or raised -
 so the same file runs on the tree before the repair, and passed there for
-every row (measured on f3ae013e: 45 of 45).
+every row (measured on 829144a5: 45 of 45).
 """
 from __future__ import annotations
 

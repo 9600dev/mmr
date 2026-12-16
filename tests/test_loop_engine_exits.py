@@ -49,10 +49,10 @@ parts, each measured here:
    repaired one. As the repair was first built it named such a record and never
    judged it, which took away alerts the old check gave on a current price;
    whether that is the right answer is the owner's decision, so the old answer
-   stands, pinned beside the list from what the engine file of 4bbe2ef answers.
+   stands, pinned beside the list from what the engine file of f9255e8 answers.
 
    (That the reference IS the old check, and that the list is whole, was
-   measured with the engine FILE of 4bbe2ef: against the reference, over 9,000
+   measured with the engine FILE of f9255e8: against the reference, over 9,000
    generated sessions - the same alerts or the same exception every time - and
    against the repaired engine, over the review's two session generators with
    six seeds they had not been run with, 120,000 sessions. In 43,406 of those
@@ -81,7 +81,7 @@ parts, each measured here:
    measured in a tree of the commit it started from.
 
    The check and the hook: changed, and with them what a block that calls one of
-   them leaves at the broker. Where either RAISED at 4bbe2ef - the quote helper
+   them leaves at the broker. Where either RAISED at f9255e8 - the quote helper
    timed out, the quote command printed no JSON, a position tracked with an
    entry of 0 - it now returns: that is the repair, and it is what the landed
    pins ask for. A block that makes the call therefore runs to its end, and
@@ -106,7 +106,7 @@ parts, each measured here:
    closed on its STOP-LOSS, by the old monitor and by this one alike.
 
 In parts 4 and 5 every block that leaves something else than it did is run
-twice: with the monitor as it was at 4bbe2ef put back into the engine, and with
+twice: with the monitor as it was at f9255e8 put back into the engine, and with
 the monitor as it is. So is the block of the stop-only position, which leaves
 the same.
 """
@@ -575,7 +575,7 @@ def test_a_monitor_pass_alone_puts_nothing_at_the_broker_and_starts_only_quote_c
 
 def the_check_as_it_was(tracked: dict, batch, single=None) -> list:
     """``TradingLoop._check_tracked_positions`` as it stood before fix unit U18 (base
-    commit 4bbe2ef), transcribed statement for statement: ``batch`` is what
+    commit f9255e8), transcribed statement for statement: ``batch`` is what
     ``snapshots_batch`` answered (an exception instance: it raised), ``single``
     what ``snapshot`` answered per symbol. Raises where the old check raised."""
     alerts = []
@@ -909,7 +909,7 @@ def test_one_more_difference_needs_a_watchlist_key_that_is_not_text(batch, was, 
     started for a number at all (an argv is text), so through the real helper a
     position tracked under a number was never priced: the old check then raised
     TypeError where it joined the names of the positions it had no price for
-    (measured with the engine file of 4bbe2ef: "sequence item 0: expected str
+    (measured with the engine file of f9255e8: "sequence item 0: expected str
     instance, int found"), for every position on the watchlist. Now it names
     the position by the number it is tracked under."""
     assert _was({265598: LONG}, batch) == was
@@ -932,7 +932,7 @@ def test_a_threshold_that_is_a_number_is_not_on_that_list_whatever_number_it_is(
     An infinity, a NaN, a bool, an integer too large for a float - written into
     the watchlist as a threshold, each is compared as it stands, and a target
     that is no number at all is not looked at once the stop has fired. The table
-    (tests/test_loop_engine_judgement.py) holds what the check of 4bbe2ef
+    (tests/test_loop_engine_judgement.py) holds what the check of f9255e8
     answered for each row, measured with that commit's engine file - which
     returned every one of these answers. Here the three are held together: the
     measured answer, the reference's, and the repaired check's are the same
@@ -955,7 +955,7 @@ def test_a_position_tracked_with_a_threshold_that_is_not_finite_is_not_on_that_l
     The same through ``track_position`` itself, which stores ``float("inf")``,
     ``float("-inf")``, ``float("nan")`` and the texts that spell them: a position
     tracked with a stop only, with a target only, with a threshold that is never
-    crossed. What the check of 4bbe2ef answered for each call (measured with
+    crossed. What the check of f9255e8 answered for each call (measured with
     that commit's engine file, which returned every one), what the reference
     answers for the record the call leaves and what the repaired check answers
     are the same alerts, word for word."""
@@ -1098,7 +1098,7 @@ def test_every_row_of_the_list_shows_one_thing_of_it_and_every_thing_has_its_row
     exactly one thing in the case of every row, each of the thirteen is shown by
     a row - most by several, the old answer differing - and the thing beside the
     list is found in both of its cases. (Neither check is asked anything here:
-    what the check of 4bbe2ef answered for each row is the row's ``was``, held
+    what the check of f9255e8 answered for each row is the row's ``was``, held
     in the test of the rows.)"""
     shown = {}
     for name, record, batch, single, _, _ in CHANGED:
@@ -1294,7 +1294,7 @@ def test_the_sessions_drawn_below_are_of_every_kind_in_numbers(monkeypatch):
 @_SETTINGS
 @given(session=sessions())
 def test_every_difference_from_the_old_check_is_on_the_list_and_no_alert_on_a_current_price_is_lost(session):
-    """The repaired check against the check of 4bbe2ef (the reference), over
+    """The repaired check against the check of f9255e8 (the reference), over
     generated sessions - watchlists of every record a watchlist can hold, answers
     of every shape. Three statements, each about every session:
 
@@ -1317,7 +1317,7 @@ def test_every_difference_from_the_old_check_is_on_the_list_and_no_alert_on_a_cu
        with the rows of the other symbols taken out - is answered alike unless
        something of the list is in what is left.
 
-    (Measured beside this, in scratch, with the engine FILE of 4bbe2ef in the
+    (Measured beside this, in scratch, with the engine FILE of f9255e8 in the
     reference's place: statements 1 and 2 over 120,000 sessions of the review's
     two generators, six seeds; statement 3 over the 30,488 positions of 12,000
     more of their sessions, 18,010 of which hold nothing of the list when asked
@@ -1382,7 +1382,7 @@ TRACKED_LONG_100 = ('AUDIT', 'LONG', 10.0, 100, -1.5, 2.0)
 #          the words of the exception that ended it), what is at the broker afterwards, the order entries called,
 #          the one command that changed anything, the watchlist afterwards)
 #
-# Every row is what the tree this unit STARTED from (4bbe2ef) does with the same blocks: the scenarios r01, r02,
+# Every row is what the tree this unit STARTED from (f9255e8) does with the same blocks: the scenarios r01, r02,
 # r20, r04, r21 and r03 of the review of 2026-12-14, run there through the same stack. The first three are the
 # ones in which a `track_position` that raises for what it used to store kept an order from the broker.
 BLOCKS = {
@@ -1460,7 +1460,7 @@ def test_an_order_written_after_a_track_position_call_in_one_block_is_at_the_bro
 
 def what_track_position_did(config: dict, watchlist: dict, symbol, side, entry, qty, stop_pct=None, add_pct=None):
     """``TradingLoop.track_position`` as it stood before fix unit U18 (base commit
-    4bbe2ef), transcribed statement for statement over ``watchlist``. Raises
+    f9255e8), transcribed statement for statement over ``watchlist``. Raises
     where it raised, and prints the confirmation it printed."""
     if stop_pct is None:
         stop_pct = config.get("monitor_stop_pct", -1.5)
@@ -1599,14 +1599,14 @@ def test_every_exit_written_after_such_a_call_in_the_same_block_reaches_the_brok
 #
 # The other two calls of the engine that the unit changed and a block can make. (Both are private - an underscore -
 # and no document tells the model to make either; a block can all the same.) Here the unit DOES change what a
-# block leaves at the broker, and what a block did before is produced, not remembered: the monitor of 4bbe2ef
+# block leaves at the broker, and what a block did before is produced, not remembered: the monitor of f9255e8
 # is put back into the session's engine and the same block is run in the same account.
 
-ENGINE_IS = ('as it was at 4bbe2ef', 'as it is')
+ENGINE_IS = ('as it was at f9255e8', 'as it is')
 
 
 def the_monitor_as_it_was(session) -> None:
-    """Put the position monitor of 4bbe2ef back into ``session``'s engine.
+    """Put the position monitor of f9255e8 back into ``session``'s engine.
 
     The check is the transcription of part 3 (``the_check_as_it_was``), asked
     through the session's helpers as the old check asked them: the batch, and the
@@ -1615,7 +1615,7 @@ def the_monitor_as_it_was(session) -> None:
     check with nothing around it, so an exception of the check leaves the hook
     and nothing is injected.
 
-    (That the two together do what the engine FILE of 4bbe2ef does was measured
+    (That the two together do what the engine FILE of f9255e8 does was measured
     with that file in the engine's place and nothing put back: every block of
     this part and of the next ended the same way, printed the same and left the
     same orders at the broker.)"""
@@ -1678,7 +1678,7 @@ def left(ended, at_the_broker, cancelled=(), entries=(), commands=(), printed=()
 def scene(block, *, was, now, held=100, make=stock, tracked=(TRACKED_LONG_100,), quotes=TIMED_OUT, beside=(), stops=(),
           approval_required=False, gate_enabled=False, no_quote_at_the_trader=False) -> dict:
     """One block, the account and the monitor it runs in, and what it leaves: with
-    the monitor as it was at 4bbe2ef (``was``) and as it is (``now``).
+    the monitor as it was at f9255e8 (``was``) and as it is (``now``).
 
     ``held`` of the instrument ``make()`` and, ``beside`` it, (instrument maker,
     signed quantity) each; ``stops`` are working at the broker before the block:
@@ -1725,7 +1725,7 @@ STOP_OVER_THE_SHORT = ('BUY', 50.0, 'STP', 77.0, 'GTC', '|mmr:protective', 'STK'
 CLOSE_OF_THE_LONG = ('SELL', 100.0, 'MKT', None, 'DAY', 'global|mmr:simple', 'STK', 'Submitted')
 NOT_ITERABLE = "TypeError: 'NoneType' object is not iterable"       # the old check on the helper's timeout answer
 
-# Where the call RETURNS now and RAISED at 4bbe2ef, the block runs on, and EVERY statement written after the
+# Where the call RETURNS now and RAISED at f9255e8, the block runs on, and EVERY statement written after the
 # call is executed where it was not - whatever it is. name -> the scene.
 RUNS_ON = {
     'the check, then the cover of a short': scene(
@@ -1808,7 +1808,7 @@ RUNS_ON = {
 def test_a_block_that_calls_the_check_or_the_hook_runs_on_where_an_exception_used_to_end_it(tmp_path, name,
                                                                                          engine_is):
     """With no quote to be had - the quote helper timing out, or its command
-    printing no JSON - the check of 4bbe2ef raised, out of itself and out of the
+    printing no JSON - the check of f9255e8 raised, out of itself and out of the
     hook, and a block that called either ended there: nothing written after the
     call was run. The repaired check returns - that is the repair - so the block
     runs to its end and what follows the call is executed, WHATEVER it is:
@@ -1828,7 +1828,7 @@ def test_a_block_that_calls_the_check_or_the_hook_runs_on_where_an_exception_use
 
 
 def test_what_the_blocks_that_run_on_span():
-    """So that a row lost from the table is noticed. At 4bbe2ef every one of these
+    """So that a row lost from the table is noticed. At f9255e8 every one of these
     blocks ended in an exception at the engine's call, with no command started
     that changes anything and the broker as it was - the stops that were working
     still working; now every one runs to its end. They call the check and the
@@ -1851,7 +1851,7 @@ def test_what_the_blocks_that_run_on_span():
 
 
 # Every state of the table of part 2 but the one in which a test MAKES the check fail, and how the block of the
-# test below ended in it at 4bbe2ef where it did not run to its end.
+# test below ended in it at f9255e8 where it did not run to its end.
 STATES_OF_A_WORKING_CHECK = [name for name in STATES if name != 'the check itself fails']
 ENDED_THE_BLOCK_AT_4BBE2EF = {
     'the quote helper timed out': NOT_ITERABLE,
@@ -1865,7 +1865,7 @@ ENDED_THE_BLOCK_AT_4BBE2EF = {
 def test_an_exit_written_after_the_check_goes_out_in_every_state_where_three_used_to_end_the_block(
         tmp_path, state_name, engine_is):
     """The check and then the exit of a long, in every state of the monitor. As it
-    was at 4bbe2ef the check RAISED in three of the eleven - the quote helper
+    was at f9255e8 the check RAISED in three of the eleven - the quote helper
     timed out, the quote command printed no JSON, tracked with an entry of zero -
     which ended the block, and the exit written after it was not sent; in the
     other eight it went out. The repaired check returns in all eleven: the block
@@ -2001,10 +2001,10 @@ def test_a_position_tracked_with_a_stop_only_is_closed_on_its_stop_by_both_monit
     `track_position("AUDIT", "LONG", 10.0, 100, -1.5, float("inf"))`: a long of 100
     tracked with a stop and no target, a protective stop working under it at
     9.00, the last trade at 9.50 - a current quote, 5% down. The block does what
-    the check says. With the monitor as it was at 4bbe2ef the check said
+    the check says. With the monitor as it was at f9255e8 the check said
     "STOP-LOSS AUDIT: ... now 9.50 (-5.00%)" and the block closed: the working
     stop was cancelled for the close and SELL 100 MKT was placed (measured with
-    the engine file of 4bbe2ef through the same stack). With the monitor as it
+    the engine file of f9255e8 through the same stack). With the monitor as it
     is, the check says the same words and the same two orders are at the
     broker. (As the repair was first built, the check said "cannot evaluate
     AUDIT (add_pct inf is not a finite number)" instead, and nothing was sent.)"""
