@@ -619,11 +619,14 @@ def test_no_order_waits_for_positions_on_a_link_that_is_down(tmp_path):
 #    (added after the review of the unit as first built)
 # ---------------------------------------------------------------------------
 
-def _two_orders_on_one_instrument(tmp_path, state, arrives, second_at):
+def _two_orders_on_one_instrument(tmp_path, state, arrives, second_at, exit_door=None, opening_door=None):
     """An exit of AUDIT asked at 0 and an opening of AUDIT asked ``second_at`` later, both in
     ``state``; the picture arrives at ``arrives``. The broker stays silent about the opening,
     so whichever order takes the order lock first holds the other out for the verdict wait
     (6 s here). Returns [(side, seconds after the exit was asked)] in the order sent."""
+    exit_door = exit_door or (lambda stack: _direct(stack, 'SELL', 100))
+    opening_door = opening_door or (lambda stack: _approve(stack, 'BUY', 10))
+
     async def main(loop):
         stack = staged_stack(tmp_path, held=100, other_held=30, gate=True, verdict_wait=6.0)
         picture = Picture(stack, lag=arrives if state == 'fill' else None)
@@ -643,9 +646,9 @@ def _two_orders_on_one_instrument(tmp_path, state, arrives, second_at):
 
             async def opening():
                 await asyncio.sleep(second_at)
-                return await _approve(stack, 'BUY', 10)
+                return await opening_door(stack)
 
-            await asyncio.gather(_direct(stack, 'SELL', 100), opening())
+            await asyncio.gather(exit_door(stack), opening())
             return [(sent.action, round(at - asked, 6)) for sent, at in zip(stack.broker.sent[first:], times)]
         finally:
             stack.close()
@@ -672,6 +675,33 @@ def test_orders_that_wait_go_on_in_the_order_they_were_asked(tmp_path, state, ar
         assert exit_at == pytest.approx(arrives)                 # the report itself wakes the line
     else:
         assert arrives <= exit_at <= arrives + Trader.POSITION_PICTURE_POLL_S + 1e-9
+
+
+EXIT_DOORS = {
+    'close': lambda stack: _direct(stack, 'SELL', 100),
+    'approved close': lambda stack: _approve(stack, 'SELL', 100),
+    "a strategy's close": lambda stack: _approve(stack, 'SELL', 100, owner=STRATEGY, client_intent_id='the-exit'),
+    'emergency close': lambda stack: stack.api.emergency_close_position(audit().conId, 100.0, STRATEGY, 'the-exit'),
+}
+OPENING_DOORS = {
+    'a direct opening': lambda stack: _direct(stack, 'BUY', 10),
+    'an approved opening': lambda stack: _approve(stack, 'BUY', 10),
+}
+
+
+@pytest.mark.parametrize('state', ['fill', 'unread'])
+@pytest.mark.parametrize('opening_door', list(OPENING_DOORS))
+@pytest.mark.parametrize('exit_door', list(EXIT_DOORS))
+def test_the_order_asked_first_goes_first_through_every_pair_of_doors(tmp_path, exit_door, opening_door, state):
+    """The doors differ in how many turns of the event loop lie between the end of a wait and
+    the order lock (the direct door starts a task for its placement). In every pairing the
+    exit asked first is sent first, when the picture arrives (0.33 s; the opening is asked
+    0.07 s after the exit)."""
+    sent = _two_orders_on_one_instrument(tmp_path, state, 0.33, 0.07,
+                                         EXIT_DOORS[exit_door], OPENING_DOORS[opening_door])
+
+    assert [side for side, _at in sent] == ['SELL', 'BUY']
+    assert 0.33 <= sent[0][1] <= 0.33 + Trader.POSITION_PICTURE_POLL_S + 1e-9
 
 
 @pytest.mark.parametrize('door', ['direct', 'approve', 'emergency close'])
