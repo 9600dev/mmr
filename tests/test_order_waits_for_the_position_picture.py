@@ -663,6 +663,30 @@ def test_orders_that_wait_go_on_in_the_order_they_were_asked(tmp_path, state, ar
         assert arrives <= exit_at <= arrives + Trader.POSITION_PICTURE_POLL_S + 1e-9
 
 
+@pytest.mark.parametrize('door', ['direct', 'approve', 'emergency close'])
+def test_the_bound_is_one_for_the_service_door_and_the_traders_entry_together(tmp_path, door):
+    """An RPC handler waits before its own look at the position, and the Trader's entry behind
+    it can wait as well: the two share ONE bound per order. Staged where both are in a state
+    for the whole time: a set-up is owed, the positions are never read on the connection, and
+    the rows come from the cache with their sizes (so the handler's look sees a reduction and
+    hands the order on). The order takes 2.0 s - not 2.0 s at each place."""
+    async def scenario(stack, picture, loop):
+        stack.trader.require_proposal_approval = True
+        picture.unread()
+        picture.told = {audit().conId: 100, other().conId: 30}      # what the cache remembers
+        made, asked = _waits(stack), loop.time()
+        if door == 'direct':
+            await _direct(stack, 'SELL', 10)
+        elif door == 'approve':
+            await _approve(stack, 'SELL', 10)
+        else:
+            await stack.api.emergency_close_position(audit().conId, 10.0, STRATEGY, 'the-exit')
+        return made, loop.time() - asked
+
+    made, took = _run(tmp_path, scenario, lag=None)
+    assert took == BOUND and len(made) == 2                      # both places came by the wait
+
+
 def _reported_order(stack, order_id, filled, *, client=None, account=None):
     trader = stack.trader
     return SimpleNamespace(
@@ -670,6 +694,57 @@ def _reported_order(stack, order_id, filled, *, client=None, account=None):
         order=SimpleNamespace(orderId=order_id, account=trader.ib_account if account is None else account,
                               clientId=trader.trading_runtime_ib_client_id if client is None else client),
         orderStatus=SimpleNamespace(filled=filled))
+
+
+def test_only_a_fill_of_this_clients_own_order_in_the_pinned_account_makes_an_order_wait(tmp_path):
+    """What the broker says about an order this client did not place stamps nothing, in the
+    pinned account too: another API client's order, and an order typed into TWS (no API order
+    id). Nor does another account's order, nor a message that reports nothing traded. The same
+    message about an order of this client's own does."""
+    async def scenario(stack, picture, loop):
+        trader = stack.trader
+        own = trader.trading_runtime_ib_client_id
+        behind = []
+        for trade in (_reported_order(stack, 71, 50.0, client=own + 9),                 # another API client
+                      _reported_order(stack, 0, 50.0),                                  # typed into TWS
+                      _reported_order(stack, 72, 50.0, account='U_ANOTHER_ACCOUNT'),    # another account
+                      _reported_order(stack, 73, 0.0),                                  # nothing has traded
+                      _reported_order(stack, 74, 50.0)):                                # this client's own
+            trader._own_order_reported(trade)
+            behind.append(trader._position_picture_behind(audit()))
+        return behind
+
+    assert _run(tmp_path, scenario, lag=None) == [False, False, False, False, True]
+
+
+def test_a_new_ib_object_inside_the_wait_ends_it_and_says_so(tmp_path, caplog):
+    """The IB object the wait began on is replaced at 0.55 s (a reconnect makes a new one). No
+    report will come for the old one: the wait ends at its next look (0.6 s), says that the
+    connection it was awaited on is gone, leaves no waiter and marks no fill as waited out."""
+    async def scenario(stack, picture, loop):
+        trader = stack.trader
+        trader._own_order_reported(_reported_order(stack, 74, 50.0))
+        assert trader._position_picture_behind(audit()) is True
+        old = trader.client.ib
+
+        def replaced():
+            new = MagicMock()
+            new.isConnected.return_value = True
+            trader.client.ib = new
+
+        loop.call_later(0.55, replaced)
+        with caplog.at_level(logging.INFO):
+            await trader._wait_for_the_position_picture(audit())
+        ended = loop.time()
+        trader.client.ib = old
+        return (ended, list(trader.__dict__.get('_position_picture_waiters') or []),
+                dict(trader.__dict__.get('_fills_waited_out') or {}))
+
+    ended, waiters, waited_out = _run(tmp_path, scenario, lag=None)
+    assert ended == pytest.approx(0.6) and waiters == [] and waited_out == {}
+    lines = [r for r in caplog.records if 'before the account order lock' in r.getMessage()]
+    assert len(lines) == 1 and lines[0].levelname == 'WARNING'
+    assert 'the connection it was awaited on is gone' in lines[0].getMessage()
 
 
 def test_a_fill_seen_on_an_earlier_connection_makes_no_order_wait_on_the_next(tmp_path):
