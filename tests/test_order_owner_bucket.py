@@ -841,7 +841,7 @@ def _pseudo_signals(function):
 @pytest.mark.parametrize(('source', 'class_name', 'method', 'owner'), [
     ('trader/trading/executioner.py', 'TradeExecutioner', 'place_order', 'owner'),
     ('trader/trading/trading_runtime.py', 'Trader', '_place_expressive_order',
-     'stamped_owner(algo_name, _CURRENT_INTENT.get())'),
+     'self.stamped_owner(algo_name)'),
 ])
 def test_each_gate_site_names_its_bucket_with_the_owner_the_row_will_be_stamped_with(
         source, class_name, method, owner):
@@ -850,9 +850,10 @@ def test_each_gate_site_names_its_bucket_with_the_owner_the_row_will_be_stamped_
     name is the owner the order's row WILL be stamped with:
     ``order_reference.stamped_owner`` of the label and the request the order
     is sent under - ``order_owner`` of the reference the reservation builds.
-    The expressive path asks it directly; the executioner asks the trader,
-    which knows the request (``Trader.stamped_owner``), and holds the answer
-    in the local ``owner`` (the next test says what that local can be).
+    Both ask the trader, which knows the request (``Trader.stamped_owner``;
+    until unit W3 the expressive path asked the rule directly, with the same
+    two arguments); the executioner holds the answer in the local ``owner``
+    (the next test says what that local can be).
 
     (Restated by fix unit D87, owner decision 27. Until then each site called
     ``order_owner`` on the label as it was given, which is the stamp only
@@ -888,13 +889,24 @@ def test_the_traders_answer_and_the_rule_behind_both_gate_sites_end_in_order_own
     """``Trader.stamped_owner`` hands the label and the current request to
     ``order_reference.stamped_owner``, and every answer that function gives is
     ``order_owner(...)`` of something: the audit writer's rule, never a second
-    spelling of it."""
-    answer, = [node for node in ast.walk(_method(_tree('trader/trading/trading_runtime.py'), 'Trader', 'stamped_owner'))
-               if isinstance(node, ast.Return)]
-    assert ast.unparse(answer.value) == 'stamped_owner(label, _CURRENT_INTENT.get())'
-    rule = _function(_tree('trader/trading/order_reference.py'), 'stamped_owner')
-    answers = [node.value for node in ast.walk(rule) if isinstance(node, ast.Return)]
-    assert answers and all(_is_order_owner_call(value) for value in answers), [ast.unparse(a) for a in answers]
+    spelling of it.
+
+    (Restated by unit W3, the owner's answer of 2026-12-16: the trader asks
+    the rule with its contracts first - ``checked_stamped_owner``, guarded and
+    counted - and the plain rule is what the opening is counted under when a
+    contract fails. Both are handed the same label and the same request, and
+    every answer of both is ``order_owner(...)`` of something.)"""
+    method = _method(_tree('trader/trading/trading_runtime.py'), 'Trader', 'stamped_owner')
+    answer, = [node for node in ast.walk(method) if isinstance(node, ast.Return)]
+    assert ast.unparse(answer.value) == (
+        "self._asked_guarded('the owner an opening is counted under', "
+        "lambda: checked_stamped_owner(label, intent), lambda: stamped_owner(label, intent))")
+    request, = [node for node in ast.walk(method) if isinstance(node, ast.Assign)]
+    assert ast.unparse(request) == 'intent = _CURRENT_INTENT.get()'
+    for name in ('stamped_owner', 'checked_stamped_owner'):
+        rule = _function(_tree('trader/trading/order_reference.py'), name)
+        answers = [node.value for node in ast.walk(rule) if isinstance(node, ast.Return)]
+        assert answers and all(_is_order_owner_call(value) for value in answers), [ast.unparse(a) for a in answers]
 
 
 def test_the_two_gate_sites_are_the_only_pseudo_signals_on_the_order_path():

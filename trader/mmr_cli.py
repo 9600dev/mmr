@@ -8888,9 +8888,14 @@ def failed_self_check_lines(block: Any) -> list:
 
     A self-check is one of the code's own runtime contracts on a decision an
     order passes through. A placement that meets a failed one is answered as
-    a failure - an exit as well as an opening (whether an exit should go out
-    all the same is owner decision 94) - so each one is worth a look: the
-    trader log has an ERROR `SELF-CHECK FAILED` with the values for each."""
+    a failure - an exit as well as an opening - so each one is worth a look:
+    the trader log has an ERROR `SELF-CHECK FAILED` with the values for each.
+
+    The exception is a GUARDED check (the owner's answer of 2026-12-16: the
+    one form in which a self-check may sit where an exit passes): its failure
+    is counted here like any other and did NOT stop its order. The service
+    marks such an entry ``went_on``; it is printed as "the order went on",
+    and the closing sentence says which kind the list holds."""
     if not isinstance(block, dict):
         return []
     checks = [entry for entry in (block.get('checks') or ()) if isinstance(entry, dict)]
@@ -8899,10 +8904,21 @@ def failed_self_check_lines(block: Any) -> list:
     each = '; '.join(
         f'{entry.get("check")} - {entry.get("rule")} (x{entry.get("count")}, last {entry.get("last_at")}, '
         f'{entry.get("last_where")}' + (f', intent {entry.get("last_intent")}' if entry.get('last_intent') else '')
+        + ('; guarded: the order went on' if entry.get('went_on') is True else '')
         + ')' for entry in checks)
+    guarded = [entry for entry in checks if entry.get('went_on') is True]
+    stopped = ('The order that met one was answered as a failure, an exit included: see `SELF-CHECK FAILED` in the '
+               'trader log, then `mmr orders` and `mmr portfolio`')
+    went_on = ('stopped no order: the check is guarded, and the order that met it went on without it. See '
+               '`SELF-CHECK FAILED` in the trader log')
+    if not guarded:
+        closing = stopped
+    elif len(guarded) == len(checks):
+        closing = ('Each ' if len(checks) > 1 else 'It ') + went_on
+    else:
+        closing = f'One marked "guarded" {went_on}. Of the others: {stopped[0].lower()}{stopped[1:]}'
     said = (f'{block.get("count")} self-check failure(s) on the order path since trader_service started: {each}. '
-            'The order that met one was answered as a failure, an exit included: see `SELF-CHECK FAILED` in the '
-            'trader log, then `mmr orders` and `mmr portfolio`')
+            f'{closing}')
     return [f'\n[bold red]Self-checks:[/bold red] {escape(said)}']
 
 

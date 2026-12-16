@@ -1,11 +1,20 @@
 """The list of self-checks an order - an exit included - can meet on its way out
 (fix unit C98: the go-ahead part of owner decision 94, BUG-250).
 
+THE OWNER'S RULE OF 2026-12-16 (answer C to "decision 94", "guarded and counted"): a
+self-check may sit where an exit passes in ONE form - asked through
+``Trader._asked_guarded``, where a failing check is caught, logged at ERROR, counted in
+the self-check report (the pulse, `mmr status`) and the order goes on without it. The
+functions asked in that form are ``GUARDED`` below, and this file fails when one of them
+is asked anywhere else; a new contract on the path of an exit takes that form or is not
+added.
+
 A self-check is a function that carries a runtime contract (a ``@deal`` decorator).
 One that fails while an order is being placed refuses the placement, AN EXIT AS WELL
-AS AN OPENING; whether an exit should go out all the same is the owner's (decision
-94). Until that is answered, every such function is one more way an exit can be
-refused, so adding one is made a reviewed act: ``SELF_CHECKS`` below is the list, and
+AS AN OPENING - unless it is asked in the guarded form above. The contracts that were
+on the path before the rule are not changed by it (an exit that meets a failed one of
+those is still not sent), so every such function is one more way an exit can be
+refused, and adding one is made a reviewed act: ``SELF_CHECKS`` below is the list, and
 this file fails when the code and the list disagree.
 
 How the list is found (mechanically, from the source, so that it cannot be forgotten):
@@ -20,7 +29,9 @@ entry names are ``NAMED_BY_DECISION_94``; ``exit_class`` is the exit predicate i
 What to do when this fails: read what the new contract refuses and for which inputs;
 if a placement can reach it, a failure of it refuses an exit (it is then reported by
 ``Trader._note_failed_self_check``: ERROR ``SELF-CHECK FAILED``, the pulse, `mmr
-status`). Then add the function to the list, in the commit that adds the contract.
+status`) - so if an exit can reach it, ask it through ``Trader._asked_guarded`` and
+enter it in ``GUARDED`` as well. Then add the function to the list, in the commit that
+adds the contract.
 """
 
 from __future__ import annotations
@@ -87,16 +98,20 @@ SELF_CHECKS = {
     # (words exactly for a contradiction, one sentence or note for each, no word a reply is filed by).
     # ON THE PATH OF EVERY DIRECT ORDER, AN EXIT INCLUDED, and able to refuse none: asked in one
     # place, Trader._place_order_simple, after the split against the position and before anything is
-    # built, inside one try of its own - a contract that fails (as anything else that raises there)
-    # is caught, said at ERROR ('could not judge whether ... contradicts itself ... it goes on as it
-    # did before that rule: an exit is unaffected') and the order goes on: with contradictions or
-    # refusal_text failing nothing is judged and the whole order is placed as before the unit; with
-    # reading_notes failing the notes are missing from the reply and the opening part keeps the
-    # decision already made. Because it is caught there it does NOT reach
-    # Trader._note_failed_self_check (no SELF-CHECK FAILED line, no pulse count): the ERROR above is
-    # its only report. Held by the unit's own test with each of the three made to raise
-    # (tests/test_direct_order_contradictions.py::test_a_judgement_that_fails_never_costs_an_exit:
-    # a close of the whole holding and the reduction of an order through zero still go out, whole).
+    # built, each GUARDED AND COUNTED (Trader._asked_guarded; the owner's rule of 2026-12-16, unit
+    # W3): a contract that fails is caught, said and COUNTED as a failed self-check (the SELF-CHECK
+    # FAILED line, which says that the order was not stopped; the pulse count; `mmr status`, marked
+    # "guarded: the order went on") and the order goes on with what it had before decision 6: with
+    # contradictions failing nothing is found and the whole order is placed as before D79; with
+    # refusal_text failing the opening part is not refused for the contradiction (the notes of what
+    # is placed are still said); with reading_notes failing the notes are missing from the reply
+    # and the opening part keeps the decision already made. The try around the three stays for what
+    # is no contract (the reads of the position and of the sync): that is said at ERROR ('could not
+    # judge whether ... contradicts itself') and counted nowhere. Held with each of the three made
+    # to RAISE (tests/test_direct_order_contradictions.py::
+    # test_a_judgement_that_fails_never_costs_an_exit) and with each made to FAIL ITS CONTRACT
+    # (tests/test_self_checks_guarded_and_counted.py: counted once, the exit sent;
+    # tests/test_guarded_self_checks_exit_differential.py: every exit and cancel as on the base).
     'trader/trading/direct_order_request.py': ('contradictions', 'refusal_text', 'reading_notes'),
     'trader/trading/emergency_quantity.py': ('emergency_inventory', 'emergency_reduction_quantity'),
     # Integration, batch 18 (D24; owner decision 2, BUG-63): whose the executor's holdings are - the
@@ -207,6 +222,15 @@ SELF_CHECKS = {
 }
 
 
+# GUARDED AND COUNTED. Module -> its contracted functions that are asked ONLY through
+# ``Trader._asked_guarded`` (the owner's rule of 2026-12-16): a failure of one is caught,
+# counted and shown, and stops no order. Each is on ``SELF_CHECKS`` too.
+GUARDED = {
+    'trader/trading/direct_order_request.py': ('contradictions', 'refusal_text', 'reading_notes'),
+    'trader/trading/order_reference.py': ('checked_broker_reference', 'checked_stamped_owner'),
+}
+
+
 def _module_file(name: str):
     path = ROOT / (name.replace('.', '/') + '.py')
     return path if path.is_file() else None
@@ -290,6 +314,113 @@ def test_the_ten_modules_the_owner_was_told_about_are_on_the_path_and_contracted
     assert NAMED_BY_DECISION_94 <= set(found), sorted(NAMED_BY_DECISION_94 - set(found))
     assert 'trader/trading/exit_class.py' in found
     assert all(module in found for module in PLACING if contracted((ROOT / module).read_text()))
+
+
+# ---------------------------------------------------------------------------
+# The one form: a guarded self-check is asked through Trader._asked_guarded only
+# ---------------------------------------------------------------------------
+
+def unguarded_asks(source: str, module: str, names: tuple) -> list:
+    """Where ``source`` asks one of the contracted functions ``names`` of ``module``
+    (a dotted name) OUTSIDE the guarded form: every call of a name it imported from
+    that module (under whatever alias), or reached through the module, that is not
+    inside the ``checked`` argument - a lambda, the second argument - of a call of
+    ``._asked_guarded``. As ``'<line>: <the call>'``."""
+    tree = ast.parse(source)
+    package, _, leaf = module.rpartition('.')
+    local, modules = set(), set()
+    for node in ast.walk(tree):
+        if isinstance(node, ast.ImportFrom) and node.level == 0:
+            if node.module == module:
+                local.update(alias.asname or alias.name for alias in node.names if alias.name in names)
+            elif node.module == package:
+                modules.update(alias.asname or alias.name for alias in node.names if alias.name == leaf)
+        elif isinstance(node, ast.Import):
+            modules.update(alias.asname or alias.name for alias in node.names if alias.name == module)
+    parent = {child: node for node in ast.walk(tree) for child in ast.iter_child_nodes(node)}
+
+    def asks(node) -> bool:
+        if not isinstance(node, ast.Call):
+            return False
+        if isinstance(node.func, ast.Name):
+            return node.func.id in local
+        return (isinstance(node.func, ast.Attribute) and node.func.attr in names
+                and ast.unparse(node.func.value) in modules)
+
+    def guarded(node) -> bool:
+        while node in parent:
+            above = parent[node]
+            if (isinstance(node, ast.Lambda) and isinstance(above, ast.Call)
+                    and isinstance(above.func, ast.Attribute) and above.func.attr == '_asked_guarded'
+                    and len(above.args) >= 2 and above.args[1] is node):
+                return True
+            node = above
+        return False
+
+    return [f'{node.lineno}: {ast.unparse(node)}' for node in ast.walk(tree) if asks(node) and not guarded(node)]
+
+
+def test_a_guarded_self_check_is_asked_in_the_guarded_form_and_nowhere_else():
+    """The owner's rule, read from the source: under ``trader/``, outside the module
+    that defines it, a ``GUARDED`` function is asked only as the ``checked`` argument
+    of ``Trader._asked_guarded``. (Inside its own module only another guarded function
+    may ask it: ``checked_stamped_owner`` asks ``checked_broker_reference``.)"""
+    for module, names in GUARDED.items():
+        assert set(names) <= set(SELF_CHECKS[module]), f'{module}: a guarded check that is not on the list'
+        dotted = module[:-len('.py')].replace('/', '.')
+        outside = {}
+        for path in sorted((ROOT / 'trader').rglob('*.py')):
+            if path == ROOT / module:
+                continue
+            found = unguarded_asks(path.read_text(), dotted, names)
+            if found:
+                outside[str(path.relative_to(ROOT))] = found
+        assert not outside, (
+            f'{module}: a guarded self-check is asked outside Trader._asked_guarded: {outside}. Asked bare, a '
+            'contract that fails there refuses the order that met it, an exit included (the owner\'s rule of '
+            '2026-12-16)')
+        inside = ast.parse((ROOT / module).read_text())
+        askers = {function.name for function in inside.body if isinstance(function, ast.FunctionDef)
+                  for node in ast.walk(function)
+                  if isinstance(node, ast.Call) and isinstance(node.func, ast.Name) and node.func.id in names}
+        assert askers <= set(names), f'{module}: {sorted(askers - set(names))} ask a guarded check bare'
+
+
+def test_the_guarded_form_is_one_method_that_counts_and_goes_on():
+    """``Trader._asked_guarded``: one ``try`` around the checked form, whose handler
+    catches everything, hands the failure to the self-check report as one that did not
+    stop the order, and answers with the unchecked form. Nothing in it re-raises."""
+    tree = ast.parse((ROOT / 'trader/trading/trading_runtime.py').read_text())
+    method, = [node for node in ast.walk(tree) if isinstance(node, ast.FunctionDef) and node.name == '_asked_guarded']
+    attempt, = [node for node in method.body if isinstance(node, ast.Try)]
+    assert [ast.unparse(node) for node in attempt.body] == ['return checked()']
+    handler, = attempt.handlers
+    assert ast.unparse(handler.type) == 'Exception' and not attempt.finalbody and not attempt.orelse
+    assert ast.unparse(handler.body[0]) == 'self._note_failed_self_check(ex, where, went_on=True)'
+    assert ast.unparse(handler.body[-1]) == 'return unchecked()'
+    assert not [node for node in ast.walk(handler) if isinstance(node, ast.Raise)]
+    callers = [node for node in ast.walk(tree) if isinstance(node, ast.Call)
+               and any(keyword.arg == 'went_on' for keyword in node.keywords)]
+    assert len(callers) == 1, 'only the guarded form may say that a failed self-check did not stop its order'
+
+
+def test_the_finder_of_unguarded_asks_finds_them():
+    bare = (
+        'from trader.trading.direct_order_request import contradictions, reading_notes\n'
+        'from trader.trading.direct_order_request import refusal_text as contradiction_refusal\n'
+        'from trader.trading import order_reference\n'
+        'class Trader:\n'
+        '    def place(self, order):\n'
+        '        found = self._asked_guarded("judged", lambda: contradictions(order), lambda: ())\n'
+        '        words = contradiction_refusal(found)\n'
+        '        notes = self._asked_guarded("judged", lambda: (), lambda: reading_notes(found))\n'
+        '        owner = order_reference.checked_stamped_owner(order, None)\n'
+        '        plain = order_reference.stamped_owner(order, None)\n')
+    judged = unguarded_asks(
+        bare, 'trader.trading.direct_order_request', GUARDED['trader/trading/direct_order_request.py'])
+    assert judged == ['7: contradiction_refusal(found)', '8: reading_notes(found)']
+    owner = unguarded_asks(bare, 'trader.trading.order_reference', GUARDED['trader/trading/order_reference.py'])
+    assert owner == ['9: order_reference.checked_stamped_owner(order, None)']
 
 
 # ---------------------------------------------------------------------------

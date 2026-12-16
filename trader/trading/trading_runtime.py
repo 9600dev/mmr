@@ -47,7 +47,7 @@ from trader.trading.order_identity import order_identity, placed_by
 from trader.trading.order_status import ACTIVE as _WORKING_ROW_STATUSES
 from trader.trading.reduction_capacity import WorkingOrder, exits_exceeding_position, restorable_quantity
 from trader.trading import order_reference
-from trader.trading.order_reference import split_order_reference, stamped_owner
+from trader.trading.order_reference import checked_stamped_owner, split_order_reference, stamped_owner
 from trader.trading.order_split import SplitPlan, split_order
 from trader.trading.order_structure import rejection_for_order
 from trader.trading import resize_plan as resize_rule
@@ -853,7 +853,9 @@ def _failed_self_checks_stated(trader: Any) -> Optional[dict]:
     """For ``Trader.status()``: the self-checks that failed while an order was
     being placed since this start - ``{'count', 'checks': [{'check', 'rule',
     'kind', 'count', 'last_at', 'last_where', 'last_intent'}]}``, the most
-    recent first. None when none has."""
+    recent first. None when none has. An entry of a GUARDED check - one whose
+    failure did not stop its order (``Trader._asked_guarded``) - carries
+    ``'went_on': True`` as well; no other entry has the key."""
     recorded = getattr(trader, '_failed_self_checks', None)
     if not recorded:
         return None
@@ -5150,7 +5152,8 @@ class Trader():
             logging.error('place_expressive_order: could not report the working exits this placement '
                           'cancelled (its result stands as it is): %s', ex)
 
-    def _note_failed_self_check(self, failure: Any, where: str, intent_id: Optional[str] = None) -> None:
+    def _note_failed_self_check(self, failure: Any, where: str, intent_id: Optional[str] = None,
+                                went_on: bool = False) -> None:
         """Say that one of the code's own self-checks failed while an order
         was being placed: one ERROR naming the check, and a count the pulse
         and ``status()`` carry (go-ahead part of decision 94, BUG-250).
@@ -5161,7 +5164,13 @@ class Trader():
         and never raises - what happens to the order is what happened before
         this line existed (a failed self-check refuses the placement, an exit
         included). Each failed contract is said once, however many of the
-        places that catch it hand it over."""
+        places that catch it hand it over.
+
+        ``went_on``: the failure was caught where the check was asked and the
+        order goes on without it (``_asked_guarded``, the one caller that
+        says so). The same line, the same count and the same ``status()``
+        block; the line then says that the order was NOT stopped, and the
+        entry carries ``'went_on': True`` so that `mmr status` can."""
         try:
             violation = failed_self_check(failure)
             if violation is None or getattr(violation, '_mmr_self_check_said', False):
@@ -5178,19 +5187,49 @@ class Trader():
             entry['last_at'] = dt.datetime.now().isoformat(timespec='seconds')
             entry['last_where'] = where
             entry['last_intent'] = intent
+            if went_on:
+                entry['went_on'] = True
             values = getattr(violation, 'params', None)
             logging.error(
                 'SELF-CHECK FAILED while an order was being placed (%s%s): %s - %s [%s, about %s; values %s]. '
-                'This line is a report and changes nothing: the placement is answered exactly as it was '
-                'before the line existed - as a failure, for an exit as for an opening; its reply and '
-                '`mmr orders` say what reached the broker. Failure %d of this check, %d of any, since this '
-                'start; `mmr status` lists them',
+                '%s. Failure %d of this check, %d of any, since this start; `mmr status` lists them',
                 where, f', intent {intent}' if intent else '', check, rule, type(violation).__name__, kind,
                 repr(values)[:400] if values else 'not stated',
+                ('This check is guarded: it did NOT stop the order, which goes on without it (an exit is '
+                 'sent as it always was); the order\'s reply and `mmr orders` say what reached the broker'
+                 if went_on else
+                 'This line is a report and changes nothing: the placement is answered exactly as it was '
+                 'before the line existed - as a failure, for an exit as for an opening; its reply and '
+                 '`mmr orders` say what reached the broker'),
                 entry['count'], sum(each['count'] for each in recorded.values()))
         except Exception as ex:     # noqa: BLE001 - a report must never change what a placement answers
             logging.error('a failed self-check on the order path could not be recorded (%s: %s); the '
                           'placement is answered as before', type(ex).__name__, ex)
+
+    def _asked_guarded(self, where: str, checked: Callable[[], Any], unchecked: Callable[[], Any]) -> Any:
+        """Ask a contracted function on a path an exit can pass: GUARDED AND
+        COUNTED, the one form in which a self-check may sit there (the
+        owner's answer C of 2026-12-16).
+
+        ``checked`` asks the function with its contract; its answer is the
+        answer. A contract that fails - like anything else ``checked``
+        raises - is caught here: it is said and counted exactly as every
+        other failed self-check (``_note_failed_self_check``: the ``SELF-CHECK
+        FAILED`` line, the pulse, ``status()``; once per failed contract),
+        and the order goes on with what ``unchecked`` answers - the same
+        function without its contract, or what the order had before the
+        check existed. So a check asked here can stop no order, and an exit
+        least of all. What ``unchecked`` raises is the caller's, as it was
+        before the contract. ``where`` names the question for the log."""
+        try:
+            return checked()
+        except Exception as ex:     # noqa: BLE001 - a self-check must never stop the order that met it
+            self._note_failed_self_check(ex, where, went_on=True)
+            if failed_self_check(ex) is None:
+                logging.error(
+                    'a guarded self-check could not be asked while an order was being placed (%s): %s: %s; '
+                    'the order goes on without it', where, type(ex).__name__, ex)
+            return unchecked()
 
     async def _run_order_intent(self, operation: str, intent_id: str, call,
                                 args: tuple, kwargs: dict) -> SuccessFail:
@@ -6812,8 +6851,17 @@ class Trader():
         label as ``reserve_broker_order`` cuts it for the request this call
         runs under (``order_reference.stamped_owner``; owner decision 27).
         With no request - a trader without a journal - nothing is cut. Reads
-        one context variable; writes nothing and never raises."""
-        return stamped_owner(label, _CURRENT_INTENT.get())
+        one context variable and never raises.
+
+        Both gate sites ask here, and only for an OPENING. The rule is asked
+        with its contracts (``order_reference.checked_stamped_owner``), guarded
+        and counted: one that fails is reported as a failed self-check and
+        the opening is counted under what the plain ``stamped_owner`` answers
+        - the name it was counted under before the contracts existed."""
+        intent = _CURRENT_INTENT.get()
+        return self._asked_guarded(
+            'the owner an opening is counted under',
+            lambda: checked_stamped_owner(label, intent), lambda: stamped_owner(label, intent))
 
     async def unreserve_broker_order(self, order: Order) -> None:
         """Release a preallocated ID only before any call that can send it,
@@ -7672,9 +7720,11 @@ class Trader():
             # (BUG-26, owner decision 27: "count an over-long label as it is
             # stamped"). stamped_owner cuts as the reservation will, for this
             # request; a label the reference carries whole, and any label
-            # with no intent, is counted as it was.
+            # with no intent, is counted as it was. Asked through
+            # Trader.stamped_owner, as the direct path's gate site asks it:
+            # the rule's contracts are met there, guarded and counted.
             signal = Signal(
-                source_name=stamped_owner(algo_name, _CURRENT_INTENT.get()),
+                source_name=self.stamped_owner(algo_name),
                 action=Action.BUY if action == 'BUY' else Action.SELL,
                 probability=1.0,
                 risk=0.0,
@@ -9614,21 +9664,33 @@ class Trader():
         # it is total: whatever goes wrong in here is logged and the order
         # goes on as it did before the rule. It may leave an opening unjudged;
         # it must never fail an exit.
+        #
+        # The three contracted functions are each asked GUARDED AND COUNTED
+        # (_asked_guarded; the owner's answer C of 2026-12-16): a contract
+        # that fails is said and counted as a failed self-check and the order
+        # goes on with what it had before the rule - no contradiction found,
+        # no opening refused, no note. The try around all of it stays for
+        # what is not a contract (the reads of the position and the sync).
+        judged = 'whether a direct order contradicts itself'
         opening_not_sent = ''
         try:
-            found = contradictions(market_order, limit_price, quantity, equity_amount)
+            found = self._asked_guarded(
+                judged, lambda: contradictions(market_order, limit_price, quantity, equity_amount), lambda: ())
             if found:
                 synced = getattr(self, '_positions_synced_ib', None)
                 if (allow_open and plan.open_qty > 0 and (_conid_or_none(contract) or 0) > 0
                         and self._position_was_read_for(contract)
                         and synced is not None and synced is self.client.ib):
-                    opening_not_sent = contradiction_refusal(found, limit_price, equity_amount)
+                    opening_not_sent = self._asked_guarded(
+                        judged, lambda: contradiction_refusal(found, limit_price, equity_amount), lambda: '')
                 # Which reading the order got, for the reply of whatever part
                 # of it is placed (nothing reads the list when nothing is).
                 said = _REQUEST_NOTES.get()
                 if said is not None:
-                    said.extend(reading_notes(
-                        found, limit_price, equity_amount, getattr(contract, 'currency', ''), final_qty))
+                    said.extend(self._asked_guarded(
+                        judged, lambda: reading_notes(
+                            found, limit_price, equity_amount, getattr(contract, 'currency', ''), final_qty),
+                        lambda: ()))
         except Exception as ex:
             logging.error(
                 'could not judge whether %s %s contradicts itself (%s: %s); it goes on as it did before '
