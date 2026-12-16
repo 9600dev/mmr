@@ -557,7 +557,14 @@ that the broker has not acknowledged can be deferred. Since a reduction waits
 for no quote this is so with market data dark as well. No rule of this
 contract covers it and nothing repairs it
 ([the execution model's manual](EXECUTION_MODEL.md), section 10: FN-A, FN-AB,
-FN-B; `tests/invariants/test_execution_path.py`). A journal outage refuses opens. An already-owned exit can use a
+FN-B; `tests/invariants/test_execution_path.py`). On the paper gateway the
+old picture after an opening fill was measured to last about a second and a
+half (four fills of 2026-12-14 and 2026-12-15: a position message with the old
+size within 16 ms of the fill's status, the true size 1.42 s and 1.50 s after
+it). The owner answered both known limits on 2026-12-16 ("Wait 2 s, then as
+today"); the unit that builds the answer is built and held outside this tree
+(the remediation record, the first group of "Open questions for the owner"),
+so both stand here as described. A journal outage refuses opens. An already-owned exit can use a
 broker-facing recovery path when cached confirmed ownership, fresh complete
 broker positions and competing-order capacity remain evaluable. The server
 can use a previously complete reservation census during a later outage, with
