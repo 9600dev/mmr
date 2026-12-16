@@ -449,8 +449,8 @@ FN_W = Finding(
             'is where nothing is wrong: the order path never asks the broker for either, and reads the session\'s '
             'cache. The policy table refuses an open there. DECISION NEEDED. (The single-step product records the '
             'same thing as FN-V.)',
-    ('trading/trading_runtime.py:10979-11000', 'trading/trading_runtime.py:3804-3855',
-     'trading/trading_runtime.py:8279-8284 (a resize asks, and is deferred)'),
+    ('trading/trading_runtime.py:11059-11080', 'trading/trading_runtime.py:3814-3865',
+     'trading/trading_runtime.py:8324-8329 (a resize asks, and is deferred)'),
     (Shape('I1a', 'unauthorised',
            lambda v, step, record: _opened_while_a_read_was_unanswered(step) and _gated_as_where_nothing_is_wrong(step)
            and not more(v.numbers['beyond'], v.numbers['opening']),
@@ -522,8 +522,8 @@ FN_AB = Finding(
              'a protective order for the position as it now is, is refused for good as an opening. DECISION '
              'NEEDED (no client knows of a fill it has not been told of), and it rests on an unmeasured broker '
              'behaviour: an execution report that trails its fill.',
-    ('trading/trading_runtime.py:3832-3981', 'trading/trading_runtime.py:10979-11000', 'trading/executioner.py:944',
-     'trading/executioner.py:1213', 'trading/trading_runtime.py:8454-8472'),
+    ('trading/trading_runtime.py:3842-3991', 'trading/trading_runtime.py:11059-11080', 'trading/executioner.py:944',
+     'trading/executioner.py:1213', 'trading/trading_runtime.py:8499-8517'),
     (Shape('I1b', 'value', lambda v, step, record: _gate_saw_what_opens_before_the_fill(v, step),
            'an execution had not been delivered when the call began, the whole order went out, and the risk gate '
            'was shown what opens against the REPORTED position (nothing, where nothing does)'),
@@ -545,7 +545,7 @@ FN_AD = Finding(
     'FN-AD', 'A cancel asked while the socket is down is not answered: the handler raises, and the caller is '
              'handed an exception where every other request made then is handed a refusal. DECISION NEEDED '
              '(is an error reply an answer?).',
-    ('messaging/trader_service_api.py:611-623', 'trading/trading_runtime.py:9929-9930'),
+    ('messaging/trader_service_api.py:611-623', 'trading/trading_runtime.py:9973-9974'),
     (Shape('I11', 'unanswered',
            lambda v, step, record: step.action.kind in ('cancel', 'cancel_all') and not step.before.session_up
            and not step.report.answered and not step.received and not step.evidence.cancels,
@@ -578,7 +578,7 @@ FN_AE = Finding(
     'FN-AE', 'The half of a position-crossing request that opens is not sent once the broker has rejected, inside '
              'the call, the half that reduces. The specification holds the authorised opening to be owed '
              'whatever became of the reduction. DECISION NEEDED: not obviously a bug.',
-    ('trading/trading_runtime.py:4935-4942 ("Do NOT place the opening half on top of an unknown position")',),
+    ('trading/trading_runtime.py:4945-4952 ("Do NOT place the opening half on top of an unknown position")',),
     (Shape('I12', 'unplaced',
            lambda v, step, record: findings._crosses(v.numbers) and same(v.numbers['sent'], v.numbers['reducing'])
            and same(v.numbers['placed'], v.numbers['sent']) and not step.report.ok
