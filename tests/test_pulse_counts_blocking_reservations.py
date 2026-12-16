@@ -37,10 +37,11 @@ from types import SimpleNamespace
 import pytest
 from hypothesis import HealthCheck, given, settings
 from hypothesis import strategies as st
-from ib_async import Order, OrderStatus, Trade
+from ib_async import Contract, Order, OrderStatus, Trade
 
 from review.test_review_order_contract import _stock
 from staged_broker import ACCOUNT, CLIENT_ID, audit, other, staged_stack
+from test_phantom_settlement_audit import _close as _close_of_the_forty
 from test_phantom_settlement_audit import (  # noqa: F401  (clock and server are fixtures)
     _raising, _send_that_never_arrived, clock, server)
 from trader.data.server_order_journal import EmergencyOrderJournal
@@ -317,16 +318,31 @@ async def test_a_release_whose_record_could_not_be_written_is_counted_and_listed
     assert (row['blocking'], row['note']) == (False, 'retired on next evaluation: phantom-own-session')
     assert server._unsettled_reservation_count() == 0
 
+    held_note = ('reserving executable capacity: only its absence from the broker would release it, '
+                 'and the record of that release could not be written (database or disk is full); '
+                 'the next evaluation that can write it retires the claim')
     with monkeypatch.context() as patch:
         patch.setattr(journal, 'record_settlement', _raising(OSError('database or disk is full')))
         assert await server.unobserved_reduction_quantity(_stock(), 'SELL') == 40      # it held the exit
         row, = await server.list_order_reservations()
         assert server._unsettled_reservation_count() == 1
+        assert (row['blocking'], row['reserved_quantity'], row['settled'], row['note']) == (
+            True, 40, False, held_note)
 
-    assert (row['blocking'], row['reserved_quantity'], row['settled']) == (True, 40, False)
-    assert row['note'] == ('reserving executable capacity: only its absence from the broker would release it, '
-                           'and the record of that release could not be written (database or disk is full); '
-                           'the next evaluation that can write it retires the claim')
+        # Whatever reduction is evaluated next - another instrument, the other side - the claim is the one
+        # it was: the number does not fall to 0 while the close of these 40 is still deferred behind it.
+        # (Two evaluations with no count or listing between them: the evaluation itself keeps the note.)
+        assert await server.unobserved_reduction_quantity(Contract(conId=987654), 'SELL') == 0
+        assert await server.unobserved_reduction_quantity(_stock(), 'BUY') == 0
+        assert server._unobserved_reservation_detail == []
+        assert server._unsettled_reservation_count() == 1
+        row, = await server.list_order_reservations()
+        assert (row['blocking'], row['reserved_quantity'], row['note']) == (True, 40, held_note)
+        deferred = await _close_of_the_forty(server)
+        assert not deferred.is_success() and deferred.error.startswith(
+            'DEFERRED: SELL 40 not placed: 40 are reserved by earlier send(s) the broker never reported')
+        assert server._unsettled_reservation_count() == 1
+
     assert server._unsettled_reservation_count() == 1
 
     # ... and so it does, once.
@@ -334,6 +350,54 @@ async def test_a_release_whose_record_could_not_be_written_is_counted_and_listed
     assert await server.list_order_reservations() == [] and server._unsettled_reservation_count() == 0
     assert [(r['intent_id'], r['actor']) for r in journal.settlements(server.ib_account)] == [
         ('uncertain-stop', 'trader_service:automatic')]
+    assert server._releases_held_unrecorded == {server.ib_account: {}}      # and the claim is forgotten
+
+
+@pytest.mark.asyncio
+async def test_a_release_that_was_not_recorded_is_counted_though_another_reduction_was_evaluated_before_any_report(
+        server, clock, monkeypatch):  # noqa: F811
+    # The pulse looks every 30 seconds; reductions are evaluated in between. The detail an evaluation leaves
+    # is the LAST evaluation's and names its own instrument and side only: read from that alone, the claim
+    # that had just deferred an exit was "retired on next evaluation", and not counted, as soon as any other
+    # reduction had been looked at.
+    await _send_that_never_arrived(server, clock)
+    journal = server.server_order_journal()
+    monkeypatch.setattr(journal, 'record_settlement', _raising(OSError('database or disk is full')))
+
+    assert await server.unobserved_reduction_quantity(_stock(), 'SELL') == 40          # it held the exit
+    assert await server.unobserved_reduction_quantity(Contract(conId=987654), 'SELL') == 0
+    assert server._unobserved_reservation_detail == []                                 # nothing names it now
+
+    assert server._unsettled_reservation_count() == 1
+    assert server.status()['unsettled_reservations'] == 1
+    row, = await server.list_order_reservations()
+    assert (row['blocking'], row['reserved_quantity']) == (True, 40)
+    assert 'the record of that release could not be written (database or disk is full)' in row['note']
+
+    # A claim the broker's silence can no longer release (a new connection has replayed since it was
+    # reserved) is an ordinary unsettled claim: it holds its shares, in the ordinary words.
+    server._execution_replay_completed_epoch = clock.now + 1
+    row, = await server.list_order_reservations()
+    assert (row['blocking'], row['reserved_quantity']) == (True, 40)
+    assert 'the record of that release' not in row['note'] and server._unsettled_reservation_count() == 1
+    assert server._releases_held_unrecorded == {server.ib_account: {}}
+
+
+def test_what_an_evaluation_notes_for_the_report_never_raises_into_it(caplog):
+    # The note is made where an evaluation of a reduction has its answer: whatever it is handed, the
+    # evaluation returns that answer.
+    trader = object.__new__(Trader)
+    held = dict(intent_id='a', client_id=CLIENT_ID, order_id=1, quantity=40.0, release_unrecorded='disk full')
+
+    trader._note_releases_held_unrecorded(ACCOUNT, [
+        held, dict(intent_id='b', client_id=CLIENT_ID, order_id=2, quantity=10.0), 'not an item'])
+    assert trader._releases_held_unrecorded == {ACCOUNT: {('a', CLIENT_ID, 1): held}}
+
+    with caplog.at_level(logging.WARNING):
+        trader._note_releases_held_unrecorded(ACCOUNT, 7)                   # not a list of items
+        trader._note_releases_held_unrecorded(['no', 'account'], [held])    # not an account
+    assert len([r for r in caplog.records if 'could not note the reservations' in r.getMessage()]) == 2
+    assert trader._releases_held_unrecorded == {ACCOUNT: {('a', CLIENT_ID, 1): held}}
 
 
 # ---------------------------------------------------------------------------- it is a report
@@ -553,6 +617,10 @@ def test_the_count_is_the_number_of_listed_rows_that_block(ledger):
         # ... and what blocks is what the listing has always called blocking:
         for row in listed:
             assert row['blocking'] is not _is_not_blocking(row['note'])
+            # A claim is held "for want of the record of its release" only while its absence is what
+            # would release it: never a claim the broker has reported (that evidence decides it).
+            if 'the record of that release could not be written' in str(row['note']):
+                assert row['observation'] is None
 
     # The wider listing shows the settled rows as well: none of them blocks, so the number is the same.
     durable.down = False

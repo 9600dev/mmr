@@ -1097,6 +1097,16 @@ class Trader():
         # What that evaluation answered before the claims flagged
         # ``release_unrecorded`` in the detail were counted in.
         self._unobserved_beside_unrecorded: float = 0.0
+        # account -> physical key -> the detail item of a claim that an
+        # evaluation kept reserved because the record of its release could
+        # not be written. The detail above is the LAST evaluation's and names
+        # only that evaluation's instrument and side; this is what the
+        # reservation listing and the pulse's count read, so that such a claim
+        # goes on reading "blocking" while it goes on deferring exits. A
+        # report's memory: nothing on the order path reads it, and an entry
+        # ends when the claim is no longer among the account's unsettled rows
+        # (_judged_reservations).
+        self._releases_held_unrecorded: Dict[str, Dict[tuple, dict]] = {}
         # intent id -> the broker order ids this PROCESS reserved under it
         # (durably or in memory) and has not released before a send. It is
         # what still answers "an order of this intent is already out" while
@@ -6090,7 +6100,26 @@ class Trader():
         # reads the detail of THIS evaluation straight after the call.
         self._unobserved_reservation_detail = detail
         self._unobserved_beside_unrecorded = float(beside_unrecorded)
+        self._note_releases_held_unrecorded(account, detail)
         return total
+
+    def _note_releases_held_unrecorded(self, account: str, detail: list) -> None:
+        """Remember, for the reservation listing and the pulse's count, the
+        claims ``detail`` says were kept reserved because the record of their
+        release could not be written (``_releases_held_unrecorded``).
+
+        In memory only, no await, and it never raises: it is called where an
+        evaluation of a reduction has its answer, and a report's memory must
+        not cost an exit that answer. Nothing is decided on it."""
+        try:
+            held = self.__dict__.setdefault('_releases_held_unrecorded', {}).setdefault(account, {})
+            for item in detail or ():
+                if isinstance(item, dict) and item.get('release_unrecorded'):
+                    held[(item.get('intent_id'), item.get('client_id'), item.get('order_id'))] = dict(item)
+        except Exception as ex:
+            logging.warning('could not note the reservations whose release was not recorded (%s: %s); '
+                            '`mmr reservations` may list one as retired on next evaluation',
+                            type(ex).__name__, ex)
 
     def _warn_journal_only_claim(self, key: tuple, reservation: dict, reserve: float) -> None:
         """One WARNING per claim per connection for a reservation held by a
@@ -6199,20 +6228,28 @@ class Trader():
         executable capacity, a row whose instrument or direction cannot be
         proven, a row whose working orders or quantities cannot be read -
         unreadable defers an exit, exactly as the coordinator does - and a
-        row the last evaluation kept reserved because the record of its
-        release could not be written (it was listed as "retired on next
-        evaluation" while it held the exit that had just been deferred)."""
+        row an evaluation kept reserved because the record of its release
+        could not be written (it was listed as "retired on next evaluation"
+        while it held the exit that had just been deferred). That last kind
+        stays blocking, whatever reduction is evaluated next, for as long as
+        the claim is among the account's unsettled rows and only its absence
+        would release it: the record that is written, or the operator's
+        settlement, takes the row away."""
         view = self._reservation_view(account, rows)
         visible_cache: dict[tuple, Any] = {}
-        # The claims the last evaluation of a reduction kept reserved because
-        # the record of their release was not written
-        # (unobserved_reduction_quantity leaves its detail here). Read, never
-        # written: the classifier still says "will be retired" for them, and
-        # so it will be - by an evaluation that can write the record.
-        held_unrecorded = {
-            (item.get('intent_id'), item.get('client_id'), item.get('order_id')): item
-            for item in (getattr(self, '_unobserved_reservation_detail', None) or ())
-            if isinstance(item, dict) and item.get('release_unrecorded')}
+        # The claims an evaluation of a reduction kept reserved because the
+        # record of their release was not written. The evaluation notes them
+        # (_note_releases_held_unrecorded); the last evaluation's own detail
+        # is read here as well, for a Trader whose detail was set another
+        # way. The classifier still says "will be retired" for them, and so
+        # they will be - by an evaluation that can write the record. This
+        # memory is the only thing written here, and only this report reads it.
+        held_unrecorded = self.__dict__.setdefault('_releases_held_unrecorded', {}).setdefault(account, {})
+        if account == getattr(self, 'ib_account', None):
+            for item in (getattr(self, '_unobserved_reservation_detail', None) or ()):
+                if isinstance(item, dict) and item.get('release_unrecorded'):
+                    held_unrecorded[(item.get('intent_id'), item.get('client_id'), item.get('order_id'))] = item
+        still_held: set = set()
         judged = []
         for reservation in rows:
             key = (reservation['intent_id'], reservation['client_id'], reservation['order_id'])
@@ -6224,12 +6261,14 @@ class Trader():
                 note = 'settled by the operator in memory; not yet in the journal'
             elif reservation.get('settled'):
                 note = 'settled'
-            elif verdict['settle'] and key in held_unrecorded:
-                # Only its absence would release this claim, and the LAST
+            elif (verdict['settle'] and verdict['settle_reason'] == 'phantom-own-session'
+                  and key in held_unrecorded):
+                # Only its absence would release this claim, and an
                 # evaluation could not write the record of that release: it
                 # reserved there, an exit that did not fit beside it waited,
                 # and it does so again until an evaluation can write.
                 item = held_unrecorded[key]
+                still_held.add(key)
                 blocking = True
                 reserved = item.get('quantity')
                 note = ('reserving executable capacity: only its absence from the broker would release it, and '
@@ -6260,6 +6299,12 @@ class Trader():
                     blocking = True  # unreadable defers, exactly as the coordinator does
                     note = str(ex)
             judged.append((verdict, blocking, reserved, note))
+        # A claim that is no longer among these rows as one only its absence
+        # would release - its record was written, the operator settled it, the
+        # broker reported it after all - is forgotten: it is judged as any
+        # other row from here on.
+        for key in [key for key in held_unrecorded if key not in still_held]:
+            del held_unrecorded[key]
         return judged
 
     async def list_order_reservations(self, account: Optional[str] = None,
