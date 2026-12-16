@@ -749,7 +749,9 @@ Reads:
 - ` failed_self_checks=N` in the trader pulse (present only once a self-check
   of the order path has failed while an order was being placed since this
   start) → read the ERROR `SELF-CHECK FAILED` in the trader log and `mmr
-  status`; see the escalation list.
+  status`; see the escalation list. Since 2026-12-16 the count also holds a
+  failure of a GUARDED self-check, which did not stop its order: the line and
+  `mmr status` say which kind each failure is.
 - `dropped_ticks` **rising** → the 1,024-slot publisher queue is saturating
   (dill-packing tickers slower than IB delivers them); the broadcast keeps
   running but subscribers are missing ticks. Before 2026-09-14 a single full
@@ -782,21 +784,43 @@ Reads:
   is one WARNING per connection (`... the order tracker did NOT acknowledge it:
   <why>`).
 - `unsettled_reservations` **> 0 with nothing working at IB** → read
-  `mmr reservations` before anything else. The count is of the journal's
-  reservation rows that are not settled yet, and the row of an order that has
-  ENDED (filled or cancelled) is settled the next time a reduction is
-  evaluated - the next exit or protective order - not when the order ends. So
-  after an ordinary fill the count stays above zero with nothing working (seen
-  on the paper stack 2026-12-16: 2 after a market buy - its own row and that of
-  a close made the day before - then 1 after the close that followed, and 1
-  from then on). Such a row is listed with `blocking: false` and the note
-  `retired on next evaluation: terminal-known-fill`; it holds nothing and needs
-  nothing. A row with `blocking: true` is the one that matters: a send that IB
+  `mmr reservations` before anything else. Since 2026-12-16 (the owner's answer
+  of that day, "Count only blocking rows") the count, in the pulse and in
+  `status`, is of the reservation rows that HOLD exit capacity now - the rows
+  `mmr reservations` lists with `blocking: true` - and one judgement makes the
+  listing and the count. Until then it was of the journal's rows not settled
+  yet, and the row of an order that has ENDED (filled or cancelled) is settled
+  the next time a reduction is evaluated - the next exit or protective order -
+  not when the order ends: after an ordinary fill the count stayed above zero
+  with nothing working (seen on the paper stack 2026-12-16, on the build before
+  the change: 2 after a market buy - its own row and that of a close made the
+  day before - then 1 after the close that followed, and 1 from then on). It
+  now reads 0 there. Such a row is still listed, with `blocking: false` and the
+  note `retired on next evaluation: terminal-known-fill`; it holds nothing and
+  needs nothing. A counted row is the one that matters: a send that IB
   never acknowledged is holding exit capacity (no longer left behind by an
   order that met a closed socket: that send is answered `order not sent` and its
   reservation is released at once), or the row's instrument, side or the
   working orders beside it could not be read (its note says which). Triage
-  order step 5 says how to release the first kind.
+  order step 5 says how to release the first kind. A row whose automatic
+  release the last evaluation could not record is counted too, and is now
+  listed as blocking with the note `reserving executable capacity: only its
+  absence from the broker would release it, and the record of that release
+  could not be written (<reason>); the next evaluation that can write it
+  retires the claim` (it used to read `retired on next evaluation:
+  phantom-own-session` while it held the exit that had just been deferred).
+  That mark is the LAST evaluation's only: after a later evaluation of another
+  instrument or side the row reads `retired on next evaluation` again and is
+  not counted, while its release is still unrecorded. `unsettled_reservations=None`
+  means the trader has no complete read of the account's reservation rows yet,
+  or could not judge them - one WARNING per reason, `the reservations that hold
+  exit capacity could not be counted (...): the pulse and status carry
+  unsettled_reservations=None until they can; `mmr reservations` lists the
+  rows`. It is never a smaller number than what may be holding an exit: a row
+  whose working orders or quantities cannot be read is counted. The count is
+  made on the rows the trader already holds and reads no journal, where
+  `mmr reservations` reads the journal afresh: between two complete reads the
+  count can be higher than the listing, not lower.
 - **No pulse line for >2 intervals** → the service's loop is wedged
   (`last_pulse.sh` exits non-zero on this).
 
@@ -947,6 +971,18 @@ none is an escalation by itself):
   `close` or `sell` that IB rejected) — the exits the command cancelled are working again (possibly
   smaller: a WARNING gives the size). `... not re-placed: X is no longer held.` needs no action. A
   put-back that failed is the `PREVIOUS PROTECTION ...` line above: read how it ends.
+- `Order N replaces order M, whose cancellation had been asked for and not yet confirmed when this
+  placement displaced it: cancel order N if that exit is still not wanted (`mmr cancel N`).` (in the
+  same reply, after `re-placed as [ids].`, since 2026-12-16; WARNING in the trader log: `displaced
+  protective order M is re-placed as N, and its cancellation had been asked for and not yet confirmed
+  when the placement displaced it: ... cancel order N if it is still not wanted (`mmr cancel N`)`) —
+  an exit whose cancel had been asked for (by the operator, or by an earlier command whose own cancel
+  of it was left unconfirmed) is back under a new id, because IB rejected the order that displaced it
+  and the position is still held. The position is protected again. Check `mmr orders`; run
+  `mmr cancel N` only if that stop is still not wanted - the position then has no stop. The sentence
+  is said only when the trader's own record of the order read `PendingCancel` at that moment: a
+  cancel asked for before a reconnect is not named, so after any rejected order still read `mmr
+  orders`.
 - `place_order_simple: the direct order ..., answered UNKNOWN at its deadline (intent ...), has ENDED:
   it was NOT placed as asked: ...` (ERROR; also `its placement FAILED with ...`, `was CANCELLED before
   it finished`, `its outcome could not be read`) — check `mmr orders` and re-protect if a stop was
@@ -1028,7 +1064,19 @@ none is an escalation by itself):
   and the order that met it was answered as a failure, an exit included. The
   line names the function, the clause and the values. Check `mmr orders` and
   `mmr portfolio` for what reached the broker; the failed contract is a defect
-  to report.
+  to report. One kind is different since 2026-12-16: a line that says `This
+  check is guarded: it did NOT stop the order, which goes on without it`
+  (`guarded: the order went on` in that entry of `mmr status`) is a failed
+  contract whose order went on without the check - five functions are asked
+  that way: the three that judge whether a direct order says two things at
+  once, and the two that state the owner an opening is counted under. There is
+  nothing to look for at the broker, and it is still a defect to report. When
+  the failed check is the one that finds the contradiction or the one that
+  words its refusal, the opening part of an order that says market and states
+  a limit (or a quantity of 0 and an amount) is not judged and goes out as it
+  did before that rule. `a guarded self-check could not be asked while an
+  order was being placed (...)` (ERROR) is an error in such a check that is not
+  a failed contract: the order went on the same way, and it is not counted.
 - `mmr verify` / `preflight` row `trading_filter` FAIL (`the risk gate has NO
   trading filter attached: the deny / allow lists are not being applied to any
   order ...`; `Trading filter:` in `mmr status`) — restart trader_service.
