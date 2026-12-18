@@ -668,9 +668,10 @@ TARGETS = [
     # new size, a fill that is never waited for, a fill counted with the
     # wrong sign - passed every clause of the first contracts; planted in
     # copies of the module, CrossHair names each of them at 60 s a condition
-    # - on a machine that was running two test processes and three other
-    # CrossHair runs beside it, one run of the second went by without naming
-    # it, and the run after it named it: 60 s is no margin under load.
+    # - but one run over the second, made while the machine was busy (a load
+    # average near 30, a ten-minute test run of this revision beside it),
+    # ended without naming it, and the run after it, on a quieter machine,
+    # named it: 60 s is no margin under load.
     # Run these with `scripts/crosshair_check.py position_picture --timeout
     # 60`; at the default the run is the 20 s one. (No bare word in double
     # quotes in this list's comments: tests/test_verification_wiring.py
