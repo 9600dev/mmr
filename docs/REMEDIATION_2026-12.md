@@ -12,8 +12,9 @@ behind it. What was planned and never built is listed under [Not built](#not-bui
 ledger's file, a manual-stage hook and the manual, and changes nothing under `trader/`: every entry below is of the same production code on both
 trees. What the model says of the merged units has a section of its own after the units
 ([What the execution model says of the merged units](#what-the-execution-model-says-of-the-merged-units)), and what
-it found that no merged unit covers is the second group of the open questions, after the unit that was built from the
-owner's answer to it on 2026-12-16 and is held (W1).
+it found that no merged unit covers is the first group of the open questions; the unit built from the owner's
+answer to the first line of that group (W1; answered 2026-12-16, revised to his answers of 2026-12-18) has its entry
+after W2 to W4.
 
 The tags named in this document (`fast-batch-1` to `fast-batch-26`) are names in the working repository in which the
 work was done; they are not published. The published history of this repository was rewritten for privacy on
@@ -33,10 +34,11 @@ of an independent review of the seven places where two units had been merged by 
 ([Places where two units were merged by hand](#places-where-two-units-were-merged-by-hand)). The section on the
 execution model was added in a fifth pass and was read on the final tree. On 2026-12-16 the owner answered six more
 questions ([Answered 2026-12-16](#answered-2026-12-16)), and three units built from the answers are on the trunk
-after the final tree; their section (W2 to W4) was read at `1496d309` and, for W2 and W4, again at `47266136`, and the unit of answer A (W1) was
-built and independently confirmed on 2026-12-16 and is held outside this tree until the owner has said his sentence
-on one consequence of it ([Open questions for the owner](#open-questions-for-the-owner), first group): it has no
-entry among the merged units, and nothing in this tree waits for the position picture.
+after the final tree; their section (W2 to W4) was read at `1496d309` and, for W2 and W4, again at `47266136`. The unit of answer A (W1) was
+built on 2026-12-16 and held; on 2026-12-18 the owner answered the questions it was held for
+([Answered 2026-12-18](#answered-2026-12-18)), the unit was revised to those answers and is on the trunk after W2 to
+W4. Its entry follows theirs and was read in the unit's own code and tests; where it changed what an earlier entry
+or an open line says, that entry or line says so.
 Where a later unit
 changed what an earlier entry says, the earlier entry carries a line that
 begins **Since:** and names the unit; the entry is otherwise left as it was written, so its "Not built" lines are
@@ -104,11 +106,11 @@ and the ones still owed), [Not merged](#not-merged) (parts of units that are not
 [Test and spec revisions the owner has not signed](#test-and-spec-revisions-the-owner-has-not-signed),
 [Answered 2026-12-15](#answered-2026-12-15) (the sixteen questions the owner answered that day, each with the unit
 that builds the answer and whether that unit is on the tag), and
-[Open questions for the owner](#open-questions-for-the-owner), which is at the end of this document: first the unit of
-answer A of 2026-12-16, built and held for the owner's sentence, then what the
+[Open questions for the owner](#open-questions-for-the-owner), which is at the end of this document: first what the
 execution model found that no merged unit covers, then the one question the review of the hand-made merges
-left, then every "Not built / handed back" line that still holds on the tag, one line each, grouped by area, and last
-the checks that are owed before the trunk is deployed.
+left, then every "Not built / handed back" line that still holds on the tag, one line each, grouped by area (what
+unit W1 left open is under "Orders and exits"), and last the checks that are owed before the trunk is deployed.
+Before it stand [Answered 2026-12-16](#answered-2026-12-16) and [Answered 2026-12-18](#answered-2026-12-18).
 
 "Strict xfail" and "strict expected failure" are the same thing: a test marked `xfail(strict=True)`, which fails the
 suite on the day the behaviour it asks for exists and its marker has not been removed.
@@ -5634,6 +5636,8 @@ Every statement below was read in the code or a test of the tag `fast-batch-23` 
 
 ### D41 - A reduction waits for no quote; an opening's quote is read before the account order lock
 
+**Since:** What this unit uncovered where no quote is to be had - a direct order read before the broker's position report has caught up - is closed by unit W1 (2026-12-18) where the report after a fill of the trader's own order comes within 2 s: the order waits for it before the order lock. It stands, pinned, where the report does not come in that time, and for a late execution report or acknowledgement.
+
 **Defects:** BUG-66. Owner decision 16a: reductions wait for no quote; an opening's quote is read before the lock.
 
 **What was wrong:** Every direct order awaited a market-data snapshot under the account order lock: 4.1 s on a stream with a last and no book, 6.1 s with a book and no last, 15 s on a silent one. Every other order, exits included, queued behind it.
@@ -5655,7 +5659,7 @@ Every statement below was read in the code or a test of the tag `fast-batch-23` 
 
 ### D42 - A direct order is answered UNKNOWN at its deadline while the placement runs on
 
-**Since:** On the tag `fast-batch-26` the one log line for a placement that ended after its answer carries the placement's `cut` and `notes` (commit `2b377e9d`); its head still names the size asked.
+**Since:** On the tag `fast-batch-26` the one log line for a placement that ended after its answer carries the placement's `cut` and `notes` (commit `2b377e9d`); its head still names the size asked. Since unit W1 (2026-12-18) an order can wait up to 2 s for the position picture before the order lock: the 27 s are still counted from the handler's entry and span that wait.
 
 **Defects:** BUG-67. Owner decision 16a: a direct order answers UNKNOWN at its deadline.
 
@@ -5697,7 +5701,7 @@ Every statement below was read in the code or a test of the tag `fast-batch-23` 
 ### D46 - `approve`, the emergency close and `protect` have no server deadline (tests only)
 
 BUG-153, BUG-154, closed as decided behaviour (owner decision 75: no deadline). No production change.
-`place_expressive_order`, `emergency_close_position` and `place_standalone_order` answer with the placement's own result when it ends (staged: unanswered at 27.5 s and at 30 s, success at 60 s, the order at the broker once); the caller's 30 s RPC timeout is their bound.
+`place_expressive_order`, `emergency_close_position` and `place_standalone_order` answer with the placement's own result when it ends (staged: unanswered at 27.5 s and at 30 s, success at 60 s, the order at the broker once); the caller's 30 s RPC timeout is their bound. Since unit W1 (2026-12-18) each of the three can answer up to 2 s later, where the order waited for the position picture before the order lock.
 Tests: `tests/test_placement_deadline_real_trader.py` (three strict xfails became plain tests; two added for the emergency close).
 
 ### D57 - After IB rejects a direct `close` or `sell` that displaced the caller's exits, they are put back
@@ -5731,7 +5735,7 @@ Tests: `tests/test_placement_deadline_real_trader.py` (three strict xfails becam
 
 ### D60 - The server places no opening part that was sized or valued on an unusable quote
 
-**Since:** On the tag `fast-batch-26` one refusal of a physical close by this rule is known and not repaired: a close whose position row states no size when it is classified and states it during the placement's waits, on an unusable quote (held as found, commit `a02fc425`; the third heading of the open questions, after the held unit W1 and what the execution model found).
+**Since:** On the tag `fast-batch-26` one refusal of a physical close by this rule is known and not repaired: a close whose position row states no size when it is classified and states it during the placement's waits, on an unusable quote (held as found, commit `a02fc425`; the second heading of the open questions, after what the execution model found). Since unit W1 (2026-12-18) an order whose look before the order lock met such a row waits up to 2 s for the row to state its size: where it does, the close is an exit and is not judged on its quote; where it states it only later, the refusal is as found.
 
 **Defects:** BUG-64, on the server's order paths (the rebalancer's price list is not repaired; see "Not built"). Owner decision 7: a fresh live quote - live type, not halted, a tick within a configurable bound (60 s), not older than a recorded data loss; unknown age refuses; openings only. Answer Q05 of 2026-12-15: of an approved close larger than what is left, the excess is refused on a stale quote and the rest is sold at once.
 
@@ -5775,7 +5779,7 @@ Tests: `tests/test_placement_deadline_real_trader.py` (three strict xfails becam
 
 ### D07b - An exit asked while a connection's setup is owed is served or left retryable, never refused for good
 
-**Since:** On the tag `fast-batch-26` a refusal replayed after a re-claim whose claim was not made states `journal_status` RETRYABLE, what the row holds (commit `384411d4`).
+**Since:** On the tag `fast-batch-26` a refusal replayed after a re-claim whose claim was not made states `journal_status` RETRYABLE, what the row holds (commit `384411d4`). Since unit W1 (2026-12-18) an exit of a holding the connection has not listed, asked while the connection's positions are unread, waits up to 2 s for the read and is placed at the first asking where the read comes in that time; where it does not, and while the link is down, this entry stands.
 
 **Defects:** Two exits the fix for BUG-69 (unit D07) refused for good. Owner decision 17a: force the reconnect path with one ERROR; opens refused, exits served until setup completes.
 
@@ -5947,7 +5951,7 @@ For the owner: the three reasons in `tests/invariants/test_signal_codec.py` stil
 
 ### C13 - The trader states the outcome and the class of a refusal in fields; a position-crossing order names its closing part whatever happens to its opening part
 
-**Since:** On the tag `fast-batch-26` a refusal replayed after a re-claim that was not made states RETRYABLE (commit `384411d4`), and one case in which this unit's reading of a position row with no size and D60's differ is held as found for the owner (commit `a02fc425`; the third heading of the open questions, after the held unit W1 and what the execution model found).
+**Since:** On the tag `fast-batch-26` a refusal replayed after a re-claim that was not made states RETRYABLE (commit `384411d4`), and one case in which this unit's reading of a position row with no size and D60's differ is held as found for the owner (commit `a02fc425`; the second heading of the open questions, after what the execution model found). Neither reading is changed by unit W1 (2026-12-18), which makes such an order wait up to 2 s, before the order lock, for the row to state its size.
 
 **Defects:** BUG-180, BUG-184.
 
@@ -6386,6 +6390,8 @@ was run against a gateway; the broker and the market data of every measurement a
 
 ### M4 - A close whose position row states no size is refused on an unusable quote - held as found, for the owner (tests only; NOT repaired)
 
+**Since:** Answered on 2026-12-16 (answer A: neither repair) and built as unit W1 (2026-12-18): an order whose look at the position before the order lock met such a row waits up to 2 s for the row to state its size. Where it does, the close goes out as an exit - the strict expected failures of this entry's file are ordinary tests -; where the size comes only after the 2 s, everything below is as found. The entries that read no position before the lock do not look for the row.
+
 **Defects.** No number; an OPEN QUESTION for the owner, no production change. C13 (BUG-180; decision 72) met D60 (BUG-64; decision 7, answer Q05) in the opening-only branch of `Trader._place_order_simple` and `Trader._place_expressive_order`.
 
 **What happens today.** A position row that states no size (by the code's own account, what the cache serves before a connection's first positions sync) is nothing held to the exit classifier, so the sale of that holding is in the opening branch. There C13's rule (`Trader._read_as_opening`) calls such a row not read; D60's (`Trader._position_was_read_for`) calls it a read of 0.0 and judges the order on its quote. Measured: 100 held, the row without a size when SELL 100 is classified and with it from the placement's first wait, the quote halted or seven hours old. Nothing is sent or cancelled, the reply is `<SYMBOL>: no quote this opening can be sized or valued on - ...`, and the request is filed REJECTED, final for its id (twelve cells: `sell --quantity`, the operator's approved order, a strategy's close; market and limit). A new request made once the row states its size is an exit and goes out.
@@ -6400,19 +6406,18 @@ was run against a gateway; the broker and the market data of every measurement a
 
 **Tests.** `tests/test_close_beside_a_row_without_size_and_an_unusable_quote.py` (today's behaviour, 12 cells; the close going out, a strict expected failure, 12; two further tests, 12). The two repairs' material is kept by the owner outside the repository.
 
-## Built on 2026-12-16 from the owner's answers of that day (W2 to W4)
+## Built on 2026-12-16 from the owner's answers of that day (W2 to W4), and on 2026-12-18 (W1)
 
 Three units built from the answers B, C and D of 2026-12-16 ("Answered 2026-12-16", below). They are on the trunk
-after the tag `fast-batch-26` and after the execution model's merge; the unit of answer A (W1) is not: it was built and
-independently confirmed the same day and is held on a branch until the owner has said his sentence on one consequence
-of it (the first group of "Open questions for the owner"; "Not merged"). It has no entry here, and nothing in this
-tree waits for the position picture. Every statement below was read in the code or a test at `1496d309`; W2 and W4 each
+after the tag `fast-batch-26` and after the execution model's merge. The unit of answer A (W1) was built the same
+day and held; it was revised on 2026-12-18 to the owner's answers of that day ("Answered 2026-12-18", below), is on
+the trunk after the three, and its entry is the last of this section. Every statement of W2 to W4 was read in the code or a test at `1496d309`; W2 and W4 each
 gained three commits after that and their entries were read again at `47266136`. Each unit's
 differential of exits was recorded on the tree before it (`3b1d1b36`) and is asserted on the tree with it. Not run
 for any of the three: the whole suite, the execution model's tiers, a mutation pass, the paper stack. Three tests of
-`tests/test_execution_reach.py` fail on the tree with these units: the
+`tests/test_execution_reach.py` failed on the tree with these three units as their section was written: the
 reach ledger records the placement functions of `trading_runtime.py` by line, the units moved those lines, and the
-ledger has to be taken again. That is the model's own pass and is not done here.
+ledger had to be taken again, which was the model's own pass.
 
 ### W2 - A put-back that restores an exit whose cancellation had been asked for says so
 
@@ -6510,6 +6515,8 @@ library, a refused cancel included), `tests/test_put_back_words_exits_unchanged.
 cancel is confirmed, send a close the gateway rejects.
 
 ### W3 - A self-check asked where an exit can pass is guarded and counted
+
+**Since:** Unit W1 (2026-12-18) asks a sixth function in this form: `position_picture.checked_behind_until`, by `Trader._report_behind_until` - the question an order asks before the account order lock. A contract that fails there is one line and one count per order, and the order does not wait.
 
 **Defects.** The fix plan's question 94 ("decision 94": may a runtime contract sit on the path of an exit at all?),
 which two units of batch 24 had answered in opposite ways (D79 shipped three, caught and not counted; D87 wrote two
@@ -6710,6 +6717,226 @@ property on the trader's own rows), `47266136` (a claim kept for want of its rel
 **Checks owed on the paper account.** The pulse after an ordinary filled close: `unsettled_reservations=0`, with
 `mmr reservations` still listing the row.
 
+### W1 - An order waits up to 2 s, before the account order lock, for the broker's position picture
+
+**Defects.** Three open lines of this record with one cause - the trader judged an order on a position picture it
+knew was incomplete or behind: the stale picture after a fill (the execution model's finding FN-A), the close refused
+on an unusable quote beside a position row that states no size (M4), and the exit refused at the first asking while
+a connection's positions are unread (what D07b left of decision 17a). The owner's answer A of 2026-12-16: "Wait 2 s,
+then as today". The unit was built that day, held, and revised on 2026-12-18 to the owner's four answers of that day
+("Answered 2026-12-18", below): what ends the wait after an own fill was rebuilt ("Compare with expected size"), a
+defect found while it was held was repaired, and the two consequences it had been held for were accepted.
+
+**What was wrong.** Between a fill and the position report that reflects it the trader read the old position: a
+second close went out as an "exit" and opened a short, an exit of 150 with 200 really held was cut to 100, a kept
+protective stop was cancelled without need, and a strategy's protective stop asked right after its opening fill was
+refused `... does not reduce the live broker position ...`. A position row that states no size - what the cache
+serves before a connection's first positions sync - counts as nothing held to the exit classifier, so the sale of
+that holding was an opening and, on an unusable quote, refused for good under its id (M4). And while a set-up is
+owed and the positions are unread the account looks flat, an exit is an opening, and the opening policy of a set-up
+that is owed refuses it.
+
+**What the system does now.**
+- In three states, each a state of a connection in force (the Trader has connected and its socket is up), an order
+  waits BEFORE the account order lock, 2 s at most in total (`Trader.POSITION_PICTURE_WAIT_S`), and is then judged
+  afresh exactly as before (`Trader._position_picture_behind`, `Trader._wait_for_the_position_picture`):
+  (a) the size the broker last told for the instrument is not the size that this service's own fills seen on it
+  explain, and the latest of those fills was seen less than 2 s ago; (b) the order's look at the position met a row
+  of the instrument that states no size; (c) a set-up is owed on the connection, the account's positions have not
+  been read on it, and the connection itself lists no holding of the instrument.
+- The wait refuses, defers, files and answers nothing. No rule of refusal or deferral, no way a request is filed and
+  no wording of a reply is changed: after its wait an order is judged as an order asked at that moment is judged.
+  Where the picture has not come when the wait ends, every order, reply and journal row is the one from before the
+  unit, to the letter.
+- The entries that wait: a direct `buy` / `sell` / `close` and an approved order - at the service's own look at the
+  position (`TraderServiceApi.place_order_simple` and `place_expressive_order`, where the look can refuse at the
+  door) and at the Trader's entry behind it, the two sharing the one bound per order -, `protect`
+  (`Trader.place_standalone_order`) and the emergency close (`TraderServiceApi.emergency_close_position`, before
+  the read that sizes it). A half of an order through zero is placed under the lock and never waits. The resize
+  trim does not wait: under the lock it asks the broker for the account's positions itself.
+- State (b) is looked for only where the order's look at the position is made before the lock: a direct order that
+  states its quantity and may open, the approve path, and - with `require_proposal_approval` on - every direct
+  order at the service's own look. The reduce-only close with the requirement off, `protect` and the emergency
+  close read no position before the lock and do not look for it.
+- State (c) is an instrument's: an exit of a holding the connection has listed with its size (ib_async's connect
+  loads the positions before the set-up begins) is classified on that row and placed at once while the set-up is
+  owed, as before.
+- Orders that wait go on in the order they were asked (one place in the line per order, taken when its wait
+  begins). An order in none of the states awaits nothing and reads nothing it did not read before. With the socket
+  down, and on a Trader that never connected, nothing waits; a wait ends when the socket drops or the connection is
+  replaced; a request cancelled inside it leaves nothing behind.
+- **What ends state (a)** (answer 2; the kernel `trader/trading/position_picture.py`). Per instrument the trader
+  keeps the size the broker last told and a signed gap - what its own fills seen say the size should be, less what
+  was told. An own fill adds its signed quantity to the gap (`Trader._own_order_reported`, registered on
+  `orderStatusEvent` and `execDetailsEvent` beside the lifecycle tracker's handlers); a position message takes the
+  change of the size told from it (`Trader._note_position_report`); a completed positions read of the connection
+  puts every instrument in step (`Trader._note_positions_read`). The report is behind exactly while the gap is not
+  nothing and the latest own fill was counted less than 2 s ago. A message that repeats the old size changes
+  nothing; the message that carries the size the fills explain ends the wait; one that carries only some of the
+  fills does not, whichever way the fills went (the report of an entry alone, after the entry and its own stop leg
+  have both filled, is one fill behind). Where the message with the new size arrived before the fill's own event
+  the state never begins; such an early message is remembered for 0.25 s (`position_picture.LOOK_BACK_S`). What ends
+  a wait: the message or own fill that brings the gap to nothing, a completed positions read, the 2 s after the
+  latest own fill (one timer per counted fill wakes the whole line at that instant), and the order's own 2 s. A
+  fill older than 2 s makes no order wait.
+- **A fill is counted once**: the order's cumulative filled quantity - the larger of the status's figure and the
+  execution's - against the figure this process knows of the order, signed by the order's side. A repeated or
+  backward status, a quantity or side that cannot be read, an order of another API client or account and an order
+  with no API order id count nothing.
+- **What "a fill seen now" is across a restart** (`Trader._own_orders_known`, `_own_order_sent`,
+  `_own_orders_listed`, `_filled_as_listed`). What this process knows of an own order starts at nothing filled for
+  an order it sends (ib_async's `newOrderEvent`), at what the connection lists when the set-up registers its
+  handlers - the largest of the status's figure, the cumulative quantity of the executions the connection holds
+  for the order and the order row's own filled quantity - and at the first report of any other own order. As the
+  unit stood while it was held, a process counted from zero, so after a restart the first status of an order that
+  had partly filled before it (the confirmation of its cancel carries what it had filled) was taken for a fill seen
+  now, and the next order on the instrument waited its whole 2 s on a picture that was true. All of it is per IB
+  object: a reconnect starts with nothing known and nothing owed.
+- The kernel's plain functions carry no runtime contract and run on the broker's own events inside those handlers'
+  own guards. Their rules are contracts on forms of their own (`checked_after_own_fill`,
+  `checked_after_position_message`, `checked_behind_until`; `deal.pre` / `deal.ensure` under `deal.safe`), which
+  state the arithmetic: the gap after a fill is the gap that stood plus the fill, the gap after a message is the
+  gap that stood less the change, a message is no fill, and the question answers an instant if and only if the
+  size told is not the size the fills explain and an own fill is that young. The order's question is asked with
+  its contract, guarded and counted (answer C of 2026-12-16; `Trader._report_behind_until` through
+  `Trader._asked_guarded`): a contract that fails is one `SELF-CHECK FAILED` line and one count per order, and the
+  order goes on as "not behind" - it does not wait.
+- The direct door's 27 s deadline is counted from the handler's entry, spans the wait and is not lengthened;
+  `approve`, `protect` and the emergency close have no server deadline and answer up to 2 s later.
+
+**Newly refused or reported.** The wait itself refuses nothing. An order judged on the true picture is, where that
+picture differs from the stale one, another order than the tree before sent ("Exits and protective orders", below):
+a second close of a position that has just been sold is the opening it is (a reduce-only close sends nothing; with
+`require_proposal_approval` on a direct order is refused whole at the door; otherwise it faces the opening gates);
+a `protect` for more than is held is refused whole. Newly reported, once per wait, in the trader's log: INFO `an
+order on conId N waited 0.40s before the account order lock for the broker's position report after a fill of this
+service's own order: it is there. It is judged now, as every order is` (for the other two states the middle reads
+`a size for the position row of the instrument` or `this connection's first read of the account's positions`);
+WARNING for the same line ending `it had not come when the 2s were up`, `the connection it was awaited on is gone`,
+`the request was cancelled inside the wait` or `the wait failed (...)`. A note of the bookkeeping that fails is one
+WARNING and changes no order: `a fill of an own order could not be counted (...); the order that follows it is
+judged on the position picture there is, as before`, `an own order that was sent could not be noted (...); a fill
+its first report carries is not waited for`, `the orders this connection lists could not be noted (...); the first
+report of each is taken for history, not for a fill`, `a position report could not be noted (...); an order that
+follows a fill may wait out its bound for it`, `a completed positions read could not be noted (...)`, `whether the
+position picture of an order is behind could not be told (...); the order is judged on the picture there is, as
+before`. A failed self-check of the order's question: `SELF-CHECK FAILED while an order was being placed (whether
+the position report after a fill of an own order is behind) ... This check is guarded: it did NOT stop the order
+...`, counted in the pulse's ` failed_self_checks=N` and listed by `mmr status`.
+
+**Exits and protective orders.** `tests/test_position_picture_exit_differential.py`: nine exits through the real
+stack on the staged broker and a virtual clock (a plain close; the reduce-only close; a partial close at a limit; a
+close beside the operator's own working stop; the reducing part of an order through zero; a strategy's close beside
+its own stop; a protective stop; the emergency close; the cover of a short) in 27 position pictures: 243 cells. For
+each: every order that reached the broker, the stop, what is working at the end, how the reply reads, the seconds
+the call took and the position and quote reads made for it. The base column was recorded on the tree before the
+unit (`3b1d1b36`), and for the eleven pictures of the revision on `1a9a55c5`, where every cell of the file was run
+again. 105 cells are identical in everything; 138 differ: 76 by the wait alone, 62 in the order.
+- **The same** (105): every cell in which no state holds - nothing filled, a fill that was reported, a report that
+  arrived before its fill's own status, a fill older than 2 s, an entry and its leg both reported, a holding the
+  connection has listed while its set-up is owed (placed at once on both trees) - and the six cells in which a
+  door that does not look for a row without a size meets one.
+- **The wait alone** (76): the same orders, stop, working orders and reply, later by the wait. Where the picture
+  arrives 0.4 s later, 0.4 s later; where it never comes, exactly 2.0 s later; where the size told is not the size
+  the own fill explains because 10 were bought elsewhere and a message of its own told them, 2.0 s later. No cell
+  is later than 2.0 s. Accepted:
+  "delayed by up to 2 s" (answer A), and for the trade made elsewhere the cost stated with answer 2 of 2026-12-18.
+- **Judged on the true picture** (62). Each is the tree before's own cell in the picture that is current, at the
+  moment the picture arrives. The position GREW (200 held, 100 told; 6 cells): an exit goes out whole instead of
+  cut down or split into an exit and an opening, and a stop that fits beside it is not cancelled. The position is
+  GONE (nothing held, 100 told; 8 cells): the reduce-only close, a protective stop and the emergency close send
+  nothing, where the tree before sent them and opened the other side; the order through zero is one gated opening.
+  The position was HALVED (50 held, 100 told, with and without 10 bought elsewhere in one report; 24 cells): the
+  reduce-only close and the emergency close sell what is held, a close asked for 100 is an exit of 50 and, where
+  the request may open, a gated opening of 50, and a protective stop for 100 is refused whole where the tree before
+  placed it. A row that states its size, or positions read, 0.4 s later (15 cells): an exit the tree before
+  REFUSED is sent. An entry from flat and its stop leg, the reports one by one (9 cells): the tree before judged
+  the exit on a flat account - a close went out as one "opening" order, or nothing was sent - and this tree judges
+  it on the 60 that are held (the reduce-only close sells 60; a close of 100 is an exit of 60 and a gated opening
+  of 40). Accepted: answer 3 of 2026-12-18, "Yes, judge on the truth", where less is sent or nothing; where more is
+  sent it is the exit the tree before cut down or refused.
+- **Less is sent than the tree before sent, or nothing**, in 15 cells, all of the reduce-only close, the protective
+  stop and the emergency close with the position gone or halved; each is named by
+  `test_where_this_tree_sends_less_than_the_base_or_cancels_a_stop_the_base_kept`.
+- **A working stop that the tree before kept is cancelled in 11 cells**, named by the same test: the operator's
+  and a strategy's close beside their own stop with the row stating its size or the positions read 0.4 s later
+  (4: the tree before kept the stop because it refused the close), and seven exits of the entry-and-its-leg picture
+  (the tree before kept the leg's working rest because it judged the exit on the flat picture from before the
+  entry). In both the close displaces the caller's own stop and names it in its reply, as the tree before does on a
+  current picture. The owner's three examples of 2026-12-18 do not name this case; it is the order judged on the
+  true picture, and it is listed in the open questions for him to see.
+- **The stated limit**, pinned as found by `test_an_order_asked_during_the_wait_is_served_first` and accepted by
+  the owner on 2026-12-18 ("Accept it"): an order that waited is served like an order asked when its wait ended,
+  so an order of ANOTHER instrument asked during the wait takes the order lock first. Staged: an exit the tree
+  before sent at 0.0 s is sent at 6.3 s - 0.5 s of wait and 5.8 s behind an opening whose broker verdict stays
+  silent (the staged stack's verdict wait is 6 s; production's is 8 s).
+
+**Not built / handed back.**
+- One wait per connection: while a connection's positions stay unread, every order of an instrument the connection
+  has not listed waits its own 2 s.
+- The look for a row without a size on the entries that read no position before the lock (the reduce-only close
+  with `require_proposal_approval` off, `protect`, the emergency close): they answer at once, as before.
+- A wait for a fill's own execution report or for an acknowledgement (the model's findings FN-AB and FN-B): not
+  covered by the owner's answer.
+- The "exact form" of a report that ran ahead (ahead only where the gap cannot be part of the fills seen): it needs
+  the fills of the last 2 s kept per side. With the rule as built, inside the 2 s after an own fill ANY position
+  message that leaves the size told different from what the own fills explain makes an order asked then wait until
+  the size is explained or those 2 s are up.
+- Known and not repaired: a position report that comes later than 2 s after its fill is taken, for 0.25 s, for the
+  early report of a later own fill of the same size, and the order is then judged on the picture there is; a
+  completed positions read that already reflects a fill whose status arrives just after it costs one wait until
+  that fill + 2 s; an own order the connection lists by its row alone, with no status figure and no execution, is
+  known as nothing filled.
+- No mutation pass was made for `trader/trading/position_picture.py`: the module is in the mutation scope with no
+  floor.
+- CrossHair is given 60 s a condition for the kernel's three targets and is sensitive to load there: of four wrong
+  rules planted in copies of the module it named each on a quiet machine, and one run on a busy one ended without
+  naming the second.
+- The rule for what ends state (a) rests on six one-share fills in thin sessions, and the look-back of 0.25 s on
+  the same six. The gateway's message order with two own fills inside 2 s has not been measured: every such
+  sequence in the tests is staged, and the rule is built for reports that come one fill at a time, in order.
+- On an instrument with a manual trader active in the same seconds, or one whose fills are not mirrored one to one
+  by a position message under the order's conId (a currency pair), orders asked within 2 s of an own fill would
+  wait out that fill's 2 s every time. Not measured.
+
+**Commits.** Twenty-five, named by what they do. The unit as built on 2026-12-16: an order asked right after a fill
+of its own waits up to 2 s for the broker's position report; an order whose position row states no size waits up to
+2 s for the size; an order asked while a new connection's positions are unread waits up to 2 s for the read; orders
+that wait for the position picture go on in the order they were asked; an exit of a holding the connection has
+listed does not wait for the set-up's own positions read; a resize trim does not wait for the position picture;
+three stated behaviours that no test held (tests); the exit differential says what holds and names what does not
+(tests); the wait after an own fill says in the code what ends it; the differential's head says what happens to an
+order of a position that is gone (tests); the order asked first goes first through every pair of doors (tests). The
+revision of 2026-12-18: after a restart or a reconnect an order's history is not taken for a fill seen now; the
+arithmetic of "is the position report behind an own fill" as a kernel of its own; the wait after an own fill ends on
+the size the fills explain, not on the first position message; the exit differential plays the gateway's message
+orders against the published tree (tests); a new IB object starts clean (tests); a fill that does not cancel an
+early report makes the report behind, from that fill (tests); the stated limit of waiting before the order lock is
+the owner's accepted cost (tests); CrossHair may be given 60 s a condition for the kernel; the position report is
+behind while the size told is not what the own fills explain and an own fill is young; a failed self-check of the
+order's question is one line and one count per order; an order the connection lists without a status figure is
+known by its executions and its own row; and three commits on the CrossHair target list's comment.
+
+**Tests.** `tests/test_order_waits_for_the_position_picture.py` (the rule per state, the bound, what is as before
+after it, the line of orders, the doors; its section 9 the wait after an own fill by the size the fills explain),
+`tests/test_position_picture_kernel.py` (the arithmetic alone: the six measured fills as a table, properties over
+generated interleavings, every clause of the three contracts against a body that breaks it),
+`tests/test_position_picture_after_a_restart.py` (what a fill seen now is, on the real connect and set-up against a
+scripted gateway), `tests/test_position_picture_exit_differential.py` (the 243 cells and their rules, the cells
+named above, the pinned limit), `tests/test_position_picture_wiring.py` (the broker's own execution, status and
+position messages reach the rule on a real `ib_async` `IB`), `tests/position_picture_support.py` (not a test file),
+`tests/test_close_beside_a_row_without_size_and_an_unusable_quote.py` (restated: its strict expected failures of the
+close going out are ordinary tests, and the refusal as found is held where the size comes only after the 2 s),
+`tests/test_rpc_surface_classification.py` (three rows), `tests/test_self_checks_on_the_order_path.py` (the three
+contracted functions; `checked_behind_until` in `GUARDED`). What the execution model holds of the unit is in its
+manual (`docs/EXECUTION_MODEL.md`).
+
+**Checks owed on the paper account.** The unit itself against the gateway: after an opening fill from flat, an
+order on the instrument asked at once - the trader's INFO line with the time it waited, and that it is judged on
+the position that reflects the fill; after a fill beside a position, that nothing waits. And the message orders
+the rule has not seen: two own fills inside 2 s, a short, a partial fill of one order, more than one share, a
+currency pair, the regular session.
+
 ## Places where two units were merged by hand
 
 Seven places in production code on the order path hold the work of two or more reviewed units that touched the same
@@ -6814,15 +7041,25 @@ Closed in part, and still pinned for the rest:
 
 Two further consequences of D41 where no quote is to be had were found by a review of the second pass and are held on the final tree in `tests/test_execution_reach.py` (manual, section 10, "Made worse by a merged unit"). With an entry that carries an attached stop filled (200 held, the report still saying 100) or filled in part, against a late position report or a late execution report, a direct SELL of 100 or of 40 asked at once cancels the stop, names it and is placed, where it went out beside the stop and the stop stayed: after the exit fills the rest of the position has no stop. The specification says `I8/unneeded` and no finding's predicate answers for it. Six sequences are pinned, each by a green test to the frame and a strict expected failure that names the unit; in the nominal world the same sequence says the same on both trees. And a direct exit asked right after the operator cancelled another owner's stop, before the broker has confirmed that cancel, is DEFERRED where it was placed; the stop then goes and the position has no stop and no exit until the exit is asked again. Two exact tests hold that, with no strict pin: no rule and no decision says what it should be instead. Where a quote is readable both happen on both trees.
 
+**Unit W1 (on the trunk since 2026-12-18, after the final tree) is not a row of the table above, which is of the final tree.** What the model shows of it, each with the owner's answer that covers it; every line is held in `tests/test_execution_reach.py` by an exact test, and none by a strict pin (the manual has the sequences):
+
+- Any order asked within 2 s of an own fill whose position report is behind goes out later by the wait. No judged step has an exit later than 2.0 s for the wait itself, and an order asked more than 2 s after the fill does not wait. Covered: "an order on an instrument that has just filled can be delayed by up to 2 s" (answer A).
+- An operator's exit beside a strategy's stop that has partly filled (the stop sold 40, its rest holds the 60 left) is DEFERRED - nothing sent, may be asked again - where the tree before sent SELL 40 beside the stop's rest on the stale report. Covered: answer 3 of 2026-12-18, its third example to the letter (`test_an_operators_exit_beside_a_strategys_partly_filled_stop_is_deferred_on_the_true_position`).
+- A working protective stop that the tree before kept is cancelled: the rest of the operator's own partly filled stop (60 over 60 held) is displaced and named by a direct exit of 40, and once the exit fills 20 shares have no stop. The tree before left the stop and sent the exit beside it (100 able to sell against 60). It is what both trees do against a prompt broker. Covered by answer 3 by its principle, and not one of its three examples: it is under "Orders and exits" in the open questions (`test_an_exit_beside_the_rest_of_its_owners_partly_filled_stop_takes_the_stops_place_on_the_true_position`).
+- With no quote to be had and 60 held, a direct SELL 100 is read as going through zero and its reducing 60 go out 15.45 s after the request, answered PARTIAL, where the tree before sent SELL 100 at once (60 an exit, 40 a short nobody approved). The exit part is later by more than 2 s, only where no quote is to be had. Covered by answer 3 by its principle (`test_finding_where_no_quote_is_to_be_had_a_direct_exit_is_what_the_position_allows_and_no_more`).
+- A protective stop over shares that are gone is refused where the tree before placed SELL 100 STP over nothing on the stale report. Covered: answer 3, its second example.
+- With the gateway's messages in the order measured on paper: after an entry with an attached stop fills from flat, the exit or protective order that follows waits for the size that reflects the fill, is judged on the 100 held, has no room beside the entry's stop, takes its place and names it. The tree before read it on a position of nothing: the exit went out as an opening beside the stop, the protective order was refused for good. Covered: answer A itself - it is what both trees do against a prompt broker (`test_after_an_entry_with_an_attached_stop_fills_in_the_measured_order_the_next_exit_takes_the_stops_place`).
+- An order that waited can be served after an order of another instrument asked during its wait. Covered: answer 1 of 2026-12-18. The model cannot show it (one request at a time); the unit's own differential pins it.
+
 One cost the model cannot weigh: since D57 a direct `close` or `sell` that cancelled the caller's exits waits for the broker's verdict under the account-wide order lock (at most 4 s; the owner's answer Q04 accepts it). In the model it shows only as orders acknowledged sooner; two callers contending for the lock are not modelled.
 
 ### Findings still pinned
 
-None has been signed off and none has been tried against the paper gateway. The manual's section 10 has the sequence, the rule and the code for each. FN-A, FN-AB and FN-B are the first line under "Found by the execution model" in the open questions at the end of this document, after the group of the held unit W1.
+None has been signed off and none has been tried against the paper gateway. The manual's section 10 has the sequence, the rule and the code for each. FN-A, FN-AB and FN-B are the first line under "Found by the execution model" in the open questions at the end of this document; that line says what unit W1 (2026-12-18) closes of FN-A and what stays pinned.
 
-- **FN-A** - between a fill and the position report that reflects it, an order is classified and sized on the old position: a second close goes out as an exit and opens a short; in the other direction a genuine close is refused, or cut, as an opening.
-- **FN-AB** - the same before the execution report of a fill has arrived: a request is read against the position as it was before the fill.
-- **FN-B** - an order the broker has not acknowledged is counted twice, as a working order and as an unconfirmed send: an exit that fits beside it cancels it, or is deferred behind its own owner's order.
+- **FN-A** - between a fill and the position report that reflects it, an order is classified and sized on the old position: a second close goes out as an exit and opens a short; in the other direction a genuine close is refused, or cut, as an opening. Since unit W1 (2026-12-18) an order waits up to 2 s for the report after a fill of the trader's own order, and the finding is closed where the report comes in that time; it stays pinned where it does not - against the model's broker that holds the position report back, both pinned sequences of `tests/invariants/test_execution_path.py` fail as pinned.
+- **FN-AB** - the same before the execution report of a fill has arrived: a request is read against the position as it was before the fill. Not covered by the owner's answer A and not changed by unit W1.
+- **FN-B** - an order the broker has not acknowledged is counted twice, as a working order and as an unconfirmed send: an exit that fits beside it cancels it, or is deferred behind its own owner's order. Not covered by the owner's answer A and not changed by unit W1.
 - **FN-C** - the attached legs of an entry that has not filled are counted as working reductions: an unrelated exit cancels them and the entry later fills with no stop; another owner's resting bracket cuts a close.
 - **FN-E** - a failed replacement re-places an order whose cancellation the operator had already requested. The pin is of `protect`. Since D36 and D57 the operator's `approve` and a direct `close` / `sell` do the same after a rejection; those two doors are pinned in `tests/test_execution_reach.py`, each by a green test to the frame and a strict expected failure (the row for D36 and D57 in the table above). Since unit W2 (the owner's answer B of 2026-12-16) what the reply says of such a stop is held by an ordinary test on the three doors; the three strict pins stand for the rule as the model's specification has it, which is behind that answer and is not revised.
 - **FN-F** - an exit is refused for the exit legs it would have dropped, because the legs are validated before the order is classified; where a start-up read is unanswered that refusal is final.
@@ -6892,9 +7129,9 @@ owner outside the repository.
 | M-D4 | D62, D60 (decisions 33, 7) | 2026-12-14 10:07 (ASX regular session) and 2026-12-15 01:36 (US regular session) | Every roster instrument on both venues reported LIVE data and ticked under a delayed-if-not-live request and under a live-only request. |
 
 - **The published build, 2026-12-16** (the final tree as it is on `master`, synced into the paper container, the three services restarted at 09:12 Sydney time): `mmr verify --expect-running 4` passed; 0 ERROR lines in the three service logs up to and through the test. At the ASX open: `propose BHP BUY --market --quantity 1 --exchange ASX --currency AUD`, `approve` (one market order, filled), `close BHP --yes` (one market order, filled). Afterwards the positions were the fifteen there were before, key by key, with no working order and no pending proposal. Two things were seen and are in the open questions: the pulse's `unsettled_reservations` stayed at 1 after such a close (answered on 2026-12-16 and built as unit W4: it reads 0 now, see the entry W4), and the `portfolio` universe had gained the test's instrument and one traded the day before.
-- **The order of the paper gateway's messages around a fill, read on 2026-12-16** in the trader's log of the four paper fills on record (2026-12-14 and 2026-12-15, one share each; no new order was placed for it): after an OPENING fill (BUY 1 from flat, twice) a position message with the OLD size followed within 16 ms, and the size that reflects the fill came 1.42 s and 1.50 s after the Filled status; after a fill that closed the position (SELL 1 to flat, twice) the new size had arrived 5 to 8 ms BEFORE the Filled status. So the old picture after an opening fill lasts about a second and a half on the paper gateway. It is why the wait of unit W1 after an own fill, as built, would not engage there (the first group of the open questions, (B)).
+- **The order of the paper gateway's messages around a fill, read on 2026-12-16** in the trader's log of the four paper fills on record (2026-12-14 and 2026-12-15, one share each; no new order was placed for it): after an OPENING fill (BUY 1 from flat, twice) a position message with the OLD size followed within 16 ms, and the size that reflects the fill came 1.42 s and 1.50 s after the Filled status; after a fill that closed the position (SELL 1 to flat, twice) the new size had arrived 5 to 8 ms BEFORE the Filled status. So the old picture after an opening fill lasts about a second and a half on the paper gateway. It is why the wait of unit W1 after an own fill, as first built on 2026-12-16 - it ended at the first position message, whatever size it carried - would not have engaged there, and why the unit as revised on 2026-12-18 ends on the size the fills explain (the entry W1).
 - **The evening build, 2026-12-16** (the tree with the units W2, W3 and W4 as it is on `master`, synced into the paper container, the services restarted at 18:25 Sydney time): `mmr verify --expect-running 4` passed; no ERROR line in the trader's log from the start through the test. The trader's first pulse read `unsettled_reservations=None` and every later one `0`, while `mmr reservations` listed the morning's filled close as not blocking (`retired on next evaluation: terminal-known-fill`) - the state in which the morning's build read 1 (unit W4). In the US pre-market, from 20:00: `propose T BUY --limit 22.33 --quantity 1` beside 34 held (quoted 22.22 / 22.32), `approve` (one limit order, filled within ten seconds), then `sell T --limit 22.20 --quantity 1` (one limit order, filled within twelve seconds). Afterwards the positions were the fifteen there were before, key by key and size by size, with no working order and no pending proposal, and the pulse read 0. Two things differ from the state as found: the average cost of the position that was traded (one share was added and one sold), and - until the row was removed by hand, as in the morning - the `portfolio` universe, into which the restart had put back the instrument of the morning's test, which is not held.
-- **The order of the paper gateway's messages around a fill beside a position that is NOT flat, measured on 2026-12-16** in the trader's log of the two fills of the evening's test (34 held; BUY 1, then SELL 1, one limit order each, in the pre-market): the position message with the NEW size arrived BEFORE the fill's own Filled status both times - 22 ms before it after the add (35), 5 ms before it after the partial sale (34) - and came again within 12 ms and once more 1.1 s and 1.8 s later. So beside an existing position the picture was current when the fill was seen, and the old picture after a fill has been seen only where the fill OPENED a position from flat (the line above). What it means for the held unit W1 is under (B) in the first group of the open questions. Not measured: a short, a partial fill of one order, more than one share, the regular session.
+- **The order of the paper gateway's messages around a fill beside a position that is NOT flat, measured on 2026-12-16** in the trader's log of the two fills of the evening's test (34 held; BUY 1, then SELL 1, one limit order each, in the pre-market): the position message with the NEW size arrived BEFORE the fill's own Filled status both times - 22 ms before it after the add (35), 5 ms before it after the partial sale (34) - and came again within 12 ms and once more 1.1 s and 1.8 s later. So beside an existing position the picture was current when the fill was seen, and the old picture after a fill has been seen only where the fill OPENED a position from flat (the line above). What it means for unit W1: after such a fill there is nothing to wait for, and the unit as revised on 2026-12-18 starts no wait there (the entry W1). Not measured: a short, a partial fill of one order, more than one share, the regular session.
 
 ### What the paper stack showed on 2026-12-15 at 18:00
 
@@ -6930,7 +7167,8 @@ Each line gives the measurement, the unit it gates, and what is not known until 
 - **M-G2** (D120, decision 23, not built): `cancel`, `close` and `protect` with the gateway's network cut. **M-G3** (D130, after deployment): the same currencies carry a rate before and after. **M-G4** (D125): the deployed history database has a `corporate_splits` table no more than a week old. **M-G5** (D121, D123): `status` and `reconcile --dry-run` of the paper sleeve in steady state. **M-G6** (D125): an observation when a sleeve name next splits.
 - **Asked by units of the last three sections and not run:** with the proposal store unavailable, one hand-over ERROR, one emergency SELL and the stop cancelled once (D51); a BUY whose bar ended at 15:59 New York and is acted on at or after 16:00 logs the refusal while a SELL still goes out (D70); `protect`, then a direct `sell --limit` at a price IB rejects (D57); an opening refused on a live stream silent for more than 60 s (D60); `to-market` of a resting pair order on a real IDEALPRO quote (D61); the 300 s re-ask of a stop kept short beside a manual order, and its window without a stop (D38); with the venue closed, `mmr --json protect` answering `PreSubmitted` or `PendingSubmit` with the hold note (C58); a strategy holding whose executor cannot send yet under `mmr close-all-positions --yes` (C71); whether the all-clients answer carries the current remaining quantity of another client's part-filled order (D37b).
 - **Asked by the units of batches 24 and 25 and not run:** which IB codes leave an order live while MMR calls it rejected (C29); with a second API client, a strategy's close predicted behind that client's ended order goes out at the executor's next pass, and whether an all-clients answer on the multi-account login delivers the other account's working orders (D37c); after deploy, no `declares conId` ERROR and the same subscriptions for the integer-list file in use (D75).
-- **A fill beside a position that is not flat** (unit W1, built and held; the stale picture after a fill): an add and a partial sale were measured on the evening of 2026-12-16 ("Taken", above: the new size arrives just before the fill's own status). Still owed: a fill of a short, a partial fill of one order, more than one share, and the regular session - and, for a position opened from flat, more than the two fills on record.
+- **The gateway's message order around a fill** (unit W1; the stale picture after a fill): an add and a partial sale were measured on the evening of 2026-12-16 ("Taken", above: the new size arrives just before the fill's own status). Still owed: two own fills inside 2 s (an entry and its stop leg; two partial fills of one order), a fill of a short, more than one share, a currency pair, and the regular session - and, for a position opened from flat, more than the two fills on record.
+- **Unit W1 itself against the gateway** (W1): after an opening fill from flat, an order on the instrument asked at once - the trader's line `an order on conId N waited ...s before the account order lock for the broker's position report after a fill of this service's own order: it is there` with the time it waited, and the order judged on the position that reflects the fill; after a fill beside a position, no such line. The unit's waits have been played on the staged broker, on a scripted gateway and on the execution model's simulated gateway only.
 - **Asked by the units of 2026-12-16 and not run:** a working stop cancelled and, before the cancel is confirmed, a close the gateway rejects - the reply's sentence `Order N replaces order M, whose cancellation had been asked for ...` and the trader's WARNING (W2: the sentence has been produced against the staged broker of the tests only); the pulse after an ordinary filled close reads `unsettled_reservations=0` while `mmr reservations` still lists the row (W4).
 
 ## Not merged
@@ -7016,7 +7254,7 @@ Four of the seven units of batches 24 and 25 are on the trunk with part of their
 - **D37c** - after a reconnect or a restart the row of an order that ended on an earlier connection is served again,
   and the concentration check for an opening still counts another client's ended order.
 
-The three units of 2026-12-16 are on the trunk with these parts not built; each entry says so:
+The three units of 2026-12-16, and the unit of answer A of that day as revised on 2026-12-18, are on the trunk with these parts not built; each entry says so:
 
 - **W2** - no structured reply field for the restored order and the one it replaces; the execution model's rule
   for a put-back is not revised to the answer.
@@ -7026,20 +7264,12 @@ The three units of 2026-12-16 are on the trunk with these parts not built; each 
 - **W4** - no second field for the number of unsettled rows; a send that never reached the broker is not counted
   between its 30 s and the next evaluation of a reduction - while the journal cannot record its release, of an exit
   on its own instrument and side.
-
-One unit of 2026-12-16 is built and is NOT on the trunk:
-
-- **W1** (answer A, "Wait 2 s, then as today": an order waits up to 2 s, before the account order lock, for the
-  broker's position picture) - eleven commits on a held branch, reviewed twice, revised and independently confirmed.
-  Held because an exit that waited can be served after an order of another instrument asked during its wait
-  (measured on the staged stack, whose verdict wait is 6 s where production's is 8 s: sent at 6.3 s where the
-  trunk sends it at once), which is more than the "delayed by up to 2 s" the owner accepted. It is merged whole with the owner's sentence on that, or not at all: the wait before the lock is
-  in its first commit, and its first three commits carry defects that its fourth to sixth repair. One more defect
-  was found after its confirmation (after a restart an order can wait 2 s outside the three states), so it needs a
-  revision of its own before a merge. The first group
-  of "Open questions for the owner" has the three things to decide, what the unit would change, what is not built
-  in it and what the execution model found of it. On the trunk the behaviour is the one before: no order waits for
-  the position picture and both known limits stand.
+- **W1** (on the trunk since 2026-12-18, as revised to the owner's answers of that day) - one wait per connection
+  while its positions stay unread is not built; the look for a position row without a size is not built on the
+  entries that read no position before the lock (the reduce-only close with `require_proposal_approval` off,
+  `protect`, the emergency close); a wait for a fill's own execution report or for an acknowledgement is not part
+  of the answer; no mutation pass for `position_picture.py`; nothing of it has been measured on a gateway beyond
+  the six one-share fills its rule rests on.
 
 Units that were planned and never started have no entry in this record; they are listed in the next section. Those
 that entries above depend on: the hold on a restored position the broker contradicts and the attested "retire without
@@ -7250,13 +7480,13 @@ What these units themselves handed back is in the list below, under each unit's 
 
 The owner answered six questions on 2026-12-16 (A to F), each with the option that was recommended. Each line gives
 the question, the answer, and what is built of it. The units W2, W3 and W4 have their entries above ("Built on
-2026-12-16 from the owner's answers of that day"); they are on the trunk after the tag `fast-batch-26`. The unit of
-answer A (W1) is built and held outside the trunk: its row says why, and the first group of the open questions has
-what the owner has to decide before it can be merged.
+2026-12-16 from the owner's answers of that day (W2 to W4), and on 2026-12-18 (W1)"); they are on the trunk after
+the tag `fast-batch-26`. The unit of answer A (W1) was built that day and held; the owner answered what it was held
+for on 2026-12-18 (the next section), and the unit as revised is on the trunk with its entry after W4.
 
 | | Question | Answer | Built |
 |---|---|---|---|
-| A | The stale position picture: the trader judges an order on a position picture it knows is incomplete or behind - right after its own fill, before the broker's position report; beside a position row that states no size in the first moments of a connection; while positions are unread because a connection's set-up is owed. | "Wait 2 s, then as today": before it takes the account order lock an order waits up to 2 seconds for the position report, the row's size or the first positions read - in those three states only - and is then judged afresh. No new refusal, and no change to how a request is filed. Where the picture has not arrived in 2 s the behaviour is the one before, and stays pinned. Accepted cost: an order on an instrument that has just filled can be delayed by up to 2 s. | Built on 2026-12-16 as unit W1 (eleven commits on a held branch), reviewed twice, revised and independently confirmed - and HELD: it is not on the trunk and has no entry among the merged units. A defect found after the confirmation - after a restart an order can wait its 2 s outside the three states - has to be repaired before a merge, whatever is said to the consequence that follows. One consequence exceeds the accepted cost: an exit that waited is served after an order of another instrument asked during its wait (measured on the staged stack, whose verdict wait is 6 s where production's is 8 s: sent at 6.3 s where the trunk sends it at once, against "up to 2 s"), and the unit is merged only with the owner's sentence on that. Two more things are the owner's to see: the wait after an own fill would not engage on the paper gateway as measured (the first position message after an opening fill still carries the old size), and an order whose picture arrives inside the wait is judged on the true position, also when that is smaller than the stale one. All three are the first group of "Open questions for the owner". Nothing in this tree waits for the position picture: the two known limits the answer speaks to read as they did. |
+| A | The stale position picture: the trader judges an order on a position picture it knows is incomplete or behind - right after its own fill, before the broker's position report; beside a position row that states no size in the first moments of a connection; while positions are unread because a connection's set-up is owed. | "Wait 2 s, then as today": before it takes the account order lock an order waits up to 2 seconds for the position report, the row's size or the first positions read - in those three states only - and is then judged afresh. No new refusal, and no change to how a request is filed. Where the picture has not arrived in 2 s the behaviour is the one before, and stays pinned. Accepted cost: an order on an instrument that has just filled can be delayed by up to 2 s. | Built on 2026-12-16 as unit W1 and held; revised on 2026-12-18 to the owner's answers of that day (the next section) and on the trunk since: the entry W1. The three states are built as answered, with one difference from the answer's wording that the owner chose on 2026-12-18: after an own fill the order waits for the SIZE the fills explain, not for the first position report (on the paper gateway the first message after an opening fill repeats the old size). What the unit was held for: an exit that waited can be served after an order of another instrument asked during its wait, later than the "up to 2 s" of this answer - accepted on 2026-12-18; what ends the wait after an own fill - rebuilt; an order judged on a true position that is smaller than the stale one - confirmed; and a defect found while it was held (after a restart an order could wait its 2 s outside the three states) - repaired. Not built: one wait per connection while its positions stay unread; the look for a row without a size on the entries that read no position before the lock. The two known limits the answer speaks to are closed where the picture comes inside the 2 s and stand where it does not (the open questions, "Found by the execution model" and the heading after it). |
 | B | A put-back restores a stop whose cancellation had been asked for and not yet confirmed (a close of the position is sent, IB rejects it, the put-back of decision 4 re-places the stop, and the reply did not say so). | "Restore it and say so": the stop comes back - the position is still open - and the reply names it as an order whose cancellation had been asked for, so that it can be cancelled again. Words only. | W2, on every door that puts exits back (a direct `close` / `sell`, the operator's `approve`, `protect`). Question 142 (BUG-216) is closed by the same sentence, in the unit's wording. The sentence says that the order was placed again, not that it is working or that the position is still held. |
 | C | May a runtime self-check sit on the path of an exit (the fix plan's question 94)? | "Yes, guarded and counted": allowed only where a failing check cannot stop the exit - caught, logged at ERROR, counted in the self-check report and shown by `mmr status`, and the exit proceeds. The three shipped checks (D79) become counted; the two withdrawn ones (D87) come back in the same form. | W3, for those five functions. The contracts that were on shared paths before the answer are not converted: an exit that meets a failed one of those is still not sent. |
 | D | The pulse's `unsettled_reservations` reads 1 after an ordinary filled order until the next exit is evaluated. | "Count only blocking rows": the pulse and `status` count only the reservations that hold exit capacity; `mmr reservations` still lists every row. Report-only: no order, cancel or journal write differs. | W4. One row is also listed differently (a release that could not be recorded is listed as blocking, and stays so until it is recorded or settled). Two order-path functions changed text and decide nothing on it: `Trader.unobserved_reduction_quantity` ends with one in-memory note for the report, and `Trader._live_submitted_trades` reads a flag that only the count sets. A reservation held in memory during a journal outage is counted. Not counted: a send that never reached the broker, between its 30 s and the next evaluation of a reduction - while the journal cannot record its release, of an exit on its own instrument and side. |
@@ -7265,94 +7495,38 @@ what the owner has to decide before it can be merged.
 
 What these units themselves handed back is in the list below, under each unit's id.
 
+## Answered 2026-12-18
+
+The owner answered four questions about unit W1 on 2026-12-18, each with the option that was recommended: the three
+the unit had been held for since 2026-12-16 and how to take it forward. Each line gives the question, the answer,
+and what is built of it. The unit as revised to these answers is on the trunk; its entry is W1, above.
+
+| | Question | Answer | Built |
+|---|---|---|---|
+| 1 | Overtaking: the wait is made before the order queue, so an order on ANOTHER instrument asked during the wait goes first, and the exit that waited can go out later than the 2 s accepted on 2026-12-16 (6.3 s measured on the test stack; about 8 s worst case in production). Accepted? | "Accept it". | Nothing to build: the wait stays before the account order lock. The limit is pinned as found, as the owner's accepted cost (`tests/test_position_picture_exit_differential.py::test_an_order_asked_during_the_wait_is_served_first`). Orders of the same instrument go on in the order they were asked. |
+| 2 | Detection: after one of the trader's own fills, how is it decided that the position report is behind? | "Compare with expected size": remember the position when the order was placed, add what it has filled, and wait only while the broker reports something else, 2 s at most. About 1.5 s after a fill that opens from flat; no wait after an add or a partial sale, where the new size is already there. The same bookkeeping removes the false wait after a restart. Stated cost: a fill typed into TWS on the same instrument in the same moment costs one full 2 s wait. | W1, as revised: the kernel `trader/trading/position_picture.py` (the size last told, the gap the own fills made, when the latest own fill was counted) and the Trader's notes of its own fills, of position messages and of completed positions reads. The report is behind exactly while the size told is not the size the own fills explain and the latest own fill was seen less than 2 s ago; a report that carries only some of the fills does not end the wait, whichever way they went. What a process knows of an own order starts at what the connection lists, so an order's history is no fill seen now after a restart. The cost as built is wider than a trade typed into TWS in the same moment: inside the 2 s after an own fill any position message that leaves the size told different from what the own fills explain - a trade made elsewhere, a lost message, the early report of the next own fill - makes an order asked then wait until the size is explained or those 2 s are up. |
+| 3 | True size: when the position report arrives during the wait and shows LESS than the trader believed (50 held, 100 believed), the order is judged on the 50: `mmr close` sells 50 instead of 100; a `protect` for 100 is refused instead of placed; a close of 100 beside a strategy's stop that holds the 50 is deferred instead of selling 50. Is that what "then as today" means? | "Yes, judge on the truth". | Nothing to build: it is what the wait does. Held cell by cell in the unit's exit differential and, for the close beside a strategy's partly filled stop, in the execution model's tests. What follows from the same principle and is not one of the three examples: an order that is then through zero is split and its opening part meets the opening rules, the quote read before the lock included; and a close judged on the true position displaces the caller's own working stop and names it, also where the tree before kept that stop (the open questions, "Orders and exits", [W1]). |
+| 4 | How is the unit taken forward: it needs a revision before it can ship - the fill detection chosen in answer 2 and a repair of the false 2 s wait after a restart. | "Build, verify, publish if clean": build the revision, review it, compare its exits with today's tree, run the execution model and the whole suite; publish and deploy to the paper stack only if everything is green and no new question for the owner turns up; otherwise it stays held. | The revision is built and the unit as revised is on the trunk (the entry W1). |
+
+Not asked and not decided, and still not built: one wait per connection while a connection's positions stay
+unread, and the look for a row without a size on the entries that read no position before the lock (the
+reduce-only close, `protect`, the emergency close).
+
 ## Open questions for the owner
 
 Every "Not built / handed back" line that still holds on the tag `fast-batch-26`, one line each, with its unit. A line
 that ends in a question mark waits for an answer; the others are decided and not built, or are known limits that
-nobody has been asked about. The entry has the measured case. A question the owner answered on 2026-12-15 or on
-2026-12-16 is in the tables above and is listed here only for what its unit left (answer A of 2026-12-16 excepted:
-its unit is built and held outside the trunk, the lines it answers read as they did, and what the owner has to decide
-before it can be merged is the first group below). A line that names a batch was added after the tag
+nobody has been asked about. The entry has the measured case. A question the owner answered on 2026-12-15, on
+2026-12-16 or on 2026-12-18 is in the tables above and is listed here only for what its unit left (for unit W1, the
+unit of answer A: the two lines its answer speaks to say what is still open of each, and what the unit itself left
+is under "Orders and exits" and "Tests, gates and tooling", marked [W1]). A line that names a batch was added after the tag
 `fast-batch-12`: it is a part a unit of batches 13 to 25 handed back, an item the integrator of that batch marked for
-the owner, or (batch 26) a note of the review of the hand-made merges. The first heading is the unit of answer A, held for the owner's sentence. The
-second is not a hand-back of any unit: it is what the execution model found on the final tree.
-
-### Unit W1 (answer A): built on 2026-12-16 and held for the owner's sentence
-
-Answer A of 2026-12-16 ("Wait 2 s, then as today") was built the same day as unit W1: in three states in which the
-trader knows that its position picture is incomplete or behind - (a) an order of its own on the instrument has
-filled and no position message for the instrument has arrived since, (b) the position row of the instrument states
-no size, (c) a set-up is owed on the connection, its positions are unread and the connection has not listed the
-instrument - an order waits up to 2 s BEFORE the account order lock and is then judged afresh, exactly as before.
-The unit was reviewed twice, revised and independently confirmed; the confirmation accepts the code with one
-condition, which is the owner's. After the confirmation one more defect was found in the unit - after a restart an
-order can wait its 2 s outside the three states (the last line of this group) - so the unit needs a revision of its
-own before it can be merged, whatever is said to (A). It is NOT on the trunk and has no entry among the merged units. Nothing in this
-tree waits for the position picture, and the two lines this answer speaks to - the stale picture after a fill, first
-under the next heading, and the close refused once in the first moments of a connection, under the heading after it
-- describe the tree as it is and stay open. The unit is eleven commits on a held branch and ships whole or not at
-all. Three things are the owner's, (A) first: without a yes to it nothing of the unit ships.
-
-- **(A) May an exit that waited be served after an order of another instrument asked during its wait?** The wait is made before the order lock so that one instrument's wait never holds another instrument's order. An order that waited is therefore served like an order asked when its wait ended: an order of ANOTHER instrument asked during the wait takes the lock first, and the order that waited is sent after that order's time under the lock. Measured on the staged stack, twice: the position report of an instrument 0.5 s behind an own fill; a direct close SELL 100 of it asked at 0 s; an opening BUY 10 of another instrument asked at 0.3 s whose broker verdict stays silent. The tree without the unit sends the close at 0.0 s; with the unit it is sent at 6.3 s - 0.5 s of wait, then 5.8 s behind the opening's time under the lock. The staged stack's verdict wait is 6 s; production's is 8 s (`tracker.wait_decisive(entry_id, timeout=8.0, ...)` in `Trader._place_expressive_order`), so the same case in production is sent about 8.3 s after it was asked, and in general the exit is later by the other order's whole time under the lock. The cost the owner accepted reads "delayed by up to 2 s". It takes a second order asked inside a wait of at most 2 s AND a long time under the lock for that order, and it is the queueing an exit asked a moment later meets today as well. Orders of the SAME instrument go on in the order they were asked. Recommended by both reviews and by the confirmation: accept it. If the answer is no, nothing of the unit ships: the wait before the lock is in its first commit, and its first three commits carry defects that the fourth to sixth repair. Held as found on the unit's branch by `tests/test_position_picture_exit_differential.py::test_an_order_asked_during_the_wait_is_served_first`. Accept that an exit which waited can go out later than 2 s in that case? [W1]
-- **(B) The wait after an own fill - state (a) - would not engage on the paper gateway as measured: what should end it?** As built, the state ends at the FIRST position message for the instrument after the fill, whatever size it carries. The four paper fills on record (2026-12-14 and 2026-12-15, one share each) were read: after an OPENING fill (BUY 1 from flat, twice) a position message with the OLD size followed within 16 ms and the size that reflects the fill came 1.42 s and 1.50 s after the Filled status; after a fill that closed the position (SELL 1 to flat, twice) the new size had arrived 5 to 8 ms BEFORE the Filled status. On such a sequence the wait ends within those milliseconds and the order that follows an opening fill is judged on the old picture, as today. So the second close that opens a short, the exit cut to the old size, the kept stop cancelled without need and the protective stop refused right after its opening fill are closed by the unit on the test harness and against the execution model's broker (one late report, no early one), and not on the gateway. Nothing is worse than today there. To make the state engage it has to end only on a position message that CHANGES the size, awaiting a fill at most 2 s from the moment it was seen; the cost: after a fill that REDUCES a position, where the new size arrives before the fill's own status, an order on the instrument asked within 2 s waits until 2 s after the fill. Not built. Recommended: first a paper measurement with a position that is not flat (an add, a partial sale, a short), then that detection as a follow-up. **That measurement was taken for an add and a partial sale on the evening of 2026-12-16** (the paper checks, "Taken"): beside 34 held, the position message with the new size arrived 22 ms and 5 ms BEFORE the fill's own status. Two things follow for the decision. The old picture after a fill has been seen only where a fill opens a position from flat - which is the executor's protective stop right after its opening fill. And a state that ends only on a message that CHANGES the size would, beside an existing position, never see one after the fill: every order asked within 2 s of an add or a partial sale would wait until 2 s after the fill, not only after a fill that reduces a position to flat - so the detection that is wanted is one that knows what the position was before the order (the size told when the order was placed, plus what has filled since), not one that waits for a change. The measurement is also a fact about this tree: after an opening fill the old picture lasts about a second and a half on the paper gateway, not the 0.4 s read off one position read on 2026-12-09. Build the detection that ends on a changed size, after that measurement? [W1]
-- **(C) Where the picture arrives inside the wait the order is judged on the true position, also when that is smaller than the stale one.** With 50 really held and 100 told: a reduce-only close and the emergency close sell 50 where today 100 are sent; a `protect` for 100, which today is placed, is refused whole; a close of 100 beside a strategy's stop with 50 left is DEFERRED where today SELL 50 goes out. Each is what the tree does today on a picture that is current. For the owner to see before the unit is merged: is that what "then as today" means where the true position is the smaller one? [W1]
-
-What the unit would change where it engages - states (b) and (c), the first moments of a connection: an exit asked
-beside a position row that states no size, or while the connection's positions are unread and the connection has
-not listed the instrument, waits up to 2 s and is then placed at the first asking, where today it is refused once
-(the close refused on an unusable quote, below; the exits refused while a set-up is owed, the third line under the
-next heading). An exit of a holding the connection has already listed does not wait. Where the picture has not come
-in 2 s everything is as today. The wait itself refuses, defers, files and answers nothing, and the unit changes no
-rule of refusal or deferral, no way a request is filed and no wording of a reply: after its wait an order is judged
-as an order asked at that moment is judged today - on the picture that has arrived, which can be another outcome
-than the one it gets today on the stale picture ((C) above; the exit placed at the first asking, in this
-paragraph). Each wait is one log line of the trader (`an order on conId N waited 0.40s before the account order
-lock for <what>: it is there. It is judged now, as every order is` at INFO; at WARNING the same line with `it had
-not come when the 2s were up` or `the connection it was awaited on is gone`). The direct door's 27 s deadline is
-counted from the handler's entry and is not lengthened; `approve`, `protect` and the emergency close answer up to
-2 s later.
-
-Not built in the unit, each recommended by its reviews:
-
-- A fill that no position message followed costs the first order asked after it one wait of 2 s, however much later
-  that order is asked. A fill older than the bound should start no wait.
-- While a connection's positions stay unread, every order of an instrument the connection has not listed waits its
-  own 2 s: five exits in a row took 10 s. "One wait per connection" is not built.
-- The state "a row without a size" is looked for only on the doors that read the position before the lock. The
-  reduce-only close, `protect` and the emergency close do not look for it.
-
-What the execution model found of the unit (on working branches; none of it is in this tree):
-
-- Against a broker whose position report is half a second late, the verdicts of the stale picture are gone. Against
-  one that holds the report back, they are all still said, after exactly 2.0 s.
-- A position report that is ONE FILL BEHIND ends the wait: with two fills before the first one's report, a SELL 40
-  goes out as an exit with nothing held.
-- An operator's exit beside a strategy's stop that has partly filled (the stop sold 40 of 100, its rest holds the
-  60 left): today the exit is read on the stale report and SELL 40 goes out beside the stop's rest; with the unit
-  it is read on the true position, nothing is free, and the exit is DEFERRED - nothing sent, may be asked again. It
-  is what the same request gets against a prompt broker on both trees.
-- With no quote to be had and 60 held after a sale of 40, a direct SELL 100 is read as going through zero: its
-  reducing 60 go out 15.45 s after the request (0.45 s for the position report, then the fifteen seconds a silent
-  market takes over the quote that an order with an opening part reads before the lock), answered PARTIAL. Today
-  SELL 100 goes out at once - 60 of it an exit and 40 a short nobody approved. The exit part is later by more than
-  the 2 s of the answer, in a world where no quote is to be had.
-- The working rest of a partly filled protective stop (60 over 60 held) is cancelled and named by a direct exit of
-  40, where today the stop is left and the exit goes out beside it (100 able to sell against 60 held). It is what
-  the request does against a prompt broker.
-- **A wait outside the three states, found after the confirmation** (by the review of the model's adaptation and,
-  independently, by the model's last pass, which pinned it on the held branch). The unit knows that a fill of an own
-  order was seen by one number an order, in the memory of the process. A process that has just started has seen
-  nothing: the first status the broker sends of an order that had partly filled BEFORE the restart - in the
-  sequences played, the confirmation of its cancel, which carries what it had filled - is taken for a fill seen
-  now. No position message follows, the picture is true, and the next order on the instrument waits the whole 2 s
-  against a prompt broker and is then placed as it would have been at once (played: a direct SELL 40 and a
-  protective stop for 60, each 2.0 s later than on this tree). It is inside the 2 s of the answer and outside the
-  states the answer names. Not repaired. Whether a status replayed at a connect, an execution replay or a reconnect
-  inside one process does the same was not explored.
+the owner, or (batch 26) a note of the review of the hand-made merges. The first heading is not a hand-back of
+any unit: it is what the execution model found on the final tree.
 
 ### Found by the execution model
 
-Six lines. The fourth was answered on 2026-12-16 and its words are built (unit W2); none of the others is repaired. The first four say where they are pinned on the final tree; the last two say that no pin
+Six lines. The first was answered on 2026-12-16 for the position report that follows a fill, and that part is built (unit W1, on the trunk since 2026-12-18): the line says what is left of it. The fourth was answered on 2026-12-16 and its words are built (unit W2). None of the others is repaired. The first four say where they are pinned; the last two say that no pin
 holds them, and what does instead: an exact test of what is put back, exact observations of the two shapes of
 decision 4, and for decision 6 a replay by hand and no test. A pin shows that a defect is reproducible and protects
 nothing. The section
@@ -7362,23 +7536,23 @@ three were found by the review of the model's last pass, with sequences the cata
 against the paper gateway. The list is of what was found, not of everything there is: the same section says what the
 catalogue's sequences do not reach.
 
-- **The stale picture after a fill (FN-A, FN-AB, FN-B).** Between a fill and the broker's position report, execution report or acknowledgement that reflects it, the trader classifies and sizes the next order on the picture it had before. A second close sent right after the first has filled - or right after the protective stop has filled - is read against a position that is no longer there: it goes out as an "exit", ungated, and opens a short. In the other direction a genuine close is refused or cut as an opening, and an exit beside its owner's resting exit that the broker has not acknowledged is deferred, or cancels that exit without need. No unit on the trunk covers it: the owner answered it on 2026-12-16 (answer A, "Wait 2 s, then as today") and the unit that builds the answer is held - see the group above, whose (B) says why that unit, as built, would not close this on the gateway as measured. It is on the tree before the fix units and on the final tree alike wherever a quote is readable, and since D41 (a reduction waits for no quote) also where no quote is to be had: until then a silent market made every direct order wait fifteen seconds for its quote, and by then the broker had caught up. The window is the report's lag: in the model 0.5 s for a position report and 0.3 s for an execution report or an acknowledgement; on the paper gateway a complete position read 0.38 s after a fill did not list the position (2026-12-09), and on the four paper fills on record (2026-12-14 and 2026-12-15, one share each) a position message with the old size followed an opening fill within 16 ms and the true size came 1.42 s and 1.50 s after the fill's status, while for a fill that closed the position the new size arrived 5 to 8 ms before the fill's own status: after an opening fill, do not send or repeat an exit within about two seconds. In the same window a protective stop that was kept can be cancelled without need: a direct exit asked right after an entry with an attached stop has filled cancels that stop though it fits beside it, and what is left of the position has no stop - on both trees where a quote is readable, and since D41 where none is to be had. Is the order path to wait for, or ask for, the report before it classifies an order that follows a fill of its own, or is the window accepted? Answered 2026-12-16: wait 2 s, then as today (answer A) - built, held, not on the trunk; still open are (A) and (B) of the group above, and, not covered by the answer at all, a fill whose execution report or status is itself behind (FN-AB) and an order the broker has not acknowledged (FN-B). Pinned: FN-A and FN-B in `tests/invariants/test_execution_path.py`, FN-AB in `tests/test_execution_model.py`, and every row of what D41 uncovered, against that unit, in `tests/test_execution_reach.py`; a repair of the three findings is theirs, not D41's. [the execution model; D41]
+- **The stale picture after a fill (FN-A, FN-AB, FN-B) - answered 2026-12-16 for the position report after a fill ("Wait 2 s, then as today"), built as unit W1 and on the trunk since 2026-12-18; what is left.** Between a fill and the broker's position report, execution report or acknowledgement that reflects it, the trader classifies and sizes the next order on the picture it had before. As found: a second close sent right after the first has filled - or right after the protective stop has filled - is read against a position that is no longer there: it goes out as an "exit", ungated, and opens a short. In the other direction a genuine close is refused or cut as an opening, and an exit beside its owner's resting exit that the broker has not acknowledged is deferred, or cancels that exit without need. It is on the tree before the fix units and on the final tree alike wherever a quote is readable, and since D41 (a reduction waits for no quote) also where no quote is to be had: until then a silent market made every direct order wait fifteen seconds for its quote, and by then the broker had caught up. The window is the report's lag: in the model 0.5 s for a position report and 0.3 s for an execution report or an acknowledgement; on the paper gateway a complete position read 0.38 s after a fill did not list the position (2026-12-09), and on the four paper fills on record (2026-12-14 and 2026-12-15, one share each) a position message with the old size followed an opening fill within 16 ms and the true size came 1.42 s and 1.50 s after the fill's status, while for a fill that closed the position the new size arrived 5 to 8 ms before the fill's own status. In the same window a protective stop that was kept can be cancelled without need: a direct exit asked right after an entry with an attached stop has filled cancels that stop though it fits beside it, and what is left of the position has no stop - on both trees where a quote is readable, and since D41 where none is to be had. Is the order path to wait for, or ask for, the report before it classifies an order that follows a fill of its own, or is the window accepted? Answered 2026-12-16: wait 2 s, then as today (answer A). **Since unit W1** an order on an instrument whose position report is behind a fill of the trader's OWN order waits before the account order lock - until the broker tells the size that fill explains, 2 s at most - and is then classified and sized on the position there is (the entry W1; a message that repeats the old size does not end the wait, and one that carries only some of the fills does not either). Where the report comes inside the 2 s the verdicts of the stale position report after an own fill are gone: the second close opens no short, an exit after a BUY fill goes out whole, a stop that fits beside the exit is kept, the protective stop after its opening fill is placed. **Still open:** (1) a position report that does not come inside the 2 s: the order is then judged on the stale picture exactly as before, to the letter, and every such sequence stays pinned against the model's broker that holds the report back - on the six paper fills on record the true size came at most 1.50 s after the fill, and nothing shows that it cannot be later; (2) a fill whose own execution report or status is behind (FN-AB) and an order the broker has not acknowledged (FN-B): not covered by the answer, not repaired, pins unmoved - is the order path to wait there as well, or are those two windows accepted? (3) a fill of an order this trader's client did not place (typed into TWS, another API client) starts no wait, and the old picture after it is as before; (4) the unit has not been checked against a gateway (the paper checks, "Still owed"), and the message orders it has not seen are under "Orders and exits" below. Pinned: FN-A (against the broker that holds the position report back) and FN-B in `tests/invariants/test_execution_path.py`, FN-AB in `tests/test_execution_model.py`, and in `tests/test_execution_reach.py` every row of what D41 uncovered, against that unit - each row against a held position report, a late execution report or a late acknowledgement by a strict expected failure, and against a position report that is only late by an exact test of what unit W1 makes of it; a repair of the three findings is theirs, not D41's. [the execution model; D41; W1]
 - **An exit that has filled, asked again, is told that nothing was sent.** Where an approved proposal is required, an exit that was placed and has filled, asked again under its intent id, is refused at the service's door as an opening (nothing is held any more) before the trader, which knows the intent, is asked. Nothing is sent, which is right. Since C14 that refusal says "not submitted" beside the intent's journal row, which says SUBMITTED or PARTIAL. Where the trader is asked it answers UNKNOWN, "intent already claimed; reconcile reserved broker orders" (decisions 62 and 71). Is "not submitted" a statement about the call, as the specification's rule reads it, or about the intent, as a caller who asks again will read it? Pinned in `tests/test_execution_reach.py` (`test_finding_an_exit_that_was_sent_is_not_told_that_nothing_was_sent_when_it_is_asked_again`). [the execution model; C14]
-- **What D07b leaves of the two exits refused while a set-up is owed.** A close asked while a process's first set-up is owed, or in the seconds in which the service has the link down to run a failed set-up again, is still refused at the first asking and journaled REJECTED, where decision 17a says "exits served until setup completes". The process that refused it places it when the same intent is asked again after a set-up has completed. After a restart of trader_service the refusal is replayed for good under that id, with the link up and every read answered. The unit's own two lines are under "Orders and exits" below: a mark that outlives the process needs a journal write that a property of the spec does not allow. Serve the exit at the first asking, revise the property, or accept "ask under a new id"? Answer A of 2026-12-16 speaks to the first of these states only (positions unread on a connection that is up, for a holding the connection has not listed: the exit would wait up to 2 s for the read and, where the read comes in that time, be placed at the first asking; where it does not, it is refused as today and placed at the repeat); its unit is held (the group above), so nothing changes here. Pinned by two strict expected failures of `tests/invariants/test_execution_path.py`, each of which holds in one world that the same process places the exit at the repeat and in another that after a restart it is refused again. [the execution model; D07, D07b]
+- **What D07b leaves of the two exits refused while a set-up is owed.** A close asked while a process's first set-up is owed, or in the seconds in which the service has the link down to run a failed set-up again, is still refused at the first asking and journaled REJECTED, where decision 17a says "exits served until setup completes". The process that refused it places it when the same intent is asked again after a set-up has completed. After a restart of trader_service the refusal is replayed for good under that id, with the link up and every read answered. The unit's own two lines are under "Orders and exits" below: a mark that outlives the process needs a journal write that a property of the spec does not allow. Serve the exit at the first asking, revise the property, or accept "ask under a new id"? Answer A of 2026-12-16 speaks to the first of these states only, and its unit (W1) is on the trunk since 2026-12-18: with the positions unread on a connection that is up, an exit of a holding the connection has not listed waits up to 2 s for the read and, where the read comes in that time, is placed at the first asking, the set-up still owed; where it does not, it is refused as before and placed at the repeat (an exit of a holding the connection has listed is placed at once, as before). The exit asked while the link is down, and the refusal replayed after a restart, are unchanged: the question stands for them and for a read that does not come in 2 s. Pinned by two strict expected failures of `tests/invariants/test_execution_path.py`, each of which holds in one world that the same process places the exit at the repeat and in another that after a restart it is refused again. [the execution model; D07, D07b]
 - **A put-back brings back a stop whose cancellation the operator had asked for (FN-E on the direct door and on the approve door) - answered 2026-12-16: "Restore it and say so", see the unit W2.** 100 held and a protective stop working. The operator cancels the stop; before the broker has confirmed the cancel (0.3 s in the model) a direct `close` / `sell` of the position, or an approved close, is sent and the broker rejects it inside the call. The stop still counts as a working exit, so the close displaces it to make room, and after the rejection it is put back: it is working, the one live order. `protect` did this before the fix units and does it still (FN-E, pinned); these two doors put nothing back before D57 and D36. The stop is still put back, on all three doors. Since W2 the reply goes on after `Previous protective order(s) re-placed as [N].` with `Order N replaces order M, whose cancellation had been asked for and not yet confirmed when this placement displaced it: cancel order N if that exit is still not wanted (`mmr cancel N`).`, and the trader logs one WARNING per such order. Question 142 (BUG-216) of the second decision brief is closed by that sentence; the brief's own wording (`had a cancel requested before this command and is working again`) is not what was built. Still open: the wording (the status does not tell who asked for the cancel: an earlier command's unconfirmed cancel draws the sentence, and so does a cancel IB refused, until IB's next status of the order); a cancel asked for before a reconnect is not named; the sentence has not been produced against a gateway. Pinned in `tests/test_execution_reach.py`, each door by a green test to the frame and a strict expected failure that names its unit. [the execution model's review; D36, D57, C29; W2]
 - **A waiting bracket leg comes back as a live order against the shares already held.** An entry with attached legs is resting and its legs wait for it. An exit of the position that is held cancels the waiting legs to make room, and the broker rejects that exit. The put-back of decision 4 then brings a leg back as an order of its own, live against the shares already held, and the entry rests on with no legs: 100 held, a STP for 100; 37 held, a STP for 37 from an entry of 100; a short with a waiting trail, TRAIL BUY 100 live on the short. Of two alternative legs the stop comes back and the take-profit is named as lost. Better than both legs lost, and the operator never asked for a stop on the shares already held. Is that what decision 4 means for a leg that was waiting? No pin names it as a finding; what is put back is held by `tests/test_execution_model.py::test_an_exit_through_the_approve_path_that_the_broker_rejects_puts_the_stop_back_and_names_the_leg_that_is_lost`. [the execution model's review; D36, D57]
 - **The specification is behind built decisions in three places, and it is the owner's to revise.** Decision 4, twice: a put-back that has the request's own side, type and price is read as an order that serves the request, and a put-back cut down to the position is not taken for the order that was cancelled (`Spec._put_back`). Decision 6, once: of a direct order that contradicts itself only the closing part is placed, and the rule says `I12/unplaced` of the opening part that is not sent. In each the order path does what was decided and the specification calls it a verdict; no sequence of the catalogue reaches any of the three, so the gate is green beside them, and whoever widens the catalogue will see red that is the rule's. Restating the rule to the decisions is a revision by the four-point protocol, with its teeth, and was not made. The two shapes of decision 4 are held as exact observations with no pin (`tests/test_execution_reach.py::test_what_the_specification_says_today_of_a_put_back_that_decision_4_asks_for`); decision 6 rests on a replay by hand and no test. [the execution model's review; D36, D57, D79]
 
 ### Found by the review of the hand-made merges: a close refused on an unusable quote beside a position row that states no size
 
-Found on 2026-12-16 by the review of the places where two units were merged by hand (M4). It is NOT repaired; a
-tests-only commit holds it as found (`tests/test_close_beside_a_row_without_size_and_an_unusable_quote.py`), with the
-close going out as a strict expected failure. The entry "M4" has the measurements. Answered 2026-12-16 (answer A):
-neither measured repair; the order waits up to 2 s, before the lock, for the row to state its size and is then an
-exit. The unit that builds the answer is held (the first group of these open questions), so the line below stays
-open and the pin file stands as it is.
+Found on 2026-12-16 by the review of the places where two units were merged by hand (M4); the entry "M4" has the
+measurements. Answered 2026-12-16 (answer A): neither measured repair; the order waits up to 2 s, before the lock,
+for the row to state its size and is then an exit. Built as unit W1, on the trunk since 2026-12-18: the file that
+held the limit as found (`tests/test_close_beside_a_row_without_size_and_an_unusable_quote.py`) now holds the close
+going out where the size comes inside the wait - its strict expected failures are ordinary tests - and the refusal
+as found where the size comes only after it. The line below says what is left.
 
-- A position row that states no size - what the cache serves before a connection's first positions sync - is nothing held to the exit classifier, so the sale of that holding is in the opening branch. There the rule that states a refusal's class (C13, `Trader._read_as_opening`) calls such a row not read, and the quote rule for openings (D60, `Trader._position_was_read_for`) calls it a read of 0.0 and judges the order on its quote. With 100 held, the row without a size when SELL 100 is classified and with it from the placement's first wait, and the quote halted or seven hours old, nothing is sent or cancelled and the request is filed REJECTED, final for its id (`sell --quantity`, the operator's approved order, a strategy's close; at market and at a limit). The trees before D60 placed the SELL 100; a new request made once the row states its size goes out. Two repairs were measured and neither landed. Reading such a row as "not read" sends the close, as a gated order, and lets 29 measured cells of real openings beside such a row go out on an unusable quote again, as before D60. The same with a late judgement, on the first read after the margin preview that states the size, leaves 13 of the 29 and costs one more position read and a judgement made after a wait. Which repair, or neither? `mmr close` beside such a row is refused before any quote on every tree, and neither repair changes that. [M4, batch 26; C13, D60]
+- A position row that states no size - what the cache serves before a connection's first positions sync - is nothing held to the exit classifier, so the sale of that holding is in the opening branch. There the rule that states a refusal's class (C13, `Trader._read_as_opening`) calls such a row not read, and the quote rule for openings (D60, `Trader._position_was_read_for`) calls it a read of 0.0 and judges the order on its quote. With 100 held, the row without a size when SELL 100 is classified and with it from the placement's first wait, and the quote halted or seven hours old, nothing is sent or cancelled and the request is filed REJECTED, final for its id (`sell --quantity`, the operator's approved order, a strategy's close; at market and at a limit). The trees before D60 placed the SELL 100; a new request made once the row states its size goes out. Two repairs were measured and neither landed. Reading such a row as "not read" sends the close, as a gated order, and lets 29 measured cells of real openings beside such a row go out on an unusable quote again, as before D60. The same with a late judgement, on the first read after the margin preview that states the size, leaves 13 of the 29 and costs one more position read and a judgement made after a wait. Which repair, or neither? Answered: neither (answer A of 2026-12-16), and neither rule is changed. Since unit W1 an order whose look at the position before the order lock met such a row waits there up to 2 s for the row to state its size; with the size there the close is an exit when it is judged and goes out whatever its quote says. **Still so:** when the row states its size only after the 2 s - during the placement's waits - the refusal is as found, 2.0 s later, and final for the request id; while no read states the size nothing is sent. And the entries that read no position before the lock do not look for such a row: `mmr close` with `require_proposal_approval` off, `protect` and the emergency close answer at once, as before the unit, with nothing sent (with the requirement on, the service's own look reads the position and `mmr close` waits there). That look is not built and was not asked of the owner. [M4, batch 26; C13, D60; W1]
 
 The reviewers' other notes for the owner, one line each:
 
@@ -7395,6 +7569,12 @@ The reviewers' other notes for the owner, one line each:
 
 ### Orders and exits
 
+- Unit W1 (an order waits up to 2 s, before the account order lock, for the broker's position picture; answers A of 2026-12-16 and 1 to 3 of 2026-12-18). Two bounds its reviews recommended are not built and were not asked of the owner on 2026-12-18. (1) One wait per connection: while a connection's positions stay unread, every order of an instrument the connection has not listed waits its own 2 s. (2) The look for a position row without a size on the entries that read no position before the lock: the reduce-only close with `require_proposal_approval` off, `protect` and the emergency close answer at once beside such a row, with nothing sent, as before the unit. Build either? [W1]
+- A close judged on the true position displaces the caller's own working stop where the tree before the unit kept that stop: eleven cells of the unit's exit differential (four closes beside the caller's own stop that the tree before refused - the row stated no size, the positions were unread; and seven exits asked after an entry from flat whose stop leg had since traded part of it, which the tree before judged on the flat picture), and in the execution model's tests the working rest of the operator's own partly filled stop (60 over 60 held), which a direct exit of 40 displaces and names where the tree before sent the exit beside it; after the exit fills, 20 shares have no stop. Each is what the same request does on a current picture, on both trees. It is the order judged on the true position (answer A; answer 3 by its principle) and is not one of the three examples the owner was shown on 2026-12-18: for the owner to see. [W1]
+- An order that is through zero once it is judged on the true position is split, and its opening part meets the opening rules, the quote read before the lock included. With no quote to be had and 60 held after a sale of 40, a direct SELL 100 sends its reducing 60 only after that quote read - 15.45 s after the request in the execution model's silent market - answered PARTIAL, where the tree before sent SELL 100 at once, 60 of it an exit and 40 a short nobody approved. The exit part is later by more than the 2 s of the answer, only where no quote is to be had; it is what the request did before D41 and does against a prompt broker. Covered by answer 3 by its principle; the answer does not state this clock. [W1; D41]
+- The cost of "Compare with expected size" as built is wider than the one stated with the answer (a fill typed into TWS on the same instrument in the same moment costs one full 2 s wait): inside the 2 s after an own fill ANY position message that leaves the size told different from what the own fills explain makes an order asked then wait until the size is explained or those 2 s are up - a trade made elsewhere whichever way it went and however it was told, a lost message, the early report of the next own fill. The form that waits only where the gap cannot be part of the fills seen needs the fills of the last 2 s kept per side and is not built. On an instrument with a manual trader active in the same seconds, or one whose fills a position message under the order's conId does not mirror one to one (a currency pair), orders asked within 2 s of an own fill would wait out that fill's 2 s every time: not measured. [W1]
+- Known in unit W1 and not repaired: a position report that comes later than 2 s after its fill is taken, for 0.25 s, for the early report of a later own fill of the same size, and the order is then judged on the picture there is, as before the unit; a completed positions read that already reflects a fill whose status arrives just after it costs one wait until that fill + 2 s; an own order the connection lists by its row alone, with no status figure and no execution, is known as nothing filled, so anything it had filled before would be counted as a fill seen now at its next status. [W1]
+- Not measured on a gateway for unit W1: the rule for what ends the wait after an own fill, and its look-back of 0.25 s, rest on six one-share fills in thin sessions (two opening fills from flat, two fills to flat, an add, a partial sale). Not measured: two own fills inside 2 s (every such sequence in the tests is staged, and the rule is built for reports that come one fill at a time, in order), a short, a partial fill of one order, more than one share, a currency pair or another instrument whose fills a position message under the order's conId may not mirror, and the regular session. [W1]
 - Decision 6 is built for direct orders (D79, batch 24): an order that says market and states a limit, or states a quantity of 0 and an amount, is refused where it opens exposure, option orders included. What it leaves: the refusal is made only with the authority to open, against a position the server read on a connection whose positions sync has completed - before the first sync, after a reconnect until the new connection's sync, with an unread position or a contract with no conId such an order goes on as before; and a quantity of 0 with an amount and a failed snapshot still logs a false WARNING. [D79 batch 24, U01, U22, C9]
 - The direct path stays stricter than the approve path: a plain MARKET order whose side of the book is unset is not evaluable. A MARKET order with a limit is now refused on the direct path where it opens (D79) and placed by the approve path, which reads it as a limit: the two paths differ for that one kind of order by decision 6, and the spec says so since D79's revision. [U26, D79 batch 24]
 - A direct close whose position read raises once at the server's read is refused whole ("unreadable = the whole quantity is opening"); no numbered decision accepts that. The same path refuses a direct close while a new connection is still receiving its positions (by reading, not measured). [U01]
@@ -7605,6 +7785,7 @@ The reviewers' other notes for the owner, one line each:
 - D29 was reviewed before its merge: one round, accepted with nothing to fix, in which the reviewer ran the differential of exits again on the unit's base and on its tip. The collected report of the unit lists no review; the review is in the result of the run that built the unit. Batch 25 merged D29 on its hand-over note ("built and reviewed") and did not look the review up. D37c and D29 were not read again after their merge. [batch 25]
 - A WARNING that cannot be written costs an exit under the test runner: with standard output replaced by a closed Python file object the trader's WARNING about unreleased shares raised `ValueError` and the exit was answered `REJECTED: ... I/O operation on closed file` (a broken pipe does not do this). The same before and after M1; not checked in a running service. [M1, batch 26]
 - The execution model on the final tree: every row of the kill matrix (81) has been run on it, in three parts. Row P6, whose declaration D60 had made out of date, is declared again there and is killed when run alone; the whole matrix was not run again after that. The reach ledger was taken again there from one measurement of tier 2, and one of the two branches whose reach D60 took away is held by nothing. Tier 3 was not run as a whole. Nothing runs tier 2, tier 3 or the kill matrix on a schedule: they are meant to run nightly, and where that is wired is the owner's decision (manual, section 4). The findings have no single register: three ids each name two findings, and the ones against D41, C14, D57 and D36 have no entry in it. A scenario that pairs a world that refuses new exposure with a late broker, rejections against a broker that confirms a cancel late, a second API client, a quote an opening is refused for, a replay of a recorded paper session and the AutoExecutor are not built (manual, section 11). [the execution model]
+- Unit W1's kernel, `trader/trading/position_picture.py`, is in the mutation scope with no floor: no mutation pass was made for it. Its three CrossHair targets are capped at 60 s a condition and are sensitive to load: of four wrong rules planted in copies of the module CrossHair named each on a quiet machine, and one run on a busy one ended without naming the second (`scripts/crosshair_check.py position_picture --timeout 60`). [W1]
 
 ### Owed before the trunk is deployed
 
