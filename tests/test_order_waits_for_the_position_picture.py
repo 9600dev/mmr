@@ -1350,5 +1350,46 @@ def test_a_question_whose_self_check_fails_is_counted_and_the_order_does_not_wai
     reply, sent, made, took, failed = _run(tmp_path, scenario, lag=None)
     assert reply.is_success() and sent == [('MKT', 'SELL', 100.0, 'manual')]
     assert made == [] and took == 0.0
-    assert failed.get('count', 0) >= 1 and all(entry.get('went_on') is True for entry in failed['checks'])
+    assert failed.get('count', 0) == 1 and all(entry.get('went_on') is True for entry in failed['checks'])
     assert all('position report after a fill' in entry['last_where'] for entry in failed['checks'])
+
+
+def test_a_failed_self_check_of_the_question_is_counted_once_per_order_not_once_per_look(tmp_path, monkeypatch, caplog):
+    """An order looks at the position picture several times: at the service's door, at the
+    Trader's entry, and at every look inside a wait. With the question's contract failing, an
+    order that waits for ANOTHER state - here a row that states its size 0.45 s later - used to
+    say and count the failed self-check at every look (eight lines for one order). It is one
+    line and one count per order: after the failure the order asks no more and reads "not
+    behind" - and the next order asks afresh, once."""
+    import deal
+
+    from trader.trading import position_picture, trading_runtime
+
+    def broken(picture, now, bound):
+        raise deal.PostContractError('the report is behind exactly while the size told is not the size the own '
+                                     'fills explain')
+
+    def counted(stack) -> int:
+        return (trading_runtime._failed_self_checks_stated(stack.trader) or {}).get('count', 0)
+
+    async def scenario(stack, picture, loop):
+        _fills_at_once(stack.broker, 'LMT')
+        assert (await _direct(stack, 'SELL', 10, limit=9.5)).is_success()       # a fill, never reported
+        monkeypatch.setattr(position_picture, 'checked_behind_until', broken)
+        conid = audit().conId
+        picture.no_size(conid)
+        picture.sizes_after(0.45, conid)
+        made, asked = _waits(stack), loop.time()
+
+        with caplog.at_level(logging.ERROR):
+            first = await _direct(stack, 'SELL', 20)
+        after_one, took = counted(stack), loop.time() - asked
+        second = await _direct(stack, 'SELL', 5, limit=9.4)
+
+        return first, second, made, took, after_one, counted(stack)
+
+    first, second, made, took, after_one, after_two = _run(tmp_path, scenario, lag=None)
+    assert first.is_success() and second.is_success()
+    assert took == pytest.approx(0.5) and len(made) >= 1        # it waited for the row: five looks and more
+    assert after_one == 1 and after_two == 2
+    assert sum('SELF-CHECK FAILED' in r.getMessage() for r in caplog.records) == 2      # one line an order

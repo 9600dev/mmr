@@ -240,24 +240,46 @@ _LOOK_BEFORE_THE_LOCK: ContextVar[bool] = ContextVar('mmr_order_look', default=F
 #                        of this task met a row that states no size, else
 #                        None. A note of a read the path already makes: no
 #                        read is added to learn it.
+#   _PICTURE_QUESTION_FAILED
+#                        True once the self-check of the question "is the
+#                        position report behind an own fill?" has FAILED for
+#                        the order now being asked
+#                        (Trader._report_behind_until). The question is asked
+#                        at every look of the order - the handler's, the
+#                        Trader's entry, every look inside a wait - and a
+#                        failed self-check is one line and one count per
+#                        order, not per look: from the failure on, this order
+#                        reads "not behind" without asking again. Opened and
+#                        cleared where _PICTURE_WAIT_ENDS is.
 #
-# Like _QUOTE_HANDED_ON, neither is an argument of the call a durable intent
-# is fingerprinted over: no fingerprint knows they exist. (Whether the
+# Like _QUOTE_HANDED_ON, none of them is an argument of the call a durable
+# intent is fingerprinted over: no fingerprint knows they exist. (Whether the
 # broker's position report is BEHIND a fill of an own order is reckoned per
 # instrument in trader/trading/position_picture.py, from the fills and the
 # position messages as they arrive: Trader._own_order_reported,
 # Trader._note_position_report.)
 _PICTURE_WAIT_ENDS: ContextVar[Optional[float]] = ContextVar('mmr_order_picture_wait', default=None)
 _ROW_WITHOUT_SIZE: ContextVar[Optional[int]] = ContextVar('mmr_order_row_without_size', default=None)
+_PICTURE_QUESTION_FAILED: ContextVar[bool] = ContextVar('mmr_order_picture_question_failed', default=False)
 
 
 def position_picture_wait_begins() -> None:
     """Said by an RPC handler at its entry, for the order it is about to
     hand to the trader: this order's one wait for the position picture has
-    not begun, and no position read has been made for it. Two assignments;
-    nothing is read, awaited or decided."""
+    not begun, no position read has been made for it, and no self-check of
+    its question has failed. Three assignments; nothing is read, awaited or
+    decided."""
     _PICTURE_WAIT_ENDS.set(None)
     _ROW_WITHOUT_SIZE.set(None)
+    _PICTURE_QUESTION_FAILED.set(False)
+
+
+def _position_picture_wait_is_over() -> None:
+    """Said by the Trader's entry, the last place of an order that can wait:
+    this order waits nowhere after this, and what its looks remembered is
+    not the next order's. Two assignments."""
+    _PICTURE_WAIT_ENDS.set(None)
+    _PICTURE_QUESTION_FAILED.set(False)
 
 
 # True while an expressive placement is served for an OPERATOR command (the
@@ -4702,20 +4724,30 @@ class Trader():
         with its contract, guarded and counted (the owner's answer C of
         2026-12-16): a contract that fails is reported as a failed self-check
         and the answer is None - the order does not wait and is judged on the
-        picture there is, as before this rule. In step - which is every
-        instrument that has not just filled - nothing is asked at all.
-        Dictionary and attribute reads and one clock reading: no broker read,
-        no position read."""
+        picture there is, as before this rule. ONCE PER ORDER: an order looks
+        several times (the handler's look, the Trader's entry, every look
+        inside a wait for another state), and after a failed self-check it
+        asks no more and reads "not behind" at each (_PICTURE_QUESTION_
+        FAILED) - one line and one count, not one per look. In step - which
+        is every instrument that has not just filled - nothing is asked at
+        all. Dictionary and attribute reads and one clock reading: no broker
+        read, no position read."""
         if getattr(self, '_positions_synced_ib', None) is not self.client.ib:
             return None
         picture = self._picture_of(conid)
-        if picture.gap == 0.0:
+        if picture.gap == 0.0 or _PICTURE_QUESTION_FAILED.get():
             return None
         now = self._picture_clock()
+
+        def not_asked_again() -> None:
+            # The checked form failed, and _asked_guarded has said and
+            # counted it: this order goes on as "not behind", at every look.
+            _PICTURE_QUESTION_FAILED.set(True)
+
         return self._asked_guarded(
             'whether the position report after a fill of an own order is behind',
             lambda: position_picture.checked_behind_until(picture, now, self.POSITION_PICTURE_WAIT_S),
-            lambda: None)
+            not_asked_again)
 
     def _a_row_states_no_size(self, conid: int) -> bool:
         """Does a position row of ``conid`` state no size NOW? One position
@@ -5723,7 +5755,7 @@ class Trader():
                 await self._wait_for_the_position_picture(contract)
                 uses_a_quote = self._expressive_order_uses_a_quote(
                     contract, action, quantity, execution_spec, force_open, allow_open)
-            _PICTURE_WAIT_ENDS.set(None)    # this order waits nowhere after this
+            _position_picture_wait_is_over()    # this order waits nowhere after this
         # What the budget match of an approved amount found about the quote
         # it compared the amount on is taken HERE, at the first line that
         # can, and stands for this placement (see _QUOTE_GAP_FOUND): its
@@ -8969,7 +9001,7 @@ class Trader():
         if (getattr(self, '_order_lock_owner', None) is not asyncio.current_task()
                 and self._position_picture_behind(contract)):
             await self._wait_for_the_position_picture(contract)
-        _PICTURE_WAIT_ENDS.set(None)
+        _position_picture_wait_is_over()
         return await self._run_order_intent('protective', client_intent_id,
                                            self._place_standalone_order, args, kwargs)
 
@@ -10029,7 +10061,7 @@ class Trader():
         if self._position_picture_behind(contract):
             await self._wait_for_the_position_picture(contract)
             uses_a_quote = self._direct_order_uses_a_quote(contract, action, quantity, allow_open)
-        _PICTURE_WAIT_ENDS.set(None)        # this order waits nowhere after this
+        _position_picture_wait_is_over()    # this order waits nowhere after this
         # Filled by _place_order_simple for a request that contradicts itself
         # (decision 6), and handed over on the observable of an order that
         # was built: `request_notes`. Empty - and not handed over - for every
