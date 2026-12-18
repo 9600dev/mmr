@@ -1421,10 +1421,15 @@ def test_the_bound_is_three_seconds_a_second_and_more_above_the_latest_report_me
     its figure: at least a second above the latest report measured. Whoever changes it changes
     what the owner accepted (every "up to 3 s" of the unit: an order whose picture does not
     come is judged the bound after the fill), and meets this test."""
+    import test_position_picture_kernel as kernel_rows
+
     assert BOUND == 3.0
     assert len(FIRST_FILL_REPORT_LAGS) == 13 and max(FIRST_FILL_REPORT_LAGS) == 1.947
     assert BOUND >= max(FIRST_FILL_REPORT_LAGS) + 1.0
     # what the bound of the day of the measurement left
     assert THE_BOUND_UNTIL_THEN - max(FIRST_FILL_REPORT_LAGS) == pytest.approx(0.053)
     assert sum(THE_BOUND_UNTIL_THEN - lag < 0.1 for lag in FIRST_FILL_REPORT_LAGS) == 4
+    # the kernel's own table plays the same thirteen, at the bound the Trader hands it
+    assert kernel_rows.FIRST_FILL_REPORT_LAGS == FIRST_FILL_REPORT_LAGS
+    assert kernel_rows.THE_TREES_BOUND == BOUND and kernel_rows.THE_BOUND_UNTIL_THEN == THE_BOUND_UNTIL_THEN
 

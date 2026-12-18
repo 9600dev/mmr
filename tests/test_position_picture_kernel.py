@@ -12,7 +12,8 @@ is ``tests/test_order_waits_for_the_position_picture.py`` (section 9) and, acros
 ``tests/test_position_picture_after_a_restart.py``.
 
   1. the six fills measured on the paper gateway, as a table: message by message, is the
-     report behind?
+     report behind? And the thirteen first fills of 2026-12-19, on which the owner raised the
+     Trader's bound from 2 s to 3 s: each ends the wait at its report;
   2. the properties, over generated interleavings of own fills and position messages;
   3. own fills that went opposite ways (an entry and its stop leg), what the own fills cannot
      explain, the look-back in both directions, sizes that cannot be read, fractional sizes;
@@ -30,29 +31,40 @@ from hypothesis import assume, given, settings, strategies as st
 from trader.trading import position_picture as pp
 from trader.trading.position_picture import FLAT, LOOK_BACK_S, UNKNOWN, Picture
 
+# A bound: THIS FILE'S parameter for the kernel, which is handed its bound and holds none. The
+# instants of sections 1 to 4 are written against it (1.9 s is inside it, 2.1 s is not), and
+# the arithmetic they pin is the same for any bound. It is not the tree's figure:
 BOUND = 2.0
+# ... which is this one - what the Trader hands the kernel (``Trader.POSITION_PICTURE_WAIT_S``)
+# since the owner's decision of 2026-12-19; and the figure it had until then (his answer A of
+# 2026-12-16). Held to the Trader's constant by
+# ``tests/test_order_waits_for_the_position_picture.py`` (its section 10), which keeps this
+# file free of the Trader.
+THE_TREES_BOUND = 3.0
+THE_BOUND_UNTIL_THEN = 2.0
 T = 1000.0                               # the instant the fill's own status was seen
 
 
-def fill(picture, signed, at):
-    return pp.after_own_fill(picture, signed, at, BOUND, LOOK_BACK_S)
+def fill(picture, signed, at, bound=BOUND):
+    return pp.after_own_fill(picture, signed, at, bound, LOOK_BACK_S)
 
 
-def message(picture, size, at):
-    return pp.after_position_message(picture, size, at, BOUND, LOOK_BACK_S)
+def message(picture, size, at, bound=BOUND):
+    return pp.after_position_message(picture, size, at, bound, LOOK_BACK_S)
 
 
-def behind(picture, at):
-    return pp.behind_until(picture, at, BOUND) is not None
+def behind(picture, at, bound=BOUND):
+    return pp.behind_until(picture, at, bound) is not None
 
 
-def play(told, events):
+def play(told, events, bound=BOUND):
     """``events``: ('fill', signed, seconds after T) / ('size', size, seconds after T), in the
     order they arrive. Returns, after each event, whether the report is behind at that instant."""
     picture, said = pp.after_positions_read(told), []
     for kind, value, after in events:
-        picture = fill(picture, value, T + after) if kind == 'fill' else message(picture, value, T + after)
-        said.append(behind(picture, T + after))
+        picture = (fill(picture, value, T + after, bound) if kind == 'fill'
+                   else message(picture, value, T + after, bound))
+        said.append(behind(picture, T + after, bound))
     return picture, said
 
 
@@ -78,11 +90,12 @@ MEASURED = {
 }
 
 
+@pytest.mark.parametrize('bound', [BOUND, THE_TREES_BOUND])
 @pytest.mark.parametrize('name', list(MEASURED))
-def test_the_measured_sequences_message_by_message(name):
+def test_the_measured_sequences_message_by_message(name, bound):
     told, events, expected = MEASURED[name]
 
-    picture, said = play(told, events)
+    picture, said = play(told, events, bound)
 
     assert said == expected
     assert picture.gap == 0.0 and picture.told == told + sum(v for kind, v, _ in events if kind == 'fill')
@@ -110,6 +123,77 @@ def test_where_the_new_size_came_first_there_is_never_anything_to_wait_for(name)
         picture = fill(picture, value, T + after) if kind == 'fill' else message(picture, value, T + after)
         for later in (0.0, 0.001, 0.2, 1.0, 1.999, 5.0):
             assert pp.behind_until(picture, T + after + later, BOUND) is None
+
+
+# ---------------------------------------------------------------------------
+# 1b. The thirteen first fills of 2026-12-19 (paper gateway, the US regular session)
+# ---------------------------------------------------------------------------
+
+# About forty fills were read that day. The report was late for ONE kind of fill - the first
+# fill in a name the account's position list has no row for - thirteen of thirteen: the list
+# told the OLD size (0) about 5 ms before the fill's status and again about 12 ms after it,
+# and the size that reflects the fill this many seconds after it. Twelve purchases (one share
+# each; one of them two, and the account of the session does not say which) and one short
+# opened from flat (SELL 1: 1.934 s). Every other fill was reported 4 to 9 ms BEFORE its own
+# status - the message order of the rows above.
+FIRST_FILL_REPORT_LAGS = (0.907, 1.146, 1.178, 1.188, 1.229, 1.239, 1.250, 1.752, 1.806, 1.901, 1.933, 1.934,
+                          1.947)
+THE_SHORT = 1.934
+
+
+def first_fill(lag):
+    signed = -1 if lag == THE_SHORT else +1
+    return (0, [('size', 0, -0.005), ('fill', signed, 0.0), ('size', 0, 0.012), ('size', signed, lag)],
+            [False, True, True, False])
+
+
+@pytest.mark.parametrize('bound', [THE_TREES_BOUND, THE_BOUND_UNTIL_THEN])
+@pytest.mark.parametrize('lag', FIRST_FILL_REPORT_LAGS)
+def test_the_first_fills_of_2026_12_19_message_by_message(lag, bound):
+    """The old size before the fill says nothing; the fill puts the report behind; the old size
+    said again does not end that; the size that reflects the fill does. Under either bound:
+    every one of the thirteen reports came inside 2 s."""
+    told, events, expected = first_fill(lag)
+
+    picture, said = play(told, events, bound)
+
+    assert said == expected
+    assert picture.gap == 0.0 and picture.told == events[1][1]
+
+
+@pytest.mark.parametrize('lag', FIRST_FILL_REPORT_LAGS)
+def test_at_the_trees_bound_each_first_fill_ends_the_wait_at_its_report_with_a_second_to_spare(lag):
+    """An order asked 0.1 s after the fill is behind - until the bound after the fill at the
+    latest - at every instant before the report, and not from the report on: the wait ends AT
+    the report. The bound leaves a second and more after the latest of them."""
+    told, events, _ = first_fill(lag)
+    waiting, _said = play(told, events[:3], THE_TREES_BOUND)
+
+    for at in (0.1, lag / 2, lag - 0.001):
+        assert pp.behind_until(waiting, T + at, THE_TREES_BOUND) == T + THE_TREES_BOUND
+    reported = message(waiting, events[3][1], T + lag, THE_TREES_BOUND)
+    assert pp.behind_until(reported, T + lag, THE_TREES_BOUND) is None
+    assert THE_TREES_BOUND - lag >= 1.0
+
+
+def test_with_a_bound_of_two_seconds_the_latest_first_fill_left_53_ms():
+    """Why the bound was raised. Under 2 s the wait after the latest of the thirteen would have
+    run out 53 ms after its report came, and four of them left less than 100 ms. A report
+    54 ms later still finds that wait over - the order was judged on the old size - where
+    under 3 s the order is still waiting for it."""
+    latest = max(FIRST_FILL_REPORT_LAGS)
+    told, events, _ = first_fill(latest)
+    waiting, _said = play(told, events[:3], THE_BOUND_UNTIL_THEN)
+
+    until = pp.behind_until(waiting, T + latest - 0.001, THE_BOUND_UNTIL_THEN)
+    assert latest == 1.947 and until == T + THE_BOUND_UNTIL_THEN
+    assert until - (T + latest) == pytest.approx(0.053)
+    assert sum(THE_BOUND_UNTIL_THEN - lag < 0.1 for lag in FIRST_FILL_REPORT_LAGS) == 4
+
+    a_little_later = latest + 0.054
+    assert pp.behind_until(waiting, T + a_little_later, THE_BOUND_UNTIL_THEN) is None
+    still_waiting, _said = play(told, events[:3], THE_TREES_BOUND)
+    assert pp.behind_until(still_waiting, T + a_little_later, THE_TREES_BOUND) == T + THE_TREES_BOUND
 
 
 # ---------------------------------------------------------------------------
