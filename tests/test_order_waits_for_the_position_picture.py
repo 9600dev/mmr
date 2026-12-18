@@ -1042,6 +1042,134 @@ def test_a_report_that_is_one_fill_behind_does_not_end_the_wait(tmp_path):
     assert ended == pytest.approx(0.9)
 
 
+ENTRY_WITH_A_STOP = {'order_type': 'MARKET', 'exit_type': 'STOP_LOSS', 'stop_loss_price': 8.25}
+
+
+async def _an_entry_from_flat_and_its_leg(stack, picture, loop, reports) -> float:
+    """The account is flat. An entry BUY 100 with an attached stop fills; half a second later
+    the stop leg sells 40 of it: 60 are held, the leg's rest is working. ``reports``: (seconds
+    after the entry's fill, the size the position message carries). Returns the instant of the
+    entry's fill; 0.5 s of the loop's clock have passed since."""
+    _fills_at_once(stack.broker)
+    entry = await _approve(stack, 'BUY', 100, ENTRY_WITH_A_STOP)
+    assert entry.is_success(), entry.error
+    filled = loop.time()
+    leg = next(sent.order_id for sent in stack.broker.sent if sent.order_type == 'STP')
+    for after, size in reports:
+        loop.call_later(after, picture.tell, audit().conId, size)
+    await asyncio.sleep(0.5)
+    stack.broker.fill(leg, 40)
+    assert stack.broker.held(audit()) == 60
+    return filled
+
+
+ONE_BY_ONE = [(0.016, 0), (1.45, 100), (1.95, 60)]      # the old size; the entry alone; both fills
+
+
+def test_the_report_of_an_entry_alone_does_not_end_the_wait_for_the_entry_and_its_leg(tmp_path, caplog):
+    """OWN FILLS THAT WENT OPPOSITE WAYS. An entry BUY 100 from flat; its own stop leg sells 40
+    half a second later; the reports come one by one, as the gateway sent them after an opening
+    fill: the old size, "100" at 1.45 s - while 60 are held - and "60" at 1.95 s. A reduce-only
+    close of 100 is asked 0.7 s after the entry's fill. The report "100" takes the size told
+    PAST what the two fills explain together, and it is one fill behind all the same: the close
+    waits on, until "60", and sells the 60 that are held. (As the revision was first built the
+    message "100" ended the wait as "a report that ran ahead": SELL 100 went out against 60 held
+    and the leg's working rest was cancelled for it - the order of neither the published tree,
+    which sent nothing, nor of the true picture.)"""
+    async def scenario(stack, picture, loop):
+        filled = await _an_entry_from_flat_and_its_leg(stack, picture, loop, ONE_BY_ONE)
+        await asyncio.sleep(0.2)
+        times, first = send_times(stack.broker), len(stack.broker.sent)
+
+        with caplog.at_level(logging.INFO):
+            closed = await _direct(stack, 'SELL', 100, reduce_only=True)
+
+        return closed, sent_rows(stack.broker, first), [round(at - filled, 6) for at in times]
+
+    closed, sent, at = _run(tmp_path, scenario, held=0, lag=None)
+    assert closed.is_success(), closed.error
+    assert sent == [('MKT', 'SELL', 60.0, 'manual')] and at == [1.95]
+    lines = [r for r in caplog.records if 'before the account order lock' in r.getMessage()]
+    assert len(lines) == 1 and lines[0].levelname == 'INFO' and 'waited 1.25s' in lines[0].getMessage()
+
+
+def test_a_stop_asked_between_the_two_reports_of_an_entry_and_its_leg_waits_for_the_second(tmp_path):
+    """The same entry and leg; a protective stop for 100 is asked 1.5 s after the entry's fill -
+    AFTER the report of the entry alone ("100"), before the report of both. On the size told
+    it fits; 60 are held. It waits for "60" and is refused whole, as it is on the published
+    tree once both reports are in. (Asked then, the published tree places it over 60 held; so
+    did the revision as first built, which read the report "100" as the picture.)"""
+    async def scenario(stack, picture, loop):
+        filled = await _an_entry_from_flat_and_its_leg(stack, picture, loop, ONE_BY_ONE)
+        await asyncio.sleep(1.0)
+        first = len(stack.broker.sent)
+
+        stop = await _stop(stack, 100)
+
+        return stop, sent_rows(stack.broker, first), loop.time() - filled
+
+    stop, sent, ended = _run(tmp_path, scenario, held=0, lag=None)
+    assert sent == [] and not stop.is_success() and stop.not_submitted is True
+    assert ended == pytest.approx(1.95)
+
+
+def test_an_entry_and_a_leg_that_sold_all_of_it_are_in_step_until_the_entry_is_told_alone(tmp_path):
+    """BUY 100 from flat and the leg sells all 100 of it: nothing is held, nothing is told - the
+    size told IS the size the fills explain, and an order asked then does not wait. The late
+    report of the entry alone ("100") is one fill behind: an order asked after it waits for "0"
+    - or, as here, where "0" never comes, until the bound after the LEG's fill, exactly."""
+    async def scenario(stack, picture, loop):
+        trader, conid = stack.trader, audit().conId
+        _own_fill(stack, 71, 100.0, action='BUY')
+        await asyncio.sleep(0.5)
+        _own_fill(stack, 72, 100.0, action='SELL')
+        leg_filled = loop.time()
+        netted = trader._position_picture_behind(audit())
+        await asyncio.sleep(0.95)
+        picture.tell(conid, 100)                                # the entry alone, told late
+        after_the_entry_alone = trader._report_behind_until(conid)
+        await asyncio.sleep(0.13)
+        made, asked = _waits(stack), loop.time()
+
+        await _direct(stack, 'SELL', 100, reduce_only=True)
+
+        return netted, after_the_entry_alone - leg_filled, made, loop.time() - leg_filled, loop.time() - asked
+
+    netted, until, made, ended, took = _run(tmp_path, scenario, held=0, lag=None)
+    assert netted is False and until == BOUND
+    assert made == [100] and ended == BOUND and took == pytest.approx(BOUND - 1.08)
+
+
+def test_a_wait_that_a_position_message_begins_ends_exactly_at_the_bound_after_the_fill(tmp_path):
+    """An own SELL 50 fills and is reported at once: in step. Half a second later 10 are bought
+    elsewhere and a message of its own tells them: inside the bound of the own fill the size
+    told is not the size the fills explain, and an order asked at 0.63 s waits - until exactly
+    2.0 s after the FILL, not until its own next look (2.03 s): the instant the line is woken
+    at is set at every counted fill, also one that left the report in step, because a message
+    can begin a wait that ends with that fill's bound. Then it is judged on the size told,
+    which is the true one. The order after it does not wait."""
+    async def scenario(stack, picture, loop):
+        _fills_at_once(stack.broker)
+        assert (await _direct(stack, 'SELL', 50)).is_success()
+        filled, conid = loop.time(), audit().conId
+        assert stack.trader._position_picture_behind(audit()) is False          # reported at once
+        await asyncio.sleep(0.5)
+        stack.broker.positions[conid][1] += 10
+        picture.report(conid)                                   # 60, by a message of its own
+        await asyncio.sleep(0.13)
+        times, made = send_times(stack.broker), _waits(stack)
+
+        closed = await _direct(stack, 'SELL', 100, reduce_only=True)
+        again = await _direct(stack, 'BUY', 5)
+
+        return closed, again, sent_rows(stack.broker, 1), [round(at - filled, 6) for at in times], made
+
+    closed, again, sent, at, made = _run(tmp_path, scenario, lag=0)
+    assert closed.is_success() and again.is_success()
+    assert sent == [('MKT', 'SELL', 60.0, 'manual'), ('MKT', 'BUY', 5.0, 'manual')]
+    assert at == [BOUND, BOUND] and made == [100]
+
+
 def test_a_trade_made_elsewhere_in_the_same_moment_costs_one_wait_until_the_bound_after_the_fill(tmp_path, caplog):
     """What the own fills cannot explain. 100 held; this service's SELL 60 fills; in the same
     moment 10 are bought in TWS. The broker's report says 50 - not the 40 the own fill

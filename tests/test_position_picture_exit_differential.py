@@ -12,7 +12,7 @@ strategy's close beside its own stop; a protective stop; the emergency close; th
 short (100 short where the others are 100 long: "bought" and "sold" below are then the order
 that GROWS the position and the one that reduces it).
 
-THE PICTURES (twenty-five), the state in which each exit is asked:
+THE PICTURES (twenty-seven), the state in which each exit is asked:
 
     current           nothing has filled: the trader's picture is the broker's
     bought-reported   a BUY 100 of this service has filled and its position report has arrived
@@ -49,9 +49,23 @@ THE PICTURES (twenty-five), the state in which each exit is asked:
                       (measured after a fill to flat, an add and a partial sale)
     sold-never-later  the report never comes, and the exit is asked 2.5 s after the fill
     part-sold-elsewhere-reported   half was sold by an own order and, in the same moment, 10
-                      were bought elsewhere (TWS, another API client); both are reported
-    part-sold-elsewhere   ... and the report - 60 held, where the own fill explains 50 - is
-                      0.4 s behind
+                      were bought elsewhere (TWS, another API client); the fill is reported,
+                      and a message of its own tells the 10 right after it
+    part-sold-elsewhere   ... and ONE report carries both - 60 held, where the own fill
+                      explains 50 - 0.4 s behind
+
+  and, since the review of that revision, own fills that went OPPOSITE ways:
+
+    entry-and-its-leg-reported   the account was FLAT; an entry of 100 with an attached stop
+                      filled, and half a second later the stop leg traded 40 of it (60 held,
+                      the leg's rest working); both fills are reported. The exit is asked
+                      0.7 s after the entry's fill
+    entry-and-its-leg   ... and the reports come one by one, as the gateway sent them after an
+                      opening fill: the old size (0) 16 ms after the entry's fill, the size
+                      after the entry ALONE (100) at 1.45 s - while 60 are held - and the size
+                      after both (60) at 1.95 s. As the revision was first built the message
+                      "100" ended the wait, and the exit was judged on a position that was
+                      never held
 
 WHAT IS COMPARED, for every cell: every order that reached the broker for the exit (type, side,
 quantity, owner), the stop (cancelled / working / filled / none), what is working when the call
@@ -60,17 +74,18 @@ reads and quote reads the Trader made for it.
 
 THE RESULT. ``SEEN`` is what this tree does. The same cells were recorded on the unit's base
 (3b1d1b36: this file and ``tests/position_picture_support.py`` in a scratch worktree of the
-base, ``MMR_W1_DIFFERENTIAL=record``; the nine pictures of the revision on the published tree,
-1a9a55c5, where every cell of the file was run again with ``MMR_W1_DIFFERENTIAL=base``);
-``AT_BASE`` holds every cell in which the base differs, and the last test states the four
+base, ``MMR_W1_DIFFERENTIAL=record``; the eleven pictures of the revision on the published
+tree, 1a9a55c5, where every cell of the file was run again with ``MMR_W1_DIFFERENTIAL=base``);
+``AT_BASE`` holds every cell in which the base differs, and the last test states the five
 rules every cell obeys:
 
     IN NO STATE   (``current``, a fill that was reported, the holding listed by the connection
             while its set-up is owed; a fill whose report arrived before its own status; a
-            fill older than the bound; a trade made elsewhere that was reported): the two
-            trees agree in everything, the reads and the clock included. An order in none of the states awaits nothing and reads nothing
-            it did not read before - and an exit asked inside a set-up, of a holding the
-            connection has listed, is placed at once on both trees.
+            fill older than the bound; an entry and its leg, both reported): the two trees
+            agree in everything, the reads and the clock included. An order in none of the
+            states awaits nothing and reads nothing it did not read before - and an exit
+            asked inside a set-up, of a holding the connection has listed, is placed at once
+            on both trees.
     NEVER   the picture never comes: the same orders reach the broker, the same exits stay
             working and the reply reads the same; the call took exactly 2.0 s longer.
     BEHIND  the picture arrives 0.4 s later: the cell IS the base's cell in the picture that is
@@ -80,14 +95,25 @@ rules every cell obeys:
             judged as the base judges it once the broker's report is in. A message that
             repeats the old size before the report changes nothing: those cells ARE the
             cells of the same fill with its report 0.4 s behind.
-    UNEXPLAINED   the report that comes does not carry the size the own fill explains (10 were
-            bought elsewhere in the same moment): the cell is the base's cell in the picture
-            that is current - the size told is the true one - 2.0 s later: the wait ends when
-            the bound after the fill is up, once (the cost the owner accepted with his answer
-            of 2026-12-18: a trade made elsewhere on the instrument in the same moment costs
-            one full wait). Where the trade made elsewhere went the way of the own fill (the
-            cover of the short: the report carries the fill and more) the wait ends when that
-            report arrives, 0.4 s later.
+    UNEXPLAINED   the size told is not the size the own fill explains, and never will be (10
+            were bought elsewhere in the same moment): the cell is the base's cell in the
+            picture that is current - the size told is the true one - 2.0 s later: the wait
+            ends when the bound after the fill is up, once (the cost the owner accepted with
+            his answer of 2026-12-18: a trade made elsewhere on the instrument in the same
+            moment costs one full wait). In BOTH message orders: where one report carries the
+            fill and the trade made elsewhere, and where the fill's report is followed by a
+            message that tells the other trade (those cells are the base's own, 2.0 s later:
+            the picture was already true and the wait is the whole of the difference). And
+            whichever way the other trade went: beside the cover of the short it went the
+            fill's way, and that cell waits out the bound like the others (as the revision
+            was first built a report that carried the fill AND MORE ended the wait - the rule
+            that also let the report of an entry alone end the wait for the entry and its
+            leg).
+    ONE BY ONE   own fills that went opposite ways, their reports one by one (the entry and
+            its leg): the cell is the base's cell in the picture that is current - both
+            reported - 1.25 s later: the wait ends at the report that carries BOTH fills
+            (1.95 s after the entry's fill; the exit was asked at 0.7 s), not at the report
+            of the entry alone.
 
 (Six cells are outside those rules and the same on both trees: the doors that read no position
 before the order lock - the reduce-only close, the protective stop, the emergency close - do
@@ -118,9 +144,21 @@ the true picture. What TRUE means, by picture:
     them;
   * the row stated no size / the positions were unread: an exit the base REFUSED is sent,
     and is the order of the current picture. With it comes what a close does to the caller's
-    own stop there: the stop is displaced to make room and named in the reply. That is the
-    one kind of cell in which a working stop that the base kept is cancelled - the base kept
-    it because it refused the close.
+    own stop there: the stop is displaced to make room and named in the reply. That is one
+    of the two kinds of cell in which a working stop that the base kept is cancelled - the
+    base kept it because it refused the close;
+  * an entry from flat and its leg, the reports one by one (60 held, NOTHING told when the
+    base judged): the base took a close for an OPENING of a short - or, where the request
+    may only reduce, sent nothing - and left the leg's working rest beside it: up to 130 of
+    "opening" sell and 60 of stop against 60 held. Here the exit is judged on the 60: the
+    reduce-only close sells them; a close of 100 is an exit of 60 and a gated opening of 40;
+    and, as on the base once both reports are in, the close displaces the caller's own stop
+    and names it. This is the other kind of cell in which a working stop that the base kept
+    is cancelled (seven cells, named by the test below) - the base kept it because it did
+    not know the position the stop protects was being closed. The record of the unit has had
+    this consequence since the execution model found it ("the working rest of a partly
+    filled protective stop is cancelled and named by a direct exit ... It is what the
+    request does against a prompt broker").
 
 ONE LIMIT, stated and pinned by ``test_an_order_asked_during_the_wait_is_served_first``: an
 order that waits is served, afterwards, like an order asked when its wait ended. An order of
@@ -205,18 +243,29 @@ PICTURES = {
     'sold-never-later': ('SELL', None),
     'part-sold-elsewhere-reported': ('SELL 50', 0),
     'part-sold-elsewhere': ('SELL 50', LAG),
+    # Own fills that went OPPOSITE ways (the revision's review): an entry from flat with an
+    # attached stop fills, and half a second later the stop leg trades 40 of it.
+    'entry-and-its-leg-reported': ('entry and leg', 0),
+    'entry-and-its-leg': ('entry and leg', None),
 }
+# The entry and its leg: when the leg trades, and when the exit is asked, after the entry's fill.
+LEG_FILLS_AT, ASKED_AT = 0.5, 0.7
 # What else happens in a picture, beside the fill and its report:
 #   'old size'   a position message that REPEATS the size told before the fill arrives 16 ms
 #                after it (measured after a fill that opens a position from flat);
 #   'pause'      the exit is asked this long after the fill (the others: at once);
 #   'elsewhere'  this many are bought elsewhere - TWS, another API client - in the moment of
-#                the fill: the broker's report carries them, the own fill does not explain them.
+#                the fill: the broker's report carries them, the own fill does not explain them;
+#   'one by one' the reports of an entry from flat and of its leg come one by one, in the order
+#                and at the lags the gateway sent them after an opening fill: the OLD size, then
+#                the size after the entry alone, then the size after both - seconds after the
+#                entry's fill.
 ALSO = {
     'bought-old-size-first': {'old size': 0.016}, 'sold-old-size-first': {'old size': 0.016},
     'part-sold-old-size-first': {'old size': 0.016},
     'sold-never-later': {'pause': 2.5},
     'part-sold-elsewhere-reported': {'elsewhere': 10}, 'part-sold-elsewhere': {'elsewhere': 10},
+    'entry-and-its-leg': {'one by one': (0.016, 1.45, 1.95)},
 }
 # The picture that is CURRENT where the one named is behind: the same fill, reported at once;
 # the row with its size; the holding listed by the connection while the set-up is owed.
@@ -227,14 +276,21 @@ CURRENT_OF = {
     'bought-old-size-first': 'bought-reported', 'sold-old-size-first': 'sold-reported',
     'part-sold-old-size-first': 'part-sold-reported',
     'part-sold-elsewhere': 'part-sold-elsewhere-reported',
+    'part-sold-elsewhere-reported': 'part-sold-elsewhere-reported',
+    'entry-and-its-leg': 'entry-and-its-leg-reported',
 }
 IN_NO_STATE = ('current', 'bought-reported', 'sold-reported', 'part-sold-reported',
                'listed-unread-behind', 'listed-unread-never',
                'bought-ahead', 'sold-ahead', 'part-sold-ahead', 'sold-never-later',
-               'part-sold-elsewhere-reported')
-# The pictures in which the report that comes is NOT the size the own fills explain: the wait
-# ends when the bound after the fill is up.
-UNEXPLAINED = ('part-sold-elsewhere',)
+               'entry-and-its-leg-reported')
+# The pictures in which the size told is NOT the size the own fills explain, and never will be:
+# 10 were bought elsewhere in the moment of the own fill - told by the one report that carries
+# the fill as well (0.4 s behind), or by a message of its own right after the fill's report.
+# The wait ends when the bound after the fill is up.
+UNEXPLAINED = ('part-sold-elsewhere', 'part-sold-elsewhere-reported')
+# The pictures in which own fills went opposite ways and their reports come one by one: the
+# wait ends at the report that carries BOTH - this long after the exit was asked.
+ONE_BY_ONE = {'entry-and-its-leg': 1.95 - ASKED_AT}
 
 
 def _reads(result):
@@ -257,9 +313,10 @@ def observe(tmp_path, name, picture_name):
     held = HELD.get(name, 100)
     # the side that GROWS the position, and the side that reduces it (a short: the other way)
     grows, reduces = ('BUY', 'SELL') if held > 0 else ('SELL', 'BUY')
+    from_flat = filled == 'entry and leg'
 
     async def main(loop):
-        stack = staged_stack(tmp_path, held=held, other_held=50, gate=True)
+        stack = staged_stack(tmp_path, held=0 if from_flat else held, other_held=50, gate=True)
         broker = stack.broker
         picture = Picture(stack, lag=lag)
 
@@ -274,7 +331,29 @@ def observe(tmp_path, name, picture_name):
 
         try:
             stop_id = None
-            if owner is not None:
+            if from_flat:
+                # An entry from flat with an attached stop, under the name the exit's own stop
+                # has (the operator's where it has none). The entry fills; LEG_FILLS_AT later
+                # the stop leg trades 40 of it: 60 are held, and what is left of the leg works.
+                conid, sign = audit().conId, 1 if grows == 'BUY' else -1
+                broker.on_exchange(lambda sent: sent.order_type == 'MKT', broker.filled)
+                entry = await stack.api.place_expressive_order(
+                    audit(), grows, 100, {'order_type': 'MARKET', 'exit_type': 'STOP_LOSS',
+                                          'stop_loss_price': 8.25 if grows == 'BUY' else 12.5},
+                    algo_name=owner or OPERATOR)
+                assert entry.is_success(), entry.error
+                stop_id = next(s.order_id for s in broker.sent if s.order_type == 'STP')
+                one_by_one = ALSO.get(picture_name, {}).get('one by one')
+                if one_by_one:
+                    old, entry_alone, both = one_by_one
+                    loop.call_later(old, picture.tell, conid, 0)
+                    loop.call_later(entry_alone, picture.tell, conid, sign * 100)
+                    loop.call_later(both, picture.report, conid)
+                await asyncio.sleep(LEG_FILLS_AT)
+                broker.fill(stop_id, 40)
+                assert broker.held(audit()) == sign * 60
+                await asyncio.sleep(ASKED_AT - LEG_FILLS_AT)
+            elif owner is not None:
                 placed = await stack.api.place_standalone_order(
                     audit(), 'SELL', 100, 'STP', aux_price=7.25, order_ref=owner)
                 assert placed.is_success(), placed.error
@@ -944,7 +1023,7 @@ SEEN = {
     ('plain-close', 'part-sold-elsewhere-reported'): (
         (('MKT', 'SELL', 60.0, 'manual'), ('MKT', 'SELL', 40.0, 'manual')),
         'no-stop', (('MKT', 'SELL', 40.0), ('MKT', 'SELL', 60.0)),
-        ('ok',), 0.0, 5, 1),
+        ('ok',), 2.0, 6, 1),
     ('plain-close', 'part-sold-elsewhere'): (
         (('MKT', 'SELL', 60.0, 'manual'), ('MKT', 'SELL', 40.0, 'manual')),
         'no-stop', (('MKT', 'SELL', 40.0), ('MKT', 'SELL', 60.0)),
@@ -980,7 +1059,7 @@ SEEN = {
     ('reduce-only-close', 'part-sold-elsewhere-reported'): (
         (('MKT', 'SELL', 60.0, 'manual'),),
         'no-stop', (('MKT', 'SELL', 60.0),),
-        ('ok', 'partial'), 0.0, 3, 0),
+        ('ok', 'partial'), 2.0, 3, 0),
     ('reduce-only-close', 'part-sold-elsewhere'): (
         (('MKT', 'SELL', 60.0, 'manual'),),
         'no-stop', (('MKT', 'SELL', 60.0),),
@@ -1016,7 +1095,7 @@ SEEN = {
     ('partial-close-at-a-limit', 'part-sold-elsewhere-reported'): (
         (('LMT', 'SELL', 40.0, 'manual'),),
         'no-stop', (('LMT', 'SELL', 40.0),),
-        ('ok',), 0.0, 4, 0),
+        ('ok',), 2.0, 5, 0),
     ('partial-close-at-a-limit', 'part-sold-elsewhere'): (
         (('LMT', 'SELL', 40.0, 'manual'),),
         'no-stop', (('LMT', 'SELL', 40.0),),
@@ -1052,7 +1131,7 @@ SEEN = {
     ('close-beside-own-stop', 'part-sold-elsewhere-reported'): (
         (('MKT', 'SELL', 60.0, 'manual'), ('MKT', 'SELL', 40.0, 'manual')),
         'stop-cancelled', (('MKT', 'SELL', 40.0), ('MKT', 'SELL', 60.0)),
-        ('ok', 'replaced'), 0.0, 8, 1),
+        ('ok', 'replaced'), 2.0, 9, 1),
     ('close-beside-own-stop', 'part-sold-elsewhere'): (
         (('MKT', 'SELL', 60.0, 'manual'), ('MKT', 'SELL', 40.0, 'manual')),
         'stop-cancelled', (('MKT', 'SELL', 40.0), ('MKT', 'SELL', 60.0)),
@@ -1088,7 +1167,7 @@ SEEN = {
     ('through-zero', 'part-sold-elsewhere-reported'): (
         (('MKT', 'SELL', 60.0, 'manual'), ('MKT', 'SELL', 70.0, 'manual')),
         'no-stop', (('MKT', 'SELL', 60.0), ('MKT', 'SELL', 70.0)),
-        ('ok',), 0.0, 5, 1),
+        ('ok',), 2.0, 6, 1),
     ('through-zero', 'part-sold-elsewhere'): (
         (('MKT', 'SELL', 60.0, 'manual'), ('MKT', 'SELL', 70.0, 'manual')),
         'no-stop', (('MKT', 'SELL', 60.0), ('MKT', 'SELL', 70.0)),
@@ -1124,7 +1203,7 @@ SEEN = {
     ('strategy-close-beside-its-stop', 'part-sold-elsewhere-reported'): (
         (('MKT', 'SELL', 60.0, 'orb_audit'), ('MKT', 'SELL', 40.0, 'orb_audit')),
         'stop-cancelled', (('MKT', 'SELL', 40.0), ('MKT', 'SELL', 60.0)),
-        ('ok', 'replaced'), 0.0, 9, 1),
+        ('ok', 'replaced'), 2.0, 10, 1),
     ('strategy-close-beside-its-stop', 'part-sold-elsewhere'): (
         (('MKT', 'SELL', 60.0, 'orb_audit'), ('MKT', 'SELL', 40.0, 'orb_audit')),
         'stop-cancelled', (('MKT', 'SELL', 40.0), ('MKT', 'SELL', 60.0)),
@@ -1160,7 +1239,7 @@ SEEN = {
     ('protective-stop', 'part-sold-elsewhere-reported'): (
         (),
         'no-stop', (),
-        ('never-sent',), 0.0, 2, 0),
+        ('never-sent',), 2.0, 2, 0),
     ('protective-stop', 'part-sold-elsewhere'): (
         (),
         'no-stop', (),
@@ -1196,7 +1275,7 @@ SEEN = {
     ('emergency-close', 'part-sold-elsewhere-reported'): (
         (('MKT', 'SELL', 60.0, 'orb_audit'),),
         'no-stop', (('MKT', 'SELL', 60.0),),
-        ('ok',), 0.0, 4, 0),
+        ('ok',), 2.0, 4, 0),
     ('emergency-close', 'part-sold-elsewhere'): (
         (('MKT', 'SELL', 60.0, 'orb_audit'),),
         'no-stop', (('MKT', 'SELL', 60.0),),
@@ -1232,11 +1311,83 @@ SEEN = {
     ('cover-of-a-short', 'part-sold-elsewhere-reported'): (
         (('MKT', 'BUY', 40.0, 'manual'), ('MKT', 'BUY', 60.0, 'manual')),
         'no-stop', (('MKT', 'BUY', 40.0), ('MKT', 'BUY', 60.0)),
-        ('ok',), 0.0, 5, 1),
+        ('ok',), 2.0, 6, 1),
     ('cover-of-a-short', 'part-sold-elsewhere'): (
         (('MKT', 'BUY', 40.0, 'manual'), ('MKT', 'BUY', 60.0, 'manual')),
         'no-stop', (('MKT', 'BUY', 40.0), ('MKT', 'BUY', 60.0)),
-        ('ok',), 0.4, 6, 1),
+        ('ok',), 2.0, 6, 1),
+    ('plain-close', 'entry-and-its-leg-reported'): (
+        (('MKT', 'SELL', 60.0, 'manual'), ('MKT', 'SELL', 40.0, 'manual')),
+        'stop-cancelled', (('MKT', 'SELL', 40.0), ('MKT', 'SELL', 60.0)),
+        ('ok', 'replaced'), 0.0, 8, 1),
+    ('plain-close', 'entry-and-its-leg'): (
+        (('MKT', 'SELL', 60.0, 'manual'), ('MKT', 'SELL', 40.0, 'manual')),
+        'stop-cancelled', (('MKT', 'SELL', 40.0), ('MKT', 'SELL', 60.0)),
+        ('ok', 'replaced'), 1.25, 9, 1),
+    ('reduce-only-close', 'entry-and-its-leg-reported'): (
+        (('MKT', 'SELL', 60.0, 'manual'),),
+        'stop-cancelled', (('MKT', 'SELL', 60.0),),
+        ('ok', 'partial', 'replaced'), 0.0, 6, 0),
+    ('reduce-only-close', 'entry-and-its-leg'): (
+        (('MKT', 'SELL', 60.0, 'manual'),),
+        'stop-cancelled', (('MKT', 'SELL', 60.0),),
+        ('ok', 'partial', 'replaced'), 1.25, 6, 0),
+    ('partial-close-at-a-limit', 'entry-and-its-leg-reported'): (
+        (('LMT', 'SELL', 40.0, 'manual'),),
+        'stop-cancelled', (('LMT', 'SELL', 40.0),),
+        ('ok', 'replaced'), 0.0, 7, 0),
+    ('partial-close-at-a-limit', 'entry-and-its-leg'): (
+        (('LMT', 'SELL', 40.0, 'manual'),),
+        'stop-cancelled', (('LMT', 'SELL', 40.0),),
+        ('ok', 'replaced'), 1.25, 8, 0),
+    ('close-beside-own-stop', 'entry-and-its-leg-reported'): (
+        (('MKT', 'SELL', 60.0, 'manual'), ('MKT', 'SELL', 40.0, 'manual')),
+        'stop-cancelled', (('MKT', 'SELL', 40.0), ('MKT', 'SELL', 60.0)),
+        ('ok', 'replaced'), 0.0, 8, 1),
+    ('close-beside-own-stop', 'entry-and-its-leg'): (
+        (('MKT', 'SELL', 60.0, 'manual'), ('MKT', 'SELL', 40.0, 'manual')),
+        'stop-cancelled', (('MKT', 'SELL', 40.0), ('MKT', 'SELL', 60.0)),
+        ('ok', 'replaced'), 1.25, 9, 1),
+    ('through-zero', 'entry-and-its-leg-reported'): (
+        (('MKT', 'SELL', 60.0, 'manual'), ('MKT', 'SELL', 70.0, 'manual')),
+        'stop-cancelled', (('MKT', 'SELL', 60.0), ('MKT', 'SELL', 70.0)),
+        ('ok', 'replaced'), 0.0, 8, 1),
+    ('through-zero', 'entry-and-its-leg'): (
+        (('MKT', 'SELL', 60.0, 'manual'), ('MKT', 'SELL', 70.0, 'manual')),
+        'stop-cancelled', (('MKT', 'SELL', 60.0), ('MKT', 'SELL', 70.0)),
+        ('ok', 'replaced'), 1.25, 9, 1),
+    ('strategy-close-beside-its-stop', 'entry-and-its-leg-reported'): (
+        (('MKT', 'SELL', 60.0, 'orb_audit'), ('MKT', 'SELL', 40.0, 'orb_audit')),
+        'stop-cancelled', (('MKT', 'SELL', 40.0), ('MKT', 'SELL', 60.0)),
+        ('ok', 'replaced'), 0.0, 9, 1),
+    ('strategy-close-beside-its-stop', 'entry-and-its-leg'): (
+        (('MKT', 'SELL', 60.0, 'orb_audit'), ('MKT', 'SELL', 40.0, 'orb_audit')),
+        'stop-cancelled', (('MKT', 'SELL', 40.0), ('MKT', 'SELL', 60.0)),
+        ('ok', 'replaced'), 1.25, 10, 1),
+    ('protective-stop', 'entry-and-its-leg-reported'): (
+        (),
+        'stop-working', (('STP', 'SELL', 100.0),),
+        ('never-sent',), 0.0, 2, 0),
+    ('protective-stop', 'entry-and-its-leg'): (
+        (),
+        'stop-working', (('STP', 'SELL', 100.0),),
+        ('never-sent',), 1.25, 2, 0),
+    ('emergency-close', 'entry-and-its-leg-reported'): (
+        (),
+        'stop-working', (('STP', 'SELL', 100.0),),
+        ('never-sent', 'deferred'), 0.0, 5, 0),
+    ('emergency-close', 'entry-and-its-leg'): (
+        (),
+        'stop-working', (('STP', 'SELL', 100.0),),
+        ('never-sent', 'deferred'), 1.25, 5, 0),
+    ('cover-of-a-short', 'entry-and-its-leg-reported'): (
+        (('MKT', 'BUY', 60.0, 'manual'), ('MKT', 'BUY', 40.0, 'manual')),
+        'stop-cancelled', (('MKT', 'BUY', 40.0), ('MKT', 'BUY', 60.0)),
+        ('ok', 'replaced'), 0.0, 8, 1),
+    ('cover-of-a-short', 'entry-and-its-leg'): (
+        (('MKT', 'BUY', 60.0, 'manual'), ('MKT', 'BUY', 40.0, 'manual')),
+        'stop-cancelled', (('MKT', 'BUY', 40.0), ('MKT', 'BUY', 60.0)),
+        ('ok', 'replaced'), 1.25, 9, 1),
 }
 
 # The cells in which the base differs: (what the base does, the class of the difference).
@@ -1722,6 +1873,78 @@ AT_BASE = {
         (('MKT', 'BUY', 100.0, 'manual'),),
         'no-stop', (('MKT', 'BUY', 100.0),),
         ('ok',), 0.0, 4, 0), 'TRUE'),
+    ('plain-close', 'part-sold-elsewhere-reported'): ((
+        (('MKT', 'SELL', 60.0, 'manual'), ('MKT', 'SELL', 40.0, 'manual')),
+        'no-stop', (('MKT', 'SELL', 40.0), ('MKT', 'SELL', 60.0)),
+        ('ok',), 0.0, 5, 1), 'WAIT'),
+    ('plain-close', 'entry-and-its-leg'): ((
+        (('MKT', 'SELL', 100.0, 'manual'),),
+        'stop-working', (('MKT', 'SELL', 100.0), ('STP', 'SELL', 100.0)),
+        ('ok',), 0.0, 4, 1), 'TRUE'),
+    ('reduce-only-close', 'part-sold-elsewhere-reported'): ((
+        (('MKT', 'SELL', 60.0, 'manual'),),
+        'no-stop', (('MKT', 'SELL', 60.0),),
+        ('ok', 'partial'), 0.0, 3, 0), 'WAIT'),
+    ('reduce-only-close', 'entry-and-its-leg'): ((
+        (),
+        'stop-working', (('STP', 'SELL', 100.0),),
+        ('never-sent',), 0.0, 2, 0), 'TRUE'),
+    ('partial-close-at-a-limit', 'part-sold-elsewhere-reported'): ((
+        (('LMT', 'SELL', 40.0, 'manual'),),
+        'no-stop', (('LMT', 'SELL', 40.0),),
+        ('ok',), 0.0, 4, 0), 'WAIT'),
+    ('partial-close-at-a-limit', 'entry-and-its-leg'): ((
+        (('LMT', 'SELL', 40.0, 'manual'),),
+        'stop-working', (('LMT', 'SELL', 40.0), ('STP', 'SELL', 100.0)),
+        ('ok',), 0.0, 4, 1), 'TRUE'),
+    ('close-beside-own-stop', 'part-sold-elsewhere-reported'): ((
+        (('MKT', 'SELL', 60.0, 'manual'), ('MKT', 'SELL', 40.0, 'manual')),
+        'stop-cancelled', (('MKT', 'SELL', 40.0), ('MKT', 'SELL', 60.0)),
+        ('ok', 'replaced'), 0.0, 8, 1), 'WAIT'),
+    ('close-beside-own-stop', 'entry-and-its-leg'): ((
+        (('MKT', 'SELL', 100.0, 'manual'),),
+        'stop-working', (('MKT', 'SELL', 100.0), ('STP', 'SELL', 100.0)),
+        ('ok',), 0.0, 4, 1), 'TRUE'),
+    ('through-zero', 'part-sold-elsewhere-reported'): ((
+        (('MKT', 'SELL', 60.0, 'manual'), ('MKT', 'SELL', 70.0, 'manual')),
+        'no-stop', (('MKT', 'SELL', 60.0), ('MKT', 'SELL', 70.0)),
+        ('ok',), 0.0, 5, 1), 'WAIT'),
+    ('through-zero', 'entry-and-its-leg'): ((
+        (('MKT', 'SELL', 130.0, 'manual'),),
+        'stop-working', (('MKT', 'SELL', 130.0), ('STP', 'SELL', 100.0)),
+        ('ok',), 0.0, 4, 1), 'TRUE'),
+    ('strategy-close-beside-its-stop', 'part-sold-elsewhere-reported'): ((
+        (('MKT', 'SELL', 60.0, 'orb_audit'), ('MKT', 'SELL', 40.0, 'orb_audit')),
+        'stop-cancelled', (('MKT', 'SELL', 40.0), ('MKT', 'SELL', 60.0)),
+        ('ok', 'replaced'), 0.0, 9, 1), 'WAIT'),
+    ('strategy-close-beside-its-stop', 'entry-and-its-leg'): ((
+        (('MKT', 'SELL', 100.0, 'orb_audit'),),
+        'stop-working', (('MKT', 'SELL', 100.0), ('STP', 'SELL', 100.0)),
+        ('ok',), 0.0, 4, 1), 'TRUE'),
+    ('protective-stop', 'part-sold-elsewhere-reported'): ((
+        (),
+        'no-stop', (),
+        ('never-sent',), 0.0, 2, 0), 'WAIT'),
+    ('protective-stop', 'entry-and-its-leg'): ((
+        (),
+        'stop-working', (('STP', 'SELL', 100.0),),
+        ('never-sent', 'does-not-reduce'), 0.0, 2, 0), 'TRUE'),
+    ('emergency-close', 'part-sold-elsewhere-reported'): ((
+        (('MKT', 'SELL', 60.0, 'orb_audit'),),
+        'no-stop', (('MKT', 'SELL', 60.0),),
+        ('ok',), 0.0, 4, 0), 'WAIT'),
+    ('emergency-close', 'entry-and-its-leg'): ((
+        (),
+        'stop-working', (('STP', 'SELL', 100.0),),
+        ('never-sent', 'no-inventory'), 0.0, 1, 0), 'TRUE'),
+    ('cover-of-a-short', 'part-sold-elsewhere-reported'): ((
+        (('MKT', 'BUY', 40.0, 'manual'), ('MKT', 'BUY', 60.0, 'manual')),
+        'no-stop', (('MKT', 'BUY', 40.0), ('MKT', 'BUY', 60.0)),
+        ('ok',), 0.0, 5, 1), 'WAIT'),
+    ('cover-of-a-short', 'entry-and-its-leg'): ((
+        (('MKT', 'BUY', 100.0, 'manual'),),
+        'stop-working', (('MKT', 'BUY', 100.0), ('STP', 'BUY', 100.0)),
+        ('ok',), 0.0, 4, 1), 'TRUE'),
 }
 
 
@@ -1746,11 +1969,13 @@ NO_LOOK_FOR_A_ROW = ('reduce-only-close', 'protective-stop', 'emergency-close')
 
 
 def test_the_two_trees_differ_only_as_the_owner_decided():
-    """Every cell obeys one of four rules (the file's head): IN NO STATE the trees are the
+    """Every cell obeys one of five rules (the file's head): IN NO STATE the trees are the
     same; where the picture NEVER comes the cell is the base's, 2.0 s later; where it arrives
     BEHIND by 0.4 s the cell is the base's cell IN THE PICTURE THAT IS CURRENT, 0.4 s later;
-    where the report that comes is not the size the own fill explains (UNEXPLAINED) the cell
-    is the base's cell in the picture that is current, 2.0 s later - the bound after the fill."""
+    where the size told is not the size the own fill explains (UNEXPLAINED) the cell is the
+    base's cell in the picture that is current, 2.0 s later - the bound after the fill; where
+    own fills went opposite ways and are reported ONE BY ONE it is the base's cell in the
+    picture that is current, at the report that carries both."""
     assert set(SEEN) == set(_cells()) and set(AT_BASE) <= set(SEEN)
     for cell in _cells():
         (name, picture), here, base = cell, SEEN[cell], _at_base(cell)
@@ -1762,11 +1987,15 @@ def test_the_two_trees_differ_only_as_the_owner_decided():
         elif picture in UNEXPLAINED:
             current = _at_base((name, CURRENT_OF[picture]))
             assert here[:4] == current[:4], cell                # the base's cell, the picture current ...
-            # ... when the bound after the fill is up. But for the short: the 10 bought elsewhere
-            # went the way of its covering fill, the report carries that fill AND more, and a
-            # report that has run ahead of the fills ends the wait when it arrives.
-            waited = LAG if name == 'cover-of-a-short' else 2.0
-            assert here[4] == pytest.approx(waited + current[4]) and base[4] == 0.0, cell
+            # ... when the bound after the fill is up - whichever way the trade made elsewhere
+            # went, and whether one report carried it with the fill or a message of its own
+            assert here[4] == pytest.approx(2.0 + current[4]) and base[4] == 0.0, cell
+            assert AT_BASE[cell][1] == ('WAIT' if here[:4] == base[:4] else 'TRUE'), cell
+        elif picture in ONE_BY_ONE:
+            current = _at_base((name, CURRENT_OF[picture]))
+            assert here[:4] == current[:4], cell                # the base's cell, the picture current ...
+            # ... at the report that carries BOTH fills, not at the report of the entry alone
+            assert here[4] == pytest.approx(ONE_BY_ONE[picture] + current[4]) and base[4] == 0.0, cell
             assert AT_BASE[cell][1] == ('WAIT' if here[:4] == base[:4] else 'TRUE'), cell
         else:
             current = _at_base((name, CURRENT_OF[picture]))
@@ -1801,9 +2030,14 @@ def test_where_this_tree_sends_less_than_the_base_or_cancels_a_stop_the_base_kep
     is sized to what is held - and a protective stop for 100 is refused whole, as it is on the
     base when the report has arrived. These are orders of a position that IS held.
 
-    A STOP THE BASE KEPT IS CANCELLED only where the base refused the close beside it (the row
-    stated no size; the positions were unread) and this tree sends that close, which displaces
-    the caller's own stop and names it, as the same close does in the current picture."""
+    A STOP THE BASE KEPT IS CANCELLED in two kinds of cell. Where the base refused the close
+    beside it (the row stated no size; the positions were unread) and this tree sends that
+    close, which displaces the caller's own stop and names it, as the same close does in the
+    current picture. And where the base judged the exit on the FLAT picture from before an
+    entry whose leg had since traded part of it (the entry and its leg, the reports one by
+    one): the base took the close for an opening, or sent nothing, and left the leg's working
+    rest beside it; this tree judges it on the 60 that are held, and the close displaces the
+    caller's own stop and names it - exactly the base's cell once both reports are in."""
     less = {cell for cell in SEEN if _quantity(SEEN[cell]) < _quantity(_at_base(cell))}
     # the position is GONE, by a report 0.4 s behind - with or without a message that repeats
     # the old size before it
@@ -1828,12 +2062,28 @@ def test_where_this_tree_sends_less_than_the_base_or_cancels_a_stop_the_base_kep
 
     stop_lost = {cell for cell in SEEN
                  if _at_base(cell)[1] == 'stop-working' and SEEN[cell][1] != 'stop-working'}
-    assert stop_lost == {(name, picture) for name in ('close-beside-own-stop', 'strategy-close-beside-its-stop')
-                         for picture in ('no-size-behind', 'unread-behind')}
-    for cell in stop_lost:
+    refused_at_base = {(name, picture) for name in ('close-beside-own-stop', 'strategy-close-beside-its-stop')
+                       for picture in ('no-size-behind', 'unread-behind')}
+    judged_flat_at_base = {(name, 'entry-and-its-leg') for name in EXITS
+                           if name not in ('protective-stop', 'emergency-close')}
+    assert stop_lost == refused_at_base | judged_flat_at_base
+    for cell in refused_at_base:
         base = _at_base(cell)
         assert base[0] == () and 'never-sent' in base[3]        # the base refused the close ...
         assert SEEN[cell][:4] == SEEN[(cell[0], 'current')][:4], cell    # ... which is the current picture's
+    for cell in judged_flat_at_base:
+        base, here = _at_base(cell), SEEN[cell]
+        # the base: nothing sent (it may only reduce, and nothing was told), or ONE order sized
+        # on a flat account - with the leg's rest left working beside it
+        assert len(base[0]) <= 1 and ('STP', 'SELL' if cell[0] != 'cover-of-a-short' else 'BUY', 100.0) in base[2], cell
+        # this tree: the base's own cell once both reports are in - the stop displaced by the
+        # caller's exit and named in the reply
+        assert here[:4] == _at_base((cell[0], 'entry-and-its-leg-reported'))[:4] and 'replaced' in here[3], cell
+        assert (cell[0], 'entry-and-its-leg-reported') not in AT_BASE, cell
+    # the two doors of another owner or of no exit leave that stop alone on both trees
+    for name in ('protective-stop', 'emergency-close'):
+        assert SEEN[(name, 'entry-and-its-leg')][1] == _at_base((name, 'entry-and-its-leg'))[1] == 'stop-working'
+        assert SEEN[(name, 'entry-and-its-leg')][0] == ()
 
 
 # The stated limit: [(instrument, side, quantity, seconds after the exit was asked)] as sent.

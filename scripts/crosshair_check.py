@@ -643,22 +643,31 @@ TARGETS = [
     ("trader.trading.order_reference.checked_stamped_owner", 10),
     # W1, revision R2 (the owner's answer 2 of 2026-12-18, "Compare with
     # expected size"): is the broker's position report for an instrument
-    # behind this service's own fills? The size last told, a signed gap, who
-    # made it and when. After an own fill the report is behind until the
-    # bound after THAT fill or not at all, and the size told is untouched; a
-    # position message never starts a wait and never moves the end of one, a
-    # size that repeats changes nothing, and the picture holds the size told;
-    # the question an order asks says the report is behind only for a gap an
-    # own fill made, and never later than the bound after the latest fill. Floats
-    # under a NamedTuple with a tolerance (abs / max): the sizes, quantities
-    # and clocks are bounded in the preconditions so the search stays in
-    # magnitudes a position can have. The six measured message orders, a
-    # report one fill behind, a trade made elsewhere and the sizes that
-    # cannot be read are tests/test_position_picture_kernel.py.
-    # The caps are 60 s, above the default: with three wrong bodies planted
-    # in copies of the module (a question that never ends; a message that
-    # starts a wait; a fill that keeps the old clock) CrossHair named one at
-    # 20 s a condition on a loaded machine and all three at 60 s. Run these
+    # behind this service's own fills? The size last told, a signed gap, when
+    # the latest own fill was counted and when the gap last moved. The
+    # contracts state the arithmetic: after an own fill the gap is the gap
+    # that stood plus the fill, the fill is the latest, and the report is
+    # behind until the bound after it wherever the gap is not nothing; after
+    # a position message the gap is the gap that stood less the change of the
+    # size told, a size that repeats changes nothing, the picture holds the
+    # size told and - a message being no fill - the report is behind exactly
+    # where the gap is not nothing inside the bound of the latest own fill;
+    # the question an order asks answers an instant if and only if the size
+    # told is not the size the fills explain and an own fill is that young.
+    # Floats under a NamedTuple with a tolerance (abs / max): the sizes,
+    # quantities and clocks are bounded in the preconditions so the search
+    # stays in magnitudes a position can have, and the bound is one the clock
+    # can tell from nothing (CrossHair found a clock at 2**33 with a bound of
+    # 1e-70, which vanishes when it is added). The six measured message
+    # orders, own fills that went opposite ways, a report one fill behind, a
+    # trade made elsewhere and the sizes that cannot be read are
+    # tests/test_position_picture_kernel.py.
+    # The caps are 60 s, above the default. Check of the checker: the four
+    # wrong rules a review put in place of the plain twins - a question that
+    # never answers "behind", a message that ends the state at any new size,
+    # a fill that is never waited for, a fill counted with the wrong sign -
+    # passed every clause of the first contracts; planted in copies of the
+    # module, CrossHair names each of them at 60 s a condition. Run these
     # with `scripts/crosshair_check.py position_picture --timeout 60`; at
     # the default the run is the 20 s one.
     ("trader.trading.position_picture.checked_after_own_fill", 60),

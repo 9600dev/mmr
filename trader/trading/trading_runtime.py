@@ -4464,11 +4464,14 @@ class Trader():
             # An order that waits for this instrument looks again - and once
             # more when the bound after this fill is up: its wait ends exactly
             # then, not at its next look, and the orders that wait go on in
-            # the order they were asked (one wake for the whole line).
+            # the order they were asked (one wake for the whole line). The
+            # timer is set at EVERY counted fill, also one that left the
+            # report in step: a position message inside this fill's bound can
+            # still put the report behind (the report of an earlier fill
+            # alone), and that wait ends at the bound after THIS fill.
             self._position_picture_changed()
-            until = position_picture.behind_until(picture, now, self.POSITION_PICTURE_WAIT_S)
-            if until is not None:
-                self._wake_the_line_at(until)
+            if picture.fill_at == now:
+                self._wake_the_line_at(now + self.POSITION_PICTURE_WAIT_S)
         except Exception as ex:     # noqa: BLE001 - a note must never cost the tracker its event
             logging.warning('a fill of an own order could not be counted (%s); the order that follows it is '
                             'judged on the position picture there is, as before', _named(ex))
@@ -4687,10 +4690,10 @@ class Trader():
         the broker's position report for ``conid`` is BEHIND a fill of this
         client's own order - or None: it is not behind.
 
-        Behind: fills of own orders have been seen whose signed quantity the
-        size the broker last told for the instrument does not reflect, and
-        the latest of them was seen less than ``POSITION_PICTURE_WAIT_S``
-        ago (``position_picture``: the size told, the gap the fills made).
+        Behind: the size the broker last told for the instrument is not the
+        size the own fills seen explain, and the latest own fill was seen
+        less than ``POSITION_PICTURE_WAIT_S`` ago (``position_picture``: the
+        size told, the gap, when the latest own fill was counted).
         None also while this connection has not completed its positions
         read: reports are subscribed with that read, and the read itself
         reflects every fill seen before it.
@@ -4800,21 +4803,25 @@ class Trader():
         Trader has connected and its socket is up):
 
         * OWN FILL, REPORT BEHIND (the owner's answer 2 of 2026-12-18,
-          "Compare with expected size"): fills of this service's own orders
-          on the instrument have been seen whose signed quantity the size
-          the broker last told for it does not reflect, and the latest of
-          them was seen less than ``POSITION_PICTURE_WAIT_S`` ago
-          (``_report_behind_until``, ``position_picture``). A position
-          message that repeats the old size does not end the state (on the
-          paper gateway one follows an opening fill from flat within 16 ms,
-          and the size that reflects the fill came 1.4 to 1.5 s after it);
-          the message that carries the size the fills explain does; one that
-          carries only some of the fills does not. Where that message
-          arrived BEFORE the fill's own event (measured after a fill to
-          flat, an add and a partial sale) the state never begins. What the
-          own fills cannot explain - a trade made elsewhere on the
-          instrument in the same moment - ends with the bound after the
-          latest own fill: a fill older than that makes no order wait;
+          "Compare with expected size"): the size the broker last told for
+          the instrument is not the size that this service's own fills seen
+          on it explain, and the latest of those fills was seen less than
+          ``POSITION_PICTURE_WAIT_S`` ago (``_report_behind_until``,
+          ``position_picture``). A position message that repeats the old
+          size does not end the state (on the paper gateway one follows an
+          opening fill from flat within 16 ms, and the size that reflects
+          the fill came 1.4 to 1.5 s after it); the message that carries the
+          size the fills explain does; one that carries only some of the
+          fills does not - whichever way the fills went (the report of an
+          entry alone, after the entry and its own stop leg have both
+          filled, is one fill behind). Where that message arrived BEFORE the
+          fill's own event (measured after a fill to flat, an add and a
+          partial sale) and no other own fill is that young, the state never
+          begins. What the own fills cannot explain - a trade made elsewhere
+          on the instrument within the bound of an own fill, whether told
+          with the fill's report or by a message of its own - ends with the
+          bound after the latest own fill: a fill older than that makes no
+          order wait;
         * A ROW WITH NO SIZE: the classifier's last read of this task met a
           position row of the instrument that states no size (what the cache
           serves before a connection's first positions sync, and when the
@@ -4913,10 +4920,10 @@ class Trader():
                     break
                 read_rows = read_rows or gap == 'unread'
                 was, gap = gap, self._position_picture_gap(conid, read_rows)
-                # The bound after the fill is up and no report has closed the
-                # gap that fill made: the wait is over, and the picture did
-                # not come.
-                ended = not_come if (was == 'fill' and not gap and position_picture.unreported(
+                # The bound after the latest own fill is up and the size told
+                # is still not the size the fills explain: the wait is over,
+                # and the picture did not come.
+                ended = not_come if (was == 'fill' and not gap and position_picture.out_of_step(
                     self._picture_of(conid))) else 'it is there'
                 if not gap and waiters and waiters[0] is not place:
                     # The picture is there, and orders that began to wait
