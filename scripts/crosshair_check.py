@@ -664,12 +664,14 @@ TARGETS = [
     # tests/test_position_picture_kernel.py.
     # The caps are 60 s, above the default. Check of the checker: the four
     # wrong rules a review put in place of the plain twins - a question that
-    # never answers "behind", a message that ends the state at any new size,
-    # a fill that is never waited for, a fill counted with the wrong sign -
-    # passed every clause of the first contracts; planted in copies of the
-    # module, CrossHair names each of them at 60 s a condition. Run these
-    # with `scripts/crosshair_check.py position_picture --timeout 60`; at
-    # the default the run is the 20 s one.
+    # never says the report is behind, a message that ends the state at any
+    # new size, a fill that is never waited for, a fill counted with the
+    # wrong sign - passed every clause of the first contracts; planted in
+    # copies of the module, CrossHair names each of them at 60 s a condition.
+    # Run these with `scripts/crosshair_check.py position_picture --timeout
+    # 60`; at the default the run is the 20 s one. (No bare word in double
+    # quotes in this list's comments: tests/test_verification_wiring.py
+    # reads every such word as a target.)
     ("trader.trading.position_picture.checked_after_own_fill", 60),
     ("trader.trading.position_picture.checked_after_position_message", 60),
     ("trader.trading.position_picture.checked_behind_until", 60),
