@@ -3420,8 +3420,8 @@ def test_after_two_own_fills_that_went_opposite_ways_in_the_measured_order_and_a
 # cumulative quantity of its executions, the order row's own - so that an order listed WITHOUT a status figure
 # (an open-order row whose status row has not come; a completed-order row) is not known as "nothing filled" and
 # its next status is no fill seen now. THE SIMULATED GATEWAY CANNOT SHOW THE DIFFERENCE: it lists an open order
-# with its status row in the same answer, and it never sends a status for an order a new connection was given as
-# a COMPLETED row. What it can show is held: where the order of the fill is listed as completed at the restart
+# with its status row in the same answer, and in no sequence that was tried is a status still to come for an
+# order that a new connection was given as a COMPLETED row. What it can show is held: where the order of the fill is listed as completed at the restart
 # (it filled, or was cancelled after a part of it had filled), the next order on the instrument waits for nothing,
 # as on the published tree (played there: the same frames, answer and clock). The state the review repaired is
 # held by the unit's own tests, on the real `Trader.connect` and ib_async
