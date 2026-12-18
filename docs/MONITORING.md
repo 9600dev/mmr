@@ -920,7 +920,13 @@ Out of session, an absent `trade_age_s` is normal and expected.
   (an own BUY 100 and then an own SELL 100: the size told before both is the
   size after both). After an opening fill from flat expect about a second and a
   half (the paper gateway repeats the old size 16 ms after such a fill and
-  told the true one 1.42 s and 1.50 s after it); after a fill to flat, an add
+  told the true one 1.42 s and 1.50 s after it in two thin sessions). Seen on
+  the paper gateway on 2026-12-19, in the regular session: the true size came
+  0.907 s after an opening fill of one share, and the sale asked about 0.04 s
+  after that fill wrote `an order on conId 9599491 waited 0.87s before the
+  account order lock for the broker's position report after a fill of this
+  service's own order: it is there. It is judged now, as every order is` and
+  was placed at its first asking. After a fill to flat, an add
   or a partial sale, where the new size arrives before the fill's own status,
   expect no line. The line is written only when an order on the instrument
   is asked while the state holds. Orders that wait go on in the order they
@@ -973,7 +979,9 @@ none is an escalation by itself):
   "60" never; `mmr close` of 100 asked 0.7 s after the entry sends SELL 100
   and cancels the stop's rest, where the stack before the wait existed, asked
   at 0.7 s, read a flat account and sent nothing - and, asked at the moment
-  that wait ends, sends the same SELL 100. For the report after a fill the 2 s
+  that wait ends, sends the same SELL 100. The owner accepted this on
+  2026-12-19 (the remediation record, "Answered 2026-12-19"); it has not been
+  seen on a gateway. For the report after a fill the 2 s
   run from the latest fill of the trader's own, so the seconds waited are what
   was left of them - the line reads `when the 2s were up` all the same
   (`waited 1.80s` for an order asked 0.2 s after that fill). The cause is one
