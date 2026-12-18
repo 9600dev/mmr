@@ -3019,8 +3019,8 @@ def test_a_stop_of_the_process_before_that_fills_after_the_restart_is_a_fill_see
 #     flat; and the order after it            that the gate is shown, or is refused whole where a proposal is
 #                                             asked for: it opens no short on either tree.
 #
-# WHAT THIS DOES NOT SHOW. The measurement is of one share, long, outside the regular session: a short, a partial
-# fill of ONE order and the regular session were not measured, and the simulated gateway gives a fill that opens a
+# WHAT THIS DOES NOT SHOW. The measurement is of one share, long, outside the regular session and (2026-12-19) once
+# in it: a short and a partial fill of ONE order were not measured, and the simulated gateway gives a fill that opens a
 # short, and one through zero, the order of the fill it most resembles (tests/execution_model/UNVERIFIED.md). The
 # ungated short of FN-A's first sequence (a second close after a close that filled) needs a picture that shows MORE
 # than is held, and on the gateway as measured no fill has been seen to leave one: that sequence stays pinned

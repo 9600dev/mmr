@@ -2562,14 +2562,18 @@ fill is closed, and after the other fills the unit adds no wait
 `test_the_second_close_after_an_opening_fill_and_a_close_in_the_measured_order_opens_no_short`,
 `test_after_a_fill_beside_a_position_in_the_measured_order_the_next_order_adds_no_wait`;
 the gateway's own test holds the frames to the instant). **Every one is an ordinary test:
-there is no pin against the unit.** What it does not show: the measurement is of one
-share, long, outside the regular session, so a short, a partial fill of one order and the
-regular session rest on nothing (`tests/execution_model/UNVERIFIED.md` says what the
+there is no pin against the unit.** What it does not show: the measurement the broker is
+built from is of one share, long, outside the regular session, so a short and a partial
+fill of one order rest on nothing, and the regular session on one opening fill and one
+fill to flat measured on 2026-12-19 (`tests/execution_model/UNVERIFIED.md` says what the
 simulated gateway does there); the broker is none of the catalogue's nine, no scenario
 explores against it and it has no record (section 11); and the ungated short of FN-A's
 first sequence needs a picture that shows MORE than is held, which no measured fill has
 been seen to leave, so that sequence stays pinned against the broker that holds its
-report back, as what the model cannot rule out. Nothing was tried against a gateway.
+report back, as what the model cannot rule out. None of these sequences was played
+against a gateway; the unit itself was tried on the paper gateway once, on 2026-12-19,
+after an opening fill from flat in the regular session (`docs/REMEDIATION_2026-12.md`,
+the checks on the paper account, "Taken").
 
 **And a sweep of the two trees against that broker, outside the catalogue: no verdict is
 new, and nothing is sent less.** After the gate the published tree and this one were set
