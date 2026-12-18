@@ -728,34 +728,51 @@ def test_the_bound_is_one_for_the_service_door_and_the_traders_entry_together(tm
     assert took == BOUND and len(made) == 2                      # both places came by the wait
 
 
-def _reported_order(stack, order_id, filled, *, client=None, account=None):
+def _reported_order(stack, order_id, filled, *, client=None, account=None, action='BUY'):
     trader = stack.trader
     return SimpleNamespace(
         contract=audit(),
         order=SimpleNamespace(orderId=order_id, account=trader.ib_account if account is None else account,
-                              clientId=trader.trading_runtime_ib_client_id if client is None else client),
+                              clientId=trader.trading_runtime_ib_client_id if client is None else client,
+                              action=action),
         orderStatus=SimpleNamespace(filled=filled))
+
+
+def _own_fill(stack, order_id, filled, **more) -> None:
+    """An own order is working with nothing filled - the first word this process hears of an
+    order is what it knows of it - and then ``filled`` of it trade."""
+    stack.trader._own_order_reported(_reported_order(stack, order_id, 0.0, **more))
+    stack.trader._own_order_reported(_reported_order(stack, order_id, filled, **more))
 
 
 def test_only_a_fill_of_this_clients_own_order_in_the_pinned_account_makes_an_order_wait(tmp_path):
     """What the broker says about an order this client did not place stamps nothing, in the
     pinned account too: another API client's order, and an order typed into TWS (no API order
-    id). Nor does another account's order, nor a message that reports nothing traded. The same
-    message about an order of this client's own does."""
+    id). Nor does another account's order, nor a message that reports nothing traded, nor the
+    FIRST word this process hears of an own order, whatever it says has filled (that is the
+    order's history: ``tests/test_position_picture_after_a_restart.py``). More of an own order
+    trading than this process knew of does."""
     async def scenario(stack, picture, loop):
         trader = stack.trader
         own = trader.trading_runtime_ib_client_id
         behind = []
-        for trade in (_reported_order(stack, 71, 50.0, client=own + 9),                 # another API client
-                      _reported_order(stack, 0, 50.0),                                  # typed into TWS
-                      _reported_order(stack, 72, 50.0, account='U_ANOTHER_ACCOUNT'),    # another account
-                      _reported_order(stack, 73, 0.0),                                  # nothing has traded
-                      _reported_order(stack, 74, 50.0)):                                # this client's own
+        for more in (dict(order_id=71, client=own + 9),                 # another API client
+                     dict(order_id=0),                                  # typed into TWS
+                     dict(order_id=72, account='U_ANOTHER_ACCOUNT')):   # another account
+            _own_fill(stack, filled=50.0, **more)
+            behind.append(trader._position_picture_behind(audit()))
+        for trade in (_reported_order(stack, 73, 0.0),                  # nothing has traded
+                      _reported_order(stack, 73, 0.0),                  # ... and again
+                      _reported_order(stack, 75, 50.0),                 # the first word of an own order
+                      _reported_order(stack, 75, 50.0),                 # ... repeated
+                      _reported_order(stack, 75, 40.0),                 # ... a figure that goes backwards
+                      _reported_order(stack, 75, float('nan')),         # ... one that cannot be read
+                      _reported_order(stack, 75, 80.0)):                # more of it has traded: a fill
             trader._own_order_reported(trade)
             behind.append(trader._position_picture_behind(audit()))
         return behind
 
-    assert _run(tmp_path, scenario, lag=None) == [False, False, False, False, True]
+    assert _run(tmp_path, scenario, lag=None) == [False] * 9 + [True]
 
 
 def test_a_new_ib_object_inside_the_wait_ends_it_and_says_so(tmp_path, caplog):
@@ -764,7 +781,7 @@ def test_a_new_ib_object_inside_the_wait_ends_it_and_says_so(tmp_path, caplog):
     connection it was awaited on is gone, leaves no waiter and marks no fill as waited out."""
     async def scenario(stack, picture, loop):
         trader = stack.trader
-        trader._own_order_reported(_reported_order(stack, 74, 50.0))
+        _own_fill(stack, 74, 50.0)
         assert trader._position_picture_behind(audit()) is True
         old = trader.client.ib
 
@@ -795,7 +812,7 @@ def test_a_fill_seen_on_an_earlier_connection_makes_no_order_wait_on_the_next(tm
     fill seen on the connection before is not consulted - before the read, and after it."""
     async def scenario(stack, picture, loop):
         trader = stack.trader
-        trader._own_order_reported(_reported_order(stack, 74, 50.0))
+        _own_fill(stack, 74, 50.0)
         before = trader._position_picture_behind(audit())
         picture.unread_but_listed()                               # a new connection, the holding listed
         inside = trader._position_picture_behind(audit())

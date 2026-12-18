@@ -59,8 +59,9 @@ from typing import Any, Callable, Iterable, Optional
 
 from ib_async import IB
 from ib_async._pb import (
-    CompletedOrdersEnd_pb2, Contract_pb2, ExecutionDetailsEnd_pb2, ExecutionRequest_pb2, ManagedAccounts_pb2,
-    OpenOrder_pb2, OpenOrdersEnd_pb2, Order_pb2, OrderState_pb2, OrderStatus_pb2, Position_pb2, PositionEnd_pb2,
+    CompletedOrdersEnd_pb2, Contract_pb2, Execution_pb2, ExecutionDetails_pb2, ExecutionDetailsEnd_pb2,
+    ExecutionRequest_pb2, ManagedAccounts_pb2, OpenOrder_pb2, OpenOrdersEnd_pb2, Order_pb2, OrderState_pb2,
+    OrderStatus_pb2, Position_pb2, PositionEnd_pb2,
 )
 
 import trader.container as container_module
@@ -127,6 +128,7 @@ _REQUESTS = {99: 'completedOrders', 7: 'executions', 61: 'positions', 16: 'openO
              92: 'pnl', 93: 'cancelPnL', 59: 'marketDataType', 49: 'currentTime', 71: 'startApi',
              3: 'placeOrder', 4: 'cancelOrder', 58: 'globalCancel'}
 _ORDER_STATUS, _OPEN_ORDER, _MANAGED_ACCOUNTS, _OPEN_ORDERS_END, _EXECUTIONS_END = 3, 5, 15, 53, 55
+_EXECUTION = 11
 _POSITION, _POSITION_END, _COMPLETED_ORDERS_END = 61, 62, 102
 
 
@@ -154,11 +156,29 @@ def order_frames(order: dict, *, account: str, client_id: int, status: Optional[
     ]
 
 
+def execution_frame(order: dict, *, account: str, client_id: int, request_id: int, exec_id: str, shares: str,
+                    cumulative: str, price: float = 150.0) -> bytes:
+    """One execution of an order, as the gateway sends it: a row of the answer to an executions
+    request (``request_id`` is the request's) or a live fill (``request_id`` -1)."""
+    return proto_frame(_EXECUTION, ExecutionDetails_pb2.ExecutionDetails(
+        reqId=request_id,
+        contract=Contract_pb2.Contract(conId=order['con_id'], symbol=order['symbol'], secType='STK',
+                                       exchange='SMART', currency='USD'),
+        execution=Execution_pb2.Execution(
+            orderId=order['order_id'], execId=exec_id, time='20261216 10:15:00 US/Eastern', acctNumber=account,
+            exchange='NASDAQ', side='BOT' if order['action'] == 'BUY' else 'SLD', shares=shares, price=price,
+            permId=order['perm_id'], clientId=client_id, cumQty=cumulative, avgPrice=price,
+            orderRef=order['order_ref'])))
+
+
 class Gateway:
     """The other end of the socket that is not there.
 
     ``managed`` is what the login manages; ``positions`` and ``orders`` are what the account
-    holds and has working. ``silent`` names the requests that are never answered
+    holds and has working (an order that states ``filled`` is listed with that much of it
+    traded; the others with nothing); ``executions`` are the day's executions an executions
+    request is answered with, each ``(order, exec id, shares, cumulative)``. ``silent`` names
+    the requests that are never answered
     (``'positions'``, ``'openOrders'``, ``'completedOrders'``, ``'executions'``);
     ``silent_times`` bounds that to the first N requests of each name. ``requests`` is every
     request received, in order, over every connection. ``left_unanswered`` is every request
@@ -174,6 +194,7 @@ class Gateway:
         self.managed = tuple(managed)
         self.positions = tuple(positions)
         self.orders = tuple(orders)
+        self.executions: tuple = ()
         self.silent = set(silent)
         self.silent_times = silent_times
         self.requests: list[str] = []
@@ -208,6 +229,19 @@ class Gateway:
         ib = self.accepted[-1]
         for frame in order_frames(order, account=self.managed[0], client_id=self.client_id, **status):
             ib.client._onSocketHasData(frame)
+
+    def report_execution(self, order: dict, exec_id: str, shares: str, cumulative: str) -> None:
+        """The gateway reports a LIVE execution of an order on the current connection."""
+        self.accepted[-1].client._onSocketHasData(execution_frame(
+            order, account=self.managed[0], client_id=self.client_id, request_id=-1, exec_id=exec_id,
+            shares=shares, cumulative=cumulative))
+
+    def report_position(self, account: str, con_id: int, symbol: str, quantity: str, average_cost: float) -> None:
+        """The gateway reports a position of the account on the current connection."""
+        self.accepted[-1].client._onSocketHasData(proto_frame(_POSITION, Position_pb2.Position(
+            account=account, position=quantity, avgCost=average_cost,
+            contract=Contract_pb2.Contract(conId=con_id, symbol=symbol, secType='STK',
+                                           exchange='NASDAQ', currency='USD'))))
 
     def _received(self, ib: IB, frame: bytes) -> None:
         (length,), body = struct.unpack('>I', frame[:4]), frame[4:]
@@ -249,12 +283,16 @@ class Gateway:
             yield proto_frame(_POSITION_END, PositionEnd_pb2.PositionEnd())
         elif name == 'openOrders':
             for order in self.orders:
-                yield from order_frames(order, account=self.managed[0], client_id=self.client_id)
+                yield from order_frames(order, account=self.managed[0], client_id=self.client_id,
+                                        filled=order.get('filled', '0'))
             yield proto_frame(_OPEN_ORDERS_END, OpenOrdersEnd_pb2.OpenOrdersEnd())
         elif name == 'completedOrders':
             yield proto_frame(_COMPLETED_ORDERS_END, CompletedOrdersEnd_pb2.CompletedOrdersEnd())
         elif name == 'executions':
             request_id = ExecutionRequest_pb2.ExecutionRequest.FromString(payload).reqId
+            for order, exec_id, shares, cumulative in self.executions:
+                yield execution_frame(order, account=self.managed[0], client_id=self.client_id,
+                                      request_id=request_id, exec_id=exec_id, shares=shares, cumulative=cumulative)
             yield proto_frame(_EXECUTIONS_END, ExecutionDetailsEnd_pb2.ExecutionDetailsEnd(reqId=request_id))
 
 

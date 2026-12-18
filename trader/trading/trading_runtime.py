@@ -1786,12 +1786,23 @@ class Trader():
             # report that reflects it comes after it: see
             # _position_picture_behind). Registered exactly once per IB
             # object, like the tracker's.
-            for event in (_ev, exec_event):
+            #
+            # "More" is more than this PROCESS knows of the order, so what it
+            # knows is taken first, from what the connection already lists
+            # (_own_orders_listed): an order that had partly filled before
+            # this process started, or during an outage, is history - its
+            # next status, the confirmation of its cancel included, reports
+            # no fill seen now. An order this process sends starts at nothing
+            # filled (newOrderEvent: ib_async emits it from placeOrder for a
+            # new order, and for no order a connection loads).
+            self._own_orders_listed()
+            for event, note in ((_ev, self._own_order_reported), (exec_event, self._own_order_reported),
+                                (self.client.ib.newOrderEvent, self._own_order_sent)):
                 try:
-                    event.disconnect(self._own_order_reported)
+                    event.disconnect(note)
                 except Exception:
                     pass
-                event.connect(self._own_order_reported, keep_ref=True)
+                event.connect(note, keep_ref=True)
             self._execution_history_ready = False
             self._execution_history_ib = None
             await self._replay_broker_executions()
@@ -4411,9 +4422,7 @@ class Trader():
         nothing. Never raises: it runs on the event that feeds the tracker."""
         try:
             order = trade.order
-            own = getattr(self, 'trading_runtime_ib_client_id', None)
-            if (getattr(order, 'account', '') != getattr(self, 'ib_account', None)
-                    or not placed_by(getattr(order, 'clientId', None), getattr(order, 'orderId', None), own)):
+            if not self._is_own_order(order):
                 return
             conid = _conid_or_none(getattr(trade, 'contract', None))
             if not conid:
@@ -4423,15 +4432,90 @@ class Trader():
             if execution is not None:
                 cumulative = num(getattr(execution, 'cumQty', None), 0.0)
                 filled = cumulative if not math.isfinite(filled) else max(filled, cumulative)
-            if not math.isfinite(filled) or filled <= 0:
+            if not math.isfinite(filled) or filled < 0:
                 return
-            seen = self.__dict__.setdefault('_own_filled_seen', {})
-            if filled > seen.get(order.orderId, 0.0):
+            seen = self._own_orders_known()
+            known = seen.get(order.orderId)
+            if known is None:
+                # The first word this process hears of an own order it neither
+                # sent (_own_order_sent) nor found listed (_own_orders_listed):
+                # what it says has filled is HISTORY, not a fill seen now.
+                seen[order.orderId] = filled
+                return
+            if filled > known:
                 seen[order.orderId] = filled
                 self.__dict__.setdefault('_own_fill_stamps', {})[conid] = next(_ARRIVALS)
         except Exception as ex:     # noqa: BLE001 - a stamp must never cost the tracker its event
             logging.warning('a fill of an own order could not be stamped (%s); the order that follows it is '
                             'judged on the position picture there is, as before', _named(ex))
+
+    def _is_own_order(self, order: Any) -> bool:
+        """An order of THIS client (its client id, an API order id) in the
+        pinned account - the orders whose fills ``_own_order_reported``
+        counts. Attribute reads; raises what they raise."""
+        return (getattr(order, 'account', '') == getattr(self, 'ib_account', None)
+                and placed_by(getattr(order, 'clientId', None), getattr(order, 'orderId', None),
+                              getattr(self, 'trading_runtime_ib_client_id', None)))
+
+    def _own_orders_known(self) -> Dict[Any, float]:
+        """Order id -> the filled quantity this process KNOWS of an own order,
+        ON THE IB OBJECT IN FORCE. A new IB object (every reconnect builds
+        one) starts with nothing known: what it lists, and the first report
+        it delivers of an order, is that order's history on it - a fill that
+        happened while the socket was down included, which the new
+        connection's own positions read reflects. The baseline of an order
+        is taken in three places and nowhere else: ``_own_order_sent`` (an
+        order this process sends: nothing filled), ``_own_orders_listed``
+        (what the connection lists at set-up) and the first report of any
+        other own order (``_own_order_reported``)."""
+        ib = self.client.ib
+        if self.__dict__.get('_own_filled_seen_ib') is not ib:
+            self.__dict__['_own_filled_seen_ib'] = ib
+            self.__dict__['_own_filled_seen'] = {}
+        return self.__dict__['_own_filled_seen']
+
+    def _own_order_sent(self, trade: Any, *_: Any) -> None:
+        """This process has just handed a NEW order to the broker
+        (ib_async's newOrderEvent, emitted by ``placeOrder``): nothing of it
+        has filled, whatever the first word about it says. Without this the
+        first report of a market order that fills at once - its execution,
+        or a status that already reads Filled - would be taken for history
+        (``_own_order_reported``). One dictionary entry; never raises."""
+        try:
+            order = trade.order
+            if self._is_own_order(order):
+                self._own_orders_known().setdefault(order.orderId, 0.0)
+        except Exception as ex:     # noqa: BLE001 - a note must never cost the book its event
+            logging.warning('an own order that was sent could not be noted (%s); a fill its first report '
+                            'carries is not waited for', _named(ex))
+
+    def _own_orders_listed(self) -> None:
+        """What the connection in force ALREADY lists of this client's own
+        orders is what this process knows of them: for each, the quantity the
+        list says has filled (never less than a figure this process has seen
+        itself). Asked once per set-up, where the handlers are registered. An
+        order that had partly filled before this process started - or while
+        the socket was down - is then history: its next status, the
+        confirmation of its cancel included, reports nothing new and no order
+        waits for a position report that is not coming. A working stop of an
+        earlier process is listed with nothing filled, so its fill, when it
+        comes, IS a fill seen now. A read of ib_async's own list (local, no
+        request); never raises."""
+        try:
+            rows = self.client.ib.trades()
+            if not isinstance(rows, (list, tuple)):
+                return
+            seen = self._own_orders_known()
+            for trade in rows:
+                order = getattr(trade, 'order', None)
+                if order is None or not self._is_own_order(order):
+                    continue
+                filled = reported(getattr(getattr(trade, 'orderStatus', None), 'filled', None))
+                if math.isfinite(filled) and filled >= 0:
+                    seen[order.orderId] = max(seen.get(order.orderId, 0.0), filled)
+        except Exception as ex:     # noqa: BLE001 - see _own_order_sent
+            logging.warning('the orders this connection lists could not be noted (%s); the first report of '
+                            'each is taken for history, not for a fill', _named(ex))
 
     def _note_position_report(self, positions: Any) -> None:
         """The broker reported these position rows NOW: stamp each instrument
