@@ -559,12 +559,17 @@ opening may use (halted, stale) and the row states its size only after the
 wait, during the placement's waits, it is refused `no quote this opening can
 be sized or valued on` and its request id is journaled `REJECTED`. A new
 request made once the row states its size is a reduction and is placed
-(`tests/test_close_beside_a_row_without_size_and_an_unusable_quote.py`). The
-entries that read no position before the order lock - `mmr close` while
-`require_proposal_approval` is off, a standalone protective order and the
-emergency close - do not look for such a row and answer at once, with nothing
-sent. The second limit, found by the end-to-end execution model, is in what
-"a genuine reduction" is judged on: the position as the
+(`tests/test_close_beside_a_row_without_size_and_an_unusable_quote.py`).
+Three entries do not look for such a row and answer at once, with nothing
+sent: `mmr close` while `require_proposal_approval` is off and a standalone
+protective order, which read no position before the order lock, and the
+emergency close, whose own read at the service's door takes a row without a
+size for no inventory. That is the row alone (the live read failed and the
+cache answered). While the connection's set-up is also owed and its positions
+are unread - the usual state in the first moments of a connection - these
+entries wait for the positions read like every other, and once it has come
+inside that wait they look at the rows as well. The second limit, found by the end-to-end
+execution model, is in what "a genuine reduction" is judged on: the position as the
 broker has reported it. Between a fill and the position report, execution
 report or acknowledgement that reflects it, the next order is classified and
 sized on the picture before the fill. A second close sent in that moment is

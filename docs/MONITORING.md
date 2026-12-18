@@ -1433,14 +1433,23 @@ none is an escalation by itself):
    September 2026 execution contract an exit is never *refused* by a policy
    gate, but it can be *deferred* while capacity or identity is uncertain, and
    a deferral has no natural end. (One refusal of a physical close is known and
-   is not a deferral: `<SYMBOL>: no quote this opening can be sized or valued on
-   - ...` for a close typed as `sell --quantity` or approved from a proposal in
-   the first moments of a connection, while the instrument's position row states
-   no size and its quote is halted or stale. That request id is filed REJECTED
-   for good and nothing was sent or cancelled: ask again as a NEW request once
-   the position reads with its size - it is then an exit and goes out. Open with
-   the owner; `tests/test_close_beside_a_row_without_size_and_an_unusable_quote.py`
-   holds it as found.) Four states hold a block. The first three each have one
+   is not a deferral: `<SYMBOL>: no quote this opening can be sized or valued
+   on - ...` for a close typed as `sell --quantity` or approved from a proposal
+   while the instrument's position row states no size and its quote is halted
+   or stale. Since 2026-12-18 such an order first waits up to 2 s, before the
+   account order lock, for the row to state its size and then goes out as the
+   exit it is; the refusal is met only when the size comes later than that.
+   That request id is then filed REJECTED for good and nothing was sent or
+   cancelled: ask again as a NEW request once the position reads with its
+   size; it is then an exit and goes out. Three entries do not look for such a
+   row and answer at once beside it, with nothing sent, as before: `mmr close`
+   while `require_proposal_approval` is off, `protect` and the emergency close
+   (in the first moments of a connection, while its set-up is owed and its
+   positions are unread, they wait up to 2 s for the positions read, like
+   every order of an instrument the connection has not listed).
+   `tests/test_close_beside_a_row_without_size_and_an_unusable_quote.py` holds
+   the close going out where the size comes inside the wait and the refusal
+   where it comes after.) Four states hold a block. The first three each have one
    operator tool, all of which require `--attest` and record an audit event:
    - `DEFERRED: ... reserved by ... unconfirmed earlier sends` → `mmr reservations`
      shows the server-side capacity ledger, oldest first (by the time the order
