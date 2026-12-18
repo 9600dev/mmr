@@ -2372,7 +2372,7 @@
     "FN-H": 2
    },
    "dead": 7,
-   "digest": "743fc684707b3695a7e7c051aee4a7855126aa55fdb92b0891a2d079c7c5d434",
+   "digest": "5da88307f8df5d67926898187abb792df187cb1eb592e12b526e3e8294166255",
    "given": 910,
    "judged": 4922,
    "orders": 1636,
@@ -4842,7 +4842,7 @@
     "FN-A": 19
    },
    "dead": 35,
-   "digest": "9cbcd4ee84686dd2759d7689af4be864eb9d4a1d45c4409266918036aeefce32",
+   "digest": "534db29763ab6685369132b1e42dad8db5f22af2d5097fad08d390a9801f7174",
    "given": 0,
    "judged": 1136,
    "orders": 360,
@@ -4887,31 +4887,13 @@
    "steps": 452
   },
   "lag/nominal/long-100/position-late/d3": {
-   "answers": {
-    "FN-A": {
-     "approve.sell-100-mkt > fill > approve.sell-100-mkt": 1,
-     "approve.sell-100-mkt > fill > protect.stp": 3,
-     "approve.sell-100-mkt > fill > simple.sell-40-mkt": 1,
-     "approve.sell-100-mkt > partial > approve.sell-100-mkt": 1,
-     "approve.sell-100-mkt > partial > simple.sell-40-mkt": 2,
-     "protect.stp > fill > approve.sell-100-mkt": 1,
-     "protect.stp > fill > protect.stp": 3,
-     "protect.stp > fill > simple.sell-40-mkt": 1,
-     "protect.stp > partial > approve.sell-100-mkt": 1,
-     "protect.stp > partial > simple.sell-40-mkt": 2,
-     "simple.buy-100-mkt > fill > protect.stp": 1,
-     "simple.buy-100-mkt > partial > protect.stp": 1,
-     "simple.sell-40-mkt > fill > approve.sell-100-mkt": 1
-    }
-   },
-   "attributed": {
-    "FN-A": 19
-   },
+   "answers": {},
+   "attributed": {},
    "dead": 20,
-   "digest": "e368c357e5a4fc73a277decd7491b166f16fd40aa0cebca1b59f8c66ad2a0e1b",
+   "digest": "9ec2dcc63a05f7831ebc6c2bd72ecda31fa788e315894d63532ebddb4ba14592",
    "given": 0,
    "judged": 1680,
-   "orders": 490,
+   "orders": 493,
    "pairs": [
     "direct>direct",
     "direct>expressive",

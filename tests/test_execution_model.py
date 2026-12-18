@@ -554,14 +554,28 @@ TIER_1 = (26, 538, 917, 867, 69)
 # acknowledged and there is nothing left for `ack` to acknowledge. The frames: an exit that was cancelled for an
 # order the broker then rejects is put back (D36, D57: the owner's decision 4), in 21 sequences of four
 # scenarios; and the one sequence that is gone had two.)
-TIER_2 = (121, 15940, 40300, 34413, 1843)
-TIER_3 = (152, 27897, 74534, 58087, 3503)
+# (Taken again with W1 on the tree, 2026-12-18 - the owner's answer A of 2026-12-16 as the unit was revised to his
+# answers of 2026-12-18: before the order lock an order waits for the position report of a fill of its own, at
+# most until two seconds after that fill - they are three order frames more, in tier 2 as in tier 3, and no
+# sequence more or fewer. All of it is ONE scenario, the lag family against the broker whose position report is
+# half a second late: in 13 of its 246 sequences the last request is read on the true position now, so that an
+# approved exit of 100 with 60 held goes out as its two halves (three sequences, a frame more each), a protective
+# stop over shares that are gone is refused (two, a frame fewer each) and one after a buy that filled is placed
+# (two, a frame more each). Two more scenarios, against the broker that HOLDS its position report, differ in
+# their digests alone: an order waits until the two seconds after its fill are up, and the clock is in the
+# digest.)
+TIER_2 = (121, 15940, 40300, 34416, 1843)
+TIER_3 = (152, 27897, 74534, 58090, 3503)
 # finding -> the verdicts it answers for, over the whole of tier 2; and over what the nightly run adds to it.
 # (They were 4,718 and 7,108 while FN-D, FN-J, FN-L, FN-AC and FN-AF stood and FN-K was of every path: those
 # answered for 2,266 of tier 2 between them, FN-K for 147 more than it does, and FN-J for 5,074 of the nightly
 # run's. No finding answers for more than it did.)
 # (FN-AD answered for 2 until D61: the conversion of an entry asked with the link down is answered now.)
-ANSWERED = {'FN-A': 534, 'FN-AB': 4, 'FN-AD': 1, 'FN-AE': 1, 'FN-B': 320, 'FN-C': 286, 'FN-G': 3, 'FN-H': 342,
+# (FN-A answered for 534 until W1: the 19 that are gone are every verdict it answered for in the lag family against
+# the broker whose position report is half a second late, where the report now arrives inside the wait. What it
+# answers for where the report is HELD, all 515 that are left (19 and 496, in two scenarios), is as it was to the
+# sequence.)
+ANSWERED = {'FN-A': 515, 'FN-AB': 4, 'FN-AD': 1, 'FN-AE': 1, 'FN-B': 320, 'FN-C': 286, 'FN-G': 3, 'FN-H': 342,
             'FN-I': 47, 'FN-K': 42, 'FN-M': 112, 'FN-T': 11, 'FN-W': 601}
 ANSWERED_NIGHTLY = {'FN-W': 2034}
 # The three scenarios the second review added to tier 2 (the 142 records of before are as they were, to the
