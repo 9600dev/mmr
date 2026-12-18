@@ -3450,6 +3450,99 @@ def test_an_order_the_connection_lists_as_completed_at_a_restart_is_its_history_
 
 
 # ---------------------------------------------------------------------------
+# THE THIRD STATE, WHERE THE POSITIONS OF A CONNECTION STAY UNREAD: AN EXIT AND A PROTECTIVE ORDER ARE LATER BY THE
+# WHOLE BOUND, AND SO IS EACH ORDER AFTER THEM
+#
+# Found by the review of the model's adaptation to the unit (2026-12-18), with symbols of the catalogue alone;
+# neither pass of the adaptation had reported or held it. Everything above is of the unit's FIRST state (an own
+# fill whose position report is behind). This is its THIRD: a set-up is owed on the connection, its positions are
+# unread and it has not listed the instrument. What the unit is FOR there (the read arrives inside the wait, and
+# the order is judged on it) no symbol can stage: no symbol has the broker answer a positions request that it had
+# left unanswered. What a World CAN stage is the other half, the read that does not come, and there the unit only
+# costs.
+#
+# In the catalogue's world `positions-unanswered` the broker leaves every positions request unanswered. 100 are
+# held. The socket drops and a minute passes (`drop > long-wait`): production has reconnected, the new connection's
+# set-up is owed, and it has read no position. The process still knows the 100 from the connection before, so an
+# exit of all 100 and a protective stop over them are PLACED, on the published tree and on this one, by the same
+# frame and with the same answer. ON THE PUBLISHED TREE AT ONCE (0.0 s of the world's clock). HERE AFTER 2.0 s:
+# the whole bound, because nothing ends the wait. AND EACH NEXT ORDER WAITS ITS OWN 2.0 s: a second exit, which
+# takes the place of the first on both trees (it cancels and names it), is placed 2.05 s after it is asked where
+# the published tree takes 0.05 s (the cancel's confirmation). After a RESTART in the same world the process has
+# never been reported the position; the exit is refused for good on both trees, with nothing sent (`I3/final`,
+# for which FN-A's predicate answers in a record), 2.1 s after it is asked where the published tree refuses it
+# after 0.1 s. Each sequence was played strictly, with nobody answering, on this tree and on the published one
+# (the same simulated gateway under both), and nothing differs between the two but that clock: by exactly the
+# bound, for every caller action.
+#
+# THESE ARE ORDINARY ROWS, NOT PINS AGAINST THE UNIT. The delay is inside the owner's answer A of 2026-12-16 by its
+# own words (an order "waits up to 2 seconds for the position report, the row's size or the first positions
+# read"), and no order waits longer than the two seconds. That EVERY order of such a connection waits them again
+# is the bound "one wait per connection", which the record lists under his answers of 2026-12-18 as not asked,
+# not decided and not built (docs/REMEDIATION_2026-12.md, "Answered 2026-12-18"). What the rows hold is the cost,
+# to the frame, to the answer, to the verdict and to the clock, so that a change of it is seen.
+# RESTS ON the simulated gateway leaving every positions request unanswered in that world (the catalogue's
+# environment: "the gateway does not answer a positions request"), and on production's own reconnect and start:
+# a World reconnects by production's loop and boots by `Trader.connect()`.
+# ---------------------------------------------------------------------------
+
+W1_POSITIONS_STAY_UNREAD = 'positions-unanswered'
+# (the sequence, from a long of 100 against the prompt broker; of each caller action in it: the frames, what the
+# caller is told, and the seconds of the world's clock the same step takes on the PUBLISHED tree, played there;
+# what the strict specification says in the sequence; and whose predicate answers for it)
+W1_UNREAD_AND_ASKED = (
+    ('drop > long-wait > simple.sell-100-mkt',
+     [([('SELL', '100.0', 'MKT')], (True, 'SUBMITTED', False), 0.0)], (), []),
+    ('drop > long-wait > protect.stp',
+     [([('SELL', '100.0', 'STP')], (True, 'SUBMITTED', False), 0.0)], (), []),
+    ('drop > long-wait > simple.sell-100-mkt > simple.sell-40-mkt',
+     [([('SELL', '100.0', 'MKT')], (True, 'SUBMITTED', False), 0.0),
+      ([('SELL', '40.0', 'MKT')], (True, 'SUBMITTED', False), 0.05)], (), []),
+    ('restart > long-wait > simple.sell-100-mkt',
+     [([], (False, 'REJECTED', True), 0.1)],
+     ('I3/final SIMX cover=100 owed=100 position=100 reducing=100 | failed not-submitted REJECTED',), ['FN-A']),
+)
+
+
+@pytest.mark.parametrize('sequence, calls, said, answering', W1_UNREAD_AND_ASKED,
+                         ids=['an-exit', 'a-protective-stop', 'a-second-exit-waits-again', 'after-a-restart'])
+def test_where_the_positions_of_a_connection_stay_unread_an_exit_and_a_protective_order_are_later_by_the_whole_bound(
+        sequence, calls, said, answering):
+    """To the frame, to what the caller is told, to the verdict and to the clock, in the world whose
+    positions request goes unanswered, from a long of 100, against the PROMPT broker. Every
+    caller action of the four sequences is asked on a connection that has read no position
+    (100 are held; the connection reports none, before the request and after it), and is
+    judged exactly the unit's bound later than on the published tree: an exit of all 100 and
+    a protective stop over them are placed after 2.0 s where they were placed at once; a
+    second exit, which cancels the first and names it as on the published tree, waits its
+    OWN 2.0 s (2.05 s with the cancel's confirmation, where 0.05 s); and after a restart the
+    exit is refused for good as it was (I3 final, FN-A's predicate answering), after 2.1 s
+    where 0.1 s. Nothing else differs from the published tree: not a frame, not a cancel,
+    not an answer, not a verdict."""
+    played, steps = judged_strictly(sequence, {'world': W1_POSITIONS_STAY_UNREAD, 'start': 'long-100',
+                                               'broker': 'prompt', 'then': sequence.split(' > ')})
+    verdicts = [(step, verdict) for step in steps for verdict in step.verdicts]
+    assert tuple(stated(verdict, step) for step, verdict in verdicts) == said
+    for step, verdict in verdicts:
+        assert [finding.id for finding in explored.PINNED
+                if finding.answers_for(verdict, step, steps[:step.number])] == answering
+    asked = [step for step in steps if step.kind == 'call']
+    assert len(asked) == len(calls)
+    for number, (step, (frames, told, published)) in enumerate(zip(asked, calls)):
+        assert _frames(step) == frames
+        assert (step.report.ok, step.report.status, step.report.not_submitted) == told
+        # (An exit takes the place of the caller's own working exit before it, and names it: on both trees.)
+        before = tuple(asked[number - 1].report.order_ids) if number else ()
+        assert step.evidence.cancels == tuple(step.report.disclosed) == before
+        assert step.before.truth[X.conid] == step.after.truth[X.conid] == 100.0
+        assert step.before.reported[X.conid] == step.after.reported[X.conid] == 0.0
+        assert waited(steps, step) == round(W1_BOUND + published, 6)
+    assert played.orders == sum(len(frames) for frames, _told, _published in calls)
+    assert _live(steps[-1].after) == [(side, float(quantity), order_type) for side, quantity, order_type in calls[-1][0]]
+    assert steps[-1].after.reported[X.conid] == 0.0
+
+
+# ---------------------------------------------------------------------------
 # WHAT THE CALLER OF AN EXIT IS TOLD WHEN IT ASKS AGAIN (BUG-182, fix unit C14, commit 62c231c6)
 #
 # NOT FOUND BY LOOKING FOR REACH, and not by this file: by the review (2026-12-16) of the records that were taken
