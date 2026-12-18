@@ -2751,11 +2751,24 @@ him:
   split on the true position, and an order with an opening part reads its quote before the
   order lock, which a silent market takes fifteen seconds over: its reducing 60 go out
   15.45 s after the request, told PARTIAL, where the published tree sent SELL 100 at once,
-  40 of them a short nobody approved. The same answer covers it as he was asked it ("an
-  order that is then through zero is split and its opening part meets the opening rules,
-  the quote read before the lock included"); it is what the request did before D41 and
-  what it does against a prompt broker today. Held to the frame and to the clock (the row
-  of `test_finding_where_no_quote_is_to_be_had_a_direct_exit_is_what_the_position_allows_and_no_more`
+  40 of them a short nobody approved. **No sentence of the owner's names this clock, and
+  it is none of the three examples that his third question listed.** The reducing part is
+  later than the two seconds he accepted, and only where no quote is to be had (in the
+  review's sweep of the two trees the only requests that are more than two seconds later
+  are orders with an opening part on the true position in `quote-silent`). What covers it
+  is two answers that he did give, by their principle: A of 2026-12-16, "Wait 2 s, then as
+  today" (the order "is then judged afresh"), and 3 of 2026-12-18, "Yes, judge on the
+  truth". Judged afresh on the truth, the request is to the frame what the published tree
+  makes of it against a prompt broker: played there, SELL 60 at the market and a preview of
+  the 40 that would open, PARTIAL, 15.0 s after the request (here the same two frames and
+  the same answer, 0.45 s later: the position report). It is also what the request did
+  before D41. And the record's group on the unit had stated it before he answered on
+  2026-12-18, in the tree that was published on 2026-12-16: "The exit part is later by
+  more than the 2 s of the answer, in a world where no quote is to be had". (An earlier
+  account of this item quoted a sentence here as the owner's that is in neither record of
+  his answers; it was the wording of a pass's brief, and is withdrawn.) Held to the frame
+  and to the clock (the row of
+  `test_finding_where_no_quote_is_to_be_had_a_direct_exit_is_what_the_position_allows_and_no_more`
   that is told PARTIAL).
 * **An order that waited can be served after an order of another instrument asked during
   its wait** (his answer 1, "Accept it"). The model cannot show it: it asks one request at

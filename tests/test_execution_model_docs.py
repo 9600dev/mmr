@@ -1105,6 +1105,19 @@ def test_what_unit_w1_changed_is_said_and_what_it_names_is_in_the_tree():
                  'the_whole_bound',
                  'test_three_more_requests_that_are_judged_on_the_true_position_are_what_a_prompt_broker_makes_of_them'):
         assert f'`{name}`' in part and not any('xfail' in ast.unparse(mark) for mark in tests[name].decorator_list), name
+    # No sentence stands in quotation marks as the owner's that his answers do not hold. The one that did (of the
+    # order that is read as going through zero where no quote is to be had) is withdrawn, and the item rests on
+    # words he did say; every answer the part quotes is in the record of his answers, to the letter.
+    says(10, '**No sentence of the owner\'s names this clock, and it is none of the three examples that his third '
+             'question listed.**')
+    assert 'as he was asked it' not in flat(part) and 'the quote read before the lock included' not in flat(part)
+    record = flat((REPOSITORY / 'docs' / 'REMEDIATION_2026-12.md').read_text())
+    for answer in ('"Wait 2 s, then as today"', '"Compare with expected size"', '"Yes, judge on the truth"',
+                   '"Accept it"', 'is then judged afresh',
+                   'waits up to 2 seconds for the position report, the row\'s size or the first positions read',
+                   'a fill typed into TWS on the same instrument in the same moment costs one full 2 s wait',
+                   'one wait per connection'):
+        assert answer.strip('"') in flat(part) and answer in record, answer
 
 
 def test_what_the_list_says_a_finding_says_is_what_its_register_keeps_the_shapes_of():
