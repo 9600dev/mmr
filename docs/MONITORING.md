@@ -913,8 +913,12 @@ Out of session, an absent `trade_age_s` is normal and expected.
   two things an order waits for: `a size for the position row of the
   instrument` and `this connection's first read of the account's positions`
   (the first moments of a connection, for an instrument the connection has
-  not listed). The seconds are how long the order waited, 2 s at most;
-  nothing to do. After an opening fill from flat expect about a second and a
+  not listed). The seconds are how long the order waited, 2 s at most; nothing
+  to do. `it is there` says that the size told is the size the trader's own
+  fills explain when the wait ends. Usually the report came. It is also said
+  where no report came and a second fill of the trader's own undid the first
+  (an own BUY 100 and then an own SELL 100: the size told before both is the
+  size after both). After an opening fill from flat expect about a second and a
   half (the paper gateway repeats the old size 16 ms after such a fill and
   told the true one 1.42 s and 1.50 s after it); after a fill to flat, an add
   or a partial sale, where the new size arrives before the fill's own status,
@@ -950,13 +954,30 @@ none is an escalation by itself):
   (WARNING, trader log, since 2026-12-18; the middle can also read `a size
   for the position row of the instrument` or `this connection's first read
   of the account's positions`) — the picture the order waited for did not
-  come, and the order was judged on the picture there was, exactly as before
-  the wait existed: after a fill, on the position as the broker last told it.
-  Read the order's reply, then `mmr positions` and `mmr orders` for that
-  instrument, before repeating it: a close judged on a position that had
-  already been sold can have opened a short, an exit can have been cut to the
-  old size. For the report after a fill the 2 s run from the fill, so the
-  seconds waited are what was left of them. The cause is one of: the broker's
+  come, and the order was judged as an order asked at the moment its wait
+  ended was judged before the wait existed: after a fill, on the size the
+  broker had told by then. Read the order's reply, then `mmr positions` and
+  `mmr orders` for that instrument, before repeating it: a close judged on a
+  position that had already been sold can have opened a short, an exit can
+  have been cut to the old size. The size told when the wait ended need not be
+  the size told when the order was asked. After two fills of the trader's own
+  inside 2 s whose reports come one by one - an entry and, half a second
+  later, its stop leg - the broker can have told the first and not the second:
+  the order was then sized on the position after the entry alone, a close can
+  have been sent for MORE than is held (the excess opens a short), and the
+  working rest of the stop can have been cancelled for it (the reply's
+  `replaced` names it). Staged as the picture
+  `entry-and-its-leg-both-never` of
+  `tests/test_position_picture_exit_differential.py`: flat, BUY 100 with an
+  attached stop fills, the leg sells 40 (60 held), "100" is told at 1.45 s and
+  "60" never; `mmr close` of 100 asked 0.7 s after the entry sends SELL 100
+  and cancels the stop's rest, where the stack before the wait existed, asked
+  at 0.7 s, read a flat account and sent nothing - and, asked at the moment
+  that wait ends, sends the same SELL 100. For the report after a fill the 2 s
+  run from the latest fill of the trader's own, so the seconds waited are what
+  was left of them - the line reads `when the 2s were up` all the same
+  (`waited 1.80s` for an order asked 0.2 s after that fill). The cause is one
+  of: the broker's
   report is later than 2 s; a trade made elsewhere on the instrument (TWS,
   another API client) within 2 s of the trader's own fill - the size told is
   then not the size its own fills explain, and the order was judged on the

@@ -583,7 +583,16 @@ execution report or status is behind (FN-AB), an order the broker has not
 acknowledged (FN-B) and a fill of an order MMR did not place are not covered:
 no rule of this contract covers them and nothing repairs them
 ([the execution model's manual](EXECUTION_MODEL.md), section 10: FN-A, FN-AB,
-FN-B; `tests/invariants/test_execution_path.py`). On the paper gateway the
+FN-B; `tests/invariants/test_execution_path.py`). An order whose report has
+not come when its wait ends is judged as an order asked at that moment was
+judged before the wait existed, on the size the broker has told by then.
+After two fills of the trader's own inside the 2 s whose reports come one by
+one, the later report outside the 2 s, that is the report of the first fill
+alone: an exit can then be sent for more than is held and can cancel the
+caller's own working stop, exactly as the same request asked at that moment
+did before the wait existed
+(`tests/test_position_picture_exit_differential.py`, the picture
+`entry-and-its-leg-both-never`). On the paper gateway the
 old picture after an opening fill was measured to last about a second and a
 half (the two opening fills among the four paper fills of 2026-12-14 and
 2026-12-15: a position message with the old size within 16 ms of the fill's
