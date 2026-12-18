@@ -1044,7 +1044,9 @@ def test_what_unit_w1_changed_is_said_and_what_it_names_is_in_the_tree():
     says(10, '**583 of 1,104 branches are reached, function for function what was on record, and each of the other '
              '521 has its signed line: every one was carried by identity to the branch it was written for, none '
              'was written, and no branch crossed between reached and not reached.**',
-         '58 branches run in one scenario more and two in one fewer',
+         '**the number of scenarios that 66 branches run in, which is one scenario\'s doing**',
+         '64 branches run in one scenario more and two in one fewer',
+         'It takes 43 more branches of `Trader._place_expressive_order` there, 14 of the flip\'s split',
          '(`410d74e4...ee7f`, where the published tree\'s is `d260b84a...5bf8`)',
          '`static` and `probes` hold on the new ledger (55 probes, each takes its branch), and the four tests pass.',
          '**And the gate is GREEN on the final tree, to both digests.**',
@@ -1068,6 +1070,17 @@ def test_what_unit_w1_changed_is_said_and_what_it_names_is_in_the_tree():
     # its bound one fill behind. The model stages no sequence of it.)
     assert cells == {'EXITS': 9, 'PICTURES': 28} and 9 * 28 == 252 and 9 * 27 == 243
     assert "'entry-and-its-leg-both-never'" in differential and '`entry-and-its-leg-both-never`' in part
+    # What the review of the adaptation asked for (2026-12-18). The account of the ledger counts what the two
+    # ledger files give (66 branches: 64 in one scenario more, of four functions, and two in one fewer); the same
+    # is said over the pin of the reach digest. The published ledger is not a file of this tree, so the figures
+    # are held to each other and to the file's comment, and not counted again here.
+    assert 43 + 14 + 5 + 2 == 64 and 64 + 2 == 66 and 8 + 2 * 3 == 14
+    assert 'sixty branches' not in flat(part) and '58 branches' not in flat(part)
+    over_the_pin = flat(reach.split("REACH = '410d74e4")[0].rsplit('WITH UNIT W1 ON THE TREE', 1)[1].replace('#', ' '))
+    assert ('66 branches run in another NUMBER of scenarios' in over_the_pin
+            and '64 branches that the scenario did not take it takes now (43 of `Trader._place_expressive_order`, 14 '
+                'of the flip\'s split, 5 of `Trader._run_order_intent`, 2 of `Trader._place_standalone_order`)'
+            in over_the_pin)
 
 
 def test_what_the_list_says_a_finding_says_is_what_its_register_keeps_the_shapes_of():

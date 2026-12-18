@@ -2803,14 +2803,23 @@ its question and waits in the three entries of the Trader that take the order lo
 the service's handlers, none of which is of the ten. What differs from the ledger of the
 published tree was read, and is three things. The source lines: 420 decisions are further
 down. The exploration it is of: three scenarios have another record with the unit on the
-tree. And **the number of scenarios that sixty branches run in, which is one scenario's
-doing**: 58 branches run in one scenario more and two in one fewer, and for all sixty the
+tree. And **the number of scenarios that 66 branches run in, which is one scenario's
+doing**: 64 branches run in one scenario more and two in one fewer, and for all 66 the
 scenario is `lag/nominal/long-100/position-late/d3`, where an order asked right after a
 fill now waits for its position report and is judged on the true position. It takes 43
-more branches of `Trader._place_expressive_order` there, 8 of the flip's split, 5 of
-`Trader._run_order_intent` and 2 of `Trader._place_standalone_order`, and no longer the
-two on which a protective stop is refused for a size beyond what the stale report said
-was held. The first sequence of every branch is the one that was on record. So the reach
+more branches of `Trader._place_expressive_order` there, 14 of the flip's split
+(`Trader._place_flip_split`: eight outcomes of its `if`s, and the six of its three `for`
+loops, an item and exhausted for each), 5 of `Trader._run_order_intent` and 2 of
+`Trader._place_standalone_order`, and no longer the two of
+`Trader._place_standalone_order` on which a protective stop is refused for a size beyond
+what the stale report said was held. (Counted again, branch by branch, from the two
+ledger files, the published tree's and this one's, by the pass that answered the review
+of this account; and in the measurement that the ledger was taken from, each of the 64 is
+taken in that scenario and neither of the two is. The account as it was first given said
+sixty, 58 and eight of the flip's split: it had left out the six outcomes of the loops,
+which the ledger counts among its 1,104 as it counts the two outcomes of an `if`. The
+ledger's file was right and was not touched.) The first sequence of every branch is the
+one that was on record. So the reach
 digest is another (`410d74e4...ee7f`, where the published tree's is `d260b84a...5bf8`), and
 its pin in `tests/test_execution_reach.py` says why. `static` and `probes` hold on the new
 ledger (55 probes, each takes its branch), and the four tests pass. `check` was not run:

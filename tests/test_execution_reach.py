@@ -628,13 +628,16 @@ GUARDED_SINCE_W3 = 'Trader._place_order_simple :: except Exception #3 -> caught'
 #
 # WITH UNIT W1 ON THE TREE (the whole measurement of 2026-12-18, on the unit's final tree) it is another, and in
 # ONE scenario's counts alone: 583 of 1,104 as before, the same branch first in the same sequence everywhere, no
-# line written and every line carried - and sixty branches run in another NUMBER of scenarios, every one of them
+# line written and every line carried - and 66 branches run in another NUMBER of scenarios, every one of them
 # for `lag/nominal/long-100/position-late/d3`, the scenario of tier 2 whose record differs with the unit in what
 # is sent and said. An order asked there right after a fill waits for its position report and is judged on the
-# true position: 58 branches that the scenario did not take it takes now (43 of `Trader._place_expressive_order`,
-# 8 of the flip's split, 5 of `Trader._run_order_intent`, 2 of `Trader._place_standalone_order`), and two it took
+# true position: 64 branches that the scenario did not take it takes now (43 of `Trader._place_expressive_order`,
+# 14 of the flip's split, 5 of `Trader._run_order_intent`, 2 of `Trader._place_standalone_order`), and two it took
 # it no longer takes (both of `Trader._place_standalone_order`: a protective stop asked for more than the stale
-# report said was held is not refused for its size there any more).
+# report said was held is not refused for its size there any more). (Counted from the two ledgers, the published
+# tree's and this one's, branch by branch. The account first given said sixty, 58 and "8 of the flip's split": it
+# had left out the six outcomes of that function's three `for` loops, an item and exhausted for each, which the
+# ledger counts among its 1,104 branches as it counts the two outcomes of an `if`. The file was right throughout.)
 REACH = '410d74e47084b6acce3b5843b101b09574139ea80924899216b14b625a37ee7f'
 
 
