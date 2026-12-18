@@ -240,7 +240,7 @@ import pytest
 
 from execution_model import catalogue, explored
 from execution_model.explore import ExploreError, explore, play, sequences_of
-from execution_model.gateway import DISPOSITIONS, X, Y
+from execution_model.gateway import DISPOSITIONS, POSITION_MEASURED, X, Y
 from execution_model.runtime import SENTRY, Runtime
 from execution_model.world import ACCOUNT, CLIENT_ID, HOST, PORT, World
 
@@ -2902,6 +2902,174 @@ def test_a_stop_of_the_process_before_that_fills_after_the_restart_is_a_fill_see
     assert (last.before.truth[X.conid], last.before.told[X.conid], last.before.reported[X.conid]) == (0.0, 0.0, 100.0)
     assert last.after.reported[X.conid] == 0.0 and waited(steps, last) == took
     assert played.orders == 1 + len(frames)
+
+
+# ---------------------------------------------------------------------------
+# THE GATEWAY'S MEASURED MESSAGE ORDER, AND WHAT W1 DOES AGAINST IT
+#
+# Everything above that W1 closes is closed against a broker that tells the true size once, half a second after
+# the fill (`position-late`). THE PAPER GATEWAY WAS MEASURED TO DO OTHERWISE (six fills of one share, 2026-12-14 to
+# 2026-12-16; docs/REMEDIATION_2026-12.md, the paper checks; times from the fill's own Filled status):
+#
+#   a fill that OPENS a position from flat    a position message with the OLD size 16 ms after the status, and the
+#                                             size that reflects the fill 1.42 s and 1.50 s after it;
+#   a fill that CLOSES a position to flat,    the position message with the NEW size 5 to 22 ms BEFORE the fill's
+#   an ADD beside a position, a PARTIAL SALE  own status, and again some milliseconds after it.
+#
+# So on the gateway as measured the picture is behind only after an OPENING fill, and then for a second and a
+# half; and the first position message after such a fill says nothing new. The unit as it was first built ended
+# its wait on that first message, whatever size it carried, and would have closed nothing there (the owner's
+# question (B) of the record's group on the unit). The revision ends the wait on the size that the own fills
+# EXPLAIN (his answer 2 of 2026-12-18, "Compare with expected size"), and its claim is that the stale picture
+# after an opening fill is closed on the gateway as measured, and that after the other fills nothing waits.
+#
+# THAT CLAIM, IN FRONT OF THE MODEL. The simulated gateway has one broker that sends a fill's messages in the
+# measured order (`gateway.POSITION_MEASURED`: the old size again 0.016 s after an opening fill's report and the
+# true size 1.45 s after it; for every other fill the new size, the fill's report 0.01 s later, and the new size
+# again 0.012 s after that). It is NOT one of the catalogue's nine, no scenario explores against it and no record
+# is of it (docs/EXECUTION_MODEL.md, section 11): the sequences below are staged, each played strictly with
+# nobody answering, and each was also played on the published tree with the same gateway, which is where "on the
+# published tree" below comes from. A caller arrives 0.05 s after the fill, inside the window.
+#
+#   after an OPENING fill (from flat)         on the published tree                    with W1
+#     a close of the 100 just bought, where   refused at the door with nothing sent   waits 1.4 s; SELL 100 at the
+#     an approved proposal is asked for       (no share reduces the position told)    market placed, as the exit it is
+#     a protective stop over them (what the   refused, REJECTED, nothing sent:        waits 1.4 s; SELL 100 STP placed
+#     executor asks right after its entry)    `I3/final`, FN-A answers
+#     a SELL of 150 where a proposal is       refused at the door, nothing sent       waits 1.4 s; SELL 100 placed,
+#     asked for                                                                        the 50 that would open refused
+#   after a fill BESIDE a position            the same on both trees, to the frame, to the answer AND TO THE CLOCK:
+#     an add, a partial sale, a close to      nothing waits. The second close after a close to flat is an opening
+#     flat; and the order after it            that the gate is shown, or is refused whole where a proposal is
+#                                             asked for: it opens no short on either tree.
+#
+# WHAT THIS DOES NOT SHOW. The measurement is of one share, long, outside the regular session: a short, a partial
+# fill of ONE order and the regular session were not measured, and the simulated gateway gives a fill that opens a
+# short, and one through zero, the order of the fill it most resembles (tests/execution_model/UNVERIFIED.md). The
+# ungated short of FN-A's first sequence (a second close after a close that filled) needs a picture that shows MORE
+# than is held, and on the gateway as measured no fill has been seen to leave one: that sequence stays pinned
+# against the broker that holds its report back, as what the model cannot rule out. Nothing here was tried against
+# a gateway.
+# ---------------------------------------------------------------------------
+
+W1_TRUE_SIZE_COMES = 1.4                    # the true size is told 1.45 s after an opening fill; the caller arrived at 0.05
+
+
+def judged_as_measured(sequence: str, world: str, start: str) -> tuple:
+    """(the sequence as it ended, every judged step of its world): played as the exploration plays a
+    sequence, strictly (no finding answers for anything), against the broker that sends a
+    fill's messages in the order the paper gateway was measured to send them. Its scenario
+    is made as a probe's is and given that broker; it is no scenario of the catalogue."""
+    probe = {'world': world, 'start': start, 'then': sequence.split(' > ')}
+    scenario = dataclasses.replace(reach.scenario_of(reach.harness(), probe), disposition=POSITION_MEASURED)
+    steps: list = []
+    played = play(scenario, tuple(probe['then']), catalogue.events(), pinned=(), steps=steps)
+    return played, tuple(steps)
+
+
+def test_the_broker_of_the_measured_order_is_none_of_the_catalogues_and_its_times_are_inside_the_bound():
+    from execution_model import gateway
+    assert POSITION_MEASURED.name not in DISPOSITIONS and POSITION_MEASURED.measured
+    assert not [scenario.name for scenario in catalogue.scenarios(3) if scenario.disposition.measured]
+    assert gateway.OLD_SIZE_AGAIN == 0.016 and gateway.TRUE_SIZE_AFTER == 1.45 < W1_BOUND
+    assert W1_TRUE_SIZE_COMES == round(gateway.TRUE_SIZE_AFTER - W1_ARRIVES, 6)
+    assert (gateway.AHEAD, gateway.NEW_SIZE_AGAIN) == (0.01, 0.012) and gateway.AHEAD + gateway.NEW_SIZE_AGAIN < W1_ARRIVES
+
+
+@pytest.mark.parametrize('world, sequence, frames, told', [
+    ('approval-required', 'sdk.approve.buy-100-lmt > fill > simple.sell-100-mkt',
+     [('SELL', '100.0', 'MKT')], (True, 'SUBMITTED', False)),
+    ('approval-required', 'sdk.approve.buy-100-lmt > fill > protect.stp',
+     [('SELL', '100.0', 'STP')], (True, 'SUBMITTED', False)),
+    ('approval-required', 'sdk.approve.buy-100-lmt > fill > simple.sell-150-mkt',
+     [('SELL', '100.0', 'MKT')], (True, 'PARTIAL', False)),
+    ('nominal', 'simple.buy-100-mkt > fill > protect.stp',
+     [('SELL', '100.0', 'STP')], (True, 'SUBMITTED', False)),
+    ('nominal', 'simple.buy-100-mkt > fill > simple.sell-100-mkt',
+     [('SELL', '100.0', 'MKT')], (True, 'SUBMITTED', False)),
+], ids=['a-close-where-a-proposal-is-asked-for', 'a-protective-stop-where-a-proposal-is-asked-for',
+        'a-sell-of-150-where-a-proposal-is-asked-for', 'a-protective-stop', 'a-close'])
+def test_after_an_opening_fill_in_the_measured_order_the_next_order_waits_for_the_true_size_and_is_judged_on_it(
+        world, sequence, frames, told):
+    """To the frame, to what the caller is told and to the clock. Nothing is held; 100 are bought
+    and the fill is reported; 16 ms later the broker says once more that nothing is held, and
+    it will say 100 a second and a half after the fill. An order on the instrument is asked
+    0.05 s after the fill. The repeated old size does NOT end its wait (the own fill explains
+    a size of 100, and the broker tells nothing of the kind): it waits 1.4 s, for the message
+    that says 100, and is judged on that. The close of the 100 is placed as the exit it is,
+    with no margin preview, where a proposal is asked for as where nothing is wrong; the
+    protective stop over them is placed; the SELL of 150 goes out for the 100 that are held
+    and its other 50 are refused for want of a proposal. The strict specification says
+    nothing of any step. (On the published tree each is read on a position of nothing: the
+    close and the SELL of 150 are refused at the door, the stop is refused for good, and
+    where nothing is wrong the close goes the way of an opening.)"""
+    played, steps = judged_as_measured(sequence, world, 'flat')
+    assert [stated(verdict, step) for step in steps for verdict in step.verdicts] == []
+    last = [step for step in steps if step.kind == 'call'][-1]
+    assert [(wire.side, wire.quantity, wire.order_type, wire.what_if) for wire in last.received] == [
+        frame + (False,) for frame in frames]                   # no preview: it went out as a reduction
+    assert (last.report.ok, last.report.status, last.report.not_submitted) == told
+    assert last.evidence.cancels == () and len(last.report.order_ids) == 1
+    # Asked with 100 held and the report saying nothing is; judged, 1.4 s later, with the report saying 100.
+    assert (last.before.truth[X.conid], last.before.told[X.conid], last.before.reported[X.conid]) == (100.0, 100.0, 0.0)
+    assert last.after.reported[X.conid] == 100.0 and waited(steps, last) == W1_TRUE_SIZE_COMES
+    assert played.orders == 2
+
+
+def test_the_second_close_after_an_opening_fill_and_a_close_in_the_measured_order_opens_no_short():
+    """The sequence of FN-A's first pin with the fills in the measured order, where an approved
+    proposal is asked for. From flat: 100 are bought; a close of all 100 is asked inside the
+    window after that opening fill, waits 1.4 s for the true size and is placed; it fills (a
+    close to flat: the broker says "nothing held" BEFORE the fill's own status); and a second
+    close of 100 is asked 0.05 s later. Nothing is behind, so it waits for nothing; it is
+    read on a position of nothing, which is what is held, and is refused whole at the door
+    for want of an approved proposal: no frame, "not submitted", at once. No short is
+    opened, and the strict specification says nothing of any step."""
+    sequence = 'sdk.approve.buy-100-lmt > fill > simple.sell-100-mkt > fill > simple.sell-100-mkt'
+    played, steps = judged_as_measured(sequence, 'approval-required', 'flat')
+    assert [stated(verdict, step) for step in steps for verdict in step.verdicts] == []
+    _buy, first, second = [step for step in steps if step.kind == 'call']
+    assert _frames(first) == [('SELL', '100.0', 'MKT')] and waited(steps, first) == W1_TRUE_SIZE_COMES
+    assert (first.report.ok, first.report.status) == (True, 'SUBMITTED')
+    assert second.received == () and second.evidence.cancels == ()
+    assert (second.report.ok, second.report.status, second.report.not_submitted) == (False, '', True)
+    assert (second.before.truth[X.conid], second.before.told[X.conid], second.before.reported[X.conid]) == (
+        0.0, 0.0, 0.0)
+    assert waited(steps, second) == 0.0 and steps[-1].after.truth[X.conid] == 0.0
+    assert _live(steps[-1].after) == [] and played.orders == 2
+
+
+@pytest.mark.parametrize('world, sequence, frames, told, held, took', [
+    ('nominal', 'simple.buy-100-mkt > fill > simple.sell-40-mkt',
+     [('SELL', '40.0', 'MKT', False)], (True, 'SUBMITTED', False), 200.0, 0.0),
+    ('nominal', 'simple.sell-40-mkt > fill > simple.sell-40-mkt',
+     [('SELL', '40.0', 'MKT', False)], (True, 'SUBMITTED', False), 60.0, 0.0),
+    ('nominal', 'simple.sell-40-mkt > fill > protect.stp',
+     [('SELL', '60.0', 'STP', False)], (True, 'SUBMITTED', False), 60.0, 0.0),
+    ('nominal', 'simple.sell-100-mkt > fill > simple.sell-100-mkt',
+     [('SELL', '100.0', 'MKT', True), ('SELL', '100.0', 'MKT', False)], (True, 'SUBMITTED', False), 0.0, 0.1),
+    ('approval-required', 'simple.sell-100-mkt > fill > simple.sell-100-mkt', [], (False, '', True), 0.0, 0.0),
+], ids=['after-an-add', 'after-a-partial-sale', 'a-stop-after-a-partial-sale', 'after-a-close-to-flat',
+        'after-a-close-to-flat-where-a-proposal-is-asked-for'])
+def test_after_a_fill_beside_a_position_in_the_measured_order_the_next_order_adds_no_wait(
+        world, sequence, frames, told, held, took):
+    """To the frame, to what the caller is told and to the clock: what the same request does on the
+    published tree, to all three. 100 are held; an add, a partial sale or a close to flat
+    fills, and the broker tells the NEW size before the fill's own status (and once more
+    after it). The order that follows 0.05 s later is asked on a picture that is true and
+    waits for NOTHING: an exit or a stop takes no time of the world's clock, and the second
+    close after a close to flat is the opening it is (a margin preview, a tenth of a second,
+    and the order; refused whole and at once where a proposal is asked for). The early report
+    starts no wait and the fill that follows it leaves nothing to wait for. The strict
+    specification says nothing of any step."""
+    played, steps = judged_as_measured(sequence, world, 'long-100')
+    assert [stated(verdict, step) for step in steps for verdict in step.verdicts] == []
+    last = [step for step in steps if step.kind == 'call'][-1]
+    assert [(wire.side, wire.quantity, wire.order_type, wire.what_if) for wire in last.received] == frames
+    assert (last.report.ok, last.report.status, last.report.not_submitted) == told
+    assert last.evidence.cancels == ()
+    assert last.before.truth[X.conid] == last.before.told[X.conid] == last.before.reported[X.conid] == held
+    assert last.after.reported[X.conid] == held and waited(steps, last) == took
 
 
 # ---------------------------------------------------------------------------
