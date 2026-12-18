@@ -276,6 +276,31 @@ def test_a_fill_explains_part_of_what_a_message_carried():
     assert said == [False, False, False] and picture.gap == 0.0
 
 
+def test_a_fill_that_overshoots_what_a_message_carried_is_behind_from_that_fill():
+    """A message carried 1 before any fill's event; then the fill's event says 3 traded (the
+    report was one partial fill behind when it ran ahead). The 2 it did not carry are
+    unreported: behind, counted from the fill - until the message that carries them."""
+    picture, said = play(10, [('size', 11, 0.0), ('fill', +3, 0.01), ('size', 13, 0.4)])
+
+    assert said == [False, True, False]
+    behind_now, _ = play(10, [('size', 11, 0.0), ('fill', +3, 0.01)])
+    assert behind_now == Picture(11.0, 2.0, True, T + 0.01)
+
+
+def test_a_fill_beside_a_change_made_elsewhere_in_the_same_moment_is_behind():
+    """99 are told where 100 were - sold elsewhere, a hundredth of a second ago. An own BUY 2
+    fills. The change before it is not this fill's report (it went the other way): the fill
+    is unreported, the report is behind from the fill, and the message that carries the fill
+    (101) leaves what was sold elsewhere unexplained - one wait, until the bound after the
+    fill. The same with an own SELL 2: behind as well."""
+    bought, said = play(100, [('size', 99, -0.01), ('fill', +2, 0.0), ('size', 101, 0.4)])
+    assert said == [False, True, True] and bought.by_fill and bought.at == T
+    assert pp.behind_until(bought, T + 1.9, BOUND) == T + BOUND
+
+    sold, said = play(100, [('size', 99, -0.01), ('fill', -2, 0.0)])
+    assert said == [False, True] and sold == Picture(99.0, -1.0, True, T)
+
+
 @pytest.mark.parametrize('size', [None, float('nan'), float('inf'), -float('inf'), 1.7976931348623157e308, 1e300])
 def test_a_size_that_cannot_be_read_is_no_size_and_leaves_no_state(size):
     behind_now = fill(pp.after_positions_read(100), -20, T)
