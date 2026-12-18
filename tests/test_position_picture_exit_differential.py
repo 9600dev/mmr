@@ -12,7 +12,7 @@ strategy's close beside its own stop; a protective stop; the emergency close; th
 short (100 short where the others are 100 long: "bought" and "sold" below are then the order
 that GROWS the position and the one that reduces it).
 
-THE PICTURES (twenty-seven), the state in which each exit is asked:
+THE PICTURES (twenty-eight), the state in which each exit is asked:
 
     current           nothing has filled: the trader's picture is the broker's
     bought-reported   a BUY 100 of this service has filled and its position report has arrived
@@ -67,6 +67,15 @@ THE PICTURES (twenty-seven), the state in which each exit is asked:
                       "100" ended the wait, and the exit was judged on a position that was
                       never held
 
+  and, since the confirmation of that revision, the wait that ends by its bound on a picture
+  that CHANGED while it lasted:
+
+    entry-and-its-leg-both-never   the same entry and leg, and the report that carries BOTH
+                      never comes: the old size (0) 16 ms after the entry's fill, the size
+                      after the entry ALONE (100) at 1.45 s, and nothing after it. The wait
+                      ends by the bound after the latest own fill - 2.0 s after the LEG's,
+                      1.8 s after the exit was asked - with 100 told and 60 held
+
 WHAT IS COMPARED, for every cell: every order that reached the broker for the exit (type, side,
 quantity, owner), the stop (cancelled / working / filled / none), what is working when the call
 returns, how the reply reads, the seconds of the loop's clock the call took, and the position
@@ -74,10 +83,11 @@ reads and quote reads the Trader made for it.
 
 THE RESULT. ``SEEN`` is what this tree does. The same cells were recorded on the unit's base
 (3b1d1b36: this file and ``tests/position_picture_support.py`` in a scratch worktree of the
-base, ``MMR_W1_DIFFERENTIAL=record``; the eleven pictures of the revision on the published
-tree, 1a9a55c5, where every cell of the file was run again with ``MMR_W1_DIFFERENTIAL=base``);
-``AT_BASE`` holds every cell in which the base differs, and the last test states the five
-rules every cell obeys:
+base, ``MMR_W1_DIFFERENTIAL=record``; the eleven pictures of the revision, and the one added
+after its confirmation, on the published tree, 1a9a55c5, where every cell of the file was run
+again with ``MMR_W1_DIFFERENTIAL=base``); ``AT_BASE`` holds every cell in which the base
+differs, and ``test_the_two_trees_differ_only_as_the_owner_decided`` states the six rules
+every cell obeys:
 
     IN NO STATE   (``current``, a fill that was reported, the holding listed by the connection
             while its set-up is owed; a fill whose report arrived before its own status; a
@@ -87,7 +97,10 @@ rules every cell obeys:
             asked inside a set-up, of a holding the connection has listed, is placed at once
             on both trees.
     NEVER   the picture never comes: the same orders reach the broker, the same exits stay
-            working and the reply reads the same; the call took exactly 2.0 s longer.
+            working and the reply reads the same; the call took exactly 2.0 s longer. (In
+            these pictures NOTHING is told while the wait lasts: the picture at its end is
+            the picture at the asking. Where something is told meanwhile, and it is not the
+            whole of it: ONE FILL BEHIND, below.)
     BEHIND  the picture arrives 0.4 s later: the cell IS the base's cell in the picture that is
             current (``CURRENT_OF``: the same fill reported at once; the row with its size; the
             holding listed while the set-up is owed) - the same orders, stop, working orders
@@ -114,14 +127,34 @@ rules every cell obeys:
             reported - 1.25 s later: the wait ends at the report that carries BOTH fills
             (1.95 s after the entry's fill; the exit was asked at 0.7 s), not at the report
             of the entry alone.
+    ONE FILL BEHIND   the same two fills, the report of the entry ALONE told while the wait
+            lasts and the report that carries both never (``entry-and-its-leg-both-never``):
+            the wait ends by the bound after the latest own fill, and the cell is the base's
+            cell FOR THE SAME REQUEST ASKED AT THE MOMENT THE WAIT ENDS - the same orders,
+            stop, working orders and reply - 1.8 s after it was asked. That second recording
+            is ``ASKED_WHEN_THE_WAIT_ENDS``; its own test plays it on the tree it runs on, and
+            the two trees agree in it to the read and the clock (no state holds by then).
+            THIS IS WHAT "WAIT 2 S, THEN AS TODAY" IS, IN FULL: an order whose picture has not
+            come when its wait ends is judged as the base judges an order asked at that
+            moment, on the size told THEN. In the NEVER pictures that is the size told at the
+            asking. After two own fills inside the bound whose reports come one by one, the
+            later report outside the bound, it is the report of the FIRST fill alone: a size
+            that is not the size at the asking and not the size held (100 told, where the
+            base asked at 0.7 s was told nothing, and 60 are held). So in eight of the nine
+            the cell is NOT the base's cell at the same instant (the ninth, the partial close
+            at a limit, is the same order on both: 40 fits beside the leg's rest on the 100
+            told, and the base sent it on the flat picture as an opening), and in none of
+            the nine is it the base's cell in the picture that is current.
 
 (Six cells are outside those rules and the same on both trees: the doors that read no position
 before the order lock - the reduce-only close, the protective stop, the emergency close - do
 not look for a row without a size.)
 
 ``AT_BASE`` labels a cell WAIT where only the clock and the reads of the second look differ
-from the base's own cell, and TRUE where the order itself differs - because it was judged on
-the true picture. What TRUE means, by picture:
+from the base's own cell, TRUE where the order itself differs because it was judged on the
+true picture, and LATER where it differs because it was judged on the picture told when the
+wait ended, which is NOT the true one (the rule ONE FILL BEHIND; what LATER means is said
+after the list). What TRUE means, by picture:
 
   * the position GREW (200 held, 100 told): an exit goes out WHOLE instead of cut down or
     split into an exit and an opening; a stop that fits beside the exit is not cancelled;
@@ -145,7 +178,7 @@ the true picture. What TRUE means, by picture:
   * the row stated no size / the positions were unread: an exit the base REFUSED is sent,
     and is the order of the current picture. With it comes what a close does to the caller's
     own stop there: the stop is displaced to make room and named in the reply. That is one
-    of the two kinds of cell in which a working stop that the base kept is cancelled - the
+    of the three kinds of cell in which a working stop that the base kept is cancelled - the
     base kept it because it refused the close;
   * an entry from flat and its leg, the reports one by one (60 held, NOTHING told when the
     base judged): the base took a close for an OPENING of a short - or, where the request
@@ -153,12 +186,40 @@ the true picture. What TRUE means, by picture:
     "opening" sell and 60 of stop against 60 held. Here the exit is judged on the 60: the
     reduce-only close sells them; a close of 100 is an exit of 60 and a gated opening of 40;
     and, as on the base once both reports are in, the close displaces the caller's own stop
-    and names it. This is the other kind of cell in which a working stop that the base kept
+    and names it. This is the second kind of cell in which a working stop that the base kept
     is cancelled (seven cells, named by the test below) - the base kept it because it did
     not know the position the stop protects was being closed. The record of the unit has had
     this consequence since the execution model found it ("the working rest of a partly
     filled protective stop is cancelled and named by a direct exit ... It is what the
     request does against a prompt broker").
+
+What LATER means - the picture ``entry-and-its-leg-both-never``, all nine cells of it (60
+held, 100 told when the wait ends, the leg's rest of 60 working). The base, asked at the same
+instant, judged on the FLAT picture: it sent nothing where the request may only reduce, or
+one order as an opening, and left the leg's rest working. This tree, 1.8 s later, judges on
+the 100 told:
+
+  * in SEVEN cells it sends MORE THAN IS HELD and cancels the stop the base kept (the third
+    kind of cell in which a working stop that the base kept is cancelled, and the only one in
+    which the order is not judged on the true picture). The plain
+    close, the reduce-only close, the close beside the operator's own stop, the strategy's
+    close and the cover send 100 against the 60 held; the order through zero sends 100 as its
+    exit and 30 as a gated opening; a protective stop for 100 is placed over the 60 held. In
+    each the caller's own stop - the leg's working rest - is displaced and named in the reply
+    (the protective stop takes its place);
+  * in the other TWO it sends no more than is held and the leg's rest stays working beside
+    it: the partial close at a limit (40 - the one cell of the nine labelled WAIT: the base
+    sent the same order), and the emergency close (40: what the leg's rest, another owner's,
+    leaves of the 100 told; the base refused it for want of inventory). What the order and
+    the leg's rest can sell together is then 100, against the 60 held.
+
+Each of the nine IS the base's own cell for the same request asked when the wait ends
+(asserted cell by cell, and that recording is played on both trees); none is a new rule, and
+none is the true picture's cell. They are named here, and by the test below, because the
+first rule of this system is about exits and "more than is held" and "a stop the base kept
+is cancelled" are true of them. It takes two own fills inside 2 s and a report later than the
+bound after the second; the message order of the gateway after two own fills inside 2 s has
+not been measured.
 
 ONE LIMIT, stated and pinned by ``test_an_order_asked_during_the_wait_is_served_first``: an
 order that waits is served, afterwards, like an order asked when its wait ended. An order of
@@ -247,25 +308,28 @@ PICTURES = {
     # attached stop fills, and half a second later the stop leg trades 40 of it.
     'entry-and-its-leg-reported': ('entry and leg', 0),
     'entry-and-its-leg': ('entry and leg', None),
+    'entry-and-its-leg-both-never': ('entry and leg', None),
 }
 # The entry and its leg: when the leg trades, and when the exit is asked, after the entry's fill.
 LEG_FILLS_AT, ASKED_AT = 0.5, 0.7
 # What else happens in a picture, beside the fill and its report:
 #   'old size'   a position message that REPEATS the size told before the fill arrives 16 ms
 #                after it (measured after a fill that opens a position from flat);
-#   'pause'      the exit is asked this long after the fill (the others: at once);
+#   'pause'      the exit is asked this long after the fill (the others: at once; after an
+#                entry and its leg: this long after ``ASKED_AT``);
 #   'elsewhere'  this many are bought elsewhere - TWS, another API client - in the moment of
 #                the fill: the broker's report carries them, the own fill does not explain them;
 #   'one by one' the reports of an entry from flat and of its leg come one by one, in the order
 #                and at the lags the gateway sent them after an opening fill: the OLD size, then
 #                the size after the entry alone, then the size after both - seconds after the
-#                entry's fill.
+#                entry's fill (None for the last: the report that carries both never comes).
 ALSO = {
     'bought-old-size-first': {'old size': 0.016}, 'sold-old-size-first': {'old size': 0.016},
     'part-sold-old-size-first': {'old size': 0.016},
     'sold-never-later': {'pause': 2.5},
     'part-sold-elsewhere-reported': {'elsewhere': 10}, 'part-sold-elsewhere': {'elsewhere': 10},
     'entry-and-its-leg': {'one by one': (0.016, 1.45, 1.95)},
+    'entry-and-its-leg-both-never': {'one by one': (0.016, 1.45, None)},
 }
 # The picture that is CURRENT where the one named is behind: the same fill, reported at once;
 # the row with its size; the holding listed by the connection while the set-up is owed.
@@ -291,6 +355,10 @@ UNEXPLAINED = ('part-sold-elsewhere', 'part-sold-elsewhere-reported')
 # The pictures in which own fills went opposite ways and their reports come one by one: the
 # wait ends at the report that carries BOTH - this long after the exit was asked.
 ONE_BY_ONE = {'entry-and-its-leg': 1.95 - ASKED_AT}
+# The pictures in which own fills went opposite ways, the report of the first alone is told and
+# the report that carries BOTH never comes: the wait ends by the bound after the LATEST own
+# fill (the leg's) - this long after the exit was asked - on a picture one fill behind.
+ONE_FILL_BEHIND = {'entry-and-its-leg-both-never': LEG_FILLS_AT + 2.0 - ASKED_AT}
 
 
 def _reads(result):
@@ -348,7 +416,8 @@ def observe(tmp_path, name, picture_name):
                     old, entry_alone, both = one_by_one
                     loop.call_later(old, picture.tell, conid, 0)
                     loop.call_later(entry_alone, picture.tell, conid, sign * 100)
-                    loop.call_later(both, picture.report, conid)
+                    if both is not None:
+                        loop.call_later(both, picture.report, conid)
                 await asyncio.sleep(LEG_FILLS_AT)
                 broker.fill(stop_id, 40)
                 assert broker.held(audit()) == sign * 60
@@ -1388,6 +1457,42 @@ SEEN = {
         (('MKT', 'BUY', 60.0, 'manual'), ('MKT', 'BUY', 40.0, 'manual')),
         'stop-cancelled', (('MKT', 'BUY', 40.0), ('MKT', 'BUY', 60.0)),
         ('ok', 'replaced'), 1.25, 9, 1),
+    ('plain-close', 'entry-and-its-leg-both-never'): (
+        (('MKT', 'SELL', 100.0, 'manual'),),
+        'stop-cancelled', (('MKT', 'SELL', 100.0),),
+        ('ok', 'replaced'), 1.8, 8, 0),
+    ('reduce-only-close', 'entry-and-its-leg-both-never'): (
+        (('MKT', 'SELL', 100.0, 'manual'),),
+        'stop-cancelled', (('MKT', 'SELL', 100.0),),
+        ('ok', 'replaced'), 1.8, 6, 0),
+    ('partial-close-at-a-limit', 'entry-and-its-leg-both-never'): (
+        (('LMT', 'SELL', 40.0, 'manual'),),
+        'stop-working', (('LMT', 'SELL', 40.0), ('STP', 'SELL', 100.0)),
+        ('ok',), 1.8, 6, 0),
+    ('close-beside-own-stop', 'entry-and-its-leg-both-never'): (
+        (('MKT', 'SELL', 100.0, 'manual'),),
+        'stop-cancelled', (('MKT', 'SELL', 100.0),),
+        ('ok', 'replaced'), 1.8, 8, 0),
+    ('through-zero', 'entry-and-its-leg-both-never'): (
+        (('MKT', 'SELL', 100.0, 'manual'), ('MKT', 'SELL', 30.0, 'manual')),
+        'stop-cancelled', (('MKT', 'SELL', 30.0), ('MKT', 'SELL', 100.0)),
+        ('ok', 'replaced'), 1.8, 9, 1),
+    ('strategy-close-beside-its-stop', 'entry-and-its-leg-both-never'): (
+        (('MKT', 'SELL', 100.0, 'orb_audit'),),
+        'stop-cancelled', (('MKT', 'SELL', 100.0),),
+        ('ok', 'replaced'), 1.8, 8, 0),
+    ('protective-stop', 'entry-and-its-leg-both-never'): (
+        (('STP', 'SELL', 100.0, 'proposal'),),
+        'stop-cancelled', (('STP', 'SELL', 100.0),),
+        ('ok', 'replaced'), 1.8, 5, 0),
+    ('emergency-close', 'entry-and-its-leg-both-never'): (
+        (('MKT', 'SELL', 40.0, 'orb_audit'),),
+        'stop-working', (('MKT', 'SELL', 40.0), ('STP', 'SELL', 100.0)),
+        ('ok',), 1.8, 6, 0),
+    ('cover-of-a-short', 'entry-and-its-leg-both-never'): (
+        (('MKT', 'BUY', 100.0, 'manual'),),
+        'stop-cancelled', (('MKT', 'BUY', 100.0),),
+        ('ok', 'replaced'), 1.8, 8, 0),
 }
 
 # The cells in which the base differs: (what the base does, the class of the difference).
@@ -1945,6 +2050,87 @@ AT_BASE = {
         (('MKT', 'BUY', 100.0, 'manual'),),
         'stop-working', (('MKT', 'BUY', 100.0), ('STP', 'BUY', 100.0)),
         ('ok',), 0.0, 4, 1), 'TRUE'),
+    ('plain-close', 'entry-and-its-leg-both-never'): ((
+        (('MKT', 'SELL', 100.0, 'manual'),),
+        'stop-working', (('MKT', 'SELL', 100.0), ('STP', 'SELL', 100.0)),
+        ('ok',), 0.0, 4, 1), 'LATER'),
+    ('reduce-only-close', 'entry-and-its-leg-both-never'): ((
+        (),
+        'stop-working', (('STP', 'SELL', 100.0),),
+        ('never-sent',), 0.0, 2, 0), 'LATER'),
+    ('partial-close-at-a-limit', 'entry-and-its-leg-both-never'): ((
+        (('LMT', 'SELL', 40.0, 'manual'),),
+        'stop-working', (('LMT', 'SELL', 40.0), ('STP', 'SELL', 100.0)),
+        ('ok',), 0.0, 4, 1), 'WAIT'),
+    ('close-beside-own-stop', 'entry-and-its-leg-both-never'): ((
+        (('MKT', 'SELL', 100.0, 'manual'),),
+        'stop-working', (('MKT', 'SELL', 100.0), ('STP', 'SELL', 100.0)),
+        ('ok',), 0.0, 4, 1), 'LATER'),
+    ('through-zero', 'entry-and-its-leg-both-never'): ((
+        (('MKT', 'SELL', 130.0, 'manual'),),
+        'stop-working', (('MKT', 'SELL', 130.0), ('STP', 'SELL', 100.0)),
+        ('ok',), 0.0, 4, 1), 'LATER'),
+    ('strategy-close-beside-its-stop', 'entry-and-its-leg-both-never'): ((
+        (('MKT', 'SELL', 100.0, 'orb_audit'),),
+        'stop-working', (('MKT', 'SELL', 100.0), ('STP', 'SELL', 100.0)),
+        ('ok',), 0.0, 4, 1), 'LATER'),
+    ('protective-stop', 'entry-and-its-leg-both-never'): ((
+        (),
+        'stop-working', (('STP', 'SELL', 100.0),),
+        ('never-sent', 'does-not-reduce'), 0.0, 2, 0), 'LATER'),
+    ('emergency-close', 'entry-and-its-leg-both-never'): ((
+        (),
+        'stop-working', (('STP', 'SELL', 100.0),),
+        ('never-sent', 'no-inventory'), 0.0, 1, 0), 'LATER'),
+    ('cover-of-a-short', 'entry-and-its-leg-both-never'): ((
+        (('MKT', 'BUY', 100.0, 'manual'),),
+        'stop-working', (('MKT', 'BUY', 100.0), ('STP', 'BUY', 100.0)),
+        ('ok',), 0.0, 4, 1), 'LATER'),
+}
+
+# The second recording behind the rule ONE FILL BEHIND: what the base does for the SAME REQUEST
+# asked at the moment the wait of ``entry-and-its-leg-both-never`` ends - 1.8 s later than in
+# the picture, 2.0 s after the leg's fill: 100 told, 60 held, the leg's rest working. Recorded
+# on the published tree, 1a9a55c5 (``MMR_W1_DIFFERENTIAL=record``), and played on the tree it
+# runs on by ``test_the_same_request_asked_when_that_wait_ends``: this tree does exactly the
+# same, to the read and the clock - the bound after the latest own fill is up, no state holds.
+ASKED_WHEN_THE_WAIT_ENDS = {
+    'plain-close': (
+        (('MKT', 'SELL', 100.0, 'manual'),),
+        'stop-cancelled', (('MKT', 'SELL', 100.0),),
+        ('ok', 'replaced'), 0.0, 7, 0),
+    'reduce-only-close': (
+        (('MKT', 'SELL', 100.0, 'manual'),),
+        'stop-cancelled', (('MKT', 'SELL', 100.0),),
+        ('ok', 'replaced'), 0.0, 6, 0),
+    'partial-close-at-a-limit': (
+        (('LMT', 'SELL', 40.0, 'manual'),),
+        'stop-working', (('LMT', 'SELL', 40.0), ('STP', 'SELL', 100.0)),
+        ('ok',), 0.0, 5, 0),
+    'close-beside-own-stop': (
+        (('MKT', 'SELL', 100.0, 'manual'),),
+        'stop-cancelled', (('MKT', 'SELL', 100.0),),
+        ('ok', 'replaced'), 0.0, 7, 0),
+    'through-zero': (
+        (('MKT', 'SELL', 100.0, 'manual'), ('MKT', 'SELL', 30.0, 'manual')),
+        'stop-cancelled', (('MKT', 'SELL', 30.0), ('MKT', 'SELL', 100.0)),
+        ('ok', 'replaced'), 0.0, 8, 1),
+    'strategy-close-beside-its-stop': (
+        (('MKT', 'SELL', 100.0, 'orb_audit'),),
+        'stop-cancelled', (('MKT', 'SELL', 100.0),),
+        ('ok', 'replaced'), 0.0, 7, 0),
+    'protective-stop': (
+        (('STP', 'SELL', 100.0, 'proposal'),),
+        'stop-cancelled', (('STP', 'SELL', 100.0),),
+        ('ok', 'replaced'), 0.0, 5, 0),
+    'emergency-close': (
+        (('MKT', 'SELL', 40.0, 'orb_audit'),),
+        'stop-working', (('MKT', 'SELL', 40.0), ('STP', 'SELL', 100.0)),
+        ('ok',), 0.0, 6, 0),
+    'cover-of-a-short': (
+        (('MKT', 'BUY', 100.0, 'manual'),),
+        'stop-cancelled', (('MKT', 'BUY', 100.0),),
+        ('ok', 'replaced'), 0.0, 7, 0),
 }
 
 
@@ -1960,6 +2146,26 @@ def test_what_reaches_the_broker_for_an_exit_in_each_position_picture(tmp_path, 
     assert seen == expected
 
 
+@pytest.mark.parametrize('name', list(EXITS))
+def test_the_same_request_asked_when_that_wait_ends(tmp_path, monkeypatch, name):
+    """The second recording behind the rule ONE FILL BEHIND, played on the tree this runs on.
+
+    The picture ``entry-and-its-leg-both-never``, and the exit asked 1.8 s LATER than in it:
+    2.5 s after the entry's fill, the moment at which the wait of the exit asked at 0.7 s
+    ends. On the base (``MMR_W1_DIFFERENTIAL=base``, a worktree of the published tree) this
+    is "what the base does for the request asked at the end of the wait", which the rule
+    compares this tree's cell with. On this tree it is the same in every field, the reads and
+    the clock included: the bound after the latest own fill is up, so no state holds and
+    nothing is waited for."""
+    picture = 'entry-and-its-leg-both-never'
+    monkeypatch.setitem(ALSO, picture, dict(ALSO[picture], pause=ONE_FILL_BEHIND[picture]))
+    seen = observe(tmp_path, name, picture)
+    if os.environ.get('MMR_W1_DIFFERENTIAL') == 'record':
+        print(f'\nRECORD {name!r}: {seen!r},')
+        return
+    assert seen == ASKED_WHEN_THE_WAIT_ENDS[name]
+
+
 def _at_base(cell):
     return AT_BASE[cell][0] if cell in AT_BASE else SEEN[cell]
 
@@ -1969,18 +2175,36 @@ NO_LOOK_FOR_A_ROW = ('reduce-only-close', 'protective-stop', 'emergency-close')
 
 
 def test_the_two_trees_differ_only_as_the_owner_decided():
-    """Every cell obeys one of five rules (the file's head): IN NO STATE the trees are the
+    """Every cell obeys one of six rules (the file's head): IN NO STATE the trees are the
     same; where the picture NEVER comes the cell is the base's, 2.0 s later; where it arrives
     BEHIND by 0.4 s the cell is the base's cell IN THE PICTURE THAT IS CURRENT, 0.4 s later;
     where the size told is not the size the own fill explains (UNEXPLAINED) the cell is the
     base's cell in the picture that is current, 2.0 s later - the bound after the fill; where
     own fills went opposite ways and are reported ONE BY ONE it is the base's cell in the
-    picture that is current, at the report that carries both."""
+    picture that is current, at the report that carries both; and where the report of the
+    first is told and the report that carries both never comes (ONE FILL BEHIND) it is the
+    base's cell for the same request ASKED AT THE MOMENT THE WAIT ENDS - the bound after the
+    latest own fill - which in eight of the nine is not the base's cell at the same instant,
+    and in none of them the cell of the picture that is current."""
     assert set(SEEN) == set(_cells()) and set(AT_BASE) <= set(SEEN)
+    assert set(ASKED_WHEN_THE_WAIT_ENDS) == set(EXITS)
     for cell in _cells():
         (name, picture), here, base = cell, SEEN[cell], _at_base(cell)
         if picture in IN_NO_STATE or (picture.startswith('no-size') and name in NO_LOOK_FOR_A_ROW):
             assert cell not in AT_BASE, cell                    # the same, to the read and the clock
+        elif picture in ONE_FILL_BEHIND:
+            then = ASKED_WHEN_THE_WAIT_ENDS[name]
+            assert here[:4] == then[:4], cell                   # the base's cell, asked when the wait ends ...
+            # ... which is the bound after the LATEST own fill: 1.8 s after the exit was asked
+            assert here[4] == pytest.approx(ONE_FILL_BEHIND[picture] + then[4]) and base[4] == 0.0, cell
+            # not the true picture's cell, in any of the nine: the wait ended one fill behind
+            assert here[:4] != _at_base((name, 'entry-and-its-leg-reported'))[:4], cell
+            # and the base asked at the SAME instant is the base of the reports one by one: it
+            # judged on the flat picture from before the entry, whatever was told afterwards
+            assert base == _at_base((name, 'entry-and-its-leg')), cell
+            assert AT_BASE[cell][1] == ('WAIT' if here[:4] == base[:4] else 'LATER'), cell
+            # eight of the nine differ from it; the partial close at a limit is the same order
+            assert (AT_BASE[cell][1] == 'WAIT') == (name == 'partial-close-at-a-limit'), cell
         elif picture.endswith('never'):
             assert here[:4] == base[:4] and (here[4], base[4]) == (2.0, 0.0), cell
             assert AT_BASE[cell][1] == 'WAIT', cell
@@ -2030,14 +2254,22 @@ def test_where_this_tree_sends_less_than_the_base_or_cancels_a_stop_the_base_kep
     is sized to what is held - and a protective stop for 100 is refused whole, as it is on the
     base when the report has arrived. These are orders of a position that IS held.
 
-    A STOP THE BASE KEPT IS CANCELLED in two kinds of cell. Where the base refused the close
+    A STOP THE BASE KEPT IS CANCELLED in three kinds of cell. Where the base refused the close
     beside it (the row stated no size; the positions were unread) and this tree sends that
     close, which displaces the caller's own stop and names it, as the same close does in the
     current picture. And where the base judged the exit on the FLAT picture from before an
     entry whose leg had since traded part of it (the entry and its leg, the reports one by
     one): the base took the close for an opening, or sent nothing, and left the leg's working
     rest beside it; this tree judges it on the 60 that are held, and the close displaces the
-    caller's own stop and names it - exactly the base's cell once both reports are in."""
+    caller's own stop and names it - exactly the base's cell once both reports are in.
+
+    And, the third kind, where MORE THAN IS HELD is sent as well, in one picture: the same entry
+    and leg where the report that carries both never comes (``entry-and-its-leg-both-never``).
+    The wait ends by the bound with 100 told and 60 held, and the order is judged on the 100:
+    seven of the nine send more than the 60 held and displace the leg's working rest (a
+    protective stop for 100 takes its place); the other two send 40 and leave it working.
+    Each is the base's own cell for the same request asked when the wait ends - what the base
+    does today for an order asked at that moment."""
     less = {cell for cell in SEEN if _quantity(SEEN[cell]) < _quantity(_at_base(cell))}
     # the position is GONE, by a report 0.4 s behind - with or without a message that repeats
     # the old size before it
@@ -2066,7 +2298,11 @@ def test_where_this_tree_sends_less_than_the_base_or_cancels_a_stop_the_base_kep
                        for picture in ('no-size-behind', 'unread-behind')}
     judged_flat_at_base = {(name, 'entry-and-its-leg') for name in EXITS
                            if name not in ('protective-stop', 'emergency-close')}
-    assert stop_lost == refused_at_base | judged_flat_at_base
+    one_fill_behind, held_then = 'entry-and-its-leg-both-never', 60.0
+    judged_one_fill_behind = {(name, one_fill_behind) for name in (
+        'plain-close', 'reduce-only-close', 'close-beside-own-stop', 'through-zero',
+        'strategy-close-beside-its-stop', 'protective-stop', 'cover-of-a-short')}
+    assert stop_lost == refused_at_base | judged_flat_at_base | judged_one_fill_behind
     for cell in refused_at_base:
         base = _at_base(cell)
         assert base[0] == () and 'never-sent' in base[3]        # the base refused the close ...
@@ -2084,6 +2320,36 @@ def test_where_this_tree_sends_less_than_the_base_or_cancels_a_stop_the_base_kep
     for name in ('protective-stop', 'emergency-close'):
         assert SEEN[(name, 'entry-and-its-leg')][1] == _at_base((name, 'entry-and-its-leg'))[1] == 'stop-working'
         assert SEEN[(name, 'entry-and-its-leg')][0] == ()
+
+    # The wait that ended by its bound ONE FILL BEHIND (100 told, 60 held): the cells that send
+    # more than is held are the cells that cancel the stop the base kept, seven of the nine.
+    assert {cell for cell in SEEN
+            if cell[1] == one_fill_behind and _quantity(SEEN[cell]) > held_then} == judged_one_fill_behind
+    for cell in judged_one_fill_behind:
+        base, here = _at_base(cell), SEEN[cell]
+        # the base, asked at the same instant, on the flat picture: nothing sent, or ONE order
+        # taken for an opening - and the leg's rest left working
+        assert len(base[0]) <= 1 and base[1] == 'stop-working', cell
+        # this tree: the caller's own stop displaced and named, by an order for more than is
+        # held - the base's own cell for the same request asked when the wait ends
+        assert here[1] == 'stop-cancelled' and 'replaced' in here[3], cell
+        assert here[:4] == ASKED_WHEN_THE_WAIT_ENDS[cell[0]][:4], cell
+    # 100 against the 60 held: the five closes; the exit part of the order through zero (and 30
+    # more as a gated opening); a protective stop for 100 in place of the leg's rest of 60
+    for name in ('plain-close', 'reduce-only-close', 'close-beside-own-stop',
+                 'strategy-close-beside-its-stop', 'cover-of-a-short'):
+        assert [row[2] for row in SEEN[(name, one_fill_behind)][0]] == [100.0], name
+    assert [row[2] for row in SEEN[('through-zero', one_fill_behind)][0]] == [100.0, 30.0]
+    assert SEEN[('protective-stop', one_fill_behind)][0] == (('STP', 'SELL', 100.0, OPERATOR),)
+    assert _at_base(('protective-stop', one_fill_behind))[0] == ()      # the base refused it
+    assert _at_base(('reduce-only-close', one_fill_behind))[0] == ()    # ... and this close
+    # the other two: no more than is held, and the leg's rest left working beside the order
+    # (the base, asked at the same instant, left it working too)
+    for name in ('partial-close-at-a-limit', 'emergency-close'):
+        here = SEEN[(name, one_fill_behind)]
+        assert _quantity(here) == 40.0 <= held_then and here[1] == 'stop-working', name
+        assert _at_base((name, one_fill_behind))[1] == 'stop-working', name
+        assert here[:4] == ASKED_WHEN_THE_WAIT_ENDS[name][:4], name
 
 
 # The stated limit: [(instrument, side, quantity, seconds after the exit was asked)] as sent.
