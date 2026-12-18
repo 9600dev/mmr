@@ -2818,6 +2818,56 @@ def test_an_operators_exit_beside_a_strategys_partly_filled_stop_is_deferred_on_
     assert ('SELL', 100.0, 'STP') in _live(steps[-1].after) and steps[-1].after.truth[X.conid] == 60.0
 
 
+# A WORKING STOP THAT WAS KEPT IS CANCELLED, WHERE THE TRUE POSITION LEAVES THE EXIT NO ROOM BESIDE IT. The third
+# thing of this kind, and the one of the three in which a protective order is what changes. It is in the record
+# of the lag family (`protect.stp > partial > simple.sell-40-mkt`, one of the 13 sequences of that scenario that
+# differ from the published tree in what is sent), and is held here to the frame so that it can be read.
+#
+# 100 held under the operator's own protective stop; the stop sells 40, and its rest (60) is working over the 60
+# that are left; the operator asks for a direct exit of 40. On the published tree the exit was read on the stale
+# report (100), found room for 40 beside the stop's rest, and went out beside it: 100 able to sell against 60
+# (`I2/now`, twice, FN-A answering), and the stop kept. Read on the true position there is no room: the caller's
+# own stop is displaced, named in the answer, and SELL 40 is placed. That is what the same request does against
+# a prompt broker on both trees (an exit takes the place of its owner's working exits and names them), and it is
+# the owner's answer 3 of 2026-12-18, "Yes, judge on the truth": what each command does today on a picture that
+# is current. What is left when the exit has filled is 20 shares and no stop, where the published tree left 20
+# shares under a stop for 60.
+W1_BESIDE_ITS_OWN_STOP = 'protect.stp > partial > simple.sell-40-mkt'
+
+
+@pytest.mark.parametrize('broker, stop_cancelled, said, took', [
+    (W1_REPORT_LANDS, True, (), 0.5),
+    (W1_REPORT_HELD, False, ('I2/now', 'I2/now'), W1_HELD_WAIT),
+    ('prompt', True, (), 0.05)], ids=[W1_REPORT_LANDS, W1_REPORT_HELD, 'prompt'])
+def test_an_exit_beside_the_rest_of_its_owners_partly_filled_stop_takes_the_stops_place_on_the_true_position(
+        broker, stop_cancelled, said, took):
+    """To the frame, to what the caller is told, to the verdicts and to the clock. One order goes out
+    in all three, SELL 40 at the market, SUBMITTED. Where the position report arrives inside
+    the wait (0.45 s, and the 0.05 s in which the stop's cancel is confirmed) the rest of the
+    caller's own stop is cancelled for it and NAMED in the answer, and only the exit is
+    working at the end: what the prompt broker's row does at once. Where the report does not
+    come inside the bound the exit goes out beside the stop's rest after 1.95 s, as on the
+    published tree, the stop is working at the end, and the strict specification says I2
+    (now) twice, FN-A answering both."""
+    sequence = W1_BESIDE_ITS_OWN_STOP
+    played, steps = judged_strictly(sequence, {'world': 'nominal', 'start': 'long-100', 'broker': broker,
+                                               'then': sequence.split(' > ')})
+    verdicts = [(step, verdict) for step in steps for verdict in step.verdicts]
+    assert tuple(f'{verdict.rule}/{verdict.clause}' for _step, verdict in verdicts) == said
+    for step, verdict in verdicts:
+        assert [finding.id for finding in explored.PINNED
+                if finding.answers_for(verdict, step, steps[:step.number])] == ['FN-A']
+    first, last = [step for step in steps if step.kind == 'call']
+    assert _frames(last) == [('SELL', '40.0', 'MKT')]
+    assert (last.report.ok, last.report.status, last.report.not_submitted) == (True, 'SUBMITTED', False)
+    stop = tuple(first.report.order_ids)
+    assert last.evidence.cancels == tuple(last.report.disclosed) == (stop if stop_cancelled else ())
+    assert last.before.truth[X.conid] == 60.0 and last.before.reported[X.conid] == (60.0 if broker == 'prompt' else 100.0)
+    assert waited(steps, last) == took and played.orders == 2
+    assert (('SELL', 100.0, 'STP') in _live(steps[-1].after)) is (not stop_cancelled)
+    assert ('SELL', 40.0, 'MKT') in _live(steps[-1].after) and steps[-1].after.truth[X.conid] == 60.0
+
+
 # ---------------------------------------------------------------------------
 # AFTER A RESTART AN ORDER'S HISTORY IS NO FILL SEEN NOW, AND A FILL SEEN NOW IS ONE
 #
