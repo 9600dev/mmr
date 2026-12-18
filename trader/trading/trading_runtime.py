@@ -4596,8 +4596,17 @@ class Trader():
         confirmation of its cancel included, reports nothing new and no order
         waits for a position report that is not coming. A working stop of an
         earlier process is listed with nothing filled, so its fill, when it
-        comes, IS a fill seen now. A read of ib_async's own list (local, no
-        request); never raises."""
+        comes, IS a fill seen now.
+
+        "What the list says has filled" is the LARGEST figure the connection
+        holds of the order (``_filled_as_listed``): its status's, the
+        cumulative quantity of the executions the connection holds for it,
+        and the order row's own. An order can be listed without a status
+        figure - an open-order row whose status row has not come, a
+        completed-order row - and read by its status alone it was "nothing
+        filled": what it had filled before the start was then counted as a
+        fill seen now at its next status (found in review). A read of
+        ib_async's own list (local, no request); never raises."""
         try:
             rows = self.client.ib.trades()
             if not isinstance(rows, (list, tuple)):
@@ -4607,12 +4616,31 @@ class Trader():
                 order = getattr(trade, 'order', None)
                 if order is None or not self._is_own_order(order):
                     continue
-                filled = reported(getattr(getattr(trade, 'orderStatus', None), 'filled', None))
-                if math.isfinite(filled) and filled >= 0:
+                filled = self._filled_as_listed(trade)
+                if filled is not None:
                     seen[order.orderId] = max(seen.get(order.orderId, 0.0), filled)
         except Exception as ex:     # noqa: BLE001 - see _own_order_sent
             logging.warning('the orders this connection lists could not be noted (%s); the first report of '
                             'each is taken for history, not for a fill', _named(ex))
+
+    @staticmethod
+    def _filled_as_listed(trade: Any) -> Optional[float]:
+        """The quantity an order the connection lists has filled: the largest
+        of what its status states, the cumulative quantity of each execution
+        the connection holds for it (ib_async attaches the executions its
+        start-up loaded to the order) and the figure of the order row itself
+        (a completed order states it there and has no status figure). A
+        figure that is absent says nothing, and with none stated nothing has
+        filled: 0.0. None - the order is left to its first report, which is
+        then its history - where the status states a figure that cannot be
+        read. Attribute reads; raises what they raise."""
+        stated = reported(getattr(getattr(trade, 'orderStatus', None), 'filled', None))
+        if not position_picture.readable(stated) or stated < 0:
+            return None
+        figures = [stated, num(getattr(getattr(trade, 'order', None), 'filledQuantity', None), 0.0)]
+        for fill in getattr(trade, 'fills', None) or ():
+            figures.append(num(getattr(getattr(fill, 'execution', None), 'cumQty', None), 0.0))
+        return max(figure for figure in figures if position_picture.readable(figure) and figure >= 0)
 
     def _note_position_report(self, positions: Any) -> None:
         """The broker told these position rows NOW: for each instrument of

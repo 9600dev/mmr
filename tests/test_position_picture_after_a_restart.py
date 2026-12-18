@@ -32,14 +32,23 @@ scripted gateway that speaks IBKR's protobuf frames (``tests/trader_connect_harn
      seen now - by its status, and by its live execution (held: this is what the rule above
      must not lose; without the listing it reads as history);
   5. an order this process sent, whose first report already says it has filled, is a fill seen
-     now (held: without the ``newOrderEvent`` note it reads as history).
+     now (held: without the ``newOrderEvent`` note it reads as history);
+  6. an order the connection lists WITHOUT a status figure - an open-order row whose status row
+     has not come, a completed-order row - is known by the largest figure the connection holds
+     of it: the executions ib_async's start-up attached to it, the order row's own filled
+     quantity (FAILS on the revision as first built: it read "nothing filled", and what the
+     order had filled before the start was a fill seen now at its next status).
 """
 from __future__ import annotations
 
 import pytest
+from decimal import Decimal
+from types import SimpleNamespace
+
 from ib_async import Order, OrderStatus, Stock, Trade
 
-from trader_connect_harness import PAPER_ACCOUNT, Stage, order_frames
+from trader.trading.trading_runtime import Trader
+from trader_connect_harness import PAPER_ACCOUNT, Stage, execution_frame, order_frames
 
 AMD = 4391
 # 140 were held; a resting limit exit of all 140; 40 of it traded before the process started.
@@ -250,3 +259,90 @@ def test_the_first_report_of_an_own_order_nobody_listed_is_history(stage):
 
     stage.gateway.report(late, status='Submitted', filled='55')
     assert trader._position_picture_behind(AMD) is True
+
+
+# ---------------------------------------------------------------------------
+# 6. An order the connection lists without a status figure
+# ---------------------------------------------------------------------------
+
+def _lists_by_its_order_row_alone(stage, order, *, executed=None) -> None:
+    """The connection lists an own order by its open-order row ALONE when the set-up registers
+    its handlers - the status row has not come (IBKR does not promise one) - and, where
+    ``executed``, holds the execution of it that ib_async's own start-up loaded and attached
+    to the order. (The stage replaces ib_async's connect; this delivers what it would hold.)"""
+    accept = stage.gateway.accept
+
+    def accept_and_list(ib, client_id):
+        accept(ib, client_id)
+        ib.client._onSocketHasData(order_frames(order, account=PAPER_ACCOUNT, client_id=client_id,
+                                                filled=order.get('filled', '0'))[0])
+        if executed:
+            ib.client._onSocketHasData(execution_frame(
+                order, account=PAPER_ACCOUNT, client_id=client_id, request_id=-1,
+                exec_id='0000e1a5.6941c2b1.01.21', shares=executed, cumulative=executed))
+
+    stage.gateway.accept = accept_and_list
+
+
+def _started_listing_by_hand(stage, positions, orders=()):
+    stage.gateway.positions, stage.gateway.orders = positions, orders
+    trader = stage.build()
+    trader.connect()
+    assert stage.settle(lambda: _set_up(trader))
+    stage.settle(timeout=0.2)
+    return trader
+
+
+@pytest.mark.parametrize('then', ['the confirmation of its cancel', "the set-up's own read lists it with its status"])
+def test_an_order_listed_without_its_status_is_known_by_the_executions_the_connection_holds(stage, then):
+    """100 held and reported. The connection lists the order by its open-order row alone - no
+    status figure - and holds the execution of the 40 that traded before this process started.
+    Read by its status alone the order had "nothing filled", and its next status - the
+    confirmation of its cancel, or merely the status row the set-up's own open-orders read
+    brings, AFTER the positions read - counted those 40 as a fill seen now: the next order on
+    the instrument waited two seconds with nothing having traded. What is known of a listed
+    order is the largest figure the connection holds of it."""
+    _lists_by_its_order_row_alone(stage, PARTLY, executed='40')
+    listed_again = then != 'the confirmation of its cancel'
+    trader = _started_listing_by_hand(stage, HELD_100, (PARTLY,) if listed_again else ())
+
+    assert trader._own_orders_known().get(41) == 40.0
+    if not listed_again:
+        stage.gateway.report(PARTLY, status='Cancelled', filled='40')
+
+    assert trader._position_picture_behind(AMD) is False
+
+
+def test_a_stop_listed_without_its_status_that_fills_is_still_a_fill_seen_now(stage):
+    """... and a working stop of an earlier process, listed by its order row alone with nothing
+    executed, is known with nothing filled: when it fills, that IS a fill seen now."""
+    _lists_by_its_order_row_alone(stage, STOP)
+    trader = _started_listing_by_hand(stage, HELD_100)
+    assert trader._own_orders_known().get(43) == 0.0 and trader._position_picture_behind(AMD) is False
+
+    stage.gateway.report(STOP, status='Filled', filled='100')
+
+    assert trader._position_picture_behind(AMD) is True
+
+
+def _listed(status_filled=None, executions=(), filled_quantity=None):
+    return SimpleNamespace(
+        order=SimpleNamespace(filledQuantity=filled_quantity),
+        orderStatus=SimpleNamespace(filled=status_filled),
+        fills=[SimpleNamespace(execution=SimpleNamespace(cumQty=cumulative)) for cumulative in executions])
+
+
+@pytest.mark.parametrize('trade, known', [
+    (_listed(), 0.0),                                                    # nothing stated: nothing filled
+    (_listed(Decimal('40')), 40.0),                                      # its status
+    (_listed(None, [Decimal('25'), Decimal('40')]), 40.0),               # no status figure: its executions
+    (_listed(Decimal('40'), [Decimal('40'), Decimal('60')]), 60.0),      # an execution the status is behind
+    (_listed(None, (), Decimal('40')), 40.0),                            # a completed-order row: the order's own
+    (_listed(Decimal('100'), [Decimal('40')], Decimal('100')), 100.0),
+    (_listed(None, [None, float('nan')], 1.7976931348623157e308), 0.0),  # figures that say nothing
+    (_listed(float('nan'), [Decimal('40')]), None),                      # a status that cannot be read: left
+    (_listed(Decimal('-1')), None),                                      # ... to the order's first report
+])
+def test_what_a_listed_order_has_filled_is_the_largest_figure_the_connection_holds_of_it(trade, known):
+    assert Trader._filled_as_listed(trade) == known
+
