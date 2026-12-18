@@ -655,9 +655,15 @@ TARGETS = [
     # magnitudes a position can have. The six measured message orders, a
     # report one fill behind, a trade made elsewhere and the sizes that
     # cannot be read are tests/test_position_picture_kernel.py.
-    ("trader.trading.position_picture.checked_after_own_fill", 20),
-    ("trader.trading.position_picture.checked_after_position_message", 20),
-    ("trader.trading.position_picture.checked_behind_until", 10),
+    # The caps are 60 s, above the default: with three wrong bodies planted
+    # in copies of the module (a question that never ends; a message that
+    # starts a wait; a fill that keeps the old clock) CrossHair named one at
+    # 20 s a condition on a loaded machine and all three at 60 s. Run these
+    # with `scripts/crosshair_check.py position_picture --timeout 60`; at
+    # the default the run is the 20 s one.
+    ("trader.trading.position_picture.checked_after_own_fill", 60),
+    ("trader.trading.position_picture.checked_after_position_message", 60),
+    ("trader.trading.position_picture.checked_behind_until", 60),
 ]
 
 
