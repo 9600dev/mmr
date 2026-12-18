@@ -9,9 +9,9 @@ socket (``tests/broker_truth_harness.py``), and states what that stack cannot:
   * a connected Trader has a connection in force, and its completed positions read is on record;
   * ``execDetails`` alone, and ``orderStatus`` alone, of one of THIS client's orders in the
     pinned account make the instrument's picture "behind" - and the broker's ``position``
-    message for that account and instrument ends it;
-  * a message that reports no new shares, another account's position row, and an order of
-    another client and account do not;
+    message for that account and instrument that carries the size the fill explains ends it;
+  * a ``position`` message that repeats the old size, a message that reports no new shares,
+    another account's position row, and an order of another client and account do not;
   * an order that waits is woken by the position message itself.
 
 Each of those lines of ``setup_subscriptions`` could otherwise be deleted with every test of
@@ -70,7 +70,9 @@ async def test_a_fill_of_this_clients_order_is_behind_until_the_position_message
         await stack.settled()
         trader = stack.trader
         assert trader._connection_in_force() is True
-        assert trader.__dict__.get('_positions_read_stamp', 0) > 0          # the set-up's positions read
+        assert trader.__dict__.get('_positions_read_noted') is True         # the set-up's positions read
+        assert trader._picture_of(AAA.conId).told == 100.0                  # ... and what it listed
+        assert trader._picture_of(333).told == 0.0                          # an instrument it did not list: flat
         assert trader._position_picture_behind(AAA) is False                # connected, nothing has traded
 
         trades(stack, stop, 60, '9.41', 'stop-1', said)
@@ -80,7 +82,9 @@ async def test_a_fill_of_this_clients_order_is_behind_until_the_position_message
 
         position_reported(stack, MASTER, AAA)                               # another account's row
         assert trader._position_picture_behind(AAA) is True
-        position_reported(stack, ACCOUNT, AAA)
+        stack.ib.wrapper.position(ACCOUNT, AAA, Decimal(100), Decimal('10.5'))     # the OLD size, said again
+        assert trader._position_picture_behind(AAA) is True
+        position_reported(stack, ACCOUNT, AAA)                              # the size the fill explains: 40
         assert trader._position_picture_behind(AAA) is False
 
         stack.gateway.report(stop)                                          # the same 60 shares, said again

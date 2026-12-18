@@ -166,6 +166,26 @@ SELF_CHECKS = {
     'trader/trading/order_reference.py': ('checked_broker_reference', 'checked_stamped_owner'),
     'trader/trading/order_split.py': ('split_order',),
     'trader/trading/order_structure.py': ('structural_rejection',),
+    # checked_after_own_fill, checked_after_position_message, checked_behind_until - unit W1,
+    # revision R2 (the owner's answer 2 of 2026-12-18, "Compare with expected size"). Is the
+    # broker's position report for an instrument behind this service's own fills: per instrument
+    # the size last told and a signed gap (what the own fills seen say the size should be, less
+    # what was told), who made the gap and when. deal.safe on all three; preconditions: a picture
+    # the transitions built, a fill that is a signed quantity, a clock that has not gone backwards.
+    # ON THE PATH OF AN EXIT in one place and in the guarded form: checked_behind_until is asked
+    # by Trader._report_behind_until, through Trader._asked_guarded, where an order - an exit
+    # included - asks before the account order lock whether it has to wait for the report. A
+    # contract that fails there is caught, said and counted as a failed self-check, and the answer
+    # is "not behind": the order does not wait and is judged on the picture there is, as before
+    # the rule (tests/test_order_waits_for_the_position_picture.py::
+    # test_a_question_whose_self_check_fails_is_counted_and_the_order_does_not_wait). The other
+    # two are the contracted forms of the transitions; nothing under trader/ calls them: the
+    # Trader runs the PLAIN after_own_fill / after_position_message on the broker's own events
+    # (Trader._own_order_reported, Trader._note_position_report), inside those handlers' own
+    # guards, where a contract that failed would cost the lifecycle tracker or the positions
+    # observer its event. CrossHair and tests/test_position_picture_kernel.py ask them.
+    'trader/trading/position_picture.py': ('checked_after_own_fill', 'checked_after_position_message',
+                                           'checked_behind_until'),
     'trader/trading/position_sizing.py': ('_confidence_scale', '_volatility_multiplier', 'compute_atr'),
     'trader/trading/proposal.py': ('exit_geometry_errors', 'market_entry_reference', 'protective_trigger_error'),
     'trader/trading/proposal_authorization.py': ('size_approved', 'proposal_authorizes'),
@@ -228,6 +248,7 @@ SELF_CHECKS = {
 GUARDED = {
     'trader/trading/direct_order_request.py': ('contradictions', 'refusal_text', 'reading_notes'),
     'trader/trading/order_reference.py': ('checked_broker_reference', 'checked_stamped_owner'),
+    'trader/trading/position_picture.py': ('checked_behind_until',),
 }
 
 

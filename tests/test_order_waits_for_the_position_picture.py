@@ -16,14 +16,16 @@ was incomplete or behind:
       exit is an opening, and the opening policy of a set-up that is owed refuses it. (The
       state of an INSTRUMENT the connection itself has not listed: section 8.)
 
-WHAT STATE (a) IS NOT. It ends at the FIRST position message for the instrument after the
-fill. Here, and on the execution model's broker, that message is the report that reflects the
-fill. On the four paper fills on record (2026-12-14 / 15) it was not: a message with the OLD
-size followed the fill within 16 ms, and the size that reflects an opening fill came 1.4 to
-1.5 s later. On such a sequence the wait ends within those milliseconds and the order is
-judged on the old picture, as before the rule. Sections 1 and 2 show what the rule does when
-the report IS the next message; they are not evidence that the stale picture after a fill is
-closed on the gateway.
+WHAT ENDS STATE (a) (the owner's answer 2 of 2026-12-18, "Compare with expected size"). The
+trader remembers the size the broker last told for the instrument and adds what its own orders
+have filled; the report is behind exactly while the broker tells something else, for at most
+the bound after the latest fill. As first built the state ended at the FIRST position message
+after the fill, whatever size it carried - and on the paper gateway (six one-share fills,
+2026-12-14 to 16) the first message after a fill that opens a position from flat repeats the
+OLD size, 16 ms after the fill; the size that reflects the fill came 1.42 and 1.50 s after it.
+After a fill to flat, an add and a partial sale the message with the NEW size arrived 5 to
+22 ms BEFORE the fill's own status. Section 9 plays those sequences, a report one fill behind,
+a trade made elsewhere in the same moment and a fill older than the bound.
 
 THE RULE. In exactly these states, and in no other, an order WAITS - before it takes the order
 lock, never under it - until the picture is there, for at most ``Trader.POSITION_PICTURE_WAIT_S``
@@ -37,7 +39,11 @@ up): a Trader that never connected - the Trader of the suite's harnesses - never
 Sections: 1 (a) the report arrives; 2 (a) it never arrives; 3 an order in no state; 4 what
 every state shares - what wakes a wait, the bound, a cancelled order, a socket that drops, the
 order lock; 5 state (b); 6 state (c); 7 the line of orders that wait, one bound per order,
-what stamps a fill, a new IB object, the trim; 8 state (c) is an instrument's.
+what counts as a fill, a new IB object, the trim; 8 state (c) is an instrument's; 9 state (a)
+by the size the fills explain: the gateway's measured message orders and what the own fills
+cannot explain. (What a fill "seen now" is across a restart and a reconnect:
+``tests/test_position_picture_after_a_restart.py``. The arithmetic alone:
+``tests/test_position_picture_kernel.py``.)
 
 The real Trader, executioner, gate, coordinator, durable intent journal and RPC handlers run
 throughout (``tests/staged_broker.py``) on a virtual clock (``tests/order_lock_harness.py``);
@@ -264,11 +270,12 @@ def test_a_report_that_never_comes_costs_exactly_the_bound_and_then_everything_i
     assert waited_again == 0.0
 
 
-def test_a_report_that_came_before_the_fills_own_event_costs_one_bounded_wait_and_no_more(tmp_path):
-    """The false "behind": the position report that reflects a fill can arrive BEFORE the
-    fill's own status event. No later report comes. The next order on the instrument waits out
-    its bound, once; it is then judged on the picture there is - which is the true one - and
-    the order after it does not wait."""
+def test_a_report_that_came_before_the_fills_own_event_costs_no_wait(tmp_path):
+    """The position report that reflects a fill can arrive BEFORE the fill's own status event
+    (measured on paper after a fill to flat, an add and a partial sale). The size it carries is
+    the size the fill explains, so when the status arrives nothing is owed: the next order on
+    the instrument does not wait, and is judged on the picture there is - the true one. (As
+    first built it waited out its whole bound, once, for a report that had already come.)"""
     async def scenario(stack, picture, loop):
         stack.broker.on_exchange(lambda sent: True, stack.broker.silent)
         assert (await _direct(stack, 'SELL', 40, limit=9.5)).is_success()
@@ -278,16 +285,17 @@ def test_a_report_that_came_before_the_fills_own_event_costs_one_bounded_wait_an
         stack.trader.order_tracker.on_trade(stack.broker.trades[resting])   # ... and then its status
         made = _waits(stack)
 
+        asked = loop.time()
         first = await _direct(stack, 'SELL', 60)
-        waited = loop.time()
+        waited = loop.time() - asked
         second = await _direct(stack, 'BUY', 10)
 
-        return first, second, sent_rows(stack.broker, 1), waited, loop.time() - waited, made
+        return first, second, sent_rows(stack.broker, 1), waited, loop.time() - asked, made
 
     first, second, sent, waited, waited_again, made = _run(tmp_path, scenario, lag=None)
     assert first.is_success() and second.is_success()
     assert sent == [('MKT', 'SELL', 60.0, 'manual'), ('MKT', 'BUY', 10.0, 'manual')]
-    assert waited == BOUND and waited_again == 0.0 and made == [100]
+    assert waited == 0.0 and waited_again == 0.0 and made == []
 
 
 # ---------------------------------------------------------------------------
@@ -879,3 +887,338 @@ def test_an_order_on_an_instrument_the_connection_has_not_listed_still_waits_for
         return stack.trader._position_picture_behind(audit()), stack.trader._position_picture_behind(other())
 
     assert _run(tmp_path, scenario) == (True, False)
+
+
+# ---------------------------------------------------------------------------
+# 9. State (a) by the size the fills explain (the owner's answer 2 of 2026-12-18)
+# ---------------------------------------------------------------------------
+
+async def _a_resting_order(stack, action, quantity, limit) -> int:
+    before = len(stack.broker.sent)
+    reply = await _direct(stack, action, quantity, limit=limit)
+    assert reply.is_success(), reply.error
+    return stack.broker.sent[before].order_id
+
+
+async def _report_then_status(stack, picture, order_id, lead: float) -> None:
+    """The exchange fills the order; the position message with the NEW size arrives ``lead``
+    seconds BEFORE the fill's own status - the order measured on the paper gateway after a fill
+    to flat (5 and 8 ms), an add (22 ms) and a partial sale (5 ms)."""
+    stack.broker.fill(order_id, notify=False)
+    picture.report(audit().conId)
+    await asyncio.sleep(lead)
+    stack.trader.order_tracker.on_trade(stack.broker.trades[order_id])
+
+
+def test_after_a_fill_from_flat_the_executors_stop_waits_for_the_size_that_reflects_it(tmp_path, caplog):
+    """THE MEASURED SEQUENCE AFTER A FILL THAT OPENS A POSITION FROM FLAT (paper, twice): a
+    position message with the OLD size 16 ms after the fill, the size that reflects the fill
+    1.42 / 1.50 s after it. A strategy's BUY 100 fills; its protective stop is asked 0.1 s
+    later - what the executor does. The message that repeats the old size does not end the
+    state; the stop waits for the size the fill explains and is PLACED at +1.45 s. (As first
+    built the first message ended the state: the stop was judged at +0.1 s on a flat account
+    and refused, "does not reduce the live broker position".)"""
+    async def scenario(stack, picture, loop):
+        _fills_at_once(stack.broker)
+        opened = await _approve(stack, 'BUY', 100, owner=STRATEGY)
+        assert opened.is_success(), opened.error
+        filled = loop.time()
+        loop.call_later(0.016, picture.tell, audit().conId, 0)         # the old size, said again
+        loop.call_later(1.45, picture.report, audit().conId)           # the size that reflects the fill
+        times = send_times(stack.broker)
+        await asyncio.sleep(0.1)
+
+        with caplog.at_level(logging.INFO):
+            stop = await _stop(stack, 100, owner=STRATEGY)
+
+        return stop, sent_rows(stack.broker, 1), [round(at - filled, 6) for at in times]
+
+    stop, sent, at = _run(tmp_path, scenario, held=0, lag=None)
+    assert stop.is_success(), stop.error
+    assert sent == [('STP', 'SELL', 100.0, STRATEGY)] and at == [1.45]
+    lines = [r for r in caplog.records if 'before the account order lock' in r.getMessage()]
+    assert len(lines) == 1 and lines[0].levelname == 'INFO' and 'waited 1.35s' in lines[0].getMessage()
+
+
+def test_a_second_close_asked_after_a_message_that_repeats_the_old_size_opens_no_short(tmp_path):
+    """The same message order after a sale: 100 held, proposals required. SELL 100 fills; a
+    position message repeats the OLD size (100) 16 ms later; the size that reflects the sale
+    (0) arrives at +1.45 s. SELL 150 is asked at +0.1 s. It waits for the size the fill
+    explains, finds nothing held and is refused whole at the door: nothing is sent as an exit
+    and no short is opened. (As first built the repeated size ended the state, and the 100
+    that "reduce" went out against a position that was gone.)"""
+    async def scenario(stack, picture, loop):
+        _fills_at_once(stack.broker)
+        first = await _direct(stack, 'SELL', 100)
+        assert first.is_success(), first.error
+        filled = loop.time()
+        loop.call_later(0.016, picture.tell, audit().conId, 100)
+        loop.call_later(1.45, picture.report, audit().conId)
+        await asyncio.sleep(0.1)
+
+        second = await _direct(stack, 'SELL', 150)
+
+        return second, sent_rows(stack.broker, 1), loop.time() - filled, stack.broker.held(audit())
+
+    second, sent, ended, held = _run(tmp_path, scenario, lag=None, approvals=True)
+    assert sent == [] and held == 0
+    assert not second.is_success() and second.not_submitted is True
+    assert 'require_proposal_approval' in str(second.error)
+    assert ended == pytest.approx(1.45)
+
+
+MEASURED_AHEAD = {
+    # held before, the own order (side, quantity, limit), how long the report ran ahead of the status,
+    # when the size is said again (after the status), the order asked next and what reaches the broker
+    'a fill to flat': (1, ('SELL', 1, 9.5), 0.008, (), ('BUY', 5), ('MKT', 'BUY', 5.0, 'manual')),
+    'an add beside 34': (34, ('BUY', 1, 10.5), 0.022, (0.012, 1.082), ('SELL', 35), ('MKT', 'SELL', 35.0, 'manual')),
+    'a partial sale from 35': (35, ('SELL', 1, 9.5), 0.005, (0.010, 0.011, 1.84), ('SELL', 34),
+                               ('MKT', 'SELL', 34.0, 'manual')),
+}
+
+
+@pytest.mark.parametrize('asked_after', [0.0, 0.02, 1.2])
+@pytest.mark.parametrize('sequence', list(MEASURED_AHEAD))
+def test_where_the_new_size_arrived_before_the_fills_status_the_next_order_adds_nothing(tmp_path, sequence, asked_after):
+    """THE THREE MEASURED SEQUENCES IN WHICH THE POSITION MESSAGE WITH THE NEW SIZE ARRIVED
+    BEFORE THE FILL'S OWN STATUS (paper: a fill to flat, 5 and 8 ms; an add beside 34 held,
+    22 ms; a partial sale from 35, 5 ms), with the later messages that repeat the size. There
+    is nothing to wait for: the order that follows - at once, between the repeats, after them -
+    makes no wait, takes no time, and reads the position and the quote exactly as often as the
+    same order asked at the same moment with the rule's look taken out (the path of the tree
+    before the rule) - no await and no read is added to its path. It is judged on the true
+    size."""
+    held, (side, quantity, limit), lead, repeats, (then_side, then_quantity), row = MEASURED_AHEAD[sequence]
+
+    def play(the_rule_applies):
+        async def scenario(stack, picture, loop):
+            order_id = await _a_resting_order(stack, side, quantity, limit)
+            await _report_then_status(stack, picture, order_id, lead)
+            for after in repeats:
+                loop.call_later(after, picture.report, audit().conId)
+            await asyncio.sleep(asked_after)
+            if not the_rule_applies:
+                stack.trader._position_picture_behind = lambda contract: False
+            made, reads, quotes, asked = _waits(stack), picture.reads, picture.quote_reads, loop.time()
+
+            reply = await _direct(stack, then_side, then_quantity)
+
+            return (reply.is_success(), sent_rows(stack.broker, 1), made, loop.time() - asked,
+                    picture.reads - reads, picture.quote_reads - quotes)
+        home = tmp_path / ('the rule' if the_rule_applies else 'without its look')
+        home.mkdir()
+        return _run(home, scenario, held=held, lag=None)
+
+    ok, sent, made, took, reads, quotes = play(True)
+    assert ok and sent == [row] and made == [] and took == 0.0
+    assert (ok, sent, made, took, reads, quotes) == play(False)
+
+
+def test_a_report_that_is_one_fill_behind_does_not_end_the_wait(tmp_path):
+    """100 held, two resting exits of this service's own: SELL 60 and SELL 40. Both fill, 0.1 s
+    apart, before any report. The report of the FIRST fill arrives (40 held, it says) - it
+    carries only one of the two fills seen. A reduce-only close of 40 asked just after it
+    waits on, until the report that carries both (0 held), and then sends nothing: nothing is
+    held. (As first built the first report ended the state, and SELL 40 went out as an exit
+    with nothing held - found by the execution model.)"""
+    async def scenario(stack, picture, loop):
+        first = await _a_resting_order(stack, 'SELL', 60, 9.5)
+        second = await _a_resting_order(stack, 'SELL', 40, 9.6)
+        began = loop.time()
+        stack.broker.fill(first)
+        loop.call_later(0.1, stack.broker.fill, second)
+        loop.call_later(0.3, picture.tell, audit().conId, 40)          # one fill behind
+        loop.call_later(0.9, picture.report, audit().conId)            # both fills
+        await asyncio.sleep(0.35)
+
+        closed = await _direct(stack, 'SELL', 40, reduce_only=True)
+
+        return closed, sent_rows(stack.broker, 2), loop.time() - began, stack.broker.held(audit())
+
+    closed, sent, ended, held = _run(tmp_path, scenario, lag=None)
+    assert sent == [] and held == 0 and not closed.is_success() and closed.not_submitted is True
+    assert ended == pytest.approx(0.9)
+
+
+def test_a_trade_made_elsewhere_in_the_same_moment_costs_one_wait_until_the_bound_after_the_fill(tmp_path, caplog):
+    """What the own fills cannot explain. 100 held; this service's SELL 60 fills; in the same
+    moment 10 are bought in TWS. The broker's report says 50 - not the 40 the own fill
+    explains, and it never will. An order asked 0.75 s after the fill waits until the bound
+    after THAT FILL is up - exactly 2.0 s after the fill, 1.25 s after it was asked, not at its
+    next look - and is then judged on the size told, which is the true one (a reduce-only
+    close of 100 sells the 50). It says that the report had not come. The order after it does
+    not wait: the cost is one wait, never beyond the fill's own two seconds."""
+    async def scenario(stack, picture, loop):
+        _fills_at_once(stack.broker)
+        assert (await _direct(stack, 'SELL', 60)).is_success()
+        filled = loop.time()
+        conid = audit().conId
+        stack.broker.positions[conid][1] += 10                         # bought elsewhere: 50 held
+        loop.call_later(0.4, picture.report, conid)                    # the report: 50
+        times, made = send_times(stack.broker), _waits(stack)
+        await asyncio.sleep(0.75)
+
+        with caplog.at_level(logging.INFO):
+            closed = await _direct(stack, 'SELL', 100, reduce_only=True)
+        ended = loop.time() - filled
+        again = await _direct(stack, 'BUY', 10)
+
+        return closed, again, sent_rows(stack.broker, 1), [round(at - filled, 6) for at in times], ended, made
+
+    closed, again, sent, at, ended, made = _run(tmp_path, scenario, lag=None)
+    assert closed.is_success() and again.is_success()
+    assert sent == [('MKT', 'SELL', 50.0, 'manual'), ('MKT', 'BUY', 10.0, 'manual')]
+    assert at == [BOUND, BOUND] and ended == BOUND and made == [100]
+    lines = [r for r in caplog.records if 'before the account order lock' in r.getMessage()]
+    assert len(lines) == 1 and lines[0].levelname == 'WARNING'
+    assert 'waited 1.25s' in lines[0].getMessage() and 'it had not come when the 2s were up' in lines[0].getMessage()
+
+
+@pytest.mark.parametrize('asked_after', [BOUND, 2.5, 30.0])
+def test_a_fill_older_than_the_bound_makes_no_order_wait(tmp_path, asked_after):
+    """A fill no report followed, and an order asked two seconds or more after it: the state
+    after a fill lasts at most the bound after that fill, so the order waits for nothing and is
+    judged on the picture there is. (As first built such a fill cost the first order asked
+    after it a full two seconds, however much later it was asked.)"""
+    async def scenario(stack, picture, loop):
+        _fills_at_once(stack.broker)
+        assert (await _direct(stack, 'SELL', 40)).is_success()
+        await asyncio.sleep(asked_after)
+        made, asked = _waits(stack), loop.time()
+
+        reply = await _direct(stack, 'SELL', 100, reduce_only=True)
+
+        return reply, sent_rows(stack.broker, 1), made, loop.time() - asked
+
+    reply, sent, made, took = _run(tmp_path, scenario, lag=None)
+    assert reply.is_success() and sent == [('MKT', 'SELL', 100.0, 'manual')]      # the picture there is
+    assert made == [] and took == 0.0
+
+
+def test_orders_that_wait_out_a_fill_go_on_in_the_order_they_were_asked_when_its_bound_is_up(tmp_path):
+    """Three orders on the instrument asked 0.3, 0.42 and 0.47 s after a fill whose report never
+    comes. All three waits end at the same instant - the bound after the fill - and the orders
+    go on in the order they were asked."""
+    async def scenario(stack, picture, loop):
+        _fills_at_once(stack.broker, 'LMT')
+        assert (await _direct(stack, 'SELL', 10, limit=9.5)).is_success()
+        filled = loop.time()
+        times = send_times(stack.broker)
+
+        async def asked(after, quantity):
+            await asyncio.sleep(after)
+            return await _direct(stack, 'SELL', quantity, limit=9.4)
+
+        replies = await asyncio.gather(asked(0.47, 13), asked(0.3, 11), asked(0.42, 12))
+        return replies, sent_rows(stack.broker, 1), [round(at - filled, 6) for at in times]
+
+    replies, sent, at = _run(tmp_path, scenario, lag=None)
+    assert all(reply.is_success() for reply in replies)
+    assert [row[2] for row in sent] == [11.0, 12.0, 13.0] and at == [BOUND] * 3
+
+
+def test_fills_of_several_own_orders_and_both_messages_of_one_fill_are_counted_once(tmp_path):
+    """What the broker says is counted by the order's CUMULATIVE filled quantity against what
+    this process knows of the order. So: a fill told by its execution and again by its status
+    is one fill; two partial fills of one order add up; two own orders on one instrument add
+    up; and the report that carries exactly that sum ends the state - no other does."""
+    async def scenario(stack, picture, loop):
+        trader, conid = stack.trader, audit().conId
+        behind = []
+
+        def said(order_id, filled, action, *, execution=False):
+            trade = _reported_order(stack, order_id, None if execution else filled, action=action)
+            fill = SimpleNamespace(execution=SimpleNamespace(cumQty=filled)) if execution else None
+            trader._own_order_reported(trade, fill)
+            behind.append(trader._position_picture_behind(audit()))
+
+        said(81, 0.0, 'SELL'), said(82, 0.0, 'SELL')            # two exits, working
+        said(81, 30.0, 'SELL', execution=True)                  # 30 of the first trade: its execution ...
+        said(81, 30.0, 'SELL')                                  # ... and its status: the same 30
+        said(81, 50.0, 'SELL')                                  # 20 more of it
+        said(82, 25.0, 'SELL', execution=True)                  # 25 of the second
+        for size in (100, 70, 50, 25):                          # the reports: old, one, two, all three fills
+            picture.tell(conid, size)
+            behind.append(trader._position_picture_behind(audit()))
+        return behind
+
+    assert _run(tmp_path, scenario, lag=None) == [False, False, True, True, True, True, True, True, True, False]
+
+
+def test_a_buy_and_a_sale_of_the_same_size_leave_nothing_to_wait_for(tmp_path):
+    """BUY 20 and SELL 20 of this service's own orders both fill before any report: the size
+    the fills explain is the size the broker last told, and no order waits."""
+    async def scenario(stack, picture, loop):
+        trader = stack.trader
+        _own_fill(stack, 91, 20.0, action='BUY')
+        after_the_buy = trader._position_picture_behind(audit())
+        _own_fill(stack, 92, 20.0, action='SELL')
+        return after_the_buy, trader._position_picture_behind(audit())
+
+    assert _run(tmp_path, scenario, lag=None) == (True, False)
+
+
+@pytest.mark.parametrize('size', [None, float('nan'), float('inf'), 1.7976931348623157e308, 1e300])
+def test_a_size_that_cannot_be_read_leaves_no_state_that_lasts(tmp_path, size):
+    """A position message whose size cannot be read - none, NaN, an infinity, IBKR's "no value"
+    numbers - leaves nothing to expect from: the state after the fill ends there (a row
+    without a size is another state's business), and the next readable size is what is told."""
+    async def scenario(stack, picture, loop):
+        trader, conid = stack.trader, audit().conId
+        _own_fill(stack, 93, 20.0, action='SELL')
+        before = trader._report_behind_until(conid)
+        picture.tell(conid, size)
+        after = trader._report_behind_until(conid)
+        picture.tell(conid, 80)
+        _own_fill(stack, 94, 5.0, action='SELL')
+        return before, after, trader._report_behind_until(conid), loop.time()
+
+    before, after, again, now = _run(tmp_path, scenario, lag=None)
+    assert before == now + BOUND and after is None and again == now + BOUND
+
+
+def test_fractional_sizes_are_compared_as_sizes_not_as_floats(tmp_path):
+    """0.1 + 0.2 is not 0.3 in floating point. A currency pair, or a fractional share: 0.1
+    held; an own BUY of 0.2 fills; the broker reports 0.3. That is the size the fill explains."""
+    async def scenario(stack, picture, loop):
+        trader, conid = stack.trader, audit().conId
+        picture.tell(conid, 0.1)
+        await asyncio.sleep(1.0)                                # that change is long past
+        _own_fill(stack, 95, 0.2, action='BUY')
+        behind = trader._position_picture_behind(audit())
+        picture.tell(conid, 0.3)
+        return behind, trader._position_picture_behind(audit())
+
+    assert 0.1 + 0.2 != 0.3
+    assert _run(tmp_path, scenario, lag=None) == (True, False)
+
+
+def test_a_question_whose_self_check_fails_is_counted_and_the_order_does_not_wait(tmp_path, monkeypatch):
+    """The one question of the kernel an ORDER asks is asked with its contract, guarded and
+    counted (the owner's answer C of 2026-12-16). With that contract made to fail, the failure
+    is counted as a failed self-check that did not stop the order, and the order goes on as
+    "not behind": no wait, judged on the picture there is - as before the rule."""
+    import deal
+
+    from trader.trading import position_picture, trading_runtime
+
+    def broken(picture, now, bound):
+        raise deal.PostContractError('the report is behind only for a gap an own fill made')
+
+    async def scenario(stack, picture, loop):
+        _fills_at_once(stack.broker)
+        assert (await _direct(stack, 'SELL', 40)).is_success()
+        assert stack.trader._position_picture_behind(audit()) is True
+        monkeypatch.setattr(position_picture, 'checked_behind_until', broken)
+        made, asked = _waits(stack), loop.time()
+
+        reply = await _direct(stack, 'SELL', 100, reduce_only=True)
+
+        failed = trading_runtime._failed_self_checks_stated(stack.trader) or {}
+        return reply, sent_rows(stack.broker, 1), made, loop.time() - asked, failed
+
+    reply, sent, made, took, failed = _run(tmp_path, scenario, lag=None)
+    assert reply.is_success() and sent == [('MKT', 'SELL', 100.0, 'manual')]
+    assert made == [] and took == 0.0
+    assert failed.get('count', 0) >= 1 and all(entry.get('went_on') is True for entry in failed['checks'])
+    assert all('position report after a fill' in entry['last_where'] for entry in failed['checks'])

@@ -47,6 +47,7 @@ from trader.trading.order_identity import order_identity, placed_by
 from trader.trading.order_status import ACTIVE as _WORKING_ROW_STATUSES
 from trader.trading.reduction_capacity import WorkingOrder, exits_exceeding_position, restorable_quantity
 from trader.trading import order_reference
+from trader.trading import position_picture
 from trader.trading.order_reference import checked_stamped_owner, split_order_reference, stamped_owner
 from trader.trading.order_split import SplitPlan, split_order
 from trader.trading.order_structure import rejection_for_order
@@ -82,7 +83,6 @@ import hashlib
 import inspect
 import json
 from contextvars import ContextVar
-import itertools
 from dataclasses import dataclass, field
 import math
 import os
@@ -228,13 +228,6 @@ _LOOK_BEFORE_THE_LOCK: ContextVar[bool] = ContextVar('mmr_order_look', default=F
 # Trader.POSITION_PICTURE_WAIT_S in total, and is then judged afresh exactly
 # as it always was (Trader._position_picture_behind says where that is).
 #
-#   _ARRIVALS            the ORDER in which this process received what the
-#                        broker told it about a fill of its own and about a
-#                        position: one count for both, so that "the fill was
-#                        seen after the last position report" is an order of
-#                        arrival and not a comparison of two clock readings
-#                        (two messages of one turn of the event loop can read
-#                        the same time).
 #   _PICTURE_WAIT_ENDS   the instant (the event loop's clock) at which the ONE
 #                        wait of the order now being asked ends; None: it has
 #                        not begun. The bound is per ORDER, not per place that
@@ -248,9 +241,12 @@ _LOOK_BEFORE_THE_LOCK: ContextVar[bool] = ContextVar('mmr_order_look', default=F
 #                        None. A note of a read the path already makes: no
 #                        read is added to learn it.
 #
-# Like _QUOTE_HANDED_ON, none of them is an argument of the call a durable
-# intent is fingerprinted over: no fingerprint knows they exist.
-_ARRIVALS = itertools.count(1)
+# Like _QUOTE_HANDED_ON, neither is an argument of the call a durable intent
+# is fingerprinted over: no fingerprint knows they exist. (Whether the
+# broker's position report is BEHIND a fill of an own order is reckoned per
+# instrument in trader/trading/position_picture.py, from the fills and the
+# position messages as they arrive: Trader._own_order_reported,
+# Trader._note_position_report.)
 _PICTURE_WAIT_ENDS: ContextVar[Optional[float]] = ContextVar('mmr_order_picture_wait', default=None)
 _ROW_WITHOUT_SIZE: ContextVar[Optional[int]] = ContextVar('mmr_order_row_without_size', default=None)
 
@@ -1700,9 +1696,9 @@ class Trader():
         elif type(positions) is list:
             for position in positions:
                 self.portfolio.add_position(position)
-        # ... and WHEN, in the order of arrivals, the broker last reported
-        # each of these instruments (see _position_picture_behind). A stamp
-        # and a wake; it never raises.
+        # ... and the SIZE the broker has now told for each of these
+        # instruments, beside what the own fills say it should be (see
+        # _position_picture_behind). A note and a wake; it never raises.
         self._note_position_report(positions)
 
     def __update_portfolio(self, portfolio_item: PortfolioItem):
@@ -1781,11 +1777,10 @@ class Trader():
                 pass
             exec_event.connect(self.order_tracker.on_execution, keep_ref=True)
             # ... and, beside the tracker, the Trader's own note of the same
-            # two messages: WHEN, in the order of arrivals, more of one of
-            # this client's orders was seen to have traded (the position
-            # report that reflects it comes after it: see
-            # _position_picture_behind). Registered exactly once per IB
-            # object, like the tracker's.
+            # two messages: how much MORE of one of this client's orders was
+            # seen to have traded, which the size the broker reports for the
+            # instrument has then to reflect (see _position_picture_behind).
+            # Registered exactly once per IB object, like the tracker's.
             #
             # "More" is more than this PROCESS knows of the order, so what it
             # knows is taken first, from what the connection already lists
@@ -1819,10 +1814,10 @@ class Trader():
         # connection, so from here an empty ib.positions() means "flat", not
         # "not loaded yet". See get_positions.
         self._positions_synced_ib = self.client.ib
-        # ... and a complete read reflects every fill seen before it: it is a
-        # position report for every instrument, listed or not (an instrument
-        # that is flat now has no row). An order waiting for this read, or
-        # for the report after a fill, is woken (_position_picture_behind).
+        # ... and a complete read reflects every fill seen before it: it
+        # settles every instrument, listed or not (an instrument that is
+        # flat now has no row). An order waiting for this read, or for the
+        # report after a fill, is woken (_position_picture_behind).
         self._note_positions_read()
         self.disposables.append(positions_disposable)
 
@@ -4408,18 +4403,30 @@ class Trader():
         """The broker said something about an order (orderStatusEvent:
         ``trade``; execDetailsEvent: ``trade, fill``). When it says that MORE
         of one of THIS client's own orders in the pinned account has traded
-        than this process had seen, the instrument is stamped in the order of
-        arrivals: a fill was seen now, and the position report that reflects
-        it has yet to come.
+        than this process knew of (``_own_orders_known``), a fill was seen
+        NOW: its signed quantity (BUY +, SELL -) is added to what the size
+        the broker reports for the instrument has to reflect
+        (``position_picture.after_own_fill``).
+
+        Counted once, whatever tells it: the figure is the order's
+        CUMULATIVE filled quantity - the larger of the status's and the
+        execution's - against the one this process knows, so a fill told by
+        its execution and again by its status, a status that repeats and a
+        figure that goes backwards add nothing; partial fills add what each
+        brought; several own orders on one instrument add up. A quantity or
+        a side that cannot be read adds nothing and changes nothing known.
 
         Registered beside the lifecycle tracker's handlers, on the same two
         events, and separate from them: the tracker journals what the broker
-        said; this is one number per instrument, in memory, read before an
-        order takes the order lock (``_own_fill_not_reported``). An order
-        that is not this client's (another client id, no API order id),
-        another account's, or a message that reports no new shares (an
-        acknowledgement, a repeated status, a replay of what was seen) stamps
-        nothing. Never raises: it runs on the event that feeds the tracker."""
+        said; this is one small record per instrument, in memory, read
+        before an order takes the order lock (``_report_behind_until``). It
+        runs the kernel's PLAIN forms, inside its own guard: this is no
+        order, and nothing here may cost the tracker its event or raise into
+        ib_async. An order that is not this client's (another client id, no
+        API order id), another account's, or a message that reports no new
+        shares (an acknowledgement, a repeated status, a replay of what was
+        seen, the first word of an order - its history) counts nothing.
+        Never raises."""
         try:
             order = trade.order
             if not self._is_own_order(order):
@@ -4432,7 +4439,7 @@ class Trader():
             if execution is not None:
                 cumulative = num(getattr(execution, 'cumQty', None), 0.0)
                 filled = cumulative if not math.isfinite(filled) else max(filled, cumulative)
-            if not math.isfinite(filled) or filled < 0:
+            if not position_picture.readable(filled) or filled < 0:
                 return
             seen = self._own_orders_known()
             known = seen.get(order.orderId)
@@ -4442,12 +4449,77 @@ class Trader():
                 # what it says has filled is HISTORY, not a fill seen now.
                 seen[order.orderId] = filled
                 return
-            if filled > known:
-                seen[order.orderId] = filled
-                self.__dict__.setdefault('_own_fill_stamps', {})[conid] = next(_ARRIVALS)
-        except Exception as ex:     # noqa: BLE001 - a stamp must never cost the tracker its event
-            logging.warning('a fill of an own order could not be stamped (%s); the order that follows it is '
+            if filled <= known:
+                return
+            side = {'BUY': 1.0, 'SELL': -1.0}.get(str(getattr(order, 'action', '')).upper())
+            if side is None:
+                return                  # which way it moved the position cannot be told
+            seen[order.orderId] = filled
+            now = self._picture_clock()
+            pictures = self._position_pictures()
+            picture = position_picture.after_own_fill(
+                self._picture_of(conid), side * (filled - known), now,
+                self.POSITION_PICTURE_WAIT_S, position_picture.LOOK_BACK_S)
+            pictures[conid] = picture
+            # An order that waits for this instrument looks again - and once
+            # more when the bound after this fill is up: its wait ends exactly
+            # then, not at its next look, and the orders that wait go on in
+            # the order they were asked (one wake for the whole line).
+            self._position_picture_changed()
+            until = position_picture.behind_until(picture, now, self.POSITION_PICTURE_WAIT_S)
+            if until is not None:
+                self._wake_the_line_at(until)
+        except Exception as ex:     # noqa: BLE001 - a note must never cost the tracker its event
+            logging.warning('a fill of an own order could not be counted (%s); the order that follows it is '
                             'judged on the position picture there is, as before', _named(ex))
+
+    def _picture_clock(self) -> float:
+        """The clock the position picture is reckoned on: the running event
+        loop's (the clock the wait itself runs on), else the monotonic clock
+        - which is what the loop's clock is."""
+        try:
+            return asyncio.get_running_loop().time()
+        except RuntimeError:
+            return time.monotonic()
+
+    def _wake_the_line_at(self, instant: float) -> None:
+        """Wake the orders that wait for the position picture at ``instant``
+        of the running loop's clock (the bound after an own fill is up). One
+        timer for the whole line; with no loop running - a fill counted off
+        the loop - each wait looks again by itself (POSITION_PICTURE_POLL_S)."""
+        try:
+            loop = asyncio.get_running_loop()
+        except RuntimeError:
+            return
+
+        def due() -> None:
+            if loop.time() < instant:       # a timer may fire a tick of the clock early
+                loop.call_at(instant, due)
+            else:
+                self._position_picture_changed()
+
+        loop.call_at(instant, due)
+
+    def _position_pictures(self) -> Dict[int, position_picture.Picture]:
+        """conId -> what is known of the instrument's position report ON THE
+        IB OBJECT IN FORCE (``position_picture.Picture``). A new IB object
+        starts clean: nothing told, nothing owed, its positions not read."""
+        ib = self.client.ib
+        if self.__dict__.get('_position_pictures_ib') is not ib:
+            self.__dict__['_position_pictures_ib'] = ib
+            self.__dict__['_position_pictures_held'] = {}
+            self.__dict__['_positions_read_noted'] = False
+        return self.__dict__['_position_pictures_held']
+
+    def _picture_of(self, conid: int) -> position_picture.Picture:
+        """The picture of one instrument: what the connection in force has
+        been told of it; flat for an instrument its completed positions read
+        did not list and no message has named since; unknown - nothing is
+        expected - before that read."""
+        known = self._position_pictures().get(conid)
+        if known is not None:
+            return known
+        return position_picture.FLAT if self.__dict__.get('_positions_read_noted') else position_picture.UNKNOWN
 
     def _is_own_order(self, order: Any) -> bool:
         """An order of THIS client (its client id, an API order id) in the
@@ -4518,31 +4590,58 @@ class Trader():
                             'each is taken for history, not for a fill', _named(ex))
 
     def _note_position_report(self, positions: Any) -> None:
-        """The broker reported these position rows NOW: stamp each instrument
-        of the pinned account in the order of arrivals (the count a fill of
-        an own order is stamped with) and wake the orders that wait for a
-        report. Called by the positions observer. A stamp and a wake; never
-        raises."""
+        """The broker told these position rows NOW: for each instrument of
+        the pinned account, the size it carries is set against what the own
+        fills seen say it should be (``position_picture.after_position_
+        message``: a size that repeats what was told changes nothing; the
+        size the fills explain puts the instrument in step), and the orders
+        that wait for a report are woken. Called by the positions observer,
+        with the kernel's plain forms, inside its own guard. A note and a
+        wake; never raises."""
         try:
-            reports = self.__dict__.setdefault('_position_reports', {})
+            pictures = self._position_pictures()
             account = getattr(self, 'ib_account', None)
+            now = self._picture_clock()
             for row in positions if isinstance(positions, list) else [positions]:
                 conid = _conid_or_none(getattr(row, 'contract', None))
                 if conid and getattr(row, 'account', None) == account:
-                    reports[conid] = next(_ARRIVALS)
+                    pictures[conid] = position_picture.after_position_message(
+                        self._picture_of(conid), num_or_none(getattr(row, 'position', None)), now,
+                        self.POSITION_PICTURE_WAIT_S, position_picture.LOOK_BACK_S)
             self._position_picture_changed()
-        except Exception as ex:     # noqa: BLE001 - a stamp must never cost the position update
-            logging.warning('a position report could not be stamped (%s); an order that follows a fill may '
+        except Exception as ex:     # noqa: BLE001 - a note must never cost the position update
+            logging.warning('a position report could not be noted (%s); an order that follows a fill may '
                             'wait out its bound for it', _named(ex))
 
     def _note_positions_read(self) -> None:
-        """This connection has completed a read of the account's positions: a
-        report for every instrument, listed or not. Never raises."""
+        """This connection has completed a read of the account's positions:
+        every instrument is at the size the connection's own list holds for
+        it - flat when it lists none - and every fill seen before is
+        reflected (``position_picture.after_positions_read``). Where that
+        list cannot be read, the sizes the connection's messages told stand,
+        with nothing owed. Never raises."""
         try:
-            self.__dict__['_positions_read_stamp'] = next(_ARRIVALS)
+            pictures = self._position_pictures()
+            account = getattr(self, 'ib_account', None)
+            ib = self.client.ib
+            try:
+                rows = ib.positions(account=account) if account else ib.positions()
+            except Exception:           # noqa: BLE001 - a list that cannot be read is no list
+                rows = None
+            if isinstance(rows, (list, tuple)):
+                pictures.clear()
+                for row in rows:
+                    conid = _conid_or_none(getattr(row, 'contract', None))
+                    if conid and getattr(row, 'account', None) == account:
+                        pictures[conid] = position_picture.after_positions_read(
+                            num_or_none(getattr(row, 'position', None)))
+            else:
+                for conid, picture in list(pictures.items()):
+                    pictures[conid] = position_picture.after_positions_read(picture.told)
+            self.__dict__['_positions_read_noted'] = True
             self._position_picture_changed()
         except Exception as ex:     # noqa: BLE001 - see _note_position_report
-            logging.warning('a completed positions read could not be stamped (%s)', _named(ex))
+            logging.warning('a completed positions read could not be noted (%s)', _named(ex))
 
     def _position_picture_changed(self) -> None:
         """Wake every order that waits for the position picture: it looks
@@ -4583,30 +4682,37 @@ class Trader():
         does one whose socket is down."""
         return getattr(self, '_setup_owed', False) is True and self.client.ib.isConnected() is True
 
-    def _own_fill_not_reported(self, conid: int) -> Optional[int]:
-        """The arrival stamp of a fill of THIS client's own order on
-        ``conid`` that no position report has followed - or None.
+    def _report_behind_until(self, conid: int) -> Optional[float]:
+        """The instant (the event loop's clock) until which, at the latest,
+        the broker's position report for ``conid`` is BEHIND a fill of this
+        client's own order - or None: it is not behind.
 
-        A fill: the broker said that more of the order has traded than this
-        process had seen (``_own_order_reported``). Followed: a position
-        event for the instrument, or a completed positions read, arrived
-        after it. None also for a fill an order has already waited
-        out its bound for (the report that reflected it came BEFORE the
-        fill's own event, or never comes: one bounded wait, once) - and
-        while this connection has not completed its positions read: reports
-        are subscribed with that read, and the read itself reflects every
-        fill seen before it. Dictionary and attribute reads only: no broker
-        read, no position read."""
+        Behind: fills of own orders have been seen whose signed quantity the
+        size the broker last told for the instrument does not reflect, and
+        the latest of them was seen less than ``POSITION_PICTURE_WAIT_S``
+        ago (``position_picture``: the size told, the gap the fills made).
+        None also while this connection has not completed its positions
+        read: reports are subscribed with that read, and the read itself
+        reflects every fill seen before it.
+
+        The one question of that kernel an ORDER asks, and so it is asked
+        with its contract, guarded and counted (the owner's answer C of
+        2026-12-16): a contract that fails is reported as a failed self-check
+        and the answer is None - the order does not wait and is judged on the
+        picture there is, as before this rule. In step - which is every
+        instrument that has not just filled - nothing is asked at all.
+        Dictionary and attribute reads and one clock reading: no broker read,
+        no position read."""
         if getattr(self, '_positions_synced_ib', None) is not self.client.ib:
             return None
-        stamp = self.__dict__.get('_own_fill_stamps', {}).get(conid)
-        if stamp is None:
+        picture = self._picture_of(conid)
+        if picture.gap == 0.0:
             return None
-        told = max(self.__dict__.get('_position_reports', {}).get(conid, 0),
-                   self.__dict__.get('_positions_read_stamp', 0))
-        if stamp <= told or self.__dict__.get('_fills_waited_out', {}).get(conid) == stamp:
-            return None
-        return stamp
+        now = self._picture_clock()
+        return self._asked_guarded(
+            'whether the position report after a fill of an own order is behind',
+            lambda: position_picture.checked_behind_until(picture, now, self.POSITION_PICTURE_WAIT_S),
+            lambda: None)
 
     def _a_row_states_no_size(self, conid: int) -> bool:
         """Does a position row of ``conid`` state no size NOW? One position
@@ -4678,7 +4784,7 @@ class Trader():
         last classifier read of this task noted (_ROW_WITHOUT_SIZE)."""
         if not self._connection_in_force():
             return ''
-        if self._own_fill_not_reported(conid) is not None:
+        if self._report_behind_until(conid) is not None:
             return 'fill'
         if self._positions_unread_while_setup_owed(conid):
             return 'unread'         # asked before the rows: while they are unread, none is read
@@ -4693,15 +4799,22 @@ class Trader():
         2026-12-16), each of them a state of a connection in force (this
         Trader has connected and its socket is up):
 
-        * OWN FILL, REPORT BEHIND: a fill of this service's own order on the
-          instrument has been seen and no position message for the
-          instrument has arrived since. KNOWN LIMIT, not repaired: the state
-          ends at the FIRST such message, whatever size it carries. On the
-          four paper fills on record (2026-12-14 / 15, one share, from flat
-          and to flat) that message came within 16 ms of the fill and still
-          carried the OLD size; the size that reflects an opening fill came
-          1.4 to 1.5 s after it. There the wait ends before the picture is
-          true and the order is judged as it was before this rule;
+        * OWN FILL, REPORT BEHIND (the owner's answer 2 of 2026-12-18,
+          "Compare with expected size"): fills of this service's own orders
+          on the instrument have been seen whose signed quantity the size
+          the broker last told for it does not reflect, and the latest of
+          them was seen less than ``POSITION_PICTURE_WAIT_S`` ago
+          (``_report_behind_until``, ``position_picture``). A position
+          message that repeats the old size does not end the state (on the
+          paper gateway one follows an opening fill from flat within 16 ms,
+          and the size that reflects the fill came 1.4 to 1.5 s after it);
+          the message that carries the size the fills explain does; one that
+          carries only some of the fills does not. Where that message
+          arrived BEFORE the fill's own event (measured after a fill to
+          flat, an add and a partial sale) the state never begins. What the
+          own fills cannot explain - a trade made elsewhere on the
+          instrument in the same moment - ends with the bound after the
+          latest own fill: a fill older than that makes no order wait;
         * A ROW WITH NO SIZE: the classifier's last read of this task met a
           position row of the instrument that states no size (what the cache
           serves before a connection's first positions sync, and when the
@@ -4715,7 +4828,9 @@ class Trader():
         await, no broker request and no position read - but for one look at
         the connection's own position list while a set-up is owed and its
         positions read has not completed. An order asked at any other time
-        pays a few dictionary and attribute reads. Never raises;
+        pays a few dictionary and attribute reads (and, for an instrument
+        with a fill of its own not yet reflected, one clock reading and the
+        kernel's question with its contract). Never raises;
         what cannot be told is "not behind", which is the behaviour before
         this rule existed."""
         try:
@@ -4739,10 +4854,13 @@ class Trader():
         It ends early when the socket it began on drops or its IB object is
         replaced: no report will come on that link, and the order goes on as
         it does on a dropped link. Woken by a position report, a completed
-        positions read and a fill that was waited out; looks again by itself
-        every ``POSITION_PICTURE_POLL_S``. When the bound is spent with a
-        fill still unreported, that fill is marked as waited out: the next
-        order does not wait for it again.
+        positions read, a fill, and the instant the bound after an own fill
+        is up (``_wake_the_line_at``): a wait for a report ends exactly at
+        the earlier of the order's own bound and that instant. It looks
+        again by itself every ``POSITION_PICTURE_POLL_S``. Nothing is marked
+        when a report has not come: the state after a fill ends by the clock
+        (``_report_behind_until``), so a later order waits for that fill at
+        most until the same instant, and after it not at all.
 
         Nothing is refused, deferred, filed or said to the caller here, and
         nothing is held: an order cancelled inside the wait leaves no trace
@@ -4768,13 +4886,10 @@ class Trader():
             read_rows = _ROW_WITHOUT_SIZE.get() == conid
             waiters = self.__dict__.setdefault('_position_picture_waiters', [])
             waited_for = gap = self._position_picture_gap(conid, read_rows)
+            not_come = f'it had not come when the {self.POSITION_PICTURE_WAIT_S:g}s were up'
             while gap:
                 if loop.time() >= ends:
-                    ended = f'it had not come when the {self.POSITION_PICTURE_WAIT_S:g}s were up'
-                    stamp = self._own_fill_not_reported(conid)
-                    if stamp is not None:
-                        self.__dict__.setdefault('_fills_waited_out', {})[conid] = stamp
-                        self._position_picture_changed()
+                    ended = not_come
                     break
                 waiter = loop.create_future()
                 if place is None:
@@ -4797,7 +4912,12 @@ class Trader():
                     ended = 'the connection it was awaited on is gone'
                     break
                 read_rows = read_rows or gap == 'unread'
-                gap = self._position_picture_gap(conid, read_rows)
+                was, gap = gap, self._position_picture_gap(conid, read_rows)
+                # The bound after the fill is up and no report has closed the
+                # gap that fill made: the wait is over, and the picture did
+                # not come.
+                ended = not_come if (was == 'fill' and not gap and position_picture.unreported(
+                    self._picture_of(conid))) else 'it is there'
                 if not gap and waiters and waiters[0] is not place:
                     # The picture is there, and orders that began to wait
                     # BEFORE this one are still in the line (this one looked

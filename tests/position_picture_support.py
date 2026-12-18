@@ -15,7 +15,11 @@ that moment between the two:
   * ``picture.told`` is what the trader has been told: every position read of
     the Trader answers from it, and it follows the broker only when a REPORT
     arrives - ``lag`` seconds of the event loop's clock after each fill, at
-    once (``lag=0``), or never (``lag=None``);
+    once (``lag=0``), never (``lag=None``), or BEFORE the fill's own status
+    (``lag='ahead'``: the order of the two measured on the paper gateway after
+    a fill to flat, an add and a partial sale; after a fill from flat the
+    report was late, and a message repeating the old size came first -
+    ``tell``);
   * a report is delivered the way the adapter delivers one: to the Trader's own
     positions observer (``Trader.__update_positions``), after the read answers
     the new figure - as ib_async updates ``ib.positions()`` before it emits
@@ -58,8 +62,14 @@ class Picture:
         fill = broker.fill
 
         def filled(order_id, quantity=None, *, notify=True):
-            fill(order_id, quantity, notify=notify)
             conid = int(broker.trades[order_id].contract.conId)
+            if self.lag == 'ahead':
+                fill(order_id, quantity, notify=False)      # the exchange fills it ...
+                self.report(conid)                          # ... the position report arrives first ...
+                if notify:
+                    trader.order_tracker.on_trade(broker.trades[order_id])     # ... and then its status
+                return
+            fill(order_id, quantity, notify=notify)
             if self.lag is None:
                 return
             if self.lag == 0:
@@ -96,6 +106,14 @@ class Picture:
         trader = self.trader
         trader._setup_owed = True
         trader._setup_complete_ib = trader._positions_synced_ib = trader.client.ib
+        # ... as the set-up leaves it: the positions observer was handed the rows the read
+        # answered (its subscription begins with them), and the read was noted as complete -
+        # from here an instrument without a row is flat. (The tree before the rule has no such
+        # note; its observer only files the rows.)
+        trader._Trader__update_positions(self.rows())
+        note = getattr(trader, '_note_positions_read', None)
+        if note is not None:
+            note()
 
     # ------------------------------------------------------------------ what the trader reads
     def read(self) -> list:
@@ -115,8 +133,15 @@ class Picture:
 
     # ------------------------------------------------------------------ what the broker tells it
     def report(self, conid: int) -> None:
-        """The broker's position report for one instrument arrives."""
-        contract, quantity, cost = self.broker.positions[conid]
+        """The broker's position report for one instrument arrives: what the broker holds."""
+        self.tell(conid, self.broker.positions[conid][1])
+
+    def tell(self, conid: int, quantity) -> None:
+        """A position message for one instrument arrives carrying ``quantity`` - which need not
+        be what the broker holds by now: after a fill that opens a position from flat the
+        gateway first sends a message that repeats the OLD size (measured on paper: 16 ms after
+        the fill, the size that reflects it 1.4 to 1.5 s later)."""
+        contract, _held, cost = self.broker.positions[conid]
         self.told[conid] = quantity
         try:
             now = asyncio.get_running_loop().time()
