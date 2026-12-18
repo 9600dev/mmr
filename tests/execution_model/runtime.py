@@ -1576,6 +1576,14 @@ CLOCK_READS = {
         'watchdog_gate': (2, ARGUMENT, 'likewise (the specification of the gateway\'s watchdog script)'),
         'watchdog_step': (1, ARGUMENT, 'likewise: a postcondition over the PARAMETER ``now``'),
     },
+    'trader.trading.position_picture': {
+        'checked_after_own_fill': (1, ARGUMENT, 'the deal postcondition reads the PARAMETER ``now``: the module is '
+                                   'pure (it imports math, typing and deal), and the clock is its caller\'s, the '
+                                   'event loop\'s (Trader._picture_clock), which is the world\'s'),
+        'checked_after_position_message': (1, ARGUMENT, 'likewise: a postcondition over the PARAMETER ``now``'),
+        'checked_behind_until': (2, ARGUMENT, 'likewise, twice: the two postconditions of the question an order '
+                                 'asks before the order lock (Trader._report_behind_until, guarded and counted)'),
+    },
     'trader.trading.gateway_marker': {
         'MarkerWriter.write': (1, IDLE, 'read_at of what the writer saw. No MarkerWriter exists in a World: the '
                                'trader\'s half of the gateway recovery is off there (gateway_lost_after_s=0, '
@@ -1713,7 +1721,8 @@ WORLD_MODULES = (
     'trader.trading.order_identity', 'trader.trading.order_lifecycle', 'trader.trading.order_math',
     'trader.trading.order_reference', 'trader.trading.order_split', 'trader.trading.order_status',
     'trader.trading.order_structure', 'trader.trading.order_validator',
-    'trader.trading.portfolio', 'trader.trading.position_sizing', 'trader.trading.proposal',
+    'trader.trading.portfolio', 'trader.trading.position_picture', 'trader.trading.position_sizing',
+    'trader.trading.proposal',
     'trader.trading.proposal_authorization', 'trader.trading.proposal_outcome',
     'trader.trading.protective_stop', 'trader.trading.quote_usability', 'trader.trading.reconciliation',
     'trader.trading.reduction_capacity', 'trader.trading.reservation_release', 'trader.trading.resize_plan',
