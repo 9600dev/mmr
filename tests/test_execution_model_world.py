@@ -2779,7 +2779,9 @@ def test_every_clock_read_on_the_order_path_is_the_worlds_or_on_the_reviewed_lis
     # database back-off, BUG-310; the age of an unfinished backup; a parameter called ``today``.)
     # (88, 68, 25 until unit W1: four reads more in three functions more, and one module more, the pure kernel
     # of "is the position report behind an own fill". Each is a contract's argument called ``now``.)
-    assert (sum(count for count, _kind, _why in entries), len(entries), len(CLOCK_READS)) == (92, 71, 26)
+    # (92, 71, 26 until the unit's review stated the arithmetic of the rule as contracts: two reads more, in two
+    # functions that were on the list - one more postcondition over ``now`` on each of the two transitions.)
+    assert (sum(count for count, _kind, _why in entries), len(entries), len(CLOCK_READS)) == (94, 71, 26)
     # What is on the list as "no clock: a parameter" is spelt as a contract's argument (``_.now``,
     # ``_.today``) at least as often as it is counted. (A real ``datetime.now()`` in one of those
     # functions would be one read MORE than is reviewed, and fail above.)

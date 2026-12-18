@@ -1577,10 +1577,12 @@ CLOCK_READS = {
         'watchdog_step': (1, ARGUMENT, 'likewise: a postcondition over the PARAMETER ``now``'),
     },
     'trader.trading.position_picture': {
-        'checked_after_own_fill': (1, ARGUMENT, 'the deal postcondition reads the PARAMETER ``now``: the module is '
-                                   'pure (it imports math, typing and deal), and the clock is its caller\'s, the '
-                                   'event loop\'s (Trader._picture_clock), which is the world\'s'),
-        'checked_after_position_message': (1, ARGUMENT, 'likewise: a postcondition over the PARAMETER ``now``'),
+        'checked_after_own_fill': (2, ARGUMENT, 'two deal postconditions read the PARAMETER ``now`` (the fill is the '
+                                   'latest and waited for; the gap grows by the fill): the module is pure (it '
+                                   'imports math, typing and deal), and the clock is its caller\'s, the event '
+                                   'loop\'s (Trader._picture_clock), which is the world\'s'),
+        'checked_after_position_message': (2, ARGUMENT, 'likewise, twice: two postconditions over the PARAMETER '
+                                           '``now`` (a message is no fill; the gap shrinks by the change)'),
         'checked_behind_until': (2, ARGUMENT, 'likewise, twice: the two postconditions of the question an order '
                                  'asks before the order lock (Trader._report_behind_until, guarded and counted)'),
     },
