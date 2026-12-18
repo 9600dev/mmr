@@ -114,8 +114,13 @@ measurement, there and in the nine:
   another so is not known.
 * **A fill through zero** (a flip). Not measured: it gets the order of a fill beside a
   position.
-* **More than one share, and the regular session.** The six fills were of one share,
-  outside the regular session. The gateway uses 0.016 s, 1.45 s, 0.01 s and 0.012 s.
+* **More than one share.** Not measured. The six fills the order was taken from were of
+  one share, outside the regular session; the gateway uses 0.016 s, 1.45 s, 0.01 s and
+  0.012 s. In the regular session an opening fill from flat and a fill to flat were
+  measured once, one share each (2026-12-19; the record's paper checks, "Taken": the old
+  size again 0.026 s after the opening fill's status and the true size 0.907 s after it;
+  the new size 0.013 s before the status of the fill to flat); an add and a partial sale
+  have not been measured there.
 * **The status inside a fill's report runs ahead of late execution reports.** A status is
   the order's status when the report is DELIVERED (`fill.report`): where the execution
   reports are late and an order fills in parts, the first report already says how much has
