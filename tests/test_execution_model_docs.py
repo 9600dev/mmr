@@ -1116,8 +1116,13 @@ def test_what_unit_w1_changed_is_said_and_what_it_names_is_in_the_tree():
                    '"Accept it"', 'is then judged afresh',
                    'waits up to 2 seconds for the position report, the row\'s size or the first positions read',
                    'a fill typed into TWS on the same instrument in the same moment costs one full 2 s wait',
+                   'an order on an instrument that has just filled can be delayed by up to 2 s',
                    'one wait per connection'):
         assert answer.strip('"') in flat(part) and answer in record, answer
+    # (... and so is the one sentence of answer A that the reach ledger's file quotes.)
+    said_in_the_file = 'Where the picture has not arrived in 2 s the behaviour is the one before, and stays pinned'
+    assert said_in_the_file in record and said_in_the_file in flat(reach.replace('#', ' '))
+    assert 'just filled can be delayed' in flat(part) and 'that just filled can be delayed' not in flat(part)
 
 
 def test_what_the_list_says_a_finding_says_is_what_its_register_keeps_the_shapes_of():

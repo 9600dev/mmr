@@ -1979,8 +1979,9 @@ def test_finding_fn_ak_a_protective_order_that_is_refused_touches_nothing_anothe
 # true position. AND ALL OF IT REMAINS where the report does not come inside the bound: against the broker that
 # holds its position report back until it is made to deliver it (`position-held`) the order waits until the two
 # seconds after the fill are up (1.95 s of the world's clock: a caller arrives 0.05 s after the fill was seen) and
-# is then read on the stale report, to the frame, to the number and to the verdict, as before the unit ("If the
-# picture has still not arrived, behaviour is exactly today's and stays pinned": the answer's own words). Each
+# is then read on the stale report, to the frame, to the number and to the verdict, as before the unit ("Where
+# the picture has not arrived in 2 s the behaviour is the one before, and stays pinned": the record of the answer,
+# docs/REMEDIATION_2026-12.md, "Answered 2026-12-16", row A). Each
 # sequence is therefore held twice: against `position-late` as an ordinary test of what is sent and told NOW, and
 # against `position-held` to the old verdicts, with the strict xfail that names what remains. W1 does not cover a
 # fill whose EXECUTION report is behind (the trader has seen no fill at all: FN-AB, `exec-late`) nor an order the

@@ -2694,7 +2694,8 @@ specification names, in anything the model plays, and nothing that is a new ques
 him:
 
 * **An order on an instrument that has just filled is delayed.** The cost he accepted on
-  2026-12-16 ("an order on an instrument that just filled can be delayed by up to 2 s").
+  2026-12-16, as the record of his answer A has it ("an order on an instrument that has
+  just filled can be delayed by up to 2 s").
   In the model: 0.45 to 0.55 s where the report is half a second late, 1.95 s where it is
   held (once: an order asked after the bound does not wait), 1.4 s after an opening fill in
   the measured order, 0.25 s in the walk against `exec-late`. No sequence, walk or staged
