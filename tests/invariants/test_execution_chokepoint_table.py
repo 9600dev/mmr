@@ -206,7 +206,7 @@ column, and disagree on every other: a state nobody declared
 (``error:whatif-raised``), no state at all, the word for a failed check in
 capitals. No path writes one today (the risk gate and the margin check write
 the four words and no others: ``trading/risk_gate.py``,
-``trading_runtime.py:3062-3097``), so no order has gone out on one. But a
+``trading_runtime.py:3133-3168``), so no order has gone out on one. But a
 check that is added tomorrow in a fifth state is taken for one that passed,
 without a line changing at the chokepoint: the defect this table alone caught
 in the spikes (an unreadable record taken for a passing one), standing for
@@ -973,7 +973,7 @@ FN_W = ('FN-W: a US stock whose contract names one US venue as its route and ANO
         '(I4 route). The code leaves that shape alone on purpose: ib_compat.is_inventory_listing_route ("a '
         'contract whose two fields name DIFFERENT venues is left alone", common/ib_compat.py:642-671) is the one '
         'predicate behind the chokepoint (trading/executioner.py:1572), the RPC boundary '
-        '(messaging/trader_service_api.py:47-49) and Trader.routable_contract (trading/trading_runtime.py:11037-11043). '
+        '(messaging/trader_service_api.py:47-49) and Trader.routable_contract (trading/trading_runtime.py:11717-11723). '
         'Found by the chokepoint table, writing down what it leaves out.')
 FN_Y = ('FN-Y: the chokepoint sends on what the specification\'s rule for a frame (I4) refuses and no path should '
         'build: a contract that names no conId, a number assigned to an order as a binary float, an order type '
@@ -987,7 +987,7 @@ FN_AA = ('FN-AA (provisional id): the chokepoint\'s check of an opening token\'s
          'rule is an ALLOWLIST: every check passed or was skipped (execution_spec.chokepoint_places). They agree '
          'on the four states a check is documented to be in and disagree on every other: a state nobody declared, '
          'no state at all, "FAIL". No path writes one today (trading/risk_gate.py and '
-         'trading/trading_runtime.py:3062-3097 write the four words), so a check added in a fifth state would be '
+         'trading/trading_runtime.py:3133-3168 write the four words), so a check added in a fifth state would be '
          'taken for one that passed. Which side gives way is a decision. Found by the second review of the '
          'chokepoint table, with the table\'s own helper.')
 # name -> (the finding, the column it would be a value of, the ONE clause of the rule for a frame it breaks, the
