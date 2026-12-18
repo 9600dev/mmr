@@ -1535,3 +1535,59 @@ def test_a_close_asked_right_after_each_of_the_first_fills_measured_goes_out_at_
     closed, sent, at = _run(tmp_path, scenario, held=0, lag=lag)
     assert closed.is_success(), closed.error
     assert sent == [('MKT', 'SELL', 100.0, 'manual')] and at == [pytest.approx(lag)]
+
+
+# How long the order of the other instrument keeps the account order lock: its broker verdict
+# stays silent, and the placement waits for it as long as production does (8 s).
+UNDER_THE_LOCK = 8.0
+ANOTHER_ORDER_AT = 2.5                  # asked this long after the exit: inside the bound, after the old one
+
+
+@pytest.mark.parametrize('bound', BOUNDS)
+def test_the_third_second_is_a_second_more_in_which_another_instruments_order_goes_first(tmp_path, monkeypatch, bound):
+    """What the longer bound costs where the report does not come, beyond the second itself.
+
+    An order that waits is served like an order asked when its wait ended, and an order of
+    ANOTHER instrument asked during the wait takes the account order lock first (the limit the
+    owner accepted on 2026-12-18). The wait being a second longer, so is that window. A close
+    is asked right after a fill whose report never comes; 2.5 s later an opening on another
+    instrument is asked, and the broker stays silent about it, so it keeps the lock for the
+    verdict wait. At the bound the close is still waiting when the opening comes: it is sent
+    behind it, 10.5 s after it was asked, and answered as placed (the direct door's deadline,
+    27 s from the handler's entry, spans the wait and is not reached). At the bound until
+    2026-12-19 the close's wait had ended at 2.0 s: it was sent then, before the opening was
+    asked."""
+    monkeypatch.setattr(Trader, 'POSITION_PICTURE_WAIT_S', bound)
+
+    async def main(loop):
+        stack = staged_stack(tmp_path, held=100, other_held=30, gate=True, verdict_wait=UNDER_THE_LOCK)
+        broker = stack.broker
+        Picture(stack, lag=None)
+        try:
+            broker.on_exchange(lambda sent: sent.action == 'BUY' and sent.con_id == audit().conId, broker.filled)
+            assert (await _approve(stack, 'BUY', 100)).is_success()
+            broker.on_exchange(lambda sent: sent.con_id == other().conId, broker.silent)
+            first, times, asked = len(broker.sent), send_times(broker), loop.time()
+
+            async def the_close():
+                reply = await _direct(stack, 'SELL', 100)
+                return reply, round(loop.time() - asked, 6)
+
+            async def the_other_order():
+                await asyncio.sleep(ANOTHER_ORDER_AT)
+                return await stack.api.place_expressive_order(other(), 'BUY', 10, dict(MARKET), algo_name='proposal')
+
+            (reply, answered), _other = await asyncio.gather(the_close(), the_other_order())
+            return reply, answered, [('AUDIT' if sent.con_id == audit().conId else 'OTHER', sent.action,
+                                      round(at - asked, 6)) for sent, at in zip(broker.sent[first:], times)]
+        finally:
+            stack.close()
+
+    reply, answered, sent = run_on_virtual_clock(main)
+    assert reply.is_success(), reply.error
+    if bound == BOUND:
+        behind = round(ANOTHER_ORDER_AT + UNDER_THE_LOCK, 6)
+        assert sent == [('OTHER', 'BUY', ANOTHER_ORDER_AT), ('AUDIT', 'SELL', behind)] and answered == behind == 10.5
+    else:
+        assert sent == [('AUDIT', 'SELL', THE_BOUND_UNTIL_THEN), ('OTHER', 'BUY', ANOTHER_ORDER_AT)]
+        assert answered == THE_BOUND_UNTIL_THEN
