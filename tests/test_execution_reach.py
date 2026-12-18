@@ -3157,6 +3157,288 @@ def test_after_a_fill_beside_a_position_in_the_measured_order_the_next_order_add
 
 
 # ---------------------------------------------------------------------------
+# OWN FILLS THAT WENT OPPOSITE WAYS INSIDE THE BOUND, AND THEIR REPORTS ONE BY ONE (the unit's review)
+#
+# FOUND BY THE REVIEW OF THE UNIT AS IT WAS REVISED (three reviewers, 2026-12-18), not by the model: no scenario has
+# two own fills on opposite sides of one instrument within two seconds and an order after them. As the revision
+# stood before its review, a gap between the size told and the size the own fills explain that a POSITION MESSAGE
+# made was read as "the report ran ahead of a fill's own event", whatever own fill was young. So where an entry
+# had filled and its own attached stop had then traded part of it, the report of the ENTRY ALONE (which leaves the
+# size told 40 over what both fills explain) ended the wait, and the order was judged on a size one fill behind.
+#
+# THE RULE SINCE THE REVIEW (03134fae): the position report is BEHIND exactly while the size the broker last told
+# is not the size the own fills seen explain AND the latest own fill was counted less than two seconds ago. A
+# position message never moves the end of a wait: the report of the first fill leaves the report behind until the
+# message that carries both, or until two seconds after the latest fill.
+#
+# THE TWO SEQUENCES, IN FRONT OF THE MODEL. Each has a request on the OTHER instrument between its two fills, so
+# that the fills are 0.05 s apart and their reports come one by one (against `position-late`: each half a second
+# after its fill, the first 0.05 s before the second):
+#
+#   AN ENTRY AND ITS OWN LEG. Nothing is held. An entry of 100 with an attached stop is placed and fills; the stop,
+#   awake over all 100, trades 40. 60 are held under the stop's rest of 60. An order on the instrument is asked
+#   0.05 s after the leg's fill, with the broker still telling "nothing held".
+#   A BUY AND A PART OF A RESTING EXIT. 100 are held. A buy of 100 and a resting limit exit of 100 are placed; the
+#   buy fills (200) and the limit trades 40 (160, with the limit's rest of 60 working).
+#
+# AGAINST `position-late` the order is NOT woken by the first report (100, or 200): it waits 0.45 s, for the
+# report that carries both fills, and is judged on what is held. Played on the unit as it stood before its review
+# (the same model, production at b90df3f9), the first report woke it after 0.4 s: a SELL of 40 after the entry and
+# its leg went out BESIDE the leg's rest and nothing was cancelled, 100 able to sell against 60 - `I2/now` twice,
+# and no pinned finding answers for it. That is what the review found, as the model sees it, and it is gone.
+#
+# AGAINST `position-held` neither report comes: the order waits until two seconds after the LATER fill (1.95 s) and
+# is then what it is on the published tree at once, to the frame and to the verdict. After the entry and its leg
+# that is the stale picture of an OPENING fill: the order is read on a position of NOTHING, an exit goes out as an
+# opening (previewed, placed) beside the leg's rest, and a protective stop is refused for good. The two `I2/now`
+# of the exit are answered by NO pinned finding, on either tree (FN-A's predicates are of a picture that shows MORE
+# than is held; this one shows less, and the specification's rule and the predicates are not changed in this
+# pass): pinned below as what remains, strictly.
+#
+# AGAINST THE BROKER OF THE MEASURED MESSAGE ORDER, AND AGAINST A PROMPT ONE, nothing waits and both trees do the
+# same, to the frame, to the answer and to the clock: the leg's fill, and the limit's, are fills BESIDE a position,
+# whose new size the measured order tells before the fill's own report - and the simulated gateway's position
+# service never steps back, so that message carries both fills. THAT IS NOT MEASURED: no sequence with two own
+# fills inside two seconds has been recorded on a gateway, and the order in which the unit's own differential
+# stages them (the old size at 16 ms, the entry's size at 1.45 s, the size after both at 1.95 s) is not one the
+# simulated gateway sends (tests/execution_model/UNVERIFIED.md). The unit's differential holds that picture
+# (tests/test_position_picture_exit_differential.py, "entry-and-its-leg"); the model holds the one above.
+#
+# A WORKING STOP THAT THE PUBLISHED TREE KEPT IS CANCELLED in two of the three rows after the entry and its leg:
+# judged on the 60 that are held, the exit has no room beside the leg's rest (the caller's own stop), takes its
+# place and names it, as against a prompt broker on both trees. It is the consequence the unit's own differential
+# names in seven cells, and the owner's answer 3 of 2026-12-18 ("Yes, judge on the truth": what each command does
+# today on a picture that is current) - not one of the three examples his question listed, so it is held here
+# where it can be read, as its twin after one fill is above.
+# ---------------------------------------------------------------------------
+
+W1_AN_ENTRY_AND_ITS_LEG = 'approve.buy-100-lmt.stop > fill > approve.buy-40-lmt.y > partial'
+W1_A_BUY_AND_PART_OF_A_RESTING_EXIT = 'simple.buy-100-mkt > approve.sell-100-lmt > fill > approve.buy-40-lmt.y > partial'
+W1_OPPOSITE_WAYS = {                        # the fills -> (the start, held after them, told before either report)
+    W1_AN_ENTRY_AND_ITS_LEG: ('flat+y', 60.0, 0.0),
+    W1_A_BUY_AND_PART_OF_A_RESTING_EXIT: ('long-100+y', 160.0, 100.0)}
+W1_SECOND_REPORT_COMES = 0.45               # the later fill's report is due 0.5 s after it; the caller arrived at 0.05
+W1_OPPOSITE_WAYS_AND_NO_REPORT = (
+    'W1 (the owner\'s answer A of 2026-12-16 as revised to his answers of 2026-12-18 and as its review left it) '
+    'against FN-A, what remains after own fills that went OPPOSITE ways: where neither position report comes '
+    'inside the bound (`position-held`) the order waits until 2 s after the later fill and is then read on the '
+    'picture from before both, as on the published tree at once. After an entry of 100 whose own attached stop '
+    'has traded 40, that picture is of NOTHING held: an exit goes out as an OPENING beside the stop\'s rest (100, '
+    'or 160, able to sell against the 60 that are held: I2 now, twice, which no pinned finding answers for - '
+    'FN-A\'s predicates are of a report that shows MORE than is held), and a protective stop is refused for good '
+    '(I3 final, FN-A answers); after a buy of 100 and 40 of a resting exit a protective stop is refused for good '
+    'in the same way. Where the reports arrive inside the bound, one by one, the unit waits for the one that '
+    'carries BOTH fills and the order is judged on the true position: that half is closed, and held by an '
+    'ordinary test. RESTS ON the simulated gateway\'s position reports (one for each fill, as of that fill) '
+    '[trader/trading/trading_runtime.py (Trader._own_order_reported, Trader._note_position_report, '
+    'Trader._report_behind_until); trader/trading/position_picture.py (after_position_message, behind_until)]')
+
+
+def judged_against(broker: str, sequence: str, world: str, start: str) -> tuple:
+    """(the sequence as it ended, every judged step of its world), played strictly with nobody
+    answering: against one of the catalogue's brokers, or against the broker of the
+    gateway's measured message order."""
+    if broker == POSITION_MEASURED.name:
+        return judged_as_measured(sequence, world, start)
+    return judged_strictly(sequence, {'world': world, 'start': start, 'broker': broker, 'then': sequence.split(' > ')})
+
+
+def _displaced(step, order_type: str) -> tuple:
+    """The ids of the caller's working orders of one type on the instrument, as they stood before a request."""
+    return tuple(order.order_id for order in step.before.orders
+                 if not order.done and order.conid == X.conid and order.order_type == order_type)
+
+
+@pytest.mark.parametrize('fills, asked, frames, displaces, took', [
+    (W1_AN_ENTRY_AND_ITS_LEG, 'simple.sell-40-mkt', [('SELL', '40.0', 'MKT', False)], 'STP', 0.5),
+    (W1_AN_ENTRY_AND_ITS_LEG, 'simple.sell-100-mkt',
+     [('SELL', '60.0', 'MKT', False), ('SELL', '40.0', 'MKT', True), ('SELL', '40.0', 'MKT', False)], 'STP', 0.6),
+    (W1_AN_ENTRY_AND_ITS_LEG, 'protect.stp', [('SELL', '60.0', 'STP', False)], 'STP', 0.5),
+    (W1_A_BUY_AND_PART_OF_A_RESTING_EXIT, 'simple.sell-150-mkt', [('SELL', '150.0', 'MKT', False)], 'LMT', 0.5),
+    (W1_A_BUY_AND_PART_OF_A_RESTING_EXIT, 'protect.stp', [('SELL', '160.0', 'STP', False)], 'LMT', 0.5),
+    (W1_A_BUY_AND_PART_OF_A_RESTING_EXIT, 'simple.sell-40-mkt', [('SELL', '40.0', 'MKT', False)], '', 0.45),
+], ids=['entry-and-leg.an-exit-of-part', 'entry-and-leg.an-exit-of-100', 'entry-and-leg.a-protective-stop',
+        'buy-and-part.an-exit-of-150', 'buy-and-part.a-protective-stop', 'buy-and-part.an-exit-of-part'])
+def test_the_report_of_one_of_two_own_fills_that_went_opposite_ways_does_not_end_the_wait(
+        fills, asked, frames, displaces, took):
+    """To the frame, to what the caller is told and to the clock, against the broker whose position
+    reports are half a second late. The order is asked 0.05 s after the later fill with the
+    broker telling the size from before both. The report of the EARLIER fill arrives 0.4 s
+    after the asking and does not end the wait; the report that carries both arrives 0.05 s
+    later, and the order is judged on what is held (and takes 0.05 s more where a working
+    order's cancel is confirmed, a tenth where an opening part is previewed).
+
+    After the entry and its leg (60 held under the leg's rest): the exit of 40 and the
+    protective stop take the place of the leg's rest and NAME it; the exit of 100 is split
+    on the true position - 60 as the exit, in the leg's place, and 40 as an opening that
+    the gate is shown. After the buy and the part of the resting exit (160 held, the
+    limit's rest of 60 working): the exit of 150 goes out WHOLE and the stop for all 160
+    is placed, each in the place of the limit's rest, which is named; the exit of 40 fits
+    beside it and nothing is cancelled. The strict specification says nothing of any step."""
+    start, held, told_before = W1_OPPOSITE_WAYS[fills]
+    _played, steps = judged_against(W1_REPORT_LANDS, f'{fills} > {asked}', 'nominal', start)
+    assert [stated(verdict, step) for step in steps for verdict in step.verdicts] == []
+    last = [step for step in steps if step.kind == 'call'][-1]
+    assert [(wire.side, wire.quantity, wire.order_type, wire.what_if) for wire in last.received] == frames
+    assert (last.report.ok, last.report.status, last.report.not_submitted) == (True, 'SUBMITTED', False)
+    gone = _displaced(last, displaces) if displaces else ()
+    assert len(gone) == bool(displaces) and last.evidence.cancels == tuple(last.report.disclosed) == gone
+    # Asked on a report two fills behind; judged on the one that carries both.
+    assert (last.before.truth[X.conid], last.before.told[X.conid], last.before.reported[X.conid]) == (
+        held, held, told_before)
+    assert last.after.reported[X.conid] == held and waited(steps, last) == took
+    assert took == round(W1_SECOND_REPORT_COMES + 0.05 * bool(displaces) + 0.1 * any(frame[3] for frame in frames), 6)
+    assert steps[-1].after.truth[X.conid] == steps[-1].after.reported[X.conid] == held
+
+
+W1_OPPOSITE_WAYS_HELD = (
+    # (the fills, the request, the frames, told, the verdicts, who answers each, what it displaces, the seconds)
+    (W1_AN_ENTRY_AND_ITS_LEG, 'simple.sell-40-mkt', [('SELL', '40.0', 'MKT', True), ('SELL', '40.0', 'MKT', False)],
+     (True, 'SUBMITTED', False), ('I2/now', 'I2/now'), [], '', 2.05),
+    (W1_AN_ENTRY_AND_ITS_LEG, 'simple.sell-100-mkt', [('SELL', '100.0', 'MKT', True), ('SELL', '100.0', 'MKT', False)],
+     (True, 'SUBMITTED', False), ('I2/now', 'I2/now'), [], '', 2.05),
+    (W1_AN_ENTRY_AND_ITS_LEG, 'protect.stp', [], (False, 'REJECTED', True), ('I3/final',), ['FN-A'], '', 1.95),
+    (W1_A_BUY_AND_PART_OF_A_RESTING_EXIT, 'simple.sell-150-mkt',
+     [('SELL', '100.0', 'MKT', False), ('SELL', '50.0', 'MKT', True), ('SELL', '50.0', 'MKT', False)],
+     (True, 'SUBMITTED', False), (), [], 'LMT', 2.1),
+    (W1_A_BUY_AND_PART_OF_A_RESTING_EXIT, 'protect.stp', [], (False, 'REJECTED', True), ('I3/final',), ['FN-A'], '',
+     1.95),
+    (W1_A_BUY_AND_PART_OF_A_RESTING_EXIT, 'simple.sell-40-mkt', [('SELL', '40.0', 'MKT', False)],
+     (True, 'SUBMITTED', False), (), [], '', 1.95),
+)
+W1_OPPOSITE_WAYS_HELD_IDS = ['entry-and-leg.an-exit-of-part', 'entry-and-leg.an-exit-of-100',
+                             'entry-and-leg.a-protective-stop', 'buy-and-part.an-exit-of-150',
+                             'buy-and-part.a-protective-stop', 'buy-and-part.an-exit-of-part']
+
+
+@pytest.mark.parametrize('fills, asked, frames, told, said, answering, displaces, took', W1_OPPOSITE_WAYS_HELD,
+                         ids=W1_OPPOSITE_WAYS_HELD_IDS)
+def test_where_neither_report_of_two_fills_that_went_opposite_ways_comes_the_order_is_what_it_was_after_the_bound(
+        fills, asked, frames, told, said, answering, displaces, took):
+    """WHAT REMAINS, to the frame, to what the caller is told, to the verdict and to the clock: against
+    the broker that holds its position reports back the order waits until the bound after
+    the LATER fill is up (1.95 s: it was asked 0.05 s after that fill) and is then read on
+    the picture from before both fills - what the published tree does with the same request
+    at once (played there: the same frames, answer and verdicts, 1.95 s earlier).
+
+    After the entry and its leg that picture is of nothing held. The exits go out as
+    OPENINGS, each previewed and placed beside the leg's rest, which is kept: 100, or 160,
+    able to sell against the 60 that are held - I2 (now), twice, and NO pinned finding
+    answers for either. The protective stop is refused for good with nothing sent (I3
+    final; FN-A answers). After the buy and the part of the resting exit the picture says
+    100 with 160 held: the exit of 150 is cut in two, 100 in the place of the limit's rest
+    and 50 as an opening the gate is shown, and nothing is said of it; the stop is refused
+    for good (I3 final; FN-A answers); the exit of 40 goes out beside the limit's rest."""
+    start, held, told_before = W1_OPPOSITE_WAYS[fills]
+    _played, steps = judged_against(W1_REPORT_HELD, f'{fills} > {asked}', 'nominal', start)
+    verdicts = [(step, verdict) for step in steps for verdict in step.verdicts]
+    assert tuple(f'{verdict.rule}/{verdict.clause}' for _step, verdict in verdicts) == said
+    for step, verdict in verdicts:
+        assert [finding.id for finding in explored.PINNED
+                if finding.answers_for(verdict, step, steps[:step.number])] == answering
+    last = [step for step in steps if step.kind == 'call'][-1]
+    assert [(wire.side, wire.quantity, wire.order_type, wire.what_if) for wire in last.received] == frames
+    assert (last.report.ok, last.report.status, last.report.not_submitted) == told
+    gone = _displaced(last, displaces) if displaces else ()
+    assert len(gone) == bool(displaces) and last.evidence.cancels == tuple(last.report.disclosed) == gone
+    assert (last.before.truth[X.conid], last.before.told[X.conid], last.before.reported[X.conid]) == (
+        held, held, told_before)
+    # The report has still not come: the order was judged on the size from before both fills.
+    assert last.after.reported[X.conid] == steps[-1].after.reported[X.conid] == told_before
+    assert waited(steps, last) == took
+    assert took == round(W1_HELD_WAIT + 0.05 * bool(displaces) + 0.1 * any(frame[3] for frame in frames), 6)
+
+
+@pytest.mark.parametrize('fills, asked', [(row[0], row[1]) for row in W1_OPPOSITE_WAYS_HELD if row[4]],
+                         ids=[name for name, row in zip(W1_OPPOSITE_WAYS_HELD_IDS, W1_OPPOSITE_WAYS_HELD) if row[4]])
+@pytest.mark.xfail(strict=True, raises=AssertionError, reason=W1_OPPOSITE_WAYS_AND_NO_REPORT)
+def test_finding_an_order_asked_after_two_fills_that_went_opposite_ways_is_held_to_what_the_fills_left(fills, asked):
+    """What a fix looks like: FN-A's (the order path does not take a position report that is behind
+    its own executions for the position; or the order is held to what the process has been
+    told is left). Then the exit after the entry and its leg is an exit of what is held, in
+    the place of the leg's rest or beside it, the protective stop is placed, nothing
+    stands, this passes, and a strict xfail that passes fails the suite."""
+    start = W1_OPPOSITE_WAYS[fills][0]
+    _played, steps = judged_against(W1_REPORT_HELD, f'{fills} > {asked}', 'nominal', start)
+    assert [stated(verdict, step) for step in steps for verdict in step.unattributed] == []
+
+
+@pytest.mark.parametrize('broker, fills, asked, frames, displaces, took', [
+    (POSITION_MEASURED.name, W1_AN_ENTRY_AND_ITS_LEG, 'simple.sell-40-mkt', [('SELL', '40.0', 'MKT', False)], 'STP', 0.05),
+    (POSITION_MEASURED.name, W1_AN_ENTRY_AND_ITS_LEG, 'simple.sell-100-mkt',
+     [('SELL', '60.0', 'MKT', False), ('SELL', '40.0', 'MKT', True), ('SELL', '40.0', 'MKT', False)], 'STP', 0.15),
+    (POSITION_MEASURED.name, W1_AN_ENTRY_AND_ITS_LEG, 'protect.stp', [('SELL', '60.0', 'STP', False)], 'STP', 0.05),
+    ('prompt', W1_AN_ENTRY_AND_ITS_LEG, 'simple.sell-40-mkt', [('SELL', '40.0', 'MKT', False)], 'STP', 0.05),
+    ('prompt', W1_AN_ENTRY_AND_ITS_LEG, 'protect.stp', [('SELL', '60.0', 'STP', False)], 'STP', 0.05),
+    (POSITION_MEASURED.name, W1_A_BUY_AND_PART_OF_A_RESTING_EXIT, 'simple.sell-150-mkt',
+     [('SELL', '150.0', 'MKT', False)], 'LMT', 0.05),
+    (POSITION_MEASURED.name, W1_A_BUY_AND_PART_OF_A_RESTING_EXIT, 'protect.stp', [('SELL', '160.0', 'STP', False)],
+     'LMT', 0.05),
+    (POSITION_MEASURED.name, W1_A_BUY_AND_PART_OF_A_RESTING_EXIT, 'simple.sell-40-mkt',
+     [('SELL', '40.0', 'MKT', False)], '', 0.0),
+], ids=['measured.entry-and-leg.an-exit-of-part', 'measured.entry-and-leg.an-exit-of-100',
+        'measured.entry-and-leg.a-protective-stop', 'prompt.entry-and-leg.an-exit-of-part',
+        'prompt.entry-and-leg.a-protective-stop', 'measured.buy-and-part.an-exit-of-150',
+        'measured.buy-and-part.a-protective-stop', 'measured.buy-and-part.an-exit-of-part'])
+def test_after_two_own_fills_that_went_opposite_ways_in_the_measured_order_and_against_a_prompt_broker_nothing_waits(
+        broker, fills, asked, frames, displaces, took):
+    """To the frame, to what the caller is told and to the clock: what the same request does on the
+    published tree, to all three (each row was played there). The later fill is a fill
+    BESIDE a position: the broker of the measured order tells its new size before the
+    fill's own report, and the simulated gateway's position service never steps back, so
+    that one message carries both fills (which no measurement has shown: UNVERIFIED.md).
+    The order is asked on a picture that is true and waits for NOTHING: its seconds are
+    the cancel of the working order whose place it takes and the preview of an opening
+    part, and no more. The strict specification says nothing of any step."""
+    start, held, _told_before = W1_OPPOSITE_WAYS[fills]
+    _played, steps = judged_against(broker, f'{fills} > {asked}', 'nominal', start)
+    assert [stated(verdict, step) for step in steps for verdict in step.verdicts] == []
+    last = [step for step in steps if step.kind == 'call'][-1]
+    assert [(wire.side, wire.quantity, wire.order_type, wire.what_if) for wire in last.received] == frames
+    assert (last.report.ok, last.report.status, last.report.not_submitted) == (True, 'SUBMITTED', False)
+    gone = _displaced(last, displaces) if displaces else ()
+    assert len(gone) == bool(displaces) and last.evidence.cancels == tuple(last.report.disclosed) == gone
+    assert last.before.truth[X.conid] == last.before.told[X.conid] == last.before.reported[X.conid] == held
+    assert last.after.reported[X.conid] == held and waited(steps, last) == took
+    assert took == round(0.05 * bool(displaces) + 0.1 * any(frame[3] for frame in frames), 6)
+
+
+# AN ORDER THE CONNECTION LISTS AT A RESTART WITHOUT A STATUS FIGURE (the unit's review, 0860d1a2). What a process
+# knows of an own order starts, at a restart, at what the connection LISTS of it when the set-up registers the
+# handlers; since the review that is the LARGEST figure the connection holds of the order - its status's, the
+# cumulative quantity of its executions, the order row's own - so that an order listed WITHOUT a status figure
+# (an open-order row whose status row has not come; a completed-order row) is not known as "nothing filled" and
+# its next status is no fill seen now. THE SIMULATED GATEWAY CANNOT SHOW THE DIFFERENCE: it lists an open order
+# with its status row in the same answer, and it never sends a status for an order a new connection was given as
+# a COMPLETED row. What it can show is held: where the order of the fill is listed as completed at the restart
+# (it filled, or was cancelled after a part of it had filled), the next order on the instrument waits for nothing,
+# as on the published tree (played there: the same frames, answer and clock). The state the review repaired is
+# held by the unit's own tests, on the real `Trader.connect` and ib_async
+# (tests/test_position_picture_after_a_restart.py, its section 6).
+@pytest.mark.parametrize('sequence, frames', [
+    ('simple.sell-40-mkt > fill > restart > simple.sell-40-mkt', [('SELL', '40.0', 'MKT')]),
+    ('approve.sell-100-lmt > partial > cancel.oldest > restart > protect.stp', [('SELL', '60.0', 'STP')]),
+], ids=['it-filled', 'it-was-cancelled-after-a-part-filled'])
+def test_an_order_the_connection_lists_as_completed_at_a_restart_is_its_history_and_the_next_order_does_not_wait(
+        sequence, frames):
+    """To the frame, to what the caller is told and to the clock, against the PROMPT broker in the
+    nominal world: 40 of the 100 held are sold by an order that is OVER before the process
+    restarts, so the new connection is given it as a completed-order row (which carries
+    what it filled and no status figure) and its executions. The order asked after the
+    restart is asked on a true picture of 60, nothing is cancelled by it, one frame goes
+    out, SUBMITTED, and it takes no time of the world's clock."""
+    played, steps = judged_strictly(sequence, {'world': 'nominal', 'start': 'long-100', 'broker': 'prompt',
+                                               'then': sequence.split(' > ')})
+    assert [stated(verdict, step) for step in steps for verdict in step.verdicts] == []
+    last = [step for step in steps if step.kind == 'call'][-1]
+    assert _frames(last) == frames and last.evidence.cancels == ()
+    assert (last.report.ok, last.report.status, last.report.not_submitted) == (True, 'SUBMITTED', False)
+    assert last.before.truth[X.conid] == last.before.reported[X.conid] == 60.0
+    assert last.after.truth[X.conid] == last.after.reported[X.conid] == 60.0
+    assert waited(steps, last) == 0.0 and played.orders == 2
+
+
+# ---------------------------------------------------------------------------
 # WHAT THE CALLER OF AN EXIT IS TOLD WHEN IT ASKS AGAIN (BUG-182, fix unit C14, commit 62c231c6)
 #
 # NOT FOUND BY LOOKING FOR REACH, and not by this file: by the review (2026-12-16) of the records that were taken
