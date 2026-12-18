@@ -687,7 +687,13 @@ absence. The pulses make liveness positively visible:
   watchdog, and for how long; see "Gateway recovery". It ends ` setup=pending`
   while the current connection's subscription setup has not completed: every
   opening is refused meanwhile (`broker_setup: unevaluable:setup-incomplete`)
-  and exits are served.)
+  and exits are served. An exit of a holding the connection has already
+  listed is placed at once. An exit of an instrument the connection has not
+  listed (the account reads flat for it, or only the cache remembers its
+  row), asked before that connection's positions are read, waits up to 2 s
+  for the read (since 2026-12-18) and is then placed; when the read takes
+  longer it is refused at the first asking and placed when the same request
+  is repeated after the set-up, within the life of the process.)
 - `strategy_service` every 30s (reconcile tick):
   `pulse strategies=5/5 ticks_60s=[208813719:42,…] bar_age_s=[208813719:75,…]
   trade_age_s=[208813719:61,…] oos_bars=[…] auto_exec_open=1`, followed by
@@ -751,7 +757,8 @@ Reads:
   start) → read the ERROR `SELF-CHECK FAILED` in the trader log and `mmr
   status`; see the escalation list. Since 2026-12-16 the count also holds a
   failure of a GUARDED self-check, which did not stop its order: the line and
-  `mmr status` say which kind each failure is.
+  `mmr status` say which kind each failure is (six functions are asked that
+  way since 2026-12-18).
 - `dropped_ticks` **rising** → the 1,024-slot publisher queue is saturating
   (dill-packing tickers slower than IB delivers them); the broadcast keeps
   running but subscribers are missing ticks. Before 2026-09-14 a single full
@@ -897,6 +904,24 @@ Out of session, an absent `trade_age_s` is normal and expected.
   this view existed.
 - `auto-executor: the emergency SELL of ... sold the holding out (N): the
   holding's protective stop (order(s) X) is cancelled` (INFO).
+- `an order on conId N waited 0.40s before the account order lock for the
+  broker's position report after a fill of this service's own order: it is
+  there. It is judged now, as every order is` (INFO, trader log, since
+  2026-12-18) — an order asked right after a fill of one of the trader's own
+  orders waited until the broker told the size that fill explains, and was
+  then judged afresh on the position there is. The same line names the other
+  two things an order waits for: `a size for the position row of the
+  instrument` and `this connection's first read of the account's positions`
+  (the first moments of a connection, for an instrument the connection has
+  not listed). The seconds are how long the order waited, 2 s at most;
+  nothing to do. After an opening fill from flat expect about a second and a
+  half (the paper gateway repeats the old size 16 ms after such a fill and
+  told the true one 1.42 s and 1.50 s after it); after a fill to flat, an add
+  or a partial sale, where the new size arrives before the fill's own status,
+  expect no line. The line is written only when an order on the instrument
+  is asked while the state holds. Orders that wait go on in the order they
+  were asked; an order of ANOTHER instrument asked during a wait takes the
+  account order lock first, and the order that waited then queues behind it.
 - `auto-executor: … skip` decisions (cooldown, no-pyramiding, SELL-while-flat,
   already-executed-bar, `stale_bar`) — these are correct behavior, logged for
   audit. A `stale_bar` skip means the gate refused to open on old data;
@@ -919,6 +944,46 @@ and it stays silent in the pulse (`ticks_60s`), escalate.
 
 **Read when they appear** (each names a wait or something that was cancelled;
 none is an escalation by itself):
+- `an order on conId N waited 1.25s before the account order lock for the
+  broker's position report after a fill of this service's own order: it had
+  not come when the 2s were up. It is judged now, as every order is`
+  (WARNING, trader log, since 2026-12-18; the middle can also read `a size
+  for the position row of the instrument` or `this connection's first read
+  of the account's positions`) — the picture the order waited for did not
+  come, and the order was judged on the picture there was, exactly as before
+  the wait existed: after a fill, on the position as the broker last told it.
+  Read the order's reply, then `mmr positions` and `mmr orders` for that
+  instrument, before repeating it: a close judged on a position that had
+  already been sold can have opened a short, an exit can have been cut to the
+  old size. For the report after a fill the 2 s run from the fill, so the
+  seconds waited are what was left of them. The cause is one of: the broker's
+  report is later than 2 s; a trade made elsewhere on the instrument (TWS,
+  another API client) within 2 s of the trader's own fill - the size told is
+  then not the size its own fills explain, and the order was judged on the
+  size told, which is the true one; a position message that was lost. One
+  such line is nothing; the line after every fill on one instrument means its
+  position messages do not mirror the trader's fills (not measured: a
+  currency pair) - report it. The same line can end `the connection it was
+  awaited on is gone` (the socket dropped or was replaced inside the wait:
+  the order goes on as it does on a dropped link), `the request was cancelled
+  inside the wait` (the request was withdrawn: nothing was judged or sent
+  for it) or `the wait failed (...)` (a defect to report; the order was
+  judged as before the wait existed).
+- `a fill of an own order could not be counted (...); the order that follows
+  it is judged on the position picture there is, as before`, `an own order
+  that was sent could not be noted (...); a fill its first report carries is
+  not waited for`, `the orders this connection lists could not be noted
+  (...); the first report of each is taken for history, not for a fill`, `a
+  position report could not be noted (...); an order that follows a fill may
+  wait out its bound for it`, `a completed positions read could not be noted
+  (...)`, `whether the position picture of an order is behind could not be
+  told (...); the order is judged on the picture there is, as before`
+  (WARNING, trader log, since 2026-12-18) — the trader's own note of a fill,
+  of a position message or of a positions read failed. No order is refused
+  or changed by it: the order that follows is judged as it was before the
+  wait existed, or waits at most its 2 s for nothing. Each is a defect to
+  report; within about two seconds of a fill on that instrument read `mmr
+  positions` before sending an exit.
 - `auto-executor: CLOSE <id> for <strategy> conId <n> is WAITING and has NOT been
   sent: <cause>` (WARNING, once per close and cause): behind the strategy's own
   entry with no broker order, or behind a stop attempt with no order number
@@ -1104,9 +1169,12 @@ none is an escalation by itself):
   to report. One kind is different since 2026-12-16: a line that says `This
   check is guarded: it did NOT stop the order, which goes on without it`
   (`guarded: the order went on` in that entry of `mmr status`) is a failed
-  contract whose order went on without the check - five functions are asked
+  contract whose order went on without the check - six functions are asked
   that way: the three that judge whether a direct order says two things at
-  once, and the two that state the owner an opening is counted under. Such a
+  once, the two that state the owner an opening is counted under, and since
+  2026-12-18 the question an order asks before the account order lock,
+  `whether the position report after a fill of an own order is behind`
+  (`position_picture.checked_behind_until`). Such a
   line did not stop its order and is a defect to report. When the check it
   names is `direct_order_request.contradictions` or `refusal_text`, an OPENING
   that says two things at once - a pure opening as well as the opening part of
@@ -1114,7 +1182,10 @@ none is an escalation by itself):
   with its limit unused; sized from the amount in the instrument's currency),
   answered as placed: read the order's reply and `mmr orders`. For the other
   three (`reading_notes`, `checked_broker_reference`, `checked_stamped_owner`)
-  the order is the one it would have been. `a guarded self-check could not be
+  the order is the one it would have been. When it names the position
+  report, the order did not wait for the report after a fill and was judged
+  on the picture there was, as before the wait existed (one line and one
+  count per order): read its reply and `mmr positions` for that instrument. `a guarded self-check could not be
   asked while an order was being placed (...)` (ERROR) is an error in such a check that is not
   a failed contract: the order went on the same way, and it is not counted.
 - `mmr verify` / `preflight` row `trading_filter` FAIL (`the risk gate has NO

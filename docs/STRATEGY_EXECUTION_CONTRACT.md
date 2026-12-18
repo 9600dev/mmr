@@ -537,25 +537,46 @@ late older data does not retroactively advance a timer.
 Policy limits, proposal requirements and arming never refuse a genuine reduction.
 This does not promise an immediate physical close: identity, inventory and
 competing-order uncertainty can require reconciliation before a safe order can
-be submitted. One such state ends in a refusal, not a deferral, and is a known
-limit open with the owner: a closing order whose position row states no size
+be submitted. Where the trader knows that the position picture an order
+would be judged on is incomplete or behind, the order waits for it before the
+account order lock, 2 s at most, and is then judged afresh exactly as before
+(since 2026-12-18; the owner's answer of 2026-12-16, "Wait 2 s, then as
+today"): after a fill of the trader's own order, until the broker tells the
+size that fill explains; beside a position row that states no size, until it
+states one; and while a connection's positions are unread and the connection
+itself has not listed the instrument, until they are read. The wait refuses,
+defers and files nothing, and an order in none of those states does not wait.
+After its wait an order is judged on the position there is, also where that is
+smaller than the stale one: a reduce-only close sells what is held, a
+protective order for more than is held is refused, an order that is then
+through zero is split and its opening part gated, and a close displaces the
+caller's own working stop as it does on a current picture.
+Two known limits stand where that picture does not come inside the 2 s. One
+ends in a refusal, not a deferral: a closing order whose position row states no size
 when the server classifies it (the row the cache serves before a connection's
 first positions sync) is in the opening branch; when its quote is one no
-opening may use (halted, stale) and the row states its size during the
-placement's waits, it is refused `no quote this opening can be sized or valued
-on` and its request id is journaled `REJECTED`. A new request made once the row
-states its size is a reduction and is placed
-(`tests/test_close_beside_a_row_without_size_and_an_unusable_quote.py`).
-A second known limit, found by the end-to-end execution model and open with
-the owner, is in what "a genuine reduction" is judged on: the position as the
+opening may use (halted, stale) and the row states its size only after the
+wait, during the placement's waits, it is refused `no quote this opening can
+be sized or valued on` and its request id is journaled `REJECTED`. A new
+request made once the row states its size is a reduction and is placed
+(`tests/test_close_beside_a_row_without_size_and_an_unusable_quote.py`). The
+entries that read no position before the order lock - `mmr close` while
+`require_proposal_approval` is off, a standalone protective order and the
+emergency close - do not look for such a row and answer at once, with nothing
+sent. The second limit, found by the end-to-end execution model, is in what
+"a genuine reduction" is judged on: the position as the
 broker has reported it. Between a fill and the position report, execution
 report or acknowledgement that reflects it, the next order is classified and
 sized on the picture before the fill. A second close sent in that moment is
 treated as a reduction, goes out ungated and opens a short; a genuine close
 can be refused or cut as an opening; an exit beside its owner's resting exit
 that the broker has not acknowledged can be deferred. Since a reduction waits
-for no quote this is so with market data dark as well. No rule of this
-contract covers it and nothing repairs it
+for no quote this is so with market data dark as well. The wait covers the
+position report after a fill of the trader's own order (FN-A) where that
+report comes inside the 2 s. A report later than that, a fill whose own
+execution report or status is behind (FN-AB), an order the broker has not
+acknowledged (FN-B) and a fill of an order MMR did not place are not covered:
+no rule of this contract covers them and nothing repairs them
 ([the execution model's manual](EXECUTION_MODEL.md), section 10: FN-A, FN-AB,
 FN-B; `tests/invariants/test_execution_path.py`). On the paper gateway the
 old picture after an opening fill was measured to last about a second and a
@@ -563,13 +584,9 @@ half (the two opening fills among the four paper fills of 2026-12-14 and
 2026-12-15: a position message with the old size within 16 ms of the fill's
 status, the true size 1.42 s and 1.50 s after it; after the two fills that
 closed the position the new size was there just before the fill's own
-status). The owner answered the first limit, and of the second the position
-report after a fill (FN-A), on 2026-12-16 ("Wait 2 s, then as today"); a fill
-whose own execution report or status is behind (FN-AB) and an order the
-broker has not acknowledged (FN-B) are not covered by the answer. The unit
-that builds the answer is built and held outside this tree
-(the remediation record, the first group of "Open questions for the owner"),
-so both stand here as described. A journal outage refuses opens. An already-owned exit can use a
+status). The remediation record has the unit
+(its entry W1) and what is still open of both limits ("Open questions for the
+owner"). A journal outage refuses opens. An already-owned exit can use a
 broker-facing recovery path when cached confirmed ownership, fresh complete
 broker positions and competing-order capacity remain evaluable. The server
 can use a previously complete reservation census during a later outage, with
