@@ -589,8 +589,10 @@ def test_what_the_reviews_of_the_last_two_passes_found_is_said_and_what_it_names
          '**The cancelled stop is worse for a protective order**')
     assert 'D41_AGAINST_A_STOP)' in reach and "D41_BEHIND_A_CANCEL_BROKER = 'cancel-late'" in reach
     # (Six rows of the table and the nominal world's; and, since unit W1, the three that are closed against
-    # `position-late`, the nominal world's twin, and the entry of the sequences staged in the measured order.)
-    assert reach.count("'approve.buy-100-lmt.stop > ") == 6 + 1 + 3 + 1 + 1
+    # `position-late`, the nominal world's twin, and the entry of the sequences staged in the measured order;
+    # and, since the unit's review, the entry and its own leg of the sequences with own fills that went
+    # opposite ways.)
+    assert reach.count("'approve.buy-100-lmt.stop > ") == 6 + 1 + 3 + 1 + 1 + 1
     # The review of the third pass: FN-E on two more doors, pinned strictly against the two units.
     says(10, '**D57, commit `3063fb2b`, and D36, commit `6cbfda59`**', '**against FN-E, on two more doors.**',
          '**re-places the stop the operator had asked to cancel**',
@@ -787,7 +789,8 @@ def test_what_the_units_of_2026_12_16_changed_is_said_and_what_it_names_is_in_th
     says(4, '**The seventeenth was the run of the model as it stood on the published tree**',
          '**The sixteenth was the run with those three units as they were built**')
     # (The run of the model as it stands is the next one, with unit W1 on the tree: its part of section 10.)
-    says(4, '**The eighteenth is the run of the model as it stands**')
+    says(4, '**The nineteenth is the run of the model as it stands**',
+         '**The eighteenth was the run with unit W1 on the tree as it was revised, before its review**')
     # The six commits of the units' reviews are named. (The two ids the first account of this part quoted for
     # the tree it ran on are not commits of this history, and are not quoted.)
     for commit in ('a3d5327c', '20f20079', 'd94a5298', '9d6ecd86', '028a614f', '47266136'):
@@ -865,14 +868,24 @@ def test_what_unit_w1_changed_is_said_and_what_it_names_is_in_the_tree():
     broker, what the revision closed that was pinned against the first build, what is pinned
     for what remains, what the unit does against the order of messages the paper gateway
     was measured to send, how many judged steps differ from the published tree's and of
-    which kinds, both digests of the gate, what is worse and which answer covers it, and
-    that the reach ledger was not taken again. What it names is held to the tree and to the
-    records."""
+    which kinds, both digests of the gate, what is worse and which answer covers it - and
+    what the unit's review changed, set in front of the model by a last pass on the final
+    tree: the rule of the first state (own fills that went opposite ways), the restart
+    baseline, the ledger taken again and the gate run again. What it names is held to the
+    tree and to the records."""
     part = section(10).split('### What unit W1 changed')[1]
     assert '### ' not in part
     says(10, '**Before the account order lock an order waits, for at most two seconds, in the three states in which '
              'the trader knows that its position picture is behind or incomplete, and is then judged afresh, as '
              'every order is.**',
+         '**The reviews then added six commits, three of them to production code, and the model was brought onto '
+         'the final tree in a last pass the same day: every figure of this part is the final tree\'s unless it '
+         'says otherwise**',
+         '**What the unit\'s review changed, in front of the model.**',
+         '**the position report is behind exactly while the size the broker last told is not the size the own '
+         'fills seen explain and the latest own fill was counted less than two seconds ago**',
+         '**The two `I2/now` are answered by no pinned finding, on either tree**',
+         '**The simulated gateway cannot show the difference**',
          '**No rule of the specification changed, no predicate, and no seed.**',
          '**28 outcomes of the model\'s own tests changed on the unit.**',
          '**Closed on it, where the position report arrives inside the wait**',
@@ -890,12 +903,19 @@ def test_what_unit_w1_changed_is_said_and_what_it_names_is_in_the_tree():
          '**no request of any walk waits outside the three states**',
          '**Made worse on it, and which of the owner\'s answers covers each.**',
          '**The kill matrix.**',
-         '**The reach ledger was NOT taken again, and four tests of its file are red.**',
+         '**The reach ledger was taken again on the final tree, and no decision came or went.**',
          '**What the model cannot say of the unit.**')
     assert [row[0][:3] for row in rows(part) if len(row) == 3 and row[0][:1] == '('] == ['(a)', '(b)', '(c)']
-    # The unit is named and none of its commits is quoted (it was not published when this was written): the only
-    # hashes of the part are the two digests of the gate. Its bound and its kernel are production's.
-    assert re.findall(r'`([0-9a-f]{7,12})`', part) == [] and '@@' not in TEXT
+    # The commits the part quotes are the three production commits of the unit's review, the first and the last
+    # of its six, the unit as it stood before them, and the commit the gate ran on: commits of this history,
+    # wherever its history is there to be asked (a copy of the tree has none). Its bound and its kernel are
+    # production's.
+    quoted = sorted(set(re.findall(r'`([0-9a-f]{7,12})`', part)))
+    assert quoted == sorted({'03134fae', '8bedf8f9', '0860d1a2', 'd4e96c44', 'b90df3f9', '092b83e2'}) and '@@' not in TEXT
+    known = [commit for commit in quoted if subprocess.run(
+        ['git', '-C', str(REPOSITORY), 'cat-file', '-t', commit], capture_output=True, text=True,
+        timeout=60).stdout.strip() == 'commit']
+    assert known in ([], quoted), f'the history knows some of these commits and not {sorted(set(quoted) - set(known))}'
     runtime = (REPOSITORY / 'trader' / 'trading' / 'trading_runtime.py').read_text()
     assert '    POSITION_PICTURE_WAIT_S = 2.0\n' in runtime
     from execution_model import gateway
@@ -967,6 +987,28 @@ def test_what_unit_w1_changed_is_said_and_what_it_names_is_in_the_tree():
     strict = tests['test_finding_an_exit_asked_after_two_fills_whose_reports_do_not_come_is_held_to_what_the_fills_left']
     assert [ast.unparse(each) for each in strict.decorator_list] == [
         'pytest.mark.xfail(strict=True, raises=AssertionError, reason=W1_TWO_FILLS_AND_NO_REPORT)']
+    # What the unit's review changed: the sequences with own fills that went opposite ways are ordinary tests
+    # where a report lands or nothing is behind, and what remains where neither report comes is a strict xfail
+    # on the four rows that say a verdict.
+    opposite = {name: [ast.unparse(each) for each in node.decorator_list] for name, node in tests.items()
+                if 'opposite_ways' in name}
+    assert sorted(opposite) == [
+        'test_after_two_own_fills_that_went_opposite_ways_in_the_measured_order_and_against_a_prompt_broker_nothing_waits',
+        'test_finding_an_order_asked_after_two_fills_that_went_opposite_ways_is_held_to_what_the_fills_left',
+        'test_the_report_of_one_of_two_own_fills_that_went_opposite_ways_does_not_end_the_wait',
+        'test_where_neither_report_of_two_fills_that_went_opposite_ways_comes_the_order_is_what_it_was_after_the_bound']
+    for name, marks in opposite.items():
+        pinned = [mark for mark in marks if 'xfail' in mark]
+        assert pinned == (['pytest.mark.xfail(strict=True, raises=AssertionError, reason=W1_OPPOSITE_WAYS_AND_NO_REPORT)']
+                          if name.startswith('test_finding_') else []), name
+    held_rows = ast.literal_eval(ast.unparse(next(
+        node.value for node in ast.parse(reach).body if isinstance(node, ast.Assign)
+        and ast.unparse(node.targets[0]) == 'W1_OPPOSITE_WAYS_HELD')).replace(
+            'W1_AN_ENTRY_AND_ITS_LEG', "'entry'").replace('W1_A_BUY_AND_PART_OF_A_RESTING_EXIT', "'buy'"))
+    assert [(row[0], row[4], row[5]) for row in held_rows] == [
+        ('entry', ('I2/now', 'I2/now'), []), ('entry', ('I2/now', 'I2/now'), []), ('entry', ('I3/final',), ['FN-A']),
+        ('buy', (), []), ('buy', ('I3/final',), ['FN-A']), ('buy', (), [])]
+    says(10, 'six rows.)', 'four strict xfails', 'eight rows', 'two rows:')
     # No test of the staged sequences, of the one-fill-behind report where it lands, or of the restart is pinned.
     for name in tests:
         if 'measured_order' in name or 'restart' in name or name.startswith('test_a_position_report_that_is_one_fill'):
@@ -975,7 +1017,8 @@ def test_what_unit_w1_changed_is_said_and_what_it_names_is_in_the_tree():
                  if isinstance(node, ast.Assign) and len(node.targets) == 1}
     assert [ast.literal_eval(constants[name]) for name in ('W1_BOUND', 'W1_ARRIVES', 'W1_HELD_WAIT',
                                                            'W1_TRUE_SIZE_COMES')] == [2.0, 0.05, 1.95, 1.4]
-    for reason in ('D41_WORSE', 'D41_WORSE_FOR_AN_EXIT', 'D41_EXTENT', 'D41_AGAINST_A_STOP', 'W1_TWO_FILLS_AND_NO_REPORT'):
+    for reason in ('D41_WORSE', 'D41_WORSE_FOR_AN_EXIT', 'D41_EXTENT', 'D41_AGAINST_A_STOP', 'W1_TWO_FILLS_AND_NO_REPORT',
+                   'W1_OPPOSITE_WAYS_AND_NO_REPORT'):
         text = ast.literal_eval(constants[reason])
         assert 'answer A of 2026-12-16' in text and 'answers of 2026-12-18' in text and 'position-held' in text, reason
         assert not re.search(r'\b[0-9a-f]{8}\b(?<!c7c5c6b8)', text), reason        # no commit of the unit is quoted
@@ -991,6 +1034,35 @@ def test_what_unit_w1_changed_is_said_and_what_it_names_is_in_the_tree():
     published = re.findall(r'`([0-9a-f]{64})`', section(10).split('### What the units of 2026-12-16 changed')[1]
                            .split('### What unit W1 changed')[0])
     assert digests[0] == published[0] and digests[1] != published[1]
+    # The last pass, on the final tree. The ledger was taken again: the file is of that measurement, and its
+    # reach digest is the one the reach file pins. The gate was run again on the commit the part names, and its
+    # digests are the two above (no third is quoted). The kill matrix and the default tier are said as they ended.
+    ledger = json.loads((REPOSITORY / 'scripts' / 'execution_reach_baseline.json').read_text())
+    assert (ledger['reached'], ledger['branches']) == (583, 1104)
+    assert (ledger['measured']['scenarios'], ledger['measured']['sequences']) == (121, 15_940)
+    assert "REACH = '410d74e47084b6acce3b5843b101b09574139ea80924899216b14b625a37ee7f'" in reach
+    says(10, '**583 of 1,104 branches are reached, function for function what was on record, and each of the other '
+             '521 has its signed line: every one was carried by identity to the branch it was written for, none '
+             'was written, and no branch crossed between reached and not reached.**',
+         '58 branches run in one scenario more and two in one fewer',
+         '(`410d74e4...ee7f`, where the published tree\'s is `d260b84a...5bf8`)',
+         '`static` and `probes` hold on the new ledger (55 probes, each takes its branch), and the four tests pass.',
+         '**And the gate is GREEN on the final tree, to both digests.**',
+         'on `092b83e2` with nothing uncommitted',
+         'Both of its digests are the eighteenth\'s, the two above',
+         '**Nine rows and the control were judged, in one run of the matrix that ended',
+         'What holds the exits of the unit beyond that is its own differential against the published tree (243 '
+         'cells: nine exits in each of 27 pictures), which is not the model\'s.')
+    says(4, '| the nineteenth, the same unit with the six commits that its review added and the reach ledger taken '
+            'again (668 tests; on a machine that the unit\'s independent confirmation was using) |',
+         '**Both of its digests are the eighteenth\'s**',
+         '**With unit W1 on the tree `check` was not run.**',
+         '2,532 tests, 2,440 passed and 92 failed as they are pinned to, none red. The twenty-six more are the '
+         'reach ledger\'s file\'s (340 passed, 26 pinned)')
+    differential = (REPOSITORY / 'tests' / 'test_position_picture_exit_differential.py').read_text()
+    cells = {ast.unparse(node.targets[0]): len(node.value.keys) for node in ast.parse(differential).body
+             if isinstance(node, ast.Assign) and ast.unparse(node.targets[0]) in ('EXITS', 'PICTURES')}
+    assert cells == {'EXITS': 9, 'PICTURES': 27} and 9 * 27 == 243
 
 
 def test_what_the_list_says_a_finding_says_is_what_its_register_keeps_the_shapes_of():
