@@ -116,7 +116,7 @@ from .wire import (
 __all__ = [
     'ACK_HELD', 'ACK_LATE', 'AT_ONCE', 'BEHAVIOURS', 'Behaviour', 'CANCEL_HELD', 'CANCEL_LATE', 'DISPOSITIONS',
     'Disposition', 'EXEC_LATE', 'Execution', 'GatewayFault', 'HELD', 'Instrument', 'LATE', 'LATE_POSITION',
-    'POSITION_HELD', 'POSITION_LATE', 'PROMPT', 'QUIET', 'Session', 'SimGateway', 'SimOrder', 'X', 'Y',
+    'POSITION_HELD', 'POSITION_LATE', 'POSITION_MEASURED', 'PROMPT', 'QUIET', 'Session', 'SimGateway', 'SimOrder', 'X', 'Y',
 ]
 
 
@@ -156,6 +156,7 @@ _COMPAT = 'trader/common/ib_compat.py'
 _RUNTIME = 'trader/trading/trading_runtime.py'
 _EXECUTOR = 'trader/strategy/auto_executor.py'
 _MONITORING = 'docs/MONITORING.md'
+_RECORD = 'docs/REMEDIATION_2026-12.md'
 
 BEHAVIOURS = _behaviours(
     # --- measured against the paper gateway (the source says where and how) ----------------
@@ -206,6 +207,19 @@ BEHAVIOURS = _behaviours(
      'it was.',
      (_CLAUDE, '0.38 s later a complete position read did not list BHP'),
      (_EXECUTOR, 'even a fresh, complete read does not list the instrument yet')),
+    ('fill.position-old-size-first', 'After a fill that OPENS a position from flat the broker tells the position '
+     'as it showed it BEFORE the fill once more, a few milliseconds after the fill\'s own report, and the size '
+     'that reflects the fill about a second and a half after it.',
+     (_RECORD, 'after an OPENING fill (BUY 1 from flat, twice) a position message with the OLD size followed '
+               'within 16 ms, and the size that reflects the fill came 1.42 s and 1.50 s after the Filled status')),
+    ('fill.position-ahead-of-report', 'After a fill beside a position (one that closes it to flat, an add, a '
+     'partial sale) the broker tells the NEW size some milliseconds BEFORE the fill\'s own report, and once more '
+     'after it.',
+     (_RECORD, 'after a fill that closed the position (SELL 1 to flat, twice) the new size had arrived 5 to 8 ms '
+               'BEFORE the Filled status'),
+     (_RECORD, 'the position message with the NEW size arrived BEFORE the fill\'s own Filled status both times - '
+               '22 ms before it after the add (35), 5 ms before it after the partial sale (34) - and came again '
+               'within 12 ms')),
     ('drop.orders-survive', 'A dropped socket changes nothing at the broker: orders keep working and can fill '
      'while nobody is connected. (What the client then shows, the `Disconnected` status, is ib_async\'s own.)',
      (_RUNTIME, 'closed while MMR was disconnected (its stop filled across a gateway restart)'),
@@ -330,6 +344,12 @@ AT_ONCE: float = 0.0
 LATE: float = 0.3                   # lands during a production wait, or after the call and before a settle
 LATE_POSITION: float = 0.5
 HELD = None                         # until the test delivers it; production waits time out at their own values
+# The paper gateway's own order of messages around a fill, as it was measured (six fills of one share,
+# 2026-12-14 to 2026-12-16; ``POSITION_MEASURED``). Times are from the fill's own report.
+OLD_SIZE_AGAIN: float = 0.016       # after a fill that opens from flat: the position as it was, told once more
+TRUE_SIZE_AFTER: float = 1.45       # ... and the size that reflects the fill (1.42 s and 1.50 s were measured)
+AHEAD: float = 0.01                 # after any other fill the new size is told this long BEFORE the fill's report
+NEW_SIZE_AGAIN: float = 0.012       # ... and once more this long after it (5 to 22 ms ahead, again within 12 ms)
 
 
 @dataclass(frozen=True)
@@ -345,12 +365,25 @@ class Disposition:
     (from the fill itself while execution reports are held), and it is each
     fill's own: of two fills inside one lag the second is shown its own latency
     after ITS execution, not when the first one is. What is shown never steps
-    back to an earlier fill."""
+    back to an earlier fill.
+
+    ``measured`` is the order of the paper gateway's messages around a fill AS IT
+    WAS MEASURED, and then ``execution`` and ``position`` are not read: which
+    order a fill gets is by the fill. A fill of a position that was FLAT: its
+    report at once; ``OLD_SIZE_AGAIN`` after it the position as the broker
+    showed it before the fill, once more; ``TRUE_SIZE_AFTER`` after it the size
+    that reflects the fill. Any other fill (to flat, an add, a partial sale, and
+    by extension one through zero): the new size at once, the fill's own report
+    ``AHEAD`` later, and the new size once more ``NEW_SIZE_AGAIN`` after that.
+    Measured for fills of ONE share, long, outside the regular session; a short,
+    a partial fill of one order and the regular session were not measured
+    (UNVERIFIED.md)."""
     name: str
     ack: Optional[float] = AT_ONCE
     cancel: Optional[float] = AT_ONCE
     execution: Optional[float] = AT_ONCE
     position: Optional[float] = AT_ONCE
+    measured: bool = False
 
 
 PROMPT = Disposition('prompt')
@@ -362,6 +395,11 @@ QUIET = Disposition('quiet', ack=HELD, cancel=HELD)
 EXEC_LATE = Disposition('exec-late', execution=LATE)
 POSITION_LATE = Disposition('position-late', position=LATE_POSITION)
 POSITION_HELD = Disposition('position-held', position=HELD)
+# The broker as the paper gateway was measured around a fill. NOT one of the catalogue's nine (``DISPOSITIONS``):
+# no scenario explores against it and no record is of it. Sequences are staged against it by name
+# (tests/test_execution_reach.py, "THE GATEWAY'S MEASURED MESSAGE ORDER"); a family against it is not built
+# (docs/EXECUTION_MODEL.md, section 11).
+POSITION_MEASURED = Disposition('position-measured', measured=True)
 DISPOSITIONS = {each.name: each for each in (
     PROMPT, ACK_LATE, ACK_HELD, CANCEL_LATE, CANCEL_HELD, QUIET, EXEC_LATE, POSITION_LATE, POSITION_HELD)}
 
@@ -1796,6 +1834,9 @@ class SimGateway:
         for client_id, members in others.items():
             self._post(client_id, self._cancelled(members))
 
+        if disposition.measured:
+            self._report_fill_as_measured(execution)
+            return
         due = None
         if disposition.execution is not None:
             self._late('latency.ack-and-execution', disposition.execution)
@@ -1814,6 +1855,41 @@ class SimGateway:
         # every session that follows positions is told, and a positions request made before
         # that is answered with the position as it was.
         self._later(self.loop.time() + max(0.0, after), self._book, conid, execution.number)
+
+    def _report_fill_as_measured(self, execution: Execution) -> None:
+        """The messages of one fill in the order the paper gateway was MEASURED to send them
+        (``Disposition.measured``). Which order it is depends on the position the fill met."""
+        order, conid = execution.order, execution.order.conid
+        lane, lost = ('executions', order.client_id), (lambda: self._report_lost(execution))
+        execution.scheduled = True
+        if self._session_of_client(order.client_id) is None:
+            self._note('drop.orders-survive')
+        if self.history[conid][execution.number - 1] == 0:
+            # A fill that OPENS a position from flat: the fill's own report; the position as it was, once more;
+            # and, a second and a half later, the size that reflects the fill.
+            self._note('fill.position-old-size-first')
+            self._note('fill.execution-before-position')
+            due = self._post(order.client_id, self._fill_report(execution), lane=lane, lost=lost)
+            self._later(due + OLD_SIZE_AGAIN, self._tell_position_again, conid)
+            self._later(due + TRUE_SIZE_AFTER, self._book, conid, execution.number)
+            return
+        # Any other fill: the position service has the new size first, the fill's own report follows, and the
+        # new size is told once more.
+        self._note('fill.position-ahead-of-report')
+        self._later(self.loop.time(), self._book, conid, execution.number)
+        due = self._post(order.client_id, self._fill_report(execution), after=AHEAD, lane=lane, lost=lost)
+        self._later(due + NEW_SIZE_AGAIN, self._tell_position_again, conid)
+
+    def _tell_position_again(self, conid: int) -> None:
+        """The broker tells every session that follows positions the position it SHOWS, whether or
+        not that is news to the session: a message that repeats a size (``Disposition.measured``)."""
+        def again(session: Session) -> list:
+            quantity = self.booked(conid)
+            session.reported[conid] = quantity
+            return [self._position_frame(conid, quantity)]
+        for session in list(self.sessions):
+            if session.up and session.positions_subscribed:
+                self._deliver(session, again)
 
     def _fill_report(self, execution: Execution) -> Callable[[Session], list]:
         """The report of one fill, built when it is delivered: the execution (unless its client

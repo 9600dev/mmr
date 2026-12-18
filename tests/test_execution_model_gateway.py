@@ -45,7 +45,7 @@ from execution_model import gateway as model
 from execution_model import wire
 from execution_model.gateway import (
     ACK_HELD, ACK_LATE, BEHAVIOURS, CANCEL_HELD, CANCEL_LATE, DISPOSITIONS, EXEC_LATE, LATE, LATE_POSITION,
-    POSITION_HELD, POSITION_LATE, PROMPT, QUIET, Disposition, GatewayFault, SimGateway, X, Y,
+    POSITION_HELD, POSITION_LATE, POSITION_MEASURED, PROMPT, QUIET, Disposition, GatewayFault, SimGateway, X, Y,
 )
 from execution_model.vloop import Livelock, virtual_loop
 from execution_model.wire import IN, OUT, CancelFrame, FrameReader, MemoryTransport, OrderFrame
@@ -2933,6 +2933,67 @@ def test_an_execution_is_reported_before_the_position_it_creates(bench):
     gateway.fill(bench.held(more))
     bench.loop.settle()
     assert order_of_events == ['execution', ('position', Decimal('5'))]
+
+
+@models('fill.position-old-size-first', 'fill.position-ahead-of-report')
+def test_the_messages_of_a_fill_come_in_the_order_the_paper_gateway_was_measured_to_send_them(bench):
+    """Measured on the paper gateway, six fills of one share (docs/REMEDIATION_2026-12.md, the
+    paper checks of 2026-12-16; times from the fill's own Filled status). A fill that OPENS a
+    position from flat: a position message with the OLD size within 16 ms, and the size that
+    reflects the fill 1.42 s and 1.50 s later. A fill that closes a position to flat, an add
+    and a partial sale: the position message with the NEW size 5 to 22 ms BEFORE the fill's
+    own status, and again within 12 ms. One disposition sends a fill's messages so
+    (``POSITION_MEASURED``), and it is none of the catalogue's nine: no scenario explores
+    against it."""
+    assert POSITION_MEASURED == Disposition('position-measured', measured=True)
+    assert POSITION_MEASURED not in DISPOSITIONS.values() and 'position-measured' not in DISPOSITIONS
+    assert not any(each.measured for each in DISPOSITIONS.values())
+    assert (model.OLD_SIZE_AGAIN, model.TRUE_SIZE_AFTER, model.AHEAD, model.NEW_SIZE_AGAIN) == (
+        0.016, 1.45, 0.01, 0.012)
+    ib, gateway, loop = bench.connect(), bench.gateway, bench.loop
+    gateway.disposition = POSITION_MEASURED
+    seen: list = []
+    began = [loop.time()]
+
+    def at() -> float:
+        return round(loop.time() - began[0], 6)
+    ib.orderStatusEvent += lambda trade: seen.append((at(), 'status', trade.orderStatus.status)) \
+        if trade.orderStatus.status == 'Filled' else None
+    ib.positionEvent += lambda position: seen.append((at(), 'position', position.contract.conId, position.position))
+
+    def traded(action: str, quantity: int, contract) -> list:
+        del seen[:]
+        order = bench.place(ib, action, quantity, contract=contract)
+        loop.settle()
+        del seen[:]
+        began[0] = loop.time()
+        gateway.fill(bench.held(order))
+        loop.advance(2.0)
+        return list(seen)
+
+    # Y is flat: a fill that OPENS it. The fill's status, the old size once more, and much later the true one.
+    assert traded('BUY', 3, bench.contract(Y)) == [
+        (0.0, 'status', 'Filled'), (0.016, 'position', Y.conid, Decimal('0')),
+        (1.45, 'position', Y.conid, Decimal('3'))]
+    assert gateway.exercised['fill.position-old-size-first'] == 1
+    # Y is held now: the next fill of it is an ADD, and the new size comes first.
+    assert traded('BUY', 2, bench.contract(Y)) == [
+        (0.0, 'position', Y.conid, Decimal('5')), (0.01, 'status', 'Filled'),
+        (0.022, 'position', Y.conid, Decimal('5'))]
+    # A partial sale of X (100 are held), and a sale to flat: the new size first, both times.
+    assert traded('SELL', 40, bench.contract(X)) == [
+        (0.0, 'position', X.conid, Decimal('60')), (0.01, 'status', 'Filled'),
+        (0.022, 'position', X.conid, Decimal('60'))]
+    assert traded('SELL', 60, bench.contract(X)) == [
+        (0.0, 'position', X.conid, Decimal('0')), (0.01, 'status', 'Filled'),
+        (0.022, 'position', X.conid, Decimal('0'))]
+    assert gateway.exercised['fill.position-ahead-of-report'] == 3
+    # ... and X is flat again: the next fill of it opens it, old size first.
+    assert traded('BUY', 10, bench.contract(X)) == [
+        (0.0, 'status', 'Filled'), (0.016, 'position', X.conid, Decimal('0')),
+        (1.45, 'position', X.conid, Decimal('10'))]
+    assert (gateway.truth(X.conid), gateway.reported(X.conid)) == (10, 10)
+    assert gateway.faults == []
 
 
 @models('positions.trail-executions')

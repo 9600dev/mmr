@@ -79,6 +79,52 @@ the harness design makes; **guess** = none of those.
 | `gateway.down` | While stopped, connections are refused; `restart()` drops every session, keeps every position and every transmitted order, forgets an order that was still staged (it lived only in the gateway), and starts the next order id at 1 again. That ids are issued a second time after a restart is measured; that the count restarts at exactly 1, and that the new gateway still knows a WORKING order under its old id (so that a PlaceOrder under it is a modification) and no ended one, are the model's. A cancel request for the id of an order that ended before the restart is therefore answered 10147, not 10148. | design | gateway-restart. |
 | `latency.ack-and-execution` | A late acknowledgement and a late execution report take 0.3 s, the measured cancel confirmation time. | design | Which production wait a late answer lands in. |
 
+## Measured around a fill, and what the gateway still does there without a measurement
+
+The order of the paper gateway's messages around a fill was measured on six fills of one
+share (2026-12-14 to 2026-12-16; `fill.position-old-size-first` and
+`fill.position-ahead-of-report` in `gateway.BEHAVIOURS` cite the record). After a fill that
+OPENS a position from flat: a position message with the OLD size 16 ms after the fill's own
+status, and the size that reflects the fill 1.42 s and 1.50 s after it. After a fill that
+closes a position to flat, an add and a partial sale: the position message with the NEW
+size 5 to 22 ms BEFORE the fill's own status, and again within 12 ms.
+
+ONE broker of the gateway sends a fill's messages in that order, `POSITION_MEASURED`, and
+it is none of the catalogue's nine: no scenario explores against it and no record is of
+it. Sequences are staged against it by name (`tests/test_execution_reach.py`, "THE
+GATEWAY'S MEASURED MESSAGE ORDER"). What the gateway does around a fill WITHOUT a
+measurement, there and in the nine:
+
+* **The nine brokers of the catalogue tell the position AFTER the fill's own report, for
+  every fill, and tell it once** (`fill.execution-before-position`: at once, half a second
+  later, or when a test delivers it). That order was measured for a fill that opens a
+  position from flat. For a fill beside a position the OPPOSITE was measured (the new size
+  arrives first), and after an opening fill the old size is told once more before the true
+  one, which no broker of the catalogue does. So every record of the lag family
+  (`position-late`, `position-held`), and every closure or pin that rests on one, is of a
+  broker the paper gateway was not seen to be: beside a position it was not seen to leave
+  the old size standing at all.
+* **A short.** Not measured. `POSITION_MEASURED` gives a fill that opens a SHORT from flat
+  the order of a fill that opens a long, and a cover the order of a sale.
+* **A partial fill of one order, and fills in quick succession.** Not measured.
+  `POSITION_MEASURED` gives each fill the order of the position it met: a second fill inside
+  the second and a half after an opening fill is "beside a position", its new size is told
+  at once, and the true size of the fill before it is then never told by itself (the
+  position service does not step back). Whether IBKR's position messages can overtake one
+  another so is not known.
+* **A fill through zero** (a flip). Not measured: it gets the order of a fill beside a
+  position.
+* **More than one share, and the regular session.** The six fills were of one share,
+  outside the regular session. The gateway uses 0.016 s, 1.45 s, 0.01 s and 0.012 s.
+* **The status inside a fill's report runs ahead of late execution reports.** A status is
+  the order's status when the report is DELIVERED (`fill.report`): where the execution
+  reports are late and an order fills in parts, the first report already says how much has
+  filled in all, while the position message beside it carries the first part alone. Since
+  unit W1 production counts a fill by the order's cumulative filled quantity, so against
+  `exec-late` an order can wait for position messages its order's status ran ahead of
+  (one walk of the soak's fixed seed has it: a quarter of a second). Whether IBKR's status
+  runs ahead of its execution reports is not measured.
+
 ## Not modelled at all
 
 Absent, not approximated; a scenario that needs one of these cannot be
