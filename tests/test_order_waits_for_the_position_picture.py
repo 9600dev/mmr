@@ -43,7 +43,8 @@ order lock; 5 state (b); 6 state (c); 7 the line of orders that wait, one bound 
 what counts as a fill, a new IB object, the trim; 8 state (c) is an instrument's; 9 state (a)
 by the size the fills explain: the gateway's measured message orders and what the own fills
 cannot explain; 10 the bound and its reason: the report lags of thirteen first fills measured
-on 2026-12-19. (What a fill "seen now" is across a restart and a reconnect:
+on 2026-12-19, and a report that comes between the old bound and this one. (What a fill "seen
+now" is across a restart and a reconnect:
 ``tests/test_position_picture_after_a_restart.py``. The arithmetic alone:
 ``tests/test_position_picture_kernel.py``.)
 
@@ -1433,3 +1434,104 @@ def test_the_bound_is_three_seconds_a_second_and_more_above_the_latest_report_me
     assert kernel_rows.FIRST_FILL_REPORT_LAGS == FIRST_FILL_REPORT_LAGS
     assert kernel_rows.THE_TREES_BOUND == BOUND and kernel_rows.THE_BOUND_UNTIL_THEN == THE_BOUND_UNTIL_THEN
 
+
+REPORT_AT = 2.5         # a first fill's report this long after it: later than any measured, inside the bound
+BOUNDS = [pytest.param(THE_BOUND_UNTIL_THEN, id='the bound until 2026-12-19'), pytest.param(BOUND, id='the bound')]
+
+
+async def _a_first_fill_whose_report_is_late(stack, picture, loop, owner) -> float:
+    """Nothing held, no row of the instrument. BUY 100 fills; 12 ms later the position list
+    repeats the OLD size (0), as the gateway did after every first fill; the size that reflects
+    the fill is told ``REPORT_AT`` after it (``_run(..., lag=REPORT_AT)``). Returns the instant
+    of the fill; 0.1 s of the loop's clock have passed since."""
+    _fills_at_once(stack.broker)
+    opened = await _approve(stack, 'BUY', 100, owner=owner)
+    assert opened.is_success(), opened.error
+    filled = loop.time()
+    loop.call_later(0.012, picture.tell, audit().conId, 0)
+    await asyncio.sleep(0.1)
+    assert stack.broker.held(audit()) == 100 and picture.told[audit().conId] == 0
+    return filled
+
+
+@pytest.mark.parametrize('bound', BOUNDS)
+def test_a_stop_asked_right_after_a_first_fill_reported_between_the_old_bound_and_this_one(
+        tmp_path, monkeypatch, caplog, bound):
+    """A strategy's BUY 100 from flat fills and its protective stop is asked 0.1 s later - what
+    the executor does. The broker's report of the fill comes 2.5 s after it.
+
+    At the bound: the stop waits for the report (2.4 s) and is placed over the 100 that are
+    held. At the bound until 2026-12-19 (2 s; the published tree before this change, played
+    here by handing the Trader that figure): the wait ran out 2.0 s after the fill with the
+    account still told flat, and the stop was refused - "does not reduce the live broker
+    position", nothing sent; the holding had no stop until the executor's next pass asked
+    again."""
+    monkeypatch.setattr(Trader, 'POSITION_PICTURE_WAIT_S', bound)
+
+    async def scenario(stack, picture, loop):
+        filled = await _a_first_fill_whose_report_is_late(stack, picture, loop, STRATEGY)
+        first = len(stack.broker.sent)
+
+        with caplog.at_level(logging.INFO):
+            stop = await _stop(stack, 100, owner=STRATEGY)
+
+        return stop, sent_rows(stack.broker, first), loop.time() - filled, list(stack.broker.cancels)
+
+    stop, sent, ended, cancels = _run(tmp_path, scenario, held=0, lag=REPORT_AT)
+    lines = [r for r in caplog.records if 'before the account order lock' in r.getMessage()]
+    assert len(lines) == 1 and cancels == []
+    if bound == BOUND:
+        assert stop.is_success(), stop.error
+        assert sent == [('STP', 'SELL', 100.0, STRATEGY)] and ended == pytest.approx(REPORT_AT)
+        assert lines[0].levelname == 'INFO' and 'waited 2.40s' in lines[0].getMessage()
+    else:
+        assert sent == [] and not stop.is_success() and stop.not_submitted is True
+        assert 'does not reduce' in str(stop.error) and ended == pytest.approx(THE_BOUND_UNTIL_THEN)
+        assert lines[0].levelname == 'WARNING' and 'it had not come when the 2s were up' in lines[0].getMessage()
+
+
+@pytest.mark.parametrize('bound', BOUNDS)
+def test_a_close_asked_right_after_a_first_fill_reported_between_the_old_bound_and_this_one(
+        tmp_path, monkeypatch, bound):
+    """The same first fill, and `mmr close` (reduce-only, SELL 100) asked 0.1 s after it.
+
+    At the bound: the close waits for the report (2.4 s) and sells the 100 that are held. At
+    the bound until 2026-12-19 (2 s): the wait ran out with the account still told flat, and
+    the close was refused - "no share of this order reduces the position held now", which
+    `mmr close` prints as "no longer held ...: nothing was sent" - with 100 held."""
+    monkeypatch.setattr(Trader, 'POSITION_PICTURE_WAIT_S', bound)
+
+    async def scenario(stack, picture, loop):
+        filled = await _a_first_fill_whose_report_is_late(stack, picture, loop, 'proposal')
+        times, first = send_times(stack.broker), len(stack.broker.sent)
+
+        closed = await _direct(stack, 'SELL', 100, reduce_only=True)
+
+        return closed, sent_rows(stack.broker, first), [round(at - filled, 6) for at in times], loop.time() - filled
+
+    closed, sent, at, ended = _run(tmp_path, scenario, held=0, lag=REPORT_AT)
+    if bound == BOUND:
+        assert closed.is_success(), closed.error
+        assert sent == [('MKT', 'SELL', 100.0, 'manual')] and at == [REPORT_AT] and ended == pytest.approx(REPORT_AT)
+    else:
+        assert sent == [] and not closed.is_success() and closed.not_submitted is True
+        assert 'no share of this order reduces the position held now' in str(closed.error)
+        assert ended == pytest.approx(THE_BOUND_UNTIL_THEN)
+
+
+@pytest.mark.parametrize('lag', FIRST_FILL_REPORT_LAGS)
+def test_a_close_asked_right_after_each_of_the_first_fills_measured_goes_out_at_its_report(tmp_path, lag):
+    """Each of the thirteen lags of 2026-12-19, at the real Trader: a reduce-only close asked
+    0.1 s after the first fill waits until that fill's report - not a moment longer - and sells
+    what is held."""
+    async def scenario(stack, picture, loop):
+        filled = await _a_first_fill_whose_report_is_late(stack, picture, loop, 'proposal')
+        times, first = send_times(stack.broker), len(stack.broker.sent)
+
+        closed = await _direct(stack, 'SELL', 100, reduce_only=True)
+
+        return closed, sent_rows(stack.broker, first), [round(at - filled, 6) for at in times]
+
+    closed, sent, at = _run(tmp_path, scenario, held=0, lag=lag)
+    assert closed.is_success(), closed.error
+    assert sent == [('MKT', 'SELL', 100.0, 'manual')] and at == [pytest.approx(lag)]
