@@ -1353,7 +1353,7 @@ def test_the_orders_of_another_client_are_in_the_book_and_are_nobodys_frames():
 @pytest.mark.xfail(strict=True, reason=(
     'FN-U (found by this component, outside the design\'s one-client catalogue): a working order that ANOTHER API '
     'client placed after this process last listed all open orders is invisible to reduction coordination '
-    '(trading_runtime.py:3897 reads ib.openTrades()): a close goes out in full beside it. findings.py records it. '
+    '(trading_runtime.py:3919 reads ib.openTrades()): a close goes out in full beside it. findings.py records it. '
     'UNVERIFIED: it rests on a broker behaviour the gateway models and nobody has measured (an order is announced '
     'only to the client that placed it), which the gateway does not yet declare among its behaviours.'))
 def test_finding_fn_u_a_close_beside_another_clients_working_exit_stays_inside_the_position():

@@ -1780,7 +1780,7 @@ FN_AK = ('FN-AK (a provisional id: reported with the reach ledger, and not yet a
          'AFTER its early refusals, and the next protective order that is refused there finds it: a stop that is '
          'refused as malformed puts the EARLIER call\'s stop back, that restore cancels the caller\'s working '
          'close, and the answer names neither '
-         '[trader/trading/executioner.py:835; trader/trading/trading_runtime.py:6995-7004 and :7044-7052; '
+         '[trader/trading/executioner.py:835; trader/trading/trading_runtime.py:7062-7071 and :7111-7119; '
          'trader/messaging/trader_service_api.py:390-413]')
 
 # the symbols of a probe, joined -> every verdict of the STRICT specification in it, in order: (whose it is, the
@@ -2019,7 +2019,7 @@ D41_WORSE = ('D41 (BUG-66, commit c7c5c6b8: a reduction waits for no quote) agai
              'nothing sent until that unit (it waited fifteen seconds for its quote, and the report landed in the '
              'wait). It is split on the stale report now, and its "reducing" half is placed: SELL 100 at the market '
              'with nothing held, a short no proposal approved '
-             '[trader/trading/trading_runtime.py:4294-4323 and :10423-10452; trader/messaging/trader_service_api.py:198].'
+             '[trader/trading/trading_runtime.py:4316-4345 and :10490-10519; trader/messaging/trader_service_api.py:198].'
              ' SINCE W1 (the owner\'s answer A of 2026-12-16 as revised to his answers of 2026-12-18: before the order '
              'lock an order waits for the position report of its own fill, at most until 2 s after that fill) THIS IS '
              'CLOSED WHERE THE REPORT ARRIVES INSIDE THE 2 s, and the pin is of what remains: the report that does not '
@@ -2119,7 +2119,7 @@ D41_WORSE_FOR_AN_EXIT = (
     'that unit (it waited fifteen seconds for its quote, and the report landed in the wait). It is split on the '
     'stale report now: SELL 100 is placed and the other 50 shares of a genuine reduction are refused as an opening '
     'with no approved proposal; the caller is told PARTIAL '
-    '[trader/trading/trading_runtime.py:4294-4323 and :10423-10452; trader/messaging/trader_service_api.py:198].'
+    '[trader/trading/trading_runtime.py:4316-4345 and :10490-10519; trader/messaging/trader_service_api.py:198].'
     ' SINCE W1 (the owner\'s answer A of 2026-12-16 as revised to his answers of 2026-12-18: before the order '
     'lock an order waits for the position report of its own fill, at most until 2 s after that fill) THIS IS '
     'CLOSED WHERE THE REPORT ARRIVES INSIDE THE 2 s, and the pin is of what remains: the report that does not '
@@ -2321,7 +2321,7 @@ D41_EXTENT = (
     'more than is held, or beside the working rest of the exit before it; or it is deferred behind its owner\'s own '
     'unacknowledged exit, or cancels one that was not in its way. Where the market is silent a short at the market '
     'is an open the gate refuses, and here one is placed as an exit '
-    '[trader/trading/trading_runtime.py:4294-4323 and :10423-10452; trader/trading/executioner.py:944 and :1213]. '
+    '[trader/trading/trading_runtime.py:4316-4345 and :10490-10519; trader/trading/executioner.py:944 and :1213]. '
     'SINCE W1 (the owner\'s answer A of 2026-12-16 as revised to his answers of 2026-12-18: before the order lock '
     'an order waits for the position report of its own fill, at most until 2 s after that fill) the rows of the '
     'POSITION report are closed where the report arrives inside the 2 s and pinned for the report that does not '
@@ -2504,7 +2504,7 @@ D41_AGAINST_A_STOP = (
     'stop. It is read on the stale report now, the stop is CANCELLED (and named) to make room that was not needed, '
     'and once the exit fills the rest of the position has no stop. I8/unneeded, and no finding answers for it: it '
     'is FN-A\'s and FN-AB\'s harm in a shape neither register has, the same on both trees where a quote is readable '
-    '[trader/trading/trading_runtime.py:4294-4323 and :10423-10452; trader/trading/executioner.py:944 and :1213]. '
+    '[trader/trading/trading_runtime.py:4316-4345 and :10490-10519; trader/trading/executioner.py:944 and :1213]. '
     'SINCE W1 (the owner\'s answer A of 2026-12-16 as revised to his answers of 2026-12-18: before the order lock '
     'an order waits for the position report of its own fill, at most until 2 s after that fill) the stop is LEFT '
     'where the position report arrives '
@@ -3421,7 +3421,7 @@ def behind_answer_b(door: str) -> str:
             'asked for (Spec._put_back), and says I6/type, I6/more and I1b/value of the stop that is restored; '
             'FN-E answers for the I6/more alone. The rule is behind the answer and is not revised here: restating '
             'it is a four-point revision of its own '
-            '[trader/trading/trading_runtime.py:9678-9847 and :9886-9981; trader/trading/executioner.py:1162-1181]')
+            '[trader/trading/trading_runtime.py:9745-9914 and :9953-10048; trader/trading/executioner.py:1162-1181]')
 
 
 def brought_back(door: str) -> tuple:
@@ -3567,7 +3567,7 @@ D57_AT_THE_DIRECT_DOOR = (
     'be owed (I12/unplaced), as it does at the approve path, where FN-AE answers ("DECISION NEEDED: not obviously '
     'a bug"); FN-AE is held to the approve path, so nobody answers here. The unit\'s own report lists it under '
     '"stopped", for the owner. Not worse for an exit: the displaced stop is put back '
-    '[trader/trading/trading_runtime.py:9886-9981; tests/execution_model/explored.py (FN-AE)]')
+    '[trader/trading/trading_runtime.py:9953-10048; tests/execution_model/explored.py (FN-AE)]')
 
 
 def at_the_direct_door() -> tuple:
@@ -4583,13 +4583,13 @@ FN_AL = ('FN-AL (a provisional id: reported with the reach ledger): the chokepoi
          'has cancelled it to make room by then, and nothing puts it back (the outcome is "unknown"): the position '
          'is left with no protection, for an order that was never sent '
          '[trader/trading/executioner.py:1596-1602 (the check, of the order alone), :1162-1181 (the cancel) and '
-         ':1727-1751 (reserved, recorded, sent); trader/trading/trading_runtime.py:7354-7522, :6524-6551 (the '
+         ':1727-1751 (reserved, recorded, sent); trader/trading/trading_runtime.py:7421-7589, :6591-6618 (the '
          'grace), :5865-5873 and :8437-8476 (nothing is put back after an UNKNOWN)]')
 FN_AM = ('FN-AM (a provisional id: reported with the reach ledger): the execution spec\'s validation takes IBKR\'s '
          'unset sentinel (1.797e308: finite and positive) for a leg\'s price. The entry is previewed for margin and '
          'staged at the broker before the chokepoint refuses the leg as malformed; the entry is then cancelled, and '
          'the intent ends UNKNOWN: a request no broker could act on put frames on the wire '
-         '[trader/trading/proposal.py:472-482; trader/trading/trading_runtime.py:8187-8193 (the entry alone is '
+         '[trader/trading/proposal.py:472-482; trader/trading/trading_runtime.py:8254-8260 (the entry alone is '
          'checked before the broker sees anything) and :7997-8037]')
 FN_AN = ('FN-AN (a provisional id: reported with the reach ledger): forex is exempt from the margin check and from '
          'the concentration check, and what is forex is read off `secType` AS THE CALLER STATES IT. An open on a '
@@ -4597,7 +4597,7 @@ FN_AN = ('FN-AN (a provisional id: reported with the reach ledger): forex is exe
          'world in which every open is refused), and, where nothing is wrong, for 18 % of the account past the '
          '10 % cap that refuses it as a stock. RESTS ON WHAT NOBODY HAS MEASURED: that IBKR accepts a conId with a '
          'security type that contradicts it (the simulated gateway goes by the conId) '
-         '[trader/trading/trading_runtime.py:3157-3159 (the margin check) and :8570 (the gate is told the '
+         '[trader/trading/trading_runtime.py:3179-3181 (the margin check) and :8637 (the gate is told the '
          'caller\'s `secType`); trader/trading/gate_decision.py:473-481 (concentration) and :635-638 (turnover)]')
 FN_AO = ('FN-AO, CLOSED by C13 (BUG-180, commit f2eb0de9). As it was (a provisional id: reported with the reach '
          'ledger): the status of a flip\'s opening half is READ OFF '
@@ -4608,7 +4608,7 @@ FN_AO = ('FN-AO, CLOSED by C13 (BUG-180, commit f2eb0de9). As it was (a provisio
          'UNKNOWN, or by an owner so called. The same reading decides whether any refusal is journaled RETRYABLE or '
          'REJECTED (`_is_transient_refusal`): an opening limit that is refused for the hour is RETRYABLE on a '
          'contract whose symbol is UNKNOWN, and REJECTED under the instrument\'s own symbol '
-         '[trader/trading/trading_runtime.py:4121 and :8650 (the status of the half), :6202-6205 (the journal), '
+         '[trader/trading/trading_runtime.py:4143 and :8717 (the status of the half), :6269-6272 (the journal), '
          ':6334 (the symbol, in the refusal) and :563-591; trader/trading/gate_decision.py:690 (the owner\'s '
          'name)]')
 FN_AP = ('FN-AP (a provisional id: reported with the reach ledger): a trailing-stop AMOUNT that is IBKR\'s unset '
@@ -4619,7 +4619,7 @@ FN_AP = ('FN-AP (a provisional id: reported with the reach ledger): a trailing-s
          'that states neither a percent nor an amount: a short whose protection is an order no broker could act on '
          '(what IBKR does with one is not measured; the simulated gateway holds it) '
          '[trader/trading/proposal.py:189-199 (the check, of a long entry) and :472-482 (validation); '
-         'trader/trading/trading_runtime.py:8803-8806; trader/common/ib_compat.py:469-478 (the sentinel becomes '
+         'trader/trading/trading_runtime.py:8870-8873; trader/common/ib_compat.py:469-478 (the sentinel becomes '
          'none); the order itself is the one the chokepoint table sets aside for finding FN-Y]')
 
 
