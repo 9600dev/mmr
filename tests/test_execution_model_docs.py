@@ -242,7 +242,7 @@ def test_the_designs_findings_are_the_rows_of_their_table_and_only_what_a_unit_c
     above = section(10).split('### Closed by a merged fix unit')[0]
     pinned_rows = [row[0] for row in rows(above) if row[0].startswith('FN-')]
     assert not set(closed) & set(pinned_rows), 'a finding is a row of the closed list and of another'
-    says(10, '**Thirteen findings have been closed by fix units that were merged, and six more in part.**',
+    says(10, '**Thirteen findings have been closed by fix units that were merged, and seven more in part.**',
          '**Closed in part, and still pinned for the rest.**',
          'Two more, FN-AM and FN-AP, and one of the ways the soak had found FN-A, were closed when it was brought '
          'onto the trunk as of `fast-batch-17`')
@@ -251,9 +251,13 @@ def test_the_designs_findings_are_the_rows_of_their_table_and_only_what_a_unit_c
     # the half of them that refuses an exit for good was not closed, and a merged unit had made it worse.)
     in_part = flat(section(10).split('**Closed in part, and still pinned for the rest.**')[1].split('### ')[0])
     assert re.findall(r'(FN-[A-Z]+)(?:, and FN-AK as the soak named the same start-up)?: ', in_part) == [
-        'FN-K', 'FN-W', 'FN-AH', 'FN-V', 'FN-AD']
+        'FN-K', 'FN-W', 'FN-AH', 'FN-V', 'FN-AD', 'FN-A']
     assert 'FN-AK as the soak named the same start-up' in in_part and '`d6be2b3f`' in in_part
-    assert {'FN-K', 'FN-W', 'FN-AH', 'FN-V', 'FN-AK', 'FN-AD'} <= set(pinned_rows)
+    assert {'FN-K', 'FN-W', 'FN-AH', 'FN-V', 'FN-AK', 'FN-AD', 'FN-A'} <= set(pinned_rows)
+    # (The seventh, with unit W1: FN-A is closed where the position report arrives within two seconds of the fill
+    # an order waits for it after, and pinned where it does not. The unit is named and no commit of it is quoted:
+    # it was not published when this was written.)
+    assert 'FN-A: since unit W1' in in_part and 'What unit W1 changed' in in_part
     # (The sixth, on the final trunk: FN-AD is closed for the conversion of an entry, D61, and pinned on a cancel
     # and on the conversion of an exit. The exploration's register says which commit, and so does the paragraph.)
     assert set(explored.CLOSED) - {'FN-J (further)', 'FN-AC', 'FN-AF'} == {'FN-AD (the conversion of an entry)'}
@@ -342,8 +346,14 @@ def test_what_a_merged_unit_made_worse_is_said_with_the_unit_and_is_pinned_where
         green, strict = re.findall(r'`(test_\w+)`', pinned)
         assert '`tests/test_execution_reach.py`' in pinned and strict.startswith('test_finding_')
         tests = {node.name: node for node in reach_tree.body if isinstance(node, ast.FunctionDef)}
+        # (Since unit W1 the pin against D41 is of the position report that does not come within two seconds of the
+        # fill: the row against `position-late` is an ordinary test, and the strict xfail is on the row against
+        # `position-held`. BUG-182's pin is whole, as it was.)
+        whole = f'pytest.mark.xfail(strict=True, raises=AssertionError, reason={reason})'
+        where_held = ("pytest.mark.parametrize('probe', [pytest.param(D41_EXIT_PROBE, id='position-late'), "
+                      f"pytest.param(D41_EXIT_PROBE_HELD, id='position-held', marks={whole})])")
         assert [ast.unparse(mark) for mark in tests[strict].decorator_list] == [
-            f'pytest.mark.xfail(strict=True, raises=AssertionError, reason={reason})']
+            where_held if reason == 'D41_WORSE_FOR_AN_EXIT' else whole]
         assert not any('xfail' in ast.unparse(mark) for mark in tests[green].decorator_list)
         (text,) = [ast.literal_eval(node.value) for node in reach_tree.body if isinstance(node, ast.Assign)
                    and [ast.unparse(target) for target in node.targets] == [reason]]
@@ -393,9 +403,17 @@ def test_what_a_merged_unit_made_worse_is_said_with_the_unit_and_is_pinned_where
     assert '**the exit is DEFERRED, nothing sent**' in extent[4][2] and '`I8/unneeded`' in extent[5][2]
     (pinned,) = [ast.literal_eval(node.value) for node in reach_tree.body if isinstance(node, ast.Assign)
                  and [ast.unparse(target) for target in node.targets] == ['D41_WHERE_NO_QUOTE_IS_TO_BE_HAD']]
+    # (Since unit W1 the rows of the position report are of the report that does not come inside the bound; against
+    # `position-late` the same four sequences are ordinary tests of what each did before D41: the last column.)
     assert [(broker, answers) for (broker, _sequence), (*_what, answers, _before) in pinned.items()] == [
-        ('position-late', 'FN-A'), ('position-late', 'FN-A'), ('position-late', 'FN-A'), ('position-late', 'FN-A'),
+        ('position-held', 'FN-A'), ('position-held', 'FN-A'), ('position-held', 'FN-A'), ('position-held', 'FN-A'),
         ('exec-late', None), ('ack-late', 'FN-B'), ('ack-late', 'FN-B')]
+    (landed,) = [ast.literal_eval(node.value) for node in reach_tree.body if isinstance(node, ast.Assign)
+                 and [ast.unparse(target) for target in node.targets] == ['W1_THE_REPORT_LANDS']]
+    assert list(landed) == [sequence for (broker, sequence) in pinned if broker == 'position-held']
+    assert [(frames, told) for frames, told, _cancelled, _took in landed.values()] == [
+        ([], (False, 'REJECTED', True)), ([], (False, 'REJECTED', True)),
+        ([('SELL', '60.0', 'MKT')], (True, 'PARTIAL', False)), ([('SELL', '40.0', 'MKT')], (True, 'SUBMITTED', False))]
     assert [before for *_what, before in pinned.values()] == [
         'refused REJECTED, nothing sent', 'refused REJECTED, nothing sent', 'SELL 60 MKT, PARTIAL',
         'the working rest (60) cancelled and named, SELL 40 MKT, SUBMITTED',
@@ -493,7 +511,8 @@ def test_what_the_second_trunk_changed_is_said_and_what_it_names_is_in_the_tree(
     judge = (REPOSITORY / 'tests' / 'test_execution_model_judge.py').read_text()
     reach = (REPOSITORY / 'tests' / 'test_execution_reach.py').read_text()
     for held, where in (
-            ('def test_a_direct_exit_is_read_on_the_report_as_it_stood_when_it_was_asked_and_no_later():', soak),
+            ('def test_an_order_asked_after_a_fill_waits_for_its_position_report_and_none_of_the_walk_is_read_on_one_'
+             'that_is_behind():', soak),
             ("'FN-A (further: a report that lands while the call runs)': (", soak),
             ('BUG-66, commit c7c5c6b8 (D41, owner decision 16a)', soak),
             ('AND WHAT IT WAS TAKEN AGAIN OVER THE SECOND TIME, WALK BY WALK', soak),
@@ -510,12 +529,14 @@ def test_what_the_second_trunk_changed_is_said_and_what_it_names_is_in_the_tree(
     # unit, and the table of what merged units made worse has its row.
     worse = section(10).split('### Made worse by a merged unit')[1].split('### ')[0]
     says(10, '**D41 (BUG-66), commit `c7c5c6b8`**', '**SELL 100 MKT is placed with nothing held**')
-    for test in ('test_a_sequence_that_was_a_probe_places_an_unapproved_market_order_since_a_reduction_waits_for_'
-                 'no_quote',
-                 'test_finding_a_direct_order_with_nothing_left_to_reduce_sends_nothing_where_a_proposal_is_asked_'
-                 'for'):
-        assert f'`{test}`' in worse and f'def {test}():' in reach, test
-    assert "@pytest.mark.xfail(strict=True, raises=AssertionError, reason=D41_WORSE)" in reach
+    for test, asked in (('test_a_sequence_that_was_a_probe_places_an_unapproved_market_order_since_a_reduction_waits_'
+                         'for_no_quote', ''),
+                        ('test_finding_a_direct_order_with_nothing_left_to_reduce_sends_nothing_where_a_proposal_is_'
+                         'asked_for', 'probe')):
+        assert f'`{test}`' in worse and f'def {test}({asked}):' in reach, test
+    # (Since unit W1 the strict xfail is on the row of the report that does not come inside the bound.)
+    assert ("pytest.param(D41_PROBE_HELD, id='position-held',\n                 marks=pytest.mark.xfail(strict=True, "
+            "raises=AssertionError, reason=D41_WORSE))])") in reach
     assert 'D41 (BUG-66, commit c7c5c6b8: a reduction waits for no quote) against FN-A' in reach
     # ... and what the section says the ledger came to THEN is what the ledger's file says it was. (The ledger on
     # file is the third trunk's: its figures are held where that trunk's part of the section is. Of the 132 lines
@@ -567,7 +588,9 @@ def test_what_the_reviews_of_the_last_two_passes_found_is_said_and_what_it_names
          'are of no finding\'s shape',
          '**The cancelled stop is worse for a protective order**')
     assert 'D41_AGAINST_A_STOP)' in reach and "D41_BEHIND_A_CANCEL_BROKER = 'cancel-late'" in reach
-    assert reach.count("'approve.buy-100-lmt.stop > ") == 6 + 1
+    # (Six rows of the table and the nominal world's; and, since unit W1, the three that are closed against
+    # `position-late`, the nominal world's twin, and the entry of the sequences staged in the measured order.)
+    assert reach.count("'approve.buy-100-lmt.stop > ") == 6 + 1 + 3 + 1 + 1
     # The review of the third pass: FN-E on two more doors, pinned strictly against the two units.
     says(10, '**D57, commit `3063fb2b`, and D36, commit `6cbfda59`**', '**against FN-E, on two more doors.**',
          '**re-places the stop the operator had asked to cancel**',
@@ -625,6 +648,7 @@ def test_what_the_third_trunk_changed_is_said_and_what_it_names_is_in_the_tree()
     to the tree."""
     third, units = section(10).split('### What the third trunk changed')[1].split(
         '### What the units of 2026-12-16 changed')
+    units = units.split('### What unit W1 changed')[0]      # (the unit after them has a part of its own)
     assert '### ' not in third and '### ' not in units
     says(10, '**No rule of the specification changed.**',
          '**The harness had two things to learn, and until it had, every opening of the model was refused.**',
@@ -738,7 +762,7 @@ def test_what_the_units_of_2026_12_16_changed_is_said_and_what_it_names_is_in_th
     as they were built, and in a last pass after their reviews had added six commits of
     production code, one statement of which is inside a placement function. What it names
     is held to the tree."""
-    units = section(10).split('### What the units of 2026-12-16 changed')[1]
+    units = section(10).split('### What the units of 2026-12-16 changed')[1].split('### What unit W1 changed')[0]
     assert '### ' not in units
     says(10, '**The model was brought onto these three units twice that day, and every figure of this part is '
              'the final tree\'s unless it says otherwise.**',
@@ -754,14 +778,16 @@ def test_what_the_units_of_2026_12_16_changed_is_said_and_what_it_names_is_in_th
          '**The kill matrix.**',
          '**The reach ledger was taken again, and no decision came or went.**',
          '**One carried line was untrue of this tree and was written again**',
-         '**What the model cannot say of these units.**', '**W1 is not on this tree.**')
+         '**What the model cannot say of these units.**', '**W1 was not on that tree.**')
     table = [row for row in rows(units) if len(row) == 4 and row[0] != 'Unit']
     assert [row[0].split(' ')[0] for row in table] == ['W4', 'W2', 'W3']
     assert [row[1][:4] for row in table] == ['D: "', 'B: "', 'C: "']
     # Both digests of the gate are quoted whole, and no figure was left to be filled in.
     assert len(set(re.findall(r'`([0-9a-f]{64})`', units))) >= 2 and '@@' not in TEXT
-    says(4, '**The seventeenth is the run of the model as it stands**',
+    says(4, '**The seventeenth was the run of the model as it stood on the published tree**',
          '**The sixteenth was the run with those three units as they were built**')
+    # (The run of the model as it stands is the next one, with unit W1 on the tree: its part of section 10.)
+    says(4, '**The eighteenth is the run of the model as it stands**')
     # The six commits of the units' reviews are named. (The two ids the first account of this part quoted for
     # the tree it ran on are not commits of this history, and are not quoted.)
     for commit in ('a3d5327c', '20f20079', 'd94a5298', '9d6ecd86', '028a614f', '47266136'):
@@ -830,6 +856,141 @@ def test_what_the_units_of_2026_12_16_changed_is_said_and_what_it_names_is_in_th
     assert 'Trader.unobserved_reduction_quantity' in ledger['functions']
     noted = ledger['functions']['Trader.unobserved_reduction_quantity']
     assert (noted['reached'], noted['branches']) == (31, 54) and 'The 23 lines of that function' in flat(units)
+
+
+def test_what_unit_w1_changed_is_said_and_what_it_names_is_in_the_tree():
+    """The model was brought onto unit W1 as it was revised to the owner's answers of 2026-12-18
+    (before the order lock an order waits, for at most two seconds, for the broker's position
+    picture), in a pass of its own. Of that the document says what closed and against which
+    broker, what the revision closed that was pinned against the first build, what is pinned
+    for what remains, what the unit does against the order of messages the paper gateway
+    was measured to send, how many judged steps differ from the published tree's and of
+    which kinds, both digests of the gate, what is worse and which answer covers it, and
+    that the reach ledger was not taken again. What it names is held to the tree and to the
+    records."""
+    part = section(10).split('### What unit W1 changed')[1]
+    assert '### ' not in part
+    says(10, '**Before the account order lock an order waits, for at most two seconds, in the three states in which '
+             'the trader knows that its position picture is behind or incomplete, and is then judged afresh, as '
+             'every order is.**',
+         '**No rule of the specification changed, no predicate, and no seed.**',
+         '**28 outcomes of the model\'s own tests changed on the unit.**',
+         '**Closed on it, where the position report arrives inside the wait**',
+         '**Still pinned, for what remains: the report that does not arrive inside the bound**',
+         '**The bound runs from the fill, not from the asking**',
+         '**FN-AB and FN-B are not the unit\'s, and their pins did not move**',
+         '**Closed by the revision: a report that is one fill behind does not end the wait.**',
+         '**Closed by the revision: after a restart an order\'s history is no fill seen now.**',
+         '**The gateway\'s measured message order, in front of the unit.**',
+         '**Every one is an ordinary test: there is no pin against the unit.**',
+         '**Staged again, because they were built on a stale exit.**',
+         '**What every record was taken again over was read, judged step by judged step.**',
+         '**No sequence sends an exit more than two seconds later than it did**',
+         '**The soak\'s record of the fixed seed was taken again too, and its walks read.**',
+         '**no request of any walk waits outside the three states**',
+         '**Made worse on it, and which of the owner\'s answers covers each.**',
+         '**The kill matrix.**',
+         '**The reach ledger was NOT taken again, and four tests of its file are red.**',
+         '**What the model cannot say of the unit.**')
+    assert [row[0][:3] for row in rows(part) if len(row) == 3 and row[0][:1] == '('] == ['(a)', '(b)', '(c)']
+    # The unit is named and none of its commits is quoted (it was not published when this was written): the only
+    # hashes of the part are the two digests of the gate. Its bound and its kernel are production's.
+    assert re.findall(r'`([0-9a-f]{7,12})`', part) == [] and '@@' not in TEXT
+    runtime = (REPOSITORY / 'trader' / 'trading' / 'trading_runtime.py').read_text()
+    assert '    POSITION_PICTURE_WAIT_S = 2.0\n' in runtime
+    from execution_model import gateway
+    from execution_model.runtime import WORLD_MODULES
+    from execution_model.world import World
+    assert 'trader.trading.position_picture' in WORLD_MODULES and World.GAP == 0.05
+    kernel = (REPOSITORY / 'trader' / 'trading' / 'position_picture.py').read_text()
+    assert sorted(re.findall(r'^(?:import|from) (\S+)', kernel, re.MULTILINE)) == ['__future__', 'deal', 'math', 'typing']
+    # The broker of the measured order: none of the catalogue's nine, with the times the document gives.
+    assert gateway.POSITION_MEASURED.name not in gateway.DISPOSITIONS and len(gateway.DISPOSITIONS) == 9
+    assert (gateway.OLD_SIZE_AGAIN, gateway.TRUE_SIZE_AFTER, gateway.AHEAD, gateway.NEW_SIZE_AGAIN) == (
+        0.016, 1.45, 0.01, 0.012)
+    says(10, 'the old size again 0.016 s after an opening fill\'s report and the true size 1.45 s after it; for any '
+             'other fill the new size, the fill\'s report 0.01 s later, and the new size again 0.012 s after that')
+    says(11, '**A family against the broker of the measured message order.**',
+         '**The position picture\'s other two states.**')
+    assert not [scenario.name for scenario in catalogue.scenarios(3) if scenario.disposition.measured]
+    # What the record came to: three scenarios differ, FN-A answers for nothing where the report is half a second
+    # late and for 515 where it is held, and tier 2 puts 34,416 frames on the wire.
+    late, held, given = ('lag/nominal/long-100/position-late/d3', 'lag/nominal/long-100/position-held/d3',
+                         'every-class.fill-unreported/nominal/long-100/position-held/d2')
+    for name in (late, held, given):
+        assert f'`{name}`' in part, name
+    assert [RECORD[name]['sequences'] for name in (late, held, given)] == [246, 161, 455]
+    total = sum(RECORD[scenario.name]['sequences'] for scenario in catalogue.scenarios(3))
+    assert total == 27_897 and total - 246 - 161 - 455 == 27_035 and len(catalogue.scenarios(3)) == 152
+    says(10, '| 149 of the 152 | 27,035 | Nothing: the record there was, to the digest |',
+         'That is 2,759 judged steps in 511 sequences: 2,718 differ in the clock alone, 15 in the clock and the '
+         'reported position, and 26',
+         'Of the 511 requests that wait, 28 wait 0.45 to 0.55 s and 483 wait 1.95 s.')
+    assert 28 + 28 + 455 == 511 == 28 + 483 and 15 + 56 + 2_647 == 2_718 and 56 + 56 + 2_647 == 2_759
+    assert RECORD[late]['attributed'] == {} and RECORD[late]['orders'] == 493
+    fn_a = {scenario.name: RECORD[scenario.name]['attributed'].get('FN-A', 0) for scenario in catalogue.scenarios(2)}
+    assert {name: count for name, count in fn_a.items() if count} == {held: 19, given: 496}
+    assert sum(RECORD[scenario.name]['orders'] for scenario in catalogue.scenarios(2)) == 34_416
+    says(10, 'in tier 2 it answers for 515 where it answered for 534',
+         'Three order frames more reach the broker in the whole of tier 2 (34,416)')
+    # The soak's record: its totals are the file's, and the account of the walks is at its foot.
+    soak = (REPOSITORY / 'tests' / 'test_execution_model_soak.py').read_text()
+    assert "'answered': {'FN-A': 27, " in soak and "'FN-I': 96, " in soak and "'counts': {'orders': 757, " in soak
+    assert 'AND THE FOURTH TIME, WALK BY WALK (2026-12-18' in soak and 'walk 30    lag/exec-late. The clock, and' in soak
+    says(10, 'Seven of the 80 walks are not the published tree\'s lines, six of them in the clock alone',
+         'The soak\'s file at tier 3, which plays every walk against the record: 171 passed, 9 failed as pinned.')
+    # What is closed is ordinary tests; what remains is strict xfails on the rows of the broker that holds its
+    # position report; and the rows of the execution report and the acknowledgement are the strict xfails they were.
+    reach = (REPOSITORY / 'tests' / 'test_execution_reach.py').read_text()
+    bench = (REPOSITORY / 'tests' / 'test_execution_model_gateway.py').read_text()
+    for test in re.findall(r'`(test_\w+)`', part):
+        assert f'def {test}(' in reach + soak, test
+    assert 'def test_the_messages_of_a_fill_come_in_the_order_the_paper_gateway_was_measured_to_send_them(' in bench
+    tests = {node.name: node for node in ast.parse(reach).body if isinstance(node, ast.FunctionDef)}
+    for name, reason in (
+            ('test_finding_a_direct_order_with_nothing_left_to_reduce_sends_nothing_where_a_proposal_is_asked_for',
+             'D41_WORSE'),
+            ('test_finding_a_direct_exit_of_150_with_200_held_goes_out_whole_where_a_proposal_is_asked_for',
+             'D41_WORSE_FOR_AN_EXIT')):
+        (mark,) = [ast.unparse(each) for each in tests[name].decorator_list]
+        assert mark.count('pytest.param(') == 2 and "id='position-late')" in mark, name
+        assert (f"id='position-held', marks=pytest.mark.xfail(strict=True, raises=AssertionError, reason={reason}))"
+                in mark), name
+    for name, closed, reason in (
+            ('test_finding_where_no_quote_is_to_be_had_a_direct_exit_is_what_the_position_allows_and_no_more',
+             'W1_THE_REPORT_LANDS', 'D41_EXTENT'),
+            ('test_finding_where_no_quote_is_to_be_had_a_direct_exit_that_fits_beside_a_stop_leaves_the_stop',
+             'W1_THE_STOP_IS_LEFT', 'D41_AGAINST_A_STOP')):
+        (mark,) = [ast.unparse(each) for each in tests[name].decorator_list]
+        assert f'for number, sequence in enumerate({closed})]' in mark, name
+        assert mark.count('xfail(') == 1 and f'reason={reason})' in mark, name
+    strict = tests['test_finding_an_exit_asked_after_two_fills_whose_reports_do_not_come_is_held_to_what_the_fills_left']
+    assert [ast.unparse(each) for each in strict.decorator_list] == [
+        'pytest.mark.xfail(strict=True, raises=AssertionError, reason=W1_TWO_FILLS_AND_NO_REPORT)']
+    # No test of the staged sequences, of the one-fill-behind report where it lands, or of the restart is pinned.
+    for name in tests:
+        if 'measured_order' in name or 'restart' in name or name.startswith('test_a_position_report_that_is_one_fill'):
+            assert not any('xfail' in ast.unparse(mark) for mark in tests[name].decorator_list), name
+    constants = {ast.unparse(node.targets[0]): node.value for node in ast.parse(reach).body
+                 if isinstance(node, ast.Assign) and len(node.targets) == 1}
+    assert [ast.literal_eval(constants[name]) for name in ('W1_BOUND', 'W1_ARRIVES', 'W1_HELD_WAIT',
+                                                           'W1_TRUE_SIZE_COMES')] == [2.0, 0.05, 1.95, 1.4]
+    for reason in ('D41_WORSE', 'D41_WORSE_FOR_AN_EXIT', 'D41_EXTENT', 'D41_AGAINST_A_STOP', 'W1_TWO_FILLS_AND_NO_REPORT'):
+        text = ast.literal_eval(constants[reason])
+        assert 'answer A of 2026-12-16' in text and 'answers of 2026-12-18' in text and 'position-held' in text, reason
+        assert not re.search(r'\b[0-9a-f]{8}\b(?<!c7c5c6b8)', text), reason        # no commit of the unit is quoted
+    # The tables of what remains are of the broker that holds its position report, and of the two the unit does
+    # not cover.
+    extent, stop = (ast.literal_eval(constants[name]) for name in (
+        'D41_WHERE_NO_QUOTE_IS_TO_BE_HAD', 'D41_A_STOP_THAT_WAS_KEPT_IS_CANCELLED'))
+    assert [broker for broker, _sequence in extent] == ['position-held'] * 4 + ['exec-late', 'ack-late', 'ack-late']
+    assert sorted({broker for broker, _sequence in stop}) == ['exec-late', 'position-held']
+    # The gate: two digests, each a SHA-256, and the first is the digest of the whole runs on the published tree.
+    digests = re.findall(r'`([0-9a-f]{64})`', part)
+    assert len(digests) == 2 and len(set(digests)) == 2
+    published = re.findall(r'`([0-9a-f]{64})`', section(10).split('### What the units of 2026-12-16 changed')[1]
+                           .split('### What unit W1 changed')[0])
+    assert digests[0] == published[0] and digests[1] != published[1]
 
 
 def test_what_the_list_says_a_finding_says_is_what_its_register_keeps_the_shapes_of():
@@ -1054,7 +1215,9 @@ def test_what_the_pins_cost_is_what_the_record_adds_up_to():
     says(10, f'In the 15,940 sequences of tier 2 the pinned findings answer for {sum(answered.values()):,} verdicts',
          ', '.join(f'{finding} {count:,}' for finding, count in by_size) + '.')
     # (2,305 on the trunk of fast-batch-17: FN-AD answered for a conversion of an entry too, which D61 closed.)
-    assert sum(answered.values()) == 2304 and set(answered) <= set(listed())
+    # (2,304 until unit W1: FN-A answered for 19 in the lag family against the broker whose position report is half
+    # a second late, where an order now waits for the report.)
+    assert sum(answered.values()) == 2285 and set(answered) <= set(listed())
     # (4,718 before the fix units were merged: what a closed finding answered for is in nobody's record now.)
     assert not set(answered) & set(closed_rows())
 

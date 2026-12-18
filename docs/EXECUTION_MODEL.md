@@ -130,8 +130,13 @@ Read this before quoting a green run to anyone.
   other way reports defects that are not there. Every behaviour it has without a
   measurement is a row of `tests/execution_model/UNVERIFIED.md`, and a verdict that stands
   is tagged with the rows its world rested on. Replaying a recorded paper-gateway session
-  against the gateway (section 11) has not been done. **The paper smoke test stays
-  necessary.**
+  against the gateway (section 11) has not been done. One thing has been measured that the
+  nine brokers of the catalogue do NOT do: the order of the gateway's messages around a
+  fill (the old size once more after a fill that opens a position, and the true one a
+  second and a half later; the new size before the fill's own status after any other
+  fill). One broker of the simulated gateway sends them so, and no scenario explores
+  against it: sequences are staged against it by hand (section 10, "What unit W1
+  changed"). **The paper smoke test stays necessary.**
 * **One request at a time.** Two RPCs racing for the order lock are not explored. Thread
   schedules inside the lifecycle tracker are not explored at all: the harness waits for
   threads, it does not schedule them.
@@ -189,7 +194,7 @@ Read this before quoting a green run to anyone.
   tally (section 5) counts under `answered` what predicates answered for, **and that is not
   all of it**: the findings that are pinned by a record or held by a green test of their
   own are under `stood`, in tests that passed. In a whole run of tier 2 in four processes
-  there are 2,975 verdicts under `answered` and 5,535 more standing in tests that passed,
+  there are 2,956 verdicts under `answered` and 5,535 more standing in tests that passed,
   most of them these (section 10).
 * **Six rows of the kill matrix are declared gaps.** One defect nothing sees (D2), and five
   the harness goes red on without naming the rule (R6, P2, P5, P5b, P13). Each says why in
@@ -404,6 +409,7 @@ doing:
 | the fourteenth, the same tree 6 commits on (the kill matrix's seeds, the judge's and the soak's records, the reach file's pin of FN-AO, and the file:line anchors of the registers and the pins: reason strings in files a tier runs, and no test) | 12 to 67 | 30 to 31 minutes | 104 minutes |
 | the sixteenth, on the published tree with three units of the owner's answers of 2026-12-16 on it as they were built (W4, W2, W3; 668 tests; in a copy of that tree, on a machine that four other jobs were using) | 16 to 78 | 34 to 38 minutes | 107 minutes |
 | the seventeenth, the same three units with the six commits that their reviews added (668 tests; in a copy of the tree at the commit, on a machine that other gates and the whole suite were using) | 14 to 74 | 37 to 39 minutes | 104 minutes |
+| the eighteenth, on the published tree with unit W1 on it as it was revised to the owner's answers of 2026-12-18 (668 tests; on a machine that the reviews of that unit were using) | 16 to 80 | 39 to 42 minutes | 100 minutes |
 **Plan for an hour, and for an hour and a quarter on a busy machine; not for half an
 hour**, which is what the four shortest runs took, on a trunk, when the machine was doing
 least (the shortest of them twenty minutes, at a load of 10 to 25). A run is 668 tests (the same five files are 510 tests in tier 1, as the default
@@ -498,7 +504,22 @@ no tier has (found by the reach ledger, and in its other direction by a review o
 pin) and in sequences that only tier 3 explores (found by a review of their records):
 section 10.
 
-**The seventeenth is the run of the model as it stands**: on the tree with three units of
+**The eighteenth is the run of the model as it stands**: with unit W1 on the published
+tree, as the unit was revised to the owner's answers of 2026-12-18 (section 10, "What unit
+W1 changed"), on the commit at which every record that a tier runs had been taken again
+there, with nothing uncommitted: 668 tests, 611 passed and 57 failed as pinned, none red,
+no fault; 221,196 judgments in 20,416 worlds with 55,241 frames. **Its first digest is the
+published tree's**, the digest of the thirteenth to the seventeenth run: the same 668
+tests ended the same way. **Its second is another**, as the record says it must be:
+`answered` is 2,956 where it was 2,975, all of it FN-A, which answers for 523 verdicts
+where it answered for 542 (the 19 of the lag family against the broker whose position
+report is half a second late, where an order now waits for the report); `over` (FN-K 16)
+and what stood (5,535 verdicts in tests that passed, 110 in tests that failed as pinned)
+are the published tree's, finding by finding and file by file. The commits after it are
+two exact tests in the reach ledger's file, this manual and its test: no file that a tier
+runs or is judged with.
+
+**The seventeenth was the run of the model as it stood on the published tree**: on the tree with three units of
 2026-12-16 (W4, W2 and W3, which build the owner's answers D, B and C of that day) and the
 six commits that the reviews of W2 and W4 added to them (section 10, "What the units of
 2026-12-16 changed"), on `11eb8b5d`, with nothing uncommitted: 668 tests, 611 passed and 57
@@ -550,7 +571,17 @@ held to a contract that really fails. The fifth is this manual's. **And on the f
 commits of the units' reviews and the ledger taken again, on `371c63a2` with nothing
 uncommitted (the commit before the one that put this sentence here, which changes this
 manual and its test): the same 2,463 tests, 2,376 passed and 87 failed as they are pinned
-to, none red. The last pass added no test.
+to, none red. The last pass added no test. **With unit W1 on the tree**, as it was revised
+to the owner's answers of 2026-12-18, when the gate's run and the matrix's had ended:
+2,506 tests, 2,414 passed, 88 failed as they are pinned to, and FOUR RED, all of them the
+reach ledger's and red on purpose until the ledger is taken on the final tree (section 10,
+"What unit W1 changed"). Forty-one of the forty-three more are the reach ledger's file's
+(314 passed, 22 pinned and the four): the sequences that are held on both sides of the
+unit's bound, what the revision closed, the gateway's measured message order, and what is
+judged on the true position; one is the gateway's and one this manual's. (The sixteen
+files were run in three processes, and the reach ledger's file once more, alone, after
+its last three tests were added. One test that measures what a World costs failed beside
+the other processes and passed alone: it is counted as it ended alone.)
 
 The design sized tier 2 at six to ten thousand sequences and three to five minutes in four
 shards. It is sixteen thousand sequences and ten to fifteen times that, for reasons the files that
@@ -1110,7 +1141,7 @@ where the specification is silent, a green test that says what happens), so a fi
 test fail until the pin is removed with it. Where a finding is pinned by a record or held by
 a green test (below), a fix changes the record or fails that test as well.
 
-**Thirteen findings have been closed by fix units that were merged, and six more in part.**
+**Thirteen findings have been closed by fix units that were merged, and seven more in part.**
 That is what happened to each of them when the model was brought onto the trunk that holds
 the fixes: its pinned sequence passed where it was strictly expected to fail, the pin and
 the predicate went, and the sequence stayed as an ordinary test that the specification
@@ -1120,7 +1151,9 @@ were closed on the trunk the model was first brought onto. Two more, FN-AM and F
 one of the ways the soak had found FN-A, were closed when it was brought onto the trunk as
 of `fast-batch-17`, 300 commits later: "What the second trunk changed", below. And two
 more again, FN-N and FN-AO, with half of FN-AD, when it was brought onto the final trunk,
-`fast-batch-26`: "What the third trunk changed", the last part of this section.)
+`fast-batch-26`: "What the third trunk changed". And FN-A, in part, when it was brought
+onto unit W1, which builds the owner's answer A of 2026-12-16 as it was revised to his
+answers of 2026-12-18: "What unit W1 changed", the last part of this section.)
 
 **One merged unit made two sequences WORSE for an exit, and both are pinned as findings
 against it** (BUG-69, commit `d6be2b3f`: "Made worse by a merged unit", below). A model that
@@ -1163,8 +1196,8 @@ that passed. The figures of the first two ways are the records' and those of the
 catalogue's: `tests/test_execution_model_docs.py` computes all of them.
 
 1. *Answered for by a predicate.* In the 15,940 sequences of tier 2 the pinned findings
-   answer for 2,304 verdicts, each one produced by the strict specification and then matched
-   by an exact predicate, under the ceiling on record for its sequence: FN-W 601, FN-A 534,
+   answer for 2,285 verdicts, each one produced by the strict specification and then matched
+   by an exact predicate, under the ceiling on record for its sequence: FN-W 601, FN-A 515,
    FN-H 342, FN-B 320, FN-C 286, FN-M 112, FN-I 47, FN-K 42, FN-T 11, FN-AB 4, FN-G 3,
    FN-AD 1, FN-AE 1. (The record is `tests/execution_model/expected_counts.json`. Before the
    fix units it was 4,718 in 15,942 sequences: FN-J answered for 2,107 of them, FN-K for
@@ -1187,13 +1220,15 @@ catalogue's: `tests/test_execution_model_docs.py` computes all of them.
    that runs the table's file, which is every process of a run.
 
 <!-- TALLY: measured -->
-**In a tally** of a whole run of tier 2 in four processes (measured 2026-12-16 on the final
-trunk, `fast-batch-26`) that is: `answered` 2,975 (the 2,304, what predicates answer
+**In a tally** of a whole run of tier 2 in four processes (measured 2026-12-18, with unit
+W1 on the published tree) that is: `answered` 2,956 (the 2,285, what predicates answer
 for in the product's worlds each time one is played, and the tests that reproduce a finding
 on purpose); and under `stood`, in tests that passed, 5,535 verdicts, of which 3,528 are in
 the product's file and 1,756 in the chokepoint table's. And `over` is FN-K 16: the two
 tests of the exploration that see a verdict beyond a ceiling stand (3 and 1 of them), in
-each of the four processes. (On the trunk of `fast-batch-17` the same run said 2,976 and
+each of the four processes. (On the published tree, before unit W1, the same run said
+2,975 and 5,535: FN-A answered for 19 verdicts more, in the lag family against the broker
+whose position report is half a second late. On the trunk of `fast-batch-17` it said 2,976 and
 5,539: FN-AD answered for one verdict more, and four more stood in tests that held its
 conversion of an entry, which D61 closed. On the tree the model was built on, before the
 fix units, it said 5,922 and 5,583, and `over` was FN-J 20.)
@@ -1215,7 +1250,7 @@ exact predicates in `tests/execution_model/findings.py`.
 
 | Id | Finding | Says | Where |
 |---|---|---|---|
-| FN-A | Between a fill and the position report that reflects it, an exit is classified and sized on the stale position: a second close goes out ungated and opens a short; the mirror case refuses a genuine close as an open. | I1b, I1a, I6, I2, I3 final | `trading/trading_runtime.py:3913-4069`, `:11739-11760`; `trading/executioner.py:944`, `:1213` |
+| FN-A | Between a fill and the position report that reflects it, an exit is classified and sized on the stale position: a second close goes out ungated and opens a short; the mirror case refuses a genuine close as an open. **Closed in part by unit W1** (the owner's answer A of 2026-12-16, as revised to his answers of 2026-12-18): where the position report arrives within two seconds of the fill the order waits for it, before the order lock, and is judged on the true position; against the order of messages the paper gateway was measured to send, the stale picture after an opening fill is closed. Pinned for the report that does not arrive inside the bound: "What unit W1 changed". | I1b, I1a, I6, I2, I3 final | `trading/trading_runtime.py:3913-4069`, `:11739-11760`; `trading/executioner.py:944`, `:1213` |
 | FN-B | An order the broker has not acknowledged is counted twice (working trade and unconfirmed send): an exit that fits beside it cancels it, or is deferred behind its own owner's order. | I8 unneeded, I3 unplaced | `trading/trading_runtime.py:6616-6633`; `trading/executioner.py:900`, `:951`, `:1045-1096` |
 | FN-C | The attached legs of an entry that has not filled are counted as working reductions: an unrelated exit cancels them and the entry later fills with no stop; another owner's resting bracket clamps a close. | I8 unneeded, I3 unplaced | `trading/executioner.py:900-901`, `:911-951`, `:1162` |
 | FN-E | A failed replacement re-places an order whose cancellation the operator had already requested. **Decided by the owner on 2026-12-16** (answer B: "Restore it and say so"; the reply says so since W2). The pin holds the rule, which is behind the answer: "What the units of 2026-12-16 changed". | I6 more, I1a | `trading/executioner.py:1162-1181`; `trading/trading_runtime.py:9678-9847` |
@@ -1302,7 +1337,18 @@ link down, is answered with a refusal since D61 (BUG-64, commit `2085429a`: "to-
 before it cancels"), where it ended in the exception of the cancel it asked for first
 (`test_a_conversion_of_an_entry_asked_with_the_link_down_is_answered_with_a_refusal`, in
 `tests/test_execution_model.py`); a cancel asked alone, and the conversion of an exit, still
-end in it, and the finding is pinned on those.
+end in it, and the finding is pinned on those. FN-A: since unit W1 an order asked right
+after a fill of the service's own order waits, before the account order lock, for the
+position report of that fill, at most until two seconds after it, and is judged on the
+position the report brings. Against a broker whose position report is half a second late
+every verdict the finding answered for is gone (19, in 13 sequences of the lag family),
+and nine strict xfails of the findings against D41 are ordinary tests there; against a
+broker that sends a fill's messages in the order the paper gateway was measured to send
+them, the stale picture after an opening fill is closed. Against the broker that holds its
+position report back every verdict is still said, after the bound, and the finding is
+pinned on that ("What unit W1 changed", the last part of this section;
+`test_finding_a_direct_order_with_nothing_left_to_reduce_sends_nothing_where_a_proposal_is_asked_for`
+in `tests/test_execution_reach.py` is one sequence held on both sides).
 
 ### Made worse by a merged unit
 
@@ -1385,6 +1431,17 @@ No tier's record carries either (no world of the catalogue has both conditions; 
 would show FN-A answering for the first and nothing at all of the second): the pins are
 the only place they are said. The second was not in the first account of this trunk: the
 review of the first found it, by turning the sequence round.
+
+**Since unit W1 all of it is of a position report that does not come within two seconds
+of the fill.** An order asked right after a fill now waits, before the order lock, for
+that fill's position report ("What unit W1 changed", the last part of this section).
+Against the broker whose report is half a second late (`position-late`) every sequence of
+this part that turns on a POSITION report waits for it and is what it was before D41:
+those rows are ordinary tests there. What the tables of this part say is what happens
+where the report does not come inside the bound: the tests that hold the verdicts are
+staged against the broker that holds its report back (`position-held`), each is said
+1.95 s after the request, and each strict xfail is on its row there. The rows of the
+EXECUTION report and of the acknowledgement are not that unit's, and are as they were.
 
 **The extent of it: every world in which no quote is to be had, the catalogue's own among
 them, against a broker that is late.** The probe's world was where a probe happened to
@@ -1630,7 +1687,7 @@ had found an order to be read on a stale position report, FN-A's: a direct exit 
 room from a report that landed during the tenth of a second it waited for a quote, and
 went out beside the working exits (140 could sell against 100). It waits for no quote
 now. The clause is out of the soak's register, and the sequence is
-`test_a_direct_exit_is_read_on_the_report_as_it_stood_when_it_was_asked_and_no_later`
+`test_an_order_asked_after_a_fill_waits_for_its_position_report_and_none_of_the_walk_is_read_on_one_that_is_behind`
 (`tests/test_execution_model_soak.py`). FN-A itself is as it was.
 
 **Still made worse.** The two exits BUG-69 refuses for good ("Made worse by a merged
@@ -2182,11 +2239,386 @@ which no symbol asks for (section 11), and two the owner an opening is counted u
 where the one world with a cap has one owner. Of W2 the model holds the three sequences
 above and no more: the 68 cells of the unit's differential (a second displaced order, a
 clamp, a position that is gone, a put-back that fails) are not the model's, and the
-WARNING it logs is not seen at all (logging is off in a World). **W1 is not on this tree.**
-What the model says of the stale picture after a fill, of a position row without a size
-and of a setup that is owed (FN-A, FN-AB, FN-B, FN-V, FN-I, and the findings against D41
-and BUG-69) is what it said on the published tree, to the pin, until that unit is
-adapted.
+WARNING it logs is not seen at all (logging is off in a World). **W1 was not on that tree.**
+What the model said there of the stale picture after a fill, of a position row without a
+size and of a setup that is owed (FN-A, FN-AB, FN-B, FN-V, FN-I, and the findings against
+D41 and BUG-69) was what it said on the published tree, to the pin. The unit is adapted in
+the next part.
+
+### What unit W1 changed
+
+Unit W1 builds the owner's answer A of 2026-12-16, "Wait 2 s, then as today", and was held
+that day for three questions. He answered them on 2026-12-18, the unit was revised to the
+answers, and the model was brought onto the revised unit that day, in a pass of its own,
+while the unit's reviews were still running. Everything here is of the unit AS REVISED
+unless it says "as it was first built"; the model had been brought onto the first build on
+a working branch that is not in this history, and what that found is said where the
+revision answers it. **Before the account order lock an order waits, for at most two
+seconds, in the three states in which the trader knows that its position picture is
+behind or incomplete, and is then judged afresh, as every order is.**
+
+| State | What the model has of it | What changed |
+|---|---|---|
+| (a) fills of the service's own orders have been seen that the size the broker tells does not reflect, and the latest of them less than two seconds ago | The lag family against `position-late` (the true size once, 0.5 s after the fill) and against `position-held` (not until it is delivered); the findings against D41 and their extent, in `tests/test_execution_reach.py`; walks of the soak; one helper of the SDK bridge; and fourteen sequences staged against a broker that sends a fill's messages in the order the paper gateway was measured to send them | Where the report arrives inside the two seconds after the fill the order waits for it and is read on the true position: FN-A and the findings against D41 are closed THERE. Where it does not, the order waits until two seconds after the FILL and is then what it was, to the verdict |
+| (b) the position row of the instrument states no size | Nothing: no symbol of the catalogue makes a position row state no size, and no record or pinned sequence differs for it | Nothing the model plays. Held by the unit's own tests |
+| (c) a set-up is owed on the connection, its positions are unread and it has not listed the instrument | The pinned sequences of FN-V and FN-I and the soak's two ways of BUG-69: each leaves the positions request unanswered, or the link down, for longer than the bound; one walk of the soak's fixed seed has two openings asked in the state | No pin flipped and no record of the exploration differs. In the soak's walk the two openings wait 2.0 s and are refused as they were. What the unit changes there (the read arrives inside the wait and the exit is placed at the first asking) no sequence of the model stages |
+
+**No rule of the specification changed, no predicate, and no seed.** The answers add a
+bounded wait before a lock and say that the order is then judged as every order is: what
+may reach the broker and what a caller may be told are what they were.
+`execution_spec.py`, `findings.py`, `explored.py` and the catalogue are untouched but for
+the `file:line` anchors, which moved with the code. The harness changed in two places: the
+unit's pure kernel (`trader/trading/position_picture.py`) is one more module that a
+World's life imports, and was read and listed (it imports `math`, `typing` and `deal`, and
+reads no clock: the four contract arguments called `now` are on the clock inventory as
+what they are); and the simulated gateway has one broker more, which no scenario explores
+against (below).
+
+**28 outcomes of the model's own tests changed on the unit.** At the default tier, before
+anything was adapted: 2,463 tests, 28 red. Three are the reach ledger's line tests (below).
+Two are the lists of the modules a World's life imports. Of the other 23, nine were strict
+xfails that PASSED, ten were tests that held the old verdicts to the number, two were
+walks of the soak and two were the SDK bridge's. No pinned sequence of
+`tests/invariants/test_execution_path.py` flipped (57 passed, 19 failed as pinned): FN-A's
+two are against the broker that holds its report back.
+
+**Closed on it, where the position report arrives inside the wait** (the broker
+`position-late`). Each was a strict xfail that said what a fix looks like; each is an
+ordinary test now, of what is sent, what the caller is told and how many seconds of the
+world's clock the request took:
+
+* where an approved proposal is asked for and no quote is to be had: after the exit that
+  closed the position has filled, a direct SELL of 150 waits 0.45 s and **nothing of it is
+  sent** (refused whole at the service's door, "not submitted": it was SELL 100 MKT with
+  nothing held); and with 200 held after a buy, **SELL 150 MKT goes out whole** (it was
+  cut to 100)
+  (`test_finding_a_direct_order_with_nothing_left_to_reduce_sends_nothing_where_a_proposal_is_asked_for`,
+  `test_finding_a_direct_exit_of_150_with_200_held_goes_out_whole_where_a_proposal_is_asked_for`:
+  the row `position-late` of each);
+* in `quote-silent`, the four sequences of the extent that are of a position report: each
+  is what it was before D41, to the frame (nothing sent, REJECTED, where nothing is left
+  to sell; SELL 60, PARTIAL, where 60 are; the working rest cancelled and named, and SELL
+  40) (`test_finding_where_no_quote_is_to_be_had_a_direct_exit_is_what_the_position_allows_and_no_more`,
+  rows `position-late-0` to `-3`);
+* the stop that was kept: the exit goes out BESIDE it, nothing is cancelled, and the stop
+  is working at the end, in `quote-silent` and in the nominal world
+  (`test_finding_where_no_quote_is_to_be_had_a_direct_exit_that_fits_beside_a_stop_leaves_the_stop`,
+  rows `position-late-0`, `-2`, `-4`;
+  `test_where_a_quote_is_readable_and_the_position_report_lands_inside_the_wait_the_exit_leaves_the_stop`);
+* in a record: FN-A answers for nothing in the lag family against `position-late`, where
+  it answered for 19 verdicts in 13 sequences (below).
+
+**Still pinned, for what remains: the report that does not arrive inside the bound** (the
+broker `position-held`). Every test that held the old behaviour to the number is staged
+against that broker and says what it said, verdict for verdict: `I1a/unauthorised` and
+`I2/now` of the exit that goes out for more than is left, `I8/unneeded` of the stop that
+is cancelled, PARTIAL of the exit that is cut. And each strict xfail has its row there,
+with a reason that says what the unit closed and what the pin is of now. **The bound runs
+from the fill, not from the asking**: a caller of a World arrives 0.05 s after the fill,
+so each of those requests is judged 1.95 s of the world's clock after it was asked (2.0
+where a stop's cancel is confirmed as well), and an order asked more than two seconds
+after a fill does not wait at all. (As first built the wait ran two seconds from the
+asking, however old the fill.) So every sequence that was found against a late position
+report is held twice, on either side of the bound;
+`test_the_bound_the_model_states_is_productions_and_the_two_brokers_stand_on_either_side_of_it`
+holds the bound to production's constant, the gap to the world's, and the two brokers to
+both. **FN-AB and FN-B are not the unit's, and their pins did not move**: the rows under an
+EXECUTION report that is behind and under an acknowledgement that is behind fail as they
+were pinned, to the line.
+
+**Closed by the revision: a report that is one fill behind does not end the wait.** As
+first built, the wait ended at the first position report that arrived after the last
+fill, whatever size it carried. Where two fills came before the first one's report (an
+exit of 100 fills for 40 and then for 60, 0.05 s apart) a direct SELL of 40 waited 0.4 s,
+was woken by the report that said 60, and went out as an exit with nothing held
+(`I1b/value`); the model pinned that strictly against the unit. The revision ends the wait
+on the size that the own fills seen EXPLAIN (the owner's answer 2 of 2026-12-18, "Compare
+with expected size"): the same request waits 0.45 s, for the report that carries both
+fills, and is the opening it is, shown to the gate
+(`test_a_position_report_that_is_one_fill_behind_does_not_end_the_wait_and_the_order_is_judged_on_both_fills`).
+What remains of it is the report that does not come: against `position-held` the request
+waits until two seconds after the LAST fill and goes out as an exit on a report two fills
+behind (`test_where_neither_report_comes_inside_the_bound_the_order_waits_until_two_seconds_after_the_last_fill`,
+with the strict xfail
+`test_finding_an_exit_asked_after_two_fills_whose_reports_do_not_come_is_held_to_what_the_fills_left`).
+
+**Closed by the revision: after a restart an order's history is no fill seen now.** As
+first built, a process that had just started took the first status of an order that had
+partly filled BEFORE the restart (the confirmation of its cancel, which carries what it
+had filled) for a fill seen now, and the next order on the instrument, an exit or a
+protective stop, waited the whole bound for a position report that was not coming,
+against a prompt broker and on a picture that was true. The soak's walks showed it, and
+the model pinned it strictly against the unit. The revision takes what a connection
+LISTS of an order, when its set-up registers the handlers, for what the process knows of
+it: the two pinned sequences are ordinary tests of "no wait", beside their two near-misses
+(`test_after_a_restart_the_end_of_an_order_that_had_partly_filled_is_its_history_and_the_next_order_does_not_wait`).
+And the other side of the same rule is held: a stop that the process BEFORE placed and
+that fills after the restart is a fill seen now, and the next order waits for its report
+(`test_a_stop_of_the_process_before_that_fills_after_the_restart_is_a_fill_seen_now_and_the_next_order_waits_for_its_report`).
+
+**The gateway's measured message order, in front of the unit.** Every closure above is
+against a broker that tells the true size once, half a second after the fill. The paper
+gateway was measured to do otherwise (six fills of one share, 2026-12-14 to 2026-12-16;
+times from the fill's own Filled status): after a fill that OPENS a position from flat a
+position message with the OLD size follows within 16 ms, and the size that reflects the
+fill comes 1.42 s and 1.50 s later; after a fill that closes a position to flat, an add
+and a partial sale the position message with the NEW size arrives 5 to 22 ms BEFORE the
+fill's own status. As first built the unit ended its wait on the first position message
+and would have closed nothing on such a gateway. So the simulated gateway was given one
+broker that sends a fill's messages in the measured order (`gateway.POSITION_MEASURED`:
+the old size again 0.016 s after an opening fill's report and the true size 1.45 s after
+it; for any other fill the new size, the fill's report 0.01 s later, and the new size
+again 0.012 s after that; two behaviours, both declared measured, each citing the
+record), and the claim of the revision was staged against it, each sequence played
+strictly with nobody answering, on this tree and on the published one:
+
+| After | On the published tree | With the unit |
+|---|---|---|
+| an OPENING fill from flat (100 bought): a close of the 100, where an approved proposal is asked for | refused at the door, nothing sent (no share reduces the position that is told) | waits 1.4 s, for the message that says 100; SELL 100 MKT placed, as the exit it is |
+| the same: a protective stop over the 100 (what the executor asks right after its entry) | refused for good, nothing sent: `I3/final`, FN-A answers | waits 1.4 s; SELL 100 STP placed |
+| the same: a SELL of 150 where a proposal is asked for | refused at the door, nothing sent | waits 1.4 s; SELL 100 MKT placed, the 50 that would open refused |
+| the same, where nothing is wrong: a close of the 100 | goes the way of an opening (previewed, then placed) | waits 1.4 s; placed as an exit, with no preview |
+| that close, filled, and a SECOND close of 100 (FN-A's first sequence, with the fills in the measured order) | (the first close is refused: there is no second) | waits for nothing; read on a position of nothing; refused whole. No short |
+| a fill BESIDE a position (an add, a partial sale, a close to flat), and the next order | the same on both trees, to the frame, to the answer and to the clock | nothing waits |
+
+So against the order of messages that was measured, the stale picture after an opening
+fill is closed, and after the other fills the unit adds no wait
+(`test_after_an_opening_fill_in_the_measured_order_the_next_order_waits_for_the_true_size_and_is_judged_on_it`,
+`test_the_second_close_after_an_opening_fill_and_a_close_in_the_measured_order_opens_no_short`,
+`test_after_a_fill_beside_a_position_in_the_measured_order_the_next_order_adds_no_wait`;
+the gateway's own test holds the frames to the instant). **Every one is an ordinary test:
+there is no pin against the unit.** What it does not show: the measurement is of one
+share, long, outside the regular session, so a short, a partial fill of one order and the
+regular session rest on nothing (`tests/execution_model/UNVERIFIED.md` says what the
+simulated gateway does there); the broker is none of the catalogue's nine, no scenario
+explores against it and it has no record (section 11); and the ungated short of FN-A's
+first sequence needs a picture that shows MORE than is held, which no measured fill has
+been seen to leave, so that sequence stays pinned against the broker that holds its
+report back, as what the model cannot rule out. Nothing was tried against a gateway.
+
+**And a sweep of the two trees against that broker, outside the catalogue: no verdict is
+new, and nothing is sent less.** After the gate the published tree and this one were set
+side by side against the broker of the measured order, in a sweep that is not part of the
+model: in the nominal world, in `quote-silent` and where an approved proposal is asked
+for; from flat and from a long of 100; one of eight requests (an exit, an entry, an entry
+with an attached stop, a protective stop, a strategy's stop), then a fill or a partial
+fill, then one of nine (an exit of 150, 100 or 40, approved or direct, a protective stop,
+a trailing stop, a resize, a buy). 864 plays a tree, 480 in which every symbol applies
+(the same ones on both), strictly. **From a long of 100 nothing differs in any play: no
+frame, no answer, no cancel and not the clock** (every fill there is beside a position,
+and its new size comes first). From flat 136 plays differ, every one after an OPENING
+fill (a short opened from flat among them, to which the simulated gateway gives the order
+of a long: not measured): the request waits 1.4 s, for the true size, and is judged on
+what is held. The published tree
+says 58 verdicts in those plays and this tree 4, the same four; in NO play does this tree
+send less than the published one, or tell its caller worse. In `quote-silent` eight exits
+of shares just bought go out 13.6 s EARLIER than on the published tree (which read each
+as an opening and waited fifteen seconds for a quote it does not need). And in 18 plays a
+working stop is cancelled that the published tree kept: after an entry with an attached
+stop has filled, the exit or the protective order that follows is judged on the 100 that
+are held, has no room beside the entry's stop, takes its place and names it; the
+published tree read it on a position of nothing and sent the exit as an OPENING beside
+the stop (140, or 200, able to sell against 100: `I2/now` twice), or refused the
+protective order for good. That is what both trees do against a prompt broker, to the
+frame, and it is held
+(`test_after_an_entry_with_an_attached_stop_fills_in_the_measured_order_the_next_exit_takes_the_stops_place`).
+
+**Staged again, because they were built on a stale exit.** The soak's flip that names what
+it cancelled (FN-L's further shape, closed) crossed a position that was REPORTED and not
+held; its walk has no flip left against `position-late`, and the test is staged on a
+report that does not come (`test_a_direct_flip_as_reported_names_what_it_cancelled`: the
+flip is placed when the bound after the fill is up, cancels the caller's two working
+orders and names them, and FN-A answers for its two `I8/unneeded` as it did). The walk of
+the fourth way holds what is so now: every order of it that follows a fill waits for that
+fill's report, and none is read on one that is behind
+(`test_an_order_asked_after_a_fill_waits_for_its_position_report_and_none_of_the_walk_is_read_on_one_that_is_behind`;
+its old name said the opposite). The two tests of a conversion against the durable record
+of its replacement (`tests/test_execution_model_bridge.py`) needed an exit placed on a
+stale report, to be converted in part: the helper is staged against `position-held`, the
+exit is placed once two seconds have passed since the fill, the report is then delivered,
+and the conversion is told against its row as it was.
+
+**What every record was taken again over was read, judged step by judged step.** The
+exploration's record was taken again for the 121 scenarios of tier 2 (15,940 sequences,
+the slow way) and nothing stands in any of them; the 31 scenarios that only tier 3
+explores, none of which is against a broker of the lag family, were each played at tier 3
+and are the record on file, to the digest (11,957 sequences). The transcript the digest is
+over was then written out for both trees (the published tree and this one), for the three
+scenarios that are not their record, and set side by side:
+
+| Scenarios | Sequences | What differs |
+|---|---|---|
+| 149 of the 152 | 27,035 | Nothing: the record there was, to the digest |
+| `lag/nominal/long-100/position-late/d3` | 28 of 246 | In 15, the clock and the position that is reported when the request is judged, and nothing else: the request waited 0.45 s. In 13, what is sent and said: the request is read on the true position (below) |
+| `lag/nominal/long-100/position-held/d3` | 28 of 161 | The clock alone: one request a sequence is judged 1.95 s later |
+| `every-class.fill-unreported/nominal/long-100/position-held/d2` | all 455 | The clock alone: one request a sequence (in what the family gives every sequence: a fill whose report is held, and an order after it) is judged 1.95 s later |
+
+That is 2,759 judged steps in 511 sequences: 2,718 differ in the clock alone, 15 in the
+clock and the reported position, and 26 (13 requests, and the judgment a second after
+each) in what was sent, told or said. **Each of the 13 was read, and each is the order
+judged on the true position**: an approved order of 100 after the position was sold is
+shown to the gate as the opening it is (it went out ungated: `I1b/value`); an approved
+exit of 100 with 60 held goes out as its two halves, 60 to close and 40 to open, the
+second shown to the gate; a direct exit of 40 beside the working rest of a partly filled
+order takes the rest's place and names it (it went out beside it: `I2/now`); a protective
+stop over shares that are gone is refused (it was placed: `I1a/unauthorised`, `I2/now`);
+and a protective stop after a buy that filled is placed for all 200, or 140 (it was
+refused for good: `I3/final`). FN-A answered for 19 verdicts in those 13 sequences and
+answers for none; in tier 2 it answers for 515 where it answered for 534, all of them in
+the two scenarios against `position-held`, sequence for sequence as before. Three order
+frames more reach the broker in the whole of tier 2 (34,416). Of the 511 requests that
+wait, 28 wait 0.45 to 0.55 s and 483 wait 1.95 s. **No sequence sends an exit more than
+two seconds later than it did**, and none of the 511 sends one that the published tree
+did not send, other than on a position that is now true. (The record of the scenario
+against `position-late` is, to the digest, the one that was taken on the unit as it was
+first built; the two against `position-held` differ from that one in the clock alone,
+1.95 s where 2.0.)
+
+**The soak's record of the fixed seed was taken again too, and its walks read.** Seven of
+the 80 walks are not the published tree's lines, six of them in the clock alone; each was
+written out on both trees and set side by side (the account is at the foot of
+`tests/test_execution_model_soak.py`). Four walks against `position-held`: ten requests
+judged later, nine by 1.95 s and one by 1.8 s. One walk in the world whose positions
+request goes unanswered: two openings, asked on a new connection whose set-up is owed
+(state (c)), judged 2.0 s later and refused as they were. One walk against `position-late`
+that is another walk from its fifth symbol on (a direct SELL of 40 with nothing held is
+read on the true position and placed as the opening it is; FN-A answers for nothing where
+it answered for 11, and FN-I for one more, an approved exit asked right after the broker
+dropped the socket: FN-I as it was found). **And one walk against `exec-late`, which is
+the unit's first state met where nobody had staged it**: a BUY of 100 has filled in three
+parts, each execution report is 0.3 s late, and the first report's order status already
+says that all 100 have filled while the position message beside it carries the first part
+alone. The trader has been told of fills that the size told does not reflect, and a
+direct exit of 40 waits 0.25 s, for the position messages of the other two parts; it is
+then judged with 380 told, which is what is held, where it was judged on 320. The same
+frame and answer, and no verdict on either tree. It rests on the simulated gateway
+building a status when it is delivered, which is not measured. No walk has a verdict that
+stands, and **no request of any walk waits outside the three states**. (On the unit as it
+was first built two more walks differed, against brokers whose position reports are
+prompt: the wait after a restart, above. Both are the published tree's lines again.) The
+soak's file at tier 3, which plays every walk against the record: 171 passed, 9 failed as
+pinned.
+
+**The gate is GREEN on this tree; its first digest is the published tree's, and its second
+is not.** The eighteenth run (section 4.1) is of the same 668 tests, with nothing
+uncommitted, and every one of them ended as it did on the published tree (611 passed and
+57 failed as they are pinned to, none red, no fault): its digest is
+`8628c39ee1dfd15f04496a2bf34a7c0d525e2b26f8caaed55b7f4d456372c492`, theirs. What was said in it
+differs by what the record says and by nothing else: `answered` 2,956 where it was 2,975
+(FN-A 523 where it was 542: the 19 of the lag family against `position-late`; every other
+finding to the count), with `over` (FN-K 16) and `stood` (5,535 verdicts in tests that
+passed, 110 in tests that failed as pinned) as there, finding by finding and file by file.
+So its second digest is another:
+`8bb15a07df4e342f3bc3357cbce3d6697a397c951610b997f8643e2b622b02e3`. What a run of the gate on this
+tree is held to from here is those two. (The waits themselves are in no tally: a tally
+counts what was said, and the clock is in the scenarios' digests, which each scenario's
+test holds.)
+
+**Made worse on it, and which of the owner's answers covers each.** Nothing that the
+specification names, in anything the model plays, and nothing that is a new question for
+him:
+
+* **An order on an instrument that has just filled is delayed.** The cost he accepted on
+  2026-12-16 ("an order on an instrument that just filled can be delayed by up to 2 s").
+  In the model: 0.45 to 0.55 s where the report is half a second late, 1.95 s where it is
+  held (once: an order asked after the bound does not wait), 1.4 s after an opening fill in
+  the measured order, 0.25 s in the walk against `exec-late`. No sequence, walk or staged
+  play has an exit judged more than two seconds later than on the published tree for the
+  wait itself.
+* **An exit or a protective order that is judged on the true position, where that is less
+  than the stale picture showed.** His answer 3 of 2026-12-18 ("Yes, judge on the truth":
+  it is what each command does today on a picture that is current). Three shapes, each
+  what the same request gets against a prompt broker on both trees, and in each the
+  published tree's behaviour was itself a verdict or an oversell. An operator's exit
+  beside a strategy's stop that has partly filled is DEFERRED where SELL 40 went out
+  beside the stop's rest (the example of his answer, to the letter;
+  `test_an_operators_exit_beside_a_strategys_partly_filled_stop_is_deferred_on_the_true_position`).
+  The working rest of a partly filled protective stop is cancelled and named by a direct
+  exit of 40, where the stop was left and the exit went out beside it with 100 able to
+  sell against 60 (`protect.stp > partial > simple.sell-40-mkt`, in the record of the lag
+  family; when the exit has filled, 20 shares are left with no stop, where the published
+  tree left them under a stop for 60. It is not one of the three examples his question
+  listed, so it is held where it can be read:
+  `test_an_exit_beside_the_rest_of_its_owners_partly_filled_stop_takes_the_stops_place_on_the_true_position`).
+  A protective stop over shares that are gone is refused where it was placed.
+* **An exit that is judged on the true position, where that is MORE than the stale picture
+  showed, takes the place of its owner's working stop.** After an entry with an attached
+  stop has filled from flat, in the measured order of messages (the sweep above): the
+  published tree read the exit that followed on a position of nothing and sent it as an
+  opening beside the stop, which it kept; judged on the 100 that are held the exit has no
+  room beside the stop, and displaces and names it. "Then as today" is the answer itself
+  (A, 2026-12-16): it is what the same request does today against a broker that is prompt.
+* **The reducing part of an order that is now read as going through zero waits for the
+  quote of its opening part.** In `quote-silent`, a direct SELL of 100 with 60 held is
+  split on the true position, and an order with an opening part reads its quote before the
+  order lock, which a silent market takes fifteen seconds over: its reducing 60 go out
+  15.45 s after the request, told PARTIAL, where the published tree sent SELL 100 at once,
+  40 of them a short nobody approved. The same answer covers it as he was asked it ("an
+  order that is then through zero is split and its opening part meets the opening rules,
+  the quote read before the lock included"); it is what the request did before D41 and
+  what it does against a prompt broker today. Held to the frame and to the clock (the row
+  of `test_finding_where_no_quote_is_to_be_had_a_direct_exit_is_what_the_position_allows_and_no_more`
+  that is told PARTIAL).
+* **An order that waited can be served after an order of another instrument asked during
+  its wait** (his answer 1, "Accept it"). The model cannot show it: it asks one request at
+  a time. The unit's own differential holds it.
+
+What holds the exits of the unit beyond that is its own differential against the
+published tree (228 cells), which is not the model's.
+
+**The kill matrix.** No seed lost its anchor to the unit: every edit is in the tree
+exactly as often as its seed says (the wiring test). Two rows are made in functions the
+unit changed: D1c, in the service's handler of a direct order, and P14, in its handler of
+an approval, where the wait now stands between the handler's two looks at the position.
+They were run with five more at the doors where the unit waits (the direct path, the
+standalone protective order, the resize, what the direct handler answers, and an exit
+that is gated like an open on the direct path), on the tree as it stood after the gate,
+with nothing uncommitted (one commit on from the gate's: an exact test in the reach
+ledger's file, which no run of the matrix reads). **Seven rows and the control were
+judged, in one run of the matrix that ended (12.4 minutes, four runs at a time), and each
+is what it is declared to be**: D1c (the approval gate exempts the opening half of a
+direct flip) is KILLED with I1a `unauthorised` first, 3 tests red; P14 (an expired
+proposal authorises an open) with I1a `unauthorised`, 8; D1b (the flip split is disabled
+on the direct path) with I1a `unauthorised` and I1b `value`, 29; D4
+(`place_standalone_order` accepts an order that opens) with I1a `unauthorised`, 35; J6 (a
+resize that is asked to grow sells) with I6 `more`, 26; P7 (a direct success that names no
+order) with I5b `ids`, 203; D9b (on the direct path an exit is gated like an open while
+the daily PnL cannot be read) with I3 `unplaced`, 8; the control is QUIET. (P14 had 6 red
+tests and J6 25 on the unit as it was first built. The two and the one more are one test,
+the SDK bridge's conversion that is held to real time, which fails on a loaded machine and
+passed in the control: the last row of the table in section 7.) No row of tier 2 was run,
+and the whole matrix was not run on this tree.
+
+**The reach ledger was NOT taken again, and four tests of its file are red.** The ledger
+names every decision of the ten placement functions with its source line, and the unit
+moved the lines of `trading_runtime.py`: three tests say so
+(`test_a_ledger_taken_again_from_the_same_measurement_is_the_same_ledger_lines_and_all`,
+`test_a_line_is_carried_to_the_branch_it_was_written_for_and_to_no_other`,
+`test_record_ends_with_1_until_every_branch_has_its_line_and_probes_with_1_for_a_probe_that_fails`).
+And the ledger is of the exploration that was on record when it was measured: the record
+was taken again in this pass (three scenarios have another digest), so a fourth says that
+the ledger is of another exploration
+(`test_the_ledger_is_of_the_exploration_that_is_on_record`). All four are red on purpose,
+and are the only red tests of the model's sixteen files: the unit's reviews may still
+change production code, and the ledger is taken once, on the final tree, by the pass after
+them. `static` holds on this tree (583 of 1,104, a signed line for each of the other 521):
+no decision came or went in the ten functions. The unit asks its question and waits in the
+three entries of the Trader that take the order lock and in the service's handlers, none
+of which is of the ten. `probes`, `check` and `record` were not run. Until the ledger is
+taken again its line numbers are the published tree's, not this one's.
+
+**What the model cannot say of the unit.** State (b) altogether, and what state (c)
+changes: nothing the model plays has a position row without a size, and no sequence has
+the first positions read of a connection arrive inside the wait while its set-up is still
+owed. That the wait is taken before the order lock and never under it, that orders that
+wait go on in the order they were asked, that it ends when the socket drops, that a
+request cancelled inside it leaves nothing behind, that a trade made elsewhere on the
+instrument in the moment of an own fill costs one wait, and that a contract of the kernel
+that fails leaves the order unwaited: the unit's own tests. Two requests at one instant
+are not explored at all (section 2), so neither is what an order of another instrument
+does to an order that waits. And the order of the broker's messages around a fill, on
+which the first state turns, is modelled as it was measured by ONE broker that no
+scenario explores against, for fills of one share.
 
 ---
 
@@ -2206,6 +2638,26 @@ Stated so that nothing above is read as covering them.
   may displace (I8 `foreign`) and whose unconfirmed cancel is a cause have to be restated
   by the four-point protocol, with their teeth; FN-U is the finding that is already beyond
   the one-client catalogue.
+* **A family against the broker of the measured message order.** The simulated gateway has
+  one broker that sends a fill's messages as the paper gateway was measured to send them
+  (`POSITION_MEASURED`: section 10, "What unit W1 changed"), and fourteen sequences are
+  staged against it. It is none of the catalogue's nine: no scenario explores against it,
+  no record is of it, and the soak never draws it. A scenario of the lag family against
+  it (`_explore('lag', ..., broker=POSITION_MEASURED, plus=['settle'])`) would take: the
+  broker in `DISPOSITIONS`, which every count of "nine brokers" in the harness, its tests
+  and this manual then follows; a start from FLAT in the family, or a buy among its first
+  symbols, because the one stale picture that was measured is after a fill that OPENS a
+  position, and the lag family starts from a long of 100; the records (tier 2 would be
+  some 250 sequences more, and its pinned totals, the tally's test counts and the reach
+  ledger are of the exploration on record); and a decision on what the broker does where
+  nothing was measured (a short, a partial fill of one order, fills in quick succession, a
+  fill through zero: `tests/execution_model/UNVERIFIED.md`), since an exploration reaches
+  each of those in its first hundred sequences. Until then what the unit does against the
+  measured order rests on the fourteen, and on a sweep that is not kept.
+* **The position picture's other two states.** No symbol makes a position row state no
+  size, and no symbol has the broker answer a positions request that it had left
+  unanswered: so of unit W1 the model plays only the wait after an own fill, and the wait
+  on a connection whose positions stay unread for longer than the bound.
 * **A world that refuses, against a broker that is late.** Every scenario in a world that
   states an opening policy is against the prompt broker (103 of the 152), and every
   scenario against a broker that is late with an acknowledgement, a cancel, an execution
