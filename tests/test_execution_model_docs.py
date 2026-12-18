@@ -1051,8 +1051,10 @@ def test_what_unit_w1_changed_is_said_and_what_it_names_is_in_the_tree():
          'on `092b83e2` with nothing uncommitted',
          'Both of its digests are the eighteenth\'s, the two above',
          '**Nine rows and the control were judged, in one run of the matrix that ended',
-         'What holds the exits of the unit beyond that is its own differential against the published tree (243 '
-         'cells: nine exits in each of 27 pictures), which is not the model\'s.')
+         'What holds the exits of the unit beyond that is its own differential against the published tree (252 '
+         'cells: nine exits in each of 28 pictures), which is not the model\'s.',
+         'It was 243 cells in 27 pictures when the model\'s last pass on the unit ended.',
+         'No sequence of the model stages that picture')
     says(4, '| the nineteenth, the same unit with the six commits that its review added and the reach ledger taken '
             'again (668 tests; on a machine that the unit\'s independent confirmation was using) |',
          '**Both of its digests are the eighteenth\'s**',
@@ -1062,7 +1064,10 @@ def test_what_unit_w1_changed_is_said_and_what_it_names_is_in_the_tree():
     differential = (REPOSITORY / 'tests' / 'test_position_picture_exit_differential.py').read_text()
     cells = {ast.unparse(node.targets[0]): len(node.value.keys) for node in ast.parse(differential).body
              if isinstance(node, ast.Assign) and ast.unparse(node.targets[0]) in ('EXITS', 'PICTURES')}
-    assert cells == {'EXITS': 9, 'PICTURES': 27} and 9 * 27 == 243
+    # (27 pictures until the one that was added after the model's last pass on the unit: the wait that ends by
+    # its bound one fill behind. The model stages no sequence of it.)
+    assert cells == {'EXITS': 9, 'PICTURES': 28} and 9 * 28 == 252 and 9 * 27 == 243
+    assert "'entry-and-its-leg-both-never'" in differential and '`entry-and-its-leg-both-never`' in part
 
 
 def test_what_the_list_says_a_finding_says_is_what_its_register_keeps_the_shapes_of():

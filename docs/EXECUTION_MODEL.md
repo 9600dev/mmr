@@ -2735,7 +2735,15 @@ him:
   symbol for a trade made elsewhere.
 
 What holds the exits of the unit beyond that is its own differential against the
-published tree (243 cells: nine exits in each of 27 pictures), which is not the model's.
+published tree (252 cells: nine exits in each of 28 pictures), which is not the model's.
+(It was 243 cells in 27 pictures when the model's last pass on the unit ended. The
+twenty-eighth picture was added after it, `entry-and-its-leg-both-never`: after an entry
+and its own leg the report of the entry alone is told while the order waits and the
+report that carries both fills never comes, so that the wait ends by its bound on a size
+that is one fill behind. No sequence of the model stages that picture: against the two
+late brokers that its sequences are staged on, both reports come, one by one, or neither
+does. What the differential found in it is said in the record's entry of the unit and is
+not the model's to say.)
 
 **The kill matrix.** No seed lost its anchor to the unit: every edit is in the tree
 exactly as often as its seed says (the wiring test). Two rows are made in functions the
