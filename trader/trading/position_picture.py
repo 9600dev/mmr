@@ -2,7 +2,9 @@
 
 An order waits, before the account order lock, for the position picture it is
 judged on (``Trader._position_picture_behind``; the owner's answer A of
-2026-12-16, "Wait 2 s, then as today"). One of the states it waits in is: an
+2026-12-16, "Wait 2 s, then as today" - the bound, which this module is
+handed and does not hold, was raised to 3 s on 2026-12-19 after the paper
+measurement of that day, below). One of the states it waits in is: an
 order of this service's own has filled, and the position the broker reports
 does not reflect that fill yet. This module is the arithmetic of that state
 and nothing else (the owner's answer 2 of 2026-12-18, "Compare with expected
@@ -24,6 +26,14 @@ to the fill's own Filled status):
     PARTIAL SALE: the message with the NEW size arrived 0.005 to 0.022 s
     BEFORE the fill's own status, and the later messages repeat it. There is
     nothing to wait for, and nothing must start a wait.
+
+Measured again in the US regular session (the paper gateway, 2026-12-19,
+about forty fills): the report was late for one kind of fill and no other -
+the FIRST fill in a name the account's position list has no row for,
+thirteen of thirteen, the size that reflects the fill 0.907 to 1.947 s after
+it (four of them within 100 ms of 2 s, the bound of that day: hence 3 s).
+Every other fill - also an opening in a name that has a row of size zero -
+was reported 0.004 to 0.009 s BEFORE its own status.
 
 WHY NOT "a message that takes the size past what the fills explain ends it"
 (this module's first rule, found wrong in review). An entry BUY 100 from flat

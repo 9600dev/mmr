@@ -3,7 +3,8 @@
 Found 2026-12-16 in the independent review of the places where two fix units were merged by
 hand (C13 / BUG-180 with D41 / BUG-66 and D60 / BUG-64 in ``Trader._place_order_simple`` and
 ``Trader._place_expressive_order``), and held here as found until the owner answered it the
-same day (answer A: "Wait 2 s, then as today").
+same day (answer A: "Wait 2 s, then as today"; the bound is 3 s since his decision of
+2026-12-19).
 
 WHAT WAS FOUND. The opening-only branch of both order paths also holds a physical close: the
 exit classifier fails closed, and a position row that states no size - what MMR's cache serves
@@ -28,7 +29,7 @@ late judgement).
 
 WHAT THE OWNER DECIDED, AND WHAT IS HELD HERE NOW. Neither rule is changed. An order whose
 classifier read met a row with no size WAITS - before the account order lock, at most
-``Trader.POSITION_PICTURE_WAIT_S`` (2.0 s) - for the row to state its size, and is then judged
+``Trader.POSITION_PICTURE_WAIT_S`` (3.0 s) - for the row to state its size, and is then judged
 afresh exactly as before (``tests/test_order_waits_for_the_position_picture.py`` has the rule):
 
 1. the size comes a moment later (0.3 s): the close is an EXIT when it is judged, and goes
@@ -36,7 +37,7 @@ afresh exactly as before (``tests/test_order_waits_for_the_position_picture.py``
    expected failures, now ordinary tests;
 2. the size comes only after the bound (staged, as this file always staged it, at the
    placement's first wait under the lock - the margin preview): everything is as it was found,
-   to the letter, 2.0 s later. Nothing is sent or cancelled, the refusal is the quote's, the
+   to the letter, 3.0 s later. Nothing is sent or cancelled, the refusal is the quote's, the
    request is filed REJECTED;
 3. the size never comes: nothing is sent, as on every tree;
 4. the control: an order the server has READ as opening is refused for its quote, at once.
@@ -190,7 +191,7 @@ def test_a_close_whose_row_states_its_size_a_moment_later_goes_out_on_a_quote_no
 def test_a_close_whose_row_states_its_size_only_after_the_bound_is_refused_on_its_quote_as_before(
         tmp_path, path, limit, quote):
     """AS IT WAS FOUND, to the letter, after exactly the bound: the row states no size while
-    the order waits its 2.0 s and when it is classified, and its size from the placement's
+    the order waits its 3.0 s and when it is classified, and its size from the placement's
     first wait under the lock. Nothing reaches the broker, nothing is cancelled, the refusal is
     the quote's, and the request is filed REJECTED with no order."""
     reply, sent, cancels, filed, took = _asked(tmp_path, path, limit, quote, size_until=AT_THE_MARGIN_PREVIEW)

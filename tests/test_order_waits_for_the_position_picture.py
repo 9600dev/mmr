@@ -1,8 +1,9 @@
-"""An order waits up to 2 s, before the account order lock, for the broker's position picture.
+"""An order waits up to 3 s, before the account order lock, for the broker's position picture.
 
-The owner's answer A of 2026-12-16: "Wait 2 s, then as today". Three open items of the
-December remediation had one cause - the trader judged an order on a position picture it KNEW
-was incomplete or behind:
+The owner's answer A of 2026-12-16: "Wait 2 s, then as today"; the bound was raised to 3 s by
+his decision of 2026-12-19, after the paper measurement of that day (section 10). Three open
+items of the December remediation had one cause - the trader judged an order on a position
+picture it KNEW was incomplete or behind:
 
   (a) OWN FILL, REPORT BEHIND. One of this service's own orders on the instrument has filled
       and the broker's position report that reflects it has not arrived (0.38 s measured on the
@@ -29,7 +30,7 @@ a trade made elsewhere in the same moment and a fill older than the bound.
 
 THE RULE. In exactly these states, and in no other, an order WAITS - before it takes the order
 lock, never under it - until the picture is there, for at most ``Trader.POSITION_PICTURE_WAIT_S``
-(2.0 s) in total, and is then judged afresh exactly as before. Nothing else changes. When the
+(3.0 s) in total, and is then judged afresh exactly as before. Nothing else changes. When the
 picture has not come after the bound, everything is as it was (held here, to the letter). An
 order in none of the states awaits nothing and reads nothing it did not read before.
 
@@ -41,7 +42,8 @@ every state shares - what wakes a wait, the bound, a cancelled order, a socket t
 order lock; 5 state (b); 6 state (c); 7 the line of orders that wait, one bound per order,
 what counts as a fill, a new IB object, the trim; 8 state (c) is an instrument's; 9 state (a)
 by the size the fills explain: the gateway's measured message orders and what the own fills
-cannot explain. (What a fill "seen now" is across a restart and a reconnect:
+cannot explain; 10 the bound and its reason: the report lags of thirteen first fills measured
+on 2026-12-19. (What a fill "seen now" is across a restart and a reconnect:
 ``tests/test_position_picture_after_a_restart.py``. The arithmetic alone:
 ``tests/test_position_picture_kernel.py``.)
 
@@ -115,8 +117,7 @@ def _run(tmp_path, scenario, *, held=100, lag=LAG, approvals=False):
     return run_on_virtual_clock(main)
 
 
-def test_the_bound_is_two_seconds():
-    assert BOUND == 2.0
+# The bound, and what it rests on: section 10.
 
 
 # ---------------------------------------------------------------------------
@@ -248,7 +249,7 @@ def test_the_emergency_close_right_after_the_opening_fill_is_sent(tmp_path):
 # ---------------------------------------------------------------------------
 
 def test_a_report_that_never_comes_costs_exactly_the_bound_and_then_everything_is_as_it_was(tmp_path):
-    """The first scenario with a report that never comes. The order waits 2.0 s - once, at the
+    """The first scenario with a report that never comes. The order waits 3.0 s - once, at the
     service's door; the Trader's entry behind it does not wait a second time - and is then
     judged on the picture there is, as before the rule: the 100 that "reduce" go out. (That
     this opens a short is the defect the rule exists for; where the report does not come
@@ -415,7 +416,7 @@ def test_a_socket_that_drops_inside_the_wait_ends_it(tmp_path):
 
 def test_a_wait_on_one_instrument_holds_no_other_instruments_order(tmp_path):
     """The wait is made BEFORE the account order lock: while an order on one instrument waits
-    its two seconds, an order on another is placed at once."""
+    its three seconds, an order on another is placed at once."""
     async def scenario(stack, picture, loop):
         _fills_at_once(stack.broker)
         assert (await _approve(stack, 'BUY', 100)).is_success()
@@ -507,7 +508,7 @@ def test_a_row_without_a_size_of_another_instrument_makes_no_order_wait(tmp_path
 
 def test_the_bound_is_for_every_state_together(tmp_path):
     """One order in two states - a fill of its own whose report never comes, and a row that
-    never states its size: it waits 2.0 s, not 2.0 s for each."""
+    never states its size: it waits 3.0 s, not 3.0 s for each."""
     async def scenario(stack, picture, loop):
         _fills_at_once(stack.broker, 'LMT')
         assert (await _direct(stack, 'SELL', 10, limit=9.5)).is_success()
@@ -718,7 +719,7 @@ def test_the_bound_is_one_for_the_service_door_and_the_traders_entry_together(tm
     it can wait as well: the two share ONE bound per order. Staged where both are in a state
     for the whole time: a set-up is owed, the positions are never read on the connection, and
     the rows come from the cache with their sizes (so the handler's look sees a reduction and
-    hands the order on). The order takes 2.0 s - not 2.0 s at each place."""
+    hands the order on). The order takes 3.0 s - not 3.0 s at each place."""
     async def scenario(stack, picture, loop):
         stack.trader.require_proposal_approval = True
         picture.unread()
@@ -864,7 +865,7 @@ def test_an_exit_of_a_holding_the_connection_has_listed_does_not_wait_for_the_se
     reconnect - the classifier reads the listed holding, and an exit is placed at once while
     the set-up is owed (owner decision 17a). It still is: the order waits for nothing, whether
     the flag comes a moment later or never. (As first built, state (c) was read off the flag
-    alone and every such exit waited for it - up to 2 s, per order.)"""
+    alone and every such exit waited for it - up to the bound, per order.)"""
     async def scenario(stack, picture, loop):
         picture.unread_but_listed()
         if flag != 'never':
@@ -1144,7 +1145,7 @@ def test_a_wait_that_a_position_message_begins_ends_exactly_at_the_bound_after_t
     """An own SELL 50 fills and is reported at once: in step. Half a second later 10 are bought
     elsewhere and a message of its own tells them: inside the bound of the own fill the size
     told is not the size the fills explain, and an order asked at 0.63 s waits - until exactly
-    2.0 s after the FILL, not until its own next look (2.03 s): the instant the line is woken
+    3.0 s after the FILL, not until its own next look (3.03 s): the instant the line is woken
     at is set at every counted fill, also one that left the report in step, because a message
     can begin a wait that ends with that fill's bound. Then it is judged on the size told,
     which is the true one. The order after it does not wait."""
@@ -1174,10 +1175,10 @@ def test_a_trade_made_elsewhere_in_the_same_moment_costs_one_wait_until_the_boun
     """What the own fills cannot explain. 100 held; this service's SELL 60 fills; in the same
     moment 10 are bought in TWS. The broker's report says 50 - not the 40 the own fill
     explains, and it never will. An order asked 0.75 s after the fill waits until the bound
-    after THAT FILL is up - exactly 2.0 s after the fill, 1.25 s after it was asked, not at its
+    after THAT FILL is up - exactly 3.0 s after the fill, 2.25 s after it was asked, not at its
     next look - and is then judged on the size told, which is the true one (a reduce-only
     close of 100 sells the 50). It says that the report had not come. The order after it does
-    not wait: the cost is one wait, never beyond the fill's own two seconds."""
+    not wait: the cost is one wait, never beyond the fill's own three seconds."""
     async def scenario(stack, picture, loop):
         _fills_at_once(stack.broker)
         assert (await _direct(stack, 'SELL', 60)).is_success()
@@ -1201,15 +1202,17 @@ def test_a_trade_made_elsewhere_in_the_same_moment_costs_one_wait_until_the_boun
     assert at == [BOUND, BOUND] and ended == BOUND and made == [100]
     lines = [r for r in caplog.records if 'before the account order lock' in r.getMessage()]
     assert len(lines) == 1 and lines[0].levelname == 'WARNING'
-    assert 'waited 1.25s' in lines[0].getMessage() and 'it had not come when the 2s were up' in lines[0].getMessage()
+    assert f'waited {BOUND - 0.75:.2f}s' in lines[0].getMessage()
+    assert f'it had not come when the {BOUND:g}s were up' in lines[0].getMessage()
+    assert 'it had not come when the 3s were up' in lines[0].getMessage()      # ... as the operator reads it
 
 
-@pytest.mark.parametrize('asked_after', [BOUND, 2.5, 30.0])
+@pytest.mark.parametrize('asked_after', [BOUND, BOUND + 0.5, 30.0])
 def test_a_fill_older_than_the_bound_makes_no_order_wait(tmp_path, asked_after):
-    """A fill no report followed, and an order asked two seconds or more after it: the state
+    """A fill no report followed, and an order asked the bound or more after it: the state
     after a fill lasts at most the bound after that fill, so the order waits for nothing and is
     judged on the picture there is. (As first built such a fill cost the first order asked
-    after it a full two seconds, however much later it was asked.)"""
+    after it a full wait of the bound, however much later it was asked.)"""
     async def scenario(stack, picture, loop):
         _fills_at_once(stack.broker)
         assert (await _direct(stack, 'SELL', 40)).is_success()
@@ -1393,3 +1396,35 @@ def test_a_failed_self_check_of_the_question_is_counted_once_per_order_not_once_
     assert took == pytest.approx(0.5) and len(made) >= 1        # it waited for the row: five looks and more
     assert after_one == 1 and after_two == 2
     assert sum('SELF-CHECK FAILED' in r.getMessage() for r in caplog.records) == 2      # one line an order
+
+
+# ---------------------------------------------------------------------------
+# 10. The bound and its reason (the owner's decision of 2026-12-19: 3 s)
+# ---------------------------------------------------------------------------
+
+# The paper gateway in the US regular session, 2026-12-19, about forty fills. The broker's
+# position report was late for ONE kind of fill - the first fill in a name the account's
+# position list has no row for - thirteen of thirteen: seconds from the fill's own Filled status
+# to the position message that reflects it. (Every other fill - an add, a partial sale, a close
+# or a cover to flat, a new opening in a name that has a row of size zero - was reported 4 to
+# 9 ms BEFORE its own status.)
+FIRST_FILL_REPORT_LAGS = (0.907, 1.146, 1.178, 1.188, 1.229, 1.239, 1.250, 1.752, 1.806, 1.901, 1.933, 1.934,
+                          1.947)
+THE_BOUND_UNTIL_THEN = 2.0              # the owner's answer A of 2026-12-16, as the unit was published
+
+
+def test_the_bound_is_three_seconds_a_second_and_more_above_the_latest_report_measured():
+    """The bound is one constant and the owner's: "Wait 2 s, then as today" (answer A,
+    2026-12-16), raised to 3 s by his decision of 2026-12-19 on the measurement above. Under
+    2 s every one of the thirteen reports still came inside the wait - the latest with 53 ms to
+    spare, four of them with less than 100 ms. The bound is held to that reason, not only to
+    its figure: at least a second above the latest report measured. Whoever changes it changes
+    what the owner accepted (every "up to 3 s" of the unit: an order whose picture does not
+    come is judged the bound after the fill), and meets this test."""
+    assert BOUND == 3.0
+    assert len(FIRST_FILL_REPORT_LAGS) == 13 and max(FIRST_FILL_REPORT_LAGS) == 1.947
+    assert BOUND >= max(FIRST_FILL_REPORT_LAGS) + 1.0
+    # what the bound of the day of the measurement left
+    assert THE_BOUND_UNTIL_THEN - max(FIRST_FILL_REPORT_LAGS) == pytest.approx(0.053)
+    assert sum(THE_BOUND_UNTIL_THEN - lag < 0.1 for lag in FIRST_FILL_REPORT_LAGS) == 4
+

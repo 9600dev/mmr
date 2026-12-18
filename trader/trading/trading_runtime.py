@@ -222,11 +222,11 @@ _LOOK_BEFORE_THE_LOCK: ContextVar[bool] = ContextVar('mmr_order_look', default=F
 
 
 # The position picture an order is judged on (the owner's answer A of
-# 2026-12-16: "Wait 2 s, then as today"). Where the trader KNOWS that the
-# picture is incomplete or behind, an order waits - before it takes the
-# account order lock, never under it - for at most
-# Trader.POSITION_PICTURE_WAIT_S in total, and is then judged afresh exactly
-# as it always was (Trader._position_picture_behind says where that is).
+# 2026-12-16: "Wait 2 s, then as today"; the bound was raised to 3 s on
+# 2026-12-19, after the paper measurement). Where the trader KNOWS that the
+# picture is incomplete or behind, an order waits - before it takes the account
+# order lock, never under it - for at most Trader.POSITION_PICTURE_WAIT_S in total,
+# and is then judged afresh exactly as it always was (Trader._position_picture_behind says where that is).
 #
 #   _PICTURE_WAIT_ENDS   the instant (the event loop's clock) at which the ONE
 #                        wait of the order now being asked ends; None: it has
@@ -4404,13 +4404,13 @@ class Trader():
             return False
 
     # ------------------------------------------------------------------
-    # The position picture an order is judged on (the owner's answer A of
-    # 2026-12-16: "Wait 2 s, then as today"). See _PICTURE_WAIT_ENDS.
+    # The position picture an order is judged on (the owner's answer A of 2026-12-16: "Wait 2 s, then as today";
+    # the bound is 3 s since his decision of 2026-12-19, below). See _PICTURE_WAIT_ENDS.
     # ------------------------------------------------------------------
 
-    #: How long an order waits - before the account order lock, in total, for
-    #: every reason together - for the broker's position picture.
-    POSITION_PICTURE_WAIT_S = 2.0
+    #: How long an order waits - before the account order lock, in total, for every reason together - for the
+    #: broker's position picture. 3 s: on paper (2026-12-19) a first fill in a new name was reported 0.9 to 1.95 s late.
+    POSITION_PICTURE_WAIT_S = 3.0
     #: Inside a wait: the picture is looked at again at least this often (the
     #: event loop's clock), also when nothing woke the wait.
     POSITION_PICTURE_POLL_S = 0.1
@@ -4868,9 +4868,9 @@ class Trader():
           on it explain, and the latest of those fills was seen less than
           ``POSITION_PICTURE_WAIT_S`` ago (``_report_behind_until``,
           ``position_picture``). A position message that repeats the old
-          size does not end the state (on the paper gateway one follows an
-          opening fill from flat within 16 ms, and the size that reflects
-          the fill came 1.4 to 1.5 s after it); the message that carries the
+          size does not end the state (on the paper gateway one follows the
+          first fill in a name with no position row within 16 ms, and the size
+          that reflects the fill came 0.9 to 1.95 s after it); the one that carries the
           size the fills explain does; one that carries only some of the
           fills does not - whichever way the fills went (the report of an
           entry alone, after the entry and its own stop leg have both

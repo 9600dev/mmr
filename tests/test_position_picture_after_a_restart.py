@@ -7,7 +7,7 @@ knew nothing of an order until it had heard of it, and counted from zero - so af
 the first status the broker sent of an order that had partly filled BEFORE the restart (the
 confirmation of its cancel carries what it had filled, as every status does) was taken for a
 fill seen now. No position report follows such a status - nothing traded - and the next order
-on the instrument waited its whole two seconds for one, on a picture that was true (found by
+on the instrument waited its whole bound for one, on a picture that was true (found by
 the execution model's last pass of 2026-12-16).
 
 THE RULE. What this process knows of an own order starts
@@ -300,7 +300,7 @@ def test_an_order_listed_without_its_status_is_known_by_the_executions_the_conne
     Read by its status alone the order had "nothing filled", and its next status - the
     confirmation of its cancel, or merely the status row the set-up's own open-orders read
     brings, AFTER the positions read - counted those 40 as a fill seen now: the next order on
-    the instrument waited two seconds with nothing having traded. What is known of a listed
+    the instrument waited the whole bound with nothing having traded. What is known of a listed
     order is the largest figure the connection holds of it."""
     _lists_by_its_order_row_alone(stage, PARTLY, executed='40')
     listed_again = then != 'the confirmation of its cancel'
