@@ -550,7 +550,14 @@ After its wait an order is judged on the position there is, also where that is
 smaller than the stale one: a reduce-only close sells what is held, a
 protective order for more than is held is refused, an order that is then
 through zero is split and its opening part gated, and a close displaces the
-caller's own working stop as it does on a current picture.
+caller's own working stop as it does on a current picture. Two consequences
+of that were accepted by the owner on 2026-12-19: an exit takes the place of
+the caller's own working stop where the true position leaves it no room
+beside that stop (60 held under the stop's working rest of 60 and an exit of
+40: once the exit fills, 20 shares have no stop), and the reducing part of an
+order that is through zero on the true position waits for its opening part's
+quote - about 15 s where no quote is to be had; a reduce-only close is not
+affected, it reads no quote.
 Two known limits stand where that picture does not come inside the 2 s. One
 ends in a refusal, not a deferral: a closing order whose position row states no size
 when the server classifies it (the row the cache serves before a connection's
@@ -592,13 +599,20 @@ alone: an exit can then be sent for more than is held and can cancel the
 caller's own working stop, exactly as the same request asked at that moment
 did before the wait existed
 (`tests/test_position_picture_exit_differential.py`, the picture
-`entry-and-its-leg-both-never`). On the paper gateway the
+`entry-and-its-leg-both-never`). The owner accepted that case on 2026-12-19;
+it has not been seen on a gateway. On the paper gateway the
 old picture after an opening fill was measured to last about a second and a
 half (the two opening fills among the four paper fills of 2026-12-14 and
 2026-12-15: a position message with the old size within 16 ms of the fill's
 status, the true size 1.42 s and 1.50 s after it; after the two fills that
 closed the position the new size was there just before the fill's own
-status). The remediation record has the unit
+status). The wait was tried on the paper gateway once, on 2026-12-19 in the
+regular session: after an opening fill of one share from flat the old size
+was told again 0.026 s after the fill's status and the true size 0.907 s
+after it, and a sale of the share asked about 0.04 s after the fill waited
+0.87 s, was placed at its first asking and filled. Two fills of the trader's
+own inside 2 s, a short, a partial fill, more than one share and a currency
+pair have not been measured on a gateway. The remediation record has the unit
 (its entry W1) and what is still open of both limits ("Open questions for the
 owner"). A journal outage refuses opens. An already-owned exit can use a
 broker-facing recovery path when cached confirmed ownership, fresh complete
