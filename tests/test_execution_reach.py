@@ -3542,6 +3542,90 @@ def test_where_the_positions_of_a_connection_stay_unread_an_exit_and_a_protectiv
     assert steps[-1].after.reported[X.conid] == 0.0
 
 
+# THREE MORE OF THE SAME RULES, named by the review of the model's adaptation (2026-12-18) beside the shapes that
+# are held above ("AN EXIT THAT WENT OUT AND IS DEFERRED NOW", "A WORKING STOP THAT WAS KEPT IS CANCELLED"). Each
+# is a request of the unit's first state that is judged on the TRUE position where the position report arrives
+# inside the wait, and each is then, to the frame and to the answer, what the same request gets against a PROMPT
+# broker on the published tree and on this one - which is why none has a strict pin. Each sequence was played
+# strictly, with nobody answering, on both trees, against `position-late` and against the prompt broker; "on the
+# published tree" below is that tree against `position-late`.
+#
+#   another owner's order holds every share that is left (the third example of the owner's third question of
+#   2026-12-18 with the two owners the other way round, or with a protective stop where the example has a close):
+#     the operator's resting limit exit of 100 has      on the published tree the strategy's order was read on the
+#     sold 40 (its rest of 60 is working over the 60    stale report (100), took the 40 the limit seemed to leave, and
+#     that are left), and a STRATEGY's exit of 100, or  SELL 40 went out beside the limit's rest (at the market, with
+#     its protective stop, is asked                     no verdict; as a stop, `I2/now` twice, which no finding
+#     a strategy's stop has sold 40 of the 100 and the  answers for). Here it is DEFERRED: nothing sent, RETRYABLE,
+#     OPERATOR's protective stop is asked               "not submitted", and may be asked again.
+#   the caller's own working exit is in the way, and it is a MARKET order:
+#     the operator's approved exit of 100 at the        on the published tree SELL 40 went out BESIDE the rest (100
+#     market has sold 40, its rest is working, and a    able to sell against 60: `I2/now` twice, FN-A answering).
+#     direct exit of 40 is asked                        Here the rest is cancelled and named, and SELL 40 is placed.
+#   the true position is LARGER than the stale picture, and the request is a protective stop:
+#     an entry of 100 with a take-profit and a stop     on the published tree the stop was refused for good, nothing
+#     has filled (200 held where 100 were, or 100       sent (`I3/final`, FN-A answering), and the bracket's two legs
+#     from flat), and a protective stop over the        were kept. Here SELL 200 STP (or 100) is placed in the place
+#     whole position is asked                           of BOTH legs, which are cancelled and named: the position has
+#                                                       one stop over all of it and no take-profit.
+#
+# COVERED, each by its principle and none to the letter: answer A of 2026-12-16 ("Wait 2 s, then as today") and
+# answer 3 of 2026-12-18 ("Yes, judge on the truth"). None is one of the three examples his third question listed,
+# so they are held here where they can be read. The strict specification says nothing of any step of any row.
+W1_SAME_RULES = (
+    # (the start; the sequence; the frames of its last request; what its caller is told; which of the FIRST request's
+    # orders it displaces and names; what is held; what the stale report says when it is asked)
+    ('long-100', 'approve.sell-100-lmt > partial > approve.sell-100-mkt.strategy',
+     [], (False, 'RETRYABLE', True), '', 60.0, 100.0),
+    ('long-100', 'approve.sell-100-lmt > partial > protect.stp.strategy',
+     [], (False, 'RETRYABLE', True), '', 60.0, 100.0),
+    ('long-100', 'protect.stp.strategy > partial > protect.stp',
+     [], (False, 'RETRYABLE', True), '', 60.0, 100.0),
+    ('long-100', 'approve.sell-100-mkt > partial > simple.sell-40-mkt',
+     [('SELL', '40.0', 'MKT')], (True, 'SUBMITTED', False), 'the order', 60.0, 100.0),
+    ('long-100', 'approve.buy-100-lmt.bracket > fill > protect.stp',
+     [('SELL', '200.0', 'STP')], (True, 'SUBMITTED', False), 'its two legs', 200.0, 100.0),
+    ('flat', 'approve.buy-100-lmt.bracket > fill > protect.stp',
+     [('SELL', '100.0', 'STP')], (True, 'SUBMITTED', False), 'its two legs', 100.0, 0.0),
+)
+
+
+@pytest.mark.parametrize('broker', [W1_REPORT_LANDS, 'prompt'])
+@pytest.mark.parametrize('start, sequence, frames, told, displaces, held, stale', W1_SAME_RULES, ids=[
+    'a-strategys-exit-beside-the-operators-limit', 'a-strategys-stop-beside-the-operators-limit',
+    'the-operators-stop-beside-a-strategys-stop', 'an-exit-beside-the-rest-of-its-owners-market-exit',
+    'a-stop-over-200-after-a-bracket', 'a-stop-over-100-after-a-bracket-from-flat'])
+def test_three_more_requests_that_are_judged_on_the_true_position_are_what_a_prompt_broker_makes_of_them(
+        start, sequence, frames, told, displaces, held, stale, broker):
+    """To the frame, to what the caller is told and to the clock, in the nominal world, against the
+    broker whose position report is half a second late and against the prompt one. Against
+    the first the last request is asked on the stale report, waits 0.45 s for the report of
+    the fill, and is judged on what is held; against the second it is asked on a true
+    picture and waits for nothing. What comes of it is the same in both: beside another
+    owner's order that holds every share that is left it is DEFERRED with nothing sent;
+    beside the rest of its owner's own market exit, or beside its owner's bracket, it takes
+    the place of that order (of both legs) and names what it cancelled, 0.05 s later for
+    the cancel's confirmation. The strict specification says nothing of any step."""
+    _played, steps = judged_against(broker, sequence, 'nominal', start)
+    assert [stated(verdict, step) for step in steps for verdict in step.verdicts] == []
+    first, last = [step for step in steps if step.kind == 'call']
+    assert _frames(last) == frames
+    assert (last.report.ok, last.report.status, last.report.not_submitted) == told
+    placed = tuple(first.report.order_ids)
+    gone = {'': (), 'the order': placed, 'its two legs': placed[1:]}[displaces]
+    assert len(gone) == {'': 0, 'the order': 1, 'its two legs': 2}[displaces]
+    assert last.evidence.cancels == tuple(last.report.disclosed) == gone
+    assert last.before.truth[X.conid] == held != stale
+    assert last.before.reported[X.conid] == (held if broker == 'prompt' else stale)
+    lands = 0.0 if broker == 'prompt' else round(DISPOSITIONS[W1_REPORT_LANDS].position - W1_ARRIVES, 6)
+    assert last.after.reported[X.conid] == held and waited(steps, last) == round(lands + 0.05 * bool(displaces), 6)
+    # What is working at the end: the request's own order where it took another's place, and otherwise the order
+    # that was in its way, alone.
+    working = frames if displaces else _frames(first)
+    assert _live(steps[-1].after) == [(side, float(quantity), order_type) for side, quantity, order_type in working]
+    assert steps[-1].after.truth[X.conid] == steps[-1].after.reported[X.conid] == held
+
+
 # ---------------------------------------------------------------------------
 # WHAT THE CALLER OF AN EXIT IS TOLD WHEN IT ASKS AGAIN (BUG-182, fix unit C14, commit 62c231c6)
 #
