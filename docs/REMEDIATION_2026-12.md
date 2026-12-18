@@ -38,7 +38,9 @@ after the final tree; their section (W2 to W4) was read at `1496d309` and, for W
 built on 2026-12-16 and held; on 2026-12-18 the owner answered the questions it was held for
 ([Answered 2026-12-18](#answered-2026-12-18)), the unit was revised to those answers and is on the trunk after W2 to
 W4. Its entry follows theirs and was read in the unit's own code and tests; where it changed what an earlier entry
-or an open line says, that entry or line says so.
+or an open line says, that entry or line says so. On 2026-12-19 the owner accepted three consequences of the unit
+([Answered 2026-12-19](#answered-2026-12-19)), and the unit was tried once on the paper gateway that day
+([Checks on the paper account](#checks-on-the-paper-account), "Taken").
 Where a later unit
 changed what an earlier entry says, the earlier entry carries a line that
 begins **Since:** and names the unit; the entry is otherwise left as it was written, so its "Not built" lines are
@@ -124,7 +126,8 @@ that builds the answer and whether that unit is on the tag), and
 execution model found that no merged unit covers, then the one question the review of the hand-made merges
 left, then every "Not built / handed back" line that still holds on the tag, one line each, grouped by area (what
 unit W1 left open is under "Orders and exits"), and last the checks that are owed before the trunk is deployed.
-Before it stand [Answered 2026-12-16](#answered-2026-12-16) and [Answered 2026-12-18](#answered-2026-12-18).
+Before it stand [Answered 2026-12-16](#answered-2026-12-16), [Answered 2026-12-18](#answered-2026-12-18) and
+[Answered 2026-12-19](#answered-2026-12-19).
 
 "Strict xfail" and "strict expected failure" are the same thing: a test marked `xfail(strict=True)`, which fails the
 suite on the day the behaviour it asks for exists and its marker has not been removed.
@@ -6739,7 +6742,9 @@ on an unusable quote beside a position row that states no size (M4), and the exi
 a connection's positions are unread (what D07b left of decision 17a). The owner's answer A of 2026-12-16: "Wait 2 s,
 then as today". The unit was built that day, held, and revised on 2026-12-18 to the owner's four answers of that day
 ("Answered 2026-12-18", below): what ends the wait after an own fill was rebuilt ("Compare with expected size"), a
-defect found while it was held was repaired, and the two consequences it had been held for were accepted.
+defect found while it was held was repaired, and the two consequences it had been held for were accepted. On
+2026-12-19 the owner accepted three more consequences of the unit ("Answered 2026-12-19", below), and the unit
+was tried once on the paper gateway ("Checks owed on the paper account", at the end of this entry).
 
 **What was wrong.** Between a fill and the position report that reflects it the trader read the old position: a
 second close went out as an "exit" and opened a short, an exit of 150 with 200 really held was cut to 100, a kept
