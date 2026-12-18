@@ -641,6 +641,23 @@ TARGETS = [
     # are tests/test_owner_label_contracts.py.
     ("trader.trading.order_reference.checked_broker_reference", 10),
     ("trader.trading.order_reference.checked_stamped_owner", 10),
+    # W1, revision R2 (the owner's answer 2 of 2026-12-18, "Compare with
+    # expected size"): is the broker's position report for an instrument
+    # behind this service's own fills? The size last told, a signed gap, who
+    # made it and when. After an own fill the report is behind until the
+    # bound after THAT fill or not at all, and the size told is untouched; a
+    # position message never starts a wait and never moves the end of one, a
+    # size that repeats changes nothing, and the picture holds the size told;
+    # the question an order asks says the report is behind only for a gap an
+    # own fill made, and never later than the bound after the latest fill. Floats
+    # under a NamedTuple with a tolerance (abs / max): the sizes, quantities
+    # and clocks are bounded in the preconditions so the search stays in
+    # magnitudes a position can have. The six measured message orders, a
+    # report one fill behind, a trade made elsewhere and the sizes that
+    # cannot be read are tests/test_position_picture_kernel.py.
+    ("trader.trading.position_picture.checked_after_own_fill", 20),
+    ("trader.trading.position_picture.checked_after_position_message", 20),
+    ("trader.trading.position_picture.checked_behind_until", 10),
 ]
 
 

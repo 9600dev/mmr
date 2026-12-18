@@ -480,6 +480,15 @@ only_mutate = [
     # a character. No mutation pass was run for this unit and the baseline
     # has no floor for the module yet.
     "trader/trading/order_reference.py",
+    # W1, revision R2 (the owner's answer 2 of 2026-12-18): is the broker's
+    # position report for an instrument behind this service's own fills -
+    # the size last told, the gap the fills made, and until when an order
+    # waits for the report. A clause that is missed is an order that waits
+    # for a report that has come (an exit delayed for nothing), or one that
+    # does not wait for a report that is behind (the second close that opens
+    # a short). No mutation pass was run for this unit and the baseline has
+    # no floor for the module yet.
+    "trader/trading/position_picture.py",
 ]
 # The fast, deterministic oracle: the invariants spec + the focused kernel unit
 # tests + the deal-contract tests. mutmut maps each mutant to the covering
@@ -997,6 +1006,13 @@ pytest_add_cli_args_test_selection = [
     # Pure, no order placed. NOT tests/test_owner_label_cut_as_stamped.py
     # (its rule tests ride with through-the-stack placements).
     "tests/test_owner_label_contracts.py",
+    # W1, revision R2 (2026-12-18): position_picture.py - the six message
+    # orders measured on the paper gateway as a table, the properties over
+    # generated interleavings of fills and position messages, and every
+    # clause of the three contracts against a body that breaks it. Pure, no
+    # order placed. NOT tests/test_order_waits_for_the_position_picture.py
+    # (through-the-stack placements on a virtual clock).
+    "tests/test_position_picture_kernel.py",
     # U21 (BUG-45, 2026-12-14): proposal_outcome.py. What the average fill
     # price is when a fill row has no proven price - the rule for every
     # journal and every subset of its rows that a read holds, and every shape
