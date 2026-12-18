@@ -3089,6 +3089,40 @@ def test_the_second_close_after_an_opening_fill_and_a_close_in_the_measured_orde
     assert _live(steps[-1].after) == [] and played.orders == 2
 
 
+@pytest.mark.parametrize('asked, frame, took', [
+    ('simple.sell-40-mkt', ('SELL', '40.0', 'MKT'), 1.45),
+    ('simple.sell-100-mkt', ('SELL', '100.0', 'MKT'), 1.45),
+    ('protect.stp', ('SELL', '100.0', 'STP'), 1.45),
+], ids=['an-exit-of-part', 'an-exit-of-all', 'a-protective-stop'])
+def test_after_an_entry_with_an_attached_stop_fills_in_the_measured_order_the_next_exit_takes_the_stops_place(
+        asked, frame, took):
+    """A STOP THAT THE PUBLISHED TREE KEPT IS CANCELLED HERE, and it is what both trees do against a
+    prompt broker, to the frame. From flat: an entry of 100 with an attached stop fills (an
+    opening fill: the broker says "nothing held" once more, and 100 a second and a half
+    later); the stop is awake, over all 100; an exit, or a protective stop, is asked 0.05 s
+    after the fill. It waits 1.4 s for the true size, is judged on 100 held, has no room
+    beside the entry's stop, takes its place and NAMES it (and 0.05 s pass while the stop's
+    cancel is confirmed). The strict specification says nothing. On the published tree the
+    exit was read on a position of nothing, went out as an opening BESIDE the stop (140, or
+    200, able to sell against 100: I2/now twice) and the stop was kept; the protective stop
+    was refused for good (I3/final). Found by a sweep of the two trees against this broker
+    that is not part of the model (864 plays a tree, 480 in which every symbol applies): in
+    no play does this tree send less than the published one or say a verdict it did not, and
+    18 plays are of this kind."""
+    sequence = f'approve.buy-100-lmt.stop > fill > {asked}'
+    played, steps = judged_as_measured(sequence, 'nominal', 'flat')
+    assert [stated(verdict, step) for step in steps for verdict in step.verdicts] == []
+    entry, last = [step for step in steps if step.kind == 'call']
+    stop = tuple(order.order_id for order in last.before.orders if not order.done and order.order_type == 'STP')
+    assert len(stop) == 1 and [(wire.side, wire.quantity, wire.order_type, wire.what_if) for wire in last.received] == [
+        frame + (False,)]
+    assert (last.report.ok, last.report.status, last.report.not_submitted) == (True, 'SUBMITTED', False)
+    assert last.evidence.cancels == tuple(last.report.disclosed) == stop
+    assert (last.before.truth[X.conid], last.before.told[X.conid], last.before.reported[X.conid]) == (100.0, 100.0, 0.0)
+    assert last.after.reported[X.conid] == 100.0 and waited(steps, last) == took
+    assert _live(steps[-1].after) == [(frame[0], float(frame[1]), frame[2])] and played.orders == 3
+
+
 @pytest.mark.parametrize('world, sequence, frames, told, held, took', [
     ('nominal', 'simple.buy-100-mkt > fill > simple.sell-40-mkt',
      [('SELL', '40.0', 'MKT', False)], (True, 'SUBMITTED', False), 200.0, 0.0),
