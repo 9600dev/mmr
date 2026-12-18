@@ -1827,11 +1827,22 @@ class TestTheFunctionIsTheInlineRule:
             # number: read before the mode is judged).
             assert today == before
 
-    def test_the_any_family_reaches_files_in_which_nothing_names_a_mode(self):
+    def test_the_any_family_reaches_files_in_which_nothing_names_a_mode(self, monkeypatch):
         """What the property above is worth for decision 14b, counted with a fixed seed: how
         often the generator draws a file and environment in which nothing names a mode, and
         how often such a draw RESOLVES (so that the paper identity is compared, not only a
-        port refusal)."""
+        port refusal).
+
+        The sample is the same in every process: ``derandomize`` alone fixes it only for one
+        set of imported modules, because Hypothesis draws part of its values from the literals
+        of every module of this repository the process has imported (the note in
+        tests/test_loop_engine_exits.py, ``_a_sample_that_is_the_same_in_every_process``, has
+        the measurement). In the whole run of 2026-12-18 this count was 2 where 3 are asked,
+        in one process of eight, and 3 or more with the file run alone."""
+        from hypothesis.internal.cache import LRUCache
+        from hypothesis.internal.conjecture import providers
+        monkeypatch.setattr(providers, '_get_local_constants', lambda: providers.Constants())
+        monkeypatch.setattr(providers, 'CONSTANTS_CACHE', LRUCache(1024))
         seen = {'drawn': 0, 'nothing names a mode': 0, 'and it resolves': 0, 'beside IB_ACCOUNT': 0,
                 'an empty TRADING_MODE over a file with no mode': 0}
 
