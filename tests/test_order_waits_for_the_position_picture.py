@@ -43,9 +43,9 @@ order lock; 5 state (b); 6 state (c); 7 the line of orders that wait, one bound 
 what counts as a fill, a new IB object, the trim; 8 state (c) is an instrument's; 9 state (a)
 by the size the fills explain: the gateway's measured message orders and what the own fills
 cannot explain; 10 the bound and its reason: the report lags of thirteen first fills measured
-on 2026-12-19, and a report that comes between the old bound and this one. (What a fill "seen
-now" is across a restart and a reconnect:
-``tests/test_position_picture_after_a_restart.py``. The arithmetic alone:
+on 2026-12-19, a report that comes between the old bound and this one, and the second more in
+which another instrument's order goes first. (What a fill "seen now" is across a restart and a
+reconnect: ``tests/test_position_picture_after_a_restart.py``. The arithmetic alone:
 ``tests/test_position_picture_kernel.py``.)
 
 The real Trader, executioner, gate, coordinator, durable intent journal and RPC handlers run
