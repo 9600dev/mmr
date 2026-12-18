@@ -2469,10 +2469,10 @@ record; and the judged steps of the three scenarios of the lag family were writt
 again and are, byte for byte, what they were before the review), and the
 soak's file at tier 3, which plays every walk of the fixed seed against its record, ended
 on the final tree as it did before the review: 171 passed, 9 failed as pinned. The 31
-scenarios that only tier 3 explores were NOT played again on the final tree: each is the
-family of the ways out of a long, or of a short, at depth three against the prompt broker,
-in a world with something wrong, where no sequence has two own fills and an order after
-them; their record is the one that was played before the review.
+scenarios that only tier 3 explores were played again there too, each at tier 3 on DuckDB
+and held to its record: 31 passed (11,957 sequences; each is the family of the ways out of
+a long, or of a short, at depth three against the prompt broker, in a world with something
+wrong).
 
 *One line and one count an order for a failed self-check of the order's question*
 (`8bedf8f9`). Nothing the model plays makes a contract of the kernel fail: the unit's own
@@ -2716,10 +2716,10 @@ him:
 * **An order that waited can be served after an order of another instrument asked during
   its wait** (his answer 1, "Accept it"). The model cannot show it: it asks one request at
   a time. The unit's own differential holds it.
-
 * **A working stop that the published tree kept is cancelled after an entry and its own
   leg.** The consequence the unit's own differential names in seven cells, as the model
-  sees it (the two rows above in which the stop's rest is displaced and named): the
+  sees it (the three rows of the entry and its own leg against `position-late`, in each
+  of which the stop's rest is displaced and named): the
   published tree judged the exit on the flat picture from before the entry, kept the leg's
   working rest, and sent the exit as an opening beside it, 100 or 160 able to sell against
   60. Judged on the true position the caller's exit takes the place of the caller's own
