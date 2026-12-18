@@ -412,9 +412,10 @@ doing:
 | the seventeenth, the same three units with the six commits that their reviews added (668 tests; in a copy of the tree at the commit, on a machine that other gates and the whole suite were using) | 14 to 74 | 37 to 39 minutes | 104 minutes |
 | the eighteenth, on the published tree with unit W1 on it as it was revised to the owner's answers of 2026-12-18 (668 tests; on a machine that the reviews of that unit were using) | 16 to 80 | 39 to 42 minutes | 100 minutes |
 | the nineteenth, the same unit with the six commits that its review added and the reach ledger taken again (668 tests; on a machine that the unit's independent confirmation was using) | 17 to 86 | 35 to 37 minutes | 100 minutes |
+| the twentieth, the same tree with the fixture of `tests/conftest.py` that opens the unit's per-order notes before every test, and with what the review of the model's adaptation asked for (668 tests; on a machine that the repository's whole suite and the model's own files at the default tier were using) | 11 to 52 | 27 to 29 minutes | 96 minutes |
 **Plan for an hour, and for an hour and a quarter on a busy machine; not for half an
-hour**, which is what the four shortest runs took, on a trunk, when the machine was doing
-least (the shortest of them twenty minutes, at a load of 10 to 25). A run is 668 tests (the same five files are 510 tests in tier 1, as the default
+hour**, which is what the five shortest runs took, four of them on a trunk, when the machine
+was doing least (the shortest of them twenty minutes, at a load of 10 to 25). A run is 668 tests (the same five files are 510 tests in tier 1, as the default
 suite runs them). It was 671 and 513 until the final trunk, where the positive and the
 near-misses of FN-AD's conversion of an entry went with what D61 closed and FN-AE gained two
 near-misses with D36 (section 10); and 669 and 511 until the two sequences that are pinned against BUG-69
@@ -506,8 +507,32 @@ no tier has (found by the reach ledger, and in its other direction by a review o
 pin) and in sequences that only tier 3 explores (found by a review of their records):
 section 10.
 
-**The nineteenth is the run of the model as it stands**: on the final tree of unit W1,
-with the six commits that the unit's review added (section 10, "What unit W1 changed"),
+**The twentieth is the run of the model as it stands**: on the head of the branch that
+carries unit W1, `f9432bed`, with nothing uncommitted. Of everything that a tier runs or is
+judged with, one file differs from the tree of the nineteenth run: `tests/conftest.py`,
+which since `959a4e11` opens the unit's three per-order notes about the position picture
+before EVERY test, as a request's handler does (a test process is one thread, and a note
+that one test left was read by the next). Every test of the model runs under that
+fixture, and no run of the gate before this one was of a tree that has it. 668 tests, 611
+passed and 57 failed as pinned, none red, no fault; 221,191 judgments in 20,415 worlds with
+55,236 frames. **Both of its digests are the eighteenth's and the nineteenth's**: the same
+668 tests ended the same way, and what was said in them is the same, finding by finding
+and file by file (`answered` 2,956, of which FN-A 523; `over` FN-K 16; 5,535 verdicts
+stood in tests that passed and 110 in tests that failed as pinned). The fixture changes
+nothing that a tier plays. (Its judgments and its worlds are the nineteenth's to the
+count, and it put three order frames fewer on the wire, all of them in
+`tests/test_execution_model_bridge.py`, whose real-time test repeats itself under load:
+those counts are not a function of the tree, and neither digest carries them.) Two
+commits follow the one it ran on: the first changes a quotation in this manual, a comment
+in the reach ledger's file and the manual's test, and the second put this paragraph here,
+in this manual and its test. The other commits since the nineteenth run are documents,
+the unit's own tests, and what the review of the model's adaptation asked for (this
+manual, its test and the reach ledger's file): no file that a tier runs or is judged
+with.
+
+**The nineteenth was the run on the final tree of unit W1, before the review of the
+model's adaptation**: with the six commits that the unit's review added (section 10,
+"What unit W1 changed"),
 on `092b83e2`, the commit at which the reach ledger had been taken again there, with
 nothing uncommitted: 668 tests, 611 passed and 57 failed as pinned, none red, no fault;
 221,191 judgments in 20,415 worlds with 55,239 frames.
@@ -518,8 +543,9 @@ that failed as pinned). The review's commits changed nothing that a tier plays. 
 judgments, one world and two frames fewer than the eighteenth, all of them in
 `tests/test_execution_model_bridge.py`, whose real-time test retries under load: those
 counts are not a function of the tree, and neither digest carries them.) The commits
-after it are this manual, its test and one comment in the reach ledger's file: no file
-that a tier runs or is judged with.
+after it in that pass are this manual, its test and one comment in the reach ledger's
+file: no file that a tier runs or is judged with. (What came after the pass, a fixture of
+`tests/conftest.py` among it, is in the tree of the twentieth run, above.)
 
 **The eighteenth was the run with unit W1 on the tree as it was revised, before its
 review**: with unit W1 on the published
@@ -608,7 +634,15 @@ as they are pinned to, none red. The twenty-six more are the reach ledger's file
 (340 passed, 26 pinned): own fills that went opposite ways inside the unit's bound, on four
 brokers, and an order that a new connection is given as completed (22 ordinary tests, and
 4 strict pins of what remains where neither position report comes); and the four tests of
-the ledger that were red pass.
+the ledger that were red pass. **And after the review of the model's adaptation**, on
+`f9432bed` with nothing uncommitted (two commits before the one that put this sentence
+here; they change this manual and its test, and the first of them a comment in the reach
+ledger's file, which was run again after it): 2,548 tests, 2,456 passed and 92 failed as
+they are pinned to, none red. The sixteen more are the reach ledger's file's (356 passed,
+26 pinned): four rows of the unit's third state, where the positions of a connection
+stay unread, and six sequences, each against two brokers, of requests that are judged on
+the true position. (The sixteen files in three processes, two at a time, beside the
+gate's four.)
 
 The design sized tier 2 at six to ten thousand sequences and three to five minutes in four
 shards. It is sixteen thousand sequences and ten to fifteen times that, for reasons the files that
@@ -2688,6 +2722,17 @@ digests are the eighteenth's, the two above: every test ended as it did, and `an
 (2,956; FN-A 523), `over` (FN-K 16) and `stood` (5,535 and 110) are that run's, finding by
 finding and file by file. What the unit's review changed is in nothing that a tier plays.
 (It took 35 to 37 minutes a process, 100 minutes of CPU, at a load of 17 to 86.)
+
+**And GREEN on the head that has the test fixture, to both digests.** Every test of this
+repository now starts as a request does: a fixture of `tests/conftest.py` (`959a4e11`,
+which came after the nineteenth run) opens the unit's three per-order notes before each
+test. The twentieth run (section 4.1) is the first of a tree that has it, on `f9432bed`
+with nothing uncommitted, after the review of the model's adaptation had been answered:
+the same 668 tests, 611 passed and 57 failed as they are pinned to, none red, no fault;
+221,191 judgments in 20,415 worlds with 55,236 frames. Both of its digests are the two
+above, and `answered` (2,956; FN-A 523), `over` (FN-K 16) and `stood` (5,535 and 110) are
+the nineteenth's, finding by finding and file by file. (It took 27 to 29 minutes a
+process, 96 minutes of CPU, at a load of 11 to 52.)
 
 **Made worse on it, and which of the owner's answers covers each.** Nothing that the
 specification names, in anything the model plays, and nothing that is a new question for

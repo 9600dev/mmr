@@ -789,7 +789,9 @@ def test_what_the_units_of_2026_12_16_changed_is_said_and_what_it_names_is_in_th
     says(4, '**The seventeenth was the run of the model as it stood on the published tree**',
          '**The sixteenth was the run with those three units as they were built**')
     # (The run of the model as it stands is the next one, with unit W1 on the tree: its part of section 10.)
-    says(4, '**The nineteenth is the run of the model as it stands**',
+    says(4, '**The twentieth is the run of the model as it stands**',
+         '**The nineteenth was the run on the final tree of unit W1, before the review of the model\'s '
+         'adaptation**',
          '**The eighteenth was the run with unit W1 on the tree as it was revised, before its review**')
     # The six commits of the units' reviews are named. (The two ids the first account of this part quoted for
     # the tree it ran on are not commits of this history, and are not quoted.)
@@ -907,11 +909,13 @@ def test_what_unit_w1_changed_is_said_and_what_it_names_is_in_the_tree():
          '**What the model cannot say of the unit.**')
     assert [row[0][:3] for row in rows(part) if len(row) == 3 and row[0][:1] == '('] == ['(a)', '(b)', '(c)']
     # The commits the part quotes are the three production commits of the unit's review, the first and the last
-    # of its six, the unit as it stood before them, and the commit the gate ran on: commits of this history,
+    # of its six, the unit as it stood before them, and the commit the gate ran on (and, since the
+    # twentieth run, the fixture of tests/conftest.py and the commit that run was of): commits of this history,
     # wherever its history is there to be asked (a copy of the tree has none). Its bound and its kernel are
     # production's.
     quoted = sorted(set(re.findall(r'`([0-9a-f]{7,12})`', part)))
-    assert quoted == sorted({'03134fae', '8bedf8f9', '0860d1a2', 'd4e96c44', 'b90df3f9', '092b83e2'}) and '@@' not in TEXT
+    assert quoted == sorted({'03134fae', '8bedf8f9', '0860d1a2', 'd4e96c44', 'b90df3f9', '092b83e2',
+                             '959a4e11', 'f9432bed'}) and '@@' not in TEXT
     known = [commit for commit in quoted if subprocess.run(
         ['git', '-C', str(REPOSITORY), 'cat-file', '-t', commit], capture_output=True, text=True,
         timeout=60).stdout.strip() == 'commit']
@@ -1070,6 +1074,21 @@ def test_what_unit_w1_changed_is_said_and_what_it_names_is_in_the_tree():
     # its bound one fill behind. The model stages no sequence of it.)
     assert cells == {'EXITS': 9, 'PICTURES': 28} and 9 * 28 == 252 and 9 * 27 == 243
     assert "'entry-and-its-leg-both-never'" in differential and '`entry-and-its-leg-both-never`' in part
+    # The gate on the head that has the fixture of tests/conftest.py (the unit's per-order notes are opened before
+    # every test, as a request's handler opens them): the twentieth run, GREEN to the same two digests, on the
+    # commit the part names, two commits before the one that records it; and the default tier as it ended there.
+    conftest = (REPOSITORY / 'tests' / 'conftest.py').read_text()
+    assert 'def _an_orders_position_picture_notes_start_clean():' in conftest
+    assert 'trading_runtime.position_picture_wait_begins()' in conftest
+    says(10, '**And GREEN on the head that has the test fixture, to both digests.**',
+         'on `f9432bed` with nothing uncommitted', 'Both of its digests are the two above')
+    says(4, '| the twentieth, the same tree with the fixture of `tests/conftest.py` that opens the unit\'s per-order '
+            'notes before every test, and with what the review of the model\'s adaptation asked for (668 tests;',
+         '**Both of its digests are the eighteenth\'s and the nineteenth\'s**',
+         'Two commits follow the one it ran on',
+         '2,548 tests, 2,456 passed and 92 failed as they are pinned to, none red. The sixteen more are the reach '
+         'ledger\'s file\'s (356 passed, 26 pinned)')
+    assert 2_532 + 16 == 2_548 and 340 + 16 == 356 and 2_456 + 92 == 2_548
     # What the review of the adaptation asked for (2026-12-18). The account of the ledger counts what the two
     # ledger files give (66 branches: 64 in one scenario more, of four functions, and two in one fewer); the same
     # is said over the pin of the reach digest. The published ledger is not a file of this tree, so the figures
