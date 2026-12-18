@@ -65,9 +65,9 @@ run with their neighbours and the static gates (4,304 passed, 19 expected failur
 The whole runs after those. The tree published in the evening of 2026-12-16 (the final tree with the commit ids
 translated and the units W2 to W4): 90,061 passed, 2 skipped, 656 expected failures, no failure (eight processes,
 53.4 minutes). The tree with unit W1 was run whole twice, and neither run was without a failure. On 2026-12-18 (the
-unit as confirmed, with the execution model's first pass, `10c633e6`; six processes, 55 minutes): 90,641 passed, 2
-skipped, 645 expected failures and 26 failures - 5 of the model's own tests, which the model's last pass then
-brought up, and 21 tests of `tests/test_position_picture_after_a_restart.py` that failed in their process and
+unit as confirmed, with the execution model as first adapted to it, `10c633e6`; six processes, 55 minutes): 90,641
+passed, 2 skipped, 645 expected failures and 26 failures - 5 of the model's own tests, which the model's second
+adaptation then brought up, and 21 tests of `tests/test_position_picture_after_a_restart.py` that failed in their process and
 passed alone, repaired in the tests (`959a4e11`). On the tree before the last small commits (`0303f2a9`; 1,136
 files in eight processes, 32.1 minutes): 90,707 passed, 2 skipped, 649 expected failures, 88 deselected (the
 model's deeper soak walks) and 2 failures, each repaired by a commit after the run (`60a2e23c`, a count in the
@@ -7040,7 +7040,7 @@ order's per-order notes do not pass from one test to the next: `tests/conftest.p
 a request's handler does). What the execution model holds of the unit is in its manual
 (`docs/EXECUTION_MODEL.md`). The tree with the unit was run whole twice, and neither run was without a failure. On
 2026-12-18 (`10c633e6`; six processes, 55 minutes): 90,641 passed, 2 skipped, 645 expected failures and 26
-failures - 5 of the model's own tests, which the model's last pass then brought up (four of the reach ledger, one
+failures - 5 of the model's own tests, which the model's second adaptation then brought up (four of the reach ledger, one
 clock inventory), and 21 tests of `tests/test_position_picture_after_a_restart.py` that failed in their process and
 passed alone: an order's per-order notes (context variables) left by an earlier test of the process, repaired by
 that fixture. Production is not affected: every request is its own task and its handler opens the notes. On the
@@ -7400,8 +7400,9 @@ The three units of 2026-12-16, and the unit of answer A of that day as revised o
   entries (the reduce-only close with `require_proposal_approval` off and `protect`, which read no position before
   the lock, and the emergency close, whose own read at the service's door takes such a row for no inventory); a
   wait for a fill's own execution report or for an acknowledgement is not part
-  of the answer; no mutation pass for `position_picture.py`; nothing of it has been measured on a gateway beyond
-  the six one-share fills its rule rests on.
+  of the answer; no mutation pass for `position_picture.py`; on a gateway the unit was tried once (2026-12-19, the
+  paper gateway: the wait after an opening fill of one share from flat, in the regular session), and nothing else
+  of it has been measured there beyond the six one-share fills its rule rests on.
 
 Units that were planned and never started have no entry in this record; they are listed in the next section. Those
 that entries above depend on: the hold on a restored position the broker contradicts and the attested "retire without
