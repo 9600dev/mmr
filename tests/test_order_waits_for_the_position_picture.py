@@ -786,7 +786,8 @@ def test_only_a_fill_of_this_clients_own_order_in_the_pinned_account_makes_an_or
 def test_a_new_ib_object_inside_the_wait_ends_it_and_says_so(tmp_path, caplog):
     """The IB object the wait began on is replaced at 0.55 s (a reconnect makes a new one). No
     report will come for the old one: the wait ends at its next look (0.6 s), says that the
-    connection it was awaited on is gone, leaves no waiter and marks no fill as waited out."""
+    connection it was awaited on is gone and leaves no waiter. A new IB object starts clean:
+    nothing is known of any order on it, and nothing is owed for any instrument."""
     async def scenario(stack, picture, loop):
         trader = stack.trader
         _own_fill(stack, 74, 50.0)
@@ -802,12 +803,13 @@ def test_a_new_ib_object_inside_the_wait_ends_it_and_says_so(tmp_path, caplog):
         with caplog.at_level(logging.INFO):
             await trader._wait_for_the_position_picture(audit())
         ended = loop.time()
+        on_the_new = (dict(trader._own_orders_known()), dict(trader._position_pictures()),
+                      trader._report_behind_until(audit().conId))
         trader.client.ib = old
-        return (ended, list(trader.__dict__.get('_position_picture_waiters') or []),
-                dict(trader.__dict__.get('_fills_waited_out') or {}))
+        return ended, list(trader.__dict__.get('_position_picture_waiters') or []), on_the_new
 
-    ended, waiters, waited_out = _run(tmp_path, scenario, lag=None)
-    assert ended == pytest.approx(0.6) and waiters == [] and waited_out == {}
+    ended, waiters, on_the_new = _run(tmp_path, scenario, lag=None)
+    assert ended == pytest.approx(0.6) and waiters == [] and on_the_new == ({}, {}, None)
     lines = [r for r in caplog.records if 'before the account order lock' in r.getMessage()]
     assert len(lines) == 1 and lines[0].levelname == 'WARNING'
     assert 'the connection it was awaited on is gone' in lines[0].getMessage()
