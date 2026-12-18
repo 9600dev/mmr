@@ -6910,11 +6910,11 @@ on the size told when the wait ended, one fill behind.
   at a limit and the emergency close send 40 and leave the leg's rest working beside it (the first is the tree
   before's order at 0.7 s as well; the second it refused for want of inventory). Each of the nine is the tree
   before's own cell for the SAME REQUEST ASKED AT THE MOMENT THE WAIT ENDS: that second recording
-  (`ASKED_WHEN_THE_WAIT_ENDS`) was taken on the published tree and is played by a test of its own on both trees,
-  which agree in it to the read and the clock. None is the cell of the picture that is current. This is what "then
-  as today" is where the picture at the end of the wait is not the picture at the asking: today's behaviour for an
-  order asked when the wait ends. None of the owner's examples of 2026-12-18 names it; he accepted it on 2026-12-19
-  ("Yes, accept it": "Answered 2026-12-19", answer 5).
+  (`ASKED_WHEN_THE_WAIT_ENDS`) was taken on the tree published on 2026-12-16 (`1a9a55c5`) and is played by a test of
+  its own on both trees, which agree in it to the read and the clock. None is the cell of the picture that is
+  current. This is what "then as today" is where the picture at the end of the wait is not the picture at the
+  asking: today's behaviour for an order asked when the wait ends. None of the owner's examples of 2026-12-18 names
+  it; he accepted it on 2026-12-19 ("Yes, accept it": "Answered 2026-12-19", answer 5).
 - **Less is sent than the tree before sent, or nothing**, in 15 cells, all of the reduce-only close, the protective
   stop and the emergency close with the position gone or halved; each is named by
   `test_where_this_tree_sends_less_than_the_base_or_cancels_a_stop_the_base_kept`.
