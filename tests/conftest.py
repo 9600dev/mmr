@@ -204,6 +204,28 @@ def _orders_are_judged_in_a_regular_session(monkeypatch):
 
 
 # ---------------------------------------------------------------------------
+# Autouse: an order's notes about the position picture start clean
+# ---------------------------------------------------------------------------
+# The trader keeps three notes per ORDER while it decides whether the order
+# waits for the position picture (trading_runtime._PICTURE_WAIT_ENDS,
+# _ROW_WITHOUT_SIZE, _PICTURE_QUESTION_FAILED). They are context variables: in
+# the service every request is its own task, and the handler opens them afresh
+# (position_picture_wait_begins). A test process is ONE thread that runs
+# thousands of orders, and a test that calls Trader._signed_position directly
+# leaves "a row of conId N states no size" behind for whichever test comes
+# next. Found by the first whole run with the rule in the tree: 21 tests that
+# ask Trader._position_picture_behind after a start passed alone and failed
+# after other files of their shard, which had left the note for the same
+# fixture conId. Every test now starts as a request does.
+
+
+@pytest.fixture(autouse=True)
+def _an_orders_position_picture_notes_start_clean():
+    from trader.trading import trading_runtime
+    trading_runtime.position_picture_wait_begins()
+
+
+# ---------------------------------------------------------------------------
 # DuckDB temp path
 # ---------------------------------------------------------------------------
 
