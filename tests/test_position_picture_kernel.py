@@ -468,6 +468,48 @@ def test_sizes_are_compared_as_sizes_not_as_floats():
     assert said == [True, False] and pair.gap == 0.0
 
 
+def test_the_tolerance_is_met_at_its_edge():
+    """Two sizes that differ by exactly the tolerance are the same size; a hair more is not."""
+    assert pp.in_step(pp.ABSOLUTE_TOLERANCE, 0.0) and pp.in_step(-pp.ABSOLUTE_TOLERANCE, 0.0)
+    assert not pp.in_step(pp.ABSOLUTE_TOLERANCE * 1.001, 0.0)
+    assert pp.in_step(1e-3, 1e9) and not pp.in_step(1.001e-3, 1e9)        # one part in 10^12 of the scale
+
+
+def test_the_scale_of_the_tolerance_is_the_largest_size_involved_whichever_it_is():
+    """What is left after a fill or a message is "nothing" by the largest magnitude that went
+    into it - the size told, the size told now, the fills seen - and each of them can be the
+    largest. Found by the mutation pass of 2026-12-19: with any one of them dropped from the
+    scale the tests of this file still passed, although a large holding then read as "behind"
+    over a remainder far below what its size can resolve.
+
+    Not held here, because they change nothing a position can show: after a FILL the gap that
+    stood and the fill are within one part in 10^12 of each other whenever what is left is
+    nothing, so either alone gives the scale the other gives."""
+    # after an own fill: the size TOLD is the large one (a holding of a thousand million, fills
+    # of a half); what is left of the half, a millionth, is nothing at that size.
+    half_unreported = Picture(1e9, 0.5, T, T)
+    after = fill(half_unreported, -(0.5 - 1e-6), T + 0.1)
+    assert after.gap == 0.0 and not behind(after, T + 0.2)
+    # ... and at a size that can resolve a millionth it is something
+    small = fill(Picture(100.0, 0.5, T, T), -(0.5 - 1e-6), T + 0.1)
+    assert small.gap != 0.0 and behind(small, T + 0.2)
+
+    # after a position message, three cases, each with ONE magnitude above the other two and a
+    # remainder (8 millionths) that only the largest makes nothing:
+    remainder = 8e-6
+    # the FILLS are the large one: a short of five million bought through to five million long
+    through_zero = Picture(-5e6, 1e7 + remainder, T, T)
+    assert message(through_zero, 5e6, T + 0.4).gap == 0.0
+    # the size told NOW is the large one: four million held, six million bought, ten million told
+    grown = Picture(4e6, 6e6 + remainder, T, T)
+    assert message(grown, 1e7, T + 0.4).gap == 0.0
+    # the size told BEFORE is the large one: ten million held, six million sold, four million told
+    shrunk = Picture(1e7, -6e6 + remainder, T, T)
+    assert message(shrunk, 4e6, T + 0.4).gap == 0.0
+    # the same remainder beside sizes that can resolve it is a report that is still behind
+    assert message(Picture(40.0, 60.0 + remainder, T, T), 100.0, T + 0.4).gap != 0.0
+
+
 def test_a_buy_and_a_sale_of_one_size_leave_the_report_in_step():
     """... because the size told IS the size held. A report of the buy alone, told afterwards,
     is behind - until the size told is the size held again, or the bound after the sale."""
