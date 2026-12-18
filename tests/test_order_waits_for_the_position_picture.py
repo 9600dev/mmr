@@ -623,7 +623,7 @@ def test_no_order_waits_for_positions_on_a_link_that_is_down(tmp_path):
 
 
 # ---------------------------------------------------------------------------
-# 7. The line of orders that wait; one bound per order; what stamps a fill; a new IB object
+# 7. The line of orders that wait; one bound per order; what counts as a fill; a new IB object
 #    (added after the review of the unit as first built)
 # ---------------------------------------------------------------------------
 

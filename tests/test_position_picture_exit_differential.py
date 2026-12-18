@@ -128,8 +128,9 @@ ANOTHER instrument asked during the wait takes the account order lock first, and
 that waited queues behind that order's whole time under the lock (here: an exit the base
 sent at 0.0 s is sent at 6.3 s - 0.5 s of wait and 5.8 s behind an opening whose broker
 verdict stays silent). It follows from waiting BEFORE the lock, which is what keeps one
-instrument's wait from holding every other order; whether that cost is accepted is the
-owner's to say (his accepted cost reads "delayed by up to 2 s").
+instrument's wait from holding every other order. The owner accepted that cost on 2026-12-18
+("Accept it"): it is beyond the "delayed by up to 2 s" of his answer of 2026-12-16, and it
+is his by that sentence.
 """
 from __future__ import annotations
 
@@ -1841,7 +1842,8 @@ ASKED_DURING_THE_WAIT_AT_BASE = [('AUDIT', 'SELL', 100.0, 0.0), ('OTHER', 'BUY',
 
 
 def test_an_order_asked_during_the_wait_is_served_first(tmp_path):
-    """A LIMIT of waiting before the order lock, pinned as found (the owner's to accept).
+    """A LIMIT of waiting before the order lock, pinned as found, and accepted by the owner on
+    2026-12-18 ("Accept it").
 
     AUDIT's position report is 0.5 s behind an own fill; a close SELL 100 AUDIT is asked at 0.
     An opening BUY 10 OTHER is asked at 0.3 s - no state holds for OTHER, so it takes the
