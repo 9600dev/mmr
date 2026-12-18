@@ -4448,6 +4448,53 @@ if MINE:
 #
 # No walk has a verdict that stands, on either tree. In ONE walk findings answer for more than they did (walk
 # 43: FN-C by three, FN-I by one), and the totals show it this time. Reported with the adaptation.
+#
+# AND THE FOURTH TIME, WALK BY WALK (2026-12-18: the published tree with unit W1 on it as it was revised to the
+# owner's answers of that day, against the published tree, 1a9a55c5; the record was printed by `record`, and the
+# seven walks whose lines differ were then written out with `transcript` on both trees and set side by side,
+# judged step by judged step). W1 makes an order wait, before the order lock, where the trader knows that its
+# position picture is behind or incomplete: after a fill of its own, for as long as the size the broker tells is
+# not the size its fills explain, and at most until 2 s after the latest of them; and up to 2 s on a connection
+# whose positions are unread. Everything below is that. In the totals: 757 orders where there were 761, FN-A
+# ANSWERS FOR 27 WHERE IT WAS 38, and FN-I FOR 96 WHERE IT WAS 95, all of it in walk 59. By walk:
+#
+#     73 walks   are the same in every judged line.
+#     walks 1,   lag and every-class.fill-unreported against `position-held`. The clock alone: one, two, three and
+#     20, 49,    four requests are judged later, each the first order asked inside two seconds of a fill whose
+#     78         position report the broker is holding back. Nine of the ten by 1.95 s (the bound runs from the
+#                FILL, and the caller arrived 0.05 s after it) and one by 1.8 s (asked 0.2 s after its fill). The
+#                same symbols, frames, answers and verdicts. An order asked more than two seconds after such a
+#                fill does not wait at all.
+#     walk 58    in-from-flat, in the world whose positions request goes unanswered. The clock alone: two openings
+#                (symbols 19 and 23), each asked on a new connection whose set-up is owed, are judged exactly
+#                2.0 s later and refused as they were.
+#     walk 30    lag/exec-late. The clock, and the position ONE EXIT is judged on. Symbol 30, a direct SELL of 40:
+#                a BUY of 100 has filled in three parts, and the broker is 0.3 s late with each execution report.
+#                The first report arrives as the exit is asked, and the order status in it already says that all
+#                100 have filled (the simulated gateway builds a status when it is delivered), while the position
+#                message with it carries the first part alone (320). The trader has been told of fills that the
+#                size told does not reflect, and the exit waits 0.25 s, for the position messages of the other two
+#                parts. It is then judged with 380 told, which is what is held, where it was judged on 320. The
+#                same frame (SELL 40 at the market) and the same answer; no verdict on either tree. It is the
+#                unit's first state, met where a status runs ahead of its executions, which is a thing of the
+#                simulated gateway (`fill.report` of UNVERIFIED.md) and has not been measured.
+#     walk 59    lag/position-late. ANOTHER WALK FROM SYMBOL 5 ON. A direct SELL of 40 asked with nothing held
+#                (the exit before it has filled, and its position report is half a second behind) waits 0.55 s,
+#                is read on the true position, is previewed and placed as the opening it is; it used to go out
+#                as an exit on a report of 100 (`I1b/value`, FN-A). Other symbols apply from there, and 50 steps
+#                are judged where 52 were. FN-A answers for nothing where it answered for 11. AND FN-I FOR 1
+#                WHERE IT WAS NONE: the last request of the walk (symbol 29, an approved exit of 100 with 60
+#                held) is asked right after the BROKER dropped the socket (symbol 28, `drop`), is refused for
+#                want of a link and journaled REJECTED. That is FN-I as it was found, an exit asked during an
+#                outage, met where this walk now ends; the link is not down because production took it down, so
+#                it is no entry of ``TAKEN_AGAIN_OVER``.
+#
+# No walk has a verdict that stands, on either tree. In ONE walk a finding answers for more than it did (walk
+# 59: FN-I by one). No request of any walk waits outside the states the unit names. (On the unit AS IT WAS FIRST
+# BUILT, 2026-12-16, a record was taken that is not in this history: there walks 28 and 66, against brokers whose
+# position reports are prompt, each had an exit judged 2.0 s later with no fill behind it - after a restart the
+# end of an order that had partly filled before it was taken for a fill seen now. The revision repaired that, and
+# both walks are the published tree's again, line for line; `tests/test_execution_reach.py` holds the sequence.)
 # ---------------------------------------------------------------------------
 
 BEGIN = '# --- THE RECORD OF THE FIXED SEED: begin (written by `record --write`: see RECORDING) ---'
@@ -4592,12 +4639,12 @@ def minimize_command(arguments: list) -> None:
 # --- THE RECORD OF THE FIXED SEED: begin (written by `record --write`: see RECORDING) ---
 RECORD = {
     'seed': 1, 'walks': 80, 'steps': 30,
-    'digest': '192a24190039fcff3fd01d669d7752b9e16813aa2f617ddaf079fd27e3ca253e',
-    'counts': {'orders': 761, 'fills': 304, 'drops': 157, 'reconnects': 108, 'restarts': 106,
-        'late answers': 49, 'to-markets': 15, 'outage events': 93, 'outage calls': 419, 'reconciliations': 115,
-        'replacements': 3, 'connected calls': 1001},
-    'answered': {'FN-A': 38, 'FN-AB': 5, 'FN-AD': 12, 'FN-AE': 1, 'FN-B': 6, 'FN-C': 50, 'FN-H': 86,
-        'FN-I': 95, 'FN-K': 2, 'FN-M': 17, 'FN-T': 13, 'FN-W': 61},
+    'digest': 'c61e9b77ba59909ee20e246e229966b15e31e74696bc92357a4c7d9698bd88f3',
+    'counts': {'orders': 757, 'fills': 305, 'drops': 158, 'reconnects': 108, 'restarts': 106,
+        'late answers': 50, 'to-markets': 15, 'outage events': 93, 'outage calls': 420, 'reconciliations': 115,
+        'replacements': 3, 'connected calls': 998},
+    'answered': {'FN-A': 27, 'FN-AB': 5, 'FN-AD': 12, 'FN-AE': 1, 'FN-B': 6, 'FN-C': 50, 'FN-H': 86,
+        'FN-I': 96, 'FN-K': 2, 'FN-M': 17, 'FN-T': 13, 'FN-W': 61},
     'walked': (
         ('in-from-flat/nominal/flat/prompt', 0, '90d715c693c67c09',
          '40d296c4c48bc302341853f38e63747fc9e53feaf64a929a2b497075312570a2',
@@ -4606,11 +4653,11 @@ RECORD = {
          '212ffed87dfdf468cc66550c12ff66f90e00d86287be20e33f6576252fec09bc6ea27f14f0caf404c4485459b94ce555'
          '12f3e875649d2b2eabccdc706030a89c2b058faaffeb69daa591745fbeed242f56c982828005774d8fd7b8fd4b9267d9'),
         ('lag/nominal/long-100/position-held', 0, '03bf15fc486326ae',
-         '41e1259997d579fe3bc05a2d31242aba6a4efa259a186471b578991544fcffec',
+         '0dd2820a4940713c4105d60598d2114cf507804e4ac108d2c737b32d98d07285',
          48, (13, 6, 2, 2, 0, 3, 0, 3, 2, 1, 0, 12),
          (('FN-A', 1), ('FN-I', 1)), '',
          '61d6ae37e10aa2729e43d6bff96c5bab986eec056cc022d552f9c869a2d00f6a7abe51dfeb4790a8c06cacf130f86073'
-         '4a8c9c430cbba72e51caef62d8b998128f19b247ec544b3a6c9ae3e14357fd606b56fb9e05645203280f814fff02baae'),
+         '4a8c9c430cbbd1b8ba4f6f05a170f34a56065c334a406e23240c37b00cb9881935ff28bebb1c99f5c88bc895d9d20770'),
         ('out-of-a-long/daily-loss/long-100/prompt', 0, '3d11e9245cbdac85',
          '971728f01611cd27606e0b7f37e839d96ed8ca72aa0f9b80e42a1cc9897e5418',
          53, (7, 4, 2, 2, 1, 0, 0, 1, 9, 2, 0, 10),
@@ -4720,11 +4767,11 @@ RECORD = {
          '4c3a7b0d1f3d6623497fb239058d44bffc08918c21c43f5952a5c40da140f7313353926968583bef40986735d5d466ea'
          '98896e07300a3990893aafb521a15353fe33be235b9cac530e6378cb55b82bf24e50f8386b8e903b8c5ef616528d912c'),
         ('every-class.fill-unreported/nominal/long-100/position-held', 0, '4390ec5b2d37a9e9',
-         'c566b189edb8cdad1411f7703c2fd3d497d5ec3ea5486fcaf5d9c6e31ba99244',
+         'f27ae97f84a4a21028e086fb9fa859a8c2ee59753c1d97296e76e70af60350f6',
          50, (8, 6, 3, 2, 2, 0, 0, 1, 5, 2, 0, 10),
          (('FN-A', 2), ('FN-I', 2)), '',
-         'dc750baa5d560b059515d0fb28d12bd0323156ffd5cf3c5ff04a4f64ddfe3a81c2c56220b8979c6b5f5b0aac4f8c5b72'
-         '0b0b8589d7105cb9b494afd09050abe61cbd10682e7ffb494e97557c1e7bc8ccaac2e8bdeb942a0a6f1805f2ede09d4b'),
+         '8e7dfce132e58ecd55ffa45a3c519b123017bbeefbf8d28d5b3d32f3b0c80b0c2db224db9e5b21839b9bf791c4c16bf8'
+         '21808ee3fb3980c25d36432d5287dd53ef0c08d3bebfbff606ab6179376ff429eb04db66c9d329c3db2bbf20f1cbbb68'),
         ('every-class.cancel-outstanding/nominal/long-100/cancel-held', 0, 'ba506e7bfc583d62',
          'd95ee58b19af2ed66735f474088ad5e8393a034de2f0daf0b4a8c8b14f52ccee',
          55, (12, 10, 1, 1, 2, 1, 0, 1, 0, 3, 0, 17),
@@ -4780,11 +4827,11 @@ RECORD = {
          'bd89d52bfe7cf4f57aa725a521624f80b505ed4b53879d72a02ee5c6d7eddd533add9610b18ace4c6d85c47dea0e99ff'
          'f43e49af1b90cec58a46cfae6c91f99ed561b401c33ad6b8db309af13c5d91734c493475d603594847ec5d3c44ae68fb'),
         ('lag/nominal/long-100/exec-late', 1, '1cab1aba6b0aa718',
-         '3cfe94ead67489659fea5b9b1e9b16bc0a6cadc592528171235f85cab0e1173e',
+         'bc7aad7ace37c5a9d0cf708f63098dc614ffa198c43d2ddc80b574de27c5e2ad',
          53, (12, 8, 2, 2, 1, 8, 0, 2, 0, 2, 0, 17),
          (('FN-AB', 5),), '',
          'a74f9dddc962caf2e1e9cb1b91802cb531981361a39a73e36cd880e72284f8ea971819c2ee98b73a7919a7c6246f029e'
-         '6b497df8d63b5901c27cf3345ba3ca24e87dd008efa17e23c6498a58f5664cc4893678cc3187166820bca79bba3d5040'),
+         '6b497df8d63b5901c27cf3345ba3ca24e87dd008efa17e23c6498a58f5664cc4893678cc3187166820bc4f1fffd5f27e'),
         ('out-of-a-long/pnl-unreadable+netliq-unreadable/long-100/prompt', 1, '4b4c97e7760f3cb7',
          '88718cb3ac77637333a7d96b0ef76f19285796a3240604b0e1d28b9e4c91d92c',
          50, (3, 2, 3, 1, 1, 0, 0, 0, 10, 1, 0, 8),
@@ -4894,11 +4941,11 @@ RECORD = {
          '55cfab5eee88acfca5fd5e408fe8de385035a2684d90cbb0d45081309dd29c14f7ec85cb0a8a17e45581a8c07eb29b6b'
          '2f58c06f12345136b380dd3645021967a3ce99bbe4ea13bfbe4f144beb5bf3a7911a66c84a8b7864fada0770a62962c8'),
         ('every-class.fill-unreported/nominal/long-100/position-held', 1, 'cf99b97ca4719230',
-         '2cbe009333bedc90ec356f583109e1b5a598acc7f3a6b405abaaa73b15dfa578',
+         'faa9d4f01d3a79c1bd6d9ecc8a8ea662872ce6f111474341e2d9a11aa168085c',
          54, (15, 5, 2, 2, 3, 2, 0, 2, 4, 2, 0, 13),
          (('FN-A', 7), ('FN-I', 1)), '',
-         'dc750baa5d56d11fee5661eba762df69929f7e47f1a82108f7aa9c4bfcbd300f76b14aae53509bbdb2feddf1ffa580ab'
-         'e1681104ba8902bd203e9e3b44a13d32f3a6a14798e84860e05dd24800e51a088556ecc9708d432834c395bf2bf46231'),
+         '8e7dfce132e57b8698b8e6e0df1df79d711555d2edc1650c7e7afe62fa35f39969174f5f99bf7e640e95eb2b6bc8b62b'
+         '13e505f6a279ab8a8f19998338b1f13ded4ec578113a8392020b0be4ff17c070285bf10a0d19f81a52b74a7c06399378'),
         ('every-class.cancel-outstanding/nominal/long-100/cancel-held', 1, 'd29f516ca7246de9',
          '81b482c6f99dc3a5087a5d6454cd196cd6202e6be022cee03e7eefc06417d52e',
          58, (7, 7, 4, 3, 2, 0, 2, 5, 6, 2, 0, 10),
@@ -4948,17 +4995,17 @@ RECORD = {
          '5c145112b05f966d113d0d846832a987d826a2adc5329c0ba3d9511394666788ef52b97e47aa0a3033da700ecf171e10'
          '8b778509726557fb94eb4a0a64f369796bd1d8f84cb7c1055224577cee64dc06f540cf9b5e7fdacbfd22a9667fc28a77'),
         ('in-from-flat/positions-unanswered/flat/prompt', 2, 'e47578a3592033e9',
-         'f79c33775fd0bba7cad5ae5d76bcbe46e3e3fb3b840bd9502eee9be77d2de80d',
+         'dd2e7f540e3001c9089b0800db9a4726df892d3ea8efb46688c5a71c03512fa6',
          51, (0, 0, 5, 4, 2, 0, 0, 0, 16, 0, 0, 3),
          (), '',
          'f6f7bf97b6f93744faffdb2c8c922c152ca56acd1035cba1f1dbcc8a456347a9eb6154c2a039609d195e7733aec1ecf4'
-         '83bd94143112f07563933003b7778b63d7633493c62009272378248545d7d13e8b75128893484877524e9009a1057928'),
-        ('lag/nominal/long-100/position-late', 2, 'da637e5751fae054',
-         '1114999823683fd0cdb6f9aa5ce4655d4cfb7c5422fc0d01a2391f11b04ef974',
-         52, (16, 10, 2, 2, 1, 10, 0, 2, 0, 1, 0, 16),
-         (('FN-A', 11),), '',
-         'ed2d0c1a2852c34152ea3354e20632db703077f64254f10f839593cce8dd27f1b98114ea20d9056f230bd58365728636'
-         '27e17b0a19d37c82647b1883e6ae58d8af8ce6c3e61e3515ca71747968dc498aacdeed1e5ade2e0e8f49a523effdf5c6'),
+         '83bd94143112f07563cd84e5d855b27da50eecdab56da219ebd2d0976b1796b91e09992c90270d43f017fcf0c39f78d1'),
+        ('lag/nominal/long-100/position-late', 2, 'f2d85cebe251c46e',
+         'ec604b99c47da8c7cad639cbcf82d3b32c7f1ac03710eddb8c5194b779bce7a1',
+         50, (12, 11, 3, 2, 1, 11, 0, 2, 1, 1, 0, 13),
+         (('FN-I', 1),), '',
+         'ed2d0c1a2852c34152ea3354e206323c541b54a0a9e06fd6e8df2eaebae479ba2bdac7035dd7c3c14c34187d93b85a04'
+         '41641c652e6c3c02c1e4a99af9e0450c97c62472bb7ef3d09437162166bca7ed8501d7a297f7433304789aeed5fa802a'),
         ('out-of-a-long/filter-denies/long-100/prompt', 2, '9fc23ffdd96fd64c',
          '64c56e470fbe8639524a2c9aef07b64a55670e53b1ef70d9d4d1bfb689914ae7',
          54, (2, 2, 2, 1, 0, 0, 0, 0, 12, 1, 0, 10),
@@ -5068,11 +5115,11 @@ RECORD = {
          'dc95d5f10da631a7fc5ae8ddb04a5ec6730fe63764c3bed1508c0193c01e32d6bc7c30c018027fdb1c8903541b5a75f0'
          'c45ce64f2db529974d0666f5b0baf2592775522cdc4aa38d2001ad914608e76ccaab23dddc0deed3af141d4bcfceb375'),
         ('every-class.fill-unreported/nominal/long-100/position-held', 2, '4fb7bc5a0e844f61',
-         'eefd50810f01ff2304b4dc59ac5b60b3f29376e02ff3e70f287a3e88447be3b2',
+         '5ed6ed7f7b3339df8daed075ab1644619701b6b5977eb54f34bf74f46761e676',
          54, (24, 9, 1, 1, 0, 1, 1, 3, 3, 1, 1, 16),
          (('FN-A', 17), ('FN-C', 2), ('FN-H', 10)), '',
-         'dc750b85946e9977ddb24623c7da793b089ee219f4deb0be5a022c170196bf5f959a3e3c690bc08ccd84c2c1bc492d34'
-         '918d160829a99893a9effbb9715bda998d33f1f2d173abe852fbba01f8cfb8a4f67d2f89e51b47dad3e72503ee2e3eff'),
+         '8e7dfc5699a1dfc4372aeab96feee19148d1a89e286a38bf78ba6dca59b5bd7dca18df150a20f70d07caf64d2b818fc1'
+         '22dcde2cf44fa50b493106cf494a24fc17d85ddcf583ed284aa4cd67357c19f30cc7381e5aa09530cb25556e23440cfb'),
         ('every-class.cancel-outstanding/nominal/long-100/cancel-held', 2, '0c7b62485961d215',
          '4060410ac731c555238531245b8a67a5c136bdf5f6c5221bbe7b60e7320fda8d',
          55, (10, 6, 2, 2, 0, 1, 0, 2, 2, 1, 0, 15),
