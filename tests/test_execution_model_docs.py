@@ -1081,6 +1081,30 @@ def test_what_unit_w1_changed_is_said_and_what_it_names_is_in_the_tree():
             and '64 branches that the scenario did not take it takes now (43 of `Trader._place_expressive_order`, 14 '
                 'of the flip\'s split, 5 of `Trader._run_order_intent`, 2 of `Trader._place_standalone_order`)'
             in over_the_pin)
+    # The third state, where the positions of a connection stay unread: said in the table of the states and among
+    # what is worse, and held by four ordinary rows in the world whose positions request goes unanswered.
+    says(10, '**An exit and a protective order asked in the state are judged the whole bound later than on the '
+             'published tree, and are then what they were, and each order after them waits the bound again**',
+         '**An exit and a protective order asked on a connection whose positions stay unread are delayed by the '
+         'whole bound, and so is each order after them.**',
+         '**Three more of the same rules, named by the review of the adaptation.**',
+         '**"No verdict is new" is of those sweeps, which start from flat and from a long: from a short, one is.**')
+    unread = ast.literal_eval(constants['W1_UNREAD_AND_ASKED'])
+    assert ast.literal_eval(constants['W1_POSITIONS_STAY_UNREAD']) == 'positions-unanswered' in catalogue.ENVIRONMENTS
+    assert [(sequence, [published for _frames, _told, published in calls], list(said) != [])
+            for sequence, calls, said, _answering in unread] == [
+        ('drop > long-wait > simple.sell-100-mkt', [0.0], False), ('drop > long-wait > protect.stp', [0.0], False),
+        ('drop > long-wait > simple.sell-100-mkt > simple.sell-40-mkt', [0.0, 0.05], False),
+        ('restart > long-wait > simple.sell-100-mkt', [0.1], True)]
+    says(10, '2.0 s after they are asked where the published tree placed them at once',
+         'waits its own 2.0 s (2.05 s where 0.05 s', 'after 2.1 s where 0.1 s', 'four ordinary rows')
+    same = ast.literal_eval(constants['W1_SAME_RULES'])
+    assert len(same) == 6 and [row[4] for row in same] == ['', '', '', 'the order', 'its two legs', 'its two legs']
+    says(10, 'six sequences against the two brokers')
+    for name in ('test_where_the_positions_of_a_connection_stay_unread_an_exit_and_a_protective_order_are_later_by_'
+                 'the_whole_bound',
+                 'test_three_more_requests_that_are_judged_on_the_true_position_are_what_a_prompt_broker_makes_of_them'):
+        assert f'`{name}`' in part and not any('xfail' in ast.unparse(mark) for mark in tests[name].decorator_list), name
 
 
 def test_what_the_list_says_a_finding_says_is_what_its_register_keeps_the_shapes_of():

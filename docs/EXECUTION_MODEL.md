@@ -2296,7 +2296,7 @@ behind or incomplete, and is then judged afresh, as every order is.**
 |---|---|---|
 | (a) the size the broker last told for the instrument is not the size that the service's own fills seen on it explain, and the latest of those fills was seen less than two seconds ago (as the unit's review left the rule: below) | The lag family against `position-late` (the true size once, 0.5 s after the fill) and against `position-held` (not until it is delivered); the findings against D41 and their extent, in `tests/test_execution_reach.py`; walks of the soak; one helper of the SDK bridge; and twenty sequences staged against a broker that sends a fill's messages in the order the paper gateway was measured to send them; and, since the unit's review, two sequences with own fills that went OPPOSITE ways inside the bound, staged on four brokers | Where the report arrives inside the two seconds after the fill the order waits for it and is read on the true position: FN-A and the findings against D41 are closed THERE. Where it does not, the order waits until two seconds after the FILL and is then what it was, to the verdict |
 | (b) the position row of the instrument states no size | Nothing: no symbol of the catalogue makes a position row state no size, and no record or pinned sequence differs for it | Nothing the model plays. Held by the unit's own tests |
-| (c) a set-up is owed on the connection, its positions are unread and it has not listed the instrument | The pinned sequences of FN-V and FN-I and the soak's two ways of BUG-69: each leaves the positions request unanswered, or the link down, for longer than the bound; one walk of the soak's fixed seed has two openings asked in the state | No pin flipped and no record of the exploration differs. In the soak's walk the two openings wait 2.0 s and are refused as they were. What the unit changes there (the read arrives inside the wait and the exit is placed at the first asking) no sequence of the model stages |
+| (c) a set-up is owed on the connection, its positions are unread and it has not listed the instrument | The pinned sequences of FN-V and FN-I and the soak's two ways of BUG-69: each leaves the positions request unanswered, or the link down, for longer than the bound; one walk of the soak's fixed seed has two openings asked in the state; and, since the review of the adaptation, four sequences staged in the world whose positions request goes unanswered, in which an exit or a protective order is asked in the state | No pin flipped and no record of the exploration differs. In the soak's walk the two openings wait 2.0 s and are refused as they were. **An exit and a protective order asked in the state are judged the whole bound later than on the published tree, and are then what they were, and each order after them waits the bound again** (the four staged sequences: "Made worse on it", below). What the unit changes there for the better (the read arrives inside the wait and the exit is placed at the first asking) no sequence of the model stages |
 
 **No rule of the specification changed, no predicate, and no seed.** The answers add a
 bounded wait before a lock and say that the order is then judged as every order is: what
@@ -2567,6 +2567,27 @@ frame, and it is held
 tree: no play of it has two own fills, and what it found is held by tests, which pass
 there.)
 
+**"No verdict is new" is of those sweeps, which start from flat and from a long: from a
+short, one is.** Neither the sweep above nor the one that the passes made against the
+catalogue's two late brokers (from a long of 100: the reach ledger's file, "AN EXIT THAT
+WENT OUT AND IS DEFERRED NOW") starts from a short. The review of the adaptation swept the
+final tree and the published one more widely (by its report 14,731 applying plays a tree:
+two own fills both ways, one fill in three worlds, orders around a restart, the broker of
+the measured order, a set-up that is owed, the short side and brackets), and found no play
+that applies on one tree only, and one verdict that is said on this tree and not on the
+published one: `I2/entry-fills`, for which FN-H answers, in 33 plays from a short, where
+an entry with attached legs crosses the true, smaller short. It stands where the
+published tree said `I10/legs` and `I1b/value`, FN-A answering, and it is what both trees
+say of the same request against a prompt broker. Three of the 33 were played again for
+this account, strictly, on both trees: from a short of 100 a cover of 40 fills, and an
+approved BUY of 100 with a stop, or with a bracket (at a limit, or at the market), is asked
+against `position-late`. On the published tree BUY 100 goes out whole, as a cover, and its
+legs are not placed; here the request waits for the report (0.45 s) and is split, 60 to
+close and 40 to open, previewed and shown to the gate, with its legs for the 40: the two
+`I2/entry-fills`, as against the prompt broker on both trees. The review's sweep was not
+made again and no test holds the three plays; no scenario starts from a short against a
+broker that is late, so no record carries them.
+
 **Staged again, because they were built on a stale exit.** The soak's flip that names what
 it cancelled (FN-L's further shape, closed) crossed a position that was REPORTED and not
 held; its walk has no flip left against `position-late`, and the test is staged on a
@@ -2679,6 +2700,29 @@ him:
   the measured order, 0.25 s in the walk against `exec-late`. No sequence, walk or staged
   play has an exit judged more than two seconds later than on the published tree for the
   wait itself.
+* **An exit and a protective order asked on a connection whose positions stay unread are
+  delayed by the whole bound, and so is each order after them.** The unit's third state,
+  where the read does not come. Found by the review of the model's adaptation, with
+  symbols of the catalogue; neither pass of the adaptation had reported or held it. In the
+  world `positions-unanswered`, from a long of 100, against the prompt broker, once the
+  socket has dropped and production has reconnected (`drop > long-wait`): a direct exit of
+  all 100 and a protective stop over them are placed by the same frame and with the same
+  answer as on the published tree, 2.0 s after they are asked where the published tree
+  placed them at once; a second exit, asked after the first, waits its own 2.0 s (2.05 s
+  where 0.05 s: it takes the first one's place and names it, on both trees); and after a
+  restart in that world the exit is refused for good as it was (`I3/final`, for which
+  FN-A's predicate answers), after 2.1 s where 0.1 s. Each of the four was played strictly
+  on this tree and on the published one by the pass that answered the review, and nothing
+  but that clock differs between the two
+  (`test_where_the_positions_of_a_connection_stay_unread_an_exit_and_a_protective_order_are_later_by_the_whole_bound`,
+  four ordinary rows). By the review's own sweep of the two worlds whose positions request
+  goes unanswered, 164 of 772 applying plays differ between the trees, every one in the
+  clock alone and by 2.0 s; that sweep was not made again. Covered by answer A's own words
+  (2026-12-16: an order "waits up to 2 seconds for the position report, the row's size or
+  the first positions read"), and no order waits longer than the two seconds. That every
+  next order of such a connection waits them again is the bound "one wait per connection",
+  which the record lists with his answers of 2026-12-18 as not asked, not decided and not
+  built. It is no pin against the unit and no new question.
 * **An exit or a protective order that is judged on the true position, where that is less
   than the stale picture showed.** His answer 3 of 2026-12-18 ("Yes, judge on the truth":
   it is what each command does today on a picture that is current). Three shapes, each
@@ -2727,6 +2771,33 @@ him:
   answer 3 ("judge on the truth") by their principle; it is not one of the three examples
   his third question listed, so it is held where it can be read, as its twin after one
   fill is. Not a new question.
+* **Three more of the same rules, named by the review of the adaptation.** Each is a
+  request that is judged on the true position where the report arrives inside the wait,
+  each is then to the frame and to the answer what the same request gets against a prompt
+  broker on both trees, and each was played on both trees, against `position-late` and
+  against the prompt broker, before it was written here. *Another owner's order holds
+  every share that is left*: beside the operator's resting limit exit that has sold 40 of
+  100, a strategy's exit of 100, or its protective stop, is DEFERRED with nothing sent,
+  and so is the operator's protective stop beside a strategy's stop that has sold 40
+  (on the published tree SELL 40 went out beside the other owner's rest in all three; as
+  a stop, with `I2/now` twice that no finding answers for). It is the third example of
+  his third question with the two owners the other way round, or with a protective stop
+  where the example has a close. *The caller's own working
+  exit that is in the way is a market order*: the rest of the operator's approved exit of
+  100 at the market, 40 of it sold, is cancelled and named by a direct exit of 40 (on the
+  published tree the 40 went out beside the rest, 100 able to sell against 60: `I2/now`
+  twice, FN-A answering; `approve.sell-100-mkt > partial > simple.sell-40-mkt`, which is
+  also in the record of the lag family). *The true position is larger, and the request is
+  a protective stop*: after an entry of 100 with a take-profit and a stop has filled, a
+  protective stop over the whole position (200 from a long of 100, 100 from flat) is
+  placed in the place of BOTH legs of the caller's own bracket, which are cancelled and
+  named, where the published tree refused the stop for good (`I3/final`, FN-A answering)
+  and kept the bracket: the position has one stop over all of it and no take-profit.
+  Answer A ("then as today") and answer 3 ("judge on the truth") by their principle; none
+  is one of the three examples his third question listed, so each is held where it can be
+  read
+  (`test_three_more_requests_that_are_judged_on_the_true_position_are_what_a_prompt_broker_makes_of_them`,
+  six sequences against the two brokers). Not a new question.
 * **Inside the two seconds after an own fill, a position message that the own fills do not
   explain makes an order wait for the rest of them** (a trade made elsewhere, whichever
   way; the early report of the next own fill). The cost stated with his answer 2 ("a fill

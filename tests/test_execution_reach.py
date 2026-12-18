@@ -2778,7 +2778,18 @@ def test_finding_an_exit_asked_after_two_fills_whose_reports_do_not_come_is_held
 # protect.stp, approve.buy-100-lmt.stop, protect.stp.strategy; then fill or partial; then one of
 # simple.sell-150-mkt, simple.sell-100-mkt, simple.sell-40-mkt, approve.sell-100-mkt, approve.sell-150-lmt,
 # protect.stp, protect.trail, resize.half. 448 plays a tree, 352 in which every symbol applies (the same ones on
-# both), strictly. NO VERDICT IS SAID ON THIS TREE THAT THE PUBLISHED ONE DID NOT SAY, in any play. Against
+# both), strictly. NO VERDICT IS SAID ON THIS TREE THAT THE PUBLISHED ONE DID NOT SAY, in any play OF THIS SWEEP,
+# every one of which starts from a long of 100. (It is not so from a SHORT. The review of the adaptation swept the
+# two trees more widely - by its report 14,731 applying plays a tree, the short side and brackets among them - and
+# found one verdict that is said here and not on the published tree: `I2/entry-fills`, for which FN-H answers, in
+# 33 plays from a short, where an entry with attached legs crosses the true, smaller short. The published tree
+# says `I10/legs` and `I1b/value` of the same play, FN-A answering, and both trees say `I2/entry-fills` of it
+# against a prompt broker. Three of the 33 were played again on both trees by the pass that answered the review:
+# from a short of 100 a cover of 40 fills, and an approved BUY of 100 with a stop, or with a bracket, at a limit or
+# at the market, is asked against `position-late`. On the published tree BUY 100 goes out whole, as a cover, and
+# its legs are not placed; here the request waits for the report and is split, 60 to close and 40 to open,
+# previewed and shown to the gate, with its legs for the 40. The review's sweep was not made again, and no test
+# holds the three.) Against
 # `position-held` nothing differs but the clock: the last request of each of the 176 is judged later by the wait
 # (2.0 s on the unit as it was first built, when the sweep was made; 1.95 s since the revision, by which the bound
 # runs from the fill: the rows below hold it).
