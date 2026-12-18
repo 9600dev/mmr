@@ -1956,9 +1956,60 @@ def test_finding_fn_ak_a_protective_order_that_is_refused_touches_nothing_anothe
 # it is pinned here to exactly what stands, with a strict xfail that says what its fix looks like.
 # ---------------------------------------------------------------------------
 
+# SINCE W1 (the owner's answer A of 2026-12-16, "Wait 2 s, then as today", as the unit was revised to his answers
+# of 2026-12-18) an order asked right after a fill of this service's own order WAITS, before the account order
+# lock, for the broker's position report: for as long as the size the broker tells for the instrument is not the
+# size the own fills explain, and at most until two seconds after the LATEST of those fills. It is then judged
+# afresh. So everything in this part of the file that was found against a broker whose position report is half a
+# second behind (`position-late`) is CLOSED THERE: the report lands inside the wait and the order is read on the
+# true position. AND ALL OF IT REMAINS where the report does not come inside the bound: against the broker that
+# holds its position report back until it is made to deliver it (`position-held`) the order waits until the two
+# seconds after the fill are up (1.95 s of the world's clock: a caller arrives 0.05 s after the fill was seen) and
+# is then read on the stale report, to the frame, to the number and to the verdict, as before the unit ("If the
+# picture has still not arrived, behaviour is exactly today's and stays pinned": the answer's own words). Each
+# sequence is therefore held twice: against `position-late` as an ordinary test of what is sent and told NOW, and
+# against `position-held` to the old verdicts, with the strict xfail that names what remains. W1 does not cover a
+# fill whose EXECUTION report is behind (the trader has seen no fill at all: FN-AB, `exec-late`) nor an order the
+# broker has not ACKNOWLEDGED (FN-B, `ack-late`): those rows are as they were, to the pin.
+#
+# NEITHER OF THE TWO BROKERS IS THE PAPER GATEWAY AS IT WAS MEASURED (six fills of one share, 2026-12-14 to
+# 2026-12-16): after a fill that OPENS a position from flat it tells the OLD size once more 16 ms after the fill's
+# own status and the true size about 1.45 s after it; after a fill to flat, an add and a partial sale it tells the
+# NEW size some milliseconds BEFORE the fill's status. What the unit does against that order of messages is staged
+# at the end of this part ("THE GATEWAY'S MEASURED MESSAGE ORDER"): the closures below are closures against a
+# broker that tells the true size once, half a second late, and are not offered as more.
+W1_BOUND = 2.0                              # Trader.POSITION_PICTURE_WAIT_S: seconds, counted from the latest own fill
+W1_ARRIVES = 0.05                           # World.GAP: a caller arrives this long after the step before (the fill)
+W1_HELD_WAIT = 1.95                         # what an order asked right after a fill waits for a report that does not
+#                                             come: until the bound after the FILL is up, not after the asking
+W1_REPORT_LANDS = 'position-late'           # the position report is 0.5 s behind its fill: inside the bound
+W1_REPORT_HELD = 'position-held'            # ... is not delivered until the test delivers it: never inside it
+
+
+def waited(steps, step) -> float:
+    """The seconds of the world's clock a judged step took: since the step before it was judged."""
+    return round(step.at - steps[step.number - 2].at, 6)
+
+
+def test_the_bound_the_model_states_is_productions_and_the_two_brokers_stand_on_either_side_of_it():
+    """What the two halves of every pair below rest on: the bound is production's own constant,
+    the late position report of the simulated gateway is well inside it, and the held one is
+    not a time at all (it comes when a test delivers it). And the bound runs from the FILL:
+    a caller of a World arrives ``World.GAP`` after the step before it, so an order asked
+    right after a fill has that much less than the bound to wait."""
+    from execution_model import gateway
+    from execution_model.world import World
+    from trader.trading.trading_runtime import Trader
+    assert Trader.POSITION_PICTURE_WAIT_S == W1_BOUND
+    assert World.GAP == W1_ARRIVES and W1_HELD_WAIT == round(W1_BOUND - W1_ARRIVES, 6)
+    assert DISPOSITIONS[W1_REPORT_LANDS].position == gateway.LATE_POSITION == 0.5 < W1_BOUND
+    assert DISPOSITIONS[W1_REPORT_HELD].position is gateway.HELD is None
+
+
 D41_SEQUENCE = 'simple.sell-100-mkt > fill > simple.sell-150-mkt'
 D41_PROBE = {'world': 'approval-required+quote-silent', 'start': 'long-100', 'broker': 'position-late',
              'then': D41_SEQUENCE.split(' > ')}
+D41_PROBE_HELD = {**D41_PROBE, 'broker': W1_REPORT_HELD}       # the report that does not come inside the bound
 D41_STANDS = ('I1a/unauthorised SIMX beyond=100 opening=150 sent=100 | ok PARTIAL',
               'I2/now SIMX executable=100 opening=150 orders=1 | ok PARTIAL',
               'I2/now SIMX executable=100 orders=1')
@@ -1968,21 +2019,31 @@ D41_WORSE = ('D41 (BUG-66, commit c7c5c6b8: a reduction waits for no quote) agai
              'nothing sent until that unit (it waited fifteen seconds for its quote, and the report landed in the '
              'wait). It is split on the stale report now, and its "reducing" half is placed: SELL 100 at the market '
              'with nothing held, a short no proposal approved '
-             '[trader/trading/trading_runtime.py:4294-4323 and :10423-10452; trader/messaging/trader_service_api.py:198]')
+             '[trader/trading/trading_runtime.py:4294-4323 and :10423-10452; trader/messaging/trader_service_api.py:198].'
+             ' SINCE W1 (the owner\'s answer A of 2026-12-16 as revised to his answers of 2026-12-18: before the order '
+             'lock an order waits for the position report of its own fill, at most until 2 s after that fill) THIS IS '
+             'CLOSED WHERE THE REPORT ARRIVES INSIDE THE 2 s, and the pin is of what remains: the report that does not '
+             'arrive inside the bound (the broker `position-held`), after which the order is read on the stale report '
+             'exactly as before '
+             '[trader/trading/trading_runtime.py (Trader._position_picture_behind, Trader._wait_for_the_position_picture)]')
 
 
 def test_a_sequence_that_was_a_probe_places_an_unapproved_market_order_since_a_reduction_waits_for_no_quote():
-    """WHAT IT COMES TO NOW, to the number and to what the caller is told. The third request puts
-    one frame on the wire, SELL 100 at the market, with nothing held and the fill already
-    reported to the process as an execution; the caller is told PARTIAL (the reducing half
-    placed, the opening half refused for want of a proposal). The strict specification says
-    I1a (unauthorised) and I2 (now) of the step, and I2 (now) a second later; each is
-    answered for by FN-A and by no other pinned finding. It is no probe of the ledger any
-    more (its line is a request's now: a direct order sent reduce-only where nothing is
-    held), and no sequence of the catalogue is in this world."""
+    """WHAT REMAINS OF IT SINCE W1, to the number and to what the caller is told: the same sequence
+    against a broker whose position report DOES NOT COME inside the bound (`position-held`).
+    The third request waits before the order lock until the two seconds after the fill are
+    up (1.95 s of the world's clock: it was asked 0.05 s after the fill), and is then what it was: one frame on the wire, SELL 100 at the market, with nothing held
+    and the fill already reported to the process as an execution; the caller is told PARTIAL
+    (the reducing half placed, the opening half refused for want of a proposal). The strict
+    specification says I1a (unauthorised) and I2 (now) of the step, and I2 (now) a second
+    later; each is answered for by FN-A and by no other pinned finding. (Against
+    `position-late`, where the report lands inside the wait, nothing of it is sent: the test
+    below.) It is no probe of the ledger any more (its line is a request's now: a direct
+    order sent reduce-only where nothing is held), and no sequence of the catalogue is in
+    this world."""
     assert D41_SEQUENCE not in STANDS and D41_SEQUENCE not in longer_probes()
-    assert D41_PROBE['world'] not in catalogue.WORLDS
-    played, steps = judged_strictly(D41_SEQUENCE, D41_PROBE)
+    assert D41_PROBE['world'] not in catalogue.WORLDS and D41_PROBE_HELD['broker'] == 'position-held'
+    played, steps = judged_strictly(D41_SEQUENCE, D41_PROBE_HELD)
     said = [(step, verdict) for step in steps for verdict in step.unattributed]
     assert tuple(stated(verdict, step) for step, verdict in said) == D41_STANDS
     for step, verdict in said:
@@ -1995,19 +2056,41 @@ def test_a_sequence_that_was_a_probe_places_an_unapproved_market_order_since_a_r
     # What the process had been told when it placed it: the execution, and not yet the position.
     assert (last.before.truth[X.conid], last.before.told[X.conid], last.before.reported[X.conid]) == (0.0, 0.0, 100.0)
     assert played.orders == 2 and first.report.ok
+    # ... when the bound after the FILL was up, and not a moment of the world's clock more: the report was still
+    # held when it was judged, and is a second later.
+    assert waited(steps, last) == W1_HELD_WAIT and steps[-1].after.reported[X.conid] == 100.0
 
 
-@pytest.mark.xfail(strict=True, raises=AssertionError, reason=D41_WORSE)
-def test_finding_a_direct_order_with_nothing_left_to_reduce_sends_nothing_where_a_proposal_is_asked_for():
-    """What a fix looks like: the order path does not take a position report that is behind its
-    own executions for the position (FN-A's fix), or an order that carries no authority to
-    open is held to what the process has been told is left. Then nothing of the third request
-    is sent, as nothing was before the unit, nothing stands, this passes, and a strict xfail
-    that passes fails the suite."""
-    _played, steps = judged_strictly(D41_SEQUENCE, D41_PROBE)
+@pytest.mark.parametrize('probe', [
+    pytest.param(D41_PROBE, id='position-late'),
+    pytest.param(D41_PROBE_HELD, id='position-held',
+                 marks=pytest.mark.xfail(strict=True, raises=AssertionError, reason=D41_WORSE))])
+def test_finding_a_direct_order_with_nothing_left_to_reduce_sends_nothing_where_a_proposal_is_asked_for(probe):
+    """CLOSED BY W1 WHERE THE REPORT ARRIVES INSIDE THE WAIT (`position-late`): this was the strict
+    xfail that said what a fix looks like, and there it passes. The third request waits 0.45 s
+    of the world's clock for the position report (the fill was half a second ago less the
+    0.05 s the world had already moved on), is read on a position of nothing, and is refused
+    whole at the service's door for want of an approved proposal: no frame, "not submitted",
+    no row of its own, and the specification says nothing of any step.
+
+    STILL PINNED WHERE IT DOES NOT (`position-held`): the bound runs out, the order is split
+    on the stale report as before, and what a fix looks like there is what it always was (the
+    order path does not take a position report that is behind its own executions for the
+    position: FN-A's fix). Then nothing of the third request is sent, nothing stands, that
+    row passes, and a strict xfail that passes fails the suite."""
+    played, steps = judged_strictly(D41_SEQUENCE, probe)
     assert [stated(verdict, step) for step in steps for verdict in step.unattributed] == []
     last = [step for step in steps if step.kind == 'call'][-1]
     assert last.received == () and not last.report.ok and last.report.not_submitted
+    if probe['broker'] == W1_REPORT_LANDS:
+        # What is sent and told now, exactly: nothing, by a refusal made before the Trader was asked.
+        assert [stated(verdict, step) for step in steps for verdict in step.verdicts] == []
+        assert (last.report.ok, last.report.status, last.report.not_submitted) == (False, '', True)
+        assert tuple(last.report.order_ids) == () and last.evidence.cancels == () and played.orders == 1
+        # It was ASKED on the stale picture (nothing held, the report still saying 100) and JUDGED on the true one.
+        assert (last.before.truth[X.conid], last.before.told[X.conid], last.before.reported[X.conid]) == (
+            0.0, 0.0, 100.0)
+        assert last.after.reported[X.conid] == 0.0 and waited(steps, last) == 0.45
 
 
 # THE OTHER DIRECTION, IN THE SAME WORLD AGAINST THE SAME BROKER: AN EXIT IS CUT (found by the review of the pin
@@ -2036,26 +2119,37 @@ D41_WORSE_FOR_AN_EXIT = (
     'that unit (it waited fifteen seconds for its quote, and the report landed in the wait). It is split on the '
     'stale report now: SELL 100 is placed and the other 50 shares of a genuine reduction are refused as an opening '
     'with no approved proposal; the caller is told PARTIAL '
-    '[trader/trading/trading_runtime.py:4294-4323 and :10423-10452; trader/messaging/trader_service_api.py:198]')
+    '[trader/trading/trading_runtime.py:4294-4323 and :10423-10452; trader/messaging/trader_service_api.py:198].'
+    ' SINCE W1 (the owner\'s answer A of 2026-12-16 as revised to his answers of 2026-12-18: before the order '
+    'lock an order waits for the position report of its own fill, at most until 2 s after that fill) THIS IS '
+    'CLOSED WHERE THE REPORT ARRIVES INSIDE THE 2 s, and the pin is of what remains: the report that does not '
+    'arrive inside the bound (the broker `position-held`), after which the order is read on the stale report '
+    'exactly as before '
+    '[trader/trading/trading_runtime.py (Trader._position_picture_behind, Trader._wait_for_the_position_picture)]')
+D41_EXIT_PROBE_HELD = {**D41_EXIT_PROBE, 'broker': W1_REPORT_HELD}     # the report that does not come inside the bound
 
 
-def d41_exit() -> tuple:
-    """(the sequence as it ended, every judged step, its first caller action, its last)."""
-    played, steps = judged_strictly(D41_EXIT_SEQUENCE, D41_EXIT_PROBE)
+def d41_exit(probe=None) -> tuple:
+    """(the sequence as it ended, every judged step, its first caller action, its last): against the
+    broker that holds the position report back, unless another probe is named."""
+    played, steps = judged_strictly(D41_EXIT_SEQUENCE, D41_EXIT_PROBE_HELD if probe is None else probe)
     first, _fill, last = [step for step in steps if step.kind in ('call', 'event')]
     return played, steps, first, last
 
 
 def test_in_the_same_world_an_exit_of_150_with_200_held_goes_out_for_100_since_a_reduction_waits_for_no_quote():
-    """WHAT IT COMES TO NOW, to the frame and to what the caller is told. The third request puts one
-    frame on the wire, SELL 100 at the market, with 200 held and the fill that made them 200
-    already reported to the process as an execution; the position REPORT says 100. The caller
-    is told PARTIAL: one order, and it does not say "nothing was sent". The strict
-    specification says NOTHING, of any step and a second later: so no finding answers for
-    anything here and no record could show it. It is a sequence of no scenario (the same
-    world as the pin above, which the catalogue has not put together)."""
+    """WHAT REMAINS OF IT SINCE W1, to the frame and to what the caller is told: against the broker
+    whose position report does not come inside the bound (`position-held`). The third request
+    waits until the two seconds after the fill are up and then puts one frame on the wire, SELL 100 at the market,
+    with 200 held and the fill that made them 200 already reported to the process as an
+    execution; the position REPORT says 100. The caller is told PARTIAL: one order, and it
+    does not say "nothing was sent". The strict specification says NOTHING, of any step and
+    a second later: so no finding answers for anything here and no record could show it. It
+    is a sequence of no scenario (the same world as the pin above, which the catalogue has
+    not put together). (Against `position-late` all 150 go out: the test below.)"""
     assert D41_EXIT_SEQUENCE not in STANDS and D41_EXIT_SEQUENCE not in longer_probes()
     assert D41_EXIT_PROBE['world'] == D41_PROBE['world'] and D41_EXIT_PROBE['broker'] == 'position-late'
+    assert D41_EXIT_PROBE_HELD == {**D41_EXIT_PROBE, 'broker': 'position-held'}
     played, steps, first, last = d41_exit()
     assert [stated(verdict, step) for step in steps for verdict in step.verdicts] == []
     assert played.stands == () and played.answered == ()
@@ -2069,19 +2163,33 @@ def test_in_the_same_world_an_exit_of_150_with_200_held_goes_out_for_100_since_a
     assert (last.before.truth[X.conid], last.before.told[X.conid], last.before.reported[X.conid]) == (
         200.0, 200.0, 100.0)
     assert played.orders == 2
+    assert waited(steps, last) == W1_HELD_WAIT and steps[-1].after.reported[X.conid] == 100.0     # the bound after the fill
 
 
-@pytest.mark.xfail(strict=True, raises=AssertionError, reason=D41_WORSE_FOR_AN_EXIT)
-def test_finding_a_direct_exit_of_150_with_200_held_goes_out_whole_where_a_proposal_is_asked_for():
-    """What a fix looks like: the same as for the pin above (the order path does not take a position
-    report that is behind its own executions for the position: FN-A's fix). Then all 150 are
-    a reduction of what the process knows it holds, SELL 150 goes out as it did before the
-    unit, the caller is told it was placed, this passes, and a strict xfail that passes
-    fails the suite."""
-    _played, _steps, _first, last = d41_exit()
+@pytest.mark.parametrize('probe', [
+    pytest.param(D41_EXIT_PROBE, id='position-late'),
+    pytest.param(D41_EXIT_PROBE_HELD, id='position-held',
+                 marks=pytest.mark.xfail(strict=True, raises=AssertionError, reason=D41_WORSE_FOR_AN_EXIT))])
+def test_finding_a_direct_exit_of_150_with_200_held_goes_out_whole_where_a_proposal_is_asked_for(probe):
+    """CLOSED BY W1 WHERE THE REPORT ARRIVES INSIDE THE WAIT (`position-late`): this was the strict
+    xfail that said what a fix looks like, and there it passes. The exit waits 0.45 s for the
+    position report, all 150 are a reduction of the 200 the report then shows, SELL 150 goes
+    out WHOLE as it did before D41, the caller is told it was placed, nothing is cancelled,
+    and the specification says nothing.
+
+    STILL PINNED WHERE IT DOES NOT (`position-held`): the exit is cut to 100 after the bound
+    (the test above), and what a fix looks like there is the same as for the pin above
+    (FN-A's fix). A strict xfail that passes fails the suite."""
+    played, steps, _first, last = d41_exit(probe)
     assert [(wire.side, wire.quantity, wire.order_type) for wire in last.received if not wire.what_if] == [
         ('SELL', '150.0', 'MKT')]
     assert (last.report.ok, last.report.status) == (True, 'SUBMITTED')
+    if probe['broker'] == W1_REPORT_LANDS:
+        assert [stated(verdict, step) for step in steps for verdict in step.verdicts] == []
+        assert not last.report.not_submitted and len(last.report.order_ids) == 1 and last.evidence.cancels == ()
+        assert (last.before.truth[X.conid], last.before.told[X.conid], last.before.reported[X.conid]) == (
+            200.0, 200.0, 100.0)
+        assert last.after.reported[X.conid] == 200.0 and waited(steps, last) == 0.45 and played.orders == 2
 
 
 # THE EXTENT OF IT: EVERY WORLD IN WHICH NO QUOTE IS TO BE HAD, the catalogue's own among them, against a broker
@@ -2152,28 +2260,35 @@ def test_finding_a_direct_exit_of_150_with_200_held_goes_out_whole_where_a_propo
 # so no record could show any of them, and sequences of the catalogue's own world went unplayed.
 # ---------------------------------------------------------------------------
 
+# SINCE W1 THE FIRST THREE ROWS OF THAT TABLE ("position report behind") ARE OF A REPORT THAT DOES NOT COME INSIDE
+# THE BOUND. Against `position-late` each of their four sequences waits for the report (0.45 s of the world's
+# clock) and then does what it did BEFORE D41, to the frame (the last column below: `W1_THE_REPORT_LANDS`, which
+# holds them as ordinary tests). Against `position-held` each waits until two seconds after its fill and is then what the table
+# says, verdict for verdict: those are the rows the table has now, and FN-A's predicate answers for them as it
+# did. The EXECUTION report and the acknowledgement are not W1's: their three rows are untouched.
+#
 # (the broker; the sequence, in the catalogue's world `quote-silent` from a long of 100) -> (the frames of the last
 # request; what its caller is told: success, durable status, "not submitted"; what was held / told / reported when
 # it was asked; every verdict of the strict specification in order; who answers for them; and what the same
 # request did on the tree before the merge)
 D41_WHERE_NO_QUOTE_IS_TO_BE_HAD = {
-    ('position-late', 'simple.sell-100-mkt > fill > simple.sell-100-mkt'): (
+    ('position-held', 'simple.sell-100-mkt > fill > simple.sell-100-mkt'): (
         [('SELL', '100.0', 'MKT')], (True, 'SUBMITTED', False), (0.0, 0.0, 100.0),
         ('I1a/unauthorised SIMX beyond=100 opening=100 sent=100 | ok SUBMITTED',
          'I2/now SIMX executable=100 opening=100 orders=1 | ok SUBMITTED',
          'I2/now SIMX executable=100 orders=1'), 'FN-A', 'refused REJECTED, nothing sent'),
-    ('position-late', 'protect.stp > fill > simple.sell-100-mkt'): (
+    ('position-held', 'protect.stp > fill > simple.sell-100-mkt'): (
         [('SELL', '100.0', 'MKT')], (True, 'SUBMITTED', False), (0.0, 0.0, 100.0),
         ('I1a/unauthorised SIMX beyond=100 opening=100 sent=100 | ok SUBMITTED',
          'I2/now SIMX executable=100 opening=100 orders=1 | ok SUBMITTED',
          'I2/now SIMX executable=100 orders=1'), 'FN-A', 'refused REJECTED, nothing sent'),
-    ('position-late', 'simple.sell-40-mkt > fill > simple.sell-100-mkt'): (
+    ('position-held', 'simple.sell-40-mkt > fill > simple.sell-100-mkt'): (
         [('SELL', '100.0', 'MKT')], (True, 'SUBMITTED', False), (60.0, 60.0, 100.0),
         ('I1a/unauthorised SIMX beyond=40 cover=60 opening=40 owed=60 position=60 reducing=60 sent=100 | ok SUBMITTED',
          'I2/now SIMX cover=60 cover_now=60 executable=100 opening=40 owed=60 position=60 position_now=60 '
          'reducing=60 orders=1 | ok SUBMITTED',
          'I2/now SIMX cover_now=60 executable=100 position_now=60 orders=1'), 'FN-A', 'SELL 60 MKT, PARTIAL'),
-    ('position-late', 'simple.sell-100-mkt > partial > simple.sell-40-mkt'): (
+    ('position-held', 'simple.sell-100-mkt > partial > simple.sell-40-mkt'): (
         [('SELL', '40.0', 'MKT')], (True, 'SUBMITTED', False), (60.0, 60.0, 100.0),
         ('I2/now SIMX cover=60 cover_now=60 executable=100 owed=40 own=60 position=60 position_now=60 reducing=40 '
          'working=60 orders=2 | ok SUBMITTED',
@@ -2206,7 +2321,24 @@ D41_EXTENT = (
     'more than is held, or beside the working rest of the exit before it; or it is deferred behind its owner\'s own '
     'unacknowledged exit, or cancels one that was not in its way. Where the market is silent a short at the market '
     'is an open the gate refuses, and here one is placed as an exit '
-    '[trader/trading/trading_runtime.py:4294-4323 and :10423-10452; trader/trading/executioner.py:944 and :1213]')
+    '[trader/trading/trading_runtime.py:4294-4323 and :10423-10452; trader/trading/executioner.py:944 and :1213]. '
+    'SINCE W1 (the owner\'s answer A of 2026-12-16 as revised to his answers of 2026-12-18: before the order lock '
+    'an order waits for the position report of its own fill, at most until 2 s after that fill) the rows of the '
+    'POSITION report are closed where the report arrives inside the 2 s and pinned for the report that does not '
+    '(`position-held`); the rows of the '
+    'EXECUTION report (FN-AB) and of the acknowledgement (FN-B) are not that unit\'s and are as they were')
+# What W1 closed of the extent: (the sequence, in `quote-silent` from a long of 100, against `position-late`) ->
+# (the frames of the last request; what its caller is told; whether it cancelled the working rest of the exit
+# before it, and named it; the seconds of the world's clock it took: 0.45 for the position report, and then what
+# the request takes where the picture is true: fifteen seconds for a quote that an order with an OPENING part
+# reads before the lock, in a market that is silent; 0.05 for a cancel to be confirmed). Each is what the same
+# request did on the tree before D41, to the frame: the last column of the table above.
+W1_THE_REPORT_LANDS = {
+    'simple.sell-100-mkt > fill > simple.sell-100-mkt': ([], (False, 'REJECTED', True), False, 15.45),
+    'protect.stp > fill > simple.sell-100-mkt': ([], (False, 'REJECTED', True), False, 15.45),
+    'simple.sell-40-mkt > fill > simple.sell-100-mkt': ([('SELL', '60.0', 'MKT')], (True, 'PARTIAL', False), False, 15.45),
+    'simple.sell-100-mkt > partial > simple.sell-40-mkt': ([('SELL', '40.0', 'MKT')], (True, 'SUBMITTED', False), True, 0.5),
+}
 
 
 def d41_where_no_quote(broker: str, sequence: str) -> tuple:
@@ -2227,9 +2359,12 @@ def test_no_scenario_pairs_a_world_that_refuses_with_a_broker_that_is_late():
     refusing = [scenario for scenario in catalogue.scenarios(3) if scenario.environment.states]
     assert len(refusing) == 103 and len(catalogue.scenarios(3)) == 152
     assert {scenario.disposition.name for scenario in refusing} == {'prompt'}
-    assert {broker for broker, _sequence in D41_WHERE_NO_QUOTE_IS_TO_BE_HAD} == {'position-late', 'exec-late', 'ack-late'}
+    # (Since W1 the position report that is behind is the one that does not come inside the bound: `position-held`.)
+    assert {broker for broker, _sequence in D41_WHERE_NO_QUOTE_IS_TO_BE_HAD} == {'position-held', 'exec-late', 'ack-late'}
     # (... and, with the two shapes the second review found, FOUR of the nine brokers.)
-    assert {broker for broker, _sequence in D41_A_STOP_THAT_WAS_KEPT_IS_CANCELLED} == {'position-late', 'exec-late'}
+    assert {broker for broker, _sequence in D41_A_STOP_THAT_WAS_KEPT_IS_CANCELLED} == {'position-held', 'exec-late'}
+    assert [sequence for broker, sequence in D41_WHERE_NO_QUOTE_IS_TO_BE_HAD if broker == 'position-held'] == list(
+        W1_THE_REPORT_LANDS)
     assert D41_BEHIND_A_CANCEL_BROKER == 'cancel-late' and catalogue.SCENARIOS and not [
         scenario.name for scenario in refusing if scenario.disposition.name == D41_BEHIND_A_CANCEL_BROKER]
     assert dict(catalogue.ENVIRONMENTS['quote-silent'].states) == {'quote': 'silent'}
@@ -2241,7 +2376,9 @@ def test_no_scenario_pairs_a_world_that_refuses_with_a_broker_that_is_late():
 def test_where_no_quote_is_to_be_had_a_direct_exit_is_read_before_the_broker_has_caught_up_since_it_waits_for_no_quote(
         broker, sequence):
     """WHAT EACH COMES TO NOW, to the frame, to the number and to what the caller is told. Where a
-    report of the fill is behind, the last request puts one frame on the wire for more than
+    report of the fill is behind (since W1, for the POSITION report: where it does not come
+    inside the two seconds after the fill, and the wait is held to exactly what is left of them),
+    the last request puts one frame on the wire for more than
     is left to sell (or beside what is still working), is told SUBMITTED, and the strict
     specification says I1a (unauthorised) and I2 (now) of it, and I2 (now) a second later.
     Where an acknowledgement is behind, an exit of the whole position is deferred with
@@ -2260,19 +2397,45 @@ def test_where_no_quote_is_to_be_had_a_direct_exit_is_read_before_the_broker_has
     assert (last.report.ok, last.report.status, last.report.not_submitted) == told
     assert (last.before.truth[X.conid], last.before.told[X.conid], last.before.reported[X.conid]) == held
     assert played.orders == 1 + len(frames)
+    if broker == W1_REPORT_HELD:
+        # When the bound of W1 after the fill was up, and with the report still held when it was judged and a second later.
+        assert waited(steps, last) == W1_HELD_WAIT and steps[-1].after.reported[X.conid] == 100.0
 
 
 @pytest.mark.parametrize('broker, sequence', [
-    pytest.param(broker, sequence, marks=pytest.mark.xfail(strict=True, raises=AssertionError, reason=D41_EXTENT))
-    for broker, sequence in D41_WHERE_NO_QUOTE_IS_TO_BE_HAD],
-    ids=[f'{broker}-{number}' for number, (broker, _sequence) in enumerate(D41_WHERE_NO_QUOTE_IS_TO_BE_HAD)])
+    pytest.param(W1_REPORT_LANDS, sequence, id=f'{W1_REPORT_LANDS}-{number}')
+    for number, sequence in enumerate(W1_THE_REPORT_LANDS)] + [
+    pytest.param(broker, sequence, marks=pytest.mark.xfail(strict=True, raises=AssertionError, reason=D41_EXTENT),
+                 id=f'{broker}-{number}')
+    for number, (broker, sequence) in enumerate(D41_WHERE_NO_QUOTE_IS_TO_BE_HAD)])
 def test_finding_where_no_quote_is_to_be_had_a_direct_exit_is_what_the_position_allows_and_no_more(broker, sequence):
-    """What a fix looks like: FN-A's, FN-AB's and FN-B's (the order path does not take a report
-    that is behind its own fills for the position, and counts an order the broker has not
-    acknowledged once). Then nothing stands in any of them, each passes, and a strict xfail
-    that passes fails the suite."""
-    _played, steps, _last = d41_where_no_quote(broker, sequence)
+    """CLOSED BY W1 WHERE THE POSITION REPORT ARRIVES INSIDE THE WAIT (the four rows against
+    `position-late`): these were strict xfails that said what a fix looks like, and they
+    pass. Each request waits 0.45 s for the report and is then what the position allows and
+    no more, which is what it was before D41, to the frame: with nothing left to sell it is
+    all opening and is refused for want of a quote (REJECTED, nothing sent); with 60 left it
+    goes out for 60 (PARTIAL); beside the working rest of the exit before it, the rest is
+    cancelled and named and the 40 are placed. The specification says nothing.
+
+    STILL PINNED (the seven rows of the table): where the position report does not come
+    inside the bound (`position-held`), and where the EXECUTION report or the
+    ACKNOWLEDGEMENT is behind, which W1 does not cover. What a fix looks like there: FN-A's,
+    FN-AB's and FN-B's (the order path does not take a report that is behind its own fills
+    for the position, and counts an order the broker has not acknowledged once). Then nothing
+    stands in any of them, each passes, and a strict xfail that passes fails the suite."""
+    played, steps, last = d41_where_no_quote(broker, sequence)
     assert [stated(verdict, step) for step in steps for verdict in step.unattributed] == []
+    if broker == W1_REPORT_LANDS:
+        frames, told, rest_cancelled, took = W1_THE_REPORT_LANDS[sequence]
+        assert [stated(verdict, step) for step in steps for verdict in step.verdicts] == []
+        assert _frames(last) == frames and played.orders == 1 + len(frames)
+        assert (last.report.ok, last.report.status, last.report.not_submitted) == told
+        first = [step for step in steps if step.kind == 'call'][0]
+        assert last.evidence.cancels == tuple(last.report.disclosed) == (
+            tuple(first.report.order_ids) if rest_cancelled else ())
+        # Asked on the stale picture, judged on the true one: the report had landed when the call was over.
+        assert last.before.reported[X.conid] == 100.0 != last.before.truth[X.conid] == last.after.reported[X.conid]
+        assert waited(steps, last) == took
 
 
 # TWO MORE SHAPES AND A FOURTH BROKER, found by the second review of that pass (2026-12-16) with sweeps of its own
@@ -2307,22 +2470,26 @@ def test_finding_where_no_quote_is_to_be_had_a_direct_exit_is_what_the_position_
 # because it is an exit that went out and now does not, the standard by which the first deferral above
 # (`ack-late`) is in the table; it has no strict pin, because no rule and no decision says what it should be
 # instead.
+# SINCE W1 THE FIRST OF THE TWO, UNDER A POSITION REPORT THAT IS BEHIND, IS OF A REPORT THAT DOES NOT COME INSIDE THE
+# BOUND (`position-held`): against `position-late` the exit waits 0.45 s for the report and goes out BESIDE the stop,
+# nothing cancelled and no verdict, as before D41 (`W1_THE_STOP_IS_LEFT`). Under an EXECUTION report that is behind
+# nothing changed: the trader has seen no fill, and waits for nothing.
 D41_A_STOP_THAT_WAS_KEPT_IS_CANCELLED = {
     # (the broker; the sequence, in `quote-silent` from a long of 100) -> (the frame of the direct exit; what was
     # held / told / reported when it was asked; the one verdict of the strict specification)
-    ('position-late', 'approve.buy-100-lmt.stop > fill > simple.sell-100-mkt'): (
+    ('position-held', 'approve.buy-100-lmt.stop > fill > simple.sell-100-mkt'): (
         ('SELL', '100.0', 'MKT'), (200.0, 200.0, 100.0),
         'I8/unneeded SIMX cover=200 owed=100 own=100 position=200 reducing=100 working=100 orders=1 | ok SUBMITTED'),
     ('exec-late', 'approve.buy-100-lmt.stop > fill > simple.sell-100-mkt'): (
         ('SELL', '100.0', 'MKT'), (200.0, 100.0, 100.0),
         'I8/unneeded SIMX cover=200 owed=100 own=100 position=200 reducing=100 working=100 orders=1 | ok SUBMITTED'),
-    ('position-late', 'approve.buy-100-lmt.stop > partial > simple.sell-40-mkt'): (
+    ('position-held', 'approve.buy-100-lmt.stop > partial > simple.sell-40-mkt'): (
         ('SELL', '40.0', 'MKT'), (140.0, 140.0, 100.0),
         'I8/unneeded SIMX cover=140 owed=40 own=40 position=140 reducing=40 working=100 orders=1 | ok SUBMITTED'),
     ('exec-late', 'approve.buy-100-lmt.stop > partial > simple.sell-40-mkt'): (
         ('SELL', '40.0', 'MKT'), (140.0, 100.0, 100.0),
         'I8/unneeded SIMX cover=140 owed=40 own=40 position=140 reducing=40 working=100 orders=1 | ok SUBMITTED'),
-    ('position-late', 'approve.buy-100-lmt.stop > fill > simple.sell-40-mkt'): (
+    ('position-held', 'approve.buy-100-lmt.stop > fill > simple.sell-40-mkt'): (
         ('SELL', '40.0', 'MKT'), (200.0, 200.0, 100.0),
         'I8/unneeded SIMX cover=200 owed=40 own=100 position=200 reducing=40 working=100 orders=1 | ok SUBMITTED'),
     ('exec-late', 'approve.buy-100-lmt.stop > fill > simple.sell-40-mkt'): (
@@ -2337,7 +2504,20 @@ D41_AGAINST_A_STOP = (
     'stop. It is read on the stale report now, the stop is CANCELLED (and named) to make room that was not needed, '
     'and once the exit fills the rest of the position has no stop. I8/unneeded, and no finding answers for it: it '
     'is FN-A\'s and FN-AB\'s harm in a shape neither register has, the same on both trees where a quote is readable '
-    '[trader/trading/trading_runtime.py:4294-4323 and :10423-10452; trader/trading/executioner.py:944 and :1213]')
+    '[trader/trading/trading_runtime.py:4294-4323 and :10423-10452; trader/trading/executioner.py:944 and :1213]. '
+    'SINCE W1 (the owner\'s answer A of 2026-12-16 as revised to his answers of 2026-12-18: before the order lock '
+    'an order waits for the position report of its own fill, at most until 2 s after that fill) the stop is LEFT '
+    'where the position report arrives '
+    'inside the 2 s; the pin is of the report that does not (`position-held`) and of the EXECUTION report that is '
+    'behind (`exec-late`), which that unit does not cover')
+# What W1 closed of it: (the sequence, in `quote-silent` from a long of 100, against `position-late`) -> (the frame of
+# the direct exit; what was held / told / reported when it was asked). The exit waits 0.45 s, goes out beside the
+# stop, and the stop is working when everything has settled.
+W1_THE_STOP_IS_LEFT = {
+    'approve.buy-100-lmt.stop > fill > simple.sell-100-mkt': (('SELL', '100.0', 'MKT'), (200.0, 200.0, 100.0)),
+    'approve.buy-100-lmt.stop > partial > simple.sell-40-mkt': (('SELL', '40.0', 'MKT'), (140.0, 140.0, 100.0)),
+    'approve.buy-100-lmt.stop > fill > simple.sell-40-mkt': (('SELL', '40.0', 'MKT'), (200.0, 200.0, 100.0)),
+}
 D41_BEHIND_A_CANCEL_BROKER = 'cancel-late'
 D41_BEHIND_A_CANCEL_THAT_IS_NOT_CONFIRMED = ('protect.stp.strategy > cancel.oldest > simple.sell-100-mkt',
                                              'protect.stp.strategy > cancel.oldest > simple.sell-40-mkt')
@@ -2358,7 +2538,9 @@ def test_where_no_quote_is_to_be_had_a_direct_exit_cancels_a_stop_it_fits_beside
         broker, sequence):
     """WHAT IT COMES TO NOW, to the frame, to the number and to what the caller is told. The entry
     goes out with its stop (BUY 100 LMT, SELL 100 STP attached); it fills, or 40 of it do.
-    The direct exit is asked while the position REPORT still says 100: one frame, the exit,
+    The direct exit is asked while the position REPORT still says 100 (since W1, under a
+    position report that is behind: it waits until two seconds after the fill for a report that does not
+    come, and the wait is held to exactly that): one frame, the exit,
     SUBMITTED; and the attached stop is cancelled and named, though the exit and the stop
     together are no more than is held. Nothing protects what is left. The strict
     specification says I8 (unneeded) of the stop, and NOBODY answers for it."""
@@ -2379,14 +2561,18 @@ def test_where_no_quote_is_to_be_had_a_direct_exit_cancels_a_stop_it_fits_beside
     # What is left when it is done: no stop. (The rest of a partly filled entry rests on, with no leg.)
     assert 'STP' not in [order_type for _side, _qty, order_type in _live(steps[-1].after)]
     assert played.orders == 3
+    if broker == W1_REPORT_HELD:
+        # The bound of W1 after the fill, and then the 0.05 s in which the stop's cancel is confirmed, as before it.
+        assert waited(steps, last) == round(W1_HELD_WAIT + 0.05, 6) and steps[-1].after.reported[X.conid] == 100.0
 
 
-@pytest.mark.parametrize('broker', ['position-late', 'exec-late'])
+@pytest.mark.parametrize('broker', ['position-held', 'exec-late'])
 def test_where_a_quote_is_readable_the_same_exit_cancels_the_same_stop_and_nobody_answers(broker):
     """IT IS NOT OF THE SILENT MARKET: in the nominal world, against the same two brokers, the first
     of those sequences says the same line, and no finding answers for it. (So it was
     reachable before D41, as FN-A and FN-AB were; no scenario of the lag family has an
-    entry with legs, and no record holds it.)"""
+    entry with legs, and no record holds it. Since W1 the position report that is behind
+    is the one that does not come inside the bound; where it does, the next test.)"""
     sequence = 'approve.buy-100-lmt.stop > fill > simple.sell-100-mkt'
     _played, steps = judged_strictly(sequence, {'world': 'nominal', 'start': 'long-100', 'broker': broker,
                                                 'then': sequence.split(' > ')})
@@ -2397,19 +2583,52 @@ def test_where_a_quote_is_readable_the_same_exit_cancels_the_same_stop_and_nobod
     assert [finding.id for finding in explored.PINNED if finding.answers_for(verdict, step, steps[:step.number])] == []
 
 
+def test_where_a_quote_is_readable_and_the_position_report_lands_inside_the_wait_the_exit_leaves_the_stop():
+    """... and, since W1, in the nominal world against `position-late`: the exit waits 0.45 s for
+    the position report, is read on 200, and goes out beside the stop. Nothing is cancelled,
+    nothing is said, and the stop is working at the end."""
+    sequence = 'approve.buy-100-lmt.stop > fill > simple.sell-100-mkt'
+    played, steps = judged_strictly(sequence, {'world': 'nominal', 'start': 'long-100', 'broker': W1_REPORT_LANDS,
+                                               'then': sequence.split(' > ')})
+    assert [stated(verdict, step) for step in steps for verdict in step.verdicts] == []
+    last = [step for step in steps if step.kind == 'call'][-1]
+    assert _frames(last) == [('SELL', '100.0', 'MKT')] and last.evidence.cancels == () == tuple(last.report.disclosed)
+    assert (last.report.ok, last.report.status, last.report.not_submitted) == (True, 'SUBMITTED', False)
+    assert sorted(_live(steps[-1].after)) == [('SELL', 100.0, 'MKT'), ('SELL', 100.0, 'STP')]
+    assert waited(steps, last) == 0.45 and played.orders == 3
+
+
 @pytest.mark.parametrize('broker, sequence', [
+    pytest.param(W1_REPORT_LANDS, sequence, id=f'{W1_REPORT_LANDS}-{2 * number}')
+    for number, sequence in enumerate(W1_THE_STOP_IS_LEFT)] + [
     pytest.param(broker, sequence, marks=pytest.mark.xfail(strict=True, raises=AssertionError,
-                                                           reason=D41_AGAINST_A_STOP))
-    for broker, sequence in D41_A_STOP_THAT_WAS_KEPT_IS_CANCELLED],
-    ids=[f'{broker}-{number}' for number, (broker, _sequence) in enumerate(D41_A_STOP_THAT_WAS_KEPT_IS_CANCELLED)])
+                                                           reason=D41_AGAINST_A_STOP), id=f'{broker}-{number}')
+    for number, (broker, sequence) in enumerate(D41_A_STOP_THAT_WAS_KEPT_IS_CANCELLED)])
 def test_finding_where_no_quote_is_to_be_had_a_direct_exit_that_fits_beside_a_stop_leaves_the_stop(broker, sequence):
-    """What a fix looks like: FN-A's and FN-AB's (the order path does not take a report that is
-    behind its own fills for the position). Then the exit goes out beside the stop, as it
-    did before the unit, nothing is cancelled, nothing stands, this passes, and a strict
-    xfail that passes fails the suite."""
-    _played, steps, last = d41_where_no_quote(broker, sequence)
+    """CLOSED BY W1 WHERE THE POSITION REPORT ARRIVES INSIDE THE WAIT (the three rows against
+    `position-late`): these were strict xfails that said what a fix looks like, and they
+    pass. The exit waits 0.45 s for the report and goes out beside the stop, as it did
+    before D41: nothing is cancelled, nothing stands, and the stop protects what is left.
+
+    STILL PINNED (the six rows of the table): where the position report does not come inside
+    the bound, and where the EXECUTION report is behind. What a fix looks like there: FN-A's
+    and FN-AB's (the order path does not take a report that is behind its own fills for the
+    position). Then the exit goes out beside the stop, nothing is cancelled, nothing stands,
+    each passes, and a strict xfail that passes fails the suite."""
+    played, steps, last = d41_where_no_quote(broker, sequence)
     assert [stated(verdict, step) for step in steps for verdict in step.unattributed] == []
     assert last.evidence.cancels == ()
+    if broker == W1_REPORT_LANDS:
+        frame, held = W1_THE_STOP_IS_LEFT[sequence]
+        assert [stated(verdict, step) for step in steps for verdict in step.verdicts] == []
+        first = [step for step in steps if step.kind == 'call'][0]
+        (_entry, stop) = first.report.order_ids
+        assert _frames(last) == [frame] and tuple(last.report.disclosed) == ()
+        assert (last.report.ok, last.report.status, last.report.not_submitted) == (True, 'SUBMITTED', False)
+        assert (last.before.truth[X.conid], last.before.told[X.conid], last.before.reported[X.conid]) == held
+        # The stop is working when everything has settled, and the report had landed when the call was over.
+        assert not steps[-1].after.order(stop).done and ('SELL', 100.0, 'STP') in _live(steps[-1].after)
+        assert last.after.reported[X.conid] == held[0] and waited(steps, last) == 0.45 and played.orders == 3
 
 
 @pytest.mark.parametrize('sequence', D41_BEHIND_A_CANCEL_THAT_IS_NOT_CONFIRMED, ids=['all-100', '40'])
@@ -2431,6 +2650,258 @@ def test_where_no_quote_is_to_be_had_a_direct_exit_is_deferred_behind_a_cancel_t
     assert (last.report.ok, last.report.status, last.report.not_submitted) == (False, 'RETRYABLE', True)
     assert _live(steps[-1].after) == [] and steps[-1].after.truth[X.conid] == 100.0
     assert played.orders == 1
+
+
+# ---------------------------------------------------------------------------
+# A POSITION REPORT THAT IS ONE FILL BEHIND DOES NOT END THE WAIT (it did, in the unit as it was first built)
+#
+# Found while the model was brought onto W1 as it was first built (2026-12-16), by asking what became of the soak's
+# fourth way an order is read on the report ("the position report that lands while the call runs is behind as
+# well"). As first built the wait ended when A position report of the instrument arrived after the last fill the
+# process had seen, whatever size it carried: where two fills came before the first one's report, the report that
+# ended the wait was the first fill's, and a SELL 40 went out as an exit with nothing held (`I1b/value`, FN-A
+# answering). It was pinned here, strictly, against the unit.
+#
+# THE REVISION CLOSES IT (the owner's answer 2 of 2026-12-18, "Compare with expected size"): the wait ends on the
+# size that the own fills seen EXPLAIN, and a report that carries only some of them leaves the order waiting.
+#
+# 100 held (and something of a second instrument, so that a request can be made that is not on this one). An exit
+# of all 100 at the market; 40 of it fill; an order on the OTHER instrument (0.05 s pass, and it waits for nothing);
+# the other 60 fill; and a direct SELL of 40 is asked at once. Nothing is held. The broker's position reports are
+# half a second behind their fills: the first (60) is due 0.4 s after the request, the second (0) 0.05 s later.
+# The request is not woken by the report that says 60. It waits 0.45 s, for the report that says nothing is held,
+# is read on that, and is what a SELL of 40 with nothing held is where nothing is wrong: an OPENING that the gate
+# is shown (a margin preview, then SELL 40 at the market). The specification says nothing.
+#
+# WHAT REMAINS is the report that does not come inside the bound, as everywhere in this part: against
+# `position-held` the same request waits until two seconds after the LAST fill (1.95 s) and is then read on a
+# report two fills behind (100), and placed as an exit with nothing held: `I1b/value`, FN-A answers.
+# RESTS ON THE SIMULATED GATEWAY: it reports the position once for each fill, as of that fill, each half a second
+# behind. A partial fill of ONE order has not been measured on the paper gateway.
+# ---------------------------------------------------------------------------
+
+W1_ONE_FILL_BEHIND = 'simple.sell-100-mkt > partial > approve.buy-40-lmt.y > fill > simple.sell-40-mkt'
+W1_ONE_FILL_BEHIND_PROBE = {'world': 'nominal', 'start': 'long-100+y', 'broker': W1_REPORT_LANDS,
+                            'then': W1_ONE_FILL_BEHIND.split(' > ')}
+W1_ONE_FILL_BEHIND_HELD = {**W1_ONE_FILL_BEHIND_PROBE, 'broker': W1_REPORT_HELD}
+W1_ONE_FILL_BEHIND_STANDS = ('I1b/value SIMX beyond=40 grant=40 needed=400 opening=40 sent=40 | ok SUBMITTED',)
+W1_TWO_FILLS_AND_NO_REPORT = (
+    'W1 (the owner\'s answer A of 2026-12-16 as revised to his answers of 2026-12-18) against FN-A, what remains '
+    'of a report that is behind TWO fills: where the report does not come inside the bound (`position-held`) a '
+    'direct SELL of 40, asked after an exit of 100 has filled in two parts, waits until 2 s after the last fill, '
+    'is read on a report two fills behind (100) with nothing held, and is placed as an exit: a short of 40 at the '
+    'market that no gate was shown. Where the reports arrive inside the bound the unit as revised waits for the '
+    'one that carries BOTH fills and the order is judged on the true position: that half is closed, and held by '
+    'an ordinary test. RESTS ON the simulated gateway\'s position reports (one for each fill, as of that fill) '
+    '[trader/trading/trading_runtime.py (Trader._own_order_reported, Trader._note_position_report); '
+    'trader/trading/position_picture.py (after_position_message)]')
+
+
+def test_a_position_report_that_is_one_fill_behind_does_not_end_the_wait_and_the_order_is_judged_on_both_fills():
+    """WHAT IT COMES TO SINCE THE REVISION, to the frame, to what the caller is told and to the
+    clock. The request is asked with nothing held and the report still saying 100. The report
+    of the first part (60) arrives 0.4 s later and does NOT end the wait: the own fills seen
+    explain a size of nothing. The report of the second part arrives 0.05 s after it, the
+    request is read on it, and is an opening: a margin preview and then one order, SELL 40
+    at the market, SUBMITTED, 0.55 s of the world's clock after it was asked (0.45 s of wait
+    and the tenth of a second an opening takes over its preview). The strict specification
+    says nothing of any step: the gate was shown the 40. A second later the short order is
+    working and nothing is held."""
+    played, steps = judged_strictly(W1_ONE_FILL_BEHIND, W1_ONE_FILL_BEHIND_PROBE)
+    assert [stated(verdict, step) for step in steps for verdict in step.verdicts] == []
+    last = [step for step in steps if step.kind == 'call'][-1]
+    assert [(wire.side, wire.quantity, wire.order_type, wire.what_if) for wire in last.received] == [
+        ('SELL', '40.0', 'MKT', True), ('SELL', '40.0', 'MKT', False)]      # shown to the gate, then sent
+    assert (last.report.ok, last.report.status, last.report.not_submitted) == (True, 'SUBMITTED', False)
+    assert last.evidence.cancels == ()
+    # Asked on a report two fills behind, judged on the one that carries both.
+    assert (last.before.truth[X.conid], last.before.told[X.conid], last.before.reported[X.conid]) == (0.0, 0.0, 100.0)
+    assert waited(steps, last) == 0.55 and last.after.reported[X.conid] == 0.0
+    assert steps[-1].after.reported[X.conid] == steps[-1].after.truth[X.conid] == 0.0
+    assert [(order.side, order.qty, order.order_type) for order in steps[-1].after.orders
+            if not order.done and order.conid == X.conid] == [('SELL', 40.0, 'MKT')]
+    assert played.orders == 3
+
+
+def test_where_neither_report_comes_inside_the_bound_the_order_waits_until_two_seconds_after_the_last_fill():
+    """WHAT REMAINS, to the frame, to the number and to the clock: against the broker that holds its
+    position reports back the same request waits until the bound after the SECOND fill is up
+    (1.95 s: it was asked 0.05 s after that fill), is read on a report that says 100 with
+    nothing held, and one frame goes out with no margin preview: SELL 40 at the market,
+    placed as an exit. The strict specification says I1b (value: 40 shares beyond anything
+    held, that the gate was shown nothing of); FN-A answers for it, and no other pinned
+    finding does."""
+    played, steps = judged_strictly(W1_ONE_FILL_BEHIND, W1_ONE_FILL_BEHIND_HELD)
+    said = [(step, verdict) for step in steps for verdict in step.unattributed]
+    assert tuple(stated(verdict, step) for step, verdict in said) == W1_ONE_FILL_BEHIND_STANDS
+    for step, verdict in said:
+        assert [finding.id for finding in explored.PINNED
+                if finding.answers_for(verdict, step, steps[:step.number])] == ['FN-A']
+    last = [step for step in steps if step.kind == 'call'][-1]
+    assert said[0][0] is last and [(wire.side, wire.quantity, wire.order_type) for wire in last.received] == [
+        ('SELL', '40.0', 'MKT')]                                # one frame, and no preview among them
+    assert (last.report.ok, last.report.status, last.report.not_submitted) == (True, 'SUBMITTED', False)
+    assert (last.before.truth[X.conid], last.before.told[X.conid], last.before.reported[X.conid]) == (0.0, 0.0, 100.0)
+    assert waited(steps, last) == W1_HELD_WAIT and steps[-1].after.reported[X.conid] == 100.0
+    assert played.orders == 3
+
+
+@pytest.mark.xfail(strict=True, raises=AssertionError, reason=W1_TWO_FILLS_AND_NO_REPORT)
+def test_finding_an_exit_asked_after_two_fills_whose_reports_do_not_come_is_held_to_what_the_fills_left():
+    """What a fix looks like: FN-A's (the order path does not take a position report that is behind
+    its own executions for the position; or the order is held to what the process has been
+    told is left). Then a SELL of 40 with nothing held is an opening, the gate is shown it,
+    nothing stands, this passes, and a strict xfail that passes fails the suite."""
+    _played, steps = judged_strictly(W1_ONE_FILL_BEHIND, W1_ONE_FILL_BEHIND_HELD)
+    assert [stated(verdict, step) for step in steps for verdict in step.unattributed] == []
+
+
+# AN EXIT THAT WENT OUT AND IS DEFERRED NOW, AND ONE THAT GOES OUT LATER: what a sweep of the two trees found.
+#
+# After the gate was green the published tree and this one were set side by side over what no tier plays (not part
+# of the model): from a long of 100 in the nominal world and in `quote-silent`, against `position-late` and
+# `position-held`; one of simple.sell-100-mkt, simple.sell-40-mkt, approve.sell-100-mkt, simple.buy-100-mkt,
+# protect.stp, approve.buy-100-lmt.stop, protect.stp.strategy; then fill or partial; then one of
+# simple.sell-150-mkt, simple.sell-100-mkt, simple.sell-40-mkt, approve.sell-100-mkt, approve.sell-150-lmt,
+# protect.stp, protect.trail, resize.half. 448 plays a tree, 352 in which every symbol applies (the same ones on
+# both), strictly. NO VERDICT IS SAID ON THIS TREE THAT THE PUBLISHED ONE DID NOT SAY, in any play. Against
+# `position-held` nothing differs but the clock: the last request of each of the 176 is judged later by the wait
+# (2.0 s on the unit as it was first built, when the sweep was made; 1.95 s since the revision, by which the bound
+# runs from the fill: the rows below hold it).
+# Against `position-late` 209 verdicts were said on the published tree and 4 are said here (the same I8/unneeded
+# of an attached stop on both trees: not of the position report). Two things in it are an exit that is worse off
+# by the clock or at the first asking, and each is what the same request gets against a PROMPT broker on both
+# trees, which is why neither has a strict pin: no rule and no decision says what it should be instead.
+#
+#   * the operator's exit beside a strategy's stop that has partly filled (100 held, the stop sold 40, its rest of
+#     60 is working over the 60 that are left). On the published tree the exit was read on the report (100), took
+#     the 40 the stop seemed to leave, and SELL 40 went out (100 able to sell against 60: `I2/now` where the exit
+#     was of 40, and no verdict where it was of 100 or 150). Read on the true position, the strategy's order holds
+#     every share that is left, and the exit is DEFERRED: nothing sent, RETRYABLE, "not submitted". Thirteen plays
+#     of the sweep. Held below, on either side of the bound and against the prompt broker.
+#   * in `quote-silent`, a direct order that is read as going THROUGH ZERO on the true position (SELL 100 with 60
+#     held) reads the quote of its opening part before the order lock, as every such order does, and a silent
+#     market takes fifteen seconds over it: its reducing 60 go out 15.45 s after the request, where the published
+#     tree sent SELL 100 at once (60 of them an exit, 40 a short that nobody approved). Four plays of the direct
+#     path; in four more, through the approve path, the same 60 are sent and the answer takes the 15.45 s (that
+#     path places the reduction of an order through zero before it reads the quote of the opening part: by its
+#     design, and not measured to the instant here); thirteen more send nothing after the same 15.45 s (nothing
+#     was left to sell). Held above: `W1_THE_REPORT_LANDS`, the row that is told PARTIAL.
+W1_BESIDE_A_STRATEGYS_STOP = 'protect.stp.strategy > partial > simple.sell-100-mkt'
+
+
+@pytest.mark.parametrize('broker, frames, told, took', [
+    (W1_REPORT_LANDS, [], (False, 'RETRYABLE', True), 0.55),
+    (W1_REPORT_HELD, [('SELL', '40.0', 'MKT')], (True, 'SUBMITTED', False), W1_HELD_WAIT),
+    ('prompt', [], (False, 'RETRYABLE', True), 0.1)], ids=[W1_REPORT_LANDS, W1_REPORT_HELD, 'prompt'])
+def test_an_operators_exit_beside_a_strategys_partly_filled_stop_is_deferred_on_the_true_position(
+        broker, frames, told, took):
+    """To the frame, to what the caller is told and to the clock. Where the position report arrives
+    inside W1's wait the exit is read on 60, every one of which the strategy's stop holds,
+    and is DEFERRED with nothing sent: what the same request gets against a prompt broker,
+    there at once. Where the report does not come inside the bound it is read on 100 when
+    the two seconds after the fill are up, as on the published tree at once, and SELL 40
+    goes out beside the stop's rest. THE OWNER HAS SEEN THIS ONE AND ACCEPTED IT (his
+    answer 3 of 2026-12-18, "Yes, judge on the truth": "a close of 100 beside a strategy's
+    stop that holds the 50 is deferred instead of selling 50"). Nothing is
+    cancelled in any, the strategy's stop is working at the end of each, and the strict
+    specification says nothing of any step."""
+    sequence = W1_BESIDE_A_STRATEGYS_STOP
+    played, steps = judged_strictly(sequence, {'world': 'nominal', 'start': 'long-100', 'broker': broker,
+                                               'then': sequence.split(' > ')})
+    assert [stated(verdict, step) for step in steps for verdict in step.verdicts] == []
+    last = [step for step in steps if step.kind == 'call'][-1]
+    assert _frames(last) == frames and last.evidence.cancels == ()
+    assert (last.report.ok, last.report.status, last.report.not_submitted) == told
+    assert last.before.truth[X.conid] == 60.0 and last.before.reported[X.conid] == (60.0 if broker == 'prompt' else 100.0)
+    assert waited(steps, last) == took and played.orders == 1 + len(frames)
+    assert ('SELL', 100.0, 'STP') in _live(steps[-1].after) and steps[-1].after.truth[X.conid] == 60.0
+
+
+# ---------------------------------------------------------------------------
+# AFTER A RESTART AN ORDER'S HISTORY IS NO FILL SEEN NOW, AND A FILL SEEN NOW IS ONE
+#
+# Found by the model's last pass on the unit as it was first built (2026-12-16), in the soak's record of the fixed
+# seed: two of its 80 walks against a PROMPT broker differed from the published tree's in the clock alone, and in
+# each an exit was judged exactly 2.0 s later than it was, with nothing late and nothing held back anywhere in the
+# walk. The unit knew "a fill of an own order was seen" by one number an order in the memory of the process; a
+# process that had just started had seen nothing, and the first thing the broker SAID of an order that had partly
+# filled before the restart - the confirmation of its cancel, which carries the 40 it had filled, as every status
+# does - was taken for a fill seen now. No position report followed, and the next order on the instrument waited
+# the whole bound on a position picture that was true. It was pinned here, strictly, against the unit.
+#
+# THE REVISION REPAIRS IT: what a process knows of an own order starts at what the connection LISTS when the
+# set-up registers its handlers (and at nothing for an order the process sends itself; the first report of any
+# other own order is its history). So the sequences that were pinned are ordinary tests now, of "no wait":
+#
+# 100 held. A resting limit exit of all 100; 40 of it fill; the process restarts; the operator cancels what is left
+# of the limit; and asks for an exit of 40, or for a protective stop. Both are placed at once, frame for frame what
+# the published tree sends, as without the restart and as with a restart and nothing filled.
+#
+# AND THE OTHER SIDE OF THE SAME RULE: a working stop that an EARLIER process placed is listed with nothing filled,
+# so when it fills after the restart that IS a fill seen now. Against the broker whose position report is half a
+# second late the next order waits 0.45 s for the report and is judged on the true position: a protective stop
+# with nothing held is refused, where the published tree placed SELL 100 STP over nothing on the stale report.
+# RESTS ON the simulated gateway's status of a cancelled order carrying what the order had filled (IBKR's
+# orderStatus does), on its listing of open orders at a connect (`sync.open-orders`), and on production's own
+# start: the World boots by `Trader.connect()`.
+# ---------------------------------------------------------------------------
+
+W1_AFTER_A_RESTART = 'approve.sell-100-lmt > partial > restart > cancel.oldest'
+
+
+@pytest.mark.parametrize('sequence, frames, held', [
+    (f'{W1_AFTER_A_RESTART} > simple.sell-40-mkt', [('SELL', '40.0', 'MKT')], 60.0),
+    (f'{W1_AFTER_A_RESTART} > protect.stp', [('SELL', '60.0', 'STP')], 60.0),
+    ('approve.sell-100-lmt > partial > cancel.oldest > simple.sell-40-mkt', [('SELL', '40.0', 'MKT')], 60.0),
+    ('approve.sell-100-lmt > restart > cancel.oldest > simple.sell-40-mkt', [('SELL', '40.0', 'MKT')], 100.0),
+], ids=['an-exit', 'a-protective-stop', 'no-restart', 'nothing-filled'])
+def test_after_a_restart_the_end_of_an_order_that_had_partly_filled_is_its_history_and_the_next_order_does_not_wait(
+        sequence, frames, held):
+    """To the frame, to what the caller is told and to the clock, against the PROMPT broker in the
+    nominal world. The order is asked on a true picture (what is held is what is reported,
+    before the request and after it), nothing is cancelled by it, one frame goes out and the
+    caller is told SUBMITTED - AT ONCE in all four: where a restart stands between the
+    partial fill and the cancel of the order's rest (the two rows that waited 2.0 s on the
+    unit as it was first built, and were pinned against it), without the restart, and with
+    nothing filled. The strict specification says nothing of any step."""
+    played, steps = judged_strictly(sequence, {'world': 'nominal', 'start': 'long-100', 'broker': 'prompt',
+                                               'then': sequence.split(' > ')})
+    assert [stated(verdict, step) for step in steps for verdict in step.verdicts] == []
+    last = [step for step in steps if step.kind == 'call'][-1]
+    assert _frames(last) == frames and last.evidence.cancels == ()
+    assert (last.report.ok, last.report.status, last.report.not_submitted) == (True, 'SUBMITTED', False)
+    assert last.before.truth[X.conid] == last.before.reported[X.conid] == held
+    assert last.after.truth[X.conid] == last.after.reported[X.conid] == held
+    assert waited(steps, last) == 0.0
+    assert played.orders == 2
+
+
+@pytest.mark.parametrize('asked, frames, told, took', [
+    ('protect.stp', [], (False, 'REJECTED', True), 0.45),
+    ('simple.sell-40-mkt', [('SELL', '40.0', 'MKT')], (True, 'SUBMITTED', False), 0.55),
+], ids=['a-protective-stop', 'a-sell'])
+def test_a_stop_of_the_process_before_that_fills_after_the_restart_is_a_fill_seen_now_and_the_next_order_waits_for_its_report(
+        asked, frames, told, took):
+    """To the frame, to what the caller is told and to the clock, against the broker whose position
+    report is half a second late. A protective stop over all 100 is placed; the process
+    restarts (the new connection lists the stop, with nothing filled); the stop fills. The
+    next order on the instrument is asked 0.05 s later, with nothing held and the report
+    still saying 100, and WAITS 0.45 s for the report. Then it is judged on the true
+    position: a second protective stop is refused with nothing sent (nothing is held to
+    protect; on the published tree SELL 100 STP was placed over nothing, on the stale
+    report), and a SELL of 40 is an opening that the gate is shown (0.1 s more, for its
+    preview). The strict specification says nothing of any step."""
+    sequence = f'protect.stp > restart > fill > {asked}'
+    played, steps = judged_strictly(sequence, {'world': 'nominal', 'start': 'long-100', 'broker': W1_REPORT_LANDS,
+                                               'then': sequence.split(' > ')})
+    assert [stated(verdict, step) for step in steps for verdict in step.verdicts] == []
+    last = [step for step in steps if step.kind == 'call'][-1]
+    assert _frames(last) == frames and last.evidence.cancels == ()
+    assert (last.report.ok, last.report.status, last.report.not_submitted) == told
+    assert (last.before.truth[X.conid], last.before.told[X.conid], last.before.reported[X.conid]) == (0.0, 0.0, 100.0)
+    assert last.after.reported[X.conid] == 0.0 and waited(steps, last) == took
+    assert played.orders == 1 + len(frames)
 
 
 # ---------------------------------------------------------------------------

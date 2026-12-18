@@ -185,7 +185,7 @@ from execution_model.bridge import (
 )
 from execution_model.catalogue import ENVIRONMENTS, STARTS, SYMBOLS, Scene, named
 from execution_model.explore import Record
-from execution_model.gateway import ACK_LATE, CANCEL_HELD, CANCEL_LATE, LATE, POSITION_LATE, PROMPT, X, Y
+from execution_model.gateway import ACK_LATE, CANCEL_HELD, CANCEL_LATE, LATE, POSITION_HELD, PROMPT, X, Y
 from execution_model.judge import Judge
 from execution_model.observe import S
 from execution_model.runtime import SENTRY, WORLD_MODULES, Runtime
@@ -860,13 +860,22 @@ def who_answers(judge) -> list:
 
 def a_conversion_that_is_placed_in_part(journal_says: str = '') -> dict:
     """The sequence the review of this component found judged falsely. Where an approved proposal
-    is asked for, 100 are held; an exit of 40 fills, and its position report is late; an exit
-    of 100 at a limit is placed on the stale report (finding FN-A: 40 of it would open); the
-    report lands; and the exit is converted to market. The replacement crosses what is held
-    (60): the reduction of 60 goes out, the 40 that would open are refused, and the caller is
-    told it failed. ``journal_says``: the status the server order journal is MADE to keep
-    for an intent that ended PARTIAL (a seeded defect; '' for production's own)."""
-    with World(positions={X: 100}, disposition=POSITION_LATE, require_proposal_approval=True) as world:
+    is asked for, 100 are held; an exit of 40 fills, and its position report DOES NOT COME
+    (the broker holds it back until it is made to deliver it); an exit of 100 at a limit is
+    placed on the stale report (finding FN-A: 40 of it would open); the report is delivered;
+    and the exit is converted to market. The replacement crosses what is held (60): the
+    reduction of 60 goes out, the 40 that would open are refused, and the caller is told it
+    failed. ``journal_says``: the status the server order journal is MADE to keep for an
+    intent that ended PARTIAL (a seeded defect; '' for production's own).
+
+    (Staged against a broker whose position report was half a second late until W1, the
+    owner's answer A of 2026-12-16 as the unit was revised to his answers of 2026-12-18:
+    since that unit the exit of 100 waits before the order lock for the report of the fill
+    before it, at most until two seconds after that fill. Half a second late, the report
+    lands inside the wait, the exit is cut to the 60 that are held, and there is no stale
+    exit to convert. Held back, the bound after the fill runs out and the exit is placed on
+    the stale report as before: FN-A as it remains, and the conversion this helper is for.)"""
+    with World(positions={X: 100}, disposition=POSITION_HELD, require_proposal_approval=True) as world:
         judge = Judge(world)
         bridge = Bridge(world)
         env = judge.env(approval_required=True)
@@ -885,9 +894,11 @@ def a_conversion_that_is_placed_in_part(journal_says: str = '') -> dict:
         exit_of(40.0)
         (market,) = world.gateway.live_orders()
         assert judge.event('fill', lambda: world.gateway.fill(market)) is not None
+        began = world.loop.elapsed()
         exit_of(100.0, 11.0)                                    # on the stale report: 100 are believed held
+        waited = round(world.loop.elapsed() - began, 6)          # ... once two seconds have passed since the fill
         (resting,) = world.gateway.live_orders()
-        judge.wait(1.0)                                         # the position report lands: 60
+        assert judge.event('positions', world.gateway.report_positions) is not None    # the report is delivered: 60
         stated = bridge.next_intent()
         answers: list = []
         to_market = MMR.to_market
@@ -901,7 +912,7 @@ def a_conversion_that_is_placed_in_part(journal_says: str = '') -> dict:
         later = judge.wait(1.0)
         journal = world.trader.server_order_journal()
         return dict(step=step, later=later, judge=judge, stated=stated, answer=answers[0], said=who_answers(judge),
-                    row=journal.get(stated), unstated=journal.get(''),
+                    row=journal.get(stated), unstated=journal.get(''), waited=waited,
                     live=[(order.order_type, float(order.quantity)) for order in world.gateway.live_orders()])
 
 
@@ -916,6 +927,10 @@ def test_a_conversion_is_told_against_the_durable_record_of_the_intent_its_repla
     outstanding", and the specification said I5c of a call that had told no lie.)"""
     seen = a_conversion_that_is_placed_in_part()
     step, stated = seen['step'], seen['stated']
+    # How the stale exit came to be there (W1): its caller arrived a twentieth of a second after the fill, it
+    # waited for a position report that did not come until two seconds had passed SINCE THE FILL (the bound runs
+    # from the fill, not from the asking), and was then placed as before.
+    assert seen['waited'] == 2.0 and World.GAP == 0.05
     # What production did, and said: the reduction of 60 went out, under the id it made up, which is the id
     # the harness stated; the answer is a failure that names that id; and its row says PARTIAL.
     (wire,) = orders_of(step)

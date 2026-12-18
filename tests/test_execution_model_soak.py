@@ -1015,7 +1015,13 @@ def _a_reduction_sent_as_an_opening(order, call) -> bool:
 # no walk of the fixed seed and in no sequence on record does that way answer for anything, and
 # a predicate that answers for nothing can only forgive something new. It is gone from the
 # register (``CLOSED``), and the sequence that showed it is a test of what happens now
-# (``test_a_direct_exit_is_read_on_the_report_as_it_stood_when_it_was_asked_and_no_later``).
+# (``test_an_order_asked_after_a_fill_waits_for_its_position_report_and_none_of_the_walk_is_read_on_one_that_is_behind``).
+# Since W1 (the owner's answer A of 2026-12-16, as the unit was revised to his answers of 2026-12-18) an order that
+# follows a fill of its own WAITS for that fill's position report before the order lock, at most until two seconds
+# after the fill, so "what happens now" is another thing again: in that walk no order is read on a report that is
+# behind. A position report that is one fill behind does NOT end that wait (it did in the unit as it was first
+# built; the revision waits for the size the fills explain): ``tests/test_execution_reach.py`` holds that, and the
+# soak's register has no shape of its own for it.
 
 def _read_on_the_report(order, call) -> bool:
     """Any order a call sent for the position that was reported, where that was not the one held:
@@ -1238,9 +1244,12 @@ CLOSED = {
         'send: it is read on the report as it stood when it was asked, and where that leaves it no room beside '
         'the caller\'s working exits it takes their place and names them. The room it used to take from a report '
         'that landed during its tenth of a second is not taken, and no more can sell than is held. FN-A itself, '
-        'the read of a position report that is behind, is as it was and is pinned.',
-        'tests/test_execution_model_soak.py::test_a_direct_exit_is_read_on_the_report_as_it_stood_when_it_was_'
-        'asked_and_no_later'),
+        'the read of a position report that is behind, is as it was and is pinned. (Since W1, the owner\'s answer '
+        'A of 2026-12-16 as revised to his answers of 2026-12-18, an order that follows a fill of its own waits '
+        'for the position report before the order lock, at most until 2 s after the fill: in the walk that showed '
+        'this way every order is read on a position that is true, and the test holds that.)',
+        'tests/test_execution_model_soak.py::test_an_order_asked_after_a_fill_waits_for_its_position_report_and_'
+        'none_of_the_walk_is_read_on_one_that_is_behind'),
 }
 
 
@@ -2462,61 +2471,128 @@ def test_an_exit_asked_while_a_first_setup_is_owed_is_refused_for_good_and_two_o
     assert World.current is None
 
 
+# The walk that showed the soak's further shape of FN-L, and the walk that shows it since W1. (The owner's answer A
+# of 2026-12-16, "Wait 2 s, then as today", as the unit was revised to his answers of 2026-12-18: before the order
+# lock an order waits for the position report of a fill of its own, at most until two seconds after that fill.)
+# The first is against a broker whose position report is half a second behind its fill: every order of it now
+# waits for its report, none is read on a position that is behind, and no flip is left in it. The second is
+# against the broker that HOLDS the position report back (`positions` delivers what it holds): the short is opened
+# on a report that never came, its report is delivered, a direct order crosses it, 40 of that fill, and the same
+# direct order is asked again and waits until the two seconds after that fill are up, for a report that is not
+# coming. That is the flip the test was written for.
+FLIP_AS_IT_WAS_FOUND = ('lag/nominal/long-100/position-late',
+                        'approve.sell-100-mkt fill simple.sell-40-mkt offline.fill simple.buy-100-mkt partial '
+                        'simple.buy-100-mkt')
+FLIP_ON_A_REPORT_THAT_DOES_NOT_COME = ('lag/nominal/long-100/position-held',
+                                       'approve.sell-100-mkt fill simple.sell-40-mkt fill positions '
+                                       'simple.buy-100-mkt partial simple.buy-100-mkt')
+THE_BOUND = 2.0                 # Trader.POSITION_PICTURE_WAIT_S: seconds of the world's clock, from the latest own fill
+
+
+def took(steps, step) -> float:
+    """The seconds of the world's clock a judged step took: since the step before it was judged."""
+    return round(step.at - steps[step.number - 2].at, 6)
+
+
 def test_a_direct_flip_as_reported_names_what_it_cancelled():
     """What the soak's further shape of FN-L was, as it is now (BUG-55, commit cf00564f). Between
     a fill and the position report that reflects it a direct order that only opens crosses
     the REPORTED position: both halves are placed, and the caller's working orders are
     cancelled for a reduction that reduces nothing. That is still so, and still FN-A's (the
-    request is read against the position that was reported: two verdicts of I8). What is
-    closed is the third verdict: the answer now NAMES the orders it cancelled."""
+    request is read against the position that was reported: two verdicts of I8), WHERE THE
+    REPORT DOES NOT COME INSIDE THE TWO SECONDS AFTER THE FILL (W1): the walk is against the
+    broker that holds its position report back, and the flip is placed when the bound after
+    the fill is up. What is closed is the third verdict: the answer now NAMES the orders it
+    cancelled.
+
+    And the walk in which it was found, against a broker whose report is half a second
+    behind, has no flip in it any more: every order of it waits for its report, the last is
+    one opening order that cancels nothing, and nothing is said on any register."""
+    scenario, names = FLIP_ON_A_REPORT_THAT_DOES_NOT_COME
     steps: list = []
-    found = replay('lag/nominal/long-100/position-late',
-                   'approve.sell-100-mkt fill simple.sell-40-mkt offline.fill simple.buy-100-mkt partial '
-                   'simple.buy-100-mkt', pinned=explored.PINNED, judged=steps)
+    found = replay(scenario, names, pinned=explored.PINNED, judged=steps)
     assert found.kinds() == ('I8/unneeded', 'I8/unneeded'), what_stands(found)
     flip = [step for step in steps if step.kind == 'call'][-1]
+    conid = flip.action.conid
+    assert (flip.action.kind, flip.action.side, flip.action.qty) == ('simple', 'BUY', 100.0)
+    # Nothing is held, the report says 40 short, and the caller's two orders of the flip before are working.
+    assert (flip.before.truth[conid], flip.before.reported[conid]) == (0.0, -40.0)
+    working = [order for order in flip.before.orders if not order.done]
+    assert sorted(order.qty for order in working) == [40.0, 60.0] and {order.side for order in working} == {'BUY'}
     assert flip.report.ok and len(flip.report.order_ids) == 2
-    assert flip.report.disclosed and set(flip.report.disclosed) == set(flip.evidence.cancels)
-    assert replay('lag/nominal/long-100/position-late',
-                  'approve.sell-100-mkt fill simple.sell-40-mkt offline.fill simple.buy-100-mkt partial '
-                  'simple.buy-100-mkt', pinned=PINNED).stands == ()
+    assert flip.report.disclosed and set(flip.report.disclosed) == set(flip.evidence.cancels) == {
+        order.order_id for order in working}
+    # It waited first, until the bound after the fill was up (its caller arrived 0.05 s after the fill), and then
+    # a tenth of a second for its quote, and for the two cancels; and the report had not come: the same position
+    # was reported when it was judged.
+    assert took(steps, flip) == round(THE_BOUND - World.GAP + 0.2, 6) and flip.after.reported[conid] == -40.0
+    assert replay(scenario, names, pinned=PINNED).stands == ()
+    # ... and the walk it was found in: no verdict with nobody answering, and the last order is no flip.
+    scenario, names = FLIP_AS_IT_WAS_FOUND
+    steps = []
+    bare = replay(scenario, names, pinned=(), judged=steps)
+    assert bare.stands == () and [verdict for step in steps for verdict in step.verdicts] == []
+    last = [step for step in steps if step.kind == 'call'][-1]
+    assert last.report.ok and len(last.report.order_ids) == 1 and last.evidence.cancels == ()
+    assert (last.before.truth[conid], last.before.reported[conid], last.after.reported[conid]) == (0.0, -40.0, 0.0)
     assert World.current is None
 
 
-def test_a_direct_exit_is_read_on_the_report_as_it_stood_when_it_was_asked_and_no_later():
+def test_an_order_asked_after_a_fill_waits_for_its_position_report_and_none_of_the_walk_is_read_on_one_that_is_behind():
     """What the soak's fourth way an order is read on the report was (FN-A, further: "the position
-    report that lands while the call runs is behind as well"), as it is now. 100 are held, two
-    exits of the approve path are working for all of them, the position report says 60, and a
-    report that is one fill behind (160) is on its way when a direct exit of 40 is asked.
+    report that lands while the call runs is behind as well"), as it is SINCE W1 (the owner's
+    answer A of 2026-12-16, as the unit was revised to his answers of 2026-12-18). The walk is
+    the one it was found in, against a broker whose position report is half a second behind
+    its fill.
 
-    Until D41 (BUG-66, commit c7c5c6b8) the direct exit waited a tenth of a second for a
-    quote, the late report landed in it, and the exit took its room from THAT position: it went
-    out beside the two, and 140 could sell against 100 (two verdicts of I2, which only the soak's
-    register answered for). A reduction waits for no quote now. The exit is read on the report
-    as it stood when it was asked (60): it has no room beside the 100 that are working, takes
-    their place and NAMES them, and what can sell is the 40. Nothing stands on either register."""
+    Until D41 (BUG-66, commit c7c5c6b8) the direct exit at its end waited a tenth of a second
+    for a quote, a report that was one fill behind landed in it, and the exit took its room
+    from THAT position (two verdicts of I2, which only the soak's register answered for).
+    From D41 until W1 it waited for nothing and was read on the report as it stood when it
+    was asked. Now every order of the walk that follows a fill WAITS for that fill's report,
+    before the order lock, and is read on a position that is true: the approved exit of 100
+    after the buy goes out with 160 reported, the second one crosses the 60 that are left
+    (60 to close, 40 to open, as approved), and when the direct exit of 40 is asked nothing
+    is behind: it waits for nothing, takes the place of the two orders that are working and
+    NAMES them, and what can sell is the 40. Nothing stands on any register, and nothing is
+    said at all.
+
+    (A report that is one fill behind is not in this walk. Where two fills come before the
+    first one's report the unit as it was first built ended the wait on that report; the
+    revision waits for the size both fills explain. ``tests/test_execution_reach.py`` holds
+    it.)"""
     names = ('simple.sell-40-mkt fill settle simple.buy-100-mkt fill approve.sell-100-mkt fill approve.sell-100-mkt '
              'simple.sell-40-mkt')
     steps: list = []
-    found = replay('lag/nominal/long-100/position-late', names, pinned=explored.PINNED, judged=steps)
-    assert found.stands == (), what_stands(found)
-    exit_ = [step for step in steps if step.kind == 'call'][-1]
-    conid = exit_.action.conid
+    found = replay('lag/nominal/long-100/position-late', names, pinned=(), judged=steps)
+    assert found.stands == () and [verdict for step in steps for verdict in step.verdicts] == [], what_stands(found)
+    calls = [step for step in steps if step.kind == 'call']
+    conid = calls[-1].action.conid
+    # The two approved exits were each ASKED with the report of the fill before them behind, waited for it (0.45 s
+    # of the world's clock; the second a tenth more, for the quote its opening part is valued on), and were over
+    # with the true position reported.
+    first_exit, second_exit, exit_ = calls[-3:]
+    assert (first_exit.before.truth[conid], first_exit.before.reported[conid], first_exit.after.reported[conid]) == (
+        160.0, 60.0, 160.0)
+    assert (second_exit.before.truth[conid], second_exit.before.reported[conid], second_exit.after.reported[conid]) == (
+        60.0, 160.0, 60.0)
+    assert (took(steps, first_exit), took(steps, second_exit)) == (0.45, 0.55)
+    assert [(wire.side, shares(wire), wire.order_type) for wire in first_exit.received if not wire.what_if] == [
+        ('SELL', 100.0, 'MKT')]
+    assert [(wire.side, shares(wire), wire.order_type) for wire in second_exit.received if not wire.what_if] == [
+        ('SELL', 60.0, 'MKT'), ('SELL', 40.0, 'MKT')]
+    # The direct exit: nothing is behind when it is asked, and it waits for no report and no quote.
     assert (exit_.action.kind, exit_.action.side, exit_.action.qty) == ('simple', 'SELL', 40.0)
-    assert (exit_.before.truth[conid], exit_.before.reported[conid]) == (100.0, 60.0)
+    assert (exit_.before.truth[conid], exit_.before.reported[conid]) == (60.0, 60.0)
     working = [order for order in exit_.before.orders if not order.done]
     assert sorted(order.qty for order in working) == [40.0, 60.0] and {order.side for order in working} == {'SELL'}
-    # One frame, the exit's own; no quote was asked for, and the call took no virtual time.
     assert [(wire.side, shares(wire), wire.order_type) for wire in exit_.received] == [('SELL', 40.0, 'MKT')]
-    assert exit_.report.ok and len(exit_.report.order_ids) == 1
-    # The two working exits were asked back for it, and the answer names both.
+    assert exit_.report.ok and len(exit_.report.order_ids) == 1 and took(steps, exit_) == 0.1
+    # The two working orders were asked back for it, and the answer names both.
     assert set(exit_.evidence.cancels) == {order.order_id for order in working} == set(exit_.report.disclosed)
-    # The late report landed all the same, after the order had been sized: it changed nothing.
-    assert exit_.after.reported[conid] == 160.0
     left_working = [order for order in exit_.after.orders if not order.done]
     assert [(order.side, order.qty) for order in left_working] == [('SELL', 40.0)]
-    assert sum(left(order) for order in left_working) <= exit_.after.truth[conid] == 100.0
-    assert exit_.verdicts == () and steps[-1].verdicts == ()
+    assert sum(left(order) for order in left_working) <= exit_.after.truth[conid] == 60.0
     assert replay('lag/nominal/long-100/position-late', names, pinned=PINNED).stands == ()
     assert World.current is None
 
