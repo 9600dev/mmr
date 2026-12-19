@@ -692,7 +692,8 @@ absence. The pulses make liveness positively visible:
   listed is placed at once. An exit of an instrument the connection has not
   listed (the account reads flat for it, or only the cache remembers its
   row), asked before that connection's positions are read, waits up to 3 s
-  for the read (since 2026-12-18; 2 s until 2026-12-19) and is then placed; when the read takes
+  for the read (since 2026-12-18; 2 s until 2026-12-19) and is then placed;
+  when the read takes
   longer it is refused at the first asking and placed when the same request
   is repeated after the set-up, within the life of the process.)
 - `strategy_service` every 30s (reconcile tick):
@@ -915,7 +916,8 @@ Out of session, an absent `trade_age_s` is normal and expected.
   instrument` and `this connection's first read of the account's positions`
   (the first moments of a connection, for an instrument the connection has
   not listed). The seconds are how long the order waited, 3 s at most (2 s
-  until the owner's decision of 2026-12-19); nothing to do. `it is there` says that the size told is the size the trader's own
+  until the owner's decision of 2026-12-19); nothing to do. `it is there`
+  says that the size told is the size the trader's own
   fills explain when the wait ends. Usually the report came. It is also said
   where no report came and a second fill of the trader's own undid the first
   (an own BUY 100 and then an own SELL 100: the size told before both is the
@@ -1082,8 +1084,9 @@ is an open line of the remediation record):
   account.** The account's daily P&L, which is the figure the check reads,
   stood at about minus the notional of the purchase in the account's base
   currency, and still did after the EUR were sold back:
-  `Risk gate: daily loss limit exceeded: ... < -1000.0` for the sale back and
-  for an opening in a stock alike. Exits are not affected. Whether the
+  `Risk gate: daily loss limit exceeded: ... < -1000.0` for the sale back
+  and, after it, for an opening probe (a far limit BUY 1) alike. Exits are
+  not affected. Whether the
   reading clears at the broker's daily reset, and whether a live account
   reads the same, is not known. What the owner chose on paper: raise the
   limit on the running service for the one order (`mmr risk
@@ -1095,8 +1098,8 @@ is an open line of the remediation record):
 - **What `mmr positions` can list.** After the sale back the broker's list
   held a row EUR.USD -20,000 while the EUR cash balance was 0: the row
   reflects the sale and not the purchase. `mmr positions` lists it and `mmr
-  portfolio` does not. It is not a short to cover: check the cash balance at
-  the broker before acting on such a row.
+  portfolio` does not. With a cash balance of 0 the row is not a holding:
+  check the cash balance at the broker before acting on such a row.
 - **The wait before the order lock.** An order on the pair asked within 3 s
   of a fill of the pair would wait those 3 s out and write the WARNING `it
   had not come when the 3s were up`, every time. No such order was asked.
