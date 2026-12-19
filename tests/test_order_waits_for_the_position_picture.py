@@ -43,9 +43,10 @@ order lock; 5 state (b); 6 state (c); 7 the line of orders that wait, one bound 
 what counts as a fill, a new IB object, the trim; 8 state (c) is an instrument's; 9 state (a)
 by the size the fills explain: the gateway's measured message orders and what the own fills
 cannot explain; 10 the bound and its reason: the report lags of thirteen first fills measured
-on 2026-12-19, a report that comes between the old bound and this one, and the second more in
-which another instrument's order goes first. (What a fill "seen now" is across a restart and a
-reconnect: ``tests/test_position_picture_after_a_restart.py``. The arithmetic alone:
+on 2026-12-19, a report that comes between the old bound and this one - of a first fill, and
+of a sale that left less than the trader had been told - and the second more in which another
+instrument's order goes first. (What a fill "seen now" is across a restart and a reconnect:
+``tests/test_position_picture_after_a_restart.py``. The arithmetic alone:
 ``tests/test_position_picture_kernel.py``.)
 
 The real Trader, executioner, gate, coordinator, durable intent journal and RPC handlers run
@@ -1517,6 +1518,121 @@ def test_a_close_asked_right_after_a_first_fill_reported_between_the_old_bound_a
         assert sent == [] and not closed.is_success() and closed.not_submitted is True
         assert 'no share of this order reduces the position held now' in str(closed.error)
         assert ended == pytest.approx(THE_BOUND_UNTIL_THEN)
+
+
+async def _a_sale_whose_report_is_late(stack, picture, loop) -> float:
+    """100 held, and told. This service's own SELL 60 fills: 40 are held and 100 are still told;
+    the size that reflects the sale is told ``REPORT_AT`` after it (``_run(..., lag=REPORT_AT)``)
+    and nothing is told meanwhile. Returns the instant of the fill; 0.1 s of the loop's clock
+    have passed since. (Staged, not measured: every partial sale measured on the paper gateway
+    was reported before its own status. It is the other way a late report can differ from the
+    picture the trader holds - a position SMALLER than the one it was told.)"""
+    _fills_at_once(stack.broker)
+    sold = await _direct(stack, 'SELL', 60)
+    assert sold.is_success(), sold.error
+    filled = loop.time()
+    await asyncio.sleep(0.1)
+    assert stack.broker.held(audit()) == 40 and picture.told[audit().conId] == 100      # sold; not yet reported
+    return filled
+
+
+@pytest.mark.parametrize('bound', BOUNDS)
+def test_a_stop_asked_right_after_a_sale_reported_between_the_old_bound_and_this_one(
+        tmp_path, monkeypatch, caplog, bound):
+    """The same second after a fill that REDUCES. 100 held; this service's own SELL 60 fills
+    (40 held) and a protective stop for 100 - `mmr protect` - is asked 0.1 s later. The
+    broker's report of the sale comes 2.5 s after it.
+
+    At the bound: the stop waits for the report (2.4 s), is judged on the 40 that are held and
+    is refused whole - "standalone order quantity 100 exceeds the live AUDIT position (40.0)",
+    "a protective leg must not exceed the position it protects" - nothing sent, nothing
+    cancelled, the request filed REJECTED. At the bound until 2026-12-19 (2 s; the published
+    tree before this change, played here by handing the Trader that figure): the wait ran out
+    2.0 s after the sale with the account still told 100, and SELL STP 100 was placed over the
+    40 held.
+
+    This is the owner's answer 3 of 2026-12-18 ("Yes, judge on the truth") met a second
+    longer: where the report shows less than the trader had been told, a stop for the old size
+    is refused instead of placed - now also for a report that comes in the third second."""
+    monkeypatch.setattr(Trader, 'POSITION_PICTURE_WAIT_S', bound)
+
+    async def scenario(stack, picture, loop):
+        filled = await _a_sale_whose_report_is_late(stack, picture, loop)
+        times, first = send_times(stack.broker), len(stack.broker.sent)
+
+        with caplog.at_level(logging.INFO):
+            stop = await _stop(stack, 100)
+
+        return (stop, sent_rows(stack.broker, first), [round(at - filled, 6) for at in times],
+                round(loop.time() - filled, 6), list(stack.broker.cancels), picture.told[audit().conId],
+                stack.broker.held(audit()))
+
+    stop, sent, at, ended, cancels, told, held = _run(tmp_path, scenario, held=100, lag=REPORT_AT)
+    lines = [r for r in caplog.records if 'before the account order lock' in r.getMessage()]
+    assert len(lines) == 1 and cancels == [] and held == 40
+    if bound == BOUND:
+        assert sent == [] and at == [] and told == 40               # judged on the report: nothing reaches the broker
+        assert not stop.is_success() and stop.not_submitted is True and stop.journal_status == 'REJECTED'
+        refusal = str(stop.error)
+        assert refusal.startswith('standalone order quantity 100 exceeds the live AUDIT position (40.0)')
+        assert refusal.endswith('a protective leg must not exceed the position it protects')
+        assert ended == REPORT_AT
+        assert lines[0].levelname == 'INFO' and 'waited 2.40s' in lines[0].getMessage()
+        assert 'it is there' in lines[0].getMessage()
+    else:
+        assert stop.is_success(), stop.error
+        assert sent == [('STP', 'SELL', 100.0, 'proposal')] and at == [THE_BOUND_UNTIL_THEN]
+        assert told == 100 and ended == THE_BOUND_UNTIL_THEN        # judged on the size from before the sale
+        assert lines[0].levelname == 'WARNING' and 'waited 1.90s' in lines[0].getMessage()
+        assert 'it had not come when the 2s were up' in lines[0].getMessage()
+
+
+@pytest.mark.parametrize('bound', BOUNDS)
+def test_a_close_asked_right_after_a_sale_reported_between_the_old_bound_and_this_one(
+        tmp_path, monkeypatch, caplog, bound):
+    """The same sale, and `mmr close` (reduce-only, SELL 100) asked 0.1 s after it.
+
+    At the bound: the close waits for the report (2.4 s) and sells the 40 that are held, at
+    the report; the 60 that would open are not sent - close only reduces - and the reply says
+    so (PARTIAL: the reduction of 40 submitted, the opening of 60 rejected). At the bound until
+    2026-12-19 (2 s): the wait ran out 2.0 s after the sale with the account still told 100,
+    and SELL 100 was sent against the 40 held.
+
+    This is the owner's answer 3 of 2026-12-18 ("Yes, judge on the truth") met a second
+    longer: where the report shows less than the trader had been told, the close sells what is
+    held instead of the old size - now also for a report that comes in the third second."""
+    monkeypatch.setattr(Trader, 'POSITION_PICTURE_WAIT_S', bound)
+
+    async def scenario(stack, picture, loop):
+        filled = await _a_sale_whose_report_is_late(stack, picture, loop)
+        times, first = send_times(stack.broker), len(stack.broker.sent)
+
+        with caplog.at_level(logging.INFO):
+            closed = await _direct(stack, 'SELL', 100, reduce_only=True)
+
+        return (closed, sent_rows(stack.broker, first), [round(at - filled, 6) for at in times],
+                round(loop.time() - filled, 6), list(stack.broker.cancels), picture.told[audit().conId],
+                stack.broker.held(audit()))
+
+    closed, sent, at, ended, cancels, told, held = _run(tmp_path, scenario, held=100, lag=REPORT_AT)
+    lines = [r for r in caplog.records if 'before the account order lock' in r.getMessage()]
+    assert closed.is_success(), closed.error
+    assert len(lines) == 1 and cancels == [] and held == 40
+    if bound == BOUND:
+        assert sent == [('MKT', 'SELL', 40.0, 'manual')] and at == [REPORT_AT]      # what is held, at the report
+        assert told == 40 and ended == REPORT_AT
+        outcome = closed.execution_outcome
+        assert (outcome['reduction']['status'], outcome['reduction']['quantity']) == ('SUBMITTED', 40.0)
+        assert (outcome['opening']['status'], outcome['opening']['quantity']) == ('REJECTED', 60.0)
+        assert str(closed.error).startswith('PARTIAL: reduction SUBMITTED; opening REJECTED')
+        assert lines[0].levelname == 'INFO' and 'waited 2.40s' in lines[0].getMessage()
+        assert 'it is there' in lines[0].getMessage()
+    else:
+        assert sent == [('MKT', 'SELL', 100.0, 'manual')] and at == [THE_BOUND_UNTIL_THEN]
+        assert told == 100 and ended == THE_BOUND_UNTIL_THEN        # judged on the size from before the sale
+        assert closed.error is None
+        assert lines[0].levelname == 'WARNING' and 'waited 1.90s' in lines[0].getMessage()
+        assert 'it had not come when the 2s were up' in lines[0].getMessage()
 
 
 @pytest.mark.parametrize('lag', FIRST_FILL_REPORT_LAGS)
