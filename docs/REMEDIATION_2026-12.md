@@ -7119,8 +7119,12 @@ the order is judged on the size told by then, as before the unit.
   handler's entry, spans the wait and is not lengthened. `approve`, `protect` and the emergency close have no
   server deadline and answer up to 3 s later, under their caller's 30 s RPC timeout.
 
-**Newly refused or reported.** Nothing is newly refused. One line reads differently: the WARNING above said `when the
-2s were up`.
+**Newly refused or reported.** No refusal is new in kind. One is met a second longer: where the report comes between
+2 and 3 s after the fill the order is judged on the true position (answer 3 of 2026-12-18), and where that is
+smaller than the stale one it is the order the entry W1 names - a `protect` for more than is held is refused whole,
+a reduce-only close sells what is held - where at 2 s the wait had run out and the order went out on the stale size
+(the last case under "Exits and protective orders", below). One line reads differently: the WARNING above said
+`when the 2s were up`.
 
 **Exits and protective orders.** The unit changes one figure: every "up to 2 s" of unit W1 is "up to 3 s", and the
 owner's decision covers that cost. What it is for an exit, case by case:
@@ -7159,6 +7163,14 @@ owner's decision covers that cost. What it is for an exit, case by case:
   flat and nothing was sent for either, with 100 held: the stop was refused `... does not reduce the live broker
   position ...`, and the holding had no stop until the executor's next pass asked again; the close was answered
   that no share of it reduces the position held now.
+- The same second after a fill that REDUCES: 100 held, an own SELL 60 fills (40 held), and the report comes 2.5 s
+  after the fill. A protective stop for 100 asked 0.1 s after the fill waits 2.4 s and is refused whole
+  (`standalone order quantity 100 exceeds the live <symbol> position (40.0) — a protective leg must not exceed the
+  position it protects`), nothing sent, where at the bound of 2 s the wait ran out and SELL STP 100 was placed over
+  the 40 held; a reduce-only close of 100 asked at the same moment sends SELL 40 at the report, where at 2 s it
+  sent SELL 100. That is answer 3's own case (the entry W1: the position HALVED), met a second longer. It was
+  staged at the real Trader on the virtual clock, with the Trader handed each bound in turn; no test of the
+  repository stages it.
 
 **Not built / handed back.**
 - A longer deadline for the direct door (above).
