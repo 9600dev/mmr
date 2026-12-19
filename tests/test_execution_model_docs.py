@@ -1289,13 +1289,27 @@ def test_what_unit_w1_changed_is_said_and_what_it_names_is_in_the_tree():
     says(10, '**The tree with the bound at three seconds was published on 2026-12-19 (Sydney time), and has been '
              'on the paper stack since 16:35 that day**',
          'Nothing has traded there with the bound at three seconds: the venues were closed, and no order was asked '
-         'after the restart.',
+         'that day after the restart.',
          'With the bound at three it is on the paper stack since 16:35 that day, deployed and verified, and has '
          'not traded there.',
-         'so the unit\'s wait has not been seen on a gateway with its bound at three seconds (one round trip in a '
-         'regular session is owed)')
+         'so the unit\'s wait after a fill has not been seen on a gateway with its bound at three seconds (one round '
+         'trip in a regular session is owed)')
     assert 'It has not traded there with the bound at three.' not in flat(part)
     assert 'the unit has not traded on the paper gateway' not in flat(part)
+    # The paper session of 2026-12-20, with every venue closed: orders were asked on that stack and none filled,
+    # and one wait of the unit was seen, for a connection's first read of the positions. So the part no longer
+    # says that no order was asked after the restart, nor that the unit's wait has not been seen on a gateway with
+    # its bound at three seconds - and it still says that nothing of the model was played against a gateway.
+    says(10, 'On 2026-12-20, a Sunday with every venue still closed, the stack was exercised with that bound',
+         'every order was refused, or rested at the broker and was cancelled, and none filled',
+         'Its wait for a connection\'s first read of the positions was seen there once with that bound, on '
+         '2026-12-20 with every venue closed',
+         'waited 0.53 s',
+         'none of the model\'s sequences has been played against a gateway',
+         'nothing the model plays was played against a gateway',
+         'A position row without a size was not seen there.')
+    assert 'no order was asked after the restart.' not in flat(part)
+    assert 'so the unit\'s wait has not been seen on a gateway' not in flat(part)
     # ... and which tree "the published tree" is, where the part sets the unit beside it: the tree of 2026-12-16,
     # without the unit. Where the bound of three seconds is set beside the unit at two, the tree is named by its
     # commit and is not called "the published tree".

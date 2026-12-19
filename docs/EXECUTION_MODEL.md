@@ -2658,7 +2658,11 @@ bound at two seconds: once after an opening fill from flat in the regular sessio
 (`docs/REMEDIATION_2026-12.md`, the checks on the paper account, "Taken"), and then in the
 session that measured the thirteen first fills ("The bound of three seconds", below).
 With the bound at three it is on the paper stack since 16:35 that day, deployed and
-verified, and has not traded there.
+verified, and has not traded there. On 2026-12-20, with every venue closed and nothing
+filling, one wait of the unit was seen there with the bound at three seconds: 0.53 s for a
+new connection's first read of the positions ("What the model cannot say of the third
+second", below, and the record's paper checks, "Taken"). That is the third state of the
+unit, which none of these sequences plays.
 
 **And a sweep of the two trees against that broker, outside the catalogue: no verdict is
 new, and nothing is sent less.** After the gate the published tree and this one were set
@@ -3071,7 +3075,13 @@ carried.
 **What the model cannot say of the unit.** State (b) altogether, and what state (c)
 changes: nothing the model plays has a position row without a size, and no sequence has
 the first positions read of a connection arrive inside the wait while its set-up is still
-owed. That the wait is taken before the order lock and never under it, that orders that
+owed. (That second case is what the paper gateway showed once, on 2026-12-20, at the real
+stack: an order of an instrument that a new connection had not listed waited 0.53 s for
+the connection's first read of the positions, and an exit of a holding that the
+connection's own connect had listed was placed at once while the set-up was owed. It is
+an observation of the stack and no sequence of the model: nothing the model plays was
+played against a gateway. A position row without a size was not seen there.) That the
+wait is taken before the order lock and never under it, that orders that
 wait go on in the order they were asked, that it ends when the socket drops, that a
 request cancelled inside it leaves nothing behind, that a trade made elsewhere on the
 instrument inside the bound after an own fill costs the rest of it, that an order
@@ -3104,7 +3114,11 @@ seed and no broker of the gateway was changed to bring the model onto it.**
 and has been on the paper stack since 16:35 that day**: deployed, the stack verified
 after its restart, and the constant read as 3.0 in the container. Nothing has
 traded there with the bound at three seconds: the venues were closed, and no order was
-asked after the restart. The unit with its bound at two seconds had been published
+asked that day after the restart. On 2026-12-20, a Sunday with every venue still closed,
+the stack was exercised with that bound - resting orders, two drops of the trader's API
+socket, a restart of trader_service and a restart of the gateway container: every order
+was refused, or rested at the broker and was cancelled, and none filled (the record's
+paper checks, "Taken"). The unit with its bound at two seconds had been published
 earlier the same day and was on the paper stack from 04:52 to 16:35, which is where the
 session above ran; `44a61721` is that tree as it was published, and what follows sets
 the tree with the bound at three seconds beside it.
@@ -3376,8 +3390,18 @@ direct order that ONLY reduces at the far end of its documented terms (that take
 of storage and a second client, which are not built: the one request that was staged near
 the deadline has an opening part); and the gateway: the tree with the bound at three
 seconds is on the paper stack since 16:35 on 2026-12-19 (Sydney time), deployed and
-verified, and nothing has traded there with it, so the unit's wait has not been seen on a
-gateway with its bound at three seconds (one round trip in a regular session is owed);
+verified, and nothing has traded there with it, so the unit's wait after a fill has not
+been seen on a gateway with its bound at three seconds (one round trip in a regular
+session is owed). Its wait for a connection's first read of the positions was seen there
+once with that bound, on 2026-12-20 with every venue closed: an order of an instrument
+that the new connection had not listed, asked at the moment the trader reconnected after
+its socket had been down for 2.0 s, waited 0.53 s - the trader's line reads `waited 0.53s
+before the account order lock for this connection's first read of the account's
+positions: it is there` - and was then judged as every order is (it was refused, as it is
+without the wait); and an exit of a holding that the connection had listed was placed at
+its first asking while the set-up was owed, with no wait. That session had no fill and no
+wait that reached its third second, and it was the stack on the paper gateway, not the
+model: none of the model's sequences has been played against a gateway;
 and the broker of the measured message order tells the late report after every fill of a
 flat position, where the gateway was seen to tell it late only after the first fill in a
 name that its list had no row for (section 11). The unit's own tests hold the first two

@@ -163,11 +163,43 @@ measurement, there and in the nine:
   (one walk of the soak's fixed seed has it: a quarter of a second). Whether IBKR's status
   runs ahead of its execution reports is not measured.
 
+## Seen on 2026-12-20 around reconnects and restarts, with no fill
+
+One more session of the paper stack is on record, of 2026-12-20, with every venue closed
+(`docs/REMEDIATION_2026-12.md`, the checks on the paper account, "Taken"): two drops of the
+trader's API socket, a restart of trader_service and a restart of the gateway container,
+with two GTC stops working throughout. Nothing filled, so it adds nothing to the
+measurements around a fill above. What it showed of the gateway, read off the trader's log
+and the replies of its commands:
+
+* A new connection was told the account's positions by its own connect. The first exit of
+  a holding asked after the socket had returned was placed at its first asking (answered
+  in 0.18 s), 1.06 s before the connection's set-up completed. An order of an instrument
+  that the connection had not listed waited 0.53 s for the set-up's own read of the
+  positions: unit W1's third state, seen on a gateway for the first time, with the unit's
+  bound at three seconds.
+* Both working stops were listed after the second drop, after the restart of
+  trader_service and after the restart of the gateway container.
+* While the gateway container was starting, two reconnection attempts of the trader ended
+  in `ConnectionError: Peer closed connection during the handshake`, and the third
+  connected, 15 s after the drop.
+
+It was the real stack on the paper gateway and not a recording: nothing was replayed
+against the simulated gateway, no row above moves to "measured" by it, and none of the
+model's sequences was played against a gateway. A read of the positions that does not
+come inside the unit's bound, and a position row that states no size, were not seen. One
+thing it showed that the simulated gateway does not do is the first line of the list
+below.
+
 ## Not modelled at all
 
 Absent, not approximated; a scenario that needs one of these cannot be
 expressed against this gateway.
 
+* A port that takes a connection while the gateway is starting and closes it during the
+  handshake (the paper stack, 2026-12-20, above; the same two lines at the gateway's own
+  nightly restart of 2026-12-19). Here a stopped gateway refuses the connection
+  (`gateway.down`). Production counts either as a failed attempt and tries again.
 * Fragmented or coalesced frames, half-open sockets, a gateway that still holds
   a dead connection (326 persisting after a drop).
 * Market data beyond one snapshot burst: streaming ticks, spreads, delayed data,
