@@ -448,6 +448,21 @@ refuse_docker_beside_host_services() {
     exit 1
 }
 
+# Docker mode needs docker or podman. ./docker.sh finds the one that answers
+# (and tries to start one that is installed and not running); with neither
+# installed there is nothing for it to find, and the reader is better told
+# here what the choices are.
+need_a_container_runtime() {
+    if command -v docker >/dev/null 2>&1 || command -v podman >/dev/null 2>&1; then
+        return 0
+    fi
+    err "run.sh: neither docker nor podman is installed, and without an option ./run.sh runs MMR in containers."
+    err "  Get Docker Desktop:      https://docker.com/products/docker-desktop   (or: brew install podman)"
+    err "  Or run without one:      ./run.sh --no-docker   (the services on this machine, beside your own TWS / IB Gateway)"
+    err "  What each way needs:     ./run.sh doctor"
+    exit 1
+}
+
 # Send the running launcher its own stop signal and wait for it to finish:
 # it stops the services in order (strategy, trader, data) and then ends.
 # 0 = stopped, 1 = none was running, 2 = still there after the wait.
@@ -501,6 +516,7 @@ cmd_start() {
         docker)
             refuse_mode_options_in_docker
             refuse_docker_beside_host_services
+            need_a_container_runtime
             say "Starting MMR in Docker (IB Gateway + MMR, a container each)."
             say "  Other ways: ./run.sh --no-docker (no containers), ./run.sh --hybrid; ./run.sh --help"
             if [ "$NEWS" = true ]; then
@@ -519,12 +535,12 @@ cmd_start() {
                 usage_error "--news starts the news scraper's containers, and --no-docker never calls docker or podman: leave one of them out"
             fi
             ensure_uv || exit 1
+            refuse_beside_running_services
             say "Installing the project's Python packages (uv sync)..."
             if ! uv sync --project "$MMR_DIR"; then
                 err "run.sh: uv sync failed, so nothing was started. Its output is above."
                 exit 1
             fi
-            refuse_beside_running_services
             engine --no-docker
             ;;
     esac
@@ -539,6 +555,7 @@ cmd_restart() {
         docker)
             refuse_mode_options_in_docker
             refuse_docker_beside_host_services
+            need_a_container_runtime
             if [ "$NEWS" = true ]; then
                 exec "$DOCKER_SH" -n -g
             fi

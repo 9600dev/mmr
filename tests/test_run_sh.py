@@ -157,8 +157,11 @@ def test_no_docker_starts_the_services_beside_a_listening_gateway_and_never_call
     run = run_sh(box, '--no-docker', until=services_are_up)
     assert run.returncode is None, run.output                 # up and supervised
     assert container_calls(run) == []
-    assert run.calls[0]['cmd'] == 'uv' and run.calls[0]['argv'] == ['sync', '--project', str(box.app)], (
-        'the dependencies come first')
+    # First run.sh's own look (do the services already answer here?), then the dependencies,
+    # and only then the engine.
+    own = run.calls[:len(SERVICE_PORTS) + 1]
+    assert [(call['cmd'], call['argv'][-1]) for call in own[:-1]] == [('nc', port) for port in SERVICE_PORTS]
+    assert (own[-1]['cmd'], own[-1]['argv']) == ('uv', ['sync', '--project', str(box.app)])
     assert {launch['env']['TRADING_MODE'] for launch in run.services().values()} == {'paper'}
     assert set(run.services()) == set(SERVICES)
     assert ('127.0.0.1', '7497') in run.probes()
@@ -248,6 +251,7 @@ def test_a_host_start_beside_services_that_already_answer_is_refused(box):
         run = run_sh(box, where)
         assert run.returncode == 1, run.output
         assert run.commands(ENGINE) == [] and container_calls(run) == []
+        assert run.commands('uv') == [], 'refused before anything is installed'
         assert 'already answer on this machine' in run.output and 'trader_service (port 42001)' in run.output
         assert './run.sh stop' in run.output and './run.sh cli' in run.output
 
@@ -259,6 +263,17 @@ def test_the_docker_stack_is_not_started_beside_services_running_on_this_machine
     assert run.returncode == 1 and container_calls(run) == [], run.output
     assert f'their launcher is PID {process.pid}' in run.output and './run.sh stop' in run.output
     assert process.poll() is None
+
+
+@pytest.mark.parametrize('command', [(), ('start',), ('restart',)])
+def test_without_docker_or_podman_the_docker_way_says_what_the_choices_are(box, command):
+    (box.bin / 'docker').unlink()
+    (box.bin / 'podman').unlink()
+    run = run_sh(box, *command)
+    assert run.returncode == 1 and run.commands('docker.sh') == [], run.output
+    for said in ('neither docker nor podman is installed', 'https://docker.com/products/docker-desktop',
+                 './run.sh --no-docker', './run.sh doctor'):
+        assert said in run.output, (said, run.output)
 
 
 # ── inside the MMR container ─────────────────────────────────────────────────────────────────
