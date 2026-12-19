@@ -922,23 +922,26 @@ Out of session, an absent `trade_age_s` is normal and expected.
   where no report came and a second fill of the trader's own undid the first
   (an own BUY 100 and then an own SELL 100: the size told before both is the
   size after both). Expect the line after the FIRST fill in a name the
-  account's position list has no row for, and after no other fill: there the
-  paper gateway repeats the old size about 12 ms after the fill and told the
-  true one 0.9 to 1.95 s after it (2026-12-19, the US regular session,
-  thirteen such fills of thirteen; 1.42 s and 1.50 s in two thin sessions
-  before that). Seen in that session, each order placed at its first asking:
+  account's position list has no row for; a late report has been measured
+  after no other kind of fill. There the paper gateway repeated the old size
+  about 12 ms after the fill and told the true one 0.9 to 1.95 s after it
+  (2026-12-19, the US regular session, thirteen such fills of thirteen;
+  1.42 s and 1.50 s in two thin sessions before that). Seen in that
+  session, each order placed at its first asking:
   `an order on conId 9599491 waited 0.87s before the account order lock for
   the broker's position report after a fill of this service's own order: it
   is there. It is judged now, as every order is` for a sale asked about
   0.04 s after such a fill, 1.10 s for a `protect` asked right after a
   bracket entry had filled, and 1.80 s for the cover of a short. After every
-  other fill - an add, a partial sale, a fill to flat, and also a new opening
-  in a name that already has a row (a row of size zero left by a round trip
-  earlier in the day counts) - the new size arrives before the fill's own
-  status: expect no line. The line is written only when an order on the instrument
-  is asked while the state holds. Orders that wait go on in the order they
-  were asked; an order of ANOTHER instrument asked during a wait takes the
-  account order lock first, and the order that waited then queues behind it.
+  other fill that was measured (more than twenty-five in that session) - an
+  add, a partial sale, a fill to flat, and also a new opening in a name that
+  already has a row (a row of size zero left by a round trip earlier in the
+  day counts) - the new size arrived before the fill's own status: expect no
+  line. A partial fill of one order has not been measured. The line is
+  written only when an order on the instrument is asked while the state
+  holds. Orders that wait go on in the order they were asked; an order of
+  ANOTHER instrument asked during a wait takes the account order lock
+  first, and the order that waited then queues behind it.
 - `auto-executor: … skip` decisions (cooldown, no-pyramiding, SELL-while-flat,
   already-executed-bar, `stale_bar`) — these are correct behavior, logged for
   audit. A `stale_bar` skip means the gate refused to open on old data;
