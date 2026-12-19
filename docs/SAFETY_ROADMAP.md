@@ -16,9 +16,10 @@ nothing here was measured on a live account):
   (four, not three), the order rate (per owner, beside an account-wide
   ceiling) and the resize grow (deferred by the server).
 - **Tranche 2** - Phase 0 (the verification toolchain) and Phase 1
-  (`ApprovedOrder`) shipped. Phase 2 (proposer/approver split) is built and
-  off by default. Phase 2b (proposer context isolation) is designed and
-  nothing of it is built. Turnover caps are built and off by default. Of the
+  (`ApprovedOrder`) shipped. Phase 2 (proposer/approver split) is built: the
+  trusted / untrusted review surface is always on, the notional tier and the
+  role gate are off by default. Phase 2b (proposer context isolation) is
+  designed and nothing of it is built. Turnover caps are built and off by default. Of the
   five numbered items under "Tranche 2 - designed, not built": **1** (leverage
   check on the direct order path) built, 2026-09-14; **2** (strategy runtime
   isolation) built in part - callbacks run in a child process per strategy,
@@ -770,6 +771,13 @@ No single order is wrong. The damage is commissions, slippage and market impact
 bleeding out over hours, plus a wash-trade pattern that looks bad to a broker.
 `max_signals_per_hour` is the nearest existing control and counts ORDERS, not
 value: 20/hour is trivial at $500 each and $1M at $50k each.
+
+**Note, 2026-12-20.** `max_signals_per_hour` counts the submissions of ONE
+owner, so orders that each carry a label of their own are never limited by
+it. Since December 2026 there is an account-wide count as well,
+`max_opening_orders_per_hour` (off by default; the note under tranche 1's
+rate limit). It too counts orders, not value: the turnover caps below are
+still the only limit on cumulative notional.
 
 **Why it can exist at all.** The obvious objection is that a turnover cap could
 refuse an exit, which breaks the rule the whole system rests on. It resolves
