@@ -780,7 +780,7 @@ the paper gateway, several should be answered before a live gateway is armed.
   2026-11-15, no mutation pass was made after the December remediation, and
   a pass through the runner cannot complete on the current tree until one
   test of the mutation oracle is put right
-  (`docs/VERIFICATION_2026-12.md`, section 7).
+  (`docs/VERIFICATION_2026-12.md`, "Limits of this verification").
 - ~~**J11. The older kernel's `deal.pure` / `deal.has()` contracts run at order
   time** and patch `socket.socket` / `sys.stdout` process-wide around every
   call. `gateway_recovery` was written to avoid that; the existing modules were
@@ -983,9 +983,9 @@ of E the snapshot subscriptions and the shortable-shares stream are done.
   about a live gateway has been measured) stands before arming one.
 - **Cluster K**: K1 to K5.
 - **The verification gates that are not re-recorded** (J10 and
-  `docs/VERIFICATION_2026-12.md`, section 7): mutation floors for 23 of the
-  72 modules in scope, no coverage floor, no mutation pass since the
-  remediation.
+  `docs/VERIFICATION_2026-12.md`, "Limits of this verification"): mutation
+  floors for 23 of the 72 modules in scope, no coverage floor, no mutation
+  pass since the remediation.
 
 ## Design note — shared infrastructure
 
