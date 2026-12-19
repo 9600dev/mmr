@@ -7,6 +7,16 @@ policy live in the repo, not in a clearable scratchpad. (Pattern borrowed
 from sibling-project's DESIGN.md §7, which caught two real bugs in its first five
 live days.)
 
+This guide says what to watch and what a line means. How the order path
+behind those lines was verified in December 2026 - tests, contracts, the
+end-to-end execution model - and what that does not cover is in
+[`VERIFICATION_2026-12.md`](VERIFICATION_2026-12.md). The repairs, unit by
+unit, with the tests that hold each, what was seen on the paper account and
+what is still open, are in [`REMEDIATION_2026-12.md`](REMEDIATION_2026-12.md),
+and the model has its own manual, [`EXECUTION_MODEL.md`](EXECUTION_MODEL.md).
+Every measurement quoted here was made on the paper gateway and the paper
+account; none on a live account.
+
 ## Quick start
 
 ```bash
@@ -659,6 +669,7 @@ follow the newest session file and switch automatically after a restart.
 | trader pulse (`pulse ib_connected=…`) | `trader_service_<ts>.log` |
 | a stop of trader_service: `shutdown: closing <step> failed (...)` (ERROR; the later steps still run), `shutdown: the order record was closed with N broker order event(s) not yet in the journal` (ERROR: check orders and reservations after the restart), `... audit copies not yet delivered to the event store` (WARNING: the next start delivers them), `IB Gateway reconnection ended (...): trader_service is shutting down` (INFO), `start-up read interrupted by shutdown: ...` (WARNING: an ordinary stop that arrived during the first account read) | `trader_service_<ts>.log` |
 | `reconnection attempt N did not end connected and set up (...): trying again` (ERROR): the reconnect loop found its new connection gone, or not set up, when its set-up returned; it tries again on its backoff | `trader_service_<ts>.log` |
+| `reconnection attempt N failed: ConnectionError: Peer closed connection during the handshake` (ERROR): the gateway is restarting and the attempt was refused during its handshake; the loop tries again. Seen twice at a restart of the gateway container and twice at the gateway's own nightly restart, each time followed by `reconnected to IB Gateway on attempt 3` (INFO) 15 to 16 s after the drop (paper, 2026-12-19 and 2026-12-20) | `trader_service_<ts>.log`; also `errors.log` |
 | `portfolio summary answered from memory: ... N remembered row(s) claim a size the broker has not confirmed on this read: ...` (WARNING, once per distinct set of rows per process): the rows stay listed; `mmr positions` is what an order is judged against. Expect one after a reconnect before the first portfolio update | `trader_service_<ts>.log` |
 | `risk limits changed at runtime (NOT persisted — trader.yaml wins on the next restart): ...` (WARNING): a limit changed on the running service with `mmr risk`. Written by the logger `trader_service_api` | `trader_<ts>.log` (the catch-all) and `logs/debug.log`; NOT `trader_service_<ts>.log` |
 | all ERROR+ from any named logger | `errors.log` (plus the service file) |
@@ -795,7 +806,10 @@ Reads:
 - `unsettled_reservations` **> 0 with nothing working at IB** → read
   `mmr reservations` before anything else. Since 2026-12-16 (the owner's answer
   of that day, "Count only blocking rows") the count, in the pulse and in
-  `status`, is of the reservation rows that HOLD exit capacity now, by the
+  trader_service's own status, is of the reservation rows that HOLD exit
+  capacity now (`mmr --json status` does not carry the field, as found on
+  2026-12-20, and the command's table does not print it: read the pulse
+  line, or `mmr reservations`), by the
   judgement that marks a row `blocking: true` in `mmr reservations` (one
   function judges for both; the count is made on the rows the trader already
   holds - those the last complete journal read left in its cache, merged with
@@ -837,7 +851,8 @@ Reads:
   differently, or it could not judge the rows - `the reservations that hold
   exit capacity could not be counted (...): the pulse and status carry
   unsettled_reservations=None until they can; `mmr reservations` lists the
-  rows`. A row whose working orders or quantities
+  rows` (`status` in that line is the trader's own status, not the
+  command). A row whose working orders or quantities
   cannot be read is counted; the count is None, never a smaller number, when
   the rows cannot be judged. A reservation taken in memory while the order
   journal could not be written (an exit or protective order reserved during a
@@ -886,6 +901,19 @@ Out of session, an absent `trade_age_s` is normal and expected.
   (`ibrx farm status:` INFO lines, code 2103/2105/2119 — G2) when they
   resolve within a few minutes.
 - Single reconcile-RPC timeouts while trader_service restarts.
+- `reconnection attempt N failed: ConnectionError: Peer closed connection
+  during the handshake` (ERROR, trader log) for the first attempts after the
+  gateway container has restarted, when `reconnected to IB Gateway on attempt
+  N` (INFO) follows. The attempts are refused during the gateway's own
+  handshake. Seen on paper: two such lines and a reconnection on the third
+  attempt, 16 s after the drop, at the gateway's own nightly restart
+  (2026-12-19, 17:59 Sydney time), and the same 15 s after the drop at a
+  `docker restart` of the gateway container (2026-12-20: a full login, the
+  API answering about 14 s later, the set-up complete about a second after
+  the reconnection). The pulse read `ib_connected=False ...
+  unsettled_reservations=2 ... setup=pending` meanwhile, with two GTC stops
+  working at IB; both were listed again after it. Escalate when the
+  attempts go on without the INFO line.
 - `auto-executor: refused <strategy> conId <n>: <VENUE> regular session closed
   at HH:MM; a market order sent at HH:MM <zone> is held until the next session`
   (WARNING) — an entry whose bar ended inside the session and was acted on at
@@ -933,10 +961,24 @@ Out of session, an absent `trade_age_s` is normal and expected.
   is there. It is judged now, as every order is` for a sale asked about
   0.04 s after such a fill, 1.10 s for a `protect` asked right after a
   bracket entry had filled, and 1.80 s for the cover of a short. Those were
-  at the bound of 2 s. The line has not been seen on a gateway with the
-  bound at 3 s: the tree with it is on the paper stack since 16:35 Sydney
-  time on 2026-12-19, deployed and verified, and nothing has been traded
-  there yet. After every
+  at the bound of 2 s. With the bound at 3 s the line after a fill has not
+  been seen on a gateway: the tree with it is on the paper stack since
+  16:35 Sydney time on 2026-12-19, deployed and verified, and nothing has
+  filled there yet. At that bound the line was seen once, in its third
+  form, on 2026-12-20 with every venue closed: `an order on conId N waited
+  0.53s before the account order lock for this connection's first read of
+  the account's positions: it is there. It is judged now, as every order
+  is`, for a direct sell of a stock the account does not hold, asked at the
+  moment the trader reconnected after its socket had been down for 2.0 s
+  (the set-up was owed for about 0.6 s; the order was then refused as it
+  is without the wait, having nothing to reduce). Expect no line for an
+  exit of a holding the connection has listed: after a second drop such
+  an exit was placed at its first asking, 1.06 s before the set-up
+  completed, and after a restart of trader_service the new process placed
+  one 0.75 s after it began to connect, each with no line. The form `a
+  size for the position row of the instrument`, and a first read of the
+  positions that does not come inside the 3 s, have not been seen on a
+  gateway. After every
   other fill that was measured (more than twenty-five in that session) - an
   add, a partial sale, a fill to flat, and also a new opening in a name that
   already has a row (a row of size zero left by a round trip earlier in the
@@ -1076,6 +1118,28 @@ none is an escalation by itself):
 - `order ids were not floored at connection set-up (...)` (trader log, WARNING):
   the journal could not be read in the half second the set-up gives it; the
   first order of the connection reads it again.
+- `could not value SELL 1 <SYMBOL> for the audit trail (no limit, stop or
+  cached price) — recorded as not evaluable` (trader log, WARNING): the
+  order's audit row carries no value in the account's base currency
+  (`notional_evaluable: false`). The words name one cause and there are two:
+  no price to value the order on, or no exchange rate to the base currency.
+  For an exit placed right after a reconnect it was the second (2026-12-20,
+  paper): the order stated a limit price, and the new connection had not
+  delivered the account's exchange rates yet. The exit went out, as it is
+  meant to. Nothing to do for one such line after a reconnect; an open line
+  of the remediation record asks for the line to say which was missing.
+- `place_order()` (trader log, ERROR; the line ends `ERROR::place_order()`
+  and the reason is on the lines under it: `startup_time`,
+  `last_connect_time`, `storage_connected`, `ib_connected: False`, a call
+  stack): an order was asked while the IB socket was down and was refused.
+  Its reply is `REJECTED: intent <id>: place_order()` followed by the same
+  lines, and carries `not_submitted`: nothing was sent. There is one such
+  ERROR for every order asked during the outage (23 for 23 requests on
+  2026-12-20, paper). Read `ib_connected` in it, wait for `reconnected to
+  IB Gateway on attempt N`, and ask again: an exit of a holding the new
+  connection lists is placed at once, also before its set-up has completed.
+  That the diagnosis is many lines, with its reason not on the first, is an
+  open line of the remediation record.
 
 **A currency pair** (seen on the paper gateway on 2026-12-19 with EUR.USD, on
 an account whose base currency is CAD; none of it is repaired, and each point
@@ -1095,7 +1159,11 @@ is an open line of the remediation record):
   and, after it, for an opening probe (a far limit BUY 1) alike. Exits are
   not affected. Whether the
   reading clears at the broker's daily reset, and whether a live account
-  reads the same, is not known. What the owner chose on paper: raise the
+  reads the same, is not known. On 2026-12-20 the paper account's openings
+  were no longer refused (an opening limit was placed and rested); whether
+  the broker's daily reset or the restart of trader_service at 16:35 on
+  2026-12-19 cleared the reading is not established. What the owner chose
+  on paper: raise the
   limit on the running service for the one order (`mmr risk
   --max-daily-loss N`), sell through an approved proposal, put the limit back
   at once. Each change is one WARNING `risk limits changed at runtime (NOT
