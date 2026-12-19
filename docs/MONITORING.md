@@ -1101,8 +1101,11 @@ is an open line of the remediation record):
 - **What `mmr positions` can list.** After the sale back the broker's list
   held a row EUR.USD -20,000 while the EUR cash balance was 0: the row
   reflects the sale and not the purchase. `mmr positions` lists it and `mmr
-  portfolio` does not. With a cash balance of 0 the row is not a holding:
-  check the cash balance at the broker before acting on such a row.
+  portfolio` does not. The row need not be what the account holds: check
+  the cash balance at the broker before acting on such a row. MMR judges an
+  order on the pair against it (`mmr positions` is the read an order is
+  judged against): a BUY of the pair of up to 20,000 would be an exit to
+  the server and face no opening gate - by reading the code, not tried.
 - **The wait before the order lock.** An order on the pair asked within 3 s
   of a fill of the pair would wait those 3 s out and write the WARNING `it
   had not come when the 3s were up`, every time. No such order was asked.
