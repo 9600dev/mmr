@@ -149,7 +149,7 @@ A watchdog inside the gateway container restarts the container, through Docker's
 
 ## How this is verified
 
-**The order path** is everything between a strategy's signal or an operator's command and an order at the broker. In December 2026 (2026-12-10 to 2026-12-19) its decisions, and those of the code around it, were graded against one question: ***if this decision were inverted or removed, would a test fail?*** At the start the answer was "weakly or not at all" for 667 of the 1,729 decisions graded (38.6%). The defects found were numbered, pinned by tests and repaired in part, and the tests that now hold the path were written. This section says what holds it today, how big each layer is, what the tests cover, what has been seen against a real gateway and - with the same weight - [what none of it shows](#what-this-does-not-show).
+**The order path** is everything between a strategy's signal or an operator's command and an order at the broker. From 2026-12-10 to 2026-12-19 it was put to one question: ***if a decision on this path were inverted or removed, would a test fail?*** At the start the answer was "weakly or not at all" for 667 of the 1,729 decisions graded, on the path and in the code around it (38.6%). The defects found were numbered, pinned by tests and repaired in part, and the tests that now hold the path were written. This section says what holds it today, how big each layer is, what the tests cover, what has been seen against a real gateway and - with the same weight - [what none of it shows](#what-this-does-not-show).
 
 What "weakly" meant, concretely: written inline in the placement code, the rule that decides whether a gate record authorises an opening could lose its "could not be read" case and still pass 1,205 tests; the rule that adds up what working exits can still sell could have "sum" replaced by "largest" - 130 shares working against 100 held - and pass 717. Both are now small modules of their own, with contracts and with properties that name the harm.
 
@@ -264,7 +264,7 @@ It is not closed, and that is said as plainly: where the report does not come in
 | | 2026-12-09 (`bb948829`) | 2026-12-20 (`32b84941`) |
 |---|---:|---:|
 | Test files | 405 | 1,137 |
-| Tests | about 9,740 | 91,459 |
+| Tests collected for a whole run | about 9,740 | 91,459 |
 | Lines of test code | 116,426 | 595,568 |
 | Lines of code under `trader/` | 76,837 | 109,247 |
 | Test files in the specification (`tests/invariants/`) | 25 | 98 |
@@ -282,7 +282,7 @@ There are 2,480 commits between the two. The defect register, as it stood on 202
 
 A simulated broker can be wrong about the real one, so the paper gateway is the last check, not an optional one.
 
-- **2026-12-08 to 2026-12-12** - the `ib_async` 3 port and its reconnect paths, and a drill of the gateway-recovery watchdog.
+- **2026-12-08 to 2026-12-12** - the `ib_async` 3 port and its reconnect paths, and a drill of the gateway-recovery watchdog: a staged "logged out" statement restarted the gateway, and a socket drop or an internet cut did not. What no drill can stage is the state the watchdog exists for - a gateway logged out with its network up - so a restart triggered by the real trader's own statement has not been seen.
 - **2026-12-14 to 2026-12-16** - the measurements behind single repairs (what a new connection replays, open-order reads across API clients, quote types, the order of the gateway's messages around a fill) and a round trip on each published build.
 - **2026-12-19, US regular session** - about forty fills; the wait for the position report engaged three times and ended on the true size each time (the example above). A currency-pair test in the same session found things nobody has repaired: the broker's position list did not mirror the pair's fill, the sale back was judged an opening, and the account's daily-loss check then refused every opening of the account (it no longer did on 2026-12-20; what cleared it is not established).
 - **2026-12-20, every venue closed, nothing could fill** - resting orders behaved as documented: an opening limit refused unless it says `--overnight` or `--no-outside-rth`; `protect` placing a stop, replacing it and naming the one it replaced, and refusing a trigger on the wrong side of the market; `close` held for the open with its stop cancelled and named; `resize-positions --dry-run` showing protected rows as deferred; `cancel-all`; `reconcile` with no divergence. Two socket drops, a restart of `trader_service` and a restart of the gateway container, with two GTC stops working throughout: both were listed after each. The wait for a new connection's first positions read was seen once (0.53 s). The session also turned up five flaws in replies and log lines, none about what reaches the broker and none repaired - one is noted under [the pipeline](#the-propose--approve-pipeline).
