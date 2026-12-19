@@ -7098,7 +7098,7 @@ there).
 **Defects.** None of the register. The owner's decision of 2026-12-19 on the bound of unit W1 ("Answered
 2026-12-19", below, answer 9): asked "Raise the W1 bound from 2 s to 3 s?", with the recommendation to do so, he
 answered "whatever you recommend". Answer A of 2026-12-16 keeps its words ("Wait 2 s, then as today"); the figure of
-the bound is 3 s since this unit. And his decision of the same afternoon on the direct door's deadline, which was
+the bound is 3 s since this unit. And his decision of that afternoon on the direct door's deadline, which was
 put to him with the one staged request that meets it at 3 s (answer 10): "Keep 27 s, publish".
 
 **What was wrong.** No order was misjudged at 2 s: in the session that led to the decision every order that waited
