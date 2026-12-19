@@ -111,6 +111,8 @@ cannot check it, and you are back to trusting the diff.
 
 Appendix A. [What live testing finds, and what the toolchain finds](#appendix-a-what-live-testing-finds-and-what-the-toolchain-finds)
 
+Appendix B. [Beyond the kernel - the December 2026 execution verification](#appendix-b-beyond-the-kernel---the-december-2026-execution-verification)
+
 ---
 
 ## 1. The problem with tests
@@ -2489,7 +2491,842 @@ conceived. Live testing samples the ones you did not. Neither is the safety
 result on its own: the findings that mattered most came from running one, then
 using it to aim the other.
 
-### Further reading
+---
+
+## Appendix B: Beyond the kernel - the December 2026 execution verification
+
+*Written 2026-12-20. Every count in this appendix is of the tree at commit
+`32b84941` unless it names another, and was taken by a command. Snippets are
+copied from that tree. "The base" is `bb948829`, the tree of 2026-12-09.*
+
+Sections 2 to 8 teach the toolchain on a few hundred lines of pure arithmetic.
+This appendix is about what happened when the question behind them was put to
+everything between that arithmetic and the broker. It teaches the techniques
+the earlier sections do not have, in the same form, and it ends with what the
+work did not show (B.13). Do not skip that part.
+
+This is a teaching text, not the report. The report is three documents:
+[`VERIFICATION_2026-12.md`](VERIFICATION_2026-12.md) ("the summary": what was
+assessed, how to run each gate, the limits),
+[`EXECUTION_MODEL.md`](EXECUTION_MODEL.md) (the manual of the model in B.8) and
+[`REMEDIATION_2026-12.md`](REMEDIATION_2026-12.md) ("the record": every repair,
+unit by unit, and everything still open). "The record, entry X" means the entry
+headed X in that file.
+
+### B.1 The premise that broke
+
+Section 12 says: pick the dangerous core, and be ruthless about how small it
+is. That advice stands. What it does not tell you is how to check that the line
+was drawn in the right place, and MMR had drawn it too tightly. The first
+measurement was plain coverage:
+
+```python
+# scripts/coverage_gate.py (from its module docstring)
+The suite's coverage was first measured on 2026-12-10 (9,740 tests, line and
+branch): 74% of the lines and 67% of the branches of ``trader/``. The total
+hid the thing worth knowing. The contracted kernel was at 98-100%; the code
+that turns a kernel answer into a broker order was not (``trading_runtime.py``
+76%, ``sdk.py`` 68%, ``ibreactive.py`` 63%, ``mmr_cli.py`` 44%), and inside it
+whole decisions ran under no test at all - 28 of the 198 statements of
+``_place_expressive_order``, 21 of ``reserve_broker_order``'s 55, 7 of
+``split_for_order``'s 18.
+```
+
+`_place_expressive_order` is the function every approved order goes through.
+And coverage only finds the statements no test runs. The stronger question is
+the one mutation testing asks of a kernel, put by hand to a whole path:
+
+> **If this decision were inverted or removed, would a test fail?**
+
+Every decision on the order path was listed and graded against it. The pure
+kernel met it. The code around the kernel did not: a large share of its
+decisions were held weakly or by nothing (the summary has the grades, under
+"The question, and the answer"). The reason is worth more than the count. A
+kernel's answer is only as good as the question it is asked, and who asks it,
+and when.
+
+**The defect.** With approval of every opening order switched on, the request
+handler looked at the position once, saw 100 held, classified SELL 100 as a
+pure reduction and let it past the approval requirement. The server looked
+again a moment later, under the order lock. By then the position was gone, and
+SELL 100 went out as an opening order that no proposal had approved. The
+classifier was right both times. The short was opened between its two answers
+(the record, entry U01).
+
+No property of the classifier can see that. The defect lives in the
+composition, which is what "the core is small" had left to ordinary tests.
+Answering the question for the whole path took, from the base to `32b84941`:
+test files 405 to 1,137; lines of test code 116,426 to 595,568, while the lines
+under `trader/` went from 76,837 to 109,247; `@given` functions 124 to 1,059;
+functions with a `deal` contract 42 to 159. The tests grew five-fold over code
+that grew by less than half. That is the price of holding a path instead of a
+kernel.
+
+> **In the LLM loop.** Ask a model to "verify the order path" and it verifies
+> what is easy to verify: the pure functions, again. The grading question has
+> to be put, decision by decision, to the code that calls them, and the first
+> deliverable is a list of the decisions nothing holds. Ask for that list
+> before you ask for a single test.
+
+### B.2 Extract, then contract
+
+Section 2 ended on the check at the placement chokepoint: an opening order must
+carry a gate record that authorises it. Until December that check was a few
+lines inside the chokepoint, where no contract, CrossHair target or mutation
+scope could be attached to it. The module that holds the rule now
+(`trader/trading/gate_evidence.py`) records in its docstring what that had
+cost: "dropping ``unevaluable`` from it passed 1,205 tests".
+
+The extraction changes no behaviour. It moves the decision to where the tools
+can reach it, and then states it twice: once as a body, and once as
+postconditions that share no expression with the body.
+
+```python
+# trader/trading/gate_evidence.py (two of record_refusal's five postconditions)
+@deal.ensure(
+    lambda _: _.result is not None or not any(
+        str(state) in ('fail', 'unevaluable') or str(state).startswith(('fail:', 'unevaluable:'))
+        for _name, state in (_.checks or {}).items()),
+    message='authorised an opening order whose record holds a failed or unevaluable check')
+# Refusing IMPLIES a reason. Without this half a body that refuses everything
+# satisfies the two above; today's rule refuses nothing else.
+@deal.ensure(
+    lambda _: _.result is None or not _.checks or any(
+        str(state) in ('fail', 'unevaluable') or str(state).startswith(('fail:', 'unevaluable:'))
+        for _name, state in _.checks.items()),
+    message='refused a record that is not empty and holds no failed or unevaluable check')
+def record_refusal(checks: Optional[Mapping[str, object]]) -> Optional[str]:
+    ...
+```
+
+Now put the old mistake back: the rule with `unevaluable` dropped, behind the
+production name, the way a bad edit or a mutant would put it there (the script
+swaps the body as `_with_body` does in
+`tests/test_chokepoint_kernel_contracts.py`):
+
+```console
+$ python wrong_body.py
+the rule            -> "failed or unevaluable checks ['leverage']"
+unevaluable dropped -> None
+behind the contract -> PostContractError: authorised an opening order whose record holds a failed or unevaluable check (where result=None)
+```
+
+The edit that 1,205 tests had accepted is now an exception at the first call,
+a counterexample for CrossHair to find, and a mutant the tests kill. Copy two
+details. The contracts come in both directions, because "authorising
+implies evidence" alone is satisfied by a function that refuses everything. And
+they do not call `disqualifies`, the helper the body uses: a contract that
+shares an expression with its body repeats the body's mistake.
+
+> **In the LLM loop.** Extraction is the step a model does not volunteer. For a
+> retrofit the instruction that works is narrow: *move this decision out
+> verbatim, change nothing, then state it a second way.* Ask for a better rule
+> in the same change and you can no longer tell a behaviour change from an
+> extraction error. Where the old rule looks too weak, write the stronger rule
+> as a pin (B.4) and leave the body alone.
+
+### B.3 Name the wrong implementations before writing the tests
+
+Mutation testing (section 6) asks whether the tests notice a changed operator.
+It cannot propose the mistake a person, or a model, would actually make: the
+wrong rule that is plausible. So write those down first, as code, each under
+its own name.
+
+```python
+# tests/test_chokepoint_kernel_contracts.py (comments left out, list shortened)
+def _state_m01(value):
+    return str(value).split(':', 1)[0] in ('fail',)
+
+@pytest.mark.parametrize('wrong, convicting', [
+    (_state_m01, 'unevaluable:margin-data'),
+    (_state_m01, 'unevaluable'),
+    ...
+], ids=lambda value: getattr(value, '__name__', repr(value)))
+def test_the_vocabulary_contract_rejects_a_wrong_classification(wrong, convicting):
+    assert wrong(convicting) != disqualifies(convicting), 'the example does not separate the two'
+    assert _rejections(disqualifies, (convicting,), wrong(convicting))
+    assert not _rejections(disqualifies, (convicting,), disqualifies(convicting))
+```
+
+The three assertions are the method. The first says the input really separates
+the wrong rule from the right one, so the test cannot pass for the wrong reason
+(section 6, "confident-looking tests that verify nothing"). The second says the
+contract rejects the wrong answer. The third is the control: it does not reject
+the right one.
+
+**The defect.** The same file holds, as one row named `sum-to-max`, the wrong
+rule that mattered most in the code beside it: what the working sell orders of
+a position can still execute, computed as their largest instead of their sum.
+The kernel that now holds that rule (`trader/trading/reduction_capacity.py`)
+records in its docstring that the wrong version "passed 717 tests (stops of 60
+and 40 on 100 held then let a third SELL 30 work: 130 against 100)". A hundred
+and thirty shares of sell orders working against a hundred held is how an exit
+becomes a short.
+
+Each package of the December work was given such a list, drawn from the grading
+in B.1, and its tests had to fail on each entry (the summary has the total,
+under "The method").
+
+> **In the LLM loop.** A model writing tests after the code tests the code it
+> wrote. A list of wrong implementations written *before* the tests turns the
+> job around: the tests are judged by what they reject. Ask for it so: *for
+> each decision, the cheapest wrong version that still looks reasonable, and
+> the input on which it differs from the right one.*
+
+### B.4 Pin before you fix
+
+A defect you have found and cannot fix today is knowledge. Maybe the fix needs
+a decision that is not yours. Maybe the first fix made something else worse and
+was taken out. In most projects that knowledge goes into a ticket and the suite
+stays green over the defect. Here it becomes a test that states the behaviour
+that is *wanted*, marked as an expected failure, strictly:
+
+```python
+# tests/test_close_beside_a_row_without_size_and_an_unusable_quote.py, as first committed (a02fc425)
+@pytest.mark.xfail(strict=True, reason=(
+    'OPEN, for the owner (...): '
+    'a close whose position row states no size when it is classified, and its size from the first wait, is '
+    'refused on a quote no opening may use. Before D60 this SELL 100 was placed. ...'))
+...
+async def test_finding_a_close_whose_row_states_its_size_during_the_waits_goes_out_on_a_quote_no_opening_may_use(
+        tmp_path, path, limit, quote):
+    ...
+        assert _rows(stack.broker.sent) == [('SELL', 100.0, 'LMT' if limit else 'MKT')]
+```
+
+**The defect.** Two rules, each right alone, met in the first moments of a
+connection. A position row that states no size yet counts as nothing held, so
+the sale of that holding is "not an exit". An opening may not be valued on a
+halted or hours-old quote. Both fail closed. Together: 100 shares held, SELL
+100 asked on a halted quote, and the close was refused for good. Two repairs
+were built and measured, and each let real openings through on an unusable
+quote. So neither landed, the defect was pinned exactly as found, and the
+question went to the owner (the record, entry M4).
+
+`strict=True` is what makes a pin worth having, because it is read in both
+directions. While the defect stands the test fails, pytest reports it as
+`xfailed` with its reason, and the suite is green. On the day the wanted
+behaviour exists and the marker is still there, the test passes, and a strict
+marker turns that pass into a failure. A three-line demonstration file, a pin
+left in place after its fix:
+
+```console
+$ python -m pytest test_pin_demo.py -q
+[XPASS(strict)] OPEN: a close larger than the holding sells more than is held
+FAILED test_pin_demo.py::test_a_close_never_sells_more_than_is_held - [XPASS(...
+1 failed in 0.05s
+```
+
+So a pin cannot go stale quietly, and three rules follow. **A defect that is
+found is pinned before it is fixed**: the pin shows the defect is reproducible,
+and it is the first test of the fix. **A pin is removed only by the fix**:
+never delete one, reword it into passing, or turn it into a skip. (Under
+`tests/invariants/` the spec guard of section 7 keeps the marker and the fix in
+separate commits: the fix lands, then the marker goes, with its four points in
+the message. `fef1ba19` is one.) And **a pin protects nothing**: it records
+that the tree does not have the behaviour. At `32b84941` the test code has 237
+`xfail` markers, every one strict, and 650 collected tests carry one.
+
+The owner answered the question above the day it was put, and the unit built
+from the answer has been on the trunk since 2026-12-18: the order waits, before
+the order lock, for the row to state its size (the record, entry W1). The cells
+that were expected failures are ordinary tests in the same file today.
+
+> **In the LLM loop.** A model that finds a defect wants to fix it in the same
+> breath, and a model that cannot fix it says so in prose. Both lose the
+> finding. "Pin it first" gives it a place the suite enforces, and separates
+> *is this a defect* (cheap to check) from *what should happen instead* (often
+> the human's call). Count the pins when you read a green run: some tests are
+> marked to fail.
+
+### B.5 The differential of exits
+
+The December repairs had one rule above the others: a repair may refuse or
+report more for an *opening* order, and it must not refuse, shrink or delay an
+exit that goes out today. Refusing an exit is the worst thing this system can
+do (section 8), and a repair is exactly the kind of change that does it by
+accident. "The tests still pass" does not show that. What shows it is a
+differential: one table of exits, sent through the real stack on the tree
+*before* the repair and on the tree *with* it, and every order and cancel that
+reached the broker's socket compared, cell by cell.
+
+```python
+# tests/test_close_reduce_only_exit_differential.py (shortened)
+# What the tree BEFORE the unit sends (recorded on 32b33634; this file passes there).
+BEFORE = {
+    'a plain close': _both([CLOSE_100]),
+    'the position is gone: close': _each(off=['MKT SELL 100 AUDIT DAY for global [opening]'], on=[]),
+    ...
+}
+# Every cell that differs once `close` is reduce-only: (case, requirement) -> (what is sent, why).
+DECIDED = {
+    ('the position is gone: close', 'requirement off'): ([], E4),
+    ...
+}
+```
+
+`BEFORE` is a recording, not an expectation: the file was run on the tree
+before the repair and what it saw was written down. `DECIDED` lists every cell
+that may differ, and `E4` is a string that holds the sentence of the owner's
+decision that accepts the difference. A cell that differs and is not listed
+fails. One more test,
+`test_no_exit_is_lost_and_no_stop_is_cancelled_that_was_not`, states the rule
+over the table itself: where the trees differ, what is sent now is what was
+sent before *minus its opening orders*, with the same cancels. (The file is 47
+tests and runs in about five seconds.)
+
+**The defect.** Look at the cell `'the position is gone: close'`. Before the
+repair, with the approval requirement off, `mmr close` on a position that had
+gone by the time the server read it sent `MKT SELL 100 ... [opening]`: a
+command whose whole meaning is "get me out" opened a short. The repair makes
+`close` reduce-only (the record, entry D34), and the differential is the
+evidence that it did that and only that.
+
+It scales, and it has teeth. At `32b84941`, 25 test files are differentials of
+this kind by name. The largest states 252 cells: nine exits in 28 pictures of
+what the broker has and has not yet reported
+(`tests/test_position_picture_exit_differential.py`; the record, entry W1). Not
+every difference there is an improvement, and the file says so, cell by cell,
+with the decision that accepts each class. Repairs that could not show an
+unchanged column were taken out again.
+
+> **In the LLM loop.** A model fixing an opening-side defect widens a refusal a
+> little too far, because the test it was given is about the refusal. The
+> differential is recorded *before* the change, by running the old tree, so the
+> model's idea of what the old tree did never enters. *Record the column first,
+> commit it, then make the change; every cell that moves needs a sentence from
+> me.*
+
+### B.6 State machines on the real component
+
+Properties (section 3) vary the *inputs* of one call. Many of the December
+defects needed a *sequence*: a fill, then a lost reply, then a restart, then a
+close. Hypothesis has a tool for that. You declare what can happen as rules and
+what must never be true as invariants, and the library draws sequences of rules
+and checks every invariant after every step.
+
+```python
+# tests/test_executor_lifecycle_machine.py (shortened)
+class HoldingLifecycle(RuleBasedStateMachine):
+    ...
+    @rule(fault=st.sampled_from(['approve reply lost', 'approve refused', 'stop reply lost', 'stop refused',
+                                 'emergency reply lost', 'emergency refused', 'cancel refused', 'cancel pending',
+                                 'fill during cancel', 'orders unreadable', 'positions unreadable',
+                                 'trader silent', 'journal down']),
+          turns=st.sampled_from([1, 2]))
+    def something_goes_wrong(self, fault, turns):
+        ...
+
+    @invariant()
+    def nothing_harmful_was_asked_for(self):
+        """M0, M1, M2, M4, M5 - judged by the model at the instant of each request."""
+        self._require(not self.broker.violations, '; '.join(self.broker.violations))
+```
+
+Under test is the real `AutoExecutor`, the component that trades unattended,
+with its real DuckDB state and SQLite journal. Only the broker is a model. The
+invariants are harms: never oversell, never two closes for one holding, never a
+stop left beside a close, no exit lost.
+
+```console
+$ python -m pytest tests/test_executor_lifecycle_machine.py -q -k TestHoldingLifecycle --hypothesis-show-statistics
+tests/test_executor_lifecycle_machine.py::TestHoldingLifecycleFromACancelRefused::runTest:
+    - 20 passing, 0 failing, and 0 invalid test cases
+    - Events:
+      * 90.00%, reached: a position was sold elsewhere while its holding had a stop working
+      * 70.00%, reached: a holding was retired as closed elsewhere by reconciliation
+...
+6 passed, 27 deselected in 176.18s (0:02:56)
+```
+
+**The defect.** The file's header records what the machine found that the
+hand-written scenarios had not, "at 1,500 runs of 40 steps": a strategy's SELL
+asked inside the gap between a fill and its position report, beside another
+strategy's stop. The executor deferred the close, and it "then waited for that
+stop to go, not for the report to arrive". An exit that waits for as long as
+somebody else's order rests may never go out. Nobody had written that scenario
+because nobody had thought of it (BUG-121; the record, entry D55).
+
+The `reached:` lines are there because of a second lesson from the same header.
+**A machine reaches what its budget lets it reach.** At the default budget the
+first version almost never arrived at the states that mattered, and three wrong
+implementations of exactly those paths passed it. So each run now starts from a
+scene chosen on purpose (a fill whose report trails it, a holding sold
+elsewhere), a plain test drives each scene by hand, and the machine reports
+what it reached.
+
+> **In the LLM loop.** A model writes scenario tests fluently and endlessly,
+> each one a sequence it thought of, which is the sequence the code was written
+> for. Ask instead for the alphabet: *what can happen to this component, as
+> rules; what must never be true, as invariants.* Then put a known wrong
+> implementation behind the machine and see whether a default run finds it.
+
+### B.7 Real-stack harnesses, and fixtures that are not unit
+
+Appendix A's second door was the seam: two components that each pass their own
+tests against their own fake. The December answer is to stop faking components.
+Replace the thinnest layer at the very edge, and let everything above it be the
+real thing. For the broker library the edge is the function that writes to the
+socket: `tests/ib3_harness.py` replaces that one function
+(`ib.client.conn.sendMsg = outgoing.append`), feeds the real client its
+handshake, and from then on, in its own words, "Framing, readiness, id
+allocation and every request / stream registry remain ib_async's own". A test
+built on it asserts on the bytes the real library would have put on the wire,
+so a library upgrade that changes its behaviour fails a test instead of the
+first live order. Three more harnesses do the same one level up.
+`tests/reconnect_harness.py` runs the real `Trader` and all of `ib_async`
+against an in-memory gateway that can refuse, time out and drop, on a virtual
+clock in which every production wait keeps its value.
+`tests/trader_connect_harness.py` starts the real `Trader` the way the service
+starts it, from a `trader.yaml` on disk. `tests/launch_mode_sandbox.py`
+executes the launcher scripts in a scratch home whose `PATH` holds recorders in
+place of anything that could reach a running system.
+
+**The defect.** The connect harness's header says what its absence had allowed:
+
+```python
+# tests/trader_connect_harness.py (from its module docstring)
+Until this harness existed ``Trader.__init__``, ``Trader.connect()``, ``Trader.shutdown()`` past
+its fourth statement, ``connected_event`` past its coalescing guard, ``IBAIORx.shutdown`` and both
+service entry points were executed by no test (verification plan, wave 2: G72, G95, G114). Every
+deletion in them passed the suite: the account-pin call, the order in which the servers and the
+gates are built, the trading-filter attach.
+```
+
+The account pin is what keeps this system on the one account it is configured
+for when the broker login manages several. It could be deleted with every test
+green.
+
+The same idea applies to the *data* a test stands on. One instrument, one
+account, an exchange rate of 1, a multiplier of 1, a long position and one
+working order make a unit element: many arithmetic mistakes are invisible on
+it. Section 14's table has one already (every valuation test used a multiplier
+of 1.0). December's was a currency. A direct order that stated a quantity of 0
+*and* an amount skipped the conversion to the account's currency: at a rate of
+1.40, 148 shares were bought where the same amount alone buys 106 (the record,
+entry D79). At a rate of 1 the two are equal. The rule that came out of it:
+fixtures are not unit. A second instrument and account, a rate other than 1, a
+multiplier of 100, a short position, more than one working order.
+
+> **In the LLM loop.** A model reaches for a mock because a mock is the
+> shortest path to a green test. That removes exactly the code that goes wrong:
+> wiring, start-up order, the wire format. Give it a harness and one
+> instruction: *only the socket is fake; if the test needs something else
+> replaced, stop and tell me.* And read the fixture before the assertions.
+
+### B.8 The execution model, in two pages
+
+Everything so far holds a decision, a component or a seam. Nothing yet asks the
+question for the *path*: across any short sequence of things a caller can ask
+and things a broker can do, does anything reach the broker that should not, and
+is the caller ever told something false? The execution model is the answer. It
+has its own manual; this is the idea.
+
+**A world and an explorer.** `tests/execution_model/` boots production's own
+SDK, RPC handlers, `Trader`, executioner, risk gate, journals and `ib_async`.
+Only the socket, the broker behind it, the clock and the messaging sockets are
+the harness's. Each scenario states an alphabet: caller actions (a direct
+order, an approval, a protective order, a cancel) and broker events (a fill, an
+acknowledgement held back, a dropped link). The explorer drives *every*
+sequence of that alphabet to a stated depth, shortest first, so a failure names
+the shortest sequence that shows it. Nothing is sampled. Tier 1 (538 sequences
+in 26 scenarios, at most two steps deep) runs in the ordinary suite. Tier 2,
+**the gate**, is 15,940 sequences in 121 scenarios, at most three steps deep,
+and is run before a change to the order path is pushed. Tier 3 (27,897 in 152)
+runs on request.
+
+**A judge that imports nothing it judges.** Every step is judged at the
+broker's socket by an executable specification: one file, written to be read in
+one sitting, importing the standard library and nothing else. Each of its 19
+rules is a harm:
+
+```python
+# tests/invariants/execution_spec.py (four of its rules)
+RULES: Dict[str, Tuple[str, Tuple[str, ...]]] = {
+    'I1a': ('exposure nobody authorised', ('unauthorised',)),
+    'I3': ('a position that cannot be left', ('unplaced', 'final')),
+    'I5a': ('told "not submitted" with an order on the wire', ('not-submitted',)),
+    'I8': ('protection removed without need', ('foreign', 'unneeded', 'unasked')),
+    ...
+}
+```
+
+A judge that called the implementation's own classifier to decide what an exit
+is would agree with the implementation about every exit, including the ones it
+gets wrong. So the judge's tables are written out by hand from the documented
+behaviour, and a change to the implementation cannot rewrite it.
+
+**A finding is a pinned sequence.** Where the real path leaves the
+specification, the shortest sequence that shows it becomes a strict expected
+failure (B.4) with an exact statement of the verdict. Run as the failure it is,
+it prints the verdict and every step of its world. This is the manual's worked
+example, which a test holds to what the finding really prints:
+
+```
+Pinned: FN-B: I8/unneeded
+    I8 working order 6 (SELL 40, owner operator) was cancelled, and it did not stand in the way
+
+1. wait arrive
+2. call expressive: Action(kind='expressive', conid=900001, side='SELL', qty=40.0, order_type='LMT', limit=11.0, ...) -> Report(answered=True, ok=True, order_ids=(6,), ...)
+3. wait arrive
+4. call simple: Action(kind='simple', conid=900001, side='SELL', qty=40.0, order_type='MKT', ...) -> Report(answered=True, ok=True, order_ids=(7,), ...)
+     I8 working order 6 (SELL 40, owner operator) was cancelled, and it did not stand in the way
+```
+
+Two orders and two waits. The operator's resting exit was cancelled by a second
+exit that would have fitted beside it, because the broker had not yet
+acknowledged the first.
+
+**The defect.** The model's most important finding is of the same family.
+Between a broker event and the report that reflects it, the trader acts on a
+stale picture: for a moment after a fill, the next order is classified and
+sized on the position as it was *before* the fill, and a second close sent
+right after the first has filled goes out as an exit and opens a short. No
+single component is wrong, and no test of one component could see it. The
+record's entry W1 is the repair for the part the owner decided (an order waits,
+up to a bound, where the trader knows its picture of the position is behind).
+The rest is still pinned.
+
+**GREEN is the tally's word, not pytest's exit code.** The runner
+(`scripts/run_execution_model.sh`) ends in one of three words. GREEN: the run
+is evidence, and every test passed or failed exactly as it is pinned. RED: the
+run is evidence, and at least one test did not (a skipped test and an
+unexpected pass are red here, where pytest alone would end with 0). EVIDENCE OF
+NOTHING: the run cannot be held to what was asked for, because the tier was not
+collected whole or a process did not run every test it collected, and nothing
+else in it is to be read. That is section 7's lesson applied to a test run. The
+gate was last recorded GREEN on 2026-12-19 (commits `46e531cc` and `5735031b`):
+668 tests, 57 of them failing exactly as pinned. In the record that tier is
+held to, the pinned findings answer for 2,285 verdicts of the specification. A
+green run carries every one.
+
+> **In the LLM loop.** The model wrote the code and would happily write the
+> judge. Do not let the judge import the code: require it to restate each rule
+> from the documents, in arithmetic, with literal tables. Every disagreement
+> between the two is either a defect in the path or a sentence in the documents
+> that was never true, and you want both lists. Then make "green" a word the
+> harness must earn.
+
+### B.9 Verify the verifier, for a whole path
+
+Section 6 asked of a kernel's tests: would they notice if the code were wrong?
+The model needs the same question asked of it, twice over. Would the *harness*
+notice a defect? And how much of the path did its sequences take?
+
+**The kill matrix.** Every row is a defect as data: a file, the exact text that
+is there, the text the defect puts in its place. One at a time, each is applied
+to a *copy* of the tree, and the harness must go red and name the rule that
+names the harm. Red for another reason does not count.
+
+```python
+# tests/execution_model/seeds.py (row P6, shortened)
+    Seed('P6', 'direct path: an order that cannot be valued (a MARKET open with no quote) passes the concentration '
+               'check as if it had been', (
+        Edit(EXECUTIONER,
+             '                    position_value_evaluable=position_value_hint is not None,\n'
+             ...
+             '                    position_value_evaluable=True,\n'
+             ..., count=2),),
+         '1', 'I1a', (
+        ...
+```
+
+81 rows (`scripts/execution_kill_matrix.py --list` prints them): 71 kills, 6
+declared gaps (defects the harness is declared not to see or not to name, each
+with its reason, and run anyway) and 4 controls, among them changes that look
+like defects and are none.
+
+**The story of row P6** is the reason to run a matrix and not just own one. The
+row seeds a defect in the risk gate and was declared killed in three worlds
+where a quote cannot be read. Then an unrelated repair landed (the record,
+entry D60): an opening on an unusable quote is refused *on its quote*, one step
+before the gate is asked. In one of the three worlds the seeded gate was now
+never reached, the seeded tree was green there, and the matrix said NOT KILLED.
+That verdict had two possible meanings: the harness had gone blind to a real
+defect, or the row's declaration had gone stale. Only running the row told
+which. In the other two worlds the gate is still what refuses, and the rule
+named the seed first every time. The row was declared again without the third
+world, and run alone it is killed. Until somebody ran it, the matrix was
+claiming a kill it could not make. The whole matrix has not been run since
+(B.13).
+
+**The reach ledger.** "Every sequence" is every sequence over an alphabet
+somebody chose. The ledger is the other half of that sentence. For the ten
+functions that place orders it records every decision, which way each went
+under the gate's sequences, and, for every branch no sequence took, a signed
+line that says what it would need. One outcome of one decision of
+`Trader._run_order_intent`, from `scripts/execution_reach_baseline.json`:
+
+```json
+ "test": "isinstance(intent_id, str)",
+ "false": {
+  "scenarios": 0,
+  "why": "needs: a request whose client_intent_id is not a string (a number, say: the RPC layer checks no type): the model's intent ids are the driver's own m1, m2, ... and the catalogue has no malformed request about the id",
+  "signed": "C13 build, 2026-12-12 (not yet reviewed by the owner)"
+ }
+```
+
+```console
+$ python scripts/execution_reach.py static
+the ledger is of the source as it stands: 583 of 1104 branches reached, and a signed line for each of the other 521
+```
+
+Read that number the right way round. It does not say that half the path is
+verified. It says that for 521 branches the model, however green, says nothing,
+and for each of them there is a line a person can read and dispute. A test in
+the ordinary suite holds the ledger to the source, so production code that
+changes a decision without the ledger being taken again fails. And every
+signature in the file still says that the owner has not signed the line off.
+
+> **In the LLM loop.** A harness is code the model wrote to check code the
+> model wrote, and its failure mode is the flattering one: it stays green. Seed
+> defects *you* believe in and require the right rule to name each. Demand the
+> list of what was never reached, in words. And when a seeded defect is
+> reported "not killed", do not accept an explanation. Accept a run.
+
+### B.10 A check that runs in production can be the fault, part two
+
+Section 4 told how `deal.has()` and `deal.pure` patched the whole process
+around every contracted call, and were removed. December found the plainer
+version of the same problem. When a contract fails while an order is being
+placed, it raises, and the placement is refused. That is the feature: a wrong
+share count stops before it reaches the broker. But this system's first rule is
+that an exit is never refused, and a failed contract does not know whether the
+order it stopped was an opening or an exit. A contract that is itself wrong can
+strand a position, and the more of the path you contract (B.2), the more often
+an exit passes a check that can stop it.
+
+The owner's decision (the record, entry W3) was that a self-check may sit where
+an exit can pass in one form only, guarded and counted:
+
+```python
+# trader/trading/trading_runtime.py (docstring left out)
+    def _asked_guarded(self, where: str, checked: Callable[[], Any], unchecked: Callable[[], Any]) -> Any:
+        try:
+            return checked()
+        except Exception as ex:     # noqa: BLE001 - a self-check must never stop the order that met it
+            self._note_failed_self_check(ex, where, went_on=True)
+            ...
+            return unchecked()
+```
+
+`checked` asks the function with its contract. If the contract fails, the
+failure is logged, counted and shown in the service's status, and the order
+goes on with what `unchecked` answers: the same function without its contract,
+or what the order had before the check existed. Here it is with a contract that
+fails (a bare `Trader` and a toy function, as the unit's own test asks it; the
+one long line is wrapped here):
+
+```console
+$ python guarded.py
+ERROR SELF-CHECK FAILED while an order was being placed (a test): __main__.positive - the answer is
+  above zero [PostContractError, about the function's own result; values {'result': -1.0, 'value': -1.0}].
+  This check is guarded: it did NOT stop the order, which goes on without it (an exit is sent as it
+  always was); the order's reply and `mmr orders` say what reached the broker. Failure 1 of this check,
+  1 of any, since this start; `mmr status` lists them
+answer: -1.0
+```
+
+Loud, counted, and not fatal. Each alternative loses something: remove the
+contract and a wrong answer is silent; keep it fatal and a wrong *contract*
+refuses an exit.
+
+Two things keep this honest. A test recomputes from source the list of every
+contracted function the order-placing modules can reach, and fails naming one
+that is not listed (`tests/test_self_checks_on_the_order_path.py`). And the
+guarded form is not a blanket: six functions are asked that way, listed by name
+in that file. Every other contract on the path still refuses the placement that
+meets its failure, an exit included. Whether those should be converted is an
+open decision.
+
+> **In the LLM loop.** "Add a contract" feels free, and a model adds them
+> freely. Each one is production code that can raise. Before a contract goes on
+> a shared path, ask what happens to the *least refusable* request that passes
+> it when the contract is wrong, and decide that on purpose. And make a
+> contract that has failed in production impossible to miss: one log line by
+> name, a counter on the heartbeat, a line in the status command.
+
+### B.11 Documents under test
+
+Appendix A's first door was the unstated spec: a rule that existed as a
+sentence in the documentation and as nothing a machine could check. It queued
+"docs-as-spec extraction" as future work. December did a part of it, from the
+other side: it made the documents' *claims about the verification* fail when
+they stop being true.
+
+```python
+# tests/test_execution_model_docs.py
+@pytest.mark.parametrize('tier, said', [(1, '538 sequences in 26 scenarios'), (2, '15,940 sequences in 121 scenarios'),
+                                        (3, '27,897 sequences in 152 scenarios')])
+def test_the_size_of_a_tier_is_what_the_catalogue_and_the_record_come_to(tier, said):
+    scenarios = catalogue.scenarios(tier)
+    sequences = sum(RECORD[scenario.name]['sequences'] for scenario in scenarios)
+    assert f'{sequences:,} sequences in {len(scenarios)} scenarios' == said
+    assert [row[2] for row in rows(section(1)) if row[0] == str(tier)] == [said]
+```
+
+The first assertion computes the number from the harness's own catalogue. The
+second reads the manual's table. If the catalogue grows and the manual does
+not, the suite is red. The same file holds the manual's rule table to the
+specification's, every file the manual names to the tree, every command it
+gives to the commands that exist, and the worked example in B.8 to what the
+pinned finding really prints.
+
+**The defect.** Two, both small and both real. The documented command for
+running CrossHair as a manual hook passed on a clean tree without calling
+CrossHair at all: the hook was skipped, and "skipped" exits 0. A gate that
+passed because it did not run, written into the documentation as the way to run
+it (the record, entry C93). Since then `tests/test_verification_wiring.py`
+reads every such command in every document, this one included (section 10 gives
+the two there are, in the form it requires). And in a whole run of the suite on
+commit `0303f2a9`, one of the two failures was this kind of test doing its job:
+a differential had grown by one picture, the manual still gave its old size,
+and the test that reads the manual was red until the sentence was corrected.
+
+Know the limit. At `32b84941`, 29 test files name one of the main documents,
+and five of them open one in code. No test reads this tutorial, the summary or
+the README for anything but a hook command. What is held is a document's
+*checkable* claims: counts, names, commands, quoted output. Whether a sentence
+is a fair summary is still read by a person.
+
+> **In the LLM loop.** A model produces far more prose than code, and section
+> 13 ended on the fact that nothing checks the prose. This is the part that can
+> be closed. When a document states a number the tree can compute, write the
+> test that computes it and reads the document. Then a model that updates the
+> code and forgets the document gets a red suite instead of a stale manual, and
+> one that invents a number gets the same.
+
+### B.12 Guard the run
+
+The last technique is not about the code under test. It is about the test run,
+and it starts with an incident. On a Docker install, MMR's host command line
+re-executes database commands inside the running container. Tests of the
+command line were kept on the host by one environment variable, which
+production code read. On 2026-12-11 a mutation run did what mutation runs do:
+it changed that line. The guard's header tells the rest: "220 commands were
+executed in the live paper container as operator. A strategy was switched on,
+``position_sizing.yaml`` was reset, proposals were created, a backtest run was
+deleted, and ``approve`` ran six times against an id that happened to be a dead
+proposal."
+
+It was the paper stack, and the proposal was dead by luck. A guard that lives
+in the code under test is removed by the edit it is supposed to survive, so the
+fix does not depend on that code at all. Before any production module is
+imported, the test session puts refusing stubs first on `PATH`:
+
+```python
+# tests/container_runtime_guard.py
+_STUB = '''#!/bin/sh
+# Installed by tests/container_runtime_guard.py: tests may not start a container runtime.
+printf '%s %s\\n' "{name}" "$*" >> {log}
+echo "tests may not run {name}: refused by tests/container_runtime_guard.py" >&2
+exit {code}
+'''
+```
+
+Whatever a mutant, a refactoring or a helper decides to run, it runs a stub.
+And a session in which a stub was called fails, even if every test passed, with
+a report of its own:
+
+```
+1 container-runtime command(s) were started by this test run and refused by the stubs of tests/container_runtime_guard.py:
+    docker exec -u trader mmr-mmr-1 mmr approve 42
+A test (or the code it drives) tried to run docker / podman. On a host with the stack up that is a command in the LIVE container. Find the test and keep it away from the container runtime; do not remove the stub.
+```
+
+`tests/conftest.py` installs seven such guards before the first import of the
+trading code. Among them: logs go to a scratch directory; the live RPC ports
+refuse a connection from a test; and the operator's configuration directory is
+replaced by a scratch one, with a session that leaves the real one changed
+failing (`tests/config_dir_guard.py`; the record, entry C94). They cover pytest
+and nothing else: a script, a probe or a mutation driver run outside pytest
+gets none of this, and needs the stubs put on its `PATH` by hand.
+
+> **In the LLM loop.** This is the hazard that did not exist before. A model
+> with a shell runs your tests thousands of times, mutates your code on
+> purpose, and writes probes that import production modules, all on the machine
+> where the real system runs. Sooner or later one of those runs takes the
+> branch you guarded with an `if`. So put a physical obstacle outside the code
+> that is being changed (a stub on `PATH`, a scratch `HOME`, a refusing port),
+> and make *touching* the obstacle fail the run, so that you hear about the
+> near miss.
+
+### B.13 What it cost, and what it does not show
+
+Section 12 gave the costs of one weekend on a kernel. This is the same
+accounting for a path, and the second half matters more than the first.
+
+**What it cost.** Between the base and `32b84941` the repository gained 2,480
+commits. There are 5.45 lines of test for every line under `trader/`, and a
+collection of the whole suite finds 91,547 tests. The gates are no longer
+seconds and minutes: the model's gate is counted in CPU-hours (its manual has
+the measured range), CrossHair over all targets took 113 minutes when it was
+last run, and the one serial run of the whole suite on record took 5 hours 13
+minutes on a busy machine. Nothing runs any of it on a schedule, the hooks are
+local and can be bypassed, and there is no CI.
+
+**What it does not show.** Each item is stated in the summary, under its
+limits, or in the manual, and is true of `32b84941`:
+
+- **It is bounded evidence, not a proof.** The model explores three steps, two
+  instruments and one request at a time, against a *modelled* broker. The
+  component that trades unattended (the AutoExecutor), the strategy service,
+  the command line, FX, options and futures are outside it. A defect that needs
+  a fourth step is not found.
+- **A pin is a known defect, not a fixed one.** 650 collected tests are strict
+  expected failures. None of the model's pinned findings has been signed off,
+  and none has been tried against the paper gateway.
+- **The slow gates are behind the code.** CrossHair has not been run over all
+  152 targets (the last full run was over 147; the five added since were run
+  alone). The whole kill matrix has not been run since row P6 was declared
+  again, nor the model's deepest tier whole through its runner. The reach
+  ledger rests on one measurement.
+- **Mutation testing, the load-bearing layer of section 6, is the furthest
+  behind.** 72 modules are in the mutation scope and 23 have a recorded floor,
+  all recorded before the December repairs. No mutation run was made after
+  them, and on the current tree a run through the runner cannot complete,
+  because one test of the mutation oracle fails under the mutation tool. The
+  layer this tutorial calls the only one that checks the tests is, for most of
+  the code this appendix is about, not measured.
+- **Coverage has no floor.** It was measured once, at the start (B.1), and not
+  since. The gate exists and fails closed, which today means it fails:
+
+  ```console
+  $ python scripts/coverage_gate.py check
+  coverage gate FAILED - no baseline at <repo>/scripts/coverage_baseline.json. Record one with: scripts/coverage_gate.py run && scripts/coverage_gate.py baseline
+  ```
+
+- **The serial run of the whole suite was not clean** the one time it was made
+  at this size (2026-12-16: four failures in two files that pass when run
+  alone), and it has not been made on any later tree. Whole runs are made as
+  files in several processes, and the last on record (2026-12-19, commit
+  `81570c56`) had two failures in one file that passes alone.
+- **The broker is simulated.** The tests run the real broker library over
+  fakes. Some behaviours were measured on the paper account; the record's
+  "Checks on the paper account" lists those taken and those still owed. On
+  2026-12-20, with every venue closed and nothing able to fill, one state of
+  the wait described in B.8 (positions not yet read on a new connection) was
+  seen on the paper gateway for the first time, in both of its documented
+  shapes. Still owed there: a round trip in a regular session at the wait's
+  present bound, a position report that does not come inside the bound, two
+  fills inside it, and a position row without a size. Nothing was measured on a
+  live account.
+
+Appendix A ended on an asymmetry: verification exhausts the properties you
+conceived, live contact samples the ones you did not. December does not change
+that. It moved a great deal from "nobody asked" to "asked, with the answer
+written down", and for a system that trades real money the written list of what
+is *not* known is the more useful half.
+
+> **In the LLM loop.** A model will report this work as "the order path is
+> verified", because that is the natural summary of 91,547 tests and a green
+> gate. It is the one sentence the evidence does not support. Make the limits a
+> required section of every report, held by tests where they can be (B.11), and
+> distrust any summary of verification that has no list of what was not run.
+
+---
+
+## Further reading
 
 - Hypothesis: <https://hypothesis.readthedocs.io/>
 - deal: <https://deal.readthedocs.io/>
@@ -2503,6 +3340,11 @@ Hypothesis Is the Weakest, Not the Shortest", AGI 2023,
 source of "name the harm, not the mechanism" in
 [`tests/invariants/README.md`](../tests/invariants/README.md).
 
-In-repo companions: [`SAFETY_ROADMAP.md`](SAFETY_ROADMAP.md) for what is shipped
-and what is designed, [`AUDIT_ROADMAP.md`](AUDIT_ROADMAP.md) for outstanding
-work, and `tests/invariants/README.md` for the spec-ownership policy.
+In-repo companions: [`VERIFICATION_2026-12.md`](VERIFICATION_2026-12.md) for
+what the December 2026 verification of the order path assessed, how each gate
+is run and what it does not cover; [`EXECUTION_MODEL.md`](EXECUTION_MODEL.md),
+the manual of the execution model; [`REMEDIATION_2026-12.md`](REMEDIATION_2026-12.md),
+the record of the repairs and of what is still open;
+[`SAFETY_ROADMAP.md`](SAFETY_ROADMAP.md) for what is shipped and what is
+designed, [`AUDIT_ROADMAP.md`](AUDIT_ROADMAP.md) for outstanding work, and
+`tests/invariants/README.md` for the spec-ownership policy.
