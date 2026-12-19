@@ -14,7 +14,9 @@ symbol set × a param grid. Everything gets executed + persisted.
 # nightly.yaml — commit this alongside your strategies
 sweeps:
   - name: orb_cross_sectional          # required, free text
-    strategy: /abs/path/to/strategy.py # required, absolute path
+    strategy: /abs/path/to/strategy.py # required. Absolute, or relative to the mmr repository root
+                                       # (strategies/foo.py). The file must exist where the sweep RUNS:
+                                       # on a Docker install that is inside the container.
     class: OpeningRangeBreakout        # required, Python class name
 
     # Exactly ONE of symbols / conids / universe
@@ -32,6 +34,10 @@ sweeps:
     bar_size: "1 min"                  # default "1 min"
     concurrency: 8                     # default: auto = cpu_count - 1, cap 16
     note: "nightly 2026-04-19"         # shows up on every child run
+    live_semantics: true               # optional, default false. Run every child the way the live
+                                       # executor trades (single lot, fixed notional, cooldown) instead
+                                       # of the legacy `accumulate` mode. Set it for any sweep whose
+                                       # winner might be deployed.
 
   - name: keltner_param_tune
     strategy: /abs/path/to/keltner_breakout.py
@@ -113,7 +119,12 @@ mmr sweep show <id> --top 20       # more of the leaderboard
 # Bulk statistical confidence across top-N runs from a sweep
 mmr backtests list --sweep <id> --limit 0    # all runs, ranked by quality
 mmr backtests confidence <run1> <run2> ...   # PSR / CI / skew bulk
+
+# Was the winner real, or the best of N coin flips?
+mmr sweep overfit <id>                       # PBO (via CSCV) and the deflated Sharpe for the whole sweep
 ```
+
+**Run `sweep overfit` before believing a leaderboard.** A sweep returns the best of N cells, and the best of N draws from noise has a flattering Sharpe by construction. `sweep overfit` scores the SEARCH: the probability of backtest overfitting (PBO: how often the in-sample winner lands in the bottom half out of sample; 0.5 means the search had no skill) and the Sharpe deflated for the number of trials. Trials pool across instruments by default, because choosing which symbol to arm was itself a selection (`--per-conid` splits them); below 20 trials the PBO estimate carries a caveat. The confidence block above does not know a run was chosen: PSR scored 0.96 or more on all thirteen sweeps measured on 2026-07-28, overfit ones included. The gates for arming anything are in `docs/STRATEGY_EVALUATION.md`.
 
 ### The morning digest
 

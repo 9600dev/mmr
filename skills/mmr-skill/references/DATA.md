@@ -2,7 +2,12 @@
 
 ## DuckDB Schema
 
-All historical data is stored in a single DuckDB file (path from `duckdb_path` in trader.yaml).
+There are TWO DuckDB files, named by two keys of trader.yaml:
+
+- `history_duckdb_path` (`mmr_history.duckdb`) holds the OHLCV bars: the `tick_data` table below, and `tick_data_quarantine`.
+- `duckdb_path` (`mmr.duckdb`) holds the trading data: events, proposals, position groups, universes (the `object_store` table), backtest and gauntlet records.
+
+Open the history file to read bars. Opening `duckdb_path` for bars finds none. On a Docker install both files live in the container's volume, not on the host: read them through the helpers (`data_query`, `data_summary`), which run inside the container.
 
 ### `tick_data` Table
 
@@ -22,7 +27,9 @@ CREATE TABLE tick_data (
 )
 ```
 
-**Key**: Data is keyed by `(symbol, date)`. The `symbol` field is the conId as a string. Different bar sizes for the same conId are stored in the same table with different `bar_size` values.
+**Key**: a bar is identified by `(symbol, bar_size, date)`. The `symbol` field is the conId as a string. Different bar sizes for the same conId are stored in the same table with different `bar_size` values, and a write replaces by symbol, date range AND bar size. The table is deliberately unindexed (an index made the file grow without bound and no query used it).
+
+**No unvalidated bar is written.** Every writer goes through `TickData.write()`, which refuses bars that cannot describe a real market (a high between open and close, a negative volume) and records them in `tick_data_quarantine` instead. Nothing reads the quarantine table. All-NULL placeholder rows are kept on purpose: they mean "the source had nothing for this date"; `data_query` drops them unless asked.
 
 ### `object_store` Table
 
@@ -82,6 +89,7 @@ CREATE TABLE object_store (
 - **Intraday session**: **04:00 – 19:59 ET** by default (pre-market + regular + post-market, ~960 bars/day on 1-min US equity). No overnight. Controlled by `prepost=true`, which is on by default for 1/5/15/30-min; off for 1h+ (TwelveData doesn't support extended hours on coarser bars).
 - **Rate limits**: cost model is per-minute credits, not per-call. Grow ≈ 610 credits/min; each `get_statistics` call ≈ 100 credits, each `time_series` or `quote` ≈ 1 credit, `get_market_movers` ≈ 1 credit.
 - **Known data-quality gotcha**: specific sessions have volume reporting at ~2–7% of actual while prices and bar counts look normal. Observed on 2025-04-28, 2025-07-03, 2026-04-15 across multiple symbols — looks like an upstream feed outage TwelveData didn't re-stitch. If a strategy relies on absolute volume or volume breakouts, validate suspect days against Massive before trusting them.
+- **1-minute volume is not one scale (measured 2026-12-09, NOT fixed; `docs/AUDIT_ROADMAP.md` I4)**: TwelveData's 1-minute series contains isolated bars whose volume is the day's RUNNING TOTAL up to that minute (GOOGL 2026-12-04 has eight), and IB-sourced 1-minute bars report about a tenth of consolidated volume, so one stored 1-minute series can mix two volume scales day by day. Prices are unaffected. Do not trust a 1-minute volume figure (a VWAP, a relative-volume filter) from these series without looking at it.
 - **Pagination**: the backend caps each `time_series` response at 5000 bars. `TwelveDataHistoryWorker` chunks wide date ranges transparently; 1-min × 1-year ≈ 52 chunks per symbol and takes ~30–50s with extended hours enabled.
 - **Service requirements**: `data_download` and `ratios`/statements work directly with just the API key; `history_twelvedata` helper uses the data_service RPC path.
 - **CLI**: `mmr data download AAPL --source twelvedata --bar-size "1 min" --days 30`
@@ -92,6 +100,7 @@ CREATE TABLE object_store (
 - **Data**: All IB-tradeable instruments
 - **Bar sizes**: All sizes supported
 - **History depth**: Varies by instrument and bar size (IB limits apply)
+- **Sessions**: IB's 1-minute history includes the US overnight session since 23x5 trading began (2026-12-06), so series primed from IB hold overnight bars. A `--live-semantics` backtest and the live runtime both leave them out; a legacy-mode backtest replays every stored bar. Daily bars are requested regular-session (the official close); daily bars stored before 2026-11-06 are extended-hours unless re-downloaded.
 - **CLI**: `mmr history ib --symbol AAPL --bar_size "1 min" --prev_days 5` (a ticker stored under more than one instrument is named as `X.EXCHANGE`, e.g. `BHP.ASX`; a bare name that is ambiguous, or in no universe, is an entry of `errors` and nothing is downloaded for it)
 
 ## Picking a source (US equities)
@@ -136,7 +145,7 @@ import datetime as dt
 
 container = Container.instance()
 cfg = container.config()
-storage = TickStorage(cfg['duckdb_path'])
+storage = TickStorage(cfg['history_duckdb_path'])   # the BAR store; cfg['duckdb_path'] is the trading database and holds no bars
 
 # Get TickData for a specific bar size
 tickdata = storage.get_tickdata(BarSize.Day1)

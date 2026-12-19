@@ -302,7 +302,7 @@ class OpeningRangeBreakout(Strategy):
 - Correct, reusable across every day-trading strategy
 - One place for the backtester to record the entry bar_index so "60 bars from now" means what you think
 - `source_name` on the synthesized exit is `__time_exit__[reason]` — audit logs can tell strategy-driven vs time-driven exits apart
-- Live runtime ignores these fields (IB handles order scheduling natively); backtester uses them to fire synthetic SELLs
+- Honored by the backtester (it fires synthetic SELLs) AND live: for an auto-executed strategy the executor evaluates both rules on bar timestamps, on the strategy's `SESSION_TZ` clock, and closes the holding. A strategy that is not auto-executed has no live time exit (nothing executes its signals)
 - Tests cover the semantics in `tests/test_backtest_time_exits.py`
 
 Don't pair these with a manual check in `on_bar` — you'd fire two SELLs on the same position.
@@ -452,7 +452,7 @@ Headline metrics describe what happened. These describe whether it was **real** 
 Call `MMRHelpers.backtests_show(run_id)` to get a `statistical_confidence` block with five tests:
 
 **1. Probabilistic Sharpe Ratio (`probabilistic_sharpe`)**
-Probability that the **true** Sharpe of the process exceeds 0, given observed sample size AND actual skew/kurtosis (López de Prado 2012). The single highest-signal "is it real?" number. Green ≥ 0.95, yellow ≥ 0.80, red below. A raw Sharpe of 3 on 30 bars and on 3000 bars give very different PSRs.
+Probability that the **true** Sharpe of the process exceeds 0, given observed sample size AND actual skew/kurtosis (López de Prado 2012). Green ≥ 0.95, yellow ≥ 0.80, red below. A raw Sharpe of 3 on 30 bars and on 3000 bars give very different PSRs. **PSR is not a gate and a green PSR is evidence of nothing about a run that was CHOSEN**: measured 2026-07-28, it scored 0.96 or more on all thirteen sweeps, including families whose probability of backtest overfitting was 90%. It does not know how many configurations were tried. A low PSR is still a reason to stop.
 
 **2. t-test of mean per-trade P&L (`t_stat` + `p_value`)**
 Classical two-sided test of H₀: mean per-trade P&L = 0. `p_value < 0.05` → edge is unlikely to be random-walk noise.
@@ -468,11 +468,20 @@ The actual longest consecutive losing run compared against the 95th percentile y
 
 ### Decision rule
 
-Before paper-trading a strategy:
-1. `profit_factor > 1.5` AND `sortino > 1.5` AND `expectancy_bps` clears your real-world costs with margin (ideally > 10 bps).
-2. `probabilistic_sharpe > 0.95` — the edge is real with high confidence.
-3. Bootstrap `return_ci_lo > 0` — the edge isn't CI-straddling zero.
-4. Distribution: `pnl_skew > -0.5` AND `pnl_excess_kurtosis < 5` — no hidden blow-up risk.
-5. `losing_streak_actual ≤ losing_streak_mc_95` — losses aren't clustering.
+The five tests above describe ONE run. They cannot tell you that the run was the best of many, and a run can look good on them and be noise: measured on 2026-07-28, PSR was 0.96 or more on all thirteen sweeps while every armed strategy failed out of sample. The rule for arming anything is in `docs/STRATEGY_EVALUATION.md` ("The gates, as thresholds"); read that document before deploying. In short, nothing arms unless:
 
-Any single red flag above is enough reason to re-investigate before risking real capital. A strategy that clears all five is a genuine candidate.
+1. its **walk-forward** out-of-sample return beats the instrument's buy-and-hold over the same window AND the best-of-N of the beta-matched negative control (`mmr walk-forward ... --live-semantics`; `scripts/negative_control.py`);
+2. **PBO < 0.35** for the sweep it came from (`mmr sweep overfit <sweep_id>`; 0.5 means the search had no skill);
+3. **selection stability ≥ 0.5** across the walk-forward folds;
+4. **DSR ≥ 0.95**, the Sharpe deflated for every evaluation the source has had (`mmr strategies gauntlet ... --min-dsr 0.95` enforces it).
+
+PSR is not on that list. Use the headline metrics and the five tests to REJECT a run early (a profit factor under 1.5, a bootstrap CI that straddles zero, negative skew with fat tails, clustered losses); do not use them to accept one.
+
+### Before deploying
+
+- **Validate in the mode you deploy.** The default backtest mode (`accumulate`) pyramids and compounds; the live executor is single-lot with a fixed notional and a cooldown. Run the backtest, the sweep and the walk-forward with `--live-semantics` (`live_semantics: true` in a sweep manifest). A run without it is not comparable with what will trade.
+- **Walk-forward and overfit** as in the decision rule above; then the **gauntlet** for the exact source bytes (`mmr strategies gauntlet FILE --class C`). An `auto_execute` deployment is refused without a PASS for the file's SHA-256, and any edit needs a new run.
+- **conIds are integers** in `strategy_runtime.yaml` and in `strategy_deploy(name, conids=[265598])`. A quoted conId is looked up as a TICKER (`"4391"` is a Tokyo listing, not AMD); the runtime does not subscribe the strategy to what answers and says so once at ERROR. Verify each with `mmr resolve SYMBOL`.
+- **Reserved names.** An auto-executing deployment may not be named `global`, `proposal`, `manual` or `operator` (the operator's order-owner labels): deploy refuses, and a hand-edited entry loads disarmed. Keep names well under 200 bytes.
+- **`close_by_time`** is a `datetime.time` WITHOUT tzinfo, on the strategy's `SESSION_TZ` clock (set `SESSION_TZ` in the entry's `params:` for a venue outside New York).
+- **Paper first.** A PASS and a deployment say the file is safe to run, not that it makes money: `docs/RESEARCH_LOG.md` records that no strategy family tested so far has a surviving positive result.
