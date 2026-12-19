@@ -89,6 +89,23 @@ status, and the size that reflects the fill 1.42 s and 1.50 s after it. After a 
 closes a position to flat, an add and a partial sale: the position message with the NEW
 size 5 to 22 ms BEFORE the fill's own status, and again within 12 ms.
 
+**Measured again on 2026-12-19, in the US regular session, on about forty fills of the
+paper account** (times from the fill's own Filled status, read off the trader's log).
+THE FIRST FILL IN A NAME THAT THE ACCOUNT'S POSITION LIST HAS NO ROW FOR, thirteen times of
+thirteen: the list tells the OLD size (nothing) twice, about 5 ms before and about 12 ms
+after the fill's status, and the size that reflects the fill 0.907, 1.146, 1.178, 1.188,
+1.229, 1.239, 1.250, 1.752, 1.806, 1.901, 1.933, 1.934 and 1.947 s after it (twelve
+names, one share each but one of two; one of the thirteen a SHORT opened from flat, SELL
+1, reported 1.934 s after its fill). EVERY OTHER FILL, more than twenty-five of them: the
+message with the NEW size 4 to 9 ms BEFORE the fill's own status. Among those are an add,
+a partial sale, a close to flat, a cover to flat, 25 shares at the market in one fill, two
+orders of one name working at one moment - and TWO OPENINGS FROM FLAT in a name that the
+list still had a row of size zero for, left by a round trip earlier that day. So on that
+gateway the late report is of the first fill in a NEW name, and of nothing else that was
+measured; the two fills of 2026-12-14 and 2026-12-15 whose report was late (1.42 and
+1.50 s) were first fills of the day in their names too. (It is why the unit's bound is
+three seconds since 2026-12-19: four of the thirteen were within 100 ms of two.)
+
 ONE broker of the gateway sends a fill's messages in that order, `POSITION_MEASURED`, and
 it is none of the catalogue's nine: no scenario explores against it and no record is of
 it. Sequences are staged against it by name (`tests/test_execution_reach.py`, "THE
@@ -104,9 +121,24 @@ measurement, there and in the nine:
   (`position-late`, `position-held`), and every closure or pin that rests on one, is of a
   broker the paper gateway was not seen to be: beside a position it was not seen to leave
   the old size standing at all.
-* **A short.** Not measured. `POSITION_MEASURED` gives a fill that opens a SHORT from flat
-  the order of a fill that opens a long, and a cover the order of a sale.
-* **A partial fill of one order, and fills in quick succession.** Not measured.
+* **Which fill gets the late report: a KNOWN DIFFERENCE, and the broker was not changed.**
+  `POSITION_MEASURED` tells the old size again, and the true one 1.45 s later, after EVERY
+  fill that meets a FLAT position. The paper gateway did so only after the FIRST fill in a
+  name that its position list had no row for (2026-12-19, above): a fill that opened a
+  position from flat in a name with a row of size zero was reported like a fill beside a
+  position, ahead of its own status, twice of twice. The simulated gateway has no such
+  thing as a row of size zero that outlives a round trip, so against it an order asked
+  right after a RE-OPENING from flat waits about 1.4 s for a report that the paper gateway
+  was seen to send at once; and its one delay, 1.45 s, is inside the range that was
+  measured (0.907 to 1.947 s) and not its far end. Every sequence staged against the broker
+  opens a position once, from a start that never held it, which is the case that was
+  measured late.
+* **A short.** `POSITION_MEASURED` gives a fill that opens a SHORT from flat the order of a
+  fill that opens a long, and a cover the order of a sale. Measured once each on
+  2026-12-19 and as the broker has them: a short opened from flat in a new name (the true
+  size 1.934 s after the fill) and a cover to flat (the new size ahead of the status).
+* **A partial fill of one order, and fills in quick succession.** Not measured (on
+  2026-12-19 neither: 25 shares at the market filled whole, in one fill).
   `POSITION_MEASURED` gives each fill the order of the position it met: a second fill inside
   the second and a half after an opening fill is "beside a position", its new size is told
   at once, and the true size of the fill before it is then never told by itself (the
@@ -114,13 +146,14 @@ measurement, there and in the nine:
   another so is not known.
 * **A fill through zero** (a flip). Not measured: it gets the order of a fill beside a
   position.
-* **More than one share.** Not measured. The six fills the order was taken from were of
-  one share, outside the regular session; the gateway uses 0.016 s, 1.45 s, 0.01 s and
-  0.012 s. In the regular session an opening fill from flat and a fill to flat were
-  measured once, one share each (2026-12-19; the record's paper checks, "Taken": the old
-  size again 0.026 s after the opening fill's status and the true size 0.907 s after it;
-  the new size 0.013 s before the status of the fill to flat); an add and a partial sale
-  have not been measured there.
+* **More than one share.** The six fills the order was taken from were of one share,
+  outside the regular session; the gateway uses 0.016 s, 1.45 s, 0.01 s and 0.012 s. In
+  the regular session an opening fill from flat and a fill to flat were measured first,
+  one share each (2026-12-19; the record's paper checks, "Taken": the old size again
+  0.026 s after the opening fill's status and the true size 0.907 s after it; the new size
+  0.013 s before the status of the fill to flat), and then the forty fills above, in which
+  one first fill was of two shares (late, like the others) and one fill of 25 shares in a
+  name with a row was reported ahead of its status.
 * **The status inside a fill's report runs ahead of late execution reports.** A status is
   the order's status when the report is DELIVERED (`fill.report`): where the execution
   reports are late and an order fills in parts, the first report already says how much has
