@@ -52,7 +52,9 @@ of this checkout's:
   `Falsification:`, `Still caught:` and `Newly allowed:`. In a judge - a spec
   module that is not a test file (`execution_spec.py`,
   `order_paths_world.py`) - every removed or changed line of code counts. The
-  two overrides the guard names are the owner's to use, not yours.
+  two overrides the guard names are the owner's to use, not yours. Every rule
+  of the guard, and a commit to copy for taking a pin off, is in
+  `tests/invariants/README.md` ("What the guard reads").
 - **A defect that is found is pinned before it is fixed.** The pin is a test
   marked `xfail(strict=True)` that states the behaviour wanted. It comes off
   only with the fix: in the fix's own commit for a pin outside
