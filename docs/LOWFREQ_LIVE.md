@@ -72,6 +72,20 @@ from the host shell like the other vendor keys, so it must be exported where
 `./docker.sh` is run. By hand: `python3 scripts/sleeve_upkeep.py --dry-run`
 prints the commands for today, `--session YYYY-MM-DD` for another day.
 
+Since December 2026 the rebalancer counts a journaled fill in today's shares,
+so `plan`, `propose` and `status` of a sleeve whose journal has rows read the
+recorded split history and refuse when they cannot use it:
+`SPLITS_UNREADABLE` (no `history_duckdb_path`, no history database, no
+`corporate_splits` table, a failed query - that is not "no splits"),
+`SPLIT_UNAPPLIED` (a recorded split with no usable ratio or date) and
+`SPLIT_AT_HAND` (a split executed within one session of the plan's date: plan
+again from the second session after it). **Before the next plan, check that
+the container has `history_duckdb_path` and that `scripts/fetch_splits.py`
+has run there**: without the table every plan of a sleeve that holds anything
+is refused. `lowfreq_live track` does not apply splits to its ledger: after
+one, it still needs `rebuild`. [`REBALANCE.md`](REBALANCE.md) has every
+refusal.
+
 Why it exists: none of the manual steps had been run for six weeks. The bars
 stopped at the first rebalance, `sleeve_fills` had never been written (so the
 sleeve read as empty and the next plan would have bought it again — the
@@ -286,3 +300,10 @@ with `engine._config`, mandatory reconciliation, disagreement refusal, attested
 single-transaction rebuild, sidecar/D08 consistency, CLI round trip), and
 `tests/test_lowfreq_live_terminal_exits.py` (`run_panel` with several terminal
 prints per name; a single timestamp behaves exactly as before).
+
+The rebalancer's own tests, its four specification files under
+`tests/invariants/` and its mutation floors are listed in
+[`REBALANCE.md`](REBALANCE.md), "How this is held". The orders a sleeve's
+proposals become take the ordinary approve path; how that path is verified,
+and what that does not cover, is in
+[`VERIFICATION_2026-12.md`](VERIFICATION_2026-12.md).
