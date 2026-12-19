@@ -1174,7 +1174,14 @@ is an open line of the remediation record):
   the working exits it cancelled. Its head names the size ASKED: when the exit was sent smaller
   around other working orders the line ends `. Cut: SELL X: only 20 of the 100 asked for were sent
   - ...`, and when the request said two things `. Notes: placed as a MARKET order; the limit price
-  ... was not used`. Read the whole line before concluding that a position is closed.
+  ... was not used`. Read the whole line before concluding that a position is closed. The `UNKNOWN`
+  answer itself names the request's intent id and nothing the placement had done by then - not an
+  order number, and not a working exit it had already cancelled to make room: this line is where
+  those are said, so after such an answer read it and `mmr orders` before taking a stop for
+  working. The deadline is 27 s from the handler's entry and includes the wait for the position
+  picture (up to 3 s); the owner kept it at 27 s on 2026-12-19, so a placement in which everything
+  is slow at once can be answered `UNKNOWN` where it was answered with its result until then (one
+  staged request does, in the execution model; none has been seen on a gateway).
 - `auto-executor: OPEN failed` / `open_failed` — a signal that should have
   traded didn't; check the proposal trail (`mmr proposals --all`).
 - `auto-executor: CLOSE <id> for <strategy> conId <n> is WAITING and has NOT been
