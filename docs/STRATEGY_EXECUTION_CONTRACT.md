@@ -1,10 +1,19 @@
 # Strategy execution contract
 
-This describes the September 2026 remediation implementation. Validation and
-known limits are recorded in [the remediation report](REMEDIATION_2026-09-08.md).
+This is the execution contract as the code keeps it today. It was written for
+the September 2026 remediation and has been revised through the December 2026
+remediation, to the tree published on 2026-12-19. Validation and known limits
+of the September work are recorded in [the remediation report](REMEDIATION_2026-09-08.md).
 The [original review](ARCHITECTURE_REVIEW_2026-09-08.md) records the earlier
-counterexamples. The [human-owned invariants](../tests/invariants/README.md)
-remain authoritative.
+counterexamples. How the order path was verified in December 2026, and what
+that verification does not cover, is in [the verification summary](VERIFICATION_2026-12.md).
+The repairs, unit by unit, with the tests that hold each, what was seen on the
+paper account and the limits that are still open, are in
+[the December record](REMEDIATION_2026-12.md), and the end-to-end execution
+model, which judges what reaches the broker by a specification of its own, has
+[its manual](EXECUTION_MODEL.md). That evidence is bounded: tests, a modelled
+broker and the paper account, and nothing measured on a live account. The
+[human-owned invariants](../tests/invariants/README.md) remain authoritative.
 
 The contract separates a signal, submission, broker acceptance and execution.
 Only observed executions establish strategy inventory. Neither a successful RPC
@@ -616,9 +625,18 @@ that session at its bound of 2 s: three orders asked right after such a
 first fill waited 0.87, 1.10 and 1.80 s and were placed at their first
 asking, and no wait ran out; on the report lags measured the owner raised
 the bound to 3 s. A partial fill of one order, two fills of the trader's own inside the
-report lag, a restart or a reconnect inside it, and the wait at 3 s have not
-been measured on a gateway (the tree with the bound at 3 s is on the paper
-stack since 2026-12-19, deployed and verified, with nothing traded on it yet).
+report lag, a restart or a reconnect inside it, and the wait after a fill at
+3 s have not been measured on a gateway: the tree with the bound at 3 s is on
+the paper stack since 2026-12-19, deployed and verified, and nothing has
+filled on it yet. At that bound the wait was seen on the paper gateway once,
+on 2026-12-20 with every venue closed, for positions unread on a new
+connection: an order of an instrument the connection had not listed, asked
+at the moment the trader reconnected after a drop of its socket, waited
+0.53 s for the connection's first read of the positions and was then judged
+(it was refused, as it is without the wait), and an exit of a holding the
+connection had listed was placed at its first asking while the set-up was
+owed, with no wait. A first read that does not come inside the bound, and a
+position row that states no size, have not been seen on a gateway.
 On a currency pair the broker's position list
 did not mirror a fill at all (the paper account, EUR.USD): the trader read
 no position of the pair, the sale back was an opening, and an order on the
