@@ -1121,11 +1121,11 @@ a line names another commit; no test was run to produce them.
 
 **What it is and is not.** Bounded evidence. A large part of the numbered
 defects is still open, many of them waiting for the owner's answer rather
-than for code (the summary, section 4, has the counts). Everything measured
-against a broker was measured on the paper gateway and the paper account;
-nothing was measured on a live account. The limits are listed in section 7
-of the summary and are repeated at the end of this section where they touch
-this roadmap.
+than for code (the summary has the counts, under "The defect register").
+Everything measured against a broker was measured on the paper gateway and
+the paper account; nothing was measured on a live account. The limits are
+listed in the summary under "Limits of this verification" and are repeated
+at the end of this section where they touch this roadmap.
 
 ### The rule that governed every repair
 
@@ -1144,10 +1144,15 @@ cell that differs must be listed with the owner's sentence that accepts it.
 files are named for exits (`*exits*`, `*_exit_differential`); 25 of them are
 differentials by name and hold 2,019 collected tests. Repairs that could not
 show it were taken out again, or are pinned against themselves (the manual,
-section 10, "Made worse by a merged unit").
+section 10, "Made worse by a merged unit"). Where a merged repair does change
+an exit, the owner accepted the change case by case and the record states
+its cost. The largest is the wait for the position picture (unit W1): an
+order asked while the picture is behind is delayed by up to 3 s, and an
+order that waited can be served after an order of another instrument that
+was asked during its wait.
 
 Two more rules came with it and are now standing practice (the summary,
-section 6):
+"Rules for a change"):
 
 - **A defect that is found is pinned before it is fixed**, and the pin is
   removed only by the fix (the note under principle 3).
@@ -1176,8 +1181,8 @@ unit id, and CLAUDE.md's section "Behaviours changed 2026-12-13 to
 | Tranche 1, item 4: gauntlet | Any value of `MMR_GAUNTLET_ENFORCE` but unset, empty or `0` enforces; a PASS recorded after a disarmed load arms only on the operator's `enable` or `reload` | D28, D32 |
 | Phase 2: proposer/approver | The note at the end of Phase 2, above | U05, U06, D80, D83, D95 |
 | Tranche 2, item 3: contracts | 42 contracted functions in 15 modules became 159 in 54; 39 CrossHair targets became 152. A contract on a path an exit can pass may be asked guarded and counted, so that its failure is reported and does not stop the order: six functions are asked that way. Every other contract on the order path still refuses the placement that meets its failure, an exit included | C98, W3 |
-| Tranche 3: kernel extraction | Pure decisions were extracted, most of them unchanged, from the runtime code into modules of their own under `trader/trading/` (`gate_evidence`, `reduction_capacity`, `resize_plan`, `gate_valuation`, `proposal_authorization`, `position_picture` and others), each with contracts and a CrossHair target. There is still no closed-world `trader/kernel/` | the summary, section 1 |
-| "Verification hardening" | Modules in the mutation scope: 24 became 72. Test files under `tests/invariants/`: 25 became 98. Functions under `@given`: 124 became 1,059. Test files holding a Hypothesis state machine: 1 became 23 | the summary, sections 1 and 2 |
+| Tranche 3: kernel extraction | Pure decisions were extracted, most of them unchanged, from the runtime code into modules of their own under `trader/trading/` (`gate_evidence`, `reduction_capacity`, `resize_plan`, `gate_valuation`, `proposal_authorization`, `position_picture` and others), each with contracts and a CrossHair target. There is still no closed-world `trader/kernel/` | the summary, "The question, and the answer" |
+| "Verification hardening" | Modules in the mutation scope: 24 became 72. Test files under `tests/invariants/`: 25 became 98. Functions under `@given`: 124 became 1,059. Test files holding a Hypothesis state machine: 1 became 23 | the summary, "The method" |
 
 ### The execution model: the standing end-to-end check
 
