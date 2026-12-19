@@ -367,6 +367,91 @@ if [ "$NO_DOCKER" = true ] && [ "$NEWS_MODE" = true ]; then
     exit 1
 fi
 
+# ─── One Launcher Per Place ──────────────────────────────────────────────────
+#
+# A start beside services that another launcher is already running in this
+# place is REFUSED, here: before the news stack is brought up, the
+# configuration is read, the wizard asks anything or trader.yaml's mode line
+# is rewritten. A second set of services
+# would fight the first for the RPC ports and the IB client ids, the rewrite
+# would put THIS invocation's mode into the file of the running stack, and
+# both launchers would share one run directory (pidfiles, the shutdown flag).
+# Inside the MMR container that is every start typed by hand: the entrypoint's
+# launcher is running there.
+#
+# How a running launcher is known: the launcher that goes on to start services
+# writes "<its pid> <host|container>" into the lock below (see "Normal Mode").
+# The lock is believed only when all of this holds:
+#   - it was written in this place. The run directory is shared between the
+#     host and the MMR container (compose mounts ~/.local/share/mmr), and a
+#     PID means nothing across that line: the container's launcher is PID 1
+#     in there, which on the host is another process altogether.
+#   - its PID is not this process (the container's launcher is PID 1 again
+#     after every restart of the container, and finds its own old lock).
+#   - that process is alive, and its command line names this script. A lock
+#     left by a launcher that was killed names a PID that is gone, or one that
+#     has since been given to something else.
+# A PID whose command line cannot be read (no /proc and no `ps`) is not
+# believed: a start refused in error is a stack that stays down.
+#
+# Not asked under --cli, --setup or --docker (they start no service on this
+# machine), nor on the host under -g: that is the operator asking for the teardown below. In the
+# container -g tears nothing down, so there it is refused like any other.
+LAUNCHER_LOCK="$HOME/.local/share/mmr/run/start_mmr.lock"
+LAUNCHER_PLACE=host
+if [ -f "$HOME/.mmr_env" ]; then
+    LAUNCHER_PLACE=container
+fi
+
+# The PID of another launcher that is running services in this place; nothing
+# when there is none.
+other_launcher_pid() {
+    local pid="" place="" cmd=""
+    if [ ! -f "$LAUNCHER_LOCK" ]; then
+        return 0
+    fi
+    read -r pid place < "$LAUNCHER_LOCK" 2>/dev/null || true
+    case "$pid" in
+        ''|*[!0-9]*) return 0 ;;
+    esac
+    if [ "$place" != "$LAUNCHER_PLACE" ] || [ "$pid" = "$$" ]; then
+        return 0
+    fi
+    if ! kill -0 "$pid" 2>/dev/null; then
+        return 0
+    fi
+    if [ -r "/proc/$pid/cmdline" ]; then
+        cmd="$(tr '\0' ' ' < "/proc/$pid/cmdline" 2>/dev/null || true)"
+    elif command -v ps &>/dev/null; then
+        cmd="$(ps -p "$pid" -o command= 2>/dev/null || true)"
+    fi
+    case "$cmd" in
+        *start_services.sh*) printf '%s' "$pid" ;;
+    esac
+    return 0
+}
+
+if [ "$CLI_MODE" != true ] && [ "$SETUP_MODE" != true ] && [ "$DOCKER_MODE" != true ]; then
+    if [ "$RESTART_ALL" != true ] || [ "$LAUNCHER_PLACE" = container ]; then
+        OTHER_LAUNCHER="$(other_launcher_pid)"
+        if [ -n "$OTHER_LAUNCHER" ]; then
+            fail "MMR's services are already being run here by another launcher (PID $OTHER_LAUNCHER). A second set was NOT started; nothing was read, written or stopped."
+            info "  A second set would fight the first for the RPC ports (42001, 42003, 42005) and the IB client ids."
+            if [ "$LAUNCHER_PLACE" = container ]; then
+                info "  This is the MMR container: its entrypoint started the services and restarts any that stops."
+                info "    The CLI for them:      mmr   (for example: mmr status)"
+                info "    To restart the stack:  ./run.sh restart   on the machine that hosts this container"
+            else
+                info "    The CLI for them:      ./run.sh cli"
+                info "    What is running:       ./run.sh status"
+                info "    To stop them:          ./run.sh stop"
+                info "    A clean restart:       ./run.sh restart --hybrid   (or: restart --no-docker)"
+            fi
+            exit 1
+        fi
+    fi
+fi
+
 # ─── News Add-On (--news) ────────────────────────────────────────────────────
 #
 # Brought up before the main mode branches so it works in --docker, --cli,
@@ -1252,6 +1337,14 @@ print_api_keys "$TRADER_CONFIG"
 echo ""
 
 cd "$MMR_DIR"
+
+# From here on this process is the launcher that runs services in this place
+# (see "One Launcher Per Place"): say so before the wait for the gateway, which
+# can take minutes, so that a second start typed meanwhile is refused too. The
+# lock is not removed at the end: a lock whose process is gone is not believed.
+# Best-effort - a run directory that cannot be written stops no start.
+mkdir -p "$HOME/.local/share/mmr/run" 2>/dev/null || true
+echo "$$ $LAUNCHER_PLACE" > "$LAUNCHER_LOCK" 2>/dev/null || true
 
 # ─── Restart-All (-g) Teardown ───────────────────────────────────────────────
 #

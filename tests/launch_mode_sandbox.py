@@ -35,6 +35,7 @@ docker, uv, the ``mmr`` command and the network are never touched.
 """
 from __future__ import annotations
 
+import contextlib
 import json
 import os
 import shlex
@@ -258,6 +259,8 @@ class Sandbox:
         self.config_dir = self.home / '.config' / 'mmr'
         self.trader_yaml = self.config_dir / 'trader.yaml'
         self.calls_file = root / 'calls.jsonl'
+        # Where a launcher that is starting services says so: "<pid> <host|container>".
+        self.launcher_lock = self.home / '.local' / 'share' / 'mmr' / 'run' / 'start_mmr.lock'
         for directory in (self.app, self.bin, self.config_dir):
             directory.mkdir(parents=True)
         (root / 'recorder.py').write_text(_RECORDER % {'long_lived': LONG_LIVED})
@@ -396,6 +399,49 @@ class Sandbox:
                 except ValueError:          # a record still being written
                     break
         return Run(returncode, output_file.read_text(errors='replace'), calls)
+
+
+LAUNCHER_STAND_IN = '''#!/bin/bash
+trap 'echo stopped-by-its-own-signal > "$1"; exit 0' TERM
+echo ready > "$2"
+while true; do {sleep} 0.05; done
+'''
+
+
+@contextlib.contextmanager
+def a_running_launcher(box: 'Sandbox', scratch: Path, place: str = 'host'):
+    """A process that is, to anyone who looks, a services' launcher running in ``place``: its
+    command line names start_services.sh, and the lock in the sandbox's run directory names
+    its PID and the place. It ends on SIGTERM - the launcher's own stop signal - and leaves a
+    note that it did. Yields (process, note).
+
+    How a PID is told from another: /proc where there is one, ``ps`` otherwise - which this
+    closed world does not have, so it is linked in here (it only reads)."""
+    if not os.path.isdir('/proc/self'):
+        ps = shutil.which('ps')
+        if ps is None:
+            pytest.skip('neither /proc nor ps: one process cannot be told from another here')
+        if not (box.bin / 'ps').exists():
+            (box.bin / 'ps').symlink_to(ps)
+    script = scratch / 'a-launcher-elsewhere' / 'start_services.sh'
+    script.parent.mkdir()
+    script.write_text(LAUNCHER_STAND_IN.format(sleep=shlex.quote(shutil.which('sleep'))))
+    note, ready = script.parent / 'note', script.parent / 'ready'
+    process = subprocess.Popen([BASH, str(script), str(note), str(ready)], start_new_session=True)
+    try:
+        deadline = time.monotonic() + 10
+        while not ready.exists():
+            assert time.monotonic() < deadline, 'the stand-in launcher did not start'
+            time.sleep(0.01)
+        box.launcher_lock.parent.mkdir(parents=True, exist_ok=True)
+        box.launcher_lock.write_text(f'{process.pid} {place}\n')
+        yield process, note
+    finally:
+        try:
+            os.killpg(process.pid, signal.SIGKILL)
+        except (ProcessLookupError, PermissionError):
+            pass
+        process.wait()
 
 
 def services_are_up(run: Run) -> bool:
