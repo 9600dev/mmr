@@ -9,6 +9,36 @@ supported behavior and limits. Completion labels below describe the earlier
 remediation scope; consult the September report for the later work on those
 same boundaries.
 
+**The records, in order, and which backlog lives where (2026-12-20).**
+
+1. [`AUDIT_2026-07.md`](AUDIT_2026-07.md), the July audit. Clusters A to G of
+   this file were distilled from it and from live paper operation.
+2. The September 2026 review and its remediation report (above).
+3. [`AUDIT_2026-11-14.md`](AUDIT_2026-11-14.md). Its Part B is the ranked list
+   of what that audit left open, last reconciled with the December units on
+   2026-12-15.
+4. The December 2026 verification and remediation of the trade-execution
+   path: [`VERIFICATION_2026-12.md`](VERIFICATION_2026-12.md) (what was
+   assessed, how it is tested, what is not covered),
+   [`REMEDIATION_2026-12.md`](REMEDIATION_2026-12.md) (the record: one entry
+   per merged repair) and [`EXECUTION_MODEL.md`](EXECUTION_MODEL.md) (the
+   end-to-end model's manual).
+
+Open work is listed in three places, and an item belongs to one of them:
+
+- **The order path** - anything between a signal or an operator command and
+  a broker order, the journals and the reconnect path included - is NOT
+  tracked here since December. Its backlog is the record's "Open questions
+  for the owner" and "Not built", and the execution model's pinned findings
+  (the manual, section 10).
+- **This file** holds the rest: the command line (Cluster F), what is left of
+  Cluster G, 23x5 trading (H), the bar store (I), gateway recovery (J) and
+  what the paper session of 2026-12-20 found (K). "What is open", at the end,
+  is the short list.
+- **Part B of the November audit** holds what that audit left open, group
+  by group (execution, IB and messaging, the strategy runtime, backtests,
+  data and operations, the interface); read it before arming anything.
+
 Scoping for the architectural-tier items left after the confirmed-bug remediation
 (passes 1–4, all merged to `master`). These are **design changes**, not bug fixes:
 each links IB/broker truth to internal state, or hardens a subsystem. Ordered by
@@ -117,13 +147,22 @@ unambiguous proposal-status divergences remains a deliberate future opt-in.
 - **Validate (paper)**: resolve BHP/CBA (ASX), 0700 (SEHK), a TSE name; confirm
   each lands on the local listing, not a US ADR.
 
-### C2 — universe resolver-cache invalidation  (S, low risk)
+### C2 — universe resolver-cache invalidation  ✅ DONE (2026-07-02, `11ba9d62`; unit-tested)
 - **Problem** (`universe.py:145`): the resolver cache is never invalidated and
   its hit path bypasses exchange/sec_type filters, so a stale/loose entry can win.
 - **Approach**: key the cache on (conId/symbol, exchange, sec_type); invalidate
   on universe edits; make the hit path honour the same filters as a miss.
 - **Risk**: low — localized; add a cache-key test.
 - **Validate**: unit test — same symbol on two exchanges resolves distinctly.
+- **Status, 2026-12-20:** built as described. The cache key is
+  `(type(symbol), symbol, exchange, universe, sec_type)` and
+  `invalidate_resolver_cache` runs on every update, insert and delete made
+  through the accessor (`trader/data/universe.py`;
+  `tests/test_universe_resolver.py`). It is an in-process guarantee: a
+  catalogue write made by ANOTHER process is not seen by a running
+  trader_service until that service writes a universe itself or restarts.
+  Making it seen at once is one of the December units that were not built
+  (the record, "Not built", D105 and the units behind it).
 
 ---
 
@@ -170,6 +209,13 @@ unambiguous proposal-status divergences remains a deliberate future opt-in.
   whose only safe fix needs subscriber ref-counting (cancelling a shared
   contract stream would kill a strategy). Poor risk/reward on the hot path.
 - **Snapshot subscriptions: done 2026-12-15 (remediation unit D63; BUG-106, owner decision 35).** A quote request now ends the two subscriptions it made (its relay on the shared tick stream and its error filter) on every way out - answered, answered in part, refused, given up on, cancelled - and writes nothing to IB in doing so; the long-lived relay of `subscribe_contract` is untouched (`tests/invariants/test_quote_request_leaves_feed.py`). Three cold quotes used to take the subscriber counts from (1, 0, 0) to (4, 3, 3). The paper validation above (100 snapshots beside the running roster streams) has NOT been run.
+- **Status, 2026-12-20.** The shortable-shares stream is closed as well:
+  since the ib_async 3 port (2026-12-08, `4becfd20`) `get_shortable_shares`
+  closes the stream it opens and leaves alone a stream that was already live
+  for the instrument. Left of this cluster: the third item (an informational
+  IB message that carries a market-data request id is escalated to an error)
+  was not re-checked against the tree, and the paper validation of 100
+  snapshots is still owed.
 
 ---
 
@@ -183,6 +229,13 @@ unambiguous proposal-status divergences remains a deliberate future opt-in.
   (deferred earlier as a re-indent; do it with a small context manager).
 - **Data-download trader_service probe leak** (`mmr_cli.py:7323`): dead cleanup
   branch leaks the RPC client on a failed probe.
+- **Status, 2026-12-20:** open, and not re-checked item by item. The line
+  numbers are of July 2026 (`mmr_cli.py` has since grown to more than 18,000
+  lines). Checked today: the sweep still installs its SIGINT handler
+  (`_run_sweeps_async`) without restoring the previous one. For the options
+  item, the December work changed how an option order's reply is READ (the
+  record, U22); whether its console lines still reach stdout under `--json`
+  was not checked.
 
 ---
 
@@ -217,6 +270,14 @@ f6d48ff (VwapReclaim on_prices). These are the residual robustness items.
   RPC + one DB write. (a) or (d) preferred.
 - **Validate:** enable 10+ strategies in a tight loop under concurrent load,
   confirm no enable RPC timeout and all reach RUNNING.
+- **Status, 2026-12-20:** partly overtaken, not closed. The client's budget
+  for the enable RPC is 125 s, not 6 s (`MMR.enable_strategy(..., timeout=125.0)`,
+  since 2026-09-14), so the symptom as described needs far heavier contention.
+  December bounded the other direction: the save of a DISABLE waits at most
+  15 s, is answered as a failure when it could not be saved, and is retried
+  by every reconcile pass until it lands (`unsaved_disables`; the record,
+  U11, D31, C48). An ENABLE that could not be saved is not retried. None of
+  the fix options (a) to (d) is built and the validation was not run.
 
 ### G2 — IB market-data-farm status codes logged at ERROR  (XS, cosmetic) — **FIXED 2026-07-16**
 
@@ -271,6 +332,19 @@ f6d48ff (VwapReclaim on_prices). These are the residual robustness items.
   pre-flight check should treat "reconnecting" as down.
 - **Validate (paper):** stop the gateway container, confirm `mmr status`
   reports disconnected within one reconnect cycle.
+- **Status, 2026-12-20: the root cause is fixed; the note at the head of this
+  item is of 2026-07-16.** Losing the local socket clears
+  `ib_upstream_connected`; `ib_answering` (with `ib_silent_s`) is the answer
+  to a live round trip each pulse starts and reads `None` while the socket is
+  down (2026-11-16); four unanswered live requests in a row force the
+  reconnect path (2026-12-09); the data farms the gateway reports broken are
+  shown and all of them broken for 60 s is an ERROR; and a gateway that is
+  logged out of IBKR with its API port open is restarted by its watchdog on
+  paper (2026-12-11; Cluster J has what is not established about that). The
+  REPL prompt shows a link warning. Seen on the paper stack on 2026-12-20
+  with the gateway container restarted: the pulse read `ib_connected=False
+  ... setup=pending` and the trader reconnected on its third attempt, 15 s
+  after the drop.
 
 ### G4 — SDK status `open_orders` counts order *updates*, not open orders  (XS, cosmetic)
 
@@ -282,6 +356,14 @@ f6d48ff (VwapReclaim on_prices). These are the residual robustness items.
   `book.get_open_order_count()` (deduped by orderId, active statuses only).
 - **Fix:** count distinct orderIds with an active latest status (reuse
   `get_open_order_count` via RPC instead of recomputing in the SDK).
+- **Status, 2026-12-20:** the symptom is fixed, the two counts are still two.
+  `MMR.status()` counts the trades whose latest status is not terminal, so
+  re-reports no longer inflate it. But it is still computed in the SDK, by
+  bare order number over every account, while the server's count (the risk
+  gate's and the pulse's `open_orders`) is since December one per order
+  identity (client id + order id, or permId) of the pinned account
+  (the record, D39): beside manual orders or another client's orders the two
+  can differ. Reusing the server's count over RPC is not built.
 
 ### G6 — Strategy signals never execute: the auto-execute path does not exist  ✅ DONE (paper-validated live 2026-07-05)
 
@@ -341,10 +423,12 @@ f6d48ff (VwapReclaim on_prices). These are the residual robustness items.
   arrives after reconnect; the wrapper's request table was reset.
 - **Fix:** harmless upstream race — either suppress via logging filter on
   `ib_async.decoder` for this signature, or ignore.
+- **Status, 2026-12-20:** open (CLAUDE.md lists it as known unfixed noise:
+  16 tracebacks on 2026-11-05 after a 1100/1102 reconnect).
 
 ---
 
-### G7 — test suite touches the live stack when it's running  (S, hygiene)
+### G7 — test suite touches the live stack when it's running  ✅ DONE (2026-07-27, `30c48c1d`)
 
 - **Symptom (2026-07-16 23:07):** while the deployed stack was live, a full
   `pytest tests/` run produced a burst of IB error-200 lookups for the
@@ -359,6 +443,18 @@ f6d48ff (VwapReclaim on_prices). These are the residual robustness items.
   construction in tests), point tests at an unroutable port or an in-process
   stub server, and consider a `MMR_TEST_MODE` guard that refuses default
   ports under pytest.
+- **Status, 2026-12-20:** fixed by the guard, not by finding one offender.
+  `tests/conftest.py` sets `MMR_PYTEST=1` before any `trader` import and
+  `clientserver._refuse_live_ports_under_pytest` then refuses a connection to
+  the live RPC ports (42001, 42003, 42005) and the message bus port from
+  inside pytest; `tests/test_live_port_guard.py` holds it. December added
+  two guards of the same kind after a second incident (2026-12-11: a mutant
+  of the CLI's container proxy ran real commands in the paper container):
+  `docker` / `podman` resolve to refusing stubs for the whole session
+  (`tests/container_runtime_guard.py`), and no test may read or write the
+  live configuration directory (`tests/config_dir_guard.py`). All three
+  cover pytest only: a script or a mutation driver run outside pytest needs
+  the stubs and a scratch home by hand.
 
 ### G8 — quote-only ticks form bars that are dispatched to strategies  ✅ DONE (2026-07-26)
 
@@ -679,6 +775,12 @@ the paper gateway, several should be answered before a live gateway is armed.
   mutation scope and scored 98.8% on a targeted pass (seven derived
   equivalents); `scripts/mutation_baseline.json` does not list it yet. Recording
   it needs a FULL pass and a person (`scripts/run_mutation.sh baseline`).
+  *2026-12-20:* still so, and it is one module of many: the baseline holds
+  floors for 23 of the 72 modules in the mutation scope, recorded on
+  2026-11-15, no mutation pass was made after the December remediation, and
+  a pass through the runner cannot complete on the current tree until one
+  test of the mutation oracle is put right
+  (`docs/VERIFICATION_2026-12.md`, section 7).
 - ~~**J11. The older kernel's `deal.pure` / `deal.has()` contracts run at order
   time** and patch `socket.socket` / `sys.stdout` process-wide around every
   call. `gateway_recovery` was written to avoid that; the existing modules were
@@ -791,18 +893,99 @@ the paper gateway, several should be answered before a live gateway is armed.
   only `status` / `verify` do). Until then: the three steps under "Deploying a
   change to the watchdog" in `docs/MONITORING.md`.
 
-## Recommended sequence
+## Cluster K — found in the paper session of 2026-12-20
 
-1. **Cluster A (A1+A2, then A3)** — the capital-safety core; do first. ~1 week.
-2. **Cluster B** — data correctness that silently poisons daily backtests. ~1–2 days.
-3. **Clusters D + F** — cheap robustness/polish wins; good to batch. ~1–2 days.
-4. **Cluster C** — precision fixes; C2 cheap, C1 needs live-IB validation. ~1–2 days.
-5. **Cluster E** — IB-runtime leak fixes; validate hardest. ~1–2 days.
+On Sunday 2026-12-20 (02:09 to 02:23 Sydney time, every venue closed, the
+paper account) the operator's order commands were run against resting orders
+and the trader's link to the gateway was dropped and restarted on purpose.
+Nothing could fill and nothing traded; every order that was placed was
+cancelled afterwards and the book was left as found. What the commands did
+matched the documents. Five things were found beside that. None is about
+what reaches the broker: each is something the operator is told or shown.
+None is repaired.
 
-Rough total: **~2.5–3 weeks** of focused work. Everything is paper-validatable
-against the running `DUM000001` stack before it ever touches live. A1–A3 and E
-are the ones that genuinely need the live-IB paper environment; the rest are
-mostly unit-testable.
+- **K1. `mmr proposals show` never checks the pinned conId.** `proposals` is
+  a local command (`_LOCAL_ONLY_COMMANDS` in `trader/mmr_cli.py`), so the SDK
+  is not connected to trader_service when `MMR.proposal_detail` builds the
+  review block, and `MMR._pinned_conid_review` (`trader/sdk.py`) asks
+  trader_service's catalogue (`resolve_symbol`) for what the conId is. Its
+  `con_id_check` therefore read `not checked: the local catalogue could not
+  be asked what conId N is (Not connected. Call .connect() first.)` for every
+  proposal looked at, with trader_service running. CLAUDE.md and the mmr
+  skill tell the reviewer to read `con_id_check` before approving; from the
+  command line, and from the skill's `proposal_show` helper, which runs the
+  same command, it says nothing.
+- **K2. The resize plan prints base-currency totals with a `$`.** The bound
+  and the plan's totals are in the account's base currency
+  (`MMR.compute_resize_plan` sums `marketValueBase`, which is right: the
+  bound is stated in base). `_handle_resize_positions` (`trader/mmr_cli.py`)
+  prints them as `Resize Plan: $<current> → $<target>` and `the total will
+  not reach $<target>` above rows whose `Curr Value` / `Target Value` are
+  the instrument's own currency (`compute_resize_deltas` reads
+  `marketValue`) and are printed with `$` as well. On an account whose base
+  currency is not USD the two `$` are different currencies, and the rows do
+  not sum to the total above them.
+- **K3. An audit WARNING names the wrong cause.** `TradeExecutioner._log_event`
+  (`trader/trading/executioner.py`) logs `could not value <action> <qty>
+  <symbol> for the audit trail (no limit, stop or cached price) — recorded
+  as not evaluable` whenever the order's notional is not evaluable. That is
+  also the outcome when the order HAS a price and `Trader.convert_notional`
+  has no exchange rate to the account's base currency. Seen for an exit with
+  a limit price placed right after a reconnect, before the new connection
+  had delivered the rate. The exit went out, as designed; the line sends its
+  reader to the price.
+- **K4. An order refused while the socket is down is a multi-line ERROR per
+  request.** The refusal is built by `trader_exception(...,
+  message='place_order()', ...)` (`trader/common/exceptions.py`, called from
+  `trader/trading/executioner.py`), whose text is `place_order()` followed by
+  `startup_time`, `last_connect_time`, `storage_connected`, `ib_connected:
+  False` and a `call_stack`, each on a line of its own. The caller is
+  answered `REJECTED: intent direct:<id>: place_order() ...` with all of
+  them, and the log line is `ERROR::place_order()` with the reason on the
+  lines after it: 23 such ERROR entries for 23 requests asked during one
+  outage of a few seconds. Each request was refused with `not_submitted`,
+  which is right.
+- **K5. `mmr --json status` does not carry `unsettled_reservations`.**
+  trader_service's own `status()` and the trader pulse do
+  (`Trader._unsettled_reservation_count`, `trader/trading/trading_runtime.py`);
+  `MMR.status()` (`trader/sdk.py`) copies a fixed set of the service's fields
+  and this one is not among them. The documents' "in the pulse and in
+  `status`" means the service's status.
+
+Also seen and routine, for the record: a restart of the gateway (its own
+nightly one on 2026-12-19, and one made on purpose in the session) costs
+two ERROR lines `reconnection attempt N failed: ConnectionError: Peer closed
+connection during the handshake` and a reconnection on the third attempt,
+15 to 16 s after the drop.
+
+## What is open (2026-12-20)
+
+This replaces the "Recommended sequence" of July 2026, which ordered
+Clusters A to E: A, B, C and D are done (their own headings say when), and
+of E the snapshot subscriptions and the shortable-shares stream are done.
+
+- **The order path is not listed here.** Its open work is the record's
+  "Open questions for the owner" and "Not built"
+  ([`REMEDIATION_2026-12.md`](REMEDIATION_2026-12.md)) and the execution
+  model's pinned findings ([`EXECUTION_MODEL.md`](EXECUTION_MODEL.md),
+  section 10). Much of it waits for the owner's word or for a measurement on
+  the paper gateway, not for code.
+- **Cluster E**: the paper validation of 100 snapshots; the informational
+  message escalated to an error, not re-checked.
+- **Cluster F**: all four items, not re-checked since July.
+- **Cluster G**: G1 (an enable under database contention; the fix options
+  are not built), G4 (two open-order counts that can differ), G5 (decoder
+  traceback noise after a reconnect).
+- **Cluster H**: L1 (the rest) to L6, and the EARLY session.
+- **Cluster I**: I1 (priming writes are not checked for adjustment seams),
+  I2, I4 (vendor 1-minute volume), I3.
+- **Cluster J**: everything in it is something not established; J5 (nothing
+  about a live gateway has been measured) stands before arming one.
+- **Cluster K**: K1 to K5.
+- **The verification gates that are not re-recorded** (J10 and
+  `docs/VERIFICATION_2026-12.md`, section 7): mutation floors for 23 of the
+  72 modules in scope, no coverage floor, no mutation pass since the
+  remediation.
 
 ## Design note — shared infrastructure
 
