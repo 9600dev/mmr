@@ -767,9 +767,9 @@ strategies                   # List strategies
 strategies enable my_strat   # Enable a strategy
 strategies reload            # Reload strategies from YAML + re-subscribe (immediate reconciliation); prints each entry the runtime refused; arms a strategy whose gauntlet PASS was recorded after a disarmed load
 strategies inspect           # AST scan: class name, mode (precompute/on_prices), tunable params with defaults
-strategies gauntlet strategies/orb.py --class OpeningRangeBreakout  # Pre-deploy gauntlet: import allowlist, lookahead, nasty-market battery, PSR (records PASS/FAIL by source hash)
-strategies gauntlet strategies/orb.py --class OpeningRangeBreakout --min-psr 0.7  # Also enforce PSR from the latest backtest of this exact hash
-strategies gauntlet strategies/orb.py --class OpeningRangeBreakout --min-dsr 0.95 # Make DSR a gate (S4/S5 are record-only by default; a PASS then carries edge_credible:false + warnings when PSR/DSR < 0.95)
+strategies gauntlet strategies/opening_range_breakout.py --class OpeningRangeBreakout  # Pre-deploy gauntlet: import allowlist, lookahead, nasty-market battery, PSR (records PASS/FAIL by source hash)
+strategies gauntlet strategies/opening_range_breakout.py --class OpeningRangeBreakout --min-psr 0.7  # Also enforce PSR from the latest backtest of this exact hash
+strategies gauntlet strategies/opening_range_breakout.py --class OpeningRangeBreakout --min-dsr 0.95 # Make DSR a gate (S4/S5 are record-only by default; a PASS then carries edge_credible:false + warnings when PSR/DSR < 0.95)
 strategies intents [--strategy NAME] [--conid N] [--all]   # Executor intent journal: what blocks opens/exits per (strategy, conId) and why
 strategies resolve-intent ID --reason "..." --attest        # Operator resolution of an intent with NO broker order (refused if IB shows one). With --stop-filled QTY: release of a protective stop the trader lists from its journal alone (QTY = shares it sold while MMR was not listening, 0 if cancelled)
 reservations                 # Server-side physical order reservations (capacity held by working/unconfirmed sends), oldest first; the rows marked blocking are what the pulse's unsettled_reservations counts
@@ -782,7 +782,7 @@ backtest -s ... --param EMA_PERIOD=15 --param BAND_MULT=2.5       # repeatable K
 backtest -s ... --summary-only --no-save-trades                    # skip trades blob + persist
 backtest -s ... --live-semantics                                   # AutoExecutor semantics: no pyramiding, fixed notional, cooldown
 backtest -s ... --live-semantics --trade-notional 1888             # explicit per-trade $ (default 2% of capital)
-bt-sweep -s strategies/orb.py --class OpeningRangeBreakout --conids 756733 \
+bt-sweep -s strategies/opening_range_breakout.py --class OpeningRangeBreakout --conids 756733 \
      --grid '{"RANGE_MINUTES":[15,30,45],"VOLUME_MULT":[1.2,1.3,1.5]}' --days 365
 sweep run nightly.yaml                      # declarative multi-strategy sweep (cron-able)
 sweep run nightly.yaml --dry-run            # expand grid + estimate wall time
@@ -1363,12 +1363,12 @@ class MyStrategy(Strategy):
         return None
 ```
 
-Register in `config_defaults/strategy_runtime.yaml`:
+Register it in the live `~/.config/mmr/strategy_runtime.yaml` - `mmr strategies deploy` writes the entry; `config_defaults/strategy_runtime.yaml` is only the template copied there on a first run, and an edit to it does not reach a running system. `module` is the strategy's FILE under `strategies_directory`, not a dotted module name:
 
 ```yaml
 strategies:
   - name: my_strategy
-    module: strategies.my_strategy
+    module: strategies/my_strategy.py
     class_name: MyStrategy
     bar_size: "1 min"
     conids: [265598]  # AAPL — use current conIds, verify with `mmr resolve AAPL`
@@ -1449,7 +1449,7 @@ cat ~/.local/share/mmr/reports/sweep_*.md   # morning digest
 # SHA-256 holds a PASS gauntlet record. No override flag — fix the file and
 # re-run. Any source edit changes the hash and requires a re-run.
 mmr strategies gauntlet strategies/my_strategy.py --class MyStrategy
-mmr strategies deploy my_strategy --conids 265598 --paper
+mmr strategies deploy my_strategy --conids 265598 --paper-only   # the flag is --paper-only (a live trader_service refuses to load the strategy); --paper is only its abbreviation
 # strategy_service auto-detects the YAML change within 30s, or force with:
 mmr strategies reload
 ```
