@@ -3813,14 +3813,36 @@ def test_a_position_report_between_the_old_bound_and_the_new_one_is_waited_for_a
 # SO THE THIRD SECOND MOVES WHICH REQUEST MEETS THE DEADLINE, BY ONE SECOND: a placement that lasted between 26 and
 # 27 s from its handler's entry was answered with its result and is answered UNKNOWN. It is the cost that the
 # unit's record states ("The direct door's 27 s deadline is counted from the handler's entry, spans the wait and
-# is not lengthened"), measured. NO SENTENCE OF THE OWNER'S NAMES THE DEADLINE WITH THE BOUND AT THREE SECONDS, so
-# it is held here to exactly what happens, and pinned strictly for the row that the tree before answered: reported
-# with the adaptation, and whether the deadline stays at 27 s is not this file's to say. A direct order that ONLY
-# REDUCES reads no quote:
+# is not lengthened"), measured. No sentence of the owner's named the deadline with the bound at three seconds
+# when the sequence was staged, so it was held here to exactly what happens, pinned strictly for the row that the
+# tree before answered, and put to him. A direct order that ONLY REDUCES reads no quote:
 # against the same broker, with the verdict 1.5 s late, a direct SELL of 100 after the same partial fill is
 # answered after 12.35 s (the bound, the cancel, the verdict), in this world and in the nominal one (played).
 # RESTS ON a broker that is slow in three ways at once (a held position report, 7.9 s for a cancel, a late
 # acknowledgement), none of them a measured figure, and on the simulated gateway's silent quote.
+#
+# HE ANSWERED ON 2026-12-19, WITH THIS SEQUENCE BEFORE HIM (his answer 10): "Keep 27 s, publish". He had been told
+# that the wait counts inside the 27 s, "so there is one second less room", and of the second line above: "the
+# caller used to be told 'PARTIAL, order placed, your stop was cancelled' at 26.35 s and is now told 'UNKNOWN - may
+# have been placed, do not resend' at 27.0 s. The same orders reach the broker one second later and the outcome is
+# in the trader log." "Make it 28 s" was the second option he was shown. SO THE DEADLINE STAYS 27 S BY HIS
+# DECISION, and the row `at-the-deadline` below is the request he was shown, to the answer and to the clock.
+#
+# THE PIN STANDS ALL THE SAME, as FN-E's pins stand since his answer B of 2026-12-16 ("WHAT A PUT-BACK BRINGS
+# BACK", below). Until the answer it held a cost nobody had decided. What it holds now is the RULE as it is
+# written: a reply names the exits its placement cancelled (`I5f/undisclosed`). The rule was not put to him and is
+# NOT revised here; no finding is registered for the verdict, and no predicate answers for it.
+#
+# NOT DECIDED BY HIS ANSWER, AND NOT BUILT: WHAT AN ANSWER AT THE DEADLINE LEAVES OUT. The answer is its words
+# ("UNKNOWN: order placement did not confirm within 27s; the order MAY have been placed. Do not resend: ...") and
+# the intent id (`not_confirmed`, in `TraderServiceApi.place_order_simple`), and nothing of what the placement has
+# done by then: not its order, and not the exits it has already cancelled. That is so on both trees (the third
+# line of the table above). When the placement ends, one line of the trader's log says what became of it, and of
+# an order that was placed it names those exits (`ended`, in the same handler: "... has ENDED: it was PLACED as
+# order N ... Working exits: ..."); logging is off in a World, so nothing here reads it. Whether an answer at the
+# deadline is to name the exits its placement has already cancelled is open with the owner. The pin ends when such
+# an answer names them, or when the rule is restated for an answer at the deadline (a four-point revision of its
+# own, with teeth).
 # ---------------------------------------------------------------------------
 
 W1_EVERYTHING_SLOW = 'protect.stp > partial > simple.sell-150-mkt'
@@ -3840,11 +3862,16 @@ W1_DEADLINE_HAS_LESS_ROOM = (
     'bound at two seconds (no quote to be had, a held position report, 7.9 s for the cancel of its owner\'s stop, '
     '1.5 s for the broker\'s verdict) lasts 27.35 s and is answered UNKNOWN at 27.0 s: no order id, and no word of '
     'the stop it cancelled (I5f undisclosed, which no pinned finding answers for), where the tree before answered '
-    'PARTIAL and named the stop. The same frames reach the broker, a second later. An answer at the deadline '
-    'leaves the cancelled stop out on both trees (measured on the tree before with the verdict 2.5 s late): the '
-    'bound moves which request meets it '
-    '[trader/messaging/trader_service_api.py (TraderServiceApi.place_order_simple: `entered`, `remaining`); '
-    'trader/trading/executioner.py (TradeExecutioner.placement_deadline_s)]')
+    'PARTIAL and named the stop. The same frames reach the broker, a second later. DECIDED BY THE OWNER on '
+    '2026-12-19, with this sequence before him (his answer 10, "Keep 27 s, publish"): the deadline stays 27 s, and '
+    'this request is answered UNKNOWN. What this pin holds is the RULE as it is written: a reply names the exits '
+    'its placement cancelled (I5f undisclosed). The rule was not put to him and is not revised here: restating it '
+    'for an answer at the deadline is a four-point revision of its own. NOT decided by the answer, and not built: '
+    'an answer at the deadline leaves the cancelled stop out on both trees (measured on the tree before with the '
+    'verdict 2.5 s late), the bound moves which request meets it, and whether such an answer is to name the exits '
+    'its placement has already cancelled is open with the owner '
+    '[trader/messaging/trader_service_api.py (TraderServiceApi.place_order_simple: `entered`, `remaining`, '
+    '`not_confirmed`, `ended`); trader/trading/executioner.py (TradeExecutioner.placement_deadline_s)]')
 
 
 def _everything_slow(verdict_after: float) -> tuple:
@@ -3908,11 +3935,16 @@ def test_a_direct_order_that_waits_out_the_bound_and_everything_else_meets_its_d
 
 @pytest.mark.xfail(strict=True, raises=AssertionError, reason=W1_DEADLINE_HAS_LESS_ROOM)
 def test_finding_a_direct_order_the_tree_before_answered_inside_its_deadline_is_told_what_it_cancelled():
-    """What a fix looks like: the caller of the row that the tree before answered is answered again
-    (the deadline counted from the end of the wait, or lengthened by what the bound gained),
-    or an answer at the deadline names the exits the placement has already cancelled. Then
-    nothing stands here that FN-A does not answer for, this passes, and a strict xfail that
-    passes fails the suite."""
+    """What ends it, since the owner's answer of 2026-12-19 ("Keep 27 s, publish"). Not a deadline
+    that is lengthened by what the bound gained: 28 s was the option he was shown and did
+    not take, so the caller of the row that the tree before answered is answered UNKNOWN
+    at 27.0 s by his decision, and no unit is expected to answer it sooner. What stands is
+    `I5f/undisclosed`: the answer does not name the stop that its placement had cancelled
+    by then. It ends when an answer at the deadline names the exits the placement has
+    already cancelled (not decided and not built: open with the owner), or when the rule
+    is restated for an answer at the deadline, in a commit of its own with the four points
+    and its teeth. Then nothing stands here that FN-A does not answer for, this passes,
+    and a strict xfail that passes fails the suite."""
     _played, steps = _everything_slow(1.5)
     assert [f'{verdict.rule}/{verdict.clause}' for step in steps for verdict in step.verdicts
             if not [finding.id for finding in explored.PINNED

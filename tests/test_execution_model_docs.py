@@ -1132,7 +1132,8 @@ def test_what_unit_w1_changed_is_said_and_what_it_names_is_in_the_tree():
         assert f'`{name}`' in part and not any('xfail' in ast.unparse(mark) for mark in tests[name].decorator_list), name
     # No sentence stands in quotation marks as the owner's that his answers do not hold. The one that did (of the
     # order that is read as going through zero where no quote is to be had) is withdrawn, and the item rests on
-    # words he did say; every answer the part quotes is in the record of his answers, to the letter.
+    # words he did say; every answer the part quotes is in the record of his answers, to the letter (but for his
+    # answer on the direct door's deadline, of 2026-12-19: where the deadline is held, below).
     says(10, '**No sentence of the owner\'s names this clock, and it is none of the three examples that his third '
              'question listed.**')
     assert 'as he was asked it' not in flat(part) and 'the quote read before the lock included' not in flat(part)
@@ -1211,11 +1212,35 @@ def test_what_unit_w1_changed_is_said_and_what_it_names_is_in_the_tree():
     # The kill matrix: seven rows and the control, each as declared.
     says(10, '**Seven rows and the control were judged with the bound at three seconds')
     # The direct door's deadline: one staged sequence on either side of it, ordinary rows, and the strict pin of
-    # the row that the tree with the bound at two seconds answered. The part says that no sentence of the
-    # owner's names it.
+    # the row that the tree with the bound at two seconds answered. No sentence of the owner's named it when it
+    # was staged; he was asked on 2026-12-19 with the sequence before him, and the part says what he was asked,
+    # what he answered ("Keep 27 s, publish"), what follows from it and what does not. The pin stands as FN-E's
+    # stand since answer B: strict, on the same sequence, and its reason names the answer and says that the rule
+    # is not revised. (The record's row for this answer is written with the other documents of this change, so
+    # the quotations of it are held to the part alone here; every other answer the part quotes is held to the
+    # record, above.)
     says(10, '**The direct door\'s deadline has a second less room, and one staged request meets it.**',
          '**Here it is at its deadline: answered UNKNOWN at 27.0 s, with no order id and no word of the stop**',
-         '**No sentence of the owner\'s names the deadline with the bound at three seconds.**')
+         '**No sentence of the owner\'s named the deadline with the bound at three seconds when the request was '
+         'staged. He was asked on 2026-12-19, with this sequence before him, and the deadline stays 27 s by his '
+         'decision.**',
+         'the caller used to be told \'PARTIAL, order placed, your stop was cancelled\' at 26.35 s and is now told '
+         '\'UNKNOWN - may have been placed, do not resend\' at 27.0 s.',
+         'He answered "Keep 27 s, publish".',
+         '**What follows from the answer.**',
+         '**The row that the tree at two seconds answered stays a strict xfail, and what it is a pin OF has '
+         'changed**',
+         'That rule was not put to him and is not revised; no finding is registered for the verdict and no '
+         'predicate answers for it',
+         '**Not decided by the answer, and not built: what an answer at the deadline leaves out.**',
+         '**Whether an answer at the deadline is to name the exits its placement has already cancelled is an open '
+         'line for the owner**')
+    assert 'names the deadline with the bound at three seconds' not in flat(part)
+    assert 'as a question for him' not in flat(part)
+    says(11, '**What an answer at the direct door\'s deadline names.**',
+         'The owner decided on 2026-12-19 that the deadline stays 27 s with the bound at three seconds ("Keep 27 s, '
+         'publish"). What an answer at the deadline is to name he was not asked',
+         'Either ends the pin.')
     deadline = ast.unparse(constants['W1_AT_THE_DEADLINE'])
     assert "(0.0, 25.85, (True, 'PARTIAL', False), True," in deadline and '(), 24.85)' in deadline
     assert "(1.5, 27.0, (False, 'SUBMITTING', False), False," in deadline
@@ -1223,9 +1248,35 @@ def test_what_unit_w1_changed_is_said_and_what_it_names_is_in_the_tree():
     pin = 'test_finding_a_direct_order_the_tree_before_answered_inside_its_deadline_is_told_what_it_cancelled'
     assert [ast.unparse(each) for each in tests[pin].decorator_list] == [
         'pytest.mark.xfail(strict=True, raises=AssertionError, reason=W1_DEADLINE_HAS_LESS_ROOM)']
+    reason = ast.literal_eval(constants['W1_DEADLINE_HAS_LESS_ROOM'])
+    assert ('DECIDED BY THE OWNER on 2026-12-19' in reason and '"Keep 27 s, publish"' in reason
+            and 'not revised here' in reason and 'open with the owner' in reason)
+    # No finding was registered for it and no predicate answers: the row at the deadline names the one verdict
+    # that nobody answers for (the last but one of its fields, above), and the two rows beside the pin are
+    # ordinary tests.
+    rows_of_it = 'test_a_direct_order_that_waits_out_the_bound_and_everything_else_meets_its_deadline_a_second_sooner'
+    assert not any('xfail' in ast.unparse(mark) for mark in tests[rows_of_it].decorator_list)
     executioner = (REPOSITORY / 'trader' / 'trading' / 'executioner.py').read_text()
-    assert 'def placement_deadline_s(' in executioner and 'placement_deadline_s' in ast.unparse(tests[
-        'test_a_direct_order_that_waits_out_the_bound_and_everything_else_meets_its_deadline_a_second_sooner'])
+    assert 'def placement_deadline_s(' in executioner and 'placement_deadline_s' in ast.unparse(tests[rows_of_it])
+    # What the part says an answer at the deadline carries, and what the line at the placement's end carries, is
+    # what the handler of a direct order has: the words and the intent id, and no more; the order and its
+    # working exits in the WARNING, the failure's own sentence in the ERROR.
+    handler = (REPOSITORY / 'trader' / 'messaging' / 'trader_service_api.py').read_text()
+    for said, held in (
+            ('"UNKNOWN: order placement did not confirm within 27s; the order MAY have been placed. Do not resend: '
+             'reconcile with `mmr orders`, `mmr trades` and `mmr reservations`"',
+             ("f'UNKNOWN: order placement did not confirm within {self._placement_deadline_s():.0f}s; '",
+              "'the order MAY have been placed. Do not resend: reconcile with '",
+              "'`mmr orders`, `mmr trades` and `mmr reservations`'")),
+            ('"... has ENDED: it was PLACED as order N"', ('f"has ENDED")', "'%s: it was PLACED as order %s%s%s%s%s'")),
+            ('". Working exits: ..."', ("f'. Working exits: {cancelled}' if cancelled else ''",)),
+            ('"... it was NOT placed as asked: ..."', ("'%s: it was NOT placed as asked: %s%s'",))):
+        assert said in flat(part) and all(each in handler for each in held), said
+    answered_at_the_deadline = handler.split('if not finished:')[1].split('return unanswered')[0]
+    assert [line.strip() for line in answered_at_the_deadline.strip().splitlines()] == [
+        'placement.add_done_callback(ended)', 'unanswered = SuccessFail.fail(error=not_confirmed())',
+        'unanswered.client_intent_id = client_intent_id']
+    says(10, '`not_confirmed`, in `TraderServiceApi.place_order_simple`', '`ended`, in the same handler')
     # Section 4: the run, the default tier and the ledger's measurement; sections 2 and 11: the broker's known
     # difference from the gateway.
     says(4, '| the twenty-first, with the unit\'s bound at three seconds and the model brought onto it: every clock '

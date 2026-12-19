@@ -3186,7 +3186,7 @@ time after its fill, which is not what was measured (the old size is told again 
 *Made worse by the third second, and what covers each.* In the records, the walks and the
 exact rows of the model: nothing that the specification names, and nothing that is a new
 question for the owner. One sequence that was staged for this account, the last item, is
-the exception on both counts:
+the exception on both counts, and its question has been put to him and answered:
 
 * **A wait that runs out is a second longer.** That is the decision itself: asked "Raise
   the W1 bound from 2 s to 3 s?" and told "that changes the figure you accepted, so it is
@@ -3233,15 +3233,56 @@ the exception on both counts:
   the same answer and the same verdict. So what an answer at the deadline leaves out is
   older than the bound, and the bound moves which request meets it: one whose placement
   lasted between 26 and 27 s. A direct order that only reduces reads no quote, and against
-  the same broker is answered after 12.35 s. **No sentence of the owner's names the
-  deadline with the bound at three seconds.** It is held to the frame, the answer, the
-  verdict and the clock on either side of the deadline, the row that the other tree
-  answered is pinned strictly, and it is reported with the adaptation as a question for
-  him
+  the same broker is answered after 12.35 s. It is held to the frame, the answer, the
+  verdict and the clock on either side of the deadline, and the row that the other tree
+  answered is pinned strictly
   (`test_a_direct_order_that_waits_out_the_bound_and_everything_else_meets_its_deadline_a_second_sooner`,
   two rows;
   `test_finding_a_direct_order_the_tree_before_answered_inside_its_deadline_is_told_what_it_cancelled`,
   one strict xfail: the 93rd pin of the model's default tier).
+  **No sentence of the owner's named the deadline with the bound at three seconds when
+  the request was staged. He was asked on 2026-12-19, with this sequence before him, and
+  the deadline stays 27 s by his decision.** He was told that a direct order "is answered
+  UNKNOWN 27 s after it was asked if its placement has not finished, and the wait counts
+  inside those 27 s - so there is one second less room", and then: "In one staged worst
+  case (no quote to be had, position report held back, a slow cancel and a late broker
+  verdict all at once; SELL 150 with 60 held) the caller used to be told 'PARTIAL, order
+  placed, your stop was cancelled' at 26.35 s and is now told 'UNKNOWN - may have been
+  placed, do not resend' at 27.0 s. The same orders reach the broker one second later and
+  the outcome is in the trader log. What should the deadline be?" Three options were
+  shown: to keep 27 s, which was the one recommended ("Accept that this rare,
+  everything-slow request is answered UNKNOWN instead of PARTIAL. Nothing is refused,
+  cancelled or sent twice. 28 s would leave only 2 s under the CLI's 30 s timeout and
+  change a figure you decided earlier (decisions 16a/75)."), "Make it 28 s", and "Stay at
+  2 s". He answered "Keep 27 s, publish".
+  **What follows from the answer.** The deadline is 27 s with the bound at three seconds
+  because he decided it, where it had been what the constants came to. Nothing was built
+  or changed for it, and the request above is answered UNKNOWN at 27.0 s, as he was shown.
+  **The row that the tree at two seconds answered stays a strict xfail, and what it is a
+  pin OF has changed**, as it did for FN-E's three pins with his answer B of 2026-12-16
+  ("What the units of 2026-12-16 changed"). Until the answer it held a cost that nobody
+  had decided. Since it, that this request meets its deadline is the owner's decision,
+  and what the pin holds is the rule as the specification has it: a reply names the exits
+  that its placement cancelled (I5f `undisclosed`). That rule was not put to him and is
+  not revised; no finding is registered for the verdict and no predicate answers for it,
+  and the pin's reason names the answer and says that the rule is not revised.
+  **Not decided by the answer, and not built: what an answer at the deadline leaves out.**
+  An answer at the deadline is the words "UNKNOWN: order placement did not confirm within
+  27s; the order MAY have been placed. Do not resend: reconcile with `mmr orders`, `mmr
+  trades` and `mmr reservations`" and the intent id, and nothing of what the placement has
+  done by then: no order, and no exit that it has already cancelled (`not_confirmed`, in
+  `TraderServiceApi.place_order_simple`). When the placement ends, one line of the
+  trader's log says what became of it: a WARNING "... has ENDED: it was PLACED as order
+  N", which goes on ". Working exits: ..." with the exits the order cancelled, or an ERROR
+  "... it was NOT placed as asked: ..." (`ended`, in the same handler: read there and not
+  played, because logging is off in a World). That is so with the bound at two seconds as
+  well: it is what the verdict 2.5 s late showed above, on both trees (played when the
+  request was staged, and held by no row). **Whether an answer at the deadline is to name
+  the exits its placement has already cancelled is an open line for the owner** (section
+  11). The pin ends when such an answer names them, or when the rule is restated for an
+  answer at the deadline, which is a four-point revision with teeth of its own. A
+  deadline of 28 s would have ended it for this request, and that is the option he did
+  not take.
 
 *The gate, with the bound at three seconds: GREEN, to both digests.* The twenty-first run
 (section 4.1) is of the tree as it stands, on `46e531cc` with nothing uncommitted: 668
@@ -3437,6 +3478,19 @@ Stated so that nothing above is read as covering them.
   and no rule objects (section 10, BUG-182). A clause that reads the intent's durable row
   is the owner's to ask for, and is added as section 8 says a clause is: with the
   argument, its teeth, a green sequence and a seed.
+* **What an answer at the direct door's deadline names.** A direct order whose placement
+  has not ended 27 s after its handler was entered is answered UNKNOWN, with its intent
+  id and with nothing of what the placement has done by then: not its order, and not the
+  exits it has already cancelled, which only the line that the trader logs when the
+  placement ends names. The specification says I5f `undisclosed` of such an answer where
+  an exit was cancelled, and no finding answers for it. One staged sequence has it,
+  pinned strictly, and no scenario of the catalogue comes near the deadline (section 10,
+  "The bound of three seconds"). The owner decided on 2026-12-19 that the deadline stays
+  27 s with the bound at three seconds ("Keep 27 s, publish"). What an answer at the
+  deadline is to name he was not asked, and it is true of the bound at two seconds as
+  well: it is his to decide, and then either production's answer names the exits that are
+  already cancelled, or the rule is restated for an answer at the deadline by the
+  four-point protocol, with its teeth. Either ends the pin.
 * **The AutoExecutor**: its specification (selling what it does not own, a short, an
   unprotected holding, a repeated open, a holding retired while the broker still holds it),
   its symbols, and the demonstration of kill-matrix row D2.
