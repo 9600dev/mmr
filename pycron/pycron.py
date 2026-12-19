@@ -1317,7 +1317,7 @@ def main(config_file: str, only_list: List[str], except_list: List[str], no_heal
     port = config['port']
     # The health_check_eval imports trader modules and opens an IB connection —
     # that's wanted when pycron supervises the full service stack, but a
-    # cron-only instance (started by start_mmr.sh alongside directly-launched
+    # cron-only instance (started by scripts/start_services.sh alongside directly-launched
     # services) must not: it runs inside pycron's own event loop and just spams
     # connection errors every 10 minutes.
     health_check_eval = None if no_health_check else config['health_check_eval']

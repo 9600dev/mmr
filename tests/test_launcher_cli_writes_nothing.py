@@ -2,7 +2,7 @@
 
 WHY THIS FILE EXISTS (BUG-88)
 
-    `./scripts/start_services.sh --cli` is what the launcher's own banner tells the operator to run in a
+    `./run.sh cli` - the launcher with `--cli` - is what the launcher's own banner tells the operator to run in a
     second terminal beside a stack that is up. It launches no service - and it rewrote
     ``trading_mode:`` in trader.yaml to the launcher's mode on its way to the CLI. With no
     mode flag that mode is the default, paper: the file of a LIVE stack said paper afterwards,

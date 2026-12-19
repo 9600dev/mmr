@@ -476,7 +476,7 @@ class TestCliMode:
         assert resolved_without_a_variable(box) == 'paper'
 
     def test_cli_leaves_the_configuration_file_of_a_running_stack_alone(self, box):
-        """The launcher's own banner tells the operator to run `./scripts/start_services.sh --cli` in
+        """The launcher's own banner tells the operator to run `./run.sh cli` (this script with `--cli`) in
         another terminal. An invocation that starts no service changes no configuration.
 
         (BUG-88, a strict xfail until it was fixed: the launcher defaulted the mode to paper
@@ -765,7 +765,7 @@ class TestTheSetupWizardOnTheFileADeploymentHas:
         assert run.returncode == 1, run.output
         refusal = run.output.split('Setup complete', 1)[1]
         assert 'wrote trading_mode: live' in refusal and 'in paper mode' in refusal, run.output
-        assert './scripts/start_services.sh --live' in refusal and './scripts/start_services.sh --paper' in refusal, run.output
+        assert './run.sh --hybrid --live' in refusal and './run.sh --hybrid --paper' in refusal, run.output
         assert run.launches() == {} and run.probes() == []
         assert box.trader_yaml.read_text() == shipped_template('trading_mode: live')
 
@@ -1046,7 +1046,7 @@ class TestTheSetupWizardWhereverTheModeLineIs:
 #
 # WHAT IS STATED
 #   1. Enter, `y` and `yes` (any case) start the services, as they did.
-#   2. `n` and `no` (any case) decline: status 0, "Start services later with: ./scripts/start_services.sh",
+#   2. `n` and `no` (any case) decline: status 0, "Start services later with: ./run.sh --hybrid",
 #      nothing started.
 #   3. Any other answer is not taken for a yes: the launcher says which answers it understands
 #      and asks again - as often as it takes.
@@ -1054,7 +1054,7 @@ class TestTheSetupWizardWhereverTheModeLineIs:
 # In every case the file is what the wizard left.
 
 NOT_AN_ANSWER = 'is neither a yes nor a no'       # what the launcher says before it asks again
-DECLINED = 'Start services later with: ./scripts/start_services.sh'
+DECLINED = 'Start services later with: ./run.sh --hybrid'
 NO_FLAG_OR_LIVE = [pytest.param((), 'paper', id='no flag'), pytest.param(('--live',), 'live', id='--live')]
 
 

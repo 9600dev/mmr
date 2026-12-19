@@ -1,7 +1,13 @@
 #!/bin/bash
 #
-# scripts/start_services.sh — start MMR services as foreground child processes
-# (this script was start_mmr.sh at the repository root until 2026-12-20)
+# scripts/start_services.sh — the engine: start MMR services as foreground
+# child processes (this script was start_mmr.sh at the repository root until
+# 2026-12-20)
+#
+# The front door is ./run.sh at the repository root. It calls this script for
+# the services on this machine (./run.sh --hybrid, --no-docker, cli, setup);
+# the container entrypoint execs it for the services in the container. Its own
+# options still work, and what it tells the operator to type is ./run.sh.
 #
 # Normal mode: starts IB Gateway, waits for connectivity, launches all services
 # CLI mode:    verifies services are running, then launches mmr_cli
@@ -148,7 +154,7 @@ print_api_keys() {
 # existing container; `--news -g` does a build → down → up cycle.
 #
 # We deliberately never invoke `scraper/docker.sh -g` directly from here:
-# that command ends with `compose logs -f` and would block start_services.sh
+# that command ends with `compose logs -f` and would block this script
 # forever, preventing the rest of the MMR boot from running. Build +
 # down + up gives the same end-state without tailing.
 start_news_stack() {
@@ -265,17 +271,24 @@ while [[ $# -gt 0 ]]; do
         cat <<'USAGE'
 usage: start_services.sh [options]
 
+This is the engine behind ./run.sh, the front door at the repository root:
+`./run.sh --help` lists the commands most people want (start, stop, restart,
+status, cli, setup, doctor ...). The options below are this script's own and
+still work when it is run directly as scripts/start_services.sh.
+
 Modes (pick at most one):
   (default)            Hybrid mode — IB Gateway runs in a container, the
                        three Python services (data, trader, strategy) run
                        as child processes on the host via `uv run python`.
                        Best for day-to-day development.
+                       (./run.sh --hybrid)
 
   --docker             All-in-Docker — bring up the full containerized
                        stack via `./docker.sh -u` (IB Gateway + MMR
                        container + services). After it's up, prints how
                        to exec in or tail logs. Best for "just run it"
-                       or production-like setups.
+                       or production-like setups. (./run.sh does more:
+                       it waits for healthy and runs `mmr verify`.)
 
   --no-docker          No containers at all — the three Python services run
                        on the host as in the default mode, beside an IB
@@ -285,15 +298,16 @@ Modes (pick at most one):
                        or ./docker.sh. With nothing listening there, no
                        service is started and the output says what to do.
                        Cannot be combined with --docker or --news.
+                       (./run.sh --no-docker, which also checks uv first.)
 
   --cli                CLI-only — verify services are running (locally on
                        127.0.0.1:42001/42003/42005) and launch the
                        interactive `trader.mmr_cli`. Run this in a second
-                       terminal once a normal `./scripts/start_services.sh` is up.
+                       terminal once the services are up. (./run.sh cli)
 
   --setup              Run the interactive setup wizard, write
                        ~/.config/mmr/trader.yaml, then exit. Auto-runs on
-                       first launch.
+                       first launch. (./run.sh setup)
 
 Add-ons (combine with any mode above):
   --news               Also bring up the news scraper container stack
@@ -327,7 +341,9 @@ Lifecycle:
                                     MMR image, compose down, compose up,
                                     exec into the container.
                        Use when something is wedged or after a code/
-                       Dockerfile change.
+                       Dockerfile change. (./run.sh restart [--hybrid |
+                       --no-docker]; under --no-docker the gateway is
+                       yours and is left as it is.)
   -h, --help           Show this help
 
 Notes:
@@ -354,6 +370,14 @@ if [ -z "$TRADING_MODE" ]; then
 fi
 
 export TRADING_MODE
+
+# What this script tells the operator to type to start the services the way
+# this invocation would have: the front door, in the mode it was called for.
+if [ "$NO_DOCKER" = true ]; then
+    START_COMMAND="./run.sh --no-docker"
+else
+    START_COMMAND="./run.sh --hybrid"
+fi
 
 # --no-docker is a promise about this whole invocation: two options that exist
 # to start containers cannot be honoured beside it. Said here, before anything
@@ -470,7 +494,7 @@ start_news_stack
 
 if [ "$DOCKER_MODE" = true ]; then
     if [ -f "$HOME/.mmr_env" ]; then
-        # If somebody runs `start_services.sh --docker` *inside* the MMR
+        # If somebody runs this script with `--docker` *inside* the MMR
         # container, that's almost certainly a mistake (you'd be asking
         # the container to start its own host-side container stack).
         # Refuse loudly rather than silently doing nothing useful.
@@ -511,7 +535,7 @@ if [ "$DOCKER_MODE" = true ]; then
     fi
     echo ""
     echo "Next steps:"
-    echo "  ./scripts/start_services.sh --docker -g   # clean rebuild + restart + exec in"
+    echo "  ./run.sh restart             # clean rebuild + restart, then mmr verify"
     echo "  ./docker.sh -e               # shell into the MMR container"
     echo "  ./docker.sh -l               # tail logs from all containers"
     echo "  ./docker.sh -d               # stop and remove all containers"
@@ -795,7 +819,7 @@ wizard_ask() {
 
 # $1 (optional, given by the first-run block only): the mode this launcher was
 # told to start with --paper / --live. The mode prompt then offers THAT mode as
-# its default in place of the file's, so Enter on a first `./scripts/start_services.sh --live`
+# its default in place of the file's, so Enter on a first `./run.sh --hybrid --live`
 # writes and reports live, the mode the stack is about to be started in. Without
 # it - `--setup`, and a first run with no mode flag - the prompt offers the
 # file's, as it always did.
@@ -959,7 +983,7 @@ run_setup() {
         warn "$key is not stated in the file: nothing was written for it, and the built-in default applies."
     done
     echo ""
-    info "Run again anytime with: ./scripts/start_services.sh --setup"
+    info "Run again anytime with: ./run.sh setup"
     echo ""
 }
 
@@ -972,7 +996,7 @@ fi
 if [ "$FIRST_RUN" = true ] && [ ! -f "$HOME/.mmr_env" ]; then
     echo ""
     echo "First run detected. Running setup wizard..."
-    echo "(You can re-run this later with: ./scripts/start_services.sh --setup)"
+    echo "(You can re-run this later with: ./run.sh setup)"
     if [ "$MODE_FLAG_GIVEN" = true ]; then
         run_setup "$TRADING_MODE"
     else
@@ -999,8 +1023,8 @@ if [ "$FIRST_RUN" = true ] && [ ! -f "$HOME/.mmr_env" ]; then
         fail "The setup wizard wrote trading_mode: ${WIZARD_MODE}, and this launcher would start the stack in ${TRADING_MODE} mode (${launcher_mode_from}). Nothing was started."
         {
             echo "    $TRADER_CONFIG keeps what the wizard wrote (trading_mode: ${WIZARD_MODE})."
-            echo "    To start in ${WIZARD_MODE} mode:  ./scripts/start_services.sh --${WIZARD_MODE}${config_flag}"
-            echo "    To start in ${TRADING_MODE} mode:  ./scripts/start_services.sh --${TRADING_MODE}${config_flag}"
+            echo "    To start in ${WIZARD_MODE} mode:  ${START_COMMAND} --${WIZARD_MODE}${config_flag}"
+            echo "    To start in ${TRADING_MODE} mode:  ${START_COMMAND} --${TRADING_MODE}${config_flag}"
         } >&2
         exit 1
     fi
@@ -1022,7 +1046,7 @@ if [ "$FIRST_RUN" = true ] && [ ! -f "$HOME/.mmr_env" ]; then
                 break
                 ;;
             [Nn]|[Nn][Oo])
-                echo "Exiting. Start services later with: ./scripts/start_services.sh"
+                echo "Exiting. Start services later with: ${START_COMMAND}"
                 exit 0
                 ;;
         esac
@@ -1311,7 +1335,7 @@ if [ "$CLI_MODE" = true ]; then
     if [ "$SERVICES_OK" = false ]; then
         echo ""
         fail "one or more services are not running"
-        info "Start services first with: ./scripts/start_services.sh"
+        info "Start services first with: ./run.sh   (./run.sh --help lists the ways to run)"
         exit 1
     fi
 
@@ -1348,7 +1372,7 @@ echo "$$ $LAUNCHER_PLACE" > "$LAUNCHER_LOCK" 2>/dev/null || true
 
 # ─── Restart-All (-g) Teardown ───────────────────────────────────────────────
 #
-# `start_services.sh -g` is the "burn it down and start over" button. Useful when
+# `-g` (./run.sh restart --hybrid) is the "burn it down and start over" button. Useful when
 # something is wedged: a stale Python service holding a port, a half-loaded
 # IB Gateway, or you just want a clean slate. We:
 #   1. SIGINT any leftover trader.{data,trader,strategy}_service processes
@@ -1455,7 +1479,7 @@ elif [ "$NO_DOCKER" = true ]; then
     fi
 elif check_tcp_port "$IB_HOST" "$IB_PORT"; then
     ok "IB Gateway already listening on $IB_HOST:$IB_PORT — reusing existing container"
-    info "  (use './scripts/start_services.sh -g' to force a fresh restart of everything)"
+    info "  (use './run.sh restart --hybrid' to force a fresh restart of everything)"
 else
     # Not beside a RUNNING MMR container (BUG-199). `./docker.sh -i` stops and
     # removes every container named mmr-mmr / mmr_mmr before it recreates the
@@ -1723,7 +1747,7 @@ kv "supervision"      "crash -> restart w/ backoff; crash-loop -> exit 42 (conta
 kv ""                 "(web_dashboard / pycron crash-loop: that one service stays down)"
 echo ""
 info "Press Ctrl-C to stop all services"
-info "Run './scripts/start_services.sh --cli' in another terminal for the CLI"
+info "Run './run.sh cli' in another terminal for the CLI"
 info "After startup, assert trade-readiness with: mmr verify"
 if [ "$NO_DOCKER" != true ]; then
     info "IB Gateway VNC: vnc://localhost:5901"

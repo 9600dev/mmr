@@ -5,9 +5,9 @@ proposals. Everything is read-only except proposal approve / reject.
 
 Runs *inside* the mmr container: it needs the proposals DuckDB (in the
 ``mmr_db_data`` named volume) plus the trader_service ZMQ RPC. Launched by
-``start_mmr.sh`` as ``python3 -m web.app``. It binds ``WEB_HOST`` (default
+``scripts/start_services.sh`` as ``python3 -m web.app``. It binds ``WEB_HOST`` (default
 ``127.0.0.1``) on ``WEB_PORT`` (default 7424). In the container
-``start_mmr.sh`` sets ``WEB_HOST=0.0.0.0`` so the compose port mapping
+``scripts/start_services.sh`` sets ``WEB_HOST=0.0.0.0`` so the compose port mapping
 (``127.0.0.1:7424`` on the host) can reach it; on the host (hybrid mode) it
 stays on loopback, because there is no authentication unless ``MMR_WEB_TOKEN``
 is set and the page carries the account, the positions and the approve button.
@@ -442,7 +442,7 @@ def bind_host() -> str:
     This was a hard-coded 0.0.0.0. That is right inside the container (compose
     publishes the port on the host's loopback only) and wrong on the host,
     where hybrid mode put an unauthenticated approve button on the LAN. The
-    container path (start_mmr.sh) now asks for 0.0.0.0 explicitly.
+    container path (scripts/start_services.sh) now asks for 0.0.0.0 explicitly.
     """
     return os.environ.get('WEB_HOST', '').strip() or '127.0.0.1'
 

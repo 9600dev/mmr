@@ -238,7 +238,7 @@ Notes on the table:
 `tests/test_order_status_tables.py`. A module under `trader/trading/`,
 `trader/strategy/`, `trader/rebalance/` or `trader/lowfreq_live/`: a scope of
 the type gate. A scheduled job: its YAML entry and its `-s` in
-`start_mmr.sh` (`tests/test_ops_scripts.py`). A runtime dependency:
+`scripts/start_services.sh` (`tests/test_ops_scripts.py`). A runtime dependency:
 `pyproject.toml`, then `scripts/lock_requirements.sh`, the suite, and an
 image rebuild.
 

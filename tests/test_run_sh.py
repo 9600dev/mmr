@@ -472,6 +472,26 @@ def test_help_names_every_command_and_option_the_parser_accepts_and_nothing_else
     assert accepted - {'-h', '--help'} <= named, sorted(accepted - named)
 
 
+def test_every_run_sh_command_the_scripts_name_is_one_run_sh_accepts():
+    """The engine and docker.sh tell the operator what to type next; run.sh's own messages
+    do. A command or an option that run.sh would answer with its short usage is a dead end."""
+    accepted = _parser_words()
+    for script in ('scripts/start_services.sh', 'docker.sh', 'run.sh'):
+        text = (REPO / script).read_text()
+        named = re.findall(r'\./run\.sh((?: +(?:--?[a-z][a-z-]*|[a-z]+)\b(?![./]))*)', text)
+        assert named, script
+        for words in named:
+            for word in words.split():
+                if word.startswith('-') or word in accepted:
+                    assert word in accepted, (script, word, words)
+                else:
+                    break                       # prose after the command
+    engine = (REPO / 'scripts' / 'start_services.sh').read_text()
+    for command in ('./run.sh setup', './run.sh cli', './run.sh restart --hybrid', './run.sh --hybrid', './run.sh --no-docker',
+                    './run.sh stop', './run.sh status'):
+        assert command in engine, command
+
+
 UNKNOWN = [
     (('--nonsense',), 'unknown option: --nonsense'),
     (('-x',), 'unknown option: -x'),

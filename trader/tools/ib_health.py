@@ -150,7 +150,7 @@ async def check_data_farms(
     Connect briefly to IB Gateway and probe the market-data subsystem.
 
     :param host: Gateway host. Pre-resolve to an IP if you've hit DNS
-        flakiness with podman/aardvark — see start_mmr.sh's IB_HOST_FOR_PY.
+        flakiness with podman/aardvark — see scripts/start_services.sh's IB_HOST_FOR_PY.
     :param port: 7497 (paper) or 7496 (live) by convention.
     :param client_id: ID for this probe connection. If None, picks a random
         ID in [3000, 6000) to avoid clashing with trader_service's IDs.

@@ -6,7 +6,7 @@ WHY THIS MODULE EXISTS
     was read back field by field in ``Container.__init__``. It was reached only through a
     file on disk and the process environment, so it had examples and nothing else: the suite
     called ``from_yaml`` 79 times and never once with ``TRADING_MODE`` in the environment -
-    the input compose, the container entrypoint and ``start_mmr.sh`` all use. Eleven wrong
+    the input compose, the container entrypoint and ``scripts/start_services.sh`` all use. Eleven wrong
     versions of the precedence passed every test that executed the code (the environment's
     mode ignored, each write-back dropped, the paper flag inverted, the live account
     written back in every mode).

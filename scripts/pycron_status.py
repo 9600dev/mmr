@@ -38,7 +38,7 @@ PROBLEM_OUTCOMES = {
     'unknown': 'OUTCOME UNKNOWN',
 }
 
-# Side services start_mmr.sh stops restarting (instead of tearing the stack
+# Side services scripts/start_services.sh stops restarting (instead of tearing the stack
 # down) when they crash-loop. Their breaker file is the only trace.
 SIDE_SERVICES = ('pycron', 'web_dashboard')
 
@@ -176,7 +176,7 @@ def main(argv=None):
     parser = argparse.ArgumentParser(description=__doc__.splitlines()[0])
     parser.add_argument('--file', default=None, help='status file (default: $MMR_LOG_DIR/pycron_status.json)')
     parser.add_argument('--run-dir', default=None,
-                        help='start_mmr.sh run directory holding *.breaker files '
+                        help='the run directory of scripts/start_services.sh, holding *.breaker files '
                              '(default: $MMR_RUN_DIR or ~/.local/share/mmr/run)')
     parser.add_argument('--stale-minutes', type=float, default=DEFAULT_STALE_MINUTES,
                         help='report the scheduler as stopped when its last poll is older than this '

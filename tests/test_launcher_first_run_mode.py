@@ -19,8 +19,8 @@ WHAT IS STATED
        the file's, as before.
     2. After the wizard, when the mode it wrote differs from the mode this launcher would
        start (its flag, or paper when it has none): nothing is started, the status is 1, and
-       the output states both modes and the command for each (`./scripts/start_services.sh --live`,
-       `./scripts/start_services.sh --paper`). The file keeps what the wizard wrote. When they agree the
+       the output states both modes and the command for each (`./run.sh --hybrid --live`,
+       `./run.sh --hybrid --paper`: the front door, in the way this launcher was started). The file keeps what the wizard wrote. When they agree the
        stack starts as it did.
     3. `--setup` is not a first run: a mode flag beside it does not change the default it
        offers, and it compares nothing (it starts nothing).
@@ -50,7 +50,7 @@ pytestmark = pytest.mark.skipif(not AVAILABLE, reason='bash scripts')
 
 ENTER = ''
 HOST_PORT = {'paper': '7497', 'live': '7496'}
-COMMAND_FOR = {'paper': './scripts/start_services.sh --paper', 'live': './scripts/start_services.sh --live'}
+COMMAND_FOR = {'paper': './run.sh --hybrid --paper', 'live': './run.sh --hybrid --live'}
 
 
 def other(mode: str) -> str:
