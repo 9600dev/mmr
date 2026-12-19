@@ -1,6 +1,55 @@
 # Verification of the trade-execution path (December 2026)
 
-Between 2026-12-10 and 2026-12-16 the code between a signal or an operator command and a broker order was assessed, covered by tests in work packages WP-01 to WP-29, and its defects registered and repaired in part. The merged repairs are in [`docs/REMEDIATION_2026-12.md`](REMEDIATION_2026-12.md) ("the record"), unit by unit; the execution model has its own manual, [`docs/EXECUTION_MODEL.md`](EXECUTION_MODEL.md). "The final tree" is the last tree of the fix units (the tag `fast-batch-26`) with the execution model merged into it; "the start" is the tree of 2026-12-09. Counts were taken on the final tree by command. The tags named in these documents (`fast-batch-1` to `fast-batch-26`) are names in the working repository in which the work was done and are not published. The published history of this repository was rewritten for privacy on 2026-12-15; the commit ids quoted here, in the record, in the other documents, in the tests and in the scripts were translated to it on 2026-12-16, so an id that resolves is a commit of the published history, and one that does not names a commit of a working branch that was not kept. The documents and result files under `research/` keep the ids they were written with, and `docs/RESEARCH_LOG.md` ends with the id each of those commits has in the published history.
+Between 2026-12-10 and 2026-12-16 the code between a signal or an operator command and a broker order was assessed, covered by tests in work packages WP-01 to WP-29, and its defects registered and repaired in part. The merged repairs are in [`docs/REMEDIATION_2026-12.md`](REMEDIATION_2026-12.md) ("the record"), unit by unit; the execution model has its own manual, [`docs/EXECUTION_MODEL.md`](EXECUTION_MODEL.md). "The final tree" is the last tree of the fix units (the tag `fast-batch-26`) with the execution model merged into it; "the start" is the tree of 2026-12-09. Counts were taken on the final tree by command, unless a line names another tree: "At a glance" and the last column of the table in section 1 are of the published tree (`32b84941`, 2026-12-19). The tags named in these documents (`fast-batch-1` to `fast-batch-26`) are names in the working repository in which the work was done and are not published. The published history of this repository was rewritten for privacy on 2026-12-15; the commit ids quoted here, in the record, in the other documents, in the tests and in the scripts were translated to it on 2026-12-16, so an id that resolves is a commit of the published history, and one that does not names a commit of a working branch that was not kept. The documents and result files under `research/` keep the ids they were written with, and `docs/RESEARCH_LOG.md` ends with the id each of those commits has in the published history.
+
+## At a glance
+
+Written 2026-12-20. "The published tree" is `master` at `32b84941` (published 2026-12-19). Every figure in this section is of that commit unless the line names another, and each was counted by a command or read from a run that section 5 dates. No test holds the numbers on this page: count again before relying on one.
+
+**The question** asked of the order path - the code between a signal or an operator's command and an order at the broker: *if a decision here were inverted or removed, would a test fail?* **The one rule** for every repair that followed: it may refuse or report more for an order that OPENS exposure; it must not refuse, shrink or delay an exit that goes out today, and it has to show that with a differential of exits against the tree before it.
+
+**The answer, in plain lines.**
+
+- **What holds.** The pure decisions (share counts, the split of an order through zero, exit classification, gate evidence, reduction capacity and the like) carry runtime contracts, and CrossHair searched them for a counterexample and reported none in the time it was given. What composes them is tested on the real `Trader`, executioner, risk gate, journals and `ib_async`, with only the broker's socket replaced. The execution model drives every sequence of a stated alphabet of actions, to a stated depth, through that stack, and its gate is GREEN by its own tally (last on `5735031b`, 2026-12-19). Each repair's exits were compared, order by order and cancel by cancel, with the tree before it.
+- **What is pinned and not fixed.** 650 tests are strict expected failures: each states a behaviour that is wanted and records that the tree does not have it. A pin shows that a defect can be reproduced; it protects nothing. Of the 455 registered defects, 256 are named in the subject of a commit that changes production code, 19 more are pinned by number, and about 180 have neither a repair nor a pin of their own (counted on 2026-12-16; section 4).
+- **What is open.** Some 220 one-line questions for the owner in the record; the stale position picture after a fill where the broker's report does not come inside the bound of 3 s, and the two findings beside it that the owner's answer does not cover (section 2); and the gates that were not run again, below.
+
+| | On the published tree (`32b84941`, 2026-12-19) |
+|---|---|
+| The suite | 1,137 test files; 91,547 tests collected, 88 of them deselected at the default tier (the model's deeper walks); 595,568 lines of test code beside 109,247 lines under `trader/` |
+| The property specification (`tests/invariants/`, the owner's) | 98 test files and two judge modules; 13,434 tests |
+| Hypothesis | 1,059 `@given` properties, 713 of them in the specification; 23 files that hold a state machine |
+| Differentials of exits | 156 test files are named for exits (9,196 tests); 25 of them compare a table of exits with a column recorded on the tree before a repair (2,019 tests), the largest in 252 cells (nine exits in 28 position pictures) |
+| Contracts | 159 contracted functions in 54 modules, none under `deal.has()` or `deal.pure`; six are asked guarded and counted, where an exit can pass |
+| CrossHair targets | 152 in 53 modules; the other seven contracted functions are left out with a stated reason. Last run over all targets when they were 147 (2026-12-16) |
+| Mutation scope | 72 modules, 23 with a recorded floor (0.82 to 1.0, recorded on 2026-11-15, before the repairs); 314 test files are its oracle. A pass cannot complete today |
+| Strict expected failures | 650 tests, from 237 markers, every one strict |
+| Type gate | 75 files of the kernel scope at 0 diagnostics; 47 files of the advisory scope at 84, under a baseline of 87 |
+| The execution model's gate (tier 2) | 15,940 sequences in 121 scenarios, judged by 19 rules in 52 clauses; 668 tests, 57 of them pinned findings; GREEN on `5735031b` (2026-12-19), and no file under `trader/` has changed since |
+| Its kill matrix | 81 rows: 71 seeded defects that a rule must name, 6 declared gaps of the harness, 4 controls. Ten rows and the control were judged on the tree with the bound at 3 s (`46e531cc` and `5735031b`, 2026-12-19), each as declared; the whole matrix was last run on an earlier tree |
+| Its reach ledger | Tier 2 takes 583 of the 1,104 branches of the ten placement functions; each of the other 521 has a signed line that says why (none reviewed by the owner yet) |
+| The defect register | 455 numbered defects, 17 of them high; 239 fix units merged, and five more units since from the owner's later answers (W1 to W4 and W1b) |
+
+**Coverage, measured on 2026-12-20** on `32b84941`: the whole suite, as whole files in six processes, each under `coverage run --branch --source=trader`, then combined - line and branch coverage of `trader/`.
+
+| | Statements | Lines executed | Branches executed |
+|---|---:|---:|---:|
+| All of `trader/` (181 files) | 49,994 | 85.1% | 80.8% |
+| The order path (the coverage gate's scope: `trader/trading/`, `trader/strategy/`, `trader/messaging/`, `trader/rebalance/` and 16 named files) | 37,146 | 86.7% | 82.8% |
+| `trader/trading/` (the order kernel and the `Trader`) | 11,512 | 96.8% | 96.5% |
+
+At the first measurement (2026-12-10, 9,740 tests) the whole of `trader/` read 74% of lines and 67% of branches. Statements of the placement functions that no test executes, then and now: `Trader._place_expressive_order` 28 of 198, now 7 of 248; `Trader.reserve_broker_order` 21 of 55, now 1 of 47; `Trader.split_for_order` 7 of 18, now 0 of 24. **What a coverage figure means:** a test EXECUTED the line. It does not say that an assertion would notice the line being wrong - that is what mutation testing measures, and no mutation pass has been made since the repairs. The exact reading is the other one: a statement no test executes is verified by no test. **No floor is recorded:** this was not the coverage gate's own run (one process, many hours), `scripts/coverage_baseline.json` does not exist, and `scripts/coverage_gate.py check` fails by design. Code that runs in a spawned child process is not measured, so `trader/strategy/callback_worker.py` and `trader/mmr_cli.py` (65.2% of lines) read lower than they are.
+
+**What this does not show.**
+
+- **It is bounded evidence, not a proof.** A clean CrossHair result means that no counterexample was found in the time allowed, not that none exists. The execution model explores three steps, two instruments and one request at a time against a MODEL of the broker; the AutoExecutor, the strategy service, the command line, FX, options and futures are outside it.
+- **Pinned is not fixed.** The 650 strict expected failures are behaviours the tree does not have. None of the model's pinned findings has been signed off by the owner, and none has been tried against the paper gateway.
+- **Gates that were not run, or cannot run today.** No mutation pass since the repairs, and on this tree a pass through the runner cannot complete (one test of its oracle fails under the mutation tool). CrossHair has not been run over all 152 targets. The serial command - the canonical gate - was run once at this size, on 2026-12-16, and that run was not clean (4 failures in two files that pass alone); every other whole run was made in shards. The whole kill matrix and tier 3 as a whole were not run on this tree. Section 5 has each gate's last run.
+- **No coverage floor, and coverage is not correctness.** Above.
+- **Paper only.** Every measurement on a gateway was made on the paper account, and with the bound at 3 s nothing has filled on a gateway yet. Nothing was measured on a live account.
+- **No CI.** Nothing runs a gate on a push or on a schedule; the hooks are local and can be bypassed. A gate is as recent as the last time somebody ran it.
+
+Where to read on: sections 1 to 4 for what was assessed and what was found; section 5 for every gate with its command, its cost and its last run; section 6 before changing the order path; section 7 for the limits in full. The repairs, unit by unit, and the open questions are in the record; the model has its manual; [`docs/VERIFICATION_TUTORIAL.md`](VERIFICATION_TUTORIAL.md) teaches the layers, and its Appendix B what December added to them.
 
 ## 1. The question, and the answer
 
@@ -8,16 +57,19 @@ The question: **if a decision on the order path were inverted or removed, would 
 
 The assessment graded 1,729 decisions, 1,284 on the order path and 445 in the eight areas around it: 25 proven, 67 held by a property, 970 by examples that include the refusal branches, 667 (38.6%) weakly or not at all. Of the 287 top gaps, each tried with a wrong implementation against the tests that reach it, 227 were confirmed, 58 partly, 2 refuted.
 
-| | At the start | Final tree |
-|---|---:|---:|
-| Test files | 405 | 1,124 |
-| Tests in a whole run | about 9,740 | 88,099, the fix units alone (section 5) |
-| Test files under `tests/invariants/` | 25 | 98 |
-| `@given` properties | 124 | 1,048 |
-| Files holding a Hypothesis state machine | 1 | 23 |
-| Contracted functions checked by CrossHair | 39 | 147, in 51 modules |
-| Modules in the mutation scope | 24 | 70 (23 with a recorded floor) |
-| Strict expected failures | 0 | 569, and the model's own |
+| | At the start (2026-12-09) | Final tree (2026-12-16) | Published tree (`32b84941`, 2026-12-19/20) |
+|---|---:|---:|---:|
+| Test files | 405 | 1,124 | 1,137 |
+| Tests in a whole run | about 9,740 | 88,099, the fix units alone (section 5) | 91,459, the model's default tier included (section 5) |
+| Test files under `tests/invariants/` | 25 | 98 | 98 |
+| `@given` properties | 124 | 1,048 | 1,059 |
+| Files holding a Hypothesis state machine | 1 | 23 | 23 |
+| Contracted functions checked by CrossHair | 39 | 147, in 51 modules | 152, in 53 modules |
+| Modules in the mutation scope | 24 | 70 (23 with a recorded floor) | 72 (23 with a recorded floor) |
+| Strict expected failures | 0 | 569, and the model's own | 650, the model's included |
+| Lines and branches of `trader/` executed by the suite | 74% and 67% (measured 2026-12-10) | not measured | 85.1% and 80.8% (measured 2026-12-20; "At a glance") |
+
+Each column is of its own tree and was counted there; no figure of one column was carried into another. The last column's counts were taken on `32b84941` on 2026-12-20, its whole run and its coverage are of the run of that day (section 5), and "checked by CrossHair" counts the targets, which were last run as a whole when they were 147.
 
 The answer, in four grades:
 
