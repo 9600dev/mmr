@@ -1027,7 +1027,7 @@ none is an escalation by itself):
   of a position message or of a positions read failed. No order is refused
   or changed by it: the order that follows is judged as it was before the
   wait existed, or waits at most its 3 s for nothing. Each is a defect to
-  report; within about two seconds of a fill on that instrument read `mmr
+  report; within about three seconds of a fill on that instrument read `mmr
   positions` before sending an exit.
 - `auto-executor: CLOSE <id> for <strategy> conId <n> is WAITING and has NOT been
   sent: <cause>` (WARNING, once per close and cause): behind the strategy's own
