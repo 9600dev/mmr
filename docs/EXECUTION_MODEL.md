@@ -3095,7 +3095,7 @@ seed and no broker of the gateway was changed to bring the model onto it.**
 
 **The tree with the bound at three seconds was published on 2026-12-19 (Sydney time),
 and has been on the paper stack since 16:35 that day**: deployed, the stack verified
-after its restart, and the constant read as 3.0 in the running service. Nothing has
+after its restart, and the constant read as 3.0 in the container. Nothing has
 traded there with the bound at three seconds: the venues were closed, and no order was
 asked after the restart. The unit with its bound at two seconds had been published
 earlier the same day and was on the paper stack from 04:52 to 16:35, which is where the
