@@ -479,7 +479,7 @@ PSR is not on that list. Use the headline metrics and the five tests to REJECT a
 
 ### Before deploying
 
-- **Validate in the mode you deploy.** The default backtest mode (`accumulate`) pyramids and compounds; the live executor is single-lot with a fixed notional and a cooldown. Run the backtest, the sweep and the walk-forward with `--live-semantics` (`live_semantics: true` in a sweep manifest). A run without it is not comparable with what will trade.
+- **Validate in the mode you deploy.** The default backtest mode (`accumulate`) pyramids and compounds; the live executor opens one lot per instrument, does not pyramid unless the deployment asks for it, and has a cooldown. `--live-semantics` backtests that way (single lot, a fixed per-trade notional, the cooldown, the venue's session rules): run the backtest, the sweep and the walk-forward with it (`live_semantics: true` in a sweep manifest). A run without it is not comparable with what will trade.
 - **Walk-forward and overfit** as in the decision rule above; then the **gauntlet** for the exact source bytes (`mmr strategies gauntlet FILE --class C`). An `auto_execute` deployment is refused without a PASS for the file's SHA-256, and any edit needs a new run.
 - **conIds are integers** in `strategy_runtime.yaml` and in `strategy_deploy(name, conids=[265598])`. A quoted conId is looked up as a TICKER (`"4391"` is a Tokyo listing, not AMD); the runtime does not subscribe the strategy to what answers and says so once at ERROR. Verify each with `mmr resolve SYMBOL`.
 - **Reserved names.** An auto-executing deployment may not be named `global`, `proposal`, `manual` or `operator` (the operator's order-owner labels): deploy refuses, and a hand-edited entry loads disarmed. Keep names well under 200 bytes.

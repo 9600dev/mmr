@@ -34,10 +34,10 @@ sweeps:
     bar_size: "1 min"                  # default "1 min"
     concurrency: 8                     # default: auto = cpu_count - 1, cap 16
     note: "nightly 2026-04-19"         # shows up on every child run
-    live_semantics: true               # optional, default false. Run every child the way the live
-                                       # executor trades (single lot, fixed notional, cooldown) instead
-                                       # of the legacy `accumulate` mode. Set it for any sweep whose
-                                       # winner might be deployed.
+    live_semantics: true               # optional, default false. Run every child with the live
+                                       # executor's semantics (single lot, a fixed per-trade notional,
+                                       # cooldown) instead of the legacy `accumulate` mode. Set it for
+                                       # any sweep whose winner might be deployed.
 
   - name: keltner_param_tune
     strategy: /abs/path/to/keltner_breakout.py
