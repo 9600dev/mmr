@@ -78,7 +78,11 @@ model's deeper soak walks) and 2 failures, each repaired by a commit after the r
 model's manual; `1f61c50e`, a counting test that was not the same in every process). The entry W1 names the tests,
 under "Tests". Every one of these runs leaves out `tests/test_ibrx_async.py`; the serial command was not run on
 the tree with unit W1. The type gate on the unit's final production code: kernel 0, advisory 84, none beyond its
-baseline.
+baseline. The tree with the bound at 3 s (unit W1b, with the execution model adapted to it and the documents) was
+run whole once, on 2026-12-19 (`5e115499`; 1,136 files in eight processes, 47.6 minutes on a machine that was
+running other work): 90,803 passed, 2 skipped, 650 expected failures, 88 deselected (the model's deeper soak
+walks), no failure, every process ending with status 0. It leaves out `tests/test_ibrx_async.py` as well, and the
+serial command was not run on that tree either. The entry W1b has the other gates of that tree, under "Tests".
 
 The operator's summary of the same changes is the section "Behaviours changed 2026-12-13 to 2026-12-16" of
 `CLAUDE.md`; where the two differ in detail, this record is the fuller one.
@@ -7214,6 +7218,14 @@ owner's decision covers that cost. What it is for an exit, case by case:
   the fill. Nothing shows that a report cannot be later than 3 s; an order asked meanwhile is then judged on the
   size told when its wait ends, as before unit W1.
 
+**Commits.** Five: `49af66f8` (an order waits up to 3 s for the broker's position picture: the constant, and the
+comments and the docstring that state the figure), `09ee3c4f` (tests: the kernel's measured table gains the
+thirteen first fills of 2026-12-19), `d9f5e46c` (tests: a first fill reported between the old bound and the new
+one, at the real Trader), `72c49059` (tests: the third second is a second more in which another instrument's order
+goes first), `d3764c45` (tests: the list of sections of the position-picture tests names the test of the widened
+window). Not of the unit: the execution model's adaptation to the bound, eight commits from `a1cc6da2` to
+`5735031b`, and `38d237c5` (wording in three of the model's files).
+
 **Tests.** `tests/test_order_waits_for_the_position_picture.py`:
 `test_the_bound_is_three_seconds_a_second_and_more_above_the_latest_report_measured` replaces the test that held the
 bound at 2 s (the thirteen lags; the bound is 3.0 and at least a second above the latest of them; what 2 s left: 53
@@ -7232,7 +7244,29 @@ a kernel that holds none, with the tree's beside it (`THE_TREES_BOUND`); the six
 both bounds; and its section 1b plays the thirteen first fills message by message at 3 s and at 2 s (twelve
 purchases and one short opened from flat, whose report came 1.934 s after it).
 `tests/test_close_beside_a_row_without_size_and_an_unusable_quote.py` and
-`tests/test_position_picture_after_a_restart.py`: words only, their clocks read the constant.
+`tests/test_position_picture_after_a_restart.py`: words only, their clocks read the constant. What the execution
+model holds of the bound is in its manual (`docs/EXECUTION_MODEL.md`) and, in short, under "What the execution
+model says of the merged units", below.
+
+The gates on the tree with the bound at 3 s, each with the commit it ran on. The unit, at its last commit
+(`d3764c45`): the type gate at kernel 0 and advisory 84, none beyond its baseline; CrossHair over the three
+position-picture targets at 60 s a condition, clean; `scripts/execution_reach.py static` holds. The execution
+model: tier 2 GREEN by its own tally on `46e531cc` (668 tests, 611 passed and 57 failed as pinned; both digests are
+those of the tree with the bound at 2 s) and again, by the independent check of the adaptation, on `5735031b` with
+the same tally and digests; its sixteen files at the default tier on `5735031b`: 2,559 tests, 2,466 passed and 93
+failed as strict pins, none red; the reach ledger taken again (583 of 1,104 branches, each of the other 521 with
+its signed line carried; one line of the file differs, the digest of the exploration it is of); of the kill
+matrix, seven rows and the control on `46e531cc` (D1c, P14, P7, D4, D1b, JS2, R1) and three more rows and the
+control by that check on `5735031b` (S8, D6, J3), each as declared. The whole suite on `5e115499` (the unit, the
+model adapted to it and the documents; 1,136 files in eight processes, 47.6 minutes on a machine that was running
+other work): 90,803 passed, 2 skipped, 650 expected failures, 88 deselected (the model's deeper soak walks), no
+failure, every process ending with status 0; it leaves out `tests/test_ibrx_async.py`, and while it ran three
+files gained comment and docstring wording only (`38d237c5`). Not run on this tree: the serial command; CrossHair
+over all 152 targets; the whole kill matrix; tier 3 as a whole through the runner (its parts were: the soak's file
+at tier 3, 171 passed and 9 expected failures, and the 31 scenarios only tier 3 explores, 31 passed); a mutation
+pass (the runner still cannot complete - the entry W1, "Not built / handed back" - and the kernel's code is
+unchanged by this unit: only its docstring). The reach ledger's `check` was not run with the adaptation; the
+independent check of the adaptation reports one run of it on `5735031b`, which held.
 
 **Checks owed on the paper account.** Nothing has been traded on a gateway with the bound at 3 s: the session of
 2026-12-19 ran at 2 s, and every report it measured came inside that ("Checks on the paper account": "Taken" has
