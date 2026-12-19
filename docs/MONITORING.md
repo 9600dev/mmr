@@ -660,6 +660,7 @@ follow the newest session file and switch automatically after a restart.
 | a stop of trader_service: `shutdown: closing <step> failed (...)` (ERROR; the later steps still run), `shutdown: the order record was closed with N broker order event(s) not yet in the journal` (ERROR: check orders and reservations after the restart), `... audit copies not yet delivered to the event store` (WARNING: the next start delivers them), `IB Gateway reconnection ended (...): trader_service is shutting down` (INFO), `start-up read interrupted by shutdown: ...` (WARNING: an ordinary stop that arrived during the first account read) | `trader_service_<ts>.log` |
 | `reconnection attempt N did not end connected and set up (...): trying again` (ERROR): the reconnect loop found its new connection gone, or not set up, when its set-up returned; it tries again on its backoff | `trader_service_<ts>.log` |
 | `portfolio summary answered from memory: ... N remembered row(s) claim a size the broker has not confirmed on this read: ...` (WARNING, once per distinct set of rows per process): the rows stay listed; `mmr positions` is what an order is judged against. Expect one after a reconnect before the first portfolio update | `trader_service_<ts>.log` |
+| `risk limits changed at runtime (NOT persisted — trader.yaml wins on the next restart): ...` (WARNING): a limit changed on the running service with `mmr risk`. Written by the logger `trader_service_api` | `trader_<ts>.log` (the catch-all) and `logs/debug.log`; NOT `trader_service_<ts>.log` |
 | all ERROR+ from any named logger | `errors.log` (plus the service file) |
 | scheduled jobs: last result of each, missed runs, scheduler heartbeat | `pycron_status.json` (read by `monitor_health.sh`); full output in `pycron_cron.log` |
 | ib_async internals (incl. G5's harmless `KeyError: 81` decoder noise) | console + `logs/debug.log` only |
@@ -918,17 +919,21 @@ Out of session, an absent `trade_age_s` is normal and expected.
   fills explain when the wait ends. Usually the report came. It is also said
   where no report came and a second fill of the trader's own undid the first
   (an own BUY 100 and then an own SELL 100: the size told before both is the
-  size after both). After an opening fill from flat expect about a second and a
-  half (the paper gateway repeats the old size 16 ms after such a fill and
-  told the true one 1.42 s and 1.50 s after it in two thin sessions). Seen on
-  the paper gateway on 2026-12-19, in the regular session: the true size came
-  0.907 s after an opening fill of one share, and the sale asked about 0.04 s
-  after that fill wrote `an order on conId 9599491 waited 0.87s before the
-  account order lock for the broker's position report after a fill of this
-  service's own order: it is there. It is judged now, as every order is` and
-  was placed at its first asking. After a fill to flat, an add
-  or a partial sale, where the new size arrives before the fill's own status,
-  expect no line. The line is written only when an order on the instrument
+  size after both). Expect the line after the FIRST fill in a name the
+  account's position list has no row for, and after no other fill: there the
+  paper gateway repeats the old size about 12 ms after the fill and told the
+  true one 0.9 to 1.95 s after it (2026-12-19, the US regular session,
+  thirteen such fills of thirteen; 1.42 s and 1.50 s in two thin sessions
+  before that). Seen in that session, each order placed at its first asking:
+  `an order on conId 9599491 waited 0.87s before the account order lock for
+  the broker's position report after a fill of this service's own order: it
+  is there. It is judged now, as every order is` for a sale asked about
+  0.04 s after such a fill, 1.10 s for a `protect` asked right after a
+  bracket entry had filled, and 1.80 s for the cover of a short. After every
+  other fill - an add, a partial sale, a fill to flat, and also a new opening
+  in a name that already has a row (a row of size zero left by a round trip
+  earlier in the day counts) - the new size arrives before the fill's own
+  status: expect no line. The line is written only when an order on the instrument
   is asked while the state holds. Orders that wait go on in the order they
   were asked; an order of ANOTHER instrument asked during a wait takes the
   account order lock first, and the order that waited then queues behind it.
@@ -996,8 +1001,9 @@ none is an escalation by itself):
   then not the size its own fills explain, and the order was judged on the
   size told, which is the true one; a position message that was lost. One
   such line is nothing; the line after every fill on one instrument means its
-  position messages do not mirror the trader's fills (not measured: a
-  currency pair) - report it. The same line can end `the connection it was
+  position messages do not mirror the trader's fills - report it (on the
+  paper gateway a currency pair is such an instrument: "A currency pair",
+  below). The same line can end `the connection it was
   awaited on is gone` (the socket dropped or was replaced inside the wait:
   the order goes on as it does on a dropped link), `the request was cancelled
   inside the wait` (the request was withdrawn: nothing was judged or sent
@@ -1061,6 +1067,39 @@ none is an escalation by itself):
 - `order ids were not floored at connection set-up (...)` (trader log, WARNING):
   the journal could not be read in the half second the set-up gives it; the
   first order of the connection reads it again.
+
+**A currency pair** (seen on the paper gateway on 2026-12-19 with EUR.USD, on
+an account whose base currency is CAD; none of it is repaired, and each point
+is an open line of the remediation record):
+- **The broker's position list did not mirror the pair's fill.** After BUY
+  20,000 EUR at market had filled, the list told the pair's size as 0 just
+  before and just after the fill, and the size that reflects the purchase
+  never came (47 minutes). MMR then reads no position of the pair.
+- **So the sale back of a pair is an opening.** A direct `sell` of the 20,000
+  was refused `Direct order rejected: require_proposal_approval is true ...`;
+  the same sale needs `propose` and `approve`, and faces every opening gate.
+- **After a conversion the daily-loss check can refuse every opening of the
+  account.** The account's daily P&L, which is the figure the check reads,
+  stood at about minus the notional of the purchase in the account's base
+  currency, and still did after the EUR were sold back:
+  `Risk gate: daily loss limit exceeded: ... < -1000.0` for the sale back and
+  for an opening in a stock alike. Exits are not affected. Whether the
+  reading clears at the broker's daily reset, and whether a live account
+  reads the same, is not known. What the owner chose on paper: raise the
+  limit on the running service for the one order (`mmr risk
+  --max-daily-loss N`), sell through an approved proposal, put the limit back
+  at once. Each change is one WARNING `risk limits changed at runtime (NOT
+  persisted — trader.yaml wins on the next restart): ...` in
+  `trader_<ts>.log`, and `mmr status` lists the limit as changed until it is
+  put back or the service restarts.
+- **What `mmr positions` can list.** After the sale back the broker's list
+  held a row EUR.USD -20,000 while the EUR cash balance was 0: the row
+  reflects the sale and not the purchase. `mmr positions` lists it and `mmr
+  portfolio` does not. It is not a short to cover: check the cash balance at
+  the broker before acting on such a row.
+- **The wait before the order lock.** An order on the pair asked within 3 s
+  of a fill of the pair would wait those 3 s out and write the WARNING `it
+  had not come when the 3s were up`, every time. No such order was asked.
 
 **Escalate immediately on**:
 - `auto-executor: CLOSE FAILED … position remains OPEN` — an unmanaged

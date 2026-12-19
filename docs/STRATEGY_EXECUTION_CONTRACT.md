@@ -604,20 +604,26 @@ did before the wait existed
 (`tests/test_position_picture_exit_differential.py`, the picture
 `entry-and-its-leg-both-never`). The owner accepted that case on 2026-12-19;
 it has not been seen on a gateway. On the paper gateway the
-old picture after an opening fill was measured to last about a second and a
-half (the two opening fills among the four paper fills of 2026-12-14 and
-2026-12-15: a position message with the old size within 16 ms of the fill's
-status, the true size 1.42 s and 1.50 s after it; after the two fills that
-closed the position the new size was there just before the fill's own
-status). The wait was tried on the paper gateway once, on 2026-12-19 in the
-regular session: after an opening fill of one share from flat the old size
-was told again 0.026 s after the fill's status and the true size 0.907 s
-after it, and a sale of the share asked about 0.04 s after the fill waited
-0.87 s, was placed at its first asking and filled. Two fills of the trader's
-own inside the bound, a short, a partial fill, more than one share and a
-currency pair have not been measured on a gateway. The remediation record has the unit
-(its entry W1) and what is still open of both limits ("Open questions for the
-owner"). A journal outage refuses opens. An already-owned exit can use a
+old picture after a fill was measured for one kind of fill and for no other:
+the first fill in a name the account's position list has no row for. In the
+US regular session of 2026-12-19 (about forty fills) the list repeated the
+old size about 12 ms after such a fill and told the true one 0.907 to
+1.947 s after it, thirteen of thirteen, a short opened from flat among them
+(in two thin sessions before that: 1.42 s and 1.50 s). Every other fill - an
+add, a partial sale, a fill to flat, an opening in a name that has a row of
+size zero - was reported 4 to 9 ms before its own status. The wait ran in
+that session at its bound of 2 s: three orders asked right after such a
+first fill waited 0.87, 1.10 and 1.80 s and were placed at their first
+asking, and no wait ran out; on those lags the owner raised the bound to
+3 s. A partial fill of one order, two fills of the trader's own inside the
+report lag, a restart or a reconnect inside it, and the wait at 3 s have not
+been measured on a gateway. On a currency pair the broker's position list
+did not mirror a fill at all (the paper account, EUR.USD): the trader read
+no position of the pair, the sale back was an opening, and an order on the
+pair asked inside the bound of such a fill would wait the bound out. The
+remediation record has the unit (its entries W1 and W1b), the session
+("Checks on the paper account") and what is still open of both limits
+("Open questions for the owner"). A journal outage refuses opens. An already-owned exit can use a
 broker-facing recovery path when cached confirmed ownership, fresh complete
 broker positions and competing-order capacity remain evaluable. The server
 can use a previously complete reservation census during a later outage, with
