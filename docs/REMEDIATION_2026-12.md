@@ -7150,7 +7150,8 @@ owner's decision covers that cost; nothing else differs for an exit.
   slack was the old bound. A placement that used every term to its end after a whole wait of 3 s would be answered
   `UNKNOWN: order placement did not confirm within 27s ...` a second before it ended, and would run on to its end as
   every placement answered at the deadline does. That is arithmetic on the constants: no such placement has been
-  measured, and at the deadline nothing is refused or cancelled.
+  measured, and at the deadline nothing is refused or cancelled. For `approve`, `protect` and the emergency close
+  the same sum, 28 s, is 2 s under their caller's 30 s RPC timeout, where it was 3 s.
 - What the third second is for: a report that arrives between 2 and 3 s after its fill now ends the wait, and the
   order is judged on the true position (answer 3 of 2026-12-18). Staged at the real Trader with the report of a
   first fill 2.5 s after it: a strategy's protective stop and a reduce-only close, each asked 0.1 s after the fill,
