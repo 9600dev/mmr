@@ -617,7 +617,9 @@ first fill waited 0.87, 1.10 and 1.80 s and were placed at their first
 asking, and no wait ran out; on the report lags measured the owner raised
 the bound to 3 s. A partial fill of one order, two fills of the trader's own inside the
 report lag, a restart or a reconnect inside it, and the wait at 3 s have not
-been measured on a gateway. On a currency pair the broker's position list
+been measured on a gateway (the tree with the bound at 3 s is on the paper
+stack since 2026-12-19, deployed and verified, with nothing traded on it yet).
+On a currency pair the broker's position list
 did not mirror a fill at all (the paper account, EUR.USD): the trader read
 no position of the pair, the sale back was an opening, and an order on the
 pair asked inside the bound of such a fill would wait the bound out. The

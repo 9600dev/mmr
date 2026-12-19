@@ -932,7 +932,11 @@ Out of session, an absent `trade_age_s` is normal and expected.
   the broker's position report after a fill of this service's own order: it
   is there. It is judged now, as every order is` for a sale asked about
   0.04 s after such a fill, 1.10 s for a `protect` asked right after a
-  bracket entry had filled, and 1.80 s for the cover of a short. After every
+  bracket entry had filled, and 1.80 s for the cover of a short. Those were
+  at the bound of 2 s. The line has not been seen on a gateway with the
+  bound at 3 s: the tree with it is on the paper stack since 16:35 Sydney
+  time on 2026-12-19, deployed and verified, and nothing has been traded
+  there yet. After every
   other fill that was measured (more than twenty-five in that session) - an
   add, a partial sale, a fill to flat, and also a new opening in a name that
   already has a row (a row of size zero left by a round trip earlier in the
@@ -1100,12 +1104,18 @@ is an open line of the remediation record):
   put back or the service restarts.
 - **What `mmr positions` can list.** After the sale back the broker's list
   held a row EUR.USD -20,000 while the EUR cash balance was 0: the row
-  reflects the sale and not the purchase. `mmr positions` lists it and `mmr
-  portfolio` does not. The row need not be what the account holds: check
-  the cash balance at the broker before acting on such a row. MMR judges an
-  order on the pair against it (`mmr positions` is the read an order is
-  judged against): a BUY of the pair of up to 20,000 would be an exit to
-  the server and face no opening gate - by reading the code, not tried.
+  reflected the sale and not the purchase. `mmr positions` listed it and
+  `mmr portfolio` did not, from the sale (08:45 Sydney time) until
+  trader_service was restarted at 16:35 that day; the new process's
+  positions read does not list it. Whether the broker stopped reporting the
+  row or only the earlier connection had ever been told it, and whether a
+  reconnect without a restart would have dropped it, is not established.
+  Such a row need not be what the account holds: check the cash balance at
+  the broker before acting on one. MMR judges an order on a pair against the
+  pair's row (`mmr positions` is the read an order is judged against): while
+  a row like that one is listed, a BUY of the pair of up to its size would
+  be an exit to the server and face no opening gate - by reading the code,
+  not tried.
 - **The wait before the order lock.** An order on the pair asked within 3 s
   of a fill of the pair would wait those 3 s out and write the WARNING `it
   had not come when the 3s were up`, every time. No such order was asked.
