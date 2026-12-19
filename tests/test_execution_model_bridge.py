@@ -871,7 +871,8 @@ def a_conversion_that_is_placed_in_part(journal_says: str = '') -> dict:
     (Staged against a broker whose position report was half a second late until W1, the
     owner's answer A of 2026-12-16 as the unit was revised to his answers of 2026-12-18:
     since that unit the exit of 100 waits before the order lock for the report of the fill
-    before it, at most until two seconds after that fill. Half a second late, the report
+    before it, at most until the unit's bound after that fill (three seconds since the
+    owner's decision of 2026-12-19; two until then). Half a second late, the report
     lands inside the wait, the exit is cut to the 60 that are held, and there is no stale
     exit to convert. Held back, the bound after the fill runs out and the exit is placed on
     the stale report as before: FN-A as it remains, and the conversion this helper is for.)"""
@@ -896,7 +897,7 @@ def a_conversion_that_is_placed_in_part(journal_says: str = '') -> dict:
         assert judge.event('fill', lambda: world.gateway.fill(market)) is not None
         began = world.loop.elapsed()
         exit_of(100.0, 11.0)                                    # on the stale report: 100 are believed held
-        waited = round(world.loop.elapsed() - began, 6)          # ... once two seconds have passed since the fill
+        waited = round(world.loop.elapsed() - began, 6)          # ... once the bound has passed since the fill
         (resting,) = world.gateway.live_orders()
         assert judge.event('positions', world.gateway.report_positions) is not None    # the report is delivered: 60
         stated = bridge.next_intent()
@@ -928,9 +929,10 @@ def test_a_conversion_is_told_against_the_durable_record_of_the_intent_its_repla
     seen = a_conversion_that_is_placed_in_part()
     step, stated = seen['step'], seen['stated']
     # How the stale exit came to be there (W1): its caller arrived a twentieth of a second after the fill, it
-    # waited for a position report that did not come until two seconds had passed SINCE THE FILL (the bound runs
-    # from the fill, not from the asking), and was then placed as before.
-    assert seen['waited'] == 2.0 and World.GAP == 0.05
+    # waited for a position report that did not come until the unit's bound had passed SINCE THE FILL (the bound
+    # runs from the fill, not from the asking: three seconds since the owner's decision of 2026-12-19, and so
+    # played on this tree; two until then), and was then placed as before.
+    assert seen['waited'] == trading_runtime.Trader.POSITION_PICTURE_WAIT_S == 3.0 and World.GAP == 0.05
     # What production did, and said: the reduction of 60 went out, under the id it made up, which is the id
     # the harness stated; the answer is a failure that names that id; and its row says PARTIAL.
     (wire,) = orders_of(step)

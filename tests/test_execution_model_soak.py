@@ -1017,8 +1017,9 @@ def _a_reduction_sent_as_an_opening(order, call) -> bool:
 # register (``CLOSED``), and the sequence that showed it is a test of what happens now
 # (``test_an_order_asked_after_a_fill_waits_for_its_position_report_and_none_of_the_walk_is_read_on_one_that_is_behind``).
 # Since W1 (the owner's answer A of 2026-12-16, as the unit was revised to his answers of 2026-12-18) an order that
-# follows a fill of its own WAITS for that fill's position report before the order lock, at most until two seconds
-# after the fill, so "what happens now" is another thing again: in that walk no order is read on a report that is
+# follows a fill of its own WAITS for that fill's position report before the order lock, at most until the unit's
+# bound after the fill (three seconds since the owner's decision of 2026-12-19; two until then), so "what happens
+# now" is another thing again: in that walk no order is read on a report that is
 # behind. A position report that is one fill behind does NOT end that wait (it did in the unit as it was first
 # built; the revision waits for the size the fills explain): ``tests/test_execution_reach.py`` holds that, and the
 # soak's register has no shape of its own for it.
@@ -1246,7 +1247,8 @@ CLOSED = {
         'that landed during its tenth of a second is not taken, and no more can sell than is held. FN-A itself, '
         'the read of a position report that is behind, is as it was and is pinned. (Since W1, the owner\'s answer '
         'A of 2026-12-16 as revised to his answers of 2026-12-18, an order that follows a fill of its own waits '
-        'for the position report before the order lock, at most until 2 s after the fill: in the walk that showed '
+        'for the position report before the order lock, at most until the bound after the fill (3 s since his '
+        'decision of 2026-12-19; 2 s until then): in the walk that showed '
         'this way every order is read on a position that is true, and the test holds that.)',
         'tests/test_execution_model_soak.py::test_an_order_asked_after_a_fill_waits_for_its_position_report_and_'
         'none_of_the_walk_is_read_on_one_that_is_behind'),
@@ -2473,12 +2475,13 @@ def test_an_exit_asked_while_a_first_setup_is_owed_is_refused_for_good_and_two_o
 
 # The walk that showed the soak's further shape of FN-L, and the walk that shows it since W1. (The owner's answer A
 # of 2026-12-16, "Wait 2 s, then as today", as the unit was revised to his answers of 2026-12-18: before the order
-# lock an order waits for the position report of a fill of its own, at most until two seconds after that fill.)
+# lock an order waits for the position report of a fill of its own, at most until the bound after that fill:
+# three seconds since his decision of 2026-12-19, the two of the answer until then.)
 # The first is against a broker whose position report is half a second behind its fill: every order of it now
 # waits for its report, none is read on a position that is behind, and no flip is left in it. The second is
 # against the broker that HOLDS the position report back (`positions` delivers what it holds): the short is opened
 # on a report that never came, its report is delivered, a direct order crosses it, 40 of that fill, and the same
-# direct order is asked again and waits until the two seconds after that fill are up, for a report that is not
+# direct order is asked again and waits until the three seconds after that fill are up, for a report that is not
 # coming. That is the flip the test was written for.
 FLIP_AS_IT_WAS_FOUND = ('lag/nominal/long-100/position-late',
                         'approve.sell-100-mkt fill simple.sell-40-mkt offline.fill simple.buy-100-mkt partial '
@@ -2486,7 +2489,8 @@ FLIP_AS_IT_WAS_FOUND = ('lag/nominal/long-100/position-late',
 FLIP_ON_A_REPORT_THAT_DOES_NOT_COME = ('lag/nominal/long-100/position-held',
                                        'approve.sell-100-mkt fill simple.sell-40-mkt fill positions '
                                        'simple.buy-100-mkt partial simple.buy-100-mkt')
-THE_BOUND = 2.0                 # Trader.POSITION_PICTURE_WAIT_S: seconds of the world's clock, from the latest own fill
+THE_BOUND = 3.0                 # Trader.POSITION_PICTURE_WAIT_S: seconds of the world's clock, from the latest own fill
+#                                 (2.0 until the owner's decision of 2026-12-19)
 
 
 def took(steps, step) -> float:
@@ -2500,7 +2504,7 @@ def test_a_direct_flip_as_reported_names_what_it_cancelled():
     the REPORTED position: both halves are placed, and the caller's working orders are
     cancelled for a reduction that reduces nothing. That is still so, and still FN-A's (the
     request is read against the position that was reported: two verdicts of I8), WHERE THE
-    REPORT DOES NOT COME INSIDE THE TWO SECONDS AFTER THE FILL (W1): the walk is against the
+    REPORT DOES NOT COME INSIDE THE BOUND AFTER THE FILL (W1: three seconds): the walk is against the
     broker that holds its position report back, and the flip is placed when the bound after
     the fill is up. What is closed is the third verdict: the answer now NAMES the orders it
     cancelled.

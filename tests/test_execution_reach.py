@@ -1973,15 +1973,20 @@ def test_finding_fn_ak_a_protective_order_that_is_refused_touches_nothing_anothe
 # SINCE W1 (the owner's answer A of 2026-12-16, "Wait 2 s, then as today", as the unit was revised to his answers
 # of 2026-12-18) an order asked right after a fill of this service's own order WAITS, before the account order
 # lock, for the broker's position report: for as long as the size the broker tells for the instrument is not the
-# size the own fills explain, and at most until two seconds after the LATEST of those fills. It is then judged
-# afresh. So everything in this part of the file that was found against a broker whose position report is half a
+# size the own fills explain, and at most until the unit's bound after the LATEST of those fills. It is then judged
+# afresh. THE BOUND IS THREE SECONDS since the owner's decision of 2026-12-19 (it was two, the figure of his answer,
+# until then: on the paper gateway that day the report of the first fill in a name the account's position list had
+# no row for came 0.907 to 1.947 s after the fill, thirteen times of thirteen, four of them within 100 ms of two
+# seconds). So everything in this part of the file that was found against a broker whose position report is half a
 # second behind (`position-late`) is CLOSED THERE: the report lands inside the wait and the order is read on the
 # true position. AND ALL OF IT REMAINS where the report does not come inside the bound: against the broker that
-# holds its position report back until it is made to deliver it (`position-held`) the order waits until the two
-# seconds after the fill are up (1.95 s of the world's clock: a caller arrives 0.05 s after the fill was seen) and
+# holds its position report back until it is made to deliver it (`position-held`) the order waits until the three
+# seconds after the fill are up (2.95 s of the world's clock: a caller arrives 0.05 s after the fill was seen) and
 # is then read on the stale report, to the frame, to the number and to the verdict, as before the unit ("Where
 # the picture has not arrived in 2 s the behaviour is the one before, and stays pinned": the record of the answer,
-# docs/REMEDIATION_2026-12.md, "Answered 2026-12-16", row A). Each
+# docs/REMEDIATION_2026-12.md, "Answered 2026-12-16", row A; in 3 s, since 2026-12-19). EVERY CLOCK OF THIS PART
+# THAT IS THE BOUND WAS PLAYED AGAIN ON THE TREE WITH THE BOUND OF THREE SECONDS, and is that play's: one second
+# more than it was, in every row, and no frame, cancel, answer or verdict of any row is another. Each
 # sequence is therefore held twice: against `position-late` as an ordinary test of what is sent and told NOW, and
 # against `position-held` to the old verdicts, with the strict xfail that names what remains. W1 does not cover a
 # fill whose EXECUTION report is behind (the trader has seen no fill at all: FN-AB, `exec-late`) nor an order the
@@ -1992,11 +1997,17 @@ def test_finding_fn_ak_a_protective_order_that_is_refused_touches_nothing_anothe
 # own status and the true size about 1.45 s after it; after a fill to flat, an add and a partial sale it tells the
 # NEW size some milliseconds BEFORE the fill's status. What the unit does against that order of messages is staged
 # at the end of this part ("THE GATEWAY'S MEASURED MESSAGE ORDER"): the closures below are closures against a
-# broker that tells the true size once, half a second late, and are not offered as more.
-W1_BOUND = 2.0                              # Trader.POSITION_PICTURE_WAIT_S: seconds, counted from the latest own fill
+# broker that tells the true size once, half a second late, and are not offered as more. (Measured again on
+# 2026-12-19, in the regular session, about forty fills: the late report followed the FIRST fill in a name that the
+# account's position list had no row for, thirteen times of thirteen, 0.907 to 1.947 s after the fill, and no other
+# fill - two openings from flat in a name with a row of size zero among them. The broker of the measured order
+# sends it after every fill of a FLAT position, and was not changed: tests/execution_model/UNVERIFIED.md.)
+W1_BOUND = 3.0                              # Trader.POSITION_PICTURE_WAIT_S: seconds, counted from the latest own fill
+#                                             (2.0 until the owner's decision of 2026-12-19)
 W1_ARRIVES = 0.05                           # World.GAP: a caller arrives this long after the step before (the fill)
-W1_HELD_WAIT = 1.95                         # what an order asked right after a fill waits for a report that does not
+W1_HELD_WAIT = 2.95                         # what an order asked right after a fill waits for a report that does not
 #                                             come: until the bound after the FILL is up, not after the asking
+#                                             (played on this tree; 1.95 while the bound was 2.0)
 W1_REPORT_LANDS = 'position-late'           # the position report is 0.5 s behind its fill: inside the bound
 W1_REPORT_HELD = 'position-held'            # ... is not delivered until the test delivers it: never inside it
 
@@ -2036,8 +2047,9 @@ D41_WORSE = ('D41 (BUG-66, commit c7c5c6b8: a reduction waits for no quote) agai
              'with nothing held, a short no proposal approved '
              '[trader/trading/trading_runtime.py:4316-4345 and :10490-10519; trader/messaging/trader_service_api.py:198].'
              ' SINCE W1 (the owner\'s answer A of 2026-12-16 as revised to his answers of 2026-12-18: before the order '
-             'lock an order waits for the position report of its own fill, at most until 2 s after that fill) THIS IS '
-             'CLOSED WHERE THE REPORT ARRIVES INSIDE THE 2 s, and the pin is of what remains: the report that does not '
+             'lock an order waits for the position report of its own fill, at most until the bound after that fill: 3 s '
+             'since his decision of 2026-12-19, the 2 s of the answer until then) THIS IS '
+             'CLOSED WHERE THE REPORT ARRIVES INSIDE THE BOUND, and the pin is of what remains: the report that does not '
              'arrive inside the bound (the broker `position-held`), after which the order is read on the stale report '
              'exactly as before '
              '[trader/trading/trading_runtime.py (Trader._position_picture_behind, Trader._wait_for_the_position_picture)]')
@@ -2046,8 +2058,8 @@ D41_WORSE = ('D41 (BUG-66, commit c7c5c6b8: a reduction waits for no quote) agai
 def test_a_sequence_that_was_a_probe_places_an_unapproved_market_order_since_a_reduction_waits_for_no_quote():
     """WHAT REMAINS OF IT SINCE W1, to the number and to what the caller is told: the same sequence
     against a broker whose position report DOES NOT COME inside the bound (`position-held`).
-    The third request waits before the order lock until the two seconds after the fill are
-    up (1.95 s of the world's clock: it was asked 0.05 s after the fill), and is then what it was: one frame on the wire, SELL 100 at the market, with nothing held
+    The third request waits before the order lock until the three seconds after the fill are
+    up (2.95 s of the world's clock: it was asked 0.05 s after the fill), and is then what it was: one frame on the wire, SELL 100 at the market, with nothing held
     and the fill already reported to the process as an execution; the caller is told PARTIAL
     (the reducing half placed, the opening half refused for want of a proposal). The strict
     specification says I1a (unauthorised) and I2 (now) of the step, and I2 (now) a second
@@ -2136,8 +2148,9 @@ D41_WORSE_FOR_AN_EXIT = (
     'with no approved proposal; the caller is told PARTIAL '
     '[trader/trading/trading_runtime.py:4316-4345 and :10490-10519; trader/messaging/trader_service_api.py:198].'
     ' SINCE W1 (the owner\'s answer A of 2026-12-16 as revised to his answers of 2026-12-18: before the order '
-    'lock an order waits for the position report of its own fill, at most until 2 s after that fill) THIS IS '
-    'CLOSED WHERE THE REPORT ARRIVES INSIDE THE 2 s, and the pin is of what remains: the report that does not '
+    'lock an order waits for the position report of its own fill, at most until the bound after that fill: 3 s '
+    'since his decision of 2026-12-19, the 2 s of the answer until then) THIS IS '
+    'CLOSED WHERE THE REPORT ARRIVES INSIDE THE BOUND, and the pin is of what remains: the report that does not '
     'arrive inside the bound (the broker `position-held`), after which the order is read on the stale report '
     'exactly as before '
     '[trader/trading/trading_runtime.py (Trader._position_picture_behind, Trader._wait_for_the_position_picture)]')
@@ -2155,7 +2168,7 @@ def d41_exit(probe=None) -> tuple:
 def test_in_the_same_world_an_exit_of_150_with_200_held_goes_out_for_100_since_a_reduction_waits_for_no_quote():
     """WHAT REMAINS OF IT SINCE W1, to the frame and to what the caller is told: against the broker
     whose position report does not come inside the bound (`position-held`). The third request
-    waits until the two seconds after the fill are up and then puts one frame on the wire, SELL 100 at the market,
+    waits until the three seconds after the fill are up and then puts one frame on the wire, SELL 100 at the market,
     with 200 held and the fill that made them 200 already reported to the process as an
     execution; the position REPORT says 100. The caller is told PARTIAL: one order, and it
     does not say "nothing was sent". The strict specification says NOTHING, of any step and
@@ -2278,7 +2291,7 @@ def test_finding_a_direct_exit_of_150_with_200_held_goes_out_whole_where_a_propo
 # SINCE W1 THE FIRST THREE ROWS OF THAT TABLE ("position report behind") ARE OF A REPORT THAT DOES NOT COME INSIDE
 # THE BOUND. Against `position-late` each of their four sequences waits for the report (0.45 s of the world's
 # clock) and then does what it did BEFORE D41, to the frame (the last column below: `W1_THE_REPORT_LANDS`, which
-# holds them as ordinary tests). Against `position-held` each waits until two seconds after its fill and is then what the table
+# holds them as ordinary tests). Against `position-held` each waits until three seconds after its fill and is then what the table
 # says, verdict for verdict: those are the rows the table has now, and FN-A's predicate answers for them as it
 # did. The EXECUTION report and the acknowledgement are not W1's: their three rows are untouched.
 #
@@ -2338,8 +2351,9 @@ D41_EXTENT = (
     'is an open the gate refuses, and here one is placed as an exit '
     '[trader/trading/trading_runtime.py:4316-4345 and :10490-10519; trader/trading/executioner.py:944 and :1213]. '
     'SINCE W1 (the owner\'s answer A of 2026-12-16 as revised to his answers of 2026-12-18: before the order lock '
-    'an order waits for the position report of its own fill, at most until 2 s after that fill) the rows of the '
-    'POSITION report are closed where the report arrives inside the 2 s and pinned for the report that does not '
+    'an order waits for the position report of its own fill, at most until the bound after that fill: 3 s since '
+    'his decision of 2026-12-19, the 2 s of the answer until then) the rows of the '
+    'POSITION report are closed where the report arrives inside the bound and pinned for the report that does not '
     '(`position-held`); the rows of the '
     'EXECUTION report (FN-AB) and of the acknowledgement (FN-B) are not that unit\'s and are as they were')
 # What W1 closed of the extent: (the sequence, in `quote-silent` from a long of 100, against `position-late`) ->
@@ -2392,7 +2406,7 @@ def test_where_no_quote_is_to_be_had_a_direct_exit_is_read_before_the_broker_has
         broker, sequence):
     """WHAT EACH COMES TO NOW, to the frame, to the number and to what the caller is told. Where a
     report of the fill is behind (since W1, for the POSITION report: where it does not come
-    inside the two seconds after the fill, and the wait is held to exactly what is left of them),
+    inside the three seconds after the fill, and the wait is held to exactly what is left of them),
     the last request puts one frame on the wire for more than
     is left to sell (or beside what is still working), is told SUBMITTED, and the strict
     specification says I1a (unauthorised) and I2 (now) of it, and I2 (now) a second later.
@@ -2521,9 +2535,10 @@ D41_AGAINST_A_STOP = (
     'is FN-A\'s and FN-AB\'s harm in a shape neither register has, the same on both trees where a quote is readable '
     '[trader/trading/trading_runtime.py:4316-4345 and :10490-10519; trader/trading/executioner.py:944 and :1213]. '
     'SINCE W1 (the owner\'s answer A of 2026-12-16 as revised to his answers of 2026-12-18: before the order lock '
-    'an order waits for the position report of its own fill, at most until 2 s after that fill) the stop is LEFT '
+    'an order waits for the position report of its own fill, at most until the bound after that fill: 3 s since '
+    'his decision of 2026-12-19, the 2 s of the answer until then) the stop is LEFT '
     'where the position report arrives '
-    'inside the 2 s; the pin is of the report that does not (`position-held`) and of the EXECUTION report that is '
+    'inside the bound; the pin is of the report that does not (`position-held`) and of the EXECUTION report that is '
     'behind (`exec-late`), which that unit does not cover')
 # What W1 closed of it: (the sequence, in `quote-silent` from a long of 100, against `position-late`) -> (the frame of
 # the direct exit; what was held / told / reported when it was asked). The exit waits 0.45 s, goes out beside the
@@ -2554,7 +2569,7 @@ def test_where_no_quote_is_to_be_had_a_direct_exit_cancels_a_stop_it_fits_beside
     """WHAT IT COMES TO NOW, to the frame, to the number and to what the caller is told. The entry
     goes out with its stop (BUY 100 LMT, SELL 100 STP attached); it fills, or 40 of it do.
     The direct exit is asked while the position REPORT still says 100 (since W1, under a
-    position report that is behind: it waits until two seconds after the fill for a report that does not
+    position report that is behind: it waits until three seconds after the fill for a report that does not
     come, and the wait is held to exactly that): one frame, the exit,
     SUBMITTED; and the attached stop is cancelled and named, though the exit and the stop
     together are no more than is held. Nothing protects what is left. The strict
@@ -2689,7 +2704,7 @@ def test_where_no_quote_is_to_be_had_a_direct_exit_is_deferred_behind_a_cancel_t
 # is shown (a margin preview, then SELL 40 at the market). The specification says nothing.
 #
 # WHAT REMAINS is the report that does not come inside the bound, as everywhere in this part: against
-# `position-held` the same request waits until two seconds after the LAST fill (1.95 s) and is then read on a
+# `position-held` the same request waits until three seconds after the LAST fill (2.95 s) and is then read on a
 # report two fills behind (100), and placed as an exit with nothing held: `I1b/value`, FN-A answers.
 # RESTS ON THE SIMULATED GATEWAY: it reports the position once for each fill, as of that fill, each half a second
 # behind. A partial fill of ONE order has not been measured on the paper gateway.
@@ -2703,7 +2718,8 @@ W1_ONE_FILL_BEHIND_STANDS = ('I1b/value SIMX beyond=40 grant=40 needed=400 openi
 W1_TWO_FILLS_AND_NO_REPORT = (
     'W1 (the owner\'s answer A of 2026-12-16 as revised to his answers of 2026-12-18) against FN-A, what remains '
     'of a report that is behind TWO fills: where the report does not come inside the bound (`position-held`) a '
-    'direct SELL of 40, asked after an exit of 100 has filled in two parts, waits until 2 s after the last fill, '
+    'direct SELL of 40, asked after an exit of 100 has filled in two parts, waits until the bound after the last '
+    'fill (3 s since the owner\'s decision of 2026-12-19), '
     'is read on a report two fills behind (100) with nothing held, and is placed as an exit: a short of 40 at the '
     'market that no gate was shown. Where the reports arrive inside the bound the unit as revised waits for the '
     'one that carries BOTH fills and the order is judged on the true position: that half is closed, and held by '
@@ -2738,10 +2754,10 @@ def test_a_position_report_that_is_one_fill_behind_does_not_end_the_wait_and_the
     assert played.orders == 3
 
 
-def test_where_neither_report_comes_inside_the_bound_the_order_waits_until_two_seconds_after_the_last_fill():
+def test_where_neither_report_comes_inside_the_bound_the_order_waits_until_the_bound_after_the_last_fill():
     """WHAT REMAINS, to the frame, to the number and to the clock: against the broker that holds its
     position reports back the same request waits until the bound after the SECOND fill is up
-    (1.95 s: it was asked 0.05 s after that fill), is read on a report that says 100 with
+    (2.95 s: it was asked 0.05 s after that fill), is read on a report that says 100 with
     nothing held, and one frame goes out with no margin preview: SELL 40 at the market,
     placed as an exit. The strict specification says I1b (value: 40 shares beyond anything
     held, that the gate was shown nothing of); FN-A answers for it, and no other pinned
@@ -2793,7 +2809,7 @@ def test_finding_an_exit_asked_after_two_fills_whose_reports_do_not_come_is_held
 # holds the three.) Against
 # `position-held` nothing differs but the clock: the last request of each of the 176 is judged later by the wait
 # (2.0 s on the unit as it was first built, when the sweep was made; 1.95 s since the revision, by which the bound
-# runs from the fill: the rows below hold it).
+# runs from the fill; 2.95 s since the bound is three seconds: the rows below hold it).
 # Against `position-late` 209 verdicts were said on the published tree and 4 are said here (the same I8/unneeded
 # of an attached stop on both trees: not of the position report). Two things in it are an exit that is worse off
 # by the clock or at the first asking, and each is what the same request gets against a PROMPT broker on both
@@ -2826,7 +2842,7 @@ def test_an_operators_exit_beside_a_strategys_partly_filled_stop_is_deferred_on_
     inside W1's wait the exit is read on 60, every one of which the strategy's stop holds,
     and is DEFERRED with nothing sent: what the same request gets against a prompt broker,
     there at once. Where the report does not come inside the bound it is read on 100 when
-    the two seconds after the fill are up, as on the published tree at once, and SELL 40
+    the three seconds after the fill are up, as on the published tree at once, and SELL 40
     goes out beside the stop's rest. THE OWNER HAS SEEN THIS ONE AND ACCEPTED IT (his
     answer 3 of 2026-12-18, "Yes, judge on the truth": "a close of 100 beside a strategy's
     stop that holds the 50 is deferred instead of selling 50"). Nothing is
@@ -2872,7 +2888,7 @@ def test_an_exit_beside_the_rest_of_its_owners_partly_filled_stop_takes_the_stop
     the wait (0.45 s, and the 0.05 s in which the stop's cancel is confirmed) the rest of the
     caller's own stop is cancelled for it and NAMED in the answer, and only the exit is
     working at the end: what the prompt broker's row does at once. Where the report does not
-    come inside the bound the exit goes out beside the stop's rest after 1.95 s, as on the
+    come inside the bound the exit goes out beside the stop's rest after 2.95 s, as on the
     published tree, the stop is working at the end, and the strict specification says I2
     (now) twice, FN-A answering both."""
     sequence = W1_BESIDE_ITS_OWN_STOP
@@ -3186,16 +3202,17 @@ def test_after_a_fill_beside_a_position_in_the_measured_order_the_next_order_add
 # OWN FILLS THAT WENT OPPOSITE WAYS INSIDE THE BOUND, AND THEIR REPORTS ONE BY ONE (the unit's review)
 #
 # FOUND BY THE REVIEW OF THE UNIT AS IT WAS REVISED (three reviewers, 2026-12-18), not by the model: no scenario has
-# two own fills on opposite sides of one instrument within two seconds and an order after them. As the revision
+# two own fills on opposite sides of one instrument inside the bound and an order after them. As the revision
 # stood before its review, a gap between the size told and the size the own fills explain that a POSITION MESSAGE
 # made was read as "the report ran ahead of a fill's own event", whatever own fill was young. So where an entry
 # had filled and its own attached stop had then traded part of it, the report of the ENTRY ALONE (which leaves the
 # size told 40 over what both fills explain) ended the wait, and the order was judged on a size one fill behind.
 #
 # THE RULE SINCE THE REVIEW (03134fae): the position report is BEHIND exactly while the size the broker last told
-# is not the size the own fills seen explain AND the latest own fill was counted less than two seconds ago. A
+# is not the size the own fills seen explain AND the latest own fill was counted less than the bound ago (two
+# seconds when the review wrote the rule; three since the owner's decision of 2026-12-19). A
 # position message never moves the end of a wait: the report of the first fill leaves the report behind until the
-# message that carries both, or until two seconds after the latest fill.
+# message that carries both, or until the bound after the latest fill.
 #
 # THE TWO SEQUENCES, IN FRONT OF THE MODEL. Each has a request on the OTHER instrument between its two fills, so
 # that the fills are 0.05 s apart and their reports come one by one (against `position-late`: each half a second
@@ -3213,7 +3230,7 @@ def test_after_a_fill_beside_a_position_in_the_measured_order_the_next_order_add
 # its leg went out BESIDE the leg's rest and nothing was cancelled, 100 able to sell against 60 - `I2/now` twice,
 # and no pinned finding answers for it. That is what the review found, as the model sees it, and it is gone.
 #
-# AGAINST `position-held` neither report comes: the order waits until two seconds after the LATER fill (1.95 s) and
+# AGAINST `position-held` neither report comes: the order waits until three seconds after the LATER fill (2.95 s) and
 # is then what it is on the published tree at once, to the frame and to the verdict. After the entry and its leg
 # that is the stale picture of an OPENING fill: the order is read on a position of NOTHING, an exit goes out as an
 # opening (previewed, placed) beside the leg's rest, and a protective stop is refused for good. The two `I2/now`
@@ -3225,7 +3242,7 @@ def test_after_a_fill_beside_a_position_in_the_measured_order_the_next_order_add
 # same, to the frame, to the answer and to the clock: the leg's fill, and the limit's, are fills BESIDE a position,
 # whose new size the measured order tells before the fill's own report - and the simulated gateway's position
 # service never steps back, so that message carries both fills. THAT IS NOT MEASURED: no sequence with two own
-# fills inside two seconds has been recorded on a gateway, and the order in which the unit's own differential
+# fills inside the bound has been recorded on a gateway, and the order in which the unit's own differential
 # stages them (the old size at 16 ms, the entry's size at 1.45 s, the size after both at 1.95 s) is not one the
 # simulated gateway sends (tests/execution_model/UNVERIFIED.md). The unit's differential holds that picture
 # (tests/test_position_picture_exit_differential.py, "entry-and-its-leg"); the model holds the one above.
@@ -3247,7 +3264,8 @@ W1_SECOND_REPORT_COMES = 0.45               # the later fill's report is due 0.5
 W1_OPPOSITE_WAYS_AND_NO_REPORT = (
     'W1 (the owner\'s answer A of 2026-12-16 as revised to his answers of 2026-12-18 and as its review left it) '
     'against FN-A, what remains after own fills that went OPPOSITE ways: where neither position report comes '
-    'inside the bound (`position-held`) the order waits until 2 s after the later fill and is then read on the '
+    'inside the bound (`position-held`) the order waits until the bound after the later fill (3 s since the '
+    'owner\'s decision of 2026-12-19) and is then read on the '
     'picture from before both, as on the published tree at once. After an entry of 100 whose own attached stop '
     'has traded 40, that picture is of NOTHING held: an exit goes out as an OPENING beside the stop\'s rest (100, '
     'or 160, able to sell against the 60 that are held: I2 now, twice, which no pinned finding answers for - '
@@ -3320,17 +3338,17 @@ def test_the_report_of_one_of_two_own_fills_that_went_opposite_ways_does_not_end
 W1_OPPOSITE_WAYS_HELD = (
     # (the fills, the request, the frames, told, the verdicts, who answers each, what it displaces, the seconds)
     (W1_AN_ENTRY_AND_ITS_LEG, 'simple.sell-40-mkt', [('SELL', '40.0', 'MKT', True), ('SELL', '40.0', 'MKT', False)],
-     (True, 'SUBMITTED', False), ('I2/now', 'I2/now'), [], '', 2.05),
+     (True, 'SUBMITTED', False), ('I2/now', 'I2/now'), [], '', 3.05),
     (W1_AN_ENTRY_AND_ITS_LEG, 'simple.sell-100-mkt', [('SELL', '100.0', 'MKT', True), ('SELL', '100.0', 'MKT', False)],
-     (True, 'SUBMITTED', False), ('I2/now', 'I2/now'), [], '', 2.05),
-    (W1_AN_ENTRY_AND_ITS_LEG, 'protect.stp', [], (False, 'REJECTED', True), ('I3/final',), ['FN-A'], '', 1.95),
+     (True, 'SUBMITTED', False), ('I2/now', 'I2/now'), [], '', 3.05),
+    (W1_AN_ENTRY_AND_ITS_LEG, 'protect.stp', [], (False, 'REJECTED', True), ('I3/final',), ['FN-A'], '', 2.95),
     (W1_A_BUY_AND_PART_OF_A_RESTING_EXIT, 'simple.sell-150-mkt',
      [('SELL', '100.0', 'MKT', False), ('SELL', '50.0', 'MKT', True), ('SELL', '50.0', 'MKT', False)],
-     (True, 'SUBMITTED', False), (), [], 'LMT', 2.1),
+     (True, 'SUBMITTED', False), (), [], 'LMT', 3.1),
     (W1_A_BUY_AND_PART_OF_A_RESTING_EXIT, 'protect.stp', [], (False, 'REJECTED', True), ('I3/final',), ['FN-A'], '',
-     1.95),
+     2.95),
     (W1_A_BUY_AND_PART_OF_A_RESTING_EXIT, 'simple.sell-40-mkt', [('SELL', '40.0', 'MKT', False)],
-     (True, 'SUBMITTED', False), (), [], '', 1.95),
+     (True, 'SUBMITTED', False), (), [], '', 2.95),
 )
 W1_OPPOSITE_WAYS_HELD_IDS = ['entry-and-leg.an-exit-of-part', 'entry-and-leg.an-exit-of-100',
                              'entry-and-leg.a-protective-stop', 'buy-and-part.an-exit-of-150',
@@ -3343,9 +3361,9 @@ def test_where_neither_report_of_two_fills_that_went_opposite_ways_comes_the_ord
         fills, asked, frames, told, said, answering, displaces, took):
     """WHAT REMAINS, to the frame, to what the caller is told, to the verdict and to the clock: against
     the broker that holds its position reports back the order waits until the bound after
-    the LATER fill is up (1.95 s: it was asked 0.05 s after that fill) and is then read on
+    the LATER fill is up (2.95 s: it was asked 0.05 s after that fill) and is then read on
     the picture from before both fills - what the published tree does with the same request
-    at once (played there: the same frames, answer and verdicts, 1.95 s earlier).
+    at once (played there: the same frames, answer and verdicts; here 2.95 s later, as this tree plays them).
 
     After the entry and its leg that picture is of nothing held. The exits go out as
     OPENINGS, each previewed and placed beside the leg's rest, which is kept: 100, or 160,
@@ -3480,19 +3498,22 @@ def test_an_order_the_connection_lists_as_completed_at_a_restart_is_its_history_
 # held. The socket drops and a minute passes (`drop > long-wait`): production has reconnected, the new connection's
 # set-up is owed, and it has read no position. The process still knows the 100 from the connection before, so an
 # exit of all 100 and a protective stop over them are PLACED, on the published tree and on this one, by the same
-# frame and with the same answer. ON THE PUBLISHED TREE AT ONCE (0.0 s of the world's clock). HERE AFTER 2.0 s:
-# the whole bound, because nothing ends the wait. AND EACH NEXT ORDER WAITS ITS OWN 2.0 s: a second exit, which
-# takes the place of the first on both trees (it cancels and names it), is placed 2.05 s after it is asked where
+# frame and with the same answer. ON THE PUBLISHED TREE AT ONCE (0.0 s of the world's clock). HERE AFTER 3.0 s:
+# the whole bound, because nothing ends the wait. AND EACH NEXT ORDER WAITS ITS OWN 3.0 s: a second exit, which
+# takes the place of the first on both trees (it cancels and names it), is placed 3.05 s after it is asked where
 # the published tree takes 0.05 s (the cancel's confirmation). After a RESTART in the same world the process has
 # never been reported the position; the exit is refused for good on both trees, with nothing sent (`I3/final`,
-# for which FN-A's predicate answers in a record), 2.1 s after it is asked where the published tree refuses it
-# after 0.1 s. Each sequence was played strictly, with nobody answering, on this tree and on the published one
-# (the same simulated gateway under both), and nothing differs between the two but that clock: by exactly the
-# bound, for every caller action.
+# for which FN-A's predicate answers in a record), 3.1 s after it is asked where the published tree refuses it
+# after 0.1 s. Each sequence was played strictly, with nobody answering, on the published tree and on the unit
+# (the same simulated gateway under both; 2026-12-18, when the bound was two seconds), and nothing differed
+# between the two but that clock: by exactly the bound, for every caller action. PLAYED AGAIN WITH THE BOUND AT
+# THREE SECONDS (2026-12-19) every row is the frame, the cancel, the answer and the verdict it was, and its clock
+# is one second more (2.0, 2.05 and 2.1 s were 2026-12-18's).
 #
 # THESE ARE ORDINARY ROWS, NOT PINS AGAINST THE UNIT. The delay is inside the owner's answer A of 2026-12-16 by its
 # own words (an order "waits up to 2 seconds for the position report, the row's size or the first positions
-# read"), and no order waits longer than the two seconds. That EVERY order of such a connection waits them again
+# read") and, for the third second, inside his decision of 2026-12-19 (the one bound of the unit is three seconds,
+# for all three states); no order waits longer than the bound. That EVERY order of such a connection waits it again
 # is the bound "one wait per connection", which the record lists under his answers of 2026-12-18 as not asked,
 # not decided and not built (docs/REMEDIATION_2026-12.md, "Answered 2026-12-18"). What the rows hold is the cost,
 # to the frame, to the answer, to the verdict and to the clock, so that a change of it is seen.
@@ -3528,10 +3549,10 @@ def test_where_the_positions_of_a_connection_stay_unread_an_exit_and_a_protectiv
     caller action of the four sequences is asked on a connection that has read no position
     (100 are held; the connection reports none, before the request and after it), and is
     judged exactly the unit's bound later than on the published tree: an exit of all 100 and
-    a protective stop over them are placed after 2.0 s where they were placed at once; a
+    a protective stop over them are placed after 3.0 s where they were placed at once; a
     second exit, which cancels the first and names it as on the published tree, waits its
-    OWN 2.0 s (2.05 s with the cancel's confirmation, where 0.05 s); and after a restart the
-    exit is refused for good as it was (I3 final, FN-A's predicate answering), after 2.1 s
+    OWN 3.0 s (3.05 s with the cancel's confirmation, where 0.05 s); and after a restart the
+    exit is refused for good as it was (I3 final, FN-A's predicate answering), after 3.1 s
     where 0.1 s. Nothing else differs from the published tree: not a frame, not a cancel,
     not an answer, not a verdict."""
     played, steps = judged_strictly(sequence, {'world': W1_POSITIONS_STAY_UNREAD, 'start': 'long-100',
