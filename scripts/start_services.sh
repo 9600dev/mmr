@@ -21,6 +21,10 @@ CLI_MODE=false
 SETUP_MODE=false
 RESTART_ALL=false
 DOCKER_MODE=false
+# --no-docker: nothing of MMR in a container. The gateway is an IB Gateway or
+# TWS the user runs himself; this script then never calls docker, podman or
+# ./docker.sh, and starts no service unless that gateway is listening.
+NO_DOCKER=false
 NEWS_MODE=false
 NEWS_DIR="${NEWS_DIR:-$HOME/dev/scraper}"
 
@@ -236,6 +240,10 @@ while [[ $# -gt 0 ]]; do
         DOCKER_MODE=true
         shift
         ;;
+    --no-docker)
+        NO_DOCKER=true
+        shift
+        ;;
     --news)
         # Bring up the news scraper docker stack at $NEWS_DIR. Additive:
         # combines with any other mode (hybrid / --docker / --cli).
@@ -268,6 +276,15 @@ Modes (pick at most one):
                        container + services). After it's up, prints how
                        to exec in or tail logs. Best for "just run it"
                        or production-like setups.
+
+  --no-docker          No containers at all — the three Python services run
+                       on the host as in the default mode, beside an IB
+                       Gateway or TWS that YOU run, at the host and port
+                       trader.yaml states (ib_server_address, ib_paper_port /
+                       ib_live_port). Nothing here then calls docker, podman
+                       or ./docker.sh. With nothing listening there, no
+                       service is started and the output says what to do.
+                       Cannot be combined with --docker or --news.
 
   --cli                CLI-only — verify services are running (locally on
                        127.0.0.1:42001/42003/42005) and launch the
@@ -337,6 +354,18 @@ if [ -z "$TRADING_MODE" ]; then
 fi
 
 export TRADING_MODE
+
+# --no-docker is a promise about this whole invocation: two options that exist
+# to start containers cannot be honoured beside it. Said here, before anything
+# is read, written or started.
+if [ "$NO_DOCKER" = true ] && [ "$DOCKER_MODE" = true ]; then
+    echo "Error: --docker (everything in containers) and --no-docker (nothing in a container) were both given: pick one." >&2
+    exit 1
+fi
+if [ "$NO_DOCKER" = true ] && [ "$NEWS_MODE" = true ]; then
+    echo "Error: --news starts the news scraper's container stack, and --no-docker never calls docker or podman: leave one of them out." >&2
+    exit 1
+fi
 
 # ─── News Add-On (--news) ────────────────────────────────────────────────────
 #
@@ -946,7 +975,9 @@ fi
 # empty and the probe falls back to "not detected".
 RUNTIME=""
 COMPOSE=""
-if [ "$IN_DOCKER" != true ]; then
+# Not under --no-docker: no runtime is asked anything there, so every probe
+# below that would use one falls back to "not detected".
+if [ "$IN_DOCKER" != true ] && [ "$NO_DOCKER" != true ]; then
     if command -v docker &>/dev/null && docker info &>/dev/null; then
         RUNTIME=docker
         COMPOSE="docker compose"
@@ -972,6 +1003,34 @@ elif [ "$TRADING_MODE" = "live" ]; then
     IB_PORT=7496
 else
     IB_PORT=7497
+fi
+
+# --no-docker: the gateway is the user's own, so it is looked for where the
+# services will connect - the host and the port of this mode that the file
+# states - and not where the gateway CONTAINER is mapped on this machine (a
+# standalone IB Gateway listens on 4002 / 4001, TWS on 7497 / 7496). Only
+# where this script looks, waits and probes changes: nothing is exported, and
+# the services read the file themselves, as they always did. A variable the
+# invoking shell set (IB_SERVER_ADDRESS, IB_SERVER_PORT) still decides, and a
+# key the file does not state, or states as something that is not a port,
+# leaves the default above.
+if [ "$NO_DOCKER" = true ] && [ "$IN_DOCKER" != true ]; then
+    if [ -z "${IB_SERVER_ADDRESS:-}" ]; then
+        NO_DOCKER_HOST="$(wizard_value_of ib_server_address)"
+        NO_DOCKER_HOST="${NO_DOCKER_HOST%%$'\n'*}"
+        case "$NO_DOCKER_HOST" in
+            ''|*[[:space:]]*|\'*|\"*) ;;
+            *) IB_HOST="$NO_DOCKER_HOST" ;;
+        esac
+    fi
+    if [ -z "${IB_SERVER_PORT:-}" ]; then
+        NO_DOCKER_PORT="$(wizard_value_of "ib_${TRADING_MODE}_port")"
+        NO_DOCKER_PORT="${NO_DOCKER_PORT%%$'\n'*}"
+        case "$NO_DOCKER_PORT" in
+            ''|*[!0-9]*|0*) ;;
+            *) IB_PORT="$NO_DOCKER_PORT" ;;
+        esac
+    fi
 fi
 
 # Update trader.yaml so Python config picks up the mode.
@@ -1258,11 +1317,15 @@ if [ "$RESTART_ALL" = true ] && [ "$IN_DOCKER" != true ]; then
         ok "no leftover services to stop"
     fi
 
-    step "Stopping IB Gateway container..."
-    if ./docker.sh -d 2>&1 | sed 's/^/  /'; then
-        ok "IB Gateway container stopped"
+    if [ "$NO_DOCKER" = true ]; then
+        info "IB Gateway / TWS is yours (--no-docker): left as it is."
     else
-        warn "./docker.sh -d returned non-zero (continuing anyway)"
+        step "Stopping IB Gateway container..."
+        if ./docker.sh -d 2>&1 | sed 's/^/  /'; then
+            ok "IB Gateway container stopped"
+        else
+            warn "./docker.sh -d returned non-zero (continuing anyway)"
+        fi
     fi
     echo ""
 fi
@@ -1277,6 +1340,26 @@ fi
 
 if [ "$IN_DOCKER" = true ]; then
     info "Running inside Docker — IB Gateway is a sibling container, skipping local start."
+elif [ "$NO_DOCKER" = true ]; then
+    # The gateway is the user's own. Listening: use it. Not listening: stop
+    # HERE, before any service is started - a service with no gateway only
+    # retries - and say what to do. No container is started in its place.
+    if check_tcp_port "$IB_HOST" "$IB_PORT"; then
+        ok "IB Gateway / TWS is listening on $IB_HOST:$IB_PORT — using it (--no-docker: no container is started)"
+    else
+        fail "Nothing is listening on $IB_HOST:$IB_PORT, where the $TRADING_MODE gateway is expected. Nothing was started."
+        info "  --no-docker uses an IB Gateway or TWS that you run yourself. Either:"
+        info "    1. Start TWS or IB Gateway, log in to the $TRADING_MODE account, and enable its API:"
+        info "       Configure > Settings > API > Settings > 'Enable ActiveX and Socket Clients'."
+        info "       The socket port there is 7497 (paper) or 7496 (live) in TWS, and 4002 (paper) or"
+        info "       4001 (live) in a standalone IB Gateway."
+        info "    2. Tell MMR that host and port if they are not $IB_HOST:$IB_PORT: ib_server_address and"
+        info "       ib_${TRADING_MODE}_port in $TRADER_CONFIG (the setup wizard asks for them:"
+        info "       ./run.sh setup)."
+        info "    3. Then run this again."
+        info "  Or let MMR run the gateway in a container instead: ./run.sh --hybrid"
+        exit 1
+    fi
 elif check_tcp_port "$IB_HOST" "$IB_PORT"; then
     ok "IB Gateway already listening on $IB_HOST:$IB_PORT — reusing existing container"
     info "  (use './scripts/start_services.sh -g' to force a fresh restart of everything)"
@@ -1443,7 +1526,11 @@ if [ "$FARM_RC" -eq 0 ]; then
 elif [ "$FARM_RC" -eq 1 ]; then
     warn "data farms DEGRADED — services will start but snapshots / history may fail"
     info "  See diagnosis above. Most common fix: log out of IBKR Mobile / TWS"
-    info "  on other devices, then './docker.sh -r' to restart the Gateway."
+    if [ "$NO_DOCKER" = true ]; then
+        info "  on other devices, then restart your IB Gateway / TWS."
+    else
+        info "  on other devices, then './docker.sh -r' to restart the Gateway."
+    fi
 else
     warn "data-farm probe could not connect (rc=$FARM_RC) — continuing anyway"
 fi
@@ -1545,7 +1632,9 @@ echo ""
 info "Press Ctrl-C to stop all services"
 info "Run './scripts/start_services.sh --cli' in another terminal for the CLI"
 info "After startup, assert trade-readiness with: mmr verify"
-info "IB Gateway VNC: vnc://localhost:5901"
+if [ "$NO_DOCKER" != true ]; then
+    info "IB Gateway VNC: vnc://localhost:5901"
+fi
 echo ""
 
 # ─── Wait for Supervisors ────────────────────────────────────────────────────
