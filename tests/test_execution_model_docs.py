@@ -1152,9 +1152,13 @@ def test_what_unit_w1_changed_is_said_and_what_it_names_is_in_the_tree():
     # THE BOUND OF THREE SECONDS (the owner's decision of 2026-12-19). The part says that the bound was raised and
     # keeps answer A in its words; the thirteen lags it gives are the unit's own table; what the records were
     # taken again over is said to the count, and is what the files hold; the gate's run names its commit and
-    # quotes no third digest. (His decision is quoted as it was given, "whatever you recommend", with what he
-    # had been told: the record's entry of it is written by the pass that writes the other documents, so those
-    # two sentences are not held to the record here. Every other answer the part quotes is, above.)
+    # quotes no third digest. His decision is quoted as it was given, "whatever you recommend", with the question
+    # it answers, and both are in the record of his answers, to the letter (the question in the entry of unit
+    # W1b, the answer there and in the table of the answers of 2026-12-19). One sentence beside them is not the
+    # owner's and is held to the part alone: what he had been told with the recommendation ("that changes the
+    # figure you accepted, so it is yours to decide").
+    for answer in ('"Raise the W1 bound from 2 s to 3 s?"', '"whatever you recommend"'):
+        assert answer in flat(part) and answer in record, answer
     says(10, '**The bound is three seconds since 2026-12-19; it was two, the figure of the answer, in every pass '
              'of 2026-12-18.**',
          '**Every clock below that IS the bound is the tree\'s as it stands, played on it**',
