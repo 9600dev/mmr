@@ -249,7 +249,7 @@ build() { echo "build" >> "$LOG"; }
 extract() { sed -n "/^$1() {\$/,/^}\$/p" "$SRC"; }
 grace="$(grep -E '^STOP_GRACE_SECONDS=' "$SRC")"
 eval "$grace"
-for fn in _stop_and_remove _stack_is_up up _remove_mmr_dependents restart_ib ib_only down; do
+for fn in _stop_and_remove _stack_is_up up start_stack _remove_mmr_dependents restart_ib ib_only down; do
     body="$(extract "$fn")"
     if [ -z "$body" ]; then echo "HARNESS: $fn() not found in $SRC" >&2; exit 3; fi
     eval "$body"
@@ -258,7 +258,7 @@ done
 echo "TRADING_MODE=paper" > "$BUILDDIR/.env"
 
 case "$ACTION" in
-    up|down|restart_ib|ib_only) "$ACTION" ;;
+    up|down|restart_ib|ib_only|start_stack) "$ACTION" ;;
     go) build; down 2>/dev/null || true; up ;;       # what `-g` runs
     *) echo "unknown action $ACTION"; exit 2 ;;
 esac
@@ -311,6 +311,43 @@ def test_up_leaves_a_running_stack_alone(docker_sh, scenario):
     assert [call for call in calls if call.startswith('compose') and call.endswith(' up -d')]
     assert [line.split()[0] for line in containers] == ['g1', 'm1']      # the same containers
     assert 'already running' in output
+
+
+# `--start` is what ./run.sh runs for a newcomer's "start". `up` (above) still hands a running
+# stack to `compose up -d`, which recreates the MMR container when the image or the compose
+# file has changed since it was created; `--start` does not hand it to compose at all.
+@pytest.mark.parametrize('scenario', ['healthy', 'starting', 'nohealth'])
+def test_start_leaves_a_running_stack_exactly_as_it_is(docker_sh, scenario):
+    calls, containers, output = docker_sh(scenario, 'start_stack')
+    assert not [call for call in calls if call.startswith('compose') or call == 'build'], calls       # nothing built, pulled, recreated
+    assert {_verb(call) for call in calls} <= {'ps', 'inspect'}, calls                              # the runtime was only read
+    assert [line.split() for line in containers][0][:2] == ['g1', 'mmr-ib-gateway-1']
+    assert [line.split()[0] for line in containers] == ['g1', 'm1']      # the same containers
+    assert 'already running' in output and 'left exactly as they are' in output
+
+
+@pytest.mark.parametrize('scenario', ['absent', 'unhealthy', 'gw_down', 'stale_mmr', 'leftover'])
+def test_start_on_a_stack_that_is_not_up_is_up(docker_sh, scenario):
+    """Whatever `-u` does there - `--start` is `-u` then (the recovery path included)."""
+    start_calls, start_containers, _ = docker_sh(scenario, 'start_stack')
+    up_calls, up_containers, _ = docker_sh(scenario, 'up')
+    start_calls, up_calls = ([re.sub(r'/run\d+/', '/run/', call) for call in calls] for calls in (start_calls, up_calls))
+    assert start_calls[len(start_calls) - len(up_calls):] == up_calls        # after its own look at the stack
+    assert {_verb(call) for call in start_calls[:len(start_calls) - len(up_calls)]} <= {'ps', 'inspect'}
+    assert sorted(line.split()[1] for line in start_containers) == sorted(line.split()[1] for line in up_containers)
+    assert [call for call in start_calls if call.startswith('compose') and call.endswith(' up -d')]
+    assert 'build' not in start_calls, 'a start never rebuilds: -g does'
+
+
+def test_start_then_waits_for_healthy_and_verifies_like_go():
+    """The dispatch itself: start_stack, then the two questions -g ends with, and their answer
+    as the exit status."""
+    text = DOCKER_SH.read_text()
+    start = text.split('if [[ $S == "y" ]]; then', 1)[1].split('\nfi\n', 1)[0]
+    steps = [line.strip() for line in start.splitlines() if line.strip() and not line.strip().startswith('#')]
+    assert steps == ['start_stack', 'echo ""', 'start_ok=0', 'wait_for_healthy || start_ok=1', 'verify_stack || start_ok=1',
+                     'print_go_next_steps "$start_ok"', 'exit "$start_ok"']
+    assert '    --start)\n      S=y\n' in text
 
 
 @pytest.mark.parametrize('scenario', ['unhealthy', 'gw_down', 'stale_mmr', 'leftover'])

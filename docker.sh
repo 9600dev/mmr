@@ -355,6 +355,10 @@ echo_usage() {
     echo "      'mmr verify' from the HOST and print the result. Exits non-zero"
     echo "      on FAIL. Does NOT shell in — use -e, or MMR_GO_SHELL=1 to land"
     echo "      in a container shell as it used to.)"
+    echo "  --start (start: what ./run.sh runs. A stack that is already running is"
+    echo "      left EXACTLY as it is - no build, no pull, no compose; otherwise as -u."
+    echo "      Then, like -g: wait for healthy, run 'mmr verify' from the HOST, print"
+    echo "      the result and exit non-zero on FAIL. Never rebuilds: -g does.)"
     echo "  -l (logs: tail logs from all containers)"
     echo "  -r (restart-ib: restart the IB Gateway container; the MMR container"
     echo "      depends on it, so it is stopped (SIGTERM, 30s) and recreated too"
@@ -369,7 +373,7 @@ echo_usage() {
     echo ""
 }
 
-b=n c=n f=n u=n d=n s=n a=n g=n l=n e=n i=n r=n n=n B=n
+b=n c=n f=n u=n d=n s=n a=n g=n l=n e=n i=n r=n n=n B=n S=n
 BACKUP_NAME=""
 
 while [[ $# -gt 0 ]]; do
@@ -396,6 +400,10 @@ while [[ $# -gt 0 ]]; do
       ;;
     -g|--go)
       g=y
+      shift
+      ;;
+    --start)
+      S=y
       shift
       ;;
     -s|--sync)
@@ -447,7 +455,7 @@ while [[ $# -gt 0 ]]; do
 done
 
 # show usage if no action flags were set
-if [[ $b == "n" && $c == "n" && $f == "n" && $u == "n" && $d == "n" && $s == "n" && $a == "n" && $g == "n" && $l == "n" && $e == "n" && $i == "n" && $r == "n" && $n == "n" && $B == "n" ]]; then
+if [[ $b == "n" && $c == "n" && $f == "n" && $u == "n" && $d == "n" && $s == "n" && $a == "n" && $g == "n" && $l == "n" && $e == "n" && $i == "n" && $r == "n" && $n == "n" && $B == "n" && $S == "n" ]]; then
     echo_usage
     exit 0
 fi
@@ -715,6 +723,22 @@ MARKER
         echo "Containers started. Use './docker.sh -e' to exec in, or './docker.sh -l' for logs."
     fi
     print_vnc_url
+}
+
+# `--start`: bring the stack up unless it is up already. `up` leaves a running
+# stack's containers alone too, but still runs `compose up -d` - which
+# recreates the MMR container when the image or the compose file has changed
+# since it was created. A newcomer's "start" typed beside a running stack must
+# not do that: here a stack that is already up is not handed to compose at
+# all. (Rebuilding and recreating is what -g is for.)
+start_stack() {
+    if _stack_is_up; then
+        echo "IB Gateway + MMR containers are already running — left exactly as they are"
+        echo "  (nothing built, pulled or recreated; './docker.sh -g' rebuilds and recreates the stack)."
+        echo ""
+        return 0
+    fi
+    up
 }
 
 # Force-recreate fails when other compose services (e.g. mmr_mmr_1 from a
@@ -1184,7 +1208,7 @@ sync_all() {
     rsync -e "$RSYNC_RSH" -av --delete $BUILDDIR/ $CONTID:/home/trader/mmr/ "${SYNC_ALL_FILTERS[@]}"
 }
 
-echo "action: build=$b clean=$c force=$f up=$u down=$d sync=$s sync_all=$a go=$g logs=$l exec=$e ib-only=$i restart-ib=$r news=$n backup=$B${BACKUP_NAME:+($BACKUP_NAME)} | runtime: $RUNTIME"
+echo "action: build=$b clean=$c force=$f up=$u down=$d sync=$s sync_all=$a go=$g start=$S logs=$l exec=$e ib-only=$i restart-ib=$r news=$n backup=$B${BACKUP_NAME:+($BACKUP_NAME)} | runtime: $RUNTIME"
 
 if [[ $b == "y" ]]; then
     build
@@ -1244,6 +1268,17 @@ if [[ $g == "y" ]]; then
         exec_in
     fi
     exit "$go_ok"
+fi
+if [[ $S == "y" ]]; then
+    start_stack
+    echo ""
+    # As -g ends: is it trade-ready? errexit is off for these two so a FAIL
+    # still reaches print_go_next_steps with its triage pointers.
+    start_ok=0
+    wait_for_healthy || start_ok=1
+    verify_stack || start_ok=1
+    print_go_next_steps "$start_ok"
+    exit "$start_ok"
 fi
 if [[ $B == "y" ]]; then
     backup
