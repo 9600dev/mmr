@@ -544,8 +544,8 @@ account order lock, 3 s at most, and is then judged afresh exactly as before
 today", and his decision of 2026-12-19, which raised the bound to 3 s after
 the paper gateway's report of a first fill in a new name had come up to
 1.95 s after the fill): after a fill of the trader's own order, until the
-broker tells the
-size that fill explains; beside a position row that states no size, until it
+broker tells the size that fill explains; beside a position row that states
+no size, until it
 states one; and while a connection's positions are unread and the connection
 itself has not listed the instrument, until they are read. The wait refuses,
 defers and files nothing, and an order in none of those states does not wait.
@@ -614,8 +614,8 @@ add, a partial sale, a fill to flat, an opening in a name that has a row of
 size zero - was reported 4 to 9 ms before its own status. The wait ran in
 that session at its bound of 2 s: three orders asked right after such a
 first fill waited 0.87, 1.10 and 1.80 s and were placed at their first
-asking, and no wait ran out; on those lags the owner raised the bound to
-3 s. A partial fill of one order, two fills of the trader's own inside the
+asking, and no wait ran out; on the report lags measured the owner raised
+the bound to 3 s. A partial fill of one order, two fills of the trader's own inside the
 report lag, a restart or a reconnect inside it, and the wait at 3 s have not
 been measured on a gateway. On a currency pair the broker's position list
 did not mirror a fill at all (the paper account, EUR.USD): the trader read
@@ -623,7 +623,8 @@ no position of the pair, the sale back was an opening, and an order on the
 pair asked inside the bound of such a fill would wait the bound out. The
 remediation record has the unit (its entries W1 and W1b), the session
 ("Checks on the paper account") and what is still open of both limits
-("Open questions for the owner"). A journal outage refuses opens. An already-owned exit can use a
+("Open questions for the owner"). A journal outage refuses opens. An
+already-owned exit can use a
 broker-facing recovery path when cached confirmed ownership, fresh complete
 broker positions and competing-order capacity remain evaluable. The server
 can use a previously complete reservation census during a later outage, with
