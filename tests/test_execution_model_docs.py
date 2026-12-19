@@ -1132,8 +1132,8 @@ def test_what_unit_w1_changed_is_said_and_what_it_names_is_in_the_tree():
         assert f'`{name}`' in part and not any('xfail' in ast.unparse(mark) for mark in tests[name].decorator_list), name
     # No sentence stands in quotation marks as the owner's that his answers do not hold. The one that did (of the
     # order that is read as going through zero where no quote is to be had) is withdrawn, and the item rests on
-    # words he did say; every answer the part quotes is in the record of his answers, to the letter (but for his
-    # answer on the direct door's deadline, of 2026-12-19: where the deadline is held, below).
+    # words he did say; every answer the part quotes is in the record of his answers, to the letter (his answer
+    # on the direct door's deadline, of 2026-12-19, is held to it where the deadline is held, below).
     says(10, '**No sentence of the owner\'s names this clock, and it is none of the three examples that his third '
              'question listed.**')
     assert 'as he was asked it' not in flat(part) and 'the quote read before the lock included' not in flat(part)
@@ -1220,9 +1220,11 @@ def test_what_unit_w1_changed_is_said_and_what_it_names_is_in_the_tree():
     # was staged; he was asked on 2026-12-19 with the sequence before him, and the part says what he was asked,
     # what he answered ("Keep 27 s, publish"), what follows from it and what does not. The pin stands as FN-E's
     # stand since answer B: strict, on the same sequence, and its reason names the answer and says that the rule
-    # is not revised. (The record's row for this answer is written with the other documents of this change, so
-    # the quotations of it are held to the part alone here; every other answer the part quotes is held to the
-    # record, above.)
+    # is not revised. His answer and the option he did not take are in the record of his answers, to the letter
+    # (the entry of unit W1b). What he was asked the record gives in its own words, so the quotations of the
+    # question are held to the part alone.
+    for answer in ('"Keep 27 s, publish"', '"Make it 28 s"'):
+        assert answer in flat(part) and answer in record, answer
     says(10, '**The direct door\'s deadline has a second less room, and one staged request meets it.**',
          '**Here it is at its deadline: answered UNKNOWN at 27.0 s, with no order id and no word of the stop**',
          '**No sentence of the owner\'s named the deadline with the bound at three seconds when the request was '
