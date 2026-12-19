@@ -40,7 +40,7 @@ built on 2026-12-16 and held; on 2026-12-18 the owner answered the questions it 
 W4. Its entry follows theirs and was read in the unit's own code and tests; where it changed what an earlier entry
 or an open line says, that entry or line says so. On 2026-12-19 the owner accepted three consequences of the unit
 ([Answered 2026-12-19](#answered-2026-12-19)), and the unit ran on the paper gateway that day in the US regular
-session, first with one share and then through about forty fills
+session, about forty fills in all, the first two of them one share bought and sold
 ([Checks on the paper account](#checks-on-the-paper-account), "Taken"). The tree with the unit was published on
 2026-12-19 (Sydney time) as a plain fast-forward of `master`; the paper stack runs it since 04:52 that day.
 The same day the owner raised the unit's bound from 2 s to 3 s ([Answered 2026-12-19](#answered-2026-12-19), answer
@@ -7122,8 +7122,8 @@ the order is judged on the size told by then, as before the unit.
 **Newly refused or reported.** Nothing is newly refused. One line reads differently: the WARNING above said `when the
 2s were up`.
 
-**Exits and protective orders.** The unit changes one figure, and every "up to 2 s" of unit W1 is "up to 3 s". The
-owner's decision covers that cost; nothing else differs for an exit.
+**Exits and protective orders.** The unit changes one figure: every "up to 2 s" of unit W1 is "up to 3 s", and the
+owner's decision covers that cost. What it is for an exit, case by case:
 - `tests/test_position_picture_exit_differential.py` (nine exits in 28 pictures, 252 cells): the 69 cells whose
   clock is the bound were recorded again. Where the picture never comes and nothing is told meanwhile the cell is the
   tree before unit W1's, exactly 3.0 s later (2.0 s until this unit; where a row never states its size the Trader
