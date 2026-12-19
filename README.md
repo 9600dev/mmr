@@ -183,6 +183,24 @@ Counts are of commit `32b84941`, taken on 2026-12-20.
 
 The verification summary grades its answer four ways: **no counterexample found within a time budget** (the pure decisions, by contract and CrossHair - which is not the same as none existing), **tested** (what composes them, on the real stack with only the broker's socket replaced), **only pinned** (known defects, below) and **not covered** (the limits, below).
 
+<details>
+<summary>Check the counts yourself</summary>
+
+```bash
+git ls-files tests | grep -E '(^|/)test_[^/]*\.py$' | wc -l                      # test files: 1,137
+git ls-files tests/invariants | grep -E '(^|/)test_[^/]*\.py$' | wc -l           # in the specification: 98
+uv run python -m pytest tests/ --collect-only -q --ignore=tests/test_ibrx_async.py | tail -1   # 91459/91547 tests collected (88 deselected)
+git grep -n -E '^[[:space:]]*@given' -- 'tests/*.py' | wc -l                     # @given functions: 1,059
+git grep -l RuleBasedStateMachine -- 'tests/*.py' | wc -l                        # files with a state machine: 23
+git ls-files tests | grep -E '(^|/)test_[^/]*(exits|exit_differential)[^/]*\.py$' | wc -l   # test files named for exits: 156
+uv run python scripts/ty_gate.py                                                 # the type gate's diagnostics per scope
+uv run python scripts/execution_reach.py static                                  # the reach ledger: 583 of 1104 branches
+```
+
+The 88 deselected tests are the execution model's deeper soak walks, which do not run at the default tier.
+
+</details>
+
 Two more things about that table:
 
 - **The suite is kept off a running stack.** `tests/conftest.py` installs seven session guards before any `trader` import - among them a redirected log directory, a scratch configuration directory, the live RPC ports refused, and `docker` / `podman` replaced by stubs that fail the session if anything calls them. Databases are temporary, and no test needs an IB connection.
@@ -377,7 +395,7 @@ A strategy deployed with `auto_execute: true` does not wait for anyone: the stra
 - **A broker-side disaster stop** - a GTC stop 8% below entry (`MMR_PROTECTIVE_STOP_PCT`), placed after the open. It is deliberately wide: it exists because it is the only protection that survives a dead feed or a dead service. It triggers in the regular session only.
 - **Fail-closed opens** - a stale bar, an incomplete position read, a venue outside its regular session or an identity that cannot be read refuses the open. None of these is ever asked of a close.
 
-A gauntlet PASS says a strategy is *safe to run*, not that it is profitable: see [Evaluating a strategy](#evaluating-a-strategy).
+A gauntlet PASS says a strategy's code got through those checks, not that it is profitable: see [Evaluating a strategy](#evaluating-a-strategy).
 
 ## Safety Model
 
@@ -469,7 +487,7 @@ Every DuckDB query runs through a per-database lock that opens, executes and clo
 | | `backtest_runs`, `sweeps`, `gauntlet_runs` | Research history, and gauntlet verdicts keyed by source hash |
 | | `auto_exec_*` | What each strategy holds, and which bars it has acted on |
 | | `object_store` | Universes and security definitions, read through the restricted unpickler |
-| SQLite journals | `server_order_intents`, `server_order_reservations`, `execution_intents` and others | Order intents, the shares each working order reserves, and the executor's intent journal: the state that makes a retry safe |
+| SQLite journals | `server_order_intents`, `server_order_reservations`, `execution_intents` and others | Order intents, the shares each working order reserves, and the executor's intent journal: the state a retry is reconciled against |
 
 In the Docker setup these files live in a named volume, not on the host; `./docker.sh -B` is how a snapshot gets out.
 
@@ -895,7 +913,7 @@ The IB Gateway container (`ghcr.io/gnzsnz/ib-gateway`, pinned to 10.53.1b; overr
 | `AUTO_RESTART_TIME` | `11:59 PM` | IB Gateway daily restart time (avoids 2FA re-authentication) |
 | `VNC_SERVER_PASSWORD` | `trader` unless `.env` sets it | VNC password for gateway GUI access at `vnc://localhost:5901` |
 | `MMR_GATEWAY_UPSTREAM_RECOVERY` | `restart` | What the watchdog's second trigger may do: `restart`, `report` or `off` |
-| `MMR_GATEWAY_UPSTREAM_RECOVERY_LIVE` | unset | Exactly `1` lets a LIVE gateway restart itself |
+| `MMR_GATEWAY_UPSTREAM_RECOVERY_LIVE` | unset | Exactly `1` lets a LIVE gateway restart itself; a restart there is a full login that waits for a phone approval |
 
 An edit to `.env` makes compose recreate the gateway container the next time the stack is brought up, which on a live account is an attended login. See the [ib-gateway-docker README](https://github.com/gnzsnz/ib-gateway-docker) for the full list of its variables.
 
