@@ -1572,8 +1572,9 @@ What these cost has changed since this section was first written. The suite
 was under 2,000 tests then. A collection at commit `32b84941` (2026-12-20)
 finds 91,547, the one serial run on record took 5 hours 13 minutes on a busy
 machine, and in practice the suite is run as whole files in several
-processes. CrossHair has 152 targets and mutation testing has 72 modules in
-its scope. Sizes, times, the command for running in several processes, and
+processes. CrossHair has 152 targets. Mutation testing has 72 modules in its
+scope, and no run over that scope has been made since the December 2026
+repairs. Sizes, times, the command for running in several processes, and
 which gate was last run on which tree are kept in one place:
 [`VERIFICATION_2026-12.md`](VERIFICATION_2026-12.md), "Running the gates" and
 "Limits of this verification". Read the second before trusting the first.
@@ -2960,9 +2961,9 @@ acknowledgement held back, a dropped link). The explorer drives *every*
 sequence of that alphabet to a stated depth, shortest first, so a failure names
 the shortest sequence that shows it. Nothing is sampled. Tier 1 (538 sequences
 in 26 scenarios, at most two steps deep) runs in the ordinary suite. Tier 2,
-**the gate**, is 15,940 sequences in 121 scenarios, at most three steps deep,
-and is run before a change to the order path is pushed. Tier 3 (27,897 in 152)
-runs on request.
+**the gate**, is 15,940 sequences in 121 scenarios, at most three steps deep.
+It is run by hand before a change to the order path is pushed; nothing
+enforces that. Tier 3 (27,897 in 152) runs on request.
 
 **A judge that imports nothing it judges.** Every step is judged at the
 broker's socket by an executable specification: one file, written to be read in
@@ -3066,11 +3067,12 @@ with its reason, and run anyway) and 4 controls, among them changes that look
 like defects and are none.
 
 **The story of row P6** is the reason to run a matrix and not just own one. The
-row seeds a defect in the risk gate and was declared killed in three worlds
-where a quote cannot be read. Then an unrelated repair landed (the record,
-entry D60): an opening on an unusable quote is refused *on its quote*, one step
-before the gate is asked. In one of the three worlds the seeded gate was now
-never reached, the seeded tree was green there, and the matrix said NOT KILLED.
+row makes the code tell the risk gate that an order which cannot be valued was
+valued, and it was declared killed in three worlds where a quote cannot be
+read. Then an unrelated repair landed (the record, entry D60): an opening on an
+unusable quote is refused *on its quote*, one step before the gate is asked. In
+one of the three worlds the seeded code was now never reached, the seeded tree
+was green there, and the matrix said NOT KILLED.
 That verdict had two possible meanings: the harness had gone blind to a real
 defect, or the row's declaration had gone stale. Only running the row told
 which. In the other two worlds the gate is still what refuses, and the rule
@@ -3302,9 +3304,9 @@ state, in this tutorial's words, and they are true of `32b84941`:
   component that trades unattended (the AutoExecutor), the strategy service,
   the command line, FX, options and futures are outside it. A defect that needs
   a fourth step is not found.
-- **A pin is a known defect, not a fixed one.** 650 collected tests are strict
-  expected failures. None of the model's pinned findings has been signed off,
-  and none has been tried against the paper gateway.
+- **A pin is an open defect or an open decision, not a fix.** 650 collected
+  tests are strict expected failures. None of the model's pinned findings has
+  been signed off, and none has been tried against the paper gateway.
 - **The slow gates are behind the code.** CrossHair has not been run over all
   152 targets (the last full run was over 147; the five added since were run
   alone). The whole kill matrix has not been run since row P6 was declared
