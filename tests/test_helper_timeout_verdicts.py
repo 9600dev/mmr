@@ -14,8 +14,10 @@ Until 2026-12-15 the text helpers answered a budget expiry with
     (check IB Gateway connectivity)
 
 which names a cause the helper cannot know and is silent about the order that may
-be live; skills/mmr-skill/SKILL.md then sends the agent to `status()` and a retry,
-and a retried `buy` is a second order. Only `approve` said UNKNOWN (BUG-75). The
+be live; skills/mmr-skill/SKILL.md then sent the agent to `status()` and a retry,
+and a retried `buy` is a second order (the skill now says, of a state-changing
+call that answers UNKNOWN: do NOT retry, reconcile first). Only `approve` said
+UNKNOWN (BUG-75). The
 three helpers that answer with a document (propose, strategy_deploy,
 strategy_undeploy) said `{"data": null, "error": "timed out after 30s",
 "timed_out": true}`: no cause guessed, and no verdict and no next step either.

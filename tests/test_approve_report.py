@@ -420,8 +420,9 @@ def test_today_the_banner_depends_on_the_words_timed_out():
 
 def test_the_helper_cannot_carry_an_approver_key_in_its_arguments():
     """`approve(proposal_id)` takes nothing else: an agent cannot put the out-of-band
-    key on the command line through it (SKILL.md:259 shows a call with one; it
-    raises). The key reaches the CLI through the environment or not at all."""
+    key on the command line through it (until 2026-12-20 skills/mmr-skill/SKILL.md
+    showed a call with one; the skill now says that such a call raises TypeError).
+    The key reaches the CLI through the environment or not at all."""
     module, fake = load_helpers()
     with pytest.raises(TypeError):
         asyncio.run(module.MMRHelpers.approve(42, approver_key='k-out-of-band'))
