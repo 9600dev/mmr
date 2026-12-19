@@ -244,7 +244,7 @@ r = await MMRHelpers.cli("--json protect AMD --stop 95.50")  # a GTC stop for th
   - `cut` and `quantity_sent` - the order went out for LESS than was asked because other working orders hold the rest (`quantity` stays the size asked). The position is not fully covered by this order: look at the orders the `cut` line names.
   - `strategy_closes` - a holding that a strategy's executor owns is closed BY that executor. `status` `SUBMITTED` / `CLOSED` means sent; `DEFERRED` / `PENDING` means NOT sent yet.
   - `notes` - for example `IB is holding this order until the venue opens`: a held stop or close is not working yet, whatever `broker_status` says.
-  - A failure that begins `DEFERRED:` sent nothing and names the working orders that reserve the shares; MMR never cancels an order it did not place (one typed into TWS, or another API client's), so cancel that one where it was placed. A failure that begins `UNKNOWN:` MAY have been placed: do not resend, read `orders` first.
+  - A failure that begins `DEFERRED:` sent nothing and cancelled nothing: the shares are held by other working orders or by an earlier send the broker never reported, and the text says which. MMR never cancels an order it did not place (one typed into TWS, or another API client's): cancel that one where it was placed, then ask again. A failure that begins `UNKNOWN:` MAY have been placed: do not resend, read `orders` first.
 - These are de-riskers: an order that reduces the live position is never refused by a risk limit, the filter or the approval requirement. It can still wait up to 3 s for the broker's position picture right after a fill or a reconnect, and it can be deferred as above.
 
 ### Trade Proposals & Position Sizing
