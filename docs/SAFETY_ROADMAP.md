@@ -637,10 +637,11 @@ the December plan (decision 13 of 2026-12-13: the SDK sends only the approver
 key it is handed, and the launcher gives the key to trader_service alone) and
 was never started (the record, "Not built").
 What December did build towards it is in Phase 2 above: the role gate is an
-allow-list asked before the container proxy, the CLI never forwards the
-approver key into the container, and the skill helpers cannot carry one.
-None of that keeps a same-host proposer from reading the key or the database:
-the go-live requirement above is not met.
+allow-list asked before the container proxy, the CLI's container proxy never
+forwards the approver key, and the skill helper's `approve` takes no key
+argument (a key reaches it through the environment or not at all). None of
+that keeps a same-host proposer from reading the key or the database: the
+isolated context the go-live requirement above asks for does not exist yet.
 
 ## Verification hardening — SHIPPED (2026-07-25)
 
