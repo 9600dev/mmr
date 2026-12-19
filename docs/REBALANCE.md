@@ -237,3 +237,62 @@ walks the package AST and fails on any name or import of a trading action, the
 proposal state machine, the event store or a raw RPC chain;
 `tests/test_rebalance_propose.py` asserts the exact SDK calls and that no
 trading method is ever invoked. Only `sdk_gateway.py` imports `trader.sdk`.
+
+## How this is held
+
+What stands behind the claims above, by name. The rebalancer only proposes; the orders its
+proposals become take the ordinary approve path, whose verification is described in
+[`VERIFICATION_2026-12.md`](VERIFICATION_2026-12.md) (the rebalancer is work package WP-16 there).
+
+**The specification** (`tests/invariants/`, human-owned: a property is never loosened to make
+code pass). Four files, fifteen properties, each naming a harm:
+
+- `test_rebalance_sleeve.py` (P1 to P7) - a plan never sells more than the sleeve holds, never
+  buys beyond its cash plus its own sale proceeds, every SELL reduces the account's live position,
+  shares held outside the sleeve are never sold or counted, targets load with weights that sum to
+  at most 1, `propose` creates exactly one PENDING proposal per planned order, and a journaled fill
+  is a finite, side-signed quantity.
+- `test_rebalance_unreadable_book.py` (P8 to P11) - a broker quantity that could not be read is
+  never inventory and never a reason to trade; a position read that was not complete is not a flat
+  sleeve; a recorded forward split is not outside shares.
+- `test_rebalance_journal_current.py` (P12 to P14) - nothing is planned on a journal that is behind
+  the broker, and `reconcile` writes every execution of the sleeve's orders exactly once or leaves
+  the journal untouched.
+- `test_rebalance_unfinished_orders.py` (P15) - nothing is planned while an order of the sleeve
+  has not finished at the broker.
+
+**Tests of sequences and of the adapter.** `tests/test_rebalance_machine.py` drives one sleeve
+with its operator and its broker through the real command line (`plan`, `propose`, `reconcile`)
+over sequences of states, where the other tests build one state by hand: the sleeve never asks
+the broker for the same shares twice. `tests/test_rebalance_exact_journal_check.py` holds that
+`plan` and `propose` refuse exactly when `reconcile` would add a row.
+`tests/test_rebalance_splits.py` holds that a journaled fill is counted in today's shares,
+exactly. `tests/test_rebalance_price_source.py` holds what the production adapter
+(`sdk_gateway.py`) believes of a snapshot: the price a batch is sized at, and that IB's unset
+sentinel is never one. `tests/test_rebalance_static.py` and `tests/test_rebalance_propose.py` are
+the two named in the section above. In all, 28 test files are named `tests/test_rebalance_*.py`
+(counted 2026-12-20 at `32b84941`).
+
+**Types, contracts, mutation.** `trader/rebalance/` and `trader/lowfreq_live/` are in the type
+gate's kernel scope, held at zero diagnostics. Six functions in three modules of the package
+carry `deal` contracts and are CrossHair targets. Seven modules of `trader/rebalance/` and
+`trader/lowfreq_live/targets.py` are in the mutation scope. Recorded floors
+(`scripts/mutation_baseline.json`, last recorded 2026-11-15):
+
+| module | killed | survived | floor |
+|---|---:|---:|---:|
+| `trader/rebalance/targets.py` | 400 | 19 | 0.954654 |
+| `trader/rebalance/propose.py` | 159 | 9 | 0.946429 |
+| `trader/rebalance/plan.py` | 444 | 34 | 0.928870 |
+| `trader/rebalance/fills.py` | 516 | 60 | 0.895833 |
+| `trader/lowfreq_live/targets.py` | 557 | 73 | 0.884127 |
+
+**What that does not say.** The floors predate the December repairs of these modules (the split
+rule, the exact journal check, the unreadable book, the working-orders refusal):
+`splits.py`, `sdk_gateway.py` and `__main__.py` are in the scope with no floor, no mutation pass
+has been made since the remediation, and a pass through the runner cannot complete on the
+current tree until one test of the mutation oracle is put right. The survivors of the
+2026-09-30 pass are listed one by one in [`MUTATION_REBALANCE.md`](MUTATION_REBALANCE.md), a
+dated ledger whose figures are older than the floors above. Not covered by any of this: a split
+the vendor has not recorded yet, and everything measured against a broker was measured on the
+paper account.
