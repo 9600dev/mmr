@@ -83,10 +83,15 @@ model's manual; `1f61c50e`, a counting test that was not the same in every proce
 under "Tests". Every one of these runs leaves out `tests/test_ibrx_async.py`; the serial command was not run on
 the tree with unit W1. The type gate on the unit's final production code: kernel 0, advisory 84, none beyond its
 baseline. The tree with the bound at 3 s (unit W1b, with the execution model adapted to it and the documents) was
-run whole once, on 2026-12-19 (`5e115499`; 1,136 files in eight processes, 47.6 minutes on a machine that was
-running other work): 90,803 passed, 2 skipped, 650 expected failures, 88 deselected (the model's deeper soak
-walks), no failure, every process ending with status 0. It leaves out `tests/test_ibrx_async.py` as well, and the
-serial command was not run on that tree either. The entry W1b has the other gates of that tree, under "Tests".
+run whole twice on 2026-12-19. First on `5e115499` (1,136 files in eight processes, 47.6 minutes on a machine that
+was running other work): 90,803 passed, 2 skipped, 650 expected failures, 88 deselected (the model's deeper soak
+walks), no failure, every process ending with status 0. Then on `81570c56`, with the last documents and two more
+tests of the unit (53.3 minutes, on a machine that was also running the tests of those documents): 90,805 passed, 2
+skipped, 650 expected failures, 88 deselected and 2 failures - both rows of one test of
+`tests/test_execution_model_bridge.py`, at that test's own bound on the real time one conversion may take (100 ms;
+110 ms and 121 ms) - and the file run alone afterwards passed (73 passed, 2 expected failures). Both runs leave out
+`tests/test_ibrx_async.py` as well, and the serial command was not run on that tree either. The entry W1b has the
+other gates of that tree, under "Tests".
 
 The operator's summary of the same changes is the section "Behaviours changed 2026-12-13 to 2026-12-16" of
 `CLAUDE.md`; where the two differ in detail, this record is the fuller one.
@@ -7267,7 +7272,14 @@ control by that check on `5735031b` (S8, D6, J3), each as declared. The whole su
 model adapted to it and the documents; 1,136 files in eight processes, 47.6 minutes on a machine that was running
 other work): 90,803 passed, 2 skipped, 650 expected failures, 88 deselected (the model's deeper soak walks), no
 failure, every process ending with status 0; it leaves out `tests/test_ibrx_async.py`, and while it ran three
-files gained comment and docstring wording only (`38d237c5`). Not run on this tree: the serial command; CrossHair
+files gained comment and docstring wording only (`38d237c5`). The whole suite a second time, on `81570c56` (the
+tree with the last documents and the two tests of a sale reported between the bounds; the same files in eight
+processes, 53.3 minutes on a machine that was also running the tests of those documents): 90,805 passed, 2
+skipped, 650 expected failures, 88 deselected and 2 failures, both rows of
+`tests/test_execution_model_bridge.py::test_a_conversion_replaces_the_order_when_the_broker_confirms_the_cancel_at_once_or_at_0_3_s`
+at that test's own bound on the real time one conversion may take (100 ms; it took 110 ms and 121 ms); the file
+run alone afterwards passed (73 passed, 2 expected failures), and the test and its bound are as they were on the
+tree published that morning. Not run on this tree: the serial command; CrossHair
 over all 152 targets; the whole kill matrix; tier 3 as a whole through the runner (its parts were: the soak's file
 at tier 3 on `46e531cc`, 171 passed and 9 expected failures, and the 31 scenarios only tier 3 explores, each held
 to its record while the model was adapted); a mutation pass (the runner still cannot complete - the entry W1,
