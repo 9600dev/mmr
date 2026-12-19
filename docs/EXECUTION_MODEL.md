@@ -760,7 +760,9 @@ been taken again: 21 minutes in four processes, at a load of 26 to 30 (read twic
 of the 121 scenarios held to its record on production's own event table. It came to 583
 of 1,104 and to the reach digest that was on file, and the one line of the file that
 differs is the digest of the exploration (section 10, "The bound of three seconds");
-`static` and `probes` hold of it (55 probes), and `check` was not run.
+`static` and `probes` hold of it (55 probes), and `check` was not run when it was taken
+(one run of it afterwards, which held, is reported in the record: the same part of
+section 10, "Run afterwards").
 
 ---
 
@@ -3355,7 +3357,16 @@ measured was refused at its end: a file of the model's directory, `UNVERIFIED.md
 been edited while it ran. Asked again with the same `--work`, the script found the
 measurement of every one of its sixty jobs to be of the tree as it stood, and used them.)
 `static` and `probes` hold of the new ledger (55 probes, each takes its branch); `check`
-was not run: it would have measured the same tier on the same tree a second time.
+was not run with it: it would have measured the same tier on the same tree a second time.
+
+*Run afterwards, on the adaptation's last commit.* The model was brought onto the bound
+in commits that end three on from the one the gate ran on. What was run on the last of
+them afterwards is reported in the record's entry of unit W1b
+(`docs/REMEDIATION_2026-12.md`, "Tests"), with the commit, and is no run of this manual's
+tables: the gate again, GREEN to the same tally and to both digests; three more rows of
+the kill matrix and the control (S8, D6, J3), each as declared; and one run of the
+ledger's `check`, which held. With them, ten rows of the 81 are reported as judged with
+the bound at three seconds, and `check` as run once.
 
 *What the model cannot say of the third second.* That an order of another instrument can
 go first for a second longer (two requests at one instant are not explored: section 2);
