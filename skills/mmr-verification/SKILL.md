@@ -97,7 +97,7 @@ mis-stated contract (correct the `@deal.pre`/`@deal.ensure` to the true
 documented behavior) — **never weaken a contract to hide a bug**. When you add
 or change a contracted pure function, add its `@deal` contract and re-run this.
 It's also a manual-stage pre-commit hook (too slow per-commit):
-`uv run pre-commit run crosshair-check --hook-stage manual`. Note: `deal` is a
+`uv run pre-commit run crosshair-check --hook-stage manual --all-files`. Note: `deal` is a
 RUNTIME dep — deploying contracted code needs a container image rebuild.
 
 ### 4. Mutation testing — `mutmut` ("verify the verifier")

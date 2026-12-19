@@ -5047,6 +5047,13 @@ not exercised.
 
 ### C93 - The type gate's commit hook runs for every path the gate checks; the documented CrossHair command runs CrossHair
 
+**Since:** On 2026-12-20 the two documents were edited: `CLAUDE.md` ("Verification toolchain") and
+`skills/mmr-verification/SKILL.md` give the command with `--all-files`. The two strict xfails went from
+`tests/test_verification_wiring.py` in the same commit, and so did the list that kept the two documents out of the
+general test (`_DOCUMENT_LINES_HANDED_TO_THE_CLOSING_STEP`): every documented run of a manual hook is held to
+`--all-files`, in those two documents as in every other place. What "Not built / handed back" below says of the
+CrossHair run through the hook and of the advisory scope's baseline is not changed by this.
+
 **Defects:** BUG-450, BUG-451. No owner decision.
 
 **What was wrong:**

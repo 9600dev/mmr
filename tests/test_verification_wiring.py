@@ -641,16 +641,18 @@ _PRE_COMMIT_RUN = re.compile(r'pre-commit run((?:[ \t]+[A-Za-z0-9_./=-]+)*)')
 _OPTIONS_WITH_A_VALUE = {'--hook-stage', '-c', '--config', '-s', '--source',
                          '-o', '--origin', '--from-ref', '--to-ref'}
 
-# The four places that state the command for the symbolic check. Two are
-# documents, which no fix unit edits: their line is handed to the closing step
-# and pinned below as a strict expected failure until it is made.
+# The four places that state the command for the symbolic check: the hook
+# configuration's own comment, the check's script and two documents. The two
+# documents gave it without --all-files until 2026-12-20: no fix unit edits a
+# document, so each line was pinned below as a strict expected failure until
+# the documents were brought up to the tree, and the pins went with that edit.
 _PLACES_THAT_GIVE_THE_CROSSHAIR_COMMAND = {
     '.pre-commit-config.yaml',
     'scripts/crosshair_check.py',
     'CLAUDE.md',
     'skills/mmr-verification/SKILL.md',
 }
-_DOCUMENT_LINES_HANDED_TO_THE_CLOSING_STEP = ('CLAUDE.md', 'skills/mmr-verification/SKILL.md')
+_DOCUMENTS_THAT_GIVE_THE_CROSSHAIR_COMMAND = ('CLAUDE.md', 'skills/mmr-verification/SKILL.md')
 
 
 def _files_that_may_give_a_pre_commit_command() -> list[pathlib.Path]:
@@ -763,23 +765,19 @@ class TestTheDocumentedCrossHairCommandRunsCrossHair:
         """Without --all-files (or --files) pre-commit sets the unstaged changes
         aside for the length of the run: the symbolic check would be of the
         last staged state, not of the function just edited."""
-        runs = [c for c in _documented_runs_of_a_manual_hook()
-                if c['file'] not in _DOCUMENT_LINES_HANDED_TO_THE_CLOSING_STEP]
-        assert {c['file'] for c in runs} >= (
-            _PLACES_THAT_GIVE_THE_CROSSHAIR_COMMAND
-            - set(_DOCUMENT_LINES_HANDED_TO_THE_CLOSING_STEP))
+        runs = _documented_runs_of_a_manual_hook()
+        assert {c['file'] for c in runs} >= _PLACES_THAT_GIVE_THE_CROSSHAIR_COMMAND
         without = [c['where'] for c in runs if not c['all_files']]
         assert not without, (
             'these give the command for a manual hook without --all-files: '
             f'{without}')
 
-    @pytest.mark.parametrize('document', [
-        pytest.param(name, marks=pytest.mark.xfail(strict=True, reason=(
-            'BUG-451 (C93): the document still gives the command without '
-            '--all-files. No fix unit edits a document; the line is handed to '
-            'the closing step. Remove this marker in the commit that edits it.')))
-        for name in _DOCUMENT_LINES_HANDED_TO_THE_CLOSING_STEP])
+    @pytest.mark.parametrize('document', _DOCUMENTS_THAT_GIVE_THE_CROSSHAIR_COMMAND)
     def test_the_documents_give_the_command_with_all_files(self, document):
+        """BUG-451 (C93). The two documents a developer is sent to before
+        changing a contracted function, each on its own, so that a failure
+        names the document: it gives the command, and gives no run of a manual
+        hook without --all-files."""
         runs = [c for c in _documented_runs_of_a_manual_hook() if c['file'] == document]
         assert runs, f'{document} no longer gives the command: re-read this test'
         without = [c['where'] for c in runs if not c['all_files']]
