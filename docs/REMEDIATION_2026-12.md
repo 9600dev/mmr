@@ -7269,10 +7269,11 @@ other work): 90,803 passed, 2 skipped, 650 expected failures, 88 deselected (the
 failure, every process ending with status 0; it leaves out `tests/test_ibrx_async.py`, and while it ran three
 files gained comment and docstring wording only (`38d237c5`). Not run on this tree: the serial command; CrossHair
 over all 152 targets; the whole kill matrix; tier 3 as a whole through the runner (its parts were: the soak's file
-at tier 3, 171 passed and 9 expected failures, and the 31 scenarios only tier 3 explores, 31 passed); a mutation
-pass (the runner still cannot complete - the entry W1, "Not built / handed back" - and the kernel's code is
-unchanged by this unit: only its docstring). The reach ledger's `check` was not run with the adaptation; the
-independent check of the adaptation reports one run of it on `5735031b`, which held.
+at tier 3 on `46e531cc`, 171 passed and 9 expected failures, and the 31 scenarios only tier 3 explores, each held
+to its record while the model was adapted); a mutation pass (the runner still cannot complete - the entry W1,
+"Not built / handed back" - and the kernel's code is unchanged by this unit: only its docstring). The reach
+ledger's `check` was not run with the adaptation; the independent check of the adaptation reports one run of it on
+`5735031b`, which held.
 
 **Checks owed on the paper account.** Nothing has been traded on a gateway with the bound at 3 s: the session of
 2026-12-19 ran at 2 s, and every report it measured came inside that. The tree with the bound at 3 s is on the
