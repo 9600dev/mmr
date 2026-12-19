@@ -62,42 +62,21 @@ full_help() {
     cat <<'HELP'
 usage: ./run.sh [command] [options]
 
-MMR's front door. With no command it starts MMR; with no option it does so in
-Docker.
+MMR's front door. With no command it starts MMR; with no option, in Docker.
 
 Where MMR runs (pick one):
-  (no option)      Everything in Docker: IB Gateway and MMR, a container each.
-                   The recommended way to begin. Needs Docker or Podman.
-  --no-docker      Nothing in a container. The services run on this machine and
-                   use an IB Gateway or TWS that YOU run, at the host and port
-                   in trader.yaml. Never calls docker or podman. Needs uv.
-  --hybrid         The services on this machine, IB Gateway in a container
-                   (the developer's mode). Needs uv, and Docker or Podman
-                   unless a gateway is already listening.
+  (no option)      Everything in Docker: IB Gateway and MMR, a container each. Start here.
+  --no-docker      Nothing in a container: the services here, beside YOUR OWN TWS / IB Gateway. Needs uv.
+  --hybrid         The services here, IB Gateway in a container (the developer's mode). Needs uv.
 
 Commands:
-  start            Start MMR (the default command).
-                   Docker: build the image if it is missing, start both
-                   containers, wait until they are healthy, run `mmr verify`
-                   and print the result (non-zero exit on FAIL). A stack that
-                   is already running is left exactly as it is, then verified.
-                   --no-docker / --hybrid: check uv, then start the services
-                   in this terminal (Ctrl-C stops them). A first run asks the
-                   setup wizard's questions first.
-  stop             Stop what start started: the services running on this
-                   machine, and the Docker stack. With --no-docker or --hybrid:
-                   the services on this machine only.
-  restart          A clean restart. Docker: rebuild the image, recreate both
-                   containers, verify. --hybrid: stop the services and the
-                   gateway container, start again. --no-docker: stop the
-                   services, start again.
-  status           What is running and where: the services' launcher, the
-                   service ports, the gateway port, the containers.
+  start            Start MMR (the default). Docker: up, wait for healthy, `mmr verify`; a running stack is left as it is.
+  stop             Stop it: the services on this machine and the Docker stack (--no-docker / --hybrid: the services only).
+  restart          A clean restart (Docker: rebuild the image, recreate both containers, verify).
+  status           What is running and where: the launcher, the service ports, the gateway port, the containers.
   cli              The interactive CLI, once the services are up (any mode).
   setup            The setup wizard only: writes ~/.config/mmr/trader.yaml.
-  doctor           Check what each way of running needs and say what is
-                   missing and how to get it. Changes nothing. Exits non-zero
-                   when the way asked for cannot start.
+  doctor           What each way needs and what is missing. Changes nothing; non-zero when the way asked for cannot start.
   logs             Docker: follow the logs of both containers.
   shell            Docker: a shell inside the MMR container.
   backup [name]    Docker: snapshot the databases out of the container volume.
@@ -105,27 +84,20 @@ Commands:
   help             This help.
 
 Options:
-  --paper          Paper trading (the default).           --no-docker / --hybrid
-  --live           Live trading - real money.             --no-docker / --hybrid
-  --config PATH    Use the trader.yaml at PATH.           --no-docker / --hybrid
-                   In Docker the mode is TRADING_MODE in .env, read when the
-                   containers are created: there these three are refused, with
-                   the way to change it, rather than ignored.
+  --paper          Paper trading (the default). Host modes only: in Docker the mode is TRADING_MODE in .env.
+  --live           Live trading, real money. Host modes only: in Docker it is refused, with how to change .env.
+  --config PATH    Use the trader.yaml at PATH. Host modes only.
   --news           Also bring up the news scraper's container stack.
-  --yes            Answer yes to this script's own questions (it asks before
-                   installing uv; nothing is ever installed silently).
+  --yes            Say yes to this script's own question (it asks before installing uv; nothing is installed silently).
   -h, --help       This help.
 
 Examples:
   ./run.sh                        # everything in Docker, then `mmr verify`
   ./run.sh --no-docker            # on this machine, beside your own TWS / IB Gateway
-  ./run.sh --hybrid --live        # services here, gateway in a container, live account
+  ./run.sh --hybrid --live        # the services here, the gateway in a container, the live account
   ./run.sh doctor --no-docker     # what is missing for that way of running?
-  ./run.sh cli                    # the interactive CLI, in a second terminal
-  ./run.sh stop                   # stop it
 
-The services are started by scripts/start_services.sh and the containers by
-./docker.sh; both still take their own options (see their --help / usage).
+The services are started by scripts/start_services.sh and the containers by ./docker.sh; both take their own options.
 HELP
 }
 
@@ -580,7 +552,7 @@ cmd_restart() {
 }
 
 cmd_stop() {
-    local rc=0 stopped_something=false containers=""
+    local rc=0 stopped_something=false containers="" running=""
     if [ "$IN_CONTAINER" = true ]; then
         refuse_inside_the_container
     fi
@@ -592,6 +564,12 @@ cmd_stop() {
     if [ "$WHERE" != docker ]; then
         if [ "$stopped_something" != true ]; then
             say "No MMR services launcher is running on this machine: nothing to stop."
+            running="$(answering_services)"
+            if [ -n "$running" ]; then
+                say "MMR's services answer on this machine all the same ($(printf '%s' "$running" | tr '\n' ',' | sed 's/,/, /g'))."
+                say "  They are the Docker stack's (./run.sh stop, with no option, takes it down), or were started"
+                say "  before the launcher kept a lock: end those with Ctrl-C in their terminal."
+            fi
         fi
         if [ "$WHERE" = hybrid ]; then
             say "The IB Gateway container is left as it is (stopping it ends the IB session). To stop it too: ./run.sh stop"

@@ -429,6 +429,18 @@ def test_a_lock_that_is_not_a_running_launcher_here_is_not_believed(box, running
         assert process.poll() is None, text
 
 
+@pytest.mark.parametrize('where', ['--hybrid', '--no-docker'])
+def test_stop_with_no_launcher_here_says_when_services_answer_all_the_same(box, where):
+    """The Docker stack's services, or ones started before the launcher kept a lock: not
+    this command's to stop, and the reader is told whose they are."""
+    box.close_ports('42003', '7424')
+    run = run_sh(box, 'stop', where)
+    assert run.returncode == 0 and container_calls(run) == [], run.output
+    assert 'nothing to stop' in run.output
+    assert "MMR's services answer on this machine all the same (trader_service (port 42001), strategy_service (port 42005))" in run.output
+    assert './run.sh stop, with no option' in run.output and 'Ctrl-C' in run.output
+
+
 def test_stop_with_nothing_running_says_so_and_stops_nothing(box):
     run = run_sh(box, 'stop')                            # the recorder `docker` answers nothing: no runtime
     assert run.returncode == 0 and 'Nothing to stop' in run.output, run.output
@@ -480,7 +492,11 @@ def test_help_names_every_command_and_option_the_parser_accepts_and_nothing_else
         result = subprocess.run([BASH, str(RUN_SH), *argv], capture_output=True, text=True, env={'PATH': '/usr/bin:/bin', 'HOME': '/nonexistent'})
         assert result.returncode == 0 and result.stderr == '', result.stderr
         assert _help_words(result.stdout) == accepted, sorted(_help_words(result.stdout) ^ accepted)
-    assert result.stdout.count('  ./run.sh') >= 4, 'three or four examples'
+    examples = result.stdout.split('Examples:')[1].split('\n\n')[0].strip('\n').splitlines()
+    assert 3 <= len(examples) <= 4 and all(line.startswith('  ./run.sh') for line in examples), examples
+    # One line for each command and option: no continuation lines under them.
+    listed = result.stdout.split('Where MMR runs')[1].split('Examples:')[0]
+    assert not [line for line in listed.splitlines() if line.startswith('   ')], 'an explanation ran over its line'
     # The short usage (what an unknown word prints) names the same commands and options.
     short = subprocess.run([BASH, str(RUN_SH), '--nonsense'], capture_output=True, text=True, env={'PATH': '/usr/bin:/bin', 'HOME': '/nonexistent'})
     named = set(re.findall(r'(?<![\w-])(--?[a-z][a-z-]*|[a-z]+)(?![\w-])', short.stderr.split('usage: ./run.sh', 1)[1].split('./run.sh --help')[0]))
