@@ -539,9 +539,12 @@ This does not promise an immediate physical close: identity, inventory and
 competing-order uncertainty can require reconciliation before a safe order can
 be submitted. Where the trader knows that the position picture an order
 would be judged on is incomplete or behind, the order waits for it before the
-account order lock, 2 s at most, and is then judged afresh exactly as before
+account order lock, 3 s at most, and is then judged afresh exactly as before
 (since 2026-12-18; the owner's answer of 2026-12-16, "Wait 2 s, then as
-today"): after a fill of the trader's own order, until the broker tells the
+today", and his decision of 2026-12-19, which raised the bound to 3 s after
+the paper gateway's report of a first fill in a new name had come up to
+1.95 s after the fill): after a fill of the trader's own order, until the
+broker tells the
 size that fill explains; beside a position row that states no size, until it
 states one; and while a connection's positions are unread and the connection
 itself has not listed the instrument, until they are read. The wait refuses,
@@ -558,7 +561,7 @@ beside that stop (60 held under the stop's working rest of 60 and an exit of
 order that is through zero on the true position waits for its opening part's
 quote - about 15 s where no quote is to be had; a reduce-only close is not
 affected, it reads no quote.
-Two known limits stand where that picture does not come inside the 2 s. One
+Two known limits stand where that picture does not come inside the 3 s. One
 ends in a refusal, not a deferral: a closing order whose position row states no size
 when the server classifies it (the row the cache serves before a connection's
 first positions sync) is in the opening branch; when its quote is one no
@@ -585,7 +588,7 @@ can be refused or cut as an opening; an exit beside its owner's resting exit
 that the broker has not acknowledged can be deferred. Since a reduction waits
 for no quote this is so with market data dark as well. The wait covers the
 position report after a fill of the trader's own order (FN-A) where that
-report comes inside the 2 s. A report later than that, a fill whose own
+report comes inside the 3 s. A report later than that, a fill whose own
 execution report or status is behind (FN-AB), an order the broker has not
 acknowledged (FN-B) and a fill of an order MMR did not place are not covered:
 no rule of this contract covers them and nothing repairs them
@@ -593,8 +596,8 @@ no rule of this contract covers them and nothing repairs them
 FN-B; `tests/invariants/test_execution_path.py`). An order whose report has
 not come when its wait ends is judged as an order asked at that moment was
 judged before the wait existed, on the size the broker has told by then.
-After two fills of the trader's own inside the 2 s whose reports come one by
-one, the later report outside the 2 s, that is the report of the first fill
+After two fills of the trader's own inside the 3 s whose reports come one by
+one, the later report outside the 3 s, that is the report of the first fill
 alone: an exit can then be sent for more than is held and can cancel the
 caller's own working stop, exactly as the same request asked at that moment
 did before the wait existed
@@ -611,8 +614,8 @@ regular session: after an opening fill of one share from flat the old size
 was told again 0.026 s after the fill's status and the true size 0.907 s
 after it, and a sale of the share asked about 0.04 s after the fill waited
 0.87 s, was placed at its first asking and filled. Two fills of the trader's
-own inside 2 s, a short, a partial fill, more than one share and a currency
-pair have not been measured on a gateway. The remediation record has the unit
+own inside the bound, a short, a partial fill, more than one share and a
+currency pair have not been measured on a gateway. The remediation record has the unit
 (its entry W1) and what is still open of both limits ("Open questions for the
 owner"). A journal outage refuses opens. An already-owned exit can use a
 broker-facing recovery path when cached confirmed ownership, fresh complete

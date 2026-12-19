@@ -690,8 +690,8 @@ absence. The pulses make liveness positively visible:
   and exits are served. An exit of a holding the connection has already
   listed is placed at once. An exit of an instrument the connection has not
   listed (the account reads flat for it, or only the cache remembers its
-  row), asked before that connection's positions are read, waits up to 2 s
-  for the read (since 2026-12-18) and is then placed; when the read takes
+  row), asked before that connection's positions are read, waits up to 3 s
+  for the read (since 2026-12-18; 2 s until 2026-12-19) and is then placed; when the read takes
   longer it is refused at the first asking and placed when the same request
   is repeated after the set-up, within the life of the process.)
 - `strategy_service` every 30s (reconcile tick):
@@ -913,8 +913,8 @@ Out of session, an absent `trade_age_s` is normal and expected.
   two things an order waits for: `a size for the position row of the
   instrument` and `this connection's first read of the account's positions`
   (the first moments of a connection, for an instrument the connection has
-  not listed). The seconds are how long the order waited, 2 s at most; nothing
-  to do. `it is there` says that the size told is the size the trader's own
+  not listed). The seconds are how long the order waited, 3 s at most (2 s
+  until the owner's decision of 2026-12-19); nothing to do. `it is there` says that the size told is the size the trader's own
   fills explain when the wait ends. Usually the report came. It is also said
   where no report came and a second fill of the trader's own undid the first
   (an own BUY 100 and then an own SELL 100: the size told before both is the
@@ -954,12 +954,14 @@ and it stays silent in the pulse (`ticks_60s`), escalate.
 
 **Read when they appear** (each names a wait or something that was cancelled;
 none is an escalation by itself):
-- `an order on conId N waited 1.25s before the account order lock for the
+- `an order on conId N waited 2.25s before the account order lock for the
   broker's position report after a fill of this service's own order: it had
-  not come when the 2s were up. It is judged now, as every order is`
+  not come when the 3s were up. It is judged now, as every order is`
   (WARNING, trader log, since 2026-12-18; the middle can also read `a size
   for the position row of the instrument` or `this connection's first read
-  of the account's positions`) — the picture the order waited for did not
+  of the account's positions`; the bound is 3 s since the owner's decision
+  of 2026-12-19 - a log written before that build ends `when the 2s were
+  up`) — the picture the order waited for did not
   come, and the order was judged as an order asked at the moment its wait
   ended was judged before the wait existed: after a fill, on the size the
   broker had told by then. Read the order's reply, then `mmr positions` and
@@ -967,7 +969,7 @@ none is an escalation by itself):
   position that had already been sold can have opened a short, an exit can
   have been cut to the old size. The size told when the wait ended need not be
   the size told when the order was asked. After two fills of the trader's own
-  inside 2 s whose reports come one by one - an entry and, half a second
+  inside 3 s whose reports come one by one - an entry and, half a second
   later, its stop leg - the broker can have told the first and not the second:
   the order was then sized on the position after the entry alone, a close can
   have been sent for MORE than is held (the excess opens a short), and the
@@ -981,13 +983,16 @@ none is an escalation by itself):
   at 0.7 s, read a flat account and sent nothing - and, asked at the moment
   that wait ends, sends the same SELL 100. The owner accepted this on
   2026-12-19 (the remediation record, "Answered 2026-12-19"); it has not been
-  seen on a gateway. For the report after a fill the 2 s
+  seen on a gateway. For the report after a fill the 3 s
   run from the latest fill of the trader's own, so the seconds waited are what
-  was left of them - the line reads `when the 2s were up` all the same
-  (`waited 1.80s` for an order asked 0.2 s after that fill). The cause is one
+  was left of them - the line reads `when the 3s were up` all the same
+  (`waited 2.80s` for an order asked 0.2 s after that fill). The cause is one
   of: the broker's
-  report is later than 2 s; a trade made elsewhere on the instrument (TWS,
-  another API client) within 2 s of the trader's own fill - the size told is
+  report is later than 3 s (the latest measured on the paper gateway came
+  1.947 s after its fill: 2026-12-19, thirteen first fills in names the
+  account did not list, which is why the bound was raised from 2 s); a trade
+  made elsewhere on the instrument (TWS,
+  another API client) within 3 s of the trader's own fill - the size told is
   then not the size its own fills explain, and the order was judged on the
   size told, which is the true one; a position message that was lost. One
   such line is nothing; the line after every fill on one instrument means its
@@ -1010,7 +1015,7 @@ none is an escalation by itself):
   (WARNING, trader log, since 2026-12-18) — the trader's own note of a fill,
   of a position message or of a positions read failed. No order is refused
   or changed by it: the order that follows is judged as it was before the
-  wait existed, or waits at most its 2 s for nothing. Each is a defect to
+  wait existed, or waits at most its 3 s for nothing. Each is a defect to
   report; within about two seconds of a fill on that instrument read `mmr
   positions` before sending an exit.
 - `auto-executor: CLOSE <id> for <strategy> conId <n> is WAITING and has NOT been
@@ -1465,7 +1470,7 @@ none is an escalation by itself):
    is not a deferral: `<SYMBOL>: no quote this opening can be sized or valued
    on - ...` for a close typed as `sell --quantity` or approved from a proposal
    while the instrument's position row states no size and its quote is halted
-   or stale. Since 2026-12-18 such an order first waits up to 2 s, before the
+   or stale. Since 2026-12-18 such an order first waits up to 3 s, before the
    account order lock, for the row to state its size and then goes out as the
    exit it is; the refusal is met only when the size comes later than that.
    That request id is then filed REJECTED for good and nothing was sent or
@@ -1474,7 +1479,7 @@ none is an escalation by itself):
    row and answer at once beside it, with nothing sent, as before: `mmr close`
    while `require_proposal_approval` is off, `protect` and the emergency close
    (in the first moments of a connection, while its set-up is owed and its
-   positions are unread, they wait up to 2 s for the positions read, like
+   positions are unread, they wait up to 3 s for the positions read, like
    every order of an instrument the connection has not listed).
    `tests/test_close_beside_a_row_without_size_and_an_unusable_quote.py` holds
    the close going out where the size comes inside the wait and the refusal
