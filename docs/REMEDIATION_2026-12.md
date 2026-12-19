@@ -7194,9 +7194,11 @@ owner's decision covers that cost. What it is for an exit, case by case:
   (`standalone order quantity 100 exceeds the live <symbol> position (40.0) — a protective leg must not exceed the
   position it protects`), nothing sent, where at the bound of 2 s the wait ran out and SELL STP 100 was placed over
   the 40 held; a reduce-only close of 100 asked at the same moment sends SELL 40 at the report, where at 2 s it
-  sent SELL 100. That is answer 3's own case (the entry W1: the position HALVED), met a second longer. It was
-  staged at the real Trader on the virtual clock, with the Trader handed each bound in turn; no test of the
-  repository stages it.
+  sent SELL 100. That is answer 3's own case (the entry W1: the position HALVED), met a second longer. It is
+  staged at the real Trader on the virtual clock, with the Trader handed each bound in turn
+  (`tests/test_order_waits_for_the_position_picture.py`:
+  `test_a_stop_asked_right_after_a_sale_reported_between_the_old_bound_and_this_one` and
+  `test_a_close_asked_right_after_a_sale_reported_between_the_old_bound_and_this_one`).
 
 **Not built / handed back.**
 - A longer deadline for the direct door: not built, by the owner's decision. It was put to him on 2026-12-19 with
@@ -7217,8 +7219,12 @@ owner's decision covers that cost. What it is for an exit, case by case:
 bound at 2 s (the thirteen lags; the bound is 3.0 and at least a second above the latest of them; what 2 s left: 53
 ms, and four reports under 100 ms), the literal clocks of the file follow the constant, and its section 10 is new: a
 stop and a reduce-only close asked 0.1 s after a first fill whose report comes 2.5 s after it, each played at 3 s
-and with the Trader handed 2 s; a reduce-only close after each of the thirteen lags, which goes out at the report;
-and the second more in which another instrument's order goes first.
+and with the Trader handed 2 s; the same two orders after a fill that REDUCES and is reported 2.5 s after it (100
+held, an own SELL 60), each at both bounds
+(`test_a_stop_asked_right_after_a_sale_reported_between_the_old_bound_and_this_one`,
+`test_a_close_asked_right_after_a_sale_reported_between_the_old_bound_and_this_one`: added after the unit's five
+commits, with the last documents); a reduce-only close after each of the thirteen lags, which goes out at the
+report; and the second more in which another instrument's order goes first.
 `tests/test_position_picture_exit_differential.py`: the 69 cells, a bound of the file's own held to the tree by
 `test_the_bound_of_this_file_is_the_trees` (the file also runs on the tree before unit W1, which has no such
 constant). `tests/test_position_picture_kernel.py`: the file's own bound stays 2.0, named as the parameter it hands
