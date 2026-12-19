@@ -106,7 +106,8 @@ cannot check it, and you are back to trusting the diff.
 10. [Running everything](#10-running-everything)
 11. [When *not* to reach for these](#11-when-not-to-reach-for-these)
 12. [Adopting this on a real project](#12-adopting-this-on-a-real-project)
-13. [The loop, restated](#13-the-loop-restated)
+13. [Layer 7: controls that must fail](#13-layer-7-controls-that-must-fail)
+14. [The loop, restated](#14-the-loop-restated)
 
 Appendix A. [What live testing finds, and what the toolchain finds](#appendix-a-what-live-testing-finds-and-what-the-toolchain-finds)
 
@@ -1394,7 +1395,7 @@ One session of this executed 18 first-time paths and surfaced nine real bugs.
 All nine were in code with passing tests, a clean type gate, and a recorded
 mutation baseline. A follow-on session, probing code written that same day,
 produced nine more findings, of which five needed the live system.
-Section 13 summarises both;
+Section 14 summarises both;
 [Appendix A](#appendix-a-what-live-testing-finds-and-what-the-toolchain-finds)
 scores each finding against the question "could the other half have caught
 this?"
@@ -2360,7 +2361,7 @@ would still pass if the code were wrong. A mutation score cannot tell you that
 the broker returns a list where its own types promise an object, or that a
 restart quietly dropped every market-data subscription.
 
-The loop from section 13, running at a larger radius:
+The loop from section 14, running at a larger radius:
 
 - **Live contact is property discovery.** It samples reality, including the
   parts no analysis of our own code can reach, and it tells you which
