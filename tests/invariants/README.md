@@ -19,6 +19,10 @@ every gate with the tree and the date of its last run, and the limits - is in
 `docs/VERIFICATION_2026-12.md`; the manual of the execution model, whose
 specification lives here, is `docs/EXECUTION_MODEL.md`; the record of every
 repair is `docs/REMEDIATION_2026-12.md`.
+Not every property here holds of the code today. A property that found a
+defect which has not been repaired is pinned as a strict expected failure
+(policy 2, below): on that commit, 149 of the collected tests, in 26 of the
+files. A pin states what is wanted and that it is not so yet.
 
 ## Policy (binding on agents and humans alike)
 
