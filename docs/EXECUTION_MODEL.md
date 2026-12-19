@@ -1062,7 +1062,11 @@ MMR_EXEC_MODEL_TIER=2 ./.venv/bin/python -m pytest \
   says so.
 * **A finding that is fixed** (its strict xfail passed): take the decorator off, so the
   sequence stays as its regression test; delete the finding's entry in `findings.py`; take
-  the records again; delete its row in section 10. All in the change that fixes it.
+  the records again; delete its row in section 10. All in the change that fixes it - which,
+  for the decorator, is two commits: `tests/invariants/test_execution_path.py` is under the
+  spec guard, and the guard refuses a commit that holds a file of `tests/invariants/` beside
+  the implementation. The pin comes off in a commit of its own, straight after the fix, with
+  the four points in its message; `fef1ba19` is how it was done.
 * **A real incident adds a seed** (section 8), whether or not the harness saw it.
 
 **Taking a record again is a reviewed act.** A record is what the unmodified code was seen
