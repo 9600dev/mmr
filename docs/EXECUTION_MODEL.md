@@ -3401,8 +3401,8 @@ positions: it is there` - and was then judged as every order is (it was refused,
 without the wait); and an exit of a holding that the connection had listed was placed at
 its first asking while the set-up was owed, with no wait. That session had no fill and no
 wait that reached its third second, and it was the stack on the paper gateway, not the
-model: none of the model's sequences has been played against a gateway;
-and the broker of the measured message order tells the late report after every fill of a
+model: none of the model's sequences has been played against a gateway.
+And the broker of the measured message order tells the late report after every fill of a
 flat position, where the gateway was seen to tell it late only after the first fill in a
 name that its list had no row for (section 11). The unit's own tests hold the first two
 at the real `Trader`.
