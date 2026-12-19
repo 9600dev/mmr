@@ -28,8 +28,12 @@ Three properties make it a useful worked example:
 2. **An LLM wrote most of it.** A human directs a model, and the model writes
    the code. That is the loop this tutorial is about.
 3. **The dangerous core is small.** A few hundred lines decide how many shares
-   to buy and whether an order is allowed at all. Those lines get the full
-   toolchain. The surrounding ~10,000-line CLI does not need it.
+   to buy and whether an order is allowed at all. Those lines got the full
+   toolchain first, and they are what sections 2 to 8 teach on. (In December
+   2026 the code between those lines and the broker was held to the same
+   question and did not meet it.
+   [Appendix B](#appendix-b-beyond-the-kernel---the-december-2026-execution-verification)
+   is what was done about that, and what was not.)
 
 You do not need to know trading to follow along. The tutorial explains each
 domain term where it first appears, and section 1 contains a
@@ -416,7 +420,7 @@ more than two states). The check sits at the consumption point rather than in
 the constructor, so it covers every future mint site automatically, including
 the ones nobody remembers to audit. (Until December 2026 the rule was written
 out inline in the chokepoint. It is a function of its own now, so that it can
-carry a contract.)
+carry a contract: Appendix B.2.)
 
 **Where MMR applies it:** two scopes with separate baselines, so an existing
 codebase can adopt type checking without a big-bang rewrite.
@@ -711,7 +715,8 @@ module-level constants and classes, and every helper it calls must pass the
 same check, across modules. That is stronger than the runtime patch was,
 which only noticed a print on a path some test happened to execute.
 `tests/invariants/test_contracts_leave_the_process_alone.py` pins that no
-contract patches the process again.
+contract patches the process again. (Appendix B.10 has the sequel: a contract
+that patches nothing can still stop an order that must not be stopped.)
 
 > **In the LLM loop.** A check that runs in production is part of the
 > production system, and can be the bug. This one sat in the kernel for five
@@ -1292,10 +1297,10 @@ Newly allowed:    one sentence naming what may happen now that could not before
 A commit that only adds to the spec never trips it. If the second point
 cannot be produced, the change is not a revision. It is a weakening, and the
 answer is to fix the implementation. Two refinements came in December 2026.
-In a *judge*, a spec module that is not a test file, every removed or changed
-line of code counts, because a rule there is an `if` and a row of a table and
-looks nothing like an assertion. And a property file renamed to a name pytest
-does not collect counts as deleted.
+In a *judge*, a spec module that is not a test file (Appendix B.8 has one),
+every removed or changed line of code counts, because a rule there is an `if`
+and a row of a table and looks nothing like an assertion. And a property file
+renamed to a name pytest does not collect counts as deleted.
 [`tests/invariants/README.md`](../tests/invariants/README.md) has the protocol
 in full.
 
@@ -1558,7 +1563,7 @@ scripts/run_mutation.sh survivors    # list what survived: the interesting part
 scripts/run_mutation.sh check        # compare to the recorded baseline
 scripts/run_mutation.sh baseline     # re-record (human-reviewed, full pass)
 
-# the execution model of the order path (docs/EXECUTION_MODEL.md)
+# the execution model of the order path (Appendix B.8; docs/EXECUTION_MODEL.md)
 scripts/run_execution_model.sh       # its gate, with the tally of the run
 scripts/run_execution_model.sh kill  # its kill matrix
 ```
@@ -1618,11 +1623,16 @@ core: a few hundred lines where being wrong costs money.
   "Returns a dict with these keys" is not a property worth the machinery.
 
 The proportionality rule follows from the loop framing: apply this where you
-would not accept "the tests pass" as an answer. In MMR that is order
+would not accept "the tests pass" as an answer. In MMR that started as order
 construction, the risk gate, position sizing, and the exit-class decision, a
-few hundred lines in total. The 10,000-line CLI next door has none of it, by
-choice. If a mistake means a bad table on a terminal, review-by-skimming is a
-rational trade. If it means an unbounded short position, it is not.
+few hundred lines in total. If a mistake means a bad table on a terminal,
+review-by-skimming is a rational trade. If it means an unbounded short
+position, it is not.
+
+*(December 2026: the rule stands, and MMR had applied it too narrowly. The
+code that carries a kernel's answer to the broker, the command line's order
+commands included, can also produce the unbounded short, and it had been left
+on the skimming side. Appendix B.1 tells how that was measured.)*
 
 ---
 
@@ -1645,7 +1655,7 @@ In MMR that is roughly:
 
 | In the core | Not in the core |
 |---|---|
-| amount → share-count conversion | the 10,000-line CLI |
+| amount → share-count conversion | most of the CLI: its tables, listings and help |
 | the risk gate's decisions | reporting and summary output |
 | exit-class classification | data downloads, scanners |
 | position sizing caps | backtest plumbing |
@@ -1653,6 +1663,11 @@ In MMR that is roughly:
 That is a few hundred lines out of tens of thousands. If your answer is
 "all of it", you have not answered yet. Applying this everywhere is how the
 method dies of exhaustion in week three.
+
+*(December 2026: start this small anyway, and then check the line. MMR's
+first answer left out the code that turns a typed command or a strategy's
+signal into an order's side and size, and that code belonged in the left
+column. Appendix B.1 has the measurement that showed it.)*
 
 A useful heuristic: where would you refuse to accept "the tests pass" as an
 answer? That is the core.
@@ -2237,10 +2252,14 @@ halves find different classes, rather than evidence that one wins.
 ### The honest limits
 
 None of this makes generated code correct. It makes a specific, narrow class
-of wrongness loud, in a core small enough to be worth the effort. The
-10,000-line CLI in this repo has none of this machinery. That is a deliberate
-proportionality call: the tools aim at the few hundred lines where being
-wrong costs money.
+of wrongness loud, in a core small enough to be worth the effort. Where the
+core ends is itself a claim that needs checking. When this section was first
+written the tools aimed at a few hundred lines and at nothing else, as a
+deliberate proportionality call. In December 2026 the code between those
+lines and the broker was held to the same question and did not meet it.
+[Appendix B](#appendix-b-beyond-the-kernel---the-december-2026-execution-verification)
+is that work, and its last part is this section again at a larger radius: what
+was not run, not reached and not measured.
 
 The human stays in the loop, at a different altitude. You no longer review
 statements. You review intent: the properties, the contracts, the scopes, and
@@ -2352,6 +2371,13 @@ completion; the results are themselves evidence.
    environment shape (a list-valued whatIf, an empty CASH response, a
    `Cancelled → Filled` stream), that shape goes into a fixture. The test
    suite accumulates a museum of true IB behaviour.
+
+*(Added 2026-12-20. Items 3, 4 and 5 were queued when this was written. Each
+has since been done in part: tests that read the documents (Appendix B.11);
+the role table held to the command parser in both directions
+(`tests/test_cli_role_surface.py`); and state machines, real-stack harnesses
+and a simulated gateway that drive sequences of broker events into the real
+components (Appendix B.6 to B.8).)*
 
 ### The follow-on session: what happened when the toolchain was pushed
 
