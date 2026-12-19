@@ -1,8 +1,8 @@
 #!/bin/bash
 #
 # scripts/start_services.sh — the engine: start MMR services as foreground
-# child processes (this script was start_mmr.sh at the repository root until
-# 2026-12-20)
+# child processes. (It was start_mmr.sh at the repository root
+# until 2026-12-20.)
 #
 # The front door is ./run.sh at the repository root. It calls this script for
 # the services on this machine (./run.sh --hybrid, --no-docker, cli, setup);
@@ -396,12 +396,11 @@ fi
 # A start beside services that another launcher is already running in this
 # place is REFUSED, here: before the news stack is brought up, the
 # configuration is read, the wizard asks anything or trader.yaml's mode line
-# is rewritten. A second set of services
-# would fight the first for the RPC ports and the IB client ids, the rewrite
-# would put THIS invocation's mode into the file of the running stack, and
-# both launchers would share one run directory (pidfiles, the shutdown flag).
-# Inside the MMR container that is every start typed by hand: the entrypoint's
-# launcher is running there.
+# is rewritten. A second set of services would fight the first for the RPC
+# ports and the IB client ids, the rewrite would put THIS invocation's mode
+# into the file of the running stack, and both launchers would share one run
+# directory (pidfiles, the shutdown flag). Inside the MMR container that is
+# every start typed by hand: the entrypoint's launcher is running there.
 #
 # How a running launcher is known: the launcher that goes on to start services
 # writes "<its pid> <host|container>" into the lock below (see "Normal Mode").
@@ -419,8 +418,9 @@ fi
 # believed: a start refused in error is a stack that stays down.
 #
 # Not asked under --cli, --setup or --docker (they start no service on this
-# machine), nor on the host under -g: that is the operator asking for the teardown below. In the
-# container -g tears nothing down, so there it is refused like any other.
+# machine), nor on the host under -g: that is the operator asking for the
+# teardown below. In the container -g tears nothing down, so there it is
+# refused like any other.
 LAUNCHER_LOCK="$HOME/.local/share/mmr/run/start_mmr.lock"
 LAUNCHER_PLACE=host
 if [ -f "$HOME/.mmr_env" ]; then

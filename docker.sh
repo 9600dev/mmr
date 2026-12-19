@@ -336,6 +336,8 @@ echo_usage() {
     echo
     echo "  Uses docker-compose with IB Gateway sidecar container."
     echo "  Supports both docker and podman (auto-detected)."
+    echo "  ./run.sh is the front door for starting, stopping and inspecting MMR"
+    echo "  (./run.sh --help); it calls this script for everything in a container."
     echo
     echo "  -b (build MMR image)"
     echo "  -u (up: start all containers — IB Gateway + MMR. A stack that is"
