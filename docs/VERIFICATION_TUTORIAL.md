@@ -386,37 +386,68 @@ ran". A new code path could mint without gating, and `ty` would accept it.
 The real enforcement therefore lives where the token is *spent*:
 
 ```python
-# trader/trading/executioner.py, inside the chokepoint
-if not is_exit:
-    recorded = approved.checks or {}
-    failed = sorted(k for k, v in recorded.items()
-                    if str(v).split(':', 1)[0] == 'fail')
-    if not recorded or failed:
-        return rx.throw(ValueError('placement refused: ...'))
+# trader/trading/executioner.py, inside the chokepoint, for a token that is not an exit
+why = record_refusal(approved.checks)
+if why is not None:
+    ...                                   # logged as 'placement refused: ...'
+    return rx.throw(ValueError(
+        f'placement refused: exposure-increasing order reached the IB '
+        f'chokepoint with {why}. Only the APPROVE branch of the risk '
+        f'gate may place an opening order.'))
 ```
 
-An exposure-increasing order must carry the gate's tri-state record,
-non-empty, with nothing in the `fail` state. The check sits at the consumption
-point rather than in the constructor, so it covers every future mint site
-automatically, including the ones nobody remembers to audit.
+```python
+# trader/trading/gate_evidence.py (contracts and docstring left out)
+def record_refusal(checks: Optional[Mapping[str, object]]) -> Optional[str]:
+    recorded = checks or {}
+    failed = sorted(name for name, state in recorded.items() if disqualifies(state))
+    if not recorded or failed:
+        return (f'failed or unevaluable checks {failed}' if failed
+                else 'no gate record (checks was empty)')
+    return None
+```
+
+An exposure-increasing order must carry the gate's record of its checks,
+non-empty, with no check in the `fail` state and none in the `unevaluable`
+state ([section 7](#7-layer-5-gates-that-cannot-lie) explains why a check has
+more than two states). The check sits at the consumption point rather than in
+the constructor, so it covers every future mint site automatically, including
+the ones nobody remembers to audit. (Until December 2026 the rule was written
+out inline in the chokepoint. It is a function of its own now, so that it can
+carry a contract.)
 
 **Where MMR applies it:** two scopes with separate baselines, so an existing
 codebase can adopt type checking without a big-bang rewrite.
 
 ```python
-# scripts/ty_gate.py
-SCOPES = {
-    "kernel":   {"dirs": ["trader/trading/", "trader/strategy/auto_executor.py"],
-                 "baseline": "scripts/ty_baseline.json"},          # held at ZERO
-    "advisory": {"dirs": ["trader/data/", "trader/simulation/",
-                          "trader/strategy/strategy_runtime.py", "trader/sdk.py"],
-                 "baseline": "scripts/ty_baseline_advisory.json"},  # ratchets down
+# scripts/ty_gate.py (comments left out)
+SCOPES: dict[str, dict[str, object]] = {
+    "kernel": {
+        "dirs": ["trader/trading/", "trader/strategy/auto_executor.py",
+                 "trader/strategy/callback_worker.py",
+                 "trader/strategy/execution_intents.py",
+                 "trader/strategy/execution_queue.py",
+                 "trader/strategy/live_bars.py",
+                 "trader/strategy/parameters.py",
+                 "trader/strategy/signal_handoff.py",
+                 "trader/rebalance/",
+                 "trader/lowfreq_live/"],
+        "baseline": REPO / "scripts" / "ty_baseline.json",            # held at ZERO
+    },
+    "advisory": {
+        "dirs": ["trader/data/", "trader/simulation/",
+                 "trader/strategy/strategy_runtime.py", "trader/sdk.py",
+                 "trader/config.py", "trader/container.py"],
+        "baseline": REPO / "scripts" / "ty_baseline_advisory.json",   # ratchets down
+    },
 }
 ```
 
 The kernel (order construction, the risk gate, and the code that places live
 orders) is held at zero diagnostics. Advisory scopes record their existing
-diagnostics. A new diagnostic fails the gate, so the count can only fall.
+diagnostics. A new diagnostic fails the gate, so the count can only fall. (On
+2026-12-20, at commit `32b84941`: 75 files in the kernel scope with 0
+diagnostics; 47 in the advisory scope with 84, against a recorded 87.)
 
 > **In the LLM loop.** Ask a model to "add a way to place a market order from
 > the dashboard" and you get a plausible, working function that calls the
@@ -808,7 +839,7 @@ functions, which is another reason the pure kernel was extracted.
 
 > **[mutmut](https://mutmut.readthedocs.io/)** · [source](https://github.com/boxed/mutmut) · pin `mutmut==3.6.0`, installed into the **same interpreter that runs pytest**
 >
-> **When it runs:** on demand, by a developer. Minutes per pass. Never at runtime. It works on a throwaway copy of your source in `mutants/`; your working tree is never modified.
+> **When it runs:** on demand, by a developer. Minutes for one small module; a run over the whole scope is far longer. Never at runtime. It works on a throwaway copy of your source in `mutants/`; your working tree is never modified.
 
 The previous layers check the code. This one checks **the tests**.
 
@@ -821,7 +852,8 @@ pass, they never checked that behaviour.
 
 ### Reading a real run
 
-`scripts/run_mutation.sh all` prints this:
+`scripts/run_mutation.sh all` printed this in July 2026, when five modules
+were in its scope:
 
 ```
 module                                    killed   survived  timeout    score
@@ -851,6 +883,12 @@ reporting method, and another 6 mutate human-readable explanation strings. A
 mutant that changes a log message cannot lose a single dollar. Chasing that
 module to 95% means writing dozens of tests that assert the exact wording of
 status text.
+
+*(December 2026: 72 modules are in the scope now, and
+`scripts/mutation_baseline.json` records `position_sizing.py` at 629 killed
+and 55 survived. The July table is kept because reading it is the lesson. How
+far the mutation runs are behind the code today is in
+[`VERIFICATION_2026-12.md`](VERIFICATION_2026-12.md), under its limits.)*
 
 The useful question is never "what is the number?". It is:
 
@@ -1204,12 +1242,17 @@ make the code pass, and everything would stay green. The result is
 self-consistent garbage.
 
 ```python
-# scripts/invariants_guard.py
-out = subprocess.run(["git", "diff", "--cached", "--name-only", "--diff-filter=ACMRD"], ...)
-spec = [f for f in files if f.startswith("tests/invariants/")]
-impl = [f for f in files if f.startswith("trader/")]
+# scripts/invariants_guard.py (shortened)
+out = subprocess.run(
+    ["git", "diff", "--cached", "--name-only", "-z", "--no-renames",
+     "--diff-filter=ACMRD"],
+    capture_output=True, check=True,
+).stdout
+files = [name for name in _as_text(out).split("\0") if name]
+spec = [f for f in files if f.startswith(SPEC_PREFIX)]     # "tests/invariants/"
+impl = [f for f in files if f.startswith(IMPL_PREFIX)]     # "trader/"
 if spec and impl:
-    print("spec-protection guard FAILED — split them", file=sys.stderr)
+    print("spec-protection guard FAILED ...", file=sys.stderr)
     return 1
 ```
 
@@ -1218,11 +1261,41 @@ The `D` in `ACMRD` matters. Without it, a staged deletion was invisible, so
 through. The most direct way to weaken the spec was the one the guard could
 not see.
 
+The two flags beside it were added in December 2026, for the same reason.
+Without `--no-renames`, git lists a property file that is moved out of
+`tests/invariants/` under its new name only: it was no file of the spec any
+more, and moved with the implementation unseen. Without `-z`, git prints a
+file name that holds a non-ASCII byte inside quotes, and a quoted name begins
+with neither prefix. Each was one more way to weaken the spec that the guard
+could not see.
+
 Be honest about its strength: this is review hygiene, not a security
 control. Two sequential commits bypass it. `--no-verify` bypasses it. Anything
 that can run `git` can set the override env var. Its value is that weakening a
 property becomes a separate, visible, reviewable act instead of a line buried
 in a large diff.
+
+**The guard has a second job, at the `commit-msg` stage.** Splitting the
+commit stops the edit. It does not stop the argument: a property can still be
+weakened in a commit of its own, one line among many. So a commit that
+*removes* lines from the spec must carry four labelled points in its message:
+
+```
+Counterexample:   the case in which the property as it stood was wrong
+Falsification:    something the reader can RUN that shows it
+Still caught:     what the revised property still refuses
+Newly allowed:    one sentence naming what may happen now that could not before
+```
+
+A commit that only adds to the spec never trips it. If the second point
+cannot be produced, the change is not a revision. It is a weakening, and the
+answer is to fix the implementation. Two refinements came in December 2026.
+In a *judge*, a spec module that is not a test file, every removed or changed
+line of code counts, because a rule there is an `if` and a row of a table and
+looks nothing like an assertion. And a property file renamed to a name pytest
+does not collect counts as deleted.
+[`tests/invariants/README.md`](../tests/invariants/README.md) has the protocol
+in full.
 
 > **In the LLM loop: here it is working.** While writing the `ApprovedOrder`
 > hardening described in section 2, the obvious implementation was to make
@@ -1461,32 +1534,66 @@ Two design points make the layer safe enough to run:
 Fastest → slowest. All dev-only; none of it ships in the container.
 
 ```bash
-# type gate: seconds. Runs on every commit via pre-commit.
+# type gate: seconds. Runs on every commit that touches trader/ (pre-commit).
 uv run python scripts/ty_gate.py
 uv run python scripts/ty_gate.py --update      # re-record baselines (human-reviewed)
 
-# the test suite, including the human-owned spec
-~/miniforge3/envs/mmr/bin/python3 -m pytest tests/ --timeout=60 -q
+# the gates' own wiring (section 7, "Make coverage rot impossible"): seconds
+uv run python -m pytest tests/test_verification_wiring.py tests/test_mutation_gate.py tests/test_kernel_purity.py -q
 
-# symbolic execution over the contracted kernel: tens of seconds per function
+# the test suite, including the human-owned spec
+uv run python -m pytest tests/ --timeout=60 -q --ignore=tests/test_ibrx_async.py
+uv run python -m pytest tests/invariants/ -q --timeout=120     # the specification alone
+
+# symbolic execution over the contracted functions: tens of seconds per function
 uv run python scripts/crosshair_check.py
 uv run python scripts/crosshair_check.py order_math --timeout 30
 
-# mutation testing: minutes
+# mutation testing: minutes for one small module
 scripts/run_mutation.sh cores        # the fast pure cores
 scripts/run_mutation.sh all          # everything
 scripts/run_mutation.sh survivors    # list what survived: the interesting part
 scripts/run_mutation.sh check        # compare to the recorded baseline
 scripts/run_mutation.sh baseline     # re-record (human-reviewed, full pass)
+
+# the execution model of the order path (docs/EXECUTION_MODEL.md)
+scripts/run_execution_model.sh       # its gate, with the tally of the run
+scripts/run_execution_model.sh kill  # its kill matrix
 ```
 
-Enforcement is `pre-commit` (this repo has no CI):
+What these cost has changed since this section was first written. The suite
+was under 2,000 tests then. A collection at commit `32b84941` (2026-12-20)
+finds 91,547, the one serial run on record took 5 hours 13 minutes on a busy
+machine, and in practice the suite is run as whole files in several
+processes. CrossHair has 152 targets and mutation testing has 72 modules in
+its scope. Sizes, times, the command for running in several processes, and
+which gate was last run on which tree are kept in one place:
+[`VERIFICATION_2026-12.md`](VERIFICATION_2026-12.md), "Running the gates" and
+"Limits of this verification". Read the second before trusting the first.
+
+Enforcement is `pre-commit` (this repo has no CI, and nothing runs a gate on
+a schedule):
 
 ```yaml
-- id: invariants-guard      # spec and implementation may not move together
-- id: ty-gate               # no new diagnostics beyond baseline
-- id: crosshair-check
-  stages: [manual]          # too slow for every commit; run deliberately
+# .pre-commit-config.yaml: its eight hooks, by id and stage
+- id: env-credentials-guard          # pre-commit: no .env credentials in the index
+- id: private-values-guard           # pre-commit: none of the operator's private values in what a commit adds
+- id: private-values-message         # commit-msg: nor in its message
+- id: invariants-guard               # pre-commit: spec and implementation may not move together
+- id: invariants-revision-evidence   # commit-msg: a commit that removes spec lines carries its four points
+- id: ty-gate                        # pre-commit: no new diagnostics beyond baseline
+- id: crosshair-check                # manual: too slow for every commit; run deliberately
+- id: execution-model-tier2          # manual: the model's gate, before pushing a change to the order path
+```
+
+The two manual hooks are run by hand, and `--all-files` is part of each
+command. Without it the tool sets every unstaged change aside for the length
+of the run, and the check is of the last staged state, not of the file you
+were editing:
+
+```bash
+uv run pre-commit run crosshair-check --hook-stage manual --all-files
+uv run pre-commit run execution-model-tier2 --hook-stage manual --all-files --verbose
 ```
 
 ---
@@ -1754,9 +1861,10 @@ layers, and no layer would have caught more than its own.
 ### Failure modes of the method itself
 
 - **Applying it everywhere.** The fastest way to abandon it. Core only.
-- **Chasing the mutation score.** `position_sizing` sits at 70.9%, and that
-  is correct: 85 of its survivors sit in a reporting method. A rising number
-  is not the goal. A specific survivor with an explanation is.
+- **Chasing the mutation score.** `position_sizing` sat at 70.9% when this
+  was written (July 2026), and that was correct: 85 of its survivors sat in a
+  reporting method. A rising number is not the goal. A specific survivor with
+  an explanation is.
 - **Letting the agent re-baseline.** `--update` on any of these gates is a
   human-reviewed act. An agent that can re-record the baseline can make any
   regression disappear.
