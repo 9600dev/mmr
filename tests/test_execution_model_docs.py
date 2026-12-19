@@ -1294,6 +1294,14 @@ def test_what_unit_w1_changed_is_said_and_what_it_names_is_in_the_tree():
          'regular session is owed)')
     assert 'It has not traded there with the bound at three.' not in flat(part)
     assert 'the unit has not traded on the paper gateway' not in flat(part)
+    # ... and which tree "the published tree" is, where the part sets the unit beside it: the tree of 2026-12-16,
+    # without the unit. Where the bound of three seconds is set beside the unit at two, the tree is named by its
+    # commit and is not called "the published tree".
+    says(10, '**"The published tree" in this part is the tree that was published when the unit was built: the '
+             'tree of 2026-12-16, without the unit.**',
+         '`44a61721` is that tree as it was published')
+    third_second = part.split('**The bound of three seconds.**')[1]
+    assert 'the published tree' not in flat(third_second)
     # Section 4: the run, the default tier and the ledger's measurement; sections 2 and 11: the broker's known
     # difference from the gateway.
     says(4, '| the twenty-first, with the unit\'s bound at three seconds and the model brought onto it: every clock '

@@ -2389,7 +2389,12 @@ bound, and what differs). **Every clock below that IS the bound is the tree's as
 stands, played on it**: 2.95 s where a pass of 2026-12-18 played 1.95, 3.0 where 2.0, 3.05
 where 2.05, 3.1 where 2.1. What is said of those passes themselves (their records as they
 were compared with the published tree, their sweeps, their runs of the gate) is of the
-unit at two seconds, and says so where a figure of theirs is the old bound's.
+unit at two seconds, and says so where a figure of theirs is the old bound's. **"The
+published tree" in this part is the tree that was published when the unit was built: the
+tree of 2026-12-16, without the unit.** The unit itself was published on 2026-12-19
+(Sydney time), with its bound at two seconds and, later that day, with it at three ("The
+bound of three seconds", below, which names the tree it sets beside its own by its
+commit).
 
 | State | What the model has of it | What changed |
 |---|---|---|
@@ -3094,8 +3099,8 @@ after its restart, and the constant read as 3.0 in the running service. Nothing 
 traded there with the bound at three seconds: the venues were closed, and no order was
 asked after the restart. The unit with its bound at two seconds had been published
 earlier the same day and was on the paper stack from 04:52 to 16:35, which is where the
-session above ran; `44a61721` is that tree as it was published, and the tree that this
-part sets its own beside.
+session above ran; `44a61721` is that tree as it was published, and what follows sets
+the tree with the bound at three seconds beside it.
 
 *Before anything was adapted.* The model's sixteen files at the default tier: 2,548 tests,
 2,430 passed, 92 failed as they are pinned to, and 26 RED. Every one of the 26 failed at a
