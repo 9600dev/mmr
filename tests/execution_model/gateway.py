@@ -375,9 +375,9 @@ class Disposition:
     that reflects the fill. Any other fill (to flat, an add, a partial sale, and
     by extension one through zero): the new size at once, the fill's own report
     ``AHEAD`` later, and the new size once more ``NEW_SIZE_AGAIN`` after that.
-    Measured for fills of ONE share, long, outside the regular session, and once
-    in it (2026-12-19: an opening fill, a fill to flat); a short and a partial
-    fill of one order were not measured (UNVERIFIED.md)."""
+    Measured for fills of ONE share, long, outside the regular session, and in
+    it on 2026-12-19 (about forty fills; a short opened from flat and its cover
+    once each); a partial fill of one order was not measured (UNVERIFIED.md)."""
     name: str
     ack: Optional[float] = AT_ONCE
     cancel: Optional[float] = AT_ONCE

@@ -2752,7 +2752,9 @@ first built; the two against `position-held` differ from that one in the clock a
 **The soak's record of the fixed seed was taken again too, and its walks read.** Seven of
 the 80 walks are not the published tree's lines, six of them in the clock alone; each was
 written out on both trees and set side by side (the account is at the foot of
-`tests/test_execution_model_soak.py`). Four walks against `position-held`: ten requests
+`tests/test_execution_model_soak.py`). The clocks of this paragraph are that pass's, of
+the unit at two seconds; what the third second moved in the walks is said with the pass of
+2026-12-19, below. Four walks against `position-held`: ten requests
 judged later, nine by 1.95 s and one by 1.8 s. One walk in the world whose positions
 request goes unanswered: two openings, asked on a new connection whose set-up is owed
 (state (c)), judged 2.0 s later and refused as they were. One walk against `position-late`
