@@ -2522,7 +2522,8 @@ using it to aim the other.
 ## Appendix B: Beyond the kernel - the December 2026 execution verification
 
 *Written 2026-12-20. Every count in this appendix is of the tree at commit
-`32b84941` unless it names another, and was taken by a command. Snippets are
+`32b84941` unless it names another, and was taken by a command; a figure
+quoted from a module's own docstring is that module's word. Snippets are
 copied from that tree. "The base" is `bb948829`, the tree of 2026-12-09.*
 
 Sections 2 to 8 teach the toolchain on a few hundred lines of pure arithmetic.
@@ -2733,7 +2734,7 @@ question went to the owner (the record, entry M4).
 directions. While the defect stands the test fails, pytest reports it as
 `xfailed` with its reason, and the suite is green. On the day the wanted
 behaviour exists and the marker is still there, the test passes, and a strict
-marker turns that pass into a failure. A three-line demonstration file, a pin
+marker turns that pass into a failure. A small demonstration file, with a pin
 left in place after its fix:
 
 ```console
@@ -2899,7 +2900,9 @@ handshake, and from then on, in its own words, "Framing, readiness, id
 allocation and every request / stream registry remain ib_async's own". A test
 built on it asserts on the bytes the real library would have put on the wire,
 so a library upgrade that changes its behaviour fails a test instead of the
-first live order. Three more harnesses do the same one level up.
+first live order.
+
+Three more harnesses do the same one level up.
 `tests/reconnect_harness.py` runs the real `Trader` and all of `ib_async`
 against an in-memory gateway that can refuse, time out and drop, on a virtual
 clock in which every production wait keeps its value.
@@ -2928,9 +2931,9 @@ account, an exchange rate of 1, a multiplier of 1, a long position and one
 working order make a unit element: many arithmetic mistakes are invisible on
 it. Section 14's table has one already (every valuation test used a multiplier
 of 1.0). December's was a currency. A direct order that stated a quantity of 0
-*and* an amount skipped the conversion to the account's currency: at a rate of
-1.40, 148 shares were bought where the same amount alone buys 106 (the record,
-entry D79). At a rate of 1 the two are equal. The rule that came out of it:
+*and* an amount skipped the conversion between the account's currency and the
+instrument's: at a rate of 1.40, 148 shares were bought where the same amount
+alone buys 106 (the record, entry D79). At a rate of 1 the two are equal. The rule that came out of it:
 fixtures are not unit. A second instrument and account, a rate other than 1, a
 multiplier of 100, a short position, more than one working order.
 
@@ -3291,8 +3294,8 @@ last run, and the one serial run of the whole suite on record took 5 hours 13
 minutes on a busy machine. Nothing runs any of it on a schedule, the hooks are
 local and can be bypassed, and there is no CI.
 
-**What it does not show.** Each item is stated in the summary, under its
-limits, or in the manual, and is true of `32b84941`:
+**What it does not show.** These are the limits the summary and the manual
+state, in this tutorial's words, and they are true of `32b84941`:
 
 - **It is bounded evidence, not a proof.** The model explores three steps, two
   instruments and one request at a time, against a *modelled* broker. The
@@ -3310,8 +3313,9 @@ limits, or in the manual, and is true of `32b84941`:
 - **Mutation testing, the load-bearing layer of section 6, is the furthest
   behind.** 72 modules are in the mutation scope and 23 have a recorded floor,
   all recorded before the December repairs. No mutation run was made after
-  them, and on the current tree a run through the runner cannot complete,
-  because one test of the mutation oracle fails under the mutation tool. The
+  them. When one was last tried, on the tree of 2026-12-19, the runner stopped
+  before its first mutant, because one test of the mutation oracle fails under
+  the mutation tool; neither that test nor the runner has changed since. The
   layer this tutorial calls the only one that checks the tests is, for most of
   the code this appendix is about, not measured.
 - **Coverage has no floor.** It was measured once, at the start (B.1), and not
