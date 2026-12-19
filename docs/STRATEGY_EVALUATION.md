@@ -204,6 +204,14 @@ That last row is the important one. **`strategies gauntlet --min-psr` is not a
 statistical gate.** It has never rejected anything and on this evidence never
 could. Treat a passing PSR as evidence of nothing.
 
+**Note, 2026-12-20.** The DSR row can be enforced by the gauntlet itself
+since 2026-07-30: `mmr strategies gauntlet <file> --class <Class> --min-dsr
+0.95` makes stage S5 (the Sharpe deflated for every evaluation the source has
+ever had) a gate that fails closed. Without the flag S4 (PSR) and S5 are
+record-only, so a gauntlet PASS says the file is safe to run and says nothing
+about an edge: when PSR or DSR is under 0.95 the result carries
+`edge_credible: false` and a warning.
+
 ---
 
 ## What happened when we ran all three
@@ -423,6 +431,15 @@ does not tell you where to find something.
 - [`VERIFICATION_TUTORIAL.md`](VERIFICATION_TUTORIAL.md) — the *code*
   verification toolchain (contracts, properties, CrossHair, mutation testing)
 - [`SAFETY_ROADMAP.md`](SAFETY_ROADMAP.md) — execution-path hardening
+- [`VERIFICATION_2026-12.md`](VERIFICATION_2026-12.md) and
+  [`EXECUTION_MODEL.md`](EXECUTION_MODEL.md) - how the execution path (the
+  *code* that turns a signal into a broker order) is verified since December
+  2026, and what that does not cover. Nothing in them is evidence about a
+  strategy.
+- [`RESEARCH_LOG.md`](RESEARCH_LOG.md) - what has been measured since this
+  document was written, with corrections underneath. The "First result"
+  above is not the current standing: as of 2026-11-15 there is no surviving
+  positive result.
 - `tests/invariants/test_selection_bias.py`, `test_walk_forward.py`,
   `test_null_market.py` — the human-owned properties behind these tools
 - `docs/evidence/` — raw negative-control outputs
