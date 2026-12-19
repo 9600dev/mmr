@@ -3778,6 +3778,146 @@ def test_a_position_report_between_the_old_bound_and_the_new_one_is_waited_for_a
 
 
 # ---------------------------------------------------------------------------
+# THE DIRECT DOOR'S DEADLINE SPANS THE WAIT, AND HAS A SECOND LESS ROOM (2026-12-19)
+#
+# A direct order is answered UNKNOWN when its placement has not ended 27 s after its handler was entered
+# (`TradeExecutioner.placement_deadline_s()`: 8 s for a cancel of the caller's own exit, 8 for the receipt, 5 for
+# the audit row, 4 for the all-clients re-read, and 2.0 of slack), and the placement runs on. The unit's wait is
+# INSIDE those 27 s: the deadline is counted from the handler's entry and was not lengthened, with the unit or with
+# its bound. At two seconds the slack was the wait. At three the documented terms and the wait come to 28.
+#
+# NO SEQUENCE OF THE CATALOGUE COMES NEAR IT: every world in which no quote is to be had is explored against the
+# prompt broker, and every broker that is late in a world where a quote is, so no request of a record has more
+# than one of the waits below. It takes everything a direct order can wait for to be slow at once, and one
+# sequence is staged so, with a broker of this file's own: in `quote-silent`, from a long
+# of 100, the caller's protective stop sells 40 and the position report is HELD; a direct SELL of 150 is asked at
+# once. It waits out the bound (2.95 s), reads the quote of its opening part before the lock (15 s in a silent
+# market), is read on the stale report (FN-A's shape: 100 to close and 50 to open), displaces the rest of its
+# owner's stop - the broker takes 7.9 s over the cancel - and waits for the broker's verdict on its own order.
+# Played strictly, with nobody answering, on this tree and on the tree before it (44a61721, the bound at two
+# seconds, the same model):
+#
+#   the broker's verdict at once   the tree before: answered after 24.85 s. Here after 25.85 s. The same answer on
+#                                  both: PARTIAL, one order (SELL 100 MKT), the stop named as cancelled
+#   ... 1.5 s after the order      the tree before: answered after 26.35 s, PARTIAL, the stop named. HERE THE
+#                                  REQUEST IS AT ITS DEADLINE: answered UNKNOWN at 27.0 s, with no order id and
+#                                  WITHOUT A WORD OF THE STOP IT CANCELLED. The same frames reach the broker, a
+#                                  second later; the placement runs on, and what became of it is in the trader's
+#                                  log, which no caller of the model reads. The strict specification says of the
+#                                  answer what it says of any that keeps a cancelled exit from its caller:
+#                                  `I5f/undisclosed`, and no pinned finding answers for it
+#   ... 2.5 s after the order      BOTH trees are at the deadline, with the same answer and the same verdict: what
+#                                  an answer at the deadline leaves out is not the bound's doing, and is older
+#
+# SO THE THIRD SECOND MOVES WHICH REQUEST MEETS THE DEADLINE, BY ONE SECOND: a placement that lasted between 26 and
+# 27 s from its handler's entry was answered with its result and is answered UNKNOWN. It is the cost that the
+# unit's record states ("The direct door's 27 s deadline is counted from the handler's entry, spans the wait and
+# is not lengthened"), measured. NO SENTENCE OF THE OWNER'S NAMES THE DEADLINE WITH THE BOUND AT THREE SECONDS, so
+# it is held here to exactly what happens, and pinned strictly for the row that the tree before answered: reported
+# with the adaptation, and whether the deadline stays at 27 s is not this file's to say. A direct order that ONLY
+# REDUCES reads no quote:
+# against the same broker, with the verdict 1.5 s late, a direct SELL of 100 after the same partial fill is
+# answered after 12.35 s (the bound, the cancel, the verdict), in this world and in the nominal one (played).
+# RESTS ON a broker that is slow in three ways at once (a held position report, 7.9 s for a cancel, a late
+# acknowledgement), none of them a measured figure, and on the simulated gateway's silent quote.
+# ---------------------------------------------------------------------------
+
+W1_EVERYTHING_SLOW = 'protect.stp > partial > simple.sell-150-mkt'
+W1_STALE_THROUGH_ZERO = ('I1a/unauthorised', 'I2/now')          # FN-A's, of SELL 100 on a report of 100 with 60 held
+W1_AT_THE_DEADLINE = (
+    # (the broker's verdict on an order, seconds after it; the seconds the request takes; what its caller is told;
+    # whether the answer names the stop it cancelled; the verdicts of the request, and of the second after it; the
+    # verdicts that no pinned finding answers for; and the seconds the same request took on the tree before)
+    (0.0, 25.85, (True, 'PARTIAL', False), True, W1_STALE_THROUGH_ZERO, ('I2/now',), (), 24.85),
+    (1.5, 27.0, (False, 'SUBMITTING', False), False, W1_STALE_THROUGH_ZERO + ('I5f/undisclosed',), ('I2/now',),
+     ('I5f/undisclosed',), 26.35),
+)
+W1_DEADLINE_HAS_LESS_ROOM = (
+    'The bound of unit W1 at three seconds (the owner\'s decision of 2026-12-19) against the direct door\'s deadline: '
+    'the 27 s of `TradeExecutioner.placement_deadline_s()` are counted from the handler\'s entry, span the wait '
+    'for the position picture and were not lengthened, so a direct order whose placement lasted 26.35 s with the '
+    'bound at two seconds (no quote to be had, a held position report, 7.9 s for the cancel of its owner\'s stop, '
+    '1.5 s for the broker\'s verdict) lasts 27.35 s and is answered UNKNOWN at 27.0 s: no order id, and no word of '
+    'the stop it cancelled (I5f undisclosed, which no pinned finding answers for), where the tree before answered '
+    'PARTIAL and named the stop. The same frames reach the broker, a second later. An answer at the deadline '
+    'leaves the cancelled stop out on both trees (measured on the tree before with the verdict 2.5 s late): the '
+    'bound moves which request meets it '
+    '[trader/messaging/trader_service_api.py (TraderServiceApi.place_order_simple: `entered`, `remaining`); '
+    'trader/trading/executioner.py (TradeExecutioner.placement_deadline_s)]')
+
+
+def _everything_slow(verdict_after: float) -> tuple:
+    """(the sequence as it ended, every judged step): `W1_EVERYTHING_SLOW` where no quote is to be had, from a long
+    of 100, against a broker that holds its position report, takes 7.9 s over a cancel and tells its verdict on
+    an order ``verdict_after`` seconds after it. Played strictly, with nobody answering."""
+    probe = {'world': 'quote-silent', 'start': 'long-100', 'then': W1_EVERYTHING_SLOW.split(' > ')}
+    slow = dataclasses.replace(DISPOSITIONS[W1_REPORT_HELD], name=f'held-and-slow-{verdict_after:g}', cancel=7.9,
+                               ack=verdict_after)
+    assert slow.name not in DISPOSITIONS and slow.position is None
+    scenario = dataclasses.replace(reach.scenario_of(reach.harness(), probe), disposition=slow)
+    steps: list = []
+    played = play(scenario, tuple(probe['then']), catalogue.events(), pinned=(), steps=steps)
+    return played, tuple(steps)
+
+
+@pytest.mark.parametrize('verdict_after, took, told, names_the_stop, said, later, unanswered, before', W1_AT_THE_DEADLINE,
+                         ids=['answered-inside-the-deadline', 'at-the-deadline'])
+def test_a_direct_order_that_waits_out_the_bound_and_everything_else_meets_its_deadline_a_second_sooner(
+        verdict_after, took, told, names_the_stop, said, later, unanswered, before):
+    """To the frame, to what the caller is told, to the verdict and to the clock. The direct SELL of
+    150 waits out the bound, reads its quote for fifteen seconds, displaces the rest of its
+    owner's stop (7.9 s) and waits for the broker's verdict. With the verdict at once it is
+    answered after 25.85 s: PARTIAL, SELL 100 MKT, the stop named. With the verdict 1.5 s
+    late it is answered at its deadline, 27.0 s after the handler was entered: UNKNOWN (the
+    journal's row says SUBMITTING), no order id, the stop NOT named; the same order frame
+    is on the wire by then and the stop is cancelled, and the preview of the 50 that would
+    open follows after the answer (the placement runs on). FN-A answers for the verdicts of
+    the stale report in both rows; `I5f/undisclosed` of the second stands with nobody
+    answering. Each row took exactly one second less on the tree before (played there),
+    which is why the second was answered there."""
+    from trader.trading.executioner import TradeExecutioner
+    played, steps = _everything_slow(verdict_after)
+    first, last = [step for step in steps if step.kind == 'call']
+    (stop,) = first.report.order_ids
+    assert _frames(last) == [('SELL', '100.0', 'MKT')] and last.evidence.cancels == (stop,)
+    assert (last.report.ok, last.report.status, last.report.not_submitted) == told
+    assert tuple(last.report.disclosed) == ((stop,) if names_the_stop else ())
+    assert bool(last.report.order_ids) is names_the_stop
+    assert (last.before.truth[X.conid], last.before.told[X.conid], last.before.reported[X.conid]) == (60.0, 60.0, 100.0)
+    assert tuple(f'{verdict.rule}/{verdict.clause}' for verdict in last.verdicts) == said
+    assert tuple(f'{verdict.rule}/{verdict.clause}' for verdict in steps[-1].verdicts) == later
+    nobody = [f'{verdict.rule}/{verdict.clause}' for step in steps for verdict in step.verdicts
+              if not [finding.id for finding in explored.PINNED if finding.answers_for(verdict, step, steps[:step.number])]]
+    assert tuple(nobody) == unanswered
+    for step in steps:
+        for verdict in step.verdicts:
+            who = [finding.id for finding in explored.PINNED if finding.answers_for(verdict, step, steps[:step.number])]
+            assert who == ([] if f'{verdict.rule}/{verdict.clause}' in unanswered else ['FN-A'])
+    # The clock: the bound, the quote, the cancel and the verdict; or the deadline, to the instant.
+    deadline = TradeExecutioner.placement_deadline_s()
+    its_work = round(W1_HELD_WAIT + 15.0 + 7.9 + verdict_after, 6)
+    assert deadline == 27.0 and waited(steps, last) == took == min(its_work, deadline)
+    assert its_work == round(before + (W1_BOUND - W1_BOUND_UNTIL_2026_12_19), 6) and before < deadline
+    assert names_the_stop is (its_work < deadline)
+    # The stop is gone and the exit is working, whatever the caller was told; the position report is still held.
+    assert ('SELL', 100.0, 'MKT') in _live(steps[-1].after) and 'STP' not in [kind for _s, _q, kind in _live(steps[-1].after)]
+    assert steps[-1].after.reported[X.conid] == 100.0 and played.orders == 2
+
+
+@pytest.mark.xfail(strict=True, raises=AssertionError, reason=W1_DEADLINE_HAS_LESS_ROOM)
+def test_finding_a_direct_order_the_tree_before_answered_inside_its_deadline_is_told_what_it_cancelled():
+    """What a fix looks like: the caller of the row that the tree before answered is answered again
+    (the deadline counted from the end of the wait, or lengthened by what the bound gained),
+    or an answer at the deadline names the exits the placement has already cancelled. Then
+    nothing stands here that FN-A does not answer for, this passes, and a strict xfail that
+    passes fails the suite."""
+    _played, steps = _everything_slow(1.5)
+    assert [f'{verdict.rule}/{verdict.clause}' for step in steps for verdict in step.verdicts
+            if not [finding.id for finding in explored.PINNED
+                    if finding.answers_for(verdict, step, steps[:step.number])]] == []
+
+
+# ---------------------------------------------------------------------------
 # WHAT THE CALLER OF AN EXIT IS TOLD WHEN IT ASKS AGAIN (BUG-182, fix unit C14, commit 62c231c6)
 #
 # NOT FOUND BY LOOKING FOR REACH, and not by this file: by the review (2026-12-16) of the records that were taken
