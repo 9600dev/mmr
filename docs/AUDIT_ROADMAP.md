@@ -942,9 +942,9 @@ None is repaired.
   False` and a `call_stack`, each on a line of its own. The caller is
   answered `REJECTED: intent direct:<id>: place_order() ...` with all of
   them, and the log line is `ERROR::place_order()` with the reason on the
-  lines after it: 23 such ERROR entries for 23 requests asked during one
-  outage of a few seconds. Each request was refused with `not_submitted`,
-  which is right.
+  lines after it: 23 such ERROR entries for the 23 requests asked during
+  one outage. Each request was refused with `not_submitted`, which is
+  right.
 - **K5. `mmr --json status` does not carry `unsettled_reservations`.**
   trader_service's own `status()` and the trader pulse do
   (`Trader._unsettled_reservation_count`, `trader/trading/trading_runtime.py`);
