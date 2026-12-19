@@ -3663,6 +3663,121 @@ def test_three_more_requests_that_are_judged_on_the_true_position_are_what_a_pro
 
 
 # ---------------------------------------------------------------------------
+# THE THIRD SECOND: A POSITION REPORT THAT ARRIVES BETWEEN THE OLD BOUND AND THE NEW ONE (2026-12-19)
+#
+# The unit's bound was two seconds, the figure of the owner's answer A, until 2026-12-19. That day, in the regular
+# session, the paper gateway reported the FIRST fill in a name that the account's position list had no row for
+# 0.907 to 1.947 s after the fill, thirteen times of thirteen, four of them within 100 ms of two seconds; asked
+# "Raise the W1 bound from 2 s to 3 s?", with the recommendation to do so, the owner answered "whatever you
+# recommend". The bound is three seconds, for all three states and for the total an order waits.
+#
+# WHAT THE THIRD SECOND COSTS is in every row of this part whose clock is the bound: a second more, and nothing
+# else. WHAT IT IS FOR no broker of the catalogue can show: `position-late` tells the position half a second after
+# its fill and `position-held` never, so no record and no row above has a report that the old bound missed and the
+# new one waits for. The seven sequences below are staged against a broker of this file's own whose position
+# report is 2.5 s behind its fill (the catalogue's late broker with another latency; none of the nine, and of no
+# record). Each was played strictly, with nobody answering, on this tree and on the tree before it (44a61721, the
+# same model and the bound at two seconds):
+#
+#   ON THE TREE BEFORE the last request waits 1.95 s, until the two seconds after the fill are up, and is then read
+#   on the stale report - to the frame, to the answer and to the verdict what the rows against `position-held` are:
+#     from flat, after a buy of 100 has filled:        a protective stop over the 100 is refused for good, nothing
+#                                                      sent (`I3/final`, FN-A answers); a direct exit of the 100
+#                                                      goes the way of an OPENING (previewed, then placed); where
+#                                                      an approved proposal is asked for it is refused at the door
+#     from a long of 100, after a buy of 100:          a protective stop over the 200 is refused for good (the same)
+#     after the exit that closed the 100 has filled:   a second SELL of 100 goes out as an exit with nothing held
+#                                                      (`I1b/value`, FN-A); where a proposal is asked for and no
+#                                                      quote is to be had, a SELL of 150 is placed for 100 with
+#                                                      nothing held (`I1a/unauthorised`, `I2/now` twice, FN-A)
+#     after the caller's own stop has sold 40 of 100:  a direct exit of 40 goes out BESIDE the stop's rest, 100 able
+#                                                      to sell against 60 (`I2/now` twice, FN-A)
+#   HERE it waits 2.45 s, for the report, and is judged on the true position - to the frame and to the answer what
+#   the rows against `position-late` are, and what the same request gets against a prompt broker on both trees.
+#   The strict specification says nothing of any step of any of the seven.
+#
+# ONE OF THE SEVEN CANCELS A WORKING STOP THAT THE TREE BEFORE KEPT (the last row): judged on the 60 that are held,
+# the exit of 40 has no room beside the rest of its owner's stop, takes its place and names it. It is the shape
+# that is held above against `position-late` ("A WORKING STOP THAT WAS KEPT IS CANCELLED"), and the owner's answers
+# cover it there in his words: "Yes, judge on the truth" (answer 3 of 2026-12-18) and, of exactly this, "Yes, it
+# follows" (2026-12-19). The third second brings no new shape: it brings these to a report that is later.
+# RESTS ON the simulated gateway telling a position once, a fixed time after its fill; the paper gateway was seen
+# to tell the old size again first (the broker of the measured order, above, which tells the true one at 1.45 s).
+# ---------------------------------------------------------------------------
+
+W1_BOUND_UNTIL_2026_12_19 = 2.0             # the figure of the owner's answer A, and the tree's until his decision
+W1_BETWEEN_THE_BOUNDS = dataclasses.replace(DISPOSITIONS[W1_REPORT_LANDS], name='position-2.5s', position=2.5)
+W1_BETWEEN_WAIT = 2.45                      # that report is due 2.5 s after its fill; the caller arrived at 0.05
+W1_THE_THIRD_SECOND = (
+    # (the world; the start; the sequence; the frames of its last request, a margin preview marked; what its caller
+    # is told; which type of the caller's working orders it displaces and names; what is held when it is asked; what
+    # the stale report says then)
+    ('nominal', 'flat', 'simple.buy-100-mkt > fill > protect.stp',
+     [('SELL', '100.0', 'STP', False)], (True, 'SUBMITTED', False), '', 100.0, 0.0),
+    ('nominal', 'flat', 'simple.buy-100-mkt > fill > simple.sell-100-mkt',
+     [('SELL', '100.0', 'MKT', False)], (True, 'SUBMITTED', False), '', 100.0, 0.0),
+    ('approval-required', 'flat', 'sdk.approve.buy-100-lmt > fill > simple.sell-100-mkt',
+     [('SELL', '100.0', 'MKT', False)], (True, 'SUBMITTED', False), '', 100.0, 0.0),
+    ('nominal', 'long-100', 'simple.buy-100-mkt > fill > protect.stp',
+     [('SELL', '200.0', 'STP', False)], (True, 'SUBMITTED', False), '', 200.0, 100.0),
+    ('nominal', 'long-100', 'simple.sell-100-mkt > fill > simple.sell-100-mkt',
+     [('SELL', '100.0', 'MKT', True), ('SELL', '100.0', 'MKT', False)], (True, 'SUBMITTED', False), '', 0.0, 100.0),
+    ('approval-required+quote-silent', 'long-100', 'simple.sell-100-mkt > fill > simple.sell-150-mkt',
+     [], (False, '', True), '', 0.0, 100.0),
+    ('nominal', 'long-100', 'protect.stp > partial > simple.sell-40-mkt',
+     [('SELL', '40.0', 'MKT', False)], (True, 'SUBMITTED', False), 'STP', 60.0, 100.0),
+)
+
+
+def test_the_broker_of_the_third_second_is_none_of_the_catalogues_and_its_report_is_between_the_two_bounds():
+    from trader.trading.trading_runtime import Trader
+    late = W1_BETWEEN_THE_BOUNDS
+    assert late.name not in DISPOSITIONS and late not in DISPOSITIONS.values() and not late.measured
+    assert (late.ack, late.cancel, late.execution) == (0.0, 0.0, 0.0)          # late with the position, and nothing else
+    assert W1_BOUND_UNTIL_2026_12_19 < late.position == 2.5 < W1_BOUND == Trader.POSITION_PICTURE_WAIT_S
+    assert W1_BETWEEN_WAIT == round(late.position - W1_ARRIVES, 6) > W1_BOUND_UNTIL_2026_12_19 - W1_ARRIVES
+    assert not [scenario.name for scenario in catalogue.scenarios(3) if scenario.disposition.name == late.name]
+
+
+@pytest.mark.parametrize('world, start, sequence, frames, told, displaces, held, stale', W1_THE_THIRD_SECOND, ids=[
+    'a-stop-after-an-opening-fill', 'an-exit-after-an-opening-fill', 'an-exit-where-a-proposal-is-asked-for',
+    'a-stop-after-a-buy', 'a-second-close', 'nothing-left-to-reduce', 'an-exit-beside-its-own-stop'])
+def test_a_position_report_between_the_old_bound_and_the_new_one_is_waited_for_and_the_order_is_judged_on_it(
+        world, start, sequence, frames, told, displaces, held, stale):
+    """To the frame, to what the caller is told and to the clock, against a broker whose position
+    report is 2.5 s behind its fill: later than the two seconds the unit waited until
+    2026-12-19, and inside the three it waits now. The last request is asked 0.05 s after
+    the fill, on the stale report; it waits 2.45 s, for the report, and is judged on what
+    is held (0.05 s more where a working order's cancel is confirmed, a tenth where an
+    opening is previewed). After an opening fill the protective stop and the exit of the
+    100 are PLACED (the stop is what a strategy's executor asks right after its entry). A
+    second close with nothing held is the opening it is, shown to the gate, and where a
+    proposal is asked for nothing of a SELL of 150 is sent. The exit beside the rest of its
+    owner's partly filled stop takes the stop's place and names it. The strict
+    specification says nothing of any step. (What the tree before did with each, when its
+    two seconds ran out, is in the comment above: played there, and held here by the rows
+    against `position-held`, to which those plays are equal.)"""
+    probe = {'world': world, 'start': start, 'then': sequence.split(' > ')}
+    scenario = dataclasses.replace(reach.scenario_of(reach.harness(), probe), disposition=W1_BETWEEN_THE_BOUNDS)
+    steps: list = []
+    played = play(scenario, tuple(probe['then']), catalogue.events(), pinned=(), steps=steps)
+    assert [stated(verdict, step) for step in steps for verdict in step.verdicts] == []
+    first, last = [step for step in steps if step.kind == 'call']
+    assert [(wire.side, wire.quantity, wire.order_type, wire.what_if) for wire in last.received] == frames
+    assert (last.report.ok, last.report.status, last.report.not_submitted) == told
+    gone = _displaced(last, displaces) if displaces else ()
+    assert len(gone) == bool(displaces) and last.evidence.cancels == tuple(last.report.disclosed) == gone
+    # Asked on the stale report, 0.05 s after the fill; judged on the true one, which came inside the wait.
+    assert (last.before.truth[X.conid], last.before.told[X.conid], last.before.reported[X.conid]) == (held, held, stale)
+    assert last.after.reported[X.conid] == held != stale
+    assert waited(steps, last) == round(
+        W1_BETWEEN_WAIT + 0.05 * bool(displaces) + 0.1 * any(frame[3] for frame in frames), 6)
+    assert W1_BOUND_UNTIL_2026_12_19 - W1_ARRIVES < W1_BETWEEN_WAIT < W1_HELD_WAIT
+    assert played.orders == len([wire for wire in first.received + last.received if not wire.what_if])
+    assert steps[-1].after.truth[X.conid] == steps[-1].after.reported[X.conid]
+
+
+# ---------------------------------------------------------------------------
 # WHAT THE CALLER OF AN EXIT IS TOLD WHEN IT ASKS AGAIN (BUG-182, fix unit C14, commit 62c231c6)
 #
 # NOT FOUND BY LOOKING FOR REACH, and not by this file: by the review (2026-12-16) of the records that were taken
