@@ -574,7 +574,8 @@ elif d.get("ib_upstream_connected") == False:
     emit("IB Gateway not connected to IBKR — cannot resolve, snapshot, or trade")
 else:
     emit(f"Connected: {d.get('account', '?')}")
-    # 3. The service can be up and still refuse EVERY opening (exits are always served).
+    # 3. The service can be up and still refuse EVERY opening (the first three below), or be
+    #    unable to confirm one (IB not answering). Exits are still served.
     #    Each of these keys is present only when the service states it.
     blocked = []
     if d.get("config_findings"):
