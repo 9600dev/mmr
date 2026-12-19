@@ -20,7 +20,7 @@ gateway and the paper account; none of them on a live account.
 ## Quick start
 
 ```bash
-# after ./docker.sh -u or start_mmr.sh — assert the stack can actually trade:
+# after ./run.sh (./docker.sh -u, or the services' launcher) — assert the stack can actually trade:
 mmr verify                       # non-zero exit on FAIL; --json for scripts
 
 # then keep these open for the session (host or container — same paths):

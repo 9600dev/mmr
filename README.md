@@ -52,23 +52,28 @@ Most trading platforms are built for humans staring at charts. MMR is built for 
 
 ## Getting Started
 
-The fastest way to get running is Docker (or Podman; the script detects which you have):
+One script at the root starts, stops and inspects MMR: `./run.sh`. `./run.sh --help` lists every command and option. There are three ways to run, and the first is the one to begin with.
 
 ```bash
 git clone https://github.com/9600dev/mmr.git
 cd mmr
-./docker.sh -g
+./run.sh                 # 1. everything in Docker (or Podman; the script detects which you have)
+./run.sh --no-docker     # 2. nothing in a container: the services here, beside your own TWS / IB Gateway
+./run.sh --hybrid        # 3. the services here, IB Gateway in a container (the developer's mode)
+./run.sh doctor          # what each of the three needs on this machine, and what is missing
 ```
 
-`./docker.sh -g` does everything, in this order:
+### 1. Everything in Docker: `./run.sh`
 
-1. builds the MMR image;
+`./run.sh` does everything, in this order:
+
+1. builds the MMR image if there is none;
 2. on the first run asks for your IB username, password, account number, trading mode (paper is the default), timezone and a VNC password, and writes them to `.env` (gitignored, mode 600);
 3. starts two containers: IB Gateway, and MMR with its services already running inside it, in the mode `.env` names;
 4. waits until the MMR container reports healthy;
 5. runs `mmr verify` - from the host when `uv` is installed there, otherwise inside the container - and prints the result. It exits non-zero if the stack did not come up trade-ready.
 
-It does not drop you into a shell, and there is nothing to start by hand: the container's entrypoint launches the services. (`-g` rebuilds and recreates a stack that is already running; `-u` leaves a running one alone.) Use the CLI from the host - the service ports are mapped to 127.0.0.1 - or from a shell in the container:
+It does not drop you into a shell, and there is nothing to start by hand: the container's entrypoint launches the services. A stack that is already running is left exactly as it is and verified; `./run.sh restart` rebuilds the image and recreates both containers. In Docker the trading mode is `TRADING_MODE` in `.env`, read when the containers are created: `./run.sh --live` here is refused with the way to change it, not ignored. Use the CLI from the host - the service ports are mapped to 127.0.0.1 - or from a shell in the container:
 
 ```bash
 uv sync                      # once, on the host: the CLI's own environment
@@ -76,16 +81,74 @@ uv run mmr status            # service health, IB link, configuration findings
 uv run mmr verify            # trade-readiness, with a live round trip to IB; exits non-zero on FAIL
 uv run mmr portfolio         # positions with P&L
 uv run mmr                   # the interactive REPL; its prompt says which kind of account it is on: [paper] mmr>
-./docker.sh -e               # or: a shell inside the MMR container, where `mmr` is on the PATH
+./run.sh shell               # or: a shell inside the MMR container, where `mmr` is on the PATH
 ```
 
 The web dashboard (account, positions, strategies, proposals with approve / reject buttons) is at `http://127.0.0.1:7424`; the gateway's own GUI is at `vnc://localhost:5901`. From there, the [propose -> approve pipeline](#the-propose--approve-pipeline) is how a trade is made, and the [CLI reference](#cli-reference) lists the rest.
 
+### 2. No Docker: `./run.sh --no-docker`
+
+Nothing of MMR runs in a container, and `run.sh` never calls docker or podman in this mode. The three Python services run on this machine, in this terminal, and use an IB Gateway or TWS that you start yourself:
+
+```bash
+./run.sh --no-docker             # Paper trading (the default)
+./run.sh --no-docker --live      # Live trading - read "Before real money" first
+./run.sh cli                     # In a second terminal: check the services, open the interactive CLI
+./run.sh stop --no-docker        # Stop the services (or Ctrl-C in their terminal)
+```
+
+It deals with the dependencies first: `uv` must be there (if it is not, it says how to install it and, on a terminal, offers to run the official installer - default No; `--yes` accepts; nothing is ever installed silently), and then `uv sync` installs the Python packages and the Python version the project pins. Then it looks for your gateway at the host and port `trader.yaml` states (`ib_server_address`, and `ib_paper_port` or `ib_live_port`). If nothing is listening there it starts no service and says what to do: start TWS or IB Gateway, log in, and enable its API (Configure > Settings > API > Settings > "Enable ActiveX and Socket Clients"). The socket port is 7497 (paper) or 7496 (live) in TWS, and 4002 (paper) or 4001 (live) in a standalone IB Gateway; tell MMR which with `./run.sh setup`.
+
+### 3. Hybrid: `./run.sh --hybrid`
+
+For day-to-day development the three Python services run on the host and only IB Gateway runs in a container:
+
+```bash
+./run.sh --hybrid            # Paper trading (default). Starts the gateway container if nothing is listening on its port
+./run.sh cli                 # In a second terminal: check the services, open the interactive CLI
+./run.sh --hybrid --live     # Live trading - read "Before real money" first
+./run.sh setup               # Run the setup wizard, then exit
+./run.sh restart --hybrid    # Clean restart of the services and the gateway container
+./run.sh stop --hybrid       # Stop the services; the gateway container is left running (./run.sh stop takes it down too)
+```
+
+This needs `uv`, and Docker or Podman unless an IB Gateway or TWS is already listening.
+
+### The commands
+
+| Command | What it does |
+|---------|--------------|
+| `./run.sh [start]` | Start MMR: in Docker, or with `--no-docker` / `--hybrid` on this machine |
+| `./run.sh stop` | Stop what start started: the services on this machine and the Docker stack (with `--no-docker` / `--hybrid`: the services only) |
+| `./run.sh restart` | A clean restart (Docker: rebuild, recreate, verify) |
+| `./run.sh status` | What is running and where: the services' launcher, the service ports, the gateway port, the containers |
+| `./run.sh cli` | The interactive CLI, once the services are up (any mode) |
+| `./run.sh setup` | The setup wizard only |
+| `./run.sh doctor` | What each way of running needs, what is missing and how to get it; changes nothing |
+| `./run.sh logs` / `shell` / `backup [name]` / `sync` | Docker: follow the logs, a shell in the MMR container, snapshot the databases, copy the code into the running container |
+
+Options: `--paper` / `--live` / `--config PATH` (the host modes; handed to the services' launcher as typed), `--news` (also bring up the news scraper stack), `--yes` (accept the uv installer). The services themselves are started and supervised by `scripts/start_services.sh` - the script that was `start_mmr.sh` at the root until 2026-12-20 - which `run.sh` calls for the host modes and the container runs at its start; it will not start a second set of services beside a running one.
+
+### The setup wizard
+
+On a first run of a host mode (no `~/.config/mmr` yet) a setup wizard asks for the IB Gateway host and ports, the paper and live account numbers, the Massive.com API key, the database path and the trading mode, and saves them to `~/.config/mmr/trader.yaml`. `--paper` and `--live` are for services on the host; in the container the mode comes from `TRADING_MODE` in `.env`.
+
+<details>
+<summary>The setup wizard, in detail</summary>
+
+Re-run it anytime with `./run.sh setup`. The wizard rewrites the line of a key and never adds one: with no `trading_mode` line in the file it stops with status 1 before asking anything, and a key the file does not state takes no answer and is named in the summary. An answer is written exactly as typed, or asked for again with the reason when the line cannot hold it (a port must be a whole number from 1 to 65535); Enter at a key that has a value leaves its line as it was. On a first run, "Start services now? [Y/n]" starts the services only on Enter, `y` or `yes` (any case); `n` or `no` declines; any other answer is asked again. The wizard's trading-mode prompt accepts `paper` or `live` and nothing else: any other answer (`~` and `null` included) is asked again and nothing is written; when the input ends with the question open the wizard exits 1 with the file as it was. On a first run started with `--paper` or `--live` the prompt offers that mode; if the mode the wizard wrote is not the one the launcher would start (its flag, or paper with none), nothing is started, the exit status is 1 and both modes are named with the command for each. A `trader.yaml` that states no `trading_mode`, read with no `TRADING_MODE` set, is paper. `./run.sh cli` launches no service and leaves an existing `trader.yaml` as it is (a first run - no `~/.config/mmr` - still runs the wizard, which writes it).
+
+</details>
+
 ### Other Docker Commands
+
+`run.sh` hands everything that touches a container to `docker.sh`, which still takes its own flags:
 
 ```bash
 ./docker.sh -b            # Build the MMR image only
 ./docker.sh -u            # Start the containers (a stack that is already running is left untouched)
+./docker.sh --start       # What ./run.sh runs: up without a rebuild, wait for healthy, mmr verify
+./docker.sh -g            # Rebuild, recreate, wait for healthy, mmr verify (what ./run.sh restart runs)
 ./docker.sh -d            # Stop and remove the containers
 ./docker.sh -e            # Shell into the running MMR container
 ./docker.sh -l            # Tail logs from both containers
@@ -100,29 +163,6 @@ The web dashboard (account, positions, strategies, proposals with approve / reje
 ```
 
 The live DuckDB files are in a Docker named volume, not in a host directory. A database-backed `mmr` command typed on the host (`proposals`, `backtests`, `data ...`) is therefore re-run inside the container automatically; if the container is not running it refuses instead of quietly reading an empty host-side file.
-
-### Hybrid Mode (services on the host)
-
-For day-to-day development the three Python services run on the host and only IB Gateway runs in a container:
-
-```bash
-uv sync                      # the project is uv-managed (uv.lock)
-./start_mmr.sh               # Paper trading (default). Starts the gateway container if nothing is listening on its port
-./start_mmr.sh --cli         # In a second terminal: check the services, open the interactive CLI
-./start_mmr.sh --live        # Live trading - read "Before real money" first
-./start_mmr.sh --setup       # Run the setup wizard, then exit
-./start_mmr.sh -g            # Clean restart of the services and the gateway container
-./start_mmr.sh --docker      # The full containerized stack instead (a thin wrapper around ./docker.sh -u)
-```
-
-This needs `uv`, and Docker or Podman unless an IB Gateway or TWS is already listening. On a first run (no `~/.config/mmr` yet) `start_mmr.sh` launches a setup wizard for the IB Gateway host and ports, the paper and live account numbers, the Massive.com API key, the database path and the trading mode, and saves them to `~/.config/mmr/trader.yaml`. `--paper` and `--live` are for services on the host; in the container the mode comes from `TRADING_MODE` in `.env`.
-
-<details>
-<summary>The setup wizard, in detail</summary>
-
-Re-run it anytime with `./start_mmr.sh --setup`. The wizard rewrites the line of a key and never adds one: with no `trading_mode` line in the file it stops with status 1 before asking anything, and a key the file does not state takes no answer and is named in the summary. An answer is written exactly as typed, or asked for again with the reason when the line cannot hold it (a port must be a whole number from 1 to 65535); Enter at a key that has a value leaves its line as it was. On a first run, "Start services now? [Y/n]" starts the services only on Enter, `y` or `yes` (any case); `n` or `no` declines; any other answer is asked again. The wizard's trading-mode prompt accepts `paper` or `live` and nothing else: any other answer (`~` and `null` included) is asked again and nothing is written; when the input ends with the question open the wizard exits 1 with the file as it was. On a first run started with `--paper` or `--live` the prompt offers that mode; if the mode the wizard wrote is not the one the launcher would start (its flag, or paper with none), nothing is started, the exit status is 1 and both modes are named with the command for each. A `trader.yaml` that states no `trading_mode`, read with no `TRADING_MODE` set, is paper. `./start_mmr.sh --cli` launches no service and leaves an existing `trader.yaml` as it is (a first run - no `~/.config/mmr` - still runs the wizard, which writes it).
-
-</details>
 
 ### Before real money
 
@@ -141,8 +181,8 @@ A watchdog inside the gateway container restarts the container, through Docker's
 
 ### Requirements
 
-- Python >= 3.12 and [uv](https://docs.astral.sh/uv/)
-- Docker or Podman (for the IB Gateway container, or the whole stack)
+- Docker or Podman for the whole stack (`./run.sh`) or for the IB Gateway container (`./run.sh --hybrid`); neither is needed with `./run.sh --no-docker`
+- [uv](https://docs.astral.sh/uv/) for the services and the CLI on the host - it installs Python >= 3.12 and the locked packages. `./run.sh doctor` says what is missing
 - An Interactive Brokers account. IB Gateway or TWS must be 10.51 or newer - `ib_async` 3 refuses anything older; the compose file pins gateway 10.53.1b
 - Market data subscriptions for the exchanges you trade
 - Optional: API keys for [TwelveData](https://twelvedata.com) and Massive.com (Polygon.io) for US market data, set in `trader.yaml` or as `TWELVEDATA_API_KEY` / `MASSIVE_API_KEY`
@@ -461,7 +501,7 @@ Shared storage:  DuckDB  - bars, events, proposals, backtests, gauntlet records
 | **data_service** | 42003 (RPC) | Historical data downloads (TwelveData, Massive.com, IB) into DuckDB |
 | **strategy_service** | 42005 (RPC) | Loads and runs strategies, turns the tick stream into bars, hands signals to the AutoExecutor. A reconciliation loop (30 s) picks up new strategies and portfolio changes |
 | **web dashboard** | 7424 (HTTP, loopback) | Account, positions, strategies, proposals with approve / reject. Optional shared secret: `MMR_WEB_TOKEN` |
-| **pycron** | 7425 (status page) | Scheduled jobs only: data refreshes, the nightly data audit, database backup, the paper sleeves' upkeep, pre-open preflight checks. The services themselves are started and supervised by `start_mmr.sh` |
+| **pycron** | 7425 (status page) | Scheduled jobs only: data refreshes, the nightly data audit, database backup, the paper sleeves' upkeep, pre-open preflight checks. The services themselves are started and supervised by `scripts/start_services.sh` |
 | **mmr CLI** | - | Interactive REPL or one-shot commands; talks to the services over ZMQ |
 
 ### Messaging (ZeroMQ)
@@ -945,7 +985,7 @@ mmr/
 ├── tests/                         # The test suite
 │   ├── invariants/                # The human-owned specification, and the execution model's judge
 │   └── execution_model/           # The execution model's harness: catalogue, explorer, simulated gateway, seeds
-├── scripts/                       # The gates (ty, CrossHair, mutation, coverage, execution model), monitors, data jobs, hooks
+├── scripts/                       # The services' launcher (start_services.sh), the gates (ty, CrossHair, mutation, coverage, execution model), monitors, data jobs, hooks
 ├── docs/                          # See "Documentation Map"
 ├── skills/                        # Agent skills: mmr-skill, mmr-loop-skill, mmr-verification, news
 ├── config_defaults/               # Bundled config templates
@@ -956,8 +996,8 @@ mmr/
 ├── CLAUDE.md                      # The operating manual
 ├── docker-compose.yml             # IB Gateway + MMR containers
 ├── Dockerfile                     # python:3.12-slim-bookworm + the locked requirements
-├── docker.sh                      # Docker/Podman build and run helper
-├── start_mmr.sh                   # Starts and supervises the services (restart with backoff, circuit breaker)
+├── run.sh                         # The front door: start, stop, status, doctor, cli - in Docker, without it, or hybrid
+├── docker.sh                      # Docker/Podman build and run helper (run.sh calls it)
 ├── requirements.txt               # GENERATED from uv.lock, hash-pinned; never edit by hand
 └── pyproject.toml                 # Package config, 62 runtime dependencies, tool configuration
 ```

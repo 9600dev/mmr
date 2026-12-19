@@ -588,7 +588,7 @@ live autonomous loop must run in an isolated context per this design.
    mounted at `/run/secrets/approver_key`) — never compose `environment:`, never
    `.mmr_env` (sourced by every login shell), never `~/.config/mmr` (bind-mounted
    and proposer-readable), never `trader.yaml`. Wrap only the trader_service
-   launch in `start_mmr.sh` with `env MMR_APPROVER_KEY=$(cat /run/secrets/...)`.
+   launch in `scripts/start_services.sh` with `env MMR_APPROVER_KEY=$(cat /run/secrets/...)`.
    `approve` resolves the key from that root-only file so the in-container
    operator types nothing (no `/proc/<pid>/cmdline` / shell-history exposure).
 3. **Proposer launch model** (given "usually host, occasionally docker"):
