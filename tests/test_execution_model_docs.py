@@ -917,8 +917,8 @@ def test_what_unit_w1_changed_is_said_and_what_it_names_is_in_the_tree():
     # wherever its history is there to be asked (a copy of the tree has none). Its bound and its kernel are
     # production's.
     quoted = sorted(set(re.findall(r'`([0-9a-f]{7,12})`', part)))
-    # (... and, since the bound of three seconds, the published tree with the unit at two seconds and the commit
-    # the gate ran on with the bound at three.)
+    # (... and, since the bound of three seconds, the tree with the unit at two seconds as it was published and the
+    # commit the gate ran on with the bound at three.)
     assert quoted == sorted({'03134fae', '8bedf8f9', '0860d1a2', 'd4e96c44', 'b90df3f9', '092b83e2',
                              '959a4e11', 'f9432bed', '44a61721', '46e531cc'}) and '@@' not in TEXT
     known = [commit for commit in quoted if subprocess.run(
@@ -1281,6 +1281,19 @@ def test_what_unit_w1_changed_is_said_and_what_it_names_is_in_the_tree():
         'placement.add_done_callback(ended)', 'unanswered = SuccessFail.fail(error=not_confirmed())',
         'unanswered.client_intent_id = client_intent_id']
     says(10, '`not_confirmed`, in `TraderServiceApi.place_order_simple`', '`ended`, in the same handler')
+    # Publication and the paper stack, since the tree with the bound at three seconds was published: the day, the
+    # hour it went onto the paper stack, and that nothing has traded there with it. The tree cannot answer for
+    # any of the three; what is held is that the part says them, and no longer says what was so before.
+    says(10, '**The tree with the bound at three seconds was published on 2026-12-19 (Sydney time), and has been '
+             'on the paper stack since 16:35 that day**',
+         'Nothing has traded there with the bound at three seconds: the venues were closed, and no order was asked '
+         'after the restart.',
+         'With the bound at three it is on the paper stack since 16:35 that day, deployed and verified, and has '
+         'not traded there.',
+         'so the unit\'s wait has not been seen on a gateway with its bound at three seconds (one round trip in a '
+         'regular session is owed)')
+    assert 'It has not traded there with the bound at three.' not in flat(part)
+    assert 'the unit has not traded on the paper gateway' not in flat(part)
     # Section 4: the run, the default tier and the ledger's measurement; sections 2 and 11: the broker's known
     # difference from the gateway.
     says(4, '| the twenty-first, with the unit\'s bound at three seconds and the model brought onto it: every clock '

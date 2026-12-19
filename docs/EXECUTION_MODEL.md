@@ -525,8 +525,9 @@ exploration, in the digests of the two scenarios against the broker that holds i
 position report; the one clock of the SDK bridge's helper that is staged against that
 broker; and words that no test reads (a comment over the exploration's pinned totals, a
 docstring of the simulated gateway and its list of unmeasured behaviour, the last two
-partly on the published tree already). 668 tests, 611 passed and 57 failed as they are
-pinned to, none red, no fault; 221,176 judgments in 20,412 worlds with 55,233 frames.
+partly in the tree with the unit at two seconds as it was published already). 668 tests,
+611 passed and 57 failed as they are pinned to, none red, no fault; 221,176 judgments in
+20,412 worlds with 55,233 frames.
 **Both of its digests are the twentieth's**, the two of unit W1: the same 668 tests ended
 the same way, and what was said in them is the same, finding by finding and file by file
 (`answered` 2,956, of which FN-A 523; `over` FN-K 16; 5,535 verdicts stood in tests that
@@ -2640,8 +2641,9 @@ report back, as what the model cannot rule out. None of these sequences was play
 against a gateway; the unit itself was tried on the paper gateway on 2026-12-19, with its
 bound at two seconds: once after an opening fill from flat in the regular session
 (`docs/REMEDIATION_2026-12.md`, the checks on the paper account, "Taken"), and then in the
-session that measured the thirteen first fills ("The bound of three seconds", below). It
-has not traded there with the bound at three.
+session that measured the thirteen first fills ("The bound of three seconds", below).
+With the bound at three it is on the paper stack since 16:35 that day, deployed and
+verified, and has not traded there.
 
 **And a sweep of the two trees against that broker, outside the catalogue: no verdict is
 new, and nothing is sent less.** After the gate the published tree and this one were set
@@ -3083,6 +3085,15 @@ comments: no line of the three placement files moved, so no `file:line` anchor o
 register or a pin did, and **no rule of the specification, no predicate, no symbol, no
 seed and no broker of the gateway was changed to bring the model onto it.**
 
+**The tree with the bound at three seconds was published on 2026-12-19 (Sydney time),
+and has been on the paper stack since 16:35 that day**: deployed, the stack verified
+after its restart, and the constant read as 3.0 in the running service. Nothing has
+traded there with the bound at three seconds: the venues were closed, and no order was
+asked after the restart. The unit with its bound at two seconds had been published
+earlier the same day and was on the paper stack from 04:52 to 16:35, which is where the
+session above ran; `44a61721` is that tree as it was published, and the tree that this
+part sets its own beside.
+
 *Before anything was adapted.* The model's sixteen files at the default tier: 2,548 tests,
 2,430 passed, 92 failed as they are pinned to, and 26 RED. Every one of the 26 failed at a
 clock, or at the literal of the bound: 23 in the reach ledger's file (the bound's own
@@ -3100,8 +3111,8 @@ scenarios, 27,897 sequences) and set against the record on file by the recorder'
 comparison: **150 are their record, to the digest** - the scenario against `position-late`
 and the 31 that only tier 3 explores among them - **and two differ, in their digests
 alone**: the two against `position-held`. Every judged step of those two, and every frame
-at the broker's socket, was written out on both trees (the published tree with the unit at
-two seconds, `44a61721`, and this one) and set side by side:
+at the broker's socket, was written out on both trees (the tree with the unit at two
+seconds as it was published, `44a61721`, and this one) and set side by side:
 
 | Scenario | Sequences | Judged steps | What differs |
 |---|---|---|---|
@@ -3335,11 +3346,14 @@ what a wait does that the socket's drop ends, or that a request's cancellation e
 its third second (no sequence has an event inside a request); what the deadline does to a
 direct order that ONLY reduces at the far end of its documented terms (that takes a fault
 of storage and a second client, which are not built: the one request that was staged near
-the deadline has an opening part); and the gateway: the unit has not traded on the paper
-gateway with the bound at three seconds, and the broker of the measured message order
-tells the late report after every fill of a flat position, where the gateway was seen to
-tell it late only after the first fill in a name that its list had no row for (section
-11). The unit's own tests hold the first two at the real `Trader`.
+the deadline has an opening part); and the gateway: the tree with the bound at three
+seconds is on the paper stack since 16:35 on 2026-12-19 (Sydney time), deployed and
+verified, and nothing has traded there with it, so the unit's wait has not been seen on a
+gateway with its bound at three seconds (one round trip in a regular session is owed);
+and the broker of the measured message order tells the late report after every fill of a
+flat position, where the gateway was seen to tell it late only after the first fill in a
+name that its list had no row for (section 11). The unit's own tests hold the first two
+at the real `Trader`.
 ---
 
 ## 11. Not built yet
