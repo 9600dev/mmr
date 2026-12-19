@@ -1139,7 +1139,7 @@ def test_what_unit_w1_changed_is_said_and_what_it_names_is_in_the_tree():
     assert 'as he was asked it' not in flat(part) and 'the quote read before the lock included' not in flat(part)
     record = flat((REPOSITORY / 'docs' / 'REMEDIATION_2026-12.md').read_text())
     for answer in ('"Wait 2 s, then as today"', '"Compare with expected size"', '"Yes, judge on the truth"',
-                   '"Accept it"', 'is then judged afresh',
+                   '"Accept it"', '"Yes, it follows"', 'is then judged afresh',
                    'waits up to 2 seconds for the position report, the row\'s size or the first positions read',
                    'a fill typed into TWS on the same instrument in the same moment costs one full 2 s wait',
                    'an order on an instrument that has just filled can be delayed by up to 2 s',
