@@ -176,8 +176,12 @@ Point 4 was the whole review. The revision was accepted on that sentence.
 ### What the guard reads (added 2026-12-20)
 
 Written from `scripts/invariants_guard.py` as it is on that day. The
-paragraph that opens this section is of July 2026 and is left as written.
-Since then the guard also checks that the protocol is THERE. It runs at two
+paragraph that opens this section names one of the guard's rules and is left
+as written. The guard has checked the commit message for the four points
+since the day the protocol was written (2026-07-28). Since 2026-12-14 it
+also reads git in one fixed form on every machine, holds a module of the
+specification that is not a test file to a rule of its own, and takes a
+property file that is renamed out of collection to be deleted. It runs at two
 stages of every commit, as two hooks of `.pre-commit-config.yaml`:
 
 - **At the commit (`invariants-guard`).** A commit that stages any file under
@@ -245,7 +249,7 @@ Nine sequences that were allowed to say one pinned thing are now allowed to
 say none." A pin is never deleted together with its property, reworded into
 passing, or turned into a skip.
 
-**A new file here** is entered in the mutation oracle
+**A new test file here** is entered in the mutation oracle
 (`pytest_add_cli_args_test_selection` in `pyproject.toml`) or, with its
 reason, in `_ORACLE_EXCLUSIONS` of `tests/test_verification_wiring.py`: that
 test fails otherwise.
