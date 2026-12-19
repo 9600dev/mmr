@@ -1533,7 +1533,7 @@ def test_on_the_host_a_command_is_started_as_it_was_built_whatever_the_host(host
 #
 # An exit that goes out today may not be lost to a repair, and which of the two
 # readings is the right one is a choice (every file of the project sets
-# TRADER_CONFIG absolute: start_mmr.sh, Dockerfile, docker-compose.yml). So the
+# TRADER_CONFIG absolute: start_services.sh, Dockerfile, docker-compose.yml). So the
 # move was taken out again and is the owner's to decide; until then a command is
 # started where it always was. The tests below hold that: the ways out of the
 # table above in such a session, with the configuration read by the real loader

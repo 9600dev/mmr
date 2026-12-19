@@ -6,7 +6,7 @@ WHY THIS FILE EXISTS (wave-2 register: gap G86, defects BUG-86 / BUG-87 / BUG-89
     ``MMRConfig.from_yaml`` and the write-back in ``Container.__init__`` decide which IB account
     and port a service connects to and whether it believes it is trading paper. Before this
     file the suite called ``from_yaml`` 79 times and never with ``TRADING_MODE`` in the
-    environment - the one input compose, the container entrypoint and ``start_mmr.sh`` all use -
+    environment - the one input compose, the container entrypoint and ``start_services.sh`` all use -
     and built a ``Container`` 57 times, never with ``TRADER_CONFIG`` different from its argument.
     Eleven wrong implementations of the precedence passed every test that executed the code:
     the environment's mode ignored, an explicit path beating ``TRADER_CONFIG``, each write-back
@@ -289,7 +289,7 @@ def typed(container: Container) -> tuple:
 # ═════════════════════════════════════════════════════════════════════════════════════════════
 
 class TestTheEnvironmentsModeDecides:
-    """docker-compose.yml, scripts/docker-entrypoint.sh and start_mmr.sh all hand the services
+    """docker-compose.yml, scripts/docker-entrypoint.sh and start_services.sh all hand the services
     their mode as TRADING_MODE in the environment. It beats the YAML key."""
 
     def test_live_in_the_environment_beats_paper_in_the_yaml(self, stack):

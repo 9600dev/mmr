@@ -1,4 +1,4 @@
-"""docker.sh and start_mmr.sh: the operational paths that touch a running stack.
+"""docker.sh and start_services.sh: the operational paths that touch a running stack.
 
 From the 2026-11-14 audit (B5.3-B5.5):
 
@@ -28,7 +28,7 @@ import pytest
 
 ROOT = Path(__file__).resolve().parents[1]
 DOCKER_SH = ROOT / 'docker.sh'
-START_MMR = ROOT / 'start_mmr.sh'
+START_SERVICES = ROOT / 'scripts' / 'start_services.sh'
 
 pytestmark = pytest.mark.skipif(sys.platform == 'win32' or shutil.which('bash') is None,
                                 reason='bash scripts')
@@ -49,7 +49,7 @@ def _run(script, *args, timeout=60, env=None):
     return process.returncode, output
 
 
-@pytest.mark.parametrize('script', ['docker.sh', 'start_mmr.sh', 'scripts/monitor_health.sh'])
+@pytest.mark.parametrize('script', ['docker.sh', 'scripts/start_services.sh', 'scripts/monitor_health.sh'])
 def test_scripts_parse(script):
     result = subprocess.run(['bash', '-n', str(ROOT / script)], capture_output=True, text=True)
     assert result.returncode == 0, result.stderr
@@ -444,11 +444,11 @@ def test_sync_all_filters_cover_the_dockerignore_secrets():
     assert '"${SYNC_ALL_FILTERS[@]}"' in script[script.index('sync_all() {'):]
 
 
-# ── start_mmr.sh: which scheduled jobs the scheduler is told to load ─────────
+# ── start_services.sh: which scheduled jobs the scheduler is told to load ─────────
 
 def _scheduled_jobs_started_by_the_script():
-    """The names after ``-s`` in start_mmr.sh's pycron command line."""
-    text = START_MMR.read_text()
+    """The names after ``-s`` in start_services.sh's pycron command line."""
+    text = START_SERVICES.read_text()
     body = text[text.index('run_pycron() {'):]
     body = body[:body.index('\n}')]
     return re.findall(r'-s\s+([A-Za-z0-9_]+)', body)
@@ -481,7 +481,7 @@ def test_the_start_script_does_not_hand_the_services_to_the_scheduler():
     assert not services & set(_scheduled_jobs_started_by_the_script())
 
 
-# ── start_mmr.sh: the restart circuit-breaker ────────────────────────────────
+# ── start_services.sh: the restart circuit-breaker ────────────────────────────────
 
 SUPERVISE_HARNESS = r'''
 set -e
@@ -508,7 +508,7 @@ stop_everything() {
     done
     kill $(jobs -p) 2>/dev/null || true
 }
-cleanup() {      # what start_mmr.sh's own cleanup() ends with
+cleanup() {      # what start_services.sh's own cleanup() ends with
     echo "STACK TORN DOWN exit=$CLEANUP_EXIT_CODE"
     stop_everything
     exit "$CLEANUP_EXIT_CODE"
@@ -610,7 +610,7 @@ def supervise(tmp_path):
     def run(scenario):
         home = tmp_path / f'home_{scenario}'
         home.mkdir()
-        code, output = _run(harness, START_MMR, scenario, home)
+        code, output = _run(harness, START_SERVICES, scenario, home)
         run_dir = home / '.local/share/mmr/run'
         breakers = sorted(path.name for path in run_dir.glob('*.breaker'))
         cron_log = home / '.local/share/mmr/logs/pycron_cron.log'

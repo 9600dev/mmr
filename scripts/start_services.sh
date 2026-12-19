@@ -1,6 +1,7 @@
 #!/bin/bash
 #
-# start_mmr.sh — start MMR services as foreground child processes
+# scripts/start_services.sh — start MMR services as foreground child processes
+# (this script was start_mmr.sh at the repository root until 2026-12-20)
 #
 # Normal mode: starts IB Gateway, waits for connectivity, launches all services
 # CLI mode:    verifies services are running, then launches mmr_cli
@@ -8,7 +9,8 @@
 
 set -e
 
-MMR_DIR="$(cd "$(dirname "$0")"; pwd)"
+# The repository root: this script lives in its scripts/ directory.
+MMR_DIR="$(cd "$(dirname "$0")/.."; pwd)"
 TRADER_CONFIG="${TRADER_CONFIG:-$HOME/.config/mmr/trader.yaml}"
 TRADING_MODE=""
 # Whether --paper or --live was given on THIS command line (never inherited:
@@ -142,7 +144,7 @@ print_api_keys() {
 # existing container; `--news -g` does a build → down → up cycle.
 #
 # We deliberately never invoke `scraper/docker.sh -g` directly from here:
-# that command ends with `compose logs -f` and would block start_mmr.sh
+# that command ends with `compose logs -f` and would block start_services.sh
 # forever, preventing the rest of the MMR boot from running. Build +
 # down + up gives the same end-state without tailing.
 start_news_stack() {
@@ -253,7 +255,7 @@ while [[ $# -gt 0 ]]; do
         ;;
     -h|--help)
         cat <<'USAGE'
-usage: start_mmr.sh [options]
+usage: start_services.sh [options]
 
 Modes (pick at most one):
   (default)            Hybrid mode — IB Gateway runs in a container, the
@@ -270,7 +272,7 @@ Modes (pick at most one):
   --cli                CLI-only — verify services are running (locally on
                        127.0.0.1:42001/42003/42005) and launch the
                        interactive `trader.mmr_cli`. Run this in a second
-                       terminal once a normal `./start_mmr.sh` is up.
+                       terminal once a normal `./scripts/start_services.sh` is up.
 
   --setup              Run the interactive setup wizard, write
                        ~/.config/mmr/trader.yaml, then exit. Auto-runs on
@@ -354,7 +356,7 @@ start_news_stack
 
 if [ "$DOCKER_MODE" = true ]; then
     if [ -f "$HOME/.mmr_env" ]; then
-        # If somebody runs `start_mmr.sh --docker` *inside* the MMR
+        # If somebody runs `start_services.sh --docker` *inside* the MMR
         # container, that's almost certainly a mistake (you'd be asking
         # the container to start its own host-side container stack).
         # Refuse loudly rather than silently doing nothing useful.
@@ -395,7 +397,7 @@ if [ "$DOCKER_MODE" = true ]; then
     fi
     echo ""
     echo "Next steps:"
-    echo "  ./start_mmr.sh --docker -g   # clean rebuild + restart + exec in"
+    echo "  ./scripts/start_services.sh --docker -g   # clean rebuild + restart + exec in"
     echo "  ./docker.sh -e               # shell into the MMR container"
     echo "  ./docker.sh -l               # tail logs from all containers"
     echo "  ./docker.sh -d               # stop and remove all containers"
@@ -679,7 +681,7 @@ wizard_ask() {
 
 # $1 (optional, given by the first-run block only): the mode this launcher was
 # told to start with --paper / --live. The mode prompt then offers THAT mode as
-# its default in place of the file's, so Enter on a first `./start_mmr.sh --live`
+# its default in place of the file's, so Enter on a first `./scripts/start_services.sh --live`
 # writes and reports live, the mode the stack is about to be started in. Without
 # it - `--setup`, and a first run with no mode flag - the prompt offers the
 # file's, as it always did.
@@ -843,7 +845,7 @@ run_setup() {
         warn "$key is not stated in the file: nothing was written for it, and the built-in default applies."
     done
     echo ""
-    info "Run again anytime with: ./start_mmr.sh --setup"
+    info "Run again anytime with: ./scripts/start_services.sh --setup"
     echo ""
 }
 
@@ -856,7 +858,7 @@ fi
 if [ "$FIRST_RUN" = true ] && [ ! -f "$HOME/.mmr_env" ]; then
     echo ""
     echo "First run detected. Running setup wizard..."
-    echo "(You can re-run this later with: ./start_mmr.sh --setup)"
+    echo "(You can re-run this later with: ./scripts/start_services.sh --setup)"
     if [ "$MODE_FLAG_GIVEN" = true ]; then
         run_setup "$TRADING_MODE"
     else
@@ -883,8 +885,8 @@ if [ "$FIRST_RUN" = true ] && [ ! -f "$HOME/.mmr_env" ]; then
         fail "The setup wizard wrote trading_mode: ${WIZARD_MODE}, and this launcher would start the stack in ${TRADING_MODE} mode (${launcher_mode_from}). Nothing was started."
         {
             echo "    $TRADER_CONFIG keeps what the wizard wrote (trading_mode: ${WIZARD_MODE})."
-            echo "    To start in ${WIZARD_MODE} mode:  ./start_mmr.sh --${WIZARD_MODE}${config_flag}"
-            echo "    To start in ${TRADING_MODE} mode:  ./start_mmr.sh --${TRADING_MODE}${config_flag}"
+            echo "    To start in ${WIZARD_MODE} mode:  ./scripts/start_services.sh --${WIZARD_MODE}${config_flag}"
+            echo "    To start in ${TRADING_MODE} mode:  ./scripts/start_services.sh --${TRADING_MODE}${config_flag}"
         } >&2
         exit 1
     fi
@@ -906,7 +908,7 @@ if [ "$FIRST_RUN" = true ] && [ ! -f "$HOME/.mmr_env" ]; then
                 break
                 ;;
             [Nn]|[Nn][Oo])
-                echo "Exiting. Start services later with: ./start_mmr.sh"
+                echo "Exiting. Start services later with: ./scripts/start_services.sh"
                 exit 0
                 ;;
         esac
@@ -1165,7 +1167,7 @@ if [ "$CLI_MODE" = true ]; then
     if [ "$SERVICES_OK" = false ]; then
         echo ""
         fail "one or more services are not running"
-        info "Start services first with: ./start_mmr.sh"
+        info "Start services first with: ./scripts/start_services.sh"
         exit 1
     fi
 
@@ -1194,7 +1196,7 @@ cd "$MMR_DIR"
 
 # ─── Restart-All (-g) Teardown ───────────────────────────────────────────────
 #
-# `start_mmr.sh -g` is the "burn it down and start over" button. Useful when
+# `start_services.sh -g` is the "burn it down and start over" button. Useful when
 # something is wedged: a stale Python service holding a port, a half-loaded
 # IB Gateway, or you just want a clean slate. We:
 #   1. SIGINT any leftover trader.{data,trader,strategy}_service processes
@@ -1277,7 +1279,7 @@ if [ "$IN_DOCKER" = true ]; then
     info "Running inside Docker — IB Gateway is a sibling container, skipping local start."
 elif check_tcp_port "$IB_HOST" "$IB_PORT"; then
     ok "IB Gateway already listening on $IB_HOST:$IB_PORT — reusing existing container"
-    info "  (use './start_mmr.sh -g' to force a fresh restart of everything)"
+    info "  (use './scripts/start_services.sh -g' to force a fresh restart of everything)"
 else
     # Not beside a RUNNING MMR container (BUG-199). `./docker.sh -i` stops and
     # removes every container named mmr-mmr / mmr_mmr before it recreates the
@@ -1541,7 +1543,7 @@ kv "supervision"      "crash -> restart w/ backoff; crash-loop -> exit 42 (conta
 kv ""                 "(web_dashboard / pycron crash-loop: that one service stays down)"
 echo ""
 info "Press Ctrl-C to stop all services"
-info "Run './start_mmr.sh --cli' in another terminal for the CLI"
+info "Run './scripts/start_services.sh --cli' in another terminal for the CLI"
 info "After startup, assert trade-readiness with: mmr verify"
 info "IB Gateway VNC: vnc://localhost:5901"
 echo ""
@@ -1571,7 +1573,7 @@ while true; do
                     fail "no scheduled job will run (db_backup, data_refresh_*, data_audit, preflight_*): fix ~/.config/mmr/pycron.yaml (see logs/pycron_cron.log), then restart the stack"
                     # Say so in pycron's own log too: that is where its last
                     # traceback is, and where the next reader will look.
-                    echo "$(date '+%Y-%m-%d %H:%M:%S') start_mmr.sh: pycron stopped by the restart circuit-breaker ($(cat "$RUN_DIR/$name.breaker")); no scheduled job will run until the stack is restarted" \
+                    echo "$(date '+%Y-%m-%d %H:%M:%S') start_services.sh: pycron stopped by the restart circuit-breaker ($(cat "$RUN_DIR/$name.breaker")); no scheduled job will run until the stack is restarted" \
                         >> "$HOME/.local/share/mmr/logs/pycron_cron.log" 2>/dev/null || true
                     PYCRON_SUP_PID=""
                 else

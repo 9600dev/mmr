@@ -1,4 +1,4 @@
-"""start_mmr.sh's setup wizard never writes a trading mode that YAML reads as "no value".
+"""start_services.sh's setup wizard never writes a trading mode that YAML reads as "no value".
 
 WHY THIS FILE EXISTS (BUG-87, the wizard's part)
 
@@ -37,7 +37,7 @@ WHAT IS STATED
 
 HOW
 
-    The repository's start_mmr.sh, whole, in the sandbox of tests/launch_mode_sandbox.py:
+    The repository's start_services.sh, whole, in the sandbox of tests/launch_mode_sandbox.py:
     ``--setup`` with the answers on standard input. The wizard starts nothing.
 """
 import itertools
@@ -64,7 +64,7 @@ ENOUGH_ENTERS = '\n' * 14                 # Enter at every prompt that follows
 
 
 def wizard(box, answers, enters=ENOUGH_ENTERS):
-    """`./start_mmr.sh --setup` with ``answers`` typed, one a line, at the wizard's first
+    """`./scripts/start_services.sh --setup` with ``answers`` typed, one a line, at the wizard's first
     prompt(s), and Enter at every prompt after them."""
     run = box.run(box.launcher, '--setup', stdin=''.join(answer + '\n' for answer in answers) + enters,
                   until=services_are_up)

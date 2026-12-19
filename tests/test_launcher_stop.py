@@ -1,4 +1,4 @@
-"""start_mmr.sh's stop sequence, executed (verification plan, wave 2: G114, X01-D43).
+"""start_services.sh's stop sequence, executed (verification plan, wave 2: G114, X01-D43).
 
 ``cleanup()`` is what runs when the launcher gets SIGINT or SIGTERM (``docker stop``, Ctrl-C, the
 restart circuit-breaker). It was covered by ``bash -n`` only: the supervise tests replace it with
@@ -26,10 +26,10 @@ from pathlib import Path
 import pytest
 
 ROOT = Path(__file__).resolve().parents[1]
-START_MMR = ROOT / 'start_mmr.sh'
+START_SERVICES = ROOT / 'scripts' / 'start_services.sh'
 TRADING = ('strategy_service', 'trader_service', 'data_service')
 SIDE = ('web_dashboard', 'pycron')
-GRACE_POLLS = 10                 # start_mmr.sh: `while [ $WAIT -lt 10 ]` around `sleep 1`
+GRACE_POLLS = 10                 # start_services.sh: `while [ $WAIT -lt 10 ]` around `sleep 1`
 
 pytestmark = pytest.mark.skipif(sys.platform == 'win32' or shutil.which('bash') is None, reason='bash scripts')
 
@@ -79,7 +79,7 @@ ok()   { printf 'OK: %s\n' "$*"; }
 sleep() { echo tick >> "$HOME/ticks"; command sleep 0.2; }
 
 extract() { sed -n "/^$1() {\$/,/^}\$/p" "$SRC"; }
-need() { [ -n "$1" ] || { echo "HARNESS: $2 not found in start_mmr.sh"; exit 3; }; }
+need() { [ -n "$1" ] || { echo "HARNESS: $2 not found in start_services.sh"; exit 3; }; }
 state="$(sed -n '/^RUN_DIR=/,/^CLEANUP_EXIT_CODE=/p' "$SRC")";  need "$state" "the supervision state"
 eval "$state"
 for name in supervise _svc_pid cleanup; do
@@ -164,7 +164,7 @@ class Stop:
                     (self.run_dir / f'{name}.pid').write_text(f'{process.pid}\n')
             process = subprocess.Popen(
                 [sys.executable, '-c', TRAMPOLINE,
-                 str(harness), str(START_MMR), str(self.home), sys.executable, str(service), mode, send,
+                 str(harness), str(START_SERVICES), str(self.home), sys.executable, str(service), mode, send,
                  str(exit_code), data, trader, strategy],
                 stdout=subprocess.PIPE, stderr=subprocess.STDOUT, text=True, start_new_session=True)
             try:
@@ -242,7 +242,7 @@ class TestTheGracePeriod:
 
 class TestCliMode:
     def test_a_cli_session_that_is_interrupted_touches_no_service_of_the_running_stack(self, tmp_path):
-        """`./start_mmr.sh --cli` is run in a second terminal beside a live stack; the pidfiles
+        """`./scripts/start_services.sh --cli` is run in a second terminal beside a live stack; the pidfiles
         it finds are that stack's."""
         stop = Stop(tmp_path, mode='cli', send='INT', other_session=TRADING + SIDE)
         assert stop.code == 0, stop.output

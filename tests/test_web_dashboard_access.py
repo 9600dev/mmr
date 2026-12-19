@@ -122,10 +122,10 @@ def test_main_passes_the_bind_host_to_uvicorn(monkeypatch, web_host, expected):
 def test_start_script_binds_all_interfaces_only_in_the_container():
     """The container needs 0.0.0.0 to be reachable through the port mapping
     (which compose pins to the host's loopback); the host must not get it."""
-    script = (ROOT / 'start_mmr.sh').read_text()
+    script = (ROOT / 'scripts' / 'start_services.sh').read_text()
     block = re.search(r'if \[ "\$IN_DOCKER" = true \]; then\n\s+WEB_BIND_HOST="([^"]+)"\n'
                       r'else\n\s+WEB_BIND_HOST="([^"]+)"\nfi', script)
-    assert block, 'start_mmr.sh no longer chooses the dashboard bind address by IN_DOCKER'
+    assert block, 'start_services.sh no longer chooses the dashboard bind address by IN_DOCKER'
     assert block.group(1) == '${WEB_HOST:-0.0.0.0}'
     assert block.group(2) == '${WEB_HOST:-127.0.0.1}'
     assert 'WEB_HOST="$WEB_BIND_HOST"' in script

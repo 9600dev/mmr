@@ -115,7 +115,7 @@ services:
       ZMQ_MESSAGEBUS_SERVER_ADDRESS: tcp://0.0.0.0
       ZMQ_DATA_RPC_SERVER_ADDRESS: tcp://0.0.0.0
       # Data-feed API keys. Forwarded from the host shell (or from
-      # ~/.config/mmr/secrets.env, sourced by docker.sh / start_mmr.sh
+      # ~/.config/mmr/secrets.env, sourced by docker.sh / scripts/start_services.sh
       # before compose runs). Compose only crosses the host→container
       # boundary for vars it explicitly references — without these
       # lines the keys are silently invisible inside the container even
@@ -152,7 +152,7 @@ services:
       interval: 60s
       timeout: 20s
       retries: 3
-      # start_mmr.sh waits for the gateway, then staggers service launches.
+      # scripts/start_services.sh waits for the gateway, then staggers service launches.
       start_period: 240s
     volumes:
       # Bind mount for logs/, tws_settings/ — host-visible for tailing/backup

@@ -17,7 +17,7 @@ hop that delivers it, so every hop could be deleted:
 The other direction matters as much: only a deliberate approver may carry the
 key. ``MMR.approve`` falls back to the PROCESS environment when it is given no
 key, and the AutoExecutor and the dashboard give it none - so in a process
-whose environment holds ``MMR_APPROVER_KEY`` (start_mmr.sh exports
+whose environment holds ``MMR_APPROVER_KEY`` (start_services.sh exports
 ~/.config/mmr/secrets.env to every service it launches) a strategy's own
 approval is a keyed approval. That is BUG-29, pinned here ``xfail(strict)``
 three ways: the two call sites structurally, and the harm end to end through
@@ -662,7 +662,7 @@ def test_control_the_same_auto_open_is_placed_when_the_tier_does_not_apply(
 def test_an_auto_open_above_the_threshold_is_refused_whatever_the_environment_holds(
         native_submit_owner, monkeypatch):
     """The same signal in a service whose environment holds the server's key -
-    what start_mmr.sh produces when the key is in ~/.config/mmr/secrets.env."""
+    what start_services.sh produces when the key is in ~/.config/mmr/secrets.env."""
     _set_env(monkeypatch, SERVER_KEY)
     ctx = native_submit_owner
 

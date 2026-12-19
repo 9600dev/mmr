@@ -1,4 +1,4 @@
-"""start_mmr.sh's setup wizard accepts `paper` or `live` at its mode prompt and nothing else.
+"""start_services.sh's setup wizard accepts `paper` or `live` at its mode prompt and nothing else.
 
 WHY THIS FILE EXISTS (decision 14c, the rider of decision 15; fix unit D21)
 
@@ -26,7 +26,7 @@ WHAT IS STATED
 
 HOW
 
-    The repository's start_mmr.sh, whole, in the sandbox of tests/launch_mode_sandbox.py:
+    The repository's start_services.sh, whole, in the sandbox of tests/launch_mode_sandbox.py:
     `--setup` with the answers on standard input. The wizard starts nothing.
 """
 import itertools
@@ -61,7 +61,7 @@ def other(mode: str) -> str:
 
 
 def wizard(box, answers, enters=ENOUGH_ENTERS):
-    """`./start_mmr.sh --setup` with ``answers`` typed, one a line, at the wizard's first
+    """`./scripts/start_services.sh --setup` with ``answers`` typed, one a line, at the wizard's first
     prompt(s), and ``enters`` after them (Enter at every prompt that follows; '' ends the
     input there)."""
     run = box.run(box.launcher, '--setup', stdin=''.join(answer + '\n' for answer in answers) + enters,

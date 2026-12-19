@@ -43,7 +43,7 @@ that start "lost its socket". A service process holds no connection but its own,
 
 The configuration directory is a sandbox (``trader.container.MMR_CONFIG_DIR``): nothing is read
 from or written to ``~/.config/mmr``. The stage's ``trader.yaml`` is written at the sandbox's
-DEFAULT path, which is how ``start_mmr.sh`` and the container launch the services (no
+DEFAULT path, which is how ``start_services.sh`` and the container launch the services (no
 ``--config``, no ``TRADER_CONFIG``).
 """
 from __future__ import annotations

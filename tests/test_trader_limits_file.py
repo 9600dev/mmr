@@ -384,7 +384,7 @@ class TestWithTraderConfigSetTheLoaderIsAskedAsItAlwaysWas:
     """The Container opens TRADER_CONFIG as it is written, and so does the limits loader when
     it is asked with no path - which is how ``connect()`` asked it before the fix. It still
     asks that way whenever the variable is set: in a start with TRADER_CONFIG exported (the
-    container, a host that exports it, ``start_mmr.sh --config``) the limits are loaded by
+    container, a host that exports it, ``start_services.sh --config``) the limits are loaded by
     the call that always loaded them."""
 
     @pytest.mark.parametrize('start', list(STARTS))

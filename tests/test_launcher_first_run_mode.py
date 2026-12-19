@@ -1,4 +1,4 @@
-"""start_mmr.sh on a FIRST RUN: the stack is started in the mode the setup wizard has just
+"""start_services.sh on a FIRST RUN: the stack is started in the mode the setup wizard has just
 written and reported, or not at all.
 
 WHY THIS FILE EXISTS (decision 68, defect BUG-122; fix unit D22)
@@ -7,7 +7,7 @@ WHY THIS FILE EXISTS (decision 68, defect BUG-122; fix unit D22)
     the setup wizard on it and asks "Start services now?". The wizard wrote the operator's
     answer and reported it - "Setup complete ... Trading mode: paper" - and the launcher then
     wrote ITS OWN mode over that line (its flag, or paper when it had none) and started the
-    stack in it. `./start_mmr.sh --live` with `paper` typed at the wizard - or just Enter:
+    stack in it. `./scripts/start_services.sh --live` with `paper` typed at the wizard - or just Enter:
     the prompt offered the template's [paper] whatever the flag said - started every service
     LIVE; no flag with `live` typed started them paper. The owner's answer: "Refuse the
     disagreement (recommended): start nothing, exit non-zero, state both".
@@ -19,8 +19,8 @@ WHAT IS STATED
        the file's, as before.
     2. After the wizard, when the mode it wrote differs from the mode this launcher would
        start (its flag, or paper when it has none): nothing is started, the status is 1, and
-       the output states both modes and the command for each (`./start_mmr.sh --live`,
-       `./start_mmr.sh --paper`). The file keeps what the wizard wrote. When they agree the
+       the output states both modes and the command for each (`./scripts/start_services.sh --live`,
+       `./scripts/start_services.sh --paper`). The file keeps what the wizard wrote. When they agree the
        stack starts as it did.
     3. `--setup` is not a first run: a mode flag beside it does not change the default it
        offers, and it compares nothing (it starts nothing).
@@ -32,7 +32,7 @@ WHAT IS STATED
 
 HOW
 
-    The repository's start_mmr.sh, whole, in the sandbox of tests/launch_mode_sandbox.py: no
+    The repository's start_services.sh, whole, in the sandbox of tests/launch_mode_sandbox.py: no
     ~/.config/mmr at all, the shipped config_defaults/ beside the launcher, the wizard's
     answers on standard input and `y` at "Start services now?". What a service "is given" is
     read from the recorder that stood in for it. (`read -p` shows no prompt when its input is
@@ -50,7 +50,7 @@ pytestmark = pytest.mark.skipif(not AVAILABLE, reason='bash scripts')
 
 ENTER = ''
 HOST_PORT = {'paper': '7497', 'live': '7496'}
-COMMAND_FOR = {'paper': './start_mmr.sh --paper', 'live': './start_mmr.sh --live'}
+COMMAND_FOR = {'paper': './scripts/start_services.sh --paper', 'live': './scripts/start_services.sh --live'}
 
 
 def other(mode: str) -> str:
@@ -247,7 +247,7 @@ class TestTheRefusal:
             assert f'{COMMAND_FOR[mode]} --config {chosen}' in run.output, run.output
 
     def test_it_is_made_on_a_first_run_with_cli_as_well(self, tmp_path):
-        """`./start_mmr.sh --cli` on a first run runs the wizard too, and would hand the CLI
+        """`./scripts/start_services.sh --cli` on a first run runs the wizard too, and would hand the CLI
         this launcher's mode: the same comparison, and no CLI is launched."""
         box, run = on_a_first_run(tmp_path, ('--cli',), 'live')
         assert_refused(box, run, wrote='live', would_start='paper')
@@ -269,7 +269,7 @@ class TestTheRefusal:
 class TestSetupAlone:
     @pytest.mark.parametrize('flag, says', [('--live', 'paper'), ('--paper', 'live')])
     def test_a_mode_flag_beside_setup_does_not_change_the_default_offered(self, tmp_path, flag, says):
-        """`./start_mmr.sh --setup --live` and Enter: the file's mode is kept, as before."""
+        """`./scripts/start_services.sh --setup --live` and Enter: the file's mode is kept, as before."""
         box = Sandbox(tmp_path)
         box.write_template(f'trading_mode: {says}')
         before = box.trader_yaml.read_bytes()

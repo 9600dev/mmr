@@ -4,7 +4,7 @@ WHY THIS FILE EXISTS (wave-2 register: gap G111, component X01-D45)
 
     In the container this script turns the TRADING_MODE compose gave it into the IB port
     (4004 paper, 4003 live), writes both - with the account and the config path - into
-    ~/.mmr_env, and execs start_mmr.sh, which reads that file back AFTER its own flag
+    ~/.mmr_env, and execs start_services.sh, which reads that file back AFTER its own flag
     parsing has reset the mode. No test file mentioned the script. Paper on port 4003, an
     unknown mode treated as live instead of exit 64, a default of live, the mode not
     normalised and .mmr_env not exporting the mode each passed all 470 tests that read a
@@ -14,9 +14,9 @@ HOW
 
     The real entrypoint is run whole in the sandbox of tests/launch_mode_sandbox.py, with the one
     directory it hard-codes (/home/trader) re-rooted into the sandbox. The script it execs is
-    a recorder here, so "what start_mmr.sh is handed" is that recorder's environment; the
-    file it writes is read back the way start_mmr.sh reads it (sourced by a shell).
-    tests/test_compose_mode.py runs the same entrypoint into the REAL start_mmr.sh.
+    a recorder here, so "what start_services.sh is handed" is that recorder's environment; the
+    file it writes is read back the way start_services.sh reads it (sourced by a shell).
+    tests/test_compose_mode.py runs the same entrypoint into the REAL start_services.sh.
 """
 import shlex
 import subprocess
@@ -36,13 +36,13 @@ def box(tmp_path):
 
 
 def run_entrypoint(box, **container_env):
-    script = box.entrypoint(start_mmr_stub=True)
+    script = box.entrypoint(start_services_stub=True)
     return box.run(script, env={name: value for name, value in container_env.items() if value is not UNSET})
 
 
 def exported_by(mmr_env) -> dict:
     """What a shell that sources the file ends up EXPORTING - which is what
-    start_mmr.sh (`source "$HOME/.mmr_env"`) and every service after it sees."""
+    start_services.sh (`source "$HOME/.mmr_env"`) and every service after it sees."""
     names = ('IB_SERVER_ADDRESS', 'IB_SERVER_PORT', 'TRADING_MODE', 'IB_ACCOUNT', 'TRADER_CONFIG')
     program = (f'. {shlex.quote(str(mmr_env))}; '
                + '; '.join(f'echo "{name}=$(printenv {name} || echo "<not exported>")"' for name in names))
@@ -70,10 +70,10 @@ REFUSED = ['both', 'papr', 'livee', 'paper,live', 'sandbox', '0', 'true']
 
 class TestModeToPort:
     @pytest.mark.parametrize('given, preset_port, mode, port', ACCEPTED)
-    def test_the_mode_is_normalised_and_decides_the_port_start_mmr_is_handed(self, box, given, preset_port, mode, port):
+    def test_the_mode_is_normalised_and_decides_the_port_start_services_is_handed(self, box, given, preset_port, mode, port):
         run = run_entrypoint(box, TRADING_MODE=given, IB_SERVER_PORT=preset_port, IB_ACCOUNT='U777')
         assert run.returncode == 0, run.output
-        handed = [call for call in run.calls if call['cmd'] == 'start_mmr.sh']
+        handed = [call for call in run.calls if call['cmd'] == 'start_services.sh']
         assert len(handed) == 1 and handed[0]['argv'] == []          # exec'd once, with no flag
         env = handed[0]['env']
         assert (env['TRADING_MODE'], env['IB_SERVER_PORT']) == (mode, port)
@@ -83,7 +83,7 @@ class TestModeToPort:
 
     @pytest.mark.parametrize('given, preset_port, mode, port', ACCEPTED)
     def test_the_environment_file_exports_the_same_mode_port_and_account(self, box, given, preset_port, mode, port):
-        """start_mmr.sh resets TRADING_MODE while parsing its flags and takes the container's
+        """start_services.sh resets TRADING_MODE while parsing its flags and takes the container's
         mode back from this file: a file that does not export it leaves the stack on the
         launcher's default, paper, whatever compose said."""
         run_entrypoint(box, TRADING_MODE=given, IB_SERVER_PORT=preset_port, IB_ACCOUNT='U777')
@@ -114,7 +114,7 @@ class TestWhatIsHandedOn:
         run = run_entrypoint(box, TRADING_MODE='paper')
         assert run.returncode == 0
         assert exported_by(box.home / '.mmr_env')['IB_ACCOUNT'] == ''
-        assert [call['env']['IB_ACCOUNT'] for call in run.calls if call['cmd'] == 'start_mmr.sh'] == ['']
+        assert [call['env']['IB_ACCOUNT'] for call in run.calls if call['cmd'] == 'start_services.sh'] == ['']
 
     def test_an_address_and_a_config_path_that_were_given_are_kept(self, box):
         elsewhere = box.root / 'elsewhere.yaml'
@@ -122,7 +122,7 @@ class TestWhatIsHandedOn:
         assert run.returncode == 0
         exported = exported_by(box.home / '.mmr_env')
         assert (exported['IB_SERVER_ADDRESS'], exported['TRADER_CONFIG']) == ('10.9.8.7', str(elsewhere))
-        handed = [call['env'] for call in run.calls if call['cmd'] == 'start_mmr.sh'][0]
+        handed = [call['env'] for call in run.calls if call['cmd'] == 'start_services.sh'][0]
         assert (handed['IB_SERVER_ADDRESS'], handed['TRADER_CONFIG']) == ('10.9.8.7', str(elsewhere))
 
     def test_the_configuration_directory_the_services_read_exists(self, box):
@@ -134,7 +134,7 @@ class TestWhatIsHandedOn:
 
 
 class TestTheConfigurationFileItLeavesForTheLauncher:
-    """The entrypoint does not write the mode into trader.yaml - start_mmr.sh, which it execs,
+    """The entrypoint does not write the mode into trader.yaml - start_services.sh, which it execs,
     does (tests/test_launcher_mode.py, tests/test_compose_mode.py). What it decides is WHICH
     file that will be: the shipped template on a first start, the operator's own ever after.
     Until these the sandbox had no config_defaults/ beside the launcher, so the copy found

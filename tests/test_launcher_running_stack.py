@@ -1,9 +1,9 @@
-"""start_mmr.sh on the HOST beside the Docker stack: a start that finds the gateway's port
+"""start_services.sh on the HOST beside the Docker stack: a start that finds the gateway's port
 closed does not remove the running MMR container.
 
 WHY THIS FILE EXISTS (second triage pass, defect BUG-199; fix unit C89)
 
-    `./start_mmr.sh` without `--docker` or `--cli` is the launcher for running the services
+    `./scripts/start_services.sh` without `--docker` or `--cli` is the launcher for running the services
     on the host beside a gateway container. With no flag or `--paper` it looks for the
     gateway's paper port, with `--live` for the live one, and when that port does not accept
     a connection it hands over to `./docker.sh -i` - which stops and REMOVES every container
@@ -38,7 +38,7 @@ WHAT IS STATED
 
 HOW
 
-    The repository's start_mmr.sh, whole, in the sandbox of tests/launch_mode_sandbox.py. That
+    The repository's start_services.sh, whole, in the sandbox of tests/launch_mode_sandbox.py. That
     sandbox's `docker` and `podman` are recorders that always fail ("no runtime"), so the
     launcher never gets as far as asking one anything. Here one of them is replaced by a
     STAND-IN RUNTIME: it records every call exactly as the recorders do, answers `info`, and

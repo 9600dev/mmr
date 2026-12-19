@@ -2,7 +2,7 @@
 
 Shared by tests/test_launcher_mode.py, tests/test_entrypoint_mode.py and
 tests/test_compose_mode.py (wave-2 register, gap G111): the shell lines that decide paper or
-live in production - start_mmr.sh's default, export and trading_mode rewrite, the container
+live in production - start_services.sh's default, export and trading_mode rewrite, the container
 entrypoint's mode -> port mapping - were covered by ``bash -n`` and nothing else.
 
 How a script is run here
@@ -50,7 +50,7 @@ from typing import Callable, Optional
 import pytest
 
 REPO = Path(__file__).resolve().parents[1]
-START_MMR = REPO / 'start_mmr.sh'
+START_SERVICES = REPO / 'scripts' / 'start_services.sh'
 ENTRYPOINT = REPO / 'scripts' / 'docker-entrypoint.sh'
 COMPOSE = REPO / 'docker-compose.yml'
 
@@ -74,13 +74,13 @@ SHELL_SPECIAL = '$`"\'\\*?[]{}()<>|&;!#~'
 # commented out - so the file mentions `trading_mode:` TWICE: a rewrite that is not anchored
 # at the start of a line, or that touches every mention, changes this text, and the tests that
 # compare the whole file notice. With a single mention "nothing else moved" could not fail.
-REST_OF_THE_YAML = ('# trading_mode: live     <- the other mode, commented out (start_mmr.sh rewrites the line above)\n'
+REST_OF_THE_YAML = ('# trading_mode: live     <- the other mode, commented out (start_services.sh rewrites the line above)\n'
                     'ib_paper_account: DU111\nib_live_account: U999\n'
                     'ib_paper_port: 7497\nib_live_port: 7496\n')
 
 # ── the file a deployment has ────────────────────────────────────────────────────────────────
 # The file above is small on purpose and has its `trading_mode:` on the FIRST line. No
-# deployment has that file: theirs is config_defaults/trader.yaml, which start_mmr.sh and the
+# deployment has that file: theirs is config_defaults/trader.yaml, which start_services.sh and the
 # entrypoint copy into ~/.config/mmr on a first run - the key on line 19, below a comment block
 # and six other keys, 200 lines in all - with whatever its mode line has come to hold. A rewrite
 # that only works on line 1, or only on a line it wrote itself, is "no rewrite" for every real
@@ -190,7 +190,7 @@ os.close(fd)
 if name in ('uv', 'python3'):
     rest = args[2:] if name == 'uv' and args[:2] == ['run', 'python'] else args
     if rest[:1] == ['-c']:
-        print('CONNECTED')              # start_mmr.sh's IB handshake probe
+        print('CONNECTED')              # start_services.sh's IB handshake probe
         sys.exit(0)
     module = rest[1] if rest[:1] == ['-m'] and len(rest) > 1 else ''
     if module in %(long_lived)r:
@@ -242,7 +242,7 @@ class Run:
         return [call for call in self.calls if call['cmd'] == name]
 
     def banner(self, label: str) -> Optional[str]:
-        """The value start_mmr.sh printed beside ``label`` in its 'Starting Services' block."""
+        """The value start_services.sh printed beside ``label`` in its 'Starting Services' block."""
         for line in self.output.splitlines():
             if line.strip().startswith(label):
                 return line.strip()[len(label):].strip()
@@ -271,10 +271,13 @@ class Sandbox:
         self._executable(self.bin / 'sleep', f'#!/bin/sh\nexec {shlex.quote(shutil.which("sleep"))} 0.02\n')
         for name in RECORDED:
             self._executable(self.bin / name, self._recorder(name))
-        # start_mmr.sh calls ./docker.sh for the gateway container; the sandbox's records and stops.
+        # start_services.sh calls ./docker.sh for the gateway container; the sandbox's records and stops.
         self._executable(self.app / 'docker.sh', self._recorder('docker.sh'))
-        self.launcher = self.app / 'start_mmr.sh'
-        shutil.copyfile(START_MMR, self.launcher)         # the real script, byte for byte
+        # The launcher sits where the repository has it - scripts/ under the application
+        # directory - because it finds that directory, and ./docker.sh in it, from its own path.
+        self.launcher = self.app / 'scripts' / 'start_services.sh'
+        self.launcher.parent.mkdir()
+        shutil.copyfile(START_SERVICES, self.launcher)    # the real script, byte for byte
         self.launcher.chmod(0o755)
 
     @staticmethod
@@ -305,20 +308,20 @@ class Sandbox:
 
     def install_config_defaults(self) -> None:
         """The repository's config_defaults/ beside the launcher, as in a checkout and in the
-        image: what start_mmr.sh and the entrypoint copy into ~/.config/mmr when a file is
+        image: what start_services.sh and the entrypoint copy into ~/.config/mmr when a file is
         not there yet. (Without it both copies find nothing and say nothing.)"""
         shutil.copytree(REPO / 'config_defaults', self.app / 'config_defaults')
 
     def close_ports(self, *ports) -> None:
         (self.root / 'closed_ports').write_text(' '.join(str(port) for port in ports))
 
-    def entrypoint(self, start_mmr_stub: bool) -> Path:
+    def entrypoint(self, start_services_stub: bool) -> Path:
         """The real entrypoint with the container's home directory re-rooted here.
 
         /home/trader is hard-coded in scripts/docker-entrypoint.sh (the file it writes, the
         script it execs). That one string is replaced by the sandbox HOME; nothing else is
-        touched. With ``start_mmr_stub`` the script it execs is a recorder, so the entrypoint
-        runs to its end; without, it execs the real start_mmr.sh copied above."""
+        touched. With ``start_services_stub`` the script it execs is a recorder, so the entrypoint
+        runs to its end; without, it execs the real start_services.sh copied above."""
         text = ENTRYPOINT.read_text()
         assert text.count('/home/trader') >= 5, 'the entrypoint no longer names /home/trader'
         # The script names that directory UNQUOTED (`cat > /home/trader/.mmr_env`, `exec ...`),
@@ -329,8 +332,8 @@ class Sandbox:
             'its directory unquoted: run pytest with a --basetemp free of spaces and shell metacharacters')
         script = self.root / 'docker-entrypoint.sh'
         script.write_text(text.replace('/home/trader', str(self.home)))
-        if start_mmr_stub:
-            self._executable(self.launcher, self._recorder('start_mmr.sh'))
+        if start_services_stub:
+            self._executable(self.launcher, self._recorder('start_services.sh'))
         return script
 
     # ── running ──────────────────────────────────────────────────────────────────────────────
@@ -369,7 +372,7 @@ class Sandbox:
                 # Whether the script was still up is decided HERE, before anything is killed, and
                 # not read from how it died. The teardown signals a whole process group, and a
                 # group does not die in one instant: when the script's foreground child - the
-                # `sleep` of start_mmr.sh's supervision loop - goes a moment before the shell
+                # `sleep` of start_services.sh's supervision loop - goes a moment before the shell
                 # does, the shell (`set -e`) sees a command fail and EXITS BY ITSELF, status 137,
                 # before its own signal reaches it. Read from the status, a stack that was up and
                 # supervised was then reported as a launcher that "ended by itself" - once in a

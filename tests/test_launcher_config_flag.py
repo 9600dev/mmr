@@ -1,10 +1,10 @@
-"""start_mmr.sh --config X: the file the script checks, edits and names is the file every
+"""start_services.sh --config X: the file the script checks, edits and names is the file every
 process it launches reads.
 
 WHY THIS FILE EXISTS (BUG-89, the launcher's half)
 
     ``--config X`` was assigned to a shell variable that was not exported, and the services
-    are launched without a ``--config`` of their own. So ``./start_mmr.sh --config X --live``
+    are launched without a ``--config`` of their own. So ``./scripts/start_services.sh --config X --live``
     checked that X exists, wrote ``trading_mode: live`` into X, printed "Config: X" - and
     started three services, the dashboard and the health probe on ~/.config/mmr/trader.yaml:
     another account, other ports, other risk limits, under a banner that named X. (When the
@@ -40,7 +40,7 @@ WHAT IS STATED
 
 HOW
 
-    The repository's start_mmr.sh, whole, in the sandbox of tests/launch_mode_sandbox.py. A
+    The repository's start_services.sh, whole, in the sandbox of tests/launch_mode_sandbox.py. A
     process "resolves" a file the way the services do: ``--config`` on its command line, else
     TRADER_CONFIG in its environment, else the default location - taken, if it is relative,
     from the directory the process was started in.

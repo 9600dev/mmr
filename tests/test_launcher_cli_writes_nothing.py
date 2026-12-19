@@ -1,8 +1,8 @@
-"""start_mmr.sh --cli: an invocation that launches no service leaves the configuration alone.
+"""start_services.sh --cli: an invocation that launches no service leaves the configuration alone.
 
 WHY THIS FILE EXISTS (BUG-88)
 
-    `./start_mmr.sh --cli` is what the launcher's own banner tells the operator to run in a
+    `./scripts/start_services.sh --cli` is what the launcher's own banner tells the operator to run in a
     second terminal beside a stack that is up. It launches no service - and it rewrote
     ``trading_mode:`` in trader.yaml to the launcher's mode on its way to the CLI. With no
     mode flag that mode is the default, paper: the file of a LIVE stack said paper afterwards,
@@ -34,7 +34,7 @@ WHAT IS STATED
 
 HOW
 
-    The repository's start_mmr.sh, whole, in the sandbox of tests/launch_mode_sandbox.py:
+    The repository's start_services.sh, whole, in the sandbox of tests/launch_mode_sandbox.py:
     HOME is a temporary directory and PATH holds recorders in place of ``uv``, ``python3``,
     ``nc``, ``docker`` and ``podman``. Nothing real is reached.
 """
@@ -111,7 +111,7 @@ class TestAnInvocationThatLaunchesNoServiceWritesNothing:
     def test_help_leaves_every_configuration_file_as_it_was(self, box, mode_line):
         before = a_whole_configuration(box, mode_line)
         run = ended(box, '--help')
-        assert run.returncode == 0 and 'usage: start_mmr.sh' in run.output
+        assert run.returncode == 0 and 'usage: start_services.sh' in run.output
         assert run.calls == []                                  # nothing was run at all
         assert configuration(box) == before
 

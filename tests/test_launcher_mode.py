@@ -1,4 +1,4 @@
-"""start_mmr.sh: the mode, port and configuration file the operator's command line names are
+"""start_services.sh: the mode, port and configuration file the operator's command line names are
 the ones every launched service is given.
 
 WHY THIS FILE EXISTS (wave-2 register: gap G111, defects BUG-88 / BUG-89)
@@ -13,7 +13,7 @@ WHY THIS FILE EXISTS (wave-2 register: gap G111, defects BUG-88 / BUG-89)
 
 HOW
 
-    The repository's start_mmr.sh is run WHOLE - not excerpts of it - in the sandbox of
+    The repository's start_services.sh is run WHOLE - not excerpts of it - in the sandbox of
     tests/launch_mode_sandbox.py: HOME is a temporary directory and PATH holds recorders in place
     of ``uv``, ``python3``, ``nc``, ``docker`` and ``podman``. What a service "is given" is
     read from the recorder that stood in for it: its argv and its environment. docker, uv, the
@@ -216,7 +216,7 @@ class TestTheModeEveryServiceIsGiven:
 # ═════════════════════════════════════════════════════════════════════════════════════════════
 # Every trader.yaml above has `trading_mode:` as its FIRST line, and the line says `paper` or
 # `live`. No deployment has that file. Theirs is the shipped config_defaults/trader.yaml, which
-# start_mmr.sh and the entrypoint copy into place: the key on line 19, below a comment block and
+# start_services.sh and the entrypoint copy into place: the key on line 19, below a comment block and
 # six other keys. And the line holds whatever the setup wizard was given - it writes a word as
 # typed: `Live`, `papr`, pinned further down, and until BUG-87 was fixed `~` and `null` too, which
 # a file can still hold - or what a hand left: no value, quotes, a trailing comment, a second
@@ -425,7 +425,7 @@ class TestTheConfigurationFile:
         assert {told_configuration_file(call, str(box.trader_yaml)) for call in run.services().values()} == {str(chosen)}
 
     def test_the_file_named_with_config_is_the_file_every_service_reads(self, started_with_config):
-        """(BUG-89, a strict xfail until it was fixed: start_mmr.sh assigned --config to an
+        """(BUG-89, a strict xfail until it was fixed: start_services.sh assigned --config to an
         unexported shell variable and launched the services without it, so it edited and
         reported one file while the services read ~/.config/mmr/trader.yaml. The table around
         this case is tests/test_launcher_config_flag.py.)"""
@@ -476,7 +476,7 @@ class TestCliMode:
         assert resolved_without_a_variable(box) == 'paper'
 
     def test_cli_leaves_the_configuration_file_of_a_running_stack_alone(self, box):
-        """The launcher's own banner tells the operator to run `./start_mmr.sh --cli` in
+        """The launcher's own banner tells the operator to run `./scripts/start_services.sh --cli` in
         another terminal. An invocation that starts no service changes no configuration.
 
         (BUG-88, a strict xfail until it was fixed: the launcher defaulted the mode to paper
@@ -496,7 +496,7 @@ class TestCliMode:
 
 def write_mmr_env(box, mode, port, account='U777'):
     """What scripts/docker-entrypoint.sh leaves in $HOME (tests/test_entrypoint_mode.py runs
-    the real one); its presence is how start_mmr.sh knows it is in the container."""
+    the real one); its presence is how start_services.sh knows it is in the container."""
     (box.home / '.mmr_env').write_text(
         'export IB_SERVER_ADDRESS="ib-gateway"\n'
         f'export IB_SERVER_PORT="{port}"\n'
@@ -582,7 +582,7 @@ class TestInsideTheContainer:
 # ═════════════════════════════════════════════════════════════════════════════════════════════
 
 def wizard(box, typed_mode, current='trading_mode: paper') -> str:
-    """`./start_mmr.sh --setup` with the operator typing ``typed_mode`` at the first prompt
+    """`./scripts/start_services.sh --setup` with the operator typing ``typed_mode`` at the first prompt
     and Enter at every other one. Returns the file's trading_mode line afterwards."""
     box.write_yaml(current)
     run = ended(box, '--setup', stdin=typed_mode + '\n' + '\n' * 12)
@@ -765,7 +765,7 @@ class TestTheSetupWizardOnTheFileADeploymentHas:
         assert run.returncode == 1, run.output
         refusal = run.output.split('Setup complete', 1)[1]
         assert 'wrote trading_mode: live' in refusal and 'in paper mode' in refusal, run.output
-        assert './start_mmr.sh --live' in refusal and './start_mmr.sh --paper' in refusal, run.output
+        assert './scripts/start_services.sh --live' in refusal and './scripts/start_services.sh --paper' in refusal, run.output
         assert run.launches() == {} and run.probes() == []
         assert box.trader_yaml.read_text() == shipped_template('trading_mode: live')
 
@@ -835,7 +835,7 @@ class TestTheSetupWizardOnTheFileADeploymentHas:
 # had - and no other line of the file has moved.
 
 def wizard_on(box, text: str, typed_mode: str) -> tuple:
-    """`./start_mmr.sh --setup` on a trader.yaml that holds ``text``: the operator types
+    """`./scripts/start_services.sh --setup` on a trader.yaml that holds ``text``: the operator types
     ``typed_mode`` at the first prompt and Enter at every other one. Returns (the lines of the
     file that state the mode afterwards, what the wizard reported as the mode under "Setup
     complete"). Every other line of the file is held to what it was, where it was."""
@@ -1046,7 +1046,7 @@ class TestTheSetupWizardWhereverTheModeLineIs:
 #
 # WHAT IS STATED
 #   1. Enter, `y` and `yes` (any case) start the services, as they did.
-#   2. `n` and `no` (any case) decline: status 0, "Start services later with: ./start_mmr.sh",
+#   2. `n` and `no` (any case) decline: status 0, "Start services later with: ./scripts/start_services.sh",
 #      nothing started.
 #   3. Any other answer is not taken for a yes: the launcher says which answers it understands
 #      and asks again - as often as it takes.
@@ -1054,7 +1054,7 @@ class TestTheSetupWizardWhereverTheModeLineIs:
 # In every case the file is what the wizard left.
 
 NOT_AN_ANSWER = 'is neither a yes nor a no'       # what the launcher says before it asks again
-DECLINED = 'Start services later with: ./start_mmr.sh'
+DECLINED = 'Start services later with: ./scripts/start_services.sh'
 NO_FLAG_OR_LIVE = [pytest.param((), 'paper', id='no flag'), pytest.param(('--live',), 'live', id='--live')]
 
 
@@ -1166,7 +1166,7 @@ CANNOT_BE_WRITTEN = 'cannot be written as the value of'       # what the wizard 
 
 
 def answered_at(box, key, *typed, text=None):
-    """`./start_mmr.sh --setup` on a trader.yaml that holds ``text`` (the shipped template
+    """`./scripts/start_services.sh --setup` on a trader.yaml that holds ``text`` (the shipped template
     unless given): Enter at the mode prompt and at every prompt before ``key``'s, ``typed`` in
     order at ``key``'s, and Enter at whatever is asked after that. Returns (the run, the file
     as it was)."""
@@ -1549,7 +1549,7 @@ class TestTheSandboxStaysClosed:
         path would run a different script. Refused with the remedy, not attempted."""
         box = Sandbox(tmp_path / 'a directory with spaces')
         with pytest.raises(AssertionError, match='--basetemp'):
-            box.entrypoint(start_mmr_stub=True)
+            box.entrypoint(start_services_stub=True)
 
 
 class TestWhatTheSandboxReportsOfAScriptItToreDown:
@@ -1558,14 +1558,14 @@ class TestWhatTheSandboxReportsOfAScriptItToreDown:
     itself" otherwise).
 
     The teardown kills the script's whole process group, and a group does not die in one
-    instant. start_mmr.sh runs under ``set -e`` and spends its life in ``sleep 2``: when that
+    instant. start_services.sh runs under ``set -e`` and spends its life in ``sleep 2``: when that
     child is killed a moment before the shell, the shell sees a failed command and exits BY
     ITSELF with status 137, before its own signal arrives. The sandbox used to read "still up"
     from how the script died, so that order - seen once in some dozens of runs of this file on
     a busy machine - turned a stack that was up and supervised into a failed test. Here that
     order is made to happen every time."""
 
-    # What start_mmr.sh is at the moment it is torn down, in five lines: `set -e`, and a loop
+    # What start_services.sh is at the moment it is torn down, in five lines: `set -e`, and a loop
     # around a foreground child. The trap says whether the shell left through its own exit.
     WAITS = ('#!/bin/bash\n'
              'set -e\n'

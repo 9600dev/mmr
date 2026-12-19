@@ -292,7 +292,7 @@ _api_key_status_d() {
 # Show whether data-feed API keys are configured. Reads from
 # $HOME/.config/mmr/secrets.env (if present, sourced for KEY=VALUE
 # lines), then env vars, then $HOME/.config/mmr/trader.yaml — first
-# non-empty wins. Same priority order as start_mmr.sh.
+# non-empty wins. Same priority order as scripts/start_services.sh.
 print_api_keys() {
     local secrets_file="$HOME/.config/mmr/secrets.env"
     if [ -f "$secrets_file" ]; then
@@ -577,7 +577,7 @@ build() {
 }
 
 # How long a container gets between SIGTERM and SIGKILL when this script
-# stops it. start_mmr.sh's cleanup needs up to ~10s to take the services down
+# stops it. start_services.sh's cleanup needs up to ~10s to take the services down
 # in order (strategy, trader, data) after SIGINT; a bare `rm -f` is SIGKILL
 # with no warning at all.
 STOP_GRACE_SECONDS=30
@@ -834,7 +834,7 @@ news_up() {
 down() {
     echo "Stopping all containers..."
     # -t: compose's default is 10s between SIGTERM and SIGKILL, which is about
-    # what start_mmr.sh's cleanup needs just to wait for the services. If this
+    # what start_services.sh's cleanup needs just to wait for the services. If this
     # compose does not take -t, the sweep below stops what is left, with the
     # same grace.
     $COMPOSE -f "$BUILDDIR/docker-compose.yml" down -t "$STOP_GRACE_SECONDS" 2>/dev/null || true
@@ -1022,7 +1022,7 @@ exec_in() {
 
 wait_for_healthy() {
     # `up -d` returns as soon as the containers are STARTED, which is not the
-    # same as usable: start_mmr.sh staggers the three service launches and the
+    # same as usable: start_services.sh staggers the three service launches and the
     # compose healthcheck allows a 240s start_period. Observed ~45s to green.
     # The old `-g` slept 3s and handed over a prompt where RPC wasn't answering
     # yet, so `mmr verify` / `status` failed for reasons that looked like bugs.

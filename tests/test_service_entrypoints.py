@@ -721,7 +721,7 @@ def stop_budgets() -> dict:
     tracker_waits = close_source.count('self.flush(timeout)') + close_source.count('.join(timeout)')
     trader_waits = _wait_timeouts(_function(ROOT / 'trader/trader_service.py', 'main', 'graceful_shutdown'))
     strategy_waits = _wait_timeouts(_function(ROOT / 'trader/strategy_service.py', 'main', 'stop_loop'))
-    cleanup = re.search(r'^cleanup\(\) \{$.*?^\}$', (ROOT / 'start_mmr.sh').read_text(), re.S | re.M).group(0)
+    cleanup = re.search(r'^cleanup\(\) \{$.*?^\}$', (ROOT / 'scripts' / 'start_services.sh').read_text(), re.S | re.M).group(0)
     (polls,) = re.findall(r'while \[ \$WAIT -lt (\d+) \]; do', cleanup)
     (poll_seconds,) = re.findall(r'^\s*sleep (\d+)$', cleanup, re.M)
     return {TRACKER: [close] * tracker_waits, TRADER_SERVICE: trader_waits, STRATEGY_SERVICE: strategy_waits,

@@ -14,7 +14,7 @@ WHAT IS HERE
       paper, and the ports it maps are the ones trader/config.py and the entrypoint name.
     * The chain end to end, with nothing real started: the environment compose builds for
       the MMR container (this file's own lines, interpolated for a given .env) is handed to
-      the REAL scripts/docker-entrypoint.sh, which execs the REAL start_mmr.sh, in the
+      the REAL scripts/docker-entrypoint.sh, which execs the REAL start_services.sh, in the
       sandbox of tests/launch_mode_sandbox.py. What each service was launched with is read
       from the recorder that stood in for it. docker is never run.
     * The same chain on the file a container has: the shipped config_defaults/trader.yaml,
@@ -98,14 +98,14 @@ class TestTheFile:
 
 
 # ═════════════════════════════════════════════════════════════════════════════════════════════
-# compose -> entrypoint -> start_mmr.sh -> the services
+# compose -> entrypoint -> start_services.sh -> the services
 # ═════════════════════════════════════════════════════════════════════════════════════════════
 
 def environment_in_the_sandbox(compose: dict, dotenv: dict, box: Sandbox) -> dict:
     """The environment compose builds for the MMR container, with the one path the image
     fixes re-rooted into the sandbox, like the entrypoint's own. It is never handed to a
     script as compose wrote it: on a machine that has /home/trader/.config/mmr/trader.yaml
-    the real start_mmr.sh would edit that file."""
+    the real start_services.sh would edit that file."""
     environment = container_environment(compose, 'mmr', dotenv)
     environment['TRADER_CONFIG'] = environment['TRADER_CONFIG'].replace('/home/trader', str(box.home))
     assert environment['TRADER_CONFIG'] == str(box.trader_yaml)
@@ -125,7 +125,7 @@ class TestTheModeComposeNamesIsTheModeEveryServiceGets:
         box.write_yaml('trading_mode: paper' if mode == 'live' else 'trading_mode: live')
         environment = environment_in_the_sandbox(compose, dotenv, box)
 
-        run = box.run(box.entrypoint(start_mmr_stub=False), env=environment, until=container_services_are_up)
+        run = box.run(box.entrypoint(start_services_stub=False), env=environment, until=container_services_are_up)
 
         assert run.returncode is None, run.output
         for module in LONG_LIVED:
@@ -146,7 +146,7 @@ class TestTheModeComposeNamesIsTheModeEveryServiceGets:
         box = Sandbox(tmp_path)
         box.write_yaml('trading_mode: paper')
         environment = environment_in_the_sandbox(compose, {'TRADING_MODE': 'both'}, box)
-        run = box.run(box.entrypoint(start_mmr_stub=False), env=environment, until=container_services_are_up)
+        run = box.run(box.entrypoint(start_services_stub=False), env=environment, until=container_services_are_up)
         assert run.returncode == 64 and run.calls == []
         assert box.trader_yaml.read_text().splitlines()[0] == 'trading_mode: paper'
 
@@ -180,7 +180,7 @@ class TestTheModeComposeNamesIsTheModeEveryServiceGets:
             was = box.trader_yaml.read_text()
         environment = environment_in_the_sandbox(compose, dotenv, box)
 
-        run = box.run(box.entrypoint(start_mmr_stub=False), env=environment, until=container_services_are_up)
+        run = box.run(box.entrypoint(start_services_stub=False), env=environment, until=container_services_are_up)
 
         assert run.returncode is None, run.output
         for module in LONG_LIVED:
@@ -216,7 +216,7 @@ class TestTheModeComposeNamesIsTheModeEveryServiceGets:
         box.trader_yaml.write_text(was)
         environment = environment_in_the_sandbox(compose, dotenv, box)
 
-        run = box.run(box.entrypoint(start_mmr_stub=False), env=environment, until=container_services_are_up)
+        run = box.run(box.entrypoint(start_services_stub=False), env=environment, until=container_services_are_up)
 
         assert run.returncode is None, run.output
         for module in LONG_LIVED:
