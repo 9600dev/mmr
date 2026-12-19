@@ -1,0 +1,505 @@
+"""run.sh, the front door: each command and option reaches what it should, and nothing else.
+
+    ./run.sh [start]              everything in Docker        -> ./docker.sh --start
+    ./run.sh [start] --no-docker  nothing in a container      -> uv sync, then the engine with --no-docker
+    ./run.sh [start] --hybrid     services here, gateway in a container -> the engine, as it always started
+    stop | restart | status | cli | setup | doctor | logs | shell | backup [name] | sync | help
+
+run.sh decides WHERE MMR runs. It decides nothing about paper or live: in the host modes
+--paper, --live and --config are handed to the engine (scripts/start_services.sh) exactly as
+typed, and in Docker mode - where the mode is TRADING_MODE in .env, read when the containers
+are created - they are refused with the reason, never ignored.
+
+How it is run here: the repository's run.sh and engine, byte for byte, in the closed world of
+tests/launch_mode_sandbox.py (a scratch HOME; ``uv``, ``nc``, ``docker``, ``podman`` and
+``./docker.sh`` are recorders). Where a test only asks what the engine was HANDED, the engine
+is a recorder too. docker, podman, uv and the network are never touched.
+"""
+from __future__ import annotations
+
+import json
+import os
+import re
+import shutil
+import subprocess
+
+import pytest
+
+from launch_mode_sandbox import AVAILABLE, BASH, REPO, SERVICES, Sandbox, a_running_launcher, services_are_up
+
+pytestmark = pytest.mark.skipif(not AVAILABLE, reason='bash scripts')
+
+RUN_SH = REPO / 'run.sh'
+SERVICE_PORTS = ('42001', '42003', '42005')
+ENGINE = 'start_services.sh'
+
+
+@pytest.fixture
+def box(tmp_path):
+    sandbox = Sandbox(tmp_path)
+    shutil.copyfile(RUN_SH, sandbox.app / 'run.sh')
+    (sandbox.app / 'run.sh').chmod(0o755)
+    shutil.copyfile(REPO / '.python-version', sandbox.app / '.python-version')
+    sandbox.write_yaml('trading_mode: paper')
+    # Nothing of MMR is running in this world unless a test says so. (The sandbox's `nc`
+    # answers "open" for every port it is not told is closed.)
+    sandbox.close_ports(*SERVICE_PORTS, '7424')
+    return sandbox
+
+
+def run_sh(box, *args, **kwargs):
+    return box.run(box.app / 'run.sh', *args, **kwargs)
+
+
+def engine_recorder(box):
+    """What the engine is HANDED: its argv and environment, recorded, and nothing started."""
+    box._executable(box.launcher, box._recorder(ENGINE))
+
+
+def handed(run, name):
+    return [call['argv'] for call in run.commands(name)]
+
+
+def container_calls(run):
+    """Every call that reached docker, podman or ./docker.sh."""
+    return [(call['cmd'], call['argv']) for call in run.calls if call['cmd'] in ('docker', 'podman', 'docker.sh')]
+
+
+# ── each command and option reaches what it should ───────────────────────────────────────────
+#: argv of run.sh -> (what ./docker.sh is handed, what the engine is handed); None = not called.
+REACHES = [
+    ((), (['--start'], None)),
+    (('start',), (['--start'], None)),
+    (('--news',), (['-n', '--start'], None)),
+    (('restart',), (['-g'], None)),
+    (('restart', '--news'), (['-n', '-g'], None)),
+    (('logs',), (['-l'], None)),
+    (('shell',), (['-e'], None)),
+    (('sync',), (['-s'], None)),
+    (('backup',), (['-B'], None)),
+    (('backup', 'before_run'), (['-B', 'before_run'], None)),
+    (('logs', '--hybrid'), (['-l'], None)),
+    (('--hybrid',), (None, [])),
+    (('start', '--hybrid'), (None, [])),
+    (('--hybrid', 'start'), (None, [])),
+    (('--hybrid', '--news'), (None, ['--news'])),
+    (('--no-docker',), (None, ['--no-docker'])),
+    (('start', '--no-docker'), (None, ['--no-docker'])),
+    (('restart', '--hybrid'), (None, ['-g'])),
+    (('restart', '--no-docker'), (None, ['--no-docker', '-g'])),
+    (('cli',), (None, ['--cli'])),
+    (('cli', '--hybrid'), (None, ['--cli'])),
+    (('cli', '--no-docker'), (None, ['--cli'])),
+    (('setup',), (None, ['--setup'])),
+    (('setup', '--no-docker'), (None, ['--setup'])),
+]
+
+
+@pytest.mark.parametrize('argv, reaches', REACHES, ids=[' '.join(argv) or '(nothing)' for argv, _ in REACHES])
+def test_each_command_reaches_what_it_should(box, argv, reaches):
+    to_docker_sh, to_engine = reaches
+    engine_recorder(box)
+    run = run_sh(box, *argv)
+    assert run.returncode == 0, run.output
+    assert handed(run, 'docker.sh') == ([to_docker_sh] if to_docker_sh is not None else []), run.output
+    assert handed(run, ENGINE) == ([to_engine] if to_engine is not None else []), run.output
+    if '--no-docker' in argv:
+        assert container_calls(run) == [], 'with --no-docker nothing may reach docker or podman'
+
+
+#: the mode and file options, as typed -> what the engine is handed after the mode's own word.
+MODE_OPTIONS = [
+    (('--paper',), ['--paper']),
+    (('--live',), ['--live']),
+    (('--config', 'other.yaml'), ['--config', 'other.yaml']),
+    (('--live', '--config', '/srv/My Disk/trader.yaml'), ['--live', '--config', '/srv/My Disk/trader.yaml']),
+    (('--config', 'a b.yaml', '--paper'), ['--config', 'a b.yaml', '--paper']),
+    (('--paper', '--live'), ['--paper', '--live']),      # the engine's own rule (the last one wins) is the engine's
+]
+
+
+@pytest.mark.parametrize('where, first', [('--hybrid', []), ('--no-docker', ['--no-docker'])])
+@pytest.mark.parametrize('typed, passed_on', MODE_OPTIONS, ids=[' '.join(typed) for typed, _ in MODE_OPTIONS])
+def test_paper_live_and_config_reach_the_engine_unchanged_in_the_host_modes(box, where, first, typed, passed_on):
+    engine_recorder(box)
+    run = run_sh(box, where, *typed)
+    assert run.returncode == 0, run.output
+    [call] = run.commands(ENGINE)
+    assert call['argv'] == first + passed_on
+    # run.sh names no mode and no file of its own: what the engine resolves is the engine's.
+    assert 'TRADING_MODE' not in call['env'] and 'TRADER_CONFIG' not in call['env']
+    assert call['cwd'] == str(box.root), 'the engine resolves a relative --config against the directory the command was typed in'
+
+
+@pytest.mark.parametrize('command', [(), ('start',), ('restart',)])
+@pytest.mark.parametrize('typed', [('--live',), ('--paper',), ('--config', 'other.yaml'), ('--live', '--config', 'x.yaml')],
+                         ids=lambda typed: ' '.join(typed))
+def test_paper_live_and_config_are_refused_in_docker_mode_with_the_reason(box, command, typed):
+    """In Docker the account is chosen by .env when the containers are created. Ignoring the
+    flag would start - or leave running - another mode than the one that was typed."""
+    engine_recorder(box)
+    (box.app / '.env').write_text('TWS_USERID=someone\nTRADING_MODE=paper\n')
+    run = run_sh(box, *command, *typed)
+    assert run.returncode == 2, run.output
+    assert run.calls == [], 'nothing may be started, asked or built'
+    assert 'does not apply to the Docker stack' in run.output and 'nothing was started' in run.output
+    if '--live' in typed or '--paper' in typed:
+        assert 'TRADING_MODE' in run.output and '.env' in run.output
+        assert 'That file says now: TRADING_MODE=paper' in run.output
+        assert './run.sh restart' in run.output
+    if '--config' in typed:
+        assert '--config names the trader.yaml of services started on this machine' in run.output
+    assert './run.sh --hybrid ' + ' '.join(typed) in run.output
+
+
+# ── --no-docker: nothing of MMR in a container ───────────────────────────────────────────────
+def test_no_docker_starts_the_services_beside_a_listening_gateway_and_never_calls_docker(box):
+    run = run_sh(box, '--no-docker', until=services_are_up)
+    assert run.returncode is None, run.output                 # up and supervised
+    assert container_calls(run) == []
+    assert run.calls[0]['cmd'] == 'uv' and run.calls[0]['argv'] == ['sync', '--project', str(box.app)], (
+        'the dependencies come first')
+    assert {launch['env']['TRADING_MODE'] for launch in run.services().values()} == {'paper'}
+    assert set(run.services()) == set(SERVICES)
+    assert ('127.0.0.1', '7497') in run.probes()
+
+
+@pytest.mark.parametrize('flag, port, other', [((), '7497', '7496'), (('--paper',), '7497', '7496'), (('--live',), '7496', '7497')])
+def test_no_docker_with_no_gateway_listening_starts_nothing_and_says_what_to_do(box, flag, port, other):
+    box.close_ports(*SERVICE_PORTS, '7424', port)
+    run = run_sh(box, '--no-docker', *flag)
+    assert run.returncode == 1, run.output
+    assert container_calls(run) == []
+    assert run.launches() == {}, 'no service, no dashboard, no probe of IB may be started'
+    for said in (f'127.0.0.1:{port}', 'TWS', 'IB Gateway', 'API', '7497', '7496', '--hybrid', 'Nothing was started'):
+        assert said in run.output, (said, run.output)
+
+
+def test_no_docker_looks_for_the_gateway_where_the_configuration_says_it_is(box):
+    """The gateway is the user's own: a standalone IB Gateway listens on 4002, not on the
+    7497 that the gateway container is mapped to."""
+    box.trader_yaml.write_text('trading_mode: paper\nib_server_address: 127.0.0.1\nib_paper_account: DU111\n'
+                               'ib_live_account: U999\nib_paper_port: 4002\nib_live_port: 4001\n')
+    box.close_ports(*SERVICE_PORTS, '7424', '7497', '7496')
+    run = run_sh(box, '--no-docker', until=services_are_up)
+    assert run.returncode is None, run.output
+    assert ('127.0.0.1', '4002') in run.probes() and ('127.0.0.1', '7497') not in run.probes()
+    assert container_calls(run) == []
+
+
+@pytest.mark.parametrize('command', [('status',), ('doctor',), ('stop',), ('cli',), ('setup',), ('restart',)])
+def test_no_command_calls_docker_or_podman_with_no_docker(box, command):
+    engine_recorder(box)
+    run = run_sh(box, *command, '--no-docker')
+    assert container_calls(run) == [], run.output
+
+
+@pytest.mark.parametrize('command', ['logs', 'shell', 'backup', 'sync'])
+def test_the_docker_conveniences_are_refused_with_no_docker(box, command):
+    run = run_sh(box, command, '--no-docker')
+    assert run.returncode == 2 and run.calls == [], run.output
+    assert '--no-docker never calls docker or podman' in run.output
+
+
+# ── --hybrid: the engine as it always started, call for call ─────────────────────────────────
+VOLATILE = ('_', 'SHLVL', 'PWD', 'OLDPWD')
+
+
+def _normalised(run, box):
+    """(command, arguments, directory, environment) of every call, with this sandbox's own
+    directory and the handshake's random client id taken out. Sorted: the services are
+    launched side by side."""
+    records = []
+    for call in run.calls:
+        argv = [re.sub(r'clientId=\d+', 'clientId=N', word.replace(str(box.root), '<box>')) for word in call['argv']]
+        env = {name: value.replace(str(box.root), '<box>') for name, value in call['env'].items() if name not in VOLATILE}
+        records.append(json.dumps([call['cmd'], argv, call['cwd'].replace(str(box.root), '<box>'), env], sort_keys=True))
+    return sorted(records)
+
+
+@pytest.mark.parametrize('flags', [(), ('--live',), ('--paper', '--config', 'elsewhere.yaml')], ids=lambda flags: ' '.join(flags) or '(none)')
+def test_hybrid_is_the_engine_as_it_starts_by_itself_call_for_call(tmp_path, flags):
+    def a_box(name):
+        sandbox = Sandbox(tmp_path / name)
+        shutil.copyfile(RUN_SH, sandbox.app / 'run.sh')
+        sandbox.write_yaml('trading_mode: paper')
+        sandbox.write_yaml('trading_mode: paper', sandbox.root / 'elsewhere.yaml')
+        sandbox.close_ports(*SERVICE_PORTS, '7424')
+        return sandbox
+
+    alone, behind = a_box('alone'), a_box('behind')
+    by_itself = alone.run(alone.launcher, *flags, until=services_are_up)
+    through = run_sh(behind, '--hybrid', *flags, until=services_are_up)
+    assert by_itself.returncode is None and through.returncode is None, (by_itself.output, through.output)
+    # run.sh's own look before it hands over: do the services already answer on this machine?
+    own = [call for call in through.calls[:len(SERVICE_PORTS)]]
+    assert [(call['cmd'], call['argv'][-1]) for call in own] == [('nc', port) for port in SERVICE_PORTS]
+    through.calls = through.calls[len(SERVICE_PORTS):]
+    assert _normalised(through, behind) == _normalised(by_itself, alone)
+    assert alone.trader_yaml.read_text() == behind.trader_yaml.read_text()
+
+
+def test_a_host_start_beside_services_that_already_answer_is_refused(box):
+    """The Docker stack's services answer on the same ports of this machine: a second set
+    started here would fight them (and share their run directory)."""
+    engine_recorder(box)
+    box.close_ports('42003', '42005', '7424')            # 42001 answers
+    for where in ('--hybrid', '--no-docker'):
+        run = run_sh(box, where)
+        assert run.returncode == 1, run.output
+        assert run.commands(ENGINE) == [] and container_calls(run) == []
+        assert 'already answer on this machine' in run.output and 'trader_service (port 42001)' in run.output
+        assert './run.sh stop' in run.output and './run.sh cli' in run.output
+
+
+@pytest.mark.parametrize('command', [(), ('start',), ('restart',)])
+def test_the_docker_stack_is_not_started_beside_services_running_on_this_machine(box, running_launcher, command):
+    process, _ = running_launcher
+    run = run_sh(box, *command)
+    assert run.returncode == 1 and container_calls(run) == [], run.output
+    assert f'their launcher is PID {process.pid}' in run.output and './run.sh stop' in run.output
+    assert process.poll() is None
+
+
+# ── inside the MMR container ─────────────────────────────────────────────────────────────────
+@pytest.mark.parametrize('argv', [(), ('start',), ('start', '--hybrid'), ('--no-docker',), ('restart',), ('stop',),
+                                  ('logs',), ('shell',)], ids=lambda argv: ' '.join(argv) or '(nothing)')
+def test_inside_the_container_nothing_is_started_or_stopped_and_mmr_is_named(box, argv):
+    engine_recorder(box)
+    (box.home / '.mmr_env').write_text('export TRADING_MODE="paper"\n')
+    box.close_ports()                                    # the container's services answer
+    run = run_sh(box, *argv)
+    assert run.returncode == 1, run.output
+    assert run.commands(ENGINE) == [] and container_calls(run) == [] and run.launches() == {}
+    assert 'this is the MMR container' in run.output and 'the CLI:  mmr ' in run.output
+    assert 'nothing was started' in run.output
+
+
+# ── doctor ───────────────────────────────────────────────────────────────────────────────────
+def _verdicts(output):
+    """'./run.sh --hybrid' -> 'yes' | 'NO' | 'skipped', from doctor's last block."""
+    block = output.split('Can it start?')[1]
+    found = {}
+    for line in block.splitlines():
+        match = re.match(r'\s+(yes|NO|skipped)\s+(\./run\.sh(?: --[a-z-]+)?)\s', line)
+        if match:
+            found[match.group(2)] = match.group(1)
+    return found
+
+
+def test_doctor_with_everything_there_says_every_way_can_start_and_changes_nothing(box):
+    before = sorted(str(path) for path in box.home.rglob('*'))
+    run = run_sh(box, 'doctor')
+    assert run.returncode == 0, run.output
+    assert _verdicts(run.output) == {'./run.sh': 'yes', './run.sh --hybrid': 'yes', './run.sh --no-docker': 'yes'}
+    assert sorted(str(path) for path in box.home.rglob('*')) == before
+    # It asks; it starts, builds and installs nothing.
+    assert {tuple(call['argv'][:2]) for call in run.calls if call['cmd'] in ('docker', 'podman')} <= {
+        ('info',), ('compose', 'version')}
+    assert {tuple(call['argv'][:2]) for call in run.calls if call['cmd'] == 'uv'} <= {('--version',), ('python', 'find')}
+    assert run.commands('docker.sh') == [] and run.launches() == {}
+
+
+MISSING = [
+    # what is taken away, the way asked for -> status, what must be said, the verdicts
+    ('uv', (), 0, 'uv is not installed', {'./run.sh': 'yes', './run.sh --hybrid': 'NO', './run.sh --no-docker': 'NO'}),
+    ('uv', ('--hybrid',), 1, 'curl -LsSf https://astral.sh/uv/install.sh | sh', None),
+    ('uv', ('--no-docker',), 1, 'uv is not installed', None),
+    ('runtime', (), 1, 'neither docker nor podman', {'./run.sh': 'NO', './run.sh --hybrid': 'yes', './run.sh --no-docker': 'yes'}),
+    ('runtime', ('--hybrid',), 0, 'https://docker.com/products/docker-desktop', None),
+    ('runtime', ('--no-docker',), 0, 'not looked at: --no-docker never calls docker or podman', None),
+    ('gateway', (), 0, 'nothing listening on 127.0.0.1:7497', {'./run.sh': 'yes', './run.sh --hybrid': 'yes', './run.sh --no-docker': 'NO'}),
+    ('gateway', ('--no-docker',), 1, 'start TWS or IB Gateway with its API enabled', None),
+    ('gateway and runtime', ('--hybrid',), 1, 'neither docker nor podman is installed to run one', None),
+    ('configuration', ('--hybrid',), 0, 'the first start creates it', None),
+]
+
+
+@pytest.mark.parametrize('missing, where, status, said, verdicts', MISSING,
+                         ids=[f'{missing} missing, doctor {" ".join(where)}'.strip() for missing, where, *_ in MISSING])
+def test_doctor_names_what_is_missing_and_fails_only_when_the_way_asked_for_cannot_start(box, missing, where, status, said, verdicts):
+    if 'uv' in missing:
+        (box.bin / 'uv').unlink()
+    if 'runtime' in missing:
+        (box.bin / 'docker').unlink()
+        (box.bin / 'podman').unlink()
+    if 'gateway' in missing:
+        box.close_ports(*SERVICE_PORTS, '7424', '7497')
+    if 'configuration' in missing:
+        shutil.rmtree(box.config_dir)
+    run = run_sh(box, 'doctor', *where)
+    assert said in run.output, run.output
+    assert run.returncode == status, run.output
+    if verdicts is not None:
+        assert _verdicts(run.output) == verdicts, run.output
+    if 'configuration' in missing:
+        assert not box.config_dir.exists(), 'doctor changes nothing'
+
+
+def test_doctor_inside_the_container_says_no_way_can_start(box):
+    (box.home / '.mmr_env').write_text('export TRADING_MODE="paper"\n')
+    run = run_sh(box, 'doctor')
+    assert run.returncode == 1 and 'this is the MMR container' in run.output, run.output
+
+
+# ── the dependency: uv ───────────────────────────────────────────────────────────────────────
+@pytest.mark.parametrize('where', ['--hybrid', '--no-docker'])
+def test_without_uv_nothing_is_installed_unasked_and_nothing_is_started(box, where):
+    engine_recorder(box)
+    (box.bin / 'uv').unlink()
+    box._executable(box.bin / 'curl', box._recorder('curl'))
+    box._executable(box.bin / 'sh', box._recorder('sh'))
+    run = run_sh(box, where)                             # stdin is a pipe: not a terminal
+    assert run.returncode == 1, run.output
+    assert run.calls == [], 'no installer, no engine'
+    for said in ('uv is not installed', 'curl -LsSf https://astral.sh/uv/install.sh | sh', 'brew install uv',
+                 'Nothing was installed', '--yes'):
+        assert said in run.output, (said, run.output)
+
+
+def test_yes_runs_the_official_installer_and_says_so(box):
+    engine_recorder(box)
+    (box.bin / 'uv').unlink()
+    box._executable(box.bin / 'curl', box._recorder('curl'))
+    box._executable(box.bin / 'sh', box._recorder('sh'))
+    run = run_sh(box, '--no-docker', '--yes')
+    assert handed(run, 'curl') == [['-LsSf', 'https://astral.sh/uv/install.sh']] and handed(run, 'sh') == [[]]
+    assert '--yes: running the official installer' in run.output
+    # The stand-in installed nothing, so uv is still missing: say so, start nothing.
+    assert run.returncode == 1 and run.commands(ENGINE) == [], run.output
+    assert 'uv is still not to be found' in run.output
+
+
+# ── stop and status ──────────────────────────────────────────────────────────────────────────
+@pytest.fixture
+def running_launcher(box, tmp_path):
+    """The services' launcher, running on this machine (see ``a_running_launcher``)."""
+    with a_running_launcher(box, tmp_path) as (process, note):
+        yield process, note
+
+
+@pytest.mark.parametrize('where', ['--hybrid', '--no-docker'])
+def test_stop_ends_the_services_by_the_launchers_own_signal(box, running_launcher, where):
+    process, note = running_launcher
+    run = run_sh(box, 'stop', where)
+    assert run.returncode == 0, run.output
+    assert process.wait(timeout=10) == 0 and note.read_text().strip() == 'stopped-by-its-own-signal'
+    assert f'PID {process.pid}' in run.output and 'stopped.' in run.output
+    assert container_calls(run) == []
+    assert ('IB Gateway container is left as it is' in run.output) == (where == '--hybrid')
+
+
+def test_status_names_the_running_launcher_and_what_answers(box, running_launcher):
+    process, _ = running_launcher
+    box.close_ports('42003', '7424')
+    run = run_sh(box, 'status', '--no-docker')
+    assert run.returncode == 0, run.output
+    for said in (f'running here, PID {process.pid}', '42001  trader_service: answering', '42003  data_service: closed',
+                 '42005  strategy_service: answering', 'answering on 127.0.0.1:7497 (paper port)',
+                 'not looked at (--no-docker never calls docker or podman)'):
+        assert said in run.output, (said, run.output)
+    assert process.poll() is None, 'status stops nothing'
+
+
+def test_a_lock_that_is_not_a_running_launcher_here_is_not_believed(box, running_launcher):
+    """The run directory is shared with the MMR container, whose launcher is PID 1 in there:
+    a lock written in another place, by a process that has ended, or naming a process that is
+    not the launcher is nobody to stop."""
+    process, _ = running_launcher
+    lock = box.launcher_lock
+    for text in (f'{process.pid} container\n', f'{os.getpid()} host\n', '1 container\n', '999999999 host\n', 'soon host\n', ''):
+        lock.write_text(text)
+        run = run_sh(box, 'stop', '--no-docker')
+        assert run.returncode == 0 and 'nothing to stop' in run.output, (text, run.output)
+        assert process.poll() is None, text
+
+
+def test_stop_with_nothing_running_says_so_and_stops_nothing(box):
+    run = run_sh(box, 'stop')                            # the recorder `docker` answers nothing: no runtime
+    assert run.returncode == 0 and 'Nothing to stop' in run.output, run.output
+    assert run.commands('docker.sh') == []
+
+
+def test_stop_takes_the_docker_stack_down_when_there_is_one(box):
+    box._executable(box.bin / 'docker', '#!/bin/sh\ncase "$1" in ps) echo 0123abcd ;; esac\nexit 0\n')
+    run = run_sh(box, 'stop')
+    assert run.returncode == 0 and handed(run, 'docker.sh') == [['-d']], run.output
+
+
+# ── the help is the parser's, and the parser's is the help ───────────────────────────────────
+def _parser_words():
+    """Every word a case arm of run.sh's parser accepts (its two catch-alls left out)."""
+    text = RUN_SH.read_text()
+    block = text.split('# ── parser ──')[1].split('# ── end parser ──')[0]
+    words = set()
+    for arm in re.findall(r'^ {8}([^\s()]+)\)$', block, re.M):
+        if arm not in ('-*', '*'):
+            words.update(arm.split('|'))
+    return words
+
+
+def _help_words(output):
+    """Every command and option the help lists: the first word(s) of each line indented by
+    exactly two spaces under Commands: and Options:, and the options under 'Where MMR runs'."""
+    words, section = set(), ''
+    for line in output.splitlines():
+        if line and not line.startswith(' '):
+            section = line
+            continue
+        match = re.match(r'  (\S.*?)(?:  |$)', line)
+        if not match or line.startswith('   '):
+            continue
+        entry = match.group(1)
+        if section.startswith('Commands:'):
+            words.add(entry.split()[0])
+        elif section.startswith(('Options:', 'Where MMR runs')):
+            words.update(word for word in re.split(r'[ ,]+', entry) if word.startswith('-'))
+    return words
+
+
+def test_help_names_every_command_and_option_the_parser_accepts_and_nothing_else():
+    accepted = _parser_words()
+    assert {'start', 'stop', 'restart', 'status', 'cli', 'setup', 'doctor', 'logs', 'shell', 'backup', 'sync', 'help',
+            '--no-docker', '--hybrid', '--paper', '--live', '--config', '--news', '--yes', '-h', '--help'} == accepted
+    for argv in (['--help'], ['-h'], ['help'], ['--hybrid', '--help']):
+        result = subprocess.run([BASH, str(RUN_SH), *argv], capture_output=True, text=True, env={'PATH': '/usr/bin:/bin', 'HOME': '/nonexistent'})
+        assert result.returncode == 0 and result.stderr == '', result.stderr
+        assert _help_words(result.stdout) == accepted, sorted(_help_words(result.stdout) ^ accepted)
+    assert result.stdout.count('  ./run.sh') >= 4, 'three or four examples'
+    # The short usage (what an unknown word prints) names the same commands and options.
+    short = subprocess.run([BASH, str(RUN_SH), '--nonsense'], capture_output=True, text=True, env={'PATH': '/usr/bin:/bin', 'HOME': '/nonexistent'})
+    named = set(re.findall(r'(?<![\w-])(--?[a-z][a-z-]*|[a-z]+)(?![\w-])', short.stderr.split('usage: ./run.sh', 1)[1].split('./run.sh --help')[0]))
+    assert accepted - {'-h', '--help'} <= named, sorted(accepted - named)
+
+
+UNKNOWN = [
+    (('--nonsense',), 'unknown option: --nonsense'),
+    (('-x',), 'unknown option: -x'),
+    (('begin',), 'unknown command: begin'),
+    (('--docker',), 'unknown option: --docker'),
+    (('start', 'now'), 'start takes no argument: now'),
+    (('backup', 'one', 'two'), 'backup takes one name at most'),
+    (('--config',), '--config needs the path of a trader.yaml'),
+    (('--hybrid', '--no-docker'), 'pick one'),
+    (('--no-docker', '--hybrid'), 'pick one'),
+    (('--no-docker', '--news'), '--news starts the news scraper\'s containers'),
+]
+
+
+@pytest.mark.parametrize('argv, said', UNKNOWN, ids=[' '.join(argv) for argv, _ in UNKNOWN])
+def test_a_command_line_it_does_not_understand_prints_a_short_usage_and_exits_2(box, argv, said):
+    engine_recorder(box)
+    run = run_sh(box, *argv)
+    assert run.returncode == 2, run.output
+    assert said in run.output and 'usage: ./run.sh' in run.output and './run.sh --help' in run.output
+    assert len(run.output.splitlines()) <= 6, 'a short usage, not the whole help'
+    assert run.commands(ENGINE) == [] and container_calls(run) == [] and run.launches() == {}
+
+
+def test_run_sh_parses_under_the_shells_it_has_to_run_under():
+    shells = {BASH, *(path for path in ('/opt/homebrew/bin/bash', '/usr/local/bin/bash') if os.access(path, os.X_OK))}
+    for shell in shells:
+        result = subprocess.run([shell, '-n', str(RUN_SH)], capture_output=True, text=True)
+        assert result.returncode == 0, (shell, result.stderr)
+    assert os.access(RUN_SH, os.X_OK), 'run.sh is run as ./run.sh'
+    assert 'eval' not in re.sub(r'#.*', '', RUN_SH.read_text())
