@@ -3680,7 +3680,7 @@ def test_three_more_requests_that_are_judged_on_the_true_position_are_what_a_pro
 # same model and the bound at two seconds):
 #
 #   ON THE TREE BEFORE the last request waits 1.95 s, until the two seconds after the fill are up, and is then read
-#   on the stale report - to the frame, to the answer and to the verdict what the rows against `position-held` are:
+#   on the stale report, as an order is against `position-held` (the wait runs out, and the report has not come):
 #     from flat, after a buy of 100 has filled:        a protective stop over the 100 is refused for good, nothing
 #                                                      sent (`I3/final`, FN-A answers); a direct exit of the 100
 #                                                      goes the way of an OPENING (previewed, then placed); where
@@ -3692,8 +3692,8 @@ def test_three_more_requests_that_are_judged_on_the_true_position_are_what_a_pro
 #                                                      nothing held (`I1a/unauthorised`, `I2/now` twice, FN-A)
 #     after the caller's own stop has sold 40 of 100:  a direct exit of 40 goes out BESIDE the stop's rest, 100 able
 #                                                      to sell against 60 (`I2/now` twice, FN-A)
-#   HERE it waits 2.45 s, for the report, and is judged on the true position - to the frame and to the answer what
-#   the rows against `position-late` are, and what the same request gets against a prompt broker on both trees.
+#   HERE it waits 2.45 s, for the report, and is judged on the true position, as an order is against
+#   `position-late` (the report comes inside the wait) and against a prompt broker on both trees.
 #   The strict specification says nothing of any step of any of the seven.
 #
 # ONE OF THE SEVEN CANCELS A WORKING STOP THAT THE TREE BEFORE KEPT (the last row): judged on the 60 that are held,
@@ -3755,8 +3755,8 @@ def test_a_position_report_between_the_old_bound_and_the_new_one_is_waited_for_a
     proposal is asked for nothing of a SELL of 150 is sent. The exit beside the rest of its
     owner's partly filled stop takes the stop's place and names it. The strict
     specification says nothing of any step. (What the tree before did with each, when its
-    two seconds ran out, is in the comment above: played there, and held here by the rows
-    against `position-held`, to which those plays are equal.)"""
+    two seconds ran out, is in the comment above: played there, with the same model. The
+    rows against `position-held` hold a wait that runs out on this tree.)"""
     probe = {'world': world, 'start': start, 'then': sequence.split(' > ')}
     scenario = dataclasses.replace(reach.scenario_of(reach.harness(), probe), disposition=W1_BETWEEN_THE_BOUNDS)
     steps: list = []
@@ -3900,7 +3900,8 @@ def test_a_direct_order_that_waits_out_the_bound_and_everything_else_meets_its_d
     assert its_work == round(before + (W1_BOUND - W1_BOUND_UNTIL_2026_12_19), 6) and before < deadline
     assert names_the_stop is (its_work < deadline)
     # The stop is gone and the exit is working, whatever the caller was told; the position report is still held.
-    assert ('SELL', 100.0, 'MKT') in _live(steps[-1].after) and 'STP' not in [kind for _s, _q, kind in _live(steps[-1].after)]
+    working = _live(steps[-1].after)
+    assert ('SELL', 100.0, 'MKT') in working and 'STP' not in [kind for _side, _quantity, kind in working]
     assert steps[-1].after.reported[X.conid] == 100.0 and played.orders == 2
 
 
