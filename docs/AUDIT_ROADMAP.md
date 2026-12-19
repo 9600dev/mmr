@@ -893,7 +893,7 @@ the paper gateway, several should be answered before a live gateway is armed.
   only `status` / `verify` do). Until then: the three steps under "Deploying a
   change to the watchdog" in `docs/MONITORING.md`.
 
-## Cluster K — found in the paper session of 2026-12-20
+## Cluster K - found in the paper session of 2026-12-20
 
 On Sunday 2026-12-20 (02:09 to 02:23 Sydney time, every venue closed, the
 paper account) the operator's order commands were run against resting orders
