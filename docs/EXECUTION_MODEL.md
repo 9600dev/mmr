@@ -538,8 +538,13 @@ again. The commits after the one it ran on are one staged sequence with its pin 
 reach ledger's file (the direct door's deadline: section 10), the range of the cost where
 the runner's head and the hook's comment quote it (comments, and no command), words (a
 docstring of the simulated gateway and a comment of the reach ledger's file, on what was
-measured on 2026-12-19; the reason and the comments of the deadline's pin, after the
-owner's answer on it), and this manual and its test: no test that a tier runs, no file
+measured on 2026-12-19; in that file also the comment and the docstring of the seven
+sequences staged against a report 2.5 s late, on what the bound at two seconds did with
+each, and the reason, the docstring and the comments of the deadline's pin, after the
+owner's answer on it), this manual and its test, and, outside the model, the
+repository's other documents and two tests of the unit's own file
+(`tests/test_order_waits_for_the_position_picture.py`: a stop and a close asked right
+after a sale that is reported between the two bounds): no test that a tier runs, no file
 that it is judged with, and of the simulated gateway a docstring alone.
 
 **The twentieth was the run of the model with the unit's bound at two seconds**: on the
@@ -3314,10 +3319,12 @@ more and nothing less was said: the waits themselves are in no tally, and the cl
 the scenarios' digests, two of which are other than they were. What came after the commit
 it ran on is no test that a tier runs and no file that a tier is judged with: the staged
 sequence of the deadline in the reach ledger's file, the range of the cost in two
-comments, this manual and its test, and words alone in a docstring of the simulated
-gateway, in a comment of the reach ledger's file and, after the owner's answer on the
-deadline, in the reason and the comments of its pin. (It took 23 to 24 minutes a process,
-93 minutes of CPU, at a load of 14 to 40, read every minute.)
+comments, this manual and its test, words alone in a docstring of the simulated
+gateway, in two comments and a docstring of the reach ledger's file and, after the
+owner's answer on the deadline, in the reason, the docstring and the comments of its pin,
+and, outside the model, the repository's other documents and two tests of the unit's own
+file (`tests/test_order_waits_for_the_position_picture.py`: section 4.1). (It took 23 to
+24 minutes a process, 93 minutes of CPU, at a load of 14 to 40, read every minute.)
 
 *The kill matrix, with the bound at three seconds.* No seed lost its anchor (the wiring
 test: every edit is in the tree exactly as often as its seed says). **Seven rows and the
