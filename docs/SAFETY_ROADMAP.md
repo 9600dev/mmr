@@ -1,9 +1,42 @@
 # MMR Safety Roadmap
 
-Staged hardening plan for the trading stack. Tranche 1 **shipped 2026-07-23**
-(in the repo, **not yet deployed** to the running container — see the
-2026-07-23 entry in [`OPERATIONAL_STATE.md`](OPERATIONAL_STATE.md) for the
-deployment checklist). Tranches 2-3 are designed, not built.
+Staged hardening plan for the trading stack. The dated sections below are the
+chronological record: each says what shipped on its date and is left as
+written. Where a later change made a sentence false of the tree, a dated note
+beside it says what is so now.
+
+**Status, 2026-12-20** (the tree at `32b84941`, which the paper stack runs;
+nothing here was measured on a live account):
+
+- **Tranche 1** (2026-07-23) - shipped, all five items, and part of the tree
+  the paper stack runs: the exit-class boundary, order math, the restricted
+  unpickler, the gauntlet, the invariants suite. Four descriptions in it have
+  been overtaken and carry a note in place: the exit-class predicate
+  (direction-aware, and a position-crossing order is split), the check states
+  (four, not three), the order rate (per owner, beside an account-wide
+  ceiling) and the resize grow (deferred by the server).
+- **Tranche 2** - Phase 0 (the verification toolchain) and Phase 1
+  (`ApprovedOrder`) shipped. Phase 2 (proposer/approver split) is built and
+  off by default. Phase 2b (proposer context isolation) is designed and
+  nothing of it is built. Turnover caps are built and off by default. Of the
+  five numbered items under "Tranche 2 - designed, not built": **1** (leverage
+  check on the direct order path) built, 2026-09-14; **2** (strategy runtime
+  isolation) built in part - callbacks run in a child process per strategy,
+  which is a liveness boundary and not a sandbox; **3** (`deal` contracts +
+  CrossHair) built; **4** (a reviewed grow path for resize) not built;
+  **5** (strategy manifest) built, 2026-07-25.
+- **Tranche 3** (kernel extraction) - not built as designed: there is no
+  `trader/kernel/` and no Rust port. Pure decisions have been extracted one
+  by one into contracted modules under `trader/trading/` instead.
+- **December 2026** - the order path as a whole was assessed, covered by
+  tests and repaired in part: the section "Execution verification and
+  remediation - December 2026" below.
+
+How the order path is verified today, and what that does not cover:
+[`VERIFICATION_2026-12.md`](VERIFICATION_2026-12.md) (the summary: method,
+counts, limits), [`EXECUTION_MODEL.md`](EXECUTION_MODEL.md) (the end-to-end
+model's manual) and [`REMEDIATION_2026-12.md`](REMEDIATION_2026-12.md) (the
+record: every repair, what is not built, the open questions).
 
 ---
 
@@ -30,12 +63,33 @@ deployment checklist). Tranches 2-3 are designed, not built.
    conId, oversized quantity that would flip the position, unreadable
    portfolio) means it's treated as an open and gated.
 
+   **Note, 2026-12-20 - two things in this principle have moved.** The
+   classifier is direction-aware and not size-clamped: an order whose quantity
+   would flip the position is no longer treated as an open whole. It is split,
+   its reduction is placed and only the remainder is gated ("Flip residual
+   CLOSED", below). And "never refusable" is not "always placed at once, at
+   the size asked": an exit must be structurally valid, it can be DEFERRED
+   behind working orders this client did not place or behind shares held for
+   want of a release record, it can wait up to 3 s before the account order
+   lock for the broker's position picture, and `mmr close` only reduces. The
+   December section below says where each of these is described. The rule
+   that governed every December repair is this principle applied to repairs:
+   a repair may refuse or report more for an opening and must not refuse,
+   shrink or delay an exit that goes out today.
+
 3. **Counterexample-first verification.** Every property claimed above is
    backed by a test that encodes the exact failure it prevents (the BRK.A
    bump, the poisoned pickle, the gated close, the not-evaluable-PnL open).
    When a property is violated in the field, the counterexample becomes a
    pinned regression test before the fix lands. The `tests/invariants/` suite
    (human-owned — see below) is the durable statement of what must stay true.
+
+   **Note, 2026-12-20.** Since December 2026 a defect that is found is pinned
+   BEFORE it is fixed: a test marked `xfail(strict=True)` states the behaviour
+   wanted, and the marker is removed only by the fix, in the same change. At
+   `32b84941` 650 collected tests carry such a marker. Each records a defect
+   that is not repaired; a pin shows the defect is reproducible and protects
+   nothing.
 
 4. **Fail closed on exposure, fail open on exits.** The two halves of the same
    rule: when a critical input can't be read (daily PnL, NetLiquidation, a
@@ -61,6 +115,17 @@ Files: `trader/trading/trading_runtime.py` (`order_reduces_exposure`,
   position in the pinned account. No position, unknown conId, a
   position-flipping oversize, or an unreadable portfolio all classify as an
   *open* (fail-closed).
+- **Note, 2026-12-20 - the bullet above describes the predicate as it WAS.**
+  Since 2026-07-25 the decision is `trader/trading/exit_class.py`
+  (`reduces_exposure`), direction-aware and deliberately independent of
+  quantity: a SELL against any net long is exit-class whatever its size, and a
+  BUY against any net short likewise. `Trader.order_reduces_exposure` only
+  resolves the signed position and delegates. An oversize is not classified
+  as an open: since 2026-07-27 `Trader.split_for_order()` is the one resolver
+  of how much of an order opens exposure, and a position-crossing order is
+  split into a reduction that is placed and a remainder that faces every gate
+  ("Flip residual CLOSED", below). No position, a flat position, an unknown
+  conId and an unreadable position still classify as an open.
 - **Gates apply only to exposure-increasing orders.** Exit-class orders skip
   the trading filter, leverage check, risk gate, and the
   `require_proposal_approval` gate entirely (the filter still runs in
@@ -90,9 +155,25 @@ Files: `trader/trading/trading_runtime.py` (`order_reduces_exposure`,
     "could not be read — fail-closed". This is by design; it self-clears
     within seconds and **closes are never affected**. Expect these lines in
     the first minutes of a session log after restart.
+  - **Note, 2026-12-20 - the checks have FOUR states**, wherever this page
+    says "tri-state". Since 2026-07-28 a check is `pass`, `fail`,
+    `skipped:<why>` (the check does not apply to this order: a forex
+    conversion is not position concentration, a cap is switched off) or
+    `unevaluable:<what>` (it applies and its input could not be read). The
+    chokepoint treats `unevaluable` exactly like `fail` for an
+    exposure-increasing order; "does this recorded check refuse?" has one
+    implementation, `gate_evidence.disqualifies`.
 - **Rate limit counts real orders.** The hourly rate check counts
   `ORDER_SUBMITTED` events (which the order paths actually write) instead of
   `SIGNAL` events (which they never wrote — the old check was dead code).
+  - **Note, 2026-12-20.** The count is per OWNER, and since December 2026 the
+    owner is the name the row will be stamped with
+    (`order_reference.order_owner`, `stamped_owner`, asked by both gate sites
+    through `Trader.stamped_owner`; the record's entries U26 and D87). Beside
+    it stands an account-wide ceiling, `max_opening_orders_per_hour`: it
+    refuses an opening once the last hour's opening submissions by any owner
+    have reached it, is off by default (0) and never asks an exit (the
+    record's entry D86).
 - **`RiskLimits` are operator-configurable** via a `risk_limits:` mapping in
   the `trader.yaml` the service was started with (`RiskLimits.load()`; `TRADER_CONFIG`, else `--config`, else `~/.config/mmr/trader.yaml`). Missing file/section =
   code defaults (unchanged). A present section with an unknown key or
@@ -111,6 +192,16 @@ Files: `trader/trading/trading_runtime.py` (`order_reduces_exposure`,
 open (trims are unaffected). This is accepted for now: growing the book
 should be a reviewed decision. If grow-resize is ever needed it gets its own
 reviewed path (tranche 2).
+
+**Note, 2026-12-20 - a grow is no longer "refused under
+`require_proposal_approval`": it is DEFERRED by the server in every
+configuration.** A resize is server-coordinated (`Trader.resize_position`)
+and what it may send is a pure function (`trader/trading/resize_plan.py`): a
+trim when the target lies between zero and the position, anything else
+`DEFERRED: coordinated resize supports reductions; use a reviewed proposal to
+grow`. A position with a working exit on the side the trim would trade is
+deferred with nothing changed, and there is no client-side cancel and
+re-create. The reviewed grow path (tranche 2, item 4) is not built.
 
 ### 2. Order math
 
@@ -205,7 +296,8 @@ Files: `trader/data/gauntlet_store.py` (new),
 `tests/test_gauntlet.py`.
 
 - `mmr strategies gauntlet strategies/foo.py --class Foo [--min-psr F]
-  [--name NAME]` runs four stages and records the verdict:
+  [--name NAME]` runs four stages (five since 2026-07-30: the note under S4)
+  and records the verdict:
   - **S1 — import allowlist (AST, no exec)**: denied imports (`os`, `sys`,
     `socket`, `subprocess`, `requests`/`urllib`/`http`, `ib_async`,
     `trader.messaging`, `trader.sdk`, `importlib`, `ctypes`,
@@ -223,6 +315,13 @@ Files: `trader/data/gauntlet_store.py` (new),
   - **S4 — PSR**: probabilistic Sharpe of the latest backtest run for this
     *exact source hash*, **record-only** by default (never fails on absence);
     `--min-psr F` makes it enforcing.
+  - **Note, 2026-12-20 - there are five stages.** **S5 - DSR** was added on
+    2026-07-30: the deflated Sharpe, PSR re-benchmarked against every
+    evaluation this source has ever had. Record-only by default;
+    `--min-dsr F` makes it a gate and it then fails closed when the trial
+    history cannot be read. PSR is not a gate (it scored 0.96 or more on all
+    thirteen sweeps measured on 2026-07-28, overfit ones included):
+    [`STRATEGY_EVALUATION.md`](STRATEGY_EVALUATION.md).
 - **Verdicts are keyed by the SHA-256 of the source bytes** in the
   append-only `gauntlet_runs` table (`GauntletStore`). Edit one byte and the
   PASS no longer applies.
@@ -314,6 +413,18 @@ the enforcement point). The workflow is encoded in the `mmr-verification` skill.
 `pydantic` v2 is now a runtime dependency (used for validated value objects;
 came in nearly free via FastAPI). None of the tooling enters the container.
 
+**Note, 2026-12-20 - the type gate has two scopes, and the 23 are gone.** The
+command is `uv run python scripts/ty_gate.py`. The kernel scope
+(`trader/trading/`, seven files of `trader/strategy/` with `auto_executor.py`
+among them, `trader/rebalance/`, `trader/lowfreq_live/`: 75 files) is held at
+zero diagnostics - its baseline `scripts/ty_baseline.json` is `{}`. The
+advisory scope (`trader/data/`, `trader/simulation/`, `strategy_runtime.py`,
+`sdk.py`, `config.py`, `container.py`: 47 files) has a baseline of its own,
+`scripts/ty_baseline_advisory.json` (87 recorded diagnostics), and can only
+ratchet down. Run once on `32b84941` (2026-12-20): kernel 0, advisory 84,
+none beyond baseline. The gate fails closed since 2026-07-25 ("Verification
+hardening", below).
+
 **Phase 1 — `ApprovedOrder` capability token (shipped).** File:
 `trader/trading/approved_order.py`. The single IB chokepoint
 `TradeExecutioner.subscribe_place_order_direct` now accepts **only** an
@@ -399,6 +510,37 @@ human workflow AND the auto-executor are byte-identical on deploy:
   filter and session changes, fill annotation and the reconciliation acts;
   `operator` (default) unrestricted; unknown role fails closed. On a Docker
   host the role travels into the container by name with a proxied command.
+- **Note, 2026-12-20 - what December 2026 changed in this phase** (each in
+  CLAUDE.md, "Behaviours changed 2026-12-13 to 2026-12-16", and in the record
+  under the unit named):
+  - *The tier's exemption of a flip* (first bullet) was withdrawn on
+    2026-07-27: only a reduction is exempt, and the opening remainder of a
+    position-crossing order faces the tier ("Flip residual CLOSED", below).
+  - *Exactly `0` is the only "off"* for `approver_required_above_usd`. A NaN,
+    an infinity, text, a boolean or an empty value is no threshold: it refuses
+    every opening at the tier, and a service started with one holds a
+    configuration finding and sends no opening at all (D27).
+  - *Under `require_proposal_approval` a direct order never carries the
+    authority to open.* The RPC passes `allow_open=False` for every direct
+    order; its own look at the position is an early refusal only, and the
+    server places what reduces the position it reads under the account order
+    lock (U01).
+  - *Only a proposal id that is exactly an `int` authorises an opening*:
+    `7.0`, `'7'` and `True` name the same stored row and authorise nothing
+    (D95).
+  - *`approve` sends the size that was reviewed* (the quantity column, or the
+    whole-share sizing of the amount), never a size read back from the
+    untrusted metadata (U05).
+  - *The trusted block* lists EVERY `ExecutionSpec` field (held to
+    `dataclasses.fields(ExecutionSpec)` by
+    `tests/test_propose_review_surface.py`) and carries `con_id`, the conId
+    approval is pinned to, with `con_id_check` (U06, D83). Known and not
+    repaired, found in the paper session of 2026-12-20: from the command line
+    `con_id_check` always reads `not checked: ...`, because `proposals show`
+    is a local command and the check asks trader_service's catalogue
+    ([`AUDIT_ROADMAP.md`](AUDIT_ROADMAP.md), Cluster K).
+  - *The role gate* is the allow-list described in the bullet above since
+    D80; it was a deny-list, asked after the container proxy.
 
 **Phase 2b — proposer context isolation (DESIGNED, not built — 2026-07-23).**
 The Phase-2 tier is already an un-forgeable, server-side hard boundary for
@@ -485,6 +627,19 @@ any regression is in proposing, caught on paper without capital risk); confirm
 host propose now round-trips to the container store; only then populate the key
 file, set the threshold above the auto-executor ceiling, and run P1/P2/P3 — so
 there is **no window where a real key sits on a leaky surface.**
+
+**Note, 2026-12-20 - Phase 2b is still designed and not built, all four
+steps.** The proposal store is not RPC-backed: `propose`, `proposals` and
+`reject` are local commands that open the DuckDB file themselves, and
+trader_service has no RPC for them. The secret-delivery step is unit D82 of
+the December plan (decision 13 of 2026-12-13: the SDK sends only the approver
+key it is handed, and the launcher gives the key to trader_service alone) and
+was never started (the record, "Not built").
+What December did build towards it is in Phase 2 above: the role gate is an
+allow-list asked before the container proxy, the CLI never forwards the
+approver key into the container, and the skill helpers cannot carry one.
+None of that keeps a same-host proposer from reading the key or the database:
+the go-live requirement above is not met.
 
 ## Verification hardening — SHIPPED (2026-07-25)
 
@@ -950,7 +1105,162 @@ tool actually see this?") of the code rather than the tooling.
 
 ---
 
+## Execution verification and remediation - December 2026
+
+Between 2026-12-10 and 2026-12-19 the code between a signal or an operator
+command and a broker order was assessed decision by decision, covered by
+tests, and its defects were numbered and repaired in part. This section says
+what that work means for this roadmap. It is not the account of the work:
+that is [`VERIFICATION_2026-12.md`](VERIFICATION_2026-12.md) (the question,
+the method, the counts, the limits),
+[`REMEDIATION_2026-12.md`](REMEDIATION_2026-12.md) (the record: one entry per
+merged repair, then what is not built and the open questions) and
+[`EXECUTION_MODEL.md`](EXECUTION_MODEL.md) (the end-to-end model's manual).
+The figures below were counted on the tree at `32b84941` on 2026-12-20 unless
+a line names another commit; no test was run to produce them.
+
+**What it is and is not.** Bounded evidence. A large part of the numbered
+defects is still open, many of them waiting for the owner's answer rather
+than for code (the summary, section 4, has the counts). Everything measured
+against a broker was measured on the paper gateway and the paper account;
+nothing was measured on a live account. The limits are listed in section 7
+of the summary and are repeated at the end of this section where they touch
+this roadmap.
+
+### The rule that governed every repair
+
+**A repair may refuse or report more for an OPENING order. It must not
+refuse, shrink or delay an exit that goes out today.** This is principle 2
+turned on the repairs themselves: a fix that makes an opening safer and
+costs one exit its placement is not a fix.
+
+It was held by a **differential of exits**. Before a repair of the order path
+is merged, a table of exits and protective orders (closes, partial sells,
+covers, stops, the emergency close, a strategy's close) is sent through the
+tree with the change, and every order and every cancel written to the
+broker's socket is compared with a column recorded on the tree before it. A
+cell that differs must be listed with the owner's sentence that accepts it.
+`tests/test_close_reduce_only_exit_differential.py` is the pattern. 156 test
+files are named for exits (`*exits*`, `*_exit_differential`); 25 of them are
+differentials by name and hold 2,019 collected tests. Repairs that could not
+show it were taken out again, or are pinned against themselves (the manual,
+section 10, "Made worse by a merged unit").
+
+Two more rules came with it and are now standing practice (the summary,
+section 6):
+
+- **A defect that is found is pinned before it is fixed**, and the pin is
+  removed only by the fix (the note under principle 3).
+- **Fixtures are not unit.** A second instrument and account, an exchange
+  rate other than 1, a multiplier of 100, a short position, more than one
+  working order: the examples before December almost never had them.
+
+### What it built that this roadmap planned, or that changes it
+
+Each line names where the behaviour is described: the record's entry by its
+unit id, and CLAUDE.md's section "Behaviours changed 2026-12-13 to
+2026-12-16" for the operator's view.
+
+| Roadmap item | What December built or changed | Record |
+|---|---|---|
+| Principle 2: what an exit can meet | An order this client did not place (typed into TWS, sent by another API client) holds its shares and is never cancelled by MMR: an exit beside it is cut to the free shares or DEFERRED, naming the order | D37, D38, D39 |
+| | An exit that meets shares held for want of their release record waits whole and cancels nothing | D03b |
+| | An order waits up to 3 s, before the account order lock, where the trader knows its position picture is incomplete or behind (a fill of its own order the broker's size does not reflect yet, a position row with no size, positions unread on a new connection), and is then judged afresh | W1, W1b |
+| | `mmr close` only reduces, in every configuration | D34 |
+| | A reduction waits for no quote; an opening is sized or valued only on a usable quote | D41, D58, D60, D61 |
+| | What a placement cancelled is named by that placement on every path; after an IB rejection the displaced exits are put back, no larger than the position, and the reply says when a restored stop's cancellation had been asked for | U19, D35, D36, D57, W2 |
+| Tranche 1, item 1: gates | Under `require_proposal_approval` no direct order carries the authority to open | U01 |
+| | A `trader.yaml` that is not understood: the service starts, says so, refuses every opening and serves every exit | D27 |
+| | No opening until a connection's set-up has completed, and none on a login that does not manage the configured account; an exit refused while a set-up is owed can be asked again | D07, D07b, D29 |
+| | The order rate is counted under the owner a row is stamped with; an account-wide ceiling on opening orders per hour exists, off by default | U26, D86, D87 |
+| Tranche 1, item 4: gauntlet | Any value of `MMR_GAUNTLET_ENFORCE` but unset, empty or `0` enforces; a PASS recorded after a disarmed load arms only on the operator's `enable` or `reload` | D28, D32 |
+| Phase 2: proposer/approver | The note at the end of Phase 2, above | U05, U06, D80, D83, D95 |
+| Tranche 2, item 3: contracts | 42 contracted functions in 15 modules became 159 in 54; 39 CrossHair targets became 152. A contract on a path an exit can pass may be asked guarded and counted, so that its failure is reported and does not stop the order: six functions are asked that way. Every other contract on the order path still refuses the placement that meets its failure, an exit included | C98, W3 |
+| Tranche 3: kernel extraction | Pure decisions were extracted, most of them unchanged, from the runtime code into modules of their own under `trader/trading/` (`gate_evidence`, `reduction_capacity`, `resize_plan`, `gate_valuation`, `proposal_authorization`, `position_picture` and others), each with contracts and a CrossHair target. There is still no closed-world `trader/kernel/` | the summary, section 1 |
+| "Verification hardening" | Modules in the mutation scope: 24 became 72. Test files under `tests/invariants/`: 25 became 98. Functions under `@given`: 124 became 1,059. Test files holding a Hypothesis state machine: 1 became 23 | the summary, sections 1 and 2 |
+
+### The execution model: the standing end-to-end check
+
+Every layer above checks one decision or one component. The execution model
+checks the order path as a whole. `tests/execution_model/` boots production's
+own SDK, RPC handlers, `Trader`, executioner, risk gate, journals and
+`ib_async` around a simulated IB gateway (only the socket, the broker, the
+clock and the ZMQ sockets are the harness's) and drives every sequence of a
+stated alphabet of caller actions and broker events to a stated depth. Each
+step is judged at the broker's socket by an executable specification of what
+may reach the broker and what the caller may be told,
+`tests/invariants/execution_spec.py` (19 rules in 52 clauses), which imports
+nothing of the code it judges and is part of the owner's specification.
+
+- **The gate is tier 2**: 15,940 sequences in 121 scenarios, three steps
+  deep where opening is allowed. `scripts/run_execution_model.sh` runs it and
+  says GREEN only when the run is evidence (the tier was collected whole,
+  nothing was skipped) and every test passed or failed exactly as it is
+  pinned. Its last runs on record are of 2026-12-19, on the tree with the
+  position-picture bound at 3 s (`46e531cc` and `5735031b`): GREEN, 668
+  tests, 611 passed and 57 failed as pinned.
+- **A kill matrix** of 81 rows (71 seeded defects that a rule must name, 6
+  declared gaps of the harness, 4 controls) checks the checker. The whole
+  matrix was last run at once on an earlier tree of the fix units; on their
+  final tree and on every tree since, its rows were run in parts.
+- **A reach ledger** says which branches of the ten placement functions the
+  exploration takes: 583 of 1,104, with a signed line for each of the other
+  521. No signature has been reviewed by the owner yet.
+- **When**: tier 2 before a change to the order path is pushed; the kill
+  matrix on any change to the harness or the specification. Nothing runs
+  either on a schedule and the repository has no CI.
+- **What it cannot say**: it is three steps, two instruments, one request at
+  a time and a modelled broker. The AutoExecutor, the strategy service, the
+  CLI, FX, options and futures are outside it. Its pinned findings (the
+  manual, section 10) are places where the order path is known to leave the
+  specification; none is signed off.
+
+### What is still open here
+
+- **Phase 2b**, all of it (the note at its end). Until the proposer cannot
+  read the approver key or the database, the tier is not a hard boundary
+  against a proposer on the same host.
+- **Tranche 2**: load-time enforcement of the import allowlist and no-network
+  strategy workers (item 2); a reviewed grow path for resize (item 4).
+  **Tranche 3** as designed. The **explicit wire codec** that replaces the
+  dill fallback (tranche 1, item 3).
+- **The two known limits of the order path**, both narrowed by unit W1 and
+  neither closed: for a moment after a fill the next order can be classified
+  on the position as it was before, where the broker's report does not come
+  inside the 3 s or the fill was not this trader's own; and a close asked in
+  the first moments of a connection can be refused once on a halted or stale
+  quote. CLAUDE.md has both under "KNOWN LIMIT"; the model pins the first as
+  FN-A, FN-AB and FN-B. On the paper gateway the wait has been seen after an
+  opening fill (2026-12-19, at the earlier bound of 2 s) and, on 2026-12-20
+  with every venue closed, for positions unread on a new connection (once,
+  0.53 s). Nothing has filled there with the bound at 3 s, and a report that
+  does not come inside the bound, two own fills inside it and a position row
+  without a size have not been seen on a gateway.
+- **The gates that are not re-recorded.** No mutation pass was made after the
+  remediation: `scripts/mutation_baseline.json` holds floors for 23 of the 72
+  modules in scope, recorded on 2026-11-15, and a pass through the runner
+  cannot complete on the current tree until one test of the mutation oracle
+  is put right. `scripts/coverage_baseline.json` does not exist, so the
+  coverage gate fails by design; coverage was 74% of the lines and 67% of the
+  branches of `trader/` when first measured on 2026-12-10 and has not been
+  measured since. CrossHair has not been run over all 152 targets (147 on
+  the last full run). The serial run of the whole suite was made once at
+  this size and was not clean.
+- **Everything the record lists**: "Not built" (each planned unit that was
+  never started, with what it waits for), "Test and spec revisions the owner
+  has not signed", "Checks on the paper account" (what was measured and what
+  is still owed on a gateway) and "Open questions for the owner".
+- **Found in the paper session of 2026-12-20 and not repaired**: five items,
+  none about what reaches the broker
+  ([`AUDIT_ROADMAP.md`](AUDIT_ROADMAP.md), Cluster K).
+
+---
+
 ## Tranche 2 — designed, not built
+
+**Note, 2026-12-20 - the heading and the text below are of 2026-07-23.** Of
+the five items, 1, 3 and 5 are built, 2 in part, 4 not. Each item now ends
+with its status; the item's own text is left as it was written.
 
 Priority order is roughly as listed; items are independent unless noted.
 
@@ -965,6 +1275,10 @@ two next-up items after this pass.
    `executioner.place_order` currently run filter + risk gate but not the
    whatIf margin/leverage check that `place_expressive_order` has; unify so
    every exposure-increasing path is leverage-checked. **(Deferred — next up.)**
+   **Status, 2026-12-20: BUILT (2026-09-14).** Both paths ask one method,
+   `Trader.margin_checks` (the executioner's `place_order` and
+   `_place_expressive_order`), and it fails closed on an unreadable margin
+   input.
 2. **Strategy runtime isolation ladder.** Step 1: the gauntlet's import
    allowlist becomes *enforced at load time* (today it's a deploy-time scan —
    a passing file could still `__import__` dynamically). Step 2:
@@ -973,15 +1287,39 @@ two next-up items after this pass.
    **(Deferred — next up. Arguably a bigger real-world risk than any missing
    proof tool: the gauntlet is deploy-time, but at runtime a passing strategy
    is still arbitrary in-process Python.)**
+   **Status, 2026-12-20: BUILT IN PART.** Since 2026-09-14 a strategy's
+   callbacks run in a spawned child process per strategy
+   (`trader/strategy/callback_worker.py`, `strategy_isolate_callbacks: true`
+   by default): the child is handed no runtime, broker, RPC client or order
+   token, a callback has a time budget, and the parent validates the returned
+   signal against the current deployment generation. By its own description
+   that is a liveness boundary and NOT a security sandbox: strategy code runs
+   with the service user's OS permissions. Step 1 (the import allowlist
+   enforced at load time) and the no-network half of step 2 are not built;
+   the allowlist is still the gauntlet's deploy-time scan.
 3. **Deal contracts + CrossHair** on the pure kernels (`order_math`, sizing
    clamps, gate arithmetic): machine-checked pre/postconditions. CrossHair is
    *symbolic* — strictly stronger than Hypothesis's sampling on the pure cores;
    the contracts serve as both the CrossHair oracle and a Hypothesis oracle.
    `deal` is a new **runtime** dependency (contracts live on runtime functions)
    → deploying it needs a container image rebuild, like `pydantic`.
+   **Status, 2026-12-20: BUILT, and far past the kernels named here.** At
+   `32b84941`, 159 functions in 54 modules under `trader/` carry a `deal`
+   contract and 152 of them, in 53 modules, are CrossHair targets (`TARGETS`
+   in `scripts/crosshair_check.py`; the other seven are excluded by name with
+   a reason in `tests/test_verification_wiring.py`). None carries `deal.has()`
+   or `deal.pure` any more: those patch the whole process around a call, so
+   since 2026-12-10 the rule is `deal.pre` / `deal.ensure` under `deal.safe`,
+   with purity read in the source by `tests/test_kernel_purity.py`. CrossHair
+   was last run over all targets when there were 147 (none with a
+   counterexample, within its time budget); the five added since were run
+   alone.
 4. **Grow-resize reviewed path.** A deliberate, review-carrying flow for
    `resize-positions --min-bound` BUY deltas (today refused under
    `require_proposal_approval` — see tranche 1 known consequence).
+   **Status, 2026-12-20: NOT BUILT.** A grow is deferred by the server in
+   every configuration (the note under tranche 1's "Known consequence"); the
+   way to grow a position is an ordinary reviewed proposal.
 5. **Strategy YAML manifest.** Each strategy declares its universe,
    direction, and expected turnover in `strategy_runtime.yaml`; the runtime
    enforces `min(declared, global)` — a strategy that declared "long-only,
@@ -990,6 +1328,12 @@ two next-up items after this pass.
    lever — strategy profitability is not provable (markets aren't a closed
    world; statistical confidence is the honest ceiling), but strategy
    *behavior* can be made a checked invariant.
+   **Status, 2026-12-20: BUILT (2026-07-25).** An optional `manifest:` block
+   per strategy (`allowed_conids`, `direction`, `max_opening_orders_per_day`,
+   `max_opening_orders_per_hour`) is validated at load
+   (`strategy_runtime._validate_manifest`: a malformed or unhonourable
+   envelope loads the strategy DISARMED) and enforced by the executor on
+   OPENS only; a close is never refused for it.
 
 ## Tranche 3 — kernel extraction
 
@@ -1016,6 +1360,11 @@ done, in order:
 1. **Deploy tranche 1** to the container (sync + restart both services,
    outside market hours; `mmr verify` after — full checklist in
    `OPERATIONAL_STATE.md` 2026-07-23).
+   **Note, 2026-12-20: done.** The paper stack runs the tree published on
+   2026-12-19, which contains tranche 1 and everything after it. How far a
+   given stack is through steps 2 to 4 is not recorded in this document:
+   read `MMR_GAUNTLET_ENFORCE` in the running strategy_service's environment
+   (compose does not forward it; it can arrive through `secrets.env`).
 2. **Run the gauntlet in-container for the armed roster** (`mmr strategies
    gauntlet <module> --class <Class>` per armed strategy). PASS records live
    in the DuckDB the strategy_service reads — the container's `mmr_db_data`
