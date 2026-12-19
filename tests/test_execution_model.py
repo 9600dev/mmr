@@ -564,6 +564,14 @@ TIER_1 = (26, 538, 917, 867, 69)
 # (two, a frame more each). Two more scenarios, against the broker that HOLDS its position report, differ in
 # their digests alone: an order waits until the two seconds after its fill are up, and the clock is in the
 # digest.)
+# (Taken again with the unit's bound at three seconds, 2026-12-19 - the owner's decision of that day, after the
+# paper gateway reported the first fill in a new name 0.907 to 1.947 s late thirteen times of thirteen: every
+# scenario of tier 3 was explored the slow way and 150 of the 152 are the record that was on file, to the digest.
+# The other two are those two scenarios against the broker that HOLDS its position report, and they differ in their
+# digests alone again: no count, no frame, no answer and no verdict. Every judged step of both was written out on
+# both trees and set side by side: 483 sequences (28 of 161 and all 455), 2,703 judged steps, each judged exactly
+# 1.0 s later than with the bound at two seconds and the same in every other field; one request a sequence waits
+# until the three seconds after its fill are up where it waited until the two were.)
 TIER_2 = (121, 15940, 40300, 34416, 1843)
 TIER_3 = (152, 27897, 74534, 58090, 3503)
 # finding -> the verdicts it answers for, over the whole of tier 2; and over what the nightly run adds to it.

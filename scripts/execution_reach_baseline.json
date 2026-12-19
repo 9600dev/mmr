@@ -1,7 +1,7 @@
 {
  "about": "The reach ledger of the execution model (scripts/execution_reach.py says what every word here means). Per placement function, its decisions in source order; of each outcome, in how many scenarios of tier 2 of the exploration it ran and the first sequence that ran it, or that it did not run and the line that answers for that: the symbol it needs, or why it is out of scope; and who signed the line. Where the model can already do something that takes the branch, the line carries it as a probe (a sequence of the catalogue's symbols, or a cell of the chokepoint table), which `check` plays and holds to the claim. Where what it needs is a later component's to bring, the line says which (`waits`). `line` is where a decision was when the ledger was taken, and is no part of its identity. Held by `python scripts/execution_reach.py check`; taken again, a reviewed act, by `record`.",
  "python": "3.12",
- "measured": {"tier": 2, "events": "duckdb", "scenarios": 121, "sequences": 15940, "digest": "fc3e13f5712790c0522a73d51ad3dabe09b9415706df3d2e62610c5e1f41c4d4"},
+ "measured": {"tier": 2, "events": "duckdb", "scenarios": 121, "sequences": 15940, "digest": "8aa21a81585c53757cd0091a03f5160ada0245365f0e03806f682e7e5726b2ac"},
  "reached": 583,
  "branches": 1104,
  "functions": {
