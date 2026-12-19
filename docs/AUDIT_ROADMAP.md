@@ -27,10 +27,9 @@ same boundaries.
 Open work is listed in three places, and an item belongs to one of them:
 
 - **The order path** - anything between a signal or an operator command and
-  a broker order, the journals and the reconnect path included - is NOT
-  tracked here since December. Its backlog is the record's "Open questions
-  for the owner" and "Not built", and the execution model's pinned findings
-  (the manual, section 10).
+  a broker order - is NOT tracked here since December. Its backlog is the
+  record's "Open questions for the owner" and "Not built", and the execution
+  model's pinned findings (the manual, section 10).
 - **This file** holds the rest: the command line (Cluster F), what is left of
   Cluster G, 23x5 trading (H), the bar store (I), gateway recovery (J) and
   what the paper session of 2026-12-20 found (K). "What is open", at the end,
