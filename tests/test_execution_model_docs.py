@@ -254,7 +254,7 @@ def test_the_designs_findings_are_the_rows_of_their_table_and_only_what_a_unit_c
         'FN-K', 'FN-W', 'FN-AH', 'FN-V', 'FN-AD', 'FN-A']
     assert 'FN-AK as the soak named the same start-up' in in_part and '`d6be2b3f`' in in_part
     assert {'FN-K', 'FN-W', 'FN-AH', 'FN-V', 'FN-AK', 'FN-AD', 'FN-A'} <= set(pinned_rows)
-    # (The seventh, with unit W1: FN-A is closed where the position report arrives within two seconds of the fill
+    # (The seventh, with unit W1: FN-A is closed where the position report arrives within the unit's bound of the fill
     # an order waits for it after, and pinned where it does not. The unit is named and no commit of it is quoted:
     # it was not published when this was written.)
     assert 'FN-A: since unit W1' in in_part and 'What unit W1 changed' in in_part
@@ -346,7 +346,7 @@ def test_what_a_merged_unit_made_worse_is_said_with_the_unit_and_is_pinned_where
         green, strict = re.findall(r'`(test_\w+)`', pinned)
         assert '`tests/test_execution_reach.py`' in pinned and strict.startswith('test_finding_')
         tests = {node.name: node for node in reach_tree.body if isinstance(node, ast.FunctionDef)}
-        # (Since unit W1 the pin against D41 is of the position report that does not come within two seconds of the
+        # (Since unit W1 the pin against D41 is of the position report that does not come within the unit's bound of the
         # fill: the row against `position-late` is an ordinary test, and the strict xfail is on the row against
         # `position-held`. BUG-182's pin is whole, as it was.)
         whole = f'pytest.mark.xfail(strict=True, raises=AssertionError, reason={reason})'
@@ -788,8 +788,10 @@ def test_what_the_units_of_2026_12_16_changed_is_said_and_what_it_names_is_in_th
     assert len(set(re.findall(r'`([0-9a-f]{64})`', units))) >= 2 and '@@' not in TEXT
     says(4, '**The seventeenth was the run of the model as it stood on the published tree**',
          '**The sixteenth was the run with those three units as they were built**')
-    # (The run of the model as it stands is the next one, with unit W1 on the tree: its part of section 10.)
-    says(4, '**The twentieth is the run of the model as it stands**',
+    # (The run of the model as it stands is the twenty-first, with the unit's bound at three seconds: the end of
+    # the part of section 10 on unit W1.)
+    says(4, '**The twenty-first is the run of the model as it stands**',
+         '**The twentieth was the run of the model with the unit\'s bound at two seconds**',
          '**The nineteenth was the run on the final tree of unit W1, before the review of the model\'s '
          'adaptation**',
          '**The eighteenth was the run with unit W1 on the tree as it was revised, before its review**')
@@ -865,8 +867,9 @@ def test_what_the_units_of_2026_12_16_changed_is_said_and_what_it_names_is_in_th
 
 def test_what_unit_w1_changed_is_said_and_what_it_names_is_in_the_tree():
     """The model was brought onto unit W1 as it was revised to the owner's answers of 2026-12-18
-    (before the order lock an order waits, for at most two seconds, for the broker's position
-    picture), in a pass of its own. Of that the document says what closed and against which
+    (before the order lock an order waits for the broker's position picture: for at most two
+    seconds then, and for at most three since the owner's decision of 2026-12-19, onto which
+    the model was brought that day), in a pass of its own. Of that the document says what closed and against which
     broker, what the revision closed that was pinned against the first build, what is pinned
     for what remains, what the unit does against the order of messages the paper gateway
     was measured to send, how many judged steps differ from the published tree's and of
@@ -877,7 +880,7 @@ def test_what_unit_w1_changed_is_said_and_what_it_names_is_in_the_tree():
     tree and to the records."""
     part = section(10).split('### What unit W1 changed')[1]
     assert '### ' not in part
-    says(10, '**Before the account order lock an order waits, for at most two seconds, in the three states in which '
+    says(10, '**Before the account order lock an order waits, for at most three seconds, in the three states in which '
              'the trader knows that its position picture is behind or incomplete, and is then judged afresh, as '
              'every order is.**',
          '**The reviews then added six commits, three of them to production code, and the model was brought onto '
@@ -885,7 +888,7 @@ def test_what_unit_w1_changed_is_said_and_what_it_names_is_in_the_tree():
          'says otherwise**',
          '**What the unit\'s review changed, in front of the model.**',
          '**the position report is behind exactly while the size the broker last told is not the size the own '
-         'fills seen explain and the latest own fill was counted less than two seconds ago**',
+         'fills seen explain and the latest own fill was counted less than three seconds ago**',
          '**The two `I2/now` are answered by no pinned finding, on either tree**',
          '**The simulated gateway cannot show the difference**',
          '**No rule of the specification changed, no predicate, and no seed.**',
@@ -900,7 +903,7 @@ def test_what_unit_w1_changed_is_said_and_what_it_names_is_in_the_tree():
          '**Every one is an ordinary test: there is no pin against the unit.**',
          '**Staged again, because they were built on a stale exit.**',
          '**What every record was taken again over was read, judged step by judged step.**',
-         '**No sequence sends an exit more than two seconds later than it did**',
+         '**No sequence sends an exit more than three seconds later than it did**',
          '**The soak\'s record of the fixed seed was taken again too, and its walks read.**',
          '**no request of any walk waits outside the three states**',
          '**Made worse on it, and which of the owner\'s answers covers each.**',
@@ -914,14 +917,16 @@ def test_what_unit_w1_changed_is_said_and_what_it_names_is_in_the_tree():
     # wherever its history is there to be asked (a copy of the tree has none). Its bound and its kernel are
     # production's.
     quoted = sorted(set(re.findall(r'`([0-9a-f]{7,12})`', part)))
+    # (... and, since the bound of three seconds, the published tree with the unit at two seconds and the commit
+    # the gate ran on with the bound at three.)
     assert quoted == sorted({'03134fae', '8bedf8f9', '0860d1a2', 'd4e96c44', 'b90df3f9', '092b83e2',
-                             '959a4e11', 'f9432bed'}) and '@@' not in TEXT
+                             '959a4e11', 'f9432bed', '44a61721', '46e531cc'}) and '@@' not in TEXT
     known = [commit for commit in quoted if subprocess.run(
         ['git', '-C', str(REPOSITORY), 'cat-file', '-t', commit], capture_output=True, text=True,
         timeout=60).stdout.strip() == 'commit']
     assert known in ([], quoted), f'the history knows some of these commits and not {sorted(set(quoted) - set(known))}'
     runtime = (REPOSITORY / 'trader' / 'trading' / 'trading_runtime.py').read_text()
-    assert '    POSITION_PICTURE_WAIT_S = 2.0\n' in runtime
+    assert '    POSITION_PICTURE_WAIT_S = 3.0\n' in runtime
     from execution_model import gateway
     from execution_model.runtime import WORLD_MODULES
     from execution_model.world import World
@@ -949,7 +954,8 @@ def test_what_unit_w1_changed_is_said_and_what_it_names_is_in_the_tree():
     says(10, '| 149 of the 152 | 27,035 | Nothing: the record there was, to the digest |',
          'That is 2,759 judged steps in 511 sequences: 2,718 differ in the clock alone, 15 in the clock and the '
          'reported position, and 26',
-         'Of the 511 requests that wait, 28 wait 0.45 to 0.55 s and 483 wait 1.95 s.')
+         'Of the 511 requests that wait, 28 wait 0.45 to 0.55 s and 483 waited 1.95 s then, and wait 2.95 s since '
+         'the bound is three seconds.')
     assert 28 + 28 + 455 == 511 == 28 + 483 and 15 + 56 + 2_647 == 2_718 and 56 + 56 + 2_647 == 2_759
     assert RECORD[late]['attributed'] == {} and RECORD[late]['orders'] == 493
     fn_a = {scenario.name: RECORD[scenario.name]['attributed'].get('FN-A', 0) for scenario in catalogue.scenarios(2)}
@@ -1020,7 +1026,7 @@ def test_what_unit_w1_changed_is_said_and_what_it_names_is_in_the_tree():
     constants = {ast.unparse(node.targets[0]): node.value for node in ast.parse(reach).body
                  if isinstance(node, ast.Assign) and len(node.targets) == 1}
     assert [ast.literal_eval(constants[name]) for name in ('W1_BOUND', 'W1_ARRIVES', 'W1_HELD_WAIT',
-                                                           'W1_TRUE_SIZE_COMES')] == [2.0, 0.05, 1.95, 1.4]
+                                                           'W1_TRUE_SIZE_COMES')] == [3.0, 0.05, 2.95, 1.4]
     for reason in ('D41_WORSE', 'D41_WORSE_FOR_AN_EXIT', 'D41_EXTENT', 'D41_AGAINST_A_STOP', 'W1_TWO_FILLS_AND_NO_REPORT',
                    'W1_OPPOSITE_WAYS_AND_NO_REPORT'):
         text = ast.literal_eval(constants[reason])
@@ -1115,8 +1121,8 @@ def test_what_unit_w1_changed_is_said_and_what_it_names_is_in_the_tree():
         ('drop > long-wait > simple.sell-100-mkt', [0.0], False), ('drop > long-wait > protect.stp', [0.0], False),
         ('drop > long-wait > simple.sell-100-mkt > simple.sell-40-mkt', [0.0, 0.05], False),
         ('restart > long-wait > simple.sell-100-mkt', [0.1], True)]
-    says(10, '2.0 s after they are asked where the published tree placed them at once',
-         'waits its own 2.0 s (2.05 s where 0.05 s', 'after 2.1 s where 0.1 s', 'four ordinary rows')
+    says(10, '3.0 s after they are asked where the published tree placed them at once',
+         'waits its own 3.0 s (3.05 s where 0.05 s', 'after 3.1 s where 0.1 s', 'four ordinary rows')
     same = ast.literal_eval(constants['W1_SAME_RULES'])
     assert len(same) == 6 and [row[4] for row in same] == ['', '', '', 'the order', 'its two legs', 'its two legs']
     says(10, 'six sequences against the two brokers')
@@ -1142,6 +1148,97 @@ def test_what_unit_w1_changed_is_said_and_what_it_names_is_in_the_tree():
     said_in_the_file = 'Where the picture has not arrived in 2 s the behaviour is the one before, and stays pinned'
     assert said_in_the_file in record and said_in_the_file in flat(reach.replace('#', ' '))
     assert 'just filled can be delayed' in flat(part) and 'that just filled can be delayed' not in flat(part)
+    # THE BOUND OF THREE SECONDS (the owner's decision of 2026-12-19). The part says that the bound was raised and
+    # keeps answer A in its words; the thirteen lags it gives are the unit's own table; what the records were
+    # taken again over is said to the count, and is what the files hold; the gate's run names its commit and
+    # quotes no third digest. (His decision is quoted as it was given, "whatever you recommend", with what he
+    # had been told: the record's entry of it is written by the pass that writes the other documents, so those
+    # two sentences are not held to the record here. Every other answer the part quotes is, above.)
+    says(10, '**The bound is three seconds since 2026-12-19; it was two, the figure of the answer, in every pass '
+             'of 2026-12-18.**',
+         '**Every clock below that IS the bound is the tree\'s as it stands, played on it**',
+         '**The bound of three seconds.**',
+         'Asked "Raise the W1 bound from 2 s to 3 s?", with the recommendation to do so, the owner answered '
+         '"whatever you recommend".',
+         'His answer A keeps its words ("Wait 2 s, then as today"); the figure in it is what was raised.',
+         '**no rule of the specification, no predicate, no symbol, no seed and no broker of the gateway was '
+         'changed to bring the model onto it.**',
+         '2,548 tests, 2,430 passed, 92 failed as they are pinned to, and 26 RED',
+         '**150 are their record, to the digest**', '**and two differ, in their digests alone**',
+         '**That is 2,703 judged steps in 483 sequences, and every one of them differs in the instant it was '
+         'judged at and in nothing else: by exactly one second.**',
+         '**And one waits that did not wait**',
+         '**In walk 78 one thing does that is no clock, and it is the harness\'s doing**',
+         'seven ordinary rows', '*Made worse by the third second, and what covers each.*',
+         '*The gate, with the bound at three seconds: GREEN, to both digests.*',
+         'on `46e531cc` with nothing uncommitted',
+         '*The kill matrix, with the bound at three seconds.*', '*The reach ledger.*',
+         '*What the model cannot say of the third second.*')
+    assert '`Trader.POSITION_PICTURE_WAIT_S` is 3.0' in flat(part)
+    kernel_test = ast.parse((REPOSITORY / 'tests' / 'test_position_picture_kernel.py').read_text())
+    (lags,) = [ast.literal_eval(node.value) for node in kernel_test.body if isinstance(node, ast.Assign)
+               and ast.unparse(node.targets[0]) == 'FIRST_FILL_REPORT_LAGS']
+    assert len(lags) == 13 and (min(lags), max(lags)) == (0.907, 1.947) and sum(2.0 - lag < 0.1 for lag in lags) == 4
+    in_words = ', '.join(f'{lag:.3f}' for lag in lags[:-1]) + f' and {lags[-1]:.3f} s'
+    assert in_words in flat(part) and in_words in flat((REPOSITORY / 'tests' / 'execution_model' / 'UNVERIFIED.md')
+                                                         .read_text())
+    # The two scenarios whose digests were taken again are the two against the broker that holds its position
+    # report, and the counts of what differs add up: 28 and 455 sequences, 56 and 2,647 judged steps, 17, 4 and 7
+    # requests of the first by what they take.
+    says(10, '| `lag/nominal/long-100/position-held/d3` | 28 of 161 | 56 of 1,136 |',
+         '| `every-class.fill-unreported/nominal/long-100/position-held/d2` | all 455 | 2,647 of 4,922 |',
+         '7,652 of them at a later instant')
+    assert 28 + 455 == 483 and 56 + 2_647 == 2_703 and 17 + 4 + 7 == 28 and 193 + 7_459 == 7_652
+    assert [RECORD[name]['digest'][:8] for name in (held, given)] == ['20153992', '91d67a3d']
+    assert 'AND THE FIFTH TIME, WALK BY WALK (2026-12-19' in soak and 'walk 78    every-class.fill-unreported' in soak
+    says(10, 'The soak\'s file at tier 3, which plays every walk against the record, on this tree: 171 passed, '
+             '9 failed as pinned.')
+    # The seven sequences against a broker whose report is 2.5 s late: ordinary rows, none pinned; the broker is
+    # between the two bounds, and the table of the part has a row for each.
+    third = ast.literal_eval(constants['W1_THE_THIRD_SECOND'])
+    assert len(third) == 7 and sorted({row[0] for row in third}) == [
+        'approval-required', 'approval-required+quote-silent', 'nominal']
+    assert [ast.literal_eval(constants[name]) for name in ('W1_BOUND_UNTIL_2026_12_19', 'W1_BETWEEN_WAIT')] == [2.0, 2.45]
+    assert "name='position-2.5s', position=2.5)" in ast.unparse(constants['W1_BETWEEN_THE_BOUNDS'])
+    staged = 'test_a_position_report_between_the_old_bound_and_the_new_one_is_waited_for_and_the_order_is_judged_on_it'
+    assert f'`{staged}`' in part and not any('xfail' in ast.unparse(mark) for mark in tests[staged].decorator_list)
+    table = [row for row in rows(part.split('*What the third second is for, staged.*')[1]
+                                 .split('*Made worse by the third second')[0]) if len(row) == 3 and row[0] != 'After']
+    assert len(table) == 7 and all(row[1] != row[2] for row in table)
+    # The ledger: taken again, one line of the file differs, and the reach digest is the one on file (above).
+    says(10, 'The one line of the file that differs is the digest of the exploration.')
+    assert ledger['measured']['digest'].startswith('8aa21a81')
+    # The kill matrix: seven rows and the control, each as declared.
+    says(10, '**Seven rows and the control were judged with the bound at three seconds')
+    # The direct door's deadline: one staged sequence on either side of it, ordinary rows, and the strict pin of
+    # the row that the tree with the bound at two seconds answered. The part says that no sentence of the
+    # owner's names it.
+    says(10, '**The direct door\'s deadline has a second less room, and one staged request meets it.**',
+         '**Here it is at its deadline: answered UNKNOWN at 27.0 s, with no order id and no word of the stop**',
+         '**No sentence of the owner\'s names the deadline with the bound at three seconds.**')
+    deadline = ast.unparse(constants['W1_AT_THE_DEADLINE'])
+    assert "(0.0, 25.85, (True, 'PARTIAL', False), True," in deadline and '(), 24.85)' in deadline
+    assert "(1.5, 27.0, (False, 'SUBMITTING', False), False," in deadline
+    assert "('I5f/undisclosed',), 26.35)" in deadline
+    pin = 'test_finding_a_direct_order_the_tree_before_answered_inside_its_deadline_is_told_what_it_cancelled'
+    assert [ast.unparse(each) for each in tests[pin].decorator_list] == [
+        'pytest.mark.xfail(strict=True, raises=AssertionError, reason=W1_DEADLINE_HAS_LESS_ROOM)']
+    executioner = (REPOSITORY / 'trader' / 'trading' / 'executioner.py').read_text()
+    assert 'def placement_deadline_s(' in executioner and 'placement_deadline_s' in ast.unparse(tests[
+        'test_a_direct_order_that_waits_out_the_bound_and_everything_else_meets_its_deadline_a_second_sooner'])
+    # Section 4: the run, the default tier and the ledger's measurement; sections 2 and 11: the broker's known
+    # difference from the gateway.
+    says(4, '| the twenty-first, with the unit\'s bound at three seconds and the model brought onto it: every clock '
+            'that is the bound played again, two records and the reach ledger taken again, seven sequences staged '
+            '(668 tests;',
+         '**Both of its digests are the twentieth\'s**',
+         '**With the unit\'s bound at three seconds `record` was run once more**',
+         '2,559 tests, 2,466 passed and 93 failed as they are pinned to, none red. The eleven more are the reach '
+         'ledger\'s file\'s (366 passed, 27 pinned)')
+    assert 2_559 == 2_548 + 11 == 2_466 + 93 and 356 + 10 == 366 and 26 + 1 == 27
+    says(2, 'And that broker is known to differ from the gateway in WHICH fill it reports late')
+    says(11, '**A known difference between that broker and the gateway, since the paper session of 2026-12-19.**',
+         'The broker was not changed')
 
 
 def test_what_the_list_says_a_finding_says_is_what_its_register_keeps_the_shapes_of():
