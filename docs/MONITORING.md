@@ -14,8 +14,8 @@ end-to-end execution model - and what that does not cover is in
 unit, with the tests that hold each, what was seen on the paper account and
 what is still open, are in [`REMEDIATION_2026-12.md`](REMEDIATION_2026-12.md),
 and the model has its own manual, [`EXECUTION_MODEL.md`](EXECUTION_MODEL.md).
-Every measurement quoted here was made on the paper gateway and the paper
-account; none on a live account.
+The December measurements quoted in this guide were made on the paper
+gateway and the paper account; none of them on a live account.
 
 ## Quick start
 
