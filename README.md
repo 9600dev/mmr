@@ -1,5 +1,5 @@
 <p align="center">
-  <img src="docs/logo-1.png" alt="MMR - Make Me Rich" width="700">
+  <img src="docs/pokerrobots.png" alt="MMR - Make Me Rich: robots playing poker around a table, a candlestick chart laid out on the felt" width="100%">
 </p>
 
 <h1 align="center">MMR — Make Me Rich</h1>
