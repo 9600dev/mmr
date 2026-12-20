@@ -411,6 +411,50 @@ def test_doctor_names_what_is_missing_and_fails_only_when_the_way_asked_for_cann
         assert not box.config_dir.exists(), 'doctor changes nothing'
 
 
+# The marker ./docker.sh leaves beside the host-side databases once the Docker stack has run
+# here (trader/data/duckdb_store.py: SHADOWED_DB_MARKER). Beside it every service started on
+# this machine refuses its database - and crash-loops into the launcher's circuit breaker.
+MARKER = '.db_in_container_volume'
+SHADOWED = [
+    # the way asked for, MMR_ALLOW_HOST_DB -> status, the verdicts
+    ((), None, 0, {'./run.sh': 'yes', './run.sh --hybrid': 'NO', './run.sh --no-docker': 'NO'}),
+    (('--hybrid',), None, 1, None),
+    (('--no-docker',), None, 1, None),
+    (('--hybrid',), '0', 1, None),
+    ((), '1', 0, {'./run.sh': 'yes', './run.sh --hybrid': 'yes', './run.sh --no-docker': 'yes'}),
+    (('--hybrid',), '1', 0, None),
+    (('--no-docker',), '1', 0, None),
+]
+
+
+@pytest.mark.parametrize('where_the_databases_are', ['the default directory', 'the directory trader.yaml names'])
+@pytest.mark.parametrize('where, allow, status, verdicts', SHADOWED,
+                         ids=[f'doctor {" ".join(where)}, MMR_ALLOW_HOST_DB {allow}' for where, allow, *_ in SHADOWED])
+def test_doctor_names_the_docker_volume_marker_that_stops_every_service_started_here(box, where, allow, status, verdicts, where_the_databases_are):
+    assert MARKER == __import__('trader.data.duckdb_store', fromlist=['x']).SHADOWED_DB_MARKER
+    if where_the_databases_are == 'the default directory':
+        data = box.home / '.local' / 'share' / 'mmr' / 'data'
+    else:
+        data = box.home / 'elsewhere' / 'db'
+        with open(box.trader_yaml, 'a') as file:
+            file.write('duckdb_path: ~/elsewhere/db/mmr.duckdb\nhistory_duckdb_path: ~/elsewhere/db/mmr_history.duckdb\n')
+    data.mkdir(parents=True)
+    (data / MARKER).write_text('the live databases are in the container volume\n')
+    run = run_sh(box, 'doctor', *where, env={} if allow is None else {'MMR_ALLOW_HOST_DB': allow})
+    assert run.returncode == status, run.output
+    assert str(data / MARKER) in run.output and 'MMR_ALLOW_HOST_DB=1' in run.output, run.output
+    if allow != '1':
+        assert 'refuses its database' in run.output and 'delete the marker' in run.output, run.output
+    if verdicts is not None:
+        assert _verdicts(run.output) == verdicts, run.output
+    assert (data / MARKER).exists(), 'doctor changes nothing'
+
+
+def test_doctor_with_no_marker_says_so(box):
+    run = run_sh(box, 'doctor', '--hybrid')
+    assert run.returncode == 0 and 'no Docker-volume marker' in run.output, run.output
+
+
 def test_doctor_inside_the_container_says_no_way_can_start(box):
     (box.home / '.mmr_env').write_text('export TRADING_MODE="paper"\n')
     run = run_sh(box, 'doctor')

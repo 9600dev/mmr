@@ -705,6 +705,30 @@ cmd_setup() {
     engine --setup
 }
 
+# The marker ./docker.sh leaves beside the host-side database files once the
+# Docker stack has run on this machine (the live databases are then in the
+# container's volume). Beside it every service started on this machine refuses
+# its database, unless MMR_ALLOW_HOST_DB=1. Prints the marker's path when one
+# is beside a database trader.yaml names; nothing otherwise.
+shadow_marker() {
+    local key path dir
+    for key in duckdb_path history_duckdb_path; do
+        path="$(yaml_value "$key" "$CONFIG_FILE")"
+        if [ -z "$path" ]; then
+            path="$HOME/.local/share/mmr/data/mmr.duckdb"
+        fi
+        case "$path" in
+            "~/"*) path="$HOME/${path#??}" ;;
+        esac
+        dir="${path%/*}"
+        if [ -e "$dir/.db_in_container_volume" ]; then
+            printf '%s' "$dir/.db_in_container_volume"
+            return 0
+        fi
+    done
+    return 0
+}
+
 # doctor: what each way of running needs. Reads, asks, changes nothing.
 DOCTOR_BLOCKED_DOCKER=""
 DOCTOR_BLOCKED_HYBRID=""
@@ -723,6 +747,7 @@ row() {         # row <mark> <what> <finding>
 cmd_doctor() {
     local have_uv=false uv_version="" pin="" found="" running="" gateway_open=false
     local usable_runtime="" installed_runtime="" name compose="" env_file="$MMR_DIR/.env" stated=""
+    local marker="" here_pid=""
 
     say "MMR doctor - what each way of running needs. Nothing is changed."
     say ""
@@ -787,6 +812,16 @@ cmd_doctor() {
         else
             row "note" "Python $pin" "the version the project pins; uv installs it, so it is not checked without uv"
         fi
+    fi
+    marker="$(shadow_marker)"
+    if [ -z "$marker" ]; then
+        row "ok" "databases" "no Docker-volume marker beside the host-side database files"
+    elif [ "${MMR_ALLOW_HOST_DB:-}" = 1 ]; then
+        row "note" "databases" "$marker is there (the Docker stack has run on this machine) and MMR_ALLOW_HOST_DB=1 is set: services started here use the host-side databases, which are NOT the container's"
+    else
+        row "BLOCKED" "databases" "$marker is there: the Docker stack has run on this machine, its databases are in the container's volume, and beside that marker every service started HERE refuses its database and stops. Two ways out: delete the marker once the Docker stack is no longer used on this machine, or set MMR_ALLOW_HOST_DB=1 (the host-side databases, separate from the container's)"
+        block hybrid "the Docker-volume marker $marker (delete it when the Docker stack is no longer used here, or set MMR_ALLOW_HOST_DB=1)"
+        block no-docker "the Docker-volume marker $marker (delete it when the Docker stack is no longer used here, or set MMR_ALLOW_HOST_DB=1)"
     fi
     if [ "$gateway_open" != true ]; then
         block no-docker "nothing is listening on $GW_HOST:$GW_PORT - start TWS or IB Gateway with its API enabled (paper 7497, live 7496 in TWS; trader.yaml says which port MMR uses), or use --hybrid"
