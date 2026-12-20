@@ -529,6 +529,37 @@ def test_doctor_names_the_docker_volume_marker_that_stops_every_service_started_
     assert (data / MARKER).exists(), 'doctor changes nothing'
 
 
+STARTS_ON_THE_HOST = [('--hybrid',), ('--no-docker',), ('start', '--hybrid'), ('restart', '--hybrid'), ('restart', '--no-docker')]
+
+
+@pytest.mark.parametrize('argv', STARTS_ON_THE_HOST, ids=[' '.join(argv) for argv in STARTS_ON_THE_HOST])
+def test_a_host_start_beside_the_docker_volume_marker_is_refused_before_anything_is_touched(box, argv):
+    """The owner's choice of 2026-12-21 ("up to you"): beside the marker the services would only
+    refuse their database, so the start is refused first - nothing installed, stopped or taken down."""
+    engine_recorder(box)
+    data = box.home / '.local' / 'share' / 'mmr' / 'data'
+    data.mkdir(parents=True)
+    (data / MARKER).write_text('the live databases are in the container volume\n')
+    run = run_sh(box, *argv)
+    assert run.returncode == 1, run.output
+    assert str(data / MARKER) in run.output and 'MMR_ALLOW_HOST_DB=1' in run.output and 'delete the marker' in run.output, run.output
+    assert handed(run, ENGINE) == [] and container_calls(run) == [] and run.commands('uv') == [], run.calls
+    assert (data / MARKER).exists()
+
+
+@pytest.mark.parametrize('argv', STARTS_ON_THE_HOST, ids=[' '.join(argv) for argv in STARTS_ON_THE_HOST])
+def test_with_the_override_or_with_no_marker_the_host_start_goes_on(box, argv):
+    engine_recorder(box)
+    data = box.home / '.local' / 'share' / 'mmr' / 'data'
+    data.mkdir(parents=True)
+    # (The sandbox's record of calls runs on from one run to the next: the counts are running totals.)
+    assert len(handed(run_sh(box, *argv), ENGINE)) == 1                                # no marker: started
+    (data / MARKER).write_text('the live databases are in the container volume\n')
+    assert len(handed(run_sh(box, *argv, env={'MMR_ALLOW_HOST_DB': '1'}), ENGINE)) == 2  # the operator's override: started
+    refused = run_sh(box, *argv, env={'MMR_ALLOW_HOST_DB': '0'})
+    assert refused.returncode == 1 and len(handed(refused, ENGINE)) == 2               # anything but 1: refused
+
+
 def test_doctor_with_no_marker_says_so(box):
     run = run_sh(box, 'doctor', '--hybrid')
     assert run.returncode == 0 and 'no Docker-volume marker' in run.output, run.output

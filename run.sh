@@ -527,6 +527,26 @@ need_docker_sh() {
 
 # ── commands ─────────────────────────────────────────────────────────────────
 
+# A host start beside the marker ./docker.sh leaves once the Docker stack has
+# run here: every service started on this machine would refuse its database
+# and crash-loop into the launcher's circuit breaker. Refused before anything
+# is installed, stopped or taken down. MMR_ALLOW_HOST_DB=1 is the operator
+# saying the host-side databases are the ones he means.
+refuse_beside_the_volume_marker() {
+    local marker
+    marker="$(shadow_marker)"
+    if [ -z "$marker" ] || [ "${MMR_ALLOW_HOST_DB:-}" = 1 ]; then
+        return 0
+    fi
+    err "run.sh: nothing was started. The Docker stack has run on this machine, so its databases are in the"
+    err "container's volume, and beside this marker every service started here refuses its database:"
+    err "    $marker"
+    err "  To use the Docker stack:                       ./run.sh"
+    err "  The Docker stack is no longer used here:       delete the marker, then run this again"
+    err "  To run here on the host-side databases anyway: MMR_ALLOW_HOST_DB=1 ./run.sh $*"
+    exit 1
+}
+
 cmd_start() {
     if [ "$IN_CONTAINER" = true ]; then
         refuse_inside_the_container
@@ -546,6 +566,7 @@ cmd_start() {
         hybrid)
             refuse_beside_running_launcher
             refuse_beside_running_services
+            refuse_beside_the_volume_marker --hybrid
             ensure_uv || exit 1
             if [ "$NEWS" = true ]; then ENGINE_ARGS+=(--news); fi
             engine
@@ -556,6 +577,7 @@ cmd_start() {
             fi
             refuse_beside_running_launcher
             refuse_beside_running_services
+            refuse_beside_the_volume_marker --no-docker
             ensure_uv || exit 1
             # --inexact: what is missing is installed and nothing is removed. A plain
             # sync is exact - it would uninstall the test and development tools from
@@ -597,6 +619,7 @@ cmd_restart() {
             if [ "$WHERE" = no-docker ] && [ -z "$(launcher_pid)" ]; then
                 refuse_beside_running_services
             fi
+            refuse_beside_the_volume_marker restart "--$WHERE"
             ensure_uv || exit 1
             # The running launcher is ended by its own signal first: it stops its
             # services in order, and its supervisors would restart any service the

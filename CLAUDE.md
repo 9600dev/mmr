@@ -698,7 +698,7 @@ Storage layout (host paths):
 ./run.sh restart            # Docker: ./docker.sh -g. --hybrid / --no-docker: stop the launcher, then the launcher with -g (--no-docker: refused, as a start is, while services that are no launcher's of this machine - the Docker stack's - still answer on 42001 / 42003 / 42005)
 ./run.sh status             # The launcher, the service ports, the gateway port (Docker: the port of the mode .env states), the containers
 ./run.sh cli | setup        # The interactive CLI (with --no-docker the launcher is handed --no-docker --cli and asks no runtime) | the setup wizard only
-./run.sh doctor             # What each way needs and what is missing; changes nothing; non-zero when the way asked for cannot start (the host modes cannot beside the Docker stack's marker `.db_in_container_volume`, unless MMR_ALLOW_HOST_DB=1)
+./run.sh doctor             # What each way needs and what is missing; changes nothing; non-zero when the way asked for cannot start (the host modes cannot beside the Docker stack's marker `.db_in_container_volume`, unless MMR_ALLOW_HOST_DB=1: a host start or restart there is refused before anything is installed, stopped or taken down)
 ./run.sh logs | shell | backup [name] | sync   # ./docker.sh -l | -e | -B [name] | -s
                             # --paper / --live / --config PATH: handed to the launcher UNCHANGED in the host modes. In Docker mode
                             #   they are REFUSED (exit 2, with what .env says and how to change it): there the mode is TRADING_MODE
