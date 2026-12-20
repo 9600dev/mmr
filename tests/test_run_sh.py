@@ -316,6 +316,32 @@ def test_a_restart_with_no_docker_beside_services_that_are_no_launchers_of_this_
     assert run_sh(box, '--no-docker').returncode == 1
 
 
+def test_that_restart_is_refused_before_anything_is_installed(box):
+    """No launcher runs here, so there is nothing to stop first: the question is asked
+    before the dependencies are looked at (under --yes that is an installer run)."""
+    engine_recorder(box)
+    box.close_ports('7424')
+    (box.bin / 'uv').unlink()
+    box._executable(box.bin / 'curl', box._recorder('curl'))
+    run = run_sh(box, 'restart', '--no-docker', '--yes')
+    assert run.returncode == 1 and 'already answer on this machine' in run.output, run.output
+    assert [call['cmd'] for call in run.calls] == ['nc'] * len(SERVICE_PORTS), 'no installer, no engine'
+
+
+def test_that_restart_asks_again_once_the_launcher_running_here_has_been_stopped(box, running_launcher):
+    """A launcher runs here AND services that are not its own answer (in this world the
+    ports go on answering after the launcher has ended): its services are stopped with it,
+    and what still answers afterwards is refused like the rest."""
+    engine_recorder(box)
+    process, note = running_launcher
+    box.close_ports('42003', '42005', '7424')            # 42001 goes on answering
+    run = run_sh(box, 'restart', '--no-docker')
+    assert process.wait(timeout=10) == 0 and note.read_text().strip() == 'stopped-by-its-own-signal'
+    assert run.returncode == 1 and run.commands(ENGINE) == [] and container_calls(run) == [], run.output
+    assert 'stopped.' in run.output and 'trader_service (port 42001)' in run.output
+    assert 'a second set was not started' in run.output
+
+
 @pytest.mark.parametrize('where', ['--hybrid', '--no-docker'])
 def test_a_host_start_beside_a_launcher_whose_services_do_not_answer_yet_installs_nothing(box, running_launcher, where):
     """A launcher still waiting for its gateway: no service port answers. The engine would
