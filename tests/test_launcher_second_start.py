@@ -34,10 +34,12 @@ HOW
 """
 import os
 import re
+import shlex
 
 import pytest
 
-from launch_mode_sandbox import AVAILABLE, SERVICES, Sandbox, a_running_launcher, services_are_up
+from launch_mode_sandbox import (AVAILABLE, BASH, SERVICES, Sandbox, a_running_launcher, processes_can_be_told_apart,
+                                 services_are_up)
 
 pytestmark = pytest.mark.skipif(not AVAILABLE, reason='bash scripts')
 
@@ -143,6 +145,29 @@ class TestALockThatIsNotARunningLauncherHereStopsNoStart:
             (box.bin / 'ps').unlink()
             run = box.run(box.launcher, '--live', until=services_are_up)
             assert run.returncode is None and set(run.services()) == set(SERVICES), run.output
+
+    @pytest.mark.parametrize('place', ['container', 'host'])
+    def test_a_launcher_that_finds_its_own_pid_in_the_lock_starts(self, box, tmp_path, place):
+        """The MMR container's launcher is PID 1 again after every restart of the container,
+        and the lock its predecessor wrote is still in the run directory (a mounted host
+        directory): same place, same PID, alive, and a command line that names the launcher -
+        its own. A launcher that believed that lock would refuse itself at every restart of
+        the container, and the stack would stay down.
+
+        Staged as it happens: a process writes its own PID into the lock and then BECOMES the
+        launcher (exec keeps the PID)."""
+        processes_can_be_told_apart(box)
+        if place == 'container':
+            (box.home / '.mmr_env').write_text('export TRADING_MODE="live"\nexport IB_SERVER_PORT="4003"\n')
+        lock = box.launcher_lock
+        become = tmp_path / 'the-container-restarts.sh'
+        become.write_text(f'#!/bin/bash\nmkdir -p {shlex.quote(str(lock.parent))}\n'
+                          f'echo "$$ {place}" > {shlex.quote(str(lock))}\n'
+                          f'exec {shlex.quote(BASH)} {shlex.quote(str(box.launcher))} "$@"\n')
+        run = box.run(become, '--live', until=services_are_up)
+        assert run.returncode is None and set(run.services()) == set(SERVICES), run.output
+        assert 'already being run here' not in run.output
+        assert re.fullmatch(rf'[1-9][0-9]* {place}\n', lock.read_text())
 
     def test_inside_the_container_the_hosts_lock_stops_nothing(self, box, tmp_path):
         """compose mounts ~/.local/share/mmr into the container: a launcher running on the host

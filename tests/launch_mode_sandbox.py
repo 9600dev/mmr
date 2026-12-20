@@ -406,26 +406,35 @@ trap 'echo stopped-by-its-own-signal > "$1"; exit 0' TERM
 echo ready > "$2"
 while true; do {sleep} 0.05; done
 '''
+# The same, wedged: it is asked to stop, says that it was, and goes on running.
+LAUNCHER_THAT_WILL_NOT_STOP = LAUNCHER_STAND_IN.replace('stopped-by-its-own-signal', 'asked-to-stop').replace('; exit 0', '')
+
+
+def processes_can_be_told_apart(box: 'Sandbox') -> None:
+    """How a PID is told from another: /proc where there is one, ``ps`` otherwise - which this
+    closed world does not have, so it is linked in here (it only reads). Skips the test on a
+    machine that has neither."""
+    if os.path.isdir('/proc/self'):
+        return
+    ps = shutil.which('ps')
+    if ps is None:
+        pytest.skip('neither /proc nor ps: one process cannot be told from another here')
+    if not (box.bin / 'ps').exists():
+        (box.bin / 'ps').symlink_to(ps)
 
 
 @contextlib.contextmanager
-def a_running_launcher(box: 'Sandbox', scratch: Path, place: str = 'host'):
+def a_running_launcher(box: 'Sandbox', scratch: Path, place: str = 'host', stops: bool = True):
     """A process that is, to anyone who looks, a services' launcher running in ``place``: its
     command line names start_services.sh, and the lock in the sandbox's run directory names
     its PID and the place. It ends on SIGTERM - the launcher's own stop signal - and leaves a
-    note that it did. Yields (process, note).
-
-    How a PID is told from another: /proc where there is one, ``ps`` otherwise - which this
-    closed world does not have, so it is linked in here (it only reads)."""
-    if not os.path.isdir('/proc/self'):
-        ps = shutil.which('ps')
-        if ps is None:
-            pytest.skip('neither /proc nor ps: one process cannot be told from another here')
-        if not (box.bin / 'ps').exists():
-            (box.bin / 'ps').symlink_to(ps)
+    note that it did; with ``stops`` False it leaves the note and goes on running. Yields
+    (process, note)."""
+    processes_can_be_told_apart(box)
     script = scratch / 'a-launcher-elsewhere' / 'start_services.sh'
     script.parent.mkdir()
-    script.write_text(LAUNCHER_STAND_IN.format(sleep=shlex.quote(shutil.which('sleep'))))
+    text = LAUNCHER_STAND_IN if stops else LAUNCHER_THAT_WILL_NOT_STOP
+    script.write_text(text.format(sleep=shlex.quote(shutil.which('sleep'))))
     note, ready = script.parent / 'note', script.parent / 'ready'
     process = subprocess.Popen([BASH, str(script), str(note), str(ready)], start_new_session=True)
     try:
