@@ -300,6 +300,21 @@ def test_a_host_start_beside_services_that_already_answer_is_refused(box):
         assert './run.sh stop' in run.output and './run.sh cli' in run.output
 
 
+def test_a_restart_with_no_docker_beside_services_that_are_no_launchers_of_this_machine_is_refused(box):
+    """--no-docker takes nothing of a container down: the Docker stack's services, which
+    answer on the same ports of this machine, would still be running beside the new set (and
+    share its run directory). `./run.sh --no-docker` refuses that; so does the restart."""
+    box.close_ports('7424')                              # 42001, 42003, 42005 answer; no launcher runs here
+    run = run_sh(box, 'restart', '--no-docker')          # the REAL engine: nothing may be launched
+    assert run.returncode == 1, run.output
+    assert run.launches() == {} and container_calls(run) == [] and run.commands('uv') == [] and run.commands('pgrep') == []
+    assert 'already answer on this machine' in run.output and 'a second set was not started' in run.output
+    for said in ('trader_service (port 42001)', 'data_service (port 42003)', 'strategy_service (port 42005)', './run.sh stop'):
+        assert said in run.output, (said, run.output)
+    # The same world, a start: the refusal the restart now shares.
+    assert run_sh(box, '--no-docker').returncode == 1
+
+
 @pytest.mark.parametrize('command', [(), ('start',), ('restart',)])
 def test_the_docker_stack_is_not_started_beside_services_running_on_this_machine(box, running_launcher, command):
     process, _ = running_launcher
@@ -446,6 +461,41 @@ def test_stop_ends_the_services_by_the_launchers_own_signal(box, running_launche
     assert f'PID {process.pid}' in run.output and 'stopped.' in run.output
     assert container_calls(run) == []
     assert ('IB Gateway container is left as it is' in run.output) == (where == '--hybrid')
+
+
+ENGINE_THAT_SAYS_WHAT_IT_FOUND = '''#!/bin/sh
+# What had become of the running launcher when the engine was handed over to.
+cat {note} > {found} 2>/dev/null || echo still-running > {found}
+exec {recorder}
+'''
+
+
+@pytest.mark.parametrize('where, handed_over', [('--hybrid', ['-g']), ('--no-docker', ['--no-docker', '-g'])])
+def test_restart_ends_the_running_launcher_by_its_own_signal_before_the_engine_is_handed_g(box, tmp_path, running_launcher, where, handed_over):
+    """The engine's -g stops leftover SERVICES; a launcher that is still running would
+    restart each of them (its supervisors) and then stand beside the new one."""
+    process, note = running_launcher
+    found = tmp_path / 'what-the-engine-found'
+    recorder = box._recorder(ENGINE).split('exec ', 1)[1].strip()
+    box._executable(box.launcher, ENGINE_THAT_SAYS_WHAT_IT_FOUND.format(note=note, found=found, recorder=recorder))
+    run = run_sh(box, 'restart', where)
+    assert run.returncode == 0, run.output
+    assert process.wait(timeout=10) == 0 and note.read_text().strip() == 'stopped-by-its-own-signal'
+    assert handed(run, ENGINE) == [handed_over]
+    assert found.read_text().strip() == 'stopped-by-its-own-signal', 'the engine was handed over to before the launcher had ended'
+    assert f'PID {process.pid}' in run.output and 'stopped.' in run.output
+
+
+@pytest.mark.parametrize('command', [('restart', '--hybrid'), ('restart', '--no-docker'), ('stop',), ('stop', '--hybrid')],
+                         ids=lambda command: ' '.join(command))
+def test_a_launcher_that_does_not_end_is_said_and_nothing_is_started_beside_it(box, tmp_path, command):
+    engine_recorder(box)
+    with a_running_launcher(box, tmp_path, stops=False) as (process, note):
+        run = run_sh(box, *command)
+        assert run.returncode == 1, run.output
+        assert note.read_text().strip() == 'asked-to-stop' and process.poll() is None
+        assert run.commands(ENGINE) == [] and container_calls(run) == []
+        assert f'the launcher (PID {process.pid}) has not ended after' in run.output and './run.sh status' in run.output
 
 
 def test_status_names_the_running_launcher_and_what_answers(box, running_launcher):

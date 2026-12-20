@@ -537,12 +537,24 @@ cmd_restart() {
             if [ "$WHERE" = no-docker ] && [ "$NEWS" = true ]; then
                 usage_error "--news starts the news scraper's containers, and --no-docker never calls docker or podman: leave one of them out"
             fi
+            # --no-docker takes nothing of a container down, so services that answer
+            # here and are not a launcher's of this machine (the Docker stack's are
+            # mapped to the same ports) would still be running beside the new set:
+            # refused as a start is. Asked before anything is installed when no
+            # launcher runs here, and again once the launcher has been stopped.
+            if [ "$WHERE" = no-docker ] && [ -z "$(launcher_pid)" ]; then
+                refuse_beside_running_services
+            fi
             ensure_uv || exit 1
+            # The running launcher is ended by its own signal first: it stops its
+            # services in order, and its supervisors would restart any service the
+            # engine's -g stopped behind its back.
             stop_host_services || rc=$?
             if [ "$rc" -eq 2 ]; then
                 exit 1
             fi
             if [ "$WHERE" = no-docker ]; then
+                refuse_beside_running_services
                 engine --no-docker -g
             fi
             if [ "$NEWS" = true ]; then ENGINE_ARGS+=(--news); fi
