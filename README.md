@@ -67,8 +67,8 @@ cd mmr
 
 `./run.sh` does everything, in this order:
 
-1. builds the MMR image if there is none;
-2. on the first run asks for your IB username, password, account number, trading mode (paper is the default), timezone and a VNC password, and writes them to `.env` (gitignored, mode 600);
+1. on the first run asks for your IB username, password, account number, trading mode (paper is the default), timezone and a VNC password, and writes them to `.env` (gitignored, mode 600);
+2. pulls the IB Gateway image, and builds the MMR image if there is none;
 3. starts two containers: IB Gateway, and MMR with its services already running inside it, in the mode `.env` names;
 4. waits until the MMR container reports healthy;
 5. runs `mmr verify` - from the host when `uv` is installed there, otherwise inside the container - and prints the result. It exits non-zero if the stack did not come up trade-ready.
