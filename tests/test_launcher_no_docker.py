@@ -17,6 +17,9 @@ WHAT IS STATED
     5. THE ACCOUNT IS NOT ITS BUSINESS: the mode, the file's mode line, the configuration
        file and the environment each service is launched with are exactly what the same
        command line gives without the option.
+    6. What it tells the operator to type next starts the services THIS way: on a first run
+       the mode-mismatch refusal and "Start services later with:" name ./run.sh --no-docker,
+       not the hybrid command (which would start a gateway container).
 
 HOW
 
@@ -24,10 +27,11 @@ HOW
     (a scratch HOME; `uv`, `nc`, `docker`, `podman`, `pgrep` and `./docker.sh` are recorders).
 """
 import json
+import shutil
 
 import pytest
 
-from launch_mode_sandbox import AVAILABLE, SERVICES, Sandbox, services_are_up
+from launch_mode_sandbox import AVAILABLE, SERVICES, Sandbox, services_are_up, shipped_template
 
 pytestmark = pytest.mark.skipif(not AVAILABLE, reason='bash scripts')
 
@@ -126,6 +130,34 @@ class TestItLooksForTheGatewayWhereTheServicesWillConnect:
         box.trader_yaml.write_text(OWN_GATEWAY)
         run = box.run(box.launcher, until=services_are_up)
         assert set(run.probes()) == {('127.0.0.1', '7497')}, run.output
+
+
+class TestWhatItTellsTheOperatorToTypeStartsTheServicesThisWay:
+    @staticmethod
+    def first_run(box, *flags, mode_typed='', start_now='y'):
+        """No ~/.config/mmr, the shipped defaults beside the launcher; ``mode_typed`` at the
+        wizard's mode prompt, Enter at its other seven, ``start_now`` at "Start services now?"."""
+        shutil.rmtree(box.config_dir)
+        box.install_config_defaults()
+        run = box.run(box.launcher, *flags, stdin=mode_typed + '\n' + '\n' * 7 + start_now + '\n', until=services_are_up)
+        assert 'First run detected' in run.output and 'Setup complete' in run.output, run.output
+        return run
+
+    @pytest.mark.parametrize('option, command', [(('--no-docker',), './run.sh --no-docker'), ((), './run.sh --hybrid')])
+    def test_the_first_run_refusal_names_the_command_for_each_mode(self, box, option, command):
+        """The wizard was answered live and the launcher had no flag (paper): nothing starts,
+        and the two commands it names are for the way this launcher was asked to run."""
+        run = self.first_run(box, *option, mode_typed='live')
+        assert run.returncode == 1 and run.launches() == {} and container_calls(run) == [], run.output
+        assert f'To start in live mode:  {command} --live' in run.output, run.output
+        assert f'To start in paper mode:  {command} --paper' in run.output, run.output
+        assert box.trader_yaml.read_text() == shipped_template('trading_mode: live'), "the wizard's answer stays"
+
+    @pytest.mark.parametrize('option, command', [(('--no-docker',), './run.sh --no-docker'), ((), './run.sh --hybrid')])
+    def test_declining_the_start_names_the_command_that_starts_it_later(self, box, option, command):
+        run = self.first_run(box, *option, start_now='n')
+        assert run.returncode == 0 and run.launches() == {}, run.output
+        assert run.output.rstrip().endswith(f'Start services later with: {command}'), run.output
 
 
 def _what_each_service_was_given(run, box):
