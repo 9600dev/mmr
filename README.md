@@ -97,7 +97,7 @@ Nothing of MMR runs in a container, and `run.sh` never calls docker or podman in
 ./run.sh stop --no-docker        # Stop the services (or Ctrl-C in their terminal)
 ```
 
-It deals with the dependencies first: `uv` must be there (if it is not, it says how to install it and, on a terminal, offers to run the official installer - default No; `--yes` accepts; nothing is ever installed silently), and then `uv sync` installs the Python packages and the Python version the project pins. Then it looks for your gateway at the host and port `trader.yaml` states (`ib_server_address`, and `ib_paper_port` or `ib_live_port`). If nothing is listening there it starts no service and says what to do: start TWS or IB Gateway, log in, and enable its API (Configure > Settings > API > Settings > "Enable ActiveX and Socket Clients"). The socket port is 7497 (paper) or 7496 (live) in TWS, and 4002 (paper) or 4001 (live) in a standalone IB Gateway; tell MMR which with `./run.sh setup`.
+It deals with the dependencies first: `uv` must be there (if it is not, it says how to install it and, on a terminal, offers to run the official installer - default No; `--yes` accepts; nothing is ever installed silently), and then `uv sync --inexact` installs the Python packages and the Python version the project pins (what is missing is installed; nothing already in the environment is removed). Then it looks for your gateway at the host and port `trader.yaml` states (`ib_server_address`, and `ib_paper_port` or `ib_live_port`). If nothing is listening there it starts no service and says what to do: start TWS or IB Gateway, log in, and enable its API (Configure > Settings > API > Settings > "Enable ActiveX and Socket Clients"). The socket port is 7497 (paper) or 7496 (live) in TWS, and 4002 (paper) or 4001 (live) in a standalone IB Gateway; tell MMR which with `./run.sh setup`.
 
 ### 3. Hybrid: `./run.sh --hybrid`
 
@@ -113,6 +113,8 @@ For day-to-day development the three Python services run on the host and only IB
 ```
 
 This needs `uv`, and Docker or Podman unless an IB Gateway or TWS is already listening.
+
+**Moving from Docker to services on this machine.** Once the Docker stack has run on a machine, its databases are in the container's volume and `./docker.sh` leaves a marker beside the host-side files (`~/.local/share/mmr/data/.db_in_container_volume`). Beside that marker every service started on the host refuses its database and stops - on purpose: the host-side files are not the live ones. `./run.sh doctor --hybrid` (or `--no-docker`) names the marker and the two ways out: delete it once the Docker stack is no longer used on this machine, or set `MMR_ALLOW_HOST_DB=1` to run on the separate host-side databases. `./run.sh restart --no-docker` and `./run.sh --no-docker` both refuse while the Docker stack's services still answer on this machine's ports: `./run.sh stop` first.
 
 ### The commands
 

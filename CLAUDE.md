@@ -690,15 +690,15 @@ Storage layout (host paths):
                             #   IB Gateway + MMR, wait for healthy, `mmr verify` (non-zero exit on FAIL). A stack that
                             #   is already running is left exactly as it is (nothing built, pulled or recreated), then verified.
 ./run.sh --no-docker        # Nothing in a container: uv checked (the official installer is OFFERED on a terminal, default No;
-                            #   --yes accepts), `uv sync`, then the services on this machine beside the user's own IB Gateway / TWS.
+                            #   --yes accepts), `uv sync --inexact` (installs what is missing, removes nothing), then the services on this machine beside the user's own IB Gateway / TWS.
                             #   Never calls docker or podman. Nothing listening at the configured host and port: nothing started.
 ./run.sh --hybrid           # The services on this machine, IB Gateway in a container: the launcher as it always started
 ./run.sh stop               # The services on this machine (their launcher's own stop signal) AND the Docker stack;
                             #   with --no-docker / --hybrid: the services only (hybrid: the gateway container is left running)
-./run.sh restart            # Docker: ./docker.sh -g. --hybrid / --no-docker: stop the launcher, then the launcher with -g
-./run.sh status             # The launcher, the service ports, the gateway port, the containers
-./run.sh cli | setup        # The interactive CLI | the setup wizard only
-./run.sh doctor             # What each way needs and what is missing; changes nothing; non-zero when the way asked for cannot start
+./run.sh restart            # Docker: ./docker.sh -g. --hybrid / --no-docker: stop the launcher, then the launcher with -g (--no-docker: refused, as a start is, while services that are no launcher's of this machine - the Docker stack's - still answer on 42001 / 42003 / 42005)
+./run.sh status             # The launcher, the service ports, the gateway port (Docker: the port of the mode .env states), the containers
+./run.sh cli | setup        # The interactive CLI (with --no-docker the launcher is handed --no-docker --cli and asks no runtime) | the setup wizard only
+./run.sh doctor             # What each way needs and what is missing; changes nothing; non-zero when the way asked for cannot start (the host modes cannot beside the Docker stack's marker `.db_in_container_volume`, unless MMR_ALLOW_HOST_DB=1)
 ./run.sh logs | shell | backup [name] | sync   # ./docker.sh -l | -e | -B [name] | -s
                             # --paper / --live / --config PATH: handed to the launcher UNCHANGED in the host modes. In Docker mode
                             #   they are REFUSED (exit 2, with what .env says and how to change it): there the mode is TRADING_MODE
