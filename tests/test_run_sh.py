@@ -163,7 +163,8 @@ def test_no_docker_starts_the_services_beside_a_listening_gateway_and_never_call
     # and only then the engine.
     own = run.calls[:len(SERVICE_PORTS) + 1]
     assert [(call['cmd'], call['argv'][-1]) for call in own[:-1]] == [('nc', port) for port in SERVICE_PORTS]
-    assert (own[-1]['cmd'], own[-1]['argv']) == ('uv', ['sync', '--project', str(box.app)])
+    # --inexact: what is missing is installed, nothing is removed (a checkout's test tools stay).
+    assert (own[-1]['cmd'], own[-1]['argv']) == ('uv', ['sync', '--inexact', '--project', str(box.app)])
     assert {launch['env']['TRADING_MODE'] for launch in run.services().values()} == {'paper'}
     assert set(run.services()) == set(SERVICES)
     assert ('127.0.0.1', '7497') in run.probes()

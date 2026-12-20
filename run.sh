@@ -508,8 +508,11 @@ cmd_start() {
             fi
             ensure_uv || exit 1
             refuse_beside_running_services
+            # --inexact: what is missing is installed and nothing is removed. A plain
+            # sync is exact - it would uninstall the test and development tools from
+            # a checkout that has them (uv sync --all-extras).
             say "Installing the project's Python packages (uv sync)..."
-            if ! uv sync --project "$MMR_DIR"; then
+            if ! uv sync --inexact --project "$MMR_DIR"; then
                 err "run.sh: uv sync failed, so nothing was started. Its output is above."
                 exit 1
             fi
