@@ -17,6 +17,7 @@ is a recorder too. docker, podman, uv and the network are never touched.
 """
 from __future__ import annotations
 
+import contextlib
 import json
 import os
 import re
@@ -89,7 +90,8 @@ REACHES = [
     (('restart', '--no-docker'), (None, ['--no-docker', '-g'])),
     (('cli',), (None, ['--cli'])),
     (('cli', '--hybrid'), (None, ['--cli'])),
-    (('cli', '--no-docker'), (None, ['--cli'])),
+    (('cli', '--no-docker'), (None, ['--no-docker', '--cli'])),
+    (('cli', '--news'), (None, ['--cli', '--news'])),
     (('setup',), (None, ['--setup'])),
     (('setup', '--no-docker'), (None, ['--setup'])),
 ]
@@ -190,11 +192,53 @@ def test_no_docker_looks_for_the_gateway_where_the_configuration_says_it_is(box)
     assert container_calls(run) == []
 
 
-@pytest.mark.parametrize('command', [('status',), ('doctor',), ('stop',), ('cli',), ('setup',), ('restart',)])
-def test_no_command_calls_docker_or_podman_with_no_docker(box, command):
-    engine_recorder(box)
-    run = run_sh(box, *command, '--no-docker')
+#: command -> (do MMR's services answer on this machine?, what must have been launched)
+WITH_THE_REAL_ENGINE = [
+    (('status',), False, set()),
+    (('doctor',), False, set()),
+    (('stop',), False, set()),
+    (('setup',), False, set()),
+    (('cli',), False, set()),                            # the engine says the services are not up
+    (('cli',), True, {'trader.mmr_cli'}),
+    (('cli', '--live'), True, {'trader.mmr_cli'}),
+    (('restart',), False, set(SERVICES) | {'web.app'}),
+    (('restart', '--live'), False, set(SERVICES) | {'web.app'}),
+]
+
+
+@pytest.mark.parametrize('command, services_answer, launched', WITH_THE_REAL_ENGINE,
+                         ids=[' '.join(command) + (', services up' if up else '') for command, up, _ in WITH_THE_REAL_ENGINE])
+def test_no_command_calls_docker_or_podman_with_no_docker(box, command, services_answer, launched):
+    """Through the REAL engine: a promise about run.sh that only held while the engine was a
+    recorder said nothing (`cli --no-docker` once handed the engine a bare --cli, and the
+    engine asked both runtimes where the gateway was)."""
+    if services_answer:
+        box.close_ports()
+    until = services_are_up if 'restart' in command else None
+    run = run_sh(box, *command, '--no-docker', stdin='\n' * 9, until=until)
     assert container_calls(run) == [], run.output
+    # (the engine's own probe of the data farms, before a start, is not a service)
+    assert set(run.launches()) - {'trader.tools.ib_health'} == launched, run.output
+    if until is None:
+        assert run.returncode is not None, 'it ended by itself'
+
+
+def test_the_cli_with_no_docker_looks_for_the_gateway_where_the_configuration_says(box):
+    box.trader_yaml.write_text('trading_mode: paper\nib_server_address: 127.0.0.1\nib_paper_account: DU111\n'
+                               'ib_live_account: U999\nib_paper_port: 4002\nib_live_port: 4001\n')
+    box.close_ports('7497', '7496')
+    run = run_sh(box, 'cli', '--no-docker')
+    assert run.returncode == 0 and set(run.launches()) == {'trader.mmr_cli'}, run.output
+    assert 'IB Gateway: running (127.0.0.1:4002)' in run.output and container_calls(run) == []
+
+
+@pytest.mark.parametrize('where', ['--hybrid', '--no-docker'])
+def test_the_cli_needs_uv_on_this_machine_and_installs_nothing_unasked(box, where):
+    engine_recorder(box)
+    (box.bin / 'uv').unlink()
+    run = run_sh(box, 'cli', where)
+    assert run.returncode == 1 and run.calls == [], run.output
+    assert 'uv is not installed' in run.output and 'Nothing was installed' in run.output
 
 
 @pytest.mark.parametrize('command', ['logs', 'shell', 'backup', 'sync'])

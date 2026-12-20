@@ -645,8 +645,17 @@ cmd_status() {
 }
 
 cmd_cli() {
+    if [ "$WHERE" = no-docker ] && [ "$NEWS" = true ]; then
+        usage_error "--news starts the news scraper's containers, and --no-docker never calls docker or podman: leave one of them out"
+    fi
     if [ "$IN_CONTAINER" != true ]; then
         ensure_uv || exit 1
+    fi
+    if [ "$NEWS" = true ]; then ENGINE_ARGS+=(--news); fi
+    # With --no-docker the engine is told so: it then asks no container runtime
+    # where the gateway is, and looks for it where trader.yaml says.
+    if [ "$WHERE" = no-docker ]; then
+        engine --no-docker --cli
     fi
     engine --cli
 }
