@@ -669,6 +669,27 @@ def test_the_gateway_row_looks_at_the_port_of_the_mode_that_would_run(box, argv,
     assert f'{finding} 127.0.0.1:{port} {label}' in run.output, run.output
 
 
+def test_doctor_on_a_live_docker_stack_judges_the_host_modes_on_the_port_they_would_look_at(box):
+    """.env says live: the Docker stack's gateway is on 7496, and the row says so. A start on
+    this machine with no --live is a PAPER start and looks at 7497 - that is the port the
+    verdicts of the two host modes are about, and it has a row of its own."""
+    (box.app / '.env').write_text('TRADING_MODE=live\n')
+    (box.bin / 'docker').unlink()
+    (box.bin / 'podman').unlink()
+    box.close_ports(*SERVICE_PORTS, '7424', '7497')      # the live stack's 7496 answers; nothing on the paper port
+    run = run_sh(box, 'doctor')
+    assert 'answering on 127.0.0.1:7496 (live port; .env says TRADING_MODE=live)' in run.output, run.output
+    assert 'nothing listening on 127.0.0.1:7497 (paper port: where --hybrid / --no-docker look without --live)' in run.output
+    assert _verdicts(run.output) == {'./run.sh': 'NO', './run.sh --hybrid': 'NO', './run.sh --no-docker': 'NO'}, run.output
+    assert 'nothing is listening on 127.0.0.1:7497' in run.output.split('Can it start?')[1]
+    # ... and the other way round: only the paper port answers.
+    box.close_ports(*SERVICE_PORTS, '7424', '7496')
+    run = run_sh(box, 'doctor')
+    assert 'nothing listening on 127.0.0.1:7496 (live port; .env says TRADING_MODE=live)' in run.output, run.output
+    assert 'answering on 127.0.0.1:7497 (paper port: where --hybrid / --no-docker look without --live)' in run.output
+    assert _verdicts(run.output) == {'./run.sh': 'NO', './run.sh --hybrid': 'yes', './run.sh --no-docker': 'yes'}, run.output
+
+
 def test_a_lock_that_is_not_a_running_launcher_here_is_not_believed(box, running_launcher):
     """The run directory is shared with the MMR container, whose launcher is PID 1 in there:
     a lock written in another place, by a process that has ended, or naming a process that is

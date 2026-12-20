@@ -227,11 +227,12 @@ env_trading_mode() {
 # paper, 7496 live). Which of the two: the flag that was typed; without one,
 # for the Docker stack, the mode its .env states (a live stack's gateway is
 # on 7496); otherwise paper, the default of a start on this machine.
+# `gateway_target host` leaves .env out: where a start on this machine looks.
 gateway_target() {
     local stated=""
     GW_MODE="${ASKED_MODE:-paper}"
     GW_WHY=""
-    if [ -z "$ASKED_MODE" ] && [ "$WHERE" = docker ]; then
+    if [ -z "$ASKED_MODE" ] && [ "$WHERE" = docker ] && [ "${1:-}" != host ]; then
         stated="$(env_trading_mode)"
         case "$stated" in
             paper|live)
@@ -814,6 +815,19 @@ cmd_doctor() {
         row "ok" "IB Gateway / TWS" "answering on $GW_HOST:$GW_PORT ($GW_MODE port$GW_WHY)"
     else
         row "note" "IB Gateway / TWS" "nothing listening on $GW_HOST:$GW_PORT ($GW_MODE port$GW_WHY)"
+    fi
+    # That row is the Docker stack's gateway when .env named the mode. A start on
+    # this machine with no --live looks at the paper port whatever .env says, and
+    # the two host modes are judged below on what THEY would find.
+    if [ "$GW_MODE" != "${ASKED_MODE:-paper}" ]; then
+        gateway_target host
+        if port_open "$GW_HOST" "$GW_PORT"; then
+            gateway_open=true
+            row "ok" "IB Gateway / TWS" "answering on $GW_HOST:$GW_PORT ($GW_MODE port: where --hybrid / --no-docker look without --live)"
+        else
+            gateway_open=false
+            row "note" "IB Gateway / TWS" "nothing listening on $GW_HOST:$GW_PORT ($GW_MODE port: where --hybrid / --no-docker look without --live)"
+        fi
     fi
 
     say ""
