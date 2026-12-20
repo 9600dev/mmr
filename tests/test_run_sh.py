@@ -316,6 +316,21 @@ def test_a_restart_with_no_docker_beside_services_that_are_no_launchers_of_this_
     assert run_sh(box, '--no-docker').returncode == 1
 
 
+@pytest.mark.parametrize('where', ['--hybrid', '--no-docker'])
+def test_a_host_start_beside_a_launcher_whose_services_do_not_answer_yet_installs_nothing(box, running_launcher, where):
+    """A launcher still waiting for its gateway: no service port answers. The engine would
+    refuse the second start by the lock - after run.sh had synced the packages, or under
+    --yes run an installer. Asked first."""
+    process, _ = running_launcher
+    (box.bin / 'uv').unlink()
+    box._executable(box.bin / 'curl', box._recorder('curl'))
+    run = run_sh(box, where, '--yes')
+    assert run.returncode == 1 and run.calls == [], run.output
+    assert f'their launcher is PID {process.pid}' in run.output and 'a second set was not started' in run.output
+    assert './run.sh stop' in run.output and './run.sh restart --hybrid' in run.output
+    assert process.poll() is None
+
+
 @pytest.mark.parametrize('command', [(), ('start',), ('restart',)])
 def test_the_docker_stack_is_not_started_beside_services_running_on_this_machine(box, running_launcher, command):
     process, _ = running_launcher
@@ -411,6 +426,44 @@ def test_doctor_names_what_is_missing_and_fails_only_when_the_way_asked_for_cann
         assert not box.config_dir.exists(), 'doctor changes nothing'
 
 
+def _docker_without_compose(box):
+    """A docker that answers and has no compose command."""
+    box._executable(box.bin / 'docker', '#!/bin/sh\ncase "$1" in info) exit 0 ;; esac\nexit 1\n')
+    (box.bin / 'podman').unlink()
+
+
+MORE_MISSING = [
+    # staged by, the way asked for -> status, what must be said, the verdicts
+    ('compose', (), 1, 'docker has no compose command', {'./run.sh': 'NO', './run.sh --hybrid': 'yes', './run.sh --no-docker': 'yes'}),
+    ('compose', ('--hybrid',), 0, 'install the compose plugin', None),
+    ('compose and gateway', ('--hybrid',), 1, 'docker has no compose command to start one', None),
+    ('trader.yaml', (), 0, 'trader.yaml is not there', {'./run.sh': 'yes', './run.sh --hybrid': 'NO', './run.sh --no-docker': 'NO'}),
+    ('trader.yaml', ('--hybrid',), 1, './run.sh setup', None),
+    ('trader.yaml', ('--no-docker',), 1, 'does not exist', None),
+    ('launcher', (), 1, "MMR's services are already running on this machine (launcher PID",
+     {'./run.sh': 'NO', './run.sh --hybrid': 'NO', './run.sh --no-docker': 'NO'}),
+]
+
+
+@pytest.mark.parametrize('missing, where, status, said, verdicts', MORE_MISSING,
+                         ids=[f'{missing}, doctor {" ".join(where)}'.strip() for missing, where, *_ in MORE_MISSING])
+def test_doctor_names_a_missing_compose_a_missing_file_and_a_launcher_that_is_running(box, tmp_path, missing, where, status, said, verdicts):
+    with contextlib.ExitStack() as stack:
+        if 'compose' in missing:
+            _docker_without_compose(box)
+        if 'gateway' in missing:
+            box.close_ports(*SERVICE_PORTS, '7424', '7497')
+        if 'trader.yaml' in missing:
+            box.trader_yaml.unlink()
+        if 'launcher' in missing:
+            stack.enter_context(a_running_launcher(box, tmp_path))
+        run = run_sh(box, 'doctor', *where)
+    assert said in run.output, run.output
+    assert run.returncode == status, run.output
+    if verdicts is not None:
+        assert _verdicts(run.output) == verdicts, run.output
+
+
 # The marker ./docker.sh leaves beside the host-side databases once the Docker stack has run
 # here (trader/data/duckdb_store.py: SHADOWED_DB_MARKER). Beside it every service started on
 # this machine refuses its database - and crash-loops into the launcher's circuit breaker.
@@ -470,7 +523,8 @@ def test_without_uv_nothing_is_installed_unasked_and_nothing_is_started(box, whe
     box._executable(box.bin / 'sh', box._recorder('sh'))
     run = run_sh(box, where)                             # stdin is a pipe: not a terminal
     assert run.returncode == 1, run.output
-    assert run.calls == [], 'no installer, no engine'
+    # Its own look at the service ports (a refusal comes before any dependency), and then:
+    assert [call['cmd'] for call in run.calls] == ['nc'] * len(SERVICE_PORTS), 'no installer, no engine'
     for said in ('uv is not installed', 'curl -LsSf https://astral.sh/uv/install.sh | sh', 'brew install uv',
                  'Nothing was installed', '--yes'):
         assert said in run.output, (said, run.output)

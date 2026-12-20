@@ -427,6 +427,26 @@ refuse_beside_running_services() {
     err "  They are the Docker stack's, or an earlier start on this machine.  ./run.sh status  says which."
     err "  The CLI for them:      ./run.sh cli"
     err "  To stop them first:    ./run.sh stop"
+    err "  Left behind by a launcher that was killed? End those processes (python -m trader.<service>) first."
+    exit 1
+}
+
+# A host start beside a launcher that is already running here - also one that
+# is still waiting for its gateway, whose services do not answer yet. The
+# engine refuses it too; asked here first, so that nothing is installed or
+# synced on the way to a refusal.
+refuse_beside_running_launcher() {
+    local pid
+    pid="$(launcher_pid)"
+    if [ -z "$pid" ]; then
+        return 0
+    fi
+    err "run.sh: MMR's services are already being run on this machine (their launcher is PID $pid),"
+    err "so a second set was not started."
+    err "  The CLI for them:      ./run.sh cli"
+    err "  What is running:       ./run.sh status"
+    err "  To stop them:          ./run.sh stop"
+    err "  A clean restart:       ./run.sh restart --hybrid   (or: restart --no-docker)"
     exit 1
 }
 
@@ -523,8 +543,9 @@ cmd_start() {
             exec "$DOCKER_SH" --start
             ;;
         hybrid)
-            ensure_uv || exit 1
+            refuse_beside_running_launcher
             refuse_beside_running_services
+            ensure_uv || exit 1
             if [ "$NEWS" = true ]; then ENGINE_ARGS+=(--news); fi
             engine
             ;;
@@ -532,8 +553,9 @@ cmd_start() {
             if [ "$NEWS" = true ]; then
                 usage_error "--news starts the news scraper's containers, and --no-docker never calls docker or podman: leave one of them out"
             fi
-            ensure_uv || exit 1
+            refuse_beside_running_launcher
             refuse_beside_running_services
+            ensure_uv || exit 1
             # --inexact: what is missing is installed and nothing is removed. A plain
             # sync is exact - it would uninstall the test and development tools from
             # a checkout that has them (uv sync --all-extras).
@@ -768,6 +790,13 @@ cmd_doctor() {
         fi
     else
         row "note" "configuration" "~/.config/mmr is not there yet: the first start creates it (and, on this machine, asks the setup wizard's questions)"
+    fi
+    here_pid="$(launcher_pid)"
+    if [ -n "$here_pid" ] && [ "$IN_CONTAINER" != true ]; then
+        row "note" "services launcher" "running on this machine, PID $here_pid (./run.sh status; ./run.sh stop)"
+        block docker "MMR's services are already running on this machine (launcher PID $here_pid): ./run.sh stop first"
+        block hybrid "MMR's services are already running on this machine (launcher PID $here_pid)"
+        block no-docker "MMR's services are already running on this machine (launcher PID $here_pid)"
     fi
     running="$(answering_services)"
     if [ -n "$running" ]; then
