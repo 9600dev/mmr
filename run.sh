@@ -208,12 +208,38 @@ yaml_value() {
         | sed -E "s/^$1:[[:space:]]*//; s/[[:space:]]+#.*\$//; s/[[:space:]]+\$//; s/^[\"']//; s/[\"']\$//"
 }
 
-# Where the engine will look for the gateway: GW_HOST, GW_PORT, GW_MODE.
-# With --no-docker the gateway is the user's own, at the host and port the
-# services will connect to (trader.yaml); otherwise it is the gateway
-# container's mapping on this machine (7497 paper, 7496 live).
+# The mode .env states for the Docker stack: the value of its last
+# TRADING_MODE line, read as the container's entrypoint reads the variable
+# (lower case, no blanks). Nothing when there is no file or no line.
+env_trading_mode() {
+    local line=""
+    if [ ! -f "$MMR_DIR/.env" ]; then
+        return 0
+    fi
+    line="$(grep -E '^TRADING_MODE=' "$MMR_DIR/.env" 2>/dev/null | tail -n 1)"
+    printf '%s' "${line#TRADING_MODE=}" | tr '[:upper:]' '[:lower:]' | tr -d "[:space:]\"'"
+}
+
+# Where the gateway is looked for: GW_HOST, GW_PORT, GW_MODE (and GW_WHY, when
+# the mode was read from .env). With --no-docker the gateway is the user's
+# own, at the host and port the services will connect to (trader.yaml);
+# otherwise it is the gateway container's mapping on this machine (7497
+# paper, 7496 live). Which of the two: the flag that was typed; without one,
+# for the Docker stack, the mode its .env states (a live stack's gateway is
+# on 7496); otherwise paper, the default of a start on this machine.
 gateway_target() {
+    local stated=""
     GW_MODE="${ASKED_MODE:-paper}"
+    GW_WHY=""
+    if [ -z "$ASKED_MODE" ] && [ "$WHERE" = docker ]; then
+        stated="$(env_trading_mode)"
+        case "$stated" in
+            paper|live)
+                GW_MODE="$stated"
+                GW_WHY="; .env says TRADING_MODE=$stated"
+                ;;
+        esac
+    fi
     GW_HOST="${IB_SERVER_ADDRESS:-}"
     GW_PORT="${IB_SERVER_PORT:-}"
     if [ "$WHERE" = no-docker ]; then
@@ -633,9 +659,9 @@ cmd_status() {
     done
     gateway_target
     if port_open "$GW_HOST" "$GW_PORT"; then
-        say "IB Gateway / TWS:   answering on $GW_HOST:$GW_PORT ($GW_MODE port)"
+        say "IB Gateway / TWS:   answering on $GW_HOST:$GW_PORT ($GW_MODE port$GW_WHY)"
     else
-        say "IB Gateway / TWS:   nothing listening on $GW_HOST:$GW_PORT ($GW_MODE port)"
+        say "IB Gateway / TWS:   nothing listening on $GW_HOST:$GW_PORT ($GW_MODE port$GW_WHY)"
     fi
     if [ "$WHERE" = no-docker ]; then
         say "Containers:         not looked at (--no-docker never calls docker or podman)"
@@ -731,9 +757,9 @@ cmd_doctor() {
     gateway_target
     if port_open "$GW_HOST" "$GW_PORT"; then
         gateway_open=true
-        row "ok" "IB Gateway / TWS" "answering on $GW_HOST:$GW_PORT ($GW_MODE port)"
+        row "ok" "IB Gateway / TWS" "answering on $GW_HOST:$GW_PORT ($GW_MODE port$GW_WHY)"
     else
-        row "note" "IB Gateway / TWS" "nothing listening on $GW_HOST:$GW_PORT ($GW_MODE port)"
+        row "note" "IB Gateway / TWS" "nothing listening on $GW_HOST:$GW_PORT ($GW_MODE port$GW_WHY)"
     fi
 
     say ""

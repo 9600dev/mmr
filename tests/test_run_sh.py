@@ -511,6 +511,40 @@ def test_status_names_the_running_launcher_and_what_answers(box, running_launche
     assert process.poll() is None, 'status stops nothing'
 
 
+#: what is typed, the .env beside run.sh, trader.yaml's ports -> the port looked at, and how it is labelled
+GATEWAY_ROW = [
+    (('status',), None, '7497', '(paper port)'),
+    (('status',), 'TWS_USERID=someone\nTRADING_MODE=paper\n', '7497', '(paper port; .env says TRADING_MODE=paper)'),
+    (('status',), 'TRADING_MODE=live\n', '7496', '(live port; .env says TRADING_MODE=live)'),
+    (('status',), 'TRADING_MODE=paper\nTRADING_MODE= Live\n', '7496', '(live port; .env says TRADING_MODE=live)'),
+    (('status',), 'TRADING_MODE=both\n', '7497', '(paper port)'),
+    (('doctor',), 'TRADING_MODE=live\n', '7496', '(live port; .env says TRADING_MODE=live)'),
+    (('status', '--paper'), 'TRADING_MODE=live\n', '7497', '(paper port)'),             # a typed flag is what was asked
+    (('status', '--hybrid'), 'TRADING_MODE=live\n', '7497', '(paper port)'),            # a host start's default is paper
+    (('status', '--hybrid', '--live'), None, '7496', '(live port)'),
+    (('status', '--no-docker'), 'TRADING_MODE=live\n', '4002', '(paper port)'),         # the user's own gateway: trader.yaml
+    (('status', '--no-docker', '--live'), None, '4001', '(live port)'),
+    (('doctor', '--no-docker', '--live'), None, '4001', '(live port)'),
+]
+
+
+@pytest.mark.parametrize('answers', [True, False], ids=['answering', 'nothing listening'])
+@pytest.mark.parametrize('argv, env_file, port, label', GATEWAY_ROW,
+                         ids=[f'{" ".join(argv)}, .env {(env or "absent").strip().splitlines()[-1]}' for argv, env, _, _ in GATEWAY_ROW])
+def test_the_gateway_row_looks_at_the_port_of_the_mode_that_would_run(box, argv, env_file, port, label, answers):
+    """For the Docker stack that mode is .env's: on a LIVE stack the row once said 'nothing
+    listening on 127.0.0.1:7497 (paper port)' beside two healthy containers."""
+    box.trader_yaml.write_text('trading_mode: paper\nib_server_address: 127.0.0.1\nib_paper_account: DU111\n'
+                               'ib_live_account: U999\nib_paper_port: 4002\nib_live_port: 4001\n')
+    if env_file is not None:
+        (box.app / '.env').write_text(env_file)
+    every_gateway_port = {'7497', '7496', '4002', '4001'}
+    box.close_ports(*SERVICE_PORTS, '7424', *(every_gateway_port - {port} if answers else {port}))
+    run = run_sh(box, *argv)
+    finding = 'answering on' if answers else 'nothing listening on'
+    assert f'{finding} 127.0.0.1:{port} {label}' in run.output, run.output
+
+
 def test_a_lock_that_is_not_a_running_launcher_here_is_not_believed(box, running_launcher):
     """The run directory is shared with the MMR container, whose launcher is PID 1 in there:
     a lock written in another place, by a process that has ended, or naming a process that is
