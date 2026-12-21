@@ -22,19 +22,15 @@ Real ``IBAIORx`` over ib_async's own stream registry, both directions of the
 wire real, on a virtual clock (tests/snapshot_path_harness.py): a refused or
 silent request runs its real waits to their real ends.
 
-One registered defect sits on this property and is stated at the bottom as
-``xfail(strict)``: the generic-tick request can cancel a stream a strategy
-subscribed to while it waited (BUG-112). The three statements before it were
-a second one (BUG-106: every quote that had to be asked for left a subscriber
-on the shared tick stream and one on the error stream); a quote request now
-ends the two subscriptions it made, and they are plain tests.
+A generic-tick request must preserve a stream acquired by a strategy while
+it waited (BUG-112) and release its own tick and error subscribers (BUG-106).
 """
 import asyncio
 
 import pytest
 from hypothesis import HealthCheck, example, given, settings, strategies as st
 
-from snapshot_path_harness import KnownDefect, Wire, known_defect, run_virtual, stock
+from snapshot_path_harness import Wire, known_defect, run_virtual, stock
 
 STREAMED = stock(265598, 'AAPL')                # a strategy's instrument
 COLD = stock(272093, 'MSFT')                    # nothing streams it
@@ -289,9 +285,6 @@ def test_a_quote_that_is_refused_or_given_up_on_leaves_no_subscriber_behind_eith
                  f'{filter_calls} times and one later error was examined {error_examinations} times')
 
 
-@pytest.mark.xfail(strict=True, raises=KnownDefect,
-                   reason='BUG-112: get_shortable_shares decides before its wait whether the instrument has a '
-                          'stream - a strategy subscription that arrives during the wait is cancelled with it')
 def test_a_stream_a_strategy_subscribes_to_during_a_generic_tick_request_survives_it():
     """Latent: the only caller is an RPC nothing in the repository calls.
     ib_async puts the strategy's subscription on the stream the request

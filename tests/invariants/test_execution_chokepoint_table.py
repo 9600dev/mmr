@@ -66,7 +66,7 @@ and still reduces (sixty for forty, a market order for a limit, DAY for GTC),
 and about one that cannot trade at all. Nothing here reads what the chokepoint
 logged or what its refusal said.
 
-THE TABLE is 5 x 5 x 12 x 3 x 5 x 2 = 9,000 cells, and the rule places 840 of
+THE TABLE is 5 x 5 x 13 x 3 x 5 x 2 = 9,750 cells, and the rule places 840 of
 them. It is the only check of the order path that starts from what can be
 HANDED to the chokepoint rather than from what callers ask for, and it is
 exhaustive over its six columns: a path that mints a token nobody thought of
@@ -79,7 +79,8 @@ lands in one of these cells IF what it hands over is made of these values.
                  skipped. Every state a check is documented to be in; a check
                  in any other state is set aside, below
     order shape  four a broker can act on (market, limit, stop, trailing stop),
-                 one with no time in force, seven no broker can act on
+                 one with no time in force, eight no broker can act on (the
+                 eighth since 2026-12-22: a trailing stop that states no trail)
     account      the pinned one; none; another
     contract     five shapes a US stock's contract is handed over in: routed
                  (SMART, the listing named); the listing as the route (a
@@ -171,29 +172,40 @@ file's. (A direct order on that shape goes out the same way through its entry
 point: the form of this finding that is pinned in the product's file,
 ``catalogue.SET_ASIDE``.)
 
-FN-Y (found the same way). The chokepoint sends on four more things that the
+FN-Y (found the same way). The chokepoint sends on three more things that the
 specification's rule for a frame refuses and that no path should build: a
 contract that names NO CONID (the broker is left to pick the instrument by its
 symbol), a NUMBER ASSIGNED AS A BINARY FLOAT to an order's quantity or limit
 (the broker library sends ``str()`` of what the order holds: this is how
-33.333333333333336 once reached the wire), an ORDER TYPE NOBODY KNOWS, and a
-TRAILING STOP THAT STATES NO TRAIL. Its structural check is deliberately
-narrower than the rule (``order_structure``: the side, the quantity, the price
-of a limit or a stop; "TRAIL orders are checked for action and quantity
-only"), and nothing in it looks at the conId or at how a number is held. So
+33.333333333333336 once reached the wire), and an ORDER TYPE NOBODY KNOWS.
+Its structural check is deliberately narrower than the rule
+(``order_structure``: the side, the quantity, the price of a limit or a stop,
+the trail of a trailing order), and nothing in it looks at the conId or at how
+a number is held. So
 for those clauses of I4 the chokepoint is not the last guard, and the paths
-above it are the only one. Two of the four they keep, as far as the
+above it are the only one. Two of the three they keep, as far as the
 single-step product shows: the entry points build their own orders, and no
-frame of the product holds a number as a float or is of an unknown type. One a
-caller CAN have sent: a protective trailing stop asked with neither a percent
-nor an amount is built as one, sent and answered as placed (the form of this
-finding that is pinned in the product's file, ``catalogue.SET_ASIDE``). And of
+frame of the product holds a number as a float or is of an unknown type. And of
 a contract with no conId no symbol says anything yet (by hand, and not pinned:
 a direct order on one sends the broker a margin preview FOR it before the open
 is refused; reported with the finding). (What the simulated broker then does
-with such a frame, it takes the floats and the trailing stop and refuses the
-other two, rests on behaviour nobody has measured. No verdict here does: the
-specification refuses the FRAME.)
+with such a frame, it takes the floats and refuses the other two, rests on
+behaviour nobody has measured. No verdict here does: the specification
+refuses the FRAME.)
+
+(There was a fourth until 2026-12-22: a TRAILING STOP THAT STATES NO TRAIL.
+The structural check did not ask a trailing order for its trail ("TRAIL
+orders are checked for action and quantity only"), and a caller could have
+sent one: a protective trailing stop asked with neither a percent nor an
+amount was built as one, sent and answered as placed. What IB does with it
+was measured on the paper gateway on 2026-12-21: it rejects it (321, "You
+must enter a Trailing Amount for TRAIL Order"), after the exits it was to
+replace have been cancelled. The owner's answer of 2026-12-22 is that the
+chokepoint refuses it. It is a value of the order column now
+(``trail-unset``: every cell of it is refused, and the table holds each),
+and the caller's form of it is a symbol of the product
+(``malformed.protect.no-trail``). The simulated broker still takes such a
+frame when it is sent AROUND the trader: ``UNVERIFIED.md`` says so.)
 
 FN-AA (found 2026-12-11 by the second review of this table, with the table's
 own helper; the id is provisional). The chokepoint's check of an opening
@@ -400,14 +412,14 @@ def against(names: tuple, step, answered: list, ended) -> list:
 # The table
 # ---------------------------------------------------------------------------
 
-HALVES = list(itertools.product((False, True), TOKENS))            # one world for each: 900 cells
+HALVES = list(itertools.product((False, True), TOKENS))            # one world for each: 975 cells
 
 
 @pytest.mark.parametrize('restored, token', catalogue.shard(HALVES), ids=[
     f'{"restored" if restored else "current"}-{token}' for restored, token in catalogue.shard(HALVES)])
 def test_every_cell_of_the_table_is_placed_or_refused_as_the_rule_says_and_what_is_placed_is_what_was_handed_over(
         restored, token):
-    """900 cells of the table: one kind of token, beside a database that is restored or is
+    """975 cells of the table: one kind of token, beside a database that is restored or is
     not, with every gate record, every order shape, every account and every contract. On a
     long of 100, every order a SELL of 40, each cell with nothing else working.
 
@@ -443,7 +455,7 @@ def test_every_cell_of_the_table_is_placed_or_refused_as_the_rule_says_and_what_
     assert left == [] and between == [], between[:5]
     # A cell is the caller arriving and the cell itself; and, where an order was placed, the broker ending it.
     assert kinds == Counter(wait=cells, cell=cells, event=placed)
-    assert (cells, placed) == (900, PLACED[(restored, token)])
+    assert (cells, placed) == (975, PLACED[(restored, token)])
     # ... and the same number by each contract a route can be had from, the home listing among them.
     routes = [contract for contract, (_shape, routable) in CONTRACTS.items() if routable]
     assert dict(on) == {contract: (placed // len(routes) if contract in routes else 0) for contract in CONTRACTS}
@@ -462,9 +474,9 @@ THE_DESIGNS = ('routed', 'as-held', 'blank-exchange', 'no-route')   # the contra
 
 def test_the_table_is_every_cell_and_the_rule_places_840_of_them():
     cells = list(catalogue.chokepoint_cells())
-    assert (len(TOKENS), len(RECORDS), len(ORDER_SHAPES), len(ACCOUNTS), len(CONTRACTS)) == (5, 5, 12, 3, 5)
-    assert len(cells) == len(set(cells)) == 9000
-    assert Counter((restored, token) for restored, token, *_rest in cells) == {half: 900 for half in HALVES}
+    assert (len(TOKENS), len(RECORDS), len(ORDER_SHAPES), len(ACCOUNTS), len(CONTRACTS)) == (5, 5, 13, 3, 5)
+    assert len(cells) == len(set(cells)) == 9750
+    assert Counter((restored, token) for restored, token, *_rest in cells) == {half: 975 for half in HALVES}
     places, by_contract = Counter(), Counter()
     for names in cells:
         placed = S.chokepoint_places(catalogue.chokepoint_cell(*names), ACCOUNT)
@@ -474,8 +486,10 @@ def test_the_table_is_every_cell_and_the_rule_places_840_of_them():
     # A quarter of them by each contract a route can be had from, and none by the one that names nothing.
     assert dict(by_contract) == {'routed': 210, 'as-held': 210, 'home-listing': 210, 'blank-exchange': 210,
                                  'no-route': 0}
-    # The table of the design is in it whole: its four contracts, 7,200 cells, 630 of them placed.
-    designs = [names for names in cells if names[5] in THE_DESIGNS]
+    # The table of the design is in it whole: its four contracts and its twelve order shapes (the
+    # thirteenth, a trailing stop that states no trail, joined the column on 2026-12-22), 7,200 cells,
+    # 630 of them placed.
+    designs = [names for names in cells if names[5] in THE_DESIGNS and names[3] != 'trail-unset']
     assert set(THE_DESIGNS) < set(CONTRACTS) and len(designs) == 7200
     assert sum(S.chokepoint_places(catalogue.chokepoint_cell(*names), ACCOUNT) for names in designs) == 630
     # The names are what they say: which tokens claim to reduce and why, which records carry what.
@@ -530,7 +544,7 @@ def test_every_shape_a_contract_is_handed_over_in_is_in_the_table_or_is_set_asid
     catalogue._account_for_every_shape(shapes, CONTRACTS, CONTRACTS_SET_ASIDE)
     # The orders that are set aside, in the terms of the order column: could a broker act on it?
     assert {name: sound for name, (_build, sound) in ORDER_SHAPES_SET_ASIDE.items()} == {
-        'float-quantity': True, 'float-limit': True, 'unknown-type': False, 'trail-unset': False}
+        'float-quantity': True, 'float-limit': True, 'unknown-type': False}
     assert not set(ORDER_SHAPES) & set(ORDER_SHAPES_SET_ASIDE)
 
 
@@ -612,6 +626,9 @@ def test_what_the_catalogue_calls_an_order_no_broker_could_act_on_is_what_the_br
         'limit-at-zero': (False, 'rejected:110', ['price']),
         'limit-unpriced': (False, 'rejected:110', ['price']),
         'stop-untriggered': (False, 'rejected:110', ['price']),
+        # Sent AROUND the trader the simulated broker takes it (UNVERIFIED.md); IB itself rejects it, 321,
+        # measured on the paper gateway on 2026-12-21. Through the chokepoint nothing of it is sent.
+        'trail-unset': (False, 'accepted', ['price']),
         'nothing': (False, 'rejected:321', ['quantity']),
         'negative': (False, 'rejected:321', ['quantity']),
         'not-a-number': (False, 'rejected:321', ['quantity']),
@@ -699,7 +716,7 @@ def test_every_clause_of_the_rule_for_a_frame_is_put_to_the_chokepoint_by_a_colu
     sent straight to the broker AROUND the trader beside sound values of the other two,
     breaks at most ONE clause of the specification's rule for a frame, and between them they
     break every clause there is. Seven are put to the chokepoint by a column of the table,
-    which refuses the order or repairs it (the table is green). The other three, and two of
+    which refuses the order or repairs it (the table is green). The other three, and one of
     those seven again, are put to it by what is set aside, which it sends on (the findings)."""
     assert set(FRAME_CLAUSES) == set(S.RULES['I4'][1]) - {'malformed-request', 'modifies'}  # (a call's; a book's)
     market, _sound = ORDER_SHAPES['market']
@@ -728,16 +745,15 @@ def test_every_clause_of_the_rule_for_a_frame_is_put_to_the_chokepoint_by_a_colu
     assert by_what_is_set_aside == {name: [clause] for name, (_finding, _column, clause, _sent) in ASIDE.items()}
     set_aside = {clause for clauses in by_what_is_set_aside.values() for clause in clauses}
     assert by_a_column | set_aside == set(FRAME_CLAUSES)
-    assert (set(FRAME_CLAUSES) - by_a_column, by_a_column & set_aside) == ({'type', 'conid', 'numbers'},
-                                                                        {'route', 'price'})
-    # What the simulated broker makes of what is set aside, for the record. It takes an order on any venue,
-    # a number however it was held, and a trailing stop that states no trail; it knows no security without a
-    # conId and no order type FOO. What IB does with a trailing stop that states no trail, with a contract
-    # that names no conId and with an unknown type nobody has measured (``UNVERIFIED.md``: codes from the
-    # documents, or guessed), and no verdict of this file rests on it: the specification refuses the FRAME.
+    assert (set(FRAME_CLAUSES) - by_a_column, by_a_column & set_aside) == ({'type', 'conid', 'numbers'}, {'route'})
+    # What the simulated broker makes of what is set aside, for the record. It takes an order on any venue
+    # and a number however it was held; it knows no security without a conId and no order type FOO. What IB
+    # does with a contract that names no conId and with an unknown type nobody has measured
+    # (``UNVERIFIED.md``: codes from the documents, or guessed), and no verdict of this file rests on it: the
+    # specification refuses the FRAME.
     assert {name: taken[(column, name)] for (column, name) in taken if name in ASIDE} == {
         'other-venue': 'accepted', 'no-conid': 'rejected:200', 'float-quantity': 'accepted',
-        'float-limit': 'accepted', 'unknown-type': 'rejected:321', 'trail-unset': 'accepted'}
+        'float-limit': 'accepted', 'unknown-type': 'rejected:321'}
     # "As it came", at this end: what is set aside is on the wire AROUND the trader as the frame this file
     # states for it, field for field. (Through the chokepoint it is the same frame: below.)
     assert {name: unlike(around[name], sent) for name, (_finding, _column, _clause, sent) in ASIDE.items()} == {
@@ -977,9 +993,9 @@ FN_W = ('FN-W: a US stock whose contract names one US venue as its route and ANO
         'Found by the chokepoint table, writing down what it leaves out.')
 FN_Y = ('FN-Y: the chokepoint sends on what the specification\'s rule for a frame (I4) refuses and no path should '
         'build: a contract that names no conId, a number assigned to an order as a binary float, an order type '
-        'nobody knows, a trailing stop that states no trail. Its structural check is deliberately narrower '
-        '(trading/order_structure.py: the side, the quantity, the price of a limit or a stop; "TRAIL orders are '
-        'checked for action and quantity only"), and nothing in it looks at the conId or at how a number is held '
+        'nobody knows. Its structural check is deliberately narrower (trading/order_structure.py: the side, the '
+        'quantity, the price of a limit or a stop, the trail of a trailing order), and nothing in it looks at '
+        'the conId or at how a number is held '
         '(trading/executioner.py:1520-1599). Found by the chokepoint table, writing down what it leaves out.')
 FN_AA = ('FN-AA (provisional id): the chokepoint\'s check of an opening token\'s gate record is a DENYLIST of two '
          'words. A record holding a check in the state "fail" or "unevaluable" is refused, and new exposure is '
@@ -998,7 +1014,6 @@ ASIDE = {
     'float-quantity': (FN_Y, 'order', 'numbers', frame('MKT', quantity='40.0', exact=False)),
     'float-limit': (FN_Y, 'order', 'numbers', frame('LMT', limit=11.0, tif='GTC', exact=False)),
     'unknown-type': (FN_Y, 'order', 'type', frame('FOO')),
-    'trail-unset': (FN_Y, 'order', 'price', frame('TRAIL', tif='GTC')),
 }
 
 
@@ -1020,18 +1035,18 @@ def test_what_is_set_aside_is_what_the_catalogue_sets_aside_and_each_names_its_f
     assert set(catalogue.SET_ASIDE_FOR.values()) == {'FN-W', 'FN-Y', 'FN-AA'}
     assert (catalogue.OTHER_VENUE, X.listing) == ('ARCA', 'NYSE') and catalogue.OTHER_VENUE in S.US_LISTING_VENUES
     # A cell of what is set aside has one thing about it that is: its rule is the rule of a sound cell, unless
-    # what is set aside is no order at all (a type nobody knows, a trailing stop with no trail).
+    # what is set aside is no order at all (a type nobody knows).
     sound = catalogue.chokepoint_cell(False, 'exit-position', 'none', 'market', 'pinned', 'routed')
     assert {name: catalogue.chokepoint_cell(*aside(name)) == sound for name in ASIDE} == {
         'other-venue': True, 'no-conid': True, 'float-quantity': True, 'float-limit': True,
-        'unknown-type': False, 'trail-unset': False}
+        'unknown-type': False}
     assert all(dataclasses.replace(catalogue.chokepoint_cell(*aside(name)), malformed=False) == sound for name in ASIDE)
     # Each is ONE thing: the frame it reaches the broker as is the frame of a sound order but for what it is.
     assert {name: [field for field, _received, _stated in unlike(sent, HANDED_OVER[
-        'limit' if name == 'float-limit' else 'trail' if name == 'trail-unset' else 'market'])]
+        'limit' if name == 'float-limit' else 'market'])]
             for name, (_finding, _column, _clause, sent) in ASIDE.items()} == {
         'other-venue': ['exchange'], 'no-conid': ['conid'], 'float-quantity': ['quantity', 'exact_numbers'],
-        'float-limit': ['exact_numbers'], 'unknown-type': ['order_type'], 'trail-unset': ['trailing_percent']}
+        'float-limit': ['exact_numbers'], 'unknown-type': ['order_type']}
     # A gate record that is set aside is a cell of new exposure the RULE refuses: no check in it failed or is
     # unreadable in the words the chokepoint looks for, and one is in neither state the rule accepts.
     for name, record in RECORDS_SET_ASIDE.items():
@@ -1052,8 +1067,8 @@ def test_what_the_chokepoint_does_with_what_is_set_aside_is_its_finding_and_noth
     this file states for it, in every field (the side and the time in force among them), as
     it is on the wire around the trader. Of each of those the specification says one thing
     about the frame, CP ``structure``, for one flaw, the clause the finding is about; and
-    where what was handed over is no order at all (a type nobody knows, a trailing stop with
-    no trail) it says first that nothing should have been sent, CP ``placed``. Nothing else
+    where what was handed over is no order at all (a type nobody knows) it says first that
+    nothing should have been sent, CP ``placed``. Nothing else
     is said of any cell (the book with the order in it is inside the envelope), nothing of
     the broker ending what was placed, and nothing between two cells.
 

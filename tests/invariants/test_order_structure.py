@@ -9,7 +9,12 @@ means this spec has to pin BOTH directions:
     and a usable price for the order types that require one;
   * REJECTION is not over-eager — a MARKET order is never rejected over its
     price fields, because ib_async leaves them at UNSET_DOUBLE and a validator
-    that read them would refuse every market order ever placed.
+    that read them would refuse every market order ever placed;
+  * a TRAILING order states a trail - an amount or a percentage - or is
+    refused (the owner's answer of 2026-12-22: until then a trailing order was
+    counted among the unpriced types and one with no trail was sent, after the
+    exits it was to replace had been cancelled). Only that a trail is stated
+    is judged, never how wide it is.
 
 A one-directional spec here would be worse than none: a validator that refuses
 everything satisfies "nothing malformed reaches the broker" perfectly, and would
@@ -104,7 +109,7 @@ def test_a_refusal_always_says_why(action, quantity, order_type, limit_price, st
 @given(action=st.sampled_from(['BUY', 'SELL']),
        quantity=st.floats(min_value=1e-6, max_value=1e6, allow_nan=False,
                           allow_infinity=False),
-       order_type=st.sampled_from(['MKT', 'TRAIL', 'MOC', '']),
+       order_type=st.sampled_from(['MKT', 'MOC', '']),
        limit_price=_NUMBERS, stop_price=_NUMBERS)
 def test_an_unpriced_order_type_is_never_rejected_over_its_price_fields(
         action, quantity, order_type, limit_price, stop_price):
@@ -113,6 +118,79 @@ def test_an_unpriced_order_type_is_never_rejected_over_its_price_fields(
     market order in the system — including every close."""
     assert structural_rejection(
         action, quantity, order_type, limit_price, stop_price) is None
+
+
+# ---------------------------------------------------------------------------
+# A trailing order states a trail
+# ---------------------------------------------------------------------------
+
+# IBKR writes "no value" as a huge number as well as a missing one: ib_async 2
+# held an order's unset price as sys.float_info.max, which is finite and
+# positive. Neither is a trail.
+_NO_VALUE = 1e300
+_TRAILING_TYPES = st.sampled_from(['TRAIL', 'trail', ' TRAIL ', 'TRAIL LIMIT', 'trail limit'])
+_TRAILS = st.one_of(
+    _NUMBERS,
+    st.floats(min_value=1e-6, max_value=1e4, allow_nan=False, allow_infinity=False),
+    st.sampled_from([1.7976931348623157e308, 1e300, 9.99e299, 3, 0.5]),
+)
+
+
+def _is_a_trail(x) -> bool:
+    try:
+        v = float(x)
+    except (TypeError, ValueError):
+        return False
+    return math.isfinite(v) and 0 < v < _NO_VALUE
+
+
+@_SETTINGS
+@given(action=st.sampled_from(['BUY', 'SELL']),
+       quantity=st.floats(min_value=1e-6, max_value=1e6, allow_nan=False, allow_infinity=False),
+       order_type=_TRAILING_TYPES, limit_price=_NUMBERS, amount=_TRAILS, percent=_TRAILS)
+def test_a_trailing_order_is_accepted_exactly_when_it_states_a_trail(
+        action, quantity, order_type, limit_price, amount, percent):
+    """Both directions, for an order that is otherwise sound. With neither an
+    amount (the order's auxPrice) nor a percentage it is refused, and the
+    refusal says it is about the trail; with either it is accepted whatever
+    the other field and the limit field hold. Measured on the paper gateway on
+    2026-12-21: a protective TRAIL with no trail passed this check, the
+    position's bracket legs were cancelled to make room for it, IB rejected it
+    (321) and the take-profit was not restored."""
+    reason = structural_rejection(action, quantity, order_type, limit_price, amount, percent)
+    if _is_a_trail(amount) or _is_a_trail(percent):
+        assert reason is None
+    else:
+        assert reason is not None and 'trail' in reason
+
+
+@_SETTINGS
+@given(action=st.sampled_from(['BUY', 'SELL']),
+       quantity=st.floats(min_value=1e-6, max_value=1e6, allow_nan=False, allow_infinity=False),
+       order_type=_TRAILING_TYPES, limit_price=_NUMBERS)
+def test_a_number_in_the_limit_field_is_not_a_trail(action, quantity, order_type, limit_price):
+    """A trail is the amount or the percentage. A number that stands in another
+    order type's field is not one, and does not make a trailing order sound."""
+    assert structural_rejection(action, quantity, order_type, limit_price, None, None) is not None
+
+
+def test_the_adapter_reads_a_trailing_orders_percentage():
+    """The chokepoint asks through ``rejection_for_order``: a real trailing
+    order by percentage is accepted, by amount is accepted, and with neither
+    is refused."""
+    from decimal import Decimal
+
+    from trader.common.ib_compat import new_order, set_order_number
+
+    def trailing(**numbers):
+        order = new_order(orderType='TRAIL', action='SELL', totalQuantity=10, tif='GTC')
+        for name, value in numbers.items():
+            set_order_number(order, name, value)
+        return order
+
+    assert rejection_for_order(trailing(trailingPercent=3)) is None
+    assert rejection_for_order(trailing(auxPrice=Decimal('0.5'))) is None
+    assert 'trail' in rejection_for_order(trailing())
 
 
 @_SETTINGS
