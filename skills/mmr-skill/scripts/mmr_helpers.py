@@ -2,6 +2,7 @@ import asyncio
 import concurrent.futures
 import json
 import os
+import math
 import re
 import subprocess
 import sys
@@ -1250,8 +1251,8 @@ class MMRHelpers:
         return await _run_cli_json("status")
 
     @staticmethod
-    async def ib_data_farms(port: int = 7497, timeout: float = 10.0,
-                            host: str = "127.0.0.1") -> dict:
+    async def ib_data_farms(port: Optional[int] = None, timeout: float = 10.0,
+                            host: Optional[str] = None) -> dict:
         """
         Probe IB Gateway data-farm health directly.
 
@@ -1262,9 +1263,9 @@ class MMRHelpers:
         session conflict, subscription gate, upstream outage) instead of
         forcing you to guess from a 30s timeout.
 
-        :param port: 7497 (paper, default) or 7496 (live)
+        :param port: Override the probe environment’s paper or live port
         :param timeout: Listen window in seconds (default 10)
-        :param host: Gateway host (default 127.0.0.1)
+        :param host: Override the gateway host in the probe environment
 
         :returns: Dict with keys::
 
@@ -1299,8 +1300,8 @@ class MMRHelpers:
         # and doesn't drag ib_async into the skill's import surface.
         cmd = _py_prefix() + [
             "python", "-m", "trader.tools.ib_health",
-            "--host", str(host),
-            "--port", str(port),
+            *(["--host", str(host)] if host is not None else []),
+            *(["--port", str(port)] if port is not None else []),
             "--timeout", str(timeout),
             "--json",
         ]
@@ -1454,19 +1455,21 @@ class MMRHelpers:
         if (report["trader_service"]["connected"]
                 and report["trader_service"]["ib_upstream"]):
             try:
-                snap = await _run_cli_json("snapshot", canary_symbol, timeout=10)
+                snap = await _run_cli_json("snapshot", canary_symbol, "--source", "ib", timeout=10)
                 data = snap.get("data") if isinstance(snap, dict) else None
                 if snap.get("timed_out"):
                     report["ib_market_data"]["reason"] = (
                         "snapshot timed out — paper account likely has no live "
                         "market-data subscription (or another IB session holds the lock)"
                     )
-                elif isinstance(data, dict) and data.get("last") is not None:
+                elif (isinstance(data, dict) and data.get("source") == "ib"
+                      and data.get("conId") and isinstance(data.get("last"), (int, float))
+                      and math.isfinite(data["last"]) and data["last"] > 0):
                     report["ib_market_data"]["works"] = True
                     report["ib_market_data"]["last_price"] = data.get("last")
                 else:
                     msg = (snap.get("message") or snap.get("error")
-                           or "snapshot returned no usable price")
+                           or "expected an IB snapshot with contract ID and usable price")
                     report["ib_market_data"]["reason"] = str(msg)
             except Exception as e:
                 report["ib_market_data"]["reason"] = f"{type(e).__name__}: {e}"
@@ -1655,7 +1658,7 @@ class MMRHelpers:
             args.extend(["--exchange", exchange])
         if currency:
             args.extend(["--currency", currency])
-        if source and source != "ib":
+        if source:
             args.extend(["--source", source])
         return await _run_cli_json(*args, timeout=timeout)
 
@@ -1690,7 +1693,7 @@ class MMRHelpers:
             args.extend(["--exchange", exchange])
         if currency:
             args.extend(["--currency", currency])
-        if source and source != "ib":
+        if source:
             args.extend(["--source", source])
         return await _run_cli_json(*args, timeout=timeout)
 

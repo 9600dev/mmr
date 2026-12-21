@@ -761,9 +761,9 @@ class TradeExecutioner():
                 float(order.totalQuantity or 0),
                 self._multiplier(contract),
             )
-            converted = self.trader.convert_notional(notional, getattr(contract, 'currency', '')) if notional_evaluable else None
-            notional_evaluable = converted is not None
-            notional = converted if converted is not None else 0.0
+            priced = notional_evaluable         # False: no price to value it on. True and not converted: no rate.
+            converted = self.trader.convert_notional(notional, getattr(contract, 'currency', '')) if priced else None
+            notional_evaluable, notional = converted is not None, (converted if converted is not None else 0.0)
             metadata['account'] = self.trader.ib_account
             metadata['notional_currency'] = 'BASE'
             metadata['notional'] = notional
@@ -777,9 +777,9 @@ class TradeExecutioner():
                 metadata['submission_phase'] = 'BEFORE_BROKER_SEND'
             if not notional_evaluable:
                 logging.warning(
-                    'could not value %s %s %s for the audit trail (no limit, stop '
-                    'or cached price) — recorded as not evaluable',
-                    order.action, order.totalQuantity, contract.symbol)
+                    'could not value %s %s %s for the audit trail (%s) — recorded as not evaluable',
+                    order.action, order.totalQuantity, contract.symbol, 'no limit, stop or cached price' if not priced
+                    else 'no exchange rate from %s to the account currency' % (getattr(contract, 'currency', '') or '?'))
             event = TradingEvent(
                 event_type=event_type,
                 timestamp=dt.datetime.now(),

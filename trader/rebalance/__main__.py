@@ -83,7 +83,11 @@ def build_parser() -> argparse.ArgumentParser:
     common(sub.add_parser('plan', help='dry run: print the full order plan, create nothing'))
     common(sub.add_parser('propose', help='create one PENDING proposal per planned order'))
     st = sub.add_parser('status', help='holdings, market value, open proposals, drift vs latest targets')
-    st.add_argument('sleeve')
+    # The sleeve, as a bare word or as `--sleeve NAME`: plan, propose and reconcile take
+    # `--sleeve`, and `status --sleeve NAME` answered "unrecognized arguments" (2026-12-21).
+    st.add_argument('sleeve', nargs='?', default=None, help='the sleeve (or give it as --sleeve NAME)')
+    st.add_argument('--sleeve', dest='sleeve_option', default=None, metavar='NAME',
+                    help='the sleeve, as the other commands take it')
     st.add_argument('--targets-dir', default=None, help='override ~/.local/share/mmr/data/targets')
     st.add_argument('--targets-file', default=None, help='compare against this file instead of the latest')
     st.add_argument('--json', action='store_true')
@@ -148,7 +152,16 @@ def _offline_bars_db(args: argparse.Namespace) -> str:
 def main(argv: Optional[list[str]] = None, *, gateway_factory: Optional[GatewayFactory] = None,
          limits: Optional[PositionLimits] = None, out=None) -> int:
     out = out or sys.stdout
-    args = build_parser().parse_args(argv)
+    parser = build_parser()
+    args = parser.parse_args(argv)
+    if args.cmd == 'status':
+        # One sleeve, said either way; said both ways, the same one.
+        named = [name for name in (args.sleeve, args.sleeve_option) if name]
+        if not named:
+            parser.error('status needs a sleeve: `status NAME` or `status --sleeve NAME`')
+        if len(set(named)) > 1:
+            parser.error(f'status was given two sleeves, {named[0]!r} and --sleeve {named[1]!r}: name one')
+        args.sleeve = named[0]
     # Library DEBUG/INFO chatter (e.g. "trying RPCClient.connect()") must not
     # interleave with the plan / --json output on stdout. MMR_REBALANCE_DEBUG=1
     # restores it. The previous global level is restored on return.

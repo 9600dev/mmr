@@ -54,9 +54,22 @@ class StrategyServiceApi(RPCHandler):
                     return SuccessFail.fail(error='Strategy could not be enabled; inspect runtime validation errors')
                 return SuccessFail.success(state)
             else:
-                return SuccessFail.fail(error='Strategy not found or error')
+                return SuccessFail.fail(error=self._no_such_strategy(name))
         except Exception as ex:
             return SuccessFail.fail(error=str(ex) or type(ex).__name__, exception=ex)
+
+    def _no_such_strategy(self, name: str) -> str:
+        """The refusal for a name no loaded strategy has. It read 'Strategy not
+        found or error' for both enable and disable (2026-12-21): it did not say
+        which of the two it was, nor what IS loaded."""
+        try:
+            loaded = sorted(str(getattr(strategy, 'name', '')) for strategy in self.strategy.get_strategies())
+        except Exception:
+            loaded = []
+        known = (f'loaded: {", ".join(name for name in loaded if name)}' if any(loaded)
+                 else 'no strategy is loaded')
+        return (f'no strategy named {name!r} is loaded in strategy_service ({known}); '
+                f'`mmr strategies` lists them')
 
     @rpcmethod
     async def disable_strategy(self, name: str) -> SuccessFail[StrategyState]:
@@ -67,7 +80,7 @@ class StrategyServiceApi(RPCHandler):
                 state = await asyncio.to_thread(self.strategy.disable_strategy, name)
                 return SuccessFail.success(obj=state)
             else:
-                return SuccessFail.fail(error='Strategy not found or error')
+                return SuccessFail.fail(error=self._no_such_strategy(name))
         except Exception as ex:
             return SuccessFail.fail(error=str(ex) or type(ex).__name__, exception=ex)
 

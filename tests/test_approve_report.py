@@ -74,7 +74,7 @@ FAILURES = [name for name in OUTCOMES if not name.startswith('executed')]
 
 
 def _approving(outcome, pending=()):
-    store = SimpleNamespace(query=lambda status=None: [SimpleNamespace(id=number) for number in pending],
+    store = SimpleNamespace(query=lambda status=None, limit=50: [SimpleNamespace(id=number) for number in pending],
                             get=lambda proposal_id: None)
     return RecordingSdk(approve=outcome, _proposal_store=lambda: store)
 
@@ -94,10 +94,10 @@ def test_the_cli_reports_an_execution_only_for_an_execution(name):
     result = run_mmr(['approve', '3'], sdk)
     assert [(call.args, call.kwargs) for call in sdk.made('approve')] == [((3,), {'approver_key': None})]
     if outcome.is_success():
-        assert f'Proposal #3 approved and executed. Order IDs: {outcome.obj or []}' in result.flat
+        assert f'Proposal #3 approved and submitted. Order IDs: {outcome.obj or []}' in result.flat
         assert result.returncode == 0
     else:
-        assert 'approved and executed' not in result.flat
+        assert 'approved and submitted' not in result.flat
         assert '#3' in result.flat and ' '.join(_error_text(outcome).split()) in result.flat
         assert result.returncode == 1
 
@@ -110,7 +110,7 @@ def test_in_json_mode_the_report_is_one_document_with_the_same_verdict(name):
     assert document['success'] is outcome.is_success()
     assert result.returncode == (0 if outcome.is_success() else 1)
     if outcome.is_success():
-        assert document['message'] == f'Proposal #3 approved and executed. Order IDs: {outcome.obj or []}'
+        assert document['message'] == f'Proposal #3 approved and submitted. Order IDs: {outcome.obj or []}'
     else:
         assert document['message'].endswith(_error_text(outcome)) and '#3' in document['message']
 
@@ -129,7 +129,7 @@ def test_whatever_a_failure_says_it_is_printed_whole_and_never_as_an_execution(t
     outcome = SuccessFail.never_sent(error=error) if never_sent else SuccessFail.fail(error=error)
     result = run_mmr(['approve', str(proposal)], _approving(lambda proposal_id, approver_key=None: outcome))
     assert error in result.flat and f'#{proposal}' in result.flat
-    assert 'approved and executed' not in result.flat and result.returncode == 1
+    assert 'approved and submitted' not in result.flat and result.returncode == 1
 
 
 # BUG-130 (found here as a WP-29 finding): print_status put the message inside console markup - a
@@ -164,9 +164,9 @@ def test_approve_all_approves_every_pending_proposal_in_order_with_the_key(key):
     assert [(call.args, call.kwargs) for call in sdk.made('approve')] == [
         ((3,), {'approver_key': key}), ((4,), {'approver_key': key}), ((5,), {'approver_key': key})]
     assert 'Approving 3 pending proposal(s)' in result.flat
-    assert 'Proposal #3 approved and executed. Order IDs: [1082]' in result.flat
+    assert 'Proposal #3 approved and submitted. Order IDs: [1082]' in result.flat
     assert 'Approve #4 failed: No valid quantity or amount specified' in result.flat
-    assert 'Proposal #5 approved and executed. Order IDs: [1084, 1085]' in result.flat
+    assert 'Proposal #5 approved and submitted. Order IDs: [1084, 1085]' in result.flat
     assert result.returncode == 1                        # one of the three failed
 
 
@@ -253,7 +253,7 @@ def test_approve_all_ends_there_as_well_when_it_is_an_execution_whose_report_cou
     sdk = _three_pending(executed)
     result = run_mmr(['approve', '--all'], sdk)
     assert [call.args for call in sdk.made('approve')] == [(3,)]
-    assert ('Proposal #3 approved and executed. Order IDs: [1082]. Replaced: cancelled working STP SELL 300 '
+    assert ('Proposal #3 approved and submitted. Order IDs: [1082]. Replaced: cancelled working STP SELL 300 '
             '(order 57) [/stop 57]') in result.flat
     assert 'Not attempted: #4, #5' in result.flat and result.returncode == 1
 
@@ -264,9 +264,11 @@ def test_under_json_approve_all_goes_on_past_those_words_as_it_always_did():
     sdk = _three_pending(SuccessFail.fail(error=_A_CLOSING_TAG))
     result = run_mmr(['--json', 'approve', '--all'], sdk)
     assert [call.args for call in sdk.made('approve')] == [(3,), (4,), (5,)]
-    documents = [json.loads(line) for line in result.stdout.splitlines() if line.startswith('{')]
-    assert documents[0] == {'success': False, 'message': f'Approve #3 failed: {_A_CLOSING_TAG}'}
-    assert [document['success'] for document in documents] == [False, True, True]
+    document = json.loads(result.stdout)
+    assert document['attempted'] == [3, 4, 5] and document['skipped'] == []
+    assert document['unknown'] == [3]
+    assert document['results'][0]['message'] == f'Approve #3 failed: {_A_CLOSING_TAG}'
+    assert [r['success'] for r in document['results']] == [False, True, True]
     assert 'stopped' not in result.stdout and result.returncode == 1
 
 
@@ -277,7 +279,7 @@ def test_approve_all_goes_on_after_words_the_console_only_used_to_cut():
     result = run_mmr(['approve', '--all'], sdk)
     assert [call.args for call in sdk.made('approve')] == [(3,), (4,), (5,)]
     assert f'Approve #3 failed: {_A_STYLE}' in result.flat and 'stopped' not in result.flat
-    assert 'Proposal #5 approved and executed. Order IDs: [12]' in result.flat and result.returncode == 1
+    assert 'Proposal #5 approved and submitted. Order IDs: [12]' in result.flat and result.returncode == 1
 
 
 def test_approve_all_has_nothing_to_say_about_proposals_it_left_when_the_last_one_ends_it():
@@ -366,10 +368,10 @@ def test_the_helper_hands_the_clis_report_to_the_agent(name):
     outcome = OUTCOMES[name]()
     answer = ' '.join(_helper_answer(name).split())
     if outcome.is_success():
-        assert f'Proposal #3 approved and executed. Order IDs: {outcome.obj or []}' in answer
+        assert f'Proposal #3 approved and submitted. Order IDs: {outcome.obj or []}' in answer
         assert 'UNKNOWN' not in answer and 'MAY BE LIVE' not in answer
     else:
-        assert 'approved and executed' not in answer
+        assert 'approved and submitted' not in answer
         assert ' '.join(_error_text(outcome).split()) in answer
 
 

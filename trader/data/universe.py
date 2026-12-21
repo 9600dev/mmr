@@ -5,6 +5,7 @@ from trader.data.duckdb_store import DuckDBObjectStore, _default_db_path, _say_d
 from typing import cast, Dict, List, Optional, Tuple, Union
 
 import csv
+import math
 import threading
 
 
@@ -219,7 +220,13 @@ class UniverseAccessor():
                     args[n] = row[n]
                 except KeyError:
                     args[n] = ''
-            security_definition = SecurityDefinition(**args)
+            # CSV fields arrive as text. A missing option strike retains
+            # the same zero used for older security definitions.
+            raw_strike = str(args.pop('strike', '') or '').strip()
+            strike = float(raw_strike or 0.0)
+            if not math.isfinite(strike):
+                raise ValueError(f'Invalid strike at CSV line {reader.line_num}')
+            security_definition = SecurityDefinition(strike=strike, **args)
             defs.append(security_definition)
             counter += 1
 

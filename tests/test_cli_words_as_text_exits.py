@@ -180,7 +180,7 @@ def test_where_the_old_tree_sent_less_it_sent_a_part_of_what_is_sent_now(named):
 # ---------------------------------------------------------------------------- approving a closing proposal
 
 def _approving(answers: dict, pending):
-    store = SimpleNamespace(query=lambda status=None: [SimpleNamespace(id=number) for number in pending],
+    store = SimpleNamespace(query=lambda status=None, limit=50: [SimpleNamespace(id=number) for number in pending],
                             get=lambda proposal_id: None)
     return RecordingSdk(approve=lambda proposal_id, approver_key=None: answers[proposal_id],
                         _proposal_store=lambda: store)

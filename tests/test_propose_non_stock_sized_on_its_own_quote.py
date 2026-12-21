@@ -345,7 +345,7 @@ _A_STOCK_BY_SYMBOL = [
     ('get_account_values',), ('get_portfolio_summary',),  # the sizer's account
     ('resolve_symbol', 'AMD', '', '', 'STK'),            # the sizing quote: by SYMBOL, as a stock
     ('get_snapshot', 4391, 'STK'),
-    ('get_trades',), ('get_trades',),                    # our own resting orders, twice (snapshot and sizing)
+    ('get_working_trades',), ('get_working_trades',),                    # our own resting orders, twice (snapshot and sizing)
     ('get_account_values',),                             # the leverage estimate
 ]
 _A_STOCK_PINNED = _A_STOCK_BY_SYMBOL[1:]                 # the same, less propose's own resolution
@@ -448,7 +448,7 @@ def _a_visible_reduction(symbol: str, stock: int) -> list:
         ('get_account_values',), ('get_portfolio_summary',),  # the sizer's account
         ('resolve_symbol', symbol, '', '', 'STK'),            # the sizing quote: by SYMBOL, as a stock
         ('get_snapshot', stock, 'STK'),
-        ('get_trades',), ('get_trades',),
+        ('get_working_trades',), ('get_working_trades',),
         ('get_account_values',),                              # the leverage estimate
     ]
 

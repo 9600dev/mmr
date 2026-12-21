@@ -1,9 +1,32 @@
+import atexit
 import datetime as dt
 import logging
 import os
+import shutil
 import sys
 import tempfile
 from uuid import uuid4
+
+
+def _scratch_dir(prefix: str) -> str:
+    """A temporary directory of this pytest process, removed when the process
+    ends.
+
+    The three directories named below were made with a bare ``mkdtemp`` and
+    never removed: two, then three, per pytest PROCESS, and a sharded run of
+    the suite starts hundreds. 31,438 of them stood in the temporary volume on
+    2026-12-21. Removed at exit by the process that made it only - a forked
+    child's exit must not take its parent's directory - and without an error
+    when it is already gone. A process that is KILLED still leaves its own."""
+    path = tempfile.mkdtemp(prefix=prefix)
+    atexit.register(_remove_scratch_dir, path, os.getpid())
+    return path
+
+
+def _remove_scratch_dir(path: str, owner: int) -> None:
+    if os.getpid() == owner:
+        shutil.rmtree(path, ignore_errors=True)
+
 
 # Keep test logging OUT of the live operational log directory. That directory is
 # the container bind-mount source, so a host pytest run used to write its output
@@ -18,7 +41,7 @@ os.environ.setdefault(
 # The CLI keeps the vendor ETF list on disk between runs (~/.cache/mmr). A test
 # that reaches that path must neither read the operator's copy nor replace it.
 # One directory per run: a copy left by an earlier run would answer for a fake.
-os.environ['MMR_CACHE_DIR'] = tempfile.mkdtemp(prefix='mmr-pytest-cache-')
+os.environ['MMR_CACHE_DIR'] = _scratch_dir('mmr-pytest-cache-')
 
 # trader_service states the gateway's IBKR session in a directory the RUNNING
 # gateway's watchdog reads (~/.local/share/mmr/tws_settings/.mmr-recovery), and
@@ -27,14 +50,14 @@ os.environ['MMR_CACHE_DIR'] = tempfile.mkdtemp(prefix='mmr-pytest-cache-')
 # (below) the code has no default directory at all; this gives the tests that
 # do write a statement one of their own. One directory per run, and it exists
 # (the writer never creates it - that is the watchdog's to do).
-os.environ['MMR_GATEWAY_RECOVERY_DIR'] = tempfile.mkdtemp(prefix='mmr-pytest-recovery-')
+os.environ['MMR_GATEWAY_RECOVERY_DIR'] = _scratch_dir('mmr-pytest-recovery-')
 
 # The commit and push hooks read the operator's list of private values from
 # ~/.config/mmr-private (scripts/private_values_guard.py). A test that runs a
 # hook must neither read that list nor be refused by what is on it: the suite
 # names a list that does not exist, and the guard's own tests name a scratch one.
 os.environ['MMR_PRIVATE_VALUES_FILE'] = os.path.join(
-    tempfile.mkdtemp(prefix='mmr-pytest-private-'), 'no_list.txt')
+    _scratch_dir('mmr-pytest-private-'), 'no_list.txt')
 
 # Arm the live-port guard (AUDIT_ROADMAP G7): with this set, RPCClient.connect
 # refuses tcp://127.0.0.1:{42001,42003,42005} — so a test that constructs a real

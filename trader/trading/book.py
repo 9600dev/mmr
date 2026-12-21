@@ -181,7 +181,12 @@ class BookSubject(EventSubject[Union[Trade, Order]]):
         counted. With one entry per order, each manual order ever seen would
         otherwise hold a slot until the next connection.
         """
-        count = 0
+        return sum(1 for _ in self.working_orders(account, ended_elsewhere))
+
+    def working_orders(self, account: Optional[str] = None,
+                       ended_elsewhere: Optional[Callable[[Trade], bool]] = None
+                       ) -> Iterable[Tuple[Order, Optional[Trade]]]:
+        """Yield the exact records counted by the gate, once per order identity."""
         for key, order in self._order_by_identity.items():
             stated = getattr(order, 'account', '')
             if account and stated and stated != account:
@@ -189,7 +194,7 @@ class BookSubject(EventSubject[Union[Trade, Order]]):
             trade = self._trade_by_identity.get(key)
             if trade is None:
                 # No trade/status information — treat as open to be safe.
-                count += 1
+                yield order, None
                 continue
             status = getattr(getattr(trade, 'orderStatus', None), 'status', None)
             if status is not None and status not in self._ACTIVE_STATUSES:
@@ -200,8 +205,7 @@ class BookSubject(EventSubject[Union[Trade, Order]]):
                 continue
             if ended_elsewhere is not None and ended_elsewhere(trade) is True:
                 continue
-            count += 1
-        return count
+            yield order, trade
 
     def order_of(self, client_id: int, order_id: int) -> Optional[Order]:
         """The latest record of the order API client ``client_id`` numbered

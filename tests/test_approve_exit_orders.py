@@ -446,7 +446,7 @@ def test_the_command_line_sends_the_same_close(stack, record_property, capsys, m
 
     _trace(record_property, s.wire, said=said, rows=s.rows())
     assert s.wire == ONE_ORDER['a plain close'][3]
-    assert said == 'Proposal #1 approved and executed. Order IDs: [1]' and cli._exit_code == 0
+    assert said == 'Proposal #1 approved and submitted. Order IDs: [1]' and cli._exit_code == 0
     assert s.rows() == [[1, 'SELL', 'EXECUTED', [1]]]
 
 

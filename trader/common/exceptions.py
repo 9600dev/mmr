@@ -31,8 +31,36 @@ def trader_exception(trader: 'Trader', exception_type: type, message: str, inner
         inner,
         get_callstack(10)
     )
-    logging.error(exception)
+    # ONE line in the log. The error's own text is several lines (the message,
+    # the two times, the two flags, a call stack: what the CALLER is answered,
+    # unchanged), and logged as it stood every refusal was a multi-line ERROR
+    # whose first line said only `place_order()`: 23 of them for the 23 orders
+    # asked during one two-second outage (paper stack, 2026-12-20). The call
+    # stack goes to DEBUG; nothing reads either record to decide anything.
+    logging.error(diagnosis_on_one_line(exception))
+    stack = getattr(exception, 'call_stack', None)
+    if stack:
+        logging.debug('call stack of the refusal above (%s): %s', message, ' <- '.join(str(line) for line in stack))
     return cast(Exception, exception)
+
+
+def diagnosis_on_one_line(exception: Exception) -> str:
+    """What a ``TraderException`` says, on one line and with the cause first.
+
+    ``place_order(): <inner error>; ib_connected: False; storage_connected:
+    True; last_connect_time: ...; startup_time: ...`` - the same facts as its
+    multi-line text, without the call stack. An error that is not one of ours
+    is its own text on one line.
+    """
+    def flat(value) -> str:
+        return ' '.join(str(value).split())
+    if not isinstance(exception, TraderException):
+        return flat(exception)
+    inner = getattr(exception, 'inner', None)
+    parts = [flat(exception.message) + (f': {type(inner).__name__}: {flat(inner)}' if inner is not None else ''),
+             f'ib_connected: {exception.ib_connected}', f'storage_connected: {exception.storage_connected}',
+             f'last_connect_time: {exception.last_connect_time}', f'startup_time: {exception.startup_time}']
+    return '; '.join(parts)
 
 
 class TraderException(Exception):

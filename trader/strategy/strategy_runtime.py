@@ -535,6 +535,18 @@ def _executor_account_pulse(status: dict) -> str:
     return f" executor=frozen:{block.get('marker')}"
 
 
+def _error_words(error: BaseException, otherwise: str = 'the error carried no message') -> str:
+    """``Type: text`` for an error, and ``Type: <otherwise>`` for one with no text.
+
+    A connection error is often raised bare. Written as ``'{}: {}'.format(name,
+    ex or 'IB not connected')`` the fallback was never used - an exception is
+    true whatever it holds - and the history backfill's ERROR ended in
+    ``ConnectionError:`` and nothing (seen 2026-12-21, a minute after a socket
+    drop)."""
+    text = str(error).strip()
+    return '{}: {}'.format(type(error).__name__, text or otherwise)
+
+
 class StrategyRuntime():
     def __init__(
         self,
@@ -3385,7 +3397,7 @@ class StrategyRuntime():
         record['attempts'] = int(record.get('attempts') or 0) + 1
         record['strategy'] = strategy_name or record.get('strategy', '')
         record['symbol'] = str(getattr(security, 'symbol', '') or record.get('symbol', '') or '')
-        record['error'] = f'{type(ex).__name__}: {ex}' if isinstance(ex, BaseException) else str(ex)
+        record['error'] = _error_words(ex) if isinstance(ex, BaseException) else str(ex)
         failures[key] = record
         return record
 
@@ -3569,7 +3581,7 @@ class StrategyRuntime():
         try:
             await self.get_historical_data()
         except (IBConnectivityError, ConnectionError) as ex:
-            error = '{}: {}'.format(type(ex).__name__, ex or 'IB not connected')
+            error = _error_words(ex, 'IB not connected')
             try:
                 await self._reconnect_historical_client()
             except Exception as reconnect_ex:
@@ -3766,7 +3778,7 @@ class StrategyRuntime():
                 backfill_error = ''
                 break
             except IBConnectivityError as ex:
-                backfill_error = 'IBConnectivityError: {}'.format(ex)
+                backfill_error = _error_words(ex, 'IB not connected')
                 if attempt == max_retries:
                     logging.error('historical data failed after {} attempts, giving up: {}'.format(max_retries, ex))
                     break
@@ -3779,7 +3791,7 @@ class StrategyRuntime():
                     logging.error('reconnect failed: {}'.format(reconnect_ex))
                 await asyncio.sleep(wait)
             except ConnectionError as ex:
-                backfill_error = 'ConnectionError: {}'.format(ex or 'IB not connected')
+                backfill_error = _error_words(ex, 'IB not connected')
                 if attempt == max_retries:
                     logging.error('IB not connected after {} attempts, giving up'.format(max_retries))
                     break

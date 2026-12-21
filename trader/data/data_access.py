@@ -43,6 +43,24 @@ class PortfolioSummary(NamedTuple):
     dailyPNL: float
 
 
+def _stated_text(contract, name: str) -> str:
+    """A text field of an IB contract, '' when it states none (or is not text)."""
+    value = getattr(contract, name, '') if contract is not None else ''
+    return value if isinstance(value, str) else ''
+
+
+def _stated_strike(contract) -> float:
+    """An IB contract's strike as a float, 0.0 when it states none."""
+    value = getattr(contract, 'strike', None) if contract is not None else None
+    if isinstance(value, bool) or value is None:
+        return 0.0
+    try:
+        strike = float(value)
+    except (TypeError, ValueError):
+        return 0.0
+    return strike if strike == strike and strike not in (float('inf'), float('-inf')) and strike > 0 else 0.0
+
+
 @dataclass(eq=True, frozen=True)
 class SecurityDefinition:
     symbol: str
@@ -87,6 +105,13 @@ class SecurityDefinition:
     contractMonth: str = ''
     # Empty also covers definitions stored before this field existed.
     multiplier: str = ''
+    # What names ONE contract of an option chain, as IB states it for this
+    # conId: the last trade date (YYYYMMDD), the strike and the right (C / P).
+    # Empty / 0.0 for an instrument that has none, and for a definition stored
+    # or sent before these fields existed.
+    lastTradeDateOrContractMonth: str = ''
+    strike: float = 0.0
+    right: str = ''
 
     @staticmethod
     def from_contract_details(d: ContractDetails):
@@ -135,6 +160,9 @@ class SecurityDefinition:
             industry=d.industry,
             contractMonth=d.contractMonth,
             multiplier=d.contract.multiplier if d.contract else '',
+            lastTradeDateOrContractMonth=_stated_text(d.contract, 'lastTradeDateOrContractMonth'),
+            strike=_stated_strike(d.contract),
+            right=_stated_text(d.contract, 'right'),
         )
 
     @staticmethod

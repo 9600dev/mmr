@@ -212,6 +212,14 @@ expressed against this gateway.
   algos, GTD expiry, the end of a DAY order at the close.
 * The trailing of a TRAIL order: it is a stop with no trigger of its own, and
   trades when a test says so, at the instrument's price.
+* A TRAIL order that states NO TRAIL (neither an amount nor a percentage): the
+  simulated gateway takes it and holds it like any trailing stop. IB does not:
+  measured on the paper gateway on 2026-12-21, it rejects the order (321, "You
+  must enter a Trailing Amount for TRAIL Order"). Since 2026-12-22 production
+  refuses such an order at the placement chokepoint, so no path of the model
+  sends one to the gateway; only a frame sent AROUND the trader meets the
+  difference (the chokepoint table's shape `trail-unset`), and no verdict
+  rests on what the gateway does with it.
 * Pacing violations, duplicated or re-ordered frames, corrections to an
   execution, commission reports arriving apart from their execution.
 * Any instrument that is not a US stock; currencies other than USD.

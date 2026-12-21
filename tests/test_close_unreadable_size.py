@@ -703,3 +703,27 @@ def test_the_reader_leaves_the_numbered_rows_as_they_were():
     assert mmr._position_size_from_positions('AMD', AMD.con_id) == -40.0
 
     assert mmr._position_map == shown
+
+
+@pytest.mark.parametrize('size, side', [(11, 'SELL'), (-11, 'BUY')])
+@pytest.mark.parametrize('empty', [True, False])
+@pytest.mark.parametrize('pin', [True, False])
+def test_sdk_closes_position_before_first_portfolio_mark(size, side, empty, pin):
+    mmr, rpc = sdk_over(_desk(size, size, in_summary=False))
+    if empty:
+        import pandas as pd
+        mmr.portfolio = lambda: pd.DataFrame()
+    reply = mmr.close_position('AMD', quantity=20, con_id=AMD.con_id if pin else None)
+    assert reply.is_success(), reply.error
+    assert _sent(rpc) == [(AMD.con_id, side, 11.0, True, None, None)]
+
+
+def test_no_first_portfolio_mark_is_not_permission_to_guess_the_listing():
+    import pandas as pd
+    desk = Desk(holdings=[Holding(BHP_ASX, -340, 40.), Holding(BHP_ADR, 60, 55.)])
+    mmr, rpc = sdk_over(desk)
+    mmr.portfolio = lambda: pd.DataFrame()
+    for pin in (None, AMD.con_id):
+        refusal = mmr.close_position('BHP', con_id=pin)
+        assert refusal.not_submitted and not refusal.is_success()
+    assert _sent(rpc) == []

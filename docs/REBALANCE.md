@@ -12,7 +12,7 @@ uv run python -m trader.rebalance plan      <targets.json> | --sleeve <name> [--
 uv run python -m trader.rebalance plan      <targets.json> --offline [--bars-db DB] [--today YYYY-MM-DD]   # no trader_service: empty sleeve, stored closes
 uv run python -m trader.rebalance propose   <targets.json> | --sleeve <name> [same flags; --offline is refused]
 uv run python -m trader.rebalance reconcile --sleeve <name> [--dry-run] [--json]
-uv run python -m trader.rebalance status    <sleeve> [--targets-dir DIR | --targets-file F] [--json]
+uv run python -m trader.rebalance status    <sleeve> | --sleeve <name> [--targets-dir DIR | --targets-file F] [--json]
 ```
 
 Exit codes: `0` success, `1` a refusal (nothing created) or a `propose` that

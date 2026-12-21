@@ -30,6 +30,21 @@ __all__ = [
 ]
 
 
+def pending_count(duckdb_path: str) -> int:
+    """Count without loading proposal payloads or running schema migrations.
+
+    Keep a busy database from holding up a health read. The SDK reports an
+    unavailable count if the store is not ready or cannot be read.
+    """
+    db = DuckDBConnection.get_instance(duckdb_path)
+
+    def count(conn):
+        row = conn.execute("SELECT COUNT(*) FROM trade_proposals WHERE status = 'PENDING'").fetchone()
+        return int(row[0])
+
+    return db.execute_atomic(count, max_wait_s=0.5)
+
+
 class InvalidProposalTransition(ValueError):
     """Raised when update_status is called with an illegal state transition."""
 
@@ -414,7 +429,11 @@ class ProposalStore:
         proposals = self._rows_to_proposals(rows or [])
         return proposals[0] if proposals else None
 
-    def query(self, status: Optional[str] = None, limit: int = 50) -> List[TradeProposal]:
+    def count_pending(self) -> int:
+        return pending_count(self.duckdb_path)
+
+    def query(self, status: Optional[str] = None, limit: Optional[int] = 50) -> List[TradeProposal]:
+        """A None limit explicitly requests a complete snapshot (DuckDB LIMIT NULL)."""
         if status:
             rows = self.db.execute(
                 "SELECT * FROM trade_proposals WHERE status = ? ORDER BY created_at DESC LIMIT ?",

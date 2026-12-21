@@ -17,7 +17,7 @@ max_positions: 20
 base_position_usd: 5000.0
 base_position_pct: 0.02       # % of net liq as base (0 = use fixed base_position_usd)
 risk_level: moderate         # conservative / moderate / aggressive
-daily_loss_limit_usd: 2000.0
+daily_loss_limit_usd: 1000.0
 
 # Confidence scaling
 min_confidence_scale: 0.3    # at confidence=0, size = base * 0.3

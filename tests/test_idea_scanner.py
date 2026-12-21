@@ -1116,6 +1116,33 @@ class TestIBIdeaScannerScan:
             scanner.scan(preset='momentum', location='STK.AU.ASX')
         assert '--tickers' in str(exc.value)
 
+    def test_a_scan_ib_refuses_is_reported_with_ibs_reason(self, mock_rpc):
+        """Since 2026-12-21 trader_service raises IB's refusal of a scan
+        (error 162) instead of answering an empty list: the ideas command
+        says IB's reason, and still points at --tickers."""
+        from trader.tools.idea_scanner import IdeaScannerError
+
+        refusal = ('IB refused the market scan (error 162): Historical Market Data Service error message:Error: '
+                   'Market Scanner is not configured for one of the chosen locations. '
+                   '[location STK.AU.ASX, scan TOP_PERC_GAIN, instrument STK]')
+        rpc_mock = MagicMock()
+        mock_rpc.rpc.return_value = rpc_mock
+        rpc_mock.scanner_data.side_effect = RuntimeError(refusal)
+
+        scanner = IBIdeaScanner(mock_rpc)
+        with pytest.raises(IdeaScannerError) as exc:
+            scanner.scan(preset='momentum', location='STK.AU.ASX')
+        assert 'Market Scanner is not configured' in str(exc.value) and '--tickers' in str(exc.value)
+
+    def test_any_other_error_of_the_scanner_call_is_not_dressed_up(self, mock_rpc):
+        rpc_mock = MagicMock()
+        mock_rpc.rpc.return_value = rpc_mock
+        rpc_mock.scanner_data.side_effect = RuntimeError('socket closed')
+
+        scanner = IBIdeaScanner(mock_rpc)
+        with pytest.raises(RuntimeError, match='socket closed'):
+            scanner.scan(preset='momentum', location='STK.AU.ASX')
+
     def test_unknown_preset_raises(self, mock_rpc):
         scanner = IBIdeaScanner(mock_rpc)
         with pytest.raises(ValueError, match='Unknown preset'):

@@ -84,6 +84,8 @@ class _PosRecord(TypedDict):
     value: float
     signed_value: float
     is_short: bool
+    con_id: Optional[int]
+    sec_type: Optional[str]
 
 
 @dataclass
@@ -237,6 +239,8 @@ class PortfolioRiskAnalyzer:
                 'symbol': symbol,
                 'value': abs(signed),
                 'signed_value': signed,
+                'con_id': p.get('conId'),
+                'sec_type': p.get('secType'),
                 'is_short': signed < 0,
             })
 
@@ -259,15 +263,17 @@ class PortfolioRiskAnalyzer:
         for p in pos_data:
             abs_pct = p['value'] / net_liquidation if net_liquidation > 0 else 0.0
             signed_pct = p['signed_value'] / net_liquidation if net_liquidation > 0 else 0.0
-            weights[p['symbol']] = abs_pct
-            signed_weights[p['symbol']] = signed_pct
+            weights[p['symbol']] = weights.get(p['symbol'], 0.0) + abs_pct
+            signed_weights[p['symbol']] = signed_weights.get(p['symbol'], 0.0) + signed_pct
 
         sorted_positions = sorted(pos_data, key=lambda x: x['value'], reverse=True)
         report.top_positions = [
             {
                 'symbol': p['symbol'],
-                'pct': round(weights[p['symbol']], 4),
-                'signed_pct': round(signed_weights[p['symbol']], 4),
+                **({'conId': p['con_id']} if p['con_id'] is not None else {}),
+                **({'secType': p['sec_type']} if p['sec_type'] else {}),
+                'pct': round(p['value'] / net_liquidation, 4),
+                'signed_pct': round(p['signed_value'] / net_liquidation, 4),
                 'value': round(p['value'], 2),
                 'is_short': p['is_short'],
             }
@@ -349,7 +355,7 @@ class PortfolioRiskAnalyzer:
         # exposure. A long AAPL + short MSFT pair may be highly correlated, but
         # it hedges risk rather than concentrating it — warn only on net.
         correlation_clusters, data_coverage = self._compute_correlations(
-            [p['symbol'] for p in pos_data], weights, signed_weights, net_liquidation
+            list(weights), weights, signed_weights, net_liquidation
         )
         report.correlation_clusters = correlation_clusters
         report.data_coverage = data_coverage

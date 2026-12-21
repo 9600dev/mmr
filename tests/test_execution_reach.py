@@ -603,7 +603,7 @@ COMES_TO = [
 # catalogue can spell (played); what a later component is to bring (the line says which, in a field); a symbol
 # nobody has planned (a request no symbol makes, a broker the simulated gateway is not); a cell of the chokepoint
 # table (played); out of scope, and taken by nothing in the model.
-LINES = (40, 168, 133, 15, 165)
+LINES = (42, 168, 131, 15, 165)
 # ... and, of those, the 100 that were written (or written again) when the ledger was taken on the first trunk
 # and still stand (they were 130, and 119 on the second), the 118 that were written (or written again) when it
 # was taken on the trunk of fast-batch-17 and still stand (they were 132), the 155 that were written (153) or
@@ -1338,7 +1338,11 @@ def test_whoever_has_read_every_line_signs_them_all_as_they_stand(tmp_path, monk
     for each in held_of(LEDGER).values():
         if not each['scenarios']:
             signatures[each['signed']] = signatures.get(each['signed'], 0) + 1
-    assert signatures == {'C13 build, 2026-12-12 (not yet reviewed by the owner)': 131,
+    # (Two of the first build's 131 lines were written again on 2026-12-22, when a trailing stop that states no
+    # trail became a symbol of the catalogue and the chokepoint began to refuse it: each names the symbol and
+    # carries it as its probe.)
+    assert signatures == {'C13 build, 2026-12-12 (not yet reviewed by the owner)': 129,
+                          'K6, 2026-12-22: the trailing rule of order_structure (not yet reviewed by the owner)': 2,
                           'C13 review fixes, 2026-12-12 (not yet reviewed by the owner)': 15,
                           'C13 review fixes, round 2, 2026-12-12 (not yet reviewed by the owner)': 1,
                           'the ledger of the trunk, 2026-12-15 (not yet reviewed by the owner)': 100,
@@ -1560,8 +1564,9 @@ def test_the_probes_of_the_ledger_take_the_branches_they_are_the_lines_of():
     assert reach.hold_probes(LEDGER, took=took) == []
     by = played_probes()
     assert all(name in by[json.dumps(probe, sort_keys=True)] for name, probe in lines)      # (said again, by hand)
-    # 55 lines, 30 probes: 40 lines are 21 sequences and 15 are 9 cells of the chokepoint table. Fourteen of
-    # the sequences are one caller action alone (a cell of the single-step product); one of three is where
+    # 57 lines, 31 probes: 42 lines are 22 sequences and 15 are 9 cells of the chokepoint table. Fifteen of
+    # the sequences are one caller action alone (a cell of the single-step product; the fifteenth, since
+    # 2026-12-22, a protective trailing stop that states no trail, which two lines carry); one of three is where
     # nothing is wrong, against a broker whose execution reports are late (seven lines carry it: what a trim
     # that is refused before an order was reserved for it is answered, BUG-187); one of three and one of four
     # are in a world where a read goes unanswered, with a restart or a dropped socket in it, which no scenario
@@ -1580,8 +1585,8 @@ def test_the_probes_of_the_ledger_take_the_branches_they_are_the_lines_of():
     # until a reduction waited for no quote: it no longer takes their branch, and is kept below for what it shows
     # now.)
     sequences = [probe for probe in probes if 'cell' not in probe]
-    assert (len(lines), len(probes), len(sequences)) == (LINES[0] + LINES[3], 30, 21)
-    assert sorted(len(probe['then']) for probe in sequences) == [1] * 14 + [3, 3, 3, 4, 4, 4, 5]
+    assert (len(lines), len(probes), len(sequences)) == (LINES[0] + LINES[3], 31, 22)
+    assert sorted(len(probe['then']) for probe in sequences) == [1] * 15 + [3, 3, 3, 4, 4, 4, 5]
     assert sorted({probe['world'] for probe in sequences} - set(catalogue.WORLDS)) == []
     # None of them takes its branch by taking everything: each leaves most of the ten functions' branches alone.
     assert all(0 < len(each) < LEDGER['branches'] / 3 for each in took)
@@ -1674,11 +1679,12 @@ def test_one_symbol_more_after_a_sequence_the_ledger_holds_takes_the_branch_its_
     carried = {json.dumps({**probe, 'then': probe['then'][:length]}, sort_keys=True)
                for _name, probe in reach.probes_of(LEDGER) if 'cell' not in probe
                for length in range(1, len(probe['then']) + 1)}
-    # (37 beginnings and 116 held: five more of each than when the ledger was taken, the five beginnings of the
+    # (38 beginnings and 117 held: one more of each since 2026-12-22, a protective trailing stop that states no
+    # trail. They were 37 and 116: five more of each than when the ledger was taken, the five beginnings of the
     # sequence that was put on a line afterwards - a refusal remembered for ANOTHER intent.)
-    assert (len(on_record()) - len(witnesses), len(carried)) == (1, 37)
+    assert (len(on_record()) - len(witnesses), len(carried)) == (1, 38)
     assert {json.dumps(probe, sort_keys=True) for probe in held} >= carried
-    assert len(held) == len({json.dumps(probe, sort_keys=True) for probe in held}) == 116
+    assert len(held) == len({json.dumps(probe, sort_keys=True) for probe in held}) == 117
     prefix = {'world': 'open-orders-unanswered', 'start': 'long-100',
               'then': ['simple.sell-40-lmt', 'drop', 'long-wait']}
     assert prefix in held
@@ -4941,15 +4947,16 @@ REQUESTS = {
     'a protective order of a type nobody has': Request(
         _asked('place_standalone_order', catalogue.contract(X), 'SELL', 100.0, 'MKT'),
         (T + "_place_standalone_order :: if order_type == 'LMT' #1 -> false",)),
+    # (That it states no PERCENT is on record for a sequence of the catalogue since 2026-12-22: the line of that
+    # branch carries `malformed.protect.no-trail`. This request takes it too, and is held to the amount.)
     'a protective trailing stop by an amount': Request(
         _asked('place_standalone_order', catalogue.contract(X), 'SELL', 100.0, 'TRAIL', aux_price=0.5),
-        (T + '_place_standalone_order :: if trailing_percent #1 -> false',
-         T + '_place_standalone_order :: if aux_price #1 -> true')),
-    # (What the catalogue SETS ASIDE as `malformed.protect.no-trail`, for finding FN-Y: it is no symbol.)
-    'a protective trailing stop that states no trail at all': Request(
-        _asked('place_standalone_order', catalogue.contract(X), 'SELL', 100.0, 'TRAIL'),
-        (T + '_place_standalone_order :: if trailing_percent #1 -> false',
-         T + '_place_standalone_order :: if aux_price #1 -> false')),
+        (T + '_place_standalone_order :: if aux_price #1 -> true',),
+        also=(T + '_place_standalone_order :: if trailing_percent #1 -> false',)),
+    # (A protective trailing stop that states no trail at all was a request of this table until 2026-12-22. It is
+    # a symbol of the catalogue now, `malformed.protect.no-trail`, in no alphabet and refused by the chokepoint's
+    # structural check; the two lines it was held to carry it as their probe, and this has its retirement. Until
+    # then the catalogue SET IT ASIDE for finding FN-Y: it was no symbol.)
     'a protective order asked with an empty time in force': Request(
         _asked('place_standalone_order', catalogue.contract(X), 'SELL', 100.0, 'STP', aux_price=9.0, tif=''),
         (E + 'subscribe_place_order_direct :: if ensure_tif(order) #1 -> true',)),
@@ -5768,7 +5775,7 @@ def test_the_lines_that_nothing_plays_are_counted_by_what_holds_them():
     failed read is left as it was (decisions 6, 7 and 69: a position that is no number is
     the executor component's to inject).
 
-    A SYMBOL NOBODY HAS PLANNED: 133 lines. 97 are held to the request they name, by the
+    A SYMBOL NOBODY HAS PLANNED: 131 lines. 95 are held to the request they name, by the
     tests above; fifteen of those are the reduction coordinator's, of an order this client
     did not place (the owner's decision 12, D37 and D38), and are held to a second client
     connected by hand; sixteen are of a direct order that contradicts itself (decision 6),
@@ -5817,7 +5824,7 @@ def test_the_lines_that_nothing_plays_are_counted_by_what_holds_them():
     by_hand = {branch for request in OUT_OF_THE_LOOP.values() for branch in request.takes}
     assert not (by_request | by_hand) & waiting
     assert by_request - unplanned == {E + 'subscribe_place_order_direct :: if ensure_tif(order) #1 -> true'} <= table
-    assert len(by_request & unplanned) == 97
+    assert len(by_request & unplanned) == 95
     assert [name for name in lines if name in unplanned and name not in by_request] == [
         'Trader._run_order_intent :: if is_exit(bound.arguments) is not True #1 -> false',
         'Trader._run_order_intent :: if again #1 -> true',

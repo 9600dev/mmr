@@ -403,7 +403,9 @@ class TestGetMarketDepthConcurrency:
 
         delay = 0.2  # Each request takes 200ms to get data
         n_requests = 5
-        bids, asks = _make_dom_levels(levels=1)
+        # The whole book that is asked for (5 rows a side): a shorter one is
+        # waited on for DEPTH_QUIET_S, which is another test's subject.
+        bids, asks = _make_dom_levels()
 
         mock_ib.reqMktDepth.side_effect = _fake_req_depth_with_immediate_delivery(
             bids, asks, delay=delay
@@ -435,8 +437,8 @@ class TestGetMarketDepthConcurrency:
         """A timing-out request must not block other concurrent requests."""
         ibrx, mock_ib = _make_ibrx_with_mock_ib()
 
-        bids = [DOMLevel(price=100.0, size=50, marketMaker='')]
-        asks = [DOMLevel(price=100.01, size=50, marketMaker='')]
+        # The whole book that is asked for: see the test above.
+        bids, asks = _make_dom_levels(base_price=100.0)
 
         def fake_req_depth(contract, numRows=5, isSmartDepth=False):
             ticker = Ticker()
@@ -480,7 +482,7 @@ class TestGetMarketDepthConcurrency:
                 await timeout_task
 
         assert fast_result['symbol'] == 'FAST'
-        assert len(fast_result['bids']) == 1
+        assert len(fast_result['bids']) == 5
 
     @pytest.mark.asyncio
     async def test_cancel_called_on_timeout(self):
@@ -517,3 +519,153 @@ class TestGetMarketDepthConcurrency:
         await ibrx.get_market_depth(contract)
 
         mock_ib.cancelMktDepth.assert_called_once()
+
+
+# ---------------------------------------------------------------------------
+# A book arrives in pieces — found on the paper gateway 2026-12-21
+# ---------------------------------------------------------------------------
+#
+# IB sends market depth one row per message and ib_async hands them over in
+# whatever batches the socket read them in.  `mmr depth BHP --rows 5` came
+# back three times running as 4 bids / 0 asks, 5 / 5 and 5 / 0: the request
+# was answered at the FIRST update that held anything.
+
+def _fake_req_depth_in_pieces(pieces):
+    """A fake reqMktDepth whose book arrives as `pieces`: a list of
+    ``(delay_after_the_previous_piece, bids_so_far, asks_so_far)``."""
+    def fake_req_depth(contract, numRows=5, isSmartDepth=False):
+        ticker = Ticker()
+
+        async def _deliver():
+            for delay, bids, asks in pieces:
+                await asyncio.sleep(delay)
+                ticker.domBids = list(bids)
+                ticker.domAsks = list(asks)
+                ticker.updateEvent.emit(ticker)
+
+        asyncio.get_event_loop().create_task(_deliver())
+        return ticker
+    return fake_req_depth
+
+
+_CONTRACT = dict(conId=4036812, symbol='BHP', secType='STK', exchange='ASX', currency='AUD')
+
+
+class TestABookThatArrivesInPieces:
+
+    @pytest.mark.asyncio
+    async def test_the_ask_side_that_arrives_in_a_later_update_is_in_the_answer(self):
+        """5 bids in the first update, the 5 asks 50 ms later (seen: 5 / 0)."""
+        ibrx, mock_ib = _make_ibrx_with_mock_ib()
+        bids, asks = _make_dom_levels()
+        mock_ib.reqMktDepth.side_effect = _fake_req_depth_in_pieces([
+            (0.01, bids, []),
+            (0.05, bids, asks),
+        ])
+
+        result = await ibrx.get_market_depth(Contract(**_CONTRACT))
+
+        assert len(result['bids']) == 5
+        assert len(result['asks']) == 5, 'the answer was given before the ask side arrived'
+        mock_ib.cancelMktDepth.assert_called_once()
+
+    @pytest.mark.asyncio
+    async def test_rows_that_arrive_one_at_a_time_are_all_in_the_answer(self):
+        """One row per update, alternating sides (seen: 4 / 0 of 5 / 5)."""
+        ibrx, mock_ib = _make_ibrx_with_mock_ib()
+        bids, asks = _make_dom_levels()
+        pieces = []
+        for i in range(1, 6):
+            pieces.append((0.01, bids[:i], asks[:i - 1]))
+            pieces.append((0.01, bids[:i], asks[:i]))
+        mock_ib.reqMktDepth.side_effect = _fake_req_depth_in_pieces(pieces)
+
+        result = await ibrx.get_market_depth(Contract(**_CONTRACT))
+
+        assert (len(result['bids']), len(result['asks'])) == (5, 5)
+
+    @pytest.mark.asyncio
+    async def test_a_full_book_is_answered_as_soon_as_it_is_full(self):
+        """Nothing is waited for once both sides hold the rows asked for."""
+        ibrx, mock_ib = _make_ibrx_with_mock_ib()
+        bids, asks = _make_dom_levels()
+        mock_ib.reqMktDepth.side_effect = _fake_req_depth_in_pieces([
+            (0.01, bids, []),
+            (0.05, bids, asks),
+        ])
+
+        start = time.monotonic()
+        await ibrx.get_market_depth(Contract(**_CONTRACT))
+        elapsed = time.monotonic() - start
+
+        assert elapsed < 0.25, f'a full book was held back for {elapsed:.3f}s'
+
+    @pytest.mark.asyncio
+    async def test_fewer_rows_asked_for_than_arrive_does_not_wait(self):
+        ibrx, mock_ib = _make_ibrx_with_mock_ib()
+        bids, asks = _make_dom_levels()
+        mock_ib.reqMktDepth.side_effect = _fake_req_depth_in_pieces([(0.01, bids, asks)])
+
+        start = time.monotonic()
+        result = await ibrx.get_market_depth(Contract(**_CONTRACT), num_rows=3)
+        elapsed = time.monotonic() - start
+
+        assert elapsed < 0.2
+        assert len(result['bids']) == 5 and len(result['asks']) == 5
+
+    @pytest.mark.asyncio
+    async def test_a_book_with_one_side_is_answered_when_it_goes_quiet(self):
+        """A thin book may never fill: it is answered as it stands once no
+        update has come for the quiet period, not held to the 5 s timeout and
+        not refused."""
+        from trader.listeners.ibreactive import IBAIORx
+        ibrx, mock_ib = _make_ibrx_with_mock_ib()
+        bids, _ = _make_dom_levels(levels=2)
+        mock_ib.reqMktDepth.side_effect = _fake_req_depth_in_pieces([(0.01, bids, [])])
+
+        start = time.monotonic()
+        result = await ibrx.get_market_depth(Contract(**_CONTRACT))
+        elapsed = time.monotonic() - start
+
+        assert (len(result['bids']), len(result['asks'])) == (2, 0)
+        assert IBAIORx.DEPTH_QUIET_S <= elapsed < IBAIORx.DEPTH_QUIET_S + 0.3, elapsed
+        mock_ib.cancelMktDepth.assert_called_once()
+
+    @pytest.mark.asyncio
+    async def test_a_book_that_never_fills_and_never_goes_quiet_is_answered_at_the_bound(self):
+        """Updates keep coming and one side stays short: the wait is bounded."""
+        from trader.listeners.ibreactive import IBAIORx
+        ibrx, mock_ib = _make_ibrx_with_mock_ib()
+        bids, asks = _make_dom_levels()
+        mock_ib.reqMktDepth.side_effect = _fake_req_depth_in_pieces(
+            [(0.01, bids, asks[:2])] + [(0.1, bids, asks[:2])] * 60)
+
+        start = time.monotonic()
+        result = await ibrx.get_market_depth(Contract(**_CONTRACT))
+        elapsed = time.monotonic() - start
+
+        assert (len(result['bids']), len(result['asks'])) == (5, 2)
+        assert IBAIORx.DEPTH_SETTLE_S <= elapsed < IBAIORx.DEPTH_SETTLE_S + 0.4, elapsed
+
+    @pytest.mark.asyncio
+    async def test_the_listener_is_removed_after_a_book_that_arrived_in_pieces(self):
+        ibrx, mock_ib = _make_ibrx_with_mock_ib()
+        bids, asks = _make_dom_levels()
+        ticker = Ticker()
+        before = len(ticker.updateEvent)
+
+        def fake_req(contract, numRows=5, isSmartDepth=False):
+            async def _deliver():
+                await asyncio.sleep(0.01)
+                ticker.domBids = bids
+                ticker.updateEvent.emit(ticker)
+                await asyncio.sleep(0.03)
+                ticker.domAsks = asks
+                ticker.updateEvent.emit(ticker)
+            asyncio.get_event_loop().create_task(_deliver())
+            return ticker
+
+        mock_ib.reqMktDepth.side_effect = fake_req
+        await ibrx.get_market_depth(Contract(**_CONTRACT))
+
+        assert len(ticker.updateEvent) == before

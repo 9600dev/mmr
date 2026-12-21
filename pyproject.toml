@@ -105,7 +105,7 @@ test = [
 trader-service = "trader.trader_service:main"
 strategy-service = "trader.strategy_service:main"
 data-service = "trader.data_service:main"
-mmr = "trader.mmr_cli:main"
+mmr = "trader.cli_front:main"
 
 [build-system]
 requires = ["setuptools>=68.0"]

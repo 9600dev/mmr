@@ -45,7 +45,7 @@
     .chip.buy { background: rgba(63,185,80,.15); color: var(--pos); }
     .chip.sell { background: rgba(248,81,73,.15); color: var(--neg); }
     .chip.PENDING { background: rgba(210,153,34,.18); color: var(--warn); }
-    .chip.EXECUTED { background: rgba(63,185,80,.15); color: var(--pos); }
+    .chip.FILLED { background: rgba(63,185,80,.15); color: var(--pos); }
     .chip.REJECTED, .chip.FAILED, .chip.EXPIRED { background: rgba(125,135,148,.15); color: var(--dim); }
     .banner { padding: 10px 16px; margin: 0; font-size: 13px; }
     .banner.err { color: var(--neg); background: rgba(248,81,73,.08); }
@@ -106,19 +106,22 @@
 </head>
 <body>
 
-{% macro num(v, dp=2) %}{% if v is none or v == '' %}<span class="dim">—</span>{% else %}<span class="num">{{ ('{:,.%df}' % dp).format(v|float) }}</span>{% endif %}{% endmacro %}
-{% macro pnl(v) %}{% if v is none %}<span class="dim">—</span>{% else %}<span class="num {{ 'pos' if v|float >= 0 else 'neg' }}">{{ '{:+,.2f}'.format(v|float) }}</span>{% endif %}{% endmacro %}
-{% macro pct(v, dp=1) %}{% if v is none %}<span class="dim">—</span>{% else %}<span class="num">{{ ('{:,.%df}' % dp).format(v|float * 100) }}%</span>{% endif %}{% endmacro %}
+{% macro num(v, dp=2) %}{% if v is undefined or v is none or v == '' %}<span class="dim">—</span>{% else %}<span class="num">{{ ('{:,.%df}' % dp).format(v|float) }}</span>{% endif %}{% endmacro %}
+{% macro pnl(v) %}{% if v is undefined or v is none %}<span class="dim">—</span>{% else %}<span class="num {{ 'pos' if v|float >= 0 else 'neg' }}">{{ '{:+,.2f}'.format(v|float) }}</span>{% endif %}{% endmacro %}
+{% macro pct(v, dp=1) %}{% if v is undefined or v is none %}<span class="dim">—</span>{% else %}<span class="num">{{ ('{:,.%df}' % dp).format(v|float * 100) }}%</span>{% endif %}{% endmacro %}
 
 <header>
   <h1>MMR</h1>
   {% if cash and cash.account %}<span class="acct">{{ cash.account }}</span>{% endif %}
   <div class="tiles">
+    {% set equity = status.account_values.NetLiquidation if status and status.account_values else none %}
+    {% if snapshot or equity %}
+    <div class="tile"><div class="k">Net Liq</div><div class="v">{{ num(equity.value if equity else snapshot.net_liquidation) }} {{ equity.currency if equity else (snapshot.currency or (cash.base_currency if cash else '')) }}</div></div>
+    {% endif %}
     {% if snapshot %}
-    <div class="tile"><div class="k">Net Liq</div><div class="v">{{ num(snapshot.net_liquidation or snapshot.total_value) }} {{ cash.base_currency if cash else '' }}</div></div>
     <div class="tile"><div class="k">Daily P&amp;L</div><div class="v">{{ pnl(snapshot.daily_pnl) }}</div></div>
     <div class="tile"><div class="k">Positions</div><div class="v">{{ snapshot.position_count if snapshot.position_count is not none else positions|length }}</div></div>
-    {% elif cash %}
+    {% elif cash and not equity %}
     <div class="tile"><div class="k">Total</div><div class="v">{{ num(cash.total_base_value) }} {{ cash.base_currency }}</div></div>
     {% endif %}
   </div>
@@ -128,6 +131,7 @@
 
 <main>
 
+  {% if status and status.connected is sameas false %}<p class="banner err">Trader disconnected. Account data may be unavailable.</p>{% endif %}
   <!-- Currencies -->
   <section>
     <h2>Cash by currency</h2>
@@ -181,8 +185,8 @@
         <div class="metric"><div class="k">Gross exposure</div><div class="v">{{ pct(risk.gross_exposure_pct) if risk else '—' }}</div></div>
         <div class="metric"><div class="k">Net exposure</div><div class="v">{{ pct(risk.net_exposure_pct) if risk else '—' }}</div></div>
         <div class="metric"><div class="k">Long / Short</div><div class="v">{{ pct(risk.long_exposure_pct) if risk else '—' }} / {{ pct(risk.short_exposure_pct) if risk else '—' }}</div></div>
-        <div class="metric"><div class="k">Leverage</div><div class="v">{% if status and status.leverage is not none %}{{ num(status.leverage, 2) }}x{% else %}<span class="dim">—</span>{% endif %}</div></div>
-        <div class="metric"><div class="k">Cushion</div><div class="v">{{ pct(status.cushion) if status and status.cushion is not none else '—' }}</div></div>
+        <div class="metric"><div class="k">Leverage</div><div class="v">{% if status and status.leverage is number %}{{ num(status.leverage, 2) }}x{% else %}<span class="dim">—</span>{% endif %}</div></div>
+        <div class="metric"><div class="k">Cushion</div><div class="v">{{ pct(status.cushion) if status and status.cushion is number else '—' }}</div></div>
         <div class="metric"><div class="k">Concentration (HHI)</div><div class="v">{{ num(risk.hhi, 3) if risk else '—' }}</div></div>
         <div class="metric"><div class="k">Buying power</div><div class="v">{% if status and status.account_values and status.account_values.BuyingPower %}{{ num(status.account_values.BuyingPower.value) }} <span class="dim" style="font-size:11px">{{ status.account_values.BuyingPower.currency }}</span>{% else %}<span class="dim">—</span>{% endif %}</div></div>
         <div class="metric"><div class="k">Positions</div><div class="v">{{ risk.total_positions if risk else '—' }}</div></div>
@@ -245,17 +249,19 @@
     {% if errors.proposals %}<p class="banner err">{{ errors.proposals }}</p>
     {% elif proposals %}
     <table>
-      <thead><tr><th>#</th><th>Created</th><th>Symbol</th><th>Action</th><th>Size</th><th>Conf</th><th>Status</th><th>Reasoning</th><th>Actions</th></tr></thead>
+      <thead><tr><th>#</th><th>Created</th><th>Instrument / terms</th><th>Action</th><th>Size</th><th>Conf</th><th>Outcome</th><th>Reasoning</th><th>Actions</th></tr></thead>
       <tbody>
       {% for p in proposals %}
         <tr>
           <td>{{ p.id }}</td>
           <td class="dim">{{ p.created or '—' }}</td>
-          <td class="sym">{{ p.symbol }}</td>
+          <td><strong>{{ p.instrument }}</strong><br><span class="dim">{{ p.terms }}</span>
+            {% if p.review_error %}<div class="neg">{{ p.review_error }}</div>{% endif %}</td>
           <td><span class="chip {{ 'buy' if (p.action or '')|upper == 'BUY' else 'sell' }}">{{ p.action }}</span></td>
           <td>{{ p.size or '—' }}</td>
-          <td>{{ num(p.conf, 2) if p.conf is not none else '—' }}</td>
-          <td><span class="chip {{ p.status }}">{{ p.status }}</span></td>
+          <td>{{ pct(p.conf, 0) if p.conf is number else (p.conf or '—') }}</td>
+          <td>{% if p.display_status %}<small>Submitted</small><br>{% endif %}
+            <span class="chip {{ p.display_status or p.status }}">{{ p.display_status or p.status }}</span></td>
           <td class="reasoning">
             {% if p.has_reasoning %}
               <a class="reason-link" href="#" onclick="return openReason('r{{ p.id }}')">{{ p.reasoning_preview }}</a>
@@ -272,12 +278,15 @@
           </td>
           <td>
             {% if (p.status or '')|upper == 'PENDING' %}
+              {% if not p.review_error %}
               <form class="inline" method="post" action="/proposals/{{ p.id }}/approve"
-                    onsubmit="return confirm('LIVE ORDER: approve proposal #{{ p.id }} ({{ p.action }} {{ p.symbol }} {{ p.size }})? This places a real order.');">
+                    data-confirm="{{ approval.label }}: approve proposal #{{ p.id }} ({{ p.action }} {{ p.instrument }} {{ p.size }} · {{ p.terms }})? {{ approval.effect }}"
+                    onsubmit="return confirm(this.dataset.confirm)">
                 <input type="hidden" name="csrf_token" value="{{ csrf_token }}" />
                 {% if access_token %}<input type="hidden" name="token" value="{{ access_token }}" />{% endif %}
                 <button class="approve" type="submit">Approve</button>
               </form>
+              {% endif %}
               <form class="inline" method="post" action="/proposals/{{ p.id }}/reject">
                 <input type="hidden" name="csrf_token" value="{{ csrf_token }}" />
                 {% if access_token %}<input type="hidden" name="token" value="{{ access_token }}" />{% endif %}

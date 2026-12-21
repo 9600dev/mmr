@@ -115,6 +115,20 @@ WARNING_CODES = frozenset({
     310,    # Can't find the subscribed market depth
 })
 
+# Good news that IB sends through the error callback: the gateway's IBKR
+# connection is BACK and nothing was lost (1102 "Connectivity between IBKR and
+# Trader Workstation has been restored - data maintained"). It was logged at
+# ERROR, the default, so every blip that healed left two more lines in
+# errors_<ts>.log than it had cause for - the loss (1100, ERROR, rightly) and
+# then its own repair (seen 2026-12-21: a 30 s loss on the paper gateway).
+# WARNING: still in the service log beside the 1100 it answers, and still
+# matched by the health monitor, which reads the code. 1101 (restored, data
+# LOST) is not here: that one forces the reconnect path and stays ERROR. A
+# table of its own, because WARNING_CODES says "the operator can fix this".
+RESTORED_CODES = frozenset({
+    1102,   # Connectivity between IBKR and Trader Workstation has been restored - data maintained
+})
+
 # Code + message-substring cases: the same code also carries real failures.
 _INFO_MESSAGES = (
     # 162 is IB's catch-all "Historical Market Data Service error"; only the
@@ -217,7 +231,8 @@ def ib_log_level(code: int, message: str = '') -> int:
     for info_code, needle in _INFO_MESSAGES:
         if code == info_code and needle in (message or ''):
             return logging.INFO
-    if code in WARNING_CODES or code in LIVE_ORDER_NOTICE_CODES or 2100 <= code < 2200:
+    if (code in WARNING_CODES or code in LIVE_ORDER_NOTICE_CODES or code in RESTORED_CODES
+            or 2100 <= code < 2200):
         return logging.WARNING
     for warning_code, needle in _WARNING_MESSAGES:
         if code == warning_code and needle in (message or ''):
@@ -238,16 +253,68 @@ ORDER_WARNING_STATUS = 'ValidationError'
 def _explains_the_marker(entry: Any) -> bool:
     """Is the message of this trade-log entry a notice about an order IB
     accepted, of the kind a reply shows the broker's status for? The rule of
-    ``is_live_order_notice`` without decision 48's five codes (see
-    ``order_status_and_warnings``). A code that is not a number is not one."""
+    ``is_live_order_notice``, whole: since 2026-12-21 the five codes of
+    decision 48 (``LIVE_ORDER_NOTICE_CODES``) explain the marker as the other
+    notices do (see ``order_status_and_warnings``). A code that is not a
+    number is not one."""
     code = getattr(entry, 'errorCode', 0) or 0
     try:
         number = int(code)
     except (TypeError, ValueError, OverflowError):
         return False
-    if number in LIVE_ORDER_NOTICE_CODES:
-        return False
     return is_live_order_notice(number, str(getattr(entry, 'message', '') or ''))
+
+
+def standing_order_notices(trade: Any) -> list:
+    """What IB is saying about this order NOW, beyond the everyday: the
+    messages behind the order's latest warning marker, without the
+    informational ones every order of its kind draws (the 2100-2199 range -
+    2109 - and ``INFO_CODES``), for as long as the order is still in the
+    state those messages are about. ``[]`` otherwise.
+
+    For a LISTING of working orders (`mmr orders`), which shows an order long
+    after the reply to its placement: a row that keeps the marker (321, an
+    unknown code, the five notices of decision 48 - 404 "held while shares
+    are located" was listed as a bare ``ValidationError``) says IB's words,
+    and so does one whose marker is explained away by the 399 hold notice,
+    whose text carries the time the order is held until.
+
+    "Still in that state": IB sends a notice and then the status it describes
+    (seen on the paper gateway 2026-12-21 for a short held for a locate:
+    ``PendingSubmit``, 2109, 404, ``PreSubmitted`` within 300 ms - and the
+    marker again minutes later). The notices of the latest marker stand while
+    the order carries that marker, and while it stays in the status the
+    broker reported straight after it. Once the order moves on - another
+    status, or a fill - they are about a state it has left ("held while
+    shares are located" on an order since placed at the exchange) and are not
+    repeated. Each message once, in the order received, on one line. A report
+    only: nothing that places or judges an order asks, and nothing here
+    raises."""
+    try:
+        notices: list = []
+        in_marker = False
+        described = None            # the status the broker reported right after the latest marker
+        for entry in list(getattr(trade, 'log', None) or []):
+            status = getattr(entry, 'status', None)
+            message = ' '.join(str(getattr(entry, 'message', '') or '').split())
+            if status == ORDER_WARNING_STATUS:
+                if not in_marker:
+                    notices, described, in_marker = [], None, True   # a new marker: the earlier one's words are over
+                try:
+                    number = int(getattr(entry, 'errorCode', 0) or 0)
+                except (TypeError, ValueError, OverflowError):
+                    number = 0
+                if 2100 <= number < 2200 or number in INFO_CODES:
+                    continue
+                if message and message not in notices:
+                    notices.append(message)
+            elif in_marker:
+                described, in_marker = status, False
+            elif notices and (status != described or message):
+                notices = []                                         # the order has moved on
+        return notices
+    except Exception:
+        return []
 
 
 def order_drew_the_hold_notice(trade: Any) -> bool:
@@ -290,7 +357,8 @@ def order_status_and_warnings(trade: Any) -> tuple:
     Which message is such a notice is asked of the rule the verdict on a
     just-placed order reads (``is_live_order_notice``): the 2100-2199 range
     (2109), 10349, and 399 with the "will not be placed at the exchange
-    until" text. Until 2026-12-15 the question was "is it logged at INFO or
+    until" text, and the five codes of ``LIVE_ORDER_NOTICE_CODES`` (below).
+    Until 2026-12-15 the question was "is it logged at INFO or
     below", and the hold notice is logged at WARNING on purpose (a held exit
     is not protection): `mmr close BHP` on a Saturday answered success with
     ``broker_status: ValidationError`` for an order IB had accepted and was
@@ -300,13 +368,18 @@ def order_status_and_warnings(trade: Any) -> tuple:
     order being alive and no longer explains the marker away; ib_async files
     neither behind it.
 
-    NOT every notice of that rule: the five of decision 48
-    (``LIVE_ORDER_NOTICE_CODES``: 404 held while shares are located, 481 size
-    reduced, 10233, 131, 10018) keep the marker. That decision was about the
-    VERDICT on a new order and how the message is logged; what a reply SHOWS
-    for them was left as it was, and a landed test holds it
-    (tests/test_order_status_reported.py). A plain working status for 481
-    would also hide that IB made the order smaller.
+    The five of decision 48 (``LIVE_ORDER_NOTICE_CODES``: 404 held while
+    shares are located, 481 size reduced, 10233, 131, 10018) are such notices
+    too, since 2026-12-21. Until then they kept the marker: that decision was
+    about the VERDICT on a new order and how the message is logged, and what
+    a reply SHOWS was left open. The order is alive in all five, the marker is
+    ib_async's word and no broker status, and it reads as a failure - a short
+    held for a locate (404) was listed ``ValidationError``, which invites the
+    reader to send it again. What a plain working status would hide - that a
+    held order is not at the exchange yet (404), that IB made an order smaller
+    (481) - is said in words instead: the message is returned here, as always,
+    and the command line adds a sentence for those two
+    (``mmr_cli.held_order_notes``).
     """
     status = getattr(getattr(trade, 'orderStatus', None), 'status', None)
     entries = list(getattr(trade, 'log', None) or [])

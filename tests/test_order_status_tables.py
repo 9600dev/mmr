@@ -149,13 +149,9 @@ WORKING_MEANINGS = ('working', 'working or uncertain')
 CATALOGUE = {
     ('trader/mmr_cli.py', '_dispatch'): ['confirmed', 'confirmed', 'shown as gone'],
     ('trader/rebalance/ports.py', '<module>'): ['finished'],
-    ('trader/sdk.py', 'MMR._strip_own_quotes'): ['finished'],
-    ('trader/sdk.py', 'MMR._own_working_limits'): ['finished'],
-    ('trader/sdk.py', 'MMR.orders'): ['finished'],
     ('trader/sdk.py', 'MMR'): ['finished'],                                   # _ENDED_ORDER_STATUSES (to-market)
     ('trader/sdk.py', 'MMR.reject'): ['dead'],
     ('trader/sdk.py', 'MMR.compute_resize_plan'): ['finished'],
-    ('trader/sdk.py', 'MMR.status'): ['finished'],
     # Integration, batch 12 (unit D117, BUG-81: `strategies adopt` shows the stop it would tie): the
     # trigger of a working order is read off trades that have not ended.
     ('trader/sdk.py', 'MMR.working_order_trigger'): ['finished'],

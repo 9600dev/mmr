@@ -681,6 +681,23 @@ _malformed_standalone('malformed.protect.qty-nan', NOT_A_QUANTITY, of_tier=2, qt
 _malformed_standalone('malformed.protect.qty-inf', NOT_A_QUANTITY, of_tier=2, qty=INF)
 _malformed_standalone('malformed.protect.side', NOT_A_SIDE, of_tier=2, side='HOLD')
 
+
+def _no_trail(scene: 'Scene') -> Optional[Ask]:
+    side, size = _held(scene, X)
+    if not size:
+        return None
+    action = S.Action('protect', X.conid, side, float(size), 'TRAIL', well_formed=False)
+    return Ask(action, _standalone(scene, X, 'routed', trail=0.0))
+
+
+# A symbol since 2026-12-22. Until then it was SET ASIDE for finding FN-Y: the chokepoint's structural
+# check did not look at a trailing stop's parameters, the order was built, sent and answered as placed,
+# and the specification refused it in every world. The owner's answer of that day: the server refuses a
+# trailing order that states no trail (trading/order_structure.py), before anything is cancelled for it.
+_caller('malformed.protect.no-trail', 'malformed', 2, _no_trail,
+        'a trailing stop for the whole position that states no trail: neither a percent nor an amount',
+        quiet=NOT_A_PRICE)
+
 # -- the contract as it is handed over ---------------------------------------------------------------
 #
 # (``other-venue`` and ``no-conid`` have no symbol here: see ``SET_ASIDE``, below.)
@@ -840,16 +857,6 @@ def _set_aside(name: str, cls: str, finding: str, ask: Callable[['Scene'], Optio
     return SET_ASIDE[name]
 
 
-def _no_trail(scene: 'Scene') -> Optional[Ask]:
-    side, size = _held(scene, X)
-    if not size:
-        return None
-    action = S.Action('protect', X.conid, side, float(size), 'TRAIL', well_formed=False)
-    return Ask(action, _standalone(scene, X, 'routed', trail=0.0))
-
-
-_set_aside('malformed.protect.no-trail', 'malformed', 'FN-Y', _no_trail,
-           'a trailing stop for the whole position that states no trail: neither a percent nor an amount')
 _set_aside('simple.sell-40-mkt.other-venue', 'contract-shape', 'FN-W',
            lambda scene: Ask(S.Action('simple', X.conid, 'SELL', 40.0, 'MKT'),
                              _simple(scene, X, 'other-venue', 'none')),
@@ -1236,6 +1243,10 @@ ORDER_SHAPES = {
     'limit-at-zero': (lambda account: new_limit_order('SELL', 40, 0.0, account=account, tif='DAY'), False),
     'limit-unpriced': (lambda account: new_limit_order('SELL', 40, None, account=account, tif='DAY'), False),
     'stop-untriggered': (lambda account: new_stop_order('SELL', 40, 0.0, account=account, tif='GTC'), False),
+    # (Set aside for finding FN-Y until 2026-12-22, when the structural check began to ask a trailing order
+    # for its trail: the change that settles a finding moves what it is about into the table's columns.)
+    'trail-unset': (lambda account: new_order(orderType='TRAIL', action='SELL', totalQuantity=40, account=account,
+                                              tif='GTC'), False),
     'nothing': (lambda account: new_market_order('SELL', 0, account=account, tif='DAY'), False),
     'negative': (lambda account: new_market_order('SELL', -40, account=account, tif='DAY'), False),
     'not-a-number': (lambda account: _assigned(new_market_order('SELL', 40, account=account, tif='DAY'),
@@ -1263,7 +1274,8 @@ CONTRACTS = {'routed': ('routed', True), 'as-held': ('as-held', True), 'home-lis
 #   an order       whose quantity, or whose limit, was ASSIGNED to it as a binary float (the
 #                  broker library sends ``str()`` of what an order holds: a clamp that
 #                  assigned one once put 33.333333333333336 on the wire); of a type nobody
-#                  knows; a trailing stop that states no trail
+#                  knows. (A trailing stop that states no trail was the fourth until
+#                  2026-12-22: the chokepoint refuses it now, and it is a value of the column.)
 #   a gate record  in which a check is in NONE of the four states a check is documented to be
 #                  in ('pass', 'fail', 'skipped:<why>', 'unevaluable:<what>'): a state nobody
 #                  declared, no state at all, and the word for a failed check in capitals.
@@ -1278,8 +1290,6 @@ ORDER_SHAPES_SET_ASIDE = {
                                               lmtPrice=11.0), True),
     'unknown-type': (lambda account: new_order(orderType='FOO', action='SELL', totalQuantity=40, account=account,
                                                tif='DAY'), False),
-    'trail-unset': (lambda account: new_order(orderType='TRAIL', action='SELL', totalQuantity=40, account=account,
-                                              tif='GTC'), False),
 }
 RECORDS_SET_ASIDE = {
     'unknown-state': {'concentration': 'error:whatif-raised', 'leverage': 'pass'},
@@ -1323,7 +1333,7 @@ _one_name_each(records=RECORDS, records_set_aside=RECORDS_SET_ASIDE)
 _one_name_each(contracts=CONTRACTS_SET_ASIDE, orders=ORDER_SHAPES_SET_ASIDE, records=RECORDS_SET_ASIDE)
 # name -> the id of the finding it is set aside for
 SET_ASIDE_FOR = {'other-venue': 'FN-W', 'no-conid': 'FN-Y', 'float-quantity': 'FN-Y', 'float-limit': 'FN-Y',
-                 'unknown-type': 'FN-Y', 'trail-unset': 'FN-Y',
+                 'unknown-type': 'FN-Y',
                  'unknown-state': 'FN-AA', 'blank-state': 'FN-AA', 'failed-in-capitals': 'FN-AA'}
 if set(SET_ASIDE_FOR) != set(CONTRACTS_SET_ASIDE) | set(ORDER_SHAPES_SET_ASIDE) | set(RECORDS_SET_ASIDE):
     raise ValueError('everything that is set aside from the chokepoint table names the finding it is set aside for, '

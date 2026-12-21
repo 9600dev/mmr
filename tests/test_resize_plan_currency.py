@@ -20,8 +20,8 @@ import json
 import pytest
 from hypothesis import assume, given, settings, strategies as st
 
-from command_harness import (AMD, AMD_CALL, BHP_ADR, BHP_ASX, FX_RATES, LISTINGS, SHOP, TOYOTA, Desk, Holding,
-                             no_role_and_no_key, run_cli, sdk_over)
+from command_harness import (AMD, AMD_CALL, BASE_CURRENCY, BHP_ADR, BHP_ASX, FX_RATES, LISTINGS, SHOP, TOYOTA,
+                             Desk, Holding, a_wide_screen, no_role_and_no_key, run_cli, sdk_over)
 
 
 @pytest.fixture(autouse=True)
@@ -274,3 +274,48 @@ class TestForAllMixedCurrencyBooks:
         mmr, _ = sdk_over(desk)
         with pytest.raises(ValueError, match='FX rate unavailable'):
             mmr.compute_resize_plan(max_bound=1.0)
+
+
+class TestEveryAmountOfThePlanSaysItsCurrency:
+    """The totals and the bound are in the account's base currency; a row's
+    values are in its instrument's own. The plan printed both with a `$`
+    (docs/AUDIT_ROADMAP.md K2, seen on the paper account, whose base is CAD):
+    a header of "$4,700" over rows in USD, CAD, AUD that do not sum to it."""
+
+    def test_the_plan_states_its_base_currency_and_each_rows_own(self):
+        mmr, _ = sdk_over(_book())
+
+        plan = mmr.compute_resize_plan(max_bound=2350.0)
+
+        assert plan['base_currency'] == BASE_CURRENCY == 'CAD'
+        by_symbol = {(row['symbol'], row['conId']): row['currency'] for row in plan['adjustments']}
+        assert set(by_symbol.values()) == {'USD', 'CAD', 'AUD'}
+        assert by_symbol[(BHP_ASX.symbol, BHP_ASX.con_id)] == 'AUD'
+
+    def test_a_book_within_its_bounds_still_states_the_base_currency(self):
+        mmr, _ = sdk_over(_book())
+
+        plan = mmr.compute_resize_plan(max_bound=1_000_000.0)
+
+        assert plan['adjustments'] == [] and plan['base_currency'] == 'CAD'
+
+    def test_the_screen_names_the_base_currency_and_keeps_the_dollar_sign_for_dollars(self, capsys):
+        mmr, _ = sdk_over(_book())
+
+        with a_wide_screen():
+            run_cli(mmr, ['resize-positions', '--max-bound', '2350', '--dry-run'], json_mode=False)
+        said = ' '.join(capsys.readouterr().out.split())
+
+        assert 'Resize Plan: CAD 4,700 → CAD 2,350' in said
+        assert 'Resize Plan: $' not in said
+        assert 'AUD 1,000' in said and 'AUD 500' in said             # the Sydney listing, in its own currency
+        assert '$1,000' in said                                      # a US row keeps its dollar sign
+        assert 'CAD -1,000' in said                                  # the Toronto short: not dollars
+
+    def test_an_amount_whose_currency_is_not_known_gets_no_dollar_sign(self):
+        from trader import mmr_cli
+
+        assert mmr_cli._money(1234.4, 'USD') == '$1,234'
+        assert mmr_cli._money(1234.4, 'cad') == 'CAD 1,234'
+        assert mmr_cli._money(1234.4, None) == '1,234'
+        assert mmr_cli._money(1234.4, '', 'base currency') == '1,234 (base currency)'

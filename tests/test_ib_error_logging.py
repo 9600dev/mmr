@@ -413,3 +413,28 @@ def test_the_installed_eventkit_is_the_one_ib_async_depends_on():
     assert 'eventkit' not in installed, (
         'the legacy `eventkit` distribution is installed alongside `aeventkit`; '
         'both provide the `eventkit` package and install order decides which wins')
+
+
+# ---- the connection came back (2026-12-21)
+
+def test_connectivity_restored_with_nothing_lost_is_a_warning_and_the_loss_stays_an_error():
+    """Seen on the paper gateway: a 30 s loss of the gateway's IBKR connection
+    that healed by itself left the loss (1100) AND its repair (1102) in
+    errors_<ts>.log, twice each. The repair is good news: WARNING. The loss,
+    and a restore that LOST data (1101: it forces the reconnect path), stay
+    ERROR."""
+    restored = ('Connectivity between IBKR and Trader Workstation has been restored - data maintained. '
+                'All data farms are connected: afarm; usfarm; apachmds; secdefil.')
+    assert ib_log_level(1102, restored) == logging.WARNING
+    assert ib_log_level(1102, '') == logging.WARNING
+    assert ib_log_level(1100, 'Connectivity between IBKR and Trader Workstation has been lost.') == logging.ERROR
+    assert ib_log_level(1101, 'Connectivity between IBKR and TWS has been restored - data lost.') == logging.ERROR
+
+
+def test_a_restore_message_says_nothing_about_an_order():
+    """The level tables have a second reader, the verdict on a new order:
+    1102 joined a table of its own so that it stays outside that rule."""
+    from trader.listeners.ib_informational import INFO_CODES, RESTORED_CODES, WARNING_CODES, is_live_order_notice
+    assert RESTORED_CODES == frozenset({1102})
+    assert not RESTORED_CODES & (INFO_CODES | WARNING_CODES)
+    assert not is_live_order_notice(1102, 'Connectivity between IBKR and Trader Workstation has been restored')

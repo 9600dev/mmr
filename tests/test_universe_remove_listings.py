@@ -165,8 +165,11 @@ def test_one_listing_goes_whole_and_is_answered_as_it_always_was(remove, symbol,
 
 @pytest.mark.parametrize('symbol', ['BRK', 'bhp', '4391', 'NOPE', 'BHP ', '4721'])
 def test_a_text_that_is_no_stored_ticker_is_answered_as_it_always_was(remove, symbol):
+    """The words and what is kept are as they always were. The exit status is 1 since 2026-12-21:
+    a remove that removed nothing is a failure (it was a yellow line, status 0, and under --json
+    nothing on standard output)."""
     told = remove(symbol)
-    assert told.kept() == POOL and told.out == f'Symbol "{symbol}" not found in watch' and told.status == 0
+    assert told.kept() == POOL and told.out == f'Symbol "{symbol}" not found in watch' and told.status == 1
 
 
 # ---------------------------------------------------------------------------
@@ -257,7 +260,7 @@ def test_for_every_ticker_and_every_conid_of_the_pool_what_goes_is_exactly_what_
             assert (f'(conId {conid})' in told.out) == (conid is not None)
         else:
             assert 'Removed' not in told.out
-            assert told.status == (0 if conid is None and not any(row.symbol == symbol for row in POOL) else 1)
+            assert told.status == 1                 # nothing removed is a failure, whatever the reason
     assert removed_something == 12, removed_something
 
 

@@ -389,9 +389,9 @@ def test_delete_of_a_universe_leaves_the_universes_whose_names_hold_its_name(db,
 @pytest.mark.parametrize('name', ['watc', 'atch', 'watchlis', 'watchX', 'wtach'])
 def test_no_universe_command_takes_a_name_near_a_universe_for_that_universe(db, capsys, monkeypatch, name):
     """`watch` and `watchlist` exist; the name typed is part of one of them, holds one, or is a
-    keystroke away - and is neither. `universe remove NAME BHP` answers that NAME is empty,
-    `universe show NAME` that there is no universe of that name (BUG-373; it said "is empty"
-    too), `universe delete NAME` deletes nothing, and `universe add NAME AMD` makes a universe
+    keystroke away - and is neither. `universe remove NAME BHP` and `universe show NAME` answer
+    that there is no universe of that name (BUG-373 for `show`; `remove` said "is empty" until
+    2026-12-21, in yellow and with exit status 0), `universe delete NAME` deletes nothing, and `universe add NAME AMD` makes a universe
     of exactly that name: `watch` and `watchlist` hold what they held throughout."""
     watch, watchlist = [definition(**BHP_ASX), definition(**STM_PARIS)], [definition(**BHP_ADR)]
     seed(db, watch=watch, watchlist=watchlist)
@@ -401,7 +401,7 @@ def test_no_universe_command_takes_a_name_near_a_universe_for_that_universe(db, 
 
     removed = run_cli(RecordingMMR(), capsys, 'universe', 'remove', name, 'BHP')
     assert untouched(), f'`universe remove {name} BHP` removed BHP from a universe of another name'
-    assert removed == f'Universe "{name}" is empty'
+    assert removed == f'No universe named "{name}"; nothing removed'
     assert run_cli(RecordingMMR(), capsys, 'universe', 'show', name) == f'No universe named "{name}"'
     monkeypatch.setattr('builtins.input', lambda prompt='': 'y')
     run_cli(RecordingMMR(), capsys, 'universe', 'delete', name)
@@ -1332,10 +1332,14 @@ def test_remove_of_a_ticker_the_universe_does_not_hold_changes_nothing(db, capsy
     assert stored(db, 'watch') == [definition(**AMD)]
 
 
-@pytest.mark.parametrize('name', ['empty', 'never_created'])
-def test_remove_from_a_universe_with_no_rows_says_so_and_creates_nothing(db, capsys, name):
+@pytest.mark.parametrize('name, words', [
+    ('empty', 'Universe "empty" is empty'),
+    # Until 2026-12-21 a name that is no universe was called "empty" too.
+    ('never_created', 'No universe named "never_created"; nothing removed'),
+])
+def test_remove_from_a_universe_with_no_rows_says_so_and_creates_nothing(db, capsys, name, words):
     seed(db, empty=[])
-    assert run_cli(RecordingMMR(), capsys, 'universe', 'remove', name, 'BHP') == f'Universe "{name}" is empty'
+    assert run_cli(RecordingMMR(), capsys, 'universe', 'remove', name, 'BHP') == words
     assert names(db) == ['empty']
 
 
@@ -1454,3 +1458,38 @@ def test_an_imported_ticker_can_be_traded(db, capsys, tmp_path):
     service = Service(UniverseAccessor(db, LIBRARY), ib=listings(AMD, TOKYO_4391))
     run_cli(sdk_for(service), capsys, 'buy', 'AMD', '--market', '--quantity', '1')
     assert service.sent_conids() == [4391]
+
+
+# ---------------------------------------------------------------------------
+# remove: nothing removed is a failure, and is said as one (2026-12-21)
+# ---------------------------------------------------------------------------
+#
+# `mmr --json universe remove nope BHP` on the paper stack: nothing on standard output, exit
+# status 0, and on standard error, in yellow, `Universe "nope" is empty` - of a universe that
+# does not exist. The three ways `remove` removes nothing are failures now, each one document
+# under --json.
+
+@pytest.mark.parametrize('argv, words', [
+    (('universe', 'remove', 'nope', 'BHP'), 'No universe named "nope"; nothing removed'),
+    (('universe', 'remove', 'empty', 'BHP'), 'Universe "empty" is empty'),
+    (('universe', 'remove', 'watch', 'AMD'), 'Symbol "AMD" not found in watch'),
+], ids=['no such universe', 'an empty universe', 'no such symbol'])
+def test_remove_that_removes_nothing_fails_and_says_which_it_was(db, told, argv, words):
+    watch = [definition(**BHP_ASX), definition(**STM_PARIS)]
+    seed(db, watch=watch, empty=[])
+
+    out, status, _ = told(*argv)
+    assert (out, status) == (words, 1)
+
+    out, status, _ = told('--json', *argv)
+    assert json.loads(out) == {'success': False, 'message': words} and status == 1
+    assert stored(db, 'watch') == watch
+
+
+def test_remove_that_removes_something_is_the_success_it_was(db, told):
+    seed(db, watch=[definition(**BHP_ASX), definition(**STM_PARIS)])
+
+    out, status, _ = told('universe', 'remove', 'watch', 'BHP')
+
+    assert (out, status) == ('Removed BHP from watch', 0)
+    assert stored(db, 'watch') == [definition(**STM_PARIS)]

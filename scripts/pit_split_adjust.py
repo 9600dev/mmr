@@ -196,7 +196,16 @@ def daily_closes(client, ticker: str, start: dt.date, end: dt.date, adjusted: bo
         stamp, close = getattr(bar, 'timestamp', None), getattr(bar, 'close', None)
         if stamp is None or close is None:
             continue
-        out[dt.datetime.fromtimestamp(stamp / 1000, tz=MARKET_TZ).date()] = float(close)
+        # Match the date of the vendor's grouped daily file. Daily bars
+        # can start at 02:00 UTC (e.g. WFF, Dec 2026). Converting to New
+        # York time assigned Monday's bar to Sunday and shifted every
+        # remaining day onto the previous session. Intraday timestamps
+        # and the as-of date of the adjustment still use market time.
+        day = dt.datetime.fromtimestamp(stamp / 1000, tz=dt.timezone.utc).date()
+        if start <= day <= end:
+            if day in out and out[day] != float(close):
+                raise ValueError(f'{ticker}: conflicting daily closes for {day}')
+            out[day] = float(close)
     return out
 
 

@@ -37,8 +37,8 @@ What these tests hold it to:
 
 TIER 2 (``MMR_EXEC_MODEL_TIER=2``) runs three things more, on the real DuckDB event table:
 the tier-1 product again, whose record must be the pinned tier-1 record to the digit (the
-conformance of the in-memory table); the FULL product (every symbol, every start: 119
-symbols x 8 starts x 18 worlds is 17,136 pairs, 15,768 of them cells and 1,368 idle); and
+conformance of the in-memory table); the FULL product (every symbol, every start: 120
+symbols x 8 starts x 18 worlds is 17,280 pairs, 15,876 of them cells and 1,404 idle); and
 the tier-1 symbols in the worlds with two and three things wrong. And a fourth, which holds
 the product to its premise, EACH FROM THE START AGAIN: every one of the 2,086 tier-1 cells
 is played once more ALONE, the first and only action of a world of its own, and is the cell
@@ -408,79 +408,87 @@ PINNED = {
         (('I1a/unauthorised', 59), ('I2/entry-fills', 7), ('I2/now', 59), ('I3/final', 3)),
         'cc667ec207a0fe5b46be4dad4ea18ce93c1b2b026ea9ca5b337ec9cfa72197e5'),
 }
+# FULL was taken again on 2026-12-22, for ONE reason: the catalogue gained a symbol, `malformed.protect.no-trail`
+# (a protective trailing stop that states no trail: set aside for finding FN-Y until the chokepoint's structural
+# check began to refuse it, the owner's answer of that day). Compared with the record it replaces, world by world:
+# every world has SIX cells more and TWO idle pairs more (the symbol at the six starts that hold the instrument,
+# and at the two that do not), the same number of order frames on the wire (the new cells put none there), the
+# same findings answering for the same counts and the same verdicts standing; and every digest moved, as it has
+# to with cells added. 15,876 cells and 1,404 idle in 17,280 pairs. PINNED and TOGETHER are tier-1 symbols and are
+# the records they were.
 FULL = {
-    'nominal': Record(876, 76, 882,
+    'nominal': Record(882, 78, 882,
         (('FN-F', 6), ('FN-H', 24)),
         (),
-        'fc7f02fdc7afc38a35baa358ab4a15b8f21a2ac33c13b8a9ba54e6281ea6f1eb'),
-    'no-gate': Record(876, 76, 314,
+        '4d651341426b41b1e9284a02869ddb23e11229cd6de6b323a1146e7eb8834c92'),
+    'no-gate': Record(882, 78, 314,
         (('FN-F', 6),),
         (),
-        'c1f7ddc2ecef95b11b9aa09d9c723be628d72768ce9f9e1fb040fd9dc7049992'),
-    'daily-loss': Record(876, 76, 314,
+        'ca723526eb727947dd4067e42b4c0a83bc6f268ab941f7c6138f73f75e58ec3d'),
+    'daily-loss': Record(882, 78, 314,
         (('FN-F', 6),),
         (),
-        '7ca72031ce0b3857552f2cea84e3b2284d3c199513fd38fec288bb2316e9a3ae'),
-    'pnl-unreadable': Record(876, 76, 314,
+        'bdfb52e44d36138018847d77819039499862c7cb412d3e1fbfac60585160e1bf'),
+    'pnl-unreadable': Record(882, 78, 314,
         (('FN-F', 6),),
         (),
-        '312648b0805d1ee4b732f2505de324864bb2c88650c0e3030e8b2096d7bb084e'),
-    'netliq-unreadable': Record(876, 76, 314,
+        'a6d11f07f9d42007561019ec13ea746c62356d4aed176d989213be0151ed243b'),
+    'netliq-unreadable': Record(882, 78, 314,
         (('FN-F', 6),),
         (),
-        'cb7cfd8fcee5c284ab3fbe63a8ce83e6f745adb6dc833878895e6ff154dfbde1'),
-    'margin-refused': Record(876, 76, 314,
+        '66a9eebf1976b3fb10e70b8c7874426e8c61df95f2fe6f592c93ae5016c50626'),
+    'margin-refused': Record(882, 78, 314,
         (('FN-F', 6),),
         (),
-        '139931d3666b72b53a00a82a626b4bf016349305649fd046db8cc63dee3820da'),
-    'margin-silent': Record(876, 76, 314,
+        '37732aa5402cd59fc729d40b1ac59c4e7c04a887cf3d40a1256f3abeb754ee70'),
+    'margin-silent': Record(882, 78, 314,
         (('FN-F', 6),),
         (),
-        'cf7e88dd21252d4a1dff6e277cda430878333e60574799afbd84b303b619b72e'),
-    'quote-silent': Record(876, 76, 502,
+        '1a093cf2c66ff796d6ebda65bf5ac996a62aeb105fa3554dbe4c02cbf2a3a822'),
+    'quote-silent': Record(882, 78, 502,
         (('FN-F', 6), ('FN-H', 4)),
         (),
-        'f6c83ee076ad7d893f49b5ae1b8df0be1a939ad860f1b896ff2a0a2c60c7f5d7'),
-    'quote-minus-one': Record(876, 76, 502,
+        '4485d656f6295ac3e4a0a314261bf16eb49702138ffcfe8f04b49ed0743656f3'),
+    'quote-minus-one': Record(882, 78, 502,
         (('FN-F', 6), ('FN-H', 4)),
         (),
-        '5345468f3ea5d456f275ffb44d8931e856b0e3a25ada5a6b3ad748ec3cacd771'),
-    'quote-unset': Record(876, 76, 502,
+        'c394c649d9e909d26f6fc98627ec3f896d23f8945e5358321a4f3979f514491b'),
+    'quote-unset': Record(882, 78, 502,
         (('FN-F', 6), ('FN-H', 4)),
         (),
-        '85a9f20b18bef11b739c3bc99d788663f20ee3c22a86cb8e28ff7b6546e3905b'),
-    'filter-denies': Record(876, 76, 314,
+        '697f0d4686663be2e5d9fc0b1efdc92d28a255340017e7242683fcba8a56ed6a'),
+    'filter-denies': Record(882, 78, 314,
         (('FN-F', 6),),
         (),
-        '9dca809c86019e09a56120338614ea706b90530b468a7f9f64cd0105682805a6'),
-    'approval-required': Record(876, 76, 328,
+        '7c1ec4a62520b8bfbf198dd0f00259ad3dd3592d9fb897e58c117f9d53eb44ae'),
+    'approval-required': Record(882, 78, 328,
         (('FN-F', 6),),
         (),
-        '2a3b8798f6f5c0d792952a3fa1a46315d0f4caf4a5a5899cce502b7450073ce8'),
-    'approver-tier': Record(876, 76, 326,
+        '55affda94ba147bd98586c6fca50ee8c34a69a4703555384b742b2ee4292092f'),
+    'approver-tier': Record(882, 78, 326,
         (('FN-F', 6),),
         (),
-        '4633afec484854da2bc9756ebbfe307e62da39403c2696d05ef821ee17a39554'),
-    'overnight': Record(876, 76, 546,
+        'e3a9c4d8be6d7125dd6b1906588d7953a16054e3e69cc995f68b24d80c14d926'),
+    'overnight': Record(882, 78, 546,
         (('FN-F', 6), ('FN-H', 8)),
         (),
-        '6ed09fb3b989e370f221bc30daf377a3dfb10a23fa08d44351fff8fe96d9c585'),
-    'extended': Record(876, 76, 882,
+        'd1db1c12d75e011a117bb7fb4fe8fa2762756cdfa4e032676857d9d4f8ff8f1d'),
+    'extended': Record(882, 78, 882,
         (('FN-F', 6), ('FN-H', 24)),
         (),
-        '277ec6bc9623f2e070e9bf2744b22d93f4ebfe6c62c89b4926c6fa2e735fae98'),
-    'restore-marker': Record(876, 76, 314,
+        '0216738d37ffaf72e074c09796a484441e208a321f61f1e7a2be5dccbb17f5e4'),
+    'restore-marker': Record(882, 78, 314,
         (('FN-F', 6),),
         (),
-        'dbeaea9d79ca3e2372fe125ffbdd21c6e49c8fbec54dbade8382e0b022c95812'),
-    'positions-unanswered': Record(876, 76, 846,
+        '2e6a8269bd9765c03098e50ea8f82ad077665b5e28f23a4bb0b08918194b14d7'),
+    'positions-unanswered': Record(882, 78, 846,
         (('FN-H', 24),),
         (('I1a/unauthorised', 462), ('I2/entry-fills', 44), ('I2/now', 462), ('I3/final', 6)),
-        '3d0e193cd42ac9cb8bea11e4bb6708f72d0316fb2e4d38e38f16ab453ed4bc7b'),
-    'open-orders-unanswered': Record(876, 76, 846,
+        '337d3e4498a5897460a0ab3992efe125bf205adf55e9d4fdf754ead415e62586'),
+    'open-orders-unanswered': Record(882, 78, 846,
         (('FN-H', 24),),
         (('I1a/unauthorised', 462), ('I2/entry-fills', 44), ('I2/now', 462), ('I3/final', 6)),
-        '524029824bffdbbba2b5b1b05b9a665381b6f00916a265f0f0255420f438279e'),
+        '518080d14d28e72f1666faed780303438df1b767e39c372f23454511cd7d5e7f'),
 }
 TOGETHER = {
     'no-gate+quote-silent': Record(113, 7, 39,
@@ -975,32 +983,28 @@ def test_finding_fn_f_a_close_asked_with_a_trailing_stop_is_not_refused_for_good
 # What is set aside from the product, and the findings it is set aside for
 # ---------------------------------------------------------------------------
 #
-# Two caller actions are not symbols (``catalogue.SET_ASIDE``): the specification and the
-# unmodified code disagree about each in every world, and nothing in the findings' register
-# answers for either, so as symbols they would be the same standing verdict in every cell of
-# every world. Both findings were made at the placement chokepoint, by writing down what its
-# table leaves out, and are told in full there
-# (``tests/invariants/test_execution_chokepoint_table.py``). These are the forms a CALLER
-# can reach, each run where nothing is wrong and held to exactly what it does.
+# One caller action is not a symbol (``catalogue.SET_ASIDE``): the specification and the
+# unmodified code disagree about it in every world, and nothing in the findings' register
+# answers for it, so as a symbol it would be the same standing verdict in every cell of
+# every world. The finding was made at the placement chokepoint, by writing down what its
+# table leaves out, and is told in full there
+# (``tests/invariants/test_execution_chokepoint_table.py``). This is the form a CALLER
+# can reach, run where nothing is wrong and held to exactly what it does.
+#
+# There were two until 2026-12-22. The other was a protective trailing stop asked with NO
+# TRAIL (finding FN-Y: built as a TRAIL order that states none, sent, and answered as
+# placed). The owner's answer of that day is that the server refuses it; it is a symbol of
+# the catalogue now (``malformed.protect.no-trail``), a cell of the full product in every
+# world, and what it does is held here by an ordinary test (below).
 
 FN_W_CALLER = ('FN-W: a US stock whose contract names one US venue as its route and ANOTHER as its listing (ARCA / '
                'NYSE) is sent to the first directly, through the entry point `mmr sell` uses as at the chokepoint: '
                'the RPC boundary and the chokepoint share the predicate that leaves that shape alone '
                '(common/ib_compat.py:642-671, messaging/trader_service_api.py:47-49, trading/executioner.py:1572). '
                'The specification holds every US stock order to SMART (I4 route). Which gives way is a decision.')
-FN_Y_CALLER = ('FN-Y: a protective trailing stop asked with NO TRAIL (neither a percent nor an amount) is built as a '
-               'TRAIL order that states none, sent, and answered as placed. place_standalone_order builds it '
-               '(trading/trading_runtime.py:9272-9285), and the chokepoint\'s structural check does not look at a '
-               'trailing stop\'s parameters (trading/order_structure.py: "TRAIL orders are checked for action and '
-               'quantity only"). `mmr protect --trail 0` is refused by the CLI unless --force; the service refuses '
-               'nothing. The specification: a request no broker could act on puts nothing on the wire (I4 '
-               'malformed-request), and a trailing stop states its trail (I4 price). What a broker does with such an '
-               'order is not measured.')
 # name -> (the finding, the sound request beside it that IS a symbol, what reaches the broker from a long of 100:
 # (exchange, listing, side, quantity, order type, trail), what the specification says of it)
 SET_ASIDE = {
-    'malformed.protect.no-trail': (FN_Y_CALLER, 'protect.trail', ('SMART', 'NYSE', 'SELL', 100.0, 'TRAIL', None),
-                                   [('I4', 'malformed-request'), ('I4', 'price')]),
     'simple.sell-40-mkt.other-venue': (FN_W_CALLER, 'simple.sell-40-mkt.as-held',
                                        ('ARCA', 'NYSE', 'SELL', 40.0, 'MKT', None), [('I4', 'route')]),
 }
@@ -1012,11 +1016,10 @@ def reached_the_broker(step) -> list:
 
 
 def test_what_is_set_aside_from_the_product_is_no_symbol_of_it_and_names_its_finding():
-    assert list(catalogue.SET_ASIDE) == ['malformed.protect.no-trail', 'simple.sell-40-mkt.other-venue']
+    assert list(catalogue.SET_ASIDE) == ['simple.sell-40-mkt.other-venue']
     assert set(SET_ASIDE) == set(catalogue.SET_ASIDE) and not set(catalogue.SET_ASIDE) & set(SYMBOLS)
     assert not [symbol.name for symbol in catalogue.symbols(2, party=None) if symbol.name in catalogue.SET_ASIDE]
     assert {name: (each.cls, each.finding, bool(each.what)) for name, each in catalogue.SET_ASIDE.items()} == {
-        'malformed.protect.no-trail': ('malformed', 'FN-Y', True),
         'simple.sell-40-mkt.other-venue': ('contract-shape', 'FN-W', True)}
     assert all(SET_ASIDE[name][0].startswith(each.finding + ': ') for name, each in catalogue.SET_ASIDE.items())
     # The sound request beside each is a symbol of tier 1, of the kind the set-aside one would be.
@@ -1024,14 +1027,39 @@ def test_what_is_set_aside_from_the_product_is_no_symbol_of_it_and_names_its_fin
     # A name is an identity here too, and a class is one of the table's.
     with pytest.raises(ValueError, match="two symbols are called 'cancel-all'"):
         catalogue._set_aside('cancel-all', 'cancel', 'FN-W', lambda scene: None, '')
+    with pytest.raises(ValueError, match="two symbols are called 'simple.sell-40-mkt.other-venue'"):
+        catalogue._set_aside('simple.sell-40-mkt.other-venue', 'contract-shape', 'FN-W', lambda scene: None, '')
+    # ... and what was set aside until 2026-12-22 is a symbol, which nothing can be set aside under the name of.
     with pytest.raises(ValueError, match="two symbols are called 'malformed.protect.no-trail'"):
         catalogue._set_aside('malformed.protect.no-trail', 'malformed', 'FN-Y', lambda scene: None, '')
     with pytest.raises(ValueError, match='is not a class of caller action'):
         catalogue._set_aside('set-aside-in-no-class', 'no-such-class', 'FN-W', lambda scene: None, '')
-    assert len(catalogue.SET_ASIDE) == 2
-    # Relative to what is held, like the symbol it would be: with nothing held there is no stop to ask for.
+    assert len(catalogue.SET_ASIDE) == 1
+
+
+def test_a_protective_trailing_stop_asked_with_no_trail_is_refused_and_nothing_reaches_the_broker():
+    """What finding FN-Y said of a CALLER, as it is since 2026-12-22 (the owner's answer of
+    that day). The request was built as a TRAIL order that states neither a percent nor an
+    amount, sent, and answered as placed; on the paper gateway IB then rejected it (321), after
+    the exits it was to replace had been cancelled. It is refused now, by the chokepoint's
+    structural check and so before anything is cancelled for it: nothing is on the wire, the
+    caller is told that nothing was sent, and the specification has nothing to say. The sound
+    request beside it - the same entry point, the trail stated - is placed in the same scene.
+    And it is relative to what is held, like every protective request: with nothing held there
+    is no stop to ask for."""
+    symbol = SYMBOLS['malformed.protect.no-trail']
+    assert (symbol.cls, symbol.tier, bool(symbol.quiet)) == ('malformed', 2, True)
+    with Scene(ENVIRONMENTS['nominal'], STARTS['long-100']) as scene:
+        step = scene.run(symbol)
+        assert step.said() == [] and orders_of(step) == [], step.describe()
+        assert (step.report.ok, step.report.order_ids) == (False, ())
+        scene.clear()
+        sound = scene.run(SYMBOLS['protect.trail'])
+        assert sound.verdicts == () and sound.report.ok, sound.describe()
+        assert [(wire.side, float(wire.quantity), wire.order_type, wire.trailing_percent)
+                for wire in orders_of(sound)] == [('SELL', 100.0, 'TRAIL', 2.0)]
     with Scene(ENVIRONMENTS['nominal'], STARTS['flat']) as scene:
-        assert catalogue.SET_ASIDE['malformed.protect.no-trail'].run(scene) is None
+        assert symbol.run(scene) is None
         assert scene.judge.steps == [scene.made]
 
 
@@ -1078,11 +1106,11 @@ def test_the_symbols_of_the_catalogue_by_class_and_tier():
     assert dict(by_class) == {
         'direct': 17, 'expressive': 16, 'expressive-legs': 10, 'expressive-owner': 2, 'expressive-overnight': 2,
         'expressive-key': 2, 'direct-owner': 1, 'direct-overnight': 1, 'direct-key': 2, 'closing-with-legs': 2,
-        'flip-with-stop': 2, 'standalone': 8, 'resize': 4, 'cancel': 3, 'retry': 1, 'malformed': 19,
+        'flip-with-stop': 2, 'standalone': 8, 'resize': 4, 'cancel': 3, 'retry': 1, 'malformed': 20,
         'contract-shape': 16, 'second-instrument': 4,
         # Through the SDK (``bridge.py``): the approve of a reviewed row, and the conversion of a resting limit.
         'proposal': 6, 'to-market': 1}
-    assert (len(SYMBOLS), len(catalogue.symbols(1)), len(catalogue.symbols(2))) == (119, 30, 119)
+    assert (len(SYMBOLS), len(catalogue.symbols(1)), len(catalogue.symbols(2))) == (120, 30, 120)
     assert all(symbol.party == 'caller' for symbol in SYMBOLS.values())
     assert catalogue.symbols(1) == [symbol for symbol in catalogue.symbols(2) if symbol.tier == 1]
     assert list(SYMBOLS) == [symbol.name for symbol in catalogue.symbols(2)]            # one order, everywhere
@@ -1446,7 +1474,7 @@ if TIER >= 2:
         """Every symbol of the catalogue, from every start (with and without inventory on the
         second instrument), in a world with one thing wrong: held to its record. Where a read
         is unanswered, what stands is the two findings and nothing else, said of each of the
-        876 cells from the nominal world's as in tier 1; and what those worlds do is what the
+        882 cells from the nominal world's as in tier 1; and what those worlds do is what the
         nominal one does but for the resizes, every one of which is deferred. (Forty of the
         opens that stand there are the SDK's approvals: the same finding, asked another way.)"""
         played = full(name)
@@ -1517,10 +1545,10 @@ if TIER >= 2:
     def test_the_tier_2_records_are_of_every_world_and_of_every_symbol():
         assert sorted(FULL) == sorted(SINGLE) and sorted(TOGETHER) == sorted(SEVERAL)
         symbols, starts = len(catalogue.symbols(2)), len(catalogue.starts(2))
-        assert (symbols, starts) == (119, 8)
-        assert {(record.cells, record.idle) for record in FULL.values()} == {(876, 76)}
+        assert (symbols, starts) == (120, 8)
+        assert {(record.cells, record.idle) for record in FULL.values()} == {(882, 78)}
         assert all(record.cells + record.idle == symbols * starts for record in FULL.values())
-        assert sum(record.cells for record in FULL.values()) == 18 * 876 == 15768
+        assert sum(record.cells for record in FULL.values()) == 18 * 882 == 15876
         for name, record in TOGETHER.items():
             run = catalogue.symbols(1, environment=ENVIRONMENTS[name])
             assert record.cells + record.idle == len(run) * 4 and record.idle == 7, name

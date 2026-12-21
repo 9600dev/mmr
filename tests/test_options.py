@@ -711,7 +711,10 @@ class TestRelativeExpiration:
         import datetime as dt_mod
 
         mock_mmr = MagicMock()
-        today = dt_mod.date.today()
+        # The date the command counts from: New York's (trader.mmr_cli._option_market_date),
+        # which is not this machine's for part of every day east or west of it.
+        from trader.mmr_cli import _option_market_date
+        today = _option_market_date()
         # Create expirations at 30, 60, 90, 120 days out
         expirations = [
             (today + dt_mod.timedelta(days=d)).strftime('%Y-%m-%d')
@@ -728,7 +731,10 @@ class TestRelativeExpiration:
         import datetime as dt_mod
 
         mock_mmr = MagicMock()
-        today = dt_mod.date.today()
+        # The date the command counts from: New York's (trader.mmr_cli._option_market_date),
+        # which is not this machine's for part of every day east or west of it.
+        from trader.mmr_cli import _option_market_date
+        today = _option_market_date()
         expirations = [
             (today + dt_mod.timedelta(days=d)).strftime('%Y-%m-%d')
             for d in [30, 60, 85, 120]
@@ -762,7 +768,10 @@ class TestRelativeExpiration:
         import datetime as dt_mod
 
         mock_mmr = MagicMock()
-        today = dt_mod.date.today()
+        # The date the command counts from: New York's (trader.mmr_cli._option_market_date),
+        # which is not this machine's for part of every day east or west of it.
+        from trader.mmr_cli import _option_market_date
+        today = _option_market_date()
         expirations = [
             (today + dt_mod.timedelta(days=d)).strftime('%Y-%m-%d')
             for d in [14, 45, 75, 180]

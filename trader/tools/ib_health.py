@@ -37,6 +37,7 @@ from __future__ import annotations
 import argparse
 import asyncio
 import json
+import os
 import re
 import sys
 from dataclasses import dataclass, field
@@ -364,15 +365,26 @@ def _wrap_indent(text: str, prefix: str = "  ", width: int = 78) -> list[str]:
     ) or [prefix.rstrip()]
 
 
+def _gateway_endpoint(host=None, port=None):
+    """Resolve defaults where the probe runs, including docker exec."""
+    host = host or os.environ.get('IB_SERVER_ADDRESS') or '127.0.0.1'
+    if port is None:
+        port = os.environ.get('IB_SERVER_PORT')
+    if not port:
+        mode = os.environ.get('TRADING_MODE', 'paper').strip().lower()
+        if mode not in ('paper', 'live'):
+            raise ValueError('TRADING_MODE must be paper or live')
+        port = (4004 if host == 'ib-gateway' else 7497) - int(mode == 'live')
+    return host, int(port)
+
+
 def _main_cli(argv: list[str] | None = None) -> int:
     parser = argparse.ArgumentParser(
         description=__doc__.split("\n\n")[0] if __doc__ else None,
         formatter_class=argparse.RawDescriptionHelpFormatter,
     )
-    parser.add_argument("--host", default="127.0.0.1",
-                        help="IB Gateway host (default: 127.0.0.1)")
-    parser.add_argument("--port", type=int, default=7497,
-                        help="IB Gateway API port (default: 7497 / paper)")
+    parser.add_argument("--host", help="Gateway host (default IB_SERVER_ADDRESS or loopback)")
+    parser.add_argument("--port", type=int, help="Gateway port (default IB_SERVER_PORT or mode default)")
     parser.add_argument("--client-id", type=int, default=None,
                         help="Client ID for this probe (default: random 3000-5999)")
     parser.add_argument("--timeout", type=float, default=12.0,
@@ -382,6 +394,7 @@ def _main_cli(argv: list[str] | None = None) -> int:
     parser.add_argument("--json", action="store_true",
                         help="Emit JSON instead of pretty text")
     args = parser.parse_args(argv)
+    args.host, args.port = _gateway_endpoint(args.host, args.port)
 
     report = asyncio.run(check_data_farms(
         host=args.host,

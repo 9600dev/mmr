@@ -1098,7 +1098,7 @@ class Trader():
         self._known_portfolio_conids: set = set()
         # pnl for current portfolio
         self.pnl: DataClassCache = DataClassCache[PnLSingle](lambda pnl: str((pnl.account, pnl.conId)))
-        self.pnl_subscriptions: Dict[Tuple[str, int], bool] = {}
+        self.pnl_subscriptions: Dict[Tuple[str, int], DisposableBase] = {}
         self._pnl_subscriptions_lock: threading.Lock = threading.Lock()
         # PnLSingle remains a display feed. Risk needs the exact account total,
         # including positions closed by other clients before this process ran.
@@ -1753,6 +1753,41 @@ class Trader():
         # logging.debug('__dataclass_server_put: {}'.format(message))
         self.zmq_pubsub_server.put(('dataclass', message))
 
+    async def _update_position_pnl(self, item: PortfolioItem, on_error):
+        """Own a single P&L subscription for the life of a non-flat holding.
+
+        Never interpret an unreadable size as a close. Serialize updates on
+        the service loop so a close followed by a reopen cancels only the
+        original line. Account-level P&L is independent of these lines.
+        """
+        contract = item.contract
+        size = num_or_none(item.position)
+        if (not contract or not contract.conId or size is None or not math.isfinite(size)
+                or (self.ib_account and item.account != self.ib_account)):
+            return
+        key = (item.account, contract.conId)
+        if not hasattr(self, '_pnl_update_lock'):
+            self._pnl_update_lock = asyncio.Lock()
+        async with self._pnl_update_lock:
+            previous = self.pnl_subscriptions.get(key)
+            try:
+                if size == 0:
+                    if previous is not None:
+                        await self.client.cancel_single_pnl(contract)
+                        previous.dispose()
+                        with self._pnl_subscriptions_lock:
+                            self.pnl_subscriptions.pop(key, None)
+                        if previous in self.disposables:
+                            self.disposables.remove(previous)
+                elif previous is None:
+                    stream = await self.client.subscribe_single_pnl(contract)
+                    handle = stream.subscribe(self.pnl.create_observer(error_func=on_error))
+                    self.disposables.append(handle)
+                    with self._pnl_subscriptions_lock:
+                        self.pnl_subscriptions[key] = handle
+            except Exception as ex:
+                logging.warning('Failed to update PnL for %s: %s', contract, ex)
+
     @log_method
     async def setup_subscriptions(self):
         if not self.is_ib_connected():
@@ -1851,35 +1886,10 @@ class Trader():
 
         # subscribe to all portfolio changes, then make sure we're subscribing to the pnl for each
         def __subscribe_pnl(portfolio_item: PortfolioItem):
-            async def __async_subscribe_pnl(portfolio_item: PortfolioItem):
-                if not portfolio_item.contract:
-                    return
-                key = (portfolio_item.account, portfolio_item.contract.conId)
-                # Atomic "first claim wins" — prevents two concurrent portfolio
-                # events from both crossing the earlier check-then-act gap and
-                # leaking duplicate PnL subscriptions on reconnect.
-                with self._pnl_subscriptions_lock:
-                    if key in self.pnl_subscriptions:
-                        return
-                    self.pnl_subscriptions[key] = True
-
-                try:
-                    observable = await self.client.subscribe_single_pnl(
-                        portfolio_item.contract,
-                    )
-                    disposable = observable.subscribe(
-                        self.pnl.create_observer(error_func=handle_subscription_exception),
-                    )
-                    self.disposables.append(disposable)
-                except Exception as ex:
-                    # Back out the registry entry so a retry can re-attempt.
-                    with self._pnl_subscriptions_lock:
-                        self.pnl_subscriptions.pop(key, None)
-                    logging.warning(f'Failed to subscribe PnL for {portfolio_item.contract}: {ex}')
-
+            task = self._update_position_pnl(portfolio_item, handle_subscription_exception)
             try:
                 loop = asyncio.get_running_loop()
-                loop.create_task(__async_subscribe_pnl(portfolio_item))
+                loop.create_task(task)
                 return
             except RuntimeError:
                 pass
@@ -1888,9 +1898,9 @@ class Trader():
             # otherwise fall back to the legacy sync-run path.
             main_loop = self._main_loop
             if main_loop is not None and main_loop.is_running():
-                asyncio.run_coroutine_threadsafe(__async_subscribe_pnl(portfolio_item), main_loop)
+                asyncio.run_coroutine_threadsafe(task, main_loop)
             else:
-                self.run(__async_subscribe_pnl(portfolio_item))
+                self.run(task)
 
         disposable = (await self.client.subscribe_portfolio()).subscribe(
             AnonymousObserver(
@@ -2809,6 +2819,11 @@ class Trader():
         reads/writes run in a worker thread via ``asyncio.to_thread`` so
         the main event loop stays free for ticker dispatch / ZMQ traffic.
         """
+        # A zero mark can be the first portfolio event after reconnect.
+        # Do not add a closed instrument to the subscription universe.
+        size = num_or_none(portfolio_item.position)
+        if not size or not math.isfinite(size):
+            return
         conid = portfolio_item.contract.conId
 
         # Fast path: conId already known from this session. Main-loop-

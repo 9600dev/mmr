@@ -1244,3 +1244,37 @@ class TestTheDefaultWindowFollowsTheBasis:
         cli.vendor.calls.clear()
         psa.main(['--db', cli.path, '--run-date', '2026-10-02', '--since', '2026-06-01'])
         assert sorted({t for t, _ in cli.vendor.calls}) == ['NEW', 'OLD']
+
+
+def test_early_utc_bar_belongs_to_grouped_file_date_and_adjusts_once(db):
+    """Four observed closings, one new 10:1 reverse and a vendor clock shift."""
+    days = [D(2026, 8, 17), D(2026, 10, 9), D(2026, 10, 12), D(2026, 12, 7)]
+    stored = [50.5, 307.25, 432.0, 1.16]
+    for day, price in zip(days, stored):
+        db.execute('INSERT INTO pit_daily_bars VALUES (?,?,?,?,?,?,?,?,?)',
+                   [day, 'WFF', price, price, price, price, 1000., price * 1000., 1], fetch='none')
+    add_splits(db, 'WFF', [(D(2026, 10, 30), 25, 1), (D(2026, 12, 18), 10, 1)])
+
+    def bars(*args, **kwargs):
+        for day, close in zip(days + [D(2026, 12, 8)], [505, 3072.5, 4320, 11.6, 1.90]):
+            utc = dt.datetime.combine(day, dt.time(2 if day.month == 12 else 4), dt.timezone.utc)
+            yield SimpleNamespace(timestamp=int(utc.timestamp() * 1000), close=close)
+
+    def apply():
+        return psa.run(db, psa.load_split_rows(db), SimpleNamespace(list_aggs=bars),
+                       run_date=D(2026, 12, 21), tickers=['WFF'], apply=True)
+
+    first = apply()
+    assert first.rows_changed == 4 and not first.refused
+    assert db.execute("SELECT close, volume FROM pit_daily_bars WHERE day='2026-12-07'",
+                      fetch='one') == pytest.approx((11.60, 100))
+    again = apply()
+    assert again.rows_changed == 0 and not again.refused
+
+
+def test_daily_bar_collision_is_not_silently_overwritten():
+    day = D(2026, 12, 7)
+    bars = [SimpleNamespace(timestamp=int(dt.datetime(2026, 12, 7, h, tzinfo=dt.timezone.utc).timestamp() * 1000),
+                            close=price) for h, price in [(2, 11.60), (5, 1.90)]]
+    with pytest.raises(ValueError, match='conflicting daily closes'):
+        psa.daily_closes(SimpleNamespace(list_aggs=lambda *a, **kw: bars), 'WFF', day, day, True)

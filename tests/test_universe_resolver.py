@@ -57,3 +57,14 @@ def test_invalidate_clears_cache():
     acc, u, sd = _accessor_with_cached_asx_stk()
     acc.invalidate_resolver_cache()
     assert acc._resolver_cache == {}
+
+
+def test_csv_option_strike_is_numeric_and_missing_strike_keeps_the_default(tmp_path):
+    import pytest
+
+    acc = UniverseAccessor(str(tmp_path / 'contracts.duckdb'), 'mine')
+    assert acc.update_from_csv_str('imported', 'symbol,secType,strike\nF,OPT,12.5\nF,STK,\n') == 2
+    assert [r.strike for r in acc.get('imported').security_definitions] == [12.5, 0.0]
+    with pytest.raises(ValueError, match='strike'):
+        acc.update_from_csv_str('imported', 'symbol,secType,strike\nF,OPT,nan\n')
+    assert len(acc.get('imported').security_definitions) == 2

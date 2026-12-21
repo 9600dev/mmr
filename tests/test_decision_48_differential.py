@@ -241,6 +241,12 @@ class TestTheTwoFunctions:
         assert sorted(changed) == list(FIVE)
 
     def test_the_log_level_changed_for_the_five_and_for_nothing_else(self):
+        # "Nothing else" is said of decision 48. One later change is on record and is not
+        # that decision's: since 2026-12-21 IB's "connectivity restored - data maintained"
+        # (1102) is a WARNING too (ib_informational.RESTORED_CODES; it says nothing about
+        # an order, which tests/test_ib_error_logging.py holds). Named here, so that this
+        # test still fails for any OTHER code whose level moves.
+        later = {1102}
         changed = set()
         for code in range(-100, 12_001):
             for text in TEXTS:
@@ -250,7 +256,8 @@ class TestTheTwoFunctions:
                     changed.add(code)
                 else:
                     assert code not in FIVE
-        assert sorted(changed) == list(FIVE)
+        assert sorted(changed - later) == list(FIVE)
+        assert changed >= later
 
     @pytest.mark.parametrize('code', [None, '', 'abc', ' 2109 ', '399', '4o4', 2109.0, 399.5, Decimal('10349'),
                                       True, False, (), [404], {404}, float('nan'), float('inf'), 2109j, b'abc',

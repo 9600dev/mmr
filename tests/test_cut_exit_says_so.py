@@ -448,19 +448,19 @@ def test_a_failed_sell_that_placed_nothing_prints_no_cut():
 
 def _approving(outcome):
     from types import SimpleNamespace
-    store = SimpleNamespace(query=lambda status=None: [], get=lambda proposal_id: None)
+    store = SimpleNamespace(query=lambda status=None, limit=50: [], get=lambda proposal_id: None)
     return RecordingSdk(approve=lambda proposal_id, approver_key=None: outcome, _proposal_store=lambda: store)
 
 
 def test_approve_says_the_cut_in_its_one_message_under_its_own_word():
     reply = _cut_reply([1082])
     text = run_mmr(['approve', '3'], _approving(reply))
-    assert f'Proposal #3 approved and executed. Order IDs: [1082]. Cut: {LINE}' in text.flat
+    assert f'Proposal #3 approved and submitted. Order IDs: [1082]. Cut: {LINE}' in text.flat
     assert 'Replaced' not in text.flat and text.returncode == 0
 
     document = json.loads(run_mmr(['--json', 'approve', '3'], _approving(reply)).stdout)
     assert document['success'] is True
-    assert document['message'] == f'Proposal #3 approved and executed. Order IDs: [1082]. Cut: {LINE}'
+    assert document['message'] == f'Proposal #3 approved and submitted. Order IDs: [1082]. Cut: {LINE}'
 
     both = _cut_reply([1082])
     both.warnings = ['cancelled working STP SELL 10 AUDIT stop 8 (order 4)']

@@ -903,7 +903,11 @@ matched the documents. Five things were found beside that. None is about
 what reaches the broker: each is something the operator is told or shown.
 None is repaired.
 
-- **K1. `mmr proposals show` never checks the pinned conId.** `proposals` is
+- **K1. `mmr proposals show` never checks the pinned conId.** *Closed
+  2026-12-21: `main` connects for `proposals show`, as it does for `propose`,
+  `session` and `reject`; with trader_service down the field says why it is
+  not checked (`tests/test_proposals_show_asks_the_catalogue.py`; CLAUDE.md,
+  "Behaviours changed 2026-12-21"). As found:* `proposals` is
   a local command (`_LOCAL_ONLY_COMMANDS` in `trader/mmr_cli.py`), so the SDK
   is not connected to trader_service when `MMR.proposal_detail` builds the
   review block, and `MMR._pinned_conid_review` (`trader/sdk.py`) asks
@@ -914,7 +918,10 @@ None is repaired.
   skill tell the reviewer to read `con_id_check` before approving; from the
   command line, and from the skill's `proposal_show` helper, which runs the
   same command, it says nothing.
-- **K2. The resize plan prints base-currency totals with a `$`.** The bound
+- **K2. The resize plan prints base-currency totals with a `$`.** *Closed
+  2026-12-21: the plan carries `base_currency` and a `currency` per row and
+  every amount is printed with its own (`tests/test_resize_plan_currency.py`).
+  As found:* The bound
   and the plan's totals are in the account's base currency
   (`MMR.compute_resize_plan` sums `marketValueBase`, which is right: the
   bound is stated in base). `_handle_resize_positions` (`trader/mmr_cli.py`)
@@ -924,7 +931,11 @@ None is repaired.
   `marketValue`) and are printed with `$` as well. On an account whose base
   currency is not USD the two `$` are different currencies, and the rows do
   not sum to the total above them.
-- **K3. An audit WARNING names the wrong cause.** `TradeExecutioner._log_event`
+- **K3. An audit WARNING names the wrong cause.** *Closed 2026-12-22: the line
+  names which of the two it was, `(no limit, stop or cached price)` or `(no
+  exchange rate from <CCY> to the account currency)`
+  (`tests/test_audit_valuation_warning_names_its_cause.py`). As found:*
+  `TradeExecutioner._log_event`
   (`trader/trading/executioner.py`) logs `could not value <action> <qty>
   <symbol> for the audit trail (no limit, stop or cached price) — recorded
   as not evaluable` whenever the order's notional is not evaluable. That is
@@ -934,7 +945,10 @@ None is repaired.
   had delivered the rate. The exit went out, as designed; the line sends its
   reader to the price.
 - **K4. An order refused while the socket is down is a multi-line ERROR per
-  request.** The refusal is built by `trader_exception(...,
+  request.** *Closed 2026-12-22 for the LOG: `trader_exception` writes one
+  line (the cause, then the two connection flags) and the call stack at
+  DEBUG (`tests/test_refusal_is_one_log_line.py`). The reply the caller
+  reads is the several lines it was. As found:* The refusal is built by `trader_exception(...,
   message='place_order()', ...)` (`trader/common/exceptions.py`, called from
   `trader/trading/executioner.py`), whose text is `place_order()` followed by
   `startup_time`, `last_connect_time`, `storage_connected`, `ib_connected:
@@ -944,7 +958,9 @@ None is repaired.
   lines after it: 23 such ERROR entries for the 23 requests asked during
   one outage. Each request was refused with `not_submitted`, which is
   right.
-- **K5. `mmr --json status` does not carry `unsettled_reservations`.**
+- **K5. `mmr --json status` does not carry `unsettled_reservations`.** *Closed
+  2026-12-21: `MMR.status()` copies the field and `mmr status` shows it
+  (`tests/test_status_carries_unsettled_reservations.py`). As found:*
   trader_service's own `status()` and the trader pulse do
   (`Trader._unsettled_reservation_count`, `trader/trading/trading_runtime.py`);
   `MMR.status()` (`trader/sdk.py`) copies a fixed set of the service's fields
@@ -956,6 +972,42 @@ nightly one on 2026-12-19, and one made on purpose in the session) costs
 two ERROR lines `reconnection attempt N failed: ConnectionError: Peer closed
 connection during the handshake` and a reconnection on the third attempt,
 15 to 16 s after the drop.
+
+- **K6. A TRAIL with no trail is built and sent (the execution model's FN-Y),
+  now measured at the broker.** *Closed 2026-12-22 by the owner's answer of
+  that day ("Add the server rule"): `order_structure.structural_rejection`
+  refuses a trailing order that states neither an amount nor a percentage,
+  for every caller and before reduction coordination cancels anything. In
+  the model the order shape joined the chokepoint table's column and the
+  caller's form is a symbol of the catalogue; FN-Y stands for its other three
+  things. As found:* paper, 2026-12-21 (New York): `protect X --trail 0
+  --force` cancelled the position's bracket legs, IB rejected the order (321,
+  "You must enter a Trailing Amount for TRAIL Order"), the stop was put back
+  and the take-profit was not.
+- **K7. No command-line way to open an option under
+  `require_proposal_approval`.** *Closed 2026-12-22 by the owner's answer of
+  that day ("Build `propose` for options now"): `mmr propose SYMBOL BUY|SELL
+  --expiration YYYY-MM-DD --strike N --right C|P --quantity CONTRACTS`
+  (`MMR.propose_option`; `tests/test_propose_option.py`). One contract,
+  resolved at IB and pinned; a stated whole number of contracts; no exit
+  legs; the review block asks IB which contract the terms name. Tried on the
+  paper gateway that day. Open under it: sizing an option from an amount,
+  exit legs on an option entry, futures options, and `options buy` / `sell`
+  still taking the first definition IB answers with.*
+- **K8. Smaller things seen on 2026-12-21 / 22.** *Closed 2026-12-22 (the
+  owner chose all four): the history backfill's ERROR names its error also
+  when that has no text; the dashboard's confirmation follows the mode the
+  trader service reports; `rebalance status` takes `--sleeve`; `snapshot` of
+  a symbol TwelveData does not know, and `strategies enable` / `disable` of a
+  name nothing is loaded under, say so in plain words.* Open, seen while
+  checking them: `python -m trader.rebalance status --json` prints a WARNING
+  of the SDK (a target that cannot be resolved) on standard output before
+  its document.
+- **K9. A database command from the host still takes about a second.** *The
+  owner's answer of 2026-12-22: stop here; the warm in-container process is
+  not to be built.* After the front door (`trader/cli_front.py`) the host's
+  share is about 0.1 s; the rest is the container starting Python and
+  loading the CLI.
 
 ## What is open (2026-12-20)
 

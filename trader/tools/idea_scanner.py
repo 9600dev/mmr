@@ -1363,13 +1363,22 @@ class IBIdeaScanner:
         else:
             # Use IB scanner for discovery
             scan_code = PRESET_SCAN_CODES.get(preset, 'TOP_PERC_GAIN')
-            scanner_results = consume(
-                self._rpc.rpc(return_type=list[dict]).scanner_data(
-                    scan_code=scan_code,
-                    location_code=location,
-                    num_rows=top_n * 3,
+            try:
+                scanner_results = consume(
+                    self._rpc.rpc(return_type=list[dict]).scanner_data(
+                        scan_code=scan_code,
+                        location_code=location,
+                        num_rows=top_n * 3,
+                    )
                 )
-            )
+            except RuntimeError as ex:
+                # IB's own refusal of the scan (trader_service raises it with
+                # IB's words since 2026-12-21; it used to answer an empty
+                # list, and the reason below was a guess).
+                if 'IB refused the market scan' not in str(ex):
+                    raise
+                raise IdeaScannerError(
+                    f'{ex}. Try --tickers or --universe to specify symbols explicitly.') from ex
             if not scanner_results:
                 # Distinguish "API failed" from "no matches". The previous
                 # return-empty-DataFrame path made these indistinguishable.
@@ -1755,6 +1764,34 @@ class IBIdeaScanner:
                 logger.debug('News fetch failed for %s', symbol)
 
         return results
+
+
+def twelvedata_statistics(payload) -> dict:
+    """The statistics sections of a TwelveData ``/statistics`` answer, or
+    ``{}`` when it holds none.
+
+    The REST answer is ``{"meta": ..., "statistics": {"valuations_metrics":
+    ..., "financials": ..., ...}}``; the client's ``as_json()`` hands over the
+    INNER mapping - the sections themselves. Both readers of the endpoint
+    looked for the ``statistics`` key in what ``as_json()`` returned, found
+    none and read "no data": `mmr financials ratios AAPL` answered ``No data``
+    on the default source and `mmr ideas --fundamentals` carried no
+    fundamentals at all (found 2026-12-21; the tests fed the wrapped shape).
+    Either shape is read: the wrapped one by its key, the bare one by its
+    sections. Anything else - not a mapping, an error document - is nothing.
+    """
+    if not isinstance(payload, dict):
+        return {}
+    wrapped = payload.get('statistics')
+    if isinstance(wrapped, dict):
+        return wrapped
+    if any(isinstance(payload.get(section), dict) for section in _TD_STATISTICS_SECTIONS):
+        return payload
+    return {}
+
+
+_TD_STATISTICS_SECTIONS = ('valuations_metrics', 'financials', 'stock_statistics',
+                           'stock_price_summary', 'dividends_and_splits')
 
 
 class TwelveDataIdeaScanner:
@@ -2166,7 +2203,7 @@ class TwelveDataIdeaScanner:
                 return ticker, {}
             try:
                 payload = self._client.get_statistics(symbol=ticker).as_json()
-                stats = (payload or {}).get('statistics') or {}
+                stats = twelvedata_statistics(payload)
                 flat = _flatten(stats)
                 out: Dict[str, Optional[float]] = {}
                 for td_path, col in TwelveDataIdeaScanner._TD_FUNDAMENTAL_FIELDS:

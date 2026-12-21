@@ -79,20 +79,32 @@ def test_one_real_failure_among_notices_keeps_the_marker():
           'through SMART, and will be ignored.'),
     (10018, 'Warning 10018, reqId 2467: Orders use EV warning.'),
 ])
-def test_an_order_held_or_adjusted_by_ib_still_shows_the_marker_and_the_message(code, text):
+def test_an_order_held_or_adjusted_by_ib_shows_the_brokers_status_and_the_message(code, text):
     """Decision 48 (2026-12-13) made these five notices for the VERDICT on a
-    protective order, and moved them from ERROR to WARNING in the log. The
-    status a reply SHOWS is not part of it: only a marker whose every message
-    is informational (INFO or quieter) is replaced by the broker's last
-    status, and "held while shares are located" or "size was reduced" is not
-    that - the order is shown as flagged, with IB's words, as it was."""
+    protective order, and moved them from ERROR to WARNING in the log. What a
+    reply SHOWS was left open, and until 2026-12-21 the marker stayed:
+    ``('ValidationError', [text])``.
+
+    Revised 2026-12-21 (the owner left the choice to the recommendation).
+    Seen on the paper gateway that day: a SELL that opened a short, held by
+    IB while it looked for shares (404), was listed ``ValidationError`` - the
+    word for a failed order, on an order that was alive, which invites the
+    reader to send it again. The marker is ib_async's and no broker status;
+    in all five the order is alive. The broker's last status is shown, with
+    IB's message as before; that a held order is not at the exchange (404)
+    and that an order is smaller than asked (481) is said in a sentence of
+    the reply instead (``held_order_notes``, below)."""
     trade = _trade('ValidationError', _entry('PendingSubmit'), _entry('PreSubmitted'),
                    _entry('ValidationError', text, code))
-    assert order_status_and_warnings(trade) == ('ValidationError', [text])
+    assert order_status_and_warnings(trade) == ('PreSubmitted', [text])
     # ... also beside the 2109 every MARKET / STOP order draws
     trade = _trade('ValidationError', _entry('PendingSubmit'), _entry('ValidationError', OUTSIDE_RTH, 2109),
                    _entry('ValidationError', text, code))
-    assert order_status_and_warnings(trade) == ('ValidationError', [OUTSIDE_RTH, text])
+    assert order_status_and_warnings(trade) == ('PendingSubmit', [OUTSIDE_RTH, text])
+    # ... and one real failure beside it still keeps the marker
+    trade = _trade('ValidationError', _entry('PendingSubmit'), _entry('ValidationError', text, code),
+                   _entry('ValidationError', MISSING_EXCHANGE, 321))
+    assert order_status_and_warnings(trade) == ('ValidationError', [text, MISSING_EXCHANGE])
 
 
 def test_a_marker_with_nothing_behind_it_is_not_explained_away():
@@ -220,8 +232,8 @@ def test_close_summary_keeps_a_real_failure_visible():
 # explained the marker away only for messages logged at INFO or below, and
 # the hold notice is logged at WARNING on purpose. The status reporter now
 # asks the rule for "a notice about an order IB accepted"
-# (ib_informational.is_live_order_notice) - without the five notices of
-# decision 48, whose marker the test above holds.
+# (ib_informational.is_live_order_notice) - since 2026-12-21 the whole rule,
+# the five notices of decision 48 included (the test above).
 
 HELD = ('Warning 399, reqId 2467: Order Message:\nSELL 2 PFE NYSE\nWarning: Your order will not be placed at the '
         'exchange until 2026-11-17 09:30:00 US/Eastern')
@@ -274,16 +286,23 @@ def test_a_399_with_any_other_text_keeps_the_marker():
     assert order_status_and_warnings(trade) == ('ValidationError', [OTHER_399])
 
 
-@pytest.mark.parametrize('text, code', [(MISSING_EXCHANGE, 321), (OTHER_399, 399), (SIZE_REDUCED, 481),
+@pytest.mark.parametrize('text, code', [(MISSING_EXCHANGE, 321), (OTHER_399, 399),
                                         ('Warning 99999, reqId 2467: a code nobody has classed', 99999),
                                         ('a message with no code', 0)])
 def test_a_held_order_with_anything_else_behind_the_marker_keeps_the_marker(text, code):
-    """321, an unknown code, a message with no code - and decision 48's five,
-    which keep the marker by the test above: one of them beside the hold
-    notice does not make the order read as plainly working."""
+    """321, another 399 text, an unknown code, a message with no code: one of
+    them beside the hold notice does not make the order read as plainly
+    working. (Until 2026-12-21 decision 48's five were in this list, 481 as
+    its example: they are notices about a live order now - next test.)"""
     trade = _trade('ValidationError', _entry('PendingSubmit'), _entry('PreSubmitted'),
                    _entry('ValidationError', HELD, 399), _entry('ValidationError', text, code))
     assert order_status_and_warnings(trade) == ('ValidationError', [HELD, text])
+
+
+def test_a_held_order_that_ib_also_made_smaller_shows_the_brokers_status():
+    trade = _trade('ValidationError', _entry('PendingSubmit'), _entry('PreSubmitted'),
+                   _entry('ValidationError', HELD, 399), _entry('ValidationError', SIZE_REDUCED, 481))
+    assert order_status_and_warnings(trade) == ('PreSubmitted', [HELD, SIZE_REDUCED])
 
 
 @pytest.mark.parametrize('text, code', [(CANCEL_CONFIRMED, 202), (ALREADY_CANCELLED, 10148)])
@@ -466,6 +485,59 @@ def test_a_held_order_is_said_to_be_held_whatever_its_working_status_reads(statu
     and beside a note about something else."""
     assert cli.held_order_notes(_held(), status, []) == [HELD_SENTENCE]
     assert cli.held_order_notes(_held(), status, ['some other note']) == [HELD_SENTENCE]
+
+
+# ---- held for a locate (404), made smaller (481): what the plain status would hide
+
+LOCATING = 'Warning 404, reqId 2467: Order held while securities are located.'
+
+
+def _noticed(*notices, broker_status='PreSubmitted'):
+    return _trade('ValidationError', _entry('PendingSubmit'), _entry(broker_status),
+                  *[_entry('ValidationError', text, code) for text, code in notices])
+
+
+def test_an_order_held_for_a_locate_says_it_is_not_at_the_exchange_yet():
+    assert cli.held_order_notes(_noticed((LOCATING, 404)), 'PreSubmitted', []) == [cli.HELD_FOR_A_LOCATE]
+    assert 'not at the exchange yet' in cli.HELD_FOR_A_LOCATE
+
+
+def test_an_order_ib_made_smaller_says_so_and_where_to_read_the_size():
+    assert cli.held_order_notes(_noticed((SIZE_REDUCED, 481)), 'Submitted', []) == [cli.SIZE_REDUCED_BY_IB]
+    assert 'reduced the size' in cli.SIZE_REDUCED_BY_IB and 'mmr orders' in cli.SIZE_REDUCED_BY_IB
+
+
+def test_each_sentence_is_said_once_and_beside_the_others():
+    trade = _noticed((HELD, 399), (LOCATING, 404), (LOCATING, 404), (SIZE_REDUCED, 481))
+    assert cli.held_order_notes(trade, 'PreSubmitted', []) == [
+        HELD_SENTENCE, cli.HELD_FOR_A_LOCATE, cli.SIZE_REDUCED_BY_IB]
+    assert cli.held_order_notes(trade, 'PreSubmitted', [cli.HELD_FOR_A_LOCATE]) == [
+        HELD_SENTENCE, cli.SIZE_REDUCED_BY_IB]
+
+
+@pytest.mark.parametrize('ended', ['Filled', 'Cancelled', 'ApiCancelled', 'Inactive'])
+def test_an_order_that_has_ended_is_not_said_to_be_held_or_reduced(ended):
+    assert cli.held_order_notes(_noticed((LOCATING, 404), (SIZE_REDUCED, 481)), ended, []) == []
+
+
+@pytest.mark.parametrize('text, code', [
+    ('Warning 10233, reqId 2467: Defaults were inherited from CASH preset during the creation of this order.', 10233),
+    ('Warning 131, reqId 2467: The sweep-to-fill flag and display size are only valid for US stocks.', 131),
+    ('Warning 10018, reqId 2467: Orders use EV warning.', 10018)])
+def test_the_three_housekeeping_notices_add_no_sentence(text, code):
+    """A preset default, an ignored attribute, a pricing warning: IB's
+    message is in the reply and nothing about the order needs saying twice."""
+    assert cli.held_order_notes(_noticed((text, code)), 'Submitted', []) == []
+
+
+def test_sell_json_for_a_short_held_for_a_locate_shows_the_brokers_status_and_the_sentence(monkeypatch, capsys):
+    """As seen on paper 2026-12-21: the order that opened a short."""
+    monkeypatch.setattr(cli, '_json_mode', True)
+    cli._print_trade_result(SuccessFail.success(obj=_noticed((OUTSIDE_RTH, 2109), (LOCATING, 404))), 'SELL', 'BHP')
+    out = _printed_json(capsys)
+    assert out['success'] is True and out['status'] == 'PreSubmitted'
+    assert out['ib_messages'] == [OUTSIDE_RTH, LOCATING]
+    assert out['notes'] == [cli.HELD_FOR_A_LOCATE]
 
 
 def test_only_the_hold_text_of_399_is_the_hold_notice():

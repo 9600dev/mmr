@@ -391,27 +391,24 @@ async def test_an_unsupported_order_type_is_refused_and_nothing_is_sent(tmp_path
 
 
 @pytest.mark.asyncio
-async def test_owner_decision_12_today_a_trailing_stop_with_no_distance_is_sent(tmp_path):
-    """RECORDED FOR THE OWNER, not endorsed (register decision 12: TRAIL parameters in
-    structural_rejection). A STP with no stop price and a LMT with no limit are refused before
-    the broker sees them; a TRAIL with neither a percent nor an amount is not - the
-    structural check does not model trailing parameters - so it is sent as it is, after
-    reduction coordination has already cancelled the stop it was to replace."""
+async def test_a_trailing_stop_with_no_distance_is_refused_and_the_stop_it_was_to_replace_keeps_working(tmp_path):
+    """The owner's answer of 2026-12-22 to the register's decision 12 (TRAIL parameters in
+    structural_rejection): a TRAIL with neither a percent nor an amount is refused like a STP
+    with no stop price and a LMT with no limit - before the broker sees it and BEFORE
+    reduction coordination cancels anything. Until then it was sent as it was, after the stop
+    it was to replace had been cancelled (this test recorded that, "not endorsed"); on the
+    paper gateway IB then rejected it (321) and a bracket's take-profit was not restored."""
     stack = staged_stack(tmp_path, held=100)
     try:
         stop = await stack.api.place_standalone_order(audit(), 'SELL', 100, 'STP', aux_price=8.25)
         assert stop.is_success()
-        for order_type in ('STP', 'LMT'):
+        for order_type in ('STP', 'LMT', 'TRAIL'):
             refused = await stack.api.place_standalone_order(audit(), 'SELL', 100, order_type)
             assert not refused.is_success() and 'structurally malformed' in refused.error
-        assert stack.broker.cancels == []
+        assert 'requires a trail' in refused.error
 
-        trail = await stack.api.place_standalone_order(audit(), 'SELL', 100, 'TRAIL')
-
-        assert trail.is_success(), trail.error
-        sent = stack.broker.sent[-1]
-        assert (sent.order_type, sent.trailing_percent, sent.aux_price) == ('TRAIL', None, None)
-        assert stack.broker.cancels == [stop.obj.order.orderId]
+        assert [(s.order_type, s.aux_price) for s in stack.broker.sent] == [('STP', 8.25)]
+        assert stack.broker.cancels == [] and stack.broker.status(stop.obj.order.orderId) == 'Submitted'
     finally:
         stack.close()
 
@@ -420,8 +417,8 @@ async def test_owner_decision_12_today_a_trailing_stop_with_no_distance_is_sent(
 @pytest.mark.parametrize('limit_price', [0.75, 5.5, 12.5])
 async def test_a_number_in_the_limit_field_is_never_a_trailing_distance(tmp_path, limit_price):
     """A trailing stop's distance is its percent, or else its amount. Given only a LIMIT
-    price it has none. Whether such an order is then refused is the owner's decision 12 (it
-    is sent today: the test above) and is not stated here; what it must never become is a
+    price it has none, and is refused (the owner's answer of 2026-12-22 to decision 12: the
+    test above). That is not stated here; what it must never become is a
     trailing stop at a distance nobody asked for - 0.75 under the high because 0.75 stood in
     another order type's field. (A TRAIL that fell back on the limit field passed the whole
     suite: review of 2026-12-10.)"""

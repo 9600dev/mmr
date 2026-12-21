@@ -80,7 +80,9 @@ SURFACE = {
     'plan': PLAN_AND_PROPOSE,
     'propose': PLAN_AND_PROPOSE,
     'status': [
-        ((), 'sleeve', True, None, True, None, None),
+        # The sleeve as a bare word or as --sleeve NAME (the other commands' spelling): 2026-12-22.
+        ((), 'sleeve', True, None, False, None, 'the sleeve (or give it as --sleeve NAME)'),
+        (('--sleeve',), 'sleeve_option', True, None, False, None, 'the sleeve, as the other commands take it'),
         (('--targets-dir',), 'targets_dir', True, None, False, None, 'override ~/.local/share/mmr/data/targets'),
         (('--targets-file',), 'targets_file', True, None, False, None,
          'compare against this file instead of the latest'),
@@ -137,7 +139,11 @@ def test_what_each_command_reads_when_given_the_least():
     assert vars(parser.parse_args(['plan', 'f.json'])) == {'cmd': 'plan', **least}
     assert vars(parser.parse_args(['propose', 'f.json'])) == {'cmd': 'propose', **least}
     assert vars(parser.parse_args(['status', 's2p'])) == {
-        'cmd': 'status', 'sleeve': 's2p', 'targets_dir': None, 'targets_file': None, 'json': False, 'config': ''}
+        'cmd': 'status', 'sleeve': 's2p', 'sleeve_option': None, 'targets_dir': None, 'targets_file': None,
+        'json': False, 'config': ''}
+    assert vars(parser.parse_args(['status', '--sleeve', 's2p'])) == {
+        'cmd': 'status', 'sleeve': None, 'sleeve_option': 's2p', 'targets_dir': None, 'targets_file': None,
+        'json': False, 'config': ''}
     assert vars(parser.parse_args(['reconcile', '--sleeve', 's2p'])) == {
         'cmd': 'reconcile', 'sleeve': 's2p', 'dry_run': False, 'json': False, 'config': ''}
 
@@ -151,15 +157,16 @@ def test_every_flag_lands_where_the_command_reads_it():
                           'json': True, 'config': '/c.yaml'}
     args = build_parser().parse_args(['status', 's2p', '--targets-dir', '/t', '--targets-file', '/f.json', '--json',
                                       '--config', '/c.yaml'])
-    assert vars(args) == {'cmd': 'status', 'sleeve': 's2p', 'targets_dir': '/t', 'targets_file': '/f.json',
-                          'json': True, 'config': '/c.yaml'}
+    assert vars(args) == {'cmd': 'status', 'sleeve': 's2p', 'sleeve_option': None, 'targets_dir': '/t',
+                          'targets_file': '/f.json', 'json': True, 'config': '/c.yaml'}
     args = build_parser().parse_args(['reconcile', '--sleeve', 's2p', '--dry-run', '--json', '--config', '/c.yaml'])
     assert vars(args) == {'cmd': 'reconcile', 'sleeve': 's2p', 'dry_run': True, 'json': True, 'config': '/c.yaml'}
 
 
 @pytest.mark.parametrize('argv, complaint', [
     (['reconcile'], 'the following arguments are required: --sleeve'),
-    (['status'], 'the following arguments are required: sleeve'),
+    (['status'], 'status needs a sleeve: `status NAME` or `status --sleeve NAME`'),
+    (['status', 's2p', '--sleeve', 'other'], "status was given two sleeves, 's2p' and --sleeve 'other': name one"),
     (['plan', 'f.json', '--today', 'tomorrow'], "argument --today: not a YYYY-MM-DD date: 'tomorrow'"),
     (['plan', 'f.json', '--band-pct', 'wide'], "argument --band-pct: invalid float value: 'wide'"),
     (['approve', '3'], "invalid choice: 'approve'"),

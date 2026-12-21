@@ -807,9 +807,8 @@ Reads:
   `mmr reservations` before anything else. Since 2026-12-16 (the owner's answer
   of that day, "Count only blocking rows") the count, in the pulse and in
   trader_service's own status, is of the reservation rows that HOLD exit
-  capacity now (`mmr --json status` does not carry the field, as found on
-  2026-12-20, and the command's table does not print it: read the pulse
-  line, or `mmr reservations`), by the
+  capacity now (`mmr status` carries it too since 2026-12-21, as a row of its table
+  and in `--json`; until then it did not, as found on 2026-12-20), by the
   judgement that marks a row `blocking: true` in `mmr reservations` (one
   function judges for both; the count is made on the rows the trader already
   holds - those the last complete journal read left in its cache, merged with
@@ -1118,28 +1117,28 @@ none is an escalation by itself):
 - `order ids were not floored at connection set-up (...)` (trader log, WARNING):
   the journal could not be read in the half second the set-up gives it; the
   first order of the connection reads it again.
-- `could not value SELL 1 <SYMBOL> for the audit trail (no limit, stop or
-  cached price) — recorded as not evaluable` (trader log, WARNING): the
-  order's audit row carries no value in the account's base currency
-  (`notional_evaluable: false`). The words name one cause and there are two:
-  no price to value the order on, or no exchange rate to the base currency.
+- `could not value SELL 1 <SYMBOL> for the audit trail (<cause>) — recorded
+  as not evaluable` (trader log, WARNING): the order's audit row carries no
+  value in the account's base currency (`notional_evaluable: false`). Since
+  2026-12-22 the line names which of the two causes it was: `(no limit, stop
+  or cached price)` - no price to value the order on - or `(no exchange rate
+  from <CCY> to the account currency)`. Until then it said the first for both.
   For an exit placed right after a reconnect it was the second (2026-12-20,
   paper): the order stated a limit price, and the new connection had not
   delivered the account's exchange rates yet. The exit went out, as it is
-  meant to. Nothing to do for one such line after a reconnect; an open line
-  of the remediation record asks for the line to say which was missing.
-- `place_order()` (trader log, ERROR; the line ends `ERROR::place_order()`
-  and the reason is on the lines under it: `startup_time`,
-  `last_connect_time`, `storage_connected`, `ib_connected: False`, a call
-  stack): an order was asked while the IB socket was down and was refused.
+  meant to. Nothing to do for one such line after a reconnect.
+- `place_order(): <cause>; ib_connected: False; storage_connected: True;
+  last_connect_time: ...; startup_time: ...` (trader log, ERROR, ONE line
+  since 2026-12-22; the call stack is a DEBUG line after it. Until then the
+  line ended `ERROR::place_order()` and the reason was on the lines under
+  it): an order was asked while the IB socket was down and was refused.
   Its reply is `REJECTED: intent <id>: place_order()` followed by the same
   lines, and carries `not_submitted`: nothing was sent. There is one such
   ERROR for every order asked during the outage (23 for 23 requests on
   2026-12-20, paper). Read `ib_connected` in it, wait for `reconnected to
   IB Gateway on attempt N`, and ask again: an exit of a holding the new
   connection lists is placed at once, also before its set-up has completed.
-  That the diagnosis is many lines, with its reason not on the first, is an
-  open line of the remediation record.
+  The reply the caller reads is still the several lines.
 
 **A currency pair** (seen on the paper gateway on 2026-12-19 with EUR.USD, on
 an account whose base currency is CAD; none of it is repaired, and each point

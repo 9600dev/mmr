@@ -204,6 +204,9 @@ TRADER_ENDPOINTS: Dict[str, Row] = {
     'release_client_id': _row(HOUSEKEEPING, 'release_client_id'),
     # -- reads
     'get_positions': _row(READ, 'get_positions'),
+    'get_position_records': _row(READ, 'get_positions'),
+    'get_pending_proposal_count': _row(READ, 'duckdb_path'),
+    'get_working_trades': _row(READ, 'book.working_orders', 'ib_account', 'ended_elsewhere'),
     'get_portfolio': _row(READ, 'client.ib.portfolio'),
     'get_portfolio_summary': _row(READ, 'get_portfolio_summary'),
     'get_universes': _row(READ, 'universe_accessor.list_universes_count'),
@@ -227,7 +230,7 @@ TRADER_ENDPOINTS: Dict[str, Row] = {
     'list_strategy_holdings': _row(READ, 'list_strategy_holdings'),
     'list_order_reservations': _row(READ, 'list_order_reservations'),
     'restore_marker_status': _row(READ, 'restore_marker_status'),
-    'get_status': _row(READ, 'status'),
+    'get_status': _row(READ, 'status', 'book.get_open_order_count', 'ib_account', 'ended_elsewhere'),
     'ping_ib': _row(READ, 'ping_ib'),
     'scanner_data': _row(READ, 'scanner_data'),
     'scanner_locations': _row(READ, 'scanner_locations'),
@@ -251,8 +254,8 @@ TRADER_ENDPOINTS: Dict[str, Row] = {
 STRATEGY_ENDPOINTS: Dict[str, Row] = {
     # `_reconcile`: an enable that REPLACED the deployment (owner decision 49) runs the pass that
     # subscribes the replacement, in the same act, as the reload below does.
-    'enable_strategy': _row(OPERATOR_ACT, 'get_strategy', 'enable_strategy', '_reconcile'),
-    'disable_strategy': _row(OPERATOR_ACT, 'get_strategy', 'disable_strategy'),
+    'enable_strategy': _row(OPERATOR_ACT, 'get_strategy', 'enable_strategy', '_reconcile', 'get_strategies'),
+    'disable_strategy': _row(OPERATOR_ACT, 'get_strategy', 'disable_strategy', 'get_strategies'),
     'reload_strategies': _row(OPERATOR_ACT, 'config_loader', 'strategy_config_file', '_reconcile', 'get_strategies'),
     'adopt_legacy_holding': _row(OPERATOR_ACT, 'auto_executor', 'auto_executor.adopt_legacy_holding'),
     'resolve_execution_intent': _row(OPERATOR_ACT, 'auto_executor', 'auto_executor.resolve_execution_intent'),
@@ -302,7 +305,7 @@ def test_every_endpoint_is_classified(api_class):
 
 def test_the_surface_is_the_size_it_was_counted_at():
     assert {api.__name__: len(_walked(api)) for api in APIS} == {
-        'DataServiceApi': 4, 'StrategyServiceApi': 10, 'TraderServiceApi': 58}      # 56 + get_trading_identity (D23) + get_opening_quote (D61)
+        'DataServiceApi': 4, 'StrategyServiceApi': 10, 'TraderServiceApi': 61}      # 58 + three read-only reports
 
 
 def test_exactly_two_endpoints_may_open_exposure():
@@ -487,8 +490,8 @@ _HANDLER_USES: Dict[str, Dict[str, List[str]]] = {
     'trader/sdk.py': {
         '<module>': ['imports DataServiceApi', 'imports TraderServiceApi'],
         'MMR.__init__': ['named as a type: RPCClient[DataServiceApi]', 'named as a type: RPCClient[TraderServiceApi]'],
-        'MMR.connect': ['a client built: RPCClient[TraderServiceApi]'],
-        'MMR._connect_data_service': ['a client built: RPCClient[DataServiceApi]'],
+        # SDK client construction uses RPCClient without runtime type arguments.
+        # Both service types are imported only for annotations.
         'MMR._data_rpc': ['named as a type: RPCClient[DataServiceApi]'],
         'MMR._rpc': ['named as a type: RPCClient[TraderServiceApi]'],
     },
@@ -635,9 +638,9 @@ def test_every_use_of_a_handler_class_outside_its_own_module_is_a_listed_one():
     assert found == _HANDLER_USES, (
         f'the uses of the handler classes outside their own modules changed: '
         f'{ {key: found.get(key) for key in sorted(set(found) | set(_HANDLER_USES)) if found.get(key) != _HANDLER_USES.get(key)} }')
-    # the table itself lists no OTHER use; there are 23 uses today
+    # the table itself lists no OTHER use; there are 21 uses today
     listed = [use for scopes in _HANDLER_USES.values() for uses in scopes.values() for use in uses]
-    assert not any(use.startswith('OTHER') for use in listed) and len(listed) == 23
+    assert not any(use.startswith('OTHER') for use in listed) and len(listed) == 21
 
 
 def test_the_base_class_and_the_marker_are_named_only_where_handlers_are_written():
@@ -1748,7 +1751,8 @@ def test_what_binding_a_name_the_scans_read_by_name_hid():
         'get_status', "class getattr:\n    def __new__(cls, service, name, default=None):\n"
                       "        service.cancel_all()\n        return service.status\n"
                       "getattr(self.trader, 'status', None)"))['get_status']
-    assert status.operations == TRADER_ENDPOINTS['get_status'][1] == {'status'}
+    assert status.operations == TRADER_ENDPOINTS['get_status'][1] == {
+        'status', 'book.get_open_order_count', 'ib_account', 'ended_elsewhere'}
     refusal, = status.unfollowed
     assert "'getattr' is bound inside this function" in refusal and 'the builtin of that name' in refusal
 
@@ -2129,7 +2133,7 @@ def test_the_service_object_handed_to_a_helper_or_to_another_method_is_followed_
 
 _OTHER_METHODS: Dict[type, FrozenSet[str]] = {
     TraderServiceApi: frozenset({'_placement_deadline_s'}),     # a static read of a constant
-    StrategyServiceApi: frozenset(),
+    StrategyServiceApi: frozenset({'_no_such_strategy'}),
     DataServiceApi: frozenset(),
 }
 # How an endpoint is marked: by the marker itself, or through the base class (the older spelling).
@@ -2767,7 +2771,7 @@ _REFLECTION = frozenset({'f_locals', 'f_globals', 'f_back', 'cr_frame', 'gi_fram
 # What the functions of each API module may name beyond their own arguments, locals and the builtins.
 _NAMES_FROM_THE_MODULE: Dict[type, FrozenSet[str]] = {
     TraderServiceApi: frozenset({
-        'SuccessFail', 'Trade', 'Optional',                         # what is returned, and a type in a cast
+        'SuccessFail', 'Trade', 'OrderStatus', 'Optional',                         # what is returned, and a type in a cast
         'asyncio', 'math', 'dt', 'logging', 'num', 'ops',           # plumbing: no reference to any service
         'Observer', 'Disposable', 'DisposableBase',                 # the observer place_order_simple waits on
         '_routed', 'Contract', 'is_inventory_listing_route',        # the routing helper and what it reads
@@ -2785,6 +2789,8 @@ _NAMES_FROM_THE_MODULE: Dict[type, FrozenSet[str]] = {
 _IMPORTED_INSIDE: Dict[type, FrozenSet[str]] = {
     TraderServiceApi: frozenset({
         'dataclasses.asdict',
+        'trader.data.position_records.position_frame',              # position rows, no client or service
+        'trader.data.proposal_store.pending_count',                 # one COUNT(*)
         'trader.data.proposal_store.ProposalStore',                 # the approved row, read by its id
         'trader.trading.proposal_authorization',                    # the pure match
         'trader.data.proposal_expiry.is_expired', 'trader.data.proposal_expiry.describe_ttl',

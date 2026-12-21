@@ -7,7 +7,7 @@ from reactivex.observer import Observer
 from reactivex.subject import Subject
 from trader.common.logging_helper import setup_logging
 from trader.common.reactivex import ObservableIterHelper
-from typing import Any, Callable, cast, Coroutine, Dict, Generic, Optional, Tuple, Type, TypeVar
+from typing import TYPE_CHECKING, Any, Callable, cast, Coroutine, Dict, Generic, Optional, Tuple, Type, TypeVar
 
 import asyncio
 import builtins
@@ -25,11 +25,10 @@ import numpy as np
 import pickle
 import queue
 import re
-import pandas as pd
-import pyarrow as pa
 import reactivex as rx
 import reactivex.abc as abc
 import struct
+import sys
 import threading
 import time as time_
 import types
@@ -37,6 +36,9 @@ import typing
 import uuid
 import zmq
 import zmq.asyncio
+
+if TYPE_CHECKING:
+    import pandas as pd
 
 
 logging = setup_logging(module_name='trader.messaging.clientserver')
@@ -903,7 +905,8 @@ def _safe_dill_loads(data: bytes):
 # Serialization: msgpack + pyarrow IPC for DataFrames
 # ---------------------------------------------------------------------------
 
-def df_dumps(df: pd.DataFrame) -> bytes:
+def df_dumps(df: 'pd.DataFrame') -> bytes:
+    import pyarrow as pa
     table = pa.Table.from_pandas(df)
     sink = pa.BufferOutputStream()
     writer = pa.ipc.new_stream(sink, table.schema)
@@ -912,7 +915,8 @@ def df_dumps(df: pd.DataFrame) -> bytes:
     return sink.getvalue().to_pybytes()
 
 
-def df_loads(df_bytes: bytes) -> pd.DataFrame:
+def df_loads(df_bytes: bytes) -> 'pd.DataFrame':
+    import pyarrow as pa
     reader = pa.ipc.open_stream(df_bytes)
     return reader.read_pandas()
 
@@ -939,7 +943,9 @@ def ext_pack(obj):
         return msgpack.ExtType(EXT_TIME, struct.pack('!BBBL', obj.hour, obj.minute, obj.second, obj.microsecond))
     elif isinstance(obj, dt.timedelta):
         return msgpack.ExtType(EXT_TIMEDELTA, struct.pack('!id', obj.days, obj.seconds + obj.microseconds / 1e6))
-    elif isinstance(obj, pd.DataFrame):
+    # A DataFrame implies pandas is already loaded. Primitive-only RPC
+    # clients need neither pandas nor Arrow just to open a socket.
+    elif isinstance(obj, getattr(sys.modules.get('pandas'), 'DataFrame', ())):
         return msgpack.ExtType(EXT_DATAFRAME, df_dumps(obj))
     else:
         return msgpack.ExtType(EXT_OBJECT, dill.dumps(obj))

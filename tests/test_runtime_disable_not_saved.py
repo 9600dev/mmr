@@ -299,7 +299,11 @@ class TestWhatDidNotChange:
         with _the_state_cannot_be_saved(stack, way, monkeypatch, tmp_path):
             assert stack.runtime.disable_strategy('nobody') == StrategyState.ERROR
             answer = asyncio.run(StrategyServiceApi(stack.runtime).disable_strategy('nobody'))
-        assert not answer.is_success() and answer.error == 'Strategy not found or error'
+        # (The words were 'Strategy not found or error' until 2026-12-22: the refusal now names the
+        # strategy asked for and what is loaded. It is still a refusal, and the store is still not asked.)
+        assert not answer.is_success()
+        assert answer.error == ("no strategy named 'nobody' is loaded in strategy_service (loaded: alpha); "
+                                '`mmr strategies` lists them')
 
     @pytest.mark.parametrize('way', sorted(WAYS))
     def test_the_retry_the_text_asks_for_is_saved_once_the_store_is_back(self, stack, way, monkeypatch, tmp_path):

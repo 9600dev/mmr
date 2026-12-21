@@ -1,7 +1,7 @@
 from ib_async import TradeLogEntry
 from ib_async.contract import Contract
 from ib_async.objects import PnLSingle, PortfolioItem, Position
-from ib_async.order import Order, Trade
+from ib_async.order import Order, OrderStatus, Trade
 from ib_async.ticker import Ticker
 from reactivex.abc import DisposableBase
 from reactivex.disposable import Disposable
@@ -66,6 +66,23 @@ class TraderServiceApi(RPCHandler):
         return self.trader.get_positions()
 
     @rpcmethod
+    async def get_position_records(self) -> str:
+        """Same precision and sorting as CLI positions, without importing
+        the data stack in every short-lived consumer. Read IB on its loop,
+        format the detached list in a worker.
+        """
+        positions = list(self.trader.get_positions())
+
+        def render():
+            from trader.data.position_records import position_frame
+            frame = position_frame(positions)
+            if not frame.empty:
+                frame.insert(0, '#', range(1, len(frame) + 1))
+            return frame.to_json(orient='records', date_format='iso')
+
+        return await asyncio.to_thread(render)
+
+    @rpcmethod
     def get_portfolio(self) -> list[PortfolioItem]:
         return self.trader.client.ib.portfolio()
 
@@ -80,6 +97,23 @@ class TraderServiceApi(RPCHandler):
     @rpcmethod
     def get_trades(self) -> dict[int, list[Trade]]:
         return self.trader.book.get_trades()
+
+    @rpcmethod
+    def get_working_trades(self) -> list[Trade]:
+        """One current record per working identity, including uncertain orders."""
+        rows = self.trader.book.working_orders(
+            self.trader.ib_account, lambda trade: self.trader.ended_elsewhere(trade))
+        # An open-order replay can supply an Order without contract/status.
+        # Keep it visible. Never manufacture a symbol or a broker status.
+        return [trade if trade is not None else Trade(
+            contract=Contract(), order=order, orderStatus=OrderStatus(status='Unknown'))
+                for order, trade in rows]
+
+    @rpcmethod
+    async def get_pending_proposal_count(self) -> int:
+        """Use the service's database even for a host CLI beside Docker."""
+        from trader.data.proposal_store import pending_count
+        return await asyncio.to_thread(pending_count, self.trader.duckdb_path)
 
     @rpcmethod
     def get_trade_log(self) -> list[TradeLogSimple]:
@@ -815,7 +849,10 @@ class TraderServiceApi(RPCHandler):
 
     @rpcmethod
     def get_status(self) -> dict:
-        return self.trader.status()
+        # Trader.status() caches connection diagnostics. Count the book now
+        # without mutating that shared cache or transferring trade history.
+        return dict(self.trader.status(), open_orders=self.trader.book.get_open_order_count(
+            self.trader.ib_account, lambda trade: self.trader.ended_elsewhere(trade)))
 
     @rpcmethod
     async def ping_ib(self) -> dict:

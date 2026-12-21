@@ -728,7 +728,9 @@ def test_what_the_third_trunk_changed_is_said_and_what_it_names_is_in_the_tree()
             for outcome in (decision[name] for name in ('true', 'false', 'item', 'exhausted', 'caught', 'uncaught')
                             if name in decision)]
     lines = [outcome for outcome in held if not outcome['scenarios']]
-    assert len(lines) == 521 and sum(1 for line in lines if 'probe' in line) == 55
+    # (55 probes when that trunk's ledger was taken, as the section says. Two lines more carry one since
+    # 2026-12-22: a protective trailing stop that states no trail became a symbol of the catalogue.)
+    assert len(lines) == 521 and sum(1 for line in lines if 'probe' in line) == 57
     # (156 when that trunk's ledger was taken, as the section says: one of them was written again when the ledger
     # was taken with the units of 2026-12-16 on the tree, and says so in its signature.)
     assert sum(1 for line in lines if line['signed'].startswith('the ledger of the trunk of fast-batch-26')) == 155
@@ -1502,17 +1504,17 @@ def test_the_bound_of_the_claim_is_the_depth_the_catalogue_explores_tier_by_tier
 def test_the_figures_of_the_product_the_table_the_matrix_and_the_ledger_are_the_trees():
     # The single-step product: what the catalogue is made of, and what the product's own file says it comes to.
     worlds = catalogue.environments(1, flags=1)
-    assert (len(catalogue.SYMBOLS), len(catalogue.STARTS), len(worlds)) == (119, 8, 18)
+    assert (len(catalogue.SYMBOLS), len(catalogue.STARTS), len(worlds)) == (120, 8, 18)
     assert sum(1 for world in worlds if world.refuses) == 16 and catalogue.QUANTITIES == (40, 100, 150)
     # The full product is every symbol at every start in every world: PAIRS. A symbol that does not apply at
     # a start is no cell (the review of 2026-12-13: the document gave the product of the three as the cells).
     full = product_records()['FULL']
     pairs, cells, idle = (len(catalogue.SYMBOLS) * len(catalogue.STARTS) * len(worlds),
                           sum(record[0] for record in full.values()), sum(record[1] for record in full.values()))
-    assert (pairs, cells, idle) == (17136, 15768, 1368) and cells + idle == pairs and len(full) == len(worlds)
+    assert (pairs, cells, idle) == (17280, 15876, 1404) and cells + idle == pairs and len(full) == len(worlds)
     says(1, 'in each of eighteen worlds (the nominal one, the extended session, and sixteen with one thing wrong)',
          'from every starting inventory at which it applies', '2,086 cells in tier 1',
-         f'(119 symbols x 8 starts x 18 worlds is {pairs:,} pairs: {cells:,} of them cells, and {idle:,} idle, a '
+         f'(120 symbols x 8 starts x 18 worlds is {pairs:,} pairs: {cells:,} of them cells, and {idle:,} idle, a '
          f'symbol that does not apply at a start being no cell)')
     assert '15,768 cells)' not in flat(TEXT)
     product = (REPOSITORY / seeds.PRODUCT).read_text()
@@ -1520,11 +1522,11 @@ def test_the_figures_of_the_product_the_table_the_matrix_and_the_ledger_are_the_
     assert f'is {pairs:,} pairs, {cells:,} of them cells and {idle:,} idle' in flat(product)
     says(2, 'three order quantities (40, 100, 150)', 'sixteen worlds with one thing wrong')
     in_an_alphabet = {name for family in catalogue.FAMILIES.values() for name in family.alphabet}
-    assert len([name for name in catalogue.SYMBOLS if name not in in_an_alphabet]) == 57
-    says(2, "57 of the catalogue's 119 caller actions are in no alphabet")
+    assert len([name for name in catalogue.SYMBOLS if name not in in_an_alphabet]) == 58
+    says(2, "58 of the catalogue's 120 caller actions are in no alphabet")
     # The chokepoint table: its own file's statement.
-    says(1, '9,000 cells, of which the restated rule places 840')
-    assert '= 9,000 cells, and the rule places 840 of' in (REPOSITORY / seeds.TABLE).read_text()
+    says(1, '9,750 cells, of which the restated rule places 840')
+    assert '= 9,750 cells, and the rule places 840 of' in (REPOSITORY / seeds.TABLE).read_text()
     # The kill matrix: the rows as they are declared.
     kinds = Counter(seed.kind for seed in seeds.SEEDS.values())
     assert (len(seeds.SEEDS), kinds[seeds.KILL], kinds[seeds.SURVIVOR], kinds[seeds.CONTROL]) == (81, 71, 6, 4)
@@ -1593,7 +1595,7 @@ def test_what_a_predicate_answers_for_in_the_product_and_what_its_record_pins_ar
     the exploration's are from its own, and the document is held to them."""
     records = product_records()
     cells = {name: sum(record[0] for record in table.values()) for name, table in records.items()}
-    assert cells == {'PINNED': 2086, 'FULL': 15768, 'TOGETHER': 1218} and sum(cells.values()) == 19072
+    assert cells == {'PINNED': 2086, 'FULL': 15876, 'TOGETHER': 1218} and sum(cells.values()) == 19180
     answered, stand = Counter(), {name: Counter() for name in records}
     for name, table in records.items():
         for world, (_cells, _idle, _orders, by_finding, standing, _digest) in table.items():
@@ -1653,11 +1655,11 @@ def test_what_the_chokepoint_table_sets_aside_is_held_by_green_tests_and_comes_t
             passed = catalogue.chokepoint_cell(restored, token, 'passed', 'market', 'pinned', 'routed')
             cell = catalogue.chokepoint_cell(restored, token, name, 'market', 'pinned', 'routed')
             records += judge.chokepoint_places(passed, ACCOUNT) and not judge.chokepoint_places(cell, ACCOUNT)
-    assert (len(aside), structure, placed, len(catalogue.RECORDS_SET_ASIDE), records) == (6, 252, 84, 3, 3)
-    assert len(catalogue.SET_ASIDE_FOR) == 9 and set(catalogue.SET_ASIDE_FOR.values()) == {'FN-W', 'FN-Y', 'FN-AA'}
-    says(1, '**Nine things are set aside from its columns**',
+    assert (len(aside), structure, placed, len(catalogue.RECORDS_SET_ASIDE), records) == (5, 210, 42, 3, 3)
+    assert len(catalogue.SET_ASIDE_FOR) == 8 and set(catalogue.SET_ASIDE_FOR.values()) == {'FN-W', 'FN-Y', 'FN-AA'}
+    says(1, '**Eight things are set aside from its columns**',
          'the specification and the chokepoint disagree about them wherever the chokepoint places an order with one '
-         f'(for six of them that is 42 of the 50 cells each is in: section 10)')
+         f'(for five of them that is 42 of the 50 cells each is in: section 10)')
     assert 'in every cell' not in flat(section(1))
     says(10, '*Held by a green test of its own.*',
          f'each in the 42 of its 50 cells in which the chokepoint places it: {structure} verdicts CP structure and '
@@ -1703,7 +1705,7 @@ def test_what_a_green_run_carries_is_said_where_a_tally_is_read_and_not_only_wha
     says(2, f'there are {answered:,} verdicts under `answered` and {stood:,} more standing in tests that passed')
     exploration = sum(sum(RECORD[scenario.name]['attributed'].values()) for scenario in catalogue.scenarios(2))
     assert answered >= exploration + 310 and product + table <= stood
-    assert product >= 1948 + 256 + 128 and table >= 4 * 339
+    assert product >= 1948 + 256 + 128 and table >= 4 * 255
 
 
 def test_what_a_run_cost_is_a_measurement_and_not_a_placeholder():
@@ -1740,9 +1742,9 @@ def test_what_a_run_cost_is_a_measurement_and_not_a_placeholder():
     says(4, 'the kill matrix is 81 rows (71 kills, 6 declared gaps and 4 controls) and 91 runs')
 
 
-@pytest.mark.parametrize('tier, tests', [(1, 510), (2, 668)])
+@pytest.mark.parametrize('tier, tests', [(1, 507), (2, 665)])
 def test_the_number_of_tests_of_a_tier_is_what_the_tier_collects(tier, tests, tmp_path):
-    """"A run is 668 tests" is the document's, and no gate holds it: a tally says how many
+    """"A run is 665 tests" is the document's, and no gate holds it: a tally says how many
     tests were collected, and two tallies are compared by a digest that nobody keeps. So the
     five files of a tier are collected here for real, in the tier, as the command collects
     them whole (and nothing is run): the number is the document's."""
@@ -1757,7 +1759,7 @@ def test_the_number_of_tests_of_a_tier_is_what_the_tier_collects(tier, tests, tm
     assert done.returncode == 0, done.stdout[-2000:] + done.stderr[-2000:]
     (collected,) = re.findall(r'^(\d+) tests collected in ', done.stdout, re.MULTILINE)
     assert int(collected) == tests
-    says(4, 'A run is 668 tests (the same five files are 510 tests in tier 1, as the default suite runs them)')
+    says(4, 'A run is 665 tests (the same five files are 507 tests in tier 1, as the default suite runs them)')
 
 
 # ---------------------------------------------------------------------------

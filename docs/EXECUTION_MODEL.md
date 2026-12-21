@@ -46,21 +46,23 @@ Around the exploration sit five supports. Each is a separate gate with its own c
 1. **The single-step product.** Every catalogued caller action, in each of eighteen worlds
    (the nominal one, the extended session, and sixteen with one thing wrong), from every
    starting inventory at which it applies: 2,086 cells in tier 1, and in tier 2 the full
-   product (119 symbols x 8 starts x 18 worlds is 17,136 pairs: 15,768 of them cells, and
-   1,368 idle, a symbol that does not apply at a start being no cell).
+   product (120 symbols x 8 starts x 18 worlds is 17,280 pairs: 15,876 of them cells, and
+   1,404 idle, a symbol that does not apply at a start being no cell).
    `tests/test_execution_model_table.py`.
    **Two findings are pinned here by the product's record and by no predicate.** In the two
    worlds where the broker leaves a read unanswered their verdicts *stand*, the worlds'
    tests pass, and what holds the verdicts is the world's record, to the count and to the
    digest.
 2. **The chokepoint table.** Every combination of token kind x gate record x order shape x
-   account x contract x restored database handed to the real placement chokepoint: 9,000
+   account x contract x restored database handed to the real placement chokepoint: 9,750
    cells, of which the restated rule places 840.
    `tests/invariants/test_execution_chokepoint_table.py`.
-   **Nine things are set aside from its columns**, because the specification and the
-   chokepoint disagree about them wherever the chokepoint places an order with one (for six
+   **Eight things are set aside from its columns**, because the specification and the
+   chokepoint disagree about them wherever the chokepoint places an order with one (for five
    of them that is 42 of the 50 cells each is in: section 10). Each is held by a green test
-   to exactly what its finding says, and the verdicts of those cells stand in it.
+   to exactly what its finding says, and the verdicts of those cells stand in it. (They were
+   nine until 2026-12-22: a trailing stop that states no trail is refused by the chokepoint
+   since then, and is a value of the order column.)
 3. **The specification's own obligations**, on the specification alone: every clause of
    every rule (19 rules, 52 clauses) has a hand-made trace that produces exactly it and a
    neighbour that produces nothing, and the envelope (I2) survives every fill.
@@ -122,8 +124,8 @@ Read this before quoting a green run to anyone.
   starting positions (flat, long 100, short 100, long 37); sixteen worlds with one thing
   wrong, and in tier 2 eight of the 120 pairs of them and two of the 560 triples. A defect
   that needs a fourth step, a third instrument, a fractional quantity or a spread is not
-  found. "Every sequence" is every sequence over an alphabet somebody chose: 57 of the
-  catalogue's 119 caller actions are in no alphabet, and only the single-step product
+  found. "Every sequence" is every sequence over an alphabet somebody chose: 58 of the
+  catalogue's 120 caller actions are in no alphabet, and only the single-step product
   holds them.
 * **The broker is a model.** `tests/execution_model/gateway.py` is not IBKR. A model that
   is wrong about IBKR in the direction the code is wrong passes; one that is wrong the
@@ -423,8 +425,11 @@ doing:
 hour**, which is what the five shortest runs took, four of them on a trunk, when the machine
 was doing least (the shortest of them twenty minutes, at a load of 10 to 25; the
 twenty-first, at a load of 14 to 40, took 23 to 24 minutes and the least CPU of any whole
-run, 93 minutes). A run is 668 tests (the same five files are 510 tests in tier 1, as the default
-suite runs them). It was 671 and 513 until the final trunk, where the positive and the
+run, 93 minutes). A run is 665 tests (the same five files are 507 tests in tier 1, as the default
+suite runs them). It was 668 and 510 until 2026-12-22, when a trailing stop that states no
+trail stopped being set aside for finding FN-Y (the two tests that held each of its two
+forms to the finding, one of them a strict pin, went, and one ordinary test of the refusal
+came: section 10); and 671 and 513 until the final trunk, where the positive and the
 near-misses of FN-AD's conversion of an entry went with what D61 closed and FN-AE gained two
 near-misses with D36 (section 10); and 669 and 511 until the two sequences that are pinned against BUG-69
 were added, and on the trunk, as 669 tests, it was 221,210 judgments in 20,420 worlds with
@@ -1328,7 +1333,7 @@ catalogue's: `tests/test_execution_model_docs.py` computes all of them.
    FN-H 342, FN-B 320, FN-C 286, FN-M 112, FN-I 47, FN-K 42, FN-T 11, FN-AB 4, FN-G 3,
    FN-AD 1, FN-AE 1. (The record is `tests/execution_model/expected_counts.json`. Before the
    fix units it was 4,718 in 15,942 sequences: FN-J answered for 2,107 of them, FN-K for
-   189, FN-L for 88, FN-D for 59, FN-AF for 10 and FN-AC for 2.) In the 19,072 cells of the
+   189, FN-L for 88, FN-D for 59, FN-AF for 10 and FN-AC for 2.) In the 19,180 cells of the
    three records of the single-step product they answer for 310 more: FN-F 171, FN-H 139.
 2. *Pinned by a record, with no predicate.* Two findings of the single-step product, in the
    worlds where the broker leaves a positions or an open-orders request unanswered: new
@@ -1336,15 +1341,17 @@ catalogue's: `tests/test_execution_model_docs.py` computes all of them.
    file calls it FN-V), and the refusal FN-F is about is final there. Their verdicts
    *stand*, the worlds' tests pass, and what holds them is each world's record, to the
    count and to the digest: 2,332 verdicts in the three records (256 in the tier-1 product,
-   1,948 in the full product's 15,768 cells, 128 where neither read is answered): I1a
+   1,948 in the full product's 15,876 cells, 128 where neither read is answered): I1a
    unauthorised 1,101, I2 now 1,101, I2 entry-fills 109, I3 final 21.
 3. *Held by a green test of its own.* What the chokepoint table sets aside from its columns.
-   Six things (a route that is another US venue than the listing: the chokepoint's FN-W;
-   and FN-Y: no conId, a quantity and a limit held as binary floats, an unknown order type,
-   a trailing stop with no trail), each in the 42 of its 50 cells in which the chokepoint
-   places it: 252 verdicts CP structure and 84 CP placed. And three gate records in a state
-   nobody declared (FN-AA): 3 verdicts CP placed. That is 339 verdicts in every process
-   that runs the table's file, which is every process of a run.
+   Five things (a route that is another US venue than the listing: the chokepoint's FN-W;
+   and FN-Y: no conId, a quantity and a limit held as binary floats, an unknown order type),
+   each in the 42 of its 50 cells in which the chokepoint
+   places it: 210 verdicts CP structure and 42 CP placed. And three gate records in a state
+   nobody declared (FN-AA): 3 verdicts CP placed. That is 255 verdicts in every process
+   that runs the table's file, which is every process of a run. (Six things, 252 and 84,
+   and 339 verdicts until 2026-12-22: the sixth was a trailing stop with no trail, which the
+   chokepoint refuses since the owner's answer of that day.)
 
 <!-- TALLY: measured -->
 **In a tally** of a whole run of tier 2 in four processes (measured 2026-12-18, with unit
@@ -1361,7 +1368,7 @@ conversion of an entry, which D61 closed. On the tree the model was built on, be
 fix units, it said 5,922 and 5,583, and `over` was FN-J 20.)
 <!-- /TALLY -->
 Most of those are the second and the third way: the full product's 1,948 once, the
-table's 339 in each of the four processes (1,356), and the product's other worlds as often
+table's 255 in each of the four processes (1,020), and the product's other worlds as often
 as a test plays them (a test every process runs is counted in each, and several tests of
 the product play its worlds again to hold them to something else). The rest, in those two
 files and in the other three, are the harness's own teeth. **None of the three ways is
@@ -1411,7 +1418,7 @@ silent. The last is not about orders. (FN-R and FN-N, of the six the design read
 | FN-U | A working order that another API client placed is invisible to reduction coordination: a close goes out in full beside it. Rests on an unmeasured broker behaviour. Outside the catalogue (one client). | I2 | `tests/test_execution_model_judge.py` |
 | FN-W | While the broker leaves positions or open-orders requests unanswered, a process that has completed a setup on its connection places new exposure as where nothing is wrong: the order path never asks the broker, and reads the session's cache. (Before a setup has completed nothing opens: BUG-69.) **Decision.** | I1a, I2 | `tests/invariants/test_execution_path.py`; predicate in `tests/execution_model/explored.py`. **The single-step product (`tests/test_execution_model_table.py`) records this same finding under the id FN-V.** No predicate answers for it there: the product pins it by its record, and its verdicts stand in tests that pass |
 | FN-W (the chokepoint's) | A US stock whose contract names one US venue as its route and another as its listing is sent to the first directly, not through SMART. **Decision.** **A second finding under the same id.** | I4 route | `tests/invariants/test_execution_chokepoint_table.py`, `tests/test_execution_model_table.py` (`catalogue.SET_ASIDE`). Set aside from the table's columns and held by a green test: its verdicts stand in it |
-| FN-Y | The chokepoint sends on what the specification's rule for a frame refuses: a contract with no conId, a number held as a binary float, an unknown order type, a trailing stop that states no trail. A caller can reach the last through `place_standalone_order`. | I4, CP structure | `tests/invariants/test_execution_chokepoint_table.py`, `tests/test_execution_model_table.py`. Set aside from the table's columns and held by a green test: its verdicts stand in it |
+| FN-Y | The chokepoint sends on what the specification's rule for a frame refuses: a contract with no conId, a number held as a binary float, an unknown order type. No symbol hands any of the three to an entry point. (A fourth, a trailing stop that states no trail, which a caller could reach through `place_standalone_order`, is CLOSED since 2026-12-22 by the owner's answer of that day: the chokepoint's structural check refuses it before anything is cancelled for it. IB itself was measured to reject such an order, 321, on the paper gateway the day before.) | I4, CP structure | `tests/invariants/test_execution_chokepoint_table.py`, `tests/test_execution_model_table.py`. Set aside from the table's columns and held by a green test: its verdicts stand in it |
 | FN-AA | The chokepoint's check of an opening token's gate record is a denylist of two words; the specification's rule is an allowlist. A check in a state nobody declared would be taken for one that passed. No path writes one today. **Decision.** | CP | `tests/invariants/test_execution_chokepoint_table.py`. Set aside from the table's columns and held by a green test: its verdict stands in it |
 | FN-AB | Before the execution report of a fill has arrived, a request is read against the position as it was before the fill. Rests on an unmeasured broker behaviour. **Decision.** | I1b, I3 final | `tests/test_execution_model.py`; `explored.py` |
 | FN-AD | A cancel asked while the socket is down is not answered: the caller is handed an exception where every other request made then is handed a refusal. So is the conversion to market of an EXIT, whose first act is that cancel. (The conversion of an entry asks the server a question first since D61, and is answered: closed in part.) **Decision.** | I11 unanswered | `tests/test_execution_model.py`; `explored.py`; `tests/test_execution_model_bridge.py` (the conversion of an exit) |

@@ -9,8 +9,8 @@ Usage::
         mmr.buy("AMD", market=True, quantity=10)
 """
 
-from expression import pipe
-from expression.collections import seq
+from __future__ import annotations
+
 from ib_async.contract import Contract
 from ib_async.objects import PortfolioItem, Position
 from ib_async.order import Order, Trade
@@ -19,15 +19,16 @@ from trader.common.ib_compat import account_money, num, num_or_none, reported
 from trader.common.reactivex import SuccessFail
 from trader.data.data_access import PortfolioSummary, SecurityDefinition
 from trader.data.listing_guard import vendor_ticker
-from trader.data.universe import Universe
+from trader.data.position_records import extract_contract, position_frame
 from trader.messaging.clientserver import consume, RPCClient, TopicPubSub, pack, unpack
-from trader.messaging.data_service_api import DataServiceApi
-from trader.messaging.trader_service_api import TraderServiceApi
 from trader.trading.base_currency import to_base
 from trader.trading.close_order import (close_order, close_source, finite_size, may_close_from_positions_report,
                                         unreadable_size_refusal)
-from trader.trading.strategy import StrategyConfig, StrategyState
-from typing import Any, Callable, Dict, List, Optional, Union
+from typing import TYPE_CHECKING, Any, Callable, Dict, List, Optional, Union
+
+if TYPE_CHECKING:
+    from trader.messaging.data_service_api import DataServiceApi
+    from trader.messaging.trader_service_api import TraderServiceApi
 
 import asyncio
 import dataclasses
@@ -261,6 +262,55 @@ def _gate_daily_loss_limit() -> Optional[float]:
     except Exception as ex:  # sizing must not fail because the gate config is odd
         logger.warning('could not read risk_limits.max_daily_loss: %s', ex)
         return None
+
+
+# Security types whose symbol is an UNDERLYING: a lookup by symbol alone asks
+# IB for a whole chain of contracts (MMR.resolve).
+_CHAIN_SEC_TYPES = frozenset({'OPT', 'FOP'})
+
+
+def _vendor_does_not_know_the_symbol(error: BaseException) -> bool:
+    """Is this TwelveData's answer for a symbol it has no instrument for?
+
+    Its client raises the vendor's JSON as the error's text: code 404 and
+    "**symbol** or **figi** parameter is missing or invalid". Both have to be
+    there: a 404 about anything else, and any other error that mentions a
+    symbol, is not this.
+    """
+    text = str(error)
+    return '404' in text and 'symbol' in text and 'missing or invalid' in text
+
+
+def _contract_units(contract) -> Optional[float]:
+    """Units of the quoted thing one unit of ``contract`` is, for DISPLAY.
+
+    The stated multiplier when it is a finite positive number; 1 for an
+    instrument that states none and is not a derivative; None for a derivative
+    whose multiplier cannot be read (its value is then not shown, never
+    guessed).
+    """
+    stated = str(getattr(contract, 'multiplier', '') or '').strip()
+    if stated:
+        try:
+            units = float(stated)
+        except ValueError:
+            units = float('nan')
+        return units if math.isfinite(units) and units > 0 else None
+    derivative = str(getattr(contract, 'secType', '') or '').upper() in ('OPT', 'FOP', 'FUT', 'WAR')
+    return None if derivative else 1.0
+
+
+def _option_contract_words(contract) -> Optional[str]:
+    """``F 2026-12-31 12.5 C`` for an option contract as IB reports it, else None."""
+    if str(getattr(contract, 'secType', '') or '').upper() not in _CHAIN_SEC_TYPES:
+        return None
+    expiry = str(getattr(contract, 'lastTradeDateOrContractMonth', '') or '').strip()
+    if len(expiry) == 8 and expiry.isdigit():
+        expiry = f'{expiry[:4]}-{expiry[4:6]}-{expiry[6:]}'
+    strike = num_or_none(getattr(contract, 'strike', None))
+    strike_text = f'{strike:g}' if strike and math.isfinite(strike) and strike > 0 else '?'
+    right = str(getattr(contract, 'right', '') or '').strip().upper()[:1] or '?'
+    return f'{getattr(contract, "symbol", "")} {expiry or "?"} {strike_text} {right}'
 
 
 def label_session_currency(summary: dict, base_currency: str,
@@ -565,7 +615,7 @@ class MMR:
         lazy default so an RPC issued during a brief service restart can still
         complete once the server is back.
         """
-        self._client = RPCClient[TraderServiceApi](
+        self._client = RPCClient(
             zmq_server_address=self._rpc_address,
             zmq_server_port=self._rpc_port,
             timeout=self._timeout,
@@ -589,7 +639,7 @@ class MMR:
     def _connect_data_service(self) -> None:
         """Connect to data_service RPC. Called lazily on first data request."""
         if self._data_client is None:
-            self._data_client = RPCClient[DataServiceApi](
+            self._data_client = RPCClient(
                 zmq_server_address=self._data_rpc_address,
                 zmq_server_port=self._data_rpc_port,
                 timeout=120,
@@ -679,6 +729,27 @@ class MMR:
         if type(symbol) is int:
             return []
 
+        # An option is not named by its underlying. Asked for `F` as an OPT,
+        # IB answers with every contract of the chain: on the paper gateway
+        # (2026-12-21) the request ran into the 30 s RPC timeout, held
+        # trader_service's event loop for 1.0 to 1.3 s each time, and `propose`
+        # then stored a proposal it had not resolved. A person who types that
+        # is refused at once, with what does name a contract
+        # (``chain_lookup_guard``, switched on by the CLI dispatcher like
+        # ``numeric_symbol_guard``). A programmatic caller is not: discovery of
+        # an option by its symbol is how a caller that then narrows the answer
+        # itself asks, and the catalogue's multiplier check runs on that
+        # answer. A contract that is in a local universe was answered above; a
+        # conId is exact and never comes here.
+        if (getattr(self, 'chain_lookup_guard', False)
+                and str(sec_type or '').strip().upper() in _CHAIN_SEC_TYPES):
+            raise ValueError(
+                f'{symbol!r} as {str(sec_type).strip().upper()} names a whole chain, not a contract: '
+                f'an option is named by its expiration, strike and right, or by its conId. '
+                f'`mmr options expirations {symbol}` lists the expirations and '
+                f'`mmr propose {symbol} BUY|SELL --expiration YYYY-MM-DD --strike STRIKE --right C|P '
+                f'--quantity CONTRACTS ...` proposes one contract')
+
         if sec_type == 'CASH':
             # Forex is always IDEALPRO; parse EURUSD-style into base + quote.
             pair = str(symbol).replace('/', '').replace('C:', '').upper()
@@ -706,6 +777,9 @@ class MMR:
     #: ``resolve()`` refuses one that is ALSO a locally known conId. Off for
     #: programmatic callers, who state the reading by passing ``str`` or ``int``.
     numeric_symbol_guard: bool = False
+    # Human input only (the CLI dispatcher sets it): refuse a lookup of an
+    # option by its underlying's symbol alone, which asks IB for the chain.
+    chain_lookup_guard: bool = False
 
     def _refuse_numeric_symbol_that_is_a_conid(self, symbol, exchange: str, universe: str) -> None:
         """Refuse a digits-only ticker that is also a locally known conId.
@@ -901,7 +975,7 @@ class MMR:
             order_exchange = sec_exchange or sec_primary
             primary_exchange = sec_primary
 
-        return Contract(
+        resolved = Contract(
             conId=sec.conId,
             symbol=sec.symbol,
             secType=sec.secType,
@@ -913,6 +987,21 @@ class MMR:
             # rather than the bare premium. Stocks/forex report '' → default.
             multiplier=str(getattr(sec, 'multiplier', '') or ''),
         )
+        # An option carries the terms IB states for this conId, so that the
+        # order's own contract says WHICH option it is (the order listing read
+        # `F ? ? ?` for an order placed by conId alone, 2026-12-22). They are
+        # IB's definition of the pinned conId, never a caller's text; other
+        # instruments are built as they always were.
+        if str(getattr(sec, 'secType', '') or '').upper() in _CHAIN_SEC_TYPES:
+            expiry = getattr(sec, 'lastTradeDateOrContractMonth', '')
+            strike = getattr(sec, 'strike', 0.0)
+            right = getattr(sec, 'right', '')
+            if isinstance(expiry, str) and expiry and isinstance(right, str) and right \
+                    and isinstance(strike, (int, float)) and not isinstance(strike, bool) and strike > 0:
+                resolved.lastTradeDateOrContractMonth = expiry
+                resolved.strike = float(strike)
+                resolved.right = right
+        return resolved
 
     # ------------------------------------------------------------------
     # Portfolio & Positions
@@ -955,27 +1044,7 @@ class MMR:
             multiplier=str(getattr(contract, 'multiplier', '') or ''),
         )
 
-    @staticmethod
-    def _extract_contract(contract) -> dict:
-        """Extract contract fields whether it's a Contract object or a dict.
-
-        ``multiplier`` is the text the contract states ('' for a stock, '100'
-        for an equity option): what one unit of the contract controls."""
-        if isinstance(contract, dict):
-            return {
-                'conId': contract.get('conId', ''),
-                'symbol': contract.get('localSymbol') or contract.get('symbol', ''),
-                'secType': contract.get('secType', ''),
-                'currency': contract.get('currency', ''),
-                'multiplier': str(contract.get('multiplier', '') or '').strip(),
-            }
-        return {
-            'conId': contract.conId,
-            'symbol': contract.localSymbol or contract.symbol,
-            'secType': contract.secType,
-            'currency': contract.currency,
-            'multiplier': str(getattr(contract, 'multiplier', '') or '').strip(),
-        }
+    _extract_contract = staticmethod(extract_contract)
 
     def portfolio(self) -> pd.DataFrame:
         """Portfolio with P&L (matches the old ``portfolio`` CLI command).
@@ -1239,69 +1308,72 @@ class MMR:
             return_type=list[Position]
         ).get_positions()
 
-        rows = []
-        for p in pos_list:
-            # Position is a NamedTuple; msgpack may deserialize as a plain list
-            if isinstance(p, (list, tuple)) and not hasattr(p, 'account'):
-                account, contract, position, avg_cost = p[0], p[1], p[2], p[3]
-            else:
-                account, contract, position, avg_cost = p.account, p.contract, p.position, p.avgCost
-            # ib_async 3 holds a position's size and cost as Decimal; every
-            # reader of this frame (tables, --json, the resize maths) is float.
-            position, avg_cost = num(position), num(avg_cost)
-
-            con = self._extract_contract(contract)
-            rows.append({
-                'account': account,
-                'conId': con['conId'],
-                'symbol': con['symbol'],
-                'secType': con['secType'],
-                'position': position,
-                'avgCost': avg_cost,
-                'currency': con['currency'],
-                'total': position * avg_cost,
-            })
-
-        df = pd.DataFrame(rows)
+        df = self.position_frame(pos_list)
         if not df.empty:
-            df = df.sort_values(by='currency').reset_index(drop=True)
-            self._position_map = {
-                i + 1: row['symbol'] for i, row in df.iterrows()
-            }
+            self._position_map = {i + 1: row['symbol'] for i, row in df.iterrows()}
         return df
+
+    position_frame = staticmethod(position_frame)
 
     # ------------------------------------------------------------------
     # Order Book
     # ------------------------------------------------------------------
 
-    def _strip_own_quotes(self, quotes: list) -> list:
+    def _working_trades(self) -> list[Trade]:
+        """The service applies account, identity, disconnect and ownership rules.
+
+        Older services have only newest-first histories. Deduplicate those by
+        client and permanent ID until the service is upgraded. Only the current
+        service knows which orders were released during reconnect.
+        """
+        from trader.trading.order_identity import order_identity
+        try:
+            rows = self._rpc.rpc(return_type=list[Trade]).get_working_trades()
+        except AttributeError as ex:
+            if 'get_working_trades' not in str(ex):
+                raise
+        else:
+            if isinstance(rows, (list, tuple)):
+                return list(rows)
+        history = self._rpc.rpc(return_type=dict[int, list[Trade]]).get_trades() or {}
+        latest: dict[tuple, Trade] = {}
+        for number, updates in history.items():
+            for t in updates:
+                order = getattr(t, 'order', None)
+                key = order_identity(getattr(order, 'clientId', None), getattr(order, 'orderId', None),
+                                     getattr(order, 'permId', None))
+                latest.setdefault(key or ('number', number), t)
+        return [t for t in latest.values() if t.orderStatus.status not in self._ENDED_ORDER_STATUSES]
+
+    @staticmethod
+    def _working_limits(trades, symbol, con_id=None) -> list:
+        """Use a symbol alone only when it identifies one contract."""
+        matches = [t for t in trades if t.contract.symbol == symbol]
+        if con_id:
+            matches = [t for t in matches if getattr(t.contract, 'conId', None) == con_id]
+        elif len({getattr(t.contract, 'conId', None) for t in matches}) > 1:
+            return []
+        limits = []
+        for t in matches:
+            price = num(getattr(t.order, 'lmtPrice', None), 0.0)
+            if price and price < 1e300:
+                limits.append((t.order.action, price))
+        return limits
+
+    def _strip_own_quotes(self, quotes: list, *, working=None) -> list:
         """Null a bid/ask that is merely our own resting limit order.
 
         IB paper reports our own working LMT as the market's best bid/ask
         (a BUY LMT 1.00 on F showed bid=1.0 against a 12.55 market). Applied
         to normalized IB quotes in place; a changed side becomes NaN and the
-        quote gets ``quote_notes``. One get_trades RPC for the whole list;
+        quote gets ``quote_notes``. One working-order RPC per batch;
         if it fails the quotes are returned untouched (and say so in the log).
         """
         if not quotes:
             return quotes
         try:
-            by_symbol: dict = {}
-            for sym in {str(q.get('symbol') or '') for q in quotes}:
-                if sym:
-                    by_symbol[sym] = []
-            if not by_symbol:
-                return quotes
-            trades_raw = self._rpc.rpc(return_type=dict[int, list[Trade]]).get_trades() or {}
-            _terminal = {'Cancelled', 'Filled', 'Inactive', 'ApiCancelled'}
-            for tl in trades_raw.values():
-                if not tl:
-                    continue
-                t = tl[0]
-                sym = getattr(t.contract, 'symbol', '')
-                lmt = num(getattr(t.order, 'lmtPrice', None), 0.0)
-                if sym in by_symbol and t.orderStatus.status not in _terminal and lmt and lmt < 1e300:
-                    by_symbol[sym].append((t.order.action, lmt))
+            if working is None:
+                working = self._working_trades()
         except Exception as ex:
             logger.warning('own-order quote check skipped: %s', ex)
             return quotes
@@ -1315,7 +1387,7 @@ class MMR:
             return f if math.isfinite(f) else 0.0
 
         for q in quotes:
-            own = by_symbol.get(str(q.get('symbol') or ''))
+            own = self._working_limits(working, q.get('symbol'), q.get('conId'))
             if not own:
                 continue
             bid, ask, notes = discount_own_quotes(_num(q.get('bid')), _num(q.get('ask')),
@@ -1328,25 +1400,25 @@ class MMR:
                 q['quote_notes'] = notes
         return quotes
 
-    def _own_working_limits(self, symbol: str) -> list:
-        """``[(action, lmtPrice), ...]`` for our working LMT orders on ``symbol``."""
-        trades_raw = self._rpc.rpc(return_type=dict[int, list[Trade]]).get_trades() or {}
-        _terminal = {'Cancelled', 'Filled', 'Inactive', 'ApiCancelled'}
-        out = []
-        for tl in trades_raw.values():
-            if not tl:
-                continue
-            t = tl[0]
-            if t.orderStatus.status in _terminal or getattr(t.contract, 'symbol', '') != symbol:
-                continue
-            # Unset is None in ib_async 3 (DBL_MAX in 2.x); both read 0 here.
-            lmt = num(getattr(t.order, 'lmtPrice', None), 0.0)
-            if lmt and lmt < 1e300:
-                out.append((t.order.action, lmt))
-        return out
+    def _own_working_limits(self, symbol: str, con_id=None) -> list:
+        return self._working_limits(self._working_trades(), symbol, con_id)
+
+    # The command line's rule for the status a LISTING of orders shows, and
+    # for IB's words beside it: a callable ``trade -> (status, notes)`` the CLI
+    # dispatcher sets (mmr_cli._listed_order_status). None, the default for a
+    # programmatic caller, lists ib_async's own status word, as always. The
+    # rule is handed in rather than imported: nothing in this module, which
+    # places orders, reads the status a reply or a listing shows
+    # (tests/test_order_status_reported.py holds that).
+    listed_order_status = None
 
     def orders(self) -> pd.DataFrame:
         """Open orders with full detail (symbol, name, prices, account %).
+
+        ``status`` is ib_async's word for the order unless the caller set
+        ``listed_order_status`` (the command line does): then it is that
+        rule's, and ``status_notes`` carries what IB is saying about the order
+        now beyond its status (a list, or None).
 
         ``bid`` / ``ask`` / ``last`` are a live quote, requested only for
         instruments that can have one: a stock whose venue is known to be
@@ -1354,20 +1426,8 @@ class MMR:
         for, and its row says so in ``quote_notes``. Unknown venues and
         non-stocks are asked as always.
         """
-        trades_raw: dict[int, list[Trade]] = self._rpc.rpc(
-            return_type=dict[int, list[Trade]]
-        ).get_trades()
-
-        if not trades_raw:
-            return pd.DataFrame()
-
-        # Filter to active (non-terminal) orders only
-        _terminal = {'Cancelled', 'Filled', 'Inactive', 'ApiCancelled'}
-        trades_raw = {
-            tid: tl for tid, tl in trades_raw.items()
-            if tl[0].orderStatus.status not in _terminal
-        }
-        if not trades_raw:
+        working = self._working_trades()
+        if not working:
             return pd.DataFrame()
 
         # Get net liquidation for account % calculation. The row is read as
@@ -1376,8 +1436,11 @@ class MMR:
         # percentage - ``acctPct`` is then left empty, as it is when the
         # account call fails.
         net_liq = 0.0
+        base_currency = ''
+        fx_rates = None
         try:
             acct_vals = consume(self._rpc.rpc(return_type=dict).get_account_values())
+            base_currency = acct_vals.get('NetLiquidation', {}).get('currency', '')
             _net_liq_text = acct_vals.get('NetLiquidation', {}).get('value', 0)
             _net_liq = account_money(_net_liq_text)
             if _net_liq is None:
@@ -1388,15 +1451,17 @@ class MMR:
         except Exception:
             pass
 
-        # Resolve company names + snapshots for unique symbols.
-        # Use the contract from the trade (has correct exchange/currency) to avoid
-        # failing on international stocks not in the local universe.
-        name_cache: dict[str, str] = {}
-        snap_cache: dict[str, dict] = {}
-        contract_cache: dict[str, object] = {}
-        for trade_list in trades_raw.values():
-            con = trade_list[0].contract
-            contract_cache.setdefault(con.symbol, con)
+        # No quote for an order-only replay. A contract without a conId
+        # cannot safely share a quote with another listing of its symbol.
+        snap_cache = {}
+        contract_cache = {}
+        by_symbol = {}
+        for trade in working:
+            con = trade.contract
+            cid = getattr(con, 'conId', 0)
+            by_symbol.setdefault(con.symbol, set()).add(cid)
+            if cid and con.symbol:
+                contract_cache.setdefault(cid, con)
 
         # Batch snapshot for bid/ask context — single RPC instead of N.
         #
@@ -1408,14 +1473,11 @@ class MMR:
         # everything in session (extended hours included) or of unknown venue
         # is asked as before.
         order_contracts = []
-        sym_order = []
         venue_closed: set = set()
         now = _utc_now()
-        for sym, con in contract_cache.items():
-            sym_order.append(sym)
-            name_cache[sym] = ''  # company name not available without per-symbol resolve
+        for cid, con in contract_cache.items():
             if _stock_venue_closed(con, now):
-                venue_closed.add(sym)
+                venue_closed.add(cid)
                 continue
             order_contracts.append(self._to_contract(con))
 
@@ -1428,57 +1490,32 @@ class MMR:
                         order_contracts, False
                     )
                 )
-                from trader.trading.position_sizing import discount_own_quotes
-                own_by_sym: dict = {}
-                for tl in trades_raw.values():
-                    _o = tl[0].order
-                    _l = num(_o.lmtPrice, 0.0)
-                    if _l and _l < 1e300:
-                        own_by_sym.setdefault(tl[0].contract.symbol, []).append((_o.action, _l))
-                # Match each quote to its order by conId. The server OMITS
-                # symbols whose snapshot failed, so pairing by list position
-                # shifted every later quote onto the wrong order: order AAA
-                # showed BBB's bid/ask (and own-quote stripping compared
-                # against the wrong symbol) whenever an earlier one failed.
-                sym_by_conid = {int(getattr(con, 'conId', 0) or 0): sym
-                                for sym, con in contract_cache.items()}
-                for snap_dict in batch_snaps or []:
-                    try:
-                        sym = sym_by_conid.get(int(snap_dict.get('conId') or 0))
-                    except (TypeError, ValueError, AttributeError):
-                        sym = None
-                    if sym is None:
-                        # No conId on the row: its OWN symbol is still an
-                        # identity (list position never was).
-                        named = snap_dict.get('symbol') if isinstance(snap_dict, dict) else None
-                        sym = named if named in contract_cache else None
-                    if sym is None:
+                requested = set(contract_cache) - venue_closed
+                for row in batch_snaps or []:
+                    if not isinstance(row, dict):
                         continue
-                    q = normalize_ib_quote(dict(snap_dict))
-                    _b, _a, _notes = discount_own_quotes(
-                        q['bid'] if q.get('bid') == q.get('bid') and q.get('bid') else 0.0,
-                        q['ask'] if q.get('ask') == q.get('ask') and q.get('ask') else 0.0,
-                        q['last'] if q.get('last') == q.get('last') and q.get('last') else 0.0,
-                        own_by_sym.get(sym, []))
-                    snap_cache[sym] = {
-                        # our own resting order is not the market: report it as unknown
-                        'bid': (_b or None) if _notes else q.get('bid'),
-                        'ask': (_a or None) if _notes else q.get('ask'),
-                        'last': q.get('last'),
-                        # ...and say so: a blank bid beside a working order
-                        # otherwise reads as "no market".
-                        'notes': list(_notes),
-                    }
-            except Exception:
-                pass
-        for sym in sym_order:
-            snap_cache.setdefault(sym, {})
+                    named = row.get('symbol')
+                    try:
+                        cid = int(row.get('conId') or 0)
+                    except (TypeError, ValueError, OverflowError):
+                        continue
+                    if not cid:
+                        candidates = by_symbol.get(named, set())
+                        if len(candidates) != 1:
+                            continue
+                        cid, = candidates
+                    if cid not in requested or (named and named != contract_cache[cid].symbol):
+                        continue
+                    snap_cache[cid] = normalize_ib_quote(dict(row, conId=cid))
+                self._strip_own_quotes(list(snap_cache.values()), working=working)
+            except Exception as ex:
+                logger.warning('orders: quote lookup failed: %s', ex)
 
         rows = []
-        for trade_id, trade_list in trades_raw.items():
-            t = trade_list[0]
+        for t in working:
             o = t.order
-            snap = snap_cache.get(t.contract.symbol, {})
+            cid = getattr(t.contract, 'conId', 0)
+            snap = snap_cache.get(cid, {})
             bid = snap.get('bid')
             ask = snap.get('ask')
             last = snap.get('last')
@@ -1491,23 +1528,85 @@ class MMR:
             _aux = num_or_none(o.auxPrice)
             _lmt = _lmt if _lmt and _lmt < 1e300 else 0
             _aux = _aux if _aux and _aux < 1e300 else 0
+            _trail_pct = num_or_none(getattr(o, 'trailingPercent', None))
+            _trail_pct = _trail_pct if _trail_pct and 0 < _trail_pct < 1e300 else 0
+            _trail_stop = num_or_none(getattr(o, 'trailStopPrice', None))
+            _trail_stop = _trail_stop if _trail_stop and 0 < _trail_stop < 1e300 else 0
             _qty = num(o.totalQuantity, 0.0)
-            price = _lmt or _aux or 0
-            order_value = price * _qty if price else None
-            acct_pct = (order_value / net_liq * 100) if order_value and net_liq > 0 else None
+            # A trailing stop is valued at the stop IB holds it at, when it
+            # says one: its auxPrice is the trail AMOUNT and its lmtPrice a
+            # figure nobody set.
+            _is_trail = str(o.orderType or '').upper().startswith('TRAIL')
+            if _is_trail:
+                price = _trail_stop or 0
+            else:
+                # Only a trailing order has a trail: IB also reports a "trail
+                # stop price" on a plain limit order (1.01 beside a limit of
+                # 0.01, 2026-12-22), which is nothing the order was given.
+                _trail_pct = _trail_stop = 0
+                price = _lmt or _aux or 0
+            # One unit of the order is `multiplier` units of what the price is
+            # quoted in: 100 for a US option, whose row was valued at the bare
+            # premium ($0.01 for a contract that costs $1). A derivative whose
+            # multiplier cannot be read is not valued.
+            _sec_type = str(getattr(t.contract, 'secType', '') or '').upper()
+            _units = _contract_units(t.contract)
+            order_value = price * _qty * _units if price and _units else None
+            currency = getattr(t.contract, 'currency', '')
+            acct_pct = None
+            if order_value and net_liq > 0 and currency and base_currency:
+                try:
+                    if currency == base_currency:
+                        base_value = order_value
+                    else:
+                        if fx_rates is None:
+                            fx_rates = {}
+                            fx_rates = self._fx_rates()
+                        base_value = to_base(order_value, currency, fx_rates)
+                    acct_pct = base_value / net_liq * 100
+                except (ValueError, TypeError, OverflowError):
+                    pass  # Missing FX makes just the percentage unavailable.
+            # What the row SHOWS for the status: the caller's rule when one
+            # is set, ib_async's own word otherwise (``listed_order_status``).
+            shown_status, status_notes = t.orderStatus.status, None
+            status_of = getattr(self, 'listed_order_status', None)
+            if status_of is not None:
+                try:
+                    shown_status, status_notes = status_of(t)
+                except Exception:
+                    shown_status, status_notes = t.orderStatus.status, None
 
             rows.append({
                 'orderId': o.orderId,
+                'clientId': getattr(o, 'clientId', None),
+                'permId': getattr(o, 'permId', None),
+                'conId': cid,
+                'currency': currency,
+                'baseCurrency': base_currency,
                 'symbol': t.contract.symbol,
-                'name': name_cache.get(t.contract.symbol, ''),
+                # What kind of instrument the order is in, and for an option
+                # WHICH contract of the chain (`F 2026-12-31 12.5 C`): a row
+                # for one read `BUY F x1`, like an order for a share.
+                'secType': _sec_type or None,
+                'contract': _option_contract_words(t.contract),
+                'name': '',
                 'action': o.action,
                 'orderType': o.orderType,
                 'quantity': _qty,
                 'lmtPrice': _lmt or None,
                 'auxPrice': _aux or None,
+                # A trailing stop: its trail (a percent; an AMOUNT is in
+                # auxPrice) and the stop price IB is holding it at now. The
+                # row said neither, so `mmr orders` listed one as
+                # "TRAIL (MARKET)" (found 2026-12-21).
+                'trailingPercent': _trail_pct or None,
+                'trailStopPrice': _trail_stop or None,
                 'orderValue': round(order_value, 2) if order_value else None,
                 'acctPct': round(acct_pct, 1) if acct_pct else None,
-                'status': t.orderStatus.status,
+                'status': shown_status,
+                # What IB is saying about the order now beyond its status
+                # (a list, or None): only with ``listed_order_status``.
+                'status_notes': status_notes or None,
                 # None until TWS reports a status in ib_async 3; 0.0 is what
                 # 2.x showed for an order that has not filled.
                 'filled': reported(t.orderStatus.filled),
@@ -1520,8 +1619,8 @@ class MMR:
                 'last': last,
                 # Why a row has no quote when none was asked for (a failed
                 # snapshot leaves bid/ask/last empty too, and is not this).
-                'quote_notes': ([_VENUE_CLOSED_NOTE] if t.contract.symbol in venue_closed
-                                else (snap.get('notes') or None)),
+                'quote_notes': ([_VENUE_CLOSED_NOTE] if cid in venue_closed
+                                else (snap.get('quote_notes') or None)),
             })
 
         df = pd.DataFrame(rows)
@@ -2225,7 +2324,7 @@ class MMR:
         """
         return consume(self._rpc.rpc(return_type=dict).reconcile_with_broker())
 
-    def risk_report(self, history_cache=None) -> dict:
+    def risk_report(self, history_cache=None, *, portfolio_df=None) -> dict:
         """Generate a portfolio risk report. Requires trader_service for portfolio data.
 
         ``history_cache``: optional ``portfolio_risk.CorrelationHistoryCache``
@@ -2242,7 +2341,8 @@ class MMR:
         duckdb_path = cfg.get('duckdb_path', '')
         history_duckdb_path = cfg.get('history_duckdb_path', '') or duckdb_path
 
-        portfolio_df = self.portfolio()
+        if portfolio_df is None:
+            portfolio_df = self.portfolio()
         positions = portfolio_df.to_dict('records') if portfolio_df is not None and not portfolio_df.empty else []
 
         # Convert each position's marketValue to the account base currency before
@@ -2286,7 +2386,7 @@ class MMR:
         out['currency'] = str(((acct_vals or {}).get('NetLiquidation', {}) or {}).get('currency', '') or '')
         return out
 
-    def portfolio_snapshot(self) -> dict:
+    def portfolio_snapshot(self, *, portfolio_df=None) -> dict:
         """Compact portfolio snapshot for LLM loop monitoring.
 
         Returns a small JSON object with just the key metrics an LLM needs
@@ -2299,17 +2399,17 @@ class MMR:
         """
         import math
 
-        portfolio_df = self.portfolio()
-        if portfolio_df is None or portfolio_df.empty:
-            return {'total_value': 0, 'daily_pnl': 0, 'position_count': 0,
-                    'exposure_pct': 0, 'movers': [], 'timestamp': str(dt.datetime.now())}
+        if portfolio_df is None:
+            portfolio_df = self.portfolio()
+        if portfolio_df is None:
+            raise ValueError('Portfolio is unavailable')
 
         acct_vals = consume(self._rpc.rpc(return_type=dict).get_account_values())
         nl = (acct_vals or {}).get('NetLiquidation', {}) or {}
         # Read as the server reads it: None when the row carries no number
         # (one of IBKR's "no value" markers, text that is not a number). No
-        # row at all is the 0 it was.
-        net_liq: Optional[float] = account_money(nl.get('value', 0))
+        # row at all is an unknown balance, including a cash-only account.
+        net_liq: Optional[float] = account_money(nl.get('value'))
         base_ccy = str(nl.get('currency', '') or '')
 
         # Positions are valued in their own currency (USD stocks in a CAD
@@ -2321,7 +2421,7 @@ class MMR:
             warnings.append(f'{_net_liquidation_unreadable(nl.get("value", 0))}; '
                             f'net_liquidation and exposure_pct omitted')
         try:
-            fx = self._fx_rates()
+            fx = self._fx_rates() if not portfolio_df.empty else {}
         except Exception as ex:
             fx = {}
             warnings.append(f'FX rates unavailable ({ex}); base-currency totals omitted')
@@ -2542,8 +2642,18 @@ class MMR:
         exchange: str = '',
         currency: str = '',
         group: str = '',
+        *,
+        own_quote: bool = False,
     ) -> tuple[int, Optional[dict], Optional[dict]]:
-        """Create a trade proposal. Returns (proposal_id, leverage_info, snapshot_info). No trader_service needed."""
+        """Create a trade proposal. Returns (proposal_id, leverage_info, snapshot_info). No trader_service needed.
+
+        ``own_quote``: the quote recorded with the proposal, and the price its
+        leverage estimate uses, is the PINNED contract's own (asked by its
+        conId) and not the quote of the stock that carries the symbol. Set by
+        ``propose_option``, whose contract is one option; every other caller
+        gets the quote it always got (which price a non-stock proposal records
+        is otherwise not decided: BUG-99).
+        """
         from trader.trading.proposal import ExecutionSpec, TradeProposal
         spec = execution if isinstance(execution, ExecutionSpec) else ExecutionSpec()
         validation_errors = spec.validate()
@@ -2695,7 +2805,8 @@ class MMR:
                             from trader.trading.position_sizing import discount_own_quotes
                             _bid, _ask, _own_quote_notes = discount_own_quotes(
                                 float(_bid), float(_ask), float(_last),
-                                self._own_working_limits(symbol))
+                                self._own_working_limits(symbol, snap.get('conId') or metadata.get('con_id')
+                                                         or metadata.get('conId')))
                             for _n in _own_quote_notes:
                                 logger.info('sizing %s: %s', symbol, _n)
                         except Exception as _ex:
@@ -2869,7 +2980,11 @@ class MMR:
             # cannot see as a reduction asks exactly as it did.
             if snap is None and not self._entry_reduces_position(
                     metadata.get('con_id') or metadata.get('conId'), action):
-                snap = self.snapshot(symbol, exchange=exchange, currency=currency)
+                _pinned = metadata.get('con_id') or metadata.get('conId')
+                if own_quote and type(_pinned) is int and _pinned > 0:
+                    snap = self.snapshot(_pinned, exchange=exchange, currency=currency, sec_type=sec_type)
+                else:
+                    snap = self.snapshot(symbol, exchange=exchange, currency=currency)
             if snap:
                 snapshot_info = {
                     'bid': snap.get('bid'),
@@ -2980,15 +3095,16 @@ class MMR:
         rows = []
         for p in props:
             # Build concise size column: "100 sh" or "$5,000"
+            is_option = str(p.sec_type or '').strip().upper() in _CHAIN_SEC_TYPES
             if p.quantity is not None and p.quantity == p.quantity:  # not NaN
-                size = f'{p.quantity:g} sh'
+                size = figure_in_full(p.quantity) + (' ct' if is_option else ' sh')
             elif p.amount is not None and p.amount == p.amount:
-                size = f'${p.amount:,.0f}'
+                size = f'${figure_in_full(p.amount)} base'
             else:
                 size = '-'
 
             # Build concise order description: "MKT" or "LMT @165"
-            order = 'MKT' if p.execution.order_type == 'MARKET' else f'LMT @{p.execution.limit_price:g}'
+            order = 'MKT' if p.execution.order_type == 'MARKET' else f'LMT @{figure_in_full(p.execution.limit_price)}'
 
             # Compact exit type
             exit_abbrev = {'NONE': '-', 'BRACKET': 'BKT', 'TRAILING_STOP': 'TSL', 'STOP_LOSS': 'SL'}
@@ -3008,6 +3124,17 @@ class MMR:
                 'created': created,
                 'reasoning': p.reasoning or '',
             }
+            if is_option:
+                # Which contract of the chain, as the proposal STATES it (the
+                # listing checks nothing: `proposals show N` asks IB).
+                terms = (p.metadata or {}).get('option') if isinstance(p.metadata, dict) else None
+                try:
+                    if not isinstance(terms, dict):
+                        raise ValueError('Option terms missing')
+                    row['contract'] = self.option_words(p.symbol, *self.option_terms(
+                        terms.get('expiration'), terms.get('strike'), terms.get('right')))
+                except Exception:
+                    row['contract'] = 'not stated'
             # Always present so the JSON schema doesn't depend on the filter.
             row['status'] = p.status
             # EXECUTED = submitted. `outcome` says whether it actually filled
@@ -3022,6 +3149,9 @@ class MMR:
             if leverage and leverage.get('uses_margin'):
                 row['margin'] = f"{leverage['estimated_leverage']:.1f}x"
             rows.append(row)
+        if any('contract' in row for row in rows):
+            for row in rows:
+                row.setdefault('contract', '')
         return pd.DataFrame(rows)
 
     def proposal_detail(self, proposal_id: int) -> Optional[dict]:
@@ -3066,6 +3196,13 @@ class MMR:
         # The conId approval is pinned to, and what the local catalogue says
         # that conId is - asked NOW, never read from the metadata (below).
         detail['con_id'], detail['con_id_check'] = self._pinned_conid_review(p)
+        # An option: the pin is checked against IB's own answer for the
+        # expiration, strike and right the proposal states (no universe holds
+        # an option, so the catalogue check above can only say "not checked"),
+        # and the contract IB confirmed is shown in words.
+        option_review = self._option_pin_review(p)
+        if option_review is not None:
+            detail['con_id_check'], detail['contract'] = option_review
         if p.status == 'EXECUTED':
             detail['fill'] = self._proposal_fill_outcomes([p]).get(
                 p.id, {'outcome': 'unknown', 'filled_quantity': None,
@@ -3117,6 +3254,7 @@ class MMR:
             'symbol': p.symbol,
             'con_id': detail['con_id'],
             'con_id_check': detail['con_id_check'],
+            **({'contract': detail['contract']} if 'contract' in detail else {}),
             'action': p.action,
             'quantity': p.quantity,
             'amount': p.amount,
@@ -3186,6 +3324,199 @@ class MMR:
         other = next((row for row in listings if row not in named), listings[0])
         return pin, (f"DIFFERS: conId {pin} is {getattr(other, 'symbol', '')} "
                      f"{getattr(other, 'secType', '')} {getattr(other, 'currency', '')}")
+
+    # ------------------------------------------------------------------
+    # One option contract: named by its terms, pinned by its conId
+    # ------------------------------------------------------------------
+
+    @staticmethod
+    def option_terms(expiration: Any, strike: Any, right: Any) -> tuple:
+        """``(expiration 'YYYY-MM-DD', strike float, right 'C' | 'P')`` or ValueError.
+
+        The three things that name one contract of a chain. An expiration is a
+        calendar date written YYYY-MM-DD; a strike is a finite positive
+        number; a right is C / CALL or P / PUT in any case.
+        """
+        text = str(expiration or '').strip()
+        try:
+            day = dt.datetime.strptime(text, '%Y-%m-%d').date()
+        except ValueError:
+            raise ValueError(f'an option expiration is a date written YYYY-MM-DD, got {expiration!r}') from None
+        if (isinstance(strike, bool) or not isinstance(strike, (int, float))
+                or not math.isfinite(strike) or strike <= 0):
+            raise ValueError(f'an option strike is a finite positive number, got {strike!r}')
+        side = {'C': 'C', 'CALL': 'C', 'P': 'P', 'PUT': 'P'}.get(str(right or '').strip().upper())
+        if side is None:
+            raise ValueError(f'an option right is C (call) or P (put), got {right!r}')
+        return day.isoformat(), float(strike), side
+
+    @staticmethod
+    def option_words(symbol: str, expiration: str, strike: float, right: str) -> str:
+        """``F 2026-12-24 12.5 C`` - the terms as every message here writes them."""
+        return f'{symbol} {expiration} {strike:g} {right}'
+
+    def _option_definitions(self, symbol: str, expiration: str, strike: float, right: str,
+                            currency: str = 'USD', trading_class: str = '',
+                            sec_type: str = 'OPT') -> List[SecurityDefinition]:
+        """IB's definitions of the option with exactly these terms, one per conId."""
+        asked = Contract(
+            symbol=str(symbol), secType=sec_type, exchange='SMART', currency=currency or 'USD',
+            lastTradeDateOrContractMonth=expiration.replace('-', ''), strike=strike, right=right,
+            tradingClass=trading_class or '')
+        found = consume(self._rpc.rpc(return_type=list[SecurityDefinition]).resolve_contract(asked)) or []
+        options = [row for row in found
+                   if type(getattr(row, 'conId', None)) is int and row.conId > 0
+                   and str(getattr(row, 'secType', '')).upper() == sec_type.upper()]
+        return self._dedupe_venue_duplicates(options)
+
+    def option_contract(self, symbol: str, expiration: str, strike: float, right: str,
+                        currency: str = 'USD', trading_class: str = '') -> SecurityDefinition:
+        """IB's definition of ONE option contract, or ValueError.
+
+        Exactly one conId has to answer to the terms. None is "no such
+        contract"; several (an adjusted series beside the standard one) is
+        refused naming each, with its trading class and multiplier, so that
+        the caller names the class: nothing is picked.
+        """
+        expiration, strike, right = self.option_terms(expiration, strike, right)
+        words = self.option_words(symbol, expiration, strike, right)
+        found = self._option_definitions(symbol, expiration, strike, right, currency, trading_class)
+        if not found:
+            raise ValueError(f'IB knows no option {words} in {currency or "USD"}'
+                             + (f' of trading class {trading_class}' if trading_class else '')
+                             + f': `mmr options expirations {symbol}` lists the expirations')
+        if len(found) != 1:
+            listed = '; '.join(
+                f'conId {row.conId} (trading class {getattr(row, "tradingClass", "") or "?"}, '
+                f'multiplier {getattr(row, "multiplier", "") or "?"})' for row in found)
+            raise ValueError(f'{words} is more than one contract at IB - {listed}. '
+                             f'Name one by its trading class (--trading-class)')
+        return found[0]
+
+    def propose_option(
+        self,
+        symbol: str,
+        action: str,
+        expiration: str,
+        strike: float,
+        right: str,
+        quantity: float,
+        execution=None,
+        reasoning: str = '',
+        confidence: float = 0.0,
+        thesis: str = '',
+        source: str = 'manual',
+        metadata: Optional[dict] = None,
+        currency: str = 'USD',
+        trading_class: str = '',
+        group: str = '',
+    ) -> tuple[int, Optional[dict], Optional[dict]]:
+        """Propose an order in ONE option contract. Returns what ``propose`` returns.
+
+        The way to open (or close) an option while ``require_proposal_approval``
+        is on: ``buy_option`` / ``sell_option`` are direct orders. The contract
+        is resolved at IB NOW - trader_service has to be reachable - and its
+        conId is pinned, so approval trades the contract that was reviewed;
+        ``proposal_detail`` asks IB again and shows whether the pin is the
+        option these terms name.
+
+        Narrow on purpose:
+          * ``quantity`` is a whole number of CONTRACTS and has to be stated:
+            an option is not sized from an amount or by the position sizer
+            (its own quote sizes nearly every option to nothing), and one
+            contract is ``multiplier`` units of the underlying;
+          * no exit legs: a bracket or stop on an option entry would be
+            judged against the stock's price (BUG-99). Exit with a proposal
+            of the other side, or ``mmr close``.
+        """
+        from trader.trading.proposal import ExecutionSpec
+        spec = execution if isinstance(execution, ExecutionSpec) else ExecutionSpec()
+        if spec.exit_type != 'NONE':
+            raise ValueError(
+                f'an option proposal carries no exit legs (got {spec.exit_type}): its stop or target would be '
+                f'judged against the price of the stock, not of the option. Propose the entry alone')
+        if (isinstance(quantity, bool) or not isinstance(quantity, (int, float))
+                or not math.isfinite(quantity) or quantity <= 0 or float(quantity) != math.floor(quantity)):
+            raise ValueError(f'an option proposal states a whole number of contracts, got {quantity!r}')
+        expiration, strike, right = self.option_terms(expiration, strike, right)
+        symbol = str(symbol or '').strip().upper()
+        if not symbol:
+            raise ValueError('symbol is required')
+        try:
+            self._rpc
+        except ConnectionError as ex:
+            raise ValueError(
+                f'an option proposal needs trader_service: the contract is resolved at IB when it is proposed '
+                f'({ex})') from ex
+        definition = self.option_contract(symbol, expiration, strike, right, currency, trading_class)
+        stated = dict(metadata) if metadata is not None else {}
+        # The pin and the terms are this method's: a caller's own keys of
+        # those names do not replace what IB has just answered.
+        stated['con_id'] = int(definition.conId)
+        stated['option'] = {
+            'expiration': expiration, 'strike': strike, 'right': right,
+            'multiplier': str(getattr(definition, 'multiplier', '') or ''),
+            'trading_class': str(getattr(definition, 'tradingClass', '') or ''),
+        }
+        return self.propose(
+            symbol=str(getattr(definition, 'symbol', '') or symbol), action=action, quantity=float(quantity),
+            execution=spec, reasoning=reasoning, confidence=confidence, thesis=thesis, source=source,
+            metadata=stated, sec_type='OPT', exchange='',
+            currency=str(getattr(definition, 'currency', '') or currency or 'USD'), group=group,
+            own_quote=True)
+
+    def _option_pin_review(self, proposal) -> Optional[tuple]:
+        """``(con_id_check, contract)`` for an OPTION proposal, else None.
+
+        The proposal's metadata states an expiration, a strike and a right;
+        metadata is proposer-supplied text, so nothing is believed from it.
+        IB is asked which contract those terms name, and the answer is
+        compared with the pin approval will trade:
+
+          * ``'names F 2026-12-24 12.5 C'`` and ``contract`` in words (with
+            IB's multiplier and currency) - IB names exactly the pinned conId;
+          * ``'DIFFERS: ...'``, ``contract`` None - IB names another conId,
+            several, or none;
+          * ``'not checked: ...'``, ``contract`` None - IB could not be asked,
+            or the proposal states no usable terms or pin.
+        """
+        if str(getattr(proposal, 'sec_type', '') or '').strip().upper() not in _CHAIN_SEC_TYPES:
+            return None
+        metadata = proposal.metadata if isinstance(proposal.metadata, dict) else {}
+        pin = metadata.get('con_id', metadata.get('conId'))
+        terms = metadata.get('option')
+        if pin is None:
+            return None, None
+        if type(pin) is not int or pin <= 0:
+            return 'not an integer', None
+        if not isinstance(terms, dict):
+            return (f'not checked: the proposal states no expiration, strike and right for conId {pin}', None)
+        try:
+            expiration, strike, right = self.option_terms(
+                terms.get('expiration'), terms.get('strike'), terms.get('right'))
+        except ValueError as ex:
+            return f'not checked: {ex}', None
+        sec_type = str(proposal.sec_type).strip().upper()
+        currency = str(getattr(proposal, 'currency', '') or 'USD')
+        words = self.option_words(proposal.symbol, expiration, strike, right)
+        trading_class = str(terms.get('trading_class') or '') if isinstance(terms.get('trading_class'), str) else ''
+        try:
+            found = self._option_definitions(
+                proposal.symbol, expiration, strike, right, currency, trading_class, sec_type)
+        except Exception as ex:
+            return f'not checked: IB could not be asked which contract {words} is ({ex})', None
+        if not found:
+            return f'DIFFERS: IB knows no option {words} in {currency}; the pinned conId {pin} is not it', None
+        con_ids = [row.conId for row in found]
+        if con_ids != [pin]:
+            return (f'DIFFERS: {words} is conId {con_ids[0] if len(con_ids) == 1 else con_ids} at IB, '
+                    f'not the pinned {pin}'), None
+        multiplier = str(getattr(found[0], 'multiplier', '') or '').strip()
+        kind = 'call' if right == 'C' else 'put'
+        contract = (f'{words} ({kind}), '
+                    + (f'{multiplier} per contract' if multiplier else 'multiplier not stated by IB')
+                    + f', {str(getattr(found[0], "currency", "") or currency)}')
+        return f'names {words}', contract
 
     def reject(self, proposal_id: int, reason: str = '') -> bool:
         """Reject a proposal. No trader_service needed for PENDING rows.
@@ -3808,6 +4139,17 @@ class MMR:
         return (f'{symbol} names more than one open position: {listings}. '
                 f'Pass the conId (`mmr close {symbol} --conid <id>`).')
 
+    @staticmethod
+    def _close_rows(frame, symbol, con_id):
+        """Match an explicit listing only by its contract ID, even on a partial read."""
+        if frame.empty:
+            return frame
+        if con_id is not None:
+            if 'conId' not in frame:
+                return frame.iloc[:0]
+            return frame[pd.to_numeric(frame['conId'], errors='coerce') == int(con_id)]
+        return frame[frame['symbol'] == symbol]
+
     def close_position(self, symbol: str, quantity: Optional[float] = None,
                        con_id: Optional[int] = None,
                        skip_risk_gate: bool = False,
@@ -3873,21 +4215,48 @@ class MMR:
             pos_size = _pos_size
         else:
             portfolio_df = self.portfolio()
-            if portfolio_df.empty:
-                return SuccessFail.fail(error=f"No positions found")
-
-            if con_id is not None and 'conId' in portfolio_df.columns:
-                match = portfolio_df[portfolio_df['conId'].astype('int64') == int(con_id)]
-            else:
-                match = portfolio_df[portfolio_df['symbol'] == symbol]
+            match = self._close_rows(portfolio_df, symbol, con_id)
+            from_report = match.empty
+            if from_report:
+                # A new fill can appear in positions before the portfolio
+                # publishes even its first mark. Preserve the REPL's row IDs.
+                original = getattr(self, '_position_map', {})
+                try:
+                    match = self._close_rows(self.positions(), symbol, con_id)
+                except Exception as ex:
+                    return SuccessFail.never_sent(
+                        error=f"close {symbol}: the positions report could not be read ({ex}). Nothing was sent.")
+                finally:
+                    self._position_map = original
             if match.empty:
-                return SuccessFail.fail(error=f"No position for {con_id or symbol}")
+                return SuccessFail.never_sent(error=f"No position for {con_id or symbol}")
             if 'conId' in match.columns and match['conId'].nunique() > 1:
-                return SuccessFail.fail(error=self._ambiguous_position_error(symbol, match))
-
-            pos_size = float(match.iloc[0]['position'])
-            if con_id is None and 'conId' in match.columns and match.iloc[0].get('conId'):
-                con_id = int(match.iloc[0]['conId'])
+                return SuccessFail.never_sent(error=self._ambiguous_position_error(symbol, match))
+            if from_report:
+                # Never re-resolve a new position on a ticker alone.
+                cid = finite_size(match.iloc[0].get('conId'))
+                if not cid or cid <= 0 or not cid.is_integer():
+                    return SuccessFail.never_sent(error=f"No reliable conId for {symbol}. Nothing was sent.")
+                con_id = int(cid)
+                if 'position' not in match or match['conId'].isna().any():
+                    return SuccessFail.never_sent(error=f"Incomplete positions for {symbol}. Nothing was sent.")
+                sizes: list[float] = []
+                for value in match['position']:
+                    size = finite_size(value)
+                    if size is None:
+                        return SuccessFail.never_sent(
+                            error=f"No finite non-zero position for {con_id}. Nothing was sent.")
+                    sizes.append(size)
+                pos_size = finite_size(sum(sizes))
+                if not pos_size:
+                    return SuccessFail.never_sent(
+                        error=f"No finite non-zero position for {con_id}. Nothing was sent.")
+            else:
+                pos_size = match.iloc[0].get('position')
+                if isinstance(pos_size, float):
+                    pos_size = float(pos_size)
+                if con_id is None and 'conId' in match.columns and match.iloc[0].get('conId'):
+                    con_id = int(match.iloc[0]['conId'])
 
         # ONE believed size (decision 11). A row that states a size - a finite
         # number other than zero - is believed as it always was and nothing
@@ -3945,15 +4314,15 @@ class MMR:
                 try:
                     contract = self._resolve_contract(int(con_id))
                 except ValueError:
-                    return SuccessFail.fail(
+                    return SuccessFail.never_sent(
                         error=f"Could not resolve conId {con_id} for {symbol}")
             if int(getattr(contract, 'conId', 0) or 0) != int(con_id):
-                return SuccessFail.fail(
+                return SuccessFail.never_sent(
                     error=(f'refusing to close {symbol}: resolved contract conId '
                            f'{getattr(contract, "conId", None)} is not the position conId {con_id}'))
         else:
             if symbol in getattr(self, '_ambiguous_symbols', ()):
-                return SuccessFail.fail(
+                return SuccessFail.never_sent(
                     error=(f'{symbol} names more than one open position; pass con_id to '
                            f'close a specific listing'))
             contract = self._contract_map.get(symbol)
@@ -3961,7 +4330,7 @@ class MMR:
                 try:
                     contract = self._resolve_contract(symbol)
                 except ValueError:
-                    return SuccessFail.fail(error=f"Could not resolve symbol: {symbol}")
+                    return SuccessFail.never_sent(error=f"Could not resolve symbol: {symbol}")
 
         # A holding a strategy's executor attributes to itself is closed
         # THROUGH that executor. Sent directly, the close is DEFERRED behind
@@ -4175,12 +4544,9 @@ class MMR:
             frame = self.positions()
             if frame.empty or 'position' not in frame.columns:
                 return None
-            if con_id is not None and 'conId' in frame.columns:
-                match = frame[frame['conId'].astype('int64') == int(con_id)]
-            else:
-                match = frame[frame['symbol'] == symbol]
-                if 'conId' in match.columns and match['conId'].nunique() > 1:
-                    return None
+            match = self._close_rows(frame, symbol, con_id)
+            if 'conId' in match.columns and match['conId'].nunique() > 1:
+                return None
             if match.empty:
                 return None
             return finite_size(sum(float(size) for size in match['position']))
@@ -4249,6 +4615,18 @@ class MMR:
     # Portfolio Resizing
     # ------------------------------------------------------------------
 
+    def _account_base_currency(self) -> Optional[str]:
+        """The account's base currency - the currency of its NetLiquidation
+        row - or None when it cannot be read. A label for amounts that are
+        already in base; nothing is converted with it and nothing here
+        raises."""
+        try:
+            values = consume(self._rpc.rpc(return_type=dict).get_account_values()) or {}
+            currency = (values.get('NetLiquidation') or {}).get('currency')
+            return str(currency) if currency and isinstance(currency, str) else None
+        except Exception:
+            return None
+
     def compute_resize_plan(
         self,
         max_bound: Optional[float] = None,
@@ -4284,11 +4662,23 @@ class MMR:
 
         scale_factor, adjustments = compute_resize_deltas(positions, max_bound, min_bound)
 
+        # Which currency each amount of the plan is in. The totals and the
+        # bound are in the account's BASE currency; a row's values are in its
+        # instrument's own. The plan printed both with a `$` (AUDIT_ROADMAP
+        # K2): on an account whose base is not USD they are two currencies,
+        # and the rows do not sum to the total above them. Stated, never
+        # guessed: None where it could not be read.
+        base_currency = self._account_base_currency()
+        currency_of = {p.get('conId'): (str(p.get('currency')) if p.get('currency') else None) for p in positions}
+        for adj in adjustments:
+            adj['currency'] = currency_of.get(adj.get('conId'))
+
         if scale_factor == 1.0:
             return {
                 'scale_factor': 1.0,
                 'current_total': total_value,
                 'target_total': total_value,
+                'base_currency': base_currency,
                 'adjustments': [],
             }
 
@@ -4366,6 +4756,7 @@ class MMR:
             'scale_factor': scale_factor,
             'current_total': total_value,
             'target_total': target_total,
+            'base_currency': base_currency,
             'adjustments': adjustments,
         }
         self._mark_unconfirmed_resize_rows(plan, positions)
@@ -4614,7 +5005,19 @@ class MMR:
                                  '(it picks its own listing); use --source ib')
             # IB's 'BRK B' (what `portfolio` shows) is 'BRK.B' at the vendor.
             td_symbol = vendor_ticker(str(symbol).upper())
-            payload = self._twelvedata_client.quote(symbol=td_symbol).as_json()
+            try:
+                payload = self._twelvedata_client.quote(symbol=td_symbol).as_json()
+            except Exception as ex:
+                if _vendor_does_not_know_the_symbol(ex):
+                    # The vendor's own words for this are a JSON document about
+                    # a "**symbol** or **figi** parameter" (2026-12-21): said
+                    # here as what it means. Every other vendor error (the key,
+                    # the rate limit, the network) is raised as it came.
+                    raise ValueError(
+                        f'twelvedata does not know the symbol {td_symbol!r} (its answer: 404, symbol missing or '
+                        f'invalid). It quotes US-listed tickers: for another listing use --source ib with '
+                        f'--exchange / --currency, and `mmr resolve {td_symbol}` says what IB knows it as') from ex
+                raise
             def _f(k):
                 v = payload.get(k)
                 if v in (None, ''):
@@ -4668,6 +5071,7 @@ class MMR:
                 con_id = tc.conId
 
         return self._strip_own_quotes([normalize_ib_quote({
+            'source': 'ib',
             'symbol': sym,
             'conId': con_id,
             'time': getattr(ticker, 'time', None),
@@ -4865,6 +5269,7 @@ class MMR:
 
     def strategies(self) -> pd.DataFrame:
         """List configured strategies."""
+        from trader.trading.strategy import StrategyConfig
         result: SuccessFail = consume(
             self._rpc.rpc(return_type=SuccessFail[list[StrategyConfig]]).get_strategies()
         )
@@ -5329,6 +5734,11 @@ class MMR:
                 ``by_currency`` holds the same four figures per currency.
                 For a base-currency daily figure use ``portfolio_snapshot``.
             open_orders: int
+            unsettled_reservations: int | None - the reservation rows that
+                hold exit capacity now, as the trader pulse counts them; None
+                while the service has not counted them (after a start, until
+                the journal's rows are first read whole). Absent from an
+                older trader_service
             streaming: int (count of contracts being streamed)
             pending_proposals: int
         """
@@ -5338,6 +5748,7 @@ class MMR:
             return {'connected': False}
 
         result: dict = {'connected': True, 'account': acct}
+        svc_status = {}
 
         try:
             svc_status = consume(self._rpc.rpc(return_type=dict).get_status())
@@ -5362,6 +5773,13 @@ class MMR:
                 result['gateway_recovery'] = dict(svc_status['gateway_recovery'])
             if svc_status.get('ib_upstream_down_s') is not None:
                 result['ib_upstream_down_s'] = svc_status['ib_upstream_down_s']
+            # The reservations that hold exit capacity now (the pulse's
+            # figure). The service states it and this copy left it out, so
+            # the documents' "in the pulse and in `status`" was true of the
+            # service's status only (AUDIT_ROADMAP K5). None is the service's
+            # own "not counted yet" and is passed on as it is.
+            if 'unsettled_reservations' in svc_status:
+                result['unsettled_reservations'] = svc_status['unsettled_reservations']
         except Exception:
             pass
 
@@ -5522,19 +5940,8 @@ class MMR:
             result['positions'] = None
 
         try:
-            # Count only WORKING orders. get_orders()/get_trades() return the
-            # book, which retains every order ever seen (it doubles as an
-            # audit log) — summing it reports long-dead orders as open and
-            # contradicts both the pulse (book.get_open_order_count) and the
-            # `orders` command. Same terminal-status filter as orders().
-            trades_raw = consume(
-                self._rpc.rpc(return_type=dict[int, list[Trade]]).get_trades()
-            )
-            _terminal = {'Cancelled', 'Filled', 'Inactive', 'ApiCancelled'}
-            result['open_orders'] = sum(
-                1 for tl in (trades_raw or {}).values()
-                if tl and tl[0].orderStatus.status not in _terminal
-            )
+            result['open_orders'] = (svc_status['open_orders'] if 'open_orders' in svc_status
+                                     else len(self._working_trades()))
         except Exception:
             result['open_orders'] = None
 
@@ -5547,11 +5954,15 @@ class MMR:
             pass
 
         try:
-            store = self._proposal_store()
-            pending = store.query(status='PENDING')
-            result['pending_proposals'] = len(pending)
+            try:
+                count = self._rpc.rpc(return_type=int).get_pending_proposal_count()
+            except AttributeError:
+                count = None  # legacy service
+            if type(count) is not int:
+                count = self._proposal_store().count_pending()
+            result['pending_proposals'] = count if type(count) is int else None
         except Exception:
-            pass
+            result['pending_proposals'] = None
 
         return result
 
@@ -5766,8 +6177,11 @@ class MMR:
         + financials.balance_sheet + technicals) flattened to a single row.
         """
         if source == 'twelvedata':
+            from trader.tools.idea_scanner import twelvedata_statistics
             payload = self._twelvedata_client.get_statistics(symbol=symbol).as_json()
-            stats = (payload or {}).get('statistics')
+            # as_json() hands over the statistics sections themselves, not
+            # the REST answer that wraps them: either shape is read.
+            stats = twelvedata_statistics(payload)
             if not stats:
                 return pd.DataFrame()
             flat = self._flatten_td_dict(stats)
@@ -5914,6 +6328,8 @@ class MMR:
         Contract
             Fully resolved IB Contract with conId.
         """
+        # A contract month is a wildcard at IB. Never send it as an expiry.
+        expiration, strike, right = self.option_terms(expiration, strike, right)
         # IB wants lastTradeDateOrContractMonth as YYYYMMDD
         last_trade_date = expiration.replace('-', '')
 
@@ -5935,7 +6351,14 @@ class MMR:
             raise ValueError(
                 f"Could not resolve option contract: {symbol} {expiration} {strike} {right}"
             )
-        d = defs[0]
+        matches = self._dedupe_venue_duplicates(defs)
+        if len(matches) != 1:
+            raise ValueError(f'Ambiguous option {symbol} {expiration} {strike} {right}: '
+                             f'IB returned multiple contracts. Nothing was sent.')
+        d = matches[0]
+        if (type(d.conId) is not int or d.conId <= 0 or d.secType != 'OPT'
+                or d.symbol.upper() != symbol.upper() or d.currency != 'USD'):
+            raise ValueError(f'IB returned a different contract for {symbol} {expiration} {strike} {right}')
         return Contract(
             conId=d.conId,
             symbol=d.symbol,
@@ -7254,23 +7677,10 @@ class MMR:
     # Market hours (local-only, no service needed)
     # ------------------------------------------------------------------
 
-    _MARKET_CALENDARS = [
-        ('XNYS',  'NYSE',       'US'),
-        ('XNAS',  'NASDAQ',     'US'),
-        ('XASX',  'ASX',        'Australia'),
-        ('XTSE',  'TSX',        'Canada'),
-        ('XLON',  'LSE',        'UK'),
-        ('XHKG',  'HKEX',       'Hong Kong'),
-        ('XTKS',  'TSE',        'Japan'),
-        ('XFRA',  'Frankfurt',  'Germany'),
-        ('XPAR',  'Euronext',   'France'),
-    ]
-
-    # Display name -> the calendar `market_session` knows it by. Only venues
-    # whose extended hours it models: the display names are not IB codes
-    # ('TSE' here is Tokyo; IB's TSE is Toronto), so nothing is looked up by
-    # name.
-    _MARKET_SESSION_CALENDARS = {'NYSE': 'NYSE', 'NASDAQ': 'NASDAQ', 'ASX': 'ASX', 'HKEX': 'HKEX'}
+    from trader.data.market_hours_timeline import (
+        MARKET_CALENDARS as _MARKET_CALENDARS,
+        MARKET_SESSION_CALENDARS as _MARKET_SESSION_CALENDARS,
+    )
 
     def market_hours(self, now: Optional[Any] = None) -> List[Dict]:
         """Return open/close status for major exchanges. No RPC needed.
@@ -7280,66 +7690,87 @@ class MMR:
         modelled - ``regular``, ``extended`` (pre/post-market), ``overnight``
         (US stocks trade 21:00-03:55 New York since 2026-12-06, limit orders
         only) or ``closed`` - and is '' where it is not.
-        """
-        import exchange_calendars as xcals
-        from trader.data import market_session
 
-        asked = pd.Timestamp.now(tz='UTC') if now is None else pd.Timestamp(now)
+        Asked for the present (``now`` None), the answer is read from a
+        timeline kept on disk when there is a usable one
+        (``trader.data.market_hours_timeline``): the calendars took a second
+        to build for every command. A stated ``now`` is always computed
+        directly, as is any instant the timeline does not answer.
+        """
+        if now is None:
+            from trader.data import market_hours_timeline as timeline_cache
+            asked_at = dt.datetime.now(dt.timezone.utc)
+            try:
+                kept = timeline_cache.load()
+                if kept is not None and timeline_cache.usable(
+                        kept, asked_at, self._MARKET_CALENDARS, self._MARKET_SESSION_CALENDARS):
+                    rows = timeline_cache.rows_at(kept, asked_at, self._MARKET_CALENDARS)
+                    if rows is not None:
+                        return rows
+                else:
+                    timeline_cache.save(self._market_hours_timeline(asked_at))
+            except Exception as ex:          # the cache is an optimisation: never the command's error
+                logger.warning('market_hours: timeline cache not used (%s: %s)', type(ex).__name__, ex)
+            now = asked_at
+        return self._market_hours_direct(now)
+
+    def _market_hours_timeline(self, start) -> dict:
+        """The timeline from ``start`` (``market_hours_timeline.build``), every
+        stretch of it labelled by ``_market_hours_row``."""
+        import exchange_calendars as xcals
+        from trader.data import market_hours_timeline as timeline_cache
+        return timeline_cache.build(start, self._MARKET_CALENDARS, self._MARKET_SESSION_CALENDARS,
+                                    xcals.get_calendar, self._market_hours_row)
+
+    def _market_hours_direct(self, now: Any) -> List[Dict]:
+        """The answer at ``now``, computed from the calendars."""
+        asked = pd.Timestamp(now)
         if not isinstance(asked, pd.Timestamp) or asked.tz is None:     # NaT, or an instant with no zone
             raise ValueError('market_hours needs a timezone-aware instant')
-        now = asked.tz_convert('UTC')
-        today = pd.Timestamp(now.date())  # tz-naive date for session lookups
-        results = []
+        return [self._market_hours_row(cal_code, name, region, asked)
+                for cal_code, name, region in self._MARKET_CALENDARS]
 
-        for cal_code, name, region in self._MARKET_CALENDARS:
-            cal = xcals.get_calendar(cal_code)
-            is_open = cal.is_open_on_minute(now)
-            status = 'OPEN' if is_open else 'CLOSED'
+    def _market_hours_row(self, cal_code: str, name: str, region: str, now: Any) -> Dict:
+        """One exchange's row at ``now``: the one place the rule is written."""
+        import exchange_calendars as xcals
+        from trader.data import market_hours_timeline as timeline_cache
+        from trader.data import market_session
 
-            if is_open:
-                # Next event is market close
-                session = cal.minute_to_session(now)
-                next_event_time = cal.session_close(session)
-                next_event = 'closes'
-            else:
-                # Next event is market open — search upcoming sessions
-                next_event_time = None
-                next_event = 'opens'
-                try:
-                    for offset in range(5):
-                        candidate = today + pd.Timedelta(days=offset)
-                        if cal.is_session(candidate):
-                            open_time = cal.session_open(candidate)
-                            if open_time > now:
-                                next_event_time = open_time
-                                break
-                except Exception:
-                    pass
+        now = pd.Timestamp(now).tz_convert('UTC')
+        if not isinstance(now, pd.Timestamp) or now != now:     # NaT: not an instant
+            raise ValueError('market_hours needs an instant')
+        cal = xcals.get_calendar(cal_code)
+        minute = now.floor('min')
+        if not isinstance(minute, pd.Timestamp):
+            raise ValueError('market_hours needs a valid minute')
+        is_open = cal.is_open_on_minute(minute)
+        status = 'OPEN' if is_open else 'CLOSED'
 
-            if next_event_time is not None:
-                delta = next_event_time - now
-                total_minutes = int(delta.total_seconds() // 60)
-                hours, minutes = divmod(total_minutes, 60)
-                if hours > 0:
-                    relative = f'in {hours}h {minutes}m'
-                else:
-                    relative = f'in {minutes}m'
-            else:
-                relative = ''
+        if is_open:
+            session = cal.minute_to_session(minute)
+            pause = cal.session_break_start(session)
+            next_event_time = pause if pd.notna(pause) and pause > now else cal.session_close(session)
+            next_event = 'closes'
+        else:
+            next_event = 'opens'
+            # Includes resumption after lunch and the first session after
+            # long holidays. The calendar itself sets the search horizon.
+            next_event_time = cal.next_minute(minute) if minute < cal.last_minute else None
 
-            try:
-                phase = market_session.session_phase(now, self._MARKET_SESSION_CALENDARS.get(name)) or ''
-            except Exception:
-                phase = ''
+        relative = timeline_cache.relative_text(
+            next_event_time.to_pydatetime() if isinstance(next_event_time, pd.Timestamp) else None, now.to_pydatetime())
 
-            results.append({
-                'exchange': name,
-                'region': region,
-                'status': status,
-                'session': phase,
-                'next_event': next_event,
-                'next_event_time': str(next_event_time)[:19] if next_event_time else '',
-                'relative': relative,
-            })
+        try:
+            phase = market_session.session_phase(now, self._MARKET_SESSION_CALENDARS.get(name)) or ''
+        except Exception:
+            phase = ''
 
-        return results
+        return {
+            'exchange': name,
+            'region': region,
+            'status': status,
+            'session': phase,
+            'next_event': next_event,
+            'next_event_time': str(next_event_time)[:19] if next_event_time else '',
+            'relative': relative,
+        }

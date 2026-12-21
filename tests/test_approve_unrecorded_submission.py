@@ -613,8 +613,8 @@ def test_reject_all_touches_only_rows_that_are_still_pending(tmp_duckdb_path, mo
         assert (row.order_ids != []) == (to == 'EXECUTED')
     assert (store.get(other).status, store.get(other).rejection_reason) == ('REJECTED', 'cleanup')
     assert [len(rpc.calls)] == asked_the_trader_before, 'reject --all asked the trader something'
-    said = {json.loads(line)['message']: json.loads(line)['success']
-            for line in capsys.readouterr().out.strip().splitlines()}
+    document = json.loads(capsys.readouterr().out)
+    said = {row['message']: row['success'] for row in document['results']}
     assert said == {f'Proposal #{moved} could not be rejected (no longer pending?)': False,
                     f'Proposal #{other} rejected': True}
     assert cli._exit_code == 1, 'a row that was not rejected is a failed command'

@@ -415,6 +415,14 @@ class RecordingRpc:
     def _rpc_execution_snapshot(self, **kwargs):
         return self.trader.execution_snapshot(**kwargs)
 
+    def _rpc_get_working_trades(self):
+        from trader.trading.book import BookSubject
+        book = BookSubject()
+        for history in self.trader.get_trades().values():
+            for trade in reversed(history):
+                book.add_update_trade(trade)
+        return [trade for _, trade in book.working_orders()]
+
     def _rpc_get_trades(self):
         return self.trader.get_trades()
 

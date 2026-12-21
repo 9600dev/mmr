@@ -10,6 +10,15 @@ Usage::
     python -m trader.mmr_cli
 """
 
+if __name__ == '__main__':
+    # Run as a program on the host of a Docker install, a command that reads
+    # the database is the container's: hand it over BEFORE the imports below
+    # (0.6 s of pandas, ib_async and the SDK that the container loads again).
+    # Returns, and this module goes on as it always did, in every case that is
+    # not plainly that one (trader/cli_front.py says which).
+    from trader.cli_front import hand_over_if_plain as _hand_over_if_plain
+    _hand_over_if_plain()
+
 from pathlib import Path
 from rich.console import Console
 from rich.columns import Columns
@@ -27,6 +36,7 @@ import json
 import logging
 import os
 import pathlib
+import collections
 import shlex
 import sys
 import time
@@ -45,6 +55,10 @@ class _ExitAwareConsole(Console):
             head = objects[0].lstrip()
             if head.startswith(('[red]', '[bold red]', '[red bold]')):
                 _set_exit_code(1)
+            if _json_mode:
+                # Kept for a command that ends without a JSON document of
+                # its own (main(), _json_document_owed).
+                _console_said.append(_markup_as_text(objects[0]))
         return super().print(*objects, **kwargs)
 
     def on_broken_pipe(self) -> None:
@@ -95,6 +109,60 @@ _closed_output_was_met = False
 
 # Module-level flag set per dispatch() call
 _json_mode = False
+
+# What the console was told while a --json command ran, as plain text, in
+# order. In --json mode the console writes to standard error; when a command
+# ends having written NOTHING to standard output - a handler that reports a
+# failure, or "nothing found", only as a console line - these words are the
+# one document it owes (main()).
+# Bounded: a command that streams (`--json listen`) speaks to the console for
+# as long as it runs. The LAST lines are the ones a failure ends with.
+_CONSOLE_SAID_KEPT = 200
+_console_said: collections.deque = collections.deque(maxlen=_CONSOLE_SAID_KEPT)
+
+
+def _markup_as_text(markup: str) -> str:
+    """A console line without its markup, on one line; the line as it is when
+    it cannot be read as markup. Nothing here raises."""
+    try:
+        from rich.text import Text
+        return ' '.join(Text.from_markup(markup).plain.split())
+    except Exception:
+        return ' '.join(str(markup).split())
+
+
+class _StdoutWatch:
+    """Standard output, for the length of one --json command: it remembers
+    whether anything but whitespace was written to it."""
+
+    def __init__(self, stream):
+        self.stream = stream
+        self.wrote = False
+
+    def write(self, text):
+        if isinstance(text, str) and text.strip():
+            self.wrote = True
+        return self.stream.write(text)
+
+    def __getattr__(self, name):
+        return getattr(self.stream, name)
+
+
+def _json_document_owed(wrote: bool) -> None:
+    """`--json` promises one document on standard output. A command that
+    ends having written none, and that said something on the console, is
+    answered with those words: ``{"success": <the exit status is 0>,
+    "message": ...}``.
+
+    Found 2026-12-21: `mmr --json options chain NOPE` and `mmr --json universe
+    remove nope BHP` printed nothing on standard output and exited 0, and a
+    handler that reports a failure as a red console line exited 1 with
+    standard output empty - a caller that parses the reply had nothing to
+    parse. A command that wrote anything of its own is left exactly as it
+    was, and one that said nothing at all still prints nothing."""
+    if wrote or not _console_said:
+        return
+    print(_json_dumps({'success': not _exit_code, 'message': '\n'.join(line for line in _console_said if line)}))
 # Process exit code for one-shot invocations. Any failure the CLI reports
 # (print_status(success=False), a JSON failure payload, a red error line)
 # sets it, and main() exits with it — so `mmr ...` callers (the LLM loop,
@@ -672,15 +740,14 @@ def _print_words(message, style: str) -> None:
     refusal, a broker message, an exception - and a console that reads them as
     markup drops a "[lower-case]" word as a style and raises MarkupError on a
     "[/...]" (a path in brackets), so the reason was cut or replaced by a
-    traceback. Emoji codes and the number highlighting are applied as they
-    always were, and the colour is laid over the highlighting, which is what
+    traceback. Emoji expansion is disabled for literal broker text. Number highlighting remains, and the colour is laid over the highlighting, which is what
     the "[red]...[/red]" tags this replaces did. A red line is a failure the
     command reports and sets the process exit code, as one printed with the
     tags does (``_ExitAwareConsole``).
     """
     if style in ('red', 'bold red', 'red bold'):
         _set_exit_code(1)
-    text = console.render_str(str(message), markup=False)
+    text = console.render_str(str(message), markup=False, emoji=False)
     text.stylize(style)
     console.print(text)
 
@@ -1880,7 +1947,9 @@ def build_parser() -> argparse.ArgumentParser:
                                        '  propose AMD BUY --market --quantity 100 --bracket 180 150\n'
                                        '  propose AMD BUY --limit 165 --amount 5000 --trailing-stop-pct 2.0 --tif GTC\n'
                                        '  propose AAPL SELL --market --quantity 50 --stop-loss 140\n'
-                                       '  propose AMD BUY --market --quantity 10 --reasoning "Breakout above resistance"',
+                                       '  propose AMD BUY --market --quantity 10 --reasoning "Breakout above resistance"\n'
+                                       '  propose F BUY --expiration 2027-01-15 --strike 12.5 --right C --quantity 2 --limit 0.35\n'
+                                       '                                # ONE option contract: 2 contracts, a limit per unit',
                                 formatter_class=fmt)
     propose_p.add_argument('symbol', help='Symbol to trade')
     propose_p.add_argument('action', choices=['BUY', 'SELL'], help='BUY or SELL')
@@ -1918,6 +1987,14 @@ def build_parser() -> argparse.ArgumentParser:
     propose_p.add_argument('--exchange', default='', help='Exchange hint (e.g. ASX, TSE, SEHK)')
     propose_p.add_argument('--currency', default='', help='Currency hint (e.g. AUD, JPY, HKD)')
     propose_p.add_argument('--group', default='', help='Position group name (e.g. mining, tech)')
+    propose_p.add_argument('--expiration', '-e', default=None,
+                           help='OPTION: the expiration, YYYY-MM-DD (with --strike and --right this proposes ONE '
+                                'option contract of the symbol; --quantity is then a number of contracts)')
+    propose_p.add_argument('--strike', '-s', type=float, default=None, help='OPTION: the strike price')
+    propose_p.add_argument('--right', '-r', default=None, help='OPTION: C (call) or P (put)')
+    propose_p.add_argument('--trading-class', dest='trading_class', default='',
+                           help='OPTION: the trading class, when one expiration, strike and right name more than '
+                                'one contract (an adjusted series beside the standard one)')
 
     # proposals
     proposals_p = sub.add_parser('proposals', help='List or view trade proposals',
@@ -2888,6 +2965,11 @@ def dispatch(mmr: MMR, args: argparse.Namespace) -> bool:
     # the ticker or the conId: have the SDK refuse the ambiguous case.
     if mmr is not None:
         mmr.numeric_symbol_guard = True
+        mmr.chain_lookup_guard = True
+        # ... and the status `mmr orders` SHOWS for an order is the command
+        # line's rule, the one its order replies use (the SDK lists ib_async's
+        # own word for a programmatic caller).
+        mmr.listed_order_status = _listed_order_status
     _say_config_findings_once(mmr)
     try:
         return _dispatch(mmr, args)
@@ -3017,11 +3099,37 @@ def _dispatch(mmr: MMR, args: argparse.Namespace) -> bool:
                     price_parts = []
                     lmt = _safe_float(row.get('lmtPrice'))
                     aux = _safe_float(row.get('auxPrice'))
-                    if lmt:
-                        price_parts.append(f'limit ${_price_in_full(lmt)}')
-                    if aux:
-                        price_parts.append(f'stop ${_price_in_full(aux)}')
+                    # A MARKET order can carry a price all the same: IB reports
+                    # one for a market order it works as a marketable limit (an
+                    # ASX order read `MKT (limit $57.76)`, 2026-12-21). It is
+                    # IB's figure, not a limit the order was given.
+                    is_market = str(otype).upper() == 'MKT'
+                    # A trailing stop is neither a limit nor a market order:
+                    # it is said by its trail (a percent, or an amount, which
+                    # IB keeps in auxPrice) and by the stop IB holds it at
+                    # now. It was listed as "TRAIL (MARKET)", or with a
+                    # "limit" that is a price IB reports and nobody set.
+                    is_trail = str(otype).upper().startswith('TRAIL')
+                    if is_trail:
+                        trail_pct = _safe_float(row.get('trailingPercent'))
+                        stop_now = _safe_float(row.get('trailStopPrice'))
+                        if trail_pct:
+                            price_parts.append(f'trail {figure_in_full(trail_pct)}%')
+                        elif aux:
+                            price_parts.append(f'trail ${_price_in_full(aux)}')
+                        if stop_now:
+                            price_parts.append(f'stop now ${_price_in_full(stop_now)}')
+                        if not price_parts:
+                            price_parts.append('trailing stop')
+                    else:
+                        if lmt:
+                            price_parts.append(f'IB reports limit ${_price_in_full(lmt)}' if is_market
+                                               else f'limit ${_price_in_full(lmt)}')
+                        if aux:
+                            price_parts.append(f'stop ${_price_in_full(aux)}')
                     price_str = ', '.join(price_parts) if price_parts else 'MARKET'
+                    if is_market and price_parts:
+                        price_str = 'MARKET; ' + price_str
 
                     # Order value and account %
                     order_val = _safe_float(row.get('orderValue'))
@@ -3029,6 +3137,8 @@ def _dispatch(mmr: MMR, args: argparse.Namespace) -> bool:
                     value_str = ''
                     if order_val:
                         value_str = f'  [dim]${order_val:,.0f}'
+                        if row.get('currency'):
+                            value_str += ' ' + escape(str(row['currency']))
                         if acct_pct:
                             value_str += f' ({acct_pct:.1f}% of account)'
                         value_str += '[/dim]'
@@ -3046,9 +3156,10 @@ def _dispatch(mmr: MMR, args: argparse.Namespace) -> bool:
                             parts.append(f'ask ${ask:.2f}')
                         market_str = f'  [dim]mkt: {" / ".join(parts)}[/dim]'
 
-                        # Show why a limit order isn't filling
+                        # Show why a limit order isn't filling (a market
+                        # order has no price of its own to compare)
                         order_price = lmt or aux
-                        if order_price and status in ('Submitted', 'PreSubmitted'):
+                        if order_price and status in ('Submitted', 'PreSubmitted') and not is_market and not is_trail:
                             if action == 'BUY' and ask:
                                 gap = ask - order_price
                                 if gap > 0:
@@ -3072,6 +3183,15 @@ def _dispatch(mmr: MMR, args: argparse.Namespace) -> bool:
                     notes = row.get('quote_notes')
                     if isinstance(notes, (list, tuple)) and notes:
                         market_str += f'  [dim]({escape("; ".join(str(n) for n in notes))})[/dim]'
+
+                    # What IB is saying about the order now, beyond its
+                    # status: why a row still reads 'ValidationError' (held
+                    # while shares are located, a refused attribute), or until
+                    # when an order accepted outside trading hours is held.
+                    status_str = ''
+                    status_notes = row.get('status_notes')
+                    if isinstance(status_notes, (list, tuple)) and status_notes:
+                        status_str = f'  [yellow]IB: {escape("; ".join(str(n) for n in status_notes))}[/yellow]'
 
                     # Color the action
                     action_color = 'green' if action == 'BUY' else 'red'
@@ -3102,12 +3222,23 @@ def _dispatch(mmr: MMR, args: argparse.Namespace) -> bool:
                     # Company name line
                     name_str = f'  [dim]{escape(str(name))}[/dim]' if name else ''
 
+                    # An option is listed as its contract, in contracts: the
+                    # symbol alone is the underlying's.
+                    contract_words = row.get('contract')
+                    is_option = isinstance(contract_words, str) and bool(contract_words.strip())
+                    shown = contract_words if is_option else sym
+                    unit_str = ' ct' if is_option else ''
+                    identity = ''
+                    if row.get('clientId') is not None:
+                        identity = (f"  [dim]client {escape(str(row['clientId']))} "
+                                    f"perm {escape(str(row.get('permId') or '—'))}[/dim]")
+
                     console.print(
                         f'  [bold]#{escape(str(oid))}[/bold] [{action_color}]{escape(str(action))}[/{action_color}] '
-                        f'[bold]{escape(str(sym))}[/bold] x{_size_in_full(qty)} {escape(str(otype))} ({price_str}) '
+                        f'[bold]{escape(str(shown))}[/bold] x{_size_in_full(qty)}{unit_str} {escape(str(otype))} ({price_str}) '
                         f'[{status_style}]{escape(str(status))}[/{status_style}] '
                         f'[dim]{escape(str(row.get("tif", "")))}[/dim]'
-                        f'{value_str}{market_str}{parent_str}{fill_str}{name_str}'
+                        f'{value_str}{market_str}{parent_str}{fill_str}{name_str}{status_str}{identity}'
                     )
 
         elif cmd == 'trades':
@@ -3361,6 +3492,10 @@ def _dispatch(mmr: MMR, args: argparse.Namespace) -> bool:
                 for k in ('open_orders', 'streaming', 'pending_proposals'):
                     if k in result:
                         display[k] = result[k]
+                if 'unsettled_reservations' in result:
+                    held = result['unsettled_reservations']
+                    display['unsettled_reservations'] = (
+                        'not counted yet (`mmr reservations` lists the rows)' if held is None else held)
                 if _journal_block is not None:
                     display['execution_journal'] = ('healthy' if _journal_block.get('healthy') is True
                                                     else 'NOT healthy (see below)')
@@ -3574,29 +3709,72 @@ def _order_status(trade) -> tuple:
     return order_status_and_warnings(trade)
 
 
+def _listed_order_status(trade) -> tuple:
+    """``(status, notes or None)`` for a row of `mmr orders`.
+
+    The status is the one a reply shows for the order (``_order_status``):
+    the listing printed ib_async's word raw, so a working order that had drawn
+    the everyday 2109, or IB's "held until the venue opens" notice, was listed
+    'ValidationError' until IB's next status. The notes are what IB is saying
+    about the order NOW beyond the informational (ib_informational.
+    standing_order_notices): why a row keeps the marker - "Order held while
+    securities are located" was listed as a bare 'ValidationError' (found
+    2026-12-21) - or until when an order accepted outside trading hours is
+    held. Which notices keep the marker is not decided here."""
+    from trader.listeners.ib_informational import standing_order_notices
+    status, _messages = _order_status(trade)
+    return status, (standing_order_notices(trade) or None)
+
+
 HELD_BY_IB = 'IB is holding this order until the venue opens'
 
 
-def held_order_notes(trade, status, notes) -> list:
-    """``[HELD_BY_IB]`` for a reply whose order IB said it is holding until
-    the venue opens and that does not say so already; ``[]`` otherwise.
+# What a plain working status would hide about an order IB accepted and then
+# held or changed: said in words beside the status (the owner left the choice
+# to the recommendation, 2026-12-21). By IB's code, whatever the text.
+HELD_FOR_A_LOCATE = ('IB is holding this order while it looks for shares to borrow: '
+                     'it is not at the exchange yet')
+SIZE_REDUCED_BY_IB = ('IB reduced the size of this order: `mmr orders` shows the quantity that is working')
+_NOTICE_SENTENCES = ((404, HELD_FOR_A_LOCATE), (481, SIZE_REDUCED_BY_IB))
 
-    An order IB accepted outside trading hours is shown with the broker's
-    status ('PreSubmitted'), no longer with ib_async's 'ValidationError'
-    marker (BUG-441). That plainer word must not hide that a held stop is not
-    working yet: `protect` and a limit `buy` / `sell` carry no note about it,
-    so they gain this sentence, taken from IB's notice. `close` and a market
-    `buy` / `sell` already carry the SDK's note (market_session.
-    market_order_hold: "... is held until ..."), and that one stands alone.
-    An order whose status says it has ended is not said to be held. A report
-    only: nothing here raises."""
+
+def held_order_notes(trade, status, notes) -> list:
+    """The sentences a reply adds for an order IB accepted and is HOLDING, or
+    made smaller, and that the reply does not say already; ``[]`` otherwise.
+
+    * ``HELD_BY_IB`` - IB said it is holding the order until the venue opens
+      (399). An order IB accepted outside trading hours is shown with the
+      broker's status ('PreSubmitted'), no longer with ib_async's
+      'ValidationError' marker (BUG-441). That plainer word must not hide
+      that a held stop is not working yet: `protect` and a limit `buy` /
+      `sell` carry no note about it, so they gain this sentence, taken from
+      IB's notice. `close` and a market `buy` / `sell` already carry the
+      SDK's note (market_session.market_order_hold: "... is held until ..."),
+      and that one stands alone.
+    * ``HELD_FOR_A_LOCATE`` (404) and ``SIZE_REDUCED_BY_IB`` (481) - since
+      2026-12-21 these two also show the broker's status instead of the
+      marker (ib_informational.order_status_and_warnings), and for the same
+      reason say in words what that status does not: the order is not at the
+      exchange yet; the order is smaller than it was asked for.
+
+    An order whose status says it has ended is not said to be held or
+    reduced. A report only: nothing here raises."""
     try:
         from trader.listeners.ib_informational import order_drew_the_hold_notice
-        if not order_drew_the_hold_notice(trade) or str(status or '') in MMR._ENDED_ORDER_STATUSES:
+        if str(status or '') in MMR._ENDED_ORDER_STATUSES:
             return []
-        if any('held until' in str(note) for note in (notes or [])):
-            return []
-        return [HELD_BY_IB]
+        said = [str(note) for note in (notes or [])]
+        out = []
+        if order_drew_the_hold_notice(trade) and not any('held until' in note for note in said):
+            out.append(HELD_BY_IB)
+        codes = set()
+        for entry in list(getattr(trade, 'log', None) or []):
+            try:
+                codes.add(int(getattr(entry, 'errorCode', 0) or 0))
+            except (TypeError, ValueError, OverflowError):
+                continue
+        out += [sentence for code, sentence in _NOTICE_SENTENCES if code in codes and sentence not in said]
+        return out
     except Exception:
         return []
 
@@ -3718,6 +3896,18 @@ def _cut_report(result) -> tuple:
         return lines, None, None
 
 
+def _order_size_placed(trade) -> Optional[float]:
+    """The size on the order of a reply's Trade - what was placed - or None
+    when the reply carries no order or its size is not a finite positive
+    number. A report only: nothing here raises."""
+    import math
+    try:
+        size = float(getattr(getattr(trade, 'order', None), 'totalQuantity', None))
+    except (TypeError, ValueError, OverflowError):
+        return None
+    return size if math.isfinite(size) and 0 < size < 1e300 else None
+
+
 def _print_trade_result(result, action: str, symbol: str):
     status, ib_messages = _order_status(result.obj) if result.is_success() and result.obj else ('', [])
     # Working exits this order CANCELLED to stay within the position: a sell
@@ -3761,6 +3951,14 @@ def _print_trade_result(result, action: str, symbol: str):
                 'replaced': replaced,
                 'ib_messages': ib_messages,
             }
+            # The size of the order that was placed: an order typed as an
+            # AMOUNT (`sell WDS --market --amount 500`) answered with an order
+            # id and no size, and how many shares had gone out was to be read
+            # in `mmr orders` (found 2026-12-21). A cut reply states its two
+            # sizes itself (with_cut, below).
+            placed = _order_size_placed(result.obj)
+            if placed is not None:
+                data['quantity'] = placed
             if notes:
                 data['notes'] = notes
             with_cut(data)
@@ -3787,10 +3985,14 @@ def _print_trade_result(result, action: str, symbol: str):
     if result.is_success():
         console.print(f'[green]{escape(str(action))} {escape(str(symbol))}: success[/green]')
         if result.obj:
-            print_dict({
+            shown = {
                 'orderId': getattr(result.obj, 'orderId', getattr(getattr(result.obj, 'order', None), 'orderId', '')),
                 'status': status or '',
-            })
+            }
+            placed = _order_size_placed(result.obj) if cut_sent is None else None
+            if placed is not None:
+                shown['quantity'] = _size_in_full(placed)
+            print_dict(shown)
         # The lines below carry the server's words (and an exception's): they
         # are printed as text. Read as markup, a "[/...]" in them ended the
         # command in a traceback after the order had been sent, and a
@@ -3870,6 +4072,65 @@ def _print_to_market_result(order_id: int, result) -> None:
         _print_words(f'  {line}', 'yellow')
 
 
+def _proposal_group_warning(mmr: MMR, proposal_id, group) -> Optional[str]:
+    """What ``MMR.propose`` recorded about the group of the proposal it has
+    just made: the sentence saying that the group does not exist, or None.
+
+    Asked only when a group was named. It is a report about a proposal that
+    is already stored: a read that fails is no warning and never an error of
+    the command."""
+    if not group:
+        return None
+    try:
+        detail = mmr.proposal_detail(proposal_id)
+        warning = ((detail or {}).get('metadata') or {}).get('group_warning')
+    except Exception:
+        return None
+    return str(warning) if warning else None
+
+
+def _proposed_option(args: argparse.Namespace):
+    """What `propose` was told about ONE option contract.
+
+    None - no option was named (a stock, a pair: the command as it always
+    was); ``(expiration, strike, right)`` - one was, and everything about the
+    request is sayable; a ``str`` - one was and the request cannot stand, with
+    the reason. Nothing is asked of IB or of a vendor here.
+    """
+    stated = {'--expiration': getattr(args, 'expiration', None), '--strike': getattr(args, 'strike', None),
+              '--right': getattr(args, 'right', None)}
+    if all(value is None for value in stated.values()):
+        if getattr(args, 'trading_class', ''):
+            return '--trading-class names an option contract: state --expiration, --strike and --right with it'
+        return None
+    missing = [name for name, value in stated.items() if value is None]
+    if missing:
+        return (f'an option is named by its expiration, strike and right: {", ".join(missing)} '
+                f'{"is" if len(missing) == 1 else "are"} missing')
+    if str(getattr(args, 'sectype', '') or '').strip().upper() not in ('', 'STK', 'OPT'):
+        return f'--expiration / --strike / --right name an option (OPT), not {args.sectype}'
+    try:
+        terms = MMR.option_terms(stated['--expiration'], stated['--strike'], stated['--right'])
+    except ValueError as ex:
+        return str(ex)
+    if args.amount is not None:
+        return ('an option proposal states --quantity, a whole number of contracts: it is not sized from an '
+                'amount (one contract is 100 units of the underlying for a standard US option)')
+    if args.quantity is None:
+        return ('an option proposal states --quantity, a whole number of contracts: it is not sized '
+                'automatically')
+    if args.quantity <= 0 or args.quantity != int(args.quantity):
+        return f'an option proposal states a whole number of contracts, got {args.quantity:g}'
+    if args.bracket or args.stop_loss is not None or args.trailing_stop_pct is not None \
+            or args.trailing_stop_amt is not None:
+        return ('an option proposal carries no bracket, stop or trailing stop: the leg would be judged against '
+                'the price of the stock, not of the option. Propose the entry alone; exit with a proposal of '
+                'the other side or `mmr close`')
+    if getattr(args, 'exchange', ''):
+        return 'an option proposal takes no --exchange: IB routes a US option through SMART'
+    return terms
+
+
 def _handle_propose(mmr: MMR, args: argparse.Namespace):
     from trader.trading.proposal import ExecutionSpec
 
@@ -3915,6 +4176,13 @@ def _handle_propose(mmr: MMR, args: argparse.Namespace):
         # One status, not one per error: under --json each print_status is a
         # separate JSON document, and two of them on stdout is not parseable.
         print_status('; '.join(errors), success=False)
+        return
+
+    # ONE option contract (--expiration / --strike / --right): what is said
+    # wrongly is refused here, before anything is asked of IB.
+    option = _proposed_option(args)
+    if isinstance(option, str):
+        print_status(option, success=False)
         return
 
     # Optional: enrich --reasoning with top news articles for the symbol
@@ -3974,21 +4242,47 @@ def _handle_propose(mmr: MMR, args: argparse.Namespace):
             if not _json_mode:
                 console.print(f'[yellow]--enrich-news skipped ({escape(str(type(ex).__name__))}: {escape(str(ex))}) — is the news service running? `cd ~/dev/scraper && ./docker.sh -g`. Proposal will be saved without news enrichment.[/yellow]')
 
-    proposal_id, leverage_info, snapshot_info = mmr.propose(
-        symbol=args.symbol,
-        action=args.action,
-        quantity=args.quantity,
-        amount=args.amount,
-        execution=spec,
-        reasoning=reasoning,
-        confidence=args.confidence,
-        thesis=args.thesis,
-        source=args.source,
-        sec_type=args.sectype,
-        exchange=args.exchange,
-        currency=args.currency,
-        group=getattr(args, 'group', ''),
-    )
+    if option is not None:
+        expiration, strike, right = option
+        proposal_id, leverage_info, snapshot_info = mmr.propose_option(
+            symbol=args.symbol,
+            action=args.action,
+            expiration=expiration,
+            strike=strike,
+            right=right,
+            quantity=args.quantity,
+            execution=spec,
+            reasoning=reasoning,
+            confidence=args.confidence,
+            thesis=args.thesis,
+            source=args.source,
+            currency=args.currency or 'USD',
+            trading_class=getattr(args, 'trading_class', '') or '',
+            group=getattr(args, 'group', ''),
+        )
+    else:
+        proposal_id, leverage_info, snapshot_info = mmr.propose(
+            symbol=args.symbol,
+            action=args.action,
+            quantity=args.quantity,
+            amount=args.amount,
+            execution=spec,
+            reasoning=reasoning,
+            confidence=args.confidence,
+            thesis=args.thesis,
+            source=args.source,
+            sec_type=args.sectype,
+            exchange=args.exchange,
+            currency=args.currency,
+            group=getattr(args, 'group', ''),
+        )
+
+    # `--group NAME` joins the symbol to a group that EXISTS. For one that does
+    # not, propose makes the proposal all the same and records a warning with
+    # it; said here, where the proposal is made: the tag then tracks no budget
+    # (found 2026-12-21: the command said nothing and `group show` knew no
+    # such group).
+    group_warning = _proposal_group_warning(mmr, proposal_id, getattr(args, 'group', ''))
 
     if _json_mode:
         # Fetch the stored proposal to get sizing_result from metadata
@@ -4012,11 +4306,23 @@ def _handle_propose(mmr: MMR, args: argparse.Namespace):
             'snapshot': snapshot_info,
             'leverage': leverage_info,
         }
+        if option is not None and detail:
+            # The contract as IB has just confirmed it for the review block
+            # (None when it did not), the pin, and the unit of `quantity`.
+            result['sec_type'] = detail.get('sec_type')
+            result['con_id'] = detail.get('con_id')
+            result['con_id_check'] = detail.get('con_id_check')
+            result['contract'] = detail.get('contract')
+            result['quantity_unit'] = 'contracts'
+        if group_warning:
+            result['group_warning'] = group_warning
         print(_json_dumps({"data": result, "title": f"Proposal #{proposal_id}"}))
         return
 
     summary = f'{args.action} {args.symbol}'
-    if args.quantity:
+    if option is not None:
+        summary = f'{args.action} {args.quantity:g} contract(s) of {MMR.option_words(args.symbol.upper(), *option)}'
+    elif args.quantity:
         summary += f' x{args.quantity}'
     elif args.amount:
         summary += f' {_amount_text(args.amount)}'
@@ -4028,6 +4334,21 @@ def _handle_propose(mmr: MMR, args: argparse.Namespace):
         summary += f' [{exit_type}]'
 
     print_status(f'Proposal #{proposal_id} created (PENDING): {summary}')
+    if option is not None:
+        # What IB has just confirmed the pin to be - the line `proposals show`
+        # prints under TRUSTED - or why it could not be confirmed.
+        try:
+            _stored = mmr.proposal_detail(proposal_id) or {}
+            if _stored.get('contract'):
+                console.print(f'[dim]  Contract: {escape(str(_stored["contract"]))} '
+                              f'\\[conId {escape(str(_stored.get("con_id")))}][/dim]', emoji=False)
+            else:
+                console.print(f'[yellow]  Contract NOT confirmed: {escape(str(_stored.get("con_id_check")))}[/yellow]',
+                              emoji=False)
+        except Exception as ex:
+            logging.debug('propose: the stored option proposal could not be read back: %s', ex)
+    if group_warning:
+        console.print(f'[yellow]warning: {escape(group_warning)}[/yellow]')
 
     # An option, future or pair that states no size and could not be sized on
     # its own quote is stored with NO size, and approval will send nothing:
@@ -4286,45 +4607,86 @@ def _handle_proposals(mmr: MMR, args: argparse.Namespace):
         console.print()
 
 
+_BULK_PROPOSAL_LIMIT = 50
+
+
+def _bulk_proposals(mmr: MMR, args: argparse.Namespace, action: str):
+    """One snapshot, one outcome per attempted ID, one final JSON document.
+
+    Do not expand the historical execution limit. Refuse an oversized
+    snapshot in full so operators can explicitly choose individual IDs.
+    """
+    pending = mmr._proposal_store().query(status='PENDING', limit=None)
+    ids = [p.id for p in pending]
+    results = []
+    problem = ''
+    if len(ids) > _BULK_PROPOSAL_LIMIT:
+        problem = (f'{action} --all found {len(ids)} pending proposals. The limit is '
+                   f'{_BULK_PROPOSAL_LIMIT}. Nothing attempted. Review individual IDs.')
+    elif not ids:
+        problem = f'No pending proposals to {action}'
+    else:
+        if not _json_mode and action == 'approve':
+            console.print(f'Approving {len(ids)} pending proposal(s)...')
+        for pid in ids:
+            try:
+                if action == 'approve':
+                    reply = mmr.approve(pid, approver_key=getattr(args, 'approver_key', None))
+                    ok, message = _approval_message(pid, reply)
+                    status = getattr(reply, 'journal_status', None)
+                    unknown = (not ok and not getattr(reply, 'not_submitted', False)
+                               and status not in ('PARTIAL', 'REJECTED', 'RETRYABLE'))
+                    outcome = 'submitted' if ok else ('unknown' if unknown else (status or 'failed').lower())
+                else:
+                    ok = mmr.reject(pid, reason=args.reason)
+                    message = (f'Proposal #{pid} rejected' if ok else
+                               f'Proposal #{pid} could not be rejected (no longer pending?)')
+                    outcome = 'rejected' if ok else 'failed'
+            except Exception as ex:
+                ok, outcome = False, 'unknown'
+                message = f'{action} #{pid} outcome unknown ({type(ex).__name__}: {ex}). Reconcile before retrying.'
+                problem = f'{action} --all stopped after proposal #{pid}.'
+            results.append(dict(id=pid, success=ok, outcome=outcome, message=message))
+            if not _json_mode:
+                print_status(message, success=ok)
+                # Preserve the historical text-mode stop (decision 116).
+                if (action == 'approve' and len(results) < len(ids)
+                        and _markup_could_not_print(message, 'green' if ok else 'red')):
+                    problem = (f'approve --all stopped after proposal #{pid}: its report holds text in square '
+                               'brackets at which this command has always ended.')
+            if problem:
+                break
+
+    skipped = ids[len(results):]
+    ok = not skipped and all(r['success'] for r in results)
+    if _json_mode:
+        if not ok:
+            _set_exit_code(1)
+        print(_json_dumps(dict(success=ok, message=problem or f'{len(results)} proposal(s) attempted',
+                               attempted=[r['id'] for r in results], skipped=skipped,
+                               unknown=[r['id'] for r in results if r['outcome'] == 'unknown'],
+                               results=results)))
+    elif problem:
+        if skipped:
+            problem += ' Not attempted: ' + ', '.join(f'#{pid}' for pid in skipped)
+        print_status(problem, success=ok)
+
+
 def _handle_approve(mmr: MMR, args: argparse.Namespace):
     approver_key = getattr(args, 'approver_key', None)
     if args.all:
-        pending = mmr._proposal_store().query(status='PENDING')
-        if not pending:
-            print_status('No pending proposals to approve')
-            return
-        console.print(f'Approving {len(pending)} pending proposal(s)...\n')
-        for index, p in enumerate(pending):
-            ended_here = _approve_one(mmr, p.id, approver_key=approver_key)
-            # A report whose words the console used to read as a closing tag
-            # ("[/...]": a path in brackets) raised out of this loop, so the
-            # proposals after it were never approved. The words are printed
-            # now; that the loop goes no further is kept as it was - going on
-            # places orders this command has never placed - and is said.
-            not_attempted = [later.id for later in pending[index + 1:]]
-            if ended_here and not_attempted:
-                print_status(
-                    f'approve --all stopped after proposal #{p.id}: its report holds text in square brackets '
-                    f'at which this command has always ended. Not attempted: '
-                    f'{", ".join(f"#{later}" for later in not_attempted)} - approve them one at a time '
-                    f'(`mmr approve <id>`) once #{p.id} is understood.', success=False)
-            if ended_here:
-                return
-        return
+        return _bulk_proposals(mmr, args, 'approve')
 
     if args.proposal_id is None:
         print_status('Specify a proposal ID or use --all', success=False)
         return
 
-    _approve_one(mmr, args.proposal_id, approver_key=approver_key)
+    result = mmr.approve(args.proposal_id, approver_key=approver_key)
+    succeeded, message = _approval_message(args.proposal_id, result)
+    print_status(message, success=succeeded)
 
 
-def _approve_one(mmr: MMR, proposal_id: int, approver_key: Optional[str] = None) -> bool:
-    """Approve one proposal and report it. True when the report is one the
-    console could not print while it read a report's words as markup - where
-    `approve --all` has always ended (see ``_handle_approve``); never under
-    --json, which never printed through the console."""
-    result = mmr.approve(proposal_id, approver_key=approver_key)
+def _approval_message(proposal_id: int, result) -> tuple[bool, str]:
     # Working exits the placement CANCELLED to stay within the position: an
     # approved close beside a protective stop replaces the stop. `close`,
     # `protect`, `buy` and `sell` say so; approve dropped it. The reply
@@ -4347,30 +4709,19 @@ def _approve_one(mmr: MMR, proposal_id: int, approver_key: Optional[str] = None)
     succeeded = result.is_success()
     if succeeded:
         order_ids = result.obj if result.obj else []
-        message = said(f'Proposal #{proposal_id} approved and executed. Order IDs: {order_ids}')
+        message = said(f'Proposal #{proposal_id} approved and submitted. Order IDs: {order_ids}')
     else:
         error = str(result.error or result.exception or 'Unknown error')
         if 'leverage' in error.lower() or 'margin' in error.lower() or 'risk gate' in error.lower():
             message = said(f'Proposal #{proposal_id} rejected by risk gate: {error}')
         else:
             message = said(f'Approve #{proposal_id} failed: {error}')
-    print_status(message, success=succeeded)
-    return not _json_mode and _markup_could_not_print(message, 'green' if succeeded else 'red')
+    return succeeded, message
 
 
 def _handle_reject(mmr: MMR, args: argparse.Namespace):
     if args.all:
-        pending = mmr._proposal_store().query(status='PENDING')
-        if not pending:
-            print_status('No pending proposals to reject')
-            return
-        for p in pending:
-            if mmr.reject(p.id, reason=args.reason):
-                print_status(f'Proposal #{p.id} rejected')
-            else:
-                print_status(f'Proposal #{p.id} could not be rejected (no longer pending?)',
-                             success=False)
-        return
+        return _bulk_proposals(mmr, args, 'reject')
 
     if args.proposal_id is None:
         print_status('Specify a proposal ID or use --all', success=False)
@@ -4981,7 +5332,28 @@ def _close_failure_words(result) -> str:
     for a NEW trade, "use propose -> approve": followed by an operator who
     wanted to close, it approves a short (BUG-238)."""
     words = getattr(result, 'nothing_to_close', None)
-    return words if isinstance(words, str) and words else str(result.error)
+    if isinstance(words, str) and words:
+        return words
+    error = str(result.error)
+    # The trader's refusal of a close that found nothing left to close is
+    # kept whole (requests are filed by its words) and is followed by what it
+    # means: asked beside another close of the same position, the loser was
+    # told only "reduction already filled or reserved; reconcile intent".
+    if NOTHING_LEFT_TO_REDUCE in error:
+        return error + NOTHING_LEFT_MEANS
+    return error
+
+
+# The trader's sentence for an exit that, when it came to be placed, had no
+# share left to reduce (`TradeExecutioner._coordinate_reduction` raises it in
+# two places; a test holds this text to that source).
+NOTHING_LEFT_TO_REDUCE = 'reduction already filled or reserved'
+NOTHING_LEFT_MEANS = (
+    ' — that is: when the trader came to place this close, no share of the position was left for it. '
+    'The position had already been closed, or another order that is closing it (a close asked at the '
+    'same moment, an exit that is filling, an earlier send the broker has not confirmed yet) holds every '
+    'share. The order of THIS request was not sent. Read `mmr positions` and `mmr orders`, and ask again '
+    'only if the position is still held.')
 
 
 def _close_size_sent(result) -> Optional[float]:
@@ -5499,6 +5871,25 @@ def _whole_con_ids(values) -> set:
     return found
 
 
+def _protect_value_error(order_type: str, value) -> Optional[str]:
+    """What is wrong with a protective order's VALUE itself - the stop or
+    take-profit price, or the trailing percent - whatever the market is; None
+    when it is usable. The words are the rule's (proposal.
+    protective_trigger_error). This is not a judgement `--force` overrules: an
+    order with such a value protects nothing. Nothing here raises."""
+    import math
+    kind = str(order_type or '').upper()
+    try:
+        number = float(value)
+    except (TypeError, ValueError, OverflowError):
+        number = float('nan')
+    if not math.isfinite(number) or number <= 0:
+        return f'{kind} value must be a finite positive number, got {value!r}'
+    if kind == 'TRAIL' and number >= 100:
+        return f'trailing percent {number:g} must be below 100 — a trail that wide can never trigger'
+    return None
+
+
 def _protect_placed_nothing(mmr: MMR, args: argparse.Namespace, order_type: str, value: float,
                             pos_size: Optional[float], row_con_id: Optional[int], mark: Optional[float],
                             portfolio) -> str:
@@ -5677,6 +6068,26 @@ def _handle_protect(mmr: MMR, args: argparse.Namespace):
             console.print(f'[yellow]{escape(str(msg))}[/yellow]')
         return
 
+    # A value that is not a usable one - zero, negative, not a number, a trail
+    # of 100% or more - is refused whatever the market is, and --force does
+    # not change that: --force is for a trigger on the wrong side of the
+    # market (below), a judgement an operator can overrule. It used to skip
+    # this too, and the refusal even offered it ("--force places this order as
+    # given"). Seen on paper 2026-12-21: `protect SOFI --trail 0 --force`
+    # reached the server, which cancelled the position's bracket legs to make
+    # room, sent a trailing stop with no trail, had it rejected by IB (321)
+    # and could put back only one of the two legs.
+    invalid = _protect_value_error(order_type, value)
+    if invalid:
+        msg = (f'{symbol}: refused — {invalid}. Nothing was placed or cancelled. '
+               f'To exit now use `mmr close {symbol}`.')
+        if _json_mode:
+            print(_json_dumps({'success': False, 'message': msg}))
+        else:
+            console.print(f'[red]{escape(str(msg))}[/red]')
+        _set_exit_code(1)
+        return
+
     # A stop (or take-profit) on the wrong side of the market is not protection:
     # it is marketable the instant it is live and exits the position at the
     # next print. `protect IOVA --stop 50` on a 7.72 stock was accepted before
@@ -5791,8 +6202,14 @@ def _handle_resize_positions(mmr: MMR, args: argparse.Namespace):
     current = plan['current_total']
     target = plan['target_total']
     factor = plan['scale_factor']
+    # The totals and the bound are in the account's BASE currency; a row's
+    # values are in its instrument's own. Both were printed with a `$`
+    # (AUDIT_ROADMAP K2): on a CAD account the header read "$21,275" over
+    # rows in USD and AUD that do not sum to it.
+    base = plan.get('base_currency')
     console.print(
-        f'\n[bold]Resize Plan:[/bold] ${current:,.0f} → ${target:,.0f} (scale: {factor:.2f}x)\n'
+        f'\n[bold]Resize Plan:[/bold] {escape(_money(current, base, "base currency"))} → '
+        f'{escape(_money(target, base, "base currency"))} (scale: {factor:.2f}x)\n'
     )
 
     from rich.table import Table
@@ -5840,7 +6257,7 @@ def _handle_resize_positions(mmr: MMR, args: argparse.Namespace):
                 '-',
                 '-',
                 f'[yellow]will be DEFERRED - {escape(str(adj.get("defer_reason") or "nothing will change"))}[/yellow]',
-                f'${adj["current_value"]:,.0f}',
+                _cell(_money(adj['current_value'], adj.get('currency'))),
                 '-',
                 *confirmation,
             )
@@ -5852,14 +6269,14 @@ def _handle_resize_positions(mmr: MMR, args: argparse.Namespace):
             figure_in_full(adj['target_qty']),
             delta_str,
             f'[{action_style}]{escape(str(adj["action"]))}[/{action_style}]',
-            f'${adj["current_value"]:,.0f}',
-            f'${adj["target_value"]:,.0f}',
+            _cell(_money(adj['current_value'], adj.get('currency'))),
+            _cell(_money(adj['target_value'], adj.get('currency'))),
             *confirmation,
         )
     console.print(table)
     if deferred:
         console.print(f'[yellow]{deferred} of {len(plan["adjustments"])} position(s) will be left as they are: '
-                      f'the total will not reach ${target:,.0f}.[/yellow]')
+                      f'the total will not reach {escape(_money(target, base, "base currency"))}.[/yellow]')
 
     def _order_price(o):
         if o['orderType'] == 'TRAIL' and o['trailingPercent']:
@@ -6133,37 +6550,60 @@ def _handle_risk(mmr: MMR, args: argparse.Namespace):
         'min_margin_cushion': 'Min margin cushion (excess liquidity / net liquidity)',
     }
 
+    changed: Optional[str] = None
     if updates:
         result = mmr.set_risk_limits(**updates)
-        print_status('Risk limits updated')
+        changed = 'Risk limits updated'
     else:
         result = mmr.get_risk_limits()
 
     import pandas as pd
     rows = [{'limit': k, 'value': v, 'description': _risk_descriptions.get(k, '')}
             for k, v in result.items()]
-    print_df(pd.DataFrame(rows), title='Risk Limits')
+    _print_table_after_a_change(changed, pd.DataFrame(rows), 'Risk Limits')
+
+
+def _print_table_after_a_change(changed: Optional[str], df, title: str) -> None:
+    """A command that changed something and then shows where things stand:
+    for people the status line and the table, under --json ONE document - the
+    table's, with ``success`` and ``message`` beside ``data``.
+
+    `filter deny`, `filter remove`, `filter set` and `risk --max-...` printed
+    the status as a document of its own and the table as a second one (found
+    2026-12-21): a caller that parses standard output as JSON failed on the
+    second. With nothing changed (a bare `filter`, a bare `risk`) the document
+    is the table's alone, as it was."""
+    if changed and _json_mode:
+        document = {'success': True, 'message': changed, 'data': [], 'title': title}
+        if df is not None and not df.empty:
+            document['data'] = json.loads(df.to_json(orient='records', date_format='iso'))
+        print(_json_dumps(document))
+        return
+    if changed:
+        print_status(changed)
+    print_df(df, title=title)
 
 
 def _handle_filter(mmr: MMR, args: argparse.Namespace):
     import pandas as pd
+    changed: Optional[str] = None
 
     action = getattr(args, 'filter_action', None)
 
     if action == 'deny':
         result = mmr.add_to_filter_list('denylist', args.symbols)
-        print_status(f'Added to denylist: {", ".join(s.upper() for s in args.symbols)}')
+        changed = f'Added to denylist: {", ".join(s.upper() for s in args.symbols)}'
     elif action == 'allow':
         result = mmr.add_to_filter_list('allowlist', args.symbols)
-        print_status(f'Added to allowlist: {", ".join(s.upper() for s in args.symbols)}')
+        changed = f'Added to allowlist: {", ".join(s.upper() for s in args.symbols)}'
     elif action == 'remove':
         # Remove from both denylist and allowlist
         mmr.remove_from_filter_list('denylist', args.symbols)
         result = mmr.remove_from_filter_list('allowlist', args.symbols)
-        print_status(f'Removed from filters: {", ".join(s.upper() for s in args.symbols)}')
+        changed = f'Removed from filters: {", ".join(s.upper() for s in args.symbols)}'
     elif action == 'reset':
         result = mmr.reset_filters()
-        print_status('All filters reset to defaults')
+        changed = 'All filters reset to defaults'
     elif action == 'set':
         updates = {}
         if args.min_price is not None:
@@ -6182,7 +6622,7 @@ def _handle_filter(mmr: MMR, args: argparse.Namespace):
             updates['deny_locations'] = [l.upper() for l in args.deny_locations]
         if updates:
             result = mmr.set_filters(**updates)
-            print_status('Filters updated')
+            changed = 'Filters updated'
         else:
             result = mmr.get_filters()
     else:
@@ -6205,7 +6645,7 @@ def _handle_filter(mmr: MMR, args: argparse.Namespace):
         display = ', '.join(v) if isinstance(v, list) else str(v)
         rows.append({'filter': k, 'value': display or '(none)',
                      'description': _filter_descriptions.get(k, '')})
-    print_df(pd.DataFrame(rows), title='Trading Filters')
+    _print_table_after_a_change(changed, pd.DataFrame(rows), 'Trading Filters')
 
 
 def _handle_session(mmr: MMR, args: argparse.Namespace):
@@ -8922,6 +9362,41 @@ def failed_self_check_lines(block: Any) -> list:
     return [f'\n[bold red]Self-checks:[/bold red] {escape(said)}']
 
 
+def _scheduler_job_checks(path: Path, now=None) -> list:
+    """Report last job outcomes independently of scheduler reachability.
+
+    Do not print process output or arguments. Jobs have different schedules,
+    so show age without inferring failure from a weekend or holiday.
+    """
+    import datetime as dt
+    now = now or dt.datetime.now(dt.timezone.utc)
+    try:
+        jobs = json.loads(path.read_text())['jobs']
+        if not isinstance(jobs, dict):
+            raise ValueError('missing jobs')
+    except FileNotFoundError:
+        return []
+    except (ValueError, KeyError, OSError, TypeError):
+        return [('pycron_jobs', 'WARN', 'Cannot read the scheduler job status file')]
+    rows = []
+    for name, job in sorted(jobs.items()):
+        if not isinstance(job, dict) or not job.get('last_outcome'):
+            continue
+        outcome = job['last_outcome']
+        if outcome == 'success' and name != 'sleeve_upkeep':
+            continue
+        age = 'age unknown'
+        try:
+            end = dt.datetime.fromisoformat(job['last_end'])
+            minutes = max(0, int((now - end).total_seconds() // 60))
+            age = f'{minutes // 60}h {minutes % 60}m ago'
+        except (KeyError, TypeError, ValueError):
+            pass
+        rows.append((f'pycron/{name}', 'PASS' if outcome == 'success' else 'WARN',
+                     f'Last run {outcome}, {age}. See pycron_status.json for details.'))
+    return rows
+
+
 def _collect_stack_checks(exchanges: str = 'NYSE,ASX',
                           expect_running: Optional[int] = None) -> list:
     """The stack trade-readiness checks shared by `mmr verify` (full table,
@@ -9109,6 +9584,9 @@ def _collect_stack_checks(exchanges: str = 'NYSE,ASX',
                f'port {pycron_port} not responding — nightly db_backup/data_refresh jobs are '
                'not scheduled (expected when running outside the container)')
 
+    log_dir = Path(os.environ.get('MMR_LOG_DIR') or '~/.local/share/mmr/logs').expanduser()
+    for job in _scheduler_job_checks(log_dir / 'pycron_status.json'):
+        record(*job)
     return checks
 
 
@@ -15444,11 +15922,41 @@ def _handle_depth(mmr: MMR, args: argparse.Namespace):
         print(_json_dumps(output))
 
 
+def _tick_record(tick, symbol: str) -> dict:
+    """One tick as a JSON object: the symbol, the quote and when it was
+    received. A figure that is not a finite number (IB's NaN for "no value")
+    is null. Nothing here raises."""
+    import math
+
+    def number(name):
+        try:
+            value = float(getattr(tick, name))
+        except (TypeError, ValueError, AttributeError, OverflowError):
+            return None
+        return value if math.isfinite(value) else None
+
+    contract = getattr(tick, 'contract', None)
+    received = getattr(tick, 'time', None)
+    return {
+        'symbol': getattr(contract, 'symbol', None) or symbol,
+        'conId': getattr(contract, 'conId', None) or None,
+        'bid': number('bid'), 'ask': number('ask'), 'last': number('last'), 'volume': number('volume'),
+        'time': received.isoformat() if hasattr(received, 'isoformat') else None,
+    }
+
+
 def _handle_listen(mmr: MMR, args: argparse.Namespace):
-    """Stream ticks until Ctrl+C."""
+    """Stream ticks until Ctrl+C.
+
+    Under --json: one JSON object per tick, one per line, on standard output
+    (it printed its text lines to standard error and nothing to standard
+    output)."""
     console.print(f'[dim]Listening to {escape(str(args.symbol))} (Ctrl+C to stop)...[/dim]')
 
     def on_tick(tick):
+        if _json_mode:
+            print(_json_dumps(_tick_record(tick, args.symbol)), flush=True)
+            return
         if hasattr(tick, 'last') and hasattr(tick, 'bid') and hasattr(tick, 'ask'):
             symbol_name = tick.contract.symbol if hasattr(tick, 'contract') and tick.contract else args.symbol
             console.print(
@@ -15614,10 +16122,31 @@ def _history_pull_summary(action: str, args, result: dict) -> Dict[str, Any]:
     }
 
 
+def _money(value, currency, unknown: str = '') -> str:
+    """An amount with the currency it is in: ``$1,234`` for US dollars,
+    ``CAD 1,234`` for any other, and for a currency that is not known the bare
+    figure - followed by ``(unknown)`` when the caller says what to call it.
+    Never a `$` on an amount that is not in dollars."""
+    figure = f'{value:,.0f}'
+    code = str(currency or '').strip().upper()
+    if code == 'USD':
+        return f'${figure}'
+    if code:
+        return f'{code} {figure}'
+    return f'{figure} ({unknown})' if unknown else figure
+
+
 def _fmt_financial_value(val) -> str:
     """Format a financial value for display (human-readable with M/B suffixes)."""
     if val is None or (isinstance(val, float) and (val != val)):  # NaN check
         return '-'
+    # A figure read out of a DataFrame is a numpy number: an int64 is no
+    # `int`, and a market cap printed as 4908389937641 (found 2026-12-21).
+    import numbers
+    if isinstance(val, numbers.Real) and not isinstance(val, (bool, int, float)):
+        val = float(val) if not isinstance(val, numbers.Integral) else int(val)
+    if isinstance(val, bool):
+        return str(val)
     if isinstance(val, (int, float)):
         abs_val = abs(val)
         if abs_val >= 1_000_000_000:
@@ -15634,7 +16163,13 @@ def _fmt_financial_value(val) -> str:
 def _print_financial_df(df, title=None):
     """Render a financial DataFrame transposed: line items as rows, periods as columns."""
     if df is None or df.empty:
-        console.print("[dim]No data[/dim]")
+        print_status('No data', success=False)
+        return
+    if _json_mode:
+        # One document: the statement's rows as the vendor names them. The
+        # table below is for people; under --json it went to standard error
+        # and standard output stayed empty (found 2026-12-21).
+        print_df(df, title=title)
         return
 
     # Build period labels from period_end (+ fiscal quarter if available)
@@ -15683,7 +16218,7 @@ def _handle_financials(mmr: MMR, args: argparse.Namespace):
         if action == 'ratios':
             df = mmr.ratios(symbol, source=source)
             if df is None or df.empty:
-                console.print('[dim]No data[/dim]')
+                print_status(f'No ratios for {symbol} from {source}', success=False)
                 return
             # Display as key-value pairs (single row of ratios)
             row = df.iloc[0]
@@ -15805,7 +16340,7 @@ def _resolve_expiration(mmr: MMR, symbol: str, expiration_arg: str | None, defau
     if not dates:
         return None
 
-    today = dt_mod.date.today()
+    today = _option_market_date()
     target_date = today + dt_mod.timedelta(days=target_days)
 
     # Find closest expiration to target
@@ -16197,6 +16732,20 @@ def _handle_news(mmr: MMR, args: argparse.Namespace):
         console.print(f'[red]{escape(str(e))}[/red]')
 
 
+def _option_market_date(now=None):
+    """Today's date where the options trade: New York's.
+
+    Days to expiry, and a relative expiration ("3m", "30d"), were counted
+    from the date of the machine the command runs on. On a host in Sydney
+    that is the NEXT calendar day for most of the US session, so every DTE
+    read one day short (2026-12-21 New York, 2026-12-22 Sydney: an option
+    expiring on the 24th read "DTE 2"). The option data here is US-listed."""
+    import datetime as dt_mod
+    from zoneinfo import ZoneInfo
+    moment = now if now is not None else dt_mod.datetime.now(dt_mod.timezone.utc)
+    return moment.astimezone(ZoneInfo('America/New_York')).date()
+
+
 def _handle_options(mmr: MMR, args: argparse.Namespace):
     """Options data and trading commands."""
     import datetime as dt_mod
@@ -16213,11 +16762,11 @@ def _handle_options(mmr: MMR, args: argparse.Namespace):
         symbol = args.symbol.upper()
         dates = mmr.options_expirations(symbol)
         if not dates:
-            console.print(f'[dim]No expiration dates found for {escape(str(symbol))}[/dim]')
+            print_status(f'No expiration dates found for {symbol}', success=False)
             return
         import pandas as pd
         rows = []
-        today = dt_mod.date.today()
+        today = _option_market_date()
         for d in dates:
             exp_date = dt_mod.datetime.strptime(d, '%Y-%m-%d').date()
             dte = (exp_date - today).days
@@ -16228,7 +16777,7 @@ def _handle_options(mmr: MMR, args: argparse.Namespace):
         symbol = args.symbol.upper()
         expiration = _resolve_expiration(mmr, symbol, args.expiration) if args.expiration else None
         if args.expiration and expiration is None:
-            console.print(f'[dim]No expiration dates found for {escape(str(symbol))}[/dim]')
+            print_status(f'No expiration dates found for {symbol}', success=False)
             return
         if expiration and expiration != args.expiration:
             console.print(f'[dim]Using expiration: {escape(str(expiration))}[/dim]')
@@ -16240,7 +16789,7 @@ def _handle_options(mmr: MMR, args: argparse.Namespace):
             strike_max=args.strike_max,
         )
         if df.empty:
-            console.print(f'[dim]No chain data for {escape(str(symbol))}[/dim]')
+            print_status(f'No chain data for {symbol}', success=False)
             return
 
         # Format for display
@@ -16279,7 +16828,7 @@ def _handle_options(mmr: MMR, args: argparse.Namespace):
         symbol = args.symbol.upper()
         expiration = _resolve_expiration(mmr, symbol, args.expiration)
         if not expiration:
-            console.print(f'[dim]No expiration dates found for {escape(str(symbol))}[/dim]')
+            print_status(f'No expiration dates found for {symbol}', success=False)
             return
         if expiration != args.expiration:
             console.print(f'[dim]Using expiration: {escape(str(expiration))}[/dim]')
@@ -16297,7 +16846,7 @@ def _handle_options(mmr: MMR, args: argparse.Namespace):
             return
         expiration = _resolve_expiration(mmr, symbol, args.expiration)
         if not expiration:
-            console.print(f'[dim]No expiration dates found for {escape(str(symbol))}[/dim]')
+            print_status(f'No expiration dates found for {symbol}', success=False)
             return
         if expiration != args.expiration:
             console.print(f'[dim]Using expiration: {escape(str(expiration))}[/dim]')
@@ -16314,7 +16863,7 @@ def _handle_options(mmr: MMR, args: argparse.Namespace):
             return
         expiration = _resolve_expiration(mmr, symbol, args.expiration)
         if not expiration:
-            console.print(f'[dim]No expiration dates found for {escape(str(symbol))}[/dim]')
+            print_status(f'No expiration dates found for {symbol}', success=False)
             return
         if expiration != args.expiration:
             console.print(f'[dim]Using expiration: {escape(str(expiration))}[/dim]')
@@ -17145,14 +17694,23 @@ def _handle_universe(mmr: MMR, args: argparse.Namespace):
                 console.print(f'[red]Error resolving {escape(str(symbol))}: {escape(str(e))}[/red]')
 
     elif action == 'remove':
+        # As for `show` and `delete`: the accessor answers an empty universe
+        # for a name that is not stored, so `universe remove nope BHP` read
+        # 'Universe "nope" is empty' - in yellow, exit status 0, and nothing
+        # on standard output under --json (found 2026-12-21). Nothing was
+        # removed in any of these three cases: each is a failure (the two
+        # sentences that were right keep their words).
+        if args.name not in accessor.library.list_symbols():
+            print_status(f'No universe named "{args.name}"; nothing removed', success=False)
+            return
         universe = accessor.get(args.name)
         if not universe.security_definitions:
-            console.print(f'[yellow]Universe "{escape(str(args.name))}" is empty[/yellow]')
+            print_status(f'Universe "{args.name}" is empty', success=False)
             return
         conid = getattr(args, 'conid', None)
         rows, listings = _rows_to_remove(universe.security_definitions, args.symbol, conid)
         if conid is None and not listings:
-            console.print(f'[yellow]Symbol "{escape(str(args.symbol))}" not found in {escape(str(args.name))}[/yellow]')
+            print_status(f'Symbol "{args.symbol}" not found in {args.name}', success=False)
             return
         if not rows:
             # Nothing is written: either the ticker names several listings
@@ -18019,11 +18577,11 @@ _LOCAL_ONLY_STRAT_ACTIONS = {'create', 'signals', 'backtest', 'pnl'}
 # in the container volume; the host path is an empty shadow (see
 # trader.data.duckdb_store.ShadowedDatabaseError). Run from the host, these are
 # transparently re-executed inside the container so they see the live book.
-_DB_BACKED_COMMANDS = (_LOCAL_ONLY_COMMANDS | {
-    'portfolio-diff', 'pdiff', 'portfolio-risk', 'prisk', 'backtests', 'bts',
-    'sweep', 'walk-forward', 'bt-sweep', 'universe', 'u', 'history', 'strategies', 'strat',
-    'approve',
-}) - {'market-hours', 'mh'}
+# ONE definition, in the module that decides the same thing without importing
+# this one (trader/cli_front.py): every local-only command but market-hours,
+# and the commands that go through the trader as well as the database.
+from trader.cli_front import DB_BACKED_COMMANDS as _DB_BACKED_COMMANDS  # noqa: E402
+from trader.cli_front import _forwarded_role_args, _run_proxied  # noqa: E402,F401
 
 
 def _maybe_proxy_to_container(cmd: Optional[str]) -> None:
@@ -18069,82 +18627,6 @@ def _maybe_proxy_to_container(cmd: Optional[str]) -> None:
                            *_forwarded_role_args(), name, 'mmr', *sys.argv[1:]])
         return                          # unreachable unless execvp is stubbed
     sys.exit(_run_proxied(docker, name, sys.argv[1:]))
-
-
-def _forwarded_role_args() -> List[str]:
-    """``docker exec`` options that hand this shell's role to the proxied command.
-
-    ``['-e', 'MMR_ROLE']`` - the NAME only, so docker copies the value from this
-    process's environment and no role is ever written into an argv - when the
-    variable is set, else nothing (an operator's argv is unchanged). The
-    in-container CLI then judges the command as the same role this one did;
-    without it that CLI has no role and runs everything as operator. Nothing
-    else travels: never ``MMR_APPROVER_KEY``.
-    """
-    return ['-e', 'MMR_ROLE'] if 'MMR_ROLE' in os.environ else []
-
-
-def _run_proxied(docker: str, name: str, argv: List[str]) -> int:
-    """Run ``mmr <argv>`` in the container without a TTY, relaying signals.
-
-    ``docker exec`` without ``-t`` does not forward signals: killing the client
-    (a caller's timeout, Ctrl-C in a pipeline) used to leave the mmr process
-    running inside the container, still holding the DuckDB lock. The inner
-    shell records its pid (then ``exec``s mmr, so the pid IS mmr's) and the
-    SIGINT/SIGTERM/SIGHUP we receive is re-sent to it. SIGKILL of this process
-    cannot be relayed. Returns the in-container exit status.
-    """
-    import signal
-    import subprocess
-    import uuid
-    pidfile = f'/tmp/mmr-proxy-{uuid.uuid4().hex[:12]}.pid'
-    base = [docker, 'exec', '-u', 'trader', '-w', '/home/trader/mmr', name]
-    inner = ['sh', '-c', f'echo $$ > {pidfile}; exec mmr "$@"', 'mmr', *argv]
-    # Only the command itself carries the role (see _forwarded_role_args); the
-    # signal relay and the pidfile cleanup below run no mmr.
-    proc = subprocess.Popen([docker, 'exec', '-i', *base[2:-1], *_forwarded_role_args(), name, *inner])
-
-    def _relay(sig: int) -> None:
-        try:
-            subprocess.run(
-                [*base, 'sh', '-c', f'p=$(cat {pidfile} 2>/dev/null) && kill -{int(sig)} "$p"'],
-                capture_output=True, timeout=10)
-        except Exception:
-            pass
-
-    received: List[int] = []
-    received_at: List[float] = [0.0]
-
-    def _handler(signum, _frame):
-        if not received:
-            import time as _t
-            received_at[0] = _t.monotonic()
-        received.append(signum)
-        _relay(signum)
-
-    previous = {s: signal.signal(s, _handler) for s in (signal.SIGINT, signal.SIGTERM, signal.SIGHUP)}
-    import time
-    killed = False
-    try:
-        while True:
-            try:
-                rc = proc.wait(timeout=0.5)
-                break
-            except subprocess.TimeoutExpired:
-                # Escalate if the relayed signal was ignored for 10 s.
-                if received and not killed and time.monotonic() - received_at[0] > 10:
-                    _relay(signal.SIGKILL)
-                    killed = True
-    finally:
-        for s, h in previous.items():
-            signal.signal(s, h)
-        try:
-            subprocess.run([*base, 'rm', '-f', pidfile], capture_output=True, timeout=10)
-        except Exception:
-            pass
-    if received and rc == 0:
-        return 128 + received[0]
-    return rc if rc >= 0 else 128 - rc
 
 
 def main():
@@ -18214,17 +18696,37 @@ def main():
         # (still degrading gracefully if the service is down) — otherwise their
         # sizing silently falls back to the fixed base with no volatility/FX.
         _enrich = cmd in ('propose', 'session', 'reject')
-        if not is_local or _enrich:
+        # `proposals show` asks trader_service's catalogue what the conId the
+        # proposal is pinned to IS (`con_id_check` of the review block: the
+        # field the reviewer reads before approving). Never connected, it read
+        # `not checked: ... (Not connected. Call .connect() first.)` for every
+        # proposal, with the service running (found 2026-12-20). The listing
+        # and `proposals expire` ask no catalogue and stay local. With the
+        # service down the proposal is shown all the same and the field says
+        # why it is not checked: the command prints no warning of its own.
+        _asks_catalogue = cmd == 'proposals' and getattr(args, 'proposals_action', None) == 'show'
+        if not is_local or _enrich or _asks_catalogue:
             try:
                 mmr.connect(probe=True)
             except Exception as e:
-                if not getattr(args, 'json', False):
+                if _asks_catalogue:
+                    pass
+                elif not getattr(args, 'json', False):
                     console.print(f'[yellow]Warning: could not connect to trader_service: {escape(str(e))}[/yellow]')
                     console.print('[yellow]Some commands may fail.[/yellow]')
 
+        _watch = None
+        if getattr(args, 'json', False):
+            _console_said.clear()
+            _watch = _StdoutWatch(sys.stdout)
+            sys.stdout = _watch
         try:
             dispatch(mmr, args)
+            if _watch is not None:
+                _json_document_owed(_watch.wrote)
         finally:
+            if _watch is not None:
+                sys.stdout = _watch.stream
             mmr.close()
             if _restore_logging is not None:
                 # The command is over. What is left of the process - the

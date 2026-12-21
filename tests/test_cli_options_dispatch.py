@@ -11,8 +11,7 @@ Two layers are driven, both through the real ``mmr_cli.dispatch``:
   * the real ``MMR`` over a recording trader_service - what is asked of IB and
     which order reaches the server, end to end.
 
-Strict xfails assert the CORRECT behaviour for BUG-72 (a text that is not a
-date reaches IB as an expiry, and the first of several contracts is ordered).
+Regression cases cover invalid dates and ambiguous contract matches (BUG-72).
 """
 import contextlib
 import datetime as dt
@@ -916,11 +915,6 @@ def test_without_json_the_server_s_words_are_read_whole_whatever_is_in_brackets_
     assert text == _failure_text(action, 'SPY 2026-03-20 250.0P', said_by_the_server)
 
 
-@pytest.mark.xfail(strict=True, reason=(
-    "NEW-WP-28-1: without --json the CLI prints the server's words through a console that replaces ':name:' "
-    "with a pictogram (':100:', ':x:', ':on:' - any case), so a number, a ticker or a word that stands between "
-    "two colons in the server's reason is missing from what the operator reads; escaping the markup (the "
-    "repair sketched for BUG-141) does not stop it"))
 @pytest.mark.parametrize('side, action', [('buy', 'BUY'), ('sell', 'SELL')])
 @pytest.mark.parametrize('said_by_the_server', [
     'REJECTED: the order journal could not be read - order_journal.py:100: database is locked',
@@ -976,8 +970,11 @@ def test_what_the_server_says_about_a_placed_order_is_printed_whichever_option_w
     # ... and nothing the server's answer does not hold: the document whole. A note the command made
     # up for a placed order ("UNKNOWN: reconcile before retrying") is printed with the answer and was
     # looked at by nothing. (The answer here carries no note and no message of IB's: none is printed.)
+    # (`quantity`, since 2026-12-21: the size on the order the server's answer holds - a reply to an
+    # order typed as an amount named no size at all.)
     assert said == {'success': True, 'action': action, 'symbol': f'{typed.upper()} {expiry} {strike}{right}',
-                    'orderId': 20877, 'status': 'PreSubmitted', 'replaced': [_WITHDRAWN], 'ib_messages': []}, (
+                    'orderId': 20877, 'status': 'PreSubmitted', 'replaced': [_WITHDRAWN], 'ib_messages': [],
+                    'quantity': float(quantity)}, (
         f'{side} {typed} {" ".join(words)}: the server placed the order and the command printed {said!r}')
     assert mmr_cli._exit_code == 0
 
@@ -1829,8 +1826,6 @@ def test_today_a_limit_typed_with_market_reaches_the_server_as_both(side, action
 # BUG-72
 # --------------------------------------------------------------------------
 
-@pytest.mark.xfail(strict=True, reason='BUG-72: a text that is not a date is passed to IB as an expiry '
-                                       '(a contract month is answered with every expiry of the month)')
 @pytest.mark.parametrize('side', ['buy', 'sell'])
 @pytest.mark.parametrize('text', ['2026-03', '202603', 'foobar', '2026-13-45'])
 def test_an_expiry_that_is_not_a_date_places_no_order(side, text):
@@ -1839,8 +1834,6 @@ def test_an_expiry_that_is_not_a_date_places_no_order(side, text):
     assert desk.orders == []
 
 
-@pytest.mark.xfail(strict=True, reason='BUG-72: option resolution orders the first of several contracts IB '
-                                       'returns instead of refusing the request')
 @pytest.mark.parametrize('ib_order', [(111, 222), (222, 111)])
 def test_a_contract_month_answered_with_two_expiries_places_no_order(ib_order, capsys):
     """`-e 2026-03`: IB answers a contract month with every expiry in it. The

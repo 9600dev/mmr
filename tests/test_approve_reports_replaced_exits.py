@@ -106,7 +106,7 @@ OUTCOMES = {
 # answers success there today, and which it should be is undecided.
 _THE_REPLY_IS_A_DECISION = pytest.mark.xfail(strict=True, reason=(
     'decision needed: new (U05 review; decide with N5 and U29) - BUG-36 A, the reply: approve answers plain '
-    'success, and `mmr approve` prints "approved and executed", for a placement whose proposal row could not '
+    'success, and `mmr approve` prints "approved and submitted", for a placement whose proposal row could not '
     'be marked. Answering UNKNOWN moves an AutoExecutor close onto a return that records neither the bar nor '
     'the cooldown (tests/test_approve_unrecorded_submission.py, tests/test_approve_exit_orders.py)'))
 _KINDS = [pytest.param(kind, marks=_THE_REPLY_IS_A_DECISION)
@@ -145,8 +145,8 @@ def test_approve_keeps_what_the_placement_replaced(tmp_duckdb_path, kind, replac
 # --------------------------------------------------------------------------
 
 _SAID = {      # kind -> what `mmr approve 1` prints with nothing replaced (as it always did)
-    'placed': 'Proposal #1 approved and executed. Order IDs: [41]',
-    'placed as a reduction and an opening': 'Proposal #1 approved and executed. Order IDs: [71, 72]',
+    'placed': 'Proposal #1 approved and submitted. Order IDs: [41]',
+    'placed as a reduction and an opening': 'Proposal #1 approved and submitted. Order IDs: [71, 72]',
     'placed, and the proposal row could not be marked': (
         'Approve #1 failed: UNKNOWN: proposal #1: order(s) [41] were submitted; the proposal is FAILED, not '
         'APPROVED, and could not be marked EXECUTED - reconcile broker orders before retrying'),
@@ -275,8 +275,8 @@ def test_approve_all_says_for_each_proposal_what_its_own_placement_replaced(tmp_
 
     ids = {order['proposal_id']: order['order_id'] for order in rpc.trader.orders}
     said = ' '.join(out.split())
-    assert f'Proposal #1 approved and executed. Order IDs: [{ids[1]}]. Replaced: {STOP}' in said
-    assert f'Proposal #2 approved and executed. Order IDs: [{ids[2]}]' in said
+    assert f'Proposal #1 approved and submitted. Order IDs: [{ids[1]}]. Replaced: {STOP}' in said
+    assert f'Proposal #2 approved and submitted. Order IDs: [{ids[2]}]' in said
     assert said.count('Replaced:') == 1 and said.count('order 12') == 1 and exit_code == 0
 
 
@@ -324,7 +324,7 @@ def test_an_approved_close_beside_the_operators_stop_tells_the_operator_the_stop
     said = json.loads(out)
     assert said['success'] is True and exit_code == 0
     assert said['message'] == (
-        f'Proposal #{proposal_id} approved and executed. Order IDs: [{close_trade.order.orderId}]. Replaced: '
+        f'Proposal #{proposal_id} approved and submitted. Order IDs: [{close_trade.order.orderId}]. Replaced: '
         f'cancelled working STP SELL 2 AUDIT stop 8 (order {stop_id}) — reducing orders may not exceed the position')
 
 

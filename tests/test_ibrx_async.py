@@ -37,11 +37,13 @@ def _make_contract(symbol='TEST', conId=12345, exchange='ASX', currency='AUD'):
                     exchange=exchange, currency=currency)
 
 
-def _make_ticker_with_depth(bids_levels=3, asks_levels=3, delay=0.01):
+def _make_ticker_with_depth(bids_levels=5, asks_levels=5, delay=0.01):
     """Return a Ticker and schedule depth data delivery after *delay*.
 
     The ticker is returned empty; a background task populates domBids/domAsks
     and fires updateEvent after the delay, matching real IB behavior.
+    The default is the whole book a request asks for (5 rows a side): a
+    shorter one is waited on for DEPTH_QUIET_S before it is answered.
     """
     ticker = Ticker()
     bids = [DOMLevel(price=100.0 - i * 0.01, size=(bids_levels - i) * 100, marketMaker='')

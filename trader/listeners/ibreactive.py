@@ -353,6 +353,9 @@ class IBAIORx():
         # reconnect: an entry is a stream requested on this connection or an
         # earlier one.
         self._streaming_contracts: Dict[int, Contract] = {}
+        # Number of transient readers sharing a stream they opened. A
+        # persistent subscription takes ownership by removing this entry.
+        self._shortable_readers: Dict[int, int] = {}
         # The keys of the streams above that were MADE as delayed (a request
         # that went out inside the delayed bracket: type 3, the request, type
         # 1). Written and discarded where the record above is. A recovery pass
@@ -703,6 +706,8 @@ class IBAIORx():
         # silently dies (symptom: ``ib.portfolio()`` returns 49 items but
         # MMR's Portfolio cache stays at 0 because updatePortfolio events
         # fire on the new instance with no listeners).
+        self.pnl_cache.clear()
+        self._shortable_readers.clear()
         preserved = _snapshot_event_handlers(self.ib)
 
         # Create a fresh IB instance to avoid stale socket state
@@ -776,6 +781,8 @@ class IBAIORx():
             self.ib.disconnect()
         except Exception:
             pass
+        self.pnl_cache.clear()
+        self._shortable_readers.clear()
         preserved = _snapshot_event_handlers(self.ib)
         self.ib = new_ib()
         ib_informational.install(self.ib)
@@ -924,6 +931,7 @@ class IBAIORx():
         reqId = self._sent_req_id(reqId)
         if stream_key is not None:
             self._note_stream(stream_key, contract, delayed, made=reqId >= 0)
+            self._shortable_readers.pop(stream_key, None)
 
         if delayed:
             self.ib.reqMarketDataType(1)
@@ -1005,6 +1013,8 @@ class IBAIORx():
         reqId = self._sent_req_id(reqId)
         if stream_key is not None:
             self._note_stream(stream_key, contract, delayed, made=reqId >= 0)
+            if release_into is None:
+                self._shortable_readers.pop(stream_key, None)
 
         if delayed:
             self.ib.reqMarketDataType(1)
@@ -1125,6 +1135,8 @@ class IBAIORx():
                 ),
                 asend_result=True
             )
+
+            self.pnl_cache[contract.conId] = True
 
         filter: Observable[PnLSingle] = self.pnl_subject.pipe(
             ops.filter(lambda pnl: pnl.conId == contract.conId)  # type: ignore
@@ -1440,6 +1452,13 @@ class IBAIORx():
         # connection, one market-data line per symbol ever asked about.
         _, had_stream = self._live_ticker(contract)
         try:
+            key = hash(contract)
+        except (TypeError, ValueError):
+            key = None
+        temporary = key is not None and (not had_stream or key in self._shortable_readers)
+        if temporary:
+            self._shortable_readers[key] = self._shortable_readers.get(key, 0) + 1
+        try:
             result = await self.__get_single_mrkt_data(
                 contract,
                 tick_list=[TickList.Shortable],
@@ -1448,13 +1467,13 @@ class IBAIORx():
             )
             return num(result.shortableShares)
         finally:
-            if not had_stream:
-                try:
-                    self._streaming_contracts.pop(hash(contract), None)
-                    self._streaming_delayed.discard(hash(contract))
-                except Exception:
-                    pass            # an unqualified contract is not hashable
-                self._cancel_stream_quietly(contract)
+            if temporary and key in self._shortable_readers:
+                self._shortable_readers[key] -= 1
+                if not self._shortable_readers[key]:
+                    del self._shortable_readers[key]
+                    self._streaming_contracts.pop(key, None)
+                    self._streaming_delayed.discard(key)
+                    self._cancel_stream_quietly(contract)
 
     async def get_snapshot(
         self,
@@ -1467,6 +1486,12 @@ class IBAIORx():
             delayed=delayed,
         )
 
+    # A depth request, once its first rows are in: how long without an update
+    # ends the wait for a book that has not filled (a thin book), and the most
+    # that is waited for a side that stays short while updates keep coming.
+    DEPTH_QUIET_S = 0.5
+    DEPTH_SETTLE_S = 2.0
+
     async def get_market_depth(
         self,
         contract: Contract,
@@ -1477,6 +1502,15 @@ class IBAIORx():
 
         Returns dict with bids, asks, and top-of-book quote data.
         Raises TimeoutError if no depth data arrives within 5 seconds.
+
+        IB sends a book one row per message, and ib_async hands the rows over
+        in whatever batches the socket read them in, so the first update can
+        hold any part of the book (seen on the paper gateway 2026-12-21 for
+        ``--rows 5``: 4 bids and no asks, and 5 bids and no asks).  After the
+        first data the answer is therefore held until BOTH sides hold
+        ``num_rows`` rows.  A thin book may never do so: it is answered as it
+        stands once no update has come for ``DEPTH_QUIET_S``, and in any case
+        ``DEPTH_SETTLE_S`` after the first data.
         """
         # IB's reqMktDepth does not support SMART routing (error 10092).
         # If the contract uses SMART with a primaryExchange, swap to the
@@ -1497,22 +1531,40 @@ class IBAIORx():
         # instead of polling.  The callback fires on the event loop whenever
         # ib_async pushes a depth update, so we wake up immediately rather
         # than burning 200ms sleep cycles.
-        _ready = asyncio.Event()
+        _updated = asyncio.Event()
 
         def _on_depth_update(ticker):
             if ticker.domBids or ticker.domAsks:
-                _ready.set()
+                _updated.set()
+
+        def _both_sides_full() -> bool:
+            return len(ticker.domBids) >= num_rows and len(ticker.domAsks) >= num_rows
 
         ticker.updateEvent += _on_depth_update
 
         try:
-            await asyncio.wait_for(_ready.wait(), timeout=5.0)
-        except asyncio.TimeoutError:
-            self.ib.cancelMktDepth(depth_contract, isSmartDepth=is_smart_depth)
-            raise TimeoutError(
-                f'No market depth data received for {contract.symbol} within 5s. '
-                f'Check that you have Level 2 market data subscriptions for this exchange.'
-            )
+            try:
+                await asyncio.wait_for(_updated.wait(), timeout=5.0)
+            except asyncio.TimeoutError:
+                self.ib.cancelMktDepth(depth_contract, isSmartDepth=is_smart_depth)
+                raise TimeoutError(
+                    f'No market depth data received for {contract.symbol} within 5s. '
+                    f'Check that you have Level 2 market data subscriptions for this exchange.'
+                )
+
+            # The first update is a part of the book, not the book.
+            loop = asyncio.get_running_loop()
+            settle_by = loop.time() + self.DEPTH_SETTLE_S
+            while not _both_sides_full():
+                _updated.clear()
+                remaining = settle_by - loop.time()
+                if remaining <= 0:
+                    break
+                try:
+                    await asyncio.wait_for(
+                        _updated.wait(), timeout=min(self.DEPTH_QUIET_S, remaining))
+                except asyncio.TimeoutError:
+                    break   # quiet, or the bound: the book is answered as it stands
         finally:
             ticker.updateEvent -= _on_depth_update
 
@@ -1794,8 +1846,38 @@ class IBAIORx():
         if market_cap_above > 0:
             sub.marketCapAbove = Decimal(str(market_cap_above))
 
-        results = await self.ib.reqScannerDataAsync(sub, [], [])
+        # IB answers a scan it will not serve with an ERROR for the request -
+        # 162 "Market Scanner is not configured for one of the chosen
+        # locations" for STK.AU.ASX on the paper gateway, 2026-12-21 - and
+        # ib_async ends the request with the rows it has: none. The caller was
+        # handed an empty list, `mmr scan` printed nothing and exited 0, and
+        # the only trace was an ERROR line in the trader log. The error of
+        # THIS request (its id is read off the client's counter before the
+        # call, which sends at once) is kept and raised with IB's words.
+        # Informational messages about the request (162 "API scanner
+        # subscription cancelled", 365) are not refusals.
+        from logging import ERROR as _ERROR   # `logging` is this module's logger, not the library
+        request_id = self.ib.client._reqIdSeq
+        refusals: list = []
+
+        def _note_refusal(reqId, errorCode, errorString, *_rest):
+            try:
+                if reqId == request_id and ib_informational.ib_log_level(errorCode, errorString) >= _ERROR:
+                    refusals.append((errorCode, ' '.join(str(errorString).split())))
+            except Exception:
+                pass
+
+        self.ib.errorEvent += _note_refusal
+        try:
+            results = await self.ib.reqScannerDataAsync(sub, [], [])
+        finally:
+            self.ib.errorEvent -= _note_refusal
         scans = list(results or [])
+        if refusals and not scans:
+            code, text = refusals[0]
+            raise RuntimeError(
+                f'IB refused the market scan (error {code}): {text} '
+                f'[location {location_code}, scan {scan_code}, instrument {instrument}]')
 
         # IB's scanner message carries only conId/symbol/secType/localSymbol/
         # tradingClass/marketName (see ib_async decoder.scannerData) — NOT

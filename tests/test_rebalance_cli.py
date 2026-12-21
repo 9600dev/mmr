@@ -320,3 +320,15 @@ def test_a_sleeve_with_no_executed_orders_is_planned_without_asking_for_executio
     gw = FakeGateway(prices=PRICES, fail_evidence=True)
     code, _ = _run(['plan', str(path), *TODAY], gw)
     assert code == 0 and 'execution_evidence' not in gw.method_names
+
+
+def test_status_takes_its_sleeve_as_the_other_commands_do(tmp_path):
+    """`plan`, `propose` and `reconcile` take `--sleeve NAME`; `status --sleeve NAME` answered
+    "unrecognized arguments" (found 2026-12-21). Both spellings name the sleeve now, and they
+    answer the same."""
+    write_targets(tmp_path, sleeve_dir=True)
+    gw = FakeGateway(fills=held(AAPL=20), positions={'AAPL': 20}, prices=PRICES)
+    bare = _run(['status', 's2p', '--targets-dir', str(tmp_path), '--json'], gw)
+    named = _run(['status', '--sleeve', 's2p', '--targets-dir', str(tmp_path), '--json'], gw)
+    both = _run(['status', 's2p', '--sleeve', 's2p', '--targets-dir', str(tmp_path), '--json'], gw)
+    assert bare[0] == 0 and bare == named == both

@@ -31,6 +31,7 @@ Design notes:
 """
 from __future__ import annotations
 
+from concurrent.futures import Future
 import functools
 import html as _html
 import logging
@@ -244,12 +245,35 @@ def fetch_cash() -> Optional[dict]:
     return _call(lambda m: m.account_cash())
 
 
-def fetch_snapshot() -> Optional[dict]:
-    return _call(lambda m: m.portfolio_snapshot())
+def fetch_snapshot(portfolio=None) -> Optional[dict]:
+    return _call(lambda m: m.portfolio_snapshot(portfolio_df=portfolio))
 
 
 def fetch_status() -> Optional[dict]:
     return _call(lambda m: m.status())
+
+
+def fetch_trading_mode() -> Optional[str]:
+    """'paper' or 'live': the account the trader_service this page talks to is
+    pinned to, as that service states it; None when it cannot be asked. Never
+    this process's own setting (``MMR.trading_mode``)."""
+    return _call(lambda m: m.trading_mode())
+
+
+def approval_confirmation(trading_mode: Optional[str]) -> dict:
+    """What the approve button's confirmation says an approval does.
+
+    It read 'LIVE ORDER ... This places a real order.' on every stack, a paper
+    one included (2026-12-21). The words now follow the mode the trader
+    service reports; a mode that could not be read is said to be unknown and
+    is worded as the one that costs money.
+    """
+    if trading_mode == 'paper':
+        return {'label': 'PAPER ORDER', 'effect': 'This places an order on the PAPER account.'}
+    if trading_mode == 'live':
+        return {'label': 'LIVE ORDER', 'effect': 'This places a real order.'}
+    return {'label': 'ORDER (trading mode NOT read)',
+            'effect': 'The trader service did not say whether it is on paper or live: this may place a real order.'}
 
 
 def _risk_history_ttl() -> float:
@@ -276,16 +300,16 @@ def _make_risk_history_cache():
 _RISK_HISTORY_CACHE = _make_risk_history_cache()
 
 
-def fetch_risk() -> Optional[dict]:
-    return _call(lambda m: m.risk_report(history_cache=_RISK_HISTORY_CACHE))
+def fetch_risk(portfolio=None) -> Optional[dict]:
+    return _call(lambda m: m.risk_report(history_cache=_RISK_HISTORY_CACHE, portfolio_df=portfolio))
 
 
 def fetch_risk_limits() -> Optional[dict]:
     return _call(lambda m: m.get_risk_limits())
 
 
-def fetch_positions() -> list[dict]:
-    return _records(_call(lambda m: m.portfolio()))
+def fetch_positions():
+    return _call(lambda m: m.portfolio())
 
 
 def fetch_strategies() -> list[dict]:
@@ -298,10 +322,56 @@ def fetch_strategies() -> list[dict]:
     return rows
 
 
+def _review_terms(detail: dict) -> tuple[str, str]:
+    """Format only the fields from MMR.proposal_detail's trusted block."""
+    from trader.sdk import figure_in_full
+    p = detail['trusted']
+    if p.get('status') != 'PENDING':
+        raise ValueError('No longer pending')
+    contract = p.get('contract')
+    check = p.get('con_id_check') or ''
+    if check.startswith('DIFFERS') or check == 'not an integer':
+        raise ValueError(check)
+    if p.get('sec_type') in ('OPT', 'FOP') and not contract:
+        raise ValueError(check or 'Option contract unverified')
+    name = contract or p['symbol']
+    if p.get('con_id'):
+        name += f" · conId {p['con_id']}"
+        if check.startswith('not checked'):
+            name += ' (listing unverified)'
+    terms = [p.get('sec_type'), p.get('exchange'), p.get('currency'), p['order_type']]
+    if p.get('limit_price') is not None:
+        terms.append('@' + figure_in_full(p['limit_price']))
+    terms.append(p.get('tif'))
+    if p.get('good_till_date'):
+        terms.append(str(p['good_till_date']))
+    if p.get('outside_rth'):
+        terms.append('outside regular hours')
+    if p.get('allow_overnight'):
+        terms.append('overnight enabled')
+    if p.get('exit_type') and p['exit_type'] != 'NONE':
+        terms.append(p['exit_type'])
+    for field, label in [('take_profit_price', 'target'), ('stop_loss_price', 'stop'),
+                         ('trailing_stop_amount', 'trail amount'), ('trailing_stop_percent', 'trail %')]:
+        if p.get(field) is not None:
+            terms.append(label + ' ' + figure_in_full(p[field]))
+    return name, ' · '.join(t for t in terms if t)
+
+
 def fetch_proposals() -> list[dict]:
     # No status filter -> every proposal, with a 'status' column.
     rows = _records(_call(lambda m: m.proposals(limit=100)))
     for r in rows:
+        r['instrument'] = r.get('contract') or r['symbol']
+        r['terms'] = r.get('order') or ''
+        if r.get('status') == 'PENDING':
+            try:
+                detail = _call(lambda m: m.proposal_detail(int(r['id'])))
+                r['instrument'], r['terms'] = _review_terms(detail)
+            except Exception as ex:
+                r['review_error'] = f'Cannot verify terms ({ex})'
+        elif r.get('status') == 'EXECUTED':
+            r['display_status'] = (r.get('outcome') or 'unknown').upper().replace('_', ' ')
         raw = r.get('reasoning') or ''
         r['reasoning_preview'] = _preview(raw)
         r['reasoning_html'] = _render_md(raw)
@@ -317,20 +387,53 @@ def healthz():
     return {'ok': True}
 
 
-@app.get('/')
-def dashboard(request: Request, flash: str = ''):
-    access_token = _check_access(request)
+# Only in-flight reads are shared. Authentication, rendering, form tokens
+# and flash messages remain request-local. There is no TTL for trading data.
+_refresh_lock = threading.Lock()
+_refresh: Optional[Future] = None
+
+
+def _read_sections():
+    global _refresh
+    with _refresh_lock:
+        owner = _refresh is None
+        if owner:
+            _refresh = Future()
+        pending = _refresh
+    if not owner:
+        return pending.result()
+    try:
+        data = _fetch_sections()
+        pending.set_result(data)
+        return data
+    except BaseException as exc:
+        pending.set_exception(exc)
+        raise
+    finally:
+        with _refresh_lock:
+            if _refresh is pending:
+                _refresh = None
+
+
+def _invalidate_refresh():
+    global _refresh
+    with _refresh_lock:
+        _refresh = None
+
+
+def _fetch_sections():
     sections: dict[str, Any] = {}
     errors: dict[str, str] = {}
     fetchers: dict[str, Callable[[], Any]] = {
         'cash': fetch_cash,
-        'snapshot': fetch_snapshot,
-        'status': fetch_status,
-        'risk': fetch_risk,
-        'risk_limits': fetch_risk_limits,
         'positions': fetch_positions,
+        'snapshot': lambda: fetch_snapshot(sections['positions']),
+        'status': fetch_status,
+        'risk': lambda: fetch_risk(sections['positions']),
+        'risk_limits': fetch_risk_limits,
         'strategies': fetch_strategies,
         'proposals': fetch_proposals,
+        'trading_mode': fetch_trading_mode,
     }
     timings: dict[str, float] = {}
     for key, fn in fetchers.items():
@@ -343,6 +446,15 @@ def dashboard(request: Request, flash: str = ''):
             errors[key] = f'{type(exc).__name__}: {exc}'
         timings[key] = (time.perf_counter() - t0) * 1000.0
 
+    sections['positions'] = _records(sections.get('positions'))
+    return sections, errors, timings
+
+
+@app.get('/')
+def dashboard(request: Request, flash: str = ''):
+    access_token = _check_access(request)
+    sections, errors, durations = _read_sections()
+    timings = durations.copy()
     strategies = sections.get('strategies') or []
     t0 = time.perf_counter()
     response = _TEMPLATES.TemplateResponse(request, 'dashboard.html', {
@@ -355,6 +467,8 @@ def dashboard(request: Request, flash: str = ''):
         'strategies': strategies,
         'enabled_count': sum(1 for s in strategies if s.get('enabled')),
         'proposals': sections.get('proposals') or [],
+        'trading_mode': sections.get('trading_mode'),
+        'approval': approval_confirmation(sections.get('trading_mode')),
         'errors': errors,
         'flash': flash,
         'csrf_token': _CSRF_TOKEN,
@@ -419,6 +533,8 @@ def approve(pid: int, request: Request, csrf_token: str = Form(''), token: str =
     except Exception as exc:  # noqa: BLE001
         logger.warning('approve #%s failed: %s', pid, exc)
         msg = f'#{pid} approve error: {type(exc).__name__}: {exc}'
+    finally:
+        _invalidate_refresh()
     return RedirectResponse(url=_dashboard_url(msg, access_token), status_code=303)
 
 
@@ -433,6 +549,8 @@ def reject(pid: int, request: Request, reason: str = Form(''), csrf_token: str =
     except Exception as exc:  # noqa: BLE001
         logger.warning('reject #%s failed: %s', pid, exc)
         msg = f'#{pid} reject error: {type(exc).__name__}: {exc}'
+    finally:
+        _invalidate_refresh()
     return RedirectResponse(url=_dashboard_url(msg, access_token), status_code=303)
 
 

@@ -34,7 +34,7 @@ class FakeMMR:
                                'USD': {'cash': 500.0, 'exchange_rate': 1.37, 'base_value': 685.0}},
                 'total_base_value': 1685.0}
 
-    def portfolio_snapshot(self):
+    def portfolio_snapshot(self, *, portfolio_df=None):
         return {'currency': 'CAD', 'total_value': 150000.0, 'net_liquidation': 210000.0,
                 'daily_pnl': -321.5, 'position_count': len(SYMBOLS), 'exposure_pct': 0.71,
                 'movers': [], 'timestamp': '2026-11-05 10:00:00'}
@@ -43,7 +43,7 @@ class FakeMMR:
         return {'connected': True, 'account': 'U1234567', 'leverage': 0.71, 'cushion': 0.4,
                 'account_values': {'BuyingPower': {'value': 400000.0, 'currency': 'CAD'}}}
 
-    def risk_report(self, history_cache=None):
+    def risk_report(self, history_cache=None, *, portfolio_df=None):
         self.risk_caches.append(history_cache)
         return {'total_positions': len(SYMBOLS), 'net_liquidation': 210000.0,
                 'gross_exposure_pct': 0.71, 'net_exposure_pct': 0.71,
@@ -67,6 +67,9 @@ class FakeMMR:
         return pd.DataFrame([{'name': f'strat{i}', 'state': 'RUNNING' if i % 2 else 'STOPPED',
                               'state_code': 3, 'bar_size': '1 min', 'conids': [1000 + i],
                               'hist_days_prior': 5, 'auto_execute': False} for i in range(5)])
+
+    def proposal_detail(self, pid):
+        return {'trusted': {'symbol': SYMBOLS[pid % 15], 'order_type': 'MARKET', 'status': 'PENDING'}}
 
     def proposals(self, status=None, limit=50):
         return pd.DataFrame([{
@@ -153,7 +156,7 @@ def test_markdown_render_memoised_and_still_sanitized(client, monkeypatch):
 def test_section_failure_still_degrades_to_banner(client, monkeypatch):
     c, fake = client
 
-    def boom(history_cache=None):
+    def boom(history_cache=None, *, portfolio_df=None):
         raise ConnectionError('trader_service down')
 
     monkeypatch.setattr(fake, 'risk_report', boom)
@@ -346,3 +349,99 @@ def test_a_list_that_cannot_be_read_never_changes_what_the_page_says_of_the_orde
                                          '#12 approve failed: PARTIAL: the opening remainder was refused')
         assert any('#12' in record.getMessage() and 'replaced' in record.getMessage().lower()
                    for record in caplog.records if record.levelno >= logging.WARNING)
+
+
+# --------------------------------------------------------------------------- what the approve button says it does
+
+@pytest.mark.parametrize('mode, label, effect', [
+    ('paper', 'PAPER ORDER: approve proposal #0', 'This places an order on the PAPER account.'),
+    ('live', 'LIVE ORDER: approve proposal #0', 'This places a real order.'),
+    (None, 'ORDER (trading mode NOT read): approve proposal #0', 'this may place a real order.'),
+])
+def test_the_approve_confirmation_names_the_mode_the_trader_service_reports(client, mode, label, effect):
+    """Seen on the paper stack on 2026-12-21: the confirmation read 'LIVE ORDER ... This places a real
+    order.' whatever the stack was. It follows the service's own statement now, and a mode that could
+    not be read is worded as the one that costs money."""
+    c, fake = client
+    fake.trading_mode = lambda: mode
+    body = c.get('/').text
+    assert label in body and effect in body
+    if mode == 'paper':
+        assert 'LIVE ORDER' not in body and 'real order' not in body
+
+
+def test_a_service_that_cannot_say_its_mode_does_not_cost_the_page(client):
+    c, fake = client
+    assert not hasattr(fake, 'trading_mode')
+    r = c.get('/')
+    assert r.status_code == 200 and 'ORDER (trading mode NOT read): approve proposal #0' in r.text
+
+
+@pytest.mark.parametrize('status', [{'connected': False}, {'account_values': {'NetLiquidation': {
+    'value': 10000, 'currency': 'CAD'}}}])
+def test_partial_service_reply_and_flat_book(client, status):
+    c, fake = client
+    fake.status = lambda: status
+    fake.portfolio_snapshot = lambda **kw: dict(position_count=0, total_value=0, daily_pnl=0)
+    response = c.get('/')
+    assert response.status_code == 200
+    header = response.text.split('<header>')[1].split('</header>')[0]
+    if 'account_values' in status:
+        assert '10,000.00' in header
+    else:
+        assert 'Trader disconnected' in response.text
+        assert '—' in header
+
+
+def test_approver_reads_verified_contract_terms_and_actual_outcome(client):
+    c, fake = client
+    fake.proposals = lambda **kw: pd.DataFrame([
+        dict(id=1, symbol='F', action='BUY', conf='60%', size='2 ct', order='LMT @0.01',
+             contract='unverified words', status='PENDING'),
+        dict(id=2, symbol='F', action='BUY', conf='100%', status='EXECUTED', outcome='cancelled_unfilled')])
+    trusted = dict(symbol='F', sec_type='OPT', status='PENDING', contract='F 2026-12-31 12.5 C',
+                   con_id=42, con_id_check='names F', order_type='LIMIT', limit_price=.01, tif='DAY',
+                   stop_loss_price=.005, currency='USD', outside_rth=True)
+    fake.proposal_detail = lambda pid: {'trusted': trusted}
+    page = c.get('/').text
+    prompt = page.split('data-confirm="')[1].split('"')[0]
+    for text in ('F 2026-12-31 12.5 C', '@0.01', 'stop 0.005', 'DAY', 'outside regular hours', 'conId 42'):
+        assert text in prompt and page.count(text) >= 2
+    assert 'unverified words' not in page and 'CANCELLED UNFILLED' in page
+    assert '60%' in page and '100%' in page
+    trusted.update(contract=None, con_id_check='DIFFERS')
+    page = c.get('/').text
+    assert 'Cannot verify terms' in page and '/proposals/1/approve' not in page
+
+
+def test_concurrent_refreshes_share_only_inflight_reads(client, monkeypatch):
+    from concurrent.futures import ThreadPoolExecutor
+    import threading
+
+    entered, release = threading.Event(), threading.Event()
+    reads = []
+
+    def load():
+        reads.append(1)
+        entered.set()
+        assert release.wait(5)
+        return object()
+    monkeypatch.setattr(webapp, '_fetch_sections', load)
+    with ThreadPoolExecutor(max_workers=3) as pool:
+        first = pool.submit(webapp._read_sections)
+        assert entered.wait(5)
+        joined = threading.Event()
+        original = webapp._refresh.result
+
+        def wait():
+            joined.set()
+            return original()
+        monkeypatch.setattr(webapp._refresh, 'result', wait)
+        second = pool.submit(webapp._read_sections)
+        assert joined.wait(5)
+        webapp._invalidate_refresh()
+        release.set()
+        third = pool.submit(webapp._read_sections)
+        assert first.result() is second.result()
+        assert first.result() is not third.result()
+        assert len(reads) == 2
