@@ -1326,7 +1326,6 @@ class MMR:
         client and permanent ID until the service is upgraded. Only the current
         service knows which orders were released during reconnect.
         """
-        from trader.trading.order_identity import order_identity
         try:
             rows = self._rpc.rpc(return_type=list[Trade]).get_working_trades()
         except AttributeError as ex:
@@ -1335,15 +1334,26 @@ class MMR:
         else:
             if isinstance(rows, (list, tuple)):
                 return list(rows)
-        history = self._rpc.rpc(return_type=dict[int, list[Trade]]).get_trades() or {}
+        return [t for t in self._latest_trades() if t.orderStatus.status not in self._ENDED_ORDER_STATUSES]
+
+    def _latest_trades(self) -> list[Trade]:
+        """Newest update for each IB identity, including ended trades.
+
+        Each history is newest-first and can contain multiple API clients
+        or multiple manual orders with orderId zero.
+        """
+        from trader.trading.order_identity import order_identity
+        history = self._rpc.rpc(return_type=dict[int, list[Trade]]).get_trades()
         latest: dict[tuple, Trade] = {}
         for number, updates in history.items():
+            if not updates:
+                raise ValueError(f'Incomplete trade history for order {number}')
             for t in updates:
                 order = getattr(t, 'order', None)
                 key = order_identity(getattr(order, 'clientId', None), getattr(order, 'orderId', None),
                                      getattr(order, 'permId', None))
                 latest.setdefault(key or ('number', number), t)
-        return [t for t in latest.values() if t.orderStatus.status not in self._ENDED_ORDER_STATUSES]
+        return list(latest.values())
 
     @staticmethod
     def _working_limits(trades, symbol, con_id=None) -> list:
@@ -1629,18 +1639,15 @@ class MMR:
         return df
 
     def trades(self) -> pd.DataFrame:
-        """Active trades in the book."""
-        trades_raw: dict[int, list[Trade]] = self._rpc.rpc(
-            return_type=dict[int, list[Trade]]
-        ).get_trades()
-
+        """Current and ended trades, one row per broker order identity."""
         rows = []
-        for trade_id, trade_list in trades_raw.items():
-            t = trade_list[0]
+        for t in self._latest_trades():
             rows.append({
                 'conId': t.contract.conId,
                 'symbol': t.contract.symbol,
                 'orderId': t.order.orderId,
+                'clientId': getattr(t.order, 'clientId', None),
+                'permId': getattr(t.order, 'permId', None),
                 'orderRef': str(getattr(t.order, 'orderRef', '') or ''),
                 'action': t.order.action,
                 'status': t.orderStatus.status,

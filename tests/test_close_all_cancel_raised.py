@@ -372,3 +372,28 @@ def test_a_refused_close_after_an_answered_cancel_all_ends_in_the_line_it_always
     assert result.flat.endswith('close-all-positions: 1 of 2 position(s) NOT confirmed closed: T. Check '
                                 '`mmr orders` and `mmr portfolio` before closing again.')
     assert rpc.names.count('get_trades') == 0 and result.returncode == 1
+
+
+@pytest.mark.parametrize('identify', [True, False])
+def test_close_report_preserves_another_clients_order_under_our_close_number(identify, monkeypatch):
+    from trader import mmr_cli
+
+    own = AccountRpc._as_a_trade(F_STOP)
+    other = AccountRpc._as_a_trade(ORB_STOP)
+    other.order.orderId = own.order.orderId
+    other.order.clientId = 9
+    other.order.permId = 9001
+    rpc = _nothing_cancelled(get_trades=lambda: {own.order.orderId: [own, other]})
+    mmr = sdk_over(rpc)
+
+    def snapshot(order_ids):
+        assert order_ids == [own.order.orderId]
+        if not identify:
+            raise TimeoutError()
+        return {'client_id': own.order.clientId}
+
+    monkeypatch.setattr(mmr, 'execution_snapshot', snapshot)
+    lines = mmr_cli._report_orders_left_working(mmr, [own.order.orderId])
+    assert len(lines) == (1 if identify else 2)
+    assert any('BHP' in line and 'client 9, permId 9001' in line for line in lines)
+    assert all(('may be a close' in line) != identify for line in lines)

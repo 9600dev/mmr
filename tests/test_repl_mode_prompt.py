@@ -383,6 +383,7 @@ def _run_repl(sdk, keys: str, tmp_path, monkeypatch) -> str:
     from prompt_toolkit.output.plain_text import PlainTextOutput
 
     monkeypatch.setenv('HOME', str(tmp_path))            # the REPL keeps its history under ~
+    monkeypatch.setenv('TERM', 'xterm-256color')         # dumb terminals never redraw a changed prompt
     monkeypatch.setattr(mmr_cli, '_interactive', False)   # repl() sets it; restore afterwards
     drawn = io.StringIO()
     banner = io.StringIO()
@@ -424,6 +425,24 @@ class TestTheRealRepl:
         out = _run_repl(_Sdk('paper'), ALT_V + CTRL_D, tmp_path, monkeypatch)
         assert 'Input mode: emacs' in out
         assert '[paper] mmr> ' in out
+
+    @pytest.mark.parametrize('keys', [ALT_V, 'set emacs\r'])
+    def test_selected_mode_changes_key_bindings_as_well_as_the_prompt(self, tmp_path, monkeypatch, keys):
+        from prompt_toolkit.enums import EditingMode
+        from prompt_toolkit import PromptSession
+        modes = []
+        original = PromptSession.prompt
+
+        def record_mode(session, *args, **kwargs):
+            try:
+                return original(session, *args, **kwargs)
+            finally:
+                modes.append(session.editing_mode)
+
+        monkeypatch.setattr(PromptSession, 'prompt', record_mode)
+        _run_repl(_Sdk('paper'), keys + 'help\rset vi\r' + CTRL_D, tmp_path, monkeypatch)
+        assert EditingMode.EMACS in modes
+        assert modes[-1] == EditingMode.VI
 
     def test_a_service_restarted_on_the_other_account_shows_in_the_next_prompt(self, tmp_path, monkeypatch):
         """The mode is asked again before each prompt once the last answer is
@@ -792,3 +811,47 @@ class TestTheHarnessReadsAPipeOfAnyNumber:
             env={**os.environ, HOLD_DESCRIPTORS: '1100'}, capture_output=True, text=True, timeout=120)
         assert child.returncode == 0, child.stdout[-3000:] + child.stderr[-2000:]
         assert '1 passed' in child.stdout, child.stdout[-3000:]
+
+
+def test_repl_role_denial_precedes_container_lookup(monkeypatch, capsys):
+    import json
+    monkeypatch.setenv('MMR_ROLE', 'proposer')
+    monkeypatch.setattr(mmr_cli, '_container_for_command', lambda cmd: pytest.fail('looked up Docker'))
+    tokens = ['--json', 'approve', '3']
+    args = mmr_cli.build_parser().parse_args(tokens)
+    assert mmr_cli._dispatch_repl(None, args, tokens)
+    reply = json.loads(capsys.readouterr().out)
+    assert reply['error'] is True and reply['role'] == 'proposer'
+
+
+@pytest.mark.parametrize('terminal', [True, False])
+def test_repl_db_command_keeps_role_tokens_and_prompt_even_on_failure(monkeypatch, terminal):
+    from unittest.mock import Mock
+    monkeypatch.setenv('MMR_ROLE', 'proposer')
+    monkeypatch.setattr(mmr_cli, '_container_for_command', lambda cmd: ('docker', 'instance'))
+    monkeypatch.setattr(mmr_cli, 'dispatch', lambda *a: pytest.fail('replayed on host'))
+    monkeypatch.setattr(sys.stdin, 'isatty', lambda: terminal)
+    monkeypatch.setattr(sys.stdout, 'isatty', lambda: terminal)
+    tty = Mock(return_value=subprocess.CompletedProcess([], 1))
+    pipe = Mock(return_value=1)
+    monkeypatch.setattr(subprocess, 'run', tty)
+    monkeypatch.setattr(mmr_cli, '_run_proxied', pipe)
+    tokens = ['--json', 'proposals', '--limit', '2']
+    args = mmr_cli.build_parser().parse_args(tokens)
+    assert mmr_cli._dispatch_repl(None, args, tokens)
+    if terminal:
+        tty.assert_called_once()
+        assert tty.call_args.args[0] == [
+            'docker', 'exec', '-i', '-t', '-u', 'trader', '-w', '/home/trader/mmr',
+            '-e', 'MMR_ROLE', 'instance', 'mmr', *tokens]
+        pipe.assert_not_called()
+    else:
+        pipe.assert_called_once_with('docker', 'instance', tokens, forward_stdin=False)
+        tty.assert_not_called()
+
+
+def test_repl_local_command_stays_in_process(monkeypatch):
+    monkeypatch.setattr(mmr_cli, '_container_for_command', lambda cmd: pytest.fail('looked up Docker'))
+    tokens = ['exit']
+    args = mmr_cli.build_parser().parse_args(tokens)
+    assert not mmr_cli._dispatch_repl(None, args, tokens)

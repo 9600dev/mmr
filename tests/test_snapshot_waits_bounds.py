@@ -287,3 +287,29 @@ def test_a_callers_shorter_wait_is_the_wait():
 
     took = run_virtual(main)
     known_defect(took <= 1.0 + 1e-6, f'asked to wait 1.0s, waited {took:.1f}s')
+
+
+def _forex():
+    from ib_async import Contract
+    return Contract(secType='CASH', conId=12087792, symbol='EUR', exchange='IDEALPRO', currency='USD')
+
+
+def test_spot_fx_waits_for_both_sides_and_previous_close_without_trade_or_volume():
+    _, _, ticker, error, took = _ask(_forex(), [
+        (0.1, dict(bid=1.05)), (0.3, dict(ask=1.06)), (0.5, dict(close=1.04))])
+    assert error is None
+    assert (ticker.bid, ticker.ask, ticker.close) == (1.05, 1.06, 1.04)
+    assert took == pytest.approx(0.5 + SETTLE, **EXACT)
+
+
+def test_spot_fx_does_not_complete_on_an_unavailable_ask():
+    _, _, ticker, error, took = _ask(_forex(), [
+        (0.1, dict(bid=1.05, ask=-1, close=1.04)), (0.4, dict(ask=1.06))])
+    assert error is None and ticker.ask == 1.06
+    assert took == pytest.approx(0.4 + SETTLE, **EXACT)
+
+
+def test_streaming_spot_fx_needs_no_last_trade_or_new_request():
+    wire, mark, ticker, error, took = _ask(_forex(), stream=dict(bid=1.05, ask=1.06))
+    assert error is None and ticker.bid == 1.05 and ticker.ask == 1.06
+    assert took == 0 and wire.cancels(mark) == []

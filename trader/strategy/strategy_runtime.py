@@ -653,6 +653,7 @@ class StrategyRuntime():
         self._deployment_lock = threading.RLock()
         self._config_lock = threading.RLock()
         self._deployment_generations: Dict[str, str] = {}
+        self._runtime_retired = False
         self._retired_strategies: List[Strategy] = []
         self._contracts: Dict[int, Contract] = {}
         self._live_bar_buffers: Dict[tuple, Any] = {}
@@ -962,6 +963,8 @@ class StrategyRuntime():
     def _opening_authorized(self, name: str, generation: str) -> bool:
         self._deployment_state()
         with self._deployment_lock:
+            if getattr(self, '_runtime_retired', False):
+                return False
             strategy = self.get_strategy(name)
             return bool(generation and self._deployment_generations.get(name) == generation
                         and strategy is not None and strategy.state == StrategyState.RUNNING
@@ -3611,13 +3614,29 @@ class StrategyRuntime():
         try:
             await self._run_services()
         finally:
+            # The worker rechecks authority after sizing a proposal. Revoke
+            # before the first await so neither queued nor still-sizing buys
+            # can use the retired runtime's grant. Exits remain available.
+            self._deployment_state()
+            with self._deployment_lock:
+                self._runtime_retired = True
+                self._deployment_generations.clear()
             self._backfill_serving = False
             self._backfill_startup_done = False
+            executor = getattr(self, 'auto_executor', None)
+            if executor is not None:
+                await asyncio.to_thread(executor.stop)
             for task_name in ('_management_task', '_backfill_task'):
                 task = getattr(self, task_name, None)
                 if task is not None:
                     task.cancel()
                     await asyncio.gather(task, return_exceptions=True)
+            # A broker call may already have crossed the approval boundary.
+            # The supervisor can replace us as soon as run() returns. Never
+            # let that replacement reconcile a still-writable old journal.
+            if isinstance(executor, AutoExecutor):
+                while not await asyncio.to_thread(executor.wait_stopped, 5.0):
+                    logging.warning('strategy_runtime: waiting for retiring executor to finish before replacement')
             audit_tasks = list(getattr(self, '_signal_audit_tasks', ()))
             if audit_tasks:
                 _, pending = await asyncio.wait(audit_tasks, timeout=2)
@@ -3628,9 +3647,6 @@ class StrategyRuntime():
             self._callback_workers = {}
             for worker in workers:
                 await asyncio.to_thread(worker.stop)
-            executor = getattr(self, 'auto_executor', None)
-            if executor is not None:
-                await asyncio.to_thread(executor.stop)
             pool = getattr(self, '_history_pool', None)
             if pool is not None:
                 pool.shutdown(wait=False, cancel_futures=True)

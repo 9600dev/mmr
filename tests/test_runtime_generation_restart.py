@@ -1,15 +1,9 @@
-"""What an old runtime generation can still do after its replacement was built (wave 2: G107).
+"""One executor at a time across supervised runtime restarts (G107).
 
-When the strategy runtime task crashes, ``strategy_service`` builds a NEW ``StrategyRuntime`` in
-the same process - a new generation, with a new ``AutoExecutor`` on the same attribution database
-and intent journal. The old generation's ``run()`` ends in a ``finally`` that only TELLS its
-executor to stop:
-
-    * ``AutoExecutor.stop()`` puts an exit sentinel on the queue and returns. The worker thread is
-      not joined: it finishes what it is doing and everything that was queued, then leaves;
-    * the dead runtime keeps answering ``_opening_authorized`` for the generations it granted;
-    * the new executor's never-submitted proof ("nothing older than this process can still be
-      mid-submission") is about a process, and the older worker is a thread in the same one.
+The retiring worker can still be inside a broker call. Its runtime must revoke
+opening authority and wait for it to exit before the replacement can inspect
+the same journal. Inject a crash during a buy and hold the proposal until the
+runtime has stopped accepting work.
 
 Everything here is real except the broker and the market: the real ``strategy_service.main``,
 the real Container, real ``StrategyRuntime`` objects (constructor, ``connect()``, ``run()`` and
@@ -19,10 +13,6 @@ service: ``_run_services``. The broker is the suite's executor SDK double with a
 instrument and a gate that holds a worker INSIDE ``propose`` - before a proposal exists, where
 the real SDK sizes the order and may wait seconds for a quote.
 
-Today's behaviour is pinned BY NAME (``test_today_...``); the property - after a generation has
-been replaced, the old executor places nothing and answers no authority question with True - is
-stated ``xfail(strict)`` 'decision needed: 21'. Neither the assessment nor this file knows a
-production input that crashes a generation in the middle of an open: the crash is injected.
 """
 import asyncio
 import threading
@@ -163,16 +153,15 @@ class TestStoppingAnExecutor:
         assert not executor._worker.is_alive()
         assert broker.opened_by(executor) == [(AMD, 35.0)]
 
-    def test_today_work_admitted_after_the_worker_left_is_accepted_and_never_served(self, tmp_path, broker):
-        """Pinned by name: stop() does not close admission, and nothing restarts the worker."""
+    def test_the_stopped_executor_refuses_late_work(self, tmp_path, broker):
         executor = self._executor(tmp_path, broker)
         executor.start()
         executor.stop()
         executor._worker.join(BOUND_S)
         assert not executor._worker.is_alive()
-        assert executor.submit_signal(_buy(AMD)) is True           # "admitted"
-        assert executor._queue.qsize() == 1 and broker.opened == []
-        assert not executor._worker.is_alive()                      # and nobody will ever take it
+        assert executor.submit_signal(_buy(AMD)) is False
+        assert executor._queue.qsize() == 0 and broker.opened == []
+        assert not executor._worker.is_alive()
 
 
 # --------------------------------------------------------------------------------------------
@@ -278,11 +267,25 @@ def _crash_mid_open(broker, *conids):
     return life
 
 
+async def _release_retiring_worker(service, broker):
+    """The supervisor must not start generation two while the call is blocked."""
+    try:
+        await _until(lambda: service.runtimes and service.runtimes[0].auto_executor._queue.closed,
+                     'the old executor closes admission')
+        first, = service.runtimes
+        assert first.auto_executor._worker.is_alive()
+        generation = Service.strategy(first).ctx.deployment_generation
+        assert not first._opening_authorized(NAME, generation)
+        assert not service.delays
+        assert not broker.opened
+    finally:
+        broker.release.set()
+
+
 class TestTheOldGenerationAfterItsReplacementWasBuilt:
     def _replace_a_generation_mid_open(self, stage, broker):
         """Generation 1 crashes with an AMD open inside propose and an AAPL open queued; the
-        service builds generation 2. Returns what was true once generation 2 was up, and what
-        happened after the held proposal was released."""
+        service waits for the held proposal to return before building generation 2."""
         second_is_up = asyncio.Event()
 
         async def second_life(runtime):
@@ -294,6 +297,7 @@ class TestTheOldGenerationAfterItsReplacementWasBuilt:
         seen = {}
 
         async def script():
+            await _release_retiring_worker(service, broker)
             await asyncio.wait_for(second_is_up.wait(), BOUND_S)
             first, second = service.runtimes
             old, new = first.auto_executor, second.auto_executor
@@ -302,12 +306,10 @@ class TestTheOldGenerationAfterItsReplacementWasBuilt:
                 first=first, second=second, old=old, new=new,
                 same_database=(old._duckdb_path == new._duckdb_path),
                 old_worker_alive=old._worker.is_alive(),
-                opened_before_release=list(broker.opened),
+                opened_at_replacement=list(broker.opened),
                 old_authority=first._opening_authorized(NAME, generation),
                 new_authority=second._opening_authorized(NAME, Service.strategy(second).ctx.deployment_generation))
-            broker.release.set()
-            await asyncio.to_thread(old._worker.join, BOUND_S)
-            seen.update(old_worker_left=not old._worker.is_alive(), opened_by_old=broker.opened_by(old),
+            seen.update(opened_by_old=broker.opened_by(old),
                         opened_by_new=broker.opened_by(new), held=dict(broker.broker))
 
         ended = service.run(script)
@@ -319,32 +321,14 @@ class TestTheOldGenerationAfterItsReplacementWasBuilt:
         assert seen['first'] is not seen['second'] and seen['old'] is not seen['new']
         assert seen['same_database'] is True
         assert seen['new_authority'] is True                      # the new generation is armed, as it should be
-        # run()'s finally told the old executor to stop: it does not go on managing positions
-        # beside the new one for ever. Once its queue is empty the worker leaves.
-        assert seen['old_worker_left'] is True
+        assert not seen['old_worker_alive']
+        assert seen['opened_at_replacement'] == []
 
-    def test_today_the_old_executor_goes_on_working_beside_its_replacement(self, stage, broker):
-        """Pinned by name, three facts of one run. When generation 2 is up the old worker is
-        still inside its open: two executors on one attribution database. Nothing revoked the
-        generation the dead runtime granted, and that answer is what lets its executor approve.
-        Both of its orders - the one in flight and the one queued for the other instrument -
-        reach the broker AFTER the replacement was built."""
-        seen = self._replace_a_generation_mid_open(stage, broker)
-        assert seen['old_worker_alive'] is True and seen['opened_before_release'] == []
-        assert seen['old_authority'] is True
-        assert seen['opened_by_old'] == [(AMD, 35.0), (AAPL, 12.0)]
-        assert seen['opened_by_new'] == [] and seen['held'] == {AMD: 35.0, AAPL: 12.0}
-
-    @pytest.mark.xfail(strict=True, reason=(
-        'decision needed: 21 (an in-process restart builds a new executor beside one that was only '
-        'told to stop: the old worker is not joined and goes on placing what it had queued)'))
     def test_after_a_generation_was_replaced_its_executor_places_nothing(self, stage, broker):
         seen = self._replace_a_generation_mid_open(stage, broker)
         assert seen['opened_by_old'] == []
+        assert seen['opened_by_new'] == [] and seen['held'] == {}
 
-    @pytest.mark.xfail(strict=True, reason=(
-        'decision needed: 21 (a runtime whose run() ended still answers _opening_authorized True for '
-        'the generations it granted)'))
     def test_after_a_generation_was_replaced_it_answers_no_authority_question_with_true(self, stage, broker):
         seen = self._replace_a_generation_mid_open(stage, broker)
         assert seen['old_authority'] is False
@@ -352,15 +336,13 @@ class TestTheOldGenerationAfterItsReplacementWasBuilt:
 
 class TestOneSignalPerGenerationForOneInstrument:
     def _both_generations_open_the_same_instrument(self, stage, broker):
-        """Generation 1 dies with its AMD open inside propose. Generation 2's executor - built
-        after that intent was created - resolves it as 'never reached the broker', and its
-        strategy signals AMD on the next bar. Then the held proposal is released."""
+        """The old proposal is rejected before the second generation buys on the next bar."""
         second_opened = asyncio.Event()
 
         async def second_life(runtime):
             executor = runtime.auto_executor
             await _until(lambda: [intent['status'] for intent in executor.intents.all(
-                strategy=NAME, conid=AMD, kind='OPEN')] == ['RESOLVED'], 'the stale open intent is resolved')
+                strategy=NAME, conid=AMD, kind='OPEN')] == ['REJECTED'], 'the old opening was refused')
             Service.signal(runtime, AMD, NEXT_BAR)
             await _until(lambda: broker.opened_by(executor) == [(AMD, 35.0)], 'the new generation opens AMD')
             second_opened.set()
@@ -370,13 +352,11 @@ class TestOneSignalPerGenerationForOneInstrument:
         seen = {}
 
         async def script():
+            await _release_retiring_worker(service, broker)
             await asyncio.wait_for(second_opened.wait(), BOUND_S)
             first, second = service.runtimes
             old, new = first.auto_executor, second.auto_executor
-            (stale,) = new.intents.all(strategy=NAME, conid=AMD, kind='OPEN', active=False)[:1] or [None]
-            seen.update(proof=(stale or {}).get('payload', {}).get('never_submitted_proof'))
-            broker.release.set()
-            await asyncio.to_thread(old._worker.join, BOUND_S)
+            assert not old._worker.is_alive()
             seen.update(opened_by_old=broker.opened_by(old), opened_by_new=broker.opened_by(new),
                         held=broker.broker.get(AMD))
 
@@ -384,18 +364,50 @@ class TestOneSignalPerGenerationForOneInstrument:
         assert ended.code == 0 and len(service.runtimes) == 2
         return seen
 
-    def test_today_the_instrument_is_opened_twice(self, stage, broker):
-        """Pinned by name: a single-lot strategy ends up with two lots of one instrument. The
-        new executor's proof that the old intent was never submitted is about an earlier
-        PROCESS; the earlier generation's worker is a thread of this one, and it was."""
-        seen = self._both_generations_open_the_same_instrument(stage, broker)
-        assert seen['proof'] == 'no proposal was ever created for it'
-        assert seen['opened_by_new'] == [(AMD, 35.0)] and seen['opened_by_old'] == [(AMD, 35.0)]
-        assert seen['held'] == 70.0
-
-    @pytest.mark.xfail(strict=True, reason=(
-        'decision needed: 21 (at most one executor may act on an attribution database; the in-process '
-        'restart supplies a second one, so one BUY per generation can leave two opening orders)'))
     def test_one_buy_signal_per_generation_never_leaves_two_opening_orders_for_one_instrument(self, stage, broker):
         seen = self._both_generations_open_the_same_instrument(stage, broker)
-        assert len(seen['opened_by_old']) + len(seen['opened_by_new']) <= 1
+        assert seen['opened_by_old'] == []
+        assert seen['opened_by_new'] == [(AMD, 35.0)]
+        assert seen['held'] == 35.0
+
+
+@pytest.mark.parametrize('boundary', ['identity', 'approval'])
+def test_restart_during_the_final_broker_call(stage, broker, monkeypatch, boundary):
+    """Before approval we can withdraw. Inside approval we must wait and reconcile."""
+    started = threading.Event()
+    replaced = asyncio.Event()
+
+    async def first_life(runtime):
+        assert await asyncio.to_thread(runtime.enable_strategy, NAME) == StrategyState.RUNNING
+        target, name = ((runtime.auto_executor, '_opening_still_permitted') if boundary == 'identity'
+                        else (broker, 'approve'))
+        original = getattr(target, name)
+
+        def paused(*args, **kwargs):
+            started.set()
+            assert broker.release.wait(BOUND_S)
+            return original(*args, **kwargs)
+
+        monkeypatch.setattr(target, name, paused)
+        Service.signal(runtime, AMD)
+        await _until(started.is_set, 'the opening reached the final broker call')
+        raise RuntimeError('crash while the worker is waiting for the broker')
+
+    async def second_life(runtime):
+        replaced.set()
+        await _park(runtime)
+
+    service = Service(stage, broker, first_life, second_life)
+
+    async def script():
+        await _release_retiring_worker(service, broker)
+        await asyncio.wait_for(replaced.wait(), BOUND_S)
+        first, second = service.runtimes
+        old = first.auto_executor
+        assert not old._worker.is_alive()
+        expected = [(AMD, 35.0)] if boundary == 'approval' else []
+        assert broker.opened_by(old) == expected
+        assert not broker.opened_by(second.auto_executor)
+        assert bool(second.auto_executor.state.open_position(NAME, AMD)) == bool(expected)
+
+    assert service.run(script).code == 0

@@ -48,14 +48,17 @@ class OperatorWork:
     def wait(self, timeout: float) -> object:
         if not self._done.wait(timeout):
             raise TimeoutError(
-                f'executor worker did not finish {self.description or "operator work"} '
-                f'within {timeout:g}s; it may be blocked on a broker call — retry')
+                f'UNKNOWN: executor worker did not finish {self.description or "operator work"} '
+                f'within {timeout:g}s. The request may still run or already have taken effect. '
+                'Check holdings, orders and execution intents before any retry.')
         if self.error is not None:
             raise self.error
         return self.result
 
 
 class ExecutionWorkQueue:
+    CLOSED = 'executor is shutting down or stopped'
+
     def __init__(self, opening_capacity=512, exit_capacity=1024, operator_capacity=64):
         self.opening_capacity = opening_capacity
         self.exit_capacity = exit_capacity
@@ -65,9 +68,25 @@ class ExecutionWorkQueue:
         self._operator = collections.deque()
         self._management = None
         self._stopping = False
+        self._closed = False
         self._condition = threading.Condition()
         self._rejected = 0
         self._coalesced = 0
+
+    def close(self) -> None:
+        """Finish admitted work and refuse further submissions atomically.
+
+        The legacy None sentinel alone asks get() to stop when empty but
+        permits producers to keep adding work during the drain.
+        """
+        with self._condition:
+            self._closed = self._stopping = True
+            self._condition.notify_all()
+
+    @property
+    def closed(self) -> bool:
+        with self._condition:
+            return self._closed
 
     def put(self, item) -> bool:
         """True means admitted. Exit overflow must use durable admission."""
@@ -85,6 +104,9 @@ class ExecutionWorkQueue:
             now = time.monotonic()
             if item is None:
                 self._stopping = True
+            elif self._closed:
+                self._rejected += 1
+                return self.CLOSED
             elif isinstance(item, ManagementWork):
                 if self._management is None:
                     self._management = (now, item)

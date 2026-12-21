@@ -7395,3 +7395,54 @@ class TestOperatorClose:
             ex.stop()
             ex._worker.join(timeout=10)
             assert not ex._worker.is_alive()
+
+
+def test_stop_drains_accepted_work_but_rejects_late_submissions(executor):
+    ex, _ = executor
+    entered, release, finished = threading.Event(), threading.Event(), threading.Event()
+
+    def hold_worker():
+        entered.set()
+        assert release.wait(5)
+
+    ex.start()
+    try:
+        assert ex._queue.put(auto_executor_module.OperatorWork(hold_worker))
+        assert entered.wait(5)
+        with pytest.raises(TimeoutError, match='UNKNOWN.*may still run.*before any retry'):
+            ex._run_on_worker(finished.set, 'previously accepted', timeout=0.01)
+        ex.stop()
+        with pytest.raises(AutoExecutionError, match='shutting down or stopped'):
+            ex._run_on_worker(lambda: pytest.fail('late act'), 'late act', timeout=0.1)
+        assert not ex.submit_signal(make_work())
+        assert not ex.submit_signal(make_work(action=Action.SELL))
+        assert not ex.submit_bar('orb_test', 1111, AWARE_TS, 1)
+        ex.submit_management()
+        assert not ex._management_queued
+    finally:
+        release.set()
+        ex.stop()
+        ex._worker.join(timeout=5)
+    assert finished.is_set() and not ex._worker.is_alive()
+    assert ex._queue.qsize() == 0
+
+
+def test_stop_before_first_request_prevents_late_start(executor):
+    ex, _ = executor
+    ex.stop()
+    assert not ex.submit_signal(make_work())
+    assert not ex._started and not ex._worker.is_alive()
+
+
+def test_failed_worker_start_does_not_strand_subsequent_requests(executor, monkeypatch):
+    ex, _ = executor
+    with monkeypatch.context() as patch:
+        patch.setattr(ex._worker, 'start', lambda: (_ for _ in ()).throw(RuntimeError('no threads')))
+        with pytest.raises(RuntimeError, match='no threads'):
+            ex.submit_management()
+    assert not ex._management_queued and not ex._started
+    try:
+        assert ex._run_on_worker(threading.current_thread, 'identify', timeout=5) is ex._worker
+    finally:
+        ex.stop()
+        ex._worker.join(timeout=5)

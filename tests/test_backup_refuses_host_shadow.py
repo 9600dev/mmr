@@ -10,12 +10,11 @@ HOST database into `backups/` - the directory the container's own snapshots
 go to - moved `latest` to it, and pruned the volume's recovery points down to
 `--keep`. `backups/latest` is what an empty volume is seeded from.
 
-The container proxy keeps a one-shot `mmr data backup` away from the host
+The container proxy keeps `mmr data backup` away from the host
 handler only while docker answers and the container is running. Every other
 way reaches it, and each is a row of the table below:
 
-  * typed in the host REPL - which never asks the proxy, container running or
-    not (the register did not have this one);
+  * typed in the host REPL when the container is unavailable;
   * one-shot with `MMR_NO_CONTAINER_PROXY=1`;
   * one-shot with no docker / podman on PATH;
   * one-shot with the container not running.
@@ -155,17 +154,14 @@ class NoRuntime(Docker):
 
 
 def _typed_in_the_repl(argv, capsys, monkeypatch) -> Told:
-    """What `repl()` does with a line: parse it, dispatch it, and go on when
-    dispatch says so. It never asks the container proxy."""
-    asked_the_proxy = []
-    monkeypatch.setattr(cli, '_maybe_proxy_to_container', lambda command: asked_the_proxy.append(command))
+    """The real line dispatcher on a host without a Docker runtime."""
     for name in ('_json_mode', '_exit_code'):
         monkeypatch.setattr(cli, name, getattr(cli, name))       # dispatch leaves both changed
     monkeypatch.setattr(cli, '_interactive', True)               # as repl() sets it
     capsys.readouterr()
-    goes_on = cli.dispatch(RecordingSdk(), PARSER.parse_args(argv))
-    assert asked_the_proxy == []
-    return Told(goes_on, capsys.readouterr().out, [], [])
+    with NoRuntime().installed() as docker:
+        goes_on = cli._dispatch_repl(RecordingSdk(), PARSER.parse_args(argv), argv)
+    return Told(goes_on, capsys.readouterr().out, docker.asked, docker.execs)
 
 
 def _one_shot(docker: Docker, **variables):
@@ -338,12 +334,27 @@ def test_in_the_real_repl_the_refusal_is_one_line_of_the_session_not_its_end(doc
     home.mkdir()
     capsys.readouterr()
 
-    drawn = _run_repl(_Sdk('paper'), 'data backup\rdata backup --name milestone\rhelp\r\x04', home, monkeypatch)
+    with Docker(running=False).installed() as docker:
+        drawn = _run_repl(_Sdk('paper'), 'data backup\rdata backup --name milestone\rhelp\r\x04', home, monkeypatch)
+    assert not docker.execs
 
     printed = capsys.readouterr().out                        # what the three commands said
     assert ''.join(printed.split()).count(''.join(docker_host.refusal().split())) == 2, printed
     assert printed.rindex('carries the shadow marker') < printed.index('usage:'), 'the third line was not run'
     assert drawn.count('[paper] [I] mmr>') >= 4 and 'Goodbye.' in drawn, 'the session did not go on to its end'
+    assert docker_host.state() == before
+
+
+def test_a_running_container_takes_the_repl_backup_without_touching_the_shadow(docker_host, monkeypatch):
+    before = docker_host.state()
+    for variable in NO_OPT_OUT:
+        monkeypatch.delenv(variable, raising=False)
+    argv = ['data', 'backup', '--name', 'milestone']
+    with Docker().installed() as docker:
+        assert cli._dispatch_repl(RecordingSdk(), PARSER.parse_args(argv), argv)
+    (command, _), = docker.execs
+    assert command[-len(argv):] == argv
+    assert '-i' not in command
     assert docker_host.state() == before
 
 

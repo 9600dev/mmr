@@ -461,6 +461,27 @@ class TestTrades:
         assert len(df) == 1
         assert df.iloc[0]['symbol'] == 'AMD'
 
+    def test_client_collisions_and_tws_orders_keep_each_latest_record(self):
+        mock = _make_mock_rpc()
+
+        def trade(number, client, permanent, status):
+            order = FakeOrder(orderId=number)
+            order.clientId, order.permId = client, permanent
+            return FakeTrade(order=order, orderStatus=FakeOrderStatus(status=status))
+
+        mock.rpc.return_value.get_trades.return_value = {
+            17: [trade(17, 9, 91, 'Filled'), trade(17, 4, 41, 'Submitted'),
+                 trade(17, 9, 91, 'Submitted'), trade(17, 4, 0, 'PendingSubmit')],
+            0: [trade(0, 0, 88, 'Submitted'), trade(0, 0, 82, 'Cancelled'),
+                trade(0, 0, 82, 'Submitted')],
+        }
+        mmr = _make_mmr_with_mock(mock)
+        rows = mmr.trades()
+        assert len(rows) == 4
+        assert {(r.orderId, r.clientId, r.permId, r.status) for r in rows.itertuples()} == {
+            (17, 9, 91, 'Filled'), (17, 4, 41, 'Submitted'),
+            (0, 0, 88, 'Submitted'), (0, 0, 82, 'Cancelled')}
+
 
 class TestTrading:
     def test_buy_validates_market_or_limit(self):

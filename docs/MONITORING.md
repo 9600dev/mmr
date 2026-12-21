@@ -100,9 +100,10 @@ old unused index), run `mmr data compact` to see the figures and
 verifies every table against the original before swapping, and keeps the
 replaced file beside the new one until you delete it. The live file reached
 28.6 GiB for 5 GB of content before anything reported it (2026-11-14). From the
-host of a Docker install the command runs in the container while the container
-is up (the proxy); in the host REPL, or with the container stopped, it refuses
-(exit 1) rather than report on, or rebuild, the host's stand-in files.
+host of a Docker install, both one-shot and interactive database commands
+run in the container when it is available. If the container is stopped or
+proxying is disabled, compact and backup refuse a shadowed host database.
+The interactive prompt stays open after a refusal.
 
 Catch-up: a job with `catch_up_minutes: N` in pycron.yaml whose scheduled
 instant passed unrun is run once when the scheduler is back, if the instant is

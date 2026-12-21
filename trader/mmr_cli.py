@@ -5438,8 +5438,8 @@ def _report_orders_left_working(mmr: MMR, placed_by_this_command=()) -> Optional
     made after the last close - an order the close of its instrument displaced
     has ended by then and is not named. Left out as well: the orders the close
     replies of this command returned (``placed_by_this_command``, order ids
-    as text). A market close held outside the session is still working when
-    the list is read, and it is not an order the cancel-all left.
+    as text). When clients share an order number, only this service's own
+    order can be left out. Show both if the service cannot identify itself.
 
     It places nothing and cancels nothing. A read that fails - or a list that
     cannot be printed - is one line that says so and points at `mmr orders`;
@@ -5449,12 +5449,33 @@ def _report_orders_left_working(mmr: MMR, placed_by_this_command=()) -> Optional
         from trader.trading.order_reference import order_owner
         placed = {str(order_id) for order_id in placed_by_this_command}
         frame = mmr.trades()
+        shared = set()
+        if not frame.empty:
+            numbers = frame['orderId'].astype(str)
+            shared = set(numbers[numbers.duplicated(keep=False)])
+        own_client = None
+        if shared & placed:
+            try:
+                snapshot = mmr.execution_snapshot(order_ids=[int(n) for n in shared & placed])
+                if type(snapshot.get('client_id')) is int:
+                    own_client = snapshot['client_id']
+            except Exception:
+                logging.debug('Client id unavailable for shared order numbers', exc_info=True)
         lines = []
         for _, row in frame.iterrows():
-            if str(row['status']) in MMR._ENDED_ORDER_STATUSES or str(row['orderId']) in placed:
+            number = str(row['orderId'])
+            if str(row['status']) in MMR._ENDED_ORDER_STATUSES:
                 continue
+            if number in placed and (number not in shared or
+                                     (own_client is not None and row.get('clientId') == own_client)):
+                continue
+            detail = ''
+            if number in shared:
+                detail = f", client {row.get('clientId')}, permId {row.get('permId')}"
+                if number in placed and own_client is None:
+                    detail += ' (may be a close placed by this command)'
             lines.append(f'order {row["orderId"]}: {row["symbol"]} {row["action"]} {row["orderType"]} '
-                         f'{row["totalQuantity"]:g} - {row["status"]}, owner {order_owner(row["orderRef"])}')
+                         f'{row["totalQuantity"]:g} - {row["status"]}, owner {order_owner(row["orderRef"])}{detail}')
         if lines:
             _print_words(f'Orders left working ({len(lines)}) - the cancel-all did not answer, and these were '
                          f'read after the closes:', 'yellow')
@@ -18441,6 +18462,7 @@ def repl(mmr: MMR):
     _interactive = True
     from prompt_toolkit import PromptSession
     from prompt_toolkit.auto_suggest import AutoSuggestFromHistory
+    from prompt_toolkit.enums import EditingMode
     from prompt_toolkit.history import FileHistory
     from prompt_toolkit.key_binding import KeyBindings
 
@@ -18457,10 +18479,11 @@ def repl(mmr: MMR):
     @bindings.add('escape', 'v')  # Alt+V toggles vi mode
     def _toggle_vi(event):
         vi_mode[0] = not vi_mode[0]
-        event.app.vi_mode = vi_mode[0]
+        session.editing_mode = EditingMode.VI if vi_mode[0] else EditingMode.EMACS
+        event.app.editing_mode = session.editing_mode
         mode_str = 'vi' if vi_mode[0] else 'emacs'
-        event.app.output.write(f'\nInput mode: {mode_str}\n')
-        event.app.output.flush()
+        session.output.write(f'\nInput mode: {mode_str}\n')
+        session.output.flush()
 
     service_mode = ReplMode(mmr.trading_mode, ttl=REPL_MODE_TTL_S)
     service_link = ReplLink(mmr.link_status, ttl=REPL_MODE_TTL_S)
@@ -18525,12 +18548,12 @@ def repl(mmr: MMR):
         # Toggle input mode
         if text in ('set vi', 'set vim'):
             vi_mode[0] = True
-            session.vi_mode = True
+            session.editing_mode = EditingMode.VI
             console.print('[dim]Input mode: vi[/dim]')
             continue
         elif text in ('set emacs', 'set default'):
             vi_mode[0] = False
-            session.vi_mode = False
+            session.editing_mode = EditingMode.EMACS
             console.print('[dim]Input mode: emacs[/dim]')
             continue
 
@@ -18547,7 +18570,7 @@ def repl(mmr: MMR):
             continue
 
         try:
-            go_on = dispatch(mmr, args)
+            go_on = _dispatch_repl(mmr, args, tokens)
         except Exception as error:
             # A command that raised where the dispatcher has no guard of its
             # own (the link check before the command; a report the console
@@ -18584,29 +18607,23 @@ from trader.cli_front import DB_BACKED_COMMANDS as _DB_BACKED_COMMANDS  # noqa: 
 from trader.cli_front import _forwarded_role_args, _run_proxied  # noqa: E402,F401
 
 
-def _maybe_proxy_to_container(cmd: Optional[str]) -> None:
-    """exec `docker exec ... mmr <argv>` when the live DB is in the container.
-
-    No-op inside the container, when the DB isn't shadowed, for commands that
-    don't touch DuckDB, with MMR_ALLOW_HOST_DB=1 / MMR_NO_CONTAINER_PROXY=1, or
-    when docker / the container is unavailable (the store then refuses loudly
-    as before).
-    """
+def _container_for_command(cmd: Optional[str]) -> Optional[Tuple[str, str]]:
+    """Locate the live database for both one-shot and interactive commands."""
     if cmd not in _DB_BACKED_COMMANDS:
-        return
+        return None
     if os.environ.get('MMR_ALLOW_HOST_DB') == '1' or os.environ.get('MMR_NO_CONTAINER_PROXY') == '1':
-        return
+        return None
     if os.path.exists('/.dockerenv'):
-        return
+        return None
     try:
         from trader.container import Container
         from trader.data.duckdb_store import ShadowedDatabaseError, _assert_not_shadowed
         db_path = os.path.expanduser(str(Container.instance().config().get('duckdb_path', '') or ''))
         if not db_path:
-            return
+            return None
         try:
             _assert_not_shadowed(db_path)
-            return                      # not shadowed: the host DB is the live one
+            return None                 # not shadowed: the host DB is the live one
         except ShadowedDatabaseError:
             pass
         import shutil
@@ -18614,17 +18631,54 @@ def _maybe_proxy_to_container(cmd: Optional[str]) -> None:
         docker = shutil.which('docker') or shutil.which('podman')
         name = os.environ.get('MMR_CONTAINER', 'mmr-mmr-1')
         if not docker:
-            return
+            return None
         running = subprocess.run([docker, 'ps', '-q', '-f', f'name=^{name}$'],
                                  capture_output=True, text=True, timeout=10)
         if not running.stdout.strip():
-            return
+            return None
     except Exception:
+        return None
+    return docker, name
+
+
+def _terminal_command(docker: str, name: str, tokens: List[str]) -> List[str]:
+    return [docker, 'exec', '-i', '-t', '-u', 'trader', '-w', '/home/trader/mmr',
+            *_forwarded_role_args(), name, 'mmr', *tokens]
+
+
+def _dispatch_repl(mmr: MMR, args: argparse.Namespace, tokens: List[str]) -> bool:
+    """Run one command without replacing the prompt or replaying a failed request."""
+    cmd = args.command
+    if cmd in _DB_BACKED_COMMANDS:
+        refusal = _role_allows(cmd, args)
+        if refusal:
+            _print_role_refusal(refusal, bool(getattr(args, 'json', False)))
+            return True
+        target = _container_for_command(cmd)
+        if target is not None:
+            docker, name = target
+            if sys.stdin.isatty() and sys.stdout.isatty():
+                import subprocess
+                # Keep Docker's post-command tips out of the trading prompt.
+                env = os.environ.copy()
+                env.setdefault('DOCKER_CLI_HINTS', 'false')
+                subprocess.run(_terminal_command(docker, name, tokens), env=env)
+            else:
+                # Piped lines after this one belong to the parent prompt.
+                _run_proxied(docker, name, tokens, forward_stdin=False)
+            return True
+    return dispatch(mmr, args)
+
+
+def _maybe_proxy_to_container(cmd: Optional[str]) -> None:
+    """Replace a one-shot command when the live DB is in the container."""
+    target = _container_for_command(cmd)
+    if target is None:
         return
+    docker, name = target
     if sys.stdin.isatty() and sys.stdout.isatty():
         # With a pty, Ctrl-C / hangup reach the in-container process directly.
-        os.execvp(docker, [docker, 'exec', '-i', '-t', '-u', 'trader', '-w', '/home/trader/mmr',
-                           *_forwarded_role_args(), name, 'mmr', *sys.argv[1:]])
+        os.execvp(docker, _terminal_command(docker, name, sys.argv[1:]))
         return                          # unreachable unless execvp is stubbed
     sys.exit(_run_proxied(docker, name, sys.argv[1:]))
 

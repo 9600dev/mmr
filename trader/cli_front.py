@@ -144,7 +144,7 @@ def _forwarded_role_args() -> List[str]:
     return ['-e', 'MMR_ROLE'] if 'MMR_ROLE' in os.environ else []
 
 
-def _run_proxied(docker: str, name: str, argv: List[str]) -> int:
+def _run_proxied(docker: str, name: str, argv: List[str], *, forward_stdin: bool = True) -> int:
     """Run ``mmr <argv>`` in the container without a TTY, relaying signals.
 
     ``docker exec`` without ``-t`` does not forward signals: killing the client
@@ -162,7 +162,8 @@ def _run_proxied(docker: str, name: str, argv: List[str]) -> int:
     inner = ['sh', '-c', f'echo $$ > {pidfile}; exec mmr "$@"', 'mmr', *argv]
     # Only the command itself carries the role (see _forwarded_role_args); the
     # signal relay and the pidfile cleanup below run no mmr.
-    proc = subprocess.Popen([docker, 'exec', '-i', *base[2:-1], *_forwarded_role_args(), name, *inner])
+    interactive = ['-i'] if forward_stdin else []
+    proc = subprocess.Popen([docker, 'exec', *interactive, *base[2:-1], *_forwarded_role_args(), name, *inner])
 
     def _relay(sig: int) -> None:
         try:

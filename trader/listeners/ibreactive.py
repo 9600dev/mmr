@@ -1238,17 +1238,11 @@ class IBAIORx():
         delayed: bool = False,
         wait_timeout: float = HARD_WAIT,
     ) -> Ticker:
-        # DIAGNOSTIC instrumentation — remove after the snapshot-stalls bug
-        # is root-caused. Logs at WARNING level so it shows up even at the
-        # default log level.
-        # Fast path: if ib_async already has a live ticker for this contract
-        # with FULLY populated bid/ask/last, return its current state
-        # immediately. Avoids racing a fresh snapshot request that may
-        # never fire its first update because IB dedupes the duplicate
-        # subscription. The check requires all three because partial
-        # state (e.g. only ``last`` set from a stale prior session, but
-        # no fresh bid/ask) was returning half-populated tickers — better
-        # to fall through to the wait loop and let real updates arrive.
+        # A spot FX snapshot can have a two-sided market and previous close
+        # but no last trade or volume. Waiting for those costs 4 + 2 seconds
+        # on every such read. Keep the ordinary waits for other instruments
+        # and for requests with extra ticks.
+        cash = snapshot and not tick_list and getattr(contract, 'secType', '') == 'CASH'
         import math
         def _populated(x):
             if x is None:
@@ -1257,17 +1251,24 @@ class IBAIORx():
                 return not math.isnan(float(x))
             except (TypeError, ValueError):
                 return True
+
+        def _complete(ticker):
+            if not (_populated(ticker.bid) and _populated(ticker.ask)):
+                return False
+            if cash:
+                try:
+                    return 0 < float(ticker.bid) <= float(ticker.ask) < math.inf
+                except (TypeError, ValueError, OverflowError):
+                    return False
+            return _populated(ticker.last)
+
         # The instrument's live streaming Ticker, if it has one. ib_async 3
         # answers ANY further reqMktData for such an instrument — a snapshot
         # included — with this object and sends nothing to IB, so it is the
         # only source there is; and a cancel issued on this path would end the
         # live stream itself (see the timeout branch below).
         existing, had_stream = self._live_ticker(contract)
-        if not tick_list and existing is not None and (
-            _populated(existing.bid)
-            and _populated(existing.ask)
-            and _populated(existing.last)
-        ):
+        if not tick_list and existing is not None and _complete(existing):
             return existing
 
         # Explicitly force live market data mode (type 1) before every
@@ -1287,7 +1288,7 @@ class IBAIORx():
         #   - ``_first_event`` fires on the FIRST ticker update from IB
         #     (proves data is flowing — used as the hard timeout signal).
         #   - ``_complete_event`` fires when the ticker has bid, ask AND
-        #     last populated (the realistic "snapshot is usable" state).
+        #     last populated (a two-sided market for spot FX).
         #
         # Why not return on the first event? IB fires ``pendingTickersEvent``
         # multiple times as ticks arrive from different servers — the
@@ -1309,25 +1310,13 @@ class IBAIORx():
         populated_ticker: Optional[Ticker] = None
         thrown_exception: Optional[Exception] = None
 
-        def _is_populated(x):
-            # NaN means "not set yet"; -1 is IB's "no top-of-book quote"
-            # sentinel — still counts as IB having spoken.
-            if x is None:
-                return False
-            try:
-                return not math.isnan(float(x))
-            except (TypeError, ValueError):
-                return True
-
         def on_next(ticker: Ticker):
             nonlocal populated_ticker
             populated_ticker = ticker
             _first_event.set()
-            if (_is_populated(ticker.last)
-                    and _is_populated(ticker.bid)
-                    and _is_populated(ticker.ask)):
+            if _complete(ticker):
                 _complete_event.set()
-            if _is_populated(ticker.close) and _is_populated(ticker.volume):
+            if _populated(ticker.close) and (cash or _populated(ticker.volume)):
                 _extras_event.set()
 
         def on_error(ex: Exception):

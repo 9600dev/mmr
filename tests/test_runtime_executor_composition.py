@@ -961,3 +961,55 @@ class TestWhatTheServiceSubscribesAtStartup:
         rows = {2222: [_row(999, 'OTHER')]}
         _, routed, published = _started(service(trading_mode='paper'), tmp_path, monkeypatch, rows, [2222])
         assert 999 not in routed and 999 not in published
+
+
+def test_operator_close_during_a_buy_with_redelivered_signals(service, tmp_path, monkeypatch):
+    """A real worker, a delayed broker reply and an operator racing the strategy."""
+    import threading
+    from concurrent.futures import ThreadPoolExecutor
+    from trader.strategy.execution_queue import OperatorWork
+
+    runtime = service(trading_mode='paper')
+    executor = runtime.auto_executor
+    sdk = TwoListingSDK()
+    executor._sdk_factory = lambda: sdk
+    executor.cooldown_seconds = 0
+    strategy = _deploy(runtime, tmp_path)
+    assert runtime.enable_strategy('watcher') == StrategyState.RUNNING
+    buying, release, closing = threading.Event(), threading.Event(), threading.Event()
+    approve, admit = sdk.approve, executor._queue.admit
+
+    def delayed_approval(pid):
+        if not buying.is_set():
+            buying.set()
+            assert release.wait(10)
+        return approve(pid)
+
+    def track_operator(item):
+        result = admit(item)
+        if isinstance(item, OperatorWork) and result is None:
+            closing.set()
+        return result
+
+    monkeypatch.setattr(sdk, 'approve', delayed_approval)
+    monkeypatch.setattr(executor._queue, 'admit', track_operator)
+    try:
+        runtime._submit_auto_execution(strategy, 2222, _buy(), BAR)
+        assert buying.wait(10)
+        with ThreadPoolExecutor(max_workers=1) as pool:
+            try:
+                for _ in range(12):
+                    runtime._submit_auto_execution(strategy, 2222, _buy(), BAR)
+                close = pool.submit(executor.operator_close, 'watcher', 2222, 'manual exit')
+                assert closing.wait(5)
+            finally:
+                release.set()
+            assert close.result(timeout=10)['status'] == 'SUBMITTED'
+    finally:
+        release.set()
+        executor.stop()
+        executor._worker.join(timeout=10)
+    assert not executor._worker.is_alive()
+    assert [call['action'] for call in sdk.propose_calls] == ['BUY', 'SELL']
+    assert sdk.broker[2222] == 0
+    assert executor.state.open_position('watcher', 2222) is None

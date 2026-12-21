@@ -91,6 +91,19 @@ ERROR, in the reload answer's `warnings` and in the pulse. A file with no
 offered again at every pass; neither refusal stops the service from starting. Source changes are checked even when the YAML
 timestamp is unchanged.
 
+When a runtime retires, it revokes opening authority before cleanup starts.
+The worker rechecks that authority after sizing and again after the final
+trader identity read. An approval already underway can still reach the broker.
+The executor closes admission, drains accepted work and exits before the
+supervisor starts another runtime on the same journal. A blocked broker call
+delays replacement and produces a warning every five seconds.
+
+A timeout waiting for an operator action leaves the outcome unknown. The
+action can still run after the caller returns. Inspect holdings, orders and
+`mmr strategies intents --all` before repeating it. A submission refused
+because the executor is shutting down never entered its queue.
+
+
 Live strategies must implement `on_prices`. Classes implementing only `on_bar`
 or `on_panel`, and weekly/monthly live intervals, are rejected explicitly.
 Panel research results do not imply live portfolio-rebalance support.

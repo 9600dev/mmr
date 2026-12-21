@@ -1365,13 +1365,25 @@ class AutoExecutor:
     # -- lifecycle -------------------------------------------------------------
 
     def start(self):
-        if not self._started:
-            self._started = True
-            self._worker.start()
+        if self._started:
+            return
+        with self._view_lock:
+            if not self._started and not self._queue.closed:
+                self._worker.start()
+                self._started = True
 
     def stop(self):
-        if self._started:
-            self._queue.put(None)
+        # Overflow work and the management request that drains it have to
+        # land together, on the same side of shutdown.
+        with self._view_lock:
+            self._queue.close()
+
+    def wait_stopped(self, timeout: float) -> bool:
+        """Called after stop(), off the event loop, before reusing the journal."""
+        if not self._started:
+            return True
+        self._worker.join(timeout)
+        return not self._worker.is_alive()
 
     @staticmethod
     def _default_sdk_factory():
@@ -1776,6 +1788,10 @@ class AutoExecutor:
         refusal = self._queue.admit(work)
         if refusal is None:
             return True
+        if refusal == ExecutionWorkQueue.CLOSED:
+            logging.error('auto-executor: %s; signal was NOT admitted for %s/%s',
+                          refusal, work.strategy_name, work.conid)
+            return False
         if work.action == Action.SELL and self._account_frozen() is not None:
             # Nothing is kept for an executor that does not act on these
             # holdings: no overflow mailbox, no emergency exit.
@@ -1789,10 +1805,12 @@ class AutoExecutor:
             key = (work.strategy_name, work.conid)
             pending_open = self.intents.has_pending_open(*key)
             with self._view_lock:
+                if self._queue.closed:
+                    return False
                 if key not in self._open_view and not pending_open:
                     return True  # flat SELL; cannot acquire executor inventory
                 self._exit_overflow.setdefault(key, work)
-            self.submit_management()
+                self._schedule_management_locked()
             logging.error('auto-executor: owned exit admitted to overflow mailbox for %s/%s',
                           work.strategy_name, work.conid)
             return True
@@ -1808,7 +1826,7 @@ class AutoExecutor:
         work = BarWork(strategy_name, conid, bar_ts, bars_held,
                        entry_bar_ts=entry_bar_ts, observed_bar_timestamps=observed_bar_timestamps)
         admitted = self._queue.put(work)
-        if not admitted:
+        if not admitted and not self._queue.closed:
             # Preserve every owned bar observation during prolonged overload.
             # A compact staged count survives coalescing without retaining old
             # frames or writing SQLite on the market-data event loop.
@@ -1818,6 +1836,8 @@ class AutoExecutor:
                         return True  # obsolete timer; a later BUY owns a new policy
                     key = (strategy_name, conid)
                     with self._view_lock:
+                        if self._queue.closed:
+                            return False
                         previous = self._bar_overflow.get(key)
                         same_entry = (previous is not None and
                                       self._entry_text(previous.entry_bar_ts) == self._entry_text(entry_bar_ts))
@@ -1828,17 +1848,18 @@ class AutoExecutor:
                                 strategy_name, conid, entry_bar_ts, observed_bar_timestamps,
                                 staged_progress=previous.observed_progress if same_entry and previous else None)
                         self._bar_overflow[key] = work
-                    self.submit_management()
+                        self._schedule_management_locked()
                     return True
         return admitted
 
     def submit_management(self):
-        with self._view_lock:
-            if self._management_queued:
-                return
-            self._management_queued = True
         self.start()
-        self._queue.put(ManagementWork())
+        with self._view_lock:
+            self._schedule_management_locked()
+
+    def _schedule_management_locked(self):
+        if not self._management_queued:
+            self._management_queued = self._queue.put(ManagementWork())
 
     def record_exit_policy(self, strategy_name: str, conid: int, ownership_epoch: Optional[str],
                            bar_size_seconds: float, session_tz: str) -> None:
@@ -3881,6 +3902,11 @@ class AutoExecutor:
                 # decision 14a). Unreadable is a refusal. Opens only - a
                 # close's action is SELL and never reaches this block.
                 revoked = not authority or self.kill_switch or not self._opening_still_permitted()
+                # The identity read above can block while a runtime retires.
+                # Recheck the grant across that boundary before approving.
+                if not revoked and generation and self.authority_check is not None:
+                    authority = self.authority_check(intent['strategy'], generation)
+                    revoked = not authority
                 # ... and the instant is judged once more (owner decision 45,
                 # BUG-20): the proposal's sizing since _execute_open judged it
                 # can take seconds, and an opening sized across the bell would
