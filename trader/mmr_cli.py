@@ -6944,7 +6944,7 @@ def _handle_strategies_list(mmr: MMR):
     # Statistical-edge assessment of each strategy's authorizing gauntlet
     # PASS: S4/S5 are record-only, so a deployed strategy can hold a PASS
     # with DSR 0.09. Additive columns; never blocks the listing.
-    edges = {str(n): _gauntlet_edge_for_name(str(n)) for n in df['name']}
+    edges = _gauntlet_edges_for_names([str(n) for n in df['name']])
     df = df.copy()
     df['edge_credible'] = [(edges[str(n)] or {}).get('edge_credible') for n in df['name']]
     df['edge_warnings'] = [list((edges[str(n)] or {}).get('warnings') or [])
@@ -7397,7 +7397,7 @@ def _handle_strategies_from_config():
         return
 
     rows = []
-    edges_cfg: Dict[str, Any] = {}
+    edges_cfg = _gauntlet_edges_for_names([str(s.get('name', '')) for s in strategies], strategies)
     for s in strategies:
         row = {
             'name': s.get('name', ''),
@@ -7410,7 +7410,6 @@ def _handle_strategies_from_config():
         params = s.get('params', {})
         if params:
             row['params'] = ', '.join(f'{k}={v}' for k, v in params.items())
-        edges_cfg[str(row['name'])] = _gauntlet_edge_for_name(str(row['name']))
         if _json_mode:
             # Additive JSON fields; the Rich table stays narrow (warnings are
             # printed under it instead).
@@ -8361,7 +8360,7 @@ def _gauntlet_edge_for(module_file: Path, class_name: str) -> Optional[Dict[str,
     warning, because this only ever ADDS a warning to a path that has
     already been allowed — it must not turn into a second gate."""
     from trader.data.backtest_store import compute_strategy_hash
-    from trader.data.gauntlet_store import GauntletStore, assess_statistical_edge
+    from trader.data.gauntlet_store import GauntletStore
     try:
         code_hash = compute_strategy_hash(str(module_file))
         duckdb_path = _gauntlet_db_path()
@@ -8374,6 +8373,11 @@ def _gauntlet_edge_for(module_file: Path, class_name: str) -> Optional[Dict[str,
                              f'statistical edge: {type(ex).__name__}: {ex}']}
     if rec is None:
         return None
+    return _assess_gauntlet_record(rec)
+
+
+def _assess_gauntlet_record(rec) -> Dict[str, Any]:
+    from trader.data.gauntlet_store import assess_statistical_edge
     edge = assess_statistical_edge(rec.checks)
     edge['run_id'] = rec.id
     return edge
@@ -8474,32 +8478,68 @@ def _gauntlet_enable_refusal(name: str) -> Optional[str]:
 
 
 def _gauntlet_edge_for_name(name: str) -> Optional[Dict[str, Any]]:
-    """:func:`_gauntlet_edge_for` for a deployed strategy NAME, resolved
-    through strategy_runtime.yaml exactly like the enable gate does. None
-    when the entry/module can't be found or has no PASS for its current
-    hash (those cases are reported by the gate itself)."""
+    return _gauntlet_edges_for_names([name])[name]
+
+
+def _gauntlet_edges_for_names(names: List[str], strategies=None) -> Dict[str, Optional[Dict[str, Any]]]:
+    """Read the roster and its PASS records once per listing. Never cache a grant."""
     import yaml
+    from trader.data.backtest_store import compute_strategy_hash
+    from trader.data.gauntlet_store import GauntletStore
+
+    def unknown(message):
+        return {'edge_credible': None, 'run_id': None, 'warnings': [message]}
+
+    edges: Dict[str, Optional[Dict[str, Any]]] = dict.fromkeys(names)
     try:
-        config_path = _strategy_config_path()
-        if not config_path.exists():
-            return None
-        with open(config_path, 'r') as f:
-            config = yaml.safe_load(f) or {}
-        entry = next((s for s in config.get('strategies', [])
-                      if s.get('name') == name), None)
+        if strategies is None:
+            config_path = _strategy_config_path()
+            if not config_path.exists():
+                return edges
+            with open(config_path, 'r') as f:
+                strategies = (yaml.safe_load(f) or {}).get('strategies', [])
+        entries = {}
+        for entry in strategies:
+            entries.setdefault(entry.get('name'), entry)
+    except Exception as ex:
+        return {n: unknown(f'could not resolve {n!r} to assess its gauntlet edge: {type(ex).__name__}: {ex}')
+                for n in names}
+
+    keys = {}
+    hashes = {}
+    for name in edges:
+        entry = entries.get(name)
         if entry is None:
-            return None
-        module_path = entry.get('module') or f'strategies/{name}.py'
-        class_name = entry.get('class_name') or ''.join(
-            word.capitalize() for word in name.split('_'))
-        resolved = Path(_resolve_strategy_path(module_path))
-        if not resolved.exists():
-            return None
-    except Exception as ex:                               # noqa: BLE001
-        return {'edge_credible': None, 'run_id': None,
-                'warnings': [f'could not resolve {name!r} to assess its gauntlet '
-                             f'edge: {type(ex).__name__}: {ex}']}
-    return _gauntlet_edge_for(resolved, class_name)
+            continue
+        try:
+            path = Path(_resolve_strategy_path(entry.get('module') or f'strategies/{name}.py'))
+            if not path.exists():
+                continue
+            if path not in hashes:
+                hashes[path] = compute_strategy_hash(str(path))
+            if hashes[path]:
+                class_name = entry.get('class_name') or ''.join(word.capitalize() for word in name.split('_'))
+                if not isinstance(class_name, str):
+                    raise ValueError('class_name must be a string')
+                keys[name] = (hashes[path], class_name)
+        except Exception as ex:
+            edges[name] = unknown(f'could not resolve {name!r} to assess its gauntlet edge: {type(ex).__name__}: {ex}')
+    if not keys:
+        return edges
+    try:
+        duckdb_path = _gauntlet_db_path()
+        if not duckdb_path:
+            return edges
+        records = GauntletStore(duckdb_path).latest_passes_for_hashes(list(keys.values()))
+    except Exception as ex:
+        for name in keys:
+            edges[name] = unknown(f'could not read the gauntlet record to assess the statistical edge: '
+                                  f'{type(ex).__name__}: {ex}')
+        return edges
+    for name, key in keys.items():
+        if key in records:
+            edges[name] = _assess_gauntlet_record(records[key])
+    return edges
 
 
 def _handle_strategies_gauntlet(args: argparse.Namespace):

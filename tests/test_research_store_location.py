@@ -79,6 +79,7 @@ TODAY = sorted([
     ('trader/mmr_cli.py', '_gauntlet_check_dsr', 'BacktestStore', 'parameter duckdb_path'),
     ('trader/mmr_cli.py', '_gauntlet_check_psr', 'BacktestStore', 'parameter duckdb_path'),
     ('trader/mmr_cli.py', '_gauntlet_edge_for', 'GauntletStore', '_gauntlet_db_path()'),
+    ('trader/mmr_cli.py', '_gauntlet_edges_for_names', 'GauntletStore', '_gauntlet_db_path()'),
     ('trader/mmr_cli.py', '_gauntlet_pass_refusal', 'GauntletStore', '_gauntlet_db_path()'),
     ('trader/mmr_cli.py', '_handle_backtest', 'BacktestStore', "cfg.get('duckdb_path', '')"),
     ('trader/mmr_cli.py', '_handle_backtest_sweep', 'BacktestStore', "cfg.get('duckdb_path', '')"),

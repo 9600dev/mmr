@@ -252,6 +252,21 @@ class GauntletStore:
         records = self._rows_to_records(rows)
         return records[0] if records else None
 
+    def latest_passes_for_hashes(self, pairs: list[tuple[str, str]]) -> dict[tuple[str, str], GauntletRecord]:
+        """Exactly the latest PASS per requested (source hash, class) in one read."""
+        keys = list(dict.fromkeys(pair for pair in pairs if pair[0]))
+        if not keys:
+            return {}
+        placeholders = ', '.join(['(?, ?)'] * len(keys))
+        rows = self.db.execute(
+            f"SELECT {self._SELECT_FIELDS} FROM gauntlet_runs "
+            f"WHERE verdict = 'PASS' AND (code_hash, class_name) IN ({placeholders}) "
+            "QUALIFY row_number() OVER (PARTITION BY code_hash, class_name "
+            "ORDER BY created DESC, id DESC) = 1",
+            [value for pair in keys for value in pair], fetch='all',
+        ) or []
+        return {(rec.code_hash, rec.class_name): rec for rec in self._rows_to_records(rows)}
+
     def latest_pass_for_class(self, class_name: str) -> Optional[GauntletRecord]:
         """Most recent PASS for a class name regardless of source hash —
         used only to enrich warnings ("current hash X, last PASS was hash

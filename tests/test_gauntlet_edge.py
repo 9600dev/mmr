@@ -354,3 +354,39 @@ class TestRuntimeArmPathLogsEdge:
         with caplog.at_level(stdlib_logging.WARNING):
             StrategyRuntime._warn_gauntlet_edge('x', broken, 'h', 'C')
         assert 'could not assess gauntlet edge' in caplog.text
+
+
+def test_roster_batches_exact_pairs_and_matches_individual_lookups(tmp_home, gauntlet_db, tmp_path, monkeypatch):
+    module = _write(tmp_path / 'mods', 'clean_op.py', CLEAN_ONPRICES)
+    code_hash = _record_weak_pass(gauntlet_db, module)
+    store = GauntletStore(gauntlet_db)
+    for source, cls, verdict in [(code_hash, 'CleanOnPrices', 'PASS'),
+                                 (code_hash, 'CleanOnPrices', 'FAIL'),
+                                 ('old-version', 'Unrelated', 'PASS')]:
+        store.record(GauntletRecord(strategy_name='test', module_path=str(module), class_name=cls,
+                                    code_hash=source, verdict=verdict,
+                                    checks=_checks(psr=0.99, dsr=0.99, n_trials=1)))
+    expected = cli._gauntlet_edge_for(module, 'CleanOnPrices')
+    assert expected and expected['edge_credible'] is True
+    strategies = [dict(name=f's{i}', class_name='CleanOnPrices', module=str(module)) for i in range(12)]
+    strategies += [dict(name='wrong_hash', class_name='Unrelated', module=str(module)),
+                   dict(name='bad', class_name=['oops'], module=str(module))]
+    names = [row['name'] for row in strategies] + ['absent']
+    calls = []
+    execute = store.db.execute
+
+    def record_query(sql, *args, **kwargs):
+        calls.append(sql)
+        return execute(sql, *args, **kwargs)
+
+    monkeypatch.setattr(store.db, 'execute', record_query)
+    edges = cli._gauntlet_edges_for_names(names, strategies)
+    assert len(calls) == 1
+    assert all(edges[f's{i}'] == expected for i in range(12))
+    assert edges['absent'] is None and edges['wrong_hash'] is None
+    assert edges['bad']['edge_credible'] is None and edges['bad']['warnings']
+    # The next request reads the module again. A previous PASS cannot carry
+    # over to the changed source, even when the name and class are unchanged.
+    module.write_text(CLEAN_ONPRICES + '\n# changed\n')
+    assert cli._gauntlet_edges_for_names(['s0'], strategies)['s0'] is None
+    assert len(calls) == 2
