@@ -34,9 +34,9 @@ price that is not a number - raised the same way. That is not the trigger BUG-10
 registers; it was xfail(strict) under a marker of its own, so that repairing the
 registered crash expired exactly the registered xfails. The one repair closed both.)
 
-Also still a strict xfail is the part of BUG-100 that is not the monitor's: which
-source answers a batch that names none (the snapshot helpers' default; owner
-decision 22e). It is at the end of this file.
+The part of BUG-100 that is not the monitor's - which source answers a batch that
+names none - is at the end of this file. It was a strict xfail until the snapshot
+helpers stated their source on every command (129e1bcc).
 
 What the model is told, it is told through the hook the runtime calls. Which alert
 a position gets is judged on the check; that the alerts REACH the model - one
@@ -69,12 +69,6 @@ from agent_surface_harness import (PARSER, REPO, RecordingRpc, load_helpers,  # 
                                    outlives_its_budget, run_mmr, sdk_over)
 from trader.common.ib_compat import new_ticker
 from trader.sdk import normalize_ib_quote
-
-DECISION_22E = pytest.mark.xfail(strict=True, reason=(
-    'decision needed: 22e - the part of BUG-100 that is not the monitor (the rest was repaired by fix unit U18): '
-    'the snapshot helpers declare source="ib" and state a source to the CLI only when it is NOT ib, so a batch '
-    'that names no venue is answered by the configured source (TwelveData as shipped). Whether the helpers\' '
-    'default means IB or the configured source is the owner\'s, and is settled in the helpers, not in the loop'))
 
 DECISION_TRACK_POSITION = pytest.mark.xfail(strict=True, reason=(
     'decision needed: new, not yet numbered (review of fix unit U18, 2026-12-14) - BUG-100, the track_position '
@@ -898,12 +892,11 @@ def test_whatever_is_given_as_the_side_the_advice_is_never_the_wrong_way_round(s
 
 # --------------------------------------------------------------------------- BUG-100: who answers the batch
 
-@DECISION_22E
 def test_the_monitors_batch_is_answered_by_the_source_it_names():
     """The monitor asks `snapshots_batch(symbols)`, whose `source` parameter defaults
-    to "ib". The helper states a source to the CLI only when it is NOT ib, so with
-    the shipped `default_data_source` the batch for US symbols is answered by the
-    vendor - and the monitor judges stops on whatever that vendor calls `last`."""
+    to "ib", and the helper states that to the CLI. It used to state a source only
+    when it was NOT ib, so with the shipped `default_data_source` the batch for US
+    symbols was answered by the vendor."""
     module, fake = load_helpers()
     engine = load_loop_engine(helpers=module.MMRHelpers)
     asyncio.run(engine.track_position('AAPL', 'LONG', 185.50, 100))
