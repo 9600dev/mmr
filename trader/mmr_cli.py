@@ -14433,7 +14433,10 @@ def _handle_data_download(args: argparse.Namespace):
                         f'universe or trader_service is reachable for resolution)'
                     )
 
-                def _fetch(window_start, window_end, symbol=symbol, sec_def=sec_def, venue_tz=venue_tz):
+                incomplete = []
+
+                def _fetch(window_start, window_end, symbol=symbol, sec_def=sec_def, venue_tz=venue_tz,
+                           incomplete=incomplete):
                     if source == 'ib':
                         from trader.objects import WhatToShow
                         return _ib_loop.run_until_complete(worker.get_contract_history(
@@ -14443,13 +14446,19 @@ def _handle_data_download(args: argparse.Namespace):
                             start_date=window_start,
                             end_date=window_end,
                         ))
-                    return worker.get_history(
-                        ticker=symbol,
-                        bar_size=bar_size,
-                        start_date=window_start,
-                        end_date=window_end,
-                        timezone=venue_tz,
-                    )
+                    try:
+                        return worker.get_history(
+                            ticker=symbol,
+                            bar_size=bar_size,
+                            start_date=window_start,
+                            end_date=window_end,
+                            timezone=venue_tz,
+                        )
+                    except adjustment_seams.IncompleteHistoryError as ex:
+                        if getattr(args, 'force', False):
+                            raise
+                        incomplete.append(ex)
+                        return ex.frame
 
                 # The source adjusts its whole history for a split on the day
                 # it is asked; bars stored before that are on the old basis.
@@ -14479,6 +14488,8 @@ def _handle_data_download(args: argparse.Namespace):
                                       if sec_def is not None else None)
                     symbol_rows += tickdata.write_resolve_overlap(
                         storage_key, df, exchange_calendar=write_calendar)
+                if incomplete:
+                    raise incomplete[0]
             except adjustment_seams.AdjustmentSeam as seam:
                 # The stored history is on another basis and could not be put
                 # right. Nothing was written, so the same sessions are still
@@ -14512,12 +14523,15 @@ def _handle_data_download(args: argparse.Namespace):
                         console.print(f'[red]  Error downloading {escape(str(symbol))} {dr.start.strftime("%Y-%m-%d")}-{dr.end.strftime("%Y-%m-%d")}: {escape(str(e))}[/red]')
 
         if symbol_rows > 0:
-            completed += 1
             total_rows_written += symbol_rows
             if not _json_mode:
                 console.print(f'[dim]  Wrote {symbol_rows:,} rows for {escape(str(symbol))}[/dim]')
-        elif symbol_failed:
+        # A symbol any part of which could not be read has failed, whatever was
+        # written for the rest: the job was green with 27 of 30 requests refused.
+        if symbol_failed:
             failed += 1
+        elif symbol_rows > 0:
+            completed += 1
         else:
             # No rows and no error. Sometimes legitimate (a window containing
             # no session), sometimes the vendor simply has not published yet —

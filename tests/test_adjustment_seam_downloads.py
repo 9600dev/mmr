@@ -21,6 +21,7 @@ import pytest
 from ib_async import Contract, ContractDetails
 
 import trader.mmr_cli as cli
+from trader.data import adjustment_seams
 from trader.data.data_access import SecurityDefinition, TickStorage
 from trader.data.store import DateRange
 from trader.objects import BarSize
@@ -78,6 +79,19 @@ class _Source:
         type(self).requests.append((pd.Timestamp(start_date), pd.Timestamp(end_date)))
         index = type(self).frame.index
         return type(self).frame.loc[(index >= pd.Timestamp(start_date)) & (index <= pd.Timestamp(end_date))].copy()
+
+
+class _Refusing(_Source):
+    """A source that could not be read for one day of what it was asked."""
+
+    refused: dt.date = dt.date.min
+
+    def get_history(self, *args, **kwargs):
+        frame = super().get_history(*args, **kwargs)
+        whole = frame[[stamp.date() != self.refused for stamp in frame.index]]
+        if len(whole) == len(frame):
+            return frame
+        raise adjustment_seams.IncompleteHistoryError(f'1 of 3 requests failed ({self.refused})', whole)
 
 
 @pytest.fixture
@@ -194,6 +208,36 @@ class TestTheHistoryCommandPath:
         assert '1 stored bar(s) the source no longer returns would stay on the old basis' in result['error']
         assert _closes(store).equals(before)
 
+    # --- a source that could be read for a part of the window only ---------
+
+    @pytest.fixture
+    def refusing(self, monkeypatch, source):
+        import trader.data_service as ds
+        days = ALL[-6:]
+        _Refusing.frame, _Refusing.requests, _Refusing.refused = _minutes(days), [], days[4]
+        monkeypatch.setattr(ds, 'TwelveDataHistoryWorker', _Refusing)
+        return days
+
+    def test_what_could_be_read_is_stored_and_the_task_has_failed(self, service, store, refusing):
+        _seed(store, _minutes(refusing[:3]), BarSize.Mins1)
+        result = self._pull(service, store, bar_size=BarSize.Mins1, first=refusing[3], last=refusing[-1])
+        assert result['ok'] is False
+        assert result['error'] == f'1 of 3 requests failed ({refusing[4]}); 780 rows of the rest were stored'
+        assert _same_series(_closes(store, BarSize.Mins1),
+                            _minutes(refusing)['close'][lambda bars: bars.index.date != refusing[4]])
+
+    def test_a_forced_download_that_could_not_be_read_whole_writes_nothing(self, service, store, refusing,
+                                                                           monkeypatch):
+        """The repair of a series on an old split basis: the day that failed kept
+        its old bars in the middle of the new ones, and the task said ok."""
+        _seed(store, _minutes(refusing, scale=2.0), BarSize.Mins1)
+        before = _closes(store, BarSize.Mins1)
+        monkeypatch.setattr(service, '_resolve_request', lambda *asked: ([_definition()], []))
+        summary = asyncio.run(service.pull_twelvedata(symbols=['AAPL'], bar_size='1 min', prev_days=30, force=True))
+        assert summary['failed'] == 1 and summary['completed'] == 0
+        assert summary['errors'] == [f'1 of 3 requests failed ({refusing[4]})']
+        assert _closes(store, BarSize.Mins1).equals(before)
+
     def test_the_ib_path_is_checked_too(self, service, store, source, monkeypatch):
         import trader.data_service as ds
 
@@ -309,6 +353,20 @@ class TestTheRefreshPath:
         repaired, _ = download(bar_size='1 min', days=20, force=True)
         assert repaired['failed'] == 0 and repaired['seams'] == []
         assert _same_series(_closes(store, BarSize.Mins1), _minutes(days)['close'])
+
+    @pytest.mark.parametrize('force', [False, True])
+    def test_a_symbol_that_could_not_be_read_whole_has_failed(self, download, store, monkeypatch, force):
+        import trader.listeners.twelvedata_history as twelvedata
+        days = ALL[-6:]
+        _Refusing.frame, _Refusing.requests, _Refusing.refused = _minutes(days), [], days[4]
+        monkeypatch.setattr(twelvedata, 'TwelveDataHistoryWorker', _Refusing)
+        _seed(store, _minutes(days[:3]), BarSize.Mins1)
+        summary, printed = download(bar_size='1 min', days=20, force=force)
+        assert summary['failed'] == 1 and summary['completed'] == 0 and summary['no_data'] == 0
+        assert printed['success'] is False
+        # a refresh keeps what it could read and asks for the rest next time; a replacement writes nothing
+        assert (summary['rows_written'] == 0) is force
+        assert len(_closes(store, BarSize.Mins1)) == (3 if force else 5) * 390
 
     def test_a_refresh_job_reports_what_was_rebuilt_and_what_was_refused(self, monkeypatch):
         # the per-job result carries both lists through to the batch summary

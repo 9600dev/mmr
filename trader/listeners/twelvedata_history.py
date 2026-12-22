@@ -1,4 +1,5 @@
 from trader.common.logging_helper import setup_logging
+from trader.data.adjustment_seams import IncompleteHistoryError
 from trader.data.listing_guard import vendor_ticker
 from trader.objects import BarSize, WhatToShow
 from twelvedata import TDClient
@@ -100,6 +101,7 @@ class TwelveDataHistoryWorker:
         chunk_start = start_date
         chunk_idx = 0
         skipped = 0
+        failed = []
         while chunk_start < end_date:
             chunk_end = min(chunk_start + dt.timedelta(days=chunk_days), end_date)
             try:
@@ -110,10 +112,12 @@ class TwelveDataHistoryWorker:
                 if df_chunk is not None and not df_chunk.empty:
                     frames.append(df_chunk)
             except Exception as ex:
-                # A single bad chunk (weekend-only span, TwelveData "no data"
-                # for a holiday week, transient 429) must NOT abort the whole
-                # symbol — log and keep going. The caller sees partial
-                # coverage, not empty output.
+                # A single bad chunk must NOT abort the whole symbol — log and
+                # keep going. One with no data (a weekend-only span, a holiday
+                # week) is skipped; one that could not be read (a 429, an
+                # outage, a refused key) is raised below with the bars of the
+                # others: a symbol nobody answered for used to look like one
+                # the vendor had nothing for.
                 skipped += 1
                 if _is_benign_no_data(ex):
                     logging.warning('  chunk {}: no data ({} {} to {}): {}'.format(
@@ -127,22 +131,28 @@ class TwelveDataHistoryWorker:
                         chunk_start.strftime('%Y-%m-%d'), chunk_end.strftime('%Y-%m-%d'),
                         ex,
                     ))
+                    failed.append((chunk_start, chunk_end, ex))
             chunk_start = chunk_end
             chunk_idx += 1
             if chunk_start < end_date:
                 time.sleep(_CHUNK_PACING_SECS)
 
-        if not frames:
+        if not frames and not failed:
             logging.info('no data returned for {} over full window ({} chunks, {} skipped)'.format(
                 ticker, chunk_idx, skipped))
             return pd.DataFrame()
 
-        df = pd.concat(frames)
+        df = pd.concat(frames) if frames else pd.DataFrame()
         df = df[~df.index.duplicated(keep='first')]
         df.sort_index(ascending=True, inplace=True)
         logging.info('get_history returned {} total rows for {} ({} chunks, {} skipped)'.format(
             len(df), ticker, chunk_idx, skipped
         ))
+        if failed:
+            raise IncompleteHistoryError('{} of {} requests for {} failed ({}): {}'.format(
+                len(failed), chunk_idx, ticker,
+                ', '.join('{:%Y-%m-%d} to {:%Y-%m-%d}'.format(start, end) for start, end, _ in failed),
+                failed[0][2]), df)
         return df
 
     def _fetch_one(

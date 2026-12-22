@@ -221,6 +221,7 @@ class DataService:
         date_range: DateRange,
         bar_size: BarSize,
         tick_data: TickData,
+        force: bool = False,
     ) -> dict:
         async with sem:
             self._running_count += 1
@@ -236,12 +237,20 @@ class DataService:
                 if mismatch:
                     raise ValueError(mismatch)
 
+                from trader.data.adjustment_seams import IncompleteHistoryError
                 worker = TwelveDataHistoryWorker(self.twelvedata_api_key)
+                incomplete: List[IncompleteHistoryError] = []
 
                 def fetch(start, end):
-                    return worker.get_history(
-                        ticker=security.symbol, bar_size=bar_size, start_date=start, end_date=end,
-                        timezone=security.timeZoneId if security.timeZoneId else 'US/Eastern')
+                    try:
+                        return worker.get_history(
+                            ticker=security.symbol, bar_size=bar_size, start_date=start, end_date=end,
+                            timezone=security.timeZoneId if security.timeZoneId else 'US/Eastern')
+                    except IncompleteHistoryError as ex:
+                        if force:
+                            raise
+                        incomplete.append(ex)
+                        return ex.frame
 
                 checked = await asyncio.to_thread(
                     self._fetch_checked, 'twelvedata', security, date_range, bar_size, tick_data, fetch)
@@ -249,6 +258,8 @@ class DataService:
 
                 written = tick_data.write(security, df) if len(df) > 0 else 0
                 logging.debug('wrote {} of {} rows for {}'.format(written, len(df), security.symbol))
+                if incomplete:
+                    raise RuntimeError('{}; {} rows of the rest were stored'.format(incomplete[0], written))
 
                 self._completed_count += 1
                 return {**_task_label(security, date_range), 'fetched': len(df),
@@ -468,7 +479,7 @@ class DataService:
         return await self._pull(
             'twelvedata', symbols, universe, bar_size, prev_days, max_concurrent,
             force=force, make_task=
-            lambda i, sem, sec, dr, bs, td: self._download_twelvedata_one(sem, sec, dr, bs, td))
+            lambda i, sem, sec, dr, bs, td: self._download_twelvedata_one(sem, sec, dr, bs, td, force))
 
     async def pull_ib(
         self,

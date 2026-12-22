@@ -362,6 +362,49 @@ class TestPagination:
         assert len(df) > 0, 'empty df means one failed chunk killed the whole symbol'
         assert len(df) == (call_idx[0] - 1) * 3
 
+    @staticmethod
+    def _minutes_unless(refused):
+        """A vendor that serves three bars per request, and answers the
+        requests numbered in ``refused`` with a 429."""
+        calls = []
+
+        def time_series(**kwargs):
+            calls.append(kwargs['start_date'])
+            if len(calls) - 1 in refused:
+                raise RuntimeError('You have run out of API credits for the current minute.')
+            first = pd.to_datetime(kwargs['start_date'])
+            index = pd.DatetimeIndex([first + dt.timedelta(minutes=m) for m in range(3)],
+                                     name='datetime').tz_localize(pytz.timezone(kwargs['timezone']))
+            series = MagicMock()
+            series.as_pandas.return_value = pd.DataFrame(
+                {'open': 100.0, 'high': 101.0, 'low': 99.0, 'close': 100.5, 'volume': 1000}, index=index)
+            return series
+        return calls, time_series
+
+    def test_a_chunk_that_could_not_be_read_is_a_failure_that_carries_the_others(self):
+        """A 429 was logged and skipped like a holiday week: the caller could not
+        tell a hole the vendor refused to fill from one it has nothing for."""
+        from trader.data.adjustment_seams import IncompleteHistoryError
+
+        worker = TwelveDataHistoryWorker(twelvedata_api_key='test')
+        worker.client = MagicMock()
+        calls, worker.client.time_series.side_effect = self._minutes_unless({1})
+        with pytest.raises(IncompleteHistoryError) as raised:
+            worker.get_history('AAPL', BarSize.Mins1, dt.datetime(2026, 1, 1), dt.datetime(2026, 1, 16))
+        assert len(calls) == 3 and len(raised.value.frame) == 6                 # the others were asked, and are here
+        assert str(raised.value) == ('1 of 3 requests for AAPL failed (2026-01-06 to 2026-01-11): '
+                                     'You have run out of API credits for the current minute.')
+
+    def test_a_symbol_every_request_of_which_was_refused_is_not_one_without_data(self):
+        from trader.data.adjustment_seams import IncompleteHistoryError
+
+        worker = TwelveDataHistoryWorker(twelvedata_api_key='test')
+        worker.client = MagicMock()
+        _, worker.client.time_series.side_effect = self._minutes_unless({0, 1, 2})
+        with pytest.raises(IncompleteHistoryError, match='3 of 3 requests for AAPL failed') as raised:
+            worker.get_history('AAPL', BarSize.Mins1, dt.datetime(2026, 1, 1), dt.datetime(2026, 1, 16))
+        assert raised.value.frame.empty
+
     def test_dedupes_overlapping_chunks(self):
         """If consecutive chunks happen to return overlapping timestamps
         (e.g. boundary bar), the final df must dedupe by index."""

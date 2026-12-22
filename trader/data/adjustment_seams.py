@@ -31,8 +31,9 @@ On REBASED nothing from that fetch is written. For daily-or-slower bars the
 whole stored range is fetched again and replaces what is stored, after
 checking that no stored bar would be left behind on the old basis. For
 intraday bars the fetch is refused with the command that repairs it: a
-year of 1-minute bars is fetched in pieces, a piece that fails is skipped by
-the workers, and a partial rebuild only moves the seam. Either way the store
+year of 1-minute bars is fetched in pieces, a piece can fail
+(``IncompleteHistoryError``; the forced download then writes nothing), and a
+partial rebuild only moves the seam. Either way the store
 never holds the junction, and a repair that fails is retried by the next run
 because the same sessions are still missing.
 
@@ -115,6 +116,18 @@ def basis_verdict(stored: Sequence[float], source: Sequence[float]) -> BasisVerd
     if abs(middle) >= REBASE_MINIMUM and agreeing >= needed:
         return BasisVerdict(REBASED, math.exp(middle), count)
     return BasisVerdict(DIFFERENT, None, count)
+
+
+class IncompleteHistoryError(Exception):
+    """A source answered for some parts of a window and could not be read for
+    others. ``frame`` holds the bars of the parts it answered for. Where the
+    rest is asked for again (a refresh) they can be written and the failure
+    reported; a REPLACEMENT of stored bars writes none of them, because bars
+    of the parts that failed would stay on another basis among them."""
+
+    def __init__(self, message: str, frame: pd.DataFrame):
+        super().__init__(message)
+        self.frame = frame
 
 
 class AdjustmentSeam(Exception):
