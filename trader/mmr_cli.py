@@ -936,6 +936,14 @@ def _amount_text(amount) -> str:
     return f'{amount:,.0f} (base ccy)'
 
 
+def _add_commission_argument(parser: argparse.ArgumentParser) -> None:
+    parser.add_argument('--commission', default=None, metavar='RATE[:MIN[:CAP%]]',
+                        help='Charge per order in the currency of the instrument: RATE a share '
+                             '(0.005:1:1%%) or a percentage of the trade value (0.08%%:6), at '
+                             'least MIN, at most CAP. Default: the IBKR fixed price for the '
+                             'currency each instrument trades in')
+
+
 def build_parser() -> argparse.ArgumentParser:
     fmt = argparse.RawDescriptionHelpFormatter
     parser = argparse.ArgumentParser(prog='mmr', description='MMR Trading CLI')
@@ -2220,6 +2228,7 @@ def build_parser() -> argparse.ArgumentParser:
                       help='Slippage model (default: fixed)')
     bt_p.add_argument('--slippage-bps', type=float, default=1.0,
                       help='BPS for fixed model (default: 1.0)')
+    _add_commission_argument(bt_p)
     # Saved by default so `backtests show` can compute statistical-
     # confidence tests (PSR, t-stat, bootstrap CIs, distribution stats,
     # losing-streak MC). Opt out with --no-save-trades for disk-tight runs.
@@ -2376,6 +2385,7 @@ def build_parser() -> argparse.ArgumentParser:
                       help='AutoExecutor semantics — validate the way you deploy')
     wf_p.add_argument('--trade-notional', type=float, default=None)
     wf_p.add_argument('--slippage-bps', type=float, default=1.0)
+    _add_commission_argument(wf_p)
 
     sw_p = sub.add_parser('bt-sweep',
                            help='Single-strategy parameter sweep (sequential, in-process). For cron-ready multi-strategy runs use `mmr sweep run`.',
@@ -2400,6 +2410,7 @@ def build_parser() -> argparse.ArgumentParser:
                        help='Show only the top-N results in the leaderboard (default: 10)')
     sw_p.add_argument('--note', default='', help='Note stamped on every sweep run')
     sw_p.add_argument('--slippage-bps', type=float, default=1.0)
+    _add_commission_argument(sw_p)
     sw_p.add_argument('--live-semantics', action='store_true', default=False,
                       help='Run every combo under AutoExecutor semantics '
                            '(no pyramiding, fixed notional, cooldown)')
@@ -10632,6 +10643,7 @@ def _handle_backtests(args: argparse.Namespace):
                 'fill_policy':          r.fill_policy,
                 'slippage_bps':         r.slippage_bps,
                 'commission_per_share': r.commission_per_share,
+                'commission':           _bt_commission_shown(r),
                 'params':               r.params or {},
                 'total_trades':         r.total_trades,
                 'total_return':         r.total_return,
@@ -10729,7 +10741,7 @@ def _handle_backtests(args: argparse.Namespace):
         add('initial_capital',      f'{r.initial_capital:,.2f}')
         add('fill_policy',          r.fill_policy)
         add('slippage_bps',         r.slippage_bps)
-        add('commission_per_share', r.commission_per_share)
+        add('commission',           _bt_commission_shown(r))
         # Render param overrides as "K=V, K=V" on a single line when there
         # are any — the full dict form is visually noisy and most runs
         # have only 2-3 overrides. Empty params stay as "—" for scanning.
@@ -11190,6 +11202,14 @@ def _market_session_label(phase: str) -> str:
     session, which the Status column already states."""
     return {'regular': 'regular', 'extended': '[yellow]pre/post-market[/yellow]',
             'overnight': '[yellow]overnight[/yellow]', 'closed': 'closed'}.get(phase, '')
+
+
+def _bt_commission_shown(record) -> str:
+    """The commission rule a stored run was charged; a run without the stamp
+    is from before there was one, and says so."""
+    return (record.params or {}).get('_commission') or (
+        f'{record.commission_per_share:g}/share, no minimum per order '
+        f'(a run from before minimums were charged)')
 
 
 def _bt_session_bar_fields(result) -> Dict[str, int]:
@@ -11827,6 +11847,18 @@ def _freshness_check(
     return stale
 
 
+def _sweep_commission(i: int, value: Any) -> Optional[str]:
+    """A manifest's ``commission``, refused here rather than by every child."""
+    if value is None:
+        return None
+    from trader.simulation.commission import parse_commission
+    try:
+        parse_commission(str(value))
+    except ValueError as exc:
+        raise ValueError(f'sweeps[{i}].commission: {exc}') from None
+    return str(value)
+
+
 def _sweep_manifest_validate(manifest: Any) -> List[Dict[str, Any]]:
     """Validate + canonicalise a parsed sweep-manifest YAML.
 
@@ -11844,6 +11876,7 @@ def _sweep_manifest_validate(manifest: Any) -> List[Dict[str, Any]]:
             concurrency: 8                            # default auto (cpu-1)
             note: "..."                               # optional
             live_semantics: true                      # optional; AutoExecutor semantics
+            commission: "0.005:1:1%"                  # optional; as `backtest --commission`
 
     Returns the list of *validated* sweep dicts. Raises ValueError with
     the offending sweep + field on any problem."""
@@ -11890,6 +11923,7 @@ def _sweep_manifest_validate(manifest: Any) -> List[Dict[str, Any]]:
             'note': raw.get('note', ''),
             'live_semantics': bool(raw.get('live_semantics', False)),
             'execution_mode': raw.get('execution_mode'),  # explicit mode wins
+            'commission': _sweep_commission(i, raw.get('commission')),
         })
     return cleaned
 
@@ -11982,6 +12016,7 @@ def _expand_sweep_jobs(
                 'note': sweep['note'],
                 'live_semantics': bool(sweep.get('live_semantics', False)),
                 'execution_mode': sweep.get('execution_mode'),
+                'commission': sweep.get('commission'),
             })
     return jobs
 
@@ -12252,6 +12287,8 @@ async def _execute_jobs_parallel(
                 cmd.extend(['--execution-mode', job['execution_mode']])
             elif job.get('live_semantics'):
                 cmd.append('--live-semantics')
+            if job.get('commission'):
+                cmd.extend(['--commission', job['commission']])
             proc = await asyncio.create_subprocess_exec(
                 *cmd,
                 stdout=asyncio.subprocess.PIPE,
@@ -13012,6 +13049,67 @@ def _session_calendars_for(conids, accessor) -> Optional[Dict[int, Optional[str]
     return calendars if any(calendars.values()) else None
 
 
+def _commission_rules_for(conids, accessor, flag: Optional[str] = None) -> Dict[int, Any]:
+    """``conid -> CommissionRule`` for ``BacktestConfig.commission_rules``:
+    ``--commission`` when it was given, else IBKR's fixed price for the
+    currency the instrument trades in.
+
+    An instrument the price list does not answer for - in no universe, not a
+    stock, a currency that is not listed - is charged the 0.005 a share every
+    run was charged before there was a list, and that is said: on the console
+    here, and by the rule's own name in the run's ``_commission`` stamp.
+    Raises ValueError for a ``--commission`` that cannot be read.
+    """
+    from trader.simulation.commission import CommissionRule, IBKR_FIXED_STOCK, parse_commission
+
+    if flag is not None:
+        rule = parse_commission(flag)
+        return {int(conid): rule for conid in conids or []}
+
+    # One pass over the catalogue: a book of 500 names is 500 reads otherwise.
+    definitions: Dict[int, Any] = {}
+    catalogue = ''
+    try:
+        for universe in accessor.get_all():
+            for definition in universe.security_definitions:
+                definitions.setdefault(definition.conId, definition)
+    except Exception as exc:                              # noqa: BLE001
+        catalogue = f'the catalogue could not be read ({type(exc).__name__})'
+        logging.warning('backtest: %s: %s', catalogue, exc)
+
+    rules: Dict[int, Any] = {}
+    unlisted: Dict[str, List[int]] = {}
+    for conid in conids or []:
+        definition = definitions.get(int(conid))
+        currency = str(getattr(definition, 'currency', '') or '').upper()
+        sec_type = str(getattr(definition, 'secType', '') or '').upper()
+        rule = IBKR_FIXED_STOCK.get(currency) if sec_type == 'STK' else None
+        if rule is None:
+            why = (catalogue or 'in no universe' if definition is None
+                   else f'no price listed for {sec_type or "?"} in {currency or "?"}')
+            unlisted.setdefault(why, []).append(int(conid))
+            rule = CommissionRule(per_share=0.005, source=f'default, {why}')
+        rules[int(conid)] = rule
+    for why, missing in unlisted.items():
+        names = ', '.join(str(c) for c in missing[:5]) + (', ...' if len(missing) > 5 else '')
+        console.print(f'[yellow]commission: {len(missing)} instrument(s) {escape(why)} '
+                      f'(conId {escape(names)}) are charged 0.005 a share with no minimum per order; '
+                      f'--commission states another rule[/yellow]')
+    return rules
+
+
+def _commission_text(config) -> str:
+    """The distinct commission rules a run was charged, as its stamp."""
+    return '; '.join(sorted({str(rule) for rule in (config.commission_rules or {}).values()}))
+
+
+def _commission_per_share(config) -> Optional[float]:
+    """The rate for the record's ``commission_per_share`` column: None when the
+    run's instruments pay different ones (the ``_commission`` stamp has them)."""
+    rates = {rule.per_share for rule in (config.commission_rules or {}).values()}
+    return rates.pop() if len(rates) == 1 else None
+
+
 def _stamp_execution_params(params: Dict[str, Any], config) -> Dict[str, Any]:
     """Record the execution semantics a run used, in its persisted params.
 
@@ -13023,9 +13121,13 @@ def _stamp_execution_params(params: Dict[str, Any], config) -> Dict[str, Any]:
     from the accumulate rows beside them (audit 2026-11-14, B4.7a).
 
     ``accumulate`` (the legacy default) stays unstamped, as before, so
-    existing rows and their param-equality comparisons are unchanged. Returns
-    ``params`` (mutated) for chaining.
+    existing rows and their param-equality comparisons are unchanged. The
+    commission rule is stamped for every mode: a row without ``_commission``
+    was charged 0.005 a share with no minimum per order. Returns ``params``
+    (mutated) for chaining.
     """
+    if config.commission_rules:
+        params['_commission'] = _commission_text(config)
     if config.execution_mode != 'accumulate':
         params['_execution_mode'] = config.execution_mode
         params['_trade_notional'] = (
@@ -13135,13 +13237,19 @@ def _handle_walk_forward(args: argparse.Namespace, now=None):
     storage = TickStorage(cfg.get('history_duckdb_path', '')
                           or cfg.get('duckdb_path', ''))
     bar_size = BarSize.parse_str(args.bar_size)
+    from trader.data.universe import UniverseAccessor
+    accessor = UniverseAccessor(cfg.get('duckdb_path', ''),
+                                cfg.get('universe_library', 'Universes'))
+    try:
+        commission_rules = _commission_rules_for(
+            args.conids, accessor, getattr(args, 'commission', None))
+    except ValueError as exc:
+        print_status(str(exc), success=False)
+        return
     # Live semantics include the executor's regular-session rules.
     session_calendars = None
     if args.live_semantics and not getattr(args, 'panel', False):
-        from trader.data.universe import UniverseAccessor
-        session_calendars = _session_calendars_for(
-            args.conids, UniverseAccessor(cfg.get('duckdb_path', ''),
-                                          cfg.get('universe_library', 'Universes')))
+        session_calendars = _session_calendars_for(args.conids, accessor)
 
     def _config(start, end, measure_start):
         config = BacktestConfig(
@@ -13159,6 +13267,7 @@ def _handle_walk_forward(args: argparse.Namespace, now=None):
             measure_from=dt.datetime.combine(measure_start, dt.time.min),
             measure_to=dt.datetime.combine(end, dt.time.min),
             session_calendars=session_calendars,
+            commission_rules=commission_rules,
         )
         if args.live_semantics and args.trade_notional:
             config.trade_notional = args.trade_notional
@@ -13208,7 +13317,9 @@ def _handle_walk_forward(args: argparse.Namespace, now=None):
             f'  {"anchored" if args.anchored else "rolling"} '
             f'train={escape(str(args.train_days))}d test={escape(str(args.test_days))}d, '
             f'selecting on {escape(str(args.metric))}, '
-            f'{"live" if args.live_semantics else "accumulate"} semantics\n')
+            f'{"live" if args.live_semantics else "accumulate"} semantics')
+        console.print(f'  commission: '
+                      f'{escape(_commission_text(_config(period_start, period_start, period_start)))}\n')
 
     def _progress(res):
         # Silent under --json: a progress line on stdout lands INSIDE the JSON
@@ -13368,6 +13479,12 @@ def _handle_backtest_sweep(args: argparse.Namespace):
     if config.execution_mode != 'accumulate':
         # Live semantics include the executor's regular-session rules.
         config.session_calendars = _session_calendars_for(conids, accessor)
+    try:
+        config.commission_rules = _commission_rules_for(
+            conids, accessor, getattr(args, 'commission', None))
+    except ValueError as exc:
+        print_status(str(exc), success=False)
+        return
     backtester = Backtester(storage, config)
     code_hash = compute_strategy_hash(args.strategy)
 
@@ -13419,7 +13536,7 @@ def _handle_backtest_sweep(args: argparse.Namespace):
             initial_capital=config.initial_capital,
             fill_policy=config.fill_policy,
             slippage_bps=args.slippage_bps,
-            commission_per_share=config.commission_per_share,
+            commission_per_share=_commission_per_share(config),
             # Stamped like a single `backtest` run: a --live-semantics sweep
             # row must not read as an accumulate one in `backtests show`.
             params=_stamp_execution_params(
@@ -13604,6 +13721,13 @@ def _handle_backtest(args: argparse.Namespace):
         # an early close. Calendars come from the universe definitions.
         config.session_calendars = _session_calendars_for(
             conids, UniverseAccessor(duckdb_path, cfg.get('universe_library', 'Universes')))
+    try:
+        config.commission_rules = _commission_rules_for(
+            conids, UniverseAccessor(duckdb_path, cfg.get('universe_library', 'Universes')),
+            getattr(args, 'commission', None))
+    except ValueError as exc:
+        print_status(str(exc), success=False)
+        return
 
     backtester = Backtester(storage, config)
 
@@ -13663,6 +13787,7 @@ def _handle_backtest(args: argparse.Namespace):
         'total_trades':       result.total_trades,
         **_bt_result_count_fields(result),
         **_bt_session_bar_fields(result),
+        'commission':         _commission_text(config),
         'start_date':         str(result.start_date)[:10],
         'end_date':           str(result.end_date)[:10],
         'final_equity':       f'{result.equity_curve.iloc[-1]:,.2f}' if len(result.equity_curve) > 0 else str(config.initial_capital),
@@ -13742,7 +13867,7 @@ def _handle_backtest(args: argparse.Namespace):
                 initial_capital=config.initial_capital,
                 fill_policy=config.fill_policy,
                 slippage_bps=slippage_bps if slippage_name == 'fixed' else 0.0,
-                commission_per_share=config.commission_per_share,
+                commission_per_share=_commission_per_share(config),
                 params=params,
                 code_hash=compute_strategy_hash(args.strategy),
                 total_trades=result.total_trades,
@@ -13811,6 +13936,7 @@ def _handle_backtest(args: argparse.Namespace):
                 # profit_factor / expectancy_bps are counted over.
                 **_bt_result_count_fields(result),
                 **_bt_session_bar_fields(result),
+                'commission':         _commission_text(config),
                 'start_date':         str(result.start_date)[:10],
                 'end_date':           str(result.end_date)[:10],
                 'final_equity':       float(result.equity_curve.iloc[-1]) if len(result.equity_curve) > 0 else config.initial_capital,

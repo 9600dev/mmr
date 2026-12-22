@@ -491,12 +491,14 @@ class TestWalkForwardCli:
     def test_the_report_names_its_execution_semantics(self, stack, capsys):
         cli._handle_walk_forward(self._args(stack, {'LOOKBACK': [20]}), now=self.NOW)
         live = _json_payload(capsys)['execution']
+        assert live.pop('_commission').startswith('0.005/share')     # stamped in every mode
         assert live == {'_execution_mode': 'live', '_trade_notional': 90_000.0}
 
         args = self._args(stack, {'LOOKBACK': [20]})
         args.live_semantics, args.trade_notional = False, None
         cli._handle_walk_forward(args, now=self.NOW)
         legacy = _json_payload(capsys)['execution']
+        assert legacy.pop('_commission').startswith('0.005/share')
         assert legacy == {'_execution_mode': 'accumulate'}
 
 
@@ -870,4 +872,5 @@ class TestExecutionModeStamp:
         rows = self._sweep(stack, live=False)
         capsys.readouterr()
         assert len(rows) == 2
-        assert all(set(r.params) == {'HOLD'} for r in rows)
+        # No execution stamp; the commission rule is stamped in every mode.
+        assert all(set(r.params) == {'HOLD', '_commission'} for r in rows)

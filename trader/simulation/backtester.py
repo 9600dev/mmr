@@ -10,6 +10,7 @@ from trader.strategy.parameters import _coerce_param, _coerce_loose, session_bar
 from trader.data.store import DateRange
 from trader.data.universe import UniverseAccessor
 from trader.objects import Action, BarSize
+from trader.simulation.commission import CommissionRule
 from trader.simulation.slippage import FixedBPS, SlippageModel
 from trader.trading.risk_gate import RiskGate, RiskLimits
 from trader.trading.strategy import Signal, Strategy, StrategyContext, StrategyState
@@ -38,6 +39,12 @@ class BacktestConfig:
     bar_size: BarSize = BarSize.Mins1
     slippage_bps: float = 1.0
     commission_per_share: float = 0.005
+    # The least one order costs. Default 0 so existing results are unchanged;
+    # a result quoted without it is optimistic (``trader.simulation.commission``).
+    commission_min_per_order: float = 0.0
+    # conid -> the broker's rule for that instrument, in the currency its bars
+    # are priced in. A conid that is absent pays the two figures above.
+    commission_rules: Optional[Dict[int, CommissionRule]] = None
     slippage_model: Optional['SlippageModel'] = None  # overrides slippage_bps when set
     # Fill policy. ``next_open`` is realistic: a signal emitted at bar t
     # executes at bar t+1's open. ``same_close`` reproduces the (lookahead-
@@ -141,6 +148,10 @@ class BacktestConfig:
     #     the venue closes early (``market_session.close_by_on``).
     # The single-instrument replay only; cross-sectional books trade daily.
     session_calendars: Optional[Dict[int, Optional[str]]] = None
+
+    def commission_rule(self, conid: int) -> CommissionRule:
+        return (self.commission_rules or {}).get(conid) or CommissionRule(
+            per_share=self.commission_per_share, minimum=self.commission_min_per_order)
 
 
 def _session_bars_only(frame: pd.DataFrame, calendar_name: str) -> Tuple[pd.DataFrame, int]:
@@ -787,7 +798,8 @@ class Backtester:
                 return
 
             fill_price = self.config.slippage_model.calculate(fill_basis, quantity, signal.action, bar_row)
-            commission = quantity * self.config.commission_per_share
+            commission_rule = self.config.commission_rule(conid)
+            commission = commission_rule.charge(quantity, fill_price)
 
             if signal.action == Action.BUY:
                 cost = quantity * fill_price + commission
@@ -821,7 +833,7 @@ class Backtester:
                 if held <= 0:
                     return
                 sell_qty = min(quantity, held)
-                commission = sell_qty * self.config.commission_per_share
+                commission = commission_rule.charge(sell_qty, fill_price)
                 proceeds = sell_qty * fill_price - commission
                 cash += proceeds
                 positions[conid] = positions.get(conid, 0) - sell_qty
@@ -1371,7 +1383,6 @@ class Backtester:
         equity_values: List[float] = []
         equity_timestamps: List[Any] = []
         in_market: List[bool] = []       # per bar: was any position open at the mark?
-        commission = self.config.commission_per_share
         slip = self.config.slippage_bps / 10_000.0
         borrow_per_period = (
             (self.config.short_borrow_bps_annual / 10_000.0)
@@ -1400,7 +1411,7 @@ class Backtester:
 
         def _execute(ts, conid, delta, fill):
             nonlocal cash, min_cash
-            cost = abs(delta) * commission
+            cost = self.config.commission_rule(conid).charge(abs(delta), fill)
             cash -= delta * fill + cost
             min_cash = min(min_cash, cash)          # after EVERY fill, not per bar
             positions[conid] = positions.get(conid, 0.0) + delta
@@ -1450,10 +1461,14 @@ class Backtester:
                     if delta < 0:
                         _execute(ts, conid, delta, fill)
                 buys = [(c, d, f) for c, d, f in fills if d > 0]
-                buy_cost = sum(d * f + abs(d) * commission for _, d, f in buys)
+                buy_cost = sum(d * f + self.config.commission_rule(c).charge(abs(d), f)
+                               for c, d, f in buys)
                 scale = 1.0
                 if buy_cost > 0 and buy_cost > cash:
-                    scale = max(cash, 0.0) / buy_cost
+                    # A smaller order does not have a smaller minimum charge,
+                    # so the minimums come off the budget before it is shared.
+                    minimums = sum(self.config.commission_rule(c).minimum for c, _, _ in buys)
+                    scale = max(cash - minimums, 0.0) / buy_cost
                     scaled_rebalances += 1
                 for conid, delta, fill in buys:
                     if scale < 1.0:

@@ -51,6 +51,7 @@ import numpy as np  # noqa: E402
 from trader.data.data_access import TickData, TickStorage  # noqa: E402
 from trader.objects import BarSize  # noqa: E402
 from trader.simulation.backtester import BacktestConfig, Backtester  # noqa: E402
+from trader.simulation.commission import IBKR_FIXED_STOCK  # noqa: E402
 from trader.simulation.synthetic_markets import driftless_session_bars  # noqa: E402
 
 
@@ -156,6 +157,10 @@ def main() -> int:
         end_date=start + dt.timedelta(days=int(args.days * 1.5)),
         bar_size=BarSize.Mins1,
         execution_mode='live' if args.live_semantics else 'accumulate',
+        # What `mmr backtest` charges a US stock: a zero read on a cheaper
+        # machine than the one it is compared with is not its zero.
+        commission_rules={_BASE_CONID + i: IBKR_FIXED_STOCK['USD']
+                          for i in range(args.instruments)},
     )
     print(f'running with {args.workers} workers '
           f'({config.execution_mode} semantics)...', flush=True)
