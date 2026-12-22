@@ -519,22 +519,46 @@ def test_the_start_script_does_not_hand_the_services_to_the_scheduler():
     assert not services & set(_scheduled_jobs_started_by_the_script())
 
 
-def test_the_scheduler_is_the_process_whose_pid_is_kept(tmp_path):
-    """supervise() keeps the PID of what it started, and a stop signals that one. For pycron it
-    was the subshell its function ran in, and pycron itself was never told (2026-12-22)."""
+def _start_pycron(tmp_path, limit=20000000):
+    """The PID supervise() would keep, and the log directory, after run_pycron has run with a
+    pycron that prints its own PID."""
     text = START_SERVICES.read_text()
     body = text[text.index('run_pycron() {'):]
     body = body[:body.index('\n}') + 2]
     logs = tmp_path / '.local/share/mmr/logs'
-    logs.mkdir(parents=True)
-    script = f'PY="$1"\n{body}\nrun_pycron & echo $!\nwait\n'
+    logs.mkdir(parents=True, exist_ok=True)
+    script = f'set -e\nPY="$1"\nPYCRON_LOG_MAX_BYTES={limit}\n{body}\nrun_pycron & echo $!\nwait\n'
     recorder = tmp_path / 'python3'
     recorder.write_text('#!/bin/sh\necho "pid $$"\n')
     recorder.chmod(0o755)
     done = subprocess.run(['/bin/bash', '-c', script, 'bash', str(recorder)], env={**os.environ, 'HOME': str(tmp_path)},
                           capture_output=True, text=True, timeout=30)
     assert done.returncode == 0, done.stderr
-    assert (logs / 'pycron_cron.log').read_text() == f'pid {done.stdout.strip()}\n'
+    return done.stdout.strip(), logs
+
+
+def test_the_scheduler_is_the_process_whose_pid_is_kept(tmp_path):
+    """supervise() keeps the PID of what it started, and a stop signals that one. For pycron it
+    was the subshell its function ran in, and pycron itself was never told (2026-12-22)."""
+    pid, logs = _start_pycron(tmp_path)
+    assert (logs / 'pycron_cron.log').read_text() == f'pid {pid}\n'
+
+
+def test_the_schedulers_log_is_moved_aside_once_it_is_large(tmp_path):
+    """The one log nothing rotated: 60 MB after 170 days (2026-12-22)."""
+    logs = tmp_path / '.local/share/mmr/logs'
+    logs.mkdir(parents=True)
+    (logs / 'pycron_cron.log').write_text('x' * 30)
+    pid, _ = _start_pycron(tmp_path, limit=30)
+    assert (logs / 'pycron_cron.log').read_text() == 'x' * 30 + f'pid {pid}\n'      # at the limit: kept
+    old = (logs / 'pycron_cron.log').read_text()
+    pid, _ = _start_pycron(tmp_path, limit=30)
+    assert (logs / 'pycron_cron.log').read_text() == f'pid {pid}\n'
+    assert (logs / 'pycron_cron.log.1').read_text() == old                          # one is kept
+
+
+def test_the_limit_of_that_log_is_stated_by_the_launcher():
+    assert re.search(r'^PYCRON_LOG_MAX_BYTES=20000000$', START_SERVICES.read_text(), re.M)
 
 
 # ── start_services.sh: the restart circuit-breaker ────────────────────────────────

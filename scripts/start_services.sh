@@ -1771,12 +1771,18 @@ fi
 # `exec`: supervise() writes down the PID of what it started. Without it that is
 # the subshell this function runs in, and a stop signalled the shell, not pycron.
 run_pycron() {
+    # A redirect has no rotation of its own: one old log is kept, moved aside
+    # when pycron starts, which is the one moment nothing has the file open.
+    local log="$HOME/.local/share/mmr/logs/pycron_cron.log" size
+    size=$({ wc -c < "$log"; } 2>/dev/null || echo 0)
+    [ "$size" -le "$PYCRON_LOG_MAX_BYTES" ] || mv -f "$log" "$log.1" || true
     exec $PY -m pycron.pycron --config "$HOME/.config/mmr/pycron.yaml" \
         -s db_backup -s data_refresh_us -s data_refresh_asx -s data_audit \
         -s sleeve_upkeep -s preflight_us -s preflight_asx \
         --no-health-check \
-        >> "$HOME/.local/share/mmr/logs/pycron_cron.log" 2>&1
+        >> "$log" 2>&1
 }
+PYCRON_LOG_MAX_BYTES=20000000
 PYCRON_SUP_PID=""
 if [ "$IN_DOCKER" = true ]; then
     step "Starting pycron (cron jobs: db_backup, data_refresh_*, data_audit, sleeve_upkeep, preflight_*; supervised)..."
