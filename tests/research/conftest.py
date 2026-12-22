@@ -122,6 +122,11 @@ def research_env(tmp_path, monkeypatch):
                    total_liabilities DOUBLE, stockholders_equity DOUBLE, cash_from_operations DOUBLE,
                    shares_diluted DOUBLE, fetched_at TIMESTAMPTZ)""")
     con.executemany('INSERT INTO fundamentals VALUES (?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?)', make_fundamentals_rows())
+    # ...and the refresh that asked for them (scripts/fetch_fundamentals.py records each one), begun after
+    # the last stored session (2018-03-09): `targets` refuses a decision session nobody has asked since.
+    con.execute("""CREATE TABLE fundamentals_refreshes(started_at TIMESTAMPTZ, finished_at TIMESTAMPTZ,
+                   names INTEGER, sec_failed INTEGER, vendor_failed INTEGER, problem VARCHAR)""")
+    con.execute("INSERT INTO fundamentals_refreshes VALUES ('2018-03-12 22:00:00+00', '2018-03-12 22:10:00+00', 3, 0, 0, NULL)")
     con.close()
     cfg = tmp_path / 'trader_research.yaml'
     cfg.write_text(yaml.safe_dump({'duckdb_path': str(main), 'history_duckdb_path': str(hist),

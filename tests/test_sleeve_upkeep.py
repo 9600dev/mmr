@@ -68,6 +68,15 @@ class TestFirstSessionOfMonth:
         assert upkeep.is_first_session_of_month(dt.date.fromisoformat(day), XNYS) is first
 
 
+    @pytest.mark.parametrize('day, decision', [
+        ('2026-12-01', '2026-12-01'), ('2026-12-02', '2026-12-01'), ('2026-12-31', '2026-12-01'),
+        ('2027-01-04', '2027-01-04'), ('2027-01-05', '2027-01-04'), ('2027-01-08', '2027-01-04'),
+        ('2026-11-30', '2026-11-02'),
+    ])
+    def test_the_months_decision_is_for_its_first_session_whatever_day_it_is(self, day, decision):
+        assert upkeep.first_session_of_month(dt.date.fromisoformat(day), XNYS) == dt.date.fromisoformat(decision)
+
+
 class TestDiscovery:
     def test_a_sleeve_is_a_directory_with_a_dated_targets_file(self, tmp_path):
         _targets(tmp_path, 'paper_s2p')
@@ -182,6 +191,114 @@ class TestPlanSteps:
         assert not words & {'propose', 'approve', 'buy', 'sell', 'close', 'cancel', 'rebuild', '--overwrite'}
 
 
+JANUARY = dt.date(2027, 1, 4)              # the first session of 2027: New Year's Day, then a weekend
+
+
+class TestAMonthWhoseFirstEveningFailed:
+    """A decision that failed on the evening of the month's first session (an outage, a refusal, a lock)
+    was never tried again, and the sleeve kept its old book for a month. The next sessions now try it,
+    for the SAME decision session, until there is one."""
+
+    def _retry(self, tmp_path, session, sleeves=('paper_s2p',), **over):
+        return upkeep.plan_steps(session, list(sleeves), tmp_path, first_of_month=False, retry_for=JANUARY,
+                                 python=PY, reports_dir=tmp_path / 'reports', skip_bars=True, **over)
+
+    @pytest.mark.parametrize('session', [dt.date(2027, 1, 5), dt.date(2027, 1, 8)])
+    def test_the_monthly_steps_run_again_for_the_first_session(self, tmp_path, session):
+        _targets(tmp_path, as_of='2026-12-01')
+        steps = self._retry(tmp_path, session)
+        assert _names(steps) == [('reconcile', 'paper_s2p'), ('track', 'paper_s2p'), ('fundamentals', ''),
+                                 ('targets', 'paper_s2p'), ('plan', 'paper_s2p')]
+        targets, plan = steps[3], steps[4]
+        assert targets.argv[targets.argv.index('--as-of') + 1] == '2027-01-04'
+        assert plan.save_output_to == tmp_path / 'reports' / 'sleeve_paper_s2p_2027-01-04_plan.txt'
+
+    def test_the_bars_are_still_the_evenings_own(self, tmp_path):
+        _targets(tmp_path, as_of='2026-12-01')
+        steps = upkeep.plan_steps(dt.date(2027, 1, 6), ['paper_s2p'], tmp_path, first_of_month=False,
+                                  retry_for=JANUARY, python=PY, reports_dir=tmp_path / 'reports')
+        assert steps[0].argv[-2:] == ('--end', '2027-01-06')
+
+    @pytest.mark.parametrize('written', ['2027-01-04', '2027-01-06'])
+    def test_a_month_that_has_its_decision_never_gets_a_second_one(self, tmp_path, written):
+        _targets(tmp_path, as_of='2026-12-01')
+        _targets(tmp_path, as_of=written)
+        reports = tmp_path / 'reports'
+        reports.mkdir()
+        (reports / 'sleeve_paper_s2p_2027-01-04_plan.txt').write_text('saved')
+        assert _names(self._retry(tmp_path, dt.date(2027, 1, 7))) == [('reconcile', 'paper_s2p'), ('track', 'paper_s2p')]
+
+    def test_a_dry_run_that_failed_is_tried_again_without_writing_the_decision_again(self, tmp_path):
+        """The plan reads the broker's book, which is not always complete at half past eleven."""
+        _targets(tmp_path, as_of='2027-01-04')
+        steps = self._retry(tmp_path, dt.date(2027, 1, 5))
+        assert _names(steps) == [('reconcile', 'paper_s2p'), ('track', 'paper_s2p'), ('plan', 'paper_s2p')]
+
+    def test_only_the_sleeve_that_is_owed_one_gets_one(self, tmp_path):
+        _targets(tmp_path, 'alpha', as_of='2026-12-01')
+        _targets(tmp_path, 'beta', as_of='2027-01-04')
+        reports = tmp_path / 'reports'
+        reports.mkdir()
+        (reports / 'sleeve_beta_2027-01-04_plan.txt').write_text('saved')
+        steps = self._retry(tmp_path, dt.date(2027, 1, 5), ('alpha', 'beta'))
+        assert [step.sleeve for step in steps if step.name in ('targets', 'plan')] == ['alpha', 'alpha']
+
+
+class _Evenings:
+    """The job run on one evening after another, with a stand-in for what `targets` leaves on disk."""
+
+    def __init__(self, tmp_path, monkeypatch, fails_until):
+        self.targets_dir, self.fails_until, self.commands = tmp_path / 'targets', fails_until, []
+        _targets(self.targets_dir, as_of='2026-12-01')
+        monkeypatch.setattr(upkeep, 'REPORTS', tmp_path / 'reports')
+        monkeypatch.setattr(upkeep.plan_steps, '__kwdefaults__',
+                            dict(upkeep.plan_steps.__kwdefaults__, reports_dir=tmp_path / 'reports'))
+        monkeypatch.setattr(upkeep.subprocess, 'run', self._run)
+
+    def _run(self, argv, **_):
+        self.commands.append(argv)
+        code = 0
+        if 'targets' in argv:
+            code = 2 if self.evening < self.fails_until else 0
+            if code == 0:
+                _targets(self.targets_dir, as_of=argv[argv.index('--as-of') + 1])
+
+        class Done:
+            returncode, stdout = code, 'output'
+        return Done()
+
+    def run(self, evening):
+        self.evening, self.commands = evening, []
+        code = upkeep.main(['--targets-dir', str(self.targets_dir), '--session', evening])
+        return code, [argv[argv.index('--as-of') + 1] for argv in self.commands if 'targets' in argv]
+
+
+class TestTheJobEveningByEvening:
+    def test_january_is_decided_on_the_first_evening_that_works_and_only_once(self, tmp_path, monkeypatch, capsys):
+        job = _Evenings(tmp_path, monkeypatch, fails_until='2027-01-06')
+        assert job.run('2027-01-04') == (1, ['2027-01-04'])
+        assert job.run('2027-01-05') == (1, ['2027-01-04'])
+        assert job.run('2027-01-06') == (0, ['2027-01-04'])
+        for later in ('2027-01-07', '2027-01-08', '2027-01-11', '2027-01-29'):
+            assert job.run(later) == (0, []), later
+        assert sorted(p.name for p in (job.targets_dir / 'paper_s2p').glob('2027*')) == [
+            '2027-01-04.benchmark.json', '2027-01-04.json']
+        assert job.run('2027-02-01') == (0, ['2027-02-01'])
+
+    def test_a_decision_nobody_could_trade_any_more_is_not_written_and_the_job_says_so(self, tmp_path, monkeypatch, capsys):
+        """The rebalancer refuses a file more than five sessions old, and the ledger - whose rows of the first
+        sessions are settled by then - refuses every later run once such a file appears."""
+        job = _Evenings(tmp_path, monkeypatch, fails_until='2028')
+        for evening in ('2027-01-04', '2027-01-05', '2027-01-06', '2027-01-07', '2027-01-08'):
+            assert job.run(evening) == (1, ['2027-01-04']), evening
+        capsys.readouterr()
+        for evening in ('2027-01-11', '2027-01-29'):
+            assert job.run(evening) == (1, []), evening
+            out = capsys.readouterr().out
+            assert 'MISSED  targets [paper_s2p]: no decision was written for 2027-01-04' in out
+            assert 'sleeve upkeep FAILED' in out
+
+
 class _Recorder:
     def __init__(self, failing=()):
         self.failing = dict(failing)
@@ -246,9 +363,8 @@ class TestRunning:
         assert upkeep.summarise(outcomes)[0] is False
 
     def test_a_few_unreadable_names_are_reported_and_the_decision_is_still_attempted(self, tmp_path):
-        """Exit 1: some names failed. `targets` has its own staleness gate, and a
-        month's decision is not retried the next night - one bad ticker in six
-        hundred must not cost it. The job still fails, so pycron reports it."""
+        """Exit 1: some names failed. `targets` has its own gate, and one bad ticker
+        in six hundred must not cost an evening. The job still fails, so pycron reports it."""
         runner = _Recorder({('fundamentals', ''): upkeep.FUNDAMENTALS_SOME_NAMES_FAILED})
         outcomes = upkeep.run_steps(self._steps(tmp_path), runner)
         assert {('targets', 'alpha'), ('plan', 'alpha'), ('targets', 'beta'), ('plan', 'beta')} <= set(runner.ran)

@@ -265,6 +265,16 @@ FUNDAMENTALS_DDL = """CREATE TABLE IF NOT EXISTS fundamentals (
         PRIMARY KEY (conid, period_end, accession_no))"""
 
 
+# One row per incremental refresh: when it began, how many names it was about,
+# and ``problem``, NULL when both sources could be read. The age of the newest
+# stored filing cannot stand in for it: hardly anybody files between Christmas
+# and the first session of January. ``targets`` decides on this table
+# (trader/lowfreq_live/targets.py).
+REFRESHES_DDL = """CREATE TABLE IF NOT EXISTS fundamentals_refreshes (
+        started_at TIMESTAMPTZ, finished_at TIMESTAMPTZ, names INTEGER,
+        sec_failed INTEGER, vendor_failed INTEGER, problem VARCHAR)"""
+
+
 # The stored columns, in order. Every INSERT names them: the table gained
 # `source` after it was created, and a positional INSERT into a table with one
 # more column than it expects fails (or, worse, shifts).
@@ -283,6 +293,7 @@ def ensure_schema(db) -> None:
     (trader/data/statements_v1.py)."""
     db.execute(FUNDAMENTALS_DDL, fetch='none')
     db.execute('ALTER TABLE fundamentals ADD COLUMN IF NOT EXISTS source VARCHAR', fetch='none')
+    db.execute(REFRESHES_DDL, fetch='none')
 
 
 def last_accepted(db, ticker: str):
@@ -367,6 +378,38 @@ def incremental_todo(hist_db, months: int = 3) -> list:
     return [('', t) for t in names]
 
 
+def unreadable_source(db, client, vendor, key: str, vendor_key: str):
+    """What is wrong with the two sources, or None when both can be read.
+
+    "Nothing new" for every name is what a quiet month looks like, and what a
+    source that has stopped answering looks like too: sec-api answered a
+    malformed filter with HTTP 200 and no filings for months. So each is first
+    asked for something it has already given: the newest filings in the store.
+    One of three is enough (a renamed ticker returns nothing). None for a
+    store with nothing in it yet.
+    """
+    known = db.execute(
+        'SELECT ticker, arg_max(period_end, accepted_at), max(accepted_at) FROM fundamentals '
+        'WHERE source = ? GROUP BY ticker ORDER BY 3 DESC LIMIT 3', [statements_v1.SOURCE], fetch='all') or []
+    filings = statements = not known
+    for ticker, period_end, accepted_at in known:
+        period = str(period_end)[:10]
+        if not filings:
+            filings = period in (sec_filing_index(client, ticker, key,
+                                                  filed_after=accepted_at - dt.timedelta(days=1)) or {})
+        if not statements:
+            try:
+                statements = period in fetch_statements(vendor, vendor_key, ticker)['income']
+            except StatementsUnavailable:
+                pass
+    named = ', '.join(f'{ticker} {str(period_end)[:10]}' for ticker, period_end, _ in known)
+    if not filings:
+        return f'sec-api no longer returns filings this store already has ({named})'
+    if not statements:
+        return f'the statement vendor no longer returns statements this store already has ({named})'
+    return None
+
+
 def run_incremental(db, hist_db, client, vendor, key: str, months: int = 3,
                     limit: int = 0, sleep: float = 0.0, log=print, vendor_key: str = '') -> dict:
     """Incremental refresh (hillclimb C02, acceptance criterion 1): for each
@@ -377,17 +420,26 @@ def run_incremental(db, hist_db, client, vendor, key: str, months: int = 3,
     ``client`` is the sec-api HTTP client, ``vendor`` the statement vendor's
     (the same ``httpx.Client`` serves both). The result's ``vendor_failed``
     counts names whose statements could not be read and ``aborted`` says the
-    run stopped early on ``MAX_CONSECUTIVE_VENDOR_ERRORS`` of those in a row -
-    an outage or a retired endpoint, not that many unlucky tickers.
+    run stopped early: before the first name when one of the two sources
+    cannot be read (``unreadable_source``), or on
+    ``MAX_CONSECUTIVE_VENDOR_ERRORS`` of those in a row - an outage or a
+    retired endpoint, not that many unlucky tickers. Every run leaves a row in
+    ``fundamentals_refreshes``; its ``problem`` is NULL only when all members
+    were asked about and fewer than that many of them could not be read.
     """
+    started = dt.datetime.now(dt.timezone.utc)
     ensure_schema(db)
     todo = incremental_todo(hist_db, months)
+    members = len(todo)
     if limit:
         todo = todo[:limit]
     log(f'incremental: {len(todo)} current point-in-time members')
     written = failed = no_new = vendor_failed = other_filing = no_statement = 0
     consecutive = 0
-    aborted = None
+    aborted = unreadable_source(db, client, vendor, key, vendor_key)
+    if aborted:
+        log(f'ABORT: {aborted}')
+        todo = []
     for i, (conid, ticker) in enumerate(todo):
         since = last_accepted(db, ticker)
         try:
@@ -424,6 +476,16 @@ def run_incremental(db, hist_db, client, vendor, key: str, months: int = 3,
         f'{vendor_failed} names whose statements could not be read, {no_statement} dated filings with '
         f'no vendor income statement (not parsed yet, or older than the vendor serves), {other_filing} '
         f'whose statement the vendor took from another filing')
+    unread = failed + vendor_failed
+    problem = aborted
+    if not problem and unread >= MAX_CONSECUTIVE_VENDOR_ERRORS:
+        problem = f'{unread} of {len(todo)} names could not be read ({failed} at sec-api, {vendor_failed} at the vendor)'
+    if not problem and (not members or len(todo) < members):
+        problem = f'only {len(todo)} of {members} current members were asked about'
+    if problem:
+        log(f'NOT a complete refresh: {problem}')
+    db.execute('INSERT INTO fundamentals_refreshes VALUES (?, ?, ?, ?, ?, ?)',
+               [started, dt.datetime.now(dt.timezone.utc), len(todo), failed, vendor_failed, problem], fetch='none')
     return {'written': written, 'no_new': no_new, 'failed': failed, 'names': len(todo),
             'vendor_failed': vendor_failed, 'no_statement': no_statement,
             'other_filing': other_filing, 'aborted': aborted}

@@ -79,15 +79,116 @@ def test_targets_refuses_hold_day_and_stale_inputs(equity_family):
     panel = loaders.load_equity_panel(start='2017-12-01', end='2018-03-13')
     with pytest.raises(T.TargetsRefused, match='STALE BARS'):
         T.compute_targets('equity', 'tiny_s2p', 'paper_s2p', 25_000.0, dt.date(2018, 4, 2), panel=panel)
-    # the fixture's newest filing is accepted 2018-02-04: 2018-03-01 is 25 days later
+    # nobody has asked for filings since that session closed
+    _refreshes(equity_family, ('2018-03-01 20:59:00+00', None))
     with pytest.raises(T.TargetsRefused, match='STALE FUNDAMENTALS'):
         T.compute_targets('equity', 'tiny_s2p', 'paper_s2p', 25_000.0, dt.date(2018, 3, 1))
     assert T.compute_targets('equity', 'tiny_s2p', 'paper_s2p', 25_000.0, dt.date(2018, 3, 1),
-                             max_fundamentals_lag_days=60).document['weights']
+                             max_fundamentals_lag_days=1).document['weights']
     with pytest.raises(T.TargetsRefused, match='sleeve'):
         T.compute_targets('equity', 'tiny_s2p', 'Paper-S2P', 25_000.0, AS_OF)
     with pytest.raises(registry.RegistryError):
         T.compute_targets('equity', 'nope', 'paper_s2p', 25_000.0, AS_OF)
+
+
+def _refreshes(env, *runs):
+    """Replace the recorded refreshes with ``runs``: (when it began, what was wrong with it or None)."""
+    import duckdb
+    con = duckdb.connect(str(env['main']))
+    try:
+        con.execute('DELETE FROM fundamentals_refreshes')
+        for began, problem in runs:
+            con.execute('INSERT INTO fundamentals_refreshes VALUES (?, ?, 3, 0, 0, ?)', [began, began, problem])
+    finally:
+        con.close()
+
+
+MARCH = dt.date(2018, 3, 1)                # a rebalance day; the fixture's newest filing is 25 days older
+
+
+class TestFreshFundamentals:
+    """Until 2026-12-22 the test was the age of the newest stored filing: seven days. Hardly anybody files
+    between Christmas and the first session of January, so a decision was refused for the calendar and not
+    for the data. What matters is that both sources were asked, after the session, and could be read."""
+
+    def _decide(self, **over):
+        return T.compute_targets('equity', 'tiny_s2p', 'paper_s2p', 25_000.0, MARCH, **over)
+
+    def test_a_quiet_month_is_not_a_stale_one(self, equity_family):
+        _refreshes(equity_family, ('2018-03-02 04:30:00+00', None))          # 23:30 New York that evening
+        res = self._decide()
+        assert res.document['weights']
+        assert res.diagnostics['fundamentals_asked_at'] == '2018-03-02T04:30:00+00:00'
+        assert res.diagnostics['latest_fundamentals_acceptance'].startswith('2018-02-04')
+
+    def test_a_refresh_from_before_the_session_closed_can_have_missed_a_filing(self, equity_family):
+        _refreshes(equity_family, ('2018-03-01 20:59:59+00', None))          # one second before 16:00 New York
+        with pytest.raises(T.TargetsRefused, match='STALE FUNDAMENTALS: .* last asked successfully at 2018-03-01 20:59'):
+            self._decide()
+        _refreshes(equity_family, ('2018-03-01 21:00:00+00', None))
+        assert self._decide().document['weights']
+
+    def test_sources_that_were_never_asked_are_refused(self, equity_family):
+        _refreshes(equity_family)
+        with pytest.raises(T.TargetsRefused, match='STALE FUNDAMENTALS: .* never asked successfully'):
+            self._decide()
+
+    def test_a_store_that_records_no_refresh_is_refused(self, equity_family):
+        import duckdb
+        con = duckdb.connect(str(equity_family['main']))
+        con.execute('DROP TABLE fundamentals_refreshes')
+        con.close()
+        with pytest.raises(T.TargetsRefused, match='STALE FUNDAMENTALS: .* never asked successfully'):
+            self._decide()
+
+    def test_answers_that_could_not_be_read_do_not_count_and_the_refusal_says_what_was_wrong(self, equity_family):
+        _refreshes(equity_family, ('2018-02-01 23:00:00+00', None), ('2018-03-02 04:30:00+00', '612 of 612 names unread'))
+        with pytest.raises(T.TargetsRefused, match='612 of 612 names unread'):
+            self._decide()
+
+    def test_a_good_refresh_after_the_session_stands_when_a_later_one_fails(self, equity_family):
+        """The next evening's retry: everything the decision may use was already asked for."""
+        _refreshes(equity_family, ('2018-03-02 04:30:00+00', None), ('2018-03-03 04:30:00+00', 'an outage'))
+        assert self._decide().document['weights']
+
+    def test_an_empty_store_is_refused_however_recently_it_was_asked(self, equity_family):
+        import duckdb
+        panel = loaders.load_equity_panel(start='2017-12-01', end='2018-03-01')
+        con = duckdb.connect(str(equity_family['main']))
+        con.execute('DELETE FROM fundamentals')
+        con.close()
+        with pytest.raises(T.TargetsRefused, match='empty or missing'):
+            self._decide(panel=panel)
+
+
+def test_a_decision_written_days_later_is_the_one_its_own_session_would_have_written(equity_family):
+    """The retry runs `targets --as-of <first session>` on a later evening, on a store that has moved on: later
+    bars, and filings accepted after the decision session's close - one of them the same evening, one with
+    revenue a thousand times larger. None of it may reach the decision or its benchmark."""
+    import duckdb
+    before = T.compute_targets('equity', 'tiny_s2p', 'paper_s2p', 25_000.0, AS_OF)
+    con = duckdb.connect(str(equity_family['main']))
+    later = con.execute("SELECT count(*) FROM fundamentals WHERE accepted_at >= '2017-06-01 20:00:00+00'").fetchone()[0]
+    assert later > 0                                       # the fixture's store already runs on past AS_OF
+    for accepted, accession in (('2017-06-01 20:00:00+00', 'at-the-close'), ('2017-06-01 23:00:00+00', 'that-evening'),
+                                ('2017-06-05 12:00:00+00', 'days-later')):
+        con.execute("INSERT INTO fundamentals SELECT conid, ticker, DATE '2017-04-30', ?, form_type, ? || ticker, "
+                    "revenue * 1000, net_income, gross_profit, operating_income, total_assets, total_liabilities, "
+                    "stockholders_equity, cash_from_operations, shares_diluted, now() FROM fundamentals "
+                    "WHERE ticker = 'AAA' AND period_end = DATE '2016-03-31'", [accepted, accession])
+    con.close()
+    with_later_filings = T.compute_targets('equity', 'tiny_s2p', 'paper_s2p', 25_000.0, AS_OF)
+    con = duckdb.connect(str(equity_family['main']))
+    con.execute("DELETE FROM fundamentals WHERE accepted_at >= '2017-06-01 20:00:00+00'")
+    con.close()
+    con = duckdb.connect(str(equity_family['hist']))
+    con.execute("DELETE FROM pit_daily_bars WHERE day > '2017-06-01'")
+    con.close()
+    that_evening = T.compute_targets('equity', 'tiny_s2p', 'paper_s2p', 25_000.0, AS_OF)
+    for res in (with_later_filings, that_evening):
+        assert res.document['weights'] == before.document['weights']
+        assert res.document['as_of'] == res.document['prices_as_of'] == '2017-06-01'
+        assert res.benchmarks == before.benchmarks
 
 
 def test_validate_targets_document_rules():

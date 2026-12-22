@@ -1336,13 +1336,17 @@ def _argument(argv, flag: str) -> str:
 
 @settings(max_examples=150, deadline=None)
 @given(session=_sessions, sleeves=_sleeve_names, first_of_month=st.booleans(), skip_bars=st.booleans(),
-       decided=st.sets(st.sampled_from(_SLEEVES)), decisions=_decisions)
+       days_late=st.integers(0, 6), decided=st.sets(st.sampled_from(_SLEEVES)),
+       planned=st.sets(st.sampled_from(_SLEEVES)), decisions=_decisions)
 def test_every_command_of_every_upkeep_run_is_one_of_the_eight_and_is_about_its_own_sleeve(
-        session, sleeves, first_of_month, skip_bars, decided, decisions):
-    """For ALL sessions, sleeve sets, month starts, already-written decisions, and capitals, candidates
-    and parameters that differ from sleeve to sleeve."""
+        session, sleeves, first_of_month, skip_bars, days_late, decided, planned, decisions):
+    """For ALL sessions, sleeve sets, month starts, later sessions that try a month's decision again,
+    already-written decisions and dry runs, and capitals, candidates and parameters that differ from
+    sleeve to sleeve."""
     own = {sleeve: decisions[_SLEEVES.index(sleeve)] for sleeve in sleeves}
-    day = session.isoformat()
+    earlier = session - dt.timedelta(days=days_late)
+    retry_for = None if first_of_month or not days_late or earlier.month != session.month else earlier
+    day = (retry_for or session).isoformat()                 # what the monthly steps are for
     with tempfile.TemporaryDirectory() as tmp:
         targets_dir = Path(tmp)
         for sleeve in sleeves:
@@ -1354,8 +1358,12 @@ def test_every_command_of_every_upkeep_run_is_one_of_the_eight_and_is_about_its_
             (folder / '2025-12-01.json').write_text(json.dumps(document), encoding='utf-8')
             if sleeve in decided:
                 (folder / f'{day}.json').write_text(json.dumps(document), encoding='utf-8')
-        steps = upkeep.plan_steps(session, sleeves, targets_dir, first_of_month=first_of_month, python='python3',
-                                  reports_dir=targets_dir / 'reports', skip_bars=skip_bars)
+        reports = targets_dir / 'reports'
+        reports.mkdir()
+        for sleeve in planned:
+            (reports / f'sleeve_{sleeve}_{day}_plan.txt').write_text('saved', encoding='utf-8')
+        steps = upkeep.plan_steps(session, sleeves, targets_dir, first_of_month=first_of_month, retry_for=retry_for,
+                                  python='python3', reports_dir=reports, skip_bars=skip_bars)
     for step in steps:
         assert step.argv[0] == 'python3' and all(isinstance(part, str) for part in step.argv)
         assert step.name in COMMANDS, step
@@ -1372,9 +1380,11 @@ def test_every_command_of_every_upkeep_run_is_one_of_the_eight_and_is_about_its_
     assert not words & {'propose', 'approve', 'reject', 'buy', 'sell', 'close', 'cancel', 'cancel-all', 'to-market',
                         'resize-positions', 'protect', 'deploy', 'enable', 'rebuild', '--overwrite', '--yes'}
     # every sleeve's books are kept once, in the order given; a decision is written for the sleeves that
-    # are due - once each - from the sleeve's OWN newest file, and its dry run is saved under its own name
-    due = [sleeve for sleeve in sleeves if first_of_month and sleeve not in decided]
-    for name, expected in (('reconcile', list(sleeves)), ('track', list(sleeves)), ('targets', due), ('plan', due)):
+    # are due - once each - from the sleeve's OWN newest file, and its dry run is saved under its own name;
+    # a later session also makes the dry run that is missing beside a decision
+    due = [sleeve for sleeve in sleeves if (first_of_month or retry_for) and sleeve not in decided]
+    dry_runs = [sleeve for sleeve in sleeves if sleeve in due or (retry_for and sleeve not in planned)]
+    for name, expected in (('reconcile', list(sleeves)), ('track', list(sleeves)), ('targets', due), ('plan', dry_runs)):
         assert [step.sleeve for step in steps if step.name == name] == expected, name
     for step in steps:
         if step.name == 'targets':
@@ -1397,6 +1407,7 @@ def test_every_command_of_every_upkeep_run_is_one_of_the_eight_and_is_about_its_
 UPKEEP_IMPORTS = {'argparse', 'datetime', 'exchange_calendars', 'json', 'os', 'pandas', 'subprocess', 'sys',
                   '__future__:annotations', 'dataclasses:dataclass', 'dataclasses:field', 'pathlib:Path',
                   'typing:Callable', 'typing:List', 'typing:Optional', 'typing:Sequence',
+                  'trader.rebalance.plan:MAX_TARGET_AGE_SESSIONS',       # a number: how long a decision can be traded
                   'trader.rebalance.targets:default_targets_dir'}
 UPKEEP_MODULE_MEMBERS = {
     'argparse': {'ArgumentParser'}, 'datetime': {'date', 'datetime', 'timezone'},
@@ -1413,7 +1424,7 @@ UPKEEP_ATTRIBUTES = {'ArgumentParser', 'DEVNULL', 'PIPE', 'STDOUT', 'Timestamp',
                      'environ', 'executable', 'exists', 'exit', 'expanduser', 'get_calendar', 'glob', 'is_dir',
                      'iterdir', 'loads', 'mkdir', 'name', 'output', 'params', 'parent', 'parse_args', 'path',
                      'previous_session', 'read_text', 'resolve', 'returncode', 'run', 'save_output_to',
-                     'session', 'session_close', 'skip_bars', 'skipped_because', 'sleeve', 'stderr', 'stdout',
+                     'session', 'session_close', 'sessions_distance', 'skip_bars', 'skipped_because', 'sleeve', 'stderr', 'stdout',
                      'stem', 'step', 'targets_dir', 'timezone', 'tz', 'tz_convert', 'tz_localize', 'write_text'}
 # The builtins the package may touch, less the ones that reach a member by name or make a new kind of
 # object (the script needs none of them), plus the module docstring it prints as its --help.
@@ -1476,7 +1487,8 @@ def test_the_upkeep_script_starts_processes_in_one_place_from_the_planned_steps_
     # asked for in one place, which does not name another
     assert [ast.unparse(node) for node in ast.walk(tree)
             if isinstance(node, ast.Call) and isinstance(node.func, ast.Name) and node.func.id == 'plan_steps'] == [
-        'plan_steps(session, sleeves, targets_dir, first_of_month=first, skip_bars=args.skip_bars)']
+        'plan_steps(session, sleeves, targets_dir, first_of_month=first, '
+        'retry_for=None if first or too_late else decision, skip_bars=args.skip_bars)']
     signature = _function(UPKEEP_KEY, 'plan_steps').args
     assert [ast.unparse(default) for argument, default in zip(signature.kwonlyargs, signature.kw_defaults)
             if argument.arg == 'python'] == ['sys.executable']
@@ -1494,7 +1506,8 @@ def test_the_upkeep_script_starts_processes_in_one_place_from_the_planned_steps_
                    if isinstance(node, ast.Name) and node.id == 'steps'}) == [
         "for step in steps:\n    print('  ' + ' '.join(step.argv))",
         'ok, lines = summarise(run_steps(steps, _subprocess_runner(environment)))',
-        'steps = plan_steps(session, sleeves, targets_dir, first_of_month=first, skip_bars=args.skip_bars)']
+        'steps = plan_steps(session, sleeves, targets_dir, first_of_month=first, '
+        'retry_for=None if first or too_late else decision, skip_bars=args.skip_bars)']
 
 
 def test_the_commands_inherit_the_jobs_environment_plus_one_setting_and_run_from_the_repository():
@@ -1549,12 +1562,13 @@ def test_the_upkeep_script_is_written_in_the_listed_constructs_names_builtins_an
     sharp = _trading_surface() | {'_mmr'} | set(dir(builtins))
     assert {text for _, text in _strings(UPKEEP_KEY) if text in sharp} == {
         'id',             # a key of the targets file's `strategy`
+        'next',           # a direction: the first session on or after a month's first day
         'reconcile'}      # the name of a step
 
 
 def test_the_only_file_the_upkeep_script_writes_is_the_dry_run_it_saves():
     """A file is another way to change what trades (rule 7). The job writes one: the plan's output,
-    under the reports directory, named for the sleeve and the day."""
+    under the reports directory, named for the sleeve and the session the decision is for."""
     import pathlib
     tree = _tree(UPKEEP_KEY)
     assert _attributes(UPKEEP_KEY) & {member for member in dir(pathlib.Path) if not _is_dunder(member)} == {
@@ -1565,8 +1579,10 @@ def test_the_only_file_the_upkeep_script_writes_is_the_dry_run_it_saves():
     assert writes == ['step.save_output_to.parent.mkdir(parents=True, exist_ok=True)',
                       "step.save_output_to.write_text(output, encoding='utf-8')"]
     assert [ast.unparse(node.value) for node in ast.walk(tree)
-            if isinstance(node, ast.keyword) and node.arg == 'save_output_to'] == [
-        "reports_dir / f'sleeve_{sleeve}_{day}_plan.txt'"]
+            if isinstance(node, ast.keyword) and node.arg == 'save_output_to'] == ['dry_run']
+    assert [ast.unparse(node.value) for node in ast.walk(tree) if isinstance(node, ast.Assign)
+            and ast.unparse(node.targets[0]) == 'dry_run'] == [
+        "reports_dir / f'sleeve_{sleeve}_{decision}_plan.txt'"]
 
 
 # ---------------------------------------------------------------------------
@@ -1592,8 +1608,9 @@ def test_the_only_file_the_upkeep_script_writes_is_the_dry_run_it_saves():
 # a command with, and `sys.executable = '/bin/sh'`, which is the program every command is run with.)
 #
 # The branches of that text are few, and the drawn runs take each of them both ways: the bars are
-# skipped or not; a sleeve is due (a month's first session and no decision yet) or not; any sleeve is
-# due or none; a decision has parameters or none; a capital is carried by six significant digits or is
+# skipped or not; a sleeve is due (no decision yet, on a month's first session or on a later one that
+# tries it again) or not; any sleeve is due or none; a later session finds the dry run saved or makes it;
+# a decision has parameters or none; a capital is carried by six significant digits or is
 # not (the bands draw whole dollars and floats alike). Reading a targets file either raises or takes
 # one path. The loop's branches (a failed step, a step that may fail, a saved dry run) are the subject of
 # tests/test_sleeve_upkeep.py::TestRunning and can skip a planned step, never add one.
@@ -1627,6 +1644,12 @@ def _as_of(path: Path) -> Optional[dt.date]:
         return None
 
 
+def has_decision(targets_dir: Path, sleeve: str, decision: dt.date) -> bool:
+    return any((when := _as_of(path)) is not None and when >= decision
+               and (when.year, when.month) == (decision.year, decision.month)
+               for path in (targets_dir / sleeve).glob('*.json'))
+
+
 def sleeve_spec(targets_dir: Path, sleeve: str) -> SleeveSpec:
     dated = sorted((when, path) for path in (targets_dir / sleeve).glob('*.json')
                    if (when := _as_of(path)) is not None)
@@ -1651,7 +1674,8 @@ def capital_argument(capital: float) -> str:
 
 
 def plan_steps(session: dt.date, sleeves: Sequence[str], targets_dir: Path, *, first_of_month: bool,
-               python: str = sys.executable, reports_dir: Path = REPORTS, skip_bars: bool = False) -> List[Step]:
+               retry_for: Optional[dt.date] = None, python: str = sys.executable, reports_dir: Path = REPORTS,
+               skip_bars: bool = False) -> List[Step]:
     day = session.isoformat()
     steps: List[Step] = []
     if not skip_bars:
@@ -1659,23 +1683,28 @@ def plan_steps(session: dt.date, sleeves: Sequence[str], targets_dir: Path, *, f
         steps.append(Step('splits', (python, 'scripts/fetch_splits.py')))
         steps.append(Step('adjust', (python, 'scripts/pit_split_adjust.py', '--apply', '--accept-refusals'),
                           continue_on=(ADJUST_SOMETHING_REFUSED,)))
+    decision = session if first_of_month else retry_for
     due = [sleeve for sleeve in sleeves
-           if first_of_month and not (targets_dir / sleeve / f'{day}.json').exists()]
+           if decision is not None and not has_decision(targets_dir, sleeve, decision)]
     for sleeve in sleeves:
         steps.append(Step('reconcile', (python, '-m', 'trader.rebalance', 'reconcile', '--sleeve', sleeve), sleeve))
         steps.append(Step('track', (python, '-m', 'trader.lowfreq_live', 'track', '--sleeve', sleeve), sleeve))
     if due:
         steps.append(Step('fundamentals', (python, 'scripts/fetch_fundamentals.py', '--incremental'),
                           continue_on=(FUNDAMENTALS_SOME_NAMES_FAILED,)))
-    for sleeve in due:
-        spec = sleeve_spec(targets_dir, sleeve)
-        argv = [python, '-m', 'trader.lowfreq_live', 'targets', spec.candidate, '--sleeve', sleeve,
-                '--capital', capital_argument(spec.capital), '--as-of', day]
-        if spec.params:
-            argv += ['--params', json.dumps(spec.params, sort_keys=True)]
-        steps.append(Step('targets', tuple(argv), sleeve))
+    for sleeve in sleeves:
+        dry_run = reports_dir / f'sleeve_{sleeve}_{decision}_plan.txt'
+        if sleeve in due:
+            spec = sleeve_spec(targets_dir, sleeve)
+            argv = [python, '-m', 'trader.lowfreq_live', 'targets', spec.candidate, '--sleeve', sleeve,
+                    '--capital', capital_argument(spec.capital), '--as-of', str(decision)]
+            if spec.params:
+                argv += ['--params', json.dumps(spec.params, sort_keys=True)]
+            steps.append(Step('targets', tuple(argv), sleeve))
+        elif retry_for is None or dry_run.exists():
+            continue
         steps.append(Step('plan', (python, '-m', 'trader.rebalance', 'plan', '--sleeve', sleeve), sleeve,
-                          save_output_to=reports_dir / f'sleeve_{sleeve}_{day}_plan.txt'))
+                          save_output_to=dry_run))
     return steps
 
 
@@ -1760,8 +1789,8 @@ def _binds(node: ast.AST) -> list[str]:
 def test_what_stands_between_a_targets_file_and_a_process_is_the_text_these_rules_were_established_for():
     tree = _tree(UPKEEP_KEY)
     reviewed = {node.name: node for node in ast.parse(UPKEEP_CHAIN).body}
-    assert set(reviewed) == {'Step', 'SleeveSpec', '_as_of', 'sleeve_spec', 'capital_argument', 'plan_steps',
-                             'run_steps', '_subprocess_runner'}
+    assert set(reviewed) == {'Step', 'SleeveSpec', '_as_of', 'has_decision', 'sleeve_spec', 'capital_argument',
+                             'plan_steps', 'run_steps', '_subprocess_runner'}
     here = {node.name: node for node in tree.body if isinstance(node, (ast.FunctionDef, ast.ClassDef))}
     found, differences = [], []          # everything that is wrong, one line; then what differs, in full
     for name, text in reviewed.items():

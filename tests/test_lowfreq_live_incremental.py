@@ -572,3 +572,114 @@ class TestSchema:
         frame = _stored(db)
         assert list(frame['accession_no']) == ['acc-q3', 'acc-fy']
         assert [None if pd.isna(v) else v for v in frame['source']] == [None, 'financials_v1']
+
+
+# ------------------------------------------- what a refresh leaves on record ---
+#
+# `targets` decides on it: a decision may be written when both sources were asked after the decision
+# session closed and could be read (trader/lowfreq_live/targets.py, check_freshness).
+
+def _refresh_rows(db):
+    return db.execute('SELECT names, sec_failed, vendor_failed, problem FROM fundamentals_refreshes '
+                      'ORDER BY started_at', fetch='all')
+
+
+class _DeafSec(FakeSec):
+    """sec-api as it answered from the day the incremental mode was written: HTTP 200 and no filings."""
+    def post(self, url, json, headers, timeout):
+        self.queries.append(json['query'])
+        return FakeResponse([])
+
+
+class _FailingSec(FakeSec):
+    """HTTP 500 for the named tickers."""
+    def __init__(self, filings, failing):
+        super().__init__(filings)
+        self.failing = set(failing)
+
+    def post(self, url, json, headers, timeout):
+        response = super().post(url, json, headers, timeout)
+        if json['query'].split('ticker:')[1].split(' ')[0] in self.failing:
+            response.status_code = 500
+        return response
+
+
+class TestTheRecordOfARefresh:
+    KNOWN = _filing('AAA', '2026-09-26', '2026-11-03T08:05:15-05:00', 'acc-1')
+
+    def _run(self, store, tmp_path, sec, vendor=None, tickers=('AAA',), **over):
+        vendor = vendor if vendor is not None else FakeStatements({('AAA', '2026-09-26'): '2026-11-03'})
+        return ff.run_incremental(store, _hist_with(tmp_path, *tickers), sec, vendor, key='k',
+                                  log=lambda m: None, **over)
+
+    def _known(self, store):
+        """One filing already in the store, as after any earlier refresh."""
+        ff.ingest_ticker(store, FakeStatements({('AAA', '2026-09-26'): '2026-11-03'}), 'vk',
+                         {'2026-09-26': ('2026-11-03T08:05:15-05:00', '10-Q', 'acc-1')}, '', 'AAA')
+
+    def test_a_refresh_that_found_nothing_new_is_a_good_one(self, store, tmp_path):
+        self._known(store)
+        began = pd.Timestamp.now(tz='UTC')
+        res = self._run(store, tmp_path, FakeSec([self.KNOWN]))
+        assert (res['written'], res['no_new'], res['aborted']) == (0, 1, None)
+        assert _refresh_rows(store) == [(1, 0, 0, None)]
+        started, finished = store.execute('SELECT started_at, finished_at FROM fundamentals_refreshes', fetch='one')
+        assert began <= pd.Timestamp(started) <= pd.Timestamp(finished) <= pd.Timestamp.now(tz='UTC')
+
+    def test_the_first_refresh_of_an_empty_store_has_nothing_to_compare_with(self, store, tmp_path):
+        assert self._run(store, tmp_path, FakeSec([self.KNOWN]))['written'] == 1
+        assert _refresh_rows(store) == [(1, 0, 0, None)]
+
+    def test_a_source_that_no_longer_returns_what_is_stored_is_an_outage_not_a_quiet_month(self, store, tmp_path):
+        """Every name "nothing new", exit 0: for months nothing said so (2026-11-15), and what refused the
+        December decision then was the age of the newest filing."""
+        self._known(store)
+        sec = _DeafSec([self.KNOWN])
+        res = self._run(store, tmp_path, sec, tickers=('AAA', 'BBB'))
+        assert 'sec-api' in res['aborted'] and 'AAA 2026-09-26' in res['aborted']
+        assert len(sec.queries) == 1                                  # and no name is asked after that
+        ((names, _, _, problem),) = _refresh_rows(store)
+        assert names == 0 and problem == res['aborted']
+
+    @pytest.mark.parametrize('vendor', [FakeStatements(status=404), FakeStatements(), FakeStatements(body={'results': None})])
+    def test_a_statement_vendor_that_no_longer_has_what_it_served_is_one_too(self, store, tmp_path, vendor):
+        self._known(store)
+        res = self._run(store, tmp_path, FakeSec([self.KNOWN]), vendor)
+        assert 'statement vendor' in res['aborted']
+        assert _refresh_rows(store)[0][3] == res['aborted']
+
+    def test_one_stored_filing_that_is_gone_does_not_condemn_the_source(self, store, tmp_path):
+        """A ticker is renamed and its old name returns nothing. Another stored filing answers for the source."""
+        self._known(store)
+        ff.ingest_ticker(store, FakeStatements({('OLD', '2026-10-31'): '2026-11-10'}), 'vk',
+                         {'2026-10-31': ('2026-11-10T08:00:00-05:00', '10-Q', 'acc-old')}, '', 'OLD')
+        assert self._run(store, tmp_path, FakeSec([self.KNOWN]))['aborted'] is None
+        assert _refresh_rows(store) == [(1, 0, 0, None)]
+
+    def test_a_few_unread_names_do_not_undo_a_refresh_and_as_many_as_an_outage_do(self, store, tmp_path):
+        self._known(store)
+        names = ['AAA'] + [f'N{i:02d}' for i in range(20)]
+        limit = ff.MAX_CONSECUTIVE_VENDOR_ERRORS
+        res = self._run(store, tmp_path, _FailingSec([self.KNOWN], names[1:limit]), tickers=names)
+        assert res['failed'] == limit - 1 and res['aborted'] is None
+        res = ff.run_incremental(store, DuckDBConnection(str(tmp_path / 'hist.duckdb')),
+                                 _FailingSec([self.KNOWN], names[1:limit + 1]),
+                                 FakeStatements({('AAA', '2026-09-26'): '2026-11-03'}), key='k', log=lambda m: None)
+        assert res['failed'] == limit
+        rows = _refresh_rows(store)
+        assert rows[0] == (21, limit - 1, 0, None)
+        assert rows[1][:3] == (21, limit, 0) and f'{limit} of 21 names' in rows[1][3]
+
+    def test_a_refresh_of_part_of_the_names_does_not_count(self, store, tmp_path):
+        self._run(store, tmp_path, FakeSec([self.KNOWN]), tickers=('AAA', 'BBB'), limit=1)
+        assert '1 of 2' in _refresh_rows(store)[0][3]
+
+    def test_a_refresh_with_nobody_to_ask_about_does_not_count(self, store, tmp_path):
+        self._run(store, tmp_path, FakeSec([]), tickers=())
+        assert _refresh_rows(store)[0][3]
+
+    def test_an_aborted_refresh_is_recorded_with_its_reason(self, store, tmp_path):
+        names = [f'N{i:02d}' for i in range(15)]
+        sec = FakeSec([_filing(n, '2026-09-26', '2026-11-03T08:05:15-05:00', n) for n in names])
+        res = self._run(store, tmp_path, sec, FakeStatements(status=503), tickers=names)
+        assert res['aborted'] and _refresh_rows(store)[0][3] == res['aborted']

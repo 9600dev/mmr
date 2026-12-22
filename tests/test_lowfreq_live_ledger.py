@@ -475,3 +475,48 @@ def test_rebuild_is_one_transaction(world):
     assert store.rebuilds('paper_s2p') == []
     dropped, written = store.rebuild_atomic('paper_s2p', rows, 'ok', [])
     assert (dropped, written) == (3, 8) and len(store.ledger('paper_s2p')) == 8
+
+
+# ------------------------------------------- a decision written some evenings late ---
+
+def _late_decision(tmp_path, evenings_late):
+    """The nightly job over October 2026: `track` every evening, and October's decision (session 10-01)
+    written ``evenings_late`` sessions after it. Returns a function that runs the NEXT evening's track."""
+    days = pd.bdate_range('2026-09-01', '2026-10-16')
+    rng = np.random.default_rng(7)
+    closes = pd.DataFrame({t: 50.0 * np.cumprod(1 + rng.normal(0, 0.02, len(days))) for t in ('AAA', 'BBB', 'CCC')},
+                          index=days)
+    bars = L.FrameBars(closes.shift(1).fillna(closes.iloc[0]), closes)
+    tdir = tmp_path / 'targets'
+    _write(tdir, 'paper_s2p', '2026-09-01', {'AAA': 0.5}, {'AAA': 0.5, 'BBB': 0.5})
+    store = L.LedgerStore(str(tmp_path / 'ledger.duckdb'))
+    store.db.execute(L.SLEEVE_FILLS_DDL, fetch='none')
+
+    def track(day):
+        return L.track('paper_s2p', store, bars, {}, targets_dir=str(tdir), through=cast_day(day))
+
+    first = list(days).index(pd.Timestamp('2026-10-01'))
+    for day in days[:first + evenings_late + 1]:
+        track(day)
+    _write(tdir, 'paper_s2p', '2026-10-01', {'CCC': 0.5}, {'AAA': 0.2, 'CCC': 0.8})
+    return lambda: track(days[first + evenings_late + 1])
+
+
+def cast_day(stamp):
+    return pd.Timestamp(stamp).date()
+
+
+@pytest.mark.parametrize('evenings_late', [0, 1, 4])
+def test_a_decision_written_within_the_retry_window_is_taken_up_by_the_ledger(tmp_path, evenings_late):
+    """scripts/sleeve_upkeep.py tries a month's decision again for four sessions. The rows recorded in
+    between are provisional, so the next evening revises their benchmark side and goes on."""
+    res = _late_decision(tmp_path, evenings_late)()
+    assert res['appended'] == 1
+    assert {r['session'] for r in res['revisions']} == {f'2026-10-0{d}' for d in (2, 5, 6, 7)[:evenings_late]}
+
+
+def test_a_decision_written_six_sessions_late_stops_the_ledger(tmp_path):
+    """Why the retry ends: the first rows after the decision session are settled by then, and `track`
+    refuses every evening until an attested `rebuild`."""
+    with pytest.raises(L.LedgerDisagreement, match='2026-10-02 benchmark_value'):
+        _late_decision(tmp_path, 6)()

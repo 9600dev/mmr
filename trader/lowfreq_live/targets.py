@@ -23,8 +23,9 @@ import re
 from dataclasses import dataclass, field
 from decimal import ROUND_DOWN, Decimal
 from pathlib import Path
-from typing import Any, Dict, List, Optional, cast
+from typing import Any, Dict, List, Optional, Tuple, cast
 
+import duckdb
 import pandas as pd
 
 from trader.research.lowfreq import config as _cfg
@@ -38,7 +39,7 @@ BENCHMARK_SCHEMA = 'mmr.lowfreq_benchmark.v1'
 # writer could name a sleeve "paper_s2p\n" (the rebalancer's loader ends its patterns the same way).
 SLEEVE_RE = re.compile(r'^[a-z0-9_]+\Z')      # D08: lowercase letters, digits, underscore
 DEFAULT_TARGETS_DIR = '~/.local/share/mmr/data/targets'
-DEFAULT_MAX_FUNDAMENTALS_LAG_DAYS = 7
+DEFAULT_MAX_FUNDAMENTALS_LAG_DAYS = 0
 
 
 class TargetsRefused(RuntimeError):
@@ -174,13 +175,35 @@ def latest_fundamentals_acceptance() -> Optional[pd.Timestamp]:
     return ts.tz_convert('UTC') if ts.tzinfo is not None else ts.tz_localize('UTC')
 
 
+def recorded_refreshes() -> List[Tuple[pd.Timestamp, Optional[str]]]:
+    """``(when it began in UTC, what was wrong with it or None)`` of every
+    refresh ``scripts/fetch_fundamentals.py --incremental`` has recorded,
+    newest first; empty when it has recorded none."""
+    con = _cfg.connect_read_only(_cfg.research_db_paths()['main'])
+    try:
+        rows = con.execute('SELECT started_at, problem FROM fundamentals_refreshes '
+                           'WHERE started_at IS NOT NULL ORDER BY started_at DESC').fetchall()
+    except duckdb.CatalogException:                         # no such table: nothing has recorded one
+        rows = []
+    finally:
+        con.close()
+    return [(cast(pd.Timestamp, pd.Timestamp(began)).tz_convert('UTC'), problem) for began, problem in rows]
+
+
+def _minute(stamp: pd.Timestamp) -> str:
+    return f'{stamp.tz_convert("UTC"):%Y-%m-%d %H:%M} UTC'
+
+
 def check_freshness(panel: loaders.PricePanel, as_of: dt.date, universe: str,
                     max_fundamentals_lag_days: int = DEFAULT_MAX_FUNDAMENTALS_LAG_DAYS) -> Dict[str, Any]:
     """Refuse stale inputs (acceptance criterion 2): the decision session's
     bars must be stored (the panel's last bar IS ``as_of``), and for the equity
-    universe the newest stored filing acceptance must be within
-    ``max_fundamentals_lag_days`` of ``as_of`` - filings arrive most business
-    days across 500 names, so a week-old maximum means the refresh did not run."""
+    universe the filing source and the statement vendor must have been asked,
+    and read, by a refresh that began no earlier than the session's close
+    (16:00 New York) less ``max_fundamentals_lag_days``. How old the newest
+    filing is says nothing: hardly anybody files between Christmas and the
+    first session of January, and a limit of seven days on it would have
+    refused five to seven of the ten Januaries 2017 to 2026."""
     if len(panel.close.index) == 0:
         raise TargetsRefused('the panel has no bars')
     last_bar = pd.Timestamp(panel.close.index[-1]).date()
@@ -193,14 +216,20 @@ def check_freshness(panel: loaders.PricePanel, as_of: dt.date, universe: str,
         latest = latest_fundamentals_acceptance()
         if latest is None:
             raise TargetsRefused('STALE FUNDAMENTALS: the fundamentals table is empty or missing')
-        lag = (pd.Timestamp(as_of) - latest.tz_convert(None).normalize()).days
         out['latest_fundamentals_acceptance'] = latest.isoformat()
-        out['fundamentals_lag_days'] = int(lag)
-        if lag > max_fundamentals_lag_days:
+        refreshes = recorded_refreshes()
+        asked = next((began for began, problem in refreshes if problem is None), None)
+        close = (pd.Timestamp(as_of) + pd.Timedelta(hours=16)).tz_localize('America/New_York')
+        needed = cast(pd.Timestamp, close - pd.Timedelta(days=max_fundamentals_lag_days))
+        if asked is None or asked < needed:
+            last = 'never asked successfully' if asked is None else f'last asked successfully at {_minute(asked)}'
+            failed = (f' The newest attempt, begun {_minute(refreshes[0][0])}, failed: {refreshes[0][1]}.'
+                      if refreshes and refreshes[0][1] else '')
             raise TargetsRefused(
-                f'STALE FUNDAMENTALS: the newest stored filing was accepted {latest.date()}, '
-                f'{lag} days before {as_of} (limit {max_fundamentals_lag_days}). '
+                f'STALE FUNDAMENTALS: the filing source and the statement vendor were {last}; a decision for {as_of} '
+                f'needs a refresh begun at or after {_minute(needed)}.{failed} '
                 f'Refresh with scripts/fetch_fundamentals.py --incremental.')
+        out['fundamentals_asked_at'] = asked.isoformat()
     return out
 
 

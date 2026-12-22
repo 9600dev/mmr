@@ -67,7 +67,8 @@ def test_targets_match_run_panel_on_three_rebalance_dates(dev_env, monkeypatch):
     fill_days = sorted(by_day)
     for d in dates[:3]:
         sub = panel.sliced(pd.Timestamp(data_start), pd.Timestamp(d) + pd.Timedelta(days=1))
-        out = T.compute_targets('equity', 's2p_top_quintile', 'paper_s2p', 25_000.0, d, panel=sub)
+        # The research store is a copy: no refresh is recorded in it, and freshness is not the subject here.
+        out = T.compute_targets('equity', 's2p_top_quintile', 'paper_s2p', 25_000.0, d, panel=sub, check_fresh=False)
         T.validate_targets_document(out.document)
         assert out.document['strategy']['module'] == 'strategies.lowfreq_equity_s2p'
         assert out.document['weights'] == pytest.approx(issued[d]), f'weights differ on {d}'

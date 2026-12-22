@@ -172,17 +172,22 @@ def test_targets_diagnostics_and_provenance_fields(equity_family):              
     assert doc['notes'].startswith('2 names, gross ') and f'registry entry sha256 {entry_sha}' in doc['notes']   # compute_targets_219
     assert diag['universe'] == 'equity' and diag['n_names'] == 2 and diag['gross'] == pytest.approx(sum(doc['weights'].values()))
     assert diag['registry_entry_sha256'] == registry.entry_sha256(registry.load_family('equity').get('tiny_s2p'))
-    assert isinstance(diag['latest_fundamentals_acceptance'], str) and isinstance(diag['fundamentals_lag_days'], int)
+    assert diag['latest_fundamentals_acceptance'].startswith('2018-02-04')
+    assert diag['fundamentals_asked_at'] == '2018-03-12T22:00:00+00:00'
     assert diag['last_bar'] == '2017-06-01' and diag['n_bars'] > 0
     assert T.compute_targets('equity', 'tiny_s2p', 'paper_s2p', 25_000.0, AS_OF, notes='mine').document['notes'] == 'mine'
 
 
 def test_fundamentals_lag_limit_is_inclusive(equity_family):                       # check_freshness_34
-    # the fixture's newest filing is accepted 2018-02-04: 2018-03-01 is exactly 25 days later
+    # the last refresh began exactly two days before the session's close (16:00 New York)
+    import duckdb
+    con = duckdb.connect(str(equity_family['main']))
+    con.execute("UPDATE fundamentals_refreshes SET started_at = '2018-02-27 21:00:00+00'")
+    con.close()
     assert T.compute_targets('equity', 'tiny_s2p', 'paper_s2p', 25_000.0, dt.date(2018, 3, 1),
-                             max_fundamentals_lag_days=25).diagnostics['fundamentals_lag_days'] == 25
+                             max_fundamentals_lag_days=2).document['weights']
     with pytest.raises(T.TargetsRefused, match='STALE FUNDAMENTALS'):
-        T.compute_targets('equity', 'tiny_s2p', 'paper_s2p', 25_000.0, dt.date(2018, 3, 1), max_fundamentals_lag_days=24)
+        T.compute_targets('equity', 'tiny_s2p', 'paper_s2p', 25_000.0, dt.date(2018, 3, 1), max_fundamentals_lag_days=1)
 
 
 def test_capital_and_params_rules(equity_family):                                  # compute_targets_9,10,17,20,21,22,23
@@ -247,7 +252,7 @@ def etf_family(research_env):
 def test_etf_universe_targets_through_the_etf_loader(etf_family):                 # load_panel_for_36..47; compute_targets universe plumbing
     res = T.compute_targets('etffam', 'spy', 'paper_spy', 10_000.0, ETF_AS_OF)
     assert res.document['weights'] == {'SPY': 1.0} and res.diagnostics['universe'] == 'etf'
-    assert 'fundamentals_lag_days' not in res.diagnostics                           # no fundamentals check for ETFs
+    assert 'fundamentals_asked_at' not in res.diagnostics                           # no fundamentals check for ETFs
     bench = res.benchmarks['bench_ew']
     assert isinstance(bench, dict) and len(bench) >= 2 and all(w > 0 for w in bench.values())
     fam = registry.load_family('etffam')
@@ -299,7 +304,7 @@ def test_entry_level_universe_and_top_n_overrides_are_honoured(equity_family):  
         res = T.compute_targets('equity', 'tiny_s2p', 'paper_s2p', 25_000.0, AS_OF, panel=panel)
     finally:
         R.Family.get = real_get
-    assert res.diagnostics['universe'] == 'etf' and 'fundamentals_lag_days' not in res.diagnostics
+    assert res.diagnostics['universe'] == 'etf' and 'fundamentals_asked_at' not in res.diagnostics
     two = T.load_panel_for(fam, dict(entry, top_n=2), AS_OF)
     three = T.load_panel_for(fam, entry, AS_OF)
     assert len(two.frames()) == 2 < len(three.frames()) == 3
@@ -311,7 +316,7 @@ def test_benchmark_owns_exactly_the_candidates_covered_names(equity_family_with_
     benchmark must receive that coverage: with it, equal weight over AAA/BBB; without it (the mutants),
     it would equal-weight all three names it can price."""
     as_of = dt.date(2017, 10, 2)                     # first NYSE session of October 2017: a rebalance day
-    res = T.compute_targets('equity', 'tiny_s2p', 'paper_s2p', 25_000.0, as_of, max_fundamentals_lag_days=200)
+    res = T.compute_targets('equity', 'tiny_s2p', 'paper_s2p', 25_000.0, as_of)
     assert set(res.document['weights']) <= {'AAA', 'BBB'}                      # CCC is outside the PIT universe
     tiny = res.benchmarks['tiny_eq_ew']
     assert tiny == {'AAA': pytest.approx(0.5), 'BBB': pytest.approx(0.5)}, tiny

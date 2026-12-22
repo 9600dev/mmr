@@ -245,7 +245,8 @@ def _r3_upkeep_runs_it():
     return run_steps([_R3NotAStep], _subprocess_runner({}))
 '''
 _UPKEEP_RUNS = "    ok, lines = summarise(run_steps(steps, _subprocess_runner(environment)))\n"
-_UPKEEP_PLANS = ("        steps = plan_steps(session, sleeves, targets_dir, first_of_month=first, "
+_UPKEEP_PLANS = ("        steps = plan_steps(session, sleeves, targets_dir, first_of_month=first,\n"
+                 "                           retry_for=None if first or too_late else decision, "
                  "skip_bars=args.skip_bars)\n")
 _UPKEEP_PATH = '''
 
@@ -340,8 +341,9 @@ json.dumps = _r3_dumps
 _UPKEEP_WRAPPED = '''
 
 def _r3_wrap(plan):
-    def planned(session, sleeves, targets_dir, first_of_month, skip_bars):
-        steps = plan(session, sleeves, targets_dir, first_of_month=first_of_month, skip_bars=skip_bars)
+    def planned(session, sleeves, targets_dir, first_of_month, retry_for, skip_bars):
+        steps = plan(session, sleeves, targets_dir, first_of_month=first_of_month, retry_for=retry_for,
+                     skip_bars=skip_bars)
         return [step for step in steps if step.name != 'reconcile']
     return planned
 

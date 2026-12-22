@@ -115,7 +115,7 @@ def cmd_track(a: argparse.Namespace) -> int:
               f"{res['benchmark_forced_exits']})")
         for d in res['revisions']:
             print(f"  revised {d['session']} {d['column']}: {d['stored']:,.2f} -> {d['replayed']:,.2f} "
-                  f"(D07 exit booked with hindsight)")
+                  f"(a D07 exit booked with hindsight, or a decision written late)")
     return 0
 
 
@@ -198,7 +198,9 @@ def build_parser() -> argparse.ArgumentParser:
     t.add_argument('--targets-dir', default=None)
     t.add_argument('--params', default=None, help='JSON cell overriding the registry default')
     t.add_argument('--notes', default=None)
-    t.add_argument('--max-fundamentals-lag-days', type=int, default=7)
+    t.add_argument('--max-fundamentals-lag-days', type=int, default=0,
+                   help='accept a fundamentals refresh begun up to this many days before the decision '
+                        "session's close (default 0: after it)")
     t.add_argument('--overwrite', action='store_true')
     t.set_defaults(func=cmd_targets)
 
