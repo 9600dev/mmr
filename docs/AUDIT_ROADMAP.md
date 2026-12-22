@@ -696,8 +696,8 @@ old basis), intraday bars fail the symbol with the repair command.
   current basis as it happens). The incremental path refuses a rebuild that
   would leave one on the old basis; the forced path does not look.
 - **I4. Vendor 1-minute bars that carry a cumulative day volume** (found
-  2026-12-09 while measuring M5; FIXED for new downloads 2026-12-23, stored
-  bars still OPEN). TwelveData's 1-minute series
+  2026-12-09 while measuring M5; FIXED 2026-12-23, stored bars included; a
+  second fault of the vendor's is OPEN). TwelveData's 1-minute series
   (`prepost=true`) contains isolated bars whose volume is the day's running
   total up to that minute, not the minute's: GOOGL 2026-12-04 has eight
   (10:02 5.2M, 10:28 6.9M, 11:06 8.5M, 11:12 8.8M, 11:14 8.9M, 11:20 9.3M,
@@ -717,11 +717,16 @@ old basis), intraday bars fail the symbol with the repair command.
   above that is often a real trade and is left alone.
   **IB's tenth** had another cause: the bars were asked for on the stock's
   listing exchange. Since 2026-12-23 stream and history go through SMART.
-  **Open:** the bars already stored, of both kinds. TwelveData's are repaired
-  from the stored series itself, by the same rule, with
-  `scripts/repair_running_totals.py --apply`; IB's need a forced download.
-  Until then a backtest that reads 1-minute volume (a VWAP, ORB's
-  relative-volume filter) reads them. Prices are unaffected by the first kind.
+  **The bars already stored** were repaired on the paper stack on 2026-12-23:
+  TwelveData's from the stored series itself, by the same rule
+  (`scripts/repair_running_totals.py --apply`, 31,817 bars), IB's by a forced
+  download of the five instruments that had any. Another store needs both.
+  **Open:** of 85,291 stock-days of the vendor's 1-minute series, 415 hold less
+  than a fifth of the daily bar's volume (138 instruments on 2026-10-01, 27 on
+  2026-09-30) and a fresh download returns the same; 1,062 hold more than one
+  and a half times it, totals the rule cannot tell from trades. A backtest that
+  reads 1-minute volume (a VWAP, ORB's relative-volume filter) reads them;
+  prices are not affected. Massive's bars could take their place.
 - **I6. A market order in a stock with no stream has no value in the audit
   trail** (found 2026-12-22): `could not value BUY ... (no limit, stop or cached
   price)`, although the opening was judged on a one-time quote. A daily turnover

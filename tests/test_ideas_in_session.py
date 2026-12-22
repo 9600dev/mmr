@@ -7,6 +7,7 @@ million), below every preset's floor; 22 of the 25 movers it gave cost less
 than the presets' 5 dollars; and a mover's record has no open, so no gap.
 """
 
+import time
 from types import SimpleNamespace
 
 import pandas as pd
@@ -18,8 +19,9 @@ from trader.tools.idea_scanner import (
 
 
 class Vendor:
-    def __init__(self, open_now=True, volume=40_000, average=9_000_000, names=('MP', 'USAR'), refused=False):
+    def __init__(self, open_now=True, volume=40_000, average=9_000_000, names=('MP', 'USAR'), refused=False, last=None):
         self.open_now, self.volume, self.average, self.names, self.refused = open_now, volume, average, names, refused
+        self.last = last                                   # seconds since the session's last tick
         self.movers, self.quoted = [], []
 
     def get_market_movers(self, **asked):
@@ -37,7 +39,8 @@ class Vendor:
         return SimpleNamespace(as_json=lambda: {name: {
             'symbol': name, 'close': '41.96', 'open': '40.00', 'high': '42.5', 'low': '39.0', 'previous_close': '38.50',
             'percent_change': '9.0' if not name.endswith('D') else '-9.0', 'volume': str(self.volume), 'currency': 'USD',
-            'average_volume': str(self.average), 'is_market_open': self.open_now} for name in symbol.split(',')})
+            'average_volume': str(self.average), 'is_market_open': self.open_now,
+            'last_quote_at': None if self.last is None else int(time.time() - self.last)} for name in symbol.split(',')})
 
     def time_series(self, **asked):
         return SimpleNamespace(as_pandas=lambda: pd.DataFrame(
@@ -71,6 +74,17 @@ def test_after_the_session_the_days_volume_is_judged_as_before():
     assert found.empty and scanner.removed == {'volume below 500,000': 2}
     _, found = _scan(Vendor(open_now=False, volume=18_000_000))
     assert found.rel_vol.tolist() == [2.0, 2.0] and not found.volume_partial.any()
+
+
+@pytest.mark.parametrize('last, partial', [(0, True), (12 * 60, True), (89 * 60, True), (91 * 60, False),
+                                           (17 * 3600, False), (None, False)])
+def test_the_first_90_minutes_after_the_close_are_judged_like_the_session(last, partial):
+    # 2026-12-22: AMD's volume was one venue's at 16:30 and half too high at 16:55, `is_market_open` false since 16:03.
+    scanner, found = _scan(Vendor(open_now=False, last=last))
+    if partial:
+        assert len(found) == 2 and found.volume_partial.all() and found.rel_vol.isna().all()
+    else:
+        assert found.empty and scanner.removed == {'volume below 500,000': 2}
 
 
 def test_a_mover_has_a_gap():

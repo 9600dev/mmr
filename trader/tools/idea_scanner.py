@@ -11,6 +11,7 @@ import json
 import logging
 import math
 import re
+import time
 from concurrent.futures import ThreadPoolExecutor, as_completed
 from dataclasses import dataclass, field, replace
 from typing import Any, Callable, Dict, List, Optional
@@ -176,6 +177,9 @@ _TD_ETP_DISK_TTL_S = 24 * 3600.0
 # A copy older than this is not used even when the vendor cannot be asked: the
 # filter then reports the list unavailable, as before.
 _TD_ETP_DISK_STALE_S = 30 * 86400.0
+# How long after the last tick of a session TwelveData's day volume may still be
+# one venue's, or a first total that is too high.
+_VOLUME_COMPLETE_AFTER_S = 5400.0
 _td_etp_cache: Dict[str, Any] = {'at': 0.0, 'index': None}
 _td_etp_disk_path: Optional[str] = None
 
@@ -2328,8 +2332,11 @@ class TwelveDataIdeaScanner:
             # million), against an average that is the whole market's. The
             # ratio of the two says nothing, and the presets' volume floors
             # took out all but a handful of names. After the session the vendor
-            # replaces it with the whole market's.
-            partial = q.get('is_market_open') is True
+            # replaces it, name by name (CAT's by 16:30, AMD's by 16:54), with a
+            # total up to half too high (AMD 36.5 million), and by 17:10 with
+            # the market's (24.7 million, as Massive has it).
+            partial = (q.get('is_market_open') is True
+                       or time.time() - _f('last_quote_at') < _VOLUME_COMPLETE_AFTER_S)
             rel_vol: Optional[float] = None
             if avg_volume > 0 and volume > 0 and not partial:
                 rel_vol = volume / avg_volume

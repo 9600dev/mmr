@@ -17991,7 +17991,7 @@ def _handle_ideas(mmr: MMR, args: argparse.Namespace):
             indicators.append(f'rvol {rel_vol:.1f}x')
         avg_volume = row.get('avg_volume')
         if row.get('volume_partial') is True and avg_volume and avg_volume == avg_volume:
-            indicators.insert(0, f'one venue, so far; avg day {avg_volume:,.0f}')
+            indicators.insert(0, f'not the whole market yet; avg day {avg_volume:,.0f}')
         range_pct = row.get('range_pct')
         if range_pct is not None and range_pct == range_pct:
             indicators.append(f'range {range_pct:.1f}%')
