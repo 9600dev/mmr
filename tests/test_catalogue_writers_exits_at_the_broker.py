@@ -424,17 +424,21 @@ OTHER_WORLDS = {
     'O2 `universe add derivs AAPL --sectype OPT`; the holding is not in the catalogue; IB lists it first': dict(
         holdings=[(AAPL_PUT, 2, 3.5)], catalogue={}, ib=listings(AAPL_PUT, AAPL_CALL),
         steps=[add('derivs', 'AAPL', '--sectype', 'OPT')], command=SELL_AAPL,
-        sent=[(*PUT, 'SELL', 2.0, *MARKET)], repaired=[]),
+        # Until 129e1bcc the chain lookup stored whichever contract IB listed first (BUG-97) and
+        # the bare sell then met the held put by accident: SELL 2. A ticker with OPT names a whole
+        # chain, so both commands are refused; the holding is closed with `mmr close` (its conId).
+        sent=[], repaired=[], refused='names a whole chain, not a contract'),
     'O4 nothing is stored and nothing is typed': dict(
         holdings=[(AAPL_PUT, 2, 3.5)], catalogue={}, ib=listings(AAPL_PUT, AAPL_CALL), steps=[],
-        command=SELL_AAPL, sent=[]),
+        command=SELL_AAPL, sent=[], refused='names a whole chain, not a contract'),
 }
 
 
 @pytest.mark.parametrize('name', sorted(OTHER_WORLDS), ids=lambda name: name.split()[0])
 def test_the_same_for_a_second_ticker_a_future_a_pair_and_an_option(tmp_path, monkeypatch, name):
-    """T2c, FUT1, O2: the accident row is the held instrument and the bare sell is its exit;
-    with nothing stored the same command is refused as ambiguous (FUT4, O4). F2: the copy of
+    """T2c, FUT1: the accident row is the held instrument and the bare sell is its exit;
+    with nothing stored the same command is refused as ambiguous (FUT4). O2, O4: an option
+    asked for by its ticker alone is refused before anything is looked up. F2: the copy of
     the held pair answers the bare base currency, where an empty catalogue completes it with
     USD (F3 - an order for a pair that is not held, BUG-71)."""
     scenario = OTHER_WORLDS[name]
@@ -447,7 +451,7 @@ def test_the_same_for_a_second_ticker_a_future_a_pair_and_an_option(tmp_path, mo
         answer = world.command(*scenario['command'])
         assert rows(world.orders) == scenario['sent'], answer['said']
         assert answer['success'] is bool(scenario['sent'])
-        assert scenario['sent'] or 'Ambiguous contract' in answer['said']
+        assert scenario['sent'] or scenario.get('refused', 'Ambiguous contract') in answer['said']
     finally:
         world.close()
 

@@ -6347,6 +6347,8 @@ class MMR:
         Contract
             Fully resolved IB Contract with conId.
         """
+        # A refusal names the option as the caller named it.
+        named = f'{symbol} {expiration} {strike} {right}'
         # A contract month is a wildcard at IB. Never send it as an expiry.
         expiration, strike, right = self.option_terms(expiration, strike, right)
         # IB wants lastTradeDateOrContractMonth as YYYYMMDD
@@ -6368,16 +6370,16 @@ class MMR:
         )
         if not defs:
             raise ValueError(
-                f"Could not resolve option contract: {symbol} {expiration} {strike} {right}"
+                f'Could not resolve option contract: {named}'
             )
         matches = self._dedupe_venue_duplicates(defs)
         if len(matches) != 1:
-            raise ValueError(f'Ambiguous option {symbol} {expiration} {strike} {right}: '
+            raise ValueError(f'Ambiguous option {named}: '
                              f'IB returned multiple contracts. Nothing was sent.')
         d = matches[0]
         if (type(d.conId) is not int or d.conId <= 0 or d.secType != 'OPT'
                 or d.symbol.upper() != symbol.upper() or d.currency != 'USD'):
-            raise ValueError(f'IB returned a different contract for {symbol} {expiration} {strike} {right}')
+            raise ValueError(f'IB returned a different contract for {named}')
         return Contract(
             conId=d.conId,
             symbol=d.symbol,

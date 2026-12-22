@@ -155,7 +155,10 @@ source_paths = ["trader"]
 # suppresses the differing_executors health check mutmut's two-session model
 # provokes (see _mutmut_hyp.py). Inert for the normal test suite.
 also_copy = ["_mutmut_hyp.py"]
-pytest_add_cli_args = ["-p", "_mutmut_hyp"]
+# The deselected test compares every contracted function with its bare body. Under
+# mutmut both are trampolines, so it fails there on unmodified code, and mutmut
+# stops at its statistics run without making one mutant. The suite still runs it.
+pytest_add_cli_args = ["-p", "_mutmut_hyp", "--deselect", "tests/test_executor_emergency_sizing.py::test_a_contract_never_changes_what_a_call_does"]
 only_mutate = [
     "trader/trading/order_math.py",
     "trader/data/proposal_transitions.py",

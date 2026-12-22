@@ -44,7 +44,7 @@ BROKEN = {
               lambda action, held, quantity: order_split.SplitPlan(quantity + 1.0, 0.0),
               'trader.trading.order_split.split_order', 'the split lost or invented shares'),
     'structure': (order_structure.structural_rejection,
-                  lambda action, quantity, order_type, limit_price, stop_price: '',
+                  lambda action, quantity, order_type, limit_price, stop_price, trailing_percent=None: '',
                   'trader.trading.order_structure.structural_rejection',
                   'a rejection reason must never be the empty string'),
     'capacity': (reduction_capacity.reserved_capacity, lambda orders: 0.0,

@@ -11,9 +11,10 @@ whose strike, right and expiry are the caller's own arguments echoed.
 The server here is a recording stand-in for trader_service's two RPCs
 (``resolve_contract``, ``place_order_simple``); the SDK is the real one.
 
-Defects pinned here as strict xfails (they assert the CORRECT behaviour):
-BUG-72 - the first of several contracts IB returns is ordered, and a text
-that is not a date is passed on to IB as an expiry.
+BUG-72, the half that was pinned here as strict xfails, is repaired since
+129e1bcc: several contracts for one request are refused, and so is a text that
+is not a date. (The other half, an answer with another multiplier, is still a
+strict xfail in tests/invariants/test_option_order_arguments.py.)
 """
 import pytest
 
@@ -165,8 +166,6 @@ def test_several_answers_never_resolve_to_a_later_row(order):
     assert contract.conId == order[0]
 
 
-@pytest.mark.xfail(strict=True, reason='BUG-72: option resolution orders the first of several contracts IB '
-                                       'returns instead of refusing the request')
 @pytest.mark.parametrize('order', [(111, 222), (222, 111)])
 def test_more_than_one_distinct_contract_is_refused(order):
     """A contract MONTH (or an index option's two trading classes on one
@@ -186,8 +185,6 @@ def test_venue_copies_of_one_contract_are_one_contract():
     assert contract.conId == 777
 
 
-@pytest.mark.xfail(strict=True, reason='BUG-72: a text that is not a date is passed to IB as an expiry '
-                                       '(a contract month is answered with every expiry of the month)')
 @pytest.mark.parametrize('text', ['2026-03', '202603', 'foobar', '2026-13-45', ''])
 def test_an_expiry_that_is_not_a_date_is_refused(text):
     desk = OptionDesk([_row()])

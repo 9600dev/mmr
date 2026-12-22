@@ -2514,8 +2514,8 @@ def reads_of(source: str, reached: tuple) -> dict:
 # The ``trader`` modules a world with a bridge imports beyond a world's own (``runtime.WORLD_MODULES``): the SDK,
 # and what the SDK imports when it is imported. None of them is first imported in the middle of a world.
 BRIDGE_MODULES = (
-    'trader.data.listing_guard', 'trader.messaging.data_service_api', 'trader.sdk', 'trader.trading.base_currency',
-    'trader.trading.close_order',
+    'trader.data.listing_guard', 'trader.data.market_hours_timeline', 'trader.data.position_records',
+    'trader.sdk', 'trader.trading.base_currency', 'trader.trading.close_order',
 )
 
 _A_LIFE = '''

@@ -95,7 +95,7 @@ exploration found: further shapes of FN-A and FN-C (and of FN-J and FN-AD, which
 the predicate of the design's FN-G, which only a conversion can show.
 
 WHAT IS NOT HERE. "Every sequence" is every
-sequence over an alphabet: 57 of the catalogue's 119 caller actions are in no alphabet (a
+sequence over an alphabet: 58 of the catalogue's 120 caller actions are in no alphabet (a
 resize to nothing and a grow, a take-profit, a stop for more than is held among them), no
 sequence has one as a step, and the single-step product alone holds them; a test here
 counts them. And A PAIR OF CLASSES THAT RAN is a symbol of the one straight after a symbol
@@ -475,7 +475,7 @@ def test_the_nightly_run_takes_the_exit_families_one_symbol_deeper_under_each_wo
 
 def test_the_caller_actions_that_are_in_no_alphabet_are_counted_and_said():
     """"Every sequence" is every sequence over an ALPHABET, and an alphabet is somebody's choice.
-    57 of the catalogue's 119 caller actions are in none: no
+    58 of the catalogue's 120 caller actions are in none: no
     sequence of any tier has one as a step, and what holds each of them is the single-step
     product alone (every caller action, in every world, from every start, as the first and
     only action). Every CLASS of caller action is in some alphabet; what is left out is the
@@ -485,13 +485,13 @@ def test_the_caller_actions_that_are_in_no_alphabet_are_counted_and_said():
     alphabets = {symbol for scenario in SCENARIOS.values() for symbol in scenario.alphabet}
     given = {symbol for family in FAMILIES.values() for symbol in family.given}
     out = [name for name in SYMBOLS if name not in alphabets]
-    assert (len(SYMBOLS), len(out)) == (119, 57)
+    assert (len(SYMBOLS), len(out)) == (120, 58)
     # (58 of 112 before the seven that go through the SDK. The one that was only ever GIVEN, a resting exit of
     # the whole position through the direct path, is a step now: it is what the conversions convert.)
     assert sorted(set(out) & given) == [] and 'simple.sell-100-lmt' in alphabets & given
     assert dict(Counter(SYMBOLS[name].cls for name in out)) == {
         'direct': 6, 'expressive': 8, 'expressive-legs': 7, 'expressive-owner': 1, 'expressive-overnight': 1,
-        'closing-with-legs': 1, 'flip-with-stop': 1, 'standalone': 5, 'resize': 3, 'malformed': 14,
+        'closing-with-legs': 1, 'flip-with-stop': 1, 'standalone': 5, 'resize': 3, 'malformed': 15,
         'contract-shape': 10}
     assert {SYMBOLS[name].cls for name in alphabets if name in SYMBOLS} == set(CLASSES)
     # Every event there is, of the broker, of time and of the process, IS a step of some scenario; and so
@@ -1299,7 +1299,7 @@ def test_a_request_asked_again_whatever_came_after_it_is_a_symbol_of_sequences_o
     (again,), retry = SEQUENCE_ONLY.values(), SYMBOLS['retry']
     assert (again.name, again.party, again.cls, again.tier) == ('retry.last-intent', 'caller', 'retry', 2)
     assert again.what and again.quiet == retry.quiet and again.applies is not None and again.where == ()
-    assert len(SYMBOLS) == 119 and again not in catalogue.symbols(2, party=None)
+    assert len(SYMBOLS) == 120 and again not in catalogue.symbols(2, party=None)
     assert [symbol.name for symbol in catalogue.symbols(2) if symbol.cls == 'retry'] == ['retry']
     for taken in ('retry.last-intent', 'retry', 'fill'):
         with pytest.raises(ValueError, match=f"two symbols are called '{taken}'"):

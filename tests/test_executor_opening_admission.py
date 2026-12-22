@@ -180,14 +180,16 @@ def _recording(answers):
     return check, reads
 
 
-def test_a_generation_the_runtime_confirms_opens_and_is_asked_twice(tmp_path, monkeypatch):
-    """Once when the opening is decided, once more just before it is approved."""
-    check, reads = _recording([True, True])
+def test_a_generation_the_runtime_confirms_opens_and_is_asked_three_times(tmp_path, monkeypatch):
+    """When the opening is decided, before the trader is asked who it is, and once
+    more after that answer: the question can block while a runtime retires, so a
+    grant read before it is not one to approve on (042e2bef)."""
+    check, reads = _recording([True, True, True])
     executor, sdk = _executor(tmp_path, monkeypatch, authority_check=check)
 
     executor._process_signal(make_work(quantity=140, deployment_generation=GENERATION))
 
-    assert reads == [(OWNER, GENERATION)] * 2
+    assert reads == [(OWNER, GENERATION)] * 3
     assert executor.state.open_position(OWNER, CONID)['quantity'] == 140
     opening, = executor.intents.all(kind='OPEN')
     assert opening['payload']['deployment_generation'] == GENERATION

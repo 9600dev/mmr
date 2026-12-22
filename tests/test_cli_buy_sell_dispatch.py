@@ -1954,14 +1954,19 @@ class TestWhatElseHappensTodayToAPositionOnlyThePositionsReadLists:
         assert 'Nothing was placed' in reply['message']
 
     @pytest.mark.parametrize('how', ['by ticker', 'by conId'])
-    def test_the_sdk_by_itself_does_not_find_it(self, how):
+    def test_the_sdk_by_itself_finds_it_in_the_positions_read(self, how):
+        """Since 129e1bcc ``close_position`` makes the second read itself; it answered 'No position
+        for SHOP' and asked for nothing. The order is the one `mmr close` sends: the whole short,
+        bought back, in the position's own contract."""
         mmr, rpc = sdk_over(_half_reported_book())
 
         result = (mmr.close_position('SHOP') if how == 'by ticker'
                   else mmr.close_position('SHOP', con_id=SHOP.con_id))
 
-        assert not result.is_success() and 'No position for' in result.error
-        assert rpc.changes() == [] and rpc.sent('get_positions') == []
+        assert result.is_success(), result.error
+        assert len(rpc.changes()) == 1 and len(rpc.sent('get_positions')) == 1
+        order = _order(rpc)
+        assert (order['action'], order['quantity'], order.con_id) == ('BUY', 40, SHOP.con_id)
 
     def test_the_sdk_closes_it_when_the_caller_brings_the_size_and_the_conid(self):
         """Which is what the command line does after its second read."""

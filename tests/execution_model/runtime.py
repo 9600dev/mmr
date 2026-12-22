@@ -1520,6 +1520,7 @@ ARGUMENT = 'no clock: a parameter'  # a parameter CALLED ``now`` (or ``today``),
                                     # one is handed in
 
 _HISTORY = 'bar history: nothing in a World downloads or reads bars'
+_TIMINGS = 'the DuckDB phase timings: a diagnostic that is off unless MMR_DB_TIMINGS is 1, which no World sets'
 _BACKUP = 'backups and restores are operator acts outside a World'
 _GROUPS = 'position groups are edited from the CLI; a World only lists them (the reconciliation)'
 _PROPOSAL = 'created_at / updated_at of a proposal row'
@@ -1619,6 +1620,10 @@ CLOCK_READS = {
         'ledger_by_currency': (1, ARGUMENT, 'the deal postcondition reads the PARAMETER ``today``; the clock is its '
                                'caller\'s (EventStore.realized_pnl_by_strategy: the PnL ledger, a CLI read)'),
     },
+    'trader.data.db_timing': {
+        '_TransactionTimer.__init__': (1, IDLE, _TIMINGS),
+        '_TransactionTimer.begin': (1, IDLE, _TIMINGS),
+    },
     'trader.data.duckdb_store': {
         'DuckDBConnection.execute_atomic': (3, IDLE, 'the back-off while ANOTHER PROCESS holds the database: a '
                                             'World has one process. If it ever ran it would be a real sleep with '
@@ -1704,7 +1709,7 @@ WORLD_MODULES = (
     'trader.common.listener_helpers', 'trader.common.logging_helper', 'trader.common.reactivex',
     'trader.config', 'trader.container', 'trader.data', 'trader.data.bar_quality',
     'trader.data.currency_totals', 'trader.data.data_access',
-    'trader.data.db_backup', 'trader.data.duckdb_store', 'trader.data.event_store',
+    'trader.data.db_backup', 'trader.data.db_timing', 'trader.data.duckdb_store', 'trader.data.event_store',
     'trader.data.execution_journal', 'trader.data.fill_pairing', 'trader.data.lock_retry',
     'trader.data.market_data', 'trader.data.market_session', 'trader.data.position_groups',
     'trader.data.proposal_expiry', 'trader.data.proposal_store', 'trader.data.proposal_transitions',
