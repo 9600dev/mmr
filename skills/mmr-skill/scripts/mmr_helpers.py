@@ -4455,6 +4455,11 @@ class MMRHelpers:
         changed entry says when that was (it can predate 'prev_timestamp',
         which is the previous call).
 
+        Every entry carries "conId" beside "symbol": two listings of one ticker
+        are two positions. A name that was closed is 'removed' once. A value
+        that is not known yet is None and the position is listed as changed.
+        After trader_service was switched to another account everything is new.
+
         Example:
         diff = await MMRHelpers.portfolio_diff()
         # diff["data"]["changed"] → [{"symbol": "XRO", "value_change": -105.23, ...}]

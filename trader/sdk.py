@@ -2544,13 +2544,20 @@ class MMR:
         exists). A position is 'changed' when its value is more than 0.5% from
         its baseline or its quantity differs.
 
-        The baseline is per symbol and advances ONLY when that symbol is
+        A position is an instrument of an account (its conId, not its ticker:
+        two listings can share one); a row of size zero - a name that was
+        closed - is none. The baseline belongs to the account trader_service
+        is on: another account's, or one written before baselines named theirs,
+        is not compared with, and everything is new.
+
+        The baseline is per position and advances ONLY when that position is
         reported (as new or changed): an unchanged position keeps the value it
         was last reported at, so a move that arrives in steps smaller than the
         threshold accumulates and is reported once it crosses it. ``prev_value``
         is therefore the last reported value, and each changed entry carries
         ``baseline_timestamp`` (when that was); ``prev_timestamp`` remains the
-        time of the previous call.
+        time of the previous call. A value IB has not reported yet is None and
+        is listed as a change without moving the baseline.
         """
         import math
         from trader.data.duckdb_store import DuckDBObjectStore
@@ -2559,21 +2566,26 @@ class MMR:
         cfg = self._container.config()
         duckdb_path = cfg.get('duckdb_path', '')
 
-        # Build current snapshot as symbol -> {value, daily_pnl, position}
+        account = self.account()
+
+        def rounded(value) -> Optional[float]:
+            number = float('nan') if value is None else float(value)
+            return round(number, 2) if math.isfinite(number) else None
+
+        # Build current snapshot as 'account/conId' -> {symbol, conId, value, daily_pnl, position}
         current = {}
         if portfolio_df is not None and not portfolio_df.empty:
             for _, row in portfolio_df.iterrows():
-                sym = row.get('symbol', '')
-                mv = float(row.get('marketValue', 0) or 0)
-                dp = float(row.get('dailyPNL', 0) or 0)
                 pos = float(row.get('position', 0) or 0)
-                if isinstance(mv, float) and math.isnan(mv):
-                    mv = 0.0
-                if isinstance(dp, float) and math.isnan(dp):
-                    dp = 0.0
-                current[sym] = {
-                    'value': round(abs(mv), 2),
-                    'daily_pnl': round(dp, 2),
+                if pos == 0:
+                    continue
+                value = rounded(row.get('marketValue'))
+                con_id = int(row.get('conId') or 0)
+                current[f"{row.get('account', '')}/{con_id}"] = {
+                    'symbol': str(row.get('symbol', '') or ''),
+                    'conId': con_id,
+                    'value': abs(value) if value is not None else None,
+                    'daily_pnl': rounded(row.get('dailyPNL')),
                     'position': pos,
                 }
 
@@ -2584,7 +2596,7 @@ class MMR:
             try:
                 obj_store = DuckDBObjectStore(duckdb_path)
                 stored = obj_store.read('_portfolio_snapshot')
-                if stored and isinstance(stored, dict):
+                if stored and isinstance(stored, dict) and stored.get('account') == account:
                     prev = stored.get('positions', {})
                     prev_ts = stored.get('timestamp')
             except Exception:
@@ -2592,16 +2604,16 @@ class MMR:
 
         # Compute diff, and the baseline the NEXT call compares against.
         #
-        # A symbol's baseline advances only when that symbol was REPORTED (new
+        # A position's baseline advances only when that position was REPORTED (new
         # or changed). It used to be overwritten with the current snapshot on
         # every call, so each call compared with the one before it and a
         # position sliding 0.4% per monitoring cycle was "unchanged" for ever
-        # (100.00 -> 81.84 over 50 cycles, nothing reported). Per symbol, not
+        # (100.00 -> 81.84 over 50 cycles, nothing reported). Per position, not
         # per snapshot: in a real book something moves on most calls, and
         # re-baselining everything then would hide the quiet drifter again.
         now = str(dt.datetime.now())
-        new_symbols = []
-        removed_symbols = []
+        new = []
+        removed = []
         changed = []
         unchanged_count = 0
         baseline: Dict[str, dict] = {}
@@ -2609,32 +2621,35 @@ class MMR:
         def _public(record: dict) -> dict:
             return {k: v for k, v in record.items() if k != 'baseline_timestamp'}
 
-        all_symbols = set(list(current.keys()) + list(prev.keys()))
-        for sym in sorted(all_symbols):
-            cur = current.get(sym)
-            prv = prev.get(sym)
+        for key in sorted({*current, *prev}, key=lambda k: ((current.get(k) or prev[k])['symbol'], k)):
+            cur = current.get(key)
+            prv = prev.get(key)
 
             if cur and not prv:
-                new_symbols.append({'symbol': sym, **cur})
-                baseline[sym] = {**cur, 'baseline_timestamp': now}
+                new.append(dict(cur))
+                baseline[key] = {**cur, 'baseline_timestamp': now}
             elif prv and not cur:
-                removed_symbols.append({'symbol': sym, **_public(prv)})
+                removed.append(_public(prv))
             elif cur and prv:
                 # Value moved more than 0.5% from the baseline. A value that
-                # appears where the baseline had none is a change, not "0%".
-                if prv['value'] > 0:
+                # appears where the baseline had none is a change, not "0%" -
+                # and so is one that is not known now.
+                known = cur['value'] is not None
+                if not known:
+                    pct_change = math.inf
+                elif prv['value']:
                     pct_change = abs(cur['value'] - prv['value']) / prv['value']
                 else:
-                    pct_change = math.inf if cur['value'] > 0 else 0.0
-                # Records stored before baselines were per symbol carry no
-                # timestamp of their own; the snapshot's is when they were set.
-                measured_from = prv.get('baseline_timestamp', prev_ts)
+                    pct_change = math.inf if cur['value'] > 0 or prv['value'] is None else 0.0
+                measured_from = prv['baseline_timestamp']
                 if pct_change > 0.005 or cur['position'] != prv['position']:
                     changed.append({
-                        'symbol': sym,
+                        'symbol': cur['symbol'],
+                        'conId': cur['conId'],
                         'value': cur['value'],
                         'prev_value': prv['value'],
-                        'value_change': round(cur['value'] - prv['value'], 2),
+                        'value_change': (round(cur['value'] - prv['value'], 2)
+                                         if known and prv['value'] is not None else None),
                         'daily_pnl': cur['daily_pnl'],
                         'position': cur['position'],
                         'prev_position': prv['position'],
@@ -2642,20 +2657,21 @@ class MMR:
                         # older than the previous call (prev_timestamp).
                         'baseline_timestamp': measured_from,
                     })
-                    baseline[sym] = {**cur, 'baseline_timestamp': now}
+                    baseline[key] = ({**cur, 'baseline_timestamp': now} if known
+                                     else {**prv, 'position': cur['position']})
                 else:
                     unchanged_count += 1
                     # Not reported, so not re-baselined: value and position
                     # stay where they were. daily_pnl is not compared; keep
                     # it current so a later 'removed' entry shows the latest.
-                    baseline[sym] = {**prv, 'daily_pnl': cur['daily_pnl'],
-                                     'baseline_timestamp': measured_from}
+                    baseline[key] = {**prv, 'daily_pnl': cur['daily_pnl']}
 
         # Store the baseline for the next diff
         if duckdb_path:
             try:
                 obj_store = DuckDBObjectStore(duckdb_path)
                 obj_store.write('_portfolio_snapshot', {
+                    'account': account,
                     'positions': baseline,
                     'timestamp': now,
                 })
@@ -2663,12 +2679,12 @@ class MMR:
                 pass
 
         # Sort changed by absolute value change
-        changed.sort(key=lambda c: abs(c.get('value_change', 0)), reverse=True)
+        changed.sort(key=lambda c: math.inf if c['value_change'] is None else abs(c['value_change']), reverse=True)
 
         return {
             'changed': changed,
-            'new': new_symbols,
-            'removed': removed_symbols,
+            'new': new,
+            'removed': removed,
             'unchanged_count': unchanged_count,
             'prev_timestamp': prev_ts,
             'timestamp': now,

@@ -16,25 +16,30 @@ from trader.data.data_access import PortfolioSummary
 from trader.sdk import MMR
 
 TOP_LEVEL_KEYS = {'changed', 'new', 'removed', 'unchanged_count', 'prev_timestamp', 'timestamp'}
-CHANGED_KEYS = {'symbol', 'value', 'prev_value', 'value_change', 'daily_pnl', 'position',
+CHANGED_KEYS = {'symbol', 'conId', 'value', 'prev_value', 'value_change', 'daily_pnl', 'position',
                 'prev_position'}
 
 
 class Book:
     """A fake trader_service portfolio whose prices the test moves."""
 
+    account = 'DUM000001'
+
     def __init__(self, **positions):
         # symbol -> [quantity, price]
         self.positions = {s: list(v) for s, v in positions.items()}
 
+    def get_ib_account(self):
+        return self.account
+
     def get_portfolio_summary(self):
         out = []
-        for i, (symbol, (qty, price)) in enumerate(sorted(self.positions.items()), start=1):
-            contract = Contract(conId=i, symbol=symbol, localSymbol=symbol, secType='STK',
+        for symbol, (qty, price) in sorted(self.positions.items()):
+            contract = Contract(conId=int.from_bytes(symbol.encode()), symbol=symbol, localSymbol=symbol, secType='STK',
                                 currency='USD')
             out.append(PortfolioSummary(
                 contract=contract, position=qty, marketPrice=price, marketValue=qty * price,
-                averageCost=100.0, unrealizedPNL=0.0, realizedPNL=0.0, account='U1',
+                averageCost=100.0, unrealizedPNL=0.0, realizedPNL=0.0, account=self.account,
                 dailyPNL=qty * (price - 100.0)))
         return out
 
@@ -154,7 +159,7 @@ def test_json_shape_is_kept(make_mmr):
     first = mmr.portfolio_diff()
     assert set(first) == TOP_LEVEL_KEYS
     assert first['prev_timestamp'] is None
-    assert set(first['new'][0]) == {'symbol', 'value', 'daily_pnl', 'position'}
+    assert set(first['new'][0]) == {'symbol', 'conId', 'value', 'daily_pnl', 'position'}
 
     del book.positions['GONE']
     book.scale('XYZ', 0.9)
@@ -163,8 +168,8 @@ def test_json_shape_is_kept(make_mmr):
     assert set(second) == TOP_LEVEL_KEYS
     assert second['prev_timestamp'] == first['timestamp']
     assert CHANGED_KEYS <= set(second['changed'][0])
-    assert set(second['removed'][0]) == {'symbol', 'value', 'daily_pnl', 'position'}
-    assert set(second['new'][0]) == {'symbol', 'value', 'daily_pnl', 'position'}
+    assert set(second['removed'][0]) == {'symbol', 'conId', 'value', 'daily_pnl', 'position'}
+    assert set(second['new'][0]) == {'symbol', 'conId', 'value', 'daily_pnl', 'position'}
     # The one addition: since when the reported change is measured.
     assert second['changed'][0]['baseline_timestamp'] == first['timestamp']
 
@@ -194,16 +199,92 @@ def test_removed_position_reports_its_latest_daily_pnl(make_mmr):
     assert removed[0]['daily_pnl'] == pytest.approx(-20.0)
 
 
-def test_snapshot_written_by_the_previous_version_is_read(make_mmr, tmp_path):
-    # Stored records without a per-symbol baseline timestamp (written before
-    # this change) are a valid baseline, dated by the snapshot's own timestamp.
+def test_a_baseline_written_by_a_version_that_kept_no_account_counts_as_none(make_mmr, tmp_path):
+    # Until 2026-12-22 the records were keyed by ticker and the snapshot named no account:
+    # which listing, and whose, a record is about cannot be told. It is not compared with.
     from trader.data.duckdb_store import DuckDBObjectStore
     DuckDBObjectStore(str(tmp_path / 'diff.duckdb')).write('_portfolio_snapshot', {
         'positions': {'XYZ': {'value': 10_000.0, 'daily_pnl': 0.0, 'position': 100.0}},
         'timestamp': '2026-11-13 10:00:00',
     })
-    book = Book(XYZ=(100, 99.0))
-    diff = make_mmr(book).portfolio_diff()
-    assert diff['prev_timestamp'] == '2026-11-13 10:00:00'
-    assert diff['changed'][0]['prev_value'] == 10_000.0
-    assert diff['changed'][0]['baseline_timestamp'] == '2026-11-13 10:00:00'
+    mmr = make_mmr(Book(XYZ=(100, 99.0)))
+    diff = mmr.portfolio_diff()
+    assert diff['prev_timestamp'] is None and diff['removed'] == [] and diff['changed'] == []
+    assert [n['symbol'] for n in diff['new']] == ['XYZ']
+    assert mmr.portfolio_diff()['unchanged_count'] == 1
+
+
+# ---------------------------------------------------------------- CLIENT-7 (review of 2026-12-22)
+
+class TwoListings(Book):
+    """BHP on the ASX and BHP on the NYSE: one ticker, two instruments."""
+
+    ASX, NYSE = 4036812, 4036818
+
+    def __init__(self, *rows):
+        self.rows = list(rows)                       # (conId, quantity, value, day P&L)
+
+    def get_portfolio_summary(self):
+        return [PortfolioSummary(contract=Contract(conId=con_id, symbol='BHP', localSymbol='BHP', secType='STK',
+                                                   currency='AUD' if con_id == self.ASX else 'USD'),
+                                 position=qty, marketPrice=1.0, marketValue=value, averageCost=1.0,
+                                 unrealizedPNL=0.0, realizedPNL=0.0, account=self.account, dailyPNL=pnl)
+                for con_id, qty, value, pnl in self.rows]
+
+
+def test_two_listings_of_one_ticker_are_two_positions(make_mmr):
+    book = TwoListings((TwoListings.ASX, 100.0, 4400.0, 10.0), (TwoListings.NYSE, 40.0, 2240.0, -5.0))
+    mmr = make_mmr(book)
+    first = mmr.portfolio_diff()
+    assert {(n['symbol'], n['conId'], n['position']) for n in first['new']} == {
+        ('BHP', TwoListings.ASX, 100.0), ('BHP', TwoListings.NYSE, 40.0)}
+
+    # Only the order of the rows changes (they are sorted by day P&L): it read as a trade.
+    book.rows = [(TwoListings.ASX, 100.0, 4400.0, -5.0), (TwoListings.NYSE, 40.0, 2240.0, 10.0)]
+    second = mmr.portfolio_diff()
+    assert second['changed'] == [] and second['unchanged_count'] == 2
+
+    # One of them is sold whole: it read as nothing.
+    book.rows = [(TwoListings.ASX, 100.0, 4400.0, -5.0)]
+    third = mmr.portfolio_diff()
+    assert [(r['symbol'], r['conId'], r['position']) for r in third['removed']] == [('BHP', TwoListings.NYSE, 40.0)]
+    assert third['unchanged_count'] == 1 and third['changed'] == third['new'] == []
+
+
+def test_another_accounts_baseline_is_not_compared_with(make_mmr):
+    """One database, the trader switched to another account: nothing was bought or sold."""
+    book = Book(XYZ=(100, 100.0))
+    mmr = make_mmr(book)
+    mmr.portfolio_diff()
+    book.account, book.positions = 'U11111111', {'ABC': [5, 10.0]}
+    diff = mmr.portfolio_diff()
+    assert diff['removed'] == [] and [n['symbol'] for n in diff['new']] == ['ABC'] and diff['prev_timestamp'] is None
+    assert mmr.portfolio_diff()['unchanged_count'] == 1
+
+
+def test_a_closed_name_is_removed_once_and_not_unchanged_ever_after(make_mmr):
+    """A closed name stays in the summary at size zero. Counted as "unchanged" it would also
+    never match `portfolio-snapshot`'s position count, which is how the loop tells a quiet book."""
+    book = Book(KEPT=(10, 100.0), SOLD=(100, 100.0))
+    mmr = make_mmr(book)
+    mmr.portfolio_diff()
+    book.positions['SOLD'][0] = 0
+    diff = mmr.portfolio_diff()
+    assert [r['symbol'] for r in diff['removed']] == ['SOLD'] and diff['changed'] == []
+    again = mmr.portfolio_diff()
+    assert again['removed'] == [] and again['unchanged_count'] == 1
+
+
+def test_a_value_that_is_not_known_is_none_and_does_not_move_the_baseline(make_mmr):
+    """After a reconnect a position is not valued yet: it read as a fall to 0, and the next
+    call as a rise from 0."""
+    book = Book(XYZ=(100, 100.0))
+    mmr = make_mmr(book)
+    mmr.portfolio_diff()
+    book.positions['XYZ'][1] = float('nan')
+    (entry,) = mmr.portfolio_diff()['changed']
+    assert (entry['value'], entry['value_change'], entry['daily_pnl']) == (None, None, None)
+    assert entry['prev_value'] == 10_000.0
+    book.positions['XYZ'][1] = 100.1
+    back = mmr.portfolio_diff()
+    assert back['changed'] == [] and back['unchanged_count'] == 1
