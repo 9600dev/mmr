@@ -6,12 +6,15 @@ from rich.traceback import install
 from types import FrameType
 from typing import cast, Dict, List
 
+import contextlib
+import copy
 import datetime as dt
 import inspect
 import logging
 import logging.config
 import logging.handlers
 import os
+import queue
 import re
 import sys
 import threading
@@ -461,6 +464,155 @@ def setup_logging(default_path='',
 
         global_loggers[module_name] = logging.getLogger(module_name)
         return global_loggers[module_name]
+
+
+# ---------------------------------------------------------------------------
+# A service's log is written in a thread
+# ---------------------------------------------------------------------------
+# A service logs on its event loop, and each record was written and flushed to
+# three files and the console before the next callback ran. The files are on a
+# host bind mount: while it stalled, so did the loop - order events, RPC replies
+# and exits with it. In a service the handlers of the configuration are now
+# handed their records by one thread.
+#
+# The handlers stay where they are and what they are; only ``handle`` of each is
+# answered by the writer. So a logger's and a handler's level, a filter and
+# propagation decide on the thread that logs, as they did, ``baseFilename`` is
+# still found by the retention, and a handler that is not the configuration's
+# (pytest's caplog, one a vendor client attaches) is written where it was. A
+# process that is killed loses what was still waiting.
+
+def _configured_handlers() -> List[logging.Handler]:
+    """The handlers logging.yaml declares: dictConfig names each of its own."""
+    named = (logging.getHandlerByName(name) for name in logging.getHandlerNames())
+    return [handler for handler in named if handler is not None]
+
+
+def _with_its_text(record: logging.LogRecord) -> logging.LogRecord:
+    """A copy of the record whose text is made now: what an argument says can
+    change before it is written. One copy for all handlers of the record."""
+    made = record.__dict__.get('_mmr_with_its_text')
+    if made is None:
+        try:
+            text = record.getMessage()
+        except Exception:       # noqa: BLE001 - the handler reports a bad format, as it did
+            return record
+        made = copy.copy(record)
+        made.msg, made.args = text, None
+        record.__dict__['_mmr_with_its_text'] = made
+    return made
+
+
+class _LogWriter:
+    #: Records waiting to be written, one for each handler that takes it. Above
+    #: LIMIT only an ERROR is still taken, above ERROR_LIMIT nothing: the thread
+    #: that logs never waits. What was not taken is counted and said.
+    LIMIT = 20_000
+    ERROR_LIMIT = 40_000
+    #: Seconds the end waits for what is still waiting.
+    DRAIN_S = 5.0
+
+    def __init__(self, handlers: List[logging.Handler]):
+        self._handlers = handlers
+        self._waiting: queue.SimpleQueue = queue.SimpleQueue()      # its put never waits
+        self._count = threading.Lock()          # held for an addition, never for a write
+        self._lost = self._lost_errors = 0
+        self._thread = threading.Thread(target=self._write_until_the_end, name='log-writer', daemon=True)
+
+    def start(self) -> None:
+        for handler in self._handlers:
+            handler.__dict__['handle'] = self._taking_for(handler)
+        self._thread.start()
+
+    def _taking_for(self, handler: logging.Handler):
+        def handle(record: logging.LogRecord):
+            passed = handler.filter(record)
+            if isinstance(passed, logging.LogRecord):       # a filter may answer another record
+                record = passed
+            if passed:
+                error = record.levelno >= logging.ERROR
+                if self._waiting.qsize() < (self.ERROR_LIMIT if error else self.LIMIT):
+                    self._waiting.put((handler, _with_its_text(record)))
+                else:
+                    with self._count:
+                        self._lost += 1
+                        self._lost_errors += error
+            return passed
+        return handle
+
+    def _write_until_the_end(self) -> None:
+        while True:
+            handler, record = self._waiting.get()
+            if handler is not None:
+                self._write(handler, record)
+            if self._lost and self._waiting.qsize() <= self.LIMIT // 2:
+                self._say_what_was_lost()
+            if handler is None:
+                return
+
+    @staticmethod
+    def _write(handler: logging.Handler, record: logging.LogRecord) -> None:
+        with contextlib.suppress(Exception):    # emit reports its own errors; this thread has to go on
+            handler.acquire()
+            try:
+                handler.emit(record)
+            finally:
+                handler.release()
+
+    def _say_what_was_lost(self) -> None:
+        with self._count:
+            lost, errors = self._lost, self._lost_errors
+            self._lost = self._lost_errors = 0
+        record = logging.LogRecord(
+            __name__, logging.ERROR, __file__, 0,
+            '%d log records were not written (%d of them at ERROR or above): the log could not be written for a '
+            'while and too many were waiting', (lost, errors), None)
+        for handler in self._handlers:
+            if record.levelno >= handler.level and handler.filter(record):
+                self._write(handler, record)
+
+    def finish(self) -> None:
+        """Write what is waiting, for ``DRAIN_S`` at most, and give the handlers back."""
+        self._waiting.put((None, None))
+        self._thread.join(self.DRAIN_S)
+        if not self._thread.is_alive():
+            for handler in self._handlers:
+                handler.__dict__.pop('handle', None)
+            return
+        # The write that does not come back holds its handler. logging's own
+        # end of the process flushes and closes every handler and would wait
+        # for it without a bound.
+        for handler in self._handlers:
+            handler.__dict__.update(dict.fromkeys(('acquire', 'release', 'flush', 'close'), lambda: None))
+        print(f'logging: {self._waiting.qsize()} log record(s) were still waiting to be written after '
+              f'{self.DRAIN_S:g}s and are lost', file=sys.stderr)
+
+
+_log_writer: _LogWriter | None = None
+
+
+@contextlib.contextmanager
+def log_writes_in_a_thread():
+    """While this lasts the configuration's handlers write in a thread of their
+    own. The three services run in it; nothing else does."""
+    global _log_writer
+    finish_log_writes()
+    _log_writer = _LogWriter(_configured_handlers())
+    _log_writer.start()
+    try:
+        yield
+    finally:
+        finish_log_writes()
+
+
+def finish_log_writes() -> None:
+    """The end of ``log_writes_in_a_thread``; to be called before ``os._exit``,
+    which runs no ``finally``. Harmless when there is nothing to end."""
+    global _log_writer
+    writer, _log_writer = _log_writer, None
+    if writer is not None:
+        writer.finish()
+
 
 # ---------------------------------------------------------------------------
 # The command line's own log

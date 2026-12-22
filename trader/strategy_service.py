@@ -1,5 +1,7 @@
 from asyncio import AbstractEventLoop, TimerHandle
-from trader.common.logging_helper import LogLevels, prune_old_logs, set_all_log_level, setup_logging
+from trader.common.logging_helper import (
+    finish_log_writes, log_writes_in_a_thread, LogLevels, prune_old_logs, set_all_log_level, setup_logging,
+)
 from trader.common.loop_health import configure_event_loop
 from trader.container import Container, default_config_path, say_policy_files
 from trader.strategy.strategy_runtime import StrategyRuntime
@@ -25,6 +27,7 @@ RESTART_DELAY_CAP = 60
               help='trader.yaml config file location')
 @click.option('--debug', is_flag=True, default=False,
               help='enable asyncio debug mode (same as MMR_ASYNCIO_DEBUG=1)')
+@log_writes_in_a_thread()
 def main(simulation: bool,
          config: str,
          debug: bool = False):
@@ -164,6 +167,7 @@ def main(simulation: bool,
         exit()
     except SystemExit:
         logging.debug('SystemExit')
+        finish_log_writes()
         os._exit(0)
 
 

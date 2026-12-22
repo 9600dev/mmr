@@ -1,6 +1,8 @@
 from asyncio import AbstractEventLoop
 from trader.common.helpers import get_network_ip
-from trader.common.logging_helper import LogLevels, prune_old_logs, set_all_log_level, setup_logging
+from trader.common.logging_helper import (
+    log_writes_in_a_thread, LogLevels, prune_old_logs, set_all_log_level, setup_logging,
+)
 from trader.common.loop_health import configure_event_loop
 from trader.container import Container, default_config_path, say_policy_files
 from trader.trading.trading_runtime import Trader
@@ -22,6 +24,7 @@ logging = setup_logging(module_name='trader_service')
                    '(asyncio debug alone: MMR_ASYNCIO_DEBUG=1)')
 @click.option('--config', required=False, default='',
               help='trader.yaml config file location')
+@log_writes_in_a_thread()
 def main(simulation: bool,
          debug: bool,
          config: str):

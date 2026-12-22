@@ -6,7 +6,7 @@ Can run in two modes:
 """
 
 from trader.common.helpers import dateify, pdt
-from trader.common.logging_helper import prune_old_logs, setup_logging
+from trader.common.logging_helper import log_writes_in_a_thread, prune_old_logs, setup_logging
 from trader.container import Container, default_config_path, say_policy_files
 from trader.data.data_access import SecurityDefinition, TickData, TickStorage
 from trader.data.store import DateRange
@@ -553,6 +553,7 @@ class DataService:
             pass
 
 
+@log_writes_in_a_thread()
 def main():
     parser = argparse.ArgumentParser(prog='data-service', description='MMR Data Service')
     parser.add_argument('--config', default='', help='trader.yaml config file location')
