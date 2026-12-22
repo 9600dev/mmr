@@ -15512,7 +15512,7 @@ def _handle_data_audit(args: argparse.Namespace):
             console.print(f'[red]{escape(str(message))}[/red]')
     # Not findings, but worth showing: no-data markers on days the venue was
     # CLOSED. They are the documented representation of "nothing traded"
-    # (CLAUDE.md, "No-data markers are whole days") and one is written for
+    # (docs/BEHAVIOUR.md, "No-data markers are whole days") and one is written for
     # every weekend and holiday of every IB-sourced series — so counted as
     # `empty_bar` they grew every week by construction and the gate could
     # never be green against a recorded baseline (it had been failing nightly
