@@ -111,8 +111,9 @@ Panel research results do not imply live portfolio-rebalance support.
 Strategy import, construction, installation and callbacks run in a spawned child
 process. It receives a price-frame copy, context and read-only data facades, with
 no supported trader/runtime mutation API. Default budgets are 60 seconds for
-initialization, 5 seconds per callback, 32 MiB per serialized frame, and a bounded
-pending queue sized to the subscription set (no maximum since 2026-12-22). Timeout, process exit
+initialization, 5 seconds per callback, 32 MiB per serialized frame, and a
+pending queue bounded by the number of instruments the strategy is subscribed
+to (never fewer than 8). Timeout, process exit
 or overflow puts that strategy into ERROR and revokes openings. Stateful
 callbacks are not silently allowed to skip an overloaded bar.
 
@@ -165,6 +166,9 @@ historical bar is not replayed as a fresh live decision.
 Cumulative volume starts from the first observed value; subscribing midday
 does not assign the entire day's volume to one minute. The first interval
 contains observed data only, not reconstructed pre-subscription trades.
+After an outage of the whole feed the first bar is handed over once with the
+volume the counter shows: a BUY on it is dropped, an exit is not. Its volume is
+corrected when the next bar completes.
 The normalized OHLCV interface does not provide a complete trade-versus-quote
 provenance or vendor-correction feed. Tick aggregation, historical vendor bars
 and research fills are not promised to be numerically identical.

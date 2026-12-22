@@ -822,12 +822,16 @@ Reads:
   feed was subscribed (or since the service started).
 - `oos_bars` — per-conId count of DISTINCT bars refused by the session gate.
   It counts refused LIVE bars **and** refusals of historical rows filtered out
-  of a primed frame (`_filter_session_frame` runs on every row of the
-  hist+live frame and notes its refused tail; one increment per distinct
-  refused tail, not per row), so a small non-zero count right after a
+  of a primed frame (a stored history is judged once per read and new bars as they form; one
+  increment per distinct refused tail, not per row; an instrument whose
+  strategies are all off and hold nothing is not counted), so a small non-zero count right after a
   (re)start or a history re-prime is normally priming, not a feed fault. A
   count that keeps RISING for an instrument that should be trading means its
   venue is mapped wrongly in `market_session._EXCHANGE_CALENDARS`.
+- WARNING `dropping BUY from <strategy> ...: the whole feed was silent before this
+  bar` → every instrument was silent for 10 s or more, and the bar holds the
+  volume of that outage. The entry is not sent; exits are. One line after a
+  reconnect is normal, several a day are outages of the feed to look into.
 - `exits_over=[<conId>:<working>/<held>,...]` at the very end of the trader pulse (present only while it has something to say, and only from the second pulse that sees it) → the pinned account's working exits on that instrument can execute more than the position holds, or a stop is working over no position: the position shrank with no order of ours (an assignment, an expiry, a trade made elsewhere). `<working>` is what reduction coordination would count (a blocking OCA group once; the attached child of an order still listed is left out). MMR does not correct an operator's exit: look at `mmr orders` and cancel or replace it. Nothing is said while the socket is down or before this connection's first positions sync; a comparison that fails is one WARNING (`pulse: working exits could not be compared with the positions (...)`) and the pulse goes on. Not yet verified on paper: how IB reports the OCA group of the two legs of a FILLED bracket - if it is not a blocking group, every bracket-protected position shows here.
 - `farms_down=[usfarm,ushmds,...]` at the end of the trader pulse (present
   only when the gateway reports a data farm broken). One name is routine and
