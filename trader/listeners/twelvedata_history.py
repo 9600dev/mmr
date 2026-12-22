@@ -1,10 +1,13 @@
 from trader.common.logging_helper import setup_logging
 from trader.data.adjustment_seams import IncompleteHistoryError
 from trader.data.listing_guard import vendor_ticker
+from trader.data.split_morning import divided_twice, opens_apart
 from trader.objects import BarSize, WhatToShow
 from twelvedata import TDClient
+from typing import Dict, List, Tuple
 
 import datetime as dt
+import math
 import pandas as pd
 import pytz
 import time
@@ -44,6 +47,10 @@ _PREPOST_SUPPORTED_BAR_SIZES = frozenset({
 # rate limits (typical pro plans allow ~55-610 req/min; 10 req/s is a safe
 # middle ground).
 _CHUNK_PACING_SECS = 0.1
+
+
+# The US regular session, in minutes of the New York day.
+_OPEN, _CLOSE = 9 * 60 + 30, 16 * 60
 
 
 def _is_benign_no_data(ex: Exception) -> bool:
@@ -148,12 +155,85 @@ class TwelveDataHistoryWorker:
         logging.info('get_history returned {} total rows for {} ({} chunks, {} skipped)'.format(
             len(df), ticker, chunk_idx, skipped
         ))
+        problems = []
         if failed:
-            raise IncompleteHistoryError('{} of {} requests for {} failed ({}): {}'.format(
+            problems.append('{} of {} requests for {} failed ({}): {}'.format(
                 len(failed), chunk_idx, ticker,
                 ', '.join('{:%Y-%m-%d} to {:%Y-%m-%d}'.format(start, end) for start, end, _ in failed),
-                failed[0][2]), df)
+                failed[0][2]))
+        if self.include_extended_hours and bar_size in _PREPOST_SUPPORTED_BAR_SIZES and len(df):
+            df, unread = self._with_split_mornings_put_back(ticker, df)
+            if unread:
+                logging.error(unread)
+                problems.append(unread)
+        if problems:
+            raise IncompleteHistoryError('; '.join(problems), df)
         return df
+
+    def _with_split_mornings_put_back(self, ticker: str, df: pd.DataFrame) -> Tuple[pd.DataFrame, str]:
+        """``(bars, problem)``: the bars before 09:30 of a split day as they
+        were traded (``trader/data/split_morning.py``).
+
+        The vendor's split list is asked once, and only when a day opened far
+        from its pre-market. When it cannot be read those days are left out
+        whole and named in ``problem``: a day that is missing is asked for
+        again by the next refresh, a wrong morning that was stored is not.
+        """
+        new_york = df.index.tz_convert('America/New_York')
+        minute = new_york.hour * 60 + new_york.minute
+        day = new_york.normalize()
+        morning, session = minute < _OPEN, (minute >= _OPEN) & (minute < _CLOSE)
+        closes, opens = df['close'].where(df['close'] > 0), df['open'].where(df['open'] > 0)
+        ends = pd.DataFrame({
+            'last': closes[morning].groupby(day[morning]).last(),       # the last and the first that ARE prices
+            'first': opens[session].groupby(day[session]).first(),
+        }).dropna()
+        apart = [(date, float(last), float(first)) for date, last, first in ends.itertuples()
+                 if opens_apart(float(last), float(first))]
+        if not apart:
+            return df, ''
+        prices = ['open', 'high', 'low', 'close']
+        volume = [column for column in ('volume',) if column in df.columns]  # a currency pair has none
+        df = df.astype({column: 'float64' for column in prices + volume})    # whole numbers arrive as integers
+        try:
+            factors = self._splits(ticker, apart[0][0].date(), apart[-1][0].date())
+        except Exception as ex:
+            return df[~day.isin([date for date, _, _ in apart])], (
+                'the splits of {} could not be read, so the days that opened far from their pre-market '
+                'are left out ({}): {}'.format(ticker, ', '.join(str(date.date()) for date, _, _ in apart), ex))
+        for date, last, first in apart:
+            factor = factors.get(date.date())
+            if factor is None:
+                continue
+            if not divided_twice(last, first, factor):
+                logging.warning('{} {}: a split of {:g} is listed for this day and the open ({:g}) is not that far '
+                                'from the last bar before it ({:g}): kept as returned'.format(
+                                    ticker, date.date(), factor, first, last))
+                continue
+            bars = morning & (day == date)
+            df.loc[bars, prices] *= factor
+            df.loc[bars, volume] /= factor
+            logging.info('{} {}: {} bars before 09:30 were divided by the split of {:g} twice; put back '
+                         '({:g} at the last one, the open is {:g})'.format(
+                             ticker, date.date(), int(bars.sum()), factor, last * factor, first))
+        return df, ''
+
+    def _splits(self, ticker: str, first: dt.date, last: dt.date) -> Dict[dt.date, float]:
+        """The vendor's splits from ``first`` to ``last``, both included: new
+        shares per old one, by day. Raises when the answer is not a list of splits."""
+        rows: List[dict] = self.client.get_splits(
+            symbol=ticker, start_date=str(first),
+            end_date=str(last + dt.timedelta(days=1)),       # the vendor's end is exclusive
+        ).as_json()
+        if not isinstance(rows, (list, tuple)):
+            raise ValueError('not a list of splits: {!r}'.format(rows))
+        factors: Dict[dt.date, float] = {}
+        for row in rows:
+            factor = float(row['from_factor']) / float(row['to_factor'])
+            if not (math.isfinite(factor) and factor > 0):
+                raise ValueError('not a split: {!r}'.format(row))
+            factors[dt.date.fromisoformat(row['date'])] = factor
+        return factors
 
     def _fetch_one(
         self,

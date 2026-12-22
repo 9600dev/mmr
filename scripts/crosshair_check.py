@@ -94,6 +94,8 @@ TARGETS = [
     ("trader.data.bar_quality.spacing_findings", 10),
     ("trader.data.bar_quality.unexplained_jumps", 10),
     ("trader.data.adjustment_seams.basis_verdict", 10),
+    "trader.data.split_morning.opens_apart",
+    "trader.data.split_morning.divided_twice",
     "trader.data.proposal_transitions.is_known_status",
     "trader.data.proposal_transitions.is_valid_transition",
     # WP-01: the placement chokepoint's two pure decisions. The scalar targets

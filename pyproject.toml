@@ -226,6 +226,10 @@ only_mutate = [
     # split-sized jump into the store; "rebased" for one that is not replaces
     # a whole series for nothing.
     "trader/data/adjustment_seams.py",
+    # Decides whether the pre-market of a split day is multiplied by the split
+    # before it is stored. A wrong yes puts a real gap at the open on a scale
+    # that never traded; a wrong no stores the vendor's.
+    "trader/data/split_morning.py",
     "trader/strategy/auto_executor.py",
     "trader/trading/position_sizing.py",
     "trader/trading/risk_gate.py",
@@ -554,6 +558,7 @@ pytest_add_cli_args_test_selection = [
     "tests/test_market_session.py",
     "tests/test_adjustment_seams.py",
     "tests/test_adjustment_seam_downloads.py",
+    "tests/test_split_morning.py",
     "tests/test_order_validator.py",
     "tests/test_order_lifecycle.py",
     "tests/test_order_lifecycle_contract.py",

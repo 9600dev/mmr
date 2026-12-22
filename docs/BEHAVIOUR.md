@@ -461,8 +461,18 @@ smaller or sent later by any of it.
   2026-12-23). It now looks for a change of price basis in intraday series too,
   and found sixteen jumps. Twelve were bad data and are repaired: five series
   were on an old basis for months, and TwelveData adjusts the pre-market bars of
-  a split day twice (`docs/AUDIT_ROADMAP.md` I5). The moves that are real are in
+  a split day twice (next entry). The moves that are real are in
   `scripts/data_quality_baseline.json`.
+- **The pre-market of a split day is stored as it was traded** (I5, 2026-12-23;
+  `trader/data/split_morning.py`). The TwelveData worker multiplies such a morning
+  back by the split the vendor itself lists for that day, for every download path
+  and bar size with extended hours. It asks for the list only when a day opened
+  more than 3% from its last pre-market bar: one request (20 credits of the
+  plan's 610 a minute) per download, whatever the number of days. A list that cannot be read
+  fails the symbol and names the days, which are left out whole and so are asked
+  for again by the next refresh; a forced re-download writes nothing then. After
+  a split the refresh still refuses the symbol until its stored range is
+  downloaded again with the command it prints.
 - **The gateway container is recreated at the next compose start** (OPS-10: its
   memory limit is 3 GB, was 2). On live that is an attended login.
 - **All three services need a restart, and run `uv run python
