@@ -98,7 +98,7 @@ run all that can run.
 | The specification | `uv run python -m pytest tests/invariants/ -q --timeout=120` | Any change to trading code | The implementation is wrong. An unexpected pass means a pin has to go (section 5). |
 | Contracts, symbolically (CrossHair) | `uv run python scripts/crosshair_check.py` | After adding or changing a contracted function | A counterexample: a real bug (pin it, fix it) or a contract that mis-states the documented behaviour (correct the contract). |
 | Mutation - cannot complete today | `scripts/run_mutation.sh` then `scripts/run_mutation.sh check` | After changing a module in the mutation scope, or its tests | A survivor is a test gap (add a test) or a documented equivalent. Read "Cannot be leaned on today" below first. |
-| Coverage - no floor recorded | `uv run python scripts/coverage_gate.py run` then `uv run python scripts/coverage_gate.py check` | Before a deploy, in place of the suite: it runs the suite too (six processes, one to one and a half hours) | A file with more statements or branches that no test executes than its floor. Without a recorded floor `check` fails by design. |
+| Coverage | `uv run python scripts/coverage_gate.py run` then `uv run python scripts/coverage_gate.py check` | Before a deploy, in place of the suite: it runs the suite too (six processes, one to one and a half hours) | A file with more statements or branches that no test executes than its floor (recorded 2026-12-22): add the test. |
 | Execution model, tier 2 | `scripts/run_execution_model.sh` | Before pushing a change to the order path, to the model's harness or to its specification | Read the tally, not pytest's exit code (section 5). |
 | Execution model, kill matrix | `scripts/run_execution_model.sh kill` | After any change to the harness or the specification | Read which row is red before anything else. |
 | The suite | `uv run python -m pytest tests/ --timeout=60 -q --ignore=tests/test_ibrx_async.py` | Before a push | A failure, or an unexpected pass. Expected failures in a green run are the pins. |
@@ -162,10 +162,10 @@ Notes on the table:
   (mutmut skips every `@deal`-decorated function and reports a score for
   code it never changed; the runner patches that). Do not edit production
   code to raise a score: only add tests.
-- **Coverage.** No floor is recorded (`scripts/coverage_baseline.json` does
-  not exist), so `check` fails by design. `run` measures the whole suite
-  under coverage and `uv run python scripts/coverage_gate.py report` reads
-  the measurement; recording a floor is the owner's act.
+- **Coverage** can be leaned on since 2026-12-22: a floor is recorded. `check`
+  holds only right after a `run` of the tree as it is; `uv run python
+  scripts/coverage_gate.py report` reads the measurement. Raising a number in
+  `scripts/coverage_baseline.json` is the owner's act.
 
 ## 4. Checklists for adding things
 

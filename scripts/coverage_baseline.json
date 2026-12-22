@@ -1,0 +1,567 @@
+{
+  "note": "Per-file floor for the order path: statements and branches NOT executed by the suite. They may only go down. Regenerate with scripts/coverage_gate.py run && scripts/coverage_gate.py baseline after a human-reviewed change.",
+  "slack": {
+    "statements": 2,
+    "branches": 3
+  },
+  "total": {
+    "statements": 38638,
+    "missing_lines": 4559,
+    "branches": 14128,
+    "missing_branches": 2178
+  },
+  "files": {
+    "trader/common/ib_compat.py": {
+      "statements": 184,
+      "missing_lines": 0,
+      "branches": 32,
+      "missing_branches": 0
+    },
+    "trader/config.py": {
+      "statements": 131,
+      "missing_lines": 2,
+      "branches": 32,
+      "missing_branches": 6
+    },
+    "trader/container.py": {
+      "statements": 221,
+      "missing_lines": 6,
+      "branches": 90,
+      "missing_branches": 6
+    },
+    "trader/data/event_store.py": {
+      "statements": 172,
+      "missing_lines": 0,
+      "branches": 38,
+      "missing_branches": 0
+    },
+    "trader/data/fill_pairing.py": {
+      "statements": 278,
+      "missing_lines": 0,
+      "branches": 106,
+      "missing_branches": 0
+    },
+    "trader/data/market_session.py": {
+      "statements": 393,
+      "missing_lines": 3,
+      "branches": 176,
+      "missing_branches": 3
+    },
+    "trader/data/proposal_expiry.py": {
+      "statements": 42,
+      "missing_lines": 0,
+      "branches": 16,
+      "missing_branches": 0
+    },
+    "trader/data/proposal_store.py": {
+      "statements": 193,
+      "missing_lines": 2,
+      "branches": 60,
+      "missing_branches": 2
+    },
+    "trader/data/proposal_transitions.py": {
+      "statements": 14,
+      "missing_lines": 0,
+      "branches": 0,
+      "missing_branches": 0
+    },
+    "trader/data/server_order_journal.py": {
+      "statements": 218,
+      "missing_lines": 0,
+      "branches": 76,
+      "missing_branches": 0
+    },
+    "trader/listeners/ib_informational.py": {
+      "statements": 140,
+      "missing_lines": 9,
+      "branches": 54,
+      "missing_branches": 2
+    },
+    "trader/listeners/ibreactive.py": {
+      "statements": 829,
+      "missing_lines": 130,
+      "branches": 236,
+      "missing_branches": 57
+    },
+    "trader/messaging/__init__.py": {
+      "statements": 0,
+      "missing_lines": 0,
+      "branches": 0,
+      "missing_branches": 0
+    },
+    "trader/messaging/clientserver.py": {
+      "statements": 1168,
+      "missing_lines": 150,
+      "branches": 340,
+      "missing_branches": 82
+    },
+    "trader/messaging/data_service_api.py": {
+      "statements": 17,
+      "missing_lines": 0,
+      "branches": 0,
+      "missing_branches": 0
+    },
+    "trader/messaging/strategy_service_api.py": {
+      "statements": 123,
+      "missing_lines": 2,
+      "branches": 26,
+      "missing_branches": 0
+    },
+    "trader/messaging/trader_service_api.py": {
+      "statements": 559,
+      "missing_lines": 9,
+      "branches": 148,
+      "missing_branches": 4
+    },
+    "trader/mmr_cli.py": {
+      "statements": 10112,
+      "missing_lines": 2986,
+      "branches": 4076,
+      "missing_branches": 1421
+    },
+    "trader/rebalance/__init__.py": {
+      "statements": 7,
+      "missing_lines": 0,
+      "branches": 0,
+      "missing_branches": 0
+    },
+    "trader/rebalance/__main__.py": {
+      "statements": 171,
+      "missing_lines": 1,
+      "branches": 42,
+      "missing_branches": 1
+    },
+    "trader/rebalance/fills.py": {
+      "statements": 331,
+      "missing_lines": 3,
+      "branches": 138,
+      "missing_branches": 1
+    },
+    "trader/rebalance/offline.py": {
+      "statements": 66,
+      "missing_lines": 2,
+      "branches": 10,
+      "missing_branches": 1
+    },
+    "trader/rebalance/plan.py": {
+      "statements": 290,
+      "missing_lines": 2,
+      "branches": 72,
+      "missing_branches": 0
+    },
+    "trader/rebalance/ports.py": {
+      "statements": 84,
+      "missing_lines": 0,
+      "branches": 0,
+      "missing_branches": 0
+    },
+    "trader/rebalance/propose.py": {
+      "statements": 48,
+      "missing_lines": 0,
+      "branches": 8,
+      "missing_branches": 0
+    },
+    "trader/rebalance/render.py": {
+      "statements": 95,
+      "missing_lines": 0,
+      "branches": 44,
+      "missing_branches": 0
+    },
+    "trader/rebalance/sdk_gateway.py": {
+      "statements": 198,
+      "missing_lines": 0,
+      "branches": 66,
+      "missing_branches": 0
+    },
+    "trader/rebalance/splits.py": {
+      "statements": 163,
+      "missing_lines": 5,
+      "branches": 62,
+      "missing_branches": 5
+    },
+    "trader/rebalance/status.py": {
+      "statements": 64,
+      "missing_lines": 0,
+      "branches": 12,
+      "missing_branches": 0
+    },
+    "trader/rebalance/targets.py": {
+      "statements": 194,
+      "missing_lines": 6,
+      "branches": 72,
+      "missing_branches": 4
+    },
+    "trader/sdk.py": {
+      "statements": 3359,
+      "missing_lines": 504,
+      "branches": 1288,
+      "missing_branches": 259
+    },
+    "trader/strategy/__init__.py": {
+      "statements": 0,
+      "missing_lines": 0,
+      "branches": 0,
+      "missing_branches": 0
+    },
+    "trader/strategy/auto_executor.py": {
+      "statements": 3891,
+      "missing_lines": 143,
+      "branches": 1610,
+      "missing_branches": 78
+    },
+    "trader/strategy/callback_worker.py": {
+      "statements": 426,
+      "missing_lines": 112,
+      "branches": 132,
+      "missing_branches": 47
+    },
+    "trader/strategy/execution_intents.py": {
+      "statements": 277,
+      "missing_lines": 0,
+      "branches": 80,
+      "missing_branches": 0
+    },
+    "trader/strategy/execution_queue.py": {
+      "statements": 122,
+      "missing_lines": 0,
+      "branches": 42,
+      "missing_branches": 0
+    },
+    "trader/strategy/live_bars.py": {
+      "statements": 179,
+      "missing_lines": 2,
+      "branches": 76,
+      "missing_branches": 3
+    },
+    "trader/strategy/parameters.py": {
+      "statements": 108,
+      "missing_lines": 4,
+      "branches": 50,
+      "missing_branches": 4
+    },
+    "trader/strategy/signal_handoff.py": {
+      "statements": 52,
+      "missing_lines": 0,
+      "branches": 2,
+      "missing_branches": 0
+    },
+    "trader/strategy/strategy_runtime.py": {
+      "statements": 1970,
+      "missing_lines": 115,
+      "branches": 740,
+      "missing_branches": 43
+    },
+    "trader/strategy_service.py": {
+      "statements": 94,
+      "missing_lines": 5,
+      "branches": 24,
+      "missing_branches": 3
+    },
+    "trader/trader_service.py": {
+      "statements": 71,
+      "missing_lines": 7,
+      "branches": 18,
+      "missing_branches": 4
+    },
+    "trader/trading/__init__.py": {
+      "statements": 0,
+      "missing_lines": 0,
+      "branches": 0,
+      "missing_branches": 0
+    },
+    "trader/trading/approved_order.py": {
+      "statements": 43,
+      "missing_lines": 0,
+      "branches": 4,
+      "missing_branches": 0
+    },
+    "trader/trading/base_amount.py": {
+      "statements": 34,
+      "missing_lines": 0,
+      "branches": 14,
+      "missing_branches": 0
+    },
+    "trader/trading/base_currency.py": {
+      "statements": 31,
+      "missing_lines": 0,
+      "branches": 12,
+      "missing_branches": 0
+    },
+    "trader/trading/book.py": {
+      "statements": 116,
+      "missing_lines": 2,
+      "branches": 38,
+      "missing_branches": 1
+    },
+    "trader/trading/close_order.py": {
+      "statements": 81,
+      "missing_lines": 0,
+      "branches": 26,
+      "missing_branches": 0
+    },
+    "trader/trading/config_findings.py": {
+      "statements": 134,
+      "missing_lines": 1,
+      "branches": 50,
+      "missing_branches": 1
+    },
+    "trader/trading/direct_order_request.py": {
+      "statements": 63,
+      "missing_lines": 1,
+      "branches": 18,
+      "missing_branches": 1
+    },
+    "trader/trading/emergency_quantity.py": {
+      "statements": 115,
+      "missing_lines": 0,
+      "branches": 36,
+      "missing_branches": 0
+    },
+    "trader/trading/execution_replay.py": {
+      "statements": 37,
+      "missing_lines": 0,
+      "branches": 12,
+      "missing_branches": 0
+    },
+    "trader/trading/executioner.py": {
+      "statements": 796,
+      "missing_lines": 41,
+      "branches": 270,
+      "missing_branches": 14
+    },
+    "trader/trading/executor_account.py": {
+      "statements": 83,
+      "missing_lines": 0,
+      "branches": 32,
+      "missing_branches": 0
+    },
+    "trader/trading/exit_class.py": {
+      "statements": 19,
+      "missing_lines": 0,
+      "branches": 8,
+      "missing_branches": 0
+    },
+    "trader/trading/gate_decision.py": {
+      "statements": 243,
+      "missing_lines": 1,
+      "branches": 106,
+      "missing_branches": 1
+    },
+    "trader/trading/gate_evidence.py": {
+      "statements": 16,
+      "missing_lines": 0,
+      "branches": 2,
+      "missing_branches": 0
+    },
+    "trader/trading/gate_valuation.py": {
+      "statements": 190,
+      "missing_lines": 0,
+      "branches": 70,
+      "missing_branches": 0
+    },
+    "trader/trading/gateway_marker.py": {
+      "statements": 273,
+      "missing_lines": 8,
+      "branches": 70,
+      "missing_branches": 0
+    },
+    "trader/trading/gateway_recovery.py": {
+      "statements": 234,
+      "missing_lines": 0,
+      "branches": 104,
+      "missing_branches": 0
+    },
+    "trader/trading/ib_farms.py": {
+      "statements": 62,
+      "missing_lines": 0,
+      "branches": 22,
+      "missing_branches": 0
+    },
+    "trader/trading/order_acceptance.py": {
+      "statements": 85,
+      "missing_lines": 2,
+      "branches": 34,
+      "missing_branches": 0
+    },
+    "trader/trading/order_identity.py": {
+      "statements": 38,
+      "missing_lines": 0,
+      "branches": 6,
+      "missing_branches": 0
+    },
+    "trader/trading/order_lifecycle.py": {
+      "statements": 720,
+      "missing_lines": 18,
+      "branches": 258,
+      "missing_branches": 8
+    },
+    "trader/trading/order_math.py": {
+      "statements": 80,
+      "missing_lines": 0,
+      "branches": 34,
+      "missing_branches": 0
+    },
+    "trader/trading/order_reference.py": {
+      "statements": 84,
+      "missing_lines": 1,
+      "branches": 24,
+      "missing_branches": 1
+    },
+    "trader/trading/order_split.py": {
+      "statements": 39,
+      "missing_lines": 0,
+      "branches": 10,
+      "missing_branches": 0
+    },
+    "trader/trading/order_status.py": {
+      "statements": 1,
+      "missing_lines": 0,
+      "branches": 0,
+      "missing_branches": 0
+    },
+    "trader/trading/order_structure.py": {
+      "statements": 44,
+      "missing_lines": 0,
+      "branches": 10,
+      "missing_branches": 0
+    },
+    "trader/trading/order_validator.py": {
+      "statements": 25,
+      "missing_lines": 0,
+      "branches": 6,
+      "missing_branches": 0
+    },
+    "trader/trading/portfolio.py": {
+      "statements": 28,
+      "missing_lines": 1,
+      "branches": 8,
+      "missing_branches": 1
+    },
+    "trader/trading/portfolio_risk.py": {
+      "statements": 316,
+      "missing_lines": 5,
+      "branches": 134,
+      "missing_branches": 9
+    },
+    "trader/trading/position_picture.py": {
+      "statements": 160,
+      "missing_lines": 4,
+      "branches": 46,
+      "missing_branches": 4
+    },
+    "trader/trading/position_sizing.py": {
+      "statements": 321,
+      "missing_lines": 4,
+      "branches": 102,
+      "missing_branches": 3
+    },
+    "trader/trading/proposal.py": {
+      "statements": 244,
+      "missing_lines": 0,
+      "branches": 104,
+      "missing_branches": 0
+    },
+    "trader/trading/proposal_authorization.py": {
+      "statements": 76,
+      "missing_lines": 0,
+      "branches": 12,
+      "missing_branches": 0
+    },
+    "trader/trading/proposal_outcome.py": {
+      "statements": 167,
+      "missing_lines": 2,
+      "branches": 68,
+      "missing_branches": 2
+    },
+    "trader/trading/protective_stop.py": {
+      "statements": 100,
+      "missing_lines": 4,
+      "branches": 36,
+      "missing_branches": 2
+    },
+    "trader/trading/quote_usability.py": {
+      "statements": 63,
+      "missing_lines": 0,
+      "branches": 18,
+      "missing_branches": 0
+    },
+    "trader/trading/reconciliation.py": {
+      "statements": 141,
+      "missing_lines": 1,
+      "branches": 58,
+      "missing_branches": 2
+    },
+    "trader/trading/reduction_capacity.py": {
+      "statements": 108,
+      "missing_lines": 0,
+      "branches": 22,
+      "missing_branches": 0
+    },
+    "trader/trading/reservation_release.py": {
+      "statements": 43,
+      "missing_lines": 0,
+      "branches": 24,
+      "missing_branches": 0
+    },
+    "trader/trading/resize_plan.py": {
+      "statements": 52,
+      "missing_lines": 0,
+      "branches": 16,
+      "missing_branches": 0
+    },
+    "trader/trading/risk_gate.py": {
+      "statements": 256,
+      "missing_lines": 5,
+      "branches": 84,
+      "missing_branches": 1
+    },
+    "trader/trading/service_identity.py": {
+      "statements": 58,
+      "missing_lines": 0,
+      "branches": 8,
+      "missing_branches": 0
+    },
+    "trader/trading/signal_codec.py": {
+      "statements": 98,
+      "missing_lines": 0,
+      "branches": 36,
+      "missing_branches": 0
+    },
+    "trader/trading/signal_decision.py": {
+      "statements": 90,
+      "missing_lines": 0,
+      "branches": 68,
+      "missing_branches": 0
+    },
+    "trader/trading/strategy.py": {
+      "statements": 193,
+      "missing_lines": 11,
+      "branches": 20,
+      "missing_branches": 9
+    },
+    "trader/trading/submission_outcome.py": {
+      "statements": 200,
+      "missing_lines": 0,
+      "branches": 82,
+      "missing_branches": 0
+    },
+    "trader/trading/supervision_policy.py": {
+      "statements": 23,
+      "missing_lines": 0,
+      "branches": 4,
+      "missing_branches": 0
+    },
+    "trader/trading/trading_filter.py": {
+      "statements": 147,
+      "missing_lines": 0,
+      "branches": 50,
+      "missing_branches": 0
+    },
+    "trader/trading/trading_runtime.py": {
+      "statements": 5014,
+      "missing_lines": 237,
+      "branches": 1758,
+      "missing_branches": 82
+    }
+  }
+}
