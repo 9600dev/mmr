@@ -17736,6 +17736,7 @@ def _handle_ideas(mmr: MMR, args: argparse.Namespace):
             etp_mode=getattr(args, 'etp_mode', 'leveraged'),
         )
     etp_summary = (getattr(df, 'attrs', {}) or {}).get('etp_filter')
+    incomplete = (getattr(df, 'attrs', {}) or {}).get('incomplete') or []
 
     location_label = f' [{args.location}]' if args.location else ''
     source_label = ' — TwelveData' if data_source == 'twelvedata' and not args.location else ''
@@ -17800,6 +17801,8 @@ def _handle_ideas(mmr: MMR, args: argparse.Namespace):
         payload = {'data': records, 'title': title}
         if etp_summary is not None:
             payload['etp_filter'] = etp_summary
+        if incomplete:
+            payload['incomplete'] = incomplete
         print(_json_dumps(payload))
         return
 
@@ -17824,6 +17827,9 @@ def _handle_ideas(mmr: MMR, args: argparse.Namespace):
             console.print(f"[yellow]Warning: ETP metadata unavailable — "
                           f"{escape(str(etp_summary['metadata_error']))}; only the curated "
                           f"leveraged/inverse list was applied.[/yellow]")
+
+    for row in incomplete:
+        console.print(f"[yellow]{escape(str(row['ticker']))}: {escape(str(row['reason']))}[/yellow]")
 
     if df.empty:
         _print_etp_summary()
@@ -17856,11 +17862,17 @@ def _handle_ideas(mmr: MMR, args: argparse.Namespace):
         sig_color = 'green' if signal == 'BUY' else 'red' if signal == 'SELL' else 'yellow'
 
         # Header: ticker, price, change, signal, score
+        # and the listing the prices are of: a ticker is another company on
+        # another exchange, and an amount is not in dollars everywhere.
         name = row.get('name', '')
         name_str = f'  [dim]{escape(str(name))}[/dim]' if name and name == name else ''
+        currency = row.get('currency')
+        listing = ' '.join(str(part) for part in (row.get('exchange'), currency)
+                           if part and part == part)
         console.print(
             f'[bold]{escape(str(ticker))}[/bold]{name_str}  '
-            f'${price:,.2f}  '
+            f'{f"[dim]{escape(listing)}[/dim]  " if listing else ""}'
+            f'{"" if currency and currency == currency and currency != "USD" else "$"}{price:,.2f}  '
             f'[{color}]{sign}{change_pct:.2f}%[/{color}]  '
             f'[{sig_color}]{escape(str(signal))}[/{sig_color}]  '
             f'[dim]score {escape(str(score))}[/dim]'

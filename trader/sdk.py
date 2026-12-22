@@ -7491,6 +7491,10 @@ class MMR:
             source's instrument metadata (TwelveData ETF list / Massive type /
             IB stockType) with a curated ticker list as a safety net. What was
             excluded and why is in ``df.attrs['etp_filter']``.
+
+        A universe is scanned as the instruments it holds: a member that is not
+        listed where the scan looks is left out and named, with the reason, in
+        ``df.attrs['incomplete']``. When none is left ``IdeaScannerError`` says so.
         """
         from trader.tools.instrument_filters import ETP_MODES
         if etp_mode not in ETP_MODES:
@@ -7510,10 +7514,12 @@ class MMR:
 
         # IB path: use IBIdeaScanner for international markets
         if location:
-            from trader.tools.idea_scanner import IBIdeaScanner
+            from trader.tools.idea_scanner import (
+                IBIdeaScanner, refuse_if_none_left, universe_tickers_at)
 
             # Resolve universe to symbol list for IB path
             ib_universe_symbols = None
+            left_out: List[Dict[str, str]] = []
             if source == 'universe' and universe:
                 from trader.data.universe import UniverseAccessor
                 cfg = self._container.config()
@@ -7523,12 +7529,14 @@ class MMR:
                 )
                 u = accessor.get(universe)
                 if u.security_definitions:
-                    ib_universe_symbols = [d.symbol for d in u.security_definitions]
+                    ib_universe_symbols, left_out = universe_tickers_at(
+                        u.security_definitions, location)
+                    refuse_if_none_left(universe, ib_universe_symbols, left_out)
                 else:
                     return pd.DataFrame()
 
             scanner = IBIdeaScanner(self._rpc)
-            return scanner.scan(
+            return self._with_incomplete(left_out, scanner.scan(
                 preset=preset,
                 location=location,
                 top_n=top_n,
@@ -7538,10 +7546,11 @@ class MMR:
                 tickers=tickers if source == 'tickers' else None,
                 universe_symbols=ib_universe_symbols,
                 etp_mode=etp_mode,
-            )
+            ))
 
         # Resolve universe to symbol list (shared by both US data sources)
         universe_symbols = None
+        left_out = []
         if source == 'universe' and universe:
             from trader.data.universe import UniverseAccessor
             cfg = self._container.config()
@@ -7551,7 +7560,11 @@ class MMR:
             )
             u = accessor.get(universe)
             if u.security_definitions:
-                universe_symbols = [d.symbol for d in u.security_definitions]
+                from trader.tools.idea_scanner import (
+                    refuse_if_none_left, universe_tickers_for_vendor)
+                universe_symbols, left_out = universe_tickers_for_vendor(
+                    u.security_definitions, data_source)
+                refuse_if_none_left(universe, universe_symbols, left_out)
             else:
                 return pd.DataFrame()
 
@@ -7559,7 +7572,7 @@ class MMR:
         if data_source == 'twelvedata':
             from trader.tools.idea_scanner import TwelveDataIdeaScanner
             scanner = TwelveDataIdeaScanner(self._twelvedata_client)
-            return scanner.scan(
+            return self._with_incomplete(left_out, scanner.scan(
                 preset=preset,
                 source=source,
                 tickers=tickers,
@@ -7570,12 +7583,12 @@ class MMR:
                 news=news,  # silently a no-op — TD client has no news endpoint
                 names=names,
                 etp_mode=etp_mode,
-            )
+            ))
 
         # Massive path (default): US markets
         from trader.tools.idea_scanner import IdeaScanner
         scanner = IdeaScanner(self._massive_client)
-        return scanner.scan(
+        return self._with_incomplete(left_out, scanner.scan(
             preset=preset,
             source=source,
             tickers=tickers,
@@ -7586,7 +7599,14 @@ class MMR:
             news=news,
             names=names,
             etp_mode=etp_mode,
-        )
+        ))
+
+    @staticmethod
+    def _with_incomplete(rows: List[Dict[str, str]], df: pd.DataFrame) -> pd.DataFrame:
+        """Attach what a scan could not look at (``{'ticker', 'reason'}`` each)."""
+        if rows:
+            df.attrs['incomplete'] = rows
+        return df
 
     def scan(
         self,

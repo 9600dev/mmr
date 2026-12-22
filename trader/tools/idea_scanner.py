@@ -37,6 +37,76 @@ def _with_etp_summary(df: pd.DataFrame, summary: Optional[Dict[str, Any]]) -> pd
     return df
 
 
+# ------------------------------------------------------------------
+# Which members of a universe a scan can look at. A universe holds
+# instruments (conIds); a scan asks its source for TICKERS, and the same
+# ticker is another company on another exchange.
+# ------------------------------------------------------------------
+
+def _listing(definition) -> str:
+    venue = getattr(definition, 'primaryExchange', '') or getattr(definition, 'exchange', '')
+    return (f'{venue or "?"}/{getattr(definition, "currency", "") or "?"} listing '
+            f'(conId {getattr(definition, "conId", "?")})')
+
+
+def _left_out(definition, reason: str) -> Dict[str, str]:
+    return {'ticker': str(getattr(definition, 'symbol', '')), 'reason': reason}
+
+
+def universe_tickers_for_vendor(definitions, source: str) -> tuple:
+    """``(tickers, left_out)``: what TwelveData / Massive can be asked for.
+    They answer a ticker with the US listing (``trader/data/listing_guard.py``),
+    so a member listed anywhere else is left out, by name."""
+    from trader.data.listing_guard import is_us_listing, vendor_ticker
+    tickers: List[str] = []
+    left_out: List[Dict[str, str]] = []
+    for d in definitions:
+        sec_type = str(getattr(d, 'secType', '') or 'STK').upper()
+        if sec_type != 'STK':
+            left_out.append(_left_out(d, f'not scored: {sec_type}, not a stock'))
+        elif not is_us_listing(d):
+            venues = {getattr(d, 'primaryExchange', ''), getattr(d, 'exchange', '')}
+            location = next((name for name, (_, _, primaries) in _LOCATION_EXCHANGE.items()
+                             if venues & primaries), '')
+            left_out.append(_left_out(
+                d, f'not scored: {_listing(d)}; {source} answers this ticker with the US listing. '
+                   f'Scan it on the IB path: --location{" " + location if location else ""}'))
+        else:
+            try:
+                tickers.append(vendor_ticker(d.symbol))
+            except ValueError as ex:
+                left_out.append(_left_out(d, f'not scored: {ex}'))
+    return tickers, left_out
+
+
+def universe_tickers_at(definitions, location: str) -> tuple:
+    """``(tickers, left_out)`` for the IB path, which looks each ticker up on
+    ``location``'s exchange. A location that is not in the map has no rule to
+    judge by and takes every member, as before."""
+    mapping = _LOCATION_EXCHANGE.get((location or '').upper())
+    if mapping is None:
+        return [d.symbol for d in definitions], []
+    _, currency, primaries = mapping
+    tickers: List[str] = []
+    left_out: List[Dict[str, str]] = []
+    for d in definitions:
+        venues = {getattr(d, 'primaryExchange', ''), getattr(d, 'exchange', '')}
+        if (str(getattr(d, 'secType', '') or 'STK').upper() == 'STK'
+                and getattr(d, 'currency', '') == currency and venues & primaries):
+            tickers.append(d.symbol)
+        else:
+            left_out.append(_left_out(d, f'not scored: {_listing(d)}, not at {location}'))
+    return tickers, left_out
+
+
+def refuse_if_none_left(universe: str, tickers: List[str], left_out: List[Dict[str, str]]) -> None:
+    if not tickers and left_out:
+        raise IdeaScannerError(
+            f'no member of universe {universe!r} can be scanned this way: '
+            + '; '.join(f'{row["ticker"]} {row["reason"]}' for row in left_out[:10])
+            + (f'; and {len(left_out) - 10} more' if len(left_out) > 10 else ''))
+
+
 def _filter_etps(candidates: List[Dict[str, Any]], etp_mode: str,
                  metadata_fn: Callable[[List[str]], tuple],
                  source: str) -> tuple:
@@ -546,7 +616,7 @@ def to_dataframe(candidates: List[Dict], fundamentals: bool = False, news: bool 
         return pd.DataFrame()
 
     # Base columns always present
-    base_cols = ['ticker', 'name', 'price', 'change_pct', 'volume', 'gap_pct',
+    base_cols = ['ticker', 'name', 'exchange', 'currency', 'price', 'change_pct', 'volume', 'gap_pct',
                  'rel_vol', 'range_pct', 'score', 'signal']
     # Indicator columns that may be present
     indicator_cols = ['rsi', 'ema_9', 'sma_20', 'sma_50']
@@ -943,6 +1013,9 @@ class IdeaScanner:
 
             candidates.append({
                 'ticker': ticker,
+                # Massive's stock snapshot is the US market, in dollars.
+                'exchange': 'US',
+                'currency': 'USD',
                 'price': round(price, 2),
                 'change_pct': round(change_pct, 2),
                 'volume': int(volume),
@@ -1990,6 +2063,8 @@ class TwelveDataIdeaScanner:
                 combined.append({
                     'symbol': e.get('symbol'),
                     'name': e.get('name'),
+                    'exchange': e.get('exchange'),
+                    'currency': e.get('currency'),
                     'close': e.get('last'),
                     'high': e.get('high'),
                     'low': e.get('low'),
@@ -2110,6 +2185,8 @@ class TwelveDataIdeaScanner:
             candidates.append({
                 'ticker': ticker,
                 'name': q.get('name', '') or '',
+                'exchange': q.get('exchange'),       # the listing the vendor answered with
+                'currency': q.get('currency'),       # None on a movers row: not stated
                 'price': round(price, 2),
                 'change_pct': round(change_pct, 2),
                 'volume': volume,
