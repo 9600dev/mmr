@@ -113,7 +113,9 @@ def command(tmp_path, capsys, monkeypatch):
 def test_a_trigger_on_the_wrong_side_of_the_market_is_refused_and_nothing_is_touched(command, argv, why):
     reply = command.protect(*argv)
     assert reply['success'] is False and 'refused' in reply['message'], why
-    assert 'Nothing was placed or cancelled' in reply['message'] and '--force' in reply['message']
+    # A value that can never be a trail is refused whatever --force says, so --force is not offered for it.
+    assert 'Nothing was placed or cancelled' in reply['message']
+    assert ('--force' in reply['message']) == (argv[1:] != ['--trail', '100'])
     assert command.rpc_calls == [] and command.broker.sent == [] and command.broker.cancels == []
     assert cli._exit_code == 1
 

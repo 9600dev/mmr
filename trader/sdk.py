@@ -747,8 +747,8 @@ class MMR:
                 f'{symbol!r} as {str(sec_type).strip().upper()} names a whole chain, not a contract: '
                 f'an option is named by its expiration, strike and right, or by its conId. '
                 f'`mmr options expirations {symbol}` lists the expirations and '
-                f'`mmr propose {symbol} BUY|SELL --expiration YYYY-MM-DD --strike STRIKE --right C|P '
-                f'--quantity CONTRACTS ...` proposes one contract')
+                f'`mmr propose {symbol} BUY --expiration YYYY-MM-DD --strike STRIKE --right C '
+                f'--quantity CONTRACTS ...` proposes one contract (SELL and P for the other two)')
 
         if sec_type == 'CASH':
             # Forex is always IDEALPRO; parse EURUSD-style into base + quote.
