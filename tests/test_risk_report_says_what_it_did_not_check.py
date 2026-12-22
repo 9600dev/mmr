@@ -13,9 +13,8 @@ import pytest
 
 from trader import mmr_cli as cli
 from trader import report_worker as worker
-from trader.data.duckdb_store import DatabaseBusyError
+from trader.data.duckdb_store import DatabaseBusyError, DuckDBDataStore
 from trader.data.position_groups import PositionGroupStore
-from trader.data.universe import UniverseAccessor
 from trader.sdk import MMR
 from trader.trading.portfolio_risk import PortfolioRiskAnalyzer
 
@@ -56,7 +55,7 @@ def test_groups_that_could_not_be_read_are_not_a_book_without_groups(groups, mon
 
 
 def test_history_that_could_not_be_read_is_not_a_book_without_clusters(groups, monkeypatch):
-    monkeypatch.setattr(UniverseAccessor, 'get_all', _busy)
+    monkeypatch.setattr(DuckDBDataStore, 'read_many', _busy)
     report = _analyze(groups, group_store=None)
     (said,) = report.unavailable
     assert said.startswith('correlated clusters: ') and 'database busy' in said

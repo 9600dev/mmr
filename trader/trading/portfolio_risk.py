@@ -78,6 +78,10 @@ def pairwise_return_correlation(closes: 'pd.DataFrame', min_returns: int) -> 'pd
     return pd.DataFrame(out, index=closes.columns, columns=closes.columns)
 
 
+# Contracts that move with an underlying and are weighed with its symbol.
+_WEIGHED_WITH_THEIR_SYMBOL = ('OPT', 'FOP', 'WAR')
+
+
 class _PosRecord(TypedDict):
     """Normalized per-position record used throughout ``analyze``."""
     symbol: str
@@ -364,9 +368,29 @@ class PortfolioRiskAnalyzer:
         # We pass signed_weights through so clusters can report combined NET
         # exposure. A long AAPL + short MSFT pair may be highly correlated, but
         # it hedges risk rather than concentrating it — warn only on net.
+        #
+        # The history read for a position is that of the instrument HELD, by its
+        # conId: the ticker can be another venue's listing. A ticker held as
+        # several listings is one entry for each.
+        listings: Dict[str, List[int]] = {}
+        for p in pos_data:
+            con_id, known = p['con_id'], listings.setdefault(p['symbol'], [])
+            if con_id and con_id not in known and p['sec_type'] not in _WEIGHED_WITH_THEIR_SYMBOL:
+                known.append(con_id)
+        held: Dict[str, float] = {}
+        held_signed: Dict[str, float] = {}
+        con_ids: Dict[str, int] = {}
+        for p in pos_data:
+            name, con_id, own = p['symbol'], p['con_id'], listings[p['symbol']]
+            if len(own) > 1 and con_id in own:
+                name, own = f'{name} (conId {con_id})', [con_id]
+            if len(own) == 1:
+                con_ids[name] = own[0]
+            held[name] = held.get(name, 0.0) + p['value'] / net_liquidation
+            held_signed[name] = held_signed.get(name, 0.0) + p['signed_value'] / net_liquidation
         try:
             correlation_clusters, data_coverage = self._compute_correlations(
-                list(weights), weights, signed_weights, net_liquidation
+                list(held), held, held_signed, net_liquidation, **({'con_ids': con_ids} if con_ids else {})
             )
         except Exception as ex:
             # Clustering is advisory: the report is made without it, and says so.
@@ -401,6 +425,7 @@ class PortfolioRiskAnalyzer:
         weights: Dict[str, float],
         signed_weights: Optional[Dict[str, float]] = None,
         net_liquidation: float = 0.0,
+        con_ids: Optional[Dict[str, int]] = None,
     ) -> tuple:
         """Compute correlation clusters from local DuckDB history data.
 
@@ -427,9 +452,9 @@ class PortfolioRiskAnalyzer:
 
             import datetime as _dt
 
-            # Look up conIds for each symbol from the universe definitions. The
-            # OHLCV store is keyed by conId-as-string (falling back to ticker),
-            # so we must resolve symbol → conId to read the right rows.
+            # The OHLCV store is keyed by conId-as-string (falling back to
+            # ticker). ``con_ids`` has the position's own; the universe
+            # definitions are asked by ticker only for a symbol without one.
             # (Previously this used a nonexistent UniverseAccessor arity and an
             #  all_definitions() method that doesn't exist, plus a ds.read()
             #  call with a bogus `count=` kwarg — all three raised and were
@@ -463,10 +488,11 @@ class PortfolioRiskAnalyzer:
                 return loaded
 
             cache = self._history_cache
-            if cache is not None:
-                symbol_to_conid = cache.symbol_to_conid(self._duckdb_path, _load_symbol_to_conid)
-            else:
-                symbol_to_conid = _load_symbol_to_conid()
+            symbol_to_conid = con_ids or {}
+            if not all(sym in symbol_to_conid for sym in symbols):
+                by_ticker = (cache.symbol_to_conid(self._duckdb_path, _load_symbol_to_conid)
+                             if cache is not None else _load_symbol_to_conid())
+                symbol_to_conid = {**by_ticker, **symbol_to_conid}
 
             key_for: Dict[str, str] = {}
             for sym in symbols:
