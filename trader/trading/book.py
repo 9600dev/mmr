@@ -46,17 +46,29 @@ class BookSubject(EventSubject[Union[Trade, Order]]):
                                   getattr(order, 'permId', None))
         return identity if identity is not None else ('orderId', getattr(order, 'orderId', None))
 
+    @staticmethod
+    def _newest_first(held: Optional[list], seen) -> list:
+        """``held`` with ``seen`` in front, once. ib_async keeps ONE record per
+        order and changes it in place, so the list of an order with k events
+        was k references to one record whose log has k entries: `get_trades`
+        packed each of them, on the service's loop (2.4 MB and a second for an
+        order with 200 events; TRADER-4, review of 2026-12-22). A record of
+        its own - a reconnect, another order of that number - stays."""
+        return [seen] + [record for record in held or () if record is not seen]
+
     # we go with order or trade here, because reconnecting with
     # the server means we're doing a reqAllOrder call, which returns
     # orders only
     def add_update_trade(self, order: Union[Trade, Order]):
-        logging.debug('updating trade book with {}'.format(order))
+        record = order.order if type(order) is Trade else order
+        logging.debug('updating trade book with order %s of client %s: %s', getattr(record, 'orderId', None),
+                      getattr(record, 'clientId', None),
+                      getattr(getattr(order, 'orderStatus', None), 'status', 'no status'))
 
         if type(order) is Trade:
-            if order.order.orderId not in self.trades: self.trades[order.order.orderId] = []
-            if order.order.orderId not in self.orders: self.orders[order.order.orderId] = []
-            self.trades[order.order.orderId] = [order] + self.trades[order.order.orderId]
-            self.orders[order.order.orderId] = [order.order] + self.orders[order.order.orderId]
+            number = order.order.orderId
+            self.trades[number] = self._newest_first(self.trades.get(number), order)
+            self.orders[number] = self._newest_first(self.orders.get(number), order.order)
             key = self._identity_key(order.order)
             self._order_by_identity[key] = order.order
             self._trade_by_identity[key] = order
@@ -66,8 +78,7 @@ class BookSubject(EventSubject[Union[Trade, Order]]):
                 self._released.discard(key)
 
         if type(order) is Order:
-            if order.orderId not in self.orders: self.orders[order.orderId] = []
-            self.orders[order.orderId] = [order] + self.orders[order.orderId]
+            self.orders[order.orderId] = self._newest_first(self.orders.get(order.orderId), order)
             key = self._identity_key(order)
             self._order_by_identity[key] = order
             self._released.discard(key)

@@ -1,6 +1,6 @@
 import pytest
 from ib_async.contract import Contract
-from ib_async.order import Order, Trade
+from ib_async.order import Order, OrderStatus, Trade
 
 
 from trader.trading.book import BookSubject
@@ -78,3 +78,32 @@ class TestOpenOrderCount:
         # Trade/status; count it conservatively as open.
         book.add_update_trade(_make_order(order_id=50))
         assert book.get_open_order_count() == 1
+
+
+def test_an_order_with_many_events_is_one_record_in_the_book():
+    """ib_async changes one Trade in place; listed once per event, the reply of
+    ``get_trades`` grew with the square of the events (TRADER-4, 2026-12-22)."""
+    from trader.messaging.clientserver import pack
+    book = BookSubject()
+    trade = Trade(contract=Contract(conId=1, symbol='AMD'), order=Order(orderId=7, clientId=5),
+                  orderStatus=OrderStatus(status='Submitted'))
+    for _ in range(50):
+        book.on_next(trade)
+    assert book.get_trades() == {7: [trade]} and book.get_orders() == {7: [trade.order]}
+    once = len(pack(book.get_trades()))
+    for _ in range(50):
+        book.on_next(trade)
+    assert len(pack(book.get_trades())) == once
+
+
+def test_records_of_their_own_under_one_number_all_stay_newest_first():
+    book = BookSubject()
+    earlier, later = (Trade(contract=Contract(conId=1), order=Order(orderId=7, clientId=client),
+                            orderStatus=OrderStatus(status='Submitted')) for client in (5, 9))
+    for seen in (earlier, later, earlier, later, earlier):
+        book.on_next(seen)
+    assert [id(trade) for trade in book.get_trades()[7]] == [id(earlier), id(later)]
+    assert [id(order) for order in book.get_orders()[7]] == [id(earlier.order), id(later.order)]
+    assert book.get_trade(7) is earlier
+    book.on_next(later)
+    assert book.get_trade(7) is later and book.get_order(7) is later.order

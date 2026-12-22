@@ -34,6 +34,7 @@ from ib_async import Contract, Order
 
 from broker_truth_harness import (SESSION, broker_order, broker_stack, control, shorten_startup_sync,
                                   skip_reconnect_backoff, stock, until)
+from test_book_attached_once import entries_made
 from trader.data.event_store import EventType
 from trader.listeners import ibreactive
 from trader.trading import execution_replay, trading_runtime
@@ -1286,14 +1287,16 @@ def test_the_tracker_is_connected_to_both_feeds_once_each_after_a_disconnect():
 # ---------------------------------------------------------------------------------------------
 def announce(stack, order_id, perm_id):
     """TWS announces a new order (openOrder, then orderStatus). Returns how
-    many entries the book made of it and how many updates were published."""
+    often the book took the order in and how many updates were published. (It
+    keeps one entry of an order's record, however many events the order had.)"""
     order = broker_order(BBB, order_id=order_id, perm_id=perm_id, account=ACCOUNT, action='BUY', quantity=5,
                          owner='vwap', intent=f'i-{order_id}', lmtPrice=18)
     stack.gateway.orders.append(order)
     published = stack.trader.zmq_pubsub_server.messages
     before = len(published)
-    stack.gateway.report(order)
-    return len(stack.trader.book.trades[order_id]), len(published) - before
+    with entries_made(stack.trader.book) as made:
+        stack.gateway.report(order)
+    return made.count(order_id), len(published) - before
 
 
 @pytest.mark.asyncio

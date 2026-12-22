@@ -37,6 +37,7 @@ looks the order up in the book), cancel-all (which walks it).
 """
 import asyncio
 import collections
+import contextlib
 import shutil
 import tempfile
 from pathlib import Path
@@ -64,6 +65,24 @@ NVDA = stock(4815747, 'NVDA')                                   # not held; a pu
 ORDER_EVENTS = ['orderStatusEvent', 'newOrderEvent', 'openOrderEvent', 'orderModifyEvent', 'cancelOrderEvent']
 MARKET = {'order_type': 'MARKET'}
 IN_OPEN_ORDER = 5                                               # the id of the message TWS lists an open order with
+
+
+@contextlib.contextmanager
+def entries_made(book):
+    """Order ids, once for each time the book took an order in. Counted where
+    it does: the book itself keeps ONE entry of an order's record however
+    many events it had (``BookSubject._newest_first``)."""
+    made: list = []
+    take_in = book.add_update_trade
+
+    def counted(seen):
+        made.append(seen.order.orderId if isinstance(seen, Trade) else seen.orderId)
+        return take_in(seen)
+    book.add_update_trade = counted
+    try:
+        yield made
+    finally:
+        del book.add_update_trade
 
 
 def listeners(event) -> collections.Counter:
@@ -378,22 +397,23 @@ def _the_book_is_attached_once(world, after: str, setup_finished: bool = True) -
     subscription = book.subscribe(on_next=heard.append)
     try:
         world.publisher.clear()
-        # (The order is placed through ib_async itself, whose ids start again on every connection; the
-        # book keeps what an earlier connection's order of the same id left in it, so entries are counted
-        # from here. The trader's own orders never repeat an id: they are numbered past the journal's.)
         order = Order(orderId=ib.client.getReqId(), action='BUY', totalQuantity=3, orderType='LMT', lmtPrice=44.0,
                       tif='DAY', account='DU_FAKE')
-        already = len(book.get_trades().get(order.orderId, []))
-        trade = ib.placeOrder(BHP, order)
-        world.settle()
-        assert trade.orderStatus.status == 'Submitted'
-        entries = lambda: len(book.get_trades()[order.orderId]) - already
-        assert (len(heard), entries()) == (2, 2), f'after {after}: a new order and its status were {len(heard)} updates'
-        # ... then the three events only the book listens to, with that order
-        for position, name in enumerate(['openOrderEvent', 'orderModifyEvent', 'cancelOrderEvent'], start=3):
-            getattr(ib, name).emit(trade)
-            assert (len(heard), entries()) == (position, position), f'after {after}: one {name} was not one update'
-        assert all(item is trade for item in heard)
+        with entries_made(book) as made:
+            trade = ib.placeOrder(BHP, order)
+            world.settle()
+            assert trade.orderStatus.status == 'Submitted'
+            assert (len(heard), len(made)) == (2, 2), \
+                f'after {after}: a new order and its status were {len(heard)} updates'
+            # ... then the three events only the book listens to, with that order
+            for position, name in enumerate(['openOrderEvent', 'orderModifyEvent', 'cancelOrderEvent'], start=3):
+                getattr(ib, name).emit(trade)
+                assert (len(heard), len(made)) == (position, position), f'after {after}: one {name} was not one update'
+        assert set(made) == {order.orderId} and all(item is trade for item in heard)
+        # (The order is placed through ib_async itself, whose ids start again on every connection: an earlier
+        # connection's order of this id keeps its record behind this one's. The trader's own orders never
+        # repeat an id: they are numbered past the journal's.)
+        assert [held is trade for held in book.get_trades()[order.orderId]].count(True) == 1
         assert book.get_trade(order.orderId) is trade and book.get_order(order.orderId) is order
     finally:
         subscription.dispose()
@@ -591,8 +611,9 @@ def _what_an_exit_does(exit_name: str, history: list) -> dict:
             answers.append((label, result.is_success(), str(result.error or ''),
                             bool(getattr(result, 'not_submitted', False)), sorted(more.items())))
 
-        EXITS[exit_name](world, say)
-        world.settle()
+        with entries_made(book) as made:
+            EXITS[exit_name](world, say)
+            world.settle()
 
         assert world.gateway.session is connection and world.ib is ib, 'the scenario itself lost the connection'
         every_id = sorted(set(book.get_orders()) | {detail['orderId'] for detail in connection.asked('placeOrder')})
@@ -616,9 +637,9 @@ def _what_an_exit_does(exit_name: str, history: list) -> dict:
             'what the service lists': [(nth[order_id], observations[0].orderStatus.status)
                                        for order_id, observations in
                                        sorted(TraderServiceApi(world.trader).get_trades().items())],
-            # (order, events ib_async emitted for it, entries the book made of it, of which order rows)
-            'events and book entries': [(nth[order_id], happened[order_id], len(book.get_trades()[order_id]),
-                                         len(book.get_orders()[order_id])) for order_id in sorted(book.get_orders())],
+            # (order, events ib_async emitted for it, times the book took it in, records it keeps of it)
+            'events and book entries': [(nth[order_id], happened[order_id], made.count(order_id),
+                                         len(book.get_trades()[order_id])) for order_id in sorted(book.get_orders())],
             'updates published': len([1 for topic, value in world.publisher.published
                                       if topic == 'dataclass' and isinstance(value, UpdateEvent)
                                       and isinstance(value.item, Trade)]),
@@ -636,11 +657,11 @@ def _on_the_first_connection(exit_name: str) -> dict:
 
 
 def _one_entry_and_one_update_per_event(name: str, seen: dict) -> None:
-    """Every order is in the book once for each event ib_async emitted for it
-    (placed, accepted, asked to cancel, cancelled ...), and each of those was
-    published once."""
-    for _order, events, entries, order_rows in seen['events and book entries']:
-        assert events >= 2 and (entries, order_rows) == (events, events), (name, seen['events and book entries'])
+    """The book took every order in once for each event ib_async emitted for
+    it (placed, accepted, asked to cancel, cancelled ...), keeps one record of
+    it, and each of those events was published once."""
+    for _order, events, entries, records in seen['events and book entries']:
+        assert events >= 2 and (entries, records) == (events, 1), (name, seen['events and book entries'])
     assert seen['updates published'] == sum(events for _order, events, *_rest in seen['events and book entries']), name
 
 
