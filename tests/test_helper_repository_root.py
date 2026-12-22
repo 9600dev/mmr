@@ -1437,9 +1437,11 @@ def _calls(function: str):
 def test_docker_is_named_and_a_line_is_translated_where_these_tests_look():
     """What the tests above go by, held to the helper file itself, so that another
     way of building a docker line - or another container runtime - cannot stay
-    out of them: the word `docker` is written in three functions (the probe for
-    a running container, _py_prefix, and the function that knows docker's
-    words), nothing names podman, and a line is translated in ONE place -
+    out of them: the word `docker` is written in four functions (the probe for
+    a running container, _py_prefix, the function that knows docker's words, and
+    since 2026-12-22 the one that ends a timed-out backtest in the container,
+    whose line holds no path of the host), nothing names podman, and a line is
+    translated in ONE place -
     _invoke, which asks first how many of its words are docker's. Whatever else
     starts a process hands it the line as it was built.
 
@@ -1448,7 +1450,8 @@ def test_docker_is_named_and_a_line_is_translated_where_these_tests_look():
     def is_the_word(word):
         return lambda node: isinstance(node, ast.Constant) and node.value == word
 
-    assert _functions_that(is_the_word('docker')) == {'_container_running', '_py_prefix', '_dockers_own_words'}
+    assert _functions_that(is_the_word('docker')) == {
+        '_container_running', '_py_prefix', '_dockers_own_words', '_end_in_the_container'}
     assert _functions_that(is_the_word('podman')) == set()
     assert _functions_that(_calls('_translate_paths')) == {'_invoke'}
     assert _functions_that(_calls('_dockers_own_words')) == {'_invoke'}

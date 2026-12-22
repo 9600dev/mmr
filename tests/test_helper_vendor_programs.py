@@ -184,13 +184,19 @@ def test_repr_and_str_are_the_builtins():
 
 
 def test_python_c_is_started_in_one_place_and_that_is_the_runner():
-    """And the other thing it rests on: ``-c`` is written once in the file, in the
-    runner whose calls are read above. There is no second route by which a
+    """And the other thing it rests on: ``-c`` is written in the runner whose calls
+    are read above, and once more where a timed-out backtest is ended in the
+    container: there it starts `sh` on a constant of the module, and what differs
+    from call to call is an argument after it. There is no other route by which a
     program could be started unread."""
     tree = _source()
     written_in = _function_of(tree)
     places = [node for node in ast.walk(tree) if isinstance(node, ast.Constant) and node.value == '-c']
-    assert [written_in[node].name for node in places] == ['_run_sdk_script_sync']
+    assert sorted(written_in[node].name for node in places) == ['_end_in_the_container', '_run_sdk_script_sync']
+    (ending,) = [node.elts for node in ast.walk(tree) if isinstance(node, ast.List)
+                 and any(isinstance(word, ast.Constant) and word.value == 'sh' for word in node.elts)]
+    program = ending[[getattr(word, 'value', None) for word in ending].index('-c') + 1]
+    assert isinstance(program, ast.Name) and program.id in _plain_string_constants(tree)
 
 
 @pytest.mark.parametrize('helper', VENDOR_PROGRAMS)

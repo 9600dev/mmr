@@ -9,6 +9,7 @@ import sys
 import tempfile
 import threading
 import time
+import uuid
 from pathlib import Path
 from typing import Any, Callable, Dict, List, Optional, Sequence, Tuple, Union
 
@@ -261,16 +262,71 @@ def _invoke(cmd: List[str], timeout: Optional[int], start: Optional[Callable[[Li
 
     With ``start`` (_run_cli_to_completion: a command the helper must not end)
     the line - translated here, in the one place a line is translated - is
-    handed to it instead, and what it returns is returned."""
+    handed to it instead, and what it returns is returned.
+
+    The command gets an empty standard input. It used to inherit this process's
+    own: `docker exec -i` reads all of it into the container, and a question the
+    command asks (`universe delete`) was answered by the agent's next line."""
+    mark = ""
     if _exec_mode() == "container":
         own = _dockers_own_words(cmd)
-        cmd = [*cmd[:own], *_translate_paths(cmd[own:])]
+        words = cmd[own:]
+        if own and start is None and _may_be_ended(words):
+            mark = uuid.uuid4().hex
+            cmd = [*cmd[:own - 1], "-e", f"{_MARK}={mark}", *cmd[own - 1:]]
+            own += 2
+        cmd = [*cmd[:own], *_translate_paths(words)]
     if start is not None:
         return start(cmd)
-    return subprocess.run(
-        cmd, capture_output=True, text=True,
-        cwd=_STARTED_IN, timeout=timeout, env=_child_env(),
-    )
+    try:
+        return subprocess.run(
+            cmd, stdin=subprocess.DEVNULL, capture_output=True, text=True,
+            cwd=_STARTED_IN, timeout=timeout, env=_child_env(),
+        )
+    except subprocess.TimeoutExpired:
+        if mark:
+            _end_in_the_container(mark)
+        raise
+
+
+# On a timeout only the docker CLIENT is ended; what it started in the container
+# runs on beside trader_service, and a repeated backtest adds another. Such a
+# command is started with a mark in its environment, which the processes it
+# starts inherit, and everything that carries the mark is ended: SIGINT, on which
+# a sweep closes its record, and SIGKILL for what is left ten seconds later.
+#
+# ONLY the backtests, which can run for hours, and the screens that never end by
+# themselves: never an order, a cancel, an approval, a close, a liquidation, a
+# resize, or anything else that changes something. What is not named here runs
+# to its end (a plain read does within the SDK's own budgets).
+_MARK = "MMR_HELPER_COMMAND"
+_ENDED_ON_TIMEOUT = frozenset({
+    ("backtest", None), ("bt", None), ("bt-sweep", None), ("walk-forward", None), ("sweep", "run"),
+    ("strategies", "backtest"), ("watch", None), ("w", None), ("listen", None), ("stream", None), ("sweep", "watch")})
+_END_WHAT_IS_MARKED = r"""
+marked() {
+    for p in "$2"/[0-9]*; do
+        tr '\0' '\n' < "$p/environ" 2>/dev/null | grep -qxF -- "$1" && echo "${p##*/}"
+    done
+}
+kill -INT $(marked "$1" "$2") 2>/dev/null
+for i in 1 2 3 4 5 6 7 8 9 10; do sleep 1; [ -z "$(marked "$1" "$2")" ] && exit 0; done
+kill -KILL $(marked "$1" "$2") 2>/dev/null
+"""
+
+
+def _may_be_ended(words: List[str]) -> bool:
+    return words[:3] == ["python", "-m", "trader.mmr_cli"] and _command_words(words[3:]) in _ENDED_ON_TIMEOUT
+
+
+def _end_in_the_container(mark: str) -> None:
+    """Asked of docker and not waited for (`-d`); what docker cannot do is left as it was."""
+    try:
+        subprocess.run(["docker", "exec", "-d", _CONTAINER, "sh", "-c", _END_WHAT_IS_MARKED, "sh",
+                        f"{_MARK}={mark}", "/proc"],
+                       stdin=subprocess.DEVNULL, capture_output=True, timeout=10, env=_child_env())
+    except (OSError, subprocess.TimeoutExpired):
+        pass
 
 
 # ---------------------------------------------------------------------------
