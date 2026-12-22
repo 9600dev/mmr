@@ -620,6 +620,16 @@ def _prune(backup_dir: Path, keep: int) -> list:
     return pruned
 
 
+def _named_snapshots(backup_dir: Path) -> dict:
+    """How many named snapshots there are and what they hold. No run removes
+    one, so they only ever grow; the person who named them decides."""
+    named = [path for path in backup_dir.iterdir()
+             if path.is_dir() and not path.is_symlink() and not path.name.startswith('.')
+             and not path.name.endswith(_SUFFIX)]
+    return {'count': len(named),
+            'bytes': sum(file.stat().st_size for path in named for file in path.rglob('*') if file.is_file())}
+
+
 def run_backup(data_dir, backup_dir, keep: int = 7,
                timestamp: Optional[str] = None, name: Optional[str] = None,
                config_dir=None) -> dict:
@@ -729,6 +739,7 @@ def run_backup(data_dir, backup_dir, keep: int = 7,
         'kept': keep,
         'pruned': pruned,
         'pruned_incomplete': pruned_incomplete,
+        'named_snapshots': _named_snapshots(backup_dir),
     }
 
 

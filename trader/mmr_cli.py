@@ -9502,6 +9502,30 @@ def _scheduler_job_checks(path: Path, now=None) -> list:
     return rows
 
 
+_DISK_FREE_WARN_GB = 50
+_DISK_FREE_FAIL_GB = 10
+
+
+def _disk_space_check(directory) -> Optional[tuple]:
+    """(status, detail) when the disk that holds the logs is short of space;
+    None otherwise - a healthy stack has no such row. The backups, the job
+    status file and the gateway's recovery directory are on the same disk, the
+    host's; the databases, in the container, are not."""
+    import shutil
+    directory = Path(directory)
+    while not directory.exists() and directory != directory.parent:
+        directory = directory.parent
+    try:
+        free = shutil.disk_usage(directory).free / 1e9
+    except OSError as ex:
+        return ('WARN', f'the free space at {directory} could not be read ({type(ex).__name__})')
+    if free >= _DISK_FREE_WARN_GB:
+        return None
+    return ('FAIL' if free < _DISK_FREE_FAIL_GB else 'WARN',
+            f'{free:.1f} GB free at {directory}: when it is full the logs, the backups and the job status stop together. '
+            f'Named snapshots in ~/.local/share/mmr/backups are never removed by a job')
+
+
 def _collect_stack_checks(exchanges: str = 'NYSE,ASX',
                           expect_running: Optional[int] = None) -> list:
     """The stack trade-readiness checks shared by `mmr verify` (full table,
@@ -9695,6 +9719,9 @@ def _collect_stack_checks(exchanges: str = 'NYSE,ASX',
     log_dir = Path(os.environ.get('MMR_LOG_DIR') or '~/.local/share/mmr/logs').expanduser()
     for job in _scheduler_job_checks(log_dir / 'pycron_status.json'):
         record(*job)
+    disk = _disk_space_check(log_dir)
+    if disk is not None:
+        record('disk', *disk)
     return checks
 
 
@@ -14661,6 +14688,10 @@ def _handle_data_backup(args: argparse.Namespace):
         targets = sum(item['path'].startswith('targets/') for item in copied)
         console.print(f'  [green]✓[/green] {targets} targets file(s), {len(copied) - targets} configuration file(s) '
                       f'without their keys')
+    named = summary.get('named_snapshots') or {}
+    if named.get('count'):
+        console.print(f'  {named["count"]} named snapshot(s) hold {named["bytes"]/1e9:.1f} GB in {escape(str(backup_dir))}; '
+                      f'no backup removes them: delete the ones no longer needed')
     if missing_files:
         print_status(f'DB backup: {missing_files}', success=False)
     if stale_latest:
