@@ -178,8 +178,9 @@ def _check_csrf(token: str) -> None:
     if not secrets.compare_digest(token or '', _CSRF_TOKEN):
         raise HTTPException(status_code=403, detail='CSRF token mismatch')
 
-# States that count as "live / enabled" (mirrors strategy_runtime semantics).
-_ENABLED_STATES = {'RUNNING', 'WAITING_HISTORICAL_DATA', 'INSTALLED'}
+# States that count as "live / enabled". INSTALLED is loaded and never enabled:
+# it is handed no bar.
+_ENABLED_STATES = {'RUNNING', 'WAITING_HISTORICAL_DATA'}
 
 # ---------------------------------------------------------------------------
 # Shared SDK connection

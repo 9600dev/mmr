@@ -2758,8 +2758,12 @@ class MMR:
         group: str = '',
         *,
         own_quote: bool = False,
+        whole_shares: bool = False,
     ) -> tuple[int, Optional[dict], Optional[dict]]:
         """Create a trade proposal. Returns (proposal_id, leverage_info, snapshot_info). No trader_service needed.
+
+        ``whole_shares``: refuse a quantity that opens with a fraction of a
+        share, which IB would refuse at approval. Set by the typed command.
 
         ``own_quote``: the quote recorded with the proposal, and the price its
         leverage estimate uses, is the PINNED contract's own (asked by its
@@ -3044,6 +3048,13 @@ class MMR:
             if geometry_errors:
                 raise ValueError(f'Invalid execution spec: {"; ".join(geometry_errors)}')
 
+        # IB refuses a fraction of a share from an API (error 10243), and said so
+        # only at approval. An order the SDK sees as a reduction is left alone.
+        if (whole_shares and sec_type == 'STK' and quantity is not None and float(quantity) % 1
+                and not self._entry_reduces_position(metadata.get('con_id') or metadata.get('conId'), action)):
+            raise ValueError(f'{quantity:g} is not a whole number of shares, and IB takes no fraction of one from a '
+                             f'program (its error 10243). State a whole number, or an amount: it is rounded down')
+
         proposal = TradeProposal(
             symbol=stored_symbol,
             action=action,
@@ -3154,6 +3165,7 @@ class MMR:
                         'net_liquidation': net_liq,
                         'buying_power': buying_power,
                         'uses_margin': estimated_leverage > 1.0,
+                        'currency': str(acct_vals.get('NetLiquidation', {}).get('currency', '') or ''),
                     }
                     self._proposal_store().update_metadata(proposal_id, {'leverage_estimate': leverage_info})
         except Exception:
@@ -7856,6 +7868,18 @@ class MMR:
                 if len(rows) >= limit:
                     break
         return pd.DataFrame(rows)
+
+    def is_vendor_ticker(self, ticker: str) -> bool:
+        """False when Massive answers that it lists no such ticker. Any other
+        failure is raised: it says nothing about the ticker."""
+        from massive.exceptions import BadResponse
+        try:
+            self._massive_client.get_ticker_details(ticker)
+        except BadResponse as ex:
+            if 'NOT_FOUND' in str(ex):
+                return False
+            raise
+        return True
 
     def news_detail(
         self,

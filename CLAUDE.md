@@ -545,7 +545,7 @@ options implied AAPL -e 2026-03-20                    # Probability distribution
 options buy AAPL -e 2026-03-20 -s 250 -r C -q 5 --market
 options sell AAPL -e 2026-03-20 -s 250 -r C -q 5 --limit 3.50
 news                                         # General market news
-news AAPL                                    # News for a ticker
+news AAPL                                    # News for a ticker (one the vendor does not list: exit 1)
 news AAPL --limit 20                         # More articles
 news AAPL --source benzinga                  # Benzinga source
 news AAPL --detail                           # Full details + sentiment
@@ -583,7 +583,7 @@ ideas momentum --location STK.AU.ASX --tickers BHP CBA CSL  # ASX via IB
 ideas mean-reversion --location STK.AU.ASX --tickers BHP CBA --detail  # ASX with enrichment
 ideas gap-up --location STK.HK.SEHK --tickers 0700 0005     # Hong Kong via IB
 propose AMD BUY --market --quantity 100 --bracket 180 150 --reasoning "Breakout above resistance"
-propose AMD BUY --limit 165 --amount 5000 --trailing-stop-pct 2.0 --tif GTC
+propose AMD BUY --limit 165 --amount 5000 --trailing-stop-pct 2.0 --tif GTC   # whole shares only: a fraction that opens is refused
 propose AAPL SELL --market --quantity 50 --stop-loss 140
 propose BHP BUY --market --confidence 0.7 --group mining --exchange ASX --currency AUD
 proposals                                    # List pending proposals

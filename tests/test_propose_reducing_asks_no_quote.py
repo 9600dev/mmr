@@ -195,7 +195,7 @@ def test_the_leverage_estimate_of_a_priced_reduction_is_what_it_was(tmp_path):
     seen = _proposed(stage, 'SELL', 100, naming='by symbol', spec=dict(order_type='LIMIT', limit_price=9.5))
 
     assert seen['leverage'] == {'current_leverage': 0.0, 'estimated_leverage': 0.01, 'net_liquidation': 100000.0,
-                                'buying_power': 100000.0, 'uses_margin': False}
+                                'buying_power': 100000.0, 'uses_margin': False, 'currency': 'USD'}
     assert seen['leverage_stored'] == seen['leverage']
 
 

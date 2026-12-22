@@ -281,7 +281,7 @@ def test_propose_makes_and_stores_no_leverage_estimate(tmp_path, monkeypatch, te
 
     readable = _proposed(tmp_path, '100000', action, 100, held, LIMIT_AT_9_50)
     assert readable['leverage'] == {'current_leverage': 0.0, 'estimated_leverage': 0.01, 'net_liquidation': 100000.0,
-                                    'buying_power': 100000.0, 'uses_margin': False}
+                                    'buying_power': 100000.0, 'uses_margin': False, 'currency': 'USD'}
     assert readable['leverage_stored'] == readable['leverage']
     assert seen['stored'] == readable['stored'], 'the proposal itself is the one a readable account stores'
     assert seen['stored']['status'] == 'PENDING' and seen['stored']['quantity'] == 100

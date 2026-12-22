@@ -826,19 +826,19 @@ class TradeExecutioner():
         return value if math.isfinite(value) and value > 0 else float('nan')
 
     def _cached_prices(self, contract: Contract) -> tuple:
-        """Live prices for ``contract`` from ib_async's ticker cache, best
-        first. Never blocks and never raises — a valuation for the audit trail
-        must not be able to fail a placement."""
+        """Prices to hand for ``contract``, best first: ib_async's ticker cache, else the one-time quote this order
+        was judged on, which leaves no ticker behind. Never blocks and never raises: a valuation for the audit
+        trail must not be able to fail a placement."""
         try:
+            from trader.trading.trading_runtime import _handed_on_for
             conid = int(getattr(contract, 'conId', 0) or 0)
-            for ticker in self.trader.client.ib.tickers():
-                tc = getattr(ticker, 'contract', None)
-                if tc is None or int(getattr(tc, 'conId', 0) or 0) != conid:
-                    continue
-                return (getattr(ticker, 'last', None),
-                        getattr(ticker, 'close', None),
-                        getattr(ticker, 'ask', None),
-                        getattr(ticker, 'bid', None))
+            streamed = (ticker for ticker in self.trader.client.ib.tickers() if getattr(ticker, 'contract', None)
+                        is not None and int(getattr(ticker.contract, 'conId', 0) or 0) == conid)
+            ticker = next(streamed, None)
+            if ticker is None:
+                ticker = getattr(_handed_on_for(contract), 'tick', None)
+            if ticker is not None:
+                return tuple(getattr(ticker, name, None) for name in ('last', 'close', 'ask', 'bid'))
         except Exception as ex:
             logging.debug('no cached price for %s: %s', getattr(contract, 'symbol', '?'), ex)
         return ()

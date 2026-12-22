@@ -722,13 +722,6 @@ old basis), intraday bars fail the symbol with the repair command.
   `scripts/repair_running_totals.py --apply`; IB's need a forced download.
   Until then a backtest that reads 1-minute volume (a VWAP, ORB's
   relative-volume filter) reads them. Prices are unaffected by the first kind.
-- **I6. A market order in a stock with no stream has no value in the audit
-  trail** (found 2026-12-22): `could not value BUY ... (no limit, stop or cached
-  price)`, a WARNING of `TradeExecutioner._log_event` after the order went out on
-  a one-time quote. A daily turnover cap (off by default) values it at its fill
-  price; only while it is unfilled, or when it never fills, does the cap refuse
-  the day's further openings as unevaluable. The quote the order was judged on
-  is known at that point and could be recorded.
 - **I3. Sources that adjust for dividends.** None here does (measured on
   TwelveData; IB `TRADES` is split-adjusted only). One that did would read as
   rebased at every ex-date and be re-downloaded whole each time - correct, and
@@ -1055,7 +1048,7 @@ of E the snapshot subscriptions and the shortable-shares stream are done.
   traceback noise after a reconnect).
 - **Cluster H**: L1 (the rest) to L6, and the EARLY session.
 - **Cluster I**: I1 (priming writes are not checked for adjustment seams),
-  I2, I4 (1-minute volume: the bars already stored), I6, I3.
+  I2, I4 (1-minute volume: the bars already stored), I3.
 - **Cluster J**: everything in it is something not established; J5 (nothing
   about a live gateway has been measured) stands before arming one.
 - **Cluster K**: K1 to K5.

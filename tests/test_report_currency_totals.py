@@ -736,4 +736,4 @@ def test_watch_shows_the_same_return_as_portfolio(monkeypatch, tmp_path):
     assert list(frame['%']) == [25.0, -20.0, 0.0]
     assert list(frame['#']) == [1, 2, 3]
     assert kwargs['title'] == 'Portfolio (live)'
-    assert kwargs['account_summary'] == {'available': '$60,000.00', 'net_liq': '$100,000.00'}
+    assert kwargs['account_summary'] == {'available': 'CAD 60,000.00', 'net_liq': 'CAD 100,000.00'}

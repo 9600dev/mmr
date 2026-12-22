@@ -202,6 +202,8 @@ def test_whatever_is_proposed_is_what_the_sdk_is_asked_to_record(action, symbol,
     (call,) = sdk.made('propose')
     sent = dict(call.kwargs)
     execution = sent.pop('execution')
+    # A fraction of a share is said to the SDK, which refuses it for an opening.
+    assert sent.pop('whole_shares', False) is (float(size.get('quantity', 0)) % 1 != 0)
     assert sent == dict(symbol=symbol, action=action, confidence=confidence, sec_type='STK', exchange=exchange,
                         currency=currency, reasoning=said.get('reasoning', ''), thesis=said.get('thesis', ''),
                         source=said.get('source', 'manual'), group=said.get('group', ''),
@@ -329,12 +331,13 @@ def test_a_text_that_spells_a_flag_is_never_read_as_one(text):
 def test_today_a_one_word_text_that_begins_with_a_dash_costs_the_whole_command():
     """TODAY, and a finding rather than a defence: the helper hands the text to the
     parser as a separate word, so `propose(..., reasoning="-momentum")` is answered
-    with the CLI's usage text and NOTHING is recorded - while "- RSI 65" (a blank
+    with the CLI's refusal and NOTHING is recorded - while "- RSI 65" (a blank
     in it) and "-" are taken as text."""
     sdk = _recording_sdk(propose=lambda **kw: (7, None, None), proposal_detail=lambda proposal_id: {})
     helpers, _ = _helpers(sdk)
     refused = asyncio.run(helpers.propose('BHP', 'BUY', quantity=300, reasoning='-momentum'))
-    assert sdk.made('propose') == [] and refused['error'] == 'Failed to parse JSON' and 'usage: mmr propose' in refused['data']
+    assert sdk.made('propose') == [] and refused == {
+        'success': False, 'message': 'mmr propose: argument --reasoning: expected one argument'}
     for text in ('- RSI 65', '-'):
         asyncio.run(helpers.propose('BHP', 'BUY', quantity=300, reasoning=text))
     assert [call.kwargs['reasoning'] for call in sdk.made('propose')] == ['- RSI 65', '-']

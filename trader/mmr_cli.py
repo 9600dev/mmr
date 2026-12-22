@@ -3136,6 +3136,8 @@ def _dispatch(mmr: MMR, args: argparse.Namespace) -> bool:
                     qty = _safe_float(row.get('quantity')) or 0
                     status = row.get('status', '?')
 
+                    unit = escape(_price_unit(row.get('currency')))
+
                     # Build price string based on order type
                     price_parts = []
                     lmt = _safe_float(row.get('lmtPrice'))
@@ -3157,17 +3159,17 @@ def _dispatch(mmr: MMR, args: argparse.Namespace) -> bool:
                         if trail_pct:
                             price_parts.append(f'trail {figure_in_full(trail_pct)}%')
                         elif aux:
-                            price_parts.append(f'trail ${_price_in_full(aux)}')
+                            price_parts.append(f'trail {unit}{_price_in_full(aux)}')
                         if stop_now:
-                            price_parts.append(f'stop now ${_price_in_full(stop_now)}')
+                            price_parts.append(f'stop now {unit}{_price_in_full(stop_now)}')
                         if not price_parts:
                             price_parts.append('trailing stop')
                     else:
                         if lmt:
-                            price_parts.append(f'IB reports limit ${_price_in_full(lmt)}' if is_market
-                                               else f'limit ${_price_in_full(lmt)}')
+                            price_parts.append(f'IB reports limit {unit}{_price_in_full(lmt)}' if is_market
+                                               else f'limit {unit}{_price_in_full(lmt)}')
                         if aux:
-                            price_parts.append(f'stop ${_price_in_full(aux)}')
+                            price_parts.append(f'stop {unit}{_price_in_full(aux)}')
                     price_str = ', '.join(price_parts) if price_parts else 'MARKET'
                     if is_market and price_parts:
                         price_str = 'MARKET; ' + price_str
@@ -3177,9 +3179,7 @@ def _dispatch(mmr: MMR, args: argparse.Namespace) -> bool:
                     acct_pct = _safe_float(row.get('acctPct'))
                     value_str = ''
                     if order_val:
-                        value_str = f'  [dim]${order_val:,.0f}'
-                        if row.get('currency'):
-                            value_str += ' ' + escape(str(row['currency']))
+                        value_str = f'  [dim]{unit}{order_val:,.{2 if abs(order_val) < 1000 else 0}f}'
                         if acct_pct:
                             value_str += f' ({acct_pct:.1f}% of account)'
                         value_str += '[/dim]'
@@ -3192,9 +3192,9 @@ def _dispatch(mmr: MMR, args: argparse.Namespace) -> bool:
                     if bid or ask:
                         parts = []
                         if bid:
-                            parts.append(f'bid ${bid:.2f}')
+                            parts.append(f'bid {unit}{bid:.2f}')
                         if ask:
-                            parts.append(f'ask ${ask:.2f}')
+                            parts.append(f'ask {unit}{ask:.2f}')
                         market_str = f'  [dim]mkt: {" / ".join(parts)}[/dim]'
 
                         # Show why a limit order isn't filling (a market
@@ -3204,18 +3204,18 @@ def _dispatch(mmr: MMR, args: argparse.Namespace) -> bool:
                             if action == 'BUY' and ask:
                                 gap = ask - order_price
                                 if gap > 0:
-                                    market_str += f'  [yellow]${gap:.2f} below ask[/yellow]'
+                                    market_str += f'  [yellow]{unit}{gap:.2f} below ask[/yellow]'
                                 else:
                                     market_str += f'  [green]at/above ask[/green]'
                             elif action == 'SELL' and bid:
                                 if otype == 'STP':
                                     gap = bid - order_price
                                     if gap > 0:
-                                        market_str += f'  [dim]stop ${gap:.2f} below bid[/dim]'
+                                        market_str += f'  [dim]stop {unit}{gap:.2f} below bid[/dim]'
                                 elif lmt:
                                     gap = order_price - bid
                                     if gap > 0:
-                                        market_str += f'  [yellow]${gap:.2f} above bid[/yellow]'
+                                        market_str += f'  [yellow]{unit}{gap:.2f} above bid[/yellow]'
                                     else:
                                         market_str += f'  [green]at/below bid[/green]'
 
@@ -3258,7 +3258,7 @@ def _dispatch(mmr: MMR, args: argparse.Namespace) -> bool:
                     filled = _safe_float(row.get('filled')) or 0
                     if filled > 0:
                         avg = _safe_float(row.get('avgFillPrice'))
-                        fill_str = f'  [dim]filled {_size_in_full(filled)}/{_size_in_full(qty)}' + (f' @ ${avg:.2f}' if avg else '') + '[/dim]'
+                        fill_str = f'  [dim]filled {_size_in_full(filled)}/{_size_in_full(qty)}' + (f' @ {unit}{avg:.2f}' if avg else '') + '[/dim]'
 
                     # Company name line
                     name_str = f'  [dim]{escape(str(name))}[/dim]' if name else ''
@@ -4327,6 +4327,7 @@ def _handle_propose(mmr: MMR, args: argparse.Namespace):
             sec_type=args.sectype,
             exchange=args.exchange,
             currency=args.currency,
+            **({'whole_shares': True} if (args.quantity or 0) % 1 else {}),
             group=getattr(args, 'group', ''),
         )
 
@@ -4454,7 +4455,7 @@ def _handle_propose(mmr: MMR, args: argparse.Namespace):
             )
         else:
             console.print(f'[dim]  Leverage: {estimated:.2f}x (current: {current:.2f}x)[/dim]')
-        console.print(f'[dim]  Buying power: ${buying_power:,.2f}[/dim]')
+        console.print(f'[dim]  Buying power: {escape(_money(buying_power, leverage_info.get("currency")))}[/dim]')
 
 
 def _outcome_markup(outcome: Optional[str]) -> str:
@@ -4520,8 +4521,8 @@ def _handle_proposals(mmr: MMR, args: argparse.Namespace):
                     console.print('\n  [dim]Leverage Estimate (proposer-stored, not authoritative):[/dim]')
                     console.print(f'  [dim]  Current:      {current:.2f}x[/dim]')
                     console.print(f'  [dim]  After trade:  {estimated:.2f}x[/dim]{margin_label}')
-                    console.print(f'  [dim]  Net Liq:      ${net_liq:,.2f}[/dim]')
-                    console.print(f'  [dim]  Buying Power: ${buying_power:,.2f}[/dim]')
+                    console.print(f'  [dim]  Net Liq:      {escape(_money(net_liq, leverage.get("currency")))}[/dim]')
+                    console.print(f'  [dim]  Buying Power: {escape(_money(buying_power, leverage.get("currency")))}[/dim]')
 
                 # Operationally-useful lifecycle fields the trusted/untrusted
                 # refactor dropped from this view — server-side facts (not
@@ -5090,11 +5091,12 @@ def _handle_portfolio_risk(mmr: MMR, args: argparse.Namespace):
     console.print()
 
     # Top positions
+    currency = report.get('currency')                # the account's: every value was converted to it
     top = report.get('top_positions', [])
     if top:
         console.print('[bold]Top Positions:[/bold]')
         for p in top[:5]:
-            console.print(f'  {escape(str(p["symbol"])):8s}  {p["pct"]:.1%}  ${p["value"]:,.0f}')
+            console.print(f'  {escape(str(p["symbol"])):8s}  {p["pct"]:.1%}  {escape(_money(p["value"], currency))}')
         console.print()
 
     # Concentration
@@ -5112,7 +5114,7 @@ def _handle_portfolio_risk(mmr: MMR, args: argparse.Namespace):
             over = ' [red]OVER BUDGET[/red]' if g['over_budget'] else ''
             budget = f' / {g["budget_pct"]:.0%} budget' if g['budget_pct'] > 0 else ''
             console.print(
-                f'  {escape(str(g["name"])):15s}  {g["pct"]:.1%}  ${g["value"]:,.0f}{budget}{over}'
+                f'  {escape(str(g["name"])):15s}  {g["pct"]:.1%}  {escape(_money(g["value"], currency))}{budget}{over}'
             )
         console.print()
 
@@ -6385,13 +6387,13 @@ def _handle_resize_positions(mmr: MMR, args: argparse.Namespace):
         console.print(f'[yellow]{deferred} of {len(plan["adjustments"])} position(s) will be left as they are: '
                       f'the total will not reach {escape(_money(target, base, "base currency"))}.[/yellow]')
 
-    def _order_price(o):
+    def _order_price(o, currency):
         if o['orderType'] == 'TRAIL' and o['trailingPercent']:
             return f'{o["trailingPercent"]}%'
         if o['orderType'] in ('STP', 'STP LMT'):
-            return f'@ ${o["auxPrice"]:,.2f}'
+            return f'@ {_price_unit(currency)}{o["auxPrice"]:,.2f}'
         if o['orderType'] == 'LMT':
-            return f'@ ${o["lmtPrice"]:,.2f}'
+            return f'@ {_price_unit(currency)}{o["lmtPrice"]:,.2f}'
         return ''
 
     # The working orders that keep a position from being resized, for every
@@ -6410,7 +6412,7 @@ def _handle_resize_positions(mmr: MMR, args: argparse.Namespace):
                 console.print(
                     f'  {escape(str(adj["symbol"]))}: order #{escape(str(o["orderId"]))} '
                     f'{escape(str(o["orderType"]))} {escape(str(o["action"]))} {figure_in_full(o["quantity"])} '
-                    f'{escape(str(_order_price(o)))}'
+                    f'{escape(str(_order_price(o, adj.get("currency"))))}'
                 )
 
     # A plan row that carries NO mark - a plan that was not made by
@@ -6428,7 +6430,7 @@ def _handle_resize_positions(mmr: MMR, args: argparse.Namespace):
                 int(o['quantity'])          # as above: what int() refused is still refused
                 old_qty = figure_in_full(o['quantity'])
                 new_qty = _size_in_full(adj['target_qty'])
-                price_str = _order_price(o)
+                price_str = _order_price(o, adj.get('currency'))
                 console.print(
                     f'  {escape(str(adj["symbol"]))}: {escape(str(o["orderType"]))} {escape(str(o["action"]))} {old_qty} {escape(str(price_str))}'
                     f' → {escape(str(o["orderType"]))} {escape(str(o["action"]))} {new_qty} {escape(str(price_str))}'
@@ -6444,7 +6446,7 @@ def _handle_resize_positions(mmr: MMR, args: argparse.Namespace):
             f'{", account " + str(row.get("account")) if row.get("account") else ""})'
             for row in unconfirmed)
         _print_words(
-            f'\nThe total of ${current:,.0f} includes {len(unconfirmed)} row(s) the positions read does not report '
+            f'\nThe total of {_money(current, base, "base currency")} includes {len(unconfirmed)} row(s) the positions read does not report '
             f'for the trading account: {named}. The trims above are worked out against that total. '
             f'`mmr positions` is what the server judges orders against.', 'yellow')
     elif plan.get('positions_read') is False:
@@ -16680,6 +16682,13 @@ def _money(value, currency, unknown: str = '') -> str:
     return f'{figure} ({unknown})' if unknown else figure
 
 
+def _price_unit(currency) -> str:
+    """What stands before a price: `$`, or the name of a currency that is not
+    US dollars. A row that states no currency reads `$`, as it always did."""
+    code = currency.strip().upper() if isinstance(currency, str) else ''
+    return '$' if code in ('', 'USD') else f'{code} '
+
+
 def _fmt_financial_value(val) -> str:
     """Format a financial value for display (human-readable with M/B suffixes)."""
     if val is None or (isinstance(val, float) and (val != val)):  # NaN check
@@ -17225,6 +17234,16 @@ def _handle_news_universe(args: argparse.Namespace):
         console.print()
 
 
+def _no_news(mmr: MMR, ticker: Optional[str]) -> None:
+    """No articles: of a company nobody wrote about, or of a ticker that is none."""
+    if ticker and not mmr.is_vendor_ticker(ticker):
+        print_status(f'{ticker} is not a ticker the news source knows', success=False)
+    elif _json_mode:
+        print(_json_dumps({'data': [], 'title': f'News: {ticker}' if ticker else 'Market News'}))
+    else:
+        console.print('[dim]No articles found[/dim]')
+
+
 def _handle_news(mmr: MMR, args: argparse.Namespace):
     """Fetch news from Massive.com (headline path)."""
     import logging as _logging
@@ -17239,7 +17258,10 @@ def _handle_news(mmr: MMR, args: argparse.Namespace):
                 ticker=ticker, limit=args.limit, source=args.source,
             )
             if not articles:
-                console.print('[dim]No articles found[/dim]')
+                _no_news(mmr, ticker)
+                return
+            if _json_mode:
+                print(_json_dumps({'data': articles, 'title': title_label}))
                 return
             for a in articles:
                 tickers_str = ', '.join(a.get('tickers', []))
@@ -17264,7 +17286,7 @@ def _handle_news(mmr: MMR, args: argparse.Namespace):
         else:
             df = mmr.news(ticker=ticker, limit=args.limit, source=args.source)
             if df.empty:
-                console.print('[dim]No articles found[/dim]')
+                _no_news(mmr, ticker)
                 return
             # Truncate title for table display
             if 'title' in df.columns:
@@ -18725,7 +18747,7 @@ def _handle_watch(mmr: MMR, args: argparse.Namespace | None = None):
                         for key, display in (('TotalCashValue', 'cash'), ('AvailableFunds', 'available'), ('NetLiquidation', 'net_liq')):
                             entry = acct_vals.get(key)
                             if entry:
-                                account_summary[display] = f'${float(entry["value"]):,.2f}'
+                                account_summary[display] = f"{_price_unit(entry.get('currency'))}{float(entry['value']):,.2f}"
                 except Exception:
                     pass
 
