@@ -230,6 +230,16 @@ def compute_resize_deltas(
 
 
 
+def _held_count(portfolio_df) -> int:
+    """How many rows of the portfolio summary are positions: all but those of
+    size zero. A name that was closed stays listed at zero for as long as
+    trader_service runs, and is not one. A size that cannot be read may be a
+    position and is counted."""
+    if portfolio_df.empty or 'position' not in portfolio_df.columns:
+        return len(portfolio_df)
+    return int((portfolio_df['position'] != 0).sum())
+
+
 def _net_liquidation_unreadable(text: Any) -> str:
     """The sentence for a NetLiquidation row ``ib_compat.account_money`` reads
     as no number: what the row held, and that it is not the account's value.
@@ -2272,7 +2282,7 @@ class MMR:
             portfolio_df = self.portfolio()
             pnl_currencies = []
             if portfolio_df is not None and not portfolio_df.empty:
-                state.position_count = len(portfolio_df)
+                state.position_count = _held_count(portfolio_df)
                 if 'currency' in portfolio_df.columns:
                     pnl_currencies = sorted({str(c or '') or 'UNKNOWN'
                                              for c in portfolio_df['currency']})
@@ -2485,7 +2495,7 @@ class MMR:
             'total_value': round(total_value, 2) if total_value is not None else None,
             'net_liquidation': round(net_liq, 2) if net_liq is not None else None,
             'daily_pnl': round(daily_pnl, 2) if daily_pnl is not None else None,
-            'position_count': len(portfolio_df),
+            'position_count': _held_count(portfolio_df),
             'exposure_pct': round(exposure_pct, 4) if exposure_pct is not None else None,
             'movers': movers[:10],  # top 10 by absolute change; value/daily_pnl in each row's currency
             'timestamp': str(dt.datetime.now()),

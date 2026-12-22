@@ -560,7 +560,7 @@ def _sizing(seen):
 
 class TestWhatTheSizerIsToldAndTheExitItSizes:
     """`propose X SELL --market` with neither quantity nor amount is sized by the SDK's position
-    sizer, like a BUY: it reads the number of rows and each row's day PnL from the summary and
+    sizer, like a BUY: it reads the number of rows with a size and each row's day PnL from the summary and
     holds the proposal back at its position limit and at its daily-loss limit. 100 AUDIT are
     held (they have no row of their own: no portfolio update has arrived on this connection)."""
 
@@ -603,13 +603,13 @@ class TestWhatTheSizerIsToldAndTheExitItSizes:
     @pytest.mark.asyncio
     async def test_TODAY_an_auto_sized_open_goes_out_because_a_remembered_gain_hides_a_real_loss(
             self, tmp_path, a_fixed_sizer):
-        """The opening side of the first test, on a flat account: (2 rows, +2,500) is what the
+        """The opening side of the first test, on a flat account: (1 position, +2,500) is what the
         sizer is told, and the BUY is sized and placed. With the AIG row left out it is told
-        (1 row, -2,500) and refuses (the same at a real AutoExecutor: the next class). The
+        (none, -2,500) and refuses (the same at a real AutoExecutor: the next class). The
         server's risk gate reads the account's own daily PnL and is not part of this."""
         state = dict(held=0, cache=[ZERO_XOM, STALE_AIG], pnl=[(XOM, -2500.0), (AIG, 5000.0)])
         told = await _observe(tmp_path / 'told', state, [_told_to_the_sizer])
-        assert told.replies == [(2, 2500.0)]
+        assert told.replies == [(1, 2500.0)]          # XOM's zero mark is no position; its loss is counted
         seen = await _observe(tmp_path / 'sized', state, AN_AUTO_SIZED_BUY)
         assert _sizing(seen) == (1000.0, '', True)
         assert seen.sent == ['MKT BUY 100 AUDIT DAY for proposal [opening]']
@@ -637,7 +637,7 @@ class TestWhatTheSizerIsToldAndTheExitItSizes:
         which is why the repair as built kept zero marks listed."""
         state = dict(held=0, cache=[ZERO_XOM], pnl=[(XOM, -2500.0)])
         told = await _observe(tmp_path / 'told', state, [_told_to_the_sizer])
-        assert told.replies == [(1, -2500.0)]
+        assert told.replies == [(0, -2500.0)]
         seen = await _observe(tmp_path / 'sized', state, AN_AUTO_SIZED_BUY)
         assert _sizing(seen) == (0.0, 'daily_loss_limit', False)
         assert seen.sent == []
@@ -697,11 +697,11 @@ class TestTheSameSizerAskedByARealAutoExecutor:
     that does not exist. (60 shares: 1,000 a trade at the signal's probability of 0.6, at 10.)"""
 
     def test_TODAY_the_open_goes_out_because_a_remembered_gain_hides_a_real_loss(self, native, a_fixed_sizer):
-        """The review's X4. With the AIG row left out (e573a1e) the sizer is told (1, -2,500) and
+        """The review's X4. With the AIG row left out (e573a1e) the sizer is told (0, -2,500) and
         the executor's OPEN intent is REJECTED: an opening newly refused by that repair."""
         told, placed, intents = _the_executors_auto_sized_open(
             native, remembered=[(OTHER, 0), (AIG, 11)], pnl=[(OTHER, -2500.0), (AIG, 5000.0)])
-        assert told == (2, 2500.0)
+        assert told == (1, 2500.0)
         assert placed == [('BUY', 60.0, 'MKT')] and intents == ['WORKING']
 
     def test_TODAY_the_open_is_held_back_for_the_remembered_loss_of_nothing(self, native, a_fixed_sizer):
@@ -718,7 +718,7 @@ class TestTheSameSizerAskedByARealAutoExecutor:
         A summary that does not list it (the brief's own rule) places BUY 60 here."""
         told, placed, intents = _the_executors_auto_sized_open(
             native, remembered=[(OTHER, 0)], pnl=[(OTHER, -2500.0)])
-        assert told == (1, -2500.0)
+        assert told == (0, -2500.0)
         assert placed == [] and intents == ['REJECTED']
 
 
