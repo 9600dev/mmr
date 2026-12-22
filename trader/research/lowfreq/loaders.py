@@ -193,10 +193,10 @@ def load_equity_panel(start=None, end=None, top_n: int = 500) -> PricePanel:
     pit_start = (s_req - pd.Timedelta(days=PIT_MEMBERSHIP_LEAD_DAYS)).strftime('%Y-%m-%d')
     with _cfg.bound_container(), _cfg.read_only_duckdb_store():
         px, signals, frames = fundamental_signals.build(pit=True, with_frames=True)
-        member_close, _ = pit_panel.load_pit_panel(top_n, pit_start, verbose=False)
-    if member_close is None or len(member_close) == 0:
+        stored_close, _, is_member = pit_panel.load_pit_panel(top_n, pit_start, verbose=False)
+    if stored_close is None or len(stored_close) == 0:
         raise ValueError('pit_daily_bars returned no rows')
-    member_close = member_close.copy()
+    member_close = stored_close.where(is_member)
     member_close.index = pd.to_datetime(member_close.index)
     s = _ts(start) if start is not None else member_close.index[0]
     e = _ts(end) if end is not None else member_close.index[-1]

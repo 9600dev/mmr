@@ -11,6 +11,15 @@ THE QUESTION
     both. Either outcome is decisive: survive and it is the first deployable
     candidate; die and the price-signal well is dry.
 
+CORRECTION (2026-12-22)
+    The 0.75, and this script's first answer (walk-forward 0.71 against 0.94
+    for equal weight), came from a price panel on which a name that left the
+    universe could not be sold (`pit_panel`); the benchmark was flattered most.
+    With exits that fill: the 0.75 is 0.66, the walk-forward 0.68 against 0.61,
+    PBO 0.73 to 0.76. The excess over equal weight is 6.7% a year at t 1.6, and
+    3.3% at t 0.8 once its beta of 1.33 is paid for. Still not a candidate, but
+    the reason is no longer that it loses to owning the universe.
+
 WHAT IS HELD IDENTICAL TO THE PRIOR WORK
     Same panel (`load_pit_panel`, monthly membership from the PRIOR month's
     dollar-volume rank), same execution (`Backtester.run_panel`: fill at t+1's
@@ -97,11 +106,11 @@ def _metrics(curve: pd.Series, measure_start) -> dict | None:
 
 class Runner:
     def __init__(self):
-        from pit_panel import load_pit_panel
+        from pit_panel import last_prints, load_pit_panel
         from trader.objects import BarSize
         from trader.simulation.backtester import Backtester, BacktestConfig
 
-        close, opens = load_pit_panel(top_n=500)
+        close, opens, self.member = load_pit_panel(top_n=500)
         self.tickers = list(close.columns)
         self.frames = {}
         for t in self.tickers:
@@ -121,6 +130,7 @@ class Runner:
             bar_size=BarSize.Days1,
             slippage_bps=5.0,
             commission_per_share=0.005,
+            panel_terminal_prints=last_prints(close, opens),
         )
         self.bt = Backtester(config=self.config, storage=None)
         self._runs = 0
@@ -138,11 +148,12 @@ class Runner:
         frames = self._slice(data_start, end)
         if len(frames) < 2:
             return None
+        from pit_panel import MembersOnly
         strat = self.xs_cls()
         strat.SHORT_ENABLED = 0
         for k, v in cell.items():
             setattr(strat, k, v)
-        result = self.bt.run_panel(strat, [], frames=frames)
+        result = self.bt.run_panel(MembersOnly(strat, self.member), [], frames=frames)
         self._runs += 1
         return _metrics(result.equity_curve, measure_start)
 
@@ -150,7 +161,8 @@ class Runner:
         frames = self._slice(data_start, end)
         if len(frames) < 2:
             return None
-        result = self.bt.run_panel(_EqualWeightPanel(), [], frames=frames)
+        from pit_panel import MembersOnly
+        result = self.bt.run_panel(MembersOnly(_EqualWeightPanel(), self.member), [], frames=frames)
         self._runs += 1
         return _metrics(result.equity_curve, measure_start)
 

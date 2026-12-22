@@ -28,7 +28,7 @@ def main() -> int:
     from trader.simulation.signal_eval import evaluate
 
     print('=== loading both universes ===', flush=True)
-    pit_close, pit_open = load_pit_panel(top_n=500)
+    pit_close, pit_open, member = load_pit_panel(top_n=500)
     surv_close = load_panel(500)
     surv_close = surv_close[surv_close.index >= '2016-08-01']
     print(f'survivorship panel: {surv_close.shape[1]} names '
@@ -52,7 +52,7 @@ def main() -> int:
     print('-' * 78)
     for name in ('momentum_12_1', 'reversal_5d', 'low_vol_63d', 'inv_price'):
         a = evaluate(signals(surv_close)[name], surv_close, horizon=1)
-        b = evaluate(signals(pit_close)[name], pit_close, horizon=1)
+        b = evaluate(signals(pit_close)[name].where(member), pit_close, horizon=1)
         if a['mean_ic'] is None or b['mean_ic'] is None:
             print(f'{name:<18}   (not computable)'); continue
         delta = b['mean_ic'] - a['mean_ic']
@@ -62,7 +62,7 @@ def main() -> int:
 
     rng = np.random.default_rng(0)
     ctrl = pd.DataFrame(rng.normal(size=pit_close.shape),
-                        index=pit_close.index, columns=pit_close.columns)
+                        index=pit_close.index, columns=pit_close.columns).where(member)
     c = evaluate(ctrl, pit_close, horizon=1)
     print(f"{'random_control':<18}{'':>18}{'':>7}"
           f"{c['mean_ic']:>19.4f}{c['ic_t_stat']:>7.2f}")
@@ -77,7 +77,7 @@ def main() -> int:
     print('-' * 54)
     for th in (0.05, 0.06, 0.08):
         for h in (1, 5, 21):
-            n, nd, ex, t, base, tn = study(pit_close, pit_open, th, h, 'drop')
+            n, nd, ex, t, base, tn = study(pit_close, pit_open, th, h, 'drop', member=member)
             if ex is None:
                 print(f'{100*th:>6.0f}%{h:>4}{n:>8}{nd:>7}   (too few)'); continue
             flag = ' *' if t is not None and abs(t) >= 2 else ''

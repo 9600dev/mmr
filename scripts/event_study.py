@@ -145,8 +145,11 @@ def study_idiosyncratic(close, opens, threshold: float, horizon: int,
     return n_events, n_dates, float(excess.mean()), t, baseline, tn
 
 
-def study(close, opens, threshold: float, horizon: int, direction: str):
+def study(close, opens, threshold: float, horizon: int, direction: str, member=None):
     """Excess forward return after a move beyond ``threshold``.
+
+    ``member`` (point-in-time panel): only a day on which the name was in the
+    universe counts, as an event and in the baseline.
 
     Returns (n_events, n_dates, excess_mean, t_stat_on_dates, baseline_mean).
     """
@@ -155,6 +158,8 @@ def study(close, opens, threshold: float, horizon: int, direction: str):
     entry = opens.shift(-1)
     exit_ = close.shift(-(1 + horizon))
     fwd = (exit_ / entry - 1.0)
+    if member is not None:
+        fwd = fwd.where(member)
 
     if direction == 'drop':
         mask = ret1 <= -threshold

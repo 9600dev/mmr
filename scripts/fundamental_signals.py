@@ -462,18 +462,21 @@ def build(delay_days: int = 0, pit: bool = False, with_frames: bool = False):
     liquid list, so the honest universe is the only place the question can be
     answered. Known residual: a ticker recycled by a later listing merges two
     companies' filings into one column — the same residual pit_daily_bars
-    carries, accepted rather than hidden.
+    carries, accepted rather than hidden. There the signals exist on the days
+    a name was a member and the returned prices go on after it left, so what
+    it did next is scored.
     """
     from trader.container import Container
     from trader.data.duckdb_store import DuckDBConnection
 
     if pit:
         from pit_panel import load_pit_panel
-        px, _ = load_pit_panel(500, verbose=False)
+        prices, _, member = load_pit_panel(500, verbose=False)
+        px = prices.where(member)
         key = 'ticker'
     else:
         from signal_scan import load_panel
-        px = load_panel(500)
+        px = prices = load_panel(500)
         key = 'conid'
     cfg = Container.instance().config()
     db = DuckDBConnection(cfg.get('duckdb_path', ''))
@@ -481,7 +484,7 @@ def build(delay_days: int = 0, pit: bool = False, with_frames: bool = False):
     # statements endpoint was replaced; its absence means every row is legacy.
     rows = db.execute('SELECT * FROM fundamentals ORDER BY conid, accepted_at', fetch='df')
     if rows is None or len(rows) == 0:
-        return px, {}
+        return prices, {}
     rows = rows[rows[key].astype(str) != '']
 
     rows['known_at'] = (pd.to_datetime(rows['accepted_at'], utc=True)
@@ -525,8 +528,8 @@ def build(delay_days: int = 0, pit: bool = False, with_frames: bool = False):
     for k in out:
         out[k] = out[k].replace([np.inf, -np.inf], np.nan)
     if with_frames:
-        return px, out, frames
-    return px, out
+        return prices, out, frames
+    return prices, out
 
 
 def _freeze_per_name(frame):

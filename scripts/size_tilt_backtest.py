@@ -10,6 +10,12 @@ THE QUESTION
     are the ones that gap, squeeze and cost the most to trade. Rank accuracy
     and tradeability are different claims. This prices the second one.
 
+    (2026-12-22: the momentum half of that was a defect of the price panel, see
+    `pit_panel`. With exits that fill, 12-1 long/short trades at Sharpe 0.28 on
+    the honest universe and 0.17 on the present-day one: it rose with the IC.
+    The IC quoted above was withdrawn on 2026-11-15, for lookahead in the
+    market cap.)
+
 PRE-REGISTERED DESIGN (written before the result)
     Two trials, no grid:
       * bottom-marketcap quintile of the covered universe (the size tilt)
@@ -153,17 +159,17 @@ def _metrics(curve: pd.Series):
 
 def main() -> int:
     from fundamental_signals import build
-    from pit_panel import load_pit_panel
+    from pit_panel import MembersOnly, last_prints, load_pit_panel
     from trader.objects import BarSize
     from trader.simulation.backtester import Backtester, BacktestConfig
 
     print('=== loading panel + as-of fundamentals ===', flush=True)
-    close, opens = load_pit_panel(top_n=500, verbose=False)
+    close, opens, member = load_pit_panel(top_n=500, verbose=False)
     px, sigs, frames = build(0, pit=True, with_frames=True)
     assert px.index.equals(close.index) and px.columns.equals(close.columns), \
         'panel and signal frames must be the same object shape'
 
-    mcap = (px * frames['shares_diluted']).replace([np.inf, -np.inf], np.nan)
+    mcap = (px * frames['shares_diluted']).replace([np.inf, -np.inf], np.nan).where(member)
     s2p = sigs['sales_to_price']
 
     tickers = list(close.columns)
@@ -181,6 +187,7 @@ def main() -> int:
         bar_size=BarSize.Days1,
         slippage_bps=5.0,
         commission_per_share=0.005,
+        panel_terminal_prints=last_prints(close, opens),
     )
     bt = Backtester(config=config, storage=None)
 
@@ -188,7 +195,7 @@ def main() -> int:
         'small-cap quintile (1/mcap)': SignalQuintilePanel(mcap, take_bottom=True),
         'top sales_to_price quintile': SignalQuintilePanel(s2p, take_bottom=False),
         'EW covered set (benchmark)': CoveredEqualWeightPanel(mcap, take_bottom=True),
-        'EW whole panel (context)': WholeUniverseEqualWeightPanel(),
+        'EW whole panel (context)': MembersOnly(WholeUniverseEqualWeightPanel(), member),
     }
 
     print(f"{'book':<30}{'sharpe':>8}{'CAGR':>8}{'total':>9}{'maxDD':>8}{'days':>7}")
