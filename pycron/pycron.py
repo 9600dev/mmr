@@ -1291,7 +1291,10 @@ class MainHandler(RequestHandler):
             self.write(json.dumps({'result': 'refused',
                                    'reason': 'job restart over HTTP is disabled; this page is read-only'}))
             return
-        self.write(json.dumps([ob.__dict__() for ob in self.job_scheduler.jobs]))
+        # Without what a job PRINTED: for the sleeve's upkeep that is share counts
+        # and ledger values, and this port is open to the LAN. The status file has it.
+        self.write(json.dumps([{key: value for key, value in ob.__dict__().items()
+                                if key != 'last_output_tail'} for ob in self.job_scheduler.jobs]))
 
 
 def main(config_file: str, only_list: List[str], except_list: List[str], no_health_check: bool = False):

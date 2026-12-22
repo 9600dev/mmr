@@ -264,7 +264,7 @@ class TestStatusPage(AsyncHTTPTestCase):
         self.scheduler = JobScheduler([self.job])
         self.job.state.update(last_start='2026-11-13T12:00:00+00:00', last_end='2026-11-13T12:00:41+00:00',
                               last_return_code=1, last_outcome='failed', last_success='2026-09-29T11:00:12+00:00',
-                              consecutive_failures=46, last_output_tail='REGRESSED 1 min|empty_bar 534 vs 278')
+                              consecutive_failures=46, last_output_tail='AAPL journal 34 IB 34')
         return Application([url(r'/', MainHandler, dict(job_scheduler=self.scheduler))])
 
     def test_page_exposes_the_run_history(self):
@@ -277,9 +277,16 @@ class TestStatusPage(AsyncHTTPTestCase):
         assert page['last_return_code'] == 1
         assert page['last_success'] == '2026-09-29T11:00:12+00:00'
         assert page['consecutive_failures'] == 46
-        assert page['last_output_tail'] == 'REGRESSED 1 min|empty_bar 534 vs 278'
         assert page['catch_up_minutes'] == 240 and page['timeout_minutes'] == 60
-        assert set(mod.JOB_STATE_DEFAULTS) <= set(page)
+
+    def test_page_does_not_publish_what_a_job_printed(self):
+        """The port is open to the LAN because the page shows job names, schedules and results.
+        What a job PRINTED is the sleeve's share counts and ledger values (2026-12-22): it is in
+        the status file, which only this machine reads."""
+        (page,) = json.loads(self.fetch('/').body)
+        assert 'AAPL' not in json.dumps(page)
+        assert set(mod.JOB_STATE_DEFAULTS) - set(page) == {'last_output_tail'}
+        assert self.job.status_dict()['last_output_tail'] == 'AAPL journal 34 IB 34'
 
     def test_restart_over_http_is_still_refused(self):
         assert self.fetch('/?restart=data_audit').code == 405
