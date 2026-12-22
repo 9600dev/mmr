@@ -94,9 +94,10 @@ def fetch_massive(client, ticker: str, start: str, end: str) -> pd.DataFrame:
     for a in aggs:
         if a.timestamp is None:
             continue
-        # daily aggregates are stamped at 00:00 America/New_York in UTC ms
-        day = (pd.Timestamp(a.timestamp, unit='ms', tz='UTC')
-               .tz_convert('America/New_York').date())
+        # The session is the stamp's UTC date: a daily bar is stamped at 00:00
+        # New York or, since December 2026, for some names at 02:00 UTC, which
+        # is the evening before there.
+        day = pd.Timestamp(a.timestamp, unit='ms', tz='UTC').date()
         rows.append({'day': day, 'open': a.open, 'high': a.high, 'low': a.low,
                      'close': a.close, 'volume': a.volume})
     df = pd.DataFrame(rows)

@@ -128,6 +128,66 @@ class TestMassiveHistoryWorker:
 
         assert len(df) == 1
 
+    def _history(self, mock_rest_cls, bar_size, *stamps, timezone='US/Eastern'):
+        """The worker's frame for bars stamped at these UTC instants; bar n closes at 100 + n."""
+        from trader.listeners.massive_history import MassiveHistoryWorker
+
+        mock_rest_cls.return_value.list_aggs.return_value = [
+            self._make_agg(int(pd.Timestamp(stamp, tz='UTC').timestamp() * 1000), c=100.0 + n)
+            for n, stamp in enumerate(stamps)]
+        return MassiveHistoryWorker(massive_api_key='test_key').get_history(
+            ticker='SNDK', bar_size=bar_size, start_date=dt.datetime(2026, 12, 9),
+            end_date=dt.datetime(2026, 12, 14), timezone=timezone)
+
+    @patch('trader.listeners.massive_history.RESTClient')
+    def test_a_daily_bar_is_filed_under_its_own_session_whichever_hour_it_is_stamped(self, mock_rest_cls):
+        """Midnight New York (05:00 UTC in winter) and 02:00 UTC are both stamps of the
+        session of that UTC date. 02:00 UTC is 21:00 New York the evening before: Thursday's
+        close was filed under Wednesday, and Monday's under Sunday."""
+        frame = self._history(mock_rest_cls, BarSize.Days1,
+                              '2026-12-09 05:00', '2026-12-10 02:00', '2026-12-11 02:00', '2026-12-14 02:00')
+        assert [(str(stamp), close) for stamp, close in frame['close'].items()] == [
+            ('2026-12-09 00:00:00-05:00', 100.0), ('2026-12-10 00:00:00-05:00', 101.0),
+            ('2026-12-11 00:00:00-05:00', 102.0), ('2026-12-14 00:00:00-05:00', 103.0)]
+
+    @pytest.mark.parametrize('bar_size, stamp, key', [
+        (BarSize.Weeks1, '2026-12-14 02:00', '2026-12-14 00:00:00-05:00'),
+        (BarSize.Months1, '2026-12-01 02:00', '2026-12-01 00:00:00-05:00'),
+        (BarSize.Days1, '2026-07-01 04:00', '2026-07-01 00:00:00-04:00'),       # midnight New York in summer
+    ])
+    @patch('trader.listeners.massive_history.RESTClient')
+    def test_week_month_and_summer_bars_are_keyed_at_the_venues_midnight(self, mock_rest_cls, bar_size, stamp, key):
+        assert [str(at) for at in self._history(mock_rest_cls, bar_size, stamp).index] == [key]
+
+    @pytest.mark.parametrize('bar_size', [BarSize.Mins1, BarSize.Hours4])
+    @patch('trader.listeners.massive_history.RESTClient')
+    def test_an_intraday_bar_stays_the_instant_it_is(self, mock_rest_cls, bar_size):
+        assert [str(at) for at in self._history(mock_rest_cls, bar_size, '2026-12-10 02:00').index] \
+            == ['2026-12-09 21:00:00-05:00']
+
+
+def test_the_etf_fetch_files_a_bar_under_its_own_session():
+    """scripts/fetch_etf_daily.py reads the same stamps and had the same conversion."""
+    import importlib.util
+    from pathlib import Path
+    from types import SimpleNamespace
+
+    path = Path(__file__).resolve().parents[1] / 'scripts' / 'fetch_etf_daily.py'
+    spec = importlib.util.spec_from_file_location('fetch_etf_daily', path)
+    script = importlib.util.module_from_spec(spec)
+    spec.loader.exec_module(script)
+
+    def bar(stamp, close):
+        return SimpleNamespace(timestamp=int(pd.Timestamp(stamp, tz='UTC').timestamp() * 1000),
+                               open=close, high=close, low=close, close=close, volume=1e6)
+    client = MagicMock()
+    client.list_aggs.return_value = [bar('2026-12-09 05:00', 100.0), bar('2026-12-10 02:00', 101.0),
+                                     bar('2026-12-14 02:00', 102.0)]
+    client.list_splits.return_value = client.list_dividends.return_value = []
+    frame = script.fetch_massive(client, 'SPY', '2026-12-09', '2026-12-14')
+    assert {str(day): close for day, close in frame['close'].items()} \
+        == {'2026-12-09': 100.0, '2026-12-10': 101.0, '2026-12-14': 102.0}
+
 
 # ---------------------------------------------------------------------------
 # TestDataServiceInit

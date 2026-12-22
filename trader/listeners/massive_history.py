@@ -55,7 +55,15 @@ class MassiveHistoryWorker:
                 continue
             # Massive timestamps are Unix ms in UTC
             ts = dt.datetime.fromtimestamp(agg.timestamp / 1000, tz=pytz.utc)
-            ts = ts.astimezone(tz)
+            if timespan in ('day', 'week', 'month'):
+                # A daily bar's session is the stamp's UTC date. Most are
+                # stamped at midnight New York, but since the overnight session
+                # began (December 2026) some are stamped at 02:00 UTC, which is
+                # 21:00 New York the evening BEFORE: converted, Thursday's close
+                # was stored under Wednesday (as in scripts/pit_split_adjust.py).
+                ts = tz.localize(dt.datetime.combine(ts.date(), dt.time()))
+            else:
+                ts = ts.astimezone(tz)
             rows.append({
                 'date': ts,
                 'open': agg.open,
