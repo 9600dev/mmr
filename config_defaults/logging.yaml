@@ -94,13 +94,14 @@ handlers:
     # run as (it was /tmp/debug.log, which root-owned services made
     # unwritable for `mmr` CLI runs under uid trader).
     #
-    # Rotation caveat: RotatingFileHandler is NOT multi-process safe, and this
-    # is the one file every process shares (4 services + pycron + every CLI
-    # run, and since the move off /tmp, host-side runs too — same bind mount).
-    # When one process rolls the file the others keep writing to the renamed
-    # inode until they roll too, so lines can land in debug.log.1. Harmless for
-    # triage, but the mitigation is to roll RARELY: 64MB x 3 keeps the same
-    # ~200MB ceiling as the old 10MB x 20 while rotating ~6x less often.
+    # This is the one file every process shares (4 services + pycron, and
+    # host-side runs too - same bind mount), and the stock RotatingFileHandler
+    # is not made for that: each process rolled the file it had open, and four
+    # of them pushed the full one out of the three backups. For debug.log
+    # setup_logging puts SharedRotatingFileHandler (trader/common/
+    # logging_helper.py) in place of the class named here, in older copies of
+    # this file as well: it rolls once and every process follows. 64MB x 3 keeps
+    # about 200MB.
     debug_file_handler:
         class: logging.handlers.RotatingFileHandler
         level: DEBUG

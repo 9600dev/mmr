@@ -9,6 +9,7 @@ from typing import cast, Dict, List
 import contextlib
 import copy
 import datetime as dt
+import fcntl
 import inspect
 import logging
 import logging.config
@@ -88,6 +89,66 @@ def _stamp_log_filenames(config: dict) -> dict:
     # Ensure log directory exists
     os.makedirs(MMR_LOG_DIR, exist_ok=True)
     return config
+
+
+class SharedRotatingFileHandler(logging.handlers.RotatingFileHandler):
+    """A rotating file that several processes write: it rolls once when it is
+    full, and every process follows.
+
+    The stock handler rolls when the file IT has open is full. After one
+    process had rolled debug.log each of the others still had the full file
+    open and rolled again, each roll shifting the backups by one: with four
+    writers and three backups the 64 MB of history was deleted within seconds.
+    Until its own roll a process also went on writing to the renamed file, so
+    the log was split by process.
+    """
+
+    def _path_names_another_file(self) -> bool:
+        """Has the file this process has open been renamed or removed?"""
+        if self.stream is None:
+            return False
+        opened = os.fstat(self.stream.fileno())
+        try:
+            named = os.stat(self.baseFilename)
+        except FileNotFoundError:
+            return True
+        return (named.st_dev, named.st_ino) != (opened.st_dev, opened.st_ino)
+
+    def _reopen(self) -> None:
+        self.stream.close()
+        self.stream = self._open()
+
+    def shouldRollover(self, record: logging.LogRecord) -> bool:
+        if self._path_names_another_file():
+            self._reopen()
+        if self.stream is not None:
+            self.stream.seek(0, os.SEEK_END)        # the others have written since
+        return super().shouldRollover(record)
+
+    def doRollover(self) -> None:
+        # One process at a time: the lock is on the full file itself, held by a
+        # descriptor of its own because the roll closes the stream. A process
+        # that waited here finds that the path names the new file.
+        full = os.dup(self.stream.fileno())
+        try:
+            with contextlib.suppress(OSError):      # no such lock on this file system
+                fcntl.flock(full, fcntl.LOCK_EX)
+            if self._path_names_another_file():
+                self._reopen()
+                if os.fstat(self.stream.fileno()).st_size < self.maxBytes:
+                    return
+            super().doRollover()
+        finally:
+            os.close(full)
+
+
+def _share_unstamped_logs(config: dict) -> None:
+    """The logs every process writes roll as shared files, whatever rotating
+    handler the configuration names: an existing logging.yaml names the stock one."""
+    for handler_config in config.get('handlers', {}).values():
+        if (os.path.basename(handler_config.get('filename', '')) in _UNSTAMPED_LOGS
+                and handler_config.get('class') == 'logging.handlers.RotatingFileHandler'):
+            handler_config['class'] = f'{__name__}.{SharedRotatingFileHandler.__name__}'
 
 
 def _drop_unwritable_handlers(config: dict) -> List[str]:
@@ -450,6 +511,7 @@ def setup_logging(default_path='',
                 try:
                     config = yaml.safe_load(f.read())
                     _stamp_log_filenames(config)
+                    _share_unstamped_logs(config)
                     _drop_unwritable_handlers(config)
                     _dedupe_propagated_handlers(config)
                     _attach_service_role_filters(config)
@@ -634,9 +696,9 @@ def finish_log_writes() -> None:
 #
 # The file is not session-stamped: it rotates in place under its own bound,
 # like debug.log, and log retention (which removes stamped sessions) leaves it
-# alone on purpose. Like debug.log it is shared by every process that writes
-# it and RotatingFileHandler is not multi-process safe; at WARNING and above
-# it rolls rarely.
+# alone on purpose. It is shared by every process that writes it and keeps the
+# stock handler, which is not multi-process safe (SharedRotatingFileHandler,
+# above, is): at WARNING and above it rolls rarely.
 COMMAND_LINE_LOG = 'cli.log'
 COMMAND_LINE_LOG_LEVEL = logging.WARNING
 _COMMAND_LINE_LOG_BYTES = 10 * 1024 * 1024
