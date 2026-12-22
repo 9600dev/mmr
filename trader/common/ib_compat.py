@@ -40,6 +40,7 @@ from decimal import Decimal
 from typing import Any, Iterator, Optional
 
 import contextlib
+import copy
 import dataclasses
 import math
 import sys
@@ -669,6 +670,26 @@ def is_inventory_listing_route(contract: Any) -> bool:
     sec_type = str(getattr(contract, 'secType', '') or '').strip().upper()
     return (bool(exchange) and primary in ('', exchange) and sec_type in ('STK', 'ETF')
             and exchange in US_LISTING_VENUES)
+
+
+def whole_market_route(contract: Any) -> Any:
+    """``contract``, or a copy routed through SMART when its route is a US
+    stock's listing exchange: what market DATA is asked for with, as orders and
+    snapshots are.
+
+    A stream or a history asked for on the listing exchange holds that
+    exchange's trades and quotes alone. Measured on 2026-12-22 in session, the
+    same hour both ways: CAT on NYSE 15,266 shares against 99,555 through
+    SMART, PLTR on NASDAQ 133,115 against 750,237; 11 and 15 of 61 one-minute
+    closes were the same. A catalogue row for the home listing has this shape,
+    so the strategies watched a sixth of the market they were tested on.
+    The conId is kept; any other contract is returned as it is."""
+    if not is_inventory_listing_route(contract):
+        return contract
+    routed = copy.copy(contract)
+    routed.primaryExchange = str(contract.exchange).strip()
+    routed.exchange = 'SMART'
+    return routed
 
 
 @deal.pre(lambda primary, currency: bool(primary.strip()))

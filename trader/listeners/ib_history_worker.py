@@ -3,7 +3,7 @@ from dateutil.tz import gettz
 from ib_async import IB
 from ib_async.contract import Contract
 from trader.common.helpers import dateify, timezoneify, utcify_str
-from trader.common.ib_compat import new_ib, num
+from trader.common.ib_compat import new_ib, num, whole_market_route
 from trader.common.logging_helper import setup_logging
 from trader.data.data_access import SecurityDefinition
 from trader.data.universe import Universe
@@ -373,6 +373,8 @@ class IBHistoryWorker():
         # solves for errorCode 321 "please enter exchange"
         if not contract.exchange:
             contract.exchange = 'SMART'
+        # The whole market's bars, not the listing exchange's alone.
+        contract = whole_market_route(contract)
 
         if self.__handle_error not in self.ib_client.errorEvent:
             self.ib_client.errorEvent += self.__handle_error

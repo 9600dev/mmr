@@ -17,7 +17,7 @@ from trader.common.ib_compat import (
     DEFAULT_TIF, UNSET_DOUBLE, account_money, blank_exchange_route, forget_unanswered, is_inventory_listing_route,
     listing_lookup, new_limit_order, new_market_order, new_order, new_stop_order, new_ticker, num, num_or_none,
     quote_facts, reported,
-    set_order_number,
+    set_order_number, whole_market_route,
 )
 from trader.common.logging_helper import get_callstack, log_method, setup_logging, TRACE
 from trader.common.reactivex import AnonymousObserver, REFUSAL_CLASSES, REFUSAL_PLAIN, SuccessFail
@@ -2722,7 +2722,7 @@ class Trader():
 
     @log_method
     def publish_contract(self, contract: Contract, delayed: bool) -> Observable[IBAIORxError]:
-        # Remember the request so it can be replayed after a reconnect.
+        contract = whole_market_route(contract)  # below: remembered to be replayed after a reconnect
         self.zmq_pubsub_published_contracts[contract.conId] = (contract, delayed)
         if contract.conId in self.zmq_pubsub_contract_filters:
             return self.zmq_pubsub_contracts[contract.conId]
