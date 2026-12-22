@@ -17031,8 +17031,13 @@ def _handle_options(mmr: MMR, args: argparse.Namespace):
             print_status(f'No chain data for {symbol}', success=False)
             return
 
+        title = f'Options Chain: {symbol} ({df.iloc[0]["expiration"]})'
+        if _json_mode:
+            print_df(df, title=title)
+            return
+
         # Format for display
-        table = Table(title=f'Options Chain: {symbol} ({df.iloc[0]["expiration"]})')
+        table = Table(title=title)
         table.add_column('type', style='bold')
         for col in ['strike', 'bid', 'ask', 'mid', 'last', 'volume', 'OI', 'iv%',
                      'delta', 'gamma', 'theta', 'vega', 'break_even']:

@@ -1497,9 +1497,10 @@ class MMRHelpers:
             msg = (chain.get("message") or "") if isinstance(chain, dict) else str(chain)
             if "NOT_AUTHORIZED" in msg:
                 report["polygon_options"]["chain_endpoint"] = False
-            elif chain.get("success") is not False:
-                # Either a successful empty result (no strikes in 10000–10001 range)
-                # or actual data — the endpoint is reachable either way.
+            elif chain.get("success") is not False or "No chain data" in msg:
+                # Either an empty result (no strikes in 10000–10001 range, which
+                # the CLI answers as a failure) or actual data — the endpoint is
+                # reachable either way.
                 report["polygon_options"]["chain_endpoint"] = True
         except Exception:
             pass
@@ -2695,6 +2696,9 @@ class MMRHelpers:
                             )
                             return result
                         # else fall through to realized vol
+                    elif chain_json.get("error"):       # timed out, or no JSON
+                        raise RuntimeError(f"options chain: {chain_json['error']}"
+                                           f" ({chain_json.get('data') or 'no output'})")
                     else:
                         rows = chain_json.get("data") or []
                         # Build call/put strike→mid maps
