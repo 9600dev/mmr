@@ -2313,6 +2313,9 @@ class MMR:
                     value = self._rpc.rpc(return_type=float).get_pending_proposal_value()
                 except AttributeError:
                     pass  # compatibility with older service adapters
+                except (ConnectionError, TimeoutError) as e:
+                    # No service to ask: the store beside this process has them.
+                    logger.info('pending proposals are read from the local store: %s', e)
             if type(value) in (int, float):
                 state.pending_proposal_value = float(value)
             else:

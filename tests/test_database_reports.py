@@ -138,6 +138,20 @@ def test_a_failed_session_rpc_is_visible_and_does_not_read_a_different_book():
     local.assert_not_called()
 
 
+@pytest.mark.parametrize('down', [ConnectionError('trader_service is not reachable'),
+                                  TimeoutError('RPC get_pending_proposal_value timed out after 5s')])
+def test_with_the_service_down_the_session_reads_the_local_proposals(tmp_path, down):
+    """`mmr session` needs no service: the pending amount read 0 while a proposal for 5,000
+    waited in the store beside it. (RECENT-4, review of 2026-12-22)"""
+    store = ProposalStore(str(tmp_path / 'proposals.duckdb'))
+    store.add(TradeProposal('AMD', 'BUY', amount=5_000.0))
+    remote = SimpleNamespace(get_account_values=Mock(side_effect=down),
+                             get_pending_proposal_value=Mock(side_effect=down))
+    state = _client(remote, lambda: store)._portfolio_state_with_currencies(reporting=True)[0]
+    assert state.pending_proposal_value == 5_000.0
+    assert not [error for error in state.rpc_errors if error.startswith('proposal_store')]
+
+
 def test_universe_shortcut_only_uses_a_connected_local_service_in_the_selected_container(monkeypatch):
     from unittest.mock import AsyncMock
     from trader import cli_front
