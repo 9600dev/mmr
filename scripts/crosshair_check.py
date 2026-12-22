@@ -94,6 +94,8 @@ TARGETS = [
     ("trader.data.bar_quality.spacing_findings", 10),
     ("trader.data.bar_quality.unexplained_jumps", 10),
     ("trader.data.adjustment_seams.basis_verdict", 10),
+    "trader.data.running_total.is_running_total",
+    "trader.data.running_total.own_volume",
     "trader.data.split_morning.opens_apart",
     "trader.data.split_morning.divided_twice",
     "trader.data.proposal_transitions.is_known_status",

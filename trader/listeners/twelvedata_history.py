@@ -1,6 +1,7 @@
 from trader.common.logging_helper import setup_logging
 from trader.data.adjustment_seams import IncompleteHistoryError
 from trader.data.listing_guard import vendor_ticker
+from trader.data.running_total import own_volumes
 from trader.data.split_morning import divided_twice, opens_apart
 from trader.objects import BarSize, WhatToShow
 from twelvedata import TDClient
@@ -61,6 +62,19 @@ def _is_benign_no_data(ex: Exception) -> bool:
     or outage."""
     msg = str(ex).lower()
     return 'no data is available' in msg or 'not found in our database' in msg
+
+
+def own_minute_volumes(volume: pd.Series) -> pd.Series:
+    """The bars of an instrument's one-minute volumes that carry the day's
+    running total, with the minute's own volume."""
+    new_york = volume.index.tz_convert('America/New_York')
+    minute = (new_york.hour * 60 + new_york.minute).to_numpy()
+    reported = volume.to_numpy(dtype='float64')
+    own = {}
+    for rows in pd.Series(range(len(volume))).groupby(new_york.normalize().to_numpy()).indices.values():
+        found = own_volumes(minute[rows].tolist(), reported[rows].tolist())
+        own.update({rows[position]: value for position, value in found.items()})
+    return pd.Series(list(own.values()), index=volume.index[list(own)], dtype='float64')
 
 
 class TwelveDataHistoryWorker:
@@ -161,6 +175,8 @@ class TwelveDataHistoryWorker:
                 len(failed), chunk_idx, ticker,
                 ', '.join('{:%Y-%m-%d} to {:%Y-%m-%d}'.format(start, end) for start, end, _ in failed),
                 failed[0][2]))
+        if bar_size == BarSize.Mins1 and len(df):
+            df = self._with_running_totals_taken_out(ticker, df)
         if self.include_extended_hours and bar_size in _PREPOST_SUPPORTED_BAR_SIZES and len(df):
             df, unread = self._with_split_mornings_put_back(ticker, df)
             if unread:
@@ -169,6 +185,20 @@ class TwelveDataHistoryWorker:
         if problems:
             raise IncompleteHistoryError('; '.join(problems), df)
         return df
+
+    def _with_running_totals_taken_out(self, ticker: str, df: pd.DataFrame) -> pd.DataFrame:
+        """The bars whose volume is the day's so far, with the minute's own
+        (``trader/data/running_total.py``)."""
+        if 'volume' not in df.columns:                      # a currency pair has none
+            return df
+        own = own_minute_volumes(df['volume'])
+        if own.empty:
+            return df
+        logging.info('{}: {} one-minute bar(s) had the volume of the whole day so far; the volume of the '
+                     'minutes before them was taken out'.format(ticker, len(own)))
+        volume = df['volume'].astype('float64')
+        volume.loc[own.index] = own
+        return df.assign(volume=volume)
 
     def _with_split_mornings_put_back(self, ticker: str, df: pd.DataFrame) -> Tuple[pd.DataFrame, str]:
         """``(bars, problem)``: the bars before 09:30 of a split day as they
