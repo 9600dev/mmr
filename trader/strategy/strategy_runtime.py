@@ -1376,6 +1376,7 @@ class StrategyRuntime():
             if df is not None and not df.empty:
                 norm = normalize_historical(df).dropna(subset=['close'])
                 norm.index = self._utc_index(norm.index)
+                self._look_up_history_sessions(conId, bar_size, norm)
             if version == getattr(self, '_history_versions', {}).get(key, 0):
                 current = self._hist_bars.get(key)
                 self.__dict__.setdefault('_hist_primed_at', {})[key] = time.monotonic()
@@ -1399,6 +1400,26 @@ class StrategyRuntime():
     def _utc_index(index):
         index = pd.DatetimeIndex(index)
         return index.tz_localize('UTC') if index.tz is None else index.tz_convert('UTC')
+
+    def _look_up_history_sessions(self, conId, bar_size, hist) -> None:
+        """Judge a history just read in the thread that read it: the days it
+        spans are then known when the event loop is handed it (a hundred New
+        York days took 2.8 s the first time and 0.1 ms after that). Never
+        raises: what is not judged here is judged where the frame is built."""
+        try:
+            contract = getattr(self, '_contracts', {}).get(conId)
+            if pd.Timedelta(BarSize.to_pandas_freq(bar_size)) < pd.Timedelta(days=1):
+                self._history_in_session(conId, bar_size, hist)
+            elif contract is not None and contract.secType not in ('CASH', 'CRYPTO'):
+                from trader.data.market_session import calendar_name_for, session_intervals
+                from trader.strategy.live_bars import DailySessionBuckets
+                name = calendar_name_for(contract.exchange, contract.primaryExchange)
+                if name is not None:
+                    for label in DailySessionBuckets(name).historical_labels(hist.index):
+                        session_intervals(name, label.date())
+        except Exception as ex:
+            logging.warning('could not judge the history of conId %s %s ahead of its first bar: %s: %s',
+                            conId, bar_size, type(ex).__name__, ex)
 
     def _history_in_session(self, conId, bar_size, hist):
         """``(the history half without the bars outside the session, those
@@ -2353,8 +2374,28 @@ class StrategyRuntime():
             subscribers.append(strategy)
             self._ensure_lookback(contract.conId, strategy)
         if contract.conId not in self._published_conids:
+            self._look_up_sessions(contract)
             self.trader_client.rpc().publish_contract(contract=contract, delayed=False)
             self._published_conids.add(contract.conId)
+
+    @staticmethod
+    def _look_up_sessions(contract: Contract) -> None:
+        """Know the venue's calendar and the sessions around now before the
+        instrument's first tick can come: the first look at a calendar takes
+        most of a second, and the tick path would make it on the event loop.
+        Never raises: a feed does not depend on it, and what is not known here
+        is asked for again with the bar that needs it."""
+        try:
+            from trader.data.market_session import calendar_name_for, session_intervals
+            name = calendar_name_for(contract.exchange, contract.primaryExchange)
+            if name is None or contract.secType in ('CASH', 'CRYPTO'):
+                return
+            today = dt.datetime.now(dt.timezone.utc).date()
+            for offset in range(-2, 3):         # today and the days beside it, on UTC's date and the venue's
+                session_intervals(name, today + dt.timedelta(days=offset))
+        except Exception as ex:
+            logging.warning('could not look up the sessions of %s ahead of its first tick: %s: %s',
+                            contract, type(ex).__name__, ex)
 
     def _note_trader_boot(self) -> bool:
         """Detect a trader_service RESTART and forget what it was publishing.
@@ -3241,6 +3282,7 @@ class StrategyRuntime():
                 if not exact:
                     raise ValueError(f'no exact contract for managed conId {conid}')
                 contract = SecurityDefinition.to_contract(exact[0])
+                self._look_up_sessions(contract)
                 self.trader_client.rpc().publish_contract(contract=contract, delayed=False)
                 self._published_conids.add(conid)
                 if from_ib:
@@ -3324,7 +3366,7 @@ class StrategyRuntime():
         )
         window_end = dateify(dt.datetime.now(), timezone=tz, make_eod=True)
 
-        cal = self._try_get_exchange_calendar(security)
+        cal = await asyncio.to_thread(self._try_get_exchange_calendar, security)
         if cal is not None:
             try:
                 # Off the loop: the coverage query costs ~0.25 s per instrument
@@ -3621,7 +3663,7 @@ class StrategyRuntime():
         every instrument still waiting, since IB was unreachable for all.
         """
         pending, failures, done = self._backfill_state()
-        targets = self._backfill_targets()
+        targets = await asyncio.to_thread(self._backfill_targets)
         # One shared frame per (conId, bar_size): fetch it once per pass, with
         # the widest window any strategy declares for it.
         widest: Dict[tuple, int] = {}
@@ -3648,7 +3690,7 @@ class StrategyRuntime():
             name = strategy.name or 'unknown'
             try:
                 if security is None:
-                    security_definitions = self.trader_client.rpc().resolve_symbol(conId)
+                    security_definitions = await asyncio.to_thread(self.trader_client.rpc().resolve_symbol, conId)
                     self._say_declared_conid(strategy, conId, security_definitions)
                     if not security_definitions:
                         logging.error('could not find security definition for conId {} for strategy {}'
@@ -3811,6 +3853,43 @@ class StrategyRuntime():
             if history is not None:
                 history.shutdown()
 
+    def _subscribe_at_start(self) -> None:
+        """The start's subscriptions, one call to the trader after another: run
+        in a thread. An error leaves the start as it always did."""
+        # todo: i'm not sure the runtime should automagically subscribe here.
+        # it's probably up to the strategy how they want to secure data
+        for strategy in list(self.strategy_implementations):
+            if strategy.conids:
+                for conId in strategy.conids:
+                    security_definitions = self.trader_client.rpc().resolve_symbol(conId)
+                    if strategy not in self.strategy_implementations:
+                        break               # retired by a reload meanwhile, which subscribes what replaced it
+                    self._say_declared_conid(strategy, conId, security_definitions)
+                    # Only the row whose conId is the one declared (owner
+                    # decision 58): never whatever answered. An answer that
+                    # holds only OTHER rows is said above and is not
+                    # subscribed, and the strategy carries on with its other
+                    # instruments, as in a reconcile pass. It is NOT put in
+                    # ERROR for it: that stays what the start does when
+                    # NOTHING answers - a strategy in ERROR is handed no bars
+                    # at all, so its own SELL of what it holds would stop
+                    # where it goes out today.
+                    exact_definitions = self._exact_definitions(security_definitions, conId)
+                    if exact_definitions:
+                        self.subscribe(strategy, SecurityDefinition.to_contract(exact_definitions[0]))
+                    elif security_definitions:
+                        pass
+                    else:
+                        logging.error('could not find security definition for conId {} for strategy {}. Disabling strategy.'
+                                      .format(conId, strategy))
+                        strategy.on_error(
+                            Exception('could not find security definition for conId {} for strategy {}. Disabling strategy.'
+                                      .format(conId, strategy))
+                        )
+
+            if strategy.universe and strategy in self.strategy_implementations:
+                self.subscribe_universe(strategy, strategy.universe)
+
     async def _run_services(self):
         logging.info('starting strategy_runtime')
         logging.debug('StrategyRuntime.run()')
@@ -3876,48 +3955,22 @@ class StrategyRuntime():
         # history backfill, which can take minutes - and not from the first
         # reconcile pass thirty seconds after that backfill returns. It reads
         # the executor's own list of holdings: no managed context is needed.
-        self._restore_exit_feeds()
+        #
+        # In a thread, like everything from here to the backfill: each is one
+        # call to the trader after another, up to ten seconds each when it
+        # does not answer, and the loop keeps the time exits, the tick intake
+        # and the RPC server going meanwhile.
+        await asyncio.to_thread(self._restore_exit_feeds)
 
         # Before any tick can be dispatched: hold every instrument whose
         # history the backfill below is about to fetch. From here on a
         # reconcile may plan (and hold) the instruments of a strategy loaded
         # later: a pass will run for them.
         self._backfill_serving = True
-        self._mark_backfill_pending()
+        await asyncio.to_thread(self._mark_backfill_pending)
 
         logging.debug('subscribing to streams for all conids')
-
-        # todo: i'm not sure the runtime should automagically subscribe here.
-        # it's probably up to the strategy how they want to secure data
-        for strategy in self.strategy_implementations:
-            if strategy.conids:
-                for conId in strategy.conids:
-                    security_definitions = self.trader_client.rpc().resolve_symbol(conId)
-                    self._say_declared_conid(strategy, conId, security_definitions)
-                    # Only the row whose conId is the one declared (owner
-                    # decision 58): never whatever answered. An answer that
-                    # holds only OTHER rows is said above and is not
-                    # subscribed, and the strategy carries on with its other
-                    # instruments, as in a reconcile pass. It is NOT put in
-                    # ERROR for it: that stays what the start does when
-                    # NOTHING answers - a strategy in ERROR is handed no bars
-                    # at all, so its own SELL of what it holds would stop
-                    # where it goes out today.
-                    exact_definitions = self._exact_definitions(security_definitions, conId)
-                    if exact_definitions:
-                        self.subscribe(strategy, SecurityDefinition.to_contract(exact_definitions[0]))
-                    elif security_definitions:
-                        pass
-                    else:
-                        logging.error('could not find security definition for conId {} for strategy {}. Disabling strategy.'
-                                      .format(conId, strategy))
-                        strategy.on_error(
-                            Exception('could not find security definition for conId {} for strategy {}. Disabling strategy.'
-                                      .format(conId, strategy))
-                        )
-
-            if strategy.universe:
-                self.subscribe_universe(strategy, strategy.universe)
+        await asyncio.to_thread(self._subscribe_at_start)
 
         logging.debug('starting connection to IB for historical data')
 
