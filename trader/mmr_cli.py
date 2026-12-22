@@ -28,7 +28,7 @@ from rich.table import Table
 from rich.text import Text
 from rich.markup import escape
 from trader.sdk import MMR, figure_in_full, resize_bound_refusal
-from typing import Any, Dict, List, NamedTuple, Optional, Tuple
+from typing import Any, Dict, List, NamedTuple, Optional, Set, Tuple
 
 import argparse
 import asyncio
@@ -12133,10 +12133,18 @@ def _handle_sweep_run(args: argparse.Namespace):
     # Execute each sweep sequentially (sweeps themselves are typically
     # small N; jobs within a sweep are what parallelize).
     import asyncio
-    asyncio.run(_run_sweeps_async(
-        manifest_yaml, per_sweep_plans,
-        bstore=bstore, auto_concurrency=_auto_concurrency,
-    ))
+    import signal
+    previous = signal.getsignal(signal.SIGINT)
+    try:
+        asyncio.run(_run_sweeps_async(
+            manifest_yaml, per_sweep_plans,
+            bstore=bstore, auto_concurrency=_auto_concurrency,
+        ))
+    finally:
+        # The sweep's own handler stops that sweep's children; left in place
+        # it would swallow the next Ctrl-C at the prompt.
+        if previous is not None and signal.getsignal(signal.SIGINT) is not previous:
+            signal.signal(signal.SIGINT, previous)
 
 
 async def _run_sweeps_async(
@@ -12155,14 +12163,26 @@ async def _run_sweeps_async(
     from trader.data.backtest_store import SweepRecord
 
     # SIGINT: let in-flight subprocess jobs finish and write what they can.
+    # A second one stops them.
     cancel_requested = {'flag': False}
+    running: Set[Any] = set()
 
     def _on_sigint(*_a):
+        if cancel_requested['flag']:
+            if not _json_mode:
+                console.print(f'\n[yellow]SIGINT again — stopping {len(running)} '
+                              f'running job(s)...[/]')
+            for proc in list(running):
+                try:
+                    os.killpg(proc.pid, signal.SIGTERM)     # each leads its own group
+                except (ProcessLookupError, PermissionError):
+                    pass                    # it ended by itself in this moment
+            return
         cancel_requested['flag'] = True
         if not _json_mode:
             console.print(
                 '\n[yellow]SIGINT received — waiting for in-flight jobs '
-                'to finish, then exiting gracefully...[/]'
+                'to finish, then exiting gracefully (again to stop them)...[/]'
             )
 
     try:
@@ -12198,7 +12218,7 @@ async def _run_sweeps_async(
         t0 = dt.datetime.now()
         results = await _execute_jobs_parallel(
             jobs, concurrency=concurrency, sweep_id=sweep_id,
-            cancel_flag=cancel_requested,
+            cancel_flag=cancel_requested, running=running,
         )
         elapsed = (dt.datetime.now() - t0).total_seconds()
 
@@ -12245,6 +12265,7 @@ async def _execute_jobs_parallel(
     concurrency: int,
     sweep_id: int,
     cancel_flag: Dict[str, bool],
+    running: Optional[Set[Any]] = None,
 ) -> List[Dict[str, Any]]:
     """Run ``jobs`` as parallel ``mmr backtest`` subprocesses, capped at
     ``concurrency``. Each child writes its own BacktestRecord with the
@@ -12252,12 +12273,14 @@ async def _execute_jobs_parallel(
 
     Skips any pending launches after ``cancel_flag['flag']`` is set, but
     does NOT kill subprocesses already running — a sweep that's 90% done
-    and gets interrupted still persists the 90%.
+    and gets interrupted still persists the 90%. ``running`` holds the
+    processes in flight, for a caller that does want to stop them.
     """
     import asyncio
     import sys
 
     sem = asyncio.Semaphore(concurrency)
+    in_flight: Set[Any] = running if running is not None else set()
     mmr_py = sys.executable
 
     async def _one(job: Dict[str, Any]) -> Dict[str, Any]:
@@ -12290,7 +12313,12 @@ async def _execute_jobs_parallel(
                 *cmd,
                 stdout=asyncio.subprocess.PIPE,
                 stderr=asyncio.subprocess.PIPE,
+                # Its own process group: a terminal's Ctrl-C goes to every
+                # process of the foreground group, and it is this command's
+                # to answer, not each child's.
+                process_group=0,
             )
+            in_flight.add(proc)
             try:
                 stdout, stderr = await asyncio.wait_for(
                     proc.communicate(), timeout=900,
@@ -12299,6 +12327,8 @@ async def _execute_jobs_parallel(
                 proc.kill()
                 await proc.wait()
                 return {'status': 'timeout', 'job': job}
+            finally:
+                in_flight.discard(proc)
             if proc.returncode != 0:
                 # Keep enough stderr to surface a Python traceback — the
                 # digest previously truncated at 500 chars + again at 200
