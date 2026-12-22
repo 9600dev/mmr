@@ -3154,6 +3154,33 @@ class MMR:
             out[p.id] = fill_outcome(mine, p.order_ids, qty, action=p.action)
         return out
 
+    def pending_duplicates(self, proposal_id: int) -> List[dict]:
+        """The OTHER proposals still open for approval that trade the same
+        instrument on the same side as ``proposal_id``, oldest first.
+
+        The same instrument is the same pinned conId - two listings can share
+        a ticker - or, when either proposal has no pin, the same symbol and
+        security type. A report: ``propose`` does not ask it and refuses
+        nothing because of it.
+        """
+        store = self._proposal_store()
+        pending = store.query(status='PENDING', limit=None)
+        this = next((p for p in pending if p.id == proposal_id), None)
+        if this is None:
+            return []
+        expired = {p.id for p in store.expire_stale(self._proposal_ttl(), dry_run=True)}
+
+        def same_instrument(other) -> bool:
+            pins = [(p.metadata or {}).get('con_id') for p in (this, other)]
+            if all(pins):
+                return str(pins[0]) == str(pins[1])
+            return (this.symbol, this.sec_type) == (other.symbol, other.sec_type)
+
+        return [{'proposal_id': p.id, 'action': p.action, 'symbol': p.symbol, 'quantity': p.quantity,
+                 'amount': p.amount, 'created_at': str(p.created_at or ''), 'source': p.source}
+                for p in reversed(pending)
+                if p.id not in expired and p.id != this.id and p.action == this.action and same_instrument(p)]
+
     def proposals(self, status: Optional[str] = None, limit: int = 50) -> pd.DataFrame:
         """List proposals. No trader_service needed.
 

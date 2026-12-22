@@ -64,7 +64,7 @@ DELETED_COUNTER = 'proposals_this_cycle'
 
 # The helpers the cycle prompt may name: reads, and `propose`.
 PROMPT_MAY_CALL = frozenset({'status', 'portfolio_snapshot', 'portfolio_diff', 'market_hours', 'portfolio_risk',
-                             'session_status', 'ideas', 'propose'})
+                             'session_status', 'proposals', 'ideas', 'propose'})
 
 # The third phase's heading, whole: it names no number.
 PROPOSE_HEADING = '\n## PHASE 3: PROPOSE\n'

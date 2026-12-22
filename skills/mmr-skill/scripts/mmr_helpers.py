@@ -3860,6 +3860,10 @@ class MMRHelpers:
         ``action``: "BUY" | "SELL". ``group`` auto-registers the symbol
         into the named group. ``exchange``/``currency`` for international.
 
+        ``data["pending_duplicates"]`` lists the other proposals still PENDING
+        for the same instrument and side (null: they could not be read). The
+        proposal is made all the same: each one approved is one more order.
+
         ``enrich_news=True`` calls the local ``~/dev/scraper`` scraper at
         ``http://127.0.0.1:8089`` (or ``$NEWS_SERVICE_URL``) and appends
         the top ``enrich_news_limit`` article excerpts as a

@@ -4093,6 +4093,18 @@ def _proposal_group_warning(mmr: MMR, proposal_id, group) -> Optional[str]:
     return str(warning) if warning else None
 
 
+def _pending_duplicates(mmr: MMR, proposal_id) -> Optional[list]:
+    """The other proposals still pending for the same instrument and side as the
+    one just made (``MMR.pending_duplicates``); None when that could not be
+    read. A report about a proposal that is already stored: never an error of
+    the command."""
+    try:
+        return list(mmr.pending_duplicates(proposal_id))
+    except Exception as ex:
+        logging.warning('propose: the other pending proposals could not be read: %s', ex)
+        return None
+
+
 def _proposed_option(args: argparse.Namespace):
     """What `propose` was told about ONE option contract.
 
@@ -4287,6 +4299,7 @@ def _handle_propose(mmr: MMR, args: argparse.Namespace):
     # (found 2026-12-21: the command said nothing and `group show` knew no
     # such group).
     group_warning = _proposal_group_warning(mmr, proposal_id, getattr(args, 'group', ''))
+    duplicates = _pending_duplicates(mmr, proposal_id)
 
     if _json_mode:
         # Fetch the stored proposal to get sizing_result from metadata
@@ -4309,6 +4322,9 @@ def _handle_propose(mmr: MMR, args: argparse.Namespace):
             'sizing_result': sizing,
             'snapshot': snapshot_info,
             'leverage': leverage_info,
+            # Other proposals still PENDING for this instrument and side: each
+            # one approved is one more order. null: they could not be read.
+            'pending_duplicates': duplicates,
         }
         if option is not None and detail:
             # The contract as IB has just confirmed it for the review block
@@ -4353,6 +4369,12 @@ def _handle_propose(mmr: MMR, args: argparse.Namespace):
             logging.debug('propose: the stored option proposal could not be read back: %s', ex)
     if group_warning:
         console.print(f'[yellow]warning: {escape(group_warning)}[/yellow]')
+    if duplicates:
+        _print_words(f'warning: already pending for {args.action} {args.symbol}: '
+                     + ', '.join(f'#{other["proposal_id"]}' for other in duplicates)
+                     + ' - each one that is approved is one more order', 'yellow')
+    elif duplicates is None:
+        _print_words('warning: whether the same trade is already pending could not be read', 'yellow')
 
     # An option, future or pair that states no size and could not be sized on
     # its own quote is stored with NO size, and approval will send nothing:

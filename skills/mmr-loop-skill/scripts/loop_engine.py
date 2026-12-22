@@ -392,26 +392,27 @@ If any position moved >{move_threshold:.1%}, note it for deeper analysis.
 ## PHASE 2: ANALYZE
 Run these sequentially (DuckDB single-writer lock):
 1. `await MMRHelpers.portfolio_risk()` — check warnings, HHI, group budgets
-2. `await MMRHelpers.session_status()` — check remaining_positions capacity"""
+2. `await MMRHelpers.session_status()` — check remaining_positions capacity
+3. `await MMRHelpers.proposals()` — the proposals already PENDING"""
 
         if loc and tickers:
             tickers_str = json.dumps(tickers)
             prompt += f"""
-3. `await MMRHelpers.ideas("{preset}", location="{loc}", tickers={tickers_str}, num={cls.config['scan_num']})` — scan for ideas"""
+4. `await MMRHelpers.ideas("{preset}", location="{loc}", tickers={tickers_str}, num={cls.config['scan_num']})` — scan for ideas"""
         elif tickers:
             tickers_str = json.dumps(tickers)
             prompt += f"""
-3. `await MMRHelpers.ideas("{preset}", tickers={tickers_str}, num={cls.config['scan_num']})` — scan for ideas"""
+4. `await MMRHelpers.ideas("{preset}", tickers={tickers_str}, num={cls.config['scan_num']})` — scan for ideas"""
         else:
             prompt += f"""
-3. `await MMRHelpers.ideas("{preset}", num={cls.config['scan_num']})` — scan for ideas"""
+4. `await MMRHelpers.ideas("{preset}", num={cls.config['scan_num']})` — scan for ideas"""
 
         prompt += f"""
 
 Analyze results:
 - Flag positions that moved significantly
 - Note any risk warnings (concentration, group over-budget, correlated clusters)
-- Identify actionable ideas from the scan (score > 6, not already held)
+- Identify actionable ideas from the scan (score > 6, not already held, no PENDING proposal for it on the same side)
 - If remaining_positions = 0, do NOT propose new positions
 
 ## PHASE 3: PROPOSE
@@ -427,6 +428,7 @@ result = await MMRHelpers.propose(symbol, "BUY", confidence=X,
 
         prompt += """)
 # result["data"]["proposal_id"] and result["data"]["sizing_result"]["reasoning"]
+# result["data"]["pending_duplicates"]: the same trade was already pending — say so in the DIGEST
 ```
 
 Set confidence based on signal strength: scan score 8+/10 → 0.8, 6-8 → 0.6, <6 → skip.

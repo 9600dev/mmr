@@ -42,7 +42,7 @@ PRE-FLIGHT → MONITOR → ANALYZE → PROPOSE → DIGEST → (sleep) → PRE-FL
 
 **ANALYZE**: Only runs when MONITOR finds something interesting (positions moved, market open, new cycle). Runs `portfolio_risk()` for warnings, scans with `ideas()` using rotating presets (momentum → mean-reversion → breakout → volatile → gap-down), checks news for held positions.
 
-**PROPOSE**: Creates trade proposals via `propose()` with auto-sizing (ATR-adjusted), group tagging, confidence scores, and reasoning. Never auto-executes — proposals wait for user approval.
+**PROPOSE**: Creates trade proposals via `propose()` with auto-sizing (ATR-adjusted), group tagging, confidence scores, and reasoning. Never auto-executes — proposals wait for user approval. ANALYZE reads what is already pending first, so an idea found again is not proposed again; `propose()` also names other pending proposals for the same trade in `pending_duplicates`.
 
 **DIGEST**: Writes cycle summary to memory (persists across compactions), compacts context with `compact("drop-helpers-results")`, sleeps until next cycle.
 
