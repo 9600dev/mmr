@@ -102,6 +102,60 @@ def test_pit_build_empty_table_falls_back_to_start(tmp_path):
     assert bpu.incremental_window(db, dt.date(2024, 7, 5), dt.date(2024, 7, 1)) == (dt.date(2024, 7, 1), dt.date(2024, 7, 5))
 
 
+class _FailsOnce(FakeMassive):
+    """The vendor does not answer for one day the first time it is asked."""
+    def __init__(self, days, bad):
+        super().__init__(days)
+        self.bad = bad
+
+    def get_grouped_daily_aggs(self, day, adjusted=True):
+        if day == self.bad.isoformat() and day not in self.calls:
+            self.calls.append(day)
+            raise ConnectionError('Read timed out')
+        return super().get_grouped_daily_aggs(day, adjusted=adjusted)
+
+
+def _build_main(tmp_path, monkeypatch, client, *argv):
+    """The script as the nightly job runs it, on a store in ``tmp_path``."""
+    import massive
+    from trader.container import Container
+    history = str(tmp_path / 'hist.duckdb')
+    monkeypatch.setattr(massive, 'RESTClient', lambda *a, **k: client)
+    monkeypatch.setattr(Container, 'instance', classmethod(
+        lambda cls: SimpleNamespace(config=lambda: {'history_duckdb_path': history})))
+    monkeypatch.setattr(sys, 'argv', ['build_pit_universe.py', '--sleep', '0', *argv])
+    return bpu.main(), DuckDBConnection(history)
+
+
+def test_a_day_the_vendor_did_not_answer_for_is_asked_for_again(tmp_path, monkeypatch, capsys):
+    """The next run resumes after the newest stored day, so a day passed over
+    while a later one was stored was never asked for again (DATA-6)."""
+    days = _sessions(5)
+    client = _FailsOnce(days, bad=days[2])
+    window = ('--incremental', '--start', days[0].isoformat(), '--end')
+    status, db = _build_main(tmp_path, monkeypatch, client, *window, days[3].isoformat())
+    assert status == 1
+    assert bpu.stored_sessions(db) == set(days[:2]), 'nothing after the day that failed'
+    assert client.calls == [d.isoformat() for d in days[:3]]
+    assert f'{days[2]}: Read timed out' in capsys.readouterr().out
+
+    status, db = _build_main(tmp_path, monkeypatch, client, *window, days[4].isoformat())
+    assert status == 0
+    assert bpu.stored_sessions(db) == set(days)
+
+
+def test_a_full_build_goes_on_past_a_failed_day_and_does_not_end_as_a_success(tmp_path, monkeypatch, capsys):
+    """It asks for every day that is not stored, so the same command run again
+    fills the hole; a start before the vendor's coverage must not block it."""
+    days = _sessions(4)
+    client = _FailsOnce(days, bad=days[0])
+    window = ('--start', days[0].isoformat(), '--end', days[3].isoformat())
+    status, db = _build_main(tmp_path, monkeypatch, client, *window)
+    assert status == 1 and bpu.stored_sessions(db) == set(days[1:])
+    status, db = _build_main(tmp_path, monkeypatch, client, *window)
+    assert status == 0 and bpu.stored_sessions(db) == set(days)
+
+
 # ------------------------------------------------------------- fundamentals ---
 
 class FakeResponse:

@@ -68,7 +68,7 @@ def last_stored_session(db):
 
 
 def run_build(db, client, start: dt.date, end: dt.date, top: int = 800,
-              sleep: float = 0.0, log=print) -> dict:
+              sleep: float = 0.0, log=print, stop_at_error: bool = False) -> dict:
     """Fetch every weekday session in ``[start, end]`` that is NOT already
     stored and write its top-``top`` names.
 
@@ -77,6 +77,10 @@ def run_build(db, client, start: dt.date, end: dt.date, top: int = 800,
     never rewrites an older row (``INSERT OR REPLACE`` only ever sees new
     sessions). ``client`` needs ``get_grouped_daily_aggs(iso_day, adjusted=True)``
     - the Massive ``RESTClient`` or a test fake. Returns the run's counters.
+
+    ``stop_at_error``: end at the first day the vendor did not answer for. The
+    incremental mode needs it: it resumes after the NEWEST stored day, so a
+    day passed over while a later one was stored is never asked for again.
     """
     import pandas as pd
     from trader.data.bar_quality import impossible_mask, is_test_ticker
@@ -101,6 +105,9 @@ def run_build(db, client, start: dt.date, end: dt.date, top: int = 800,
             errors += 1
             if errors <= 5:
                 log(f'  {day}: {exc}')
+            if stop_at_error:
+                log(f'  stopped: {day} and the days after it are asked for by the next run')
+                break
             day += dt.timedelta(days=1)
             continue
         if not bars:
@@ -204,8 +211,8 @@ def main() -> int:
             print(f'up to date: last stored session {start - dt.timedelta(days=1)}, '
                   f'nothing to fetch through {end}', flush=True)
             return 0
-    run_build(db, client, start, end, top=args.top, sleep=args.sleep,
-              log=lambda m: print(m, flush=True))
+    result = run_build(db, client, start, end, top=args.top, sleep=args.sleep,
+                       log=lambda m: print(m, flush=True), stop_at_error=args.incremental)
 
     # The validation that proves it worked: how much of the historical
     # membership is GONE today? If this is near zero the build is still
@@ -225,6 +232,9 @@ def main() -> int:
         print(f'GONE from the recent list:        {r[2]} '
               f'({100*r[2]/max(r[0],1):.0f}% of history)')
         print('  Those are the names whose absence biased every prior result.')
+    if result['errors']:
+        print(f"\n{result['errors']} day(s) could not be fetched and are not stored: run this again")
+        return 1
     return 0
 
 
