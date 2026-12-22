@@ -39,6 +39,7 @@ import math
 import os
 import pandas as pd
 import threading
+import time
 import uuid
 import zmq
 
@@ -369,6 +370,19 @@ def label_session_currency(summary: dict, base_currency: str,
             " portfolio.daily_pnl is the exception: it adds each position's daily PnL in that "
             "instrument's currency without conversion (see portfolio.daily_pnl_currency).")
     return summary
+
+
+# How long a caller of ``pending_proposal_details`` may go on using what a pinned
+# conId was found to be. Any change of the proposal's row ends it at once.
+REVIEW_CHECK_TTL_S = 60.0
+
+
+def check_was_not_made(con_id_check: Any) -> bool:
+    """A proposal's ``con_id_check`` that holds no answer at all: the catalogue,
+    or IB for an option, did not reply (``'not checked: conId N is in no local
+    universe'`` IS an answer)."""
+    said = str(con_id_check or '')
+    return said.startswith('not checked') and 'could not be asked' in said
 
 
 _PLACEHOLDER_AUTHORS = {'na', 'n/a', 'n.a.', 'none', 'null', 'unknown', 'nan', '-'}
@@ -3293,8 +3307,53 @@ class MMR:
     def proposal_detail(self, proposal_id: int) -> Optional[dict]:
         """Get full proposal detail as dict. No trader_service needed."""
         p = self._proposal_store().get(proposal_id)
-        if not p:
-            return None
+        return self._detail_of(p, self._pin_review(p)) if p else None
+
+    def pending_proposal_details(self, checks: Dict[int, tuple]) -> Dict[int, Any]:
+        """``{id: proposal_detail}`` of every PENDING proposal, for a page that is
+        drawn again every few seconds. One read of the store.
+
+        ``checks`` is the caller's memory of what each pinned conId was found
+        to be, so that the catalogue - and IB, for an option - is not asked
+        about an unchanged proposal at every drawing. An entry is used only
+        for a row equal in EVERY field to the one it was made for, for at most
+        ``REVIEW_CHECK_TTL_S``; a check that could not be made is not kept.
+        Everything else in a detail comes from the row as just read. A
+        proposal that cannot be described holds the exception instead.
+        """
+        details: Dict[int, Any] = {}
+        kept: Dict[int, tuple] = {}
+        for p in self._proposal_store().query(status='PENDING', limit=None):
+            if p.id is None:
+                continue
+            try:
+                row, until, review = checks.get(p.id, ('', 0.0, {}))
+                if row != repr(p) or time.monotonic() >= until:
+                    review, until = self._pin_review(p), time.monotonic() + REVIEW_CHECK_TTL_S
+                if not check_was_not_made(review['con_id_check']):
+                    kept[p.id] = (repr(p), until, review)
+                details[p.id] = self._detail_of(p, review)
+            except Exception as ex:
+                details[p.id] = ex
+        checks.clear()
+        checks.update(kept)
+        return details
+
+    def _pin_review(self, p) -> dict:
+        """What the conId approval is pinned to IS, asked now and never read from
+        the metadata: ``con_id``, ``con_id_check`` and, for an option, ``contract``."""
+        review: Dict[str, Any] = {}
+        review['con_id'], review['con_id_check'] = self._pinned_conid_review(p)
+        # An option: the pin is checked against IB's own answer for the
+        # expiration, strike and right the proposal states (no universe holds
+        # an option, so the catalogue check above can only say "not checked"),
+        # and the contract IB confirmed is shown in words.
+        option_review = self._option_pin_review(p)
+        if option_review is not None:
+            review['con_id_check'], review['contract'] = option_review
+        return review
+
+    def _detail_of(self, p, review: dict) -> dict:
         detail = {
             'id': p.id,
             'symbol': p.symbol,
@@ -3329,16 +3388,9 @@ class MMR:
             'rejection_reason': p.rejection_reason,
             'group': p.group,
         }
-        # The conId approval is pinned to, and what the local catalogue says
-        # that conId is - asked NOW, never read from the metadata (below).
-        detail['con_id'], detail['con_id_check'] = self._pinned_conid_review(p)
-        # An option: the pin is checked against IB's own answer for the
-        # expiration, strike and right the proposal states (no universe holds
-        # an option, so the catalogue check above can only say "not checked"),
-        # and the contract IB confirmed is shown in words.
-        option_review = self._option_pin_review(p)
-        if option_review is not None:
-            detail['con_id_check'], detail['contract'] = option_review
+        # The conId approval is pinned to, and what that conId was found to be
+        # (``_pin_review``).
+        detail.update(review)
         if p.status == 'EXECUTED':
             detail['fill'] = self._proposal_fill_outcomes([p]).get(
                 p.id, {'outcome': 'unknown', 'filled_quantity': None,

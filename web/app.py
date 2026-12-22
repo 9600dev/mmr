@@ -186,6 +186,32 @@ _ENABLED_STATES = {'RUNNING', 'WAITING_HISTORICAL_DATA', 'INSTALLED'}
 _mmr_lock = threading.Lock()
 _mmr: Optional[Any] = None
 
+# What one page may spend waiting for trader_service: all its sections together,
+# and any one of them, so that a request nobody answers does not take the others'
+# time. The SDK's own 30 s per request would add up to minutes, and an approval
+# waits for the lock meanwhile. An approval or a rejection is not a page read and
+# keeps the SDK's budget.
+PAGE_READS_S = 2.0
+SECTION_READS_S = 1.0
+_page = threading.local()           # .until: the running section's deadline, on the thread that reads a page
+
+
+class _BoundedClient:
+    """The SDK's RPC client while a page section is read: a request gets what is
+    left of the section's time, and none is sent once that is over."""
+
+    def __init__(self, client, until: float):
+        self._client, self._until = client, until
+
+    def __getattr__(self, name):
+        return getattr(self._client, name)
+
+    def rpc(self, return_type=None, *, timeout: Optional[float] = None):
+        left = self._until - time.monotonic()
+        if left <= 0:
+            raise TimeoutError("not asked: the page's time for trader_service was over")
+        return self._client.rpc(return_type=return_type, timeout=left if timeout is None else min(left, timeout))
+
 
 def _get_mmr():
     global _mmr
@@ -205,8 +231,40 @@ def _reset_mmr():
     _mmr = None
 
 
+def _bounded(fn: Callable[[Any], Any], until: float):
+    mmr = _get_mmr()
+    client = getattr(mmr, '_client', None)
+    if client is None:
+        return fn(mmr)
+    mmr._client = _BoundedClient(client, until)
+    try:
+        return fn(mmr)
+    finally:
+        mmr._client = client
+
+
+def _page_read(fn: Callable[[Any], Any], until: float):
+    """``_call`` for a page section: neither the wait for the lock nor the
+    requests outlast ``until``."""
+    if not _mmr_lock.acquire(timeout=max(0.0, until - time.monotonic())):
+        raise TimeoutError('not read: another request is using the connection to trader_service')
+    try:
+        try:
+            return _bounded(fn, until)
+        except ConnectionError:
+            _reset_mmr()
+            if time.monotonic() >= until:
+                raise
+            return _bounded(fn, until)
+    finally:
+        _mmr_lock.release()
+
+
 def _call(fn: Callable[[Any], Any], *, retry: bool = True):
     """Run an SDK op under the shared lock, reconnecting once on drop."""
+    until = getattr(_page, 'until', None)
+    if until is not None:
+        return _page_read(fn, until)
     with _mmr_lock:
         try:
             return fn(_get_mmr())
@@ -324,13 +382,13 @@ def fetch_strategies() -> list[dict]:
 
 def _review_terms(detail: dict) -> tuple[str, str]:
     """Format only the fields from MMR.proposal_detail's trusted block."""
-    from trader.sdk import figure_in_full
+    from trader.sdk import check_was_not_made, figure_in_full
     p = detail['trusted']
     if p.get('status') != 'PENDING':
         raise ValueError('No longer pending')
     contract = p.get('contract')
     check = p.get('con_id_check') or ''
-    if check.startswith('DIFFERS') or check == 'not an integer':
+    if check.startswith('DIFFERS') or check == 'not an integer' or check_was_not_made(check):
         raise ValueError(check)
     if p.get('sec_type') in ('OPT', 'FOP') and not contract:
         raise ValueError(check or 'Option contract unverified')
@@ -358,15 +416,29 @@ def _review_terms(detail: dict) -> tuple[str, str]:
     return name, ' · '.join(t for t in terms if t)
 
 
+# What the pinned conIds of the pending proposals were found to be
+# (``MMR.pending_proposal_details``, which says when an entry is used).
+_REVIEW_CHECKS: dict = {}
+
+
 def fetch_proposals() -> list[dict]:
     # No status filter -> every proposal, with a 'status' column.
     rows = _records(_call(lambda m: m.proposals(limit=100)))
+    details: dict = {}
+    unread: Exception = ValueError('No longer pending')
+    if any(r.get('status') == 'PENDING' for r in rows):
+        try:
+            details = _call(lambda m: m.pending_proposal_details(_REVIEW_CHECKS))
+        except Exception as ex:
+            unread = ex
     for r in rows:
         r['instrument'] = r.get('contract') or r['symbol']
         r['terms'] = r.get('order') or ''
         if r.get('status') == 'PENDING':
             try:
-                detail = _call(lambda m: m.proposal_detail(int(r['id'])))
+                detail = details.get(int(r['id']), unread)
+                if isinstance(detail, Exception):
+                    raise detail
                 r['instrument'], r['terms'] = _review_terms(detail)
             except Exception as ex:
                 r['review_error'] = f'Cannot verify terms ({ex})'
@@ -429,21 +501,26 @@ def _fetch_sections():
         'positions': fetch_positions,
         'snapshot': lambda: fetch_snapshot(sections['positions']),
         'status': fetch_status,
-        'risk': lambda: fetch_risk(sections['positions']),
         'risk_limits': fetch_risk_limits,
         'strategies': fetch_strategies,
-        'proposals': fetch_proposals,
         'trading_mode': fetch_trading_mode,
+        'proposals': fetch_proposals,
+        # Last: reading its price history can take longer than all the others.
+        'risk': lambda: fetch_risk(sections['positions']),
     }
     timings: dict[str, float] = {}
+    page_until = time.monotonic() + PAGE_READS_S
     for key, fn in fetchers.items():
         t0 = time.perf_counter()
+        _page.until = min(page_until, time.monotonic() + SECTION_READS_S)
         try:
             sections[key] = fn()
         except Exception as exc:  # noqa: BLE001 - surface, don't crash the page
             logger.warning('dashboard section %s failed: %s', key, exc)
             sections[key] = None
             errors[key] = f'{type(exc).__name__}: {exc}'
+        finally:
+            _page.until = None
         timings[key] = (time.perf_counter() - t0) * 1000.0
 
     sections['positions'] = _records(sections.get('positions'))

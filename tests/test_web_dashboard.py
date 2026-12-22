@@ -71,6 +71,10 @@ class FakeMMR:
     def proposal_detail(self, pid):
         return {'trusted': {'symbol': SYMBOLS[pid % 15], 'order_type': 'MARKET', 'status': 'PENDING'}}
 
+    def pending_proposal_details(self, checks):
+        rows = self.proposals(limit=100)
+        return {int(pid): self.proposal_detail(int(pid)) for pid in rows[rows.status == 'PENDING'].id}
+
     def proposals(self, status=None, limit=50):
         return pd.DataFrame([{
             'id': i, 'created': '11/05 09:3{0}'.format(i % 10), 'symbol': SYMBOLS[i % 15],
