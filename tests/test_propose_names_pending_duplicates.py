@@ -16,7 +16,8 @@ import logging
 
 import pytest
 
-from agent_surface_harness import load_loop_engine
+from agent_surface_harness import (load_loop_engine, no_role_from_the_shell,  # noqa: F401 (fixtures)
+                                   nothing_leaves_the_process)
 from approve_pipeline_fakes import CATALOGUE, FX, RecordingRpc, make_sdk
 from trader import mmr_cli
 
