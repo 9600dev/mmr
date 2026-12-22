@@ -8,8 +8,9 @@ services:
     # on the next pull. Bump deliberately: stock run.sh / common.sh must still
     # match what scripts/ib-gateway-run.sh patches. Override: IB_GATEWAY_TAG.
     image: ghcr.io/gnzsnz/ib-gateway:${IB_GATEWAY_TAG:-10.53.1b}
-    # unless-stopped so IB Gateway comes back after a host reboot / Docker restart
-    # (the mmr container depends on it). OOM kills still surface on the last-exit
+    # unless-stopped so IB Gateway comes back whenever the Docker engine does
+    # (the mmr container depends on it) - after a host reboot that is not by
+    # itself: see the mmr service below. OOM kills still surface on the last-exit
     # state (RestartCount / OOMKilled=true); availability wins for an always-on
     # trading stack. (Was `on-failure` to keep the OOM signal visible.)
     restart: unless-stopped
@@ -74,9 +75,12 @@ services:
     build:
       context: .
       dockerfile: Dockerfile
-    # unless-stopped so the live trading stack survives a host reboot / Docker
-    # Desktop restart / sleep — critical for an always-on trading system that
+    # unless-stopped so the trading stack comes back after a crash and whenever
+    # the Docker engine starts — critical for an always-on trading system that
     # must be up for market opens, nightly backups, and armed strategies.
+    # A HOST REBOOT is not covered by it: Docker Desktop on a Mac starts when a
+    # user logs in, so with FileVault on (and no automatic login) nothing runs
+    # until somebody does. docs/MONITORING.md, "After a reboot of the host".
     # Trade-off vs the old `on-failure`: an OOM kill now auto-restarts (visible as
     # a rising RestartCount / State.OOMKilled=true on the last exit) rather than
     # staying stopped. At ~3% steady-state memory that risk is remote, and

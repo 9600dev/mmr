@@ -47,6 +47,23 @@ sessions — **re-arm both monitors immediately after**, then run `mmr verify`.
 already running (it used to `rm -f` both containers): it is safe to run against
 a live stack, and it is not a way to restart one — use `-d` then `-u`, or `-g`.
 
+### After a reboot of the host
+
+Nothing starts by itself until somebody logs in. The containers come back when
+the Docker engine starts (`restart: unless-stopped`), and Docker Desktop on a Mac
+starts at login: with FileVault on and no automatic login, a power cut or a
+system update leaves the machine at its unlock screen. Until then there is no
+strategy or time exit, no stop repair, no backup and no scheduled job, and no
+message says so. Stops already working at IBKR stay there.
+
+1. Log in. If Docker keeps its disk image on an external drive, see that the
+   drive is mounted.
+2. `docker ps` until both containers read `(healthy)`. The MMR container starts
+   its services only once the gateway has logged in; on live that is an attended
+   login (IBKR Mobile). If a container is missing: `./run.sh`.
+3. `mmr verify`, then `./scripts/pycron_status.py --all` for the jobs that were
+   missed, and re-arm both monitors.
+
 ## Database timing and concurrent CLI reads
 
 Use the same machine, service versions and paper workload when comparing runs.
