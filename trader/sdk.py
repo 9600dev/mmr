@@ -3542,10 +3542,11 @@ class MMR:
 
         A stale APPROVED row (a claimed approval that never reached a terminal
         state — e.g. #74, APPROVED since 2026-07-27) can be retired too, but
-        only with NO broker evidence: no recorded order ids and no working IB
-        order whose orderRef names this proposal. That check needs
-        trader_service; without it, or with evidence, this refuses (raises
-        ValueError) — reconcile against the broker first.
+        only with NO broker evidence: no recorded order ids, nothing under its
+        intent in the trader's journal and no working IB order whose orderRef
+        names this proposal. That check needs trader_service; without it, or
+        with evidence, this refuses (raises ValueError) — reconcile against the
+        broker first.
         """
         store = self._proposal_store()
         p = store.get(proposal_id)
@@ -3572,6 +3573,15 @@ class MMR:
                 known = [int(o.get('orderId', 0) or 0) for o in (snapshot.get('orders') or [])
                          if isinstance(o, dict)]
                 fills = snapshot.get('executions') or []
+                # With no order on record for the intent the trader lists every
+                # execution in its journal, whoever it belongs to. They are this
+                # proposal's only when the trader reserved an order for it.
+                if not known and not (snapshot.get('intent_claim') or {}).get('reserved_orders'):
+                    if snapshot.get('journal_healthy') is False:
+                        raise ValueError(f'proposal #{proposal_id} is APPROVED; cannot verify there is no broker '
+                                         "order: the trader's order journal is not healthy (`mmr status`)")
+                    if snapshot.get('journal_healthy') is True:
+                        fills = []
                 if known or fills:
                     raise ValueError(
                         f'proposal #{proposal_id} has broker evidence under intent {intent_id!r} '
