@@ -1298,6 +1298,10 @@ def _an_exit_and_an_open_outstanding(store: IntentStore) -> dict:
 
 def _intent_questions(intents: dict) -> dict:
     asked = {('all', None): lambda store: store.all()}
+    # The two that hand out, or judge a row by, what this connection has already decoded.
+    asked['view', None] = lambda store: store.view()
+    asked['all', 'where it is not finished'] = lambda store: store.all(
+        where=lambda row: row['status'] not in ('FILLED', 'CANCELLED', 'REJECTED', 'RESOLVED'))
     for name, intent_id in intents.items():
         asked['get', name] = lambda store, intent_id=intent_id: store.get(intent_id)
     for strategy, conid in OWNERS:
@@ -1335,7 +1339,8 @@ def test_the_executors_intents_asked_for_again_after_another_connection_wrote_ar
 @pytest.mark.parametrize('kind, prepare, questions_about, writes, every', [
     (ServerOrderJournal, _an_open_claimed_and_an_exit_with_an_order_out, _server_questions, _ANOTHER_CONNECTION,
      {'get', 'get_many', 'reservations', 'list_reservations', 'max_order_id', 'settlements'}),
-    (IntentStore, _an_exit_and_an_open_outstanding, _intent_questions, _ANOTHER_EXECUTOR, {'get', 'all'}),
+    (IntentStore, _an_exit_and_an_open_outstanding, _intent_questions, _ANOTHER_EXECUTOR,
+     {'get', 'all', 'view'}),
 ], ids=['the server journal', "the executor's intents"])
 def test_between_them_the_writes_above_change_the_answer_to_every_kind_of_question(
         kind, prepare, questions_about, writes, every):
@@ -2830,10 +2835,10 @@ _EVERY_NAME_OF = {
         {'claim', 'reserve_order', 'finish', 'discard_order', 'settle_reservations', 'record_settlement'},
         set()),
     IntentStore: (
-        {'get', 'all', 'submitted_recently'},
+        {'get', 'all', 'view', 'submitted_recently'},
         {'create', 'update', 'observe_bar_count', 'adopt_protective', 'retain_exit_scope', 'retain_exit_successor',
          'finish_exit_request', 'restore_exit'},
-        {'cached', 'has_pending_open', 'preview_bar_progress', 'preview_bar_count', 'protective_identity'}),
+        {'cached', 'last_known', 'has_pending_open', 'preview_bar_progress', 'preview_bar_count', 'protective_identity'}),
 }
 
 
