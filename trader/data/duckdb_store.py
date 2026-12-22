@@ -546,9 +546,10 @@ class DuckDBDataStore(DataStore):
 
         return int(self._db.execute_atomic(_run))
 
-    def write(self, symbol: str, df: pd.DataFrame) -> None:
+    def write(self, symbol: str, df: pd.DataFrame) -> int:
+        """Upsert by (symbol, date, bar_size); returns the number of rows stored."""
         if df.empty:
-            return
+            return 0
 
         # Work with a copy so we don't mutate the caller's DataFrame
         write_df = df.copy()
@@ -607,6 +608,8 @@ class DuckDBDataStore(DataStore):
 
         # Replace only the incoming keys. A range DELETE also removes bars
         # written by another downloader between this frame's observations.
+        # A row without a close says "the source had nothing for this date" and
+        # never takes the place of a bar that is stored for it.
         # execute_atomic owns the transaction, including registration/cleanup.
         def _write(conn):
             conn.register('__write_df', write_df)
@@ -616,12 +619,24 @@ class DuckDBDataStore(DataStore):
                     WHERE stored.symbol = incoming.symbol
                       AND stored.date = incoming.date
                       AND stored.bar_size IS NOT DISTINCT FROM incoming.bar_size
+                      AND (incoming.close IS NOT NULL OR stored.close IS NULL)
                 """)
-                conn.execute(f"INSERT INTO {self.TABLE_NAME} SELECT * FROM __write_df")
+                return conn.execute(f"""
+                    INSERT INTO {self.TABLE_NAME} SELECT * FROM __write_df AS incoming
+                    WHERE incoming.close IS NOT NULL OR NOT EXISTS (
+                        SELECT 1 FROM {self.TABLE_NAME} AS stored
+                        WHERE stored.symbol = ? AND stored.close IS NOT NULL
+                          AND stored.date = incoming.date
+                          AND stored.bar_size IS NOT DISTINCT FROM incoming.bar_size)
+                """, [symbol]).fetchone()[0]
             finally:
                 conn.unregister('__write_df')
 
-        self._db.execute_atomic(_write)
+        stored = int(self._db.execute_atomic(_write))
+        if stored < len(write_df):
+            logging.info('kept %d stored bar(s) of %s that a no-data marker would have replaced',
+                         len(write_df) - stored, symbol)
+        return stored
 
     def delete(self, symbol: str) -> None:
         self._db.execute(

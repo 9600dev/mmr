@@ -9,7 +9,7 @@ from trader.data.data_access import SecurityDefinition
 from trader.data.universe import Universe
 from trader.listeners import ib_informational
 from trader.objects import BarSize, WhatToShow
-from typing import Any, cast, List, Optional, Union
+from typing import Any, cast, List, Optional, Set, Union
 
 import asyncio
 import calendar
@@ -217,6 +217,10 @@ class IBHistoryWorker():
         # __handle_error logs every errorEvent message itself (classified), so
         # ib_async's raw "Error <code>, reqId ..." line would be a duplicate.
         ib_informational.quiet_handled_errors(self.ib_client)
+        # Requests ib_async gave up on after its time limit. It returns the
+        # same empty list for those as for "no bars" and says so only here.
+        self.unanswered: Set[int] = set()
+        self.ib_client.requestTimeoutEvent += self.__handle_timeout
 
         self.error_code: int = 0
         self.error_string: str = ''
@@ -234,7 +238,16 @@ class IBHistoryWorker():
         self.error_string = ''
         self.error_contract = None
 
+    def __handle_timeout(self, request):
+        self.unanswered.add(request.reqId)
+
     def __handle_error(self, reqId, errorCode, errorString, contract):
+        if reqId in self.unanswered:
+            # What IB says to the cancel of a request already given up on (162
+            # "query cancelled") is not about the request now waiting.
+            logging.debug('late error for unanswered request %s: %s %s', reqId, errorCode, errorString)
+            return
+
         self.error_code = errorCode
         self.error_string = errorString
         self.error_contract = contract
@@ -277,6 +290,7 @@ class IBHistoryWorker():
         if self.__handle_error not in self.ib_client.errorEvent:
             self.ib_client.errorEvent += self.__handle_error
 
+        self.unanswered.clear()         # a new connection numbers its requests again
         self.ib_client.connect(
             host=self.ib_server_address,
             port=self.ib_server_port,
@@ -298,6 +312,7 @@ class IBHistoryWorker():
         if self.__handle_error not in self.ib_client.errorEvent:
             self.ib_client.errorEvent += self.__handle_error
 
+        self.unanswered.clear()
         await self.ib_client.connectAsync(
             host=self.ib_server_address,
             port=self.ib_server_port,
@@ -461,12 +476,14 @@ class IBHistoryWorker():
                             break
                         raise IBNoDataError(
                             'error_code: {}, error_string: {}'.format(code, msg))
-                    # unknown 162 variant — treat as no-data to avoid crashing
-                    logging.warning('unrecognized 162 error, treating as no-data: {}'.format(msg))
-                    raise IBNoDataError(
-                        'error_code: {}, error_string: {}'.format(code, msg))
 
+                # Any other 162 ("query cancelled", "pacing violation") says
+                # that the request failed, not that there is nothing.
                 raise Exception('error_code: {}, error_string: {}'.format(code, msg))
+
+            if getattr(result, 'reqId', None) in self.unanswered:
+                raise TimeoutError('IB did not answer the request for {} history of conId {} ending {}'.format(
+                    bar_size, contract.conId, utcify_str(current_date)))
 
             if result:
                 df_result = bars_to_frame(result).set_index('date')

@@ -112,3 +112,53 @@ def test_without_a_clock_argument_it_uses_the_real_one():
     future = missing_session_days(pd.DatetimeIndex([]), _ts('2099-01-04').to_pydatetime(),
                                   _ts('2099-01-05').to_pydatetime(), NY)
     assert list(future) == []
+
+
+# ── a marker never takes the place of a bar ─────────────────────────────────
+
+def _frame(rows):
+    """Daily rows ``(day, close or None)`` as the IB worker returns them."""
+    index = pd.DatetimeIndex([_syd(day) for day, _ in rows], name='date')
+    closes = [float('nan') if close is None else close for _, close in rows]
+    return pd.DataFrame({'open': closes, 'high': closes, 'low': closes, 'close': closes,
+                         'volume': [float('nan') if close is None else 1000.0 for _, close in rows],
+                         'average': closes, 'bar_count': [None if close is None else 9 for _, close in rows],
+                         'bar_size': '1 day', 'what_to_show': 1}, index=index)
+
+
+def _stored(store):
+    rows = store.library._db.execute('SELECT date, close FROM tick_data ORDER BY date', fetch='all')
+    return [(str(pd.Timestamp(day).tz_convert(SYDNEY).date()), close) for day, close in rows]
+
+
+def test_a_marker_never_replaces_a_stored_bar(tmp_duckdb_path):
+    """`mmr history ib --force` wrote markers over 25 real daily closes: a daily
+    marker has the same key as the day's bar."""
+    import exchange_calendars
+    from trader.data.data_access import TickStorage
+    from trader.objects import BarSize
+
+    calendar = exchange_calendars.get_calendar('XASX')
+    store = TickStorage(tmp_duckdb_path).get_tickdata(BarSize.Days1)
+    assert store.write(4036812, _frame([('2026-12-01', 50.0), ('2026-12-02', 51.0)]), exchange_calendar=calendar) == 2
+    # one marker over a bar, one where nothing is stored, one bar that replaces a bar
+    written = store.write(4036812, _frame([('2026-12-01', None), ('2026-12-02', 52.0), ('2026-12-03', None)]),
+                          exchange_calendar=calendar)
+    assert _stored(store) == [('2026-12-01', 50.0), ('2026-12-02', 52.0), ('2026-12-03', None)]
+    assert written == 2                                                 # what was stored, not what was handed over
+
+
+def test_a_bar_replaces_a_marker_and_a_marker_is_not_stored_twice(tmp_duckdb_path):
+    import exchange_calendars
+    from trader.data.data_access import TickStorage
+    from trader.objects import BarSize
+
+    calendar = exchange_calendars.get_calendar('XASX')
+    store = TickStorage(tmp_duckdb_path).get_tickdata(BarSize.Days1)
+    markers = _frame([('2026-12-01', None), ('2026-12-02', None)])
+    assert store.write(4036812, markers, exchange_calendar=calendar) == 2
+    assert store.write(4036812, markers, exchange_calendar=calendar) == 2
+    store.write(4036812, _frame([('2026-12-01', 50.0)]), exchange_calendar=calendar)
+    assert _stored(store) == [('2026-12-01', 50.0), ('2026-12-02', None)]
+    # another instrument's bar on that day keeps nothing out
+    assert store.write(265598, _frame([('2026-12-01', None)]), exchange_calendar=calendar) == 1

@@ -560,8 +560,7 @@ class Data():
             symbol, contract, data_frame, exchange_calendar, now)
         if data_frame.empty:
             return 0
-        self.library.write(symbol, data_frame)
-        return len(data_frame)
+        return self.library.write(symbol, data_frame)
 
     def _drop_unclosed_sessions(self, symbol: str, contract, data_frame: pd.DataFrame,
                                 exchange_calendar: Optional['ExchangeCalendar'],
