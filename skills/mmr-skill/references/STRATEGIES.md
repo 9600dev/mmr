@@ -134,7 +134,7 @@ Getting this wrong injects lookahead bias that looks like a spectacularly profit
 
 ### Detecting lookahead before it ships
 
-Use ``trader.simulation.lookahead_check.assert_no_lookahead`` in your strategy's test file — it's a one-line guard that runs `precompute` on the full series and on progressively-truncated copies, then asserts values at past indices don't change when future bars are hidden:
+Use ``trader.simulation.lookahead_check.assert_no_lookahead`` in your strategy's test file — it's a one-line guard that runs `precompute` on the full series and on progressively-truncated copies, then asserts values at past indices don't change when future bars are hidden, and that `on_bar` does not read ahead:
 
 ```python
 from trader.simulation.lookahead_check import assert_no_lookahead
@@ -473,7 +473,7 @@ The five tests above describe ONE run. They cannot tell you that the run was the
 1. its **walk-forward** out-of-sample return beats the instrument's buy-and-hold over the same window AND the best-of-N of the beta-matched negative control (`mmr walk-forward ... --live-semantics`; `scripts/negative_control.py`);
 2. **PBO < 0.35** for the sweep it came from (`mmr sweep overfit <sweep_id>`; 0.5 means the search had no skill);
 3. **selection stability ≥ 0.5** across the walk-forward folds;
-4. **DSR ≥ 0.95**, the Sharpe deflated for every evaluation the source has had (`mmr strategies gauntlet ... --min-dsr 0.95` enforces it).
+4. **DSR ≥ 0.95**, the Sharpe deflated for every evaluation the source has had (`mmr strategies gauntlet ... --min-dsr 0.95` enforces it, on a `--live-semantics` run at the same parameters).
 
 PSR is not on that list. Use the headline metrics and the five tests to REJECT a run early (a profit factor under 1.5, a bootstrap CI that straddles zero, negative skew with fat tails, clustered losses); do not use them to accept one.
 

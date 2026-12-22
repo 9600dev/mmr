@@ -42,9 +42,10 @@ until 2026-11-16: `scripts/start_services.sh` names the jobs pycron loads and th
 missing from the list. `python scripts/pycron_status.py --all` must list it.)* For the last completed NYSE session it does the "every
 session" steps below for every sleeve that has a targets file — bars, the
 split history, the split adjustment of the stored prices, `reconcile`,
-`track` — and, when that session was the first of its month and
-the sleeve has no targets file for it, the monthly steps 1 and 2 plus a
-dry-run `plan`, saved to
+`track` — and, while the sleeve has no targets file for the month's first
+session, for at most five sessions counting that one, the monthly steps 1 and 2
+plus a dry-run `plan`, for that first session whichever evening it is; after the
+five the job says MISSED and fails. The plan is saved to
 `~/.local/share/mmr/reports/sleeve_<sleeve>_<session>_plan.txt`. Candidate,
 capital and params come from the sleeve's newest targets file; the capital is
 passed on as text that reads back as exactly the declared number, not rounded
@@ -58,8 +59,8 @@ trader.rebalance plan --sleeve <name>` after the order has finished and
 `reconcile` has run.
 
 **What is still yours:** step 3 from `propose` on. The job never proposes,
-approves or trades (D15). The morning after a month's first session, read the
-saved plan, then `propose`, review and approve before the open; the fills are
+approves or trades (D15). The morning after the plan is saved, read it,
+then `propose`, review and approve before the open; the fills are
 journaled by that evening's run.
 
 A failed step stops the later steps of that sleeve and fails the job, which
@@ -159,8 +160,9 @@ carrying the strategy source sha256) and, published first as an atomic pair,
 and coverage. It **refuses** (exit 2, nothing written) when:
 
 - the latest stored session is not `--as-of` (STALE BARS: repeat step 1 with `--end D`);
-- the newest stored filing acceptance is more than 7 days before `--as-of`
-  (STALE FUNDAMENTALS; `--max-fundamentals-lag-days` adjusts);
+- no refresh without a problem (`fetch_fundamentals.py --incremental` records
+  each one) began at or after the close of `--as-of` (STALE FUNDAMENTALS;
+  `--max-fundamentals-lag-days` allows an earlier one, default 0);
 - `--as-of` is not a rebalance session for the strategy (it holds: nothing to trade);
 - `--params` names a cell outside the registered grid (D02);
 - the result would violate D08 (weights outside (0, 1], sum above 1.0);

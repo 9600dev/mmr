@@ -110,6 +110,9 @@ behaviour on every reachable input, reason given. **residual** = behavioural and
 
 ### trader/lowfreq_live/targets.py — 73 survivors: 44 cosmetic, 29 equivalent, 0 residual
 
+(Since 2026-12-22 `check_freshness` asks whether the sources were asked and read, not how old the newest filing is.
+Its entries and those of `latest_fundamentals_acceptance` below describe the code before that; the next pass redoes them.)
+
 * Cosmetic text: `validate_targets_document` #2,3,4,9,10,11,12,21,29,30,48,49,50,74,75,76,78,79,80,102,113,130,131,132; `check_freshness` #3,4,5,20,21,22,23; `compute_targets` #68,69,70,78,97,99,102,103,104,105,116,168; `write_targets` #20.
 * Equivalent:
   * `written_weight_sum__mutmut_4` — sum of Decimals without a Decimal(0) start is still a Decimal

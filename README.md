@@ -122,7 +122,7 @@ This needs `uv`, and Docker or Podman unless an IB Gateway or TWS is already lis
 |---------|--------------|
 | `./run.sh [start]` | Start MMR: in Docker, or with `--no-docker` / `--hybrid` on this machine |
 | `./run.sh stop` | Stop what start started: the services on this machine and the Docker stack (with `--no-docker` / `--hybrid`: the services only) |
-| `./run.sh restart` | A clean restart (Docker: rebuild, recreate, verify) |
+| `./run.sh restart` | A clean restart (Docker: rebuild, recreate, verify; on the host, type `--live` / `--config` again) |
 | `./run.sh status` | What is running and where: the services' launcher, the service ports, the gateway port, the containers |
 | `./run.sh cli` | The interactive CLI, once the services are up (any mode) |
 | `./run.sh setup` | The setup wizard only |

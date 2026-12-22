@@ -224,7 +224,7 @@ unambiguous proposal-status divergences remains a deliberate future opt-in.
   console lines that corrupt `--json`; guard rendering behind `_json_mode`.
 - **Sweep exception safety** (`mmr_cli.py:6001`): one unexpected job exception
   (or parent crash) leaves the sweep half-finalised; wrap per-job + finalize.
-- **Sweep SIGINT-restore** (`mmr_cli.py:5841`): save/restore the handler
+- ~~**Sweep SIGINT-restore**~~ (closed 2026-12-22, RESEARCH-10) (`mmr_cli.py:5841`): save/restore the handler
   (deferred earlier as a re-indent; do it with a small context manager).
 - **Data-download trader_service probe leak** (`mmr_cli.py:7323`): dead cleanup
   branch leaks the RPC client on a failed probe.
@@ -673,8 +673,8 @@ old basis), intraday bars fail the symbol with the repair command.
   split in a roster instrument the live frame's history half is on the old
   basis for up to `historical_days_prior` days, and the stored series keeps a
   seam the refresh path will not see (its own overlap is then on the new
-  basis). The nightly audit's `large_jump` reports it when the ratio is over
-  25%. The fix has the same shape - an overlap fetch and a rebuild of the
+  basis). The nightly audit's `large_jump` reports it when the price moves
+  by more than 30% between two sessions (intraday series since 2026-12-22). The fix has the same shape - an overlap fetch and a rebuild of the
   look-back window - at the cost of one more IB history request per
   instrument per priming.
 - **I2. A stored bar the source no longer returns, inside a forced window.**
@@ -1015,6 +1015,9 @@ This replaces the "Recommended sequence" of July 2026, which ordered
 Clusters A to E: A, B, C and D are done (their own headings say when), and
 of E the snapshot subscriptions and the shortable-shares stream are done.
 
+- **The review of 2026-12-22** ([`AUDIT_2026-12-22.md`](AUDIT_2026-12-22.md)) has
+  its own list: 60 findings, repaired but for three the owner put off and what
+  its "What is left" names.
 - **The order path is not listed here.** Its open work is the record's
   "Open questions for the owner" and "Not built"
   ([`REMEDIATION_2026-12.md`](REMEDIATION_2026-12.md)) and the execution

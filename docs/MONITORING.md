@@ -113,7 +113,8 @@ strategy controls, role-restricted commands and interactive output use
 the regular CLI.
 
 The CLI falls back when the helper is absent, saturated, has a different
-configuration or takes over 1.5 seconds to reply. A worker crash loop
+configuration, runs code that was replaced since it started (it then restarts
+itself) or takes over 1.5 seconds to reply. A worker crash loop
 disables the optimization until the next restart. The trading services
 stay up. To compare the two paths inside the running container, use
 
@@ -142,7 +143,8 @@ atomically on every poll (once a minute):
 - `scheduler.last_poll`: the heartbeat. If it stops advancing, nothing is
   being scheduled, whatever `docker ps` or the port-7425 check says.
 
-The same per-job fields are on the status page (`http://<host>:7425/`).
+The same fields, without `last_output_tail`, are on the status page
+(`http://<host>:7425/`).
 
 `scripts/monitor_health.sh` prints a `[monitor_health] pycron: ...` line when
 any of these change (and `pycron: scheduled jobs OK` when they clear):
@@ -755,7 +757,7 @@ follow the newest session file and switch automatically after a restart.
 | scheduled jobs: last result of each, missed runs, scheduler heartbeat | `pycron_status.json` (read by `monitor_health.sh`); full output in `pycron_cron.log` |
 | ib_async internals (incl. G5's harmless `KeyError: 81` decoder noise) | console + `logs/debug.log` only |
 | 10197 competing live session: first per outage at ERROR, per-contract repeats at WARNING, then `market data still dark ... re-requested N` / `RECOVERED` | `trader_service_<ts>.log` (`ibreactivex`); only the first reaches `errors.log` |
-| everything, all levels, one cross-session file | `logs/debug.log` (not session-stamped; rotates in place) |
+| everything at DEBUG and above, one cross-session file | `logs/debug.log` (not session-stamped; rotates in place) |
 | what an `mmr` command or the prompt logged at WARNING or above (for example `mmr approve`'s `order(s) ... were submitted, but the proposal is ..., not APPROVED`), each line labelled `[mmr <command> pid=N]` | `logs/cli.log` (not session-stamped; rotates in place). The monitors do not read it, and a command writes no service-named file |
 
 ## The pulse (why silence is a signal)
@@ -795,6 +797,11 @@ absence. The pulses make liveness positively visible:
   (followed by ` executor=frozen:<account>` while the executor's holdings were
   written under another account than the one the trader is on: it acts on none
   of them until the stack runs on that account again)
+  and, each only when it is not zero, by the executor's danger signs:
+  ` unprotected=N` (holdings with no stop on record), ` unknown_intents=N`,
+  ` emergency_exits=N`, ` stops_not_reported=N`, ` exec_queue_age=Ns` (work that
+  has waited 30 s or more for the executor's thread), ` backfill_failed=[conid,…]`
+  and ` audit_overflow=N`. `mmr verify` has an `executor` row for the same.
 
 Reads:
 - `ticks_60s` **all zero while a traded market is open** → the feed is dead

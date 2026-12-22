@@ -67,6 +67,8 @@ FROM tick_data WHERE symbol = ? AND bar_size = '1 min'
 | pure noise (0% drift) | 2.04 | 2.13 | +18.6% |
 | beta-matched (+16.2%/yr) | **2.26** | **2.40** | **+22.0%** |
 
+(Recorded before backtests charged the broker's minimum commission, 2026-12-22.)
+
 A +22% backtest with profit factor 2.40 is what this machine produces from
 data containing nothing. Any result in that neighbourhood carries no
 information about the strategy.
@@ -206,7 +208,8 @@ could. Treat a passing PSR as evidence of nothing.
 
 **Note, 2026-12-20.** The DSR row can be enforced by the gauntlet itself
 since 2026-07-30: `mmr strategies gauntlet <file> --class <Class> --min-dsr
-0.95` makes stage S5 (the Sharpe deflated for every evaluation the source has
+0.95`, with the deployment's `--param` and after a `--live-semantics` backtest
+at the same parameters (2026-12-22), makes stage S5 (the Sharpe deflated for every evaluation the source has
 ever had) a gate that fails closed. Without the flag S4 (PSR) and S5 are
 record-only, so a gauntlet PASS says the file is safe to run and says nothing
 about an edge: when PSR or DSR is under 0.95 the result carries

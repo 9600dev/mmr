@@ -1305,3 +1305,27 @@ with the id the same commit has in the published history:
 Everywhere else in the repository (the other documents, the tests, the scripts) a commit id that was
 quoted from the earlier history was replaced on 2026-12-16 by the id the same commit has in the published
 history.
+
+## 2026-12-22 — correction: the momentum figures came from a book that could not sell
+
+`load_pit_panel` (`scripts/pit_panel.py`) dropped a name's prices on the day it left the top 500, and
+the panel backtest cannot fill what has no price. The 2026-09-29 entry ("membership-filtered PIT prices
+froze every leaver in the book") found this and repaired the low-frequency harness, not the script. It
+corrects the momentum figures of 2026-07-30 and every later sentence that quotes them.
+
+With exits that fill, on the November research snapshot (2016-09 to 2026-07, 5 bps slippage, $0.005 a
+share, 50 bps borrow on shorts):
+
+| 12-1 momentum | published | old panel, run again | repaired panel |
+|---|---|---|---|
+| long/short, Sharpe | 0.16 | 0.17 | **0.28** (t 0.8) |
+| long/short, CAGR and drawdown | drawdown -46.4% | 1.4%, -31.8% | 2.9%, -19.0% |
+| long-only, Sharpe | 0.75 | 0.74 | **0.66** |
+| walk-forward against equal weight | 0.71 / 0.94 | not run | **0.68 / 0.61** |
+
+Two statements are withdrawn. The traded Sharpe did not fall on the honest universe while the IC rose:
+the present-day universe gives 0.17 on the same engine. And long-only momentum does not lose to owning
+the universe: the equal-weight benchmark was flattered most. Its excess is 6.7% a year at t 1.6, and
+3.3% at t 0.8 once its beta of 1.33 is allowed for; PBO is 0.73 to 0.76. **No deployment conclusion
+changes: nothing here meets a threshold.** The size tilt was not run again (withdrawn on 2026-11-15 for
+another reason), and these scripts charge no minimum per order.

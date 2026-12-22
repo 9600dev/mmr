@@ -112,7 +112,7 @@ Strategy import, construction, installation and callbacks run in a spawned child
 process. It receives a price-frame copy, context and read-only data facades, with
 no supported trader/runtime mutation API. Default budgets are 60 seconds for
 initialization, 5 seconds per callback, 32 MiB per serialized frame, and a bounded
-pending queue sized to the subscription set (maximum 256). Timeout, process exit
+pending queue sized to the subscription set (no maximum since 2026-12-22). Timeout, process exit
 or overflow puts that strategy into ERROR and revokes openings. Stateful
 callbacks are not silently allowed to skip an overloaded bar.
 
@@ -966,7 +966,10 @@ Profitability evaluation is separate from these execution guarantees.
 ## Backup and operational evidence
 
 Backups include DuckDB plus SQLite's committed WAL state through the SQLite
-backup API, per-file hashes and a snapshot interval manifest. Only complete
+backup API, per-file hashes and a snapshot interval manifest. They also hold the
+sleeves' targets files and the configuration's `*.yaml` with their keys blanked
+(`files` in the manifest); a restore writes a targets file only where there is
+none and never writes configuration. Only complete
 snapshots replace `latest` or remove a complete recovery point. Incomplete
 automatic snapshots are bounded: a completing run removes the ones older by
 name than its own, after `latest` has moved, and a failing run keeps the
