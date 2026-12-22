@@ -209,6 +209,11 @@ def _is_in_base_currency(payload) -> bool:
     return isinstance(payload, dict) and payload.get('currency') == 'CAD'
 
 
+def _daily_pnl_is_in_base_currency(payload) -> bool:
+    return (_is_in_base_currency(payload) and payload['daily_pnl_currency'] == 'CAD'
+            and payload['daily_pnl'] == pytest.approx(BASE_DAILY))
+
+
 # The header's three totals, as the book has them: per currency, in the
 # account's currency, and added as they come (what BUG-58 prints).
 PER_CURRENCY = {'Daily P&L': {'USD': 130.0, 'AUD': -50.0},
@@ -314,7 +319,7 @@ def _ledger_does_not_add_usd_to_aud(output) -> bool:
 
 REPORTS = [
     pytest.param(_status, _says_what_it_adds, id='status'),
-    pytest.param(_session, _says_what_it_adds, id='session'),
+    pytest.param(_session, _daily_pnl_is_in_base_currency, id='session'),
     pytest.param(_snapshot, _is_in_base_currency, id='portfolio-snapshot'),
     pytest.param(_risk, _is_in_base_currency, id='portfolio-risk'),
     pytest.param(_portfolio_header, _header_does_not_add_usd_to_aud, id='portfolio header'),
@@ -528,9 +533,15 @@ def test_status_rendered_never_shows_the_cross_currency_sum(tmp_path):
         assert 'AUD' in row and 'USD' in row
 
 
-def test_session_names_the_currencies_of_its_daily_pnl(tmp_path):
+def test_session_states_its_daily_pnl_in_base_currency(tmp_path):
     summary = _mmr(TWO_CURRENCIES, tmp_path).session_status()
     assert summary['base_currency'] == 'CAD'
+    assert summary['portfolio']['daily_pnl_currency'] == 'CAD'
+    assert summary['portfolio']['daily_pnl'] == pytest.approx(BASE_DAILY)
+
+
+def test_session_without_a_rate_names_the_currencies_of_its_daily_pnl(tmp_path):
+    summary = _mmr(TWO_CURRENCIES, tmp_path, fx={'CAD': 1.0, 'USD': 1.4}).session_status()
     assert summary['portfolio']['daily_pnl_currency'] == 'MIXED'
     assert summary['portfolio']['daily_pnl_currencies'] == ['AUD', 'USD']
     assert summary['portfolio']['daily_pnl'] == pytest.approx(RAW_DAILY)      # labelled, not converted

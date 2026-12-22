@@ -40,6 +40,7 @@ def _mmr(summaries, account_values):
     else:
         rpc.get_account_values.return_value = account_values
     rpc.get_portfolio_summary.return_value = summaries
+    rpc.get_fx_rates.return_value = {}            # no rate: what is added keeps its own currency
     rpc.get_ib_account.return_value = 'U1'
     rpc.get_status.return_value = {'ib_upstream_connected': True}
     rpc.get_trades.return_value = {}
@@ -89,8 +90,8 @@ def test_session_states_the_base_currency_next_to_every_usd_key():
 
 
 def test_session_daily_pnl_names_its_own_currency():
-    # daily_pnl is a sum of per-position PnL in each INSTRUMENT's currency; it
-    # is not the base-currency figure the rest of the block is.
+    # Without a rate daily_pnl is a sum of per-position PnL in each INSTRUMENT's
+    # currency; it is not the base-currency figure the rest of the block is.
     mmr = _mmr([_summary('AAPL', 'USD', 1, daily=-40.0),
                 _summary('MSFT', 'USD', 2, daily=15.0)], CAD_ACCOUNT)
     portfolio = mmr.session_status()['portfolio']

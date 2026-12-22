@@ -335,8 +335,9 @@ def label_session_currency(summary: dict, base_currency: str,
     (``base_currency``, ``currency`` in each block with amounts, and
     ``currency_note``). None means it was not read — never a guessed 'USD'.
 
-    ``portfolio.daily_pnl`` is NOT a base-currency figure: it sums each
-    position's daily PnL in that instrument's currency. It gets its own label:
+    ``portfolio.daily_pnl`` is a base-currency figure only when every
+    position's daily PnL could be converted; otherwise it is their sum as IB
+    reports them, each in its instrument's currency. It gets its own label:
     ``daily_pnl_currency`` is the single currency, 'MIXED' when positions span
     several (``daily_pnl_currencies`` lists them), None when there is nothing
     to sum or the portfolio was not read.
@@ -362,9 +363,11 @@ def label_session_currency(summary: dict, base_currency: str,
             'or no NetLiquidation currency) and is not necessarily USD')
     summary['currency_note'] = (
         f"Amounts are in {unit}, including every key with the historical '_usd' suffix "
-        '(config limits, capacity.remaining_usd, recommended_sizes.*.amount_usd). '
-        "portfolio.daily_pnl is the exception: it adds each position's daily PnL in that "
-        "instrument's currency without conversion (see portfolio.daily_pnl_currency).")
+        '(config limits, capacity.remaining_usd, recommended_sizes.*.amount_usd).')
+    if pnl_currencies and pnl_currencies != [base]:
+        summary['currency_note'] += (
+            " portfolio.daily_pnl is the exception: it adds each position's daily PnL in that "
+            "instrument's currency without conversion (see portfolio.daily_pnl_currency).")
     return summary
 
 
@@ -2253,9 +2256,10 @@ class MMR:
         ``base_currency`` is the currency IB reports NetLiquidation in ('' when
         the account values could not be read or carry none): the unit of
         net_liquidation, gross_position_value and available_funds.
-        ``pnl_currencies`` is the sorted set of INSTRUMENT currencies summed
-        into ``state.daily_pnl`` (per-position PnL is reported in each
-        instrument's currency and is not converted here), or None when the
+        ``pnl_currencies`` is the sorted set of currencies summed into
+        ``state.daily_pnl``: the base currency alone when every position's PnL
+        was converted to it (IB reports each in its instrument's currency),
+        those of the instruments when that could not be done, or None when the
         portfolio could not be read.
         """
         from trader.trading.position_sizing import PortfolioState
@@ -2300,6 +2304,21 @@ class MMR:
                         state.rpc_errors.append(
                             f'daily_pnl incomplete: {nan_count} position(s) missing PnL '
                             f'(subscription gap) — daily-loss limit may under-count')
+                    if base_currency and 'currency' in portfolio_df.columns:
+                        # The limit it is compared with is in the account's currency.
+                        try:
+                            earned = [(float(pnl), str(ccy or '')) for pnl, ccy in zip(col, portfolio_df['currency'])
+                                      if pnl == pnl and pnl != 0]
+                            if any(ccy != base_currency for _, ccy in earned):
+                                rates = self._fx_rates()
+                                state.daily_pnl_unconverted = state.daily_pnl
+                                state.daily_pnl = float(sum(self._to_base(pnl, ccy, rates) for pnl, ccy in earned))
+                            pnl_currencies = [base_currency]
+                        except Exception as e:
+                            state.daily_pnl_unconverted = None
+                            state.rpc_errors.append(
+                                f'daily_pnl is not converted to {base_currency} ({e}) — the daily-loss '
+                                f'limit is compared with the plain sum')
         except Exception as e:
             logger.warning('portfolio() RPC failed: %s', e)
             state.rpc_errors.append(f'portfolio: {type(e).__name__}: {e}')
@@ -2336,8 +2355,8 @@ class MMR:
         Amounts are in the ACCOUNT BASE CURRENCY, including every key with the
         historical ``_usd`` suffix; the result says which currency that is
         (``base_currency``, and ``currency`` in each block that carries
-        amounts). ``portfolio.daily_pnl`` is the exception and is labelled
-        separately — see ``label_session_currency``.
+        amounts). ``portfolio.daily_pnl`` is labelled separately: it is the
+        plain sum when a rate is missing — see ``label_session_currency``.
         """
         from trader.trading.position_sizing import PositionSizingConfig, PositionSizer
         config = PositionSizingConfig.load()
@@ -2847,6 +2866,15 @@ class MMR:
                 config = PositionSizingConfig.load()
                 state = self._get_portfolio_state()
                 sizer = PositionSizer(config, _gate_daily_loss_limit())
+
+                # An exit never loses its size to the conversion of the day's
+                # loss: where only the converted figure reaches the limit, an
+                # entry that is not positively an opening is sized on the plain sum.
+                _plain = state.daily_pnl_unconverted
+                if _plain is not None and -state.daily_pnl >= sizer.effective_daily_loss_limit > -_plain:
+                    _held = self._held_quantity(metadata.get('con_id') or metadata.get('conId'))
+                    if _held is None or (_held > 0 if action == 'SELL' else _held < 0):
+                        state.daily_pnl = _plain
 
                 # Build liquidity info from snapshot (gracefully degrades)
                 liq = None

@@ -4493,9 +4493,10 @@ class MMRHelpers:
         Currency: amounts are in the ACCOUNT BASE CURRENCY, including every key
         with the historical "_usd" suffix (remaining_usd, amount_usd, ...).
         data["base_currency"] names it (None if it could not be read) and each
-        block carries "currency". portfolio["daily_pnl"] is the exception — an
-        unconverted sum in the instruments' currencies; see
-        portfolio["daily_pnl_currency"] ("MIXED" when positions span several).
+        block carries "currency". portfolio["daily_pnl"] is converted too, unless
+        a rate is missing: portfolio["daily_pnl_currency"] then names the
+        instruments' currency ("MIXED" when positions span several) and
+        portfolio["rpc_errors"] says why.
 
         Example:
         status = await MMRHelpers.session_status()

@@ -228,8 +228,9 @@ def test_the_total_exposure_cap_binds_on_a_nearly_full_book(desk):
     ('at the position limit',
      [_position('AMD', AMD.con_id, 'USD', 100, 140.0, 25.0), _position('BHP', BHP.con_id, 'AUD', 900, 41.0, -10.0),
       _position('SHOP', SHOP.con_id, 'CAD', 50, 120.0, 5.0)], 3, 'max_positions'),
-    # Down 2,500 USD and 1,000 AUD against a 2,000 limit: past it as the raw sum
-    # the sizer is handed today (3,500) and in the account's currency (2,910).
+    # Down 2,500 USD and 1,000 AUD against a 2,000 limit: past it in the
+    # account's currency (2,910), which is what the sizer is handed, and as the
+    # raw sum (3,500).
     ('past the daily loss limit',
      [_position('AMD', AMD.con_id, 'USD', 100, 140.0, -2_500.0),
       _position('BHP', BHP.con_id, 'AUD', 900, 41.0, -1_000.0)], 20, 'daily_loss_limit'),
@@ -269,8 +270,8 @@ def test_the_risk_gates_daily_loss_limit_reaches_the_sizer(
     at 1,000). The gate's limit is read here by the real
     ``_gate_daily_loss_limit`` from a trader.yaml on disk.
 
-    The day is down 3,000 USD and 2,000 AUD: 5,000 as the raw sum the sizer is
-    handed today, 3,980 in the account's currency - past 1,000 and nowhere near
+    The day is down 3,000 USD and 2,000 AUD: 3,980 in the account's currency, which
+    the sizer is handed, and 5,000 as the raw sum - past 1,000 and nowhere near
     50,000 whichever of the two is meant. With the sizing limit at 50,000 only
     the gate's 1,000 can refuse.
     """

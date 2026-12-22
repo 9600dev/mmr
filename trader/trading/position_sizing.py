@@ -231,6 +231,9 @@ class PortfolioState:
     gross_position_value: float = 0.0
     available_funds: float = 0.0
     daily_pnl: float = 0.0
+    # The same day added in the instruments' own currencies, when daily_pnl was
+    # converted from them; None when nothing was. Read by MMR.propose alone.
+    daily_pnl_unconverted: Optional[float] = None
     position_count: int = 0
     pending_proposal_value: float = 0.0   # sum of PENDING proposal amounts
     rpc_errors: List[str] = field(default_factory=list)

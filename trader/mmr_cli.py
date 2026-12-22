@@ -6813,8 +6813,8 @@ def _handle_session(mmr: MMR, args: argparse.Namespace):
         port_table.add_row('Available Funds', _cell(_money(port["available_funds"])))
         pnl_color = 'green' if port['daily_pnl'] >= 0 else 'red'
         pnl_sign = '+' if port['daily_pnl'] > 0 else ''
-        # Not a base-currency figure: per-position PnL in each instrument's
-        # currency, added up. Say which, or that it mixes several.
+        # The account's currency, or - when a rate is missing - each position's
+        # PnL in its instrument's currency, added up. Say which.
         pnl_ccy = port.get('daily_pnl_currency')
         if pnl_ccy == 'MIXED':
             pnl_unit = f' ({"+".join(port.get("daily_pnl_currencies") or [])} added, not converted)'
