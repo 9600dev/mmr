@@ -1254,10 +1254,13 @@ def build_parser() -> argparse.ArgumentParser:
              'measured across thirteen sweeps it scored >=0.96 on every one, '
              'including families with PBO of 70%% and 90%%. DSR re-benchmarks it '
              'against the best of N trials, where N is every evaluation this '
-             'source has ever had. 0.95 is the conventional bar. Fails closed.')
+             'source has ever had. The Sharpe is that of the newest '
+             '--live-semantics backtest of this source with these --params; '
+             'with none it fails. 0.95 is the conventional bar.')
     strat_gauntlet_p.add_argument('--min-psr', dest='min_psr', type=float, default=None,
-                                  help='Enforce PSR >= F from the latest backtest of this exact '
-                                       'source hash (default: record-only, never fails on absence)')
+                                  help='Enforce PSR >= F on the newest --live-semantics backtest of '
+                                       'this source with these --params; fails when there is none '
+                                       '(default: record-only)')
     strat_gauntlet_p.add_argument('--name', default=None,
                                   help='Deployment name to record (default: class name)')
     strat_gauntlet_p.add_argument(
@@ -8164,42 +8167,113 @@ def _gauntlet_run_battery(cls, bar_size: Optional[str] = None,
     return result
 
 
+def _gauntlet_configuration(cls, params: Optional[Dict[str, Any]]) -> Dict[str, Any]:
+    """Every parameter the strategy holds under ``params``: the class's own
+    upper-case values with the overrides on top. A run that states a default
+    in full and one that leaves it out are the same configuration. In JSON's
+    terms, because that is how a stored run's parameters come back."""
+    from trader.strategy.parameters import DEFAULT_SESSION_TZ
+
+    held: Dict[str, Any] = {'SESSION_TZ': DEFAULT_SESSION_TZ}
+    if cls is not None:
+        held.update({k: getattr(cls, k) for k in dir(cls) if k.isupper()})
+    held.update({k: v for k, v in (params or {}).items() if not k.startswith('_')})
+    return json.loads(json.dumps(held, default=str))
+
+
+def _gauntlet_matching_run(store, code_hash: str, class_name: str, cls,
+                           params: Optional[Dict[str, Any]],
+                           bar_size: Optional[str]) -> Tuple[Optional[Dict[str, Any]], str]:
+    """``(run, '')`` for the newest stored run of the configuration this
+    gauntlet run is about, or ``(None, why)``.
+
+    The configuration is the class, the exact source, every parameter, the
+    bar size when one was given, and the execution a deployment gets: the
+    executor's (``--live-semantics``). S4 and S5 used to take the last run
+    saved for the source, whatever its parameters: after a sweep that is the
+    grid cell that happened to finish last, and a losing configuration passed
+    on another one's Sharpe (docs/AUDIT_2026-12-22.md, RESEARCH-2).
+    """
+    rows = store.db.execute(
+        "SELECT id, params, bar_size, conids FROM backtest_runs "
+        "WHERE code_hash = ? AND class_name = ? ORDER BY created_at DESC, id DESC",
+        [code_hash, class_name], fetch='all') or []
+    if not rows:
+        return None, 'no backtest run recorded for this code_hash'
+
+    wanted = _gauntlet_configuration(cls, params)
+    other_params = other_bar = other_execution = 0
+    matching: List[Dict[str, Any]] = []
+    for run_id, stored, run_bar_size, conids in rows:
+        try:
+            run_params = json.loads(stored or '{}')
+        except ValueError:
+            run_params = None
+        if not isinstance(run_params, dict) or _gauntlet_configuration(cls, run_params) != wanted:
+            other_params += 1
+        elif bar_size and run_bar_size != bar_size:
+            other_bar += 1
+        elif run_params.get('_execution_mode') not in ('live', 'pyramid_fixed'):
+            other_execution += 1
+        else:
+            matching.append({'run_id': run_id, 'bar_size': run_bar_size,
+                             'conids': json.loads(conids or '[]'),
+                             'execution_mode': run_params['_execution_mode']})
+
+    # A deployment is single-lot unless it says otherwise.
+    single_lot = [run for run in matching if run['execution_mode'] == 'live']
+    matching = single_lot or matching
+    sizes = sorted({run['bar_size'] for run in matching})
+    if len(sizes) > 1:
+        return None, (f'runs of this configuration are stored at {" and ".join(sizes)}: '
+                      f'say which one is deployed with --bar-size')
+    if matching:
+        return matching[0], ''
+    left_out = [text for count, text in (
+        (other_params, f'{other_params} with other parameters'),
+        (other_bar, f'{other_bar} at another bar size'),
+        (other_execution, f'{other_execution} not run under --live-semantics')) if count]
+    return None, (f'no stored run of this configuration; {len(rows)} run(s) of this source: '
+                  f'{", ".join(left_out)}. Backtest it with --live-semantics and the '
+                  f'parameters to be deployed, then run the gauntlet again')
+
+
 def _gauntlet_check_psr(code_hash: str, duckdb_path: str,
-                        min_psr: Optional[float]) -> Dict[str, Any]:
-    """S4: PSR of the latest backtest run for this exact source hash.
-    Record-only unless ``min_psr`` is given; never fails on absence."""
+                        min_psr: Optional[float], class_name: str, cls=None,
+                        params: Optional[Dict[str, Any]] = None,
+                        bar_size: Optional[str] = None) -> Dict[str, Any]:
+    """S4: PSR of the newest backtest run of this exact configuration
+    (``_gauntlet_matching_run``). Record-only unless ``min_psr`` is given;
+    with it, a PSR that cannot be computed fails."""
     from types import SimpleNamespace
 
     from trader.data.backtest_store import BacktestStore
 
     result: Dict[str, Any] = {'min_psr': min_psr}
+    unknown = 'fail' if min_psr is not None else 'not_evaluated'
     try:
         store = BacktestStore(duckdb_path)
+        run, why = _gauntlet_matching_run(store, code_hash, class_name, cls, params, bar_size)
         row = store.db.execute(
-            "SELECT id, trades_json, equity_curve_json, bar_size FROM backtest_runs "
-            "WHERE code_hash = ? ORDER BY created_at DESC, id DESC LIMIT 1",
-            [code_hash], fetch='one',
-        )
+            "SELECT trades_json, equity_curve_json, bar_size FROM backtest_runs WHERE id = ?",
+            [run['run_id']], fetch='one') if run else None
     except Exception as ex:
         result.update({
-            'status': 'not_evaluated',
+            'status': unknown,
             'note': f'backtest store unavailable: {type(ex).__name__}: {ex}',
         })
         return result
 
-    if not row:
-        result.update({
-            'status': 'not_evaluated',
-            'note': 'no backtest run recorded for this code_hash',
-        })
+    if not run or not row:
+        result.update({'status': unknown, 'note': why})
         return result
 
-    record = SimpleNamespace(trades_json=row[1], equity_curve_json=row[2], bar_size=row[3])
+    record = SimpleNamespace(trades_json=row[0], equity_curve_json=row[1], bar_size=row[2])
     stats, reason = _compute_bt_stats(record)
-    result['run_id'] = row[0]
+    result.update(run)
     if stats.psr is None:
         result.update({
-            'status': 'not_evaluated',
+            'status': unknown,
             'note': reason or 'PSR not computable from the stored run',
         })
         return result
@@ -8218,7 +8292,9 @@ def _gauntlet_check_psr(code_hash: str, duckdb_path: str,
 
 
 def _gauntlet_check_dsr(code_hash: str, duckdb_path: str,
-                        min_dsr: Optional[float]) -> Dict[str, Any]:
+                        min_dsr: Optional[float], class_name: str, cls=None,
+                        params: Optional[Dict[str, Any]] = None,
+                        bar_size: Optional[str] = None) -> Dict[str, Any]:
     """S5: DEFLATED Sharpe - PSR re-benchmarked against the search that found it.
 
     PSR is not a gate and this stage exists because of it. Measured 2026-07-28
@@ -8236,6 +8312,10 @@ def _gauntlet_check_dsr(code_hash: str, duckdb_path: str,
     Fails CLOSED when a threshold is set. A strategy whose trial history cannot
     be read is a strategy whose deflation cannot be computed, and admitting it
     would reproduce exactly the hole this stage closes.
+
+    The Sharpe judged is that of the newest run of this exact configuration
+    (``_gauntlet_matching_run``); the trials it is deflated by are every run
+    of the class.
     """
     import math
     from types import SimpleNamespace
@@ -8249,27 +8329,28 @@ def _gauntlet_check_dsr(code_hash: str, duckdb_path: str,
     result: Dict[str, Any] = {'min_dsr': min_dsr}
     try:
         store = BacktestStore(duckdb_path)
+        run, why = _gauntlet_matching_run(store, code_hash, class_name, cls, params, bar_size)
         row = store.db.execute(
-            "SELECT id, class_name, equity_curve_json, bar_size FROM backtest_runs "
-            "WHERE code_hash = ? ORDER BY created_at DESC, id DESC LIMIT 1",
-            [code_hash], fetch='one')
+            "SELECT equity_curve_json, bar_size FROM backtest_runs WHERE id = ?",
+            [run['run_id']], fetch='one') if run else None
     except Exception as ex:                               # noqa: BLE001
         result.update({'status': 'fail' if min_dsr is not None else 'not_evaluated',
                        'note': f'backtest store unavailable: {ex}'})
         return result
-    if not row:
+    if not run or not row:
         result.update({'status': 'fail' if min_dsr is not None else 'not_evaluated',
-                       'note': 'no backtest run recorded for this code_hash'})
+                       'note': why})
         return result
 
-    run_id, cls, curve_json, bar_size = row
+    result.update(run)
+    curve_json, run_bar_size = row
     # The trial family is EVERY run of this strategy class, not just this
     # sweep. Under-counting N makes the deflation too kind, which is the
     # failure mode this stage exists to prevent.
     try:
         trials = store.db.execute(
             "SELECT sharpe_ratio FROM backtest_runs WHERE class_name = ? "
-            "AND sharpe_ratio IS NOT NULL", [cls], fetch='all') or []
+            "AND sharpe_ratio IS NOT NULL", [class_name], fetch='all') or []
     except Exception:                                     # noqa: BLE001
         trials = []
     sharpes = [r[0] for r in trials
@@ -8291,7 +8372,7 @@ def _gauntlet_check_dsr(code_hash: str, duckdb_path: str,
         # daily on write, so a 1-min run's bar-size factor would de-annualise
         # by ~19.7x too much and make DSR far too generous.
         ppy = (infer_periods_per_year([p['timestamp'] for p in pts])
-               or _bars_per_year_for(bar_size))
+               or _bars_per_year_for(run_bar_size))
         dsr = deflated_sharpe(rets, sharpes, bars_per_year=ppy)
     except Exception as ex:                               # noqa: BLE001
         result.update({'status': 'fail' if min_dsr is not None else 'not_evaluated',
@@ -8302,7 +8383,7 @@ def _gauntlet_check_dsr(code_hash: str, duckdb_path: str,
                        'note': 'DSR not computable from the stored run'})
         return result
 
-    result.update({'run_id': run_id, 'dsr': dsr})
+    result['dsr'] = dsr
     if min_dsr is None:
         result.update({'status': 'pass',
                        'note': f'record-only (no --min-dsr); DSR {dsr:.4f} '
@@ -8348,6 +8429,7 @@ def _gauntlet_run(module_file: Path, class_name: str, duckdb_path: str,
     checks['s1_imports'] = _gauntlet_scan_imports(source)
     # As given until the class has been imported and they can be coerced.
     effective: Dict[str, Any] = dict(params or {})
+    cls = None
 
     if checks['s1_imports']['status'] != 'pass':
         skipped = {
@@ -8366,8 +8448,10 @@ def _gauntlet_run(module_file: Path, class_name: str, duckdb_path: str,
             checks['s2_lookahead'] = _gauntlet_check_lookahead(cls, bar_size, effective or None)
             checks['s3_battery'] = _gauntlet_run_battery(cls, bar_size, effective or None)
 
-    checks['s4_psr'] = _gauntlet_check_psr(code_hash, duckdb_path, min_psr)
-    checks['s5_dsr'] = _gauntlet_check_dsr(code_hash, duckdb_path, min_dsr)
+    checks['s4_psr'] = _gauntlet_check_psr(code_hash, duckdb_path, min_psr, class_name, cls,
+                                           effective, bar_size)
+    checks['s5_dsr'] = _gauntlet_check_dsr(code_hash, duckdb_path, min_dsr, class_name, cls,
+                                           effective, bar_size)
 
     # Every stage that can FAIL must be able to fail the verdict. Adding a
     # stage to `checks` without adding it here produces the worst possible
@@ -8684,6 +8768,9 @@ def _handle_strategies_gauntlet(args: argparse.Namespace):
                     detail_parts.append(f"{fname}: {fres.get('detail', '')}")
         if stage == 's4_psr' and check.get('psr') is not None:
             detail_parts.append(f"psr={check['psr']:.4f}")
+        if check.get('run_id') is not None:
+            detail_parts.append(f"run #{check['run_id']}: conIds {check.get('conids')}, "
+                                f"{check.get('bar_size')}, {check.get('execution_mode')}")
         status_cell = _status_style.get(status, escape(str(status)))
         if stage in below_stages and status == 'pass':
             # record-only stage that computed a value under its bar: the row

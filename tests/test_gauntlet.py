@@ -430,13 +430,13 @@ class TestGauntletRun:
         assert 'not found' in result['checks']['s3_battery']['detail']
         assert result['verdict'] == 'FAIL'
 
-    def test_min_psr_absent_run_does_not_fail(self, tmp_path, tmp_duckdb_path):
-        """--min-psr with no backtest for this hash: not-evaluated, never
-        an auto-fail."""
+    def test_min_psr_absent_run_fails(self, tmp_path, tmp_duckdb_path):
+        """--min-psr with no backtest for this hash: a bar was asked for and
+        nothing met it. Until 2026-12-22 this passed (RESEARCH-2)."""
         f = _write(tmp_path / 'strategies', 'clean_op.py', CLEAN_ONPRICES)
         result = _gauntlet_run(f, 'CleanOnPrices', tmp_duckdb_path, min_psr=0.9)
-        assert result['checks']['s4_psr']['status'] == 'not_evaluated'
-        assert result['verdict'] == 'PASS'
+        assert result['checks']['s4_psr']['status'] == 'fail'
+        assert result['verdict'] == 'FAIL'
 
     def _seed_backtest(self, duckdb_path: str, code_hash: str, values) -> None:
         curve = [{'time': f'2024-01-{i % 28 + 1:02d}', 'value': v}
@@ -447,6 +447,7 @@ class TestGauntletRun:
             end_date=dt.datetime(2024, 3, 1), bar_size='1 day',
             initial_capital=100000.0, fill_policy='next_open',
             slippage_bps=0.0, commission_per_share=0.0,
+            params={'_execution_mode': 'live'},     # what a deployment runs under
             code_hash=code_hash,
             equity_curve_json=json.dumps(curve),
         ))

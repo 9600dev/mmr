@@ -119,6 +119,7 @@ def _seed_family(duckdb_path: str, code_hash: str, values, n_trials: int) -> Non
         end_date=start + dt.timedelta(days=len(values)), bar_size='1 day',
         initial_capital=100000.0, fill_policy='next_open',
         slippage_bps=0.0, commission_per_share=0.0,
+        params={'_execution_mode': 'live'},     # what a deployment runs under
         code_hash=code_hash, sharpe_ratio=0.3,
         equity_curve_json=json.dumps(curve)))
 
