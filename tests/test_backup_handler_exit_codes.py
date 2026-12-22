@@ -170,7 +170,7 @@ def test_a_complete_snapshot_exits_zero_and_becomes_the_latest_recovery_point(in
     snapshot, = install.snapshots()
     assert snapshot.endswith('_clean') and install.latest() == snapshot
     assert sorted(path.name for path in (install.backups / snapshot).iterdir()) == [
-        'manifest.json', 'mmr.duckdb', 'mmr.duckdb.execution.sqlite3', 'mmr_history.duckdb']
+        'config', 'manifest.json', 'mmr.duckdb', 'mmr.duckdb.execution.sqlite3', 'mmr_history.duckdb']
     if json_mode:
         document = json.loads(output)
         assert document['title'] == 'DB Backup' and document['data']['complete'] is True
@@ -266,7 +266,8 @@ def test_the_handler_defaults_are_those_of_the_command_line(install, monkeypatch
 
     cli._handle_data_backup(argparse.Namespace())            # no flags at all
 
-    assert seen == {'keep': 7, 'name': None}
+    from trader.container import MMR_CONFIG_DIR
+    assert seen == {'keep': 7, 'name': None, 'config_dir': MMR_CONFIG_DIR}
     parsed = cli.build_parser().parse_args(['data', 'backup'])
     assert (parsed.keep, parsed.name) == (7, None)
 
@@ -1439,7 +1440,7 @@ def test_a_run_whose_directory_was_removed_under_it_between_two_copies_is_incomp
     status, output = install.backup(json_mode=json_mode, keep=3)
 
     torn, = [name for name in install.snapshots() if name != previous]
-    assert sorted(path.name for path in (install.backups / torn).iterdir()) == ['manifest.json', 'mmr.duckdb']
+    assert sorted(path.name for path in (install.backups / torn).iterdir()) == ['config', 'manifest.json', 'mmr.duckdb']
     assert status == 1, 'pycron records a snapshot that is missing a database as backed up'
     assert install.latest() == previous
     if json_mode:
@@ -1970,5 +1971,8 @@ def test_the_offline_tool_needs_nothing_from_the_package_it_may_have_to_restore(
         elif isinstance(node, ast.ImportFrom):
             imported.add((node.module or '').split('.')[0] if node.level == 0 else 'RELATIVE')
     assert 'trader' not in imported and 'RELATIVE' not in imported
-    assert imported <= {'argparse', 'datetime', 'hashlib', 'json', 'logging', 'os', 'random', 'shutil', 'sqlite3',
-                        'tempfile', 'time', 'uuid', 'pathlib', 'typing', 'duckdb'}, imported
+    assert imported <= {'argparse', 'datetime', 'hashlib', 'json', 'logging', 'os', 'random', 're', 'shutil', 'sqlite3',
+                        'tempfile', 'time', 'uuid', 'pathlib', 'typing', 'duckdb', 'yaml'}, imported
+    # yaml only where a configuration file is copied: a restore, and the copy of
+    # the databases, do not need it.
+    assert not [node for node in tree.body if isinstance(node, ast.Import) and node.names[0].name == 'yaml']

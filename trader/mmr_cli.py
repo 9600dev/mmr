@@ -14534,8 +14534,8 @@ def _handle_data_backup(args: argparse.Namespace):
     into ``backups/``; the output names the directory."""
     import os as _os
     from pathlib import Path as _Path
-    from trader.container import Container
-    from trader.data.db_backup import latest_not_moved, run_backup
+    from trader.container import MMR_CONFIG_DIR, Container
+    from trader.data.db_backup import files_not_copied, latest_not_moved, run_backup
     from trader.data.duckdb_store import SHADOWED_DB_MARKER, ShadowedDatabaseError, _assert_not_shadowed
 
     cfg = Container.instance().config()
@@ -14578,12 +14578,15 @@ def _handle_data_backup(args: argparse.Namespace):
     if host_database:
         backup_dir = data_dir.parent / 'backups_host'
 
-    summary = run_backup(data_dir, backup_dir, keep=keep, name=name)
+    summary = run_backup(data_dir, backup_dir, keep=keep, name=name, config_dir=MMR_CONFIG_DIR)
     # A complete automatic snapshot that `latest` was not moved to is not the
     # recovery point: the link names what it named, nothing was pruned, and an
     # empty volume would be seeded from the older snapshot. Said, and exit
     # status 1 - recorded, never raised: this is not allowed to end the REPL.
     stale_latest = latest_not_moved(summary, backup_dir, name)
+    # A targets or configuration file that is not in it: the same exit status,
+    # and the snapshot is the recovery point for the databases all the same.
+    missing_files = files_not_copied(summary)
     if host_database:
         summary = {**summary, 'backup_dir': str(backup_dir), 'host_database': True}
 
@@ -14591,8 +14594,8 @@ def _handle_data_backup(args: argparse.Namespace):
         print(_json_dumps({'data': summary, 'title': 'DB Backup'}))
         if not summary.get('complete', False):
             raise SystemExit(1)
-        if stale_latest:
-            _set_exit_code(1)       # the document is the same; `latest_updated` in it is false
+        if stale_latest or missing_files:
+            _set_exit_code(1)       # the document is the same; `latest_updated` / `files` in it say why
         return
     if host_database:
         console.print(
@@ -14614,6 +14617,13 @@ def _handle_data_backup(args: argparse.Namespace):
             console.print(f'  [green]✓[/green] {escape(str(d["db"])):>22}  {d["bytes"]/1e6:.0f} MB')
         else:
             console.print(f'  [red]✗ {escape(str(d["db"])):>22}  {escape(str(d.get("error")))}[/red]')
+    copied = [item for item in summary.get('files') or [] if item['ok']]
+    if copied:
+        targets = sum(item['path'].startswith('targets/') for item in copied)
+        console.print(f'  [green]✓[/green] {targets} targets file(s), {len(copied) - targets} configuration file(s) '
+                      f'without their keys')
+    if missing_files:
+        print_status(f'DB backup: {missing_files}', success=False)
     if stale_latest:
         print_status(f'DB backup is NOT the recovery point: {stale_latest}', success=False)
         return

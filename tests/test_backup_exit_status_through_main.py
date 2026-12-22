@@ -139,7 +139,7 @@ def test_what_is_copied_linked_and_pruned_on_a_healthy_night_is_what_it_was(inst
     else:
         assert written == 'before_upgrade' and data['pruned'] == []
         assert (install.backups / 'latest').resolve().name == LAST_NIGHT
-    assert sorted(path.name for path in Path(data['dir']).iterdir()) == ['manifest.json', 'mmr.duckdb']
+    assert sorted(path.name for path in Path(data['dir']).iterdir()) == ['config', 'manifest.json', 'mmr.duckdb']
 
 
 # ── BUG-378 ──────────────────────────────────────────────────────────────────

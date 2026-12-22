@@ -928,10 +928,10 @@ backup() {
     echo "Container not running — snapshot databases and execution journal..."
     if [[ -n "$name" ]]; then
         _snapshot_tool backup /home/trader/.local/share/mmr/data \
-            /home/trader/.local/share/mmr/backups --name "$name"
+            /home/trader/.local/share/mmr/backups --config-dir /home/trader/.config/mmr --name "$name"
     else
         _snapshot_tool backup /home/trader/.local/share/mmr/data \
-            /home/trader/.local/share/mmr/backups --keep 30
+            /home/trader/.local/share/mmr/backups --config-dir /home/trader/.config/mmr --keep 30
     fi
     echo "Backup complete → $HOME/.local/share/mmr/backups/"
 }

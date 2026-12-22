@@ -8,6 +8,10 @@ automatic snapshots are bounded: a completing run removes the older ones and a
 failing run keeps the newest ``keep``. Restore requires broker reconciliation
 before opening authority can resume.
 
+Beside the databases a snapshot holds what else a restore needs and no other
+copy has: the sleeves' targets files and the configuration's YAML files, with
+the keys blanked, in a section of the manifest of their own (``files``).
+
 The container data directory is a named volume; backups are host-mounted so
 these snapshots survive volume loss and image rebuilds.
 """
@@ -17,6 +21,7 @@ import json
 import logging
 import os
 import random
+import re
 import shutil
 import sqlite3
 import tempfile
@@ -302,6 +307,156 @@ def backup_database(src_path: str, dst_path: str, max_attempts: int = 8) -> int:
     raise last_err if last_err else RuntimeError('backup failed')
 
 
+# A setting that holds a key, by its name: `massive_api_key`, `approver_key`, a
+# token, a secret, a password. Such a value never goes into a snapshot.
+_KEY_NAME = r'[\w-]*(?:key|token|secret|passw(?:or)?d|credential)s?(?:_?\d+)?'
+_KEY_ON_A_LINE = re.compile(
+    rf'(?im)^(?P<head>[ \t]*(?:#[ \t]*)?(?:-[ \t]+)?["\']?(?P<name>{_KEY_NAME})["\']?[ \t]*:)[ \t]+(?P<value>[^\s#].*)$')
+_KEY_IN_A_COMMAND = re.compile(
+    rf'(?i)(?P<head>(?:--(?P<option>{_KEY_NAME})[ \t]+|(?P<name>{_KEY_NAME})[ \t]*=[ \t]*))'
+    r'(?P<value>"[^"]*"|\'[^\']*\'|[^\s"\',;]+)')
+_KEY_IN_A_URL = re.compile(r'(?P<head>://[^/\s:@]+:)(?P<value>[^@\s/]+)(?=@)')
+
+
+def _values_of_keys(node) -> list[str]:
+    """Every non-empty value a parsed YAML document gives a setting that is
+    named like a key, at any depth."""
+    if isinstance(node, list):
+        return [value for item in node for value in _values_of_keys(item)]
+    if not isinstance(node, dict):
+        return []
+    found = []
+    for name, value in node.items():
+        if re.fullmatch(_KEY_NAME, str(name), re.IGNORECASE) and value not in (None, ''):
+            found.append(str(value))
+        else:
+            found += _values_of_keys(value)
+    return found
+
+
+def _without_keys(text: str) -> tuple[str, list[str]]:
+    """A configuration file's text with its keys blanked, and their names.
+
+    Blanked in the text, so that comments and layout are kept, and then checked
+    against the document the file parses to: a key the text forms above do not
+    reach (a flow mapping, a block, a value stated a second time elsewhere)
+    raises ``ValueError``, and so does a file that is not YAML. The message
+    never quotes the file."""
+    import yaml
+    try:
+        keys = _values_of_keys(yaml.safe_load(text))
+    except yaml.YAMLError as ex:
+        line = getattr(getattr(ex, 'problem_mark', None), 'line', None)
+        raise ValueError('it is not YAML' + ('' if line is None else f' (line {line + 1})')
+                         + ', so it cannot be shown to hold no key') from None
+    names = set()
+
+    def on_a_line(match):
+        if match['value'].strip() in ("''", '""'):
+            return match[0]
+        names.add(match['name'])
+        return match['head'] + " ''"
+
+    def in_a_command(match):
+        names.add(match['option'] or match['name'])
+        return match['head'] + 'BLANKED'
+
+    text = _KEY_ON_A_LINE.sub(on_a_line, text)
+    text = _KEY_IN_A_COMMAND.sub(in_a_command, text)
+    text = _KEY_IN_A_URL.sub(lambda match: match['head'] + 'BLANKED', text)
+    try:
+        left = _values_of_keys(yaml.safe_load(text))
+    except yaml.YAMLError:
+        left = keys
+    if left or any(key in text for key in keys):
+        raise ValueError('it holds a key in a form that cannot be taken out of the copy')
+    return text, sorted(names)
+
+
+def _copy_other_files(data_dir: Path, config_dir: Optional[Path], dst_dir: Path) -> list[dict]:
+    """Copy the sleeves' targets files (``targets/<sleeve>/*.json`` beside the
+    databases) and, with *config_dir*, its ``*.yaml`` files into *dst_dir*, and
+    return one manifest record per file. ``secrets.env``, ``.env`` and every
+    other file are left out by their name. A file that is not copied is an
+    ERROR and a record that says why; the databases do not depend on it."""
+    found = [(f'targets/{path.parent.name}/{path.name}', path)
+             for path in sorted((data_dir / 'targets').glob('*/*.json')) if path.is_file()]
+    if config_dir is not None:
+        found += [(f'config/{path.name}', path) for path in sorted(config_dir.glob('*.yaml')) if path.is_file()]
+    records = []
+    for name, source in found:
+        record: dict = {'path': name}
+        try:
+            content = source.read_bytes()
+            if name.startswith('config/'):
+                try:
+                    text, record['blanked'] = _without_keys(content.decode('utf-8'))
+                except UnicodeDecodeError:
+                    raise ValueError('it is not text') from None
+                content = text.encode('utf-8')
+            target = dst_dir / name
+            target.parent.mkdir(parents=True, exist_ok=True)
+            with os.fdopen(os.open(target, os.O_WRONLY | os.O_CREAT | os.O_EXCL, 0o600), 'wb') as copy:
+                copy.write(content)
+            record.update(bytes=len(content), sha256=_sha256(target), ok=True)
+        except Exception as ex:
+            record.update(ok=False, error=str(ex))
+            logger.error('db-backup: %s is NOT in the snapshot: %s', name, ex)
+        records.append(record)
+    return records
+
+
+def files_not_copied(summary: dict) -> Optional[str]:
+    """What to say when a targets or configuration file is not in the snapshot;
+    None when every one is."""
+    missing = [item for item in summary.get('files') or [] if not item.get('ok')]
+    if not missing:
+        return None
+    return (f'the databases are in the snapshot {summary.get("dir")}, and these files are not: '
+            + '; '.join(f'{item["path"]} ({item.get("error")})' for item in missing))
+
+
+def _restore_other_files(source: Path, destination: Path, records: list) -> dict:
+    """Put a snapshot's targets files where there are none, and say what the
+    snapshot holds of the configuration without writing any of it: its keys are
+    blanked, and a file that is there is the operator's. Never raises for one
+    file: the databases are restored by then."""
+    result: dict = {'restored': [], 'already_there': [], 'not_restored': {}}
+    configuration, keys = [], set()
+    for item in records:
+        name = str(item.get('path'))
+        try:
+            if not item.get('ok'):
+                raise ValueError('it is not in the snapshot')
+            parts = name.split('/')
+            if any(part in ('', '.', '..') for part in parts) or [parts[0], len(parts)] not in (
+                    ['targets', 3], ['config', 2]):
+                raise ValueError('the manifest names no targets or configuration file')
+            if _sha256(source / name) != item.get('sha256'):
+                raise ValueError('checksum mismatch')
+            if parts[0] == 'config':
+                configuration.append(parts[1])
+                keys.update(item.get('blanked') or [])
+                continue
+            target = destination / name
+            target.parent.mkdir(parents=True, exist_ok=True)
+            with tempfile.TemporaryDirectory(prefix='.restore-', dir=target.parent) as staging:
+                shutil.copyfile(source / name, Path(staging) / target.name)
+                try:
+                    os.link(Path(staging) / target.name, target)     # refuses a file that is there
+                except FileExistsError:
+                    result['already_there'].append(name)
+                    continue
+            result['restored'].append(name)
+        except Exception as ex:
+            result['not_restored'][name] = str(ex)
+            logger.error('db-restore: %s was NOT restored: %s', name, ex)
+    if configuration:
+        result['left_to_the_operator'] = {'directory': str(source / 'config'), 'files': sorted(configuration),
+                                          'keys_to_fill_in': sorted(keys)}
+    return result
+
+
 def _update_latest(backup_dir: Path, target: Path) -> bool:
     link = backup_dir / 'latest'
     temporary = backup_dir / f'.latest-{uuid.uuid4().hex}'
@@ -466,8 +621,15 @@ def _prune(backup_dir: Path, keep: int) -> list:
 
 
 def run_backup(data_dir, backup_dir, keep: int = 7,
-               timestamp: Optional[str] = None, name: Optional[str] = None) -> dict:
+               timestamp: Optional[str] = None, name: Optional[str] = None,
+               config_dir=None) -> dict:
     """Snapshot every DuckDB and SQLite execution journal into a new directory.
+
+    With them go the sleeves' targets files and, with *config_dir*, its YAML
+    files with their keys blanked (``files`` of the manifest and of the result,
+    ``_copy_other_files``). ``complete`` is about the databases alone: a file
+    that could not be copied is said (``files_not_copied``), and the snapshot
+    is a recovery point all the same.
 
     Default (auto) mode: a timestamped ``<ts>_clean`` dir, updates the ``latest``
     symlink, and prunes to the newest *keep*. If *name* is given it's a MANUAL
@@ -521,6 +683,7 @@ def run_backup(data_dir, backup_dir, keep: int = 7,
         record['completed_at'] = _utcnow()
         results.append(record)
 
+    files = _copy_other_files(data_dir, Path(os.path.expanduser(str(config_dir))) if config_dir else None, dst_dir)
     ok_any = any(r['ok'] for r in results)
     inventory_stable = [db.name for db in databases] == [db.name for db in _database_files(data_dir)]
     complete = bool(results) and all(r['ok'] for r in results) and inventory_stable
@@ -528,7 +691,7 @@ def run_backup(data_dir, backup_dir, keep: int = 7,
         'version': 1, 'snapshot_id': dst_dir.name, 'started_at': started_at,
         'completed_at': _utcnow(), 'databases': results, 'complete': complete,
         'inventory_stable': inventory_stable, 'consistency': 'per_database', 'manual': manual,
-        'broker_reconciliation_required': True,
+        'broker_reconciliation_required': True, 'files': files,
     }
     _write_json(dst_dir / MANIFEST, manifest)
     if complete and not _is_complete_snapshot(dst_dir):
@@ -558,6 +721,7 @@ def run_backup(data_dir, backup_dir, keep: int = 7,
         'timestamp': dst_dir.name,
         'dir': str(dst_dir) if ok_any else None,
         'databases': results,
+        'files': files,
         'ok': ok_any,
         'complete': complete,
         'manifest': str(dst_dir / MANIFEST),
@@ -616,6 +780,11 @@ def restore_snapshot(snapshot_dir, data_dir) -> dict:
     This does not authorize trading. The marker survives restore and service
     restarts until the operator/runtime reconciles against complete broker
     truth. Each source file and staged copy is checked before publication.
+
+    The snapshot's targets files are put where there are none and its copy of
+    the configuration is only named: what became of each is ``files`` of the
+    result, absent for a snapshot that holds neither. The marker on disk is the
+    result without it.
     """
     source = Path(snapshot_dir).resolve(strict=True)
     destination = Path(data_dir)
@@ -696,7 +865,9 @@ def restore_snapshot(snapshot_dir, data_dir) -> dict:
                 path.unlink(missing_ok=True)
             (destination / RESTORE_MARKER).unlink(missing_ok=True)
             raise
-    return marker
+    if not manifest.get('files'):
+        return marker
+    return {**marker, 'files': _restore_other_files(source, destination, manifest['files'])}
 
 
 if __name__ == '__main__':
@@ -708,16 +879,25 @@ if __name__ == '__main__':
     backup.add_argument('backup_dir')
     backup.add_argument('--name')
     backup.add_argument('--keep', type=int, default=7)
+    backup.add_argument('--config-dir')
     restore = commands.add_parser('restore')
     restore.add_argument('snapshot_dir')
     restore.add_argument('data_dir')
     args = parser.parse_args()
     if args.command == 'backup':
-        summary = run_backup(args.data_dir, args.backup_dir, name=args.name, keep=args.keep)
+        summary = run_backup(args.data_dir, args.backup_dir, name=args.name, keep=args.keep, config_dir=args.config_dir)
         print(json.dumps(summary, indent=2))
         # Standard output stays the one document; the sentence goes to stderr.
         stale = latest_not_moved(summary, args.backup_dir, args.name)
         if stale:
             parser.exit(1, f'db-backup: {stale}\n')
+        missing = files_not_copied(summary)
+        if missing:
+            parser.exit(1, f'db-backup: {missing}\n')
         raise SystemExit(0 if summary['complete'] else 1)
-    print(json.dumps(restore_snapshot(args.snapshot_dir, args.data_dir), indent=2))
+    restored = restore_snapshot(args.snapshot_dir, args.data_dir)
+    print(json.dumps(restored, indent=2))
+    left = (restored.get('files') or {}).get('left_to_the_operator')
+    if left:
+        parser.exit(0, f'db-restore: the configuration was not changed. The snapshot holds a copy of it in '
+                       f'{left["directory"]} (its keys are blanked): compare it with ~/.config/mmr.\n')
