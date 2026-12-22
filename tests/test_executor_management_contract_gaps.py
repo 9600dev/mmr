@@ -1,4 +1,5 @@
 """Independent management preserves exact request and mailbox lifetimes."""
+import contextlib
 import datetime as dt
 import threading
 from types import SimpleNamespace
@@ -25,7 +26,7 @@ def owner(tmp_path, monkeypatch):
     executor._emergency_exits = {}
     executor._unpublished_open_fills = set()
     position = {'entry_bar_ts': ENTRY, 'proposal_id': 11}
-    executor.state = SimpleNamespace(open_position=lambda *args: position)
+    executor.state = SimpleNamespace(open_position=lambda *args: position, one_pass=contextlib.nullcontext)
     executor._managed_view = [dict(position, strategy_name=OWNER[0], conid=OWNER[1])]
     return executor
 
@@ -36,7 +37,9 @@ def _sell(strategy=OWNER[0], conid=OWNER[1], minutes=0):
 
 
 def test_management_routes_only_pending_closes_to_attempt_advancement(owner, monkeypatch):
-    terminal = owner.intents.create(*OWNER, 'CLOSE', {'bar_ts': ENTRY.isoformat()}, status='FILLED')
+    owner.intents.create(*OWNER, 'CLOSE', {'bar_ts': ENTRY.isoformat()}, status='FILLED')     # its request was met
+    outlived = owner.intents.create(*OWNER, 'CLOSE', {'bar_ts': ENTRY.isoformat(), 'exit_request_active': True},
+                                    status='FILLED')
     active = owner.intents.create(*OWNER, 'CLOSE', {'bar_ts': ENTRY.isoformat()}, status='WAITING')
     owner.intents.create(*OWNER, 'OPEN', {'bar_ts': ENTRY.isoformat()}, status='UNKNOWN')
     owner.intents.create(*OWNER, 'PROTECTIVE', {'bar_ts': ENTRY.isoformat()}, status='WORKING')
@@ -57,9 +60,10 @@ def test_management_routes_only_pending_closes_to_attempt_advancement(owner, mon
     monkeypatch.setattr(owner, '_load_open_view', lambda: published.append(True))
     owner.manage_positions()
     # Attempt advancement and durable request retirement have different
-    # input domains. An active OPEN/protector is never a close attempt.
+    # input domains: a close that is under way, and an ended one whose request
+    # is still to be met. An active OPEN/protector is never a close attempt.
     assert advanced == [active['intent_id']]
-    assert set(finished) == {terminal['intent_id'], active['intent_id']}
+    assert finished == [outlived['intent_id']]
     assert protected == [OWNER]
     assert published == [True]
 
