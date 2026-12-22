@@ -1314,6 +1314,12 @@ class _SyncMethodCall:
 # ---------------------------------------------------------------------------
 
 class RPCServer(Generic[T]):
+    #: Requests served at one time.
+    REQUEST_SLOTS = 64
+    #: Seconds without a free slot before it is said. A burst takes every slot
+    #: for a moment and is no fault.
+    NO_FREE_SLOT_SAID_AFTER_S = 1.0
+
     def __init__(
         self,
         instance: T,
@@ -1327,7 +1333,8 @@ class RPCServer(Generic[T]):
         self.socket: Optional[zmq.asyncio.Socket] = None
         self._serve_task: Optional[asyncio.Task] = None
         self._requests: set[asyncio.Task] = set()
-        self._request_slots = asyncio.Semaphore(64)
+        self._request_slots = asyncio.Semaphore(self.REQUEST_SLOTS)
+        self._no_free_slot_said = False
 
     async def serve(self):
         if self.socket is not None:
@@ -1339,7 +1346,7 @@ class RPCServer(Generic[T]):
         if old_tasks:
             await asyncio.gather(*old_tasks, return_exceptions=True)
         self._requests.clear()
-        self._request_slots = asyncio.Semaphore(64)
+        self._request_slots = asyncio.Semaphore(self.REQUEST_SLOTS)
         if self.ctx.closed:
             self.ctx = zmq.asyncio.Context()
         self.socket = self.ctx.socket(zmq.ROUTER)
@@ -1369,10 +1376,10 @@ class RPCServer(Generic[T]):
         while True:
             acquired = False
             try:
-                await self._request_slots.acquire()
+                await self._take_request_slot()
                 acquired = True
                 frames = await self.socket.recv_multipart()
-                task = asyncio.create_task(self._dispatch(frames))
+                task = asyncio.create_task(self._dispatch(frames), name='(not decoded yet)')
                 self._requests.add(task)
                 task.add_done_callback(self._requests.discard)
                 acquired = False  # _dispatch now owns/relinquishes the slot
@@ -1383,6 +1390,29 @@ class RPCServer(Generic[T]):
             finally:
                 if acquired:
                     self._request_slots.release()
+
+    async def _take_request_slot(self):
+        """Wait for a free slot. While there is none no request is read, and a
+        caller is told only that it timed out: said here, once until half of
+        the slots have come back."""
+        if len(self._requests) <= self.REQUEST_SLOTS // 2:
+            self._no_free_slot_said = False
+        if self._no_free_slot_said or not self._request_slots.locked():
+            await self._request_slots.acquire()
+            return
+        say = asyncio.get_running_loop().call_later(self.NO_FREE_SLOT_SAID_AFTER_S, self._say_no_free_slot)
+        try:
+            await self._request_slots.acquire()
+        finally:
+            say.cancel()
+
+    def _say_no_free_slot(self):
+        self._no_free_slot_said = True
+        held = collections.Counter(task.get_name() for task in self._requests)
+        logging.error(
+            'RPCServer %s: all %d request slots are held; no request is read until one ends, a status, '
+            'a cancel or a close included. Held by: %s', self.address, self.REQUEST_SLOTS,
+            ', '.join(f'{name} x{count}' for name, count in held.most_common()))
 
     async def _dispatch(self, frames):
         try:
@@ -1450,6 +1480,7 @@ class RPCServer(Generic[T]):
                 raise AttributeError(
                     f'RPC method {method_name!r} is not a registered @rpcmethod endpoint')
 
+            asyncio.current_task().set_name(method_name)     # what _say_no_free_slot calls it
             result = method(*args, **kwargs)
             if asyncio.iscoroutine(result):
                 result = await result

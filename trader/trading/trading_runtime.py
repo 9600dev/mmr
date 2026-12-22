@@ -56,7 +56,7 @@ from trader.trading.risk_gate import (
     GATE_STATUS_KEYS, RiskGate, RiskGateResult, RiskInputs, RiskLimits, gate_status, note_opening_without_filter,
 )
 from trader.trading.submission_outcome import claim_never_sent
-from trader.listeners.ibreactive import IBAIORx, IBAIORxError, single_flight
+from trader.listeners.ibreactive import contract_details_within, IBAIORx, IBAIORxError, single_flight
 from trader.messaging.clientserver import MessageBusServer, MultithreadedTopicPubSub, RPCClient, RPCServer
 from trader.objects import Action, ContractOrderPair, ExecutorCondition
 from trader.trading.book import BookSubject
@@ -2617,7 +2617,7 @@ class Trader():
     @log_method
     async def resolve_contract(self, contract: Contract) -> List[SecurityDefinition]:
         """Resolve a partial Contract (e.g. with strike/expiry/right) to full SecurityDefinitions via IB."""
-        contract_details = await self.client.ib.reqContractDetailsAsync(contract)
+        contract_details = await contract_details_within(self.client.ib, contract)
         if contract_details:
             return [SecurityDefinition.from_contract_details(cd) for cd in contract_details]
         return []

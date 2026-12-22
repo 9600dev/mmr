@@ -583,3 +583,48 @@ def test_a_request_cancelled_by_the_servers_close_is_not_answered_and_ends_cance
     assert not [line for line in said if 'failed to send response' in line], said
     _send_and_collect(rpc, ['answered', 'raising', 'undecodable'])
     assert rpc.free_slots() == CAPACITY - 1 and rpc.in_flight() == 0
+
+
+# --------------------------------------------------------------------------- when no slot is free, it is said
+
+def _no_slot_lines(caplog):
+    return [r.getMessage() for r in caplog.records
+            if r.levelno == logging.ERROR and 'request slots are held' in r.getMessage()]
+
+
+def _wait_until(condition, within_s=10.0):
+    deadline = time.monotonic() + within_s
+    while not condition() and time.monotonic() < deadline:
+        time.sleep(0.01)
+    return condition()
+
+
+def test_a_server_with_no_free_slot_says_so_once_and_names_what_holds_them(rpc, caplog):
+    """The caller of a request that is not read is told only that it timed
+    out, and the server said nothing at all. One line per spell, however many
+    requests wait."""
+    with caplog.at_level(logging.ERROR):
+        held = [rpc.send('held') for _ in range(CAPACITY)]
+        assert _wait_until(lambda: rpc.on_loop(lambda: rpc.service.holding) == CAPACITY)
+        waiting = [rpc.send('answered') for _ in range(6)]
+        assert _wait_until(lambda: _no_slot_lines(caplog)), 'nothing was said'
+        time.sleep(1.5)
+        lines = _no_slot_lines(caplog)
+        assert len(lines) == 1, lines
+        assert f'tcp://127.0.0.1:{rpc.port}' in lines[0] and 'all 64 request slots are held' in lines[0]
+        assert 'hold x64' in lines[0]
+        rpc.loop.call_soon_threadsafe(rpc.service.hold_gate.set)
+        assert len(rpc.replies(len(held) + len(waiting))) == len(held) + len(waiting)
+
+        # a second spell is a second line
+        rpc.on_loop(rpc.service.hold_gate.clear)
+        held = [rpc.send('held') for _ in range(CAPACITY)]
+        assert _wait_until(lambda: len(_no_slot_lines(caplog)) == 2), 'the second spell was not said'
+        rpc.loop.call_soon_threadsafe(rpc.service.hold_gate.set)
+        assert len(rpc.replies(len(held))) == len(held)
+
+
+def test_a_burst_that_takes_every_slot_for_a_moment_is_not_an_error(rpc, caplog):
+    with caplog.at_level(logging.ERROR):
+        _send_and_collect(rpc, ['answered'] * (3 * CAPACITY))
+    assert _no_slot_lines(caplog) == []

@@ -140,6 +140,43 @@ async def single_flight(ib, key: str, call, timeout: float = 10.0):
             raise
 
 
+#: Seconds a lookup IB does not answer is waited for (``answered_within``). Just
+#: under the 30 s an SDK caller waits (``MMR.timeout``): an exit can be waiting
+#: for a contract, and an answer that reached it before still does. Without a
+#: limit the handler outlived its caller, and 64 of them held every request slot
+#: of trader_service until the socket next closed.
+LOOKUP_TIMEOUT_S = 29.9
+
+
+async def answered_within(request, timeout: float, what: str):
+    """The answer to one ib_async lookup, or a ``TimeoutError`` that says what
+    IB did not answer. For the requests ib_async gives no limit: contract
+    details, a market scan, the news providers, the scan codes.
+
+    The caller stops waiting; the request is left as it is, neither cancelled
+    nor withdrawn, until IB answers it or the socket closes. That is unlike
+    ``single_flight``, and on purpose. A fixed-key request has to be withdrawn
+    or the next one loses its answer; these have a number of their own (the
+    last two are answered alike for everyone who asks), so a late answer
+    completes only the request it belongs to. And ib_async COUNTS a request
+    that is cancelled or withdrawn: ``Trader._no_request_given_up`` reads that
+    count and, once it is not zero, stops releasing other clients' ended orders
+    for the rest of the connection - an exit would be deferred behind one
+    because a symbol lookup went unanswered.
+    """
+    try:
+        return await asyncio.wait_for(asyncio.shield(request), timeout)
+    except asyncio.TimeoutError:
+        raise asyncio.TimeoutError(
+            f'IB did not answer the request for {what} within {timeout:g}s') from None
+
+
+async def contract_details_within(ib, contract: Contract, timeout: float = LOOKUP_TIMEOUT_S):
+    """``reqContractDetailsAsync``, bounded and named in its timeout."""
+    asked = f'conId {contract.conId}' if contract.conId else f'{contract.symbol} {contract.secType}'
+    return await answered_within(ib.reqContractDetailsAsync(contract), timeout, f'contract details of {asked}')
+
+
 class EventLayoutError(RuntimeError):
     """An eventkit ``Event`` whose listener storage this module cannot read."""
 
@@ -1595,7 +1632,7 @@ class IBAIORx():
             return cast(List[ContractDetails], result)
 
     async def get_contract_details_async(self, contract: Contract) -> List[ContractDetails]:
-        result = await self.ib.reqContractDetailsAsync(contract)
+        result = await contract_details_within(self.ib, contract)
         if not result:
             return []
         else:
@@ -1789,7 +1826,8 @@ class IBAIORx():
         """Get historical news headlines for a contract."""
         from datetime import datetime, timedelta
         if not provider_codes:
-            providers = await self.ib.reqNewsProvidersAsync()
+            providers = await answered_within(
+                self.ib.reqNewsProvidersAsync(), LOOKUP_TIMEOUT_S, 'the news providers')
             if providers:
                 provider_codes = '+'.join(p.code for p in providers[:5])
             else:
@@ -1846,7 +1884,7 @@ class IBAIORx():
         # Informational messages about the request (162 "API scanner
         # subscription cancelled", 365) are not refusals.
         from logging import ERROR as _ERROR   # `logging` is this module's logger, not the library
-        request_id = self.ib.client._reqIdSeq
+        request_id = None
         refusals: list = []
 
         def _note_refusal(reqId, errorCode, errorString, *_rest):
@@ -1856,9 +1894,17 @@ class IBAIORx():
             except Exception:
                 pass
 
+        async def _scan():
+            nonlocal request_id
+            request_id = self.ib.client._reqIdSeq
+            return await self.ib.reqScannerDataAsync(sub, [], [])
+
+        # The scan and the details of its rows share one limit.
+        deadline = asyncio.get_running_loop().time() + LOOKUP_TIMEOUT_S
         self.ib.errorEvent += _note_refusal
         try:
-            results = await self.ib.reqScannerDataAsync(sub, [], [])
+            results = await answered_within(_scan(), LOOKUP_TIMEOUT_S,
+                                            f'the market scan {scan_code} of {location_code}')
         finally:
             self.ib.errorEvent -= _note_refusal
         scans = list(results or [])
@@ -1878,7 +1924,8 @@ class IBAIORx():
         # stockType None (unknown), never a guess.
         async def _details(c: Contract):
             try:
-                cds = await self.ib.reqContractDetailsAsync(Contract(conId=c.conId))
+                cds = await contract_details_within(
+                    self.ib, Contract(conId=c.conId), max(0.0, deadline - asyncio.get_running_loop().time()))
             except Exception as ex:
                 logging.warning('scanner: contract details failed for %s (conId %s): %s',
                                 c.symbol, c.conId, ex)
@@ -1916,7 +1963,8 @@ class IBAIORx():
         Returns the raw XML string. Use ``scanner_locations()`` for a
         parsed summary.
         """
-        result = await self.ib.reqScannerParametersAsync()
+        result = await answered_within(
+            self.ib.reqScannerParametersAsync(), LOOKUP_TIMEOUT_S, 'the scanner parameters')
         return result or ''
 
     async def scanner_locations(self) -> list[dict]:

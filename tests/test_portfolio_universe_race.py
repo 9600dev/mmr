@@ -42,7 +42,7 @@ def _trader(monkeypatch):
 
 
 def _item(conid):
-    return SimpleNamespace(contract=SimpleNamespace(conId=conid))
+    return SimpleNamespace(contract=SimpleNamespace(conId=conid), position=1.0)
 
 
 def test_concurrent_new_conids_all_persist_once(monkeypatch):
