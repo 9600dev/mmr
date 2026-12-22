@@ -1,4 +1,4 @@
-"""Walk-forward consistency checker for ``Strategy.precompute``.
+"""Walk-forward consistency checker for ``Strategy.precompute`` and ``on_bar``.
 
 A strategy that uses the precompute hook gets the entire OHLCV history in one
 shot — which is both the source of the fast path's speed and the source of
@@ -22,6 +22,11 @@ ten bars changes it only when that extreme happens to sit in those ten bars
 (8 of 40 seeded frames, measured), while a cut in the middle of a session
 changes it nearly always (39 of 40).
 
+``on_bar`` is checked as well, because the backtester hands it the whole frame
+and the whole state: honest arrays read at ``index + 1`` are the same fiction.
+Two copies of the strategy walk every bar in order, one handed everything, the
+other nothing after the bar it is asked about, and they must decide alike.
+
 A check that compares nothing passes, so ``lookahead_report`` also returns
 WHAT was compared: an array that is all-NaN or constant cannot reveal a leak
 however many times it is re-derived. Callers that gate on this check (the
@@ -41,8 +46,10 @@ What this does NOT catch:
   - Adversarial patterns (e.g. "leak only when hide_bars > 10")
   - Leakage via external mutable state (strategies reading `self.foo`
     that was populated out-of-band)
-  - Lookahead in ``on_prices`` or ``on_bar`` itself (those can still
-    index ``prices.iloc[index+5]``; we only check ``precompute``)
+  - An ``on_bar`` that reads ahead and decides the same with and without it
+    on every bar of the frames it was walked over
+  - ``on_prices``: it is handed a frame that ends at the bar, so it has no
+    future to read
 
 Usage in a test::
 
@@ -53,6 +60,7 @@ Usage in a test::
         assert_no_lookahead(MyStrategy(), prices)
 """
 
+import copy
 from dataclasses import dataclass, field
 from typing import Any, Dict, List, Optional, Sequence, Tuple
 
@@ -74,6 +82,7 @@ class LookaheadDetected(AssertionError):
         truncated_value: Any,
         hidden_bars: int,
         total_bars: int,
+        message: Optional[str] = None,
     ) -> None:
         self.key = key
         self.index = index
@@ -82,7 +91,7 @@ class LookaheadDetected(AssertionError):
         self.hidden_bars = hidden_bars
         self.total_bars = total_bars
 
-        super().__init__(
+        super().__init__(message or
             f"Lookahead bias in precompute: state[{key!r}] at bar {index} "
             f"is {full_value!r} when precompute sees all {total_bars} bars, "
             f"but {truncated_value!r} when the last {hidden_bars} bar(s) are "
@@ -148,6 +157,8 @@ class LookaheadReport:
     truncations: Tuple[int, ...] = ()           # prefix lengths that produced state
     keys: Dict[str, KeyCoverage] = field(default_factory=dict)
     uncheckable: Tuple[str, ...] = ()           # state keys that are not 1-D arrays
+    on_bar_compared: int = 0                    # bars on which on_bar was asked twice
+    on_bar_signals: int = 0                     # ... and on how many it gave a signal
 
     @property
     def exercised(self) -> List[str]:
@@ -246,6 +257,96 @@ def _cuts_within_day(minute: np.ndarray, offset: int, open_minute: Optional[int]
     return [offset + int(len(minute) * f) for f in (0.02, 0.05, 0.1, 0.25, 0.5, 0.75)]
 
 
+def _independent_copy(strategy):
+    """The strategy again, with per-bar state of its own. What belongs to the
+    process and not to the strategy (stores, logger, runtime) stays shared."""
+    context = getattr(strategy, '_context', None)
+    shared = [getattr(strategy, 'strategy_runtime', None)] + [
+        getattr(context, name, None) for name in ('storage', 'universe_accessor', 'logger')]
+    return copy.deepcopy(strategy, {id(thing): thing for thing in shared if thing is not None})
+
+
+def _state_with_a_horizon(state: Dict[str, Any], bars: int,
+                          aligned: List[Tuple[Dict[str, Any], Any, Any]]) -> Dict[str, Any]:
+    """``state`` in dicts of its own, and into ``aligned`` every
+    ``(dict, key, value)`` that holds one entry per bar and so can be cut.
+    The dicts live for the whole walk: a strategy may keep notes in them."""
+    held = dict(state)
+    for key, value in state.items():
+        if isinstance(value, dict):
+            held[key] = _state_with_a_horizon(value, bars, aligned)
+        elif (isinstance(value, (pd.Series, pd.DataFrame, pd.Index, list, tuple))
+              and len(value) == bars) or (isinstance(value, np.ndarray)
+                                          and value.shape[:1] == (bars,)):
+            aligned.append((held, key, value))
+    return held
+
+
+# What the backtester acts on. ``date_time`` is the wall clock, ``metadata`` free text.
+_DECISION_FIELDS = ('action', 'probability', 'risk', 'quantity', 'conid',
+                    'max_hold_bars', 'close_by_time')
+
+
+def _decide(strategy, prices: pd.DataFrame, state: Dict[str, Any], index: int
+            ) -> Tuple[str, Tuple[Any, ...], str]:
+    """``(kind, values, words)`` of what ``on_bar`` answers at one bar. An
+    exception is an answer: a read past a hidden end is one."""
+    try:
+        signal = strategy.on_bar(prices, state, index)
+    except Exception as ex:                                # noqa: BLE001
+        return type(ex).__name__, (), f'{type(ex).__name__} ({ex})'
+    if signal is None:
+        return 'None', (), 'None'
+    values = tuple(getattr(signal, name, None) for name in _DECISION_FIELDS)
+    return 'Signal', values, ', '.join(
+        f'{name}={value}' for name, value in zip(_DECISION_FIELDS, values)
+        if name in ('action', 'probability') or value)
+
+
+def compare_on_bar(strategy, prices: pd.DataFrame, *,
+                   tolerance: float = 1e-9) -> Tuple[int, int]:
+    """Walk ``on_bar`` over every bar twice — handed the whole frame and state,
+    as the backtester does, and handed nothing after the bar it is asked about
+    — and raise ``LookaheadDetected`` at the first bar on which the two differ.
+
+    Returns ``(bars compared, signals seen)``. ``(0, 0)`` for a strategy that
+    does not override ``on_bar``: the default cuts the frame itself. The
+    strategy handed in is not touched: each walk has a copy of it, in bar
+    order, so one that counts bars or remembers its last entry is followed.
+    """
+    from trader.trading.strategy import Strategy
+    if type(strategy).on_bar is Strategy.on_bar:
+        return 0, 0
+
+    bars = len(prices)
+    whole, cut = _independent_copy(strategy), _independent_copy(strategy)
+    whole_state = whole.precompute(prices) or {}
+    aligned: List[Tuple[Dict[str, Any], Any, Any]] = []
+    cut_state = _state_with_a_horizon(cut.precompute(prices) or {}, bars, aligned)
+    signals = 0
+    for index in range(bars):
+        for holder, key, value in aligned:
+            rows = value.iloc if isinstance(value, (pd.Series, pd.DataFrame)) else value
+            holder[key] = rows[:index + 1]
+        kind, values, words = _decide(whole, prices, whole_state, index)
+        cut_kind, cut_values, cut_words = _decide(cut, prices.iloc[:index + 1], cut_state, index)
+        if kind != cut_kind or not all(
+                _values_equal(a, b, tolerance) for a, b in zip(values, cut_values)):
+            hidden = bars - index - 1
+            raise LookaheadDetected(
+                key='on_bar', index=index, full_value=words, truncated_value=cut_words,
+                hidden_bars=hidden, total_bars=bars,
+                message=(
+                    f'Lookahead bias in on_bar: at bar {index} it answers [{words}] when '
+                    f'it is handed all {bars} bars, but [{cut_words}] when the {hidden} '
+                    f'bar(s) after that one are hidden. on_bar may read '
+                    f'prices.iloc[:index + 1] and state[key][:index + 1], nothing after. '
+                    f'Common causes: index + 1; index - 1 at bar 0, which is the LAST '
+                    f'bar; a comparison with len(prices).'))
+        signals += kind == 'Signal'
+    return bars, signals
+
+
 def lookahead_report(
     strategy,
     prices: pd.DataFrame,
@@ -263,9 +364,11 @@ def lookahead_report(
     total_bars = len(prices)
     full_state = strategy.precompute(prices)
     if not full_state:
-        # Strategy opted out of precompute (returned empty dict) — nothing
-        # to audit. The empty report says so.
-        return LookaheadReport(total_bars=total_bars)
+        # Strategy opted out of precompute (returned empty dict) — no array
+        # to audit. The report says so; on_bar is audited all the same.
+        on_bar_compared, on_bar_signals = compare_on_bar(strategy, prices, tolerance=tolerance)
+        return LookaheadReport(total_bars=total_bars, on_bar_compared=on_bar_compared,
+                               on_bar_signals=on_bar_signals)
 
     full_arrays: Dict[str, np.ndarray] = {}
     uncheckable: List[str] = []
@@ -337,13 +440,17 @@ def lookahead_report(
                 )
             compared[key] += 1
 
+    # After the arrays: a leak in one of those is named by its key.
+    on_bar_compared, on_bar_signals = compare_on_bar(strategy, prices, tolerance=tolerance)
+
     keys: Dict[str, KeyCoverage] = {}
     for key, arr in full_arrays.items():
         informative, all_nan = _coverage_of(arr)
         keys[key] = KeyCoverage(compared=compared[key], informative=informative,
                                 all_nan=all_nan)
     return LookaheadReport(total_bars=total_bars, truncations=tuple(truncations),
-                           keys=keys, uncheckable=tuple(uncheckable))
+                           keys=keys, uncheckable=tuple(uncheckable),
+                           on_bar_compared=on_bar_compared, on_bar_signals=on_bar_signals)
 
 
 def assert_no_lookahead(
@@ -354,13 +461,14 @@ def assert_no_lookahead(
     cut_points: Optional[Sequence[int]] = None,
     tolerance: float = 1e-9,
 ) -> None:
-    """Walk-forward consistency check for a strategy's precompute hook.
+    """Walk-forward consistency check for a strategy's precompute and on_bar.
 
     Calls ``strategy.precompute(prices)`` on the full DataFrame, then again
     on truncated copies: with the last ``h`` bars hidden for each ``h`` in
     ``hide_bars_sequence``, and cut at each prefix length in ``cut_points``.
     Asserts that for every key returned by precompute, the value at every
-    past index is identical across runs.
+    past index is identical across runs. Then ``compare_on_bar``: every bar's
+    decision must be the one it makes with the bars after it hidden.
 
     Arguments:
         strategy: an instantiated ``Strategy`` whose ``precompute`` you want
@@ -385,7 +493,8 @@ def assert_no_lookahead(
             using float32 anywhere.
 
     Raises:
-        LookaheadDetected: on the first inconsistent (key, index) pair found.
+        LookaheadDetected: on the first inconsistent (key, index) pair found
+            (``key`` is ``'on_bar'`` for a decision).
             The exception message names the key, index, and both values so
             you can pinpoint what leaked.
     """

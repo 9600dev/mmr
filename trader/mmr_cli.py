@@ -8006,18 +8006,22 @@ def _gauntlet_check_lookahead(cls, bar_size: Optional[str] = None,
                               params: Optional[Dict[str, Any]] = None) -> Dict[str, Any]:
     """S2: walk-forward consistency of ``precompute`` — the series is cut at
     the end AND at interior points (day boundaries, inside and after the
-    opening range, mid-session, the close) and past values must not move.
+    opening range, mid-session, the close) and past values must not move —
+    and of ``on_bar``, which must decide every bar alike with the bars after
+    it hidden (on the frames of S3 too: a leak shows only where it signals).
 
-    Not evaluable for on_prices-only strategies (there is no precompute to
-    leak) — recorded as not_evaluable, which counts as pass-with-note. A
+    Not evaluable for on_prices-only strategies (they are never handed a bar
+    ahead) — recorded as not_evaluable, which counts as pass-with-note. A
     strategy that HAS a precompute and gave the check nothing to examine is
     a different case and FAILS: see ``_gauntlet_lookahead_coverage``."""
     from trader.simulation.lookahead_check import (LookaheadDetected,
+                                                   compare_on_bar,
                                                    interior_cut_points,
                                                    lookahead_report)
     from trader.trading.strategy import Strategy
 
-    if cls.precompute is Strategy.precompute:
+    has_precompute = cls.precompute is not Strategy.precompute
+    if not has_precompute and cls.on_bar is Strategy.on_bar:
         return {
             'status': 'not_evaluable',
             'note': 'on_prices-only strategy — precompute not implemented, '
@@ -8054,12 +8058,33 @@ def _gauntlet_check_lookahead(cls, bar_size: Optional[str] = None,
             return {**result, 'status': 'fail', 'frame': frame_name,
                     'detail': f'lookahead check raised {type(ex).__name__}: {ex}'}
 
+    # on_bar on every other frame S3 walks it over, so that no signal S3 counts
+    # goes unexamined.
+    on_bar = [(r.on_bar_compared, r.on_bar_signals) for r in reports.values() if r is not None]
+    for frame_name, frame in _gauntlet_frames(session, bar_size, battery=True).items():
+        if reports.get(frame_name) is not None:
+            continue
+        instance = _gauntlet_new_instance(cls, frame, params)
+        try:
+            instance.precompute(frame)
+        except Exception:                                 # noqa: BLE001
+            continue    # S3 runs this frame too, and fails on it in its own words
+        try:
+            on_bar.append(compare_on_bar(instance, frame))
+        except LookaheadDetected as ex:
+            return {**result, 'status': 'fail', 'frame': frame_name, 'detail': str(ex)}
+        except Exception as ex:
+            return {**result, 'status': 'fail', 'frame': frame_name,
+                    'detail': f'lookahead check raised {type(ex).__name__}: {ex}'}
+    result['on_bar_bars'] = sum(bars for bars, _ in on_bar)
+    result['on_bar_signals'] = sum(signals for _, signals in on_bar)
+
     coverage = _gauntlet_lookahead_coverage(reports)
     vacuous = coverage.pop('vacuous')
     result.update(coverage)
     result['truncations'] = {name: len(r.truncations)
                              for name, r in reports.items() if r is not None}
-    if vacuous:
+    if vacuous and has_precompute:
         return {**result, 'status': 'fail', 'vacuous': True,
                 'detail': f'S2 compared nothing it can vouch for: {vacuous} '
                           f'({len(frames)} frames: {", ".join(frames)}; session '
@@ -8069,7 +8094,8 @@ def _gauntlet_check_lookahead(cls, bar_size: Optional[str] = None,
 
     note = (f'{len(coverage["exercised_keys"])} state arrays compared over '
             f'{sum(result["truncations"].values())} truncations of '
-            f'{len(result["truncations"])} frames')
+            f'{len(result["truncations"])} frames; on_bar asked with and without the '
+            f'bars ahead on {result["on_bar_bars"]} bars ({result["on_bar_signals"]} signals)')
     if coverage['constant_keys']:
         note += ('; constant on every frame, so not exercised: '
                  + ', '.join(coverage['constant_keys']))
