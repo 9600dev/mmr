@@ -2640,7 +2640,6 @@ class Trader():
             return [SecurityDefinition.from_contract_details(cd) for cd in contract_details]
         return []
 
-    @log_method
     async def resolve_symbol(
         self,
         symbol: Union[str, int],
@@ -2648,6 +2647,10 @@ class Trader():
         universe: str = '',
         sec_type: str = '',
     ) -> List[SecurityDefinition]:
+        # TRACE: strategy_service asks for every instrument every 30 s.
+        logging.log(TRACE, 'Trader.resolve_symbol(symbol = %r, exchange = %r, universe = %r, sec_type = %r)',
+                    symbol, exchange, universe, sec_type)
+
         def __blocking_resolve_symbol_to_security_definitions(
             symbol: Union[str, int],
             exchange: str = '',

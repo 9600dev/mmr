@@ -4,7 +4,7 @@ from ib_async.ticker import Ticker
 from reactivex.observer import AutoDetachObserver
 from trader.common.exceptions import TraderConnectionException, TraderException
 from trader.common.helpers import dateify
-from trader.common.logging_helper import get_callstack, log_method, setup_logging
+from trader.common.logging_helper import get_callstack, log_method, LogLevels, setup_logging, TRACE
 from trader.data.market_data import normalize_ticker
 from trader.data.store import DateRange
 
@@ -2247,7 +2247,11 @@ class StrategyRuntime():
         until strategy_service happened to restart too. See
         ``_note_trader_boot`` for how the restart is detected.
         """
-        logging.debug('strategy_runtime.subscribe() contract: {} strategy: {}'.format(contract, strategy))
+        # Every reconcile pass comes here for every strategy and instrument:
+        # TRACE when there is nothing new to do.
+        new = strategy not in self.strategies.get(contract.conId, []) or contract.conId not in self._published_conids
+        logging.log(LogLevels.DEBUG if new else TRACE,
+                    'strategy_runtime.subscribe() contract: %s strategy: %s', contract, strategy)
         subscribers = self.strategies.setdefault(contract.conId, [])
         if getattr(contract, 'symbol', None):
             # conId -> symbol for signal audit rows, whether or not the IB
@@ -2336,7 +2340,7 @@ class StrategyRuntime():
         return False
 
     def subscribe_universe(self, strategy: Strategy, universe_name: str) -> None:
-        logging.debug('strategy_runtime.subscribe_universe() universe: {} strategy: {}'.format(universe_name, strategy))
+        logging.log(TRACE, 'strategy_runtime.subscribe_universe() universe: %s strategy: %s', universe_name, strategy)
         universe = self.universe_accessor.get(universe_name)
 
         for security in universe.security_definitions:
