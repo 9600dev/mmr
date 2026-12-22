@@ -533,9 +533,14 @@ SHUTDOWN_FLAG="$RUN_DIR/start_mmr.shutdown"
 CLEANUP_EXIT_CODE=0
 mkdir -p "$RUN_DIR"
 
-# The backoff and poll sleeps are shortened; the stub services really run.
-sleep() { command sleep 0.01; }
-service_ok()  { exec sleep 30; }
+# Production calls an external sleep. Bash 3.2 can replace a background
+# supervisor with the first nested shell function it invokes, so using a
+# shell function to shorten backoff would end the supervisor on restart #1.
+mkdir -p "$HOME/bin"
+printf '#!/bin/sh\nexec /bin/sleep 0.01\n' > "$HOME/bin/sleep"
+chmod +x "$HOME/bin/sleep"
+export PATH="$HOME/bin:$PATH"
+service_ok()  { exec /bin/sleep 30; }
 service_bad() { return 1; }
 
 stop_everything() {
@@ -559,10 +564,11 @@ eval "$body"
 loop="$(sed -n '/^# ─── Wait for Supervisors/,$p' "$SRC")"
 [ -n "$loop" ] || { echo "HARNESS: wait loop not found"; exit 3; }
 
-DATA=service_ok; TRADER=service_ok; STRATEGY=service_ok; WEB=service_ok; CRON=service_ok
+DATA=service_ok; TRADER=service_ok; STRATEGY=service_ok; WEB=service_ok; CRON=service_ok; REPORT=service_ok
 case "$SCENARIO" in
     pycron)  CRON=service_bad ;;
     web)     WEB=service_bad ;;
+    report)  REPORT=service_bad ;;
     both)    CRON=service_bad; WEB=service_bad ;;
     trader)  TRADER=service_bad ;;
     data)    DATA=service_bad ;;
@@ -573,6 +579,7 @@ supervise trader_service $TRADER &      TRADER_SUP_PID=$!
 supervise strategy_service $STRATEGY &  STRATEGY_SUP_PID=$!
 supervise web_dashboard $WEB &          WEB_SUP_PID=$!
 supervise pycron $CRON &                PYCRON_SUP_PID=$!
+supervise report_worker $REPORT &       REPORT_SUP_PID=$!
 
 # The real loop never returns, so a watcher ends the run - but only once the
 # thing under test has HAPPENED, never after a fixed time. Each wait below is
@@ -599,7 +606,7 @@ supervise pycron $CRON &                PYCRON_SUP_PID=$!
     waited() {       # waited <test words...>: true once the test holds, false at the deadline
         until "$@"; do
             [ "$SECONDS" -lt "$deadline" ] || return 1
-            command sleep 0.05
+            /bin/sleep 0.05
         done
     }
     script_ended() { ! kill -0 $$ 2>/dev/null; }
@@ -614,6 +621,7 @@ supervise pycron $CRON &                PYCRON_SUP_PID=$!
             case "$SCENARIO" in
                 pycron) expect="pycron" ;;
                 web)    expect="web_dashboard" ;;
+                report) expect="report_worker" ;;
                 both)   expect="pycron web_dashboard" ;;
             esac
             for name in $expect; do
@@ -624,11 +632,11 @@ supervise pycron $CRON &                PYCRON_SUP_PID=$!
                         "$HOME/.local/share/mmr/logs/pycron_cron.log" || true
                 fi
             done
-            command sleep 0.2
+            /bin/sleep 0.2
             ;;
     esac
     for pair in "data_service:$DATA_SUP_PID" "trader_service:$TRADER_SUP_PID" \
-                "strategy_service:$STRATEGY_SUP_PID" "web_dashboard:$WEB_SUP_PID" "pycron:$PYCRON_SUP_PID"; do
+                "strategy_service:$STRATEGY_SUP_PID" "web_dashboard:$WEB_SUP_PID" "pycron:$PYCRON_SUP_PID" "report_worker:$REPORT_SUP_PID"; do
         if kill -0 "${pair##*:}" 2>/dev/null; then echo "ALIVE ${pair%%:*}"; else echo "GONE ${pair%%:*}"; fi
     done
     kill -TERM $$
@@ -656,7 +664,8 @@ def supervise(tmp_path):
 
 
 @pytest.mark.parametrize('scenario,down', [('pycron', ['pycron']), ('web', ['web_dashboard']),
-                                           ('both', ['pycron', 'web_dashboard'])])
+                                           ('both', ['pycron', 'web_dashboard']),
+                                           ('report', ['report_worker'])])
 def test_side_service_crash_loop_leaves_trading_up(supervise, scenario, down):
     code, output, breakers, cron_log = supervise(scenario)
     assert 'STACK TORN DOWN' not in output, output

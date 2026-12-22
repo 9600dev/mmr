@@ -1197,6 +1197,8 @@ check_tcp_port() {
 RUN_DIR="$HOME/.local/share/mmr/run"
 SHUTDOWN_FLAG="$RUN_DIR/start_mmr.shutdown"
 SUPERVISED_MODE=false
+REPORT_PID=""
+REPORT_SUP_PID=""
 CLEANUP_EXIT_CODE=0
 
 supervise() {
@@ -1250,6 +1252,7 @@ cleanup() {
         TRADER_PID=$(_svc_pid trader_service)
         DATA_PID=$(_svc_pid data_service)
         WEB_PID=$(_svc_pid web_dashboard)
+        REPORT_PID=$(_svc_pid report_worker)
         PYCRON_PID=$(_svc_pid pycron)
     fi
     # Send SIGINT first (services handle it gracefully)
@@ -1282,7 +1285,7 @@ cleanup() {
     done
     # Side services + supervisor loops (supervisors exit on their own once
     # the shutdown flag is up; kill covers ones parked in `sleep backoff`).
-    for pid in $WEB_PID $PYCRON_PID \
+    for pid in $WEB_PID $PYCRON_PID $REPORT_PID $REPORT_SUP_PID \
                $DATA_SUP_PID $TRADER_SUP_PID $STRATEGY_SUP_PID $WEB_SUP_PID $PYCRON_SUP_PID; do
         if [ -n "$pid" ] && kill -0 "$pid" 2>/dev/null; then
             kill "$pid" 2>/dev/null || true
@@ -1712,6 +1715,13 @@ supervise web_dashboard env \
     $PY -m web.app &
 WEB_SUP_PID=$!
 
+# Optional container-local JSON reports. Losing this helper returns clients
+# to the ordinary CLI, and must never restart the trading services.
+if [ "$IN_DOCKER" = true ] && $PY -c 'import os, sys; from trader.cli_reports import default_install; sys.exit(not default_install(os.environ))'; then
+    supervise report_worker $PY -m trader.report_worker &
+    REPORT_SUP_PID=$!
+fi
+
 # pycron (cron-only) — the services above are launched directly, so load ONLY
 # the scheduled jobs from pycron.yaml. Without this nothing ever fires them.
 # A job is scheduled only if it is NAMED here: one defined in pycron.yaml and
@@ -1761,17 +1771,17 @@ echo ""
 # whole stack down with the breaker's exit code so `restart: unless-stopped`
 # recreates a clean container.
 while true; do
-    for pid_info in "$DATA_SUP_PID:data_service" "$TRADER_SUP_PID:trader_service" "$STRATEGY_SUP_PID:strategy_service" "$WEB_SUP_PID:web_dashboard" "$PYCRON_SUP_PID:pycron"; do
+    for pid_info in "$DATA_SUP_PID:data_service" "$TRADER_SUP_PID:trader_service" "$STRATEGY_SUP_PID:strategy_service" "$WEB_SUP_PID:web_dashboard" "$PYCRON_SUP_PID:pycron" "$REPORT_SUP_PID:report_worker"; do
         pid="${pid_info%%:*}"
         name="${pid_info##*:}"
         if [ -n "$pid" ] && ! kill -0 "$pid" 2>/dev/null; then
-            # A side service (pycron, web_dashboard) that cannot hold itself up
+            # A side service that cannot hold itself up
             # is left DOWN and the trading services stay up. Tearing the stack
             # down for it meant a typo in ~/.config/mmr/pycron.yaml restarted
             # trader_service and strategy_service every ~75 s, for ever. The
             # breaker file stays in place (scripts/monitor_health.sh reports
             # it) until the next start clears it.
-            if [ -f "$RUN_DIR/$name.breaker" ] && { [ "$name" = "pycron" ] || [ "$name" = "web_dashboard" ]; }; then
+            if [ -f "$RUN_DIR/$name.breaker" ] && { [ "$name" = "pycron" ] || [ "$name" = "web_dashboard" ] || [ "$name" = "report_worker" ]; }; then
                 echo ""
                 fail "$name hit the restart circuit-breaker ($(cat "$RUN_DIR/$name.breaker")) — NOT restarting it again"
                 fail "$name is DOWN and stays down until the stack is restarted; the trading services are left running"
@@ -1782,6 +1792,8 @@ while true; do
                     echo "$(date '+%Y-%m-%d %H:%M:%S') start_services.sh: pycron stopped by the restart circuit-breaker ($(cat "$RUN_DIR/$name.breaker")); no scheduled job will run until the stack is restarted" \
                         >> "$HOME/.local/share/mmr/logs/pycron_cron.log" 2>/dev/null || true
                     PYCRON_SUP_PID=""
+                elif [ "$name" = "report_worker" ]; then
+                    REPORT_SUP_PID=""
                 else
                     WEB_SUP_PID=""
                 fi
@@ -1803,6 +1815,7 @@ while true; do
                 trader_service)   TRADER_SUP_PID="" ;;
                 strategy_service) STRATEGY_SUP_PID="" ;;
                 web_dashboard)    WEB_SUP_PID="" ;;
+                report_worker)    REPORT_SUP_PID="" ;;
                 pycron)           PYCRON_SUP_PID="" ;;
             esac
             if [ -z "$DATA_SUP_PID" ] && [ -z "$TRADER_SUP_PID" ] && [ -z "$STRATEGY_SUP_PID" ]; then

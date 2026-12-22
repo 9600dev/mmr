@@ -6,7 +6,7 @@ a stand-in. 'SIGKILL instead of SIGINT' and 'zero seconds of grace' both passed 
 one ends ``trader_service`` before it has flushed its order tracker.
 
 The real ``supervise()``, ``_svc_pid()``, ``cleanup()`` and the ``trap`` line are lifted verbatim
-out of the script and run in a sandbox HOME. The five services are small Python processes that
+out of the script and run in a sandbox HOME. The six services are small Python processes that
 record every signal they get; nothing of the real stack is started and docker is never run. The
 launcher's one-second poll is a counted 'tick', so the grace period is measured, not timed.
 
@@ -28,7 +28,7 @@ import pytest
 ROOT = Path(__file__).resolve().parents[1]
 START_SERVICES = ROOT / 'scripts' / 'start_services.sh'
 TRADING = ('strategy_service', 'trader_service', 'data_service')
-SIDE = ('web_dashboard', 'pycron')
+SIDE = ('web_dashboard', 'pycron', 'report_worker')
 GRACE_POLLS = 10                 # start_services.sh: `while [ $WAIT -lt 10 ]` around `sleep 1`
 
 pytestmark = pytest.mark.skipif(sys.platform == 'win32' or shutil.which('bash') is None, reason='bash scripts')
@@ -98,6 +98,7 @@ if [ "$MODE" = supervised ]; then
     supervise strategy_service "$PY" "$SERVICE" strategy_service "$3" "$HOME" &  STRATEGY_SUP_PID=$!
     supervise web_dashboard    "$PY" "$SERVICE" web_dashboard    prompt "$HOME" & WEB_SUP_PID=$!
     supervise pycron           "$PY" "$SERVICE" pycron           prompt "$HOME" & PYCRON_SUP_PID=$!
+    supervise report_worker    "$PY" "$SERVICE" report_worker    prompt "$HOME" & REPORT_SUP_PID=$!
 fi
 
 # Once every service has said 'started', the launcher is told to stop.
@@ -105,10 +106,10 @@ fi
     tries=0
     while [ "$tries" -lt 3000 ]; do
         up=0
-        for name in data_service trader_service strategy_service web_dashboard pycron; do
+        for name in data_service trader_service strategy_service web_dashboard pycron report_worker; do
             if [ -f "$HOME/$name.record" ] && [ -f "$RUN_DIR/$name.pid" ]; then up=$((up + 1)); fi
         done
-        if [ "$up" = 5 ]; then break; fi
+        if [ "$up" = 6 ]; then break; fi
         command sleep 0.02
         tries=$((tries + 1))
     done
@@ -246,7 +247,7 @@ class TestCliMode:
         it finds are that stack's."""
         stop = Stop(tmp_path, mode='cli', send='INT', other_session=TRADING + SIDE)
         assert stop.code == 0, stop.output
-        assert stop.others_alive == [True] * 5
+        assert stop.others_alive == [True] * len(TRADING + SIDE)
         for name in TRADING + SIDE:
             assert stop.record(name) == ['started'], (name, stop.record(name))
         assert stop.flag is False and stop.force_killed == 0 and stop.ticks == 0

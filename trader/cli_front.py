@@ -306,7 +306,13 @@ def hand_over_if_plain(argv: Optional[List[str]] = None) -> None:
     same condition and says what it always said.
     """
     argv = list(sys.argv[1:] if argv is None else argv)
-    cached = _cached_market_hours(argv, os.environ) or _simple_read(argv, os.environ)
+    # The host and the role gate still select the destination. Only the
+    # default in-container CLI can ask its local worker for a report.
+    cached = None
+    if sys.platform == 'linux' and argv[:1] == ['--json'] and os.path.exists('/.dockerenv'):
+        from trader.cli_reports import request
+        cached = request(argv, os.environ)
+    cached = cached or _cached_market_hours(argv, os.environ) or _simple_read(argv, os.environ)
     if cached is not None:
         print(cached)
         sys.exit(0)

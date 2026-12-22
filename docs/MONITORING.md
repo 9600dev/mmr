@@ -81,6 +81,33 @@ inventory forces a fresh grouped query. The command still reads catalogue
 names every time. Removing this file only costs a rescan. Trading and order
 sizing never use it.
 
+### Docker CLI report worker
+
+Docker starts one optional `report_worker` process. It keeps Python imports
+and up to six RPC connections warm. Each read builds a new SDK view and
+fetches current data. The worker accepts only fixed report names over a
+same-user Unix socket inside the container. It exposes no TCP port.
+
+The default JSON invocations for `session`, `portfolio-risk`, `strategies`,
+`u list` and `data summary` can use it. Plain `proposals` and positive
+`--limit` listings can return early when there are zero pending rows.
+A nonempty list goes through the usual expiry sweep. Order entry, approvals,
+strategy controls, role-restricted commands and interactive output use
+the regular CLI.
+
+The CLI falls back when the helper is absent, saturated, has a different
+configuration or takes over 1.5 seconds to reply. A worker crash loop
+disables the optimization until the next restart. The trading services
+stay up. To compare the two paths inside the running container, use
+
+```sh
+docker compose exec -T mmr mmr --json session
+docker compose exec -T -e MMR_NO_REPORT_WORKER=1 mmr mmr --json session
+```
+
+Setting `MMR_DB_TIMINGS` in the container command also bypasses the
+worker so the command's own database activity is visible on stderr.
+
 ## Scheduled jobs (pycron)
 
 pycron runs the nightly `data_refresh_*`, `data_audit`, `db_backup` and the

@@ -266,6 +266,15 @@ def _helper_cell(value):
     return value if isinstance(value, _Markup) else _cell(str(value))
 
 
+def _frame_json(df, title, notes=None):
+    document = {"data": [], "title": title}
+    if df is not None and not df.empty:
+        document["data"] = json.loads(df.to_json(orient='records', date_format='iso'))
+    if notes:
+        document["notes"] = [str(note) for note in notes]
+    return _json_dumps(document)
+
+
 def print_df(df, title=None, notes=None):
     """Render a pandas DataFrame as a rich table (or JSON if _json_mode).
 
@@ -275,12 +284,7 @@ def print_df(df, title=None, notes=None):
     something to say; on the screen they are printed under the table, as text.
     """
     if _json_mode:
-        document = {"data": [], "title": title}
-        if df is not None and not df.empty:
-            document["data"] = json.loads(df.to_json(orient='records', date_format='iso'))
-        if notes:
-            document["notes"] = [str(note) for note in notes]
-        print(_json_dumps(document))
+        print(_frame_json(df, title, notes))
         return
 
     if df is None or df.empty:
@@ -6913,6 +6917,18 @@ def _handle_strategies(mmr: MMR, args: argparse.Namespace):
         _handle_strategies_list(mmr)
 
 
+def _strategy_listing(df):
+    # Statistical-edge assessment of each strategy's authorizing gauntlet
+    # PASS: S4/S5 are record-only, so a deployed strategy can hold a PASS
+    # with DSR 0.09. Additive columns; never blocks the listing.
+    edges = _gauntlet_edges_for_names([str(n) for n in df['name']])
+    df = df.copy()
+    df['edge_credible'] = [(edges[str(n)] or {}).get('edge_credible') for n in df['name']]
+    df['edge_warnings'] = [list((edges[str(n)] or {}).get('warnings') or [])
+                           for n in df['name']]
+    return df, edges
+
+
 def _handle_strategies_list(mmr: MMR):
     """List the strategies strategy_service has actually loaded, with a
     YAML-only fallback when the service isn't reachable.
@@ -6941,15 +6957,7 @@ def _handle_strategies_list(mmr: MMR):
         _handle_strategies_from_config()
         return
 
-    # Statistical-edge assessment of each strategy's authorizing gauntlet
-    # PASS: S4/S5 are record-only, so a deployed strategy can hold a PASS
-    # with DSR 0.09. Additive columns; never blocks the listing.
-    edges = _gauntlet_edges_for_names([str(n) for n in df['name']])
-    df = df.copy()
-    df['edge_credible'] = [(edges[str(n)] or {}).get('edge_credible') for n in df['name']]
-    df['edge_warnings'] = [list((edges[str(n)] or {}).get('warnings') or [])
-                           for n in df['name']]
-
+    df, edges = _strategy_listing(df)
     if _json_mode:
         print_df(df, title='Strategies (live from strategy_service)')
         return
@@ -13768,9 +13776,8 @@ def _data_summary_frame(storage, accessor):
     return pd.DataFrame(rows, columns=columns)
 
 
-def _handle_data_summary():
-    """Show summary of all local historical data (one grouped query)."""
-    import pandas as pd
+def _data_summary_table(*, as_json: bool):
+    """Format the inventory with UTC offsets for JSON and wall times for the terminal."""
     from trader.container import Container
     from trader.data.data_access import TickStorage
     from trader.data.universe import UniverseAccessor
@@ -13780,8 +13787,7 @@ def _handle_data_summary():
     duckdb_path = cfg.get('duckdb_path', '')
 
     if not duckdb_path:
-        print_status('duckdb_path not configured', success=False)
-        return
+        return None
 
     history_path = cfg.get('history_duckdb_path', '') or duckdb_path
     storage = TickStorage(history_path)
@@ -13791,12 +13797,20 @@ def _handle_data_summary():
     if not df.empty:
         # JSON keeps the offset (ISO 8601) so a consumer cannot mistake the
         # New York wall clock for UTC; the table shows the wall clock.
-        if _json_mode:
+        if as_json:
             fmt = lambda ts: ts.isoformat() if ts is not None else None  # noqa: E731
         else:
             fmt = lambda ts: str(ts)[:19] if ts is not None else ''  # noqa: E731
         df['start'] = [fmt(ts) for ts in df['start']]
         df['end'] = [fmt(ts) for ts in df['end']]
+    return df
+
+
+def _handle_data_summary():
+    df = _data_summary_table(as_json=_json_mode)
+    if df is None:
+        print_status('duckdb_path not configured', success=False)
+        return
     print_df(df, title='Data Summary')
 
 
