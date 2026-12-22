@@ -1273,6 +1273,7 @@ class StrategyRuntime():
         self._hist_bars.pop((conId, bar_size), None)
         self.__dict__.get('_hist_primed_at', {}).pop((conId, bar_size), None)
         getattr(self, '_frame_cache', {}).pop((conId, bar_size), None)
+        self.__dict__.get('_judged_history', {}).pop((conId, bar_size), None)
 
     def _primed_days(self) -> Dict[tuple, int]:
         primed = getattr(self, '_hist_primed_days', None)
@@ -1399,8 +1400,43 @@ class StrategyRuntime():
         index = pd.DatetimeIndex(index)
         return index.tz_localize('UTC') if index.tz is None else index.tz_convert('UTC')
 
-    def _filter_session_frame(self, conId, bar_size, frame, observed):
-        """Filter EVERY row, retaining valid extended-hours and daily labels."""
+    def _history_in_session(self, conId, bar_size, hist):
+        """``(the history half without the bars outside the session, those
+        bars' times)``. Each snapshot is judged once and the answer kept: its
+        bars are over, and judging 64,000 of them again for every completed
+        minute was nine tenths of what that minute cost the event loop. Only a
+        mask is kept, not a second copy. ``None`` for the times = not judged
+        here (daily bars, an instrument without a session, nothing left)."""
+        contract = getattr(self, '_contracts', {}).get(conId)
+        if (hist is None or hist.empty or contract is None or contract.secType in ('CASH', 'CRYPTO')
+                or pd.Timedelta(BarSize.to_pandas_freq(bar_size)) >= pd.Timedelta(days=1)):
+            return hist, None
+        from trader.data.market_session import calendar_name_for, session_bar_mask, session_intervals
+        name = calendar_name_for(contract.exchange, contract.primaryExchange)
+        if name is None:
+            return hist, None
+        kept = self.__dict__.setdefault('_judged_history', {})
+        judged = kept.get((conId, bar_size))
+        if judged is None or judged[0] is not hist or judged[1] != name:
+            index = self._utc_index(hist.index)
+            keep = session_bar_mask(index, name)
+            judged = (hist, name, keep, index[~keep].sort_values())
+            # A day whose calendar could not be read keeps its bars for now:
+            # it is asked again with the next bar, so nothing is kept of it.
+            # (The day before and the day after count: a session can span two.)
+            if all(session_intervals(name, day + dt.timedelta(days=offset)).evaluable
+                   for day in set(index.date) for offset in (-1, 0, 1)):
+                kept[(conId, bar_size)] = judged
+        _, _, keep, refused = judged
+        if not keep.any():
+            return hist, None
+        return (hist if keep.all() else hist.loc[keep]), refused
+
+    def _filter_session_frame(self, conId, bar_size, frame, observed, judged_before=None, refused_before=()):
+        """Drop the rows outside the session, retaining valid extended-hours and
+        daily labels. ``judged_before``: intraday rows before this time have
+        been judged already (``_history_in_session``), and ``refused_before``
+        are the bars that were dropped then."""
         contract = getattr(self, '_contracts', {}).get(conId)
         if contract is None or frame.empty:
             return frame
@@ -1427,14 +1463,20 @@ class StrategyRuntime():
             # The one rule for which intraday bars a strategy sees; the
             # backtester applies the same function under live semantics.
             from trader.data.market_session import session_bar_mask
-            keep = pd.Series(session_bar_mask(index, name), index=index)
+            new = 0 if judged_before is None else index.searchsorted(judged_before)
+            keep.iloc[:new] = True
+            keep.iloc[new:] = session_bar_mask(index[new:], name)
         refused = frame.index[~keep.to_numpy()]
+        if not len(refused):
+            refused = refused_before
         if len(refused):
             self._note_out_of_session(conId, refused[-1])
         return frame.loc[keep.to_numpy()]
 
-    def _strategy_frame(self, conId: int, bar_size: BarSize) -> Optional[pd.DataFrame]:
-        """Shared completed bars, with one incremental buffer per subscription."""
+    def _live_buffer(self, conId: int, bar_size: BarSize):
+        """The live half of the shared bars: one incremental buffer per
+        subscription, begun - and the history half asked for - at the first
+        tick, whether or not anybody is handed a frame yet."""
         from trader.strategy.live_bars import LiveBarBuffer, DailySessionBuckets
         key = (conId, bar_size)
         if not hasattr(self, '_live_bar_buffers'):
@@ -1449,10 +1491,10 @@ class StrategyRuntime():
                 self._prime_hist_bars(conId, bar_size)
         else:
             self._refresh_history_snapshot_if_due(conId, bar_size)
-        freq = BarSize.to_pandas_freq(bar_size)
-        daily = pd.Timedelta(freq) >= pd.Timedelta(days=1)
         ticks = self.streams.get(conId)
         if key not in self._live_bar_buffers:
+            freq = BarSize.to_pandas_freq(bar_size)
+            daily = pd.Timedelta(freq) >= pd.Timedelta(days=1)
             daily_sessions = None
             contract = getattr(self, '_contracts', {}).get(conId)
             if daily and contract is not None and contract.secType not in ('CASH', 'CRYPTO'):
@@ -1466,7 +1508,14 @@ class StrategyRuntime():
             self._live_bar_buffers[key] = LiveBarBuffer(
                 ticks, freq, self._tick_retention_days, daily_sessions=daily_sessions,
                 feed_resumed=self._feed_gaps().resumed)
-        buffer = self._live_bar_buffers[key]
+        return self._live_bar_buffers[key]
+
+    def _strategy_frame(self, conId: int, bar_size: BarSize) -> Optional[pd.DataFrame]:
+        """Shared completed bars: the history half and the live one."""
+        key = (conId, bar_size)
+        buffer = self._live_buffer(conId, bar_size)
+        freq = BarSize.to_pandas_freq(bar_size)
+        daily = pd.Timedelta(freq) >= pd.Timedelta(days=1)
         observed = buffer.last_tick if buffer.last_tick is not None else pd.Timestamp.now(tz='UTC')
         forming = observed.floor(freq)
         hist = self._hist_bars.get(key)
@@ -1478,6 +1527,7 @@ class StrategyRuntime():
         if daily and buffer.current is not None:
             candidate = pd.DataFrame([buffer.current], index=pd.DatetimeIndex([buffer.bucket], name='date'))
             live = candidate if live.empty else pd.concat([live, candidate])
+        hist, refused = self._history_in_session(conId, bar_size, hist)
         frames = [frame for frame in (hist, live) if frame is not None and not frame.empty]
         if not frames:
             return None
@@ -1490,7 +1540,11 @@ class StrategyRuntime():
             combined = combined.loc[combined.index < forming]
         elif getattr(self, '_contracts', {}).get(conId) is None:
             combined = combined.loc[combined.index + pd.Timedelta(freq) <= observed]
-        combined = self._filter_session_frame(conId, bar_size, combined, observed)
+        judged = {}
+        if refused is not None:
+            judged = {'judged_before': forming if live.empty else self._utc_index(live.index)[0],
+                      'refused_before': refused[:refused.searchsorted(forming)]}
+        combined = self._filter_session_frame(conId, bar_size, combined, observed, **judged)
         self._frame_cache[key] = (revision, combined)
         return combined
 
@@ -1599,6 +1653,8 @@ class StrategyRuntime():
                 # formed — so bar-based strategies see each bar once, matching
                 # the backtest, instead of the raw per-tick cumulative-volume
                 # stream re-evaluated on every tick.
+                if self._off_and_holding_nothing(strategy, conId, strategy.name in managed_names):
+                    continue
                 frame = self._strategy_frame(conId, strategy.bar_size)
                 if frame is None or frame.empty:
                     continue
@@ -1675,6 +1731,28 @@ class StrategyRuntime():
                 continue
 
             self._handle_signal(strategy, conId, signal, last_bar)
+
+    def _off_and_holding_nothing(self, strategy, conId: int, managed: bool) -> bool:
+        """True when a frame would be handed to nobody: the strategy takes no
+        bars and holds nothing here whose time exit is evaluated on them. Its
+        live bars go on forming (they are there when it is switched on), and
+        the bar that has just completed counts as managed, as it did when a
+        frame was built to find that out. Daily bars are few and are built as
+        before: the label of the last completed one is not the clock's."""
+        if (strategy.state in (StrategyState.RUNNING, StrategyState.WAITING_HISTORICAL_DATA)
+                or pd.Timedelta(BarSize.to_pandas_freq(strategy.bar_size)) >= pd.Timedelta(days=1)):
+            return False
+        try:
+            if not managed and self.auto_executor.open_entry_bar(strategy.name or 'unknown', conId) is not None:
+                return False
+        except Exception:
+            return False                    # said where the exit is checked
+        buffer = self._live_buffer(conId, strategy.bar_size)
+        if not managed and buffer.last_tick is not None:
+            freq = BarSize.to_pandas_freq(strategy.bar_size)
+            bars = self.__dict__.setdefault('_last_managed_bar', {})
+            bars[(conId, strategy.name)] = buffer.last_tick.floor(freq) - pd.Timedelta(freq)
+        return True
 
     def _retired_deployments_for(self, conId: int, loaded: List[Strategy]) -> List[Strategy]:
         """The retired deployments this tick's instrument belongs to, without

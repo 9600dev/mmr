@@ -98,14 +98,18 @@ def _ticks(stack, conid, count=3):
 
 
 def _handed_a_bar(stack, monkeypatch):
-    """Every (deployment, conId) the tick handler hands a management bar to."""
+    """Every (deployment, conId) the tick handler takes up: what the tick's
+    instrument was matched to. Read where it asks whether a frame is needed at
+    all, not at the management bar behind that question: a retired deployment
+    that holds nothing is matched as before and has no frame built for it.
+    (What one that holds is handed is the exits' part of this file.)"""
     handed = []
-    real = stack.runtime._dispatch_management_bar
+    real = stack.runtime._off_and_holding_nothing
 
-    def dispatch(strategy, conId, frame):
+    def asked(strategy, conId, managed):
         handed.append((strategy, conId))
-        return real(strategy, conId, frame)
-    monkeypatch.setattr(stack.runtime, '_dispatch_management_bar', dispatch)
+        return real(strategy, conId, managed)
+    monkeypatch.setattr(stack.runtime, '_off_and_holding_nothing', asked)
     return handed
 
 
