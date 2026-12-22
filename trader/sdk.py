@@ -2423,6 +2423,10 @@ class MMR:
         ``net_liquidation`` and ``exposure_pct`` are None, with the reason in
         ``warnings``, when the account's NetLiquidation row carries no number
         (one of IBKR's "no value" markers: ``ib_compat.account_money``).
+        ``daily_pnl`` is None while a position's day P&L has not been reported
+        (after a reconnect: until its subscription answers), ``total_value``
+        and ``exposure_pct`` while a position is not valued - ``warnings``
+        names the positions, and their own figures in ``movers`` are None.
         """
         import math
 
@@ -2430,6 +2434,10 @@ class MMR:
             portfolio_df = self.portfolio()
         if portfolio_df is None:
             raise ValueError('Portfolio is unavailable')
+
+        def reported(value) -> Optional[float]:
+            number = float('nan') if value is None else float(value)
+            return number if math.isfinite(number) else None
 
         acct_vals = consume(self._rpc.rpc(return_type=dict).get_account_values())
         nl = (acct_vals or {}).get('NetLiquidation', {}) or {}
@@ -2455,37 +2463,61 @@ class MMR:
 
         total_value: Optional[float] = 0.0
         daily_pnl: Optional[float] = 0.0
+        no_value: List[str] = []            # positions IB has not valued yet
+        no_pnl: List[str] = []              # positions whose day P&L has not been reported
+        closed_no_pnl: List[str] = []       # rows of size zero (closed names) without one
         movers: List[Dict[str, Any]] = []
         for _, row in portfolio_df.iterrows():
-            mv = float(row.get('marketValue', 0) or 0)
-            dp = float(row.get('dailyPNL', 0) or 0)
+            symbol = str(row.get('symbol', '') or '?')
+            closed = row.get('position') == 0
+            mv = 0.0 if closed else reported(row.get('marketValue'))
+            dp = reported(row.get('dailyPNL'))
             ccy = str(row.get('currency', '') or '')
-            if isinstance(mv, float) and math.isnan(mv):
-                mv = 0.0
-            if isinstance(dp, float) and math.isnan(dp):
-                dp = 0.0
+            if mv is None:
+                no_value.append(symbol)
+            if dp is None:
+                (closed_no_pnl if closed else no_pnl).append(symbol)
             if total_value is not None and daily_pnl is not None:
                 try:
-                    total_value += abs(self._to_base(mv, ccy, fx))
-                    daily_pnl += self._to_base(dp, ccy, fx)
+                    total_value += abs(self._to_base(mv or 0.0, ccy, fx))
+                    daily_pnl += self._to_base(dp or 0.0, ccy, fx)
                 except ValueError as ex:
                     warnings.append(f'{row.get("symbol", "?")}: {ex}; base-currency totals omitted')
                     total_value = daily_pnl = None
 
             # Daily % move relative to the PRIOR value (value - today's P&L);
             # dividing by today's value overstated losses (ONDS -16.5% vs -14.1%).
-            prior = abs(mv - dp)
-            change_pct = (dp / prior) if prior > 0 else 0.0
+            # Of a closed name the prior value is not known: from its row of
+            # size zero any loss reads -100%.
+            change_pct: Optional[float] = None
+            if mv is not None and dp is not None and not closed:
+                prior = abs(mv - dp)
+                change_pct = round((dp / prior) if prior > 0 else 0.0, 4)
             movers.append({
                 'symbol': row.get('symbol', ''),
-                'change_pct': round(change_pct, 4),
-                'daily_pnl': round(dp, 2),
-                'value': round(abs(mv), 2),
+                'change_pct': change_pct,
+                'daily_pnl': round(dp, 2) if dp is not None else None,
+                'value': round(abs(mv), 2) if mv is not None else None,
                 'currency': ccy,
             })
 
-        # Sort by absolute change — biggest movers first
-        movers.sort(key=lambda m: abs(m['change_pct']), reverse=True)
+        def named(symbols: List[str]) -> str:
+            return ', '.join(symbols[:10]) + (f' and {len(symbols) - 10} more' if len(symbols) > 10 else '')
+
+        if no_value:
+            total_value = None
+            warnings.append(f'{len(no_value)} position(s) not valued yet ({named(no_value)}); '
+                            f'total_value and exposure_pct omitted')
+        if no_pnl:
+            daily_pnl = None
+            warnings.append(f'{len(no_pnl)} position(s) with no day P&L reported yet ({named(no_pnl)}); '
+                            f'daily_pnl omitted')
+        if closed_no_pnl:
+            warnings.append(f'{len(closed_no_pnl)} closed name(s) with no day P&L reported '
+                            f'({named(closed_no_pnl)}); not in daily_pnl')
+
+        # Sort by absolute change — biggest movers first, the unknown last
+        movers.sort(key=lambda m: -1.0 if m['change_pct'] is None else abs(m['change_pct']), reverse=True)
 
         exposure_pct = ((total_value / net_liq)
                         if (total_value is not None and net_liq is not None and net_liq > 0) else None)

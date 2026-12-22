@@ -378,7 +378,7 @@ If pre-flight fails, skip directly to PHASE 4 (DIGEST) with a note about the fai
 snap = await MMRHelpers.portfolio_snapshot()
 diff = await MMRHelpers.portfolio_diff()
 hours = await MMRHelpers.market_hours()
-print(json.dumps({{"pnl": snap["data"]["daily_pnl"], "positions": snap["data"]["position_count"], "top_mover": snap["data"]["movers"][0] if snap["data"]["movers"] else None}}, indent=2))
+print(json.dumps({{"pnl": snap["data"]["daily_pnl"], "positions": snap["data"]["position_count"], "top_mover": snap["data"]["movers"][0] if snap["data"]["movers"] else None, "warnings": snap["data"].get("warnings")}}, indent=2))  # null = not known yet, see warnings
 print(f"Changes: {{len(diff['data']['changed'])}} moved, {{len(diff['data']['new'])}} new, {{len(diff['data']['removed'])}} removed, {{diff['data']['unchanged_count']}} flat")
 print(hours)
 ```

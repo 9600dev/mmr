@@ -4424,6 +4424,11 @@ class MMRHelpers:
         and top 10 movers (sorted by absolute daily % change).
         Requires trader_service.
 
+        A figure that is not known is None, never 0, and data["warnings"] says
+        why: daily_pnl while a position's day P&L has not been reported (the
+        first moments after a reconnect), total_value / exposure_pct while a
+        position is not valued. "Nothing moved" is not what None means.
+
         Much smaller than portfolio() — designed to be called every cycle
         without bloating the context window.
 
