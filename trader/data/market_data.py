@@ -120,7 +120,9 @@ def resample_ticks_to_bars(ticks: pd.DataFrame, freq: str,
     The volume rule is the INTRADAY one. For a daily ``freq`` it is wrong (a
     day's volume is the counter itself, not its difference from yesterday's
     total); live daily bars are built by ``LiveBarBuffer``, which does not call
-    this for them.
+    this for them. Nor does it know that the feed was silent: the bar after an
+    outage gets all that traded meanwhile, and its one live reader,
+    ``LiveBarBuffer``, takes that out.
     """
     if ticks is None or ticks.empty:
         return ticks if ticks is not None else pd.DataFrame(columns=NORMALIZED_COLUMNS)

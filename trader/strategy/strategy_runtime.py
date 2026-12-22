@@ -1464,7 +1464,8 @@ class StrategyRuntime():
                 ticks = ticks.copy()
                 ticks.index = self._utc_index(ticks.index)
             self._live_bar_buffers[key] = LiveBarBuffer(
-                ticks, freq, self._tick_retention_days, daily_sessions=daily_sessions)
+                ticks, freq, self._tick_retention_days, daily_sessions=daily_sessions,
+                feed_resumed=self._feed_gaps().resumed)
         buffer = self._live_bar_buffers[key]
         observed = buffer.last_tick if buffer.last_tick is not None else pd.Timestamp.now(tz='UTC')
         forming = observed.floor(freq)
@@ -1492,6 +1493,10 @@ class StrategyRuntime():
         combined = self._filter_session_frame(conId, bar_size, combined, observed)
         self._frame_cache[key] = (revision, combined)
         return combined
+
+    def _feed_gaps(self):
+        from trader.strategy.live_bars import FeedGaps
+        return self.__dict__.setdefault('_feed_gaps_seen', FeedGaps())
 
     def _bar_in_session(self, contract, bar_ts) -> bool:
         """Session gate for a dispatched bar. Never raises and never blocks on
@@ -1552,9 +1557,12 @@ class StrategyRuntime():
                 logging.warning('ignoring out-of-order ticker for conId %s at %s', conId, normalized.index[-1])
                 return
         self._note_trade(conId, normalized)
+        gaps = self._feed_gaps()
+        gaps.note(conId, normalized.index[-1])
+        after_gap = gaps.since(previous_ticks.index[-1] if previous_ticks is not None and len(previous_ticks) else None)
         for key, buffer in getattr(self, '_live_bar_buffers', {}).items():
             if key[0] == conId:
-                buffer.append(normalized)
+                buffer.append(normalized, after_gap=after_gap)
         if conId not in self.streams:
             self.streams[conId] = normalized
         else:
@@ -1792,6 +1800,12 @@ class StrategyRuntime():
 
     def _handle_signal(self, strategy, conId, signal, last_bar):
         if not signal:
+            return
+        buffer = getattr(self, '_live_bar_buffers', {}).get((conId, getattr(strategy, 'bar_size', None)))
+        if signal.action == Action.BUY and buffer is not None and buffer.carries_gap(last_bar):
+            logging.warning('dropping BUY from %s for conId %s at %s: the whole feed was silent before this bar and '
+                            'its volume includes what traded meanwhile; an exit on it is not affected',
+                            strategy.name, conId, last_bar)
             return
         signal.source_name = strategy.name
         signal.conid = conId
