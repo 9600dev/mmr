@@ -682,6 +682,17 @@ old basis), intraday bars fail the symbol with the repair command.
   not return keeps its old value (MNST 2026-08-10 is such a day, on the
   current basis as it happens). The incremental path refuses a rebuild that
   would leave one on the old basis; the forced path does not look.
+- **I5. TwelveData adjusts the pre-market bars of a split day twice** (found
+  2026-12-23; the stored bars are repaired, the download is not). From 04:00 to
+  09:29 on the day of a split its 1-minute prices are divided by the split
+  although they were traded after it: MNST 2026-08-11 reads 23.3 before the open
+  and 45.5 after it. Seen on all nine splits looked at and one spin-off (CTVA). A fresh
+  download returns the same bars, so **a forced re-download does not repair
+  them**; Massive has those mornings right. The nightly audit reports each as
+  `1 min|split_explained_jump` or `1 min|large_jump`. A fix belongs in the
+  TwelveData worker: on a day in `corporate_splits`, compare the last bar before
+  09:30 with the first after it, and refuse or replace the morning when they
+  differ by the split.
 - **I4. Vendor 1-minute bars that carry a cumulative day volume** (found
   2026-12-09 while measuring M5; NOT fixed). TwelveData's 1-minute series
   (`prepost=true`) contains isolated bars whose volume is the day's running
@@ -1032,7 +1043,7 @@ of E the snapshot subscriptions and the shortable-shares stream are done.
   traceback noise after a reconnect).
 - **Cluster H**: L1 (the rest) to L6, and the EARLY session.
 - **Cluster I**: I1 (priming writes are not checked for adjustment seams),
-  I2, I4 (vendor 1-minute volume), I3.
+  I2, I4 (vendor 1-minute volume), I5 (split-day mornings), I3.
 - **Cluster J**: everything in it is something not established; J5 (nothing
   about a live gateway has been measured) stands before arming one.
 - **Cluster K**: K1 to K5.

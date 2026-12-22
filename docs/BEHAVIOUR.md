@@ -457,11 +457,12 @@ smaller or sent later by any of it.
 
 *To do once, after deploying it*
 
-- **The nightly `data_audit` fails until its new counts are read and accepted**
-  (DATA-5). It now looks for a change of price basis in intraday series too. A
-  copy of the store of 2026-12-21 has 8 `1 min|large_jump` and 8
-  `1 min|split_explained_jump`. Run `mmr data audit`, read the list, then
-  `mmr data audit --update-baseline` and commit the file it writes.
+- **The nightly `data_audit` failed until its new counts were read** (DATA-5; done
+  2026-12-23). It now looks for a change of price basis in intraday series too,
+  and found sixteen jumps. Twelve were bad data and are repaired: five series
+  were on an old basis for months, and TwelveData adjusts the pre-market bars of
+  a split day twice (`docs/AUDIT_ROADMAP.md` I5). The moves that are real are in
+  `scripts/data_quality_baseline.json`.
 - **The gateway container is recreated at the next compose start** (OPS-10: its
   memory limit is 3 GB, was 2). On live that is an attended login.
 - **All three services need a restart, and run `uv run python

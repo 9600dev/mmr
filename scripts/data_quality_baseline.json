@@ -3,6 +3,7 @@
   "counts": {
     "1 day|large_jump": 807,
     "1 day|ticker_keyed_series": 1,
-    "1 min|empty_bar": 1
+    "1 min|empty_bar": 1,
+    "1 min|large_jump": 5
   }
 }
