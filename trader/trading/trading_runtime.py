@@ -74,6 +74,7 @@ from typing import Any, Callable, cast, Dict, Iterator, List, NamedTuple, Option
 
 import asyncio
 import copy
+from concurrent.futures import ThreadPoolExecutor
 from contextlib import asynccontextmanager, contextmanager
 import backoff
 import datetime as dt
@@ -82,8 +83,9 @@ import hmac
 import hashlib
 import inspect
 import json
-from contextvars import ContextVar
+from contextvars import ContextVar, copy_context
 from dataclasses import dataclass, field
+from functools import partial
 import math
 import os
 import reactivex as rx
@@ -2486,13 +2488,29 @@ class Trader():
         logging.info('IB Gateway reconnection ended (%s): trader_service is shutting down', where)
         return True
 
+    async def _ask_strategy_service(self, call, *args, **kwargs):
+        """One call to strategy_service, in a thread that only these calls use.
+
+        Each waits for its answer, up to 120 s when there is none. In the
+        event loop's default pool (``asyncio.to_thread``: 18 threads in the
+        container) enough of them left no thread to decode an RPC request or
+        to write the order journal. One thread for each request the server
+        serves at a time: none of them waits for a thread, so an operator's
+        close is handed over at once, as it was."""
+        pool = self.__dict__.get('_strategy_calls')
+        if pool is None:
+            pool = self._strategy_calls = ThreadPoolExecutor(
+                max_workers=RPCServer.REQUEST_SLOTS, thread_name_prefix='strategy-call')
+        return await asyncio.get_running_loop().run_in_executor(
+            pool, partial(copy_context().run, call, *args, **kwargs))
+
     @log_method
     async def enable_strategy(self, name: str) -> SuccessFail[StrategyState]:
         try:
             # Initialization may use the strategy worker's 60-second budget.
             # Keep broker callbacks responsive while strategy reconciliation
             # makes its own nested RPC calls back into this service.
-            return await asyncio.to_thread(self.zmq_strategy_client.rpc(timeout=120).enable_strategy, name)
+            return await self._ask_strategy_service(self.zmq_strategy_client.rpc(timeout=120).enable_strategy, name)
         except Exception as ex:
             logging.error('enable_strategy: {}'.format(ex))
             return SuccessFail.fail(error=str(ex) or type(ex).__name__, exception=ex)
@@ -2500,7 +2518,7 @@ class Trader():
     @log_method
     async def disable_strategy(self, name: str) -> SuccessFail[StrategyState]:
         try:
-            return await asyncio.to_thread(self.zmq_strategy_client.rpc(timeout=20).disable_strategy, name)
+            return await self._ask_strategy_service(self.zmq_strategy_client.rpc(timeout=20).disable_strategy, name)
         except Exception as ex:
             logging.error('disable_strategy: {}'.format(ex))
             return SuccessFail.fail(error=str(ex) or type(ex).__name__, exception=ex)
@@ -2508,7 +2526,7 @@ class Trader():
     @log_method
     async def get_strategies(self) -> SuccessFail[List[StrategyConfig]]:
         try:
-            rpc_call = await asyncio.to_thread(self.zmq_strategy_client.rpc().get_strategies)
+            rpc_call = await self._ask_strategy_service(self.zmq_strategy_client.rpc().get_strategies)
             return SuccessFail.success(rpc_call)
         except Exception as ex:
             return SuccessFail.fail(error=str(ex) or type(ex).__name__, exception=ex)
@@ -2520,9 +2538,9 @@ class Trader():
         reaches strategy_service as the call it always was."""
         try:
             if recheck_arming is True:
-                return await asyncio.to_thread(
+                return await self._ask_strategy_service(
                     self.zmq_strategy_client.rpc(timeout=120).reload_strategies, recheck_arming=True)
-            return await asyncio.to_thread(self.zmq_strategy_client.rpc(timeout=120).reload_strategies)
+            return await self._ask_strategy_service(self.zmq_strategy_client.rpc(timeout=120).reload_strategies)
         except Exception as ex:
             logging.error('reload_strategies: {}'.format(ex))
             return SuccessFail.fail(error=str(ex) or type(ex).__name__, exception=ex)
@@ -2537,7 +2555,7 @@ class Trader():
         stays off the broker callback thread like the other strategy controls.
         """
         try:
-            return await asyncio.to_thread(
+            return await self._ask_strategy_service(
                 self.zmq_strategy_client.rpc(timeout=60).adopt_legacy_holding, strategy, int(conid), avg_cost)
         except Exception as ex:
             logging.error('adopt_legacy_holding: {}'.format(ex))
@@ -2553,7 +2571,7 @@ class Trader():
         stdlib exception types to the caller.
         """
         try:
-            rows = await asyncio.to_thread(
+            rows = await self._ask_strategy_service(
                 self.zmq_strategy_client.rpc(timeout=60).list_execution_intents,
                 strategy, None if conid is None else int(conid), bool(active_only))
             return list(rows or [])
@@ -2567,7 +2585,7 @@ class Trader():
         has no failure channel: an unreachable strategy_service raises
         ``ConnectionError``, which is NOT "no strategy holds it"."""
         try:
-            rows = await asyncio.to_thread(
+            rows = await self._ask_strategy_service(
                 self.zmq_strategy_client.rpc(timeout=20).list_strategy_holdings,
                 None if conid is None else int(conid))
             return list(rows or [])
@@ -2581,7 +2599,7 @@ class Trader():
         The executor calls back into this service (cancel, propose, approve),
         so this stays off the broker callback thread like adopt."""
         try:
-            return await asyncio.to_thread(
+            return await self._ask_strategy_service(
                 self.zmq_strategy_client.rpc(timeout=60).close_strategy_holding,
                 str(strategy), int(conid), str(reason or ''))
         except Exception as ex:
@@ -2601,7 +2619,7 @@ class Trader():
         that does not know the argument is asked exactly as before."""
         try:
             stated = () if stop_filled is None else (stop_filled,)
-            return await asyncio.to_thread(
+            return await self._ask_strategy_service(
                 self.zmq_strategy_client.rpc(timeout=60).resolve_execution_intent, str(intent_id), str(reason),
                 *stated)
         except Exception as ex:
