@@ -135,7 +135,7 @@ tests/test_option_reply_envelope.py).
   3. An order with no price instruction is refused before anything is asked
      or sent.
   4. When IB answers with more than one contract, nothing is ordered
-     (xfail: BUG-72 - today the first row is ordered).
+     (BUG-72: the first row was ordered until 129e1bcc).
   5. When IB answers with something that is not the option asked for -
      another underlying, not an option, another multiplier or currency -
      nothing is ordered (xfail: BUG-72 - the answer is never compared with
@@ -1206,8 +1206,6 @@ def test_an_order_with_no_price_instruction_is_refused_before_anything_is_asked_
     assert desk.asked == [] and desk.orders == []
 
 
-@pytest.mark.xfail(strict=True, reason='BUG-72: option resolution orders the first of several contracts IB '
-                                       'returns instead of refusing the request')
 @_SETTINGS
 @example(method='buy_option', con_ids=[111, 222])
 @example(method='sell_option', con_ids=[222, 111])
