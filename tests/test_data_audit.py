@@ -161,8 +161,9 @@ def _run_audit(tmp_path, monkeypatch, capsys, frames, baseline, catalogue=None, 
 
     ``catalogue(accessor)`` writes the universes itself; without it one
     universe 'us' holds an ordinary row per stored series. ``splits`` gives
-    the store the (empty) split table a store the nightly jobs run on has, so
-    the run has no failing note of its own about that table missing."""
+    the store the split table a store the nightly jobs run on has, so the run
+    has no failing note of its own about that table missing: empty for True,
+    else with these (ticker, conid, execution_date, split_to, split_from) rows."""
     import argparse
     import json as _json
     import sys as _sys
@@ -182,6 +183,8 @@ def _run_audit(tmp_path, monkeypatch, capsys, frames, baseline, catalogue=None, 
         con = duckdb.connect(history)
         con.execute('CREATE TABLE corporate_splits (ticker VARCHAR, conid VARCHAR, execution_date DATE, '
                     'split_to DOUBLE, split_from DOUBLE, fetched_at TIMESTAMPTZ)')
+        for row in () if splits is True else splits:
+            con.execute('INSERT INTO corporate_splits VALUES (?, ?, ?, ?, ?, now())', list(row))
         con.close()
     accessor = UniverseAccessor(main, 'Universes')
     if catalogue is None:
@@ -480,3 +483,78 @@ class TestACatalogueRowWithNoReadableConId:
         (note,) = document['data']['notes']
         assert note.startswith(UNREADABLE) and document['data'].get('advisories', []) == []
         assert cli._exit_code == 1
+
+
+# --------------------------------------------------------------------------
+# 2026-12-22: an intraday history that is on two bases was never reported
+# --------------------------------------------------------------------------
+
+def _minutes(sessions, tz='America/New_York', markers=()):
+    """1-minute bars: ``sessions`` maps the first minute of a session to its
+    closes; ``markers`` are days with one all-empty row at venue midnight."""
+    import pandas as pd
+    stamps, closes = [], []
+    for start, session in sessions.items():
+        first = pd.Timestamp(start, tz=tz)
+        stamps += [first + pd.Timedelta(minutes=n) for n in range(len(session))]
+        closes += session
+    for day in markers:
+        stamps.append(pd.Timestamp(day, tz=tz))
+        closes.append(float('nan'))
+    close = pd.Series(closes, index=pd.DatetimeIndex(stamps), dtype=float).sort_index()
+    return pd.DataFrame({'open': close, 'high': close, 'low': close, 'close': close,
+                         'volume': close * 0 + 1000.0, 'bar_size': '1 min'})
+
+
+def _asx_listing(accessor):
+    from dataclasses import replace
+    from trader.data.universe import Universe
+    accessor.update(Universe('asx', [replace(_row(7, 'S7'), exchange='ASX', primaryExchange='ASX',
+                                             currency='AUD')]))
+
+
+class TestIntradaySeriesOnTwoBases:
+    """The strategy runtime's own priming writes are not checked for a change
+    of basis, and what is written about them says that this audit reports one.
+    It looked at daily series only (DATA-5)."""
+
+    # Friday's close to Monday's open, with the weekend's two markers between.
+    SPLIT = {'2026-11-06 15:58': [100.0, 101.0], '2026-11-09 09:30': [25.0, 25.2]}
+    WEEKEND = ('2026-11-07', '2026-11-08')
+
+    def test_a_split_between_two_sessions_is_reported_as_the_split(self, tmp_path, monkeypatch, capsys):
+        document, code = _audit(tmp_path, monkeypatch, capsys, {'1': _minutes(self.SPLIT, markers=self.WEEKEND)},
+                                baseline={}, splits=[('S1', '1', datetime.date(2026, 11, 9), 4.0, 1.0)])
+        assert document['data']['counts'] == {'1 min|split_explained_jump': 1}
+        assert code == 1 and document['success'] is False
+        (example,) = document['data']['recent']['1 min|split_explained_jump']
+        assert example['series'] == 'S1 (1)'
+        assert example['date'] == '2026-11-09T09:30:00-05:00'
+        assert '(101 -> 25)' in example['detail'] and '4:1 split on 2026-11-09' in example['detail']
+
+    def test_a_move_no_split_explains_is_a_large_jump(self, tmp_path, monkeypatch, capsys):
+        document, code = _audit(tmp_path, monkeypatch, capsys, {'1': _minutes(self.SPLIT, markers=self.WEEKEND)},
+                                baseline={}, splits=True)
+        assert document['data']['counts'] == {'1 min|large_jump': 1} and code == 1
+
+    def test_a_move_inside_one_session_is_not_a_change_of_basis(self, tmp_path, monkeypatch, capsys):
+        """One print far from its neighbours, or a halt that reopens lower, is
+        what a session holds; a fetch does not start in the middle of one."""
+        frame = _minutes({'2026-11-06 10:00': [100.0, 60.0, 100.0], '2026-11-09 09:30': [101.0]})
+        document, code = _audit(tmp_path, monkeypatch, capsys, {'1': frame}, baseline={}, splits=True)
+        assert document['data']['counts'] == {} and code == 0
+
+    def test_the_session_is_the_venues_day_and_not_utcs(self, tmp_path, monkeypatch, capsys):
+        """Sydney's 11:00 is midnight UTC in summer: a move there is inside one
+        session, and the next session starts at 10:00."""
+        inside = _minutes({'2026-11-05 10:59': [40.0, 20.0]}, tz='Australia/Sydney')
+        document, code = _audit(tmp_path, monkeypatch, capsys, {'7': inside}, baseline={},
+                                catalogue=_asx_listing, splits=True)
+        assert document['data']['counts'] == {} and code == 0
+
+    def test_a_split_on_sydneys_date_is_matched_on_sydneys_date(self, tmp_path, monkeypatch, capsys):
+        """10:00 on the 6th in Sydney is still the 5th in UTC."""
+        between = _minutes({'2026-11-05 15:58': [40.0, 40.0], '2026-11-06 10:00': [20.0]}, tz='Australia/Sydney')
+        document, _ = _audit(tmp_path, monkeypatch, capsys, {'7': between}, baseline={},
+                             catalogue=_asx_listing, splits=[('S7', '7', datetime.date(2026, 11, 6), 2.0, 1.0)])
+        assert document['data']['counts'] == {'1 min|split_explained_jump': 1}

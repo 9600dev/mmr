@@ -15569,7 +15569,9 @@ def _handle_data_audit(args: argparse.Namespace):
     means they get the same treatment as the trading kernel: deal contracts,
     Hypothesis properties and mutation testing.
     """
+    import datetime as _dt
     import json as _json
+    import math as _math
     import yaml as _yaml
     from collections import Counter
 
@@ -15660,12 +15662,21 @@ def _handle_data_audit(args: argparse.Namespace):
             console.print(f'[yellow]{escape(advisories[-1])}[/yellow]')
     calendars: dict = {}
 
-    def _closed_day(symbol: str, stamp) -> bool:
-        """True only when this series' venue is KNOWN to have been closed."""
+    def _calendar(symbol: str):
         if symbol not in calendars:
             definition = definitions.get(symbol)
             calendars[symbol] = calendar_for(definition) if definition is not None else None
-        calendar = calendars[symbol]
+        return calendars[symbol]
+
+    def _venue_day(symbol: str, stamp):
+        """The date at the venue; in UTC for a series whose venue is not known."""
+        calendar = _calendar(symbol)
+        zone = calendar.tz if calendar is not None else _dt.timezone.utc
+        return (stamp.astimezone(zone) if stamp.tzinfo else stamp).date()
+
+    def _closed_day(symbol: str, stamp) -> bool:
+        """True only when this series' venue is KNOWN to have been closed."""
+        calendar = _calendar(symbol)
         if calendar is None:
             return False
         try:
@@ -15747,16 +15758,30 @@ def _handle_data_audit(args: argparse.Namespace):
             step = expected.get(bar_size)
             if step and step < 86400.0:
                 findings += spacing_findings(bars, step)
-            if bar_size == '1 day':
-                jumps = unexplained_jumps(bars, threshold=0.30)
-                if jumps and have_splits:
+            # Daily bars are compared one by one. An INTRADAY history changes
+            # basis where two fetches met, and a fetch brings whole sessions,
+            # so there it is the last close of a session against the first of
+            # the next one, across the no-data markers of the days between. A
+            # move inside a session is a bad print or a halt, and there were a
+            # thousand of those in the store of 2026-12-21.
+            daily = bar_size == '1 day'
+            intraday = bar_size not in _DAILY_OR_SLOWER
+            judged = [i for i, b in enumerate(bars)
+                      if daily or (intraday and b.close is not None and _math.isfinite(b.close))]
+            compared = [bars[i] for i in judged]
+            jumps = unexplained_jumps(compared, threshold=0.30)
+            if jumps:
+                dates = [rows[i][0].date() if daily else _venue_day(sym, rows[i][0]) for i in judged]
+                if intraday:
+                    jumps = [f for f in jumps if dates[f.index - 1] != dates[f.index]]
+                if have_splits:
                     srows = db.execute(
                         'SELECT execution_date, split_to, split_from '
                         'FROM corporate_splits WHERE conid = ? OR ticker = ?',
                         [sym, sym], fetch='all') or []
-                    jumps = _classify_jumps_against_splits(
-                        jumps, bars, [r[0].date() for r in rows], srows)
-                findings += jumps
+                    jumps = _classify_jumps_against_splits(jumps, compared, dates, srows)
+                jumps = [f._replace(index=judged[f.index]) for f in jumps]
+            findings += jumps
             for f in findings:
                 stamp = rows[f.index][0] if f.index is not None and 0 <= f.index < len(rows) else None
                 if f.rule == 'empty_bar' and stamp is not None and _closed_day(sym, stamp):
