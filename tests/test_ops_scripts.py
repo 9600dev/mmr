@@ -104,6 +104,8 @@ def test_the_gateway_service_is_what_it_was():
         './scripts/ib_gateway_watchdog.sh:/home/ibgateway/scripts/mmr-watchdog.sh:ro',
         '${HOME}/.local/share/mmr/tws_settings:/home/ibgateway/tws_settings',
     ], 'the ib-gateway mounts changed: compose will recreate the gateway'
+    # Java alone held 1.7 GB on 2026-12-22, and the container had been at 1.82 GB.
+    assert (gateway['mem_limit'], gateway['memswap_limit']) == ('3g', '3g')
     assert gateway['restart'] == 'unless-stopped'        # what turns the watchdog's exit 42 into a restart
     # How the watchdog's settings arrive (MMR_GATEWAY_UPSTREAM_RECOVERY, ..._LIVE,
     # MMR_GATEWAY_RECOVERY_DRILL_INTERVAL): every line of .env, with no key here.

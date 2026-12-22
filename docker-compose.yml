@@ -14,11 +14,14 @@ services:
     # state (RestartCount / OOMKilled=true); availability wins for an always-on
     # trading stack. (Was `on-failure` to keep the OOM signal visible.)
     restart: unless-stopped
-    # IB Gateway itself (Java + XVfb + VNC) sits around 600–800 MB steady
-    # state. Capping at 1.5G gives headroom for the JVM to GC without
-    # letting it run away and starve the rest of the VM.
-    mem_limit: 2g
-    memswap_limit: 2g
+    # Measured 2026-12-22 on 10.53.1b: Java 1.7 GB resident, the container (with
+    # XVfb and VNC) 1.78 GB, 1.82 GB at its peak over three nightly restarts of
+    # Java. 3g is room above that; at the limit the kernel kills Java, and the
+    # container then has to log in again - on live with an approval by phone.
+    # A changed value makes compose RECREATE the gateway the next time it starts
+    # the stack.
+    mem_limit: 3g
+    memswap_limit: 3g
     env_file: .env
     environment:
       TWS_USERID: ${TWS_USERID}
