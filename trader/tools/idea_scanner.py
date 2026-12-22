@@ -7,8 +7,10 @@ When ``--location`` is provided, ``IBIdeaScanner`` uses IB's scanner API +
 ``get_snapshot()`` + ``reqHistoricalData`` for international markets.
 """
 
+import json
 import logging
 import math
+import re
 from concurrent.futures import ThreadPoolExecutor, as_completed
 from dataclasses import dataclass, field, replace
 from typing import Any, Callable, Dict, List, Optional
@@ -105,6 +107,37 @@ def refuse_if_none_left(universe: str, tickers: List[str], left_out: List[Dict[s
             f'no member of universe {universe!r} can be scanned this way: '
             + '; '.join(f'{row["ticker"]} {row["reason"]}' for row in left_out[:10])
             + (f'; and {len(left_out) - 10} more' if len(left_out) > 10 else ''))
+
+
+def _refusal(ex: Any) -> str:
+    """Why a vendor request failed, in the vendor's words: the message of its
+    JSON error, and never the key (a connection error quotes the request URL)."""
+    text = str(ex)
+    try:
+        text = str(json.loads(text)['message'])
+    except (ValueError, KeyError, TypeError):
+        pass
+    return re.sub(r'(?i)(api_?key=)[^&\s]+', r'\1***', text)[:300]
+
+
+def _names_not_answered(asked: Optional[List[str]], candidates: List[Dict[str, Any]],
+                        incomplete: List[Dict[str, str]], who: str) -> None:
+    """Add to ``incomplete`` every name that was asked for and that no
+    candidate came back for; when that is all of them, raise: a scan that
+    looked at nothing must not read as one that found nothing."""
+    if not asked:
+        return
+    answered = {c['ticker'].upper() for c in candidates}
+    said = {row['ticker'] for row in incomplete}
+    incomplete += [
+        {'ticker': name, 'reason': f'not scored: {who} gave no usable quote for it '
+                                   f'(no price, or a warrant, unit, right or preferred share)'}
+        for name in dict.fromkeys(asked) if name.upper() not in answered and name not in said]
+    if not candidates:
+        names = [row['ticker'] for row in incomplete]
+        raise IdeaScannerError(
+            f'none of the {len(names)} name(s) asked for could be looked at '
+            f'({", ".join(names[:10])}{", ..." if len(names) > 10 else ""}): {incomplete[0]["reason"]}')
 
 
 def _best_by_score(candidates: List[Dict[str, Any]], score_fn: Callable[[Dict], tuple],
@@ -756,6 +789,7 @@ class IdeaScanner:
 
     def __init__(self, massive_client):
         self._client = massive_client
+        self.incomplete: List[Dict[str, str]] = []
 
     def scan(
         self,
@@ -810,7 +844,7 @@ class IdeaScanner:
         # Merge custom filters with preset defaults
         filters = merge_filters(scan_preset, custom_filters)
         # What this scan could not look at in full: {'ticker', 'reason'} each.
-        self.incomplete: List[Dict[str, str]] = []
+        self.incomplete = []
 
         # 1. Discover candidates
         # For market-scan presets using movers source, upgrade to full market scan
@@ -818,11 +852,11 @@ class IdeaScanner:
         if source == 'movers' and scan_preset.use_market_scan:
             effective_source = 'market'
         snapshots = self._discover(effective_source, tickers, universe_symbols)
-        if not snapshots:
-            return pd.DataFrame()
 
         # 2. Build candidate dicts from snapshots
         candidates = self._build_candidates(snapshots)
+        _names_not_answered({'tickers': tickers, 'universe': universe_symbols}.get(source),
+                            candidates, self.incomplete, 'massive')
         if not candidates:
             return pd.DataFrame()
 
@@ -1065,6 +1099,7 @@ class IdeaScanner:
             return {}
 
         results: Dict[str, Dict[str, Optional[float]]] = {t: {} for t in tickers}
+        failed: Dict[str, str] = {}
 
         def fetch_one(ticker: str, indicator: str) -> tuple:
             """Returns (ticker, indicator_name, value)."""
@@ -1097,6 +1132,7 @@ class IdeaScanner:
                     return (ticker, indicator, None)
             except Exception as e:
                 logger.debug('indicator fetch failed: %s %s: %s', ticker, indicator, e)
+                failed[ticker] = _refusal(e)
                 return (ticker, indicator, None)
 
         tasks = [(t, ind) for t in tickers for ind in needed]
@@ -1106,6 +1142,8 @@ class IdeaScanner:
                 ticker, indicator, value = future.result()
                 results[ticker][indicator] = value
 
+        self.incomplete += [{'ticker': t, 'reason': f'scored without indicators: {why}'}
+                            for t, why in failed.items()]
         return results
 
     # ------------------------------------------------------------------
@@ -1523,6 +1561,7 @@ class IBIdeaScanner:
         priced = {c['ticker'] for c in ranked}
         self.incomplete += [{'ticker': c.symbol, 'reason': 'not scored: IB gave no price for it'}
                             for c in contracts if c.symbol not in priced]
+        _names_not_answered([c.symbol for c in contracts], ranked, self.incomplete, 'IB')
         ranked = apply_filters(
             ranked, replace(filters, min_change_pct=None, max_change_pct=None, min_relative_volume=0.0),
             trading_filter=tf if not tf.is_empty() else None)
@@ -1960,6 +1999,7 @@ class TwelveDataIdeaScanner:
 
     def __init__(self, td_client):
         self._client = td_client
+        self.incomplete: List[Dict[str, str]] = []
 
     def scan(
         self,
@@ -1982,15 +2022,15 @@ class TwelveDataIdeaScanner:
             raise ValueError(f'Unknown preset: {preset}. Available: {", ".join(PRESETS.keys())}')
         filters = merge_filters(scan_preset, custom_filters)
         # What this scan could not look at in full: {'ticker', 'reason'} each.
-        self.incomplete: List[Dict[str, str]] = []
+        self.incomplete = []
 
         # 1. Discover.
         quotes = self._discover(source, tickers, universe_symbols, scan_preset)
-        if not quotes:
-            return pd.DataFrame()
 
         # 2. Build candidates from TD quote payloads.
         candidates = self._build_candidates(quotes)
+        _names_not_answered({'tickers': tickers, 'universe': universe_symbols}.get(source),
+                            candidates, self.incomplete, 'twelvedata')
         if not candidates:
             return pd.DataFrame()
 
@@ -2100,8 +2140,10 @@ class TwelveDataIdeaScanner:
                     market='stocks', direction=direction,
                 ).as_json()
             except Exception as ex:
-                logger.warning('td movers %s fetch failed: %s', direction, ex)
+                logger.warning('td movers %s fetch failed: %s', direction, _refusal(ex))
                 errors.append(ex)
+                self.incomplete.append({'ticker': f'({direction} list)',
+                                        'reason': f'not looked at: {_refusal(ex)}'})
                 continue
             entries = payload if isinstance(payload, list) else (payload or {}).get('values', [])
             for e in entries:
@@ -2123,7 +2165,7 @@ class TwelveDataIdeaScanner:
         if errors and not combined:
             raise IdeaScannerError(
                 f'TwelveData movers discovery failed for all directions: '
-                f'{errors[0]}'
+                f'{_refusal(errors[0])}'
             ) from errors[0]
         return combined
 
@@ -2147,8 +2189,14 @@ class TwelveDataIdeaScanner:
             batch = unique[i:i + CHUNK]
             try:
                 payload = self._client.quote(symbol=','.join(batch)).as_json()
+                if isinstance(payload, dict) and payload.get('status') == 'error':
+                    # A batch request is refused with a document, not an error.
+                    raise IdeaScannerError(payload.get('message') or payload)
             except Exception as ex:
-                logger.warning('td batch quote failed (%s...): %s', batch[:3], ex)
+                logger.warning('td batch quote failed (%s...): %s', batch[:3], _refusal(ex))
+                self.incomplete += [{'ticker': s, 'reason': f'not scored: twelvedata refused the '
+                                                            f'quote request ({_refusal(ex)})'}
+                                    for s in batch]
                 continue
             if isinstance(payload, dict) and 'symbol' in payload:
                 # Single-symbol response
@@ -2156,10 +2204,14 @@ class TwelveDataIdeaScanner:
             elif isinstance(payload, dict):
                 for sym, item in payload.items():
                     if isinstance(item, dict):
-                        # Some plans return {"code":..., "message":...} on error for a single
-                        # symbol — skip those so the rest of the batch still lands.
+                        # {"code":..., "message":...} for a symbol it does not
+                        # know: named, so the rest of the batch still lands.
                         if 'symbol' in item or 'close' in item:
                             out.append(item)
+                        else:
+                            self.incomplete.append({
+                                'ticker': sym, 'reason': f'not scored: twelvedata: '
+                                                         f'{_refusal(item.get("message") or item)}'})
             elif isinstance(payload, list):
                 out.extend(payload)
         return out
@@ -2258,6 +2310,7 @@ class TwelveDataIdeaScanner:
             return {}
 
         results: Dict[str, Dict[str, Optional[float]]] = {t: {} for t in tickers}
+        failed: Dict[str, str] = {}
 
         def fetch_one(ticker: str):
             try:
@@ -2286,7 +2339,8 @@ class TwelveDataIdeaScanner:
                         vals['sma_50'] = compute_sma(closes, window=50)
                 return ticker, vals
             except Exception as ex:
-                logger.debug('td indicator fetch failed for %s: %s', ticker, ex)
+                logger.debug('td indicator fetch failed for %s: %s', ticker, _refusal(ex))
+                failed[ticker] = _refusal(ex)
                 return ticker, {}
 
         with ThreadPoolExecutor(max_workers=5) as pool:
@@ -2294,6 +2348,8 @@ class TwelveDataIdeaScanner:
             for fut in as_completed(futures):
                 ticker, vals = fut.result()
                 results[ticker].update(vals)
+        self.incomplete += [{'ticker': t, 'reason': f'scored without indicators: {why}'}
+                            for t, why in failed.items()]
         return results
 
     # ------------------------------------------------------------------

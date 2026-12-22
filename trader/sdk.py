@@ -7515,7 +7515,7 @@ class MMR:
         # IB path: use IBIdeaScanner for international markets
         if location:
             from trader.tools.idea_scanner import (
-                IBIdeaScanner, refuse_if_none_left, universe_tickers_at)
+                IBIdeaScanner, IdeaScannerError, refuse_if_none_left, universe_tickers_at)
 
             # Resolve universe to symbol list for IB path
             ib_universe_symbols = None
@@ -7533,7 +7533,7 @@ class MMR:
                         u.security_definitions, location)
                     refuse_if_none_left(universe, ib_universe_symbols, left_out)
                 else:
-                    return pd.DataFrame()
+                    raise IdeaScannerError(f'universe {universe!r} has no members: nothing to scan')
 
             scanner = IBIdeaScanner(self._rpc)
             return self._with_incomplete(left_out, scanner, scanner.scan(
@@ -7558,15 +7558,15 @@ class MMR:
                 cfg.get('duckdb_path', ''),
                 cfg.get('universe_library', 'Universes'),
             )
+            from trader.tools.idea_scanner import (
+                IdeaScannerError, refuse_if_none_left, universe_tickers_for_vendor)
             u = accessor.get(universe)
             if u.security_definitions:
-                from trader.tools.idea_scanner import (
-                    refuse_if_none_left, universe_tickers_for_vendor)
                 universe_symbols, left_out = universe_tickers_for_vendor(
                     u.security_definitions, data_source)
                 refuse_if_none_left(universe, universe_symbols, left_out)
             else:
-                return pd.DataFrame()
+                raise IdeaScannerError(f'universe {universe!r} has no members: nothing to scan')
 
         # TwelveData path: US markets via TwelveData
         if data_source == 'twelvedata':
