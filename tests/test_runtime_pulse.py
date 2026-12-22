@@ -142,6 +142,90 @@ class TestFormatPulse:
                                    'trade_age_s=[] oos_bars=[] auto_exec_open=0')
 
 
+HEALTHY_PULSE = ('pulse strategies=0/0 ticks_60s=[] bar_age_s=[] trade_age_s=[] oos_bars=[] auto_exec_open=0')
+HEALTHY_EXECUTION = dict(managed_positions=2, unprotected_positions=0, unknown_intents=0, emergency_exit_intents=0,
+                         stops_not_reported_by_broker=0, queue_depth=1, queue_oldest_seconds=2.7,
+                         rejected_queue_items=4)
+
+
+class TestTheExecutorsDangerSigns:
+    """``runtime_status()`` counts the holdings without a stop, the intents nobody can place and
+    how long work has waited for the executor's thread. The pulse and `mmr verify` said nothing
+    of them: three unprotected holdings and a thread stuck for half an hour read as healthy
+    (2026-12-22)."""
+
+    SIGNS = [
+        (dict(unprotected_positions=3), ' unprotected=3', 'WARN', '3 of 2 holding(s) have no protective stop on record'),
+        (dict(unknown_intents=2), ' unknown_intents=2', 'WARN', '2 intent(s)'),
+        (dict(emergency_exit_intents=1), ' emergency_exits=1', 'WARN', '1 exit(s)'),
+        (dict(stops_not_reported_by_broker=1), ' stops_not_reported=1', 'WARN', '1 stop(s)'),
+        (dict(queue_oldest_seconds=45.9), ' exec_queue_age=45s', 'WARN', '45s'),
+        (dict(queue_oldest_seconds=1800.0), ' exec_queue_age=1800s', 'FAIL', '1800s'),
+    ]
+
+    @pytest.mark.parametrize('sign, word, verdict, said', SIGNS, ids=[word.strip() for _, word, _, _ in SIGNS])
+    def test_each_is_a_word_at_the_end_of_the_pulse_and_a_row_of_verify(self, sign, word, verdict, said):
+        from trader.mmr_cli import _executor_health_check
+        status = {'execution': {**HEALTHY_EXECUTION, **sign}, 'refused_entries': {'orb': 'why'}}
+        assert format_pulse(status) == HEALTHY_PULSE + ' refused=[orb]' + word
+        row, detail = _executor_health_check(status)
+        assert row == verdict and said in detail
+
+    def test_what_the_runtime_gave_up_on_is_said_too(self):
+        from trader.mmr_cli import _executor_health_check
+        failed = [dict(conid=4391, gave_up=True), dict(conid=265598, gave_up=False)]
+        status = {'history_backfill': {'failed': failed, 'pending': [265598]}, 'signal_audit_overflow': 7}
+        assert format_pulse(status) == HEALTHY_PULSE + ' backfill_failed=[4391] audit_overflow=7'
+        row, detail = _executor_health_check(status)
+        assert row == 'WARN' and '4391' in detail and '7 signal(s)' in detail
+
+    @pytest.mark.parametrize('status', [{}, {'execution': HEALTHY_EXECUTION}, {'execution': {}},
+                                        {'execution': None, 'history_backfill': None}], ids=str)
+    def test_a_healthy_service_or_an_older_one_says_nothing_new(self, status):
+        from trader.mmr_cli import _executor_health_check
+        assert format_pulse(status) == HEALTHY_PULSE
+        assert _executor_health_check(status) is None
+
+    def test_a_frozen_executor_is_said_once_by_its_own_word(self):
+        """The counts are of another account's holdings then, and are not refreshed."""
+        status = {'execution': {**HEALTHY_EXECUTION, 'unprotected_positions': 3},
+                  'executor_account': {'state': 'frozen', 'marker': 'DUM000001'}}
+        assert format_pulse(status) == HEALTHY_PULSE + ' executor=frozen:DUM000001'
+
+    def test_a_worst_sign_beside_others_is_a_failure_that_names_them_all(self):
+        from trader.mmr_cli import _executor_health_check
+        row, detail = _executor_health_check({'execution': {
+            **HEALTHY_EXECUTION, 'unprotected_positions': 1, 'queue_oldest_seconds': 600.0}})
+        assert row == 'FAIL' and '600s' in detail and '1 of 2 holding(s)' in detail
+
+    def test_verify_has_the_row(self, monkeypatch, tmp_path):
+        import socket
+        from unittest.mock import AsyncMock, Mock
+
+        from trader import mmr_cli, sdk
+        from trader.container import Container
+        from trader.messaging import clientserver
+
+        trader_side = Mock()
+        trader_side.connect.return_value = trader_side
+        trader_side.get_service_status.return_value = {'ib_connected': True, 'ib_upstream_connected': True}
+        trader_side.ping_ib.return_value = {'ok': True, 'ib_server_time': 'test time'}
+        trader_side.market_hours.return_value = []
+        monkeypatch.setattr(sdk, 'MMR', Mock(return_value=trader_side))
+        monkeypatch.setattr(Container, 'instance', staticmethod(lambda: SimpleNamespace(config=lambda: {})))
+        monkeypatch.setattr(mmr_cli, '_strategy_config_path', lambda: tmp_path / 'absent.yaml')
+        monkeypatch.setattr(socket, 'create_connection', Mock(side_effect=ConnectionRefusedError('test only')))
+
+        def rows(runtime_status):
+            service = SimpleNamespace(connect=AsyncMock(),
+                                      rpc=lambda **kwargs: SimpleNamespace(runtime_status=lambda: runtime_status))
+            monkeypatch.setattr(clientserver, 'RPCClient', lambda **kwargs: service)
+            return {row['check']: row for row in mmr_cli._collect_stack_checks()}
+
+        assert 'executor' not in rows({'execution': HEALTHY_EXECUTION})
+        assert rows({'execution': {**HEALTHY_EXECUTION, 'unprotected_positions': 1}})['executor']['status'] == 'WARN'
+
+
 class TestVerifyRosterCheck:
     def _runtime(self, states):
         return {

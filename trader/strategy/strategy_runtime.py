@@ -523,7 +523,53 @@ def format_pulse(status: dict) -> str:
             open=status.get('auto_exec_open', 0),
         )
     ) + (' refused=[{}]'.format(','.join(sorted(str(name) for name in refused))) if refused else ''
-         ) + _executor_account_pulse(status)
+         ) + _executor_account_pulse(status) + _danger_signs_pulse(status)
+
+
+#: A queued item this old was waiting at the last pulse too. A pass of the
+#: executor's thread takes seconds, so a younger age is ordinary and not said.
+EXECUTOR_QUEUE_AGE_SAID_S = 30
+
+
+def danger_signs(status: dict) -> Dict[str, Any]:
+    """What ``runtime_status()`` counts that is not zero on a stack in trouble,
+    by the word the pulse says it with. Empty for a healthy service, and for an
+    older one that states none of it. `mmr verify` reads the same dict.
+
+    They were computed at every call and printed nowhere: a holding with no
+    broker-side stop, or an executor thread stuck on one item, left the pulse
+    as it is on a good day (2026-12-22)."""
+    signs: Dict[str, Any] = {}
+    execution = status.get('execution') or {}
+    # Frozen: the holdings are another account's and the counts are not
+    # refreshed. `executor=frozen` is the word for that state.
+    if (status.get('executor_account') or {}).get('state') != 'frozen':
+        for word, key in (('unprotected', 'unprotected_positions'), ('unknown_intents', 'unknown_intents'),
+                          ('emergency_exits', 'emergency_exit_intents'),
+                          ('stops_not_reported', 'stops_not_reported_by_broker')):
+            if execution.get(key):
+                signs[word] = execution[key]
+    age = int(execution.get('queue_oldest_seconds') or 0)
+    if age >= EXECUTOR_QUEUE_AGE_SAID_S:
+        signs['exec_queue_age'] = age
+    failed = (status.get('history_backfill') or {}).get('failed') or []
+    gave_up = sorted({row['conid'] for row in failed if row.get('gave_up')})
+    if gave_up:
+        signs['backfill_failed'] = gave_up
+    if status.get('signal_audit_overflow'):
+        signs['audit_overflow'] = status['signal_audit_overflow']
+    return signs
+
+
+def _danger_signs_pulse(status: dict) -> str:
+    words = []
+    for word, value in danger_signs(status).items():
+        if word == 'exec_queue_age':
+            value = f'{value}s'
+        elif isinstance(value, list):
+            value = '[{}]'.format(','.join(str(item) for item in value))
+        words.append(f' {word}={value}')
+    return ''.join(words)
 
 
 def _executor_account_pulse(status: dict) -> str:

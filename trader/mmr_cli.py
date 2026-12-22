@@ -9056,6 +9056,42 @@ def _executor_account_check(runtime_status: Optional[dict]) -> Optional[tuple]:
                     f"Start the stack on {block.get('marker')}, or close there what is listed")
 
 
+#: Work that has waited this long for the executor's thread: strategy exits, time
+#: exits and stop repair are all behind it.
+_EXECUTOR_QUEUE_AGE_FAIL_S = 120
+
+
+def _executor_health_check(runtime_status: Optional[dict]) -> Optional[tuple]:
+    """(status, detail) when the strategy service counts something that is wrong
+    with its executor; None otherwise - a healthy stack has no such row.
+
+    WARN for all of it but one: a holding without a stop can be the operator's
+    choice (MMR_PROTECTIVE_STOP_PCT=0) or an order MMR did not place holding the
+    shares. FAIL when work has waited two minutes for the executor's thread."""
+    from trader.strategy.strategy_runtime import danger_signs
+    signs = danger_signs(runtime_status or {})
+    if not signs:
+        return None
+    held = ((runtime_status or {}).get('execution') or {}).get('managed_positions')
+    says = {
+        'exec_queue_age': "work has waited {}s for the executor's thread (strategy exits, time exits and stop repair "
+                          "wait behind it): read the strategy service's log",
+        'unprotected': '{} of ' + f'{held}' + ' holding(s) have no protective stop on record: `mmr orders` '
+                       '(expected with MMR_PROTECTIVE_STOP_PCT=0, or while other orders hold the shares)',
+        'unknown_intents': '{} intent(s) being sent or with an unknown outcome: `mmr strategies intents`',
+        'emergency_exits': '{} exit(s) sent while the intent journal could not be written: `mmr strategies intents`',
+        'stops_not_reported': '{} stop(s) counted from the journal alone, not reported by the broker: '
+                              '`mmr strategies intents`',
+        'backfill_failed': 'the history of conId {} could not be loaded (given up until the service restarts): '
+                           'its strategies see its bars without that history',
+        'audit_overflow': '{} signal(s) could not be written to the audit trail',
+    }
+    order = sorted(signs, key=lambda word: word != 'exec_queue_age')
+    detail = '; '.join(says[word].format(', '.join(map(str, value)) if isinstance(value, list) else value)
+                       for word, value in ((word, signs[word]) for word in order))
+    return ('FAIL' if signs.get('exec_queue_age', 0) >= _EXECUTOR_QUEUE_AGE_FAIL_S else 'WARN', detail)
+
+
 def _verify_roster_check(yaml_armed: list, runtime_status: dict,
                          expect_running: Optional[int] = None) -> tuple:
     """Pure roster assertion: (status, detail) for the armed-strategy check.
@@ -9605,6 +9641,9 @@ def _collect_stack_checks(exchanges: str = 'NYSE,ASX',
     frozen = _executor_account_check(runtime_status)
     if frozen is not None:
         record('executor_account', *frozen)
+    executor = _executor_health_check(runtime_status)
+    if executor is not None:
+        record('executor', *executor)
 
     # -- early close: strategies carry their own session close (AUDIT B3.5) --
     early = _early_close_check(exchanges, _armed_intraday_strategies(config_path))
