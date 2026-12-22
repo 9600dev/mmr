@@ -6,6 +6,7 @@ delivery thread asks what it still owes the event store. Both read, and the
 first decoded, every row there ever was.
 """
 import json
+import time
 from types import SimpleNamespace
 
 import pytest
@@ -63,7 +64,12 @@ def test_events_owed_are_delivered_in_the_order_they_were_written(tracker):
         conn.execute("INSERT INTO broker_event_outbox VALUES ('0:old', ?, 1)", [payload])
         for identity in written:
             conn.execute('INSERT INTO broker_event_outbox(identity, payload) VALUES (?, ?)', [identity, payload])
-    tracker._deliver()
+    # The tracker's own thread delivers, and is the only one that does: a call
+    # of _deliver() beside it hands an event over twice.
+    tracker._delivery_wake.set()
+    until = time.monotonic() + 30
+    while tracker._pending_outbox() and time.monotonic() < until:
+        time.sleep(0.01)
     assert tracker._event_store.seen == written
     assert not tracker._pending_outbox()
 
