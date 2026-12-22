@@ -288,7 +288,7 @@ def test_a_market_order_is_printed_as_a_market_order_with_the_price_ib_reports_f
 
     result = run_mmr(['orders'], _mmr(trades, as_the_command_line=False, quotes={'bid': 57.60, 'ask': 57.61}))
 
-    assert 'MKT (MARKET; IB reports limit $57.58)' in result.flat
+    assert 'MKT (MARKET; IB reports limit AUD 57.58)' in result.flat
     assert 'MKT (limit' not in result.flat
     assert 'at/below bid' not in result.flat and 'above bid' not in result.flat   # no fill hint for a market order
 
@@ -308,7 +308,7 @@ def test_a_limit_order_keeps_its_line_and_its_fill_hint():
 
     result = run_mmr(['orders'], _mmr(trades, as_the_command_line=False, quotes={'bid': 57.60, 'ask': 57.61}))
 
-    assert 'LMT (limit $58' in result.flat and 'above bid' in result.flat
+    assert 'LMT (limit AUD 58' in result.flat and 'above bid' in result.flat
 
 
 # --------------------------------------------------------------------------- a trailing stop
@@ -339,8 +339,8 @@ def test_a_trailing_stop_says_the_stop_ib_holds_it_at_and_drops_the_price_nobody
 
     said = run_mmr(['orders'], _mmr(trades, as_the_command_line=False, quotes={'bid': 25.79, 'ask': 25.80})).flat
 
-    assert 'TRAIL (trail 3%, stop now $25.02)' in said
-    assert 'limit $12.24' not in said and 'below bid' not in said and 'above bid' not in said
+    assert 'TRAIL (trail 3%, stop now AUD 25.02)' in said
+    assert 'limit' not in said and 'below bid' not in said and 'above bid' not in said
 
 
 def test_a_trailing_stop_by_amount_is_said_as_an_amount():
@@ -349,7 +349,7 @@ def test_a_trailing_stop_by_amount_is_said_as_an_amount():
 
     said = run_mmr(['orders'], _mmr(trades, as_the_command_line=False)).flat
 
-    assert 'TRAIL (trail $0.5' in said and 'stop $0.5' not in said
+    assert 'TRAIL (trail AUD 0.5' in said and 'stop AUD 0.5' not in said
 
 
 def test_a_plain_stop_is_listed_as_it_was():
@@ -358,7 +358,7 @@ def test_a_plain_stop_is_listed_as_it_was():
 
     row = _row(trades)
     assert row['trailingPercent'] is None and row['trailStopPrice'] is None
-    assert 'STP (stop $55.5' in run_mmr(['orders'], _mmr(trades, as_the_command_line=False)).flat
+    assert 'STP (stop AUD 55.5' in run_mmr(['orders'], _mmr(trades, as_the_command_line=False)).flat
 
 
 # --------------------------------------------------------------------------- an option
