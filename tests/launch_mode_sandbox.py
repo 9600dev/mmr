@@ -424,10 +424,13 @@ def processes_can_be_told_apart(box: 'Sandbox') -> None:
 
 
 @contextlib.contextmanager
-def a_running_launcher(box: 'Sandbox', scratch: Path, place: str = 'host', stops: bool = True):
+def a_running_launcher(box: 'Sandbox', scratch: Path, place: str = 'host', stops: bool = True,
+                       mode: str | None = 'paper', config: str | None = None):
     """A process that is, to anyone who looks, a services' launcher running in ``place``: its
     command line names start_services.sh, and the lock in the sandbox's run directory names
-    its PID and the place. It ends on SIGTERM - the launcher's own stop signal - and leaves a
+    its PID and the place, the mode it runs in and its trader.yaml (the default file unless
+    ``config`` names one; ``mode`` None: the lock of a launcher from before 2026-12-22, which
+    says neither). It ends on SIGTERM - the launcher's own stop signal - and leaves a
     note that it did; with ``stops`` False it leaves the note and goes on running. Yields
     (process, note)."""
     processes_can_be_told_apart(box)
@@ -443,7 +446,8 @@ def a_running_launcher(box: 'Sandbox', scratch: Path, place: str = 'host', stops
             assert time.monotonic() < deadline, 'the stand-in launcher did not start'
             time.sleep(0.01)
         box.launcher_lock.parent.mkdir(parents=True, exist_ok=True)
-        box.launcher_lock.write_text(f'{process.pid} {place}\n')
+        said = '' if mode is None else f'mode={mode}\nconfig={config or box.trader_yaml}\n'
+        box.launcher_lock.write_text(f'{process.pid} {place}\n{said}')
         yield process, note
     finally:
         try:

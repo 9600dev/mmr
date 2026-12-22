@@ -12,14 +12,16 @@ WHY
 WHAT IS STATED
 
     1. A launcher that goes on to start services says so in the run directory: the lock
-       `start_mmr.lock` holds "<its pid> <host|container>", written before the wait for the
-       gateway.
+       `start_mmr.lock` holds "<its pid> <host|container>", and under it the mode and the
+       trader.yaml it runs with, written before the wait for the gateway.
     2. A start that finds the lock of a launcher running in its own place is refused: status
        1, nothing called, nothing asked, no file changed (the mode line least of all), and
        the output names the PID and what to type instead. In the container that is `mmr`.
     3. --cli and --setup start no service and are not refused. On the host -g is the operator
        asking for the teardown and is not refused; in the container -g tears nothing down,
-       so it is.
+       so it is. One -g on the host is refused too: one that names no mode beside a launcher
+       not known to run paper (it would start paper in its place), or names no --config
+       beside one that runs another file.
     4. A lock is believed only when it was written in this place, names a process that is
        alive and is not this one, and that process's command line names the launcher. Anything
        else - the container's lock seen from the host (they share the run directory), a
@@ -116,6 +118,30 @@ class TestWhatIsNotRefused:
             assert [call['argv'] for call in run.commands('docker.sh')][:1] == [['-d']]
 
 
+class TestACleanRestartDoesNotChangeWhatRunsUnasked:
+    """-g with no mode flag is paper, and it writes paper into trader.yaml."""
+
+    @pytest.mark.parametrize('stated, flags', [(dict(mode='live'), ()), (dict(mode=None), ()), (dict(config='/srv/other.yaml'), ('--paper',)),
+                                               (dict(mode='live'), ('--no-docker',))], ids=str)
+    def test_it_is_refused_with_both_named_and_nothing_touched(self, box, tmp_path, stated, flags):
+        with a_running_launcher(box, tmp_path, **stated) as (process, _):
+            before = everything_under(box.home)
+            run = box.run(box.launcher, '-g', *flags)
+            assert run.returncode == 1 and run.calls == [], run.output
+            assert everything_under(box.home) == before and process.poll() is None
+            assert 'nothing was stopped and nothing was started' in run.output
+            assert f'mode {stated.get("mode", "paper") or "not stated"}, configuration' in run.output
+            assert f'mode paper, configuration {box.trader_yaml}' in run.output
+            assert '--live or --paper' in run.output
+
+    @pytest.mark.parametrize('stated, flags', [(dict(mode='live'), ('--paper',)), (dict(mode='paper'), ()),
+                                               (dict(config='/srv/other.yaml'), ('--config', 'other.yaml'))], ids=str)
+    def test_named_or_unchanged_it_goes_ahead(self, box, tmp_path, stated, flags):
+        with a_running_launcher(box, tmp_path, **stated):
+            run = box.run(box.launcher, '-g', *flags, until=services_are_up)
+            assert run.returncode is None and set(run.services()) == set(SERVICES), run.output
+
+
 NOT_BELIEVED = {
     'written in the container, seen from the host': lambda pid: f'{pid} container\n',
     "the container's launcher (PID 1 in there)": lambda pid: '1 container\n',
@@ -167,7 +193,7 @@ class TestALockThatIsNotARunningLauncherHereStopsNoStart:
         run = box.run(become, '--live', until=services_are_up)
         assert run.returncode is None and set(run.services()) == set(SERVICES), run.output
         assert 'already being run here' not in run.output
-        assert re.fullmatch(rf'[1-9][0-9]* {place}\n', lock.read_text())
+        assert re.fullmatch(rf'[1-9][0-9]* {place}\nmode=live\nconfig=.*/trader\.yaml\n', lock.read_text())
 
     def test_inside_the_container_the_hosts_lock_stops_nothing(self, box, tmp_path):
         """compose mounts ~/.local/share/mmr into the container: a launcher running on the host
@@ -185,7 +211,7 @@ class TestALauncherThatStartsServicesSaysSo:
             (box.home / '.mmr_env').write_text('export TRADING_MODE="live"\nexport IB_SERVER_PORT="4003"\n')
         run = box.run(box.launcher, '--live', until=services_are_up)
         assert run.returncode is None, run.output
-        assert re.fullmatch(rf'[1-9][0-9]* {place}\n', box.launcher_lock.read_text())
+        assert re.fullmatch(rf'[1-9][0-9]* {place}\nmode=live\nconfig=.*/trader\.yaml\n', box.launcher_lock.read_text())
         # The services' own pidfiles are where and what they were.
         names = {path.name for path in box.launcher_lock.parent.iterdir()}
         services = {'data_service.pid', 'trader_service.pid', 'strategy_service.pid', 'web_dashboard.pid'}
@@ -196,7 +222,7 @@ class TestALauncherThatStartsServicesSaysSo:
         box.close_ports('7496')
         run = box.run(box.launcher, '--live', until=lambda so_far: bool(so_far.commands('docker.sh')))
         assert run.launches() == {}, run.output
-        assert re.fullmatch(r'[1-9][0-9]* host\n', box.launcher_lock.read_text())
+        assert re.fullmatch(r'[1-9][0-9]* host\nmode=live\nconfig=.*/trader\.yaml\n', box.launcher_lock.read_text())
 
     @pytest.mark.parametrize('flags', [('--cli',), ('--setup',)])
     def test_an_invocation_that_starts_no_service_writes_none(self, box, flags):

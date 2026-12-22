@@ -23,6 +23,8 @@ TRADING_MODE=""
 # set here, and by the two flags only). On a first run it decides what the
 # setup wizard's mode prompt offers.
 MODE_FLAG_GIVEN=false
+# The same for --config. A -g beside a running launcher asks both.
+CONFIG_FLAG_GIVEN=false
 CLI_MODE=false
 SETUP_MODE=false
 RESTART_ALL=false
@@ -236,6 +238,7 @@ while [[ $# -gt 0 ]]; do
             *)  TRADER_CONFIG="$PWD/$2" ;;
         esac
         export TRADER_CONFIG
+        CONFIG_FLAG_GIVEN=true
         shift; shift
         ;;
     --cli)
@@ -403,7 +406,8 @@ fi
 # every start typed by hand: the entrypoint's launcher is running there.
 #
 # How a running launcher is known: the launcher that goes on to start services
-# writes "<its pid> <host|container>" into the lock below (see "Normal Mode").
+# writes "<its pid> <host|container>" into the lock below (see "Normal Mode"),
+# and under it the mode and the trader.yaml it runs with (`mode=`, `config=`).
 # The lock is believed only when all of this holds:
 #   - it was written in this place. The run directory is shared between the
 #     host and the MMR container (compose mounts ~/.local/share/mmr), and a
@@ -420,7 +424,10 @@ fi
 # Not asked under --cli, --setup or --docker (they start no service on this
 # machine), nor on the host under -g: that is the operator asking for the
 # teardown below. In the container -g tears nothing down, so there it is
-# refused like any other.
+# refused like any other. One -g on the host IS refused: with no mode flag it
+# starts paper and writes that into trader.yaml, so beside a launcher that is
+# not known to run paper (or runs another trader.yaml, with no --config typed)
+# it would turn a live stack into a paper one. The flag says which is meant.
 LAUNCHER_LOCK="$HOME/.local/share/mmr/run/start_mmr.lock"
 LAUNCHER_PLACE=host
 if [ -f "$HOME/.mmr_env" ]; then
@@ -455,10 +462,27 @@ other_launcher_pid() {
     return 0
 }
 
+# What the running launcher's lock says of `mode` or `config`; nothing when it
+# does not say.
+other_launcher_says() {
+    sed -n "s/^$1=//p" "$LAUNCHER_LOCK" 2>/dev/null | head -n 1
+}
+
 if [ "$CLI_MODE" != true ] && [ "$SETUP_MODE" != true ] && [ "$DOCKER_MODE" != true ]; then
-    if [ "$RESTART_ALL" != true ] || [ "$LAUNCHER_PLACE" = container ]; then
-        OTHER_LAUNCHER="$(other_launcher_pid)"
-        if [ -n "$OTHER_LAUNCHER" ]; then
+    OTHER_LAUNCHER="$(other_launcher_pid)"
+    if [ -n "$OTHER_LAUNCHER" ]; then
+        OTHER_MODE="$(other_launcher_says mode)"
+        OTHER_CONFIG="$(other_launcher_says config)"
+        if [ "$RESTART_ALL" = true ] && [ "$LAUNCHER_PLACE" = host ]; then
+            if { [ "$MODE_FLAG_GIVEN" != true ] && [ "$OTHER_MODE" != paper ]; } ||
+               { [ "$CONFIG_FLAG_GIVEN" != true ] && [ -n "$OTHER_CONFIG" ] && [ "$OTHER_CONFIG" != "$TRADER_CONFIG" ]; }; then
+                fail "This -g would change what is running (launcher PID $OTHER_LAUNCHER), so nothing was stopped and nothing was started."
+                info "  Running now:  mode ${OTHER_MODE:-not stated}, configuration ${OTHER_CONFIG:-not stated}"
+                info "  This -g:      mode $TRADING_MODE, configuration $TRADER_CONFIG"
+                info "  Name what is meant: --live or --paper, and --config PATH when it is not the default file."
+                exit 1
+            fi
+        else
             fail "MMR's services are already being run here by another launcher (PID $OTHER_LAUNCHER). A second set was NOT started; nothing was read, written or stopped."
             info "  A second set would fight the first for the RPC ports (42001, 42003, 42005) and the IB client ids."
             if [ "$LAUNCHER_PLACE" = container ]; then
@@ -469,7 +493,12 @@ if [ "$CLI_MODE" != true ] && [ "$SETUP_MODE" != true ] && [ "$DOCKER_MODE" != t
                 info "    The CLI for them:      ./run.sh cli"
                 info "    What is running:       ./run.sh status"
                 info "    To stop them:          ./run.sh stop"
-                info "    A clean restart:       ./run.sh restart --hybrid   (or: restart --no-docker)"
+                OTHER_FLAGS=""
+                if [ "$OTHER_MODE" = live ]; then OTHER_FLAGS=" --live"; fi
+                if [ -n "$OTHER_CONFIG" ] && [ "$OTHER_CONFIG" != "$HOME/.config/mmr/trader.yaml" ]; then
+                    OTHER_FLAGS="$OTHER_FLAGS$(printf ' --config %q' "$OTHER_CONFIG")"
+                fi
+                info "    A clean restart:       ./run.sh restart --hybrid$OTHER_FLAGS   (or: restart --no-docker$OTHER_FLAGS)"
             fi
             exit 1
         fi
@@ -1371,7 +1400,7 @@ cd "$MMR_DIR"
 # lock is not removed at the end: a lock whose process is gone is not believed.
 # Best-effort - a run directory that cannot be written stops no start.
 mkdir -p "$HOME/.local/share/mmr/run" 2>/dev/null || true
-echo "$$ $LAUNCHER_PLACE" > "$LAUNCHER_LOCK" 2>/dev/null || true
+printf '%s %s\nmode=%s\nconfig=%s\n' "$$" "$LAUNCHER_PLACE" "$TRADING_MODE" "$TRADER_CONFIG" > "$LAUNCHER_LOCK" 2>/dev/null || true
 
 # ─── Restart-All (-g) Teardown ───────────────────────────────────────────────
 #

@@ -642,6 +642,103 @@ def test_restart_ends_the_running_launcher_by_its_own_signal_before_the_engine_i
     assert f'PID {process.pid}' in run.output and 'stopped.' in run.output
 
 
+# ── a restart starts what its own command line says; it never changes what runs unasked ─────
+WHERES = [('--hybrid', ['-g']), ('--no-docker', ['--no-docker', '-g'])]
+
+
+def _nothing_was_touched(run, process):
+    assert run.returncode == 1, run.output
+    assert run.commands(ENGINE) == [] and container_calls(run) == [] and run.commands('uv') == [], run.output
+    assert process.poll() is None, 'the running launcher was ended'
+    assert 'nothing was stopped and nothing was started' in run.output
+
+
+@pytest.mark.parametrize('where', ['--hybrid', '--no-docker'])
+def test_a_restart_with_no_flag_beside_live_services_is_refused_and_names_both_modes(box, tmp_path, where):
+    """It ended the live launcher and started paper: the engine's default with no flag."""
+    engine_recorder(box)
+    with a_running_launcher(box, tmp_path, mode='live') as (process, note):
+        run = run_sh(box, 'restart', where)
+        _nothing_was_touched(run, process)
+        assert 'Running now:   live' in run.output and 'This restart:  paper' in run.output
+        for typed in ('--live', '--paper'):
+            assert f'./run.sh restart {where} {typed}\n' in run.output
+
+
+@pytest.mark.parametrize('typed', ['--live', '--paper'])
+@pytest.mark.parametrize('where, handed_over', WHERES)
+def test_a_restart_that_names_the_mode_goes_ahead(box, tmp_path, where, handed_over, typed):
+    engine_recorder(box)
+    with a_running_launcher(box, tmp_path, mode='live') as (process, note):
+        run = run_sh(box, 'restart', where, typed)
+        assert run.returncode == 0 and handed(run, ENGINE) == [handed_over + [typed]], run.output
+        assert note.read_text().strip() == 'stopped-by-its-own-signal'
+
+
+def test_a_launcher_that_does_not_say_its_mode_is_not_taken_for_paper(box, tmp_path):
+    """One started before the lock said it: it may be live."""
+    engine_recorder(box)
+    with a_running_launcher(box, tmp_path, mode=None) as (process, note):
+        run = run_sh(box, 'restart', '--hybrid')
+        _nothing_was_touched(run, process)
+        assert 'do not say whether they are paper or live' in run.output
+        run = run_sh(box, 'restart', '--hybrid', '--live')
+        assert run.returncode == 0 and handed(run, ENGINE) == [['-g', '--live']], run.output
+        assert 'does not say which trader.yaml it was started with; this restart uses' in run.output
+
+
+@pytest.mark.parametrize('typed', [(), ('--paper',)])
+def test_a_restart_does_not_drop_the_configuration_file_of_the_running_services(box, tmp_path, typed):
+    other = '/srv/My Disk/trader.yaml'
+    engine_recorder(box)
+    with a_running_launcher(box, tmp_path, config=other) as (process, note):
+        run = run_sh(box, 'restart', '--hybrid', *typed)
+        _nothing_was_touched(run, process)
+        assert other in run.output and str(box.trader_yaml) in run.output
+        again = ' '.join(['./run.sh restart --hybrid', *typed, '--config /srv/My\\ Disk/trader.yaml'])
+        assert again + '\n' in run.output
+        run = run_sh(box, 'restart', '--hybrid', *typed, '--config', other)
+        assert run.returncode == 0 and handed(run, ENGINE) == [['-g', *typed, '--config', other]], run.output
+
+
+def test_a_live_restart_on_another_file_is_told_both_at_once(box, tmp_path):
+    with a_running_launcher(box, tmp_path, mode='live', config='/srv/live.yaml') as (process, note):
+        engine_recorder(box)
+        run = run_sh(box, 'restart', '--no-docker')
+        _nothing_was_touched(run, process)
+        assert './run.sh restart --no-docker --live --config /srv/live.yaml\n' in run.output
+
+
+def test_a_lock_left_behind_chooses_nothing(box):
+    """No launcher runs and no service answers: the restart is a start, and a start is paper.
+    What the lock of a launcher that is gone says is not what this one runs."""
+    engine_recorder(box)
+    box.launcher_lock.parent.mkdir(parents=True, exist_ok=True)
+    box.launcher_lock.write_text('999999999 host\nmode=live\nconfig=/srv/live.yaml\n')
+    run = run_sh(box, 'restart', '--hybrid')
+    assert run.returncode == 0 and handed(run, ENGINE) == [['-g']], run.output
+
+
+def test_services_whose_launcher_is_gone_are_not_restarted_as_paper_unasked(box):
+    """A launcher that was killed leaves its services running, live perhaps; the engine's -g
+    would end them and start paper."""
+    engine_recorder(box)
+    box.close_ports('42003', '42005', '7424')            # 42001 answers, no launcher runs here
+    run = run_sh(box, 'restart', '--hybrid')
+    assert run.returncode == 1 and run.commands(ENGINE) == [] and container_calls(run) == [], run.output
+    assert 'do not say whether they are paper or live' in run.output
+    run = run_sh(box, 'restart', '--hybrid', '--paper')
+    assert run.returncode == 0 and handed(run, ENGINE) == [['-g', '--paper']], run.output
+
+
+def test_the_advice_beside_a_live_launcher_is_a_live_restart(box, tmp_path):
+    with a_running_launcher(box, tmp_path, mode='live', config='/srv/live.yaml'):
+        for command in (box.app / 'run.sh', box.launcher):
+            run = box.run(command, *(['--hybrid'] if command.name == 'run.sh' else []))
+            assert run.returncode == 1, run.output
+            assert './run.sh restart --hybrid --live --config /srv/live.yaml ' in run.output, run.output
+
+
 @pytest.mark.parametrize('command', [('restart', '--hybrid'), ('restart', '--no-docker'), ('stop',), ('stop', '--hybrid')],
                          ids=lambda command: ' '.join(command))
 def test_a_launcher_that_does_not_end_is_said_and_nothing_is_started_beside_it(box, tmp_path, command):

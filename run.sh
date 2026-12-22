@@ -72,7 +72,7 @@ Where MMR runs (pick one):
 Commands:
   start            Start MMR (the default). Docker: up, wait for healthy, `mmr verify`; a running stack is left as it is.
   stop             Stop it: the services on this machine and the Docker stack (--no-docker / --hybrid: the services only).
-  restart          A clean restart (Docker: rebuild the image, recreate both containers, verify).
+  restart          A clean restart (Docker: rebuild, recreate both containers, verify; host: type --live / --config again).
   status           What is running and where: the launcher, the service ports, the gateway port, the containers.
   cli              The interactive CLI, once the services are up (any mode).
   setup            The setup wizard only: writes ~/.config/mmr/trader.yaml.
@@ -285,6 +285,24 @@ launcher_pid() {
     esac
 }
 
+# What the lock says after its first line: `launcher_says mode` (paper / live)
+# and `launcher_says config` (the trader.yaml), as the engine wrote them when it
+# started. Nothing when it does not say (an engine from before 2026-12-22).
+launcher_says() {
+    sed -n "s/^$1=//p" "$LAUNCHER_LOCK" 2>/dev/null | head -n 1
+}
+
+# The flags that restart what the running launcher runs, for the advice: a
+# restart takes nothing over by itself.
+flags_of_the_running_launcher() {
+    local config
+    if [ "$(launcher_says mode)" = live ]; then printf ' --live'; fi
+    config="$(launcher_says config)"
+    if [ -n "$config" ] && [ "$config" != "${TRADER_CONFIG:-$HOME/.config/mmr/trader.yaml}" ]; then
+        printf ' --config %q' "$config"
+    fi
+}
+
 # The names of the service ports that answer on this machine, one a line.
 answering_services() {
     local entry port name
@@ -437,17 +455,68 @@ refuse_beside_running_services() {
 # engine refuses it too; asked here first, so that nothing is installed or
 # synced on the way to a refusal.
 refuse_beside_running_launcher() {
-    local pid
+    local pid same
     pid="$(launcher_pid)"
     if [ -z "$pid" ]; then
         return 0
     fi
+    same="$(flags_of_the_running_launcher)"
     err "run.sh: MMR's services are already being run on this machine (their launcher is PID $pid),"
     err "so a second set was not started."
     err "  The CLI for them:      ./run.sh cli"
     err "  What is running:       ./run.sh status"
     err "  To stop them:          ./run.sh stop"
-    err "  A clean restart:       ./run.sh restart --hybrid   (or: restart --no-docker)"
+    err "  A clean restart:       ./run.sh restart --hybrid$same   (or: restart --no-docker$same)"
+    exit 1
+}
+
+# A restart on this machine starts what its own command line says: no mode flag
+# is paper, no --config is the default file. Beside services that run live, or
+# on another file, that would end them and start something else - live holdings
+# would be left without their executor (2026-12-22). So it is refused, before
+# anything is stopped, with both named and the flag to type. It is never
+# guessed: a restart chooses neither live nor a file from what the lock says.
+refuse_a_restart_that_changes_what_runs() {
+    local pid running="" config="" with_config="" with_mode="" ask_mode=false ask_config=false
+    pid="$(launcher_pid)"
+    if [ -n "$pid" ]; then
+        running="$(launcher_says mode)"
+        config="$(launcher_says config)"
+    elif [ -z "$(answering_services)" ]; then
+        return 0                    # nothing runs here: this restart is a start
+    fi
+    if [ -z "$ASKED_MODE" ] && [ "$running" != paper ]; then ask_mode=true; fi
+    if [ -z "$CONFIG_GIVEN" ] && [ -n "$config" ] && [ "$config" != "$CONFIG_FILE" ]; then ask_config=true; fi
+    if [ "$ask_mode" = false ] && [ "$ask_config" = false ]; then
+        if [ -n "$pid" ] && [ -z "$config" ] && [ -z "$CONFIG_GIVEN" ]; then
+            say "The running launcher does not say which trader.yaml it was started with; this restart uses $CONFIG_FILE"
+        fi
+        return 0
+    fi
+    err "run.sh: this restart would change what is running, so nothing was stopped and nothing was started."
+    if [ "$ask_mode" = true ]; then
+        if [ "$running" = live ]; then
+            err "  Running now:   live"
+        else
+            err "  Running now:   services that do not say whether they are paper or live"
+        fi
+        err "  This restart:  paper (no --paper or --live was typed)"
+    fi
+    if [ "$ask_config" = true ]; then
+        err "  Running now with:   $config"
+        err "  This restart with:  $CONFIG_FILE   (no --config was typed)"
+        with_config="$(printf ' --config %q' "$config")"
+    elif [ -n "$CONFIG_GIVEN" ]; then
+        with_config="$(printf ' --config %q' "$CONFIG_GIVEN")"
+    fi
+    if [ "$ask_mode" = true ]; then
+        err "  To restart it live:       ./run.sh restart --$WHERE --live$with_config"
+        err "  To start it on paper:     ./run.sh restart --$WHERE --paper$with_config"
+    else
+        if [ -n "$ASKED_MODE" ]; then with_mode=" --$ASKED_MODE"; fi
+        err "  To keep that file:        ./run.sh restart --$WHERE$with_mode$with_config"
+        err "  To change to the other:   ./run.sh restart --$WHERE$with_mode$(printf ' --config %q' "$CONFIG_FILE")"
+    fi
     exit 1
 }
 
@@ -620,6 +689,7 @@ cmd_restart() {
                 refuse_beside_running_services
             fi
             refuse_beside_the_volume_marker restart "--$WHERE"
+            refuse_a_restart_that_changes_what_runs
             ensure_uv || exit 1
             # The running launcher is ended by its own signal first: it stops its
             # services in order, and its supervisors would restart any service the
