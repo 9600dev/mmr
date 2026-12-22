@@ -5324,8 +5324,23 @@ def _handle_close(mmr: MMR, args: argparse.Namespace):
             for line in close_notes:
                 console.print(f'[yellow]  note: {escape(str(line))}[/yellow]')
     else:
-        print_status(f'Close {symbol}: failed — {_close_failure_words(result)}'
-                     + (f' ({size_note})' if size_note and _json_mode else ''), success=False)
+        failed = (f'Close {symbol}: failed — {_close_failure_words(result)}'
+                  + (f' ({size_note})' if size_note and _json_mode else ''))
+        if not by_strategy:
+            print_status(failed, success=False)
+            return
+        # Part of the position was handed to a strategy's executor before the
+        # failure: what that executor answered - a closing order that is at the
+        # broker - is said beside it, or the reply reads as if nothing was sent.
+        if _json_mode:
+            _set_exit_code(1)
+            print(_json_dumps({'success': False, 'message': f'{failed}. Before that: ' + '; '.join(strategy_lines),
+                               'strategy_closes': by_strategy}))
+            return
+        print_status(failed, success=False)
+        for report, line in zip(by_strategy, strategy_lines):
+            _print_words(f'Close {symbol}: {line}',
+                         'green' if report.get('status') in ('SUBMITTED', 'CLOSED') else 'yellow')
 
 
 def _close_failure_words(result) -> str:
@@ -5719,6 +5734,10 @@ def _handle_close_all(mmr: MMR, args: Optional[argparse.Namespace] = None):
                 # out of this loop - the positions after it were never attempted,
                 # with every working order already cancelled.
                 _print_words(f'Close {symbol}: failed — {_close_failure_words(result)}', 'red')
+                # What a strategy's executor had already sent for the position.
+                for report in _strategy_reports(result):
+                    _print_words(f'Close {symbol}: {_strategy_close_line(report)}',
+                                 'green' if report.get('status') in ('SUBMITTED', 'CLOSED') else 'yellow')
                 records.append(_close_all_failed(row, result))
         except Exception as ex:
             # A close that RAISED - a reply that is no answer, an executor that
@@ -5853,13 +5872,17 @@ def _close_all_failed(row, result) -> dict:
     """The record of a close that was answered with a failure: ``refused``
     when the reply states that nothing was sent, ``unknown`` when it says the
     order may be working (the SDK's and the trader's ``UNKNOWN:``), ``failed``
-    for any other - each with the words the command printed. Never raises."""
+    for any other - each with the words the command printed, and with the
+    reports of the executors that had taken their part of the position before
+    it (``strategy_closes``). Never raises."""
     try:
         nothing_sent = getattr(result, 'not_submitted', False) is True
         words = _words_of(_close_failure_words(result))
         outcome = ('refused' if nothing_sent
                    else 'unknown' if isinstance(words, str) and words.startswith('UNKNOWN') else 'failed')
-        return _close_all_record(row, outcome, confirmed=False, not_submitted=nothing_sent, error=words)
+        by_strategy = _strategy_reports(result)
+        return _close_all_record(row, outcome, confirmed=False, not_submitted=nothing_sent, error=words,
+                                 **({'strategy_closes': by_strategy} if by_strategy else {}))
     except Exception:
         return _close_all_record(row, 'failed', confirmed=False)
 

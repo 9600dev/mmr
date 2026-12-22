@@ -4591,7 +4591,9 @@ class MMR:
 
         Returns ``(reports, attributed quantity)``, or a failed ``SuccessFail``
         when an executor refused or its answer was lost (nothing more is sent:
-        the operator must see that before anything else is tried). When the
+        the operator must see that before anything else is tried). Such a
+        failure carries the reports of the executors that had answered before
+        it as ``strategy_closes``: their closing orders are at the broker. When the
         strategy service cannot be asked the answer is ``([], 0.0)`` and the
         direct close proceeds as it always did — the placement chokepoint
         still defers it if a strategy's stop reserves the shares.
@@ -4607,11 +4609,24 @@ class MMR:
         reports, attributed = [], 0.0
         for holder in holders:
             name = str(holder['strategy'])
-            reply = self.close_strategy_holding(name, con_id, reason='mmr close')
+            try:
+                reply = self.close_strategy_holding(name, con_id, reason='mmr close')
+            except Exception as ex:
+                if not reports:
+                    raise
+                lost = SuccessFail.fail(error=(
+                    f'UNKNOWN: {symbol}: {float(holder["quantity"]):g} are held by strategy {name} and its '
+                    f'executor did not answer ({ex}); that holding MAY have been closed - check `mmr orders` '
+                    f'before closing again'), exception=ex)
+                setattr(lost, 'strategy_closes', reports)
+                return lost
             if not reply.is_success():
-                return SuccessFail.fail(error=(
+                refused = SuccessFail.fail(error=(
                     f'{symbol}: {float(holder["quantity"]):g} are held by strategy {name} and its executor '
                     f'did not take the close: {reply.error}'))
+                if reports:
+                    setattr(refused, 'strategy_closes', reports)
+                return refused
             reports.append(reply.obj)
             attributed += self._quantity_the_executor_took(holder, reply.obj)
         return reports, attributed
