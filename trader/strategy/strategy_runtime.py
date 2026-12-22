@@ -99,10 +99,12 @@ _MAX_BACKFILL_ATTEMPTS = 3
 # Callback work (queued + in flight) one strategy's worker may hold: one bar
 # per conId the strategy is subscribed to NOW, never fewer than the floor. The
 # floor is the slack for a burst — ticks released together after a stalled
-# feed can complete several bars of ONE instrument back to back. The ceiling
-# bounds memory: every queued item owns a copy of its price frame.
+# feed can complete several bars of ONE instrument back to back. There is no
+# ceiling: a bar that finds the queue full stops the strategy for good, so a
+# strategy on more instruments than a ceiling allows ends in ERROR in the first
+# minute in which they all trade. A queued item owns a copy of its price frame,
+# which is no larger than the frame this process keeps for that instrument.
 _MIN_CALLBACK_PENDING = 8
-_MAX_CALLBACK_PENDING = 256
 
 # Contract defaults for the isolated callback worker (STRATEGY_EXECUTION_CONTRACT
 # "Identity and supported deployment"): 60s init, 5s per callback, 32 MiB per
@@ -2001,12 +2003,12 @@ class StrategyRuntime():
 
     def _callback_pending_bound(self, strategy) -> int:
         """Queued + in-flight callbacks ``strategy``'s worker may hold: one bar
-        per conId it is subscribed to right now, floored and capped."""
+        per conId it is subscribed to right now, never fewer than the floor."""
         # list(): subscribe() adds conIds from the reconcile thread.
         subscribed = sum(1 for subscribers in list(getattr(self, 'strategies', {}).values())
                          if strategy in subscribers)
         declared = len(getattr(strategy, 'conids', None) or ())
-        return max(_MIN_CALLBACK_PENDING, min(_MAX_CALLBACK_PENDING, max(subscribed, declared)))
+        return max(_MIN_CALLBACK_PENDING, subscribed, declared)
 
     def _queue_signal_audit(self, event):
         """A busy analytics store cannot stall bars or independent exits.

@@ -30,7 +30,7 @@ from trader.listeners.ib_history_worker import IBConnectivityError
 from trader.objects import Action, BarSize
 from trader.strategy.callback_worker import CallbackResult
 from trader.strategy.strategy_runtime import (
-    _MAX_BACKFILL_ATTEMPTS, _MAX_CALLBACK_PENDING, _MIN_CALLBACK_PENDING, StrategyRuntime)
+    _MAX_BACKFILL_ATTEMPTS, _MIN_CALLBACK_PENDING, StrategyRuntime)
 from trader.trading.strategy import Signal, Strategy, StrategyContext, StrategyState
 
 M1 = BarSize.Mins1
@@ -628,7 +628,7 @@ class TestStartupSequence:
 # --------------------------------------------------------------------------
 
 class TestCallbackQueueBound:
-    def test_bound_is_the_live_subscription_count_with_a_floor_and_a_cap(self, tmp_path):
+    def test_bound_is_the_live_subscription_count_with_a_floor(self, tmp_path):
         rt = _runtime(tmp_path, isolate=True)
         strategy = _install(rt, Strategy(), None, name='global', days=0, universe='portfolio')
         assert rt._callback_pending_bound(strategy) == _MIN_CALLBACK_PENDING, 'empty universe at start'
@@ -637,7 +637,7 @@ class TestCallbackQueueBound:
         assert rt._callback_pending_bound(strategy) == 12
         for conid in range(13, 401):
             rt.strategies.setdefault(conid, []).append(strategy)
-        assert rt._callback_pending_bound(strategy) == _MAX_CALLBACK_PENDING == 256
+        assert rt._callback_pending_bound(strategy) == 400, 'one bar per instrument, however many there are'
         other = _install(rt, Strategy(), 1, name='orb', days=0)
         assert rt._callback_pending_bound(other) == _MIN_CALLBACK_PENDING >= 2
 
@@ -656,24 +656,29 @@ class TestCallbackQueueBound:
 
     @pytest.mark.asyncio
     @pytest.mark.timeout(120)
-    async def test_universe_grown_after_worker_start_does_not_overflow_the_queue(self, tmp_path, monkeypatch):
+    @pytest.mark.parametrize('instruments', [12, 300])
+    async def test_universe_grown_after_worker_start_does_not_overflow_the_queue(self, tmp_path, monkeypatch,
+                                                                                 instruments):
         """Real worker process. Twelve instruments complete a bar in the same
         instant for a strategy whose worker started with none subscribed:
         before the fix the second submission was ``CallbackQueueFull`` and the
-        strategy went to ERROR for good."""
+        strategy went to ERROR for good. So did the 257th of three hundred,
+        while the bound stopped at 256 (STRAT-6)."""
         import trader.container as container
         from review.test_review_strategy_contract import _make_runtime
         monkeypatch.setattr(container, 'MMR_CONFIG_DIR', tmp_path / 'config')
         directory = tmp_path / 'strategies'
         directory.mkdir()
         source = directory / 'slow.py'
+        all_queued = tmp_path / 'all_queued'                  # the strategy's code waits for it: a slow one
         source.write_text(
-            'import time\n'
+            'import os, time\n'
             'from trader.trading.strategy import Strategy\n'
             'class Slow(Strategy):\n'
             '    def on_prices(self, frame):\n'
-            '        time.sleep(0.05)\n'
-            '        return None\n')
+            '        while not os.path.exists({!r}):\n'
+            '            time.sleep(0.01)\n'
+            '        return None\n'.format(str(all_queued)))
         rt = _make_runtime(tmp_path, directory)
         rt.duckdb_path = str(tmp_path / 'runtime.duckdb')
         rt._isolate_callbacks = True
@@ -688,15 +693,17 @@ class TestCallbackQueueBound:
             strategy = rt.get_strategy('slow')
             assert strategy is not None and strategy.state == StrategyState.RUNNING
             worker = rt._callback_workers['slow']
+            worker.callback_timeout_s = 60.0                  # queueing three hundred takes a busy machine a while
             results = []
             rt._callback_result = lambda s, result: results.append(result.conid)
             stamp = pd.Timestamp.now(tz='UTC').floor('min') - pd.Timedelta(minutes=2)
             rt._strategy_frame = lambda *args: pd.DataFrame({'close': [100.]}, index=pd.DatetimeIndex([stamp]))
-            conids = list(range(1, 13))
+            conids = list(range(1, instruments + 1))
             for conid in conids:                              # the universe grew after the worker started
                 rt.strategies[conid] = [strategy]
             for conid in conids:                              # ...and all of them complete a bar at once
                 rt.on_ticker_next(_tick(_contract(conid), stamp + pd.Timedelta(minutes=1), volume=100.0))
+            all_queued.touch()
             deadline = asyncio.get_running_loop().time() + 30
             while len(results) < len(conids) and not worker.failed:
                 assert asyncio.get_running_loop().time() < deadline
@@ -704,7 +711,7 @@ class TestCallbackQueueBound:
             assert not worker.failed
             assert sorted(results) == conids
             assert strategy.state == StrategyState.RUNNING
-            assert worker.max_pending == 12
+            assert worker.max_pending == instruments
         finally:
             for worker in list(getattr(rt, '_callback_workers', {}).values()):
                 await asyncio.to_thread(worker.stop)
