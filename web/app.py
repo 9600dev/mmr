@@ -31,6 +31,7 @@ Design notes:
 """
 from __future__ import annotations
 
+import copy
 from concurrent.futures import Future
 import functools
 import html as _html
@@ -243,11 +244,15 @@ def _bounded(fn: Callable[[Any], Any], until: float):
         mmr._client = client
 
 
+class ConnectionInUse(TimeoutError):
+    """Another request - an approval, for as long as it takes - keeps the shared connection."""
+
+
 def _page_read(fn: Callable[[Any], Any], until: float):
     """``_call`` for a page section: neither the wait for the lock nor the
     requests outlast ``until``."""
     if not _mmr_lock.acquire(timeout=max(0.0, until - time.monotonic())):
-        raise TimeoutError('not read: another request is using the connection to trader_service')
+        raise ConnectionInUse('not read: another request is using the connection to trader_service')
     try:
         try:
             return _bounded(fn, until)
@@ -273,6 +278,20 @@ def _call(fn: Callable[[Any], Any], *, retry: bool = True):
                 raise
             _reset_mmr()
             return fn(_get_mmr())
+
+
+def _call_or_store_alone(fn: Callable[[Any], Any]):
+    """``_call`` for the proposals, which the database holds: while another
+    request keeps the connection they are read all the same, on a copy of the SDK
+    that has none (what trader_service would be asked could then not be asked). A
+    pending exit must not go from the page because something else is running."""
+    try:
+        return _call(fn)
+    except ConnectionInUse as busy:
+        from trader.sdk import MMR
+        alone = copy.copy(_mmr or MMR())
+        alone._client, alone._connect_error = None, str(busy)
+        return fn(alone)
 
 
 # ---------------------------------------------------------------------------
@@ -388,7 +407,7 @@ def _review_terms(detail: dict) -> tuple[str, str]:
         raise ValueError('No longer pending')
     contract = p.get('contract')
     check = p.get('con_id_check') or ''
-    if check.startswith('DIFFERS') or check == 'not an integer' or check_was_not_made(check):
+    if check.startswith('DIFFERS') or check == 'not an integer':
         raise ValueError(check)
     if p.get('sec_type') in ('OPT', 'FOP') and not contract:
         raise ValueError(check or 'Option contract unverified')
@@ -413,6 +432,9 @@ def _review_terms(detail: dict) -> tuple[str, str]:
                          ('trailing_stop_amount', 'trail amount'), ('trailing_stop_percent', 'trail %')]:
         if p.get(field) is not None:
             terms.append(label + ' ' + figure_in_full(p[field]))
+    # Said, and not a reason to withhold the button: it can be an exit.
+    if check_was_not_made(check):
+        terms.append(check)
     return name, ' · '.join(t for t in terms if t)
 
 
@@ -423,12 +445,12 @@ _REVIEW_CHECKS: dict = {}
 
 def fetch_proposals() -> list[dict]:
     # No status filter -> every proposal, with a 'status' column.
-    rows = _records(_call(lambda m: m.proposals(limit=100)))
+    rows = _records(_call_or_store_alone(lambda m: m.proposals(limit=100)))
     details: dict = {}
     unread: Exception = ValueError('No longer pending')
     if any(r.get('status') == 'PENDING' for r in rows):
         try:
-            details = _call(lambda m: m.pending_proposal_details(_REVIEW_CHECKS))
+            details = _call_or_store_alone(lambda m: m.pending_proposal_details(_REVIEW_CHECKS))
         except Exception as ex:
             unread = ex
     for r in rows:

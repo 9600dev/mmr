@@ -11,6 +11,7 @@ The real SDK and proposal store; the RPC seam is the recording fake of
 from __future__ import annotations
 
 import asyncio
+import threading
 import time
 
 import duckdb
@@ -43,7 +44,8 @@ def desk(tmp_path, monkeypatch):
 
 def _pending(sdk, count=1, **fields):
     fields = {'symbol': 'AMD', 'metadata': {'con_id': AMD.con_id}, **fields}
-    return [sdk._proposal_store().add(TradeProposal(action='BUY', quantity=5.0, execution=ExecutionSpec(), **fields))
+    fields = {'action': 'BUY', **fields}
+    return [sdk._proposal_store().add(TradeProposal(quantity=5.0, execution=ExecutionSpec(), **fields))
             for _ in range(count)]
 
 
@@ -95,18 +97,87 @@ OPTION = dict(symbol='AAPL', sec_type='OPT', metadata={
     'con_id': 700100, 'option': {'expiration': '2027-01-15', 'strike': 100.0, 'right': 'C'}})
 
 
-@pytest.mark.parametrize('fields', [{}, OPTION], ids=['stock', 'option'])
-def test_a_proposal_whose_check_could_not_be_made_cannot_be_approved_and_is_asked_about_again(desk, fields):
-    (pid,) = _pending(desk, **fields)
-    desk._client.faults = {name: TimeoutError('timed out') for name in ('resolve_symbol', 'resolve_contract')}
+def _nobody_answers(sdk):
+    sdk._client.faults = {name: TimeoutError('timed out') for name in ('resolve_symbol', 'resolve_contract')}
+
+
+def test_an_option_whose_check_could_not_be_made_cannot_be_approved_and_is_asked_about_again(desk):
+    (pid,) = _pending(desk, **OPTION)
+    _nobody_answers(desk)
     for _ in range(2):
         assert 'could not be asked' in _row(pid)['review_error'] and _asked(desk)
         page = TestClient(webapp.app).get('/').text
         assert 'Cannot verify terms' in page and f'/proposals/{pid}/approve' not in page
         _asked(desk)
+
+
+def test_a_stock_whose_check_could_not_be_made_can_be_approved_says_so_and_is_asked_about_again(desk):
+    """It can be an exit: what the page does not know may not hold one back."""
+    (pid,) = _pending(desk)
+    _nobody_answers(desk)
+    for _ in range(2):
+        row = _row(pid)
+        assert row['instrument'].endswith('(listing unverified)') and 'review_error' not in row
+        assert 'could not be asked' in row['terms'] and 'timed out' in row['terms'] and _asked(desk)
+        page = TestClient(webapp.app).get('/').text
+        assert '(listing unverified)' in page and f'/proposals/{pid}/approve' in page
+        _asked(desk)
     desk._client.faults = {}
-    if not fields:
-        assert 'review_error' not in _row(pid)
+    assert 'unverified' not in _row(pid)['instrument'] and 'could not be asked' not in _row(pid)['terms']
+
+
+def test_a_sale_of_a_holding_is_approved_from_a_page_whose_catalogue_is_silent(desk):
+    """The exit itself, from the button to the request trader_service gets."""
+    (pid,) = _pending(desk, action='SELL')
+    _nobody_answers(desk)
+    client = TestClient(webapp.app)
+    page = client.get('/').text
+    assert f'action="/proposals/{pid}/approve"' in page and '(listing unverified)' in page
+    desk._client.faults = {}
+    token = page.split('name="csrf_token" value="')[1].split('"')[0]
+    answer = client.post(f'/proposals/{pid}/approve', data={'csrf_token': token}, follow_redirects=False)
+    assert 'approved' in answer.headers['location'] and 'failed' not in answer.headers['location']
+    (sent,) = [(args, kwargs) for name, args, kwargs in desk._client.calls if name == 'place_expressive_order']
+    assert 'SELL' in repr(sent) and desk._proposal_store().get(pid).status == 'EXECUTED'
+
+
+def _rows_while_another_request_keeps_the_connection():
+    held, let_go = threading.Event(), threading.Event()
+
+    def approval():
+        with webapp._mmr_lock:
+            held.set()
+            let_go.wait(4)
+    other = threading.Thread(target=approval)
+    other.start()
+    try:
+        assert held.wait(10)
+        sections, _, _ = webapp._fetch_sections()
+    finally:
+        let_go.set()
+        other.join()
+    return {row['id']: row for row in sections['proposals']}
+
+
+def test_while_another_request_keeps_the_connection_a_sale_can_still_be_approved(desk):
+    """An approval can keep it for half a minute. Before CLIENT-5 the page waited for it and then
+    showed the rows; it does not wait now, and shows them all the same."""
+    (checked,) = _pending(desk, action='SELL')
+    webapp.fetch_proposals()
+    (new,), (wrong,) = _pending(desk, action='SELL'), _pending(desk, metadata={'con_id': 'AMD'})
+    rows = _rows_while_another_request_keeps_the_connection()
+    assert 'review_error' not in rows[checked] and 'review_error' not in rows[new]
+    assert 'not an integer' in rows[wrong]['review_error']
+    assert _row(new)['instrument'] == f'AMD · conId {AMD.con_id}'       # the shared connection is as it was
+
+
+def test_while_another_request_keeps_the_connection_an_unconfirmed_option_is_blocked(desk):
+    (confirmed,) = _pending(desk, **OPTION)
+    assert 'review_error' not in _row(confirmed)
+    (new,) = _pending(desk, **OPTION)
+    rows = _rows_while_another_request_keeps_the_connection()
+    assert 'review_error' not in rows[confirmed]                         # IB's answer of a moment ago, the row unchanged
+    assert 'could not be asked' in rows[new]['review_error'] and 'another request' in rows[new]['review_error']
 
 
 def test_a_conid_the_catalogue_does_not_hold_can_still_be_approved(desk):
@@ -131,12 +202,13 @@ def silent(desk):
 
 
 def test_a_service_that_does_not_answer_costs_the_page_two_seconds(desk, silent):
-    ids = _pending(desk, 3) + _pending(desk, 5, **OPTION)
+    stocks, options = _pending(desk, 3, action='SELL'), _pending(desk, 5, **OPTION)
     began = time.monotonic()
     page = TestClient(webapp.app).get('/').text
     took = time.monotonic() - began
     assert took < webapp.PAGE_READS_S + 2.0, took                 # the rest is this machine's own work
-    assert page.count('Cannot verify terms') == len(ids) and '/approve' not in page
+    assert page.count('Cannot verify terms') == len(options) and page.count('/approve"') == len(stocks)
+    assert all(f'/proposals/{pid}/approve' in page for pid in stocks)
     assert 'timed out' in page                                    # the sections say why they are empty
     assert desk._client is silent and silent.timeout == 30        # an approval keeps the SDK's budget
 
