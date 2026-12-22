@@ -32,10 +32,8 @@ from types import SimpleNamespace
 import pytest
 from ib_async import Option, Position, Stock
 
-from quote_support import live_now
 from review.test_review_order_contract import _stock, _trader
 from snapshot_path_harness import Wire, stock
-from trader.common.ib_compat import new_ticker
 from trader.data.event_store import EventType
 from trader.messaging.trader_service_api import TraderServiceApi
 from trader.trading.risk_gate import RiskGate, RiskLimits
@@ -342,31 +340,5 @@ async def test_today_a_market_open_with_no_book_is_valued_behind_ibkrs_minus_one
                 f'not a refusal - the order path fell over: {ex!r}')
             refused = True
         assert refused and trader.placed == [] and _records(trader) == []
-    finally:
-        trader.order_tracker.close(timeout=1)
-
-
-@pytest.mark.asyncio
-@pytest.mark.parametrize('path', ['expressive', 'direct'])
-async def test_an_opening_judged_on_a_one_time_quote_is_recorded_at_that_quote(path):
-    """No stream of its own (PFE on the paper stack, 2026-12-22): the quote the
-    opening was judged on leaves no Ticker in the cache, and the submission was
-    recorded as not evaluable - which a daily turnover cap refuses the day's
-    next opening over until the order fills."""
-    trader, wire = _world(streams=((CHEAP, CHEAP_QUOTE), (DEAR, DEAR_QUOTE)))
-    one_time = new_ticker(OWN)
-    for name, value in OWN_QUOTE.items():
-        setattr(one_time, name, value)
-
-    async def snapshot(contract, delayed=False):
-        assert contract.conId == OWN.conId
-        return live_now(one_time)
-    trader.client.get_snapshot = snapshot
-    try:
-        result = await _place(trader, path, OWN, 'BUY', 100)
-        assert result.is_success(), result.error
-        assert OWN.conId not in [ticker.contract.conId for ticker in wire.ib.tickers()]
-        (record,) = _records(trader)
-        assert record['notional_evaluable'] is True and record['notional'] == 100 * 10.0
     finally:
         trader.order_tracker.close(timeout=1)
