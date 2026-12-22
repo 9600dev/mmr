@@ -15015,7 +15015,7 @@ def _handle_data_backup(args: argparse.Namespace):
                       f'without their keys')
     named = summary.get('named_snapshots') or {}
     if named.get('count'):
-        console.print(f'  {named["count"]} named snapshot(s) hold {named["bytes"]/1e9:.1f} GB in {escape(str(backup_dir))}; '
+        console.print(f'  {int(named["count"])} named snapshot(s) hold {named["bytes"]/1e9:.1f} GB in {escape(str(backup_dir))}; '
                       f'no backup removes them: delete the ones no longer needed')
     if missing_files:
         print_status(f'DB backup: {missing_files}', success=False)

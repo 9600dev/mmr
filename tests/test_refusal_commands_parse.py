@@ -60,6 +60,7 @@ KNOWN_BUG_107: set = set()
 _PARSER = cli.build_parser()
 _COMMAND = re.compile(r'`(mmr [^`]*)`')
 _PLACEHOLDER = re.compile(r'^(<[^>]*>|\{[^}]*\}|%[sdr]|\.\.\.|[A-Z][A-Z0-9_]*(=[A-Z0-9_]+)?)$')
+_WRITTEN_AS_TYPED = {'BUY', 'SELL', 'C', 'P'}              # a side and a right, not placeholders
 
 
 def commands_in(text: str) -> list:
@@ -77,7 +78,7 @@ def complaint(command: str):
     """
     words = shlex.split(command)
     assert words[0] == 'mmr', command
-    argv = ['1' if _PLACEHOLDER.match(word) else word for word in words[1:]]
+    argv = ['1' if _PLACEHOLDER.match(word) and word not in _WRITTEN_AS_TYPED else word for word in words[1:]]
     errors = io.StringIO()
     try:
         with contextlib.redirect_stderr(errors), contextlib.redirect_stdout(io.StringIO()):
@@ -103,6 +104,7 @@ def complaint(command: str):
     'mmr data compact --apply',
     'mmr propose',                                           # a mention, not an invocation
     'mmr propose ... --market',
+    'mmr propose SYMBOL BUY --strike STRIKE --right C',
 ])
 def test_a_command_the_cli_has_is_accepted_with_its_placeholders(command):
     assert complaint(command) is None
@@ -117,6 +119,7 @@ def test_a_command_the_cli_has_is_accepted_with_its_placeholders(command):
     ('mmr reservations --settle-everything', 'unrecognized arguments'),
     ('mmr restore-ack --reason', 'expected one argument'),
     ('mmr cancel twelve', 'invalid int value'),
+    ('mmr propose SYMBOL BUY|SELL', 'invalid choice'),
 ])
 def test_a_command_the_cli_does_not_have_is_a_complaint(command, said):
     assert said in (complaint(command) or '')

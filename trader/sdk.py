@@ -775,7 +775,7 @@ class MMR:
                 f'an option is named by its expiration, strike and right, or by its conId. '
                 f'`mmr options expirations {symbol}` lists the expirations and '
                 f'`mmr propose {symbol} BUY --expiration YYYY-MM-DD --strike STRIKE --right C '
-                f'--quantity CONTRACTS ...` proposes one contract (SELL and P for the other two)')
+                f'--quantity CONTRACTS --limit PRICE` proposes one contract (SELL and P for the other two)')
 
         if sec_type == 'CASH':
             # Forex is always IDEALPRO; parse EURUSD-style into base + quote.
