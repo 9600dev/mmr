@@ -13,6 +13,7 @@ import time
 
 import numpy as np
 import pandas as pd
+import pytest
 
 from backtest_synth import FrameStorage, make_minute_bars
 from trader.objects import BarSize
@@ -105,3 +106,38 @@ def test_35k_bar_orb_backtest_is_fast():
     assert res.total_trades > 0
     assert np.isfinite(res.equity_curve.to_numpy()).all()
     assert elapsed < 5.0, f'35k-bar backtest took {elapsed:.2f}s'
+
+
+def test_the_timeline_does_not_index_the_time_index_once_per_bar(monkeypatch):
+    """One ``DatetimeIndex[i]`` boxes one Timestamp through pandas; done per bar
+    it was much of a long run's time."""
+    combined = make_minute_bars(n_days=4, seed=7).assign(conid=1)
+    reads = {'n': 0}
+    real = pd.DatetimeIndex.__getitem__
+
+    def counting(self, key):
+        reads['n'] += isinstance(key, (int, np.integer))
+        return real(self, key)
+
+    monkeypatch.setattr(pd.DatetimeIndex, '__getitem__', counting)
+    timeline = _BarTimeline(combined)
+    assert len(timeline) == len(combined) > 2_000
+    assert reads['n'] == 0
+
+
+@pytest.mark.parametrize('unit', ['s', 'us', 'ns'])
+@pytest.mark.parametrize('tz', [None, 'UTC', 'America/New_York'])
+def test_the_equity_index_is_the_one_a_list_of_its_timestamps_gives(unit, tz):
+    """Built from the merged index, not from one boxed Timestamp per bar: the
+    same instants, time unit, zone, name and frequency."""
+    df = make_minute_bars(n_days=1, seed=7)
+    df.index = pd.date_range(df.index[0], periods=len(df), freq='min')     # carries a frequency
+    df.index = (df.index.tz_localize(None) if tz is None else df.index.tz_convert(tz)).as_unit(unit)
+    df.index.name = 'date'
+    cfg = BacktestConfig(start_date=dt.datetime(2023, 1, 1), end_date=dt.datetime(2030, 1, 1),
+                         bar_size=BarSize.Mins1)
+    res = Backtester(FrameStorage({1: df}), cfg).run_from_module(ORB, 'OpeningRangeBreakout', [1])
+    index = res.equity_curve.index
+    expected = pd.Series(0.0, index=[ts for ts, _ in _BarTimeline(df.assign(conid=1))]).index
+    pd.testing.assert_index_equal(index, expected, exact=True, check_names=True)
+    assert (index.dtype, index.name, index.freq) == (expected.dtype, None, None)

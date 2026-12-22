@@ -305,6 +305,8 @@ class _BarTimeline:
         self._close = combined['close'].to_numpy() if 'close' in combined.columns else None
 
         codes, uniques = pd.factorize(combined.index, sort=True)
+        self.timestamps = uniques                     # the group keys, in iteration order
+        stamps = list(uniques)                        # boxed once, not one lookup per bar
         codes = np.asarray(codes)
         order = np.argsort(codes, kind='stable')     # stable => original row order kept
         sorted_codes = codes[order]
@@ -326,7 +328,7 @@ class _BarTimeline:
                     spans[c] = [p, p]
                 else:
                     span[1] = p
-            self._groups.append((uniques[code], {c: (v[0], v[1]) for c, v in spans.items()}))
+            self._groups.append((stamps[code], {c: (v[0], v[1]) for c, v in spans.items()}))
 
     def __iter__(self):
         return iter(self._groups)
@@ -1000,7 +1002,13 @@ class Backtester:
             in_market.append(bool(positions))
 
         # Build equity curve
-        full_curve = pd.Series(equity_values, index=equity_timestamps)
+        # On the merged index itself (same instants, unit and zone): handed a
+        # list, pandas parses one boxed Timestamp per bar back into it.
+        equity_index: Any = equity_timestamps
+        if equity_values and isinstance(timeline.timestamps, pd.DatetimeIndex):
+            equity_index = pd.DatetimeIndex(timeline.timestamps)
+            equity_index.freq = None
+        full_curve = pd.Series(equity_values, index=equity_index)
 
         # What is REPORTED. By default the whole run; with a measurement
         # window (``measure_from`` / ``measure_to``) only the window — the
