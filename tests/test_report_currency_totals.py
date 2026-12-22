@@ -564,7 +564,7 @@ def test_the_risk_report_weighs_every_position_in_base_currency(tmp_path):
     assert report['short_exposure_pct'] == pytest.approx(12_600 / NET_LIQUIDATION)              # 0.126
     assert report['net_exposure_pct'] == pytest.approx((7_000 + 3_600 - 12_600) / NET_LIQUIDATION)
     positions = {p['symbol']: p for p in report['top_positions']}
-    assert positions['SHRT'] == {'symbol': 'SHRT', 'pct': 0.126, 'signed_pct': -0.126,
+    assert positions['SHRT'] == {'symbol': 'SHRT', 'conId': 3, 'secType': 'STK', 'pct': 0.126, 'signed_pct': -0.126,
                                  'value': 12_600.0, 'is_short': True}
     assert positions['AAA']['value'] == 7_000.0 and positions['BHP']['value'] == 3_600.0
     assert [p['symbol'] for p in report['top_positions']] == ['SHRT', 'AAA', 'BHP']

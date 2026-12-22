@@ -339,6 +339,9 @@ echo_usage() {
     echo "  ./run.sh is the front door for starting, stopping and inspecting MMR"
     echo "  (./run.sh --help); it calls this script for everything in a container."
     echo
+    echo "  -b, -g, -s and -a refuse code that has not passed a whole run of the test"
+    echo "  suite (scripts/suite_gate.py run; MMR_DEPLOY_UNTESTED=1 overrides)."
+    echo
     echo "  -b (build MMR image)"
     echo "  -u (up: start all containers — IB Gateway + MMR. A stack that is"
     echo "      already running is left untouched; use -g to rebuild + recreate)"
@@ -580,7 +583,29 @@ check_env() {
     fi
 }
 
+# Code reaches the stack through three doors: an image build (-b, -g), -s and -a.
+# Each asks first whether THIS code - the working tree, uncommitted edits
+# included - passed a whole run of the test suite (scripts/suite_gate.py).
+# 1 is "no" and refuses. Anything else that is not 0 is "cannot say" (no run
+# was ever recorded in this clone, no git, no python3) and goes on, saying so.
+require_a_suite_pass() {
+    local rc=0
+    if [ "${MMR_DEPLOY_UNTESTED:-}" = "1" ]; then
+        echo "WARNING: MMR_DEPLOY_UNTESTED=1 - deploying without asking whether this code passed the test suite."
+        return 0
+    fi
+    python3 "$BUILDDIR/scripts/suite_gate.py" check || rc=$?
+    if [ "$rc" -eq 1 ]; then
+        echo "Refused: nothing was built, copied or stopped. To deploy it all the same: MMR_DEPLOY_UNTESTED=1 ./docker.sh ..."
+        exit 1
+    fi
+    if [ "$rc" -ne 0 ]; then
+        echo "NOTE: the test-suite gate could not judge this code (status $rc); going on."
+    fi
+}
+
 build() {
+    require_a_suite_pass
     echo "Building MMR image..."
     echo ""
     $COMPOSE -f "$BUILDDIR/docker-compose.yml" build mmr
@@ -1144,6 +1169,7 @@ print_go_next_steps() {
 }
 
 sync() {
+    require_a_suite_pass
     echo "Syncing code directory to MMR container..."
     echo ""
     CONTID="$($RUNTIME ps -aqf name=mmr-mmr)"
@@ -1193,6 +1219,7 @@ SYNC_ALL_FILTERS=(
 )
 
 sync_all() {
+    require_a_suite_pass
     echo "Syncing entire mmr directory to MMR container..."
     echo "  (never copied: .env*, secrets.env, *.secrets, docs/OPERATIONAL_STATE.md, .git, .venv, caches)"
     echo ""

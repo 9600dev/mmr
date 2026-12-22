@@ -432,6 +432,7 @@ if [ -z "$filters_src" ]; then echo "HARNESS: SYNC_ALL_FILTERS not found" >&2; e
 eval "$filters_src"
 body="$(extract sync_all)"
 if [ -z "$body" ]; then echo "HARNESS: sync_all() not found" >&2; exit 3; fi
+require_a_suite_pass() { :; }      # what may be deployed is tests/test_suite_gate.py's question
 eval "$body"
 sync_all
 '''

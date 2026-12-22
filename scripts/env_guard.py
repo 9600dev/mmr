@@ -77,6 +77,15 @@ def private_values_status(updates: bytes) -> int:
     return subprocess.run([sys.executable, sibling, "pre-push"], input=updates, check=False).returncode
 
 
+def say_whether_the_suite_passed() -> None:
+    """A push is never stopped for this: it only says so (a deploy is: docker.sh)."""
+    sibling = os.path.join(os.path.dirname(os.path.abspath(__file__)), "suite_gate.py")
+    if os.path.isfile(sibling):
+        asked = subprocess.run([sys.executable, sibling, "check"], capture_output=True, text=True, check=False)
+        if asked.returncode == 1:
+            print("NOTE (the push goes on): " + (asked.stderr.strip() or "the suite gate could not answer"), file=sys.stderr)
+
+
 def check(mode: str, updates: bytes = b"") -> int:
     if mode == "staged":
         paths = git("ls-files", "--cached", "-z")
@@ -114,7 +123,10 @@ def main() -> int:
         if args.mode == "staged":
             return check(args.mode)
         updates = sys.stdin.buffer.read()
-        return check(args.mode, updates) or private_values_status(updates)
+        refused = check(args.mode, updates) or private_values_status(updates)
+        if not refused:
+            say_whether_the_suite_passed()
+        return refused
     except (OSError, RuntimeError, UnicodeError) as exc:
         print(f"Credential guard failed: {exc}", file=sys.stderr)
         return 1

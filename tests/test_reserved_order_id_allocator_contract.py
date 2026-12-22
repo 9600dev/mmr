@@ -64,7 +64,8 @@ async def test_invalid_new_id_refuses_before_this_order_reservation_and_submissi
     assert journal.reservations(server.ib_account) == []
     assert getattr(server, "_emergency_order_journal", None) is None
     assert not server.placed and server.inventory == 40
-    assert len(errors) == 1 and isinstance(errors[0].inner, ValueError)
+    # One line since 129e1bcc (the exception object was logged before): it still names the cause.
+    assert len(errors) == 1 and 'ValueError: ' in errors[0] and '\n' not in errors[0]
 
 
 @pytest.mark.asyncio
