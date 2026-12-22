@@ -160,7 +160,7 @@ class IntentStore:
         """The cache's own entry for a stored row: to be read, never changed."""
         stored = tuple(row)
         with self._cache_lock:
-            if self._cached_from.get(stored[0]) != stored:
+            if stored[0] not in self._cache or self._cached_from.get(stored[0]) != stored:
                 self._cache[stored[0]] = self._decode(row)
                 self._cached_from[stored[0]] = stored
             return self._cache[stored[0]]
