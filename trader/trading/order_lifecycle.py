@@ -466,8 +466,14 @@ class OrderLifecycleTracker:
     def execution_receipts(self, order_ids: Optional[list[int]] = None) -> list[dict]:
         if self._journal is None:
             return []
+        query, params = 'SELECT payload FROM broker_execution_receipts', []
+        if order_ids is not None:
+            # Chosen by the journal: every working stop asks this every
+            # second, and each time every receipt there ever was was decoded.
+            query += " WHERE json_extract(payload, '$.orderId') IN (SELECT value FROM json_each(?))"
+            params.append(json.dumps([int(order_id) for order_id in order_ids]))
         with self._journal.transaction() as conn:
-            rows = conn.execute('SELECT payload FROM broker_execution_receipts').fetchall()
+            rows = conn.execute(query, params).fetchall()
         receipts = [json.loads(row[0]) for row in rows]
         return [row for row in receipts if order_ids is None or row['orderId'] in order_ids]
 
@@ -1095,7 +1101,10 @@ class OrderLifecycleTracker:
         if self._journal is None or self._event_store is None:
             return
         with self._journal.transaction() as conn:
-            rows = conn.execute('SELECT identity, payload FROM broker_event_outbox WHERE delivered=0 LIMIT 128').fetchall()
+            # In the order they were written: a proposal's events are told apart
+            # by their sequence in the event store, not by their time stamps.
+            rows = conn.execute('SELECT identity, payload FROM broker_event_outbox WHERE delivered=0 '
+                                'ORDER BY rowid LIMIT 128').fetchall()
         for identity, payload in rows:
             data = json.loads(payload)
             data['event_type'] = EventType(data['event_type'])

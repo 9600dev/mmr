@@ -177,7 +177,7 @@ def test_a_new_journal_has_exactly_the_tables_the_services_share(tmp_path):
                 assert [name for _, name in keyed] == PRIMARY_KEYS[table], table
             indexes = {row['name'] for row in conn.execute(
                 "SELECT name FROM sqlite_master WHERE type='index' AND name NOT LIKE 'sqlite_%'")}
-            assert indexes == {'intent_owner'}
+            assert indexes == {'intent_owner', 'outbox_owed'}
             assert [row['name'] for row in conn.execute("PRAGMA index_info('intent_owner')")] == [
                 'strategy', 'conid', 'kind', 'status']
             assert conn.execute("INSERT INTO broker_event_outbox(identity, payload) VALUES ('e', '{}')").rowcount == 1

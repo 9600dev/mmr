@@ -68,6 +68,8 @@ class ExecutionJournal:
                     payload TEXT NOT NULL,
                     delivered INTEGER NOT NULL DEFAULT 0
                 );
+                CREATE INDEX IF NOT EXISTS outbox_owed
+                    ON broker_event_outbox(delivered) WHERE delivered=0;
             ''')
 
     @contextlib.contextmanager
