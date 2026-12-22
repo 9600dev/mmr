@@ -620,42 +620,61 @@ _SCORE_FUNCTIONS: Dict[str, Callable] = {
 # Module-level filtering and formatting (shared by both scanners)
 # ------------------------------------------------------------------
 
-def apply_filters(candidates: List[Dict], filters: ScanFilter,
-                  trading_filter=None) -> List[Dict]:
+def _why_filtered(c: Dict, filters: ScanFilter, trading_filter=None) -> Optional[str]:
+    """The first criterion ``c`` fails, in words; None for one that passes."""
+    # Trading filter check (denylist, allowlist, etc.)
+    if trading_filter:
+        allowed, _ = trading_filter.is_allowed(c['ticker'], price=c.get('price', 0))
+        if not allowed:
+            return 'not allowed by the trading filter'
+    if c['price'] < filters.min_price:
+        return f'price below {filters.min_price:g}'
+    if c['price'] > filters.max_price:
+        return f'price above {filters.max_price:g}'
+    # A zero-volume instrument is the MOST illiquid — it must be filtered by
+    # a min_volume liquidity gate, not exempted. The old `volume > 0` guard
+    # let zero/unknown-volume names slip straight through the filter.
+    # Where the day's volume is not all there yet (``volume_partial``) the
+    # average day answers for it.
+    volume = c['volume']
+    if c.get('volume_partial'):
+        volume = max(volume, c.get('avg_volume') or 0)
+    if filters.min_volume > 0 and volume < filters.min_volume:
+        return f'volume below {filters.min_volume:,}'
+    # An unknown (None) change cannot be shown to be inside a bound.
+    change = c['change_pct']
+    if filters.min_change_pct is not None and (change is None or change < filters.min_change_pct):
+        return f'change below {filters.min_change_pct:g}%'
+    if filters.max_change_pct is not None and (change is None or change > filters.max_change_pct):
+        return f'change above {filters.max_change_pct:g}%'
+    # Unknown (None) rel_vol fails a positive minimum, as 0.0 did before;
+    # unknown spread can't be shown to exceed the cap, so it passes.
+    if (c.get('rel_vol') or 0) < filters.min_relative_volume:
+        return f'relative volume below {filters.min_relative_volume:g}'
+    if (c.get('spread_pct') or 0) > filters.max_spread_pct > 0:
+        return f'spread above {filters.max_spread_pct:g}%'
+    return None
+
+
+def apply_filters(candidates: List[Dict], filters: ScanFilter, trading_filter=None,
+                  removed: Optional[Dict[str, int]] = None) -> List[Dict]:
     """Apply ScanFilter criteria to candidate list.
 
     Parameters
     ----------
     trading_filter : TradingFilter, optional
         If provided, also apply denylist/allowlist/exchange/sec_type checks.
+    removed : dict, optional
+        Gets the number of names each criterion took out: a scan that finds
+        nothing can say what became of what it looked at.
     """
     result = []
     for c in candidates:
-        # Trading filter check (denylist, allowlist, etc.)
-        if trading_filter:
-            allowed, _ = trading_filter.is_allowed(c['ticker'], price=c.get('price', 0))
-            if not allowed:
-                continue
-        if c['price'] < filters.min_price or c['price'] > filters.max_price:
-            continue
-        # A zero-volume instrument is the MOST illiquid — it must be filtered by
-        # a min_volume liquidity gate, not exempted. The old `volume > 0` guard
-        # let zero/unknown-volume names slip straight through the filter.
-        if filters.min_volume > 0 and c['volume'] < filters.min_volume:
-            continue
-        # An unknown (None) change cannot be shown to be inside a bound.
-        change = c['change_pct']
-        if filters.min_change_pct is not None and (change is None or change < filters.min_change_pct):
-            continue
-        if filters.max_change_pct is not None and (change is None or change > filters.max_change_pct):
-            continue
-        # Unknown (None) rel_vol fails a positive minimum, as 0.0 did before;
-        # unknown spread can't be shown to exceed the cap, so it passes.
-        if (c.get('rel_vol') or 0) < filters.min_relative_volume:
-            continue
-        if (c.get('spread_pct') or 0) > filters.max_spread_pct > 0:
-            continue
-        result.append(c)
+        why = _why_filtered(c, filters, trading_filter)
+        if why is None:
+            result.append(c)
+        elif removed is not None:
+            removed[why] = removed.get(why, 0) + 1
     return result
 
 
@@ -665,7 +684,7 @@ def to_dataframe(candidates: List[Dict], fundamentals: bool = False, news: bool 
         return pd.DataFrame()
 
     # Base columns always present
-    base_cols = ['ticker', 'name', 'exchange', 'currency', 'price', 'change_pct', 'volume', 'gap_pct',
+    base_cols = ['ticker', 'name', 'exchange', 'currency', 'price', 'change_pct', 'volume', 'avg_volume', 'gap_pct',
                  'rel_vol', 'range_pct', 'score', 'signal']
     # Indicator columns that may be present
     indicator_cols = ['rsi', 'ema_9', 'sma_20', 'sma_50']
@@ -845,6 +864,7 @@ class IdeaScanner:
         filters = merge_filters(scan_preset, custom_filters)
         # What this scan could not look at in full: {'ticker', 'reason'} each.
         self.incomplete = []
+        self.looked_at, self.removed = 0, {}
 
         # 1. Discover candidates
         # For market-scan presets using movers source, upgrade to full market scan
@@ -857,6 +877,7 @@ class IdeaScanner:
         candidates = self._build_candidates(snapshots)
         _names_not_answered({'tickers': tickers, 'universe': universe_symbols}.get(source),
                             candidates, self.incomplete, 'massive')
+        self.looked_at = len(candidates)
         if not candidates:
             return pd.DataFrame()
 
@@ -1007,7 +1028,7 @@ class IdeaScanner:
             # (e.g. AEVAW, SRTAW, KKRpD, ACHR.U). A bare trailing 'W' only counts
             # as a warrant on a 5-char ticker (base+W) — otherwise legitimate
             # names like SNOW, DOW, LOW, GEO were being silently dropped.
-            if ticker.endswith(('.WS', 'WS', '.U', '.R')) or (len(ticker) >= 5 and ticker.endswith('W')):
+            if ticker.endswith(('.WS', '.WT', '.U', '.R')) or (len(ticker) >= 5 and ticker.endswith(('W', 'WS'))):
                 continue
             if 'p' in ticker and ticker != ticker.upper():
                 # Preferred stock: contains lowercase 'p' (e.g. KKRpD)
@@ -1083,7 +1104,8 @@ class IdeaScanner:
     def _apply_filters(self, candidates: List[Dict], filters: ScanFilter) -> List[Dict]:
         from trader.trading.trading_filter import TradingFilter
         tf = TradingFilter.load()
-        return apply_filters(candidates, filters, trading_filter=tf if not tf.is_empty() else None)
+        return apply_filters(candidates, filters, trading_filter=tf if not tf.is_empty() else None,
+                             removed=getattr(self, 'removed', None))
 
     # ------------------------------------------------------------------
     # Indicator fetching (parallel)
@@ -1562,9 +1584,10 @@ class IBIdeaScanner:
         self.incomplete += [{'ticker': c.symbol, 'reason': 'not scored: IB gave no price for it'}
                             for c in contracts if c.symbol not in priced]
         _names_not_answered([c.symbol for c in contracts], ranked, self.incomplete, 'IB')
+        self.looked_at, self.removed = len(ranked), {}
         ranked = apply_filters(
             ranked, replace(filters, min_change_pct=None, max_change_pct=None, min_relative_volume=0.0),
-            trading_filter=tf if not tf.is_empty() else None)
+            trading_filter=tf if not tf.is_empty() else None, removed=self.removed)
         ranked, cut = _best_by_score(
             ranked, score_fn, max(top_n * 3, self.HISTORY_FETCHES), 'price history')
         self.incomplete += cut
@@ -1622,7 +1645,7 @@ class IBIdeaScanner:
             return pd.DataFrame()
 
         # 6. Filter
-        candidates = apply_filters(candidates, filters,
+        candidates = apply_filters(candidates, filters, removed=self.removed,
                                    trading_filter=tf if not tf.is_empty() else None)
         if not candidates:
             return pd.DataFrame()
@@ -1871,7 +1894,7 @@ class IBIdeaScanner:
                 'rel_vol': round(rel_vol, 2) if rel_vol is not None else None,
                 'range_pct': round(range_pct, 2),
                 'spread_pct': round(spread_pct, 3),
-                'vwap': 0.0,
+                'vwap': None,        # not in the snapshot
                 'exchange': snap.get('exchange', ''),
                 'currency': snap.get('currency', ''),
             })
@@ -2023,24 +2046,26 @@ class TwelveDataIdeaScanner:
         filters = merge_filters(scan_preset, custom_filters)
         # What this scan could not look at in full: {'ticker', 'reason'} each.
         self.incomplete = []
+        self.looked_at, self.removed = 0, {}
+        from trader.trading.trading_filter import TradingFilter
+        tf = TradingFilter.load()
+        policy = tf if not tf.is_empty() else None
 
         # 1. Discover.
-        quotes = self._discover(source, tickers, universe_symbols, scan_preset)
+        quotes = self._discover(source, tickers, universe_symbols, scan_preset, filters)
 
         # 2. Build candidates from TD quote payloads.
         candidates = self._build_candidates(quotes)
         _names_not_answered({'tickers': tickers, 'universe': universe_symbols}.get(source),
                             candidates, self.incomplete, 'twelvedata')
+        self.looked_at = len(candidates)
+        if source == 'movers':
+            candidates = self._quoted(candidates, filters, policy)
         if not candidates:
             return pd.DataFrame()
 
         # 3. Filter.
-        from trader.trading.trading_filter import TradingFilter
-        tf = TradingFilter.load()
-        candidates = apply_filters(
-            candidates, filters,
-            trading_filter=tf if not tf.is_empty() else None,
-        )
+        candidates = apply_filters(candidates, filters, trading_filter=policy, removed=self.removed)
         if not candidates:
             return pd.DataFrame()
 
@@ -2117,8 +2142,10 @@ class TwelveDataIdeaScanner:
         tickers: Optional[List[str]],
         universe_symbols: Optional[List[str]],
         scan_preset: 'ScanPreset',
+        filters: Optional[ScanFilter] = None,
     ) -> List[Dict[str, Any]]:
         """Return a list of TwelveData quote dicts for candidate discovery."""
+        filters = filters or getattr(scan_preset, 'filters', None) or ScanFilter()
         if source in ('tickers', 'universe'):
             syms = tickers if source == 'tickers' else universe_symbols
             if not syms:
@@ -2132,12 +2159,23 @@ class TwelveDataIdeaScanner:
         # exact moment of one of two calls) but raise if BOTH fail so the
         # caller sees an auth/rate-limit/outage issue rather than an empty
         # result that looks like "no movers today."
+        #
+        # A direction the change filter would throw away is not asked for (100
+        # of the plan's 610 credits a minute each), and the price floor goes
+        # with the request: without it 22 of the 25 gainers returned on
+        # 2026-12-22 were below the presets' 5 dollars. 50 is the most it gives.
+        directions = ['gainers', 'losers']
+        if filters.min_change_pct is not None and filters.min_change_pct >= 0:
+            directions = ['gainers']
+        elif filters.max_change_pct is not None and filters.max_change_pct <= 0:
+            directions = ['losers']
         combined: List[Dict[str, Any]] = []
         errors: List[Exception] = []
-        for direction in ('gainers', 'losers'):
+        for direction in directions:
             try:
                 payload = self._client.get_market_movers(
-                    market='stocks', direction=direction,
+                    market='stocks', direction=direction, outputsize=50,
+                    price_greater_than=str(filters.min_price),
                 ).as_json()
             except Exception as ex:
                 logger.warning('td movers %s fetch failed: %s', direction, _refusal(ex))
@@ -2168,6 +2206,19 @@ class TwelveDataIdeaScanner:
                 f'{_refusal(errors[0])}'
             ) from errors[0]
         return combined
+
+    def _quoted(self, movers: List[Dict[str, Any]], filters: ScanFilter, policy) -> List[Dict[str, Any]]:
+        """The movers that pass on price and change, built again from their
+        quotes. A mover's record has no open, no previous close and no average
+        volume, so its gap and its liquidity are not known from it."""
+        wanted = apply_filters(movers, replace(filters, min_volume=0, min_relative_volume=0.0),
+                               trading_filter=policy, removed=self.removed)
+        quoted = self._build_candidates(self._batch_quote([c['ticker'] for c in wanted]))
+        if wanted and not quoted:
+            why = next((row['reason'] for row in self.incomplete if row['ticker'] == wanted[0]['ticker']),
+                       'no usable quote')
+            raise IdeaScannerError(f'none of the {len(wanted)} movers could be quoted: {why}')
+        return quoted
 
     def _batch_quote(self, symbols: List[str]) -> List[Dict[str, Any]]:
         """Fetch a batch of quotes. TwelveData supports comma-joined symbols
@@ -2236,7 +2287,7 @@ class TwelveDataIdeaScanner:
             # (base + W). The unconditional test dropped NOW, PANW, SNOW, LOW,
             # SCHW, ITW, GLW, TROW, CDW, EW... from every TwelveData scan —
             # the default source — including explicit `--tickers NOW`.
-            if ticker.endswith(('.WS', 'WS', '.U', '.R')) or (len(ticker) >= 5 and ticker.endswith('W')):
+            if ticker.endswith(('.WS', '.WT', '.U', '.R')) or (len(ticker) >= 5 and ticker.endswith(('W', 'WS'))):
                 continue
             if 'p' in ticker and ticker != ticker.upper():
                 continue
@@ -2272,8 +2323,15 @@ class TwelveDataIdeaScanner:
             gap_pct: Optional[float] = None
             if prev_close > 0 and day_open > 0:
                 gap_pct = ((day_open - prev_close) / prev_close) * 100.0
+            # While the market is open the volume is one venue's: 1.7% to 6% of
+            # the market's on 2026-12-22 (AMD 414,847 where IB had 14.96
+            # million), against an average that is the whole market's. The
+            # ratio of the two says nothing, and the presets' volume floors
+            # took out all but a handful of names. After the session the vendor
+            # replaces it with the whole market's.
+            partial = q.get('is_market_open') is True
             rel_vol: Optional[float] = None
-            if avg_volume > 0 and volume > 0:
+            if avg_volume > 0 and volume > 0 and not partial:
                 rel_vol = volume / avg_volume
             range_pct = 0.0
             if day_low > 0 and day_high > day_low:
@@ -2287,6 +2345,8 @@ class TwelveDataIdeaScanner:
                 'price': round(price, 2),
                 'change_pct': round(change_pct, 2),
                 'volume': volume,
+                'avg_volume': avg_volume or None,
+                'volume_partial': partial,
                 'gap_pct': round(gap_pct, 2) if gap_pct is not None else None,
                 'rel_vol': round(rel_vol, 2) if rel_vol is not None else None,
                 'range_pct': round(range_pct, 2),

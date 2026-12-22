@@ -49,7 +49,7 @@ class TwelveData:
         return SimpleNamespace(as_pandas=lambda: pd.DataFrame(
             {'close': [float(100 + i) for i in range(60)]}, index=pd.bdate_range('2026-01-01', periods=60)))
 
-    def get_market_movers(self, market, direction):
+    def get_market_movers(self, market, direction, **asked):
         if direction == 'losers':
             raise RuntimeError(CREDITS)
         return SimpleNamespace(as_json=lambda: [{**_row('UP'), 'last': 10.3}])
@@ -91,7 +91,9 @@ def test_a_name_scored_without_its_indicators_says_so():
 
 
 def test_a_movers_list_that_was_refused_is_named():
-    df, incomplete = _scan(TwelveData(), None, source='movers')
+    scanner = TwelveDataIdeaScanner(TwelveData())
+    df = scanner.scan('volatile', 'movers', etp_mode='none')        # the preset that wants both lists
+    incomplete = {row['ticker']: row['reason'] for row in scanner.incomplete}
     assert list(df.ticker) == ['UP'] and CREDITS in incomplete['(losers list)']
 
 

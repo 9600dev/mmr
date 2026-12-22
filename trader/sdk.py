@@ -5218,6 +5218,10 @@ class MMR:
                                  '(it picks its own listing); use --source ib')
             # IB's 'BRK B' (what `portfolio` shows) is 'BRK.B' at the vendor.
             td_symbol = vendor_ticker(str(symbol).upper())
+            if td_symbol.isdigit():
+                raise ValueError(f'twelvedata quotes US-listed tickers and {td_symbol} is not one. A Tokyo or Hong '
+                                 f'Kong ticker needs --source ib with --exchange; a conId is not a ticker: '
+                                 f'name the symbol')
             try:
                 payload = self._twelvedata_client.quote(symbol=td_symbol).as_json()
             except Exception as ex:
@@ -7608,6 +7612,9 @@ class MMR:
         rows = left_out + scanner.incomplete
         if rows:
             df.attrs['incomplete'] = rows
+        # How many names were looked at and what took how many of them out.
+        df.attrs['looked_at'] = {'names': getattr(scanner, 'looked_at', 0),
+                                 'removed': dict(getattr(scanner, 'removed', {}))}
         return df
 
     def scan(

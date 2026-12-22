@@ -177,9 +177,12 @@ def _no_trading_filter(monkeypatch):
 def td_client():
     c = MagicMock()
 
-    def movers(market, direction):
+    def movers(market, direction, **asked):
         return SimpleNamespace(as_json=lambda: TD_MOVERS if direction == 'gainers' else [])
     c.get_market_movers.side_effect = movers
+    c.quote.side_effect = lambda symbol: SimpleNamespace(as_json=lambda: {
+        row['symbol']: {**row, 'close': row['last'], 'average_volume': row['volume']}
+        for row in TD_MOVERS if row['symbol'] in symbol.split(',')})
     c.get_etf_list.return_value.as_json.return_value = TD_ETFS
     c.time_series.return_value.as_pandas.return_value = pd.DataFrame()
     return c

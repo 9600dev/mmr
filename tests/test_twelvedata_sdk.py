@@ -333,7 +333,7 @@ class TestTDScannerDiscoveryErrors:
         scanner._client = MagicMock()
 
         call_count = [0]
-        def side(market, direction):
+        def side(market, direction, **asked):
             call_count[0] += 1
             if direction == 'gainers':
                 raise RuntimeError('transient 429')

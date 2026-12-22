@@ -305,6 +305,11 @@ def hand_over_if_plain(argv: Optional[List[str]] = None) -> None:
     Whatever goes wrong while deciding is "the whole CLI decides": it meets the
     same condition and says what it always said.
     """
+    # numpy's OpenBLAS starts a thread per core on import, and they spin: of the
+    # 1.5 s of processor time of `mmr orders` 1.1 s was that (14 cores,
+    # 2026-12-22). Before numpy is imported, and for the children of a sweep,
+    # which are a process per core already. A value that is set is kept.
+    os.environ.setdefault('OPENBLAS_NUM_THREADS', '1')
     argv = list(sys.argv[1:] if argv is None else argv)
     # The host and the role gate still select the destination. Only the
     # default in-container CLI can ask its local worker for a report.

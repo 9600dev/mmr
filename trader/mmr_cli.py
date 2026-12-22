@@ -944,9 +944,30 @@ def _add_commission_argument(parser: argparse.ArgumentParser) -> None:
                              'currency each instrument trades in')
 
 
+class _CommandParser(argparse.ArgumentParser):
+    """argparse's parser, which remembers what it refused a command line for:
+    ``--json`` owes a document for that too. Its sub-parsers are of this class."""
+    refused_for = ''
+
+    def error(self, message):
+        _CommandParser.refused_for = f'{self.prog}: {message}'
+        super().error(message)
+
+
+def _number_between(low: float, high: float):
+    """An option's type: a number from ``low`` to ``high``, or a usage error."""
+    def read(text: str) -> float:
+        value = float(text)
+        if not low <= value <= high:                        # nan is outside too
+            raise argparse.ArgumentTypeError(f'{text} is not between {low:g} and {high:g}')
+        return value
+    read.__name__ = 'number'
+    return read
+
+
 def build_parser() -> argparse.ArgumentParser:
     fmt = argparse.RawDescriptionHelpFormatter
-    parser = argparse.ArgumentParser(prog='mmr', description='MMR Trading CLI')
+    parser = _CommandParser(prog='mmr', description='MMR Trading CLI')
     parser.add_argument('--json', action='store_true', default=False,
                         help='Output JSON instead of Rich tables')
     parser.add_argument('--debug', '-d', action='store_true', default=False,
@@ -1988,7 +2009,7 @@ def build_parser() -> argparse.ArgumentParser:
                                  'Approved there without this it is refused: it would be live at once against '
                                  'a thin book. --no-outside-rth rests it until the regular session instead')
     propose_p.add_argument('--reasoning', default='', help='Why this trade')
-    propose_p.add_argument('--confidence', type=float, default=0.0, help='Confidence 0-1')
+    propose_p.add_argument('--confidence', type=_number_between(0, 1), default=0.0, help='Confidence 0-1')
     propose_p.add_argument('--thesis', default='', help='Short thesis label')
     propose_p.add_argument('--source', default='manual', help='Source label (manual, llm, scanner)')
     propose_p.add_argument('--enrich-news', dest='enrich_news', action='store_true', default=False,
@@ -2030,7 +2051,9 @@ def build_parser() -> argparse.ArgumentParser:
                                     help='Override the TTL for this sweep (hours)')
     proposals_expire_p.add_argument('--dry-run', action='store_true', default=False,
                                     help='List what would expire without changing anything')
-    proposals_p.add_argument('--status', default=None, help='Filter by status (PENDING, APPROVED, EXECUTED, etc.)')
+    proposals_p.add_argument('--status', default=None, type=str.upper,
+                             choices=['PENDING', 'APPROVED', 'EXECUTED', 'REJECTED', 'EXPIRED', 'FAILED'],
+                             help='Filter by status')
     proposals_p.add_argument('--all', action='store_true', default=False, help='Show all statuses')
     proposals_p.add_argument('--limit', type=int, default=50, help='Max results (default: 50)')
 
@@ -2074,7 +2097,7 @@ def build_parser() -> argparse.ArgumentParser:
     group_sub.add_parser('list', help='List all groups with member counts')
     group_create_p = group_sub.add_parser('create', help='Create a new group')
     group_create_p.add_argument('name', help='Group name')
-    group_create_p.add_argument('--budget', type=float, default=0.0, help='Max allocation %% (e.g. 20 = 20%%)')
+    group_create_p.add_argument('--budget', type=_number_between(0, 100), default=0.0, help='Max allocation %% (e.g. 20 = 20%%)')
     group_create_p.add_argument('--description', default='', help='Group description')
     group_delete_p = group_sub.add_parser('delete', help='Delete a group')
     group_delete_p.add_argument('name', help='Group name')
@@ -2088,7 +2111,7 @@ def build_parser() -> argparse.ArgumentParser:
     group_remove_p.add_argument('symbol', help='Symbol to remove')
     group_set_p = group_sub.add_parser('set', help='Update group settings')
     group_set_p.add_argument('name', help='Group name')
-    group_set_p.add_argument('--budget', type=float, default=None, help='Max allocation %% (e.g. 25 = 25%%)')
+    group_set_p.add_argument('--budget', type=_number_between(0, 100), default=None, help='Max allocation %% (e.g. 25 = 25%%)')
     group_set_p.add_argument('--description', default=None, help='Group description')
 
     # portfolio-risk
@@ -10285,6 +10308,17 @@ def _handle_fill_exclusion(args: argparse.Namespace, excluded: bool):
     print_status(f'{n} fill(s) {verb} the PnL ledger', success=True)
 
 
+def _configured_strategy_names() -> Optional[List[str]]:
+    """The names in strategy_runtime.yaml; None when it cannot be read."""
+    import yaml
+    try:
+        with open(_strategy_config_path(), 'r') as handle:
+            entries = (yaml.safe_load(handle) or {}).get('strategies') or []
+        return [str(entry['name']) for entry in entries]
+    except Exception:
+        return None
+
+
 def _handle_strategy_signals(args: argparse.Namespace):
     """View recent signals from the event store."""
     import pandas as pd
@@ -10303,6 +10337,11 @@ def _handle_strategy_signals(args: argparse.Namespace):
     events = store.query_by_strategy(args.name, limit=args.limit)
 
     if not events:
+        known = _configured_strategy_names()
+        if known is not None and args.name not in known:
+            print_status(f'No strategy named {args.name!r} is configured and no signal of one is recorded. '
+                         f'Configured: {", ".join(known) or "none"}', success=False)
+            return
         print_df(pd.DataFrame(), title=f'Signals: {args.name}')
         return
 
@@ -17634,8 +17673,7 @@ def _handle_scan(mmr: MMR, args: argparse.Namespace):
         preset = args.preset or 'gainers'
         scan_code = SCAN_PRESETS.get(preset)
         if not scan_code:
-            console.print(f'[yellow]Unknown preset: {escape(str(preset))}. '
-                          f'Available: {escape(str(", ".join(SCAN_PRESETS.keys())))}[/yellow]')
+            print_status(f'Unknown preset: {preset}. Available: {", ".join(SCAN_PRESETS)}', success=False)
             return
 
     df = mmr.scan(
@@ -17763,6 +17801,7 @@ def _handle_ideas(mmr: MMR, args: argparse.Namespace):
         )
     etp_summary = (getattr(df, 'attrs', {}) or {}).get('etp_filter')
     incomplete = (getattr(df, 'attrs', {}) or {}).get('incomplete') or []
+    looked_at = (getattr(df, 'attrs', {}) or {}).get('looked_at')
 
     location_label = f' [{args.location}]' if args.location else ''
     source_label = ' — TwelveData' if data_source == 'twelvedata' and not args.location else ''
@@ -17829,8 +17868,20 @@ def _handle_ideas(mmr: MMR, args: argparse.Namespace):
             payload['etp_filter'] = etp_summary
         if incomplete:
             payload['incomplete'] = incomplete
+        if looked_at is not None:
+            payload['looked_at'] = looked_at
         print(_json_dumps(payload))
         return
+
+    def _print_looked_at():
+        """What became of the names, when none is left to show."""
+        if not looked_at:
+            return
+        removed = sorted(looked_at['removed'].items(), key=lambda item: -item[1])
+        names = int(looked_at['names'])
+        console.print(f"[dim]{names} name(s) looked at"
+                      f"{': ' if removed else ''}"
+                      f"{escape(', '.join(f'{count} {why}' for why, count in removed))}[/dim]")
 
     def _print_etp_summary():
         if not etp_summary:
@@ -17862,7 +17913,8 @@ def _handle_ideas(mmr: MMR, args: argparse.Namespace):
 
     if df.empty:
         _print_etp_summary()
-        if args.location:
+        _print_looked_at()
+        if args.location and not (looked_at and looked_at['names']):
             console.print(
                 '[dim]No ideas found.[/dim]\n'
                 '[dim]The IB scanner may not support this location, or your account '
@@ -17915,6 +17967,9 @@ def _handle_ideas(mmr: MMR, args: argparse.Namespace):
         rel_vol = row.get('rel_vol')
         if rel_vol is not None and rel_vol == rel_vol:
             indicators.append(f'rvol {rel_vol:.1f}x')
+        avg_volume = row.get('avg_volume')
+        if row.get('volume_partial') is True and avg_volume and avg_volume == avg_volume:
+            indicators.insert(0, f'one venue, so far; avg day {avg_volume:,.0f}')
         range_pct = row.get('range_pct')
         if range_pct is not None and range_pct == range_pct:
             indicators.append(f'range {range_pct:.1f}%')
@@ -19194,7 +19249,12 @@ def main():
     if len(sys.argv) > 1:
         # argparse exits 2 on a usage error (0 for --help); let that status
         # through instead of swallowing it into a success.
-        args = parser.parse_args(sys.argv[1:])
+        try:
+            args = parser.parse_args(sys.argv[1:])
+        except SystemExit as refused:
+            if refused.code == 2 and '--json' in sys.argv[1:]:
+                print(_json_dumps({'success': False, 'message': _CommandParser.refused_for}))
+            raise
 
         cmd = getattr(args, 'command', None)
         # The role gate, BEFORE the container proxy: on a Docker host a
