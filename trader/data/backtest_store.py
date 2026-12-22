@@ -341,6 +341,7 @@ class BacktestStore:
         include_archived: bool = False,
         archived_only: bool = False,
         sweep_id: Optional[int] = None,
+        with_detail: bool = True,
     ) -> List[BacktestRecord]:
         """List stored runs, most-recent or best-first by the requested metric.
 
@@ -359,6 +360,10 @@ class BacktestStore:
         ``sweep_id`` filters to runs produced by a specific sweep (see
         the ``sweeps`` table). Useful for "show me the leaderboard of
         last night's cron".
+
+        ``with_detail=False`` leaves ``trades_json`` and ``equity_curve_json``
+        empty: they are nearly all of a run's bytes, and a list that ranks
+        every run on its metrics does not read them.
         """
         if sort_by not in self._SORTABLE_COLUMNS:
             raise ValueError(
@@ -385,8 +390,11 @@ class BacktestStore:
         limit_sql = '' if unlimited else ' LIMIT ?'
         if not unlimited:
             params.append(limit)
+        fields = self._SELECT_FIELDS if with_detail else ', '.join(
+            f"'' AS {column}" if column in ('trades_json', 'equity_curve_json') else column
+            for column in self._SELECT_COLUMNS)
         rows = self.db.execute(
-            f"SELECT {self._SELECT_FIELDS} FROM backtest_runs"
+            f"SELECT {fields} FROM backtest_runs"
             f"{where} ORDER BY {sort_by} {order}, id DESC{limit_sql}",
             params,
             fetch='all',

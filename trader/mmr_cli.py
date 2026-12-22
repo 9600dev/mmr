@@ -10384,23 +10384,19 @@ def _handle_backtests(args: argparse.Namespace):
 
         try:
             if sort_column == _BTS_SCORE_SENTINEL:
-                # Composite score is computed in Python (not a DB column).
-                # Pull a bigger pool than `limit` so the top-`limit` by
-                # quality isn't skewed by the arbitrary created_at cutoff,
-                # then truncate after ranking. When `limit` is unbounded
-                # OR a symbol filter is in play, pull all rows.
-                pool_size: Optional[int] = (
-                    None if store_limit is None
-                    else max(store_limit * 4, 100)
-                )
+                # Composite score is computed in Python (not a DB column), so
+                # every run is ranked and the list is cut afterwards. A pool
+                # of the newest runs left the best run of a 495-cell sweep out
+                # of its own leaderboard when it had finished early.
                 records = store.list(
                     strategy_class=strategy,
-                    limit=pool_size,
+                    limit=None,
                     sort_by='created_at',
                     descending=True,
                     include_archived=include_archived,
                     archived_only=archived_only,
                     sweep_id=sweep_id,
+                    with_detail=False,
                 )
                 records.sort(
                     key=_bt_composite_score,
@@ -10419,6 +10415,7 @@ def _handle_backtests(args: argparse.Namespace):
                     include_archived=include_archived,
                     archived_only=archived_only,
                     sweep_id=sweep_id,
+                    with_detail=False,
                 )
         except ValueError as ex:
             print_status(str(ex), success=False)
