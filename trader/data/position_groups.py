@@ -41,10 +41,12 @@ class PositionGroupStore:
         )
     """
 
-    def __init__(self, duckdb_path: str):
+    def __init__(self, duckdb_path: str, *, report=False):
         self.duckdb_path = duckdb_path
         self.db = DuckDBConnection.get_instance(duckdb_path)
-        self._ensure_tables()
+        self._report = report
+        if not report:
+            self._ensure_tables()
 
     def _ensure_tables(self):
         self.db.execute_atomic(lambda conn: (
@@ -113,22 +115,20 @@ class PositionGroupStore:
 
     def list_groups(self) -> List[PositionGroup]:
         """List all groups with their members."""
-        rows = self.db.execute(
-            "SELECT name, description, max_allocation_pct, max_positions, "
-            "created_at, updated_at FROM position_groups ORDER BY name",
-            fetch='all',
-        ) or []
-
-        all_memberships = self.get_all_memberships()
-        groups = []
-        for row in rows:
-            groups.append(PositionGroup(
-                name=row[0], description=row[1],
-                max_allocation_pct=row[2], max_positions=row[3],
-                created_at=row[4], updated_at=row[5],
-                members=all_memberships.get(row[0], []),
-            ))
-        return groups
+        query = """
+            SELECT g.name, g.description, g.max_allocation_pct, g.max_positions,
+                   g.created_at, g.updated_at,
+                   list(m.symbol ORDER BY m.symbol) FILTER (WHERE m.symbol IS NOT NULL)
+            FROM position_groups g
+            LEFT JOIN position_group_members m ON m.group_name = g.name
+            GROUP BY ALL ORDER BY g.name
+        """
+        rows = (self.db.read_optional_report('position_groups', query) if self._report
+                else self.db.execute(query, fetch='all')) or []
+        return [PositionGroup(
+            name=row[0], description=row[1], max_allocation_pct=row[2], max_positions=row[3],
+            created_at=row[4], updated_at=row[5], members=row[6] or [],
+        ) for row in rows]
 
     def update_group(self, name: str, description: Optional[str] = None,
                      max_allocation_pct: Optional[float] = None,

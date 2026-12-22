@@ -15,11 +15,8 @@ What this file records, with the real stores on a real DuckDB file, the real
 Trader and the real RPC handler, is the thread of every DuckDB transaction
 made during an operation:
 
-* an exit, on either path, and a protective order, make NONE on the loop
-  thread - pinned, and it must stay so;
-* every other operation below does. Each one's calls are an allow-list that
-  only shrinks: a new one fails, and so does an entry that is no longer true.
-  "None" is the strict xfail naming BUG-68;
+* opening, closing, protective orders, reconciliation and universe reporting
+  must all keep their storage work off the event-loop thread;
 * and, deterministically: with nobody else holding the file, nothing sleeps
   on the loop thread - the store waits for a held file by sleeping, so a
   sleep there is the loop standing still.
@@ -222,22 +219,12 @@ ON_THE_LOOP = {
     # like the read of the row.)
     _exit_with_a_proposal_id: set(),
     _open_with_a_proposal_id: set(),
-    _reconcile: {
-        'ProposalStore.__init__ < Trader',
-        'ProposalStore.query < Trader',
-        'PositionGroupStore.__init__ < Trader',
-        'PositionGroupStore.list_groups < Trader',
-        'PositionGroupStore.get_members < Trader',
-        'EventStore.__init__ < Trader',
-        'EventStore.query_by_order_ids < Trader',
-    },
-    _get_universes: {'UniverseAccessor.list_universes_count < TraderServiceApi'},
+    _reconcile: set(),
+    _get_universes: set(),
 }
 
 _OPERATIONS = [pytest.param(operation, id=operation.__name__.strip('_').replace('_', ' '))
                for operation in ON_THE_LOOP]
-_BLOCKING_TODAY = [pytest.param(operation, id=operation.__name__.strip('_').replace('_', ' '))
-                   for operation, calls in ON_THE_LOOP.items() if calls]
 _CLEAN_TODAY = [pytest.param(operation, id=operation.__name__.strip('_').replace('_', ' '))
                 for operation, calls in ON_THE_LOOP.items() if not calls]
 
@@ -285,18 +272,16 @@ async def test_with_nobody_else_holding_the_file_nothing_sleeps_on_the_event_loo
     assert sleeps == [], f'the event-loop thread was put to sleep during this operation: {sleeps}'
 
 
-@pytest.mark.xfail(strict=True, raises=AssertionError, reason=(
-    'BUG-68, what owner decision 16a did not include: blocking DuckDB reads that are still made on '
-    'trader_service\'s event loop - '
-    'reconcile\'s reads (trading_runtime.py:4945-4971) and get_universes (trader_service_api.py:86-88). '
-    'The risk gate\'s order-rate and turnover history, which were the reads inside the account order '
-    'lock, left the loop with D43 (the opening operations are no longer in this list), and the '
-    'ProposalStore constructor of the approve handler with D44'))
 @pytest.mark.asyncio
-@pytest.mark.parametrize('operation', _BLOCKING_TODAY)
-async def test_no_storage_call_runs_on_the_event_loop_at_all(tmp_path, monkeypatch, operation):
-    on_loop, _sleeps, _off_loop = await _observe(tmp_path, monkeypatch, operation)
-    assert on_loop == set()
+@pytest.mark.parametrize('operation,expected', [
+    (_reconcile, {'ProposalStore.query < Trader', 'PositionGroupStore.list_groups < Trader',
+                  'EventStore.query_by_order_ids < Trader'}),
+    (_get_universes, {'UniverseAccessor.list_universes_count < TraderServiceApi'}),
+])
+async def test_report_reads_are_performed_in_workers(tmp_path, monkeypatch, operation, expected):
+    on_loop, _sleeps, off_loop = await _observe(tmp_path, monkeypatch, operation)
+    assert not on_loop
+    assert expected <= set(off_loop)
 
 
 _OPENINGS = [pytest.param(operation, id=operation.__name__.strip('_').replace('_', ' '))

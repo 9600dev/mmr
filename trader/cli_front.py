@@ -239,8 +239,18 @@ def _simple_read(argv, environ):
     warning, role constraint or custom arguments use the normal CLI. A
     failed probe never becomes evidence that the account is flat.
     """
-    if ('MMR_ROLE' in environ or 'MMR_PYTEST' in environ or len(argv) != 2
-            or argv[0] != '--json' or argv[1] not in ('positions', 'pos', 'orders')):
+    if 'MMR_ROLE' in environ or 'MMR_PYTEST' in environ:
+        return None
+    catalogue = argv in (['--json', 'u', 'list'], ['--json', 'universe', 'list'])
+    if catalogue:
+        # Only after the normal proxy has selected the target container.
+        # An offline shell or custom config must see its own database.
+        config = os.path.expanduser(DEFAULT_TRADER_YAML)
+        if (not os.path.exists('/.dockerenv') or 'MMR_CONFIG_DIR' in environ
+                or environ.get('TRADER_CONFIG', config) != config
+                or environ.get('MMR_ALLOW_HOST_DB') == '1'):
+            return None
+    elif len(argv) != 2 or argv[0] != '--json' or argv[1] not in ('positions', 'pos', 'orders'):
         return None
     import asyncio
     import json
@@ -253,6 +263,8 @@ def _simple_read(argv, environ):
         from trader.container import Container
         from trader.messaging.clientserver import RPCClient
         cfg = Container.instance().config()
+        if catalogue and cfg['zmq_rpc_server_address'] not in ('127.0.0.1', 'localhost', '0.0.0.0', 'tcp://127.0.0.1'):
+            return None
         client = RPCClient(zmq_server_address=cfg['zmq_rpc_server_address'],
                            zmq_server_port=cfg['zmq_rpc_server_port'], timeout=2)
         asyncio.run(client.connect())
@@ -260,6 +272,12 @@ def _simple_read(argv, environ):
             return None
         status = client.rpc(return_type=dict).get_status()
         if status.get('ib_upstream_connected') is not True:
+            return None
+        if catalogue:
+            counts = client.rpc(return_type=dict).get_universes()
+            if isinstance(counts, dict) and all(isinstance(k, str) and type(v) is int and v >= 0
+                                                for k, v in counts.items()):
+                return json.dumps({'data': counts, 'title': 'Universes'})
             return None
         if argv[1] == 'orders':
             count = status.get('open_orders')

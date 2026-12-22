@@ -206,6 +206,7 @@ TRADER_ENDPOINTS: Dict[str, Row] = {
     'get_positions': _row(READ, 'get_positions'),
     'get_position_records': _row(READ, 'get_positions'),
     'get_pending_proposal_count': _row(READ, 'duckdb_path'),
+    'get_pending_proposal_value': _row(READ, 'duckdb_path'),
     'get_working_trades': _row(READ, 'book.working_orders', 'ib_account', 'ended_elsewhere'),
     'get_portfolio': _row(READ, 'client.ib.portfolio'),
     'get_portfolio_summary': _row(READ, 'get_portfolio_summary'),
@@ -305,7 +306,7 @@ def test_every_endpoint_is_classified(api_class):
 
 def test_the_surface_is_the_size_it_was_counted_at():
     assert {api.__name__: len(_walked(api)) for api in APIS} == {
-        'DataServiceApi': 4, 'StrategyServiceApi': 10, 'TraderServiceApi': 61}      # 58 + three read-only reports
+        'DataServiceApi': 4, 'StrategyServiceApi': 10, 'TraderServiceApi': 62}
 
 
 def test_exactly_two_endpoints_may_open_exposure():
@@ -2790,6 +2791,7 @@ _IMPORTED_INSIDE: Dict[type, FrozenSet[str]] = {
     TraderServiceApi: frozenset({
         'dataclasses.asdict',
         'trader.data.position_records.position_frame',              # position rows, no client or service
+        'trader.data.proposal_store.pending_value',
         'trader.data.proposal_store.pending_count',                 # one COUNT(*)
         'trader.data.proposal_store.ProposalStore',                 # the approved row, read by its id
         'trader.trading.proposal_authorization',                    # the pure match

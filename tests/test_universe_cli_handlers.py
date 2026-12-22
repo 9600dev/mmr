@@ -515,7 +515,7 @@ def test_add_with_hints_stores_the_one_listing_they_name(db, capsys):
     assert names(db) == ['asx_watch']
 
 
-@pytest.mark.parametrize('sec_type,row', [('FUT', ES_DEC), ('OPT', AAPL_PUT), ('CASH', EURGBP)])
+@pytest.mark.parametrize('sec_type,row', [('FUT', ES_DEC), ('CASH', EURGBP)])
 def test_add_asks_ib_for_the_security_type_typed_and_stores_that_row(db, capsys, sec_type, row):
     """`universe add NAME SYM --sectype T`: the row stored has that security type, with the
     multiplier and currency IB reported for it."""
@@ -527,6 +527,26 @@ def test_add_asks_ib_for_the_security_type_typed_and_stores_that_row(db, capsys,
     assert stored(db, 'derivs') == [definition(**row)]
     kept, = stored(db, 'derivs')
     assert (kept.secType, kept.multiplier, kept.currency) == (sec_type, row.get('multiplier', ''), row['currency'])
+
+
+def test_add_option_avoids_a_whole_chain_but_accepts_a_catalogued_contract(db, capsys):
+    accessor = UniverseAccessor(db, LIBRARY)
+    service = Service(accessor, ib=listings(AAPL_PUT))
+    args = ('universe', 'add', 'derivs', 'AAPL', '--sectype', 'OPT')
+    assert 'whole chain' in run_cli(sdk_for(service), capsys, *args)
+    assert not service.ib_requests and not names(db)
+
+    # Programmatic discovery can still request the chain and pick one option.
+    option = definition(**AAPL_PUT)
+    assert sdk_for(service).resolve('AAPL', sec_type='OPT') == [option]
+    assert [c.secType for c in service.ib_requests] == ['OPT']
+    accessor.update(Universe('options', [option]))
+    assert sdk_for(service).resolve(option.conId, sec_type='OPT') == [option]
+    run_cli(sdk_for(service), capsys, *args)
+    kept, = stored(db, 'derivs')
+    assert kept == option
+    assert (kept.secType, kept.multiplier, kept.currency) == ('OPT', option.multiplier, option.currency)
+    assert len(service.ib_requests) == 1
 
 
 def test_today_add_of_an_instrument_stored_twice_adds_the_row_resolution_ranks_first(db, capsys):

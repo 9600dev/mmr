@@ -146,10 +146,12 @@ class GauntletStore:
     )
     _SELECT_FIELDS = ', '.join(_SELECT_COLUMNS)
 
-    def __init__(self, duckdb_path: str):
+    def __init__(self, duckdb_path: str, *, report=False):
         self.duckdb_path = duckdb_path
         self.db = DuckDBConnection.get_instance(duckdb_path)
-        self._ensure_table()
+        self._report = report
+        if not report:
+            self._ensure_table()
 
     def _ensure_table(self):
         def _init(conn):
@@ -258,13 +260,14 @@ class GauntletStore:
         if not keys:
             return {}
         placeholders = ', '.join(['(?, ?)'] * len(keys))
-        rows = self.db.execute(
+        query = (
             f"SELECT {self._SELECT_FIELDS} FROM gauntlet_runs "
             f"WHERE verdict = 'PASS' AND (code_hash, class_name) IN ({placeholders}) "
             "QUALIFY row_number() OVER (PARTITION BY code_hash, class_name "
-            "ORDER BY created DESC, id DESC) = 1",
-            [value for pair in keys for value in pair], fetch='all',
-        ) or []
+            "ORDER BY created DESC, id DESC) = 1")
+        params = [value for pair in keys for value in pair]
+        rows = (self.db.read_optional_report('gauntlet_runs', query, params) if self._report
+                else self.db.execute(query, params, fetch='all')) or []
         return {(rec.code_hash, rec.class_name): rec for rec in self._rows_to_records(rows)}
 
     def latest_pass_for_class(self, class_name: str) -> Optional[GauntletRecord]:

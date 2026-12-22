@@ -40,7 +40,7 @@ class Universe():
 
 
 class UniverseAccessor():
-    def __init__(self, duckdb_path: str, universe_library: str):
+    def __init__(self, duckdb_path: str, universe_library: str, *, report=False):
         self.duckdb_path = duckdb_path
         self.universe_library = universe_library
         if duckdb_path and (
@@ -52,7 +52,10 @@ class UniverseAccessor():
         else:
             db_path = _default_db_path()
             _say_default_db_path_used(type(self).__name__, duckdb_path, db_path)
-        self.library = DuckDBObjectStore(db_path)
+        if report and hasattr(DuckDBObjectStore, 'public_items'):
+            self.library = DuckDBObjectStore(db_path, report=True)
+        else:
+            self.library = DuckDBObjectStore(db_path)
         # reverse order
         self.sorted_names = ['LSE', 'ASX', 'NYSE', 'NASDAQ']
         self.sorted_types = ['STK', 'OPT', 'FUT', 'EFT']
@@ -63,7 +66,10 @@ class UniverseAccessor():
         self._resolver_lock = threading.RLock()
 
     def list_universes(self) -> List[str]:
-        result = [k for k in self.library.list_symbols() if not k.startswith('_')]
+        return self._ordered_names(self.library.list_symbols())
+
+    def _ordered_names(self, keys) -> List[str]:
+        result = [k for k in keys if not k.startswith('_')]
         # move the portfolio universe to the front
         if 'portfolio' in result:
             result.remove('portfolio')
@@ -76,13 +82,16 @@ class UniverseAccessor():
         return result
 
     def list_universes_count(self) -> Dict[str, int]:
-        universes = self.get_all()
+        universes = self.get_all(report=True)
         result = {}
         for u in universes:
             result[u.name] = len(u.security_definitions)
         return result
 
-    def get_all(self) -> List[Universe]:
+    def get_all(self, *, report=False) -> List[Universe]:
+        if hasattr(type(self.library), 'public_items'):
+            items = self.library.public_items(report=report)
+            return [items[k] for k in self._ordered_names(items) if isinstance(items[k], Universe)]
         result: List[Universe] = []
         for name in self.list_universes():
             u = self.get(name)

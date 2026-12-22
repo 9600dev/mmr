@@ -38,11 +38,17 @@ def pending_count(duckdb_path: str) -> int:
     """
     db = DuckDBConnection.get_instance(duckdb_path)
 
-    def count(conn):
-        row = conn.execute("SELECT COUNT(*) FROM trade_proposals WHERE status = 'PENDING'").fetchone()
-        return int(row[0])
+    rows = db.read_report("SELECT COUNT(*) FROM trade_proposals WHERE status = 'PENDING'", max_wait_s=0.5)
+    return int(rows[0][0])
 
-    return db.execute_atomic(count, max_wait_s=0.5)
+
+def pending_value(duckdb_path: str) -> float:
+    """Read every pending amount without instantiating proposals or running migrations."""
+    db = DuckDBConnection.get_instance(duckdb_path)
+    rows = db.read_report(
+        "SELECT COALESCE(SUM(amount), 0) FROM trade_proposals "
+        "WHERE status = 'PENDING' AND NOT isnan(amount)", max_wait_s=1.0)
+    return float(rows[0][0])
 
 
 class InvalidProposalTransition(ValueError):

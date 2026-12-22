@@ -126,9 +126,9 @@ def _count_connections(monkeypatch):
     calls = []
     real = DuckDBConnection.execute_atomic
 
-    def counting(self, fn):
+    def counting(self, fn, **kwargs):
         calls.append(self.db_path)
-        return real(self, fn)
+        return real(self, fn, **kwargs)
     monkeypatch.setattr(DuckDBConnection, 'execute_atomic', counting)
     return calls
 
@@ -362,3 +362,58 @@ def test_json_data_summary_stays_one_document_and_the_note_goes_to_stderr(
         ('ZZZT', 'ZZZT', '1 day'), ('999', '999', '1 day')}
     assert "imported: 'AMD' (conId '')" in ' '.join(captured.err.split())
     assert 'Note' not in captured.out
+
+
+def test_cached_inventory_matches_the_scan_and_reuses_it_across_clients(tmp_path, monkeypatch):
+    path = str(tmp_path / 'history.duckdb')
+    store = DuckDBDataStore(path)
+    store.write('0001', _bars('2026-10-01 09:30:00.123456', 2, 'min', '1 min'))
+    store.write('none', _bars('2026-09-01', 1, 'D', '1 day', placeholders_at=(0,)))
+    expected = store.series_summary()
+    calls = _count_connections(monkeypatch)
+    for _ in range(3):
+        actual = TickStorage(path).series_summary()
+        pd.testing.assert_frame_equal(actual, expected, check_dtype=False)
+    assert len(calls) == 1
+
+
+def test_inventory_invalidates_after_sql_and_replacement_and_on_damaged_cache(history, tmp_path):
+    path, _, store, _ = history
+    storage = TickStorage(path)
+    initial = storage.series_summary()
+    store._db.execute("DELETE FROM tick_data WHERE symbol = 'ZZZT'")
+    assert len(storage.series_summary()) == len(initial) - 1
+    cache, = tmp_path.glob('.*.inventory-v1.json')
+    version, rows, check = json.loads(cache.read_text())
+    cache.write_text(json.dumps([version, '[]', check]))
+    assert len(storage.series_summary()) == len(initial) - 1
+    other = tmp_path / 'replacement.duckdb'
+    DuckDBDataStore(str(other)).write('new', _bars('2026-08-01', 1, 'D', '1 day'))
+    other.replace(path)
+    assert storage.series_summary()['symbol'].tolist() == ['new']
+
+
+def test_inventory_bypasses_wal_and_never_publishes_an_unstable_read(tmp_path):
+    from trader.data.series_inventory import series_inventory
+    db = tmp_path / 'sample.duckdb'
+    db.write_bytes(b'first')
+    wal = tmp_path / 'sample.duckdb.wal'
+    calls = []
+
+    def scan():
+        calls.append(1)
+        return pd.DataFrame([['A', '1 day', None, None, 1, 0]],
+                            columns=['symbol', 'bar_size', 'start', 'end', 'rows', 'bars'])
+
+    def concurrent_change():
+        db.write_bytes(b'replaced')
+        return scan()
+
+    series_inventory(str(db), concurrent_change)
+    series_inventory(str(db), scan)
+    series_inventory(str(db), scan)
+    assert len(calls) == 2
+    wal.touch()
+    series_inventory(str(db), scan)
+    series_inventory(str(db), scan)
+    assert len(calls) == 4

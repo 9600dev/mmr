@@ -47,6 +47,40 @@ sessions — **re-arm both monitors immediately after**, then run `mmr verify`.
 already running (it used to `rm -f` both containers): it is safe to run against
 a live stack, and it is not a way to restart one — use `-d` then `-u`, or `-g`.
 
+## Database timing and concurrent CLI reads
+
+Use the same machine, service versions and paper workload when comparing runs.
+The benchmark starts one fresh process per command, first serially, then
+concurrently. It prints milliseconds and failures without printing account data.
+For ten concurrent clients, add `--include-proposals` only when running the
+usual stale-proposal expiry sweep is appropriate. The default nine commands
+leave that sweep out. At 20 or more successful rounds the summary includes p95.
+
+```sh
+uv run python scripts/benchmark_database_reads.py --rounds 3
+docker compose exec -T -e MMR_DB_TIMINGS=1 mmr mmr --json data summary >/dev/null
+```
+
+Set `MMR_DB_TIMINGS=1` in the process doing the query. Each DuckDB transaction
+writes a line prefixed with `MMR_DB_TIMING` on stderr. Compare `lock_ms` (the
+local thread lock), `open_ms`, `retries`, `backoff_ms` (sleep between file
+lock attempts), `callback_ms` (query and result loading), `commit_ms` and
+`close_ms`. Phases that did not run are absent. The CLI cannot see timings
+inside the running RPC service. These timings exclude CLI startup, RPC transit,
+rendering and processing after the connection closes.
+
+Display reads made through `read_report` allow three seconds for local and
+file lock contention combined. Pending-count and pending-amount RPCs use 0.5
+and 1 second respectively. Query execution and normal writer retries retain
+their own timing. A timeout indicates an unavailable read.
+
+`data summary` stores a disposable `.NAME.inventory-v1.json` beside the
+history file. It contains grouped series counts and date ranges. A changed
+file identity, size or timestamp, a write-ahead log, or an unreadable
+inventory forces a fresh grouped query. The command still reads catalogue
+names every time. Removing this file only costs a rescan. Trading and order
+sizing never use it.
+
 ## Scheduled jobs (pycron)
 
 pycron runs the nightly `data_refresh_*`, `data_audit`, `db_backup` and the

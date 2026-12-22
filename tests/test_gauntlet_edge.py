@@ -373,13 +373,13 @@ def test_roster_batches_exact_pairs_and_matches_individual_lookups(tmp_home, gau
                    dict(name='bad', class_name=['oops'], module=str(module))]
     names = [row['name'] for row in strategies] + ['absent']
     calls = []
-    execute = store.db.execute
+    execute = store.db.read_report
 
     def record_query(sql, *args, **kwargs):
         calls.append(sql)
         return execute(sql, *args, **kwargs)
 
-    monkeypatch.setattr(store.db, 'execute', record_query)
+    monkeypatch.setattr(store.db, 'read_report', record_query)
     edges = cli._gauntlet_edges_for_names(names, strategies)
     assert len(calls) == 1
     assert all(edges[f's{i}'] == expected for i in range(12))

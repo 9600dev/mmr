@@ -6,10 +6,12 @@ import pandas as pd
 import sys
 import threading
 
+from contextlib import contextmanager
 from pathlib import Path
 from typing import Any, Optional
 
 from trader.common.logging_helper import setup_logging
+from trader.data.db_timing import transaction_timer
 from trader.data.lock_retry import backoff_delays, is_lock_contention
 from trader.data.store import DataStore, ObjectStore
 # No cycle: clientserver imports trader.common only, and resolves the trader
@@ -71,12 +73,10 @@ def _assert_not_shadowed(db_path: str) -> None:
 
 
 class DatabaseBusyError(RuntimeError):
-    """A write that was given a bound (``execute_atomic(fn, max_wait_s=...)``)
-    found the database file held by another process until the bound ran out.
+    """A bounded transaction could not acquire a lock in time.
 
-    Raised only on that bounded path. Its cause is DuckDB's own error, which
-    names the holder. Nothing was written. A file that cannot be used at all is
-    still raised as DuckDB raises it, at the first open.
+    For an external file lock the cause is DuckDB's error naming the holder.
+    Other open failures propagate immediately.
     """
 
 
@@ -142,8 +142,48 @@ class DuckDBConnection:
 
         return self.execute_atomic(_run)
 
-    def execute_atomic(self, fn, max_wait_s: Optional[float] = None):
-        """Execute a function with an exclusive connection.
+    @contextmanager
+    def _report_lock(self, timeout: float):
+        # Do not join a long queue of writers just to render a report.
+        if not self._lock.acquire(timeout=timeout):
+            raise DatabaseBusyError('database busy with another local transaction')
+        try:
+            yield
+        finally:
+            self._lock.release()
+
+    def read_report(self, query: str, params=None, *, frame=False, max_wait_s: float = 3.0):
+        """A bounded, read-only transaction for display queries on existing files.
+
+        Reports in different CLI processes can share a read lock. Release it
+        before formatting, deserializing or doing any work on a broker loop.
+        A timeout is an unavailable report, never evidence of an empty book.
+        """
+        def fetch(conn):
+            result = conn.execute(query, params) if params else conn.execute(query)
+            return result.fetchdf() if frame else result.fetchall()
+        return self.execute_atomic(fetch, max_wait_s=max_wait_s, read_only=True)
+
+    def read_optional_report(self, table: str, query: str, params=None, *, frame=False):
+        """A report on a lazily created table is empty before the first write.
+
+        Only use for tables where no prior data is normal. Keep lock errors,
+        permission failures and malformed schemas visible to the caller.
+        """
+        _assert_not_shadowed(self.db_path)
+        try:
+            os.stat(self.db_path)
+        except FileNotFoundError:
+            return pd.DataFrame() if frame else []
+        try:
+            return self.read_report(query, params, frame=frame)
+        except duckdb.CatalogException as exc:
+            if f'Table with name {table} does not exist' not in str(exc):
+                raise
+            return pd.DataFrame() if frame else []
+
+    def execute_atomic(self, fn, max_wait_s: Optional[float] = None, *, read_only: bool = False):
+        """Execute a function with a short-lived connection.
 
         The function receives a DuckDBPyConnection and can perform
         multiple operations in one transaction. Success commits; any exception
@@ -167,9 +207,9 @@ class DuckDBConnection:
         DuckDB's own error as its cause. It is for a caller that has something
         behind it which makes the write again and somebody waiting for its
         answer (the save of a strategy DISABLE: every reconcile pass writes it
-        again). What it does NOT bound: the per-file lock of this process,
-        which is waited for as before - the time that took counts, so a call
-        that got the lock late makes one open - and the transaction itself. An
+        again). Writes wait for the local per-file lock as before and always
+        get at least one open. A report bounds the local lock wait too.
+        Neither mode bounds the transaction once the file is open. An
         open that fails for any reason other than a held file is raised at
         once, as without a bound.
         """
@@ -184,7 +224,8 @@ class DuckDBConnection:
                 raise ValueError(f'max_wait_s must be a finite number of seconds, zero or more: {max_wait_s!r}')
             deadline = _time.monotonic() + max_wait_s
 
-        with self._lock:
+        lock = self._report_lock(max_wait_s) if read_only and max_wait_s is not None else self._lock
+        with transaction_timer() as timer, lock:
             last_err: Optional[Exception] = None
             # 32 attempts × growing-then-capped backoff gives 55–110s of
             # sleep before giving up (including jitter). Sized so 15+ concurrent backtest
@@ -199,7 +240,12 @@ class DuckDBConnection:
             # and the per-file lock stay here.
             for delay in backoff_delays(32, 0.05, 2.0):
                 try:
-                    conn = duckdb.connect(self.db_path)
+                    if timer:
+                        timer.begin('open')
+                    if read_only:
+                        conn = duckdb.connect(self.db_path, read_only=True)
+                    else:
+                        conn = duckdb.connect(self.db_path)
                     break
                 except duckdb.IOException as ex:
                     # Only retry on lock contention — not on malformed
@@ -220,9 +266,13 @@ class DuckDBConnection:
                         remaining = deadline - _time.monotonic()
                         if remaining <= 0:
                             raise DatabaseBusyError(
-                                f'the database stayed busy for the {max_wait_s:g}s this write was given: '
+                                f'the database stayed busy for the {max_wait_s:g}s this '
+                                f'{"report" if read_only else "write"} was given: '
                                 f'{ex}') from ex
                         wait = min(wait, remaining)
+                    if timer:
+                        timer.retries += 1
+                        timer.begin('backoff')
                     _time.sleep(wait)
             else:
                 # Exhausted retries. Propagate so the caller (usually a
@@ -232,14 +282,24 @@ class DuckDBConnection:
                 # cannot see that through the call (it could for range(32)).
                 raise last_err  # type: ignore[misc]  # ty: ignore[invalid-raise]
             try:
+                if timer:
+                    timer.begin('begin')
                 conn.execute('BEGIN TRANSACTION')
+                if timer:
+                    timer.begin('callback')
                 result = fn(conn)
+                if timer:
+                    timer.begin('commit')
                 conn.execute('COMMIT')
                 return result
             except BaseException:
+                if timer:
+                    timer.begin('rollback')
                 conn.execute('ROLLBACK')
                 raise
             finally:
+                if timer:
+                    timer.begin('close')
                 conn.close()
 
 
@@ -281,10 +341,12 @@ class DuckDBDataStore(DataStore):
     #: everything else: 2-3x faster than arrival order on the live data.
     COMPACT_ORDER = ('symbol', 'bar_size', 'date')
 
-    def __init__(self, db_path: Optional[str] = None):
+    def __init__(self, db_path: Optional[str] = None, *, report=False):
         self.db_path = db_path or _default_db_path()
         self._db = DuckDBConnection.get_instance(self.db_path)
-        self._ensure_table()
+        self._report = report
+        if not self._report:
+            self._ensure_table()
 
     def _ensure_table(self):
         self._db.execute_atomic(lambda conn: self._create_table(conn))
@@ -439,7 +501,8 @@ class DuckDBDataStore(DataStore):
         def _read(conn):
             return conn.execute(query, params).fetchdf()
 
-        df = self._db.execute_atomic(_read)
+        df = (self._db.read_optional_report(self.TABLE_NAME, query, params, frame=True) if self._report
+              else self._db.execute_atomic(_read))
         if df.empty:
             return {}
 
@@ -605,7 +668,13 @@ class DuckDBDataStore(DataStore):
             GROUP BY symbol, bar_size
             ORDER BY bar_size, symbol
         """
-        df = self._db.execute(query, fetch='df')
+        if self._report:
+            from trader.data.series_inventory import series_inventory
+            _assert_not_shadowed(self._db.db_path)
+            df = series_inventory(self._db.db_path, lambda: self._db.read_optional_report(
+                self.TABLE_NAME, query, frame=True))
+        else:
+            df = self._db.execute(query, fetch='df')
         if df is None or df.empty:
             return pd.DataFrame(columns=['symbol', 'bar_size', 'start', 'end', 'rows', 'bars'])
         for col in ('start', 'end'):
@@ -726,10 +795,12 @@ class DuckDBObjectStore(ObjectStore):
 
     TABLE_NAME = 'object_store'
 
-    def __init__(self, db_path: Optional[str] = None):
+    def __init__(self, db_path: Optional[str] = None, *, report=False):
         self.db_path = db_path or _default_db_path()
         self._db = DuckDBConnection.get_instance(self.db_path)
-        self._ensure_table()
+        self._report = report
+        if not self._report:
+            self._ensure_table()
 
     def _ensure_table(self):
         self._db.execute_atomic(lambda conn: conn.execute(f"""
@@ -753,8 +824,20 @@ class DuckDBObjectStore(ObjectStore):
         row = self._db.execute_atomic(_read)
         if row is None:
             return None
+        return self._decode(key, row[0])
+
+    def public_items(self, *, report=False) -> dict[str, Any]:
+        """A single snapshot of the catalogue, excluding internal keys."""
+        query = f"SELECT key, data FROM {self.TABLE_NAME} WHERE NOT starts_with(key, '_') ORDER BY key"
+        if self._report or report:
+            rows = self._db.read_optional_report(self.TABLE_NAME, query)
+        else:
+            rows = self._db.execute(query, fetch='all')
+        return {key: self._decode(key, blob) for key, blob in rows}
+
+    def _decode(self, key: str, blob) -> Any:
         try:
-            return _load_stored_object(bytes(row[0]))
+            return _load_stored_object(bytes(blob))
         except DillDeserializationError as ex:
             raise DillDeserializationError(
                 f'object_store key {key!r} in {self.db_path} was not loaded: {ex}') from ex

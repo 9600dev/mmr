@@ -4515,13 +4515,6 @@ def _handle_proposals(mmr: MMR, args: argparse.Namespace):
     if not args.all:
         status_filter = args.status or 'PENDING'
 
-    store = mmr._proposal_store()
-    try:
-        store.expire_stale(mmr._proposal_ttl())
-    except Exception as ex:
-        console.print(f'[yellow]proposal expiry sweep failed: {escape(str(ex))}[/yellow]')
-    props = store.query(status=status_filter, limit=args.limit)
-
     if _json_mode:
         df = mmr.proposals(status=status_filter, limit=args.limit)
         title = 'Proposals'
@@ -4529,6 +4522,13 @@ def _handle_proposals(mmr: MMR, args: argparse.Namespace):
             title += f' ({status_filter})'
         print_df(df, title=title)
         return
+
+    store = mmr._proposal_store()
+    try:
+        store.expire_stale(mmr._proposal_ttl())
+    except Exception as ex:
+        console.print(f'[yellow]proposal expiry sweep failed: {escape(str(ex))}[/yellow]')
+    props = store.query(status=status_filter, limit=args.limit)
 
     if not props:
         console.print('[dim]No proposals[/dim]')
@@ -8530,7 +8530,7 @@ def _gauntlet_edges_for_names(names: List[str], strategies=None) -> Dict[str, Op
         duckdb_path = _gauntlet_db_path()
         if not duckdb_path:
             return edges
-        records = GauntletStore(duckdb_path).latest_passes_for_hashes(list(keys.values()))
+        records = GauntletStore(duckdb_path, report=True).latest_passes_for_hashes(list(keys.values()))
     except Exception as ex:
         for name in keys:
             edges[name] = unknown(f'could not read the gauntlet record to assess the statistical edge: '
@@ -13785,7 +13785,7 @@ def _handle_data_summary():
 
     history_path = cfg.get('history_duckdb_path', '') or duckdb_path
     storage = TickStorage(history_path)
-    accessor = UniverseAccessor(duckdb_path, cfg.get('universe_library', 'Universes'))
+    accessor = UniverseAccessor(duckdb_path, cfg.get('universe_library', 'Universes'), report=True)
 
     df = _data_summary_frame(storage, accessor)
     if not df.empty:
@@ -17668,7 +17668,7 @@ def _handle_universe(mmr: MMR, args: argparse.Namespace):
 
     container = Container.instance()
     cfg = container.config()
-    accessor = UniverseAccessor(cfg['duckdb_path'], cfg['universe_library'])
+    accessor = UniverseAccessor(cfg['duckdb_path'], cfg['universe_library'], report=(action == 'list'))
 
     if action == 'list':
         counts = accessor.list_universes_count()

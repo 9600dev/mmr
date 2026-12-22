@@ -416,7 +416,7 @@ class PortfolioRiskAnalyzer:
             #  call with a bogus `count=` kwarg — all three raised and were
             #  swallowed, so cluster warnings never fired.)
             def _load_symbol_to_conid() -> Dict[str, int]:
-                accessor = UniverseAccessor(self._duckdb_path, '')
+                accessor = UniverseAccessor(self._duckdb_path, '', report=True)
                 mapping: Dict[str, int] = {}
                 for u in accessor.get_all():
                     for sd in getattr(u, 'security_definitions', []) or []:
@@ -431,7 +431,7 @@ class PortfolioRiskAnalyzer:
             # DuckDB connect + scan per position: 15 positions = ~1.6s, which
             # was most of the dashboard's page time.
             def _load_closes(keys: List[str]) -> Dict[str, Optional['pd.Series']]:
-                ds = DuckDBDataStore(self._history_duckdb_path)
+                ds = DuckDBDataStore(self._history_duckdb_path, report=True)
                 start = _dt.datetime.now() - _dt.timedelta(days=90)
                 frames = ds.read_many(keys, start=start, bar_size='1 day')
                 loaded: Dict[str, Optional['pd.Series']] = {}

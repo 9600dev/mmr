@@ -91,8 +91,11 @@ class TraderServiceApi(RPCHandler):
         return await self.trader.get_portfolio_summary()
 
     @rpcmethod
-    def get_universes(self) -> dict[str, int]:
-        return self.trader.universe_accessor.list_universes_count()
+    async def get_universes(self) -> dict[str, int]:
+        def counts():
+            return self.trader.universe_accessor.list_universes_count()
+
+        return await asyncio.to_thread(counts)
 
     @rpcmethod
     def get_trades(self) -> dict[int, list[Trade]]:
@@ -114,6 +117,12 @@ class TraderServiceApi(RPCHandler):
         """Use the service's database even for a host CLI beside Docker."""
         from trader.data.proposal_store import pending_count
         return await asyncio.to_thread(pending_count, self.trader.duckdb_path)
+
+    @rpcmethod
+    async def get_pending_proposal_value(self) -> float:
+        """A fresh aggregate from the service's book, off the broker loop."""
+        from trader.data.proposal_store import pending_value
+        return await asyncio.to_thread(pending_value, self.trader.duckdb_path)
 
     @rpcmethod
     def get_trade_log(self) -> list[TradeLogSimple]:

@@ -11962,9 +11962,6 @@ class Trader():
         what is absent there. The positions count as read whenever
         ``get_positions`` answered, whatever it answered from.
         """
-        from trader.trading.reconciliation import reconcile
-        from trader.data.proposal_store import ProposalStore
-
         def _action(o):
             return str(getattr(o, 'action', '') or '')
 
@@ -12032,6 +12029,16 @@ class Trader():
             unreadable['positions'] = _named(ex)
             positions = []
 
+        # All IB objects stay on this loop. The snapshot consists solely of
+        # plain values, and waiting for a database lock cannot hold up a fill.
+        return await asyncio.to_thread(
+            self._reconcile_snapshot, open_orders, executions, positions, unreadable,
+            getattr(self, 'ib_account', None) or None)
+
+    def _reconcile_snapshot(self, open_orders, executions, positions, unreadable, account) -> dict:
+        from trader.trading.reconciliation import reconcile
+        from trader.data.proposal_store import ProposalStore
+
         proposals = []
         try:
             store = ProposalStore(self.duckdb_path)
@@ -12049,7 +12056,7 @@ class Trader():
             groups = PositionGroupStore(self.duckdb_path)
             for g in groups.list_groups():
                 if str(getattr(g, 'name', '')).startswith('sleeve_'):
-                    sleeve_symbols.update(groups.get_members(g.name))
+                    sleeve_symbols.update(g.members)
         except Exception as ex:
             logging.warning('reconcile: position-group query failed: %s', ex)
             unreadable['position_groups'] = _named(ex)
@@ -12085,7 +12092,7 @@ class Trader():
                            known_outcomes=known_outcomes, unreadable=unreadable,
                            # the positions above are the pinned account's: another
                            # account's stop on the same instrument does not protect them
-                           account=(getattr(self, 'ib_account', None) or None))
+                           account=account)
         for f in report.findings:
             if f.severity == 'info':
                 # Expected states (sleeve members without stops, journal-known

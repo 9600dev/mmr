@@ -964,7 +964,7 @@ class TickStorage():
         self.duckdb_path = duckdb_path
         self._default_path_said_for: object = _NOTHING_SAID
 
-    def _store(self) -> DuckDBDataStore:
+    def _store(self, *, report=False) -> DuckDBDataStore:
         if self.duckdb_path and (
             self.duckdb_path.endswith('.duckdb')
             or self.duckdb_path.startswith('/')
@@ -979,7 +979,7 @@ class TickStorage():
             if getattr(self, '_default_path_said_for', _NOTHING_SAID) != self.duckdb_path:
                 self._default_path_said_for = self.duckdb_path
                 _say_default_db_path_used(type(self).__name__, self.duckdb_path, db_path)
-        return DuckDBDataStore(db_path)
+        return DuckDBDataStore(db_path, report=True) if report else DuckDBDataStore(db_path)
 
     def series_summary(self) -> pd.DataFrame:
         """One row per stored (symbol, bar_size) series, from a single query.
@@ -989,7 +989,7 @@ class TickStorage():
         known BarSize are excluded — the same rule list_libraries() applies —
         but the excluded row count is LOGGED, never dropped silently.
         """
-        df = self._store().series_summary()
+        df = self._store(report=True).series_summary()
         if df.empty:
             return df
         known = df['bar_size'].isin(BarSize.bar_sizes())

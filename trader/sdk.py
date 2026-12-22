@@ -2236,7 +2236,7 @@ class MMR:
         """
         return self._portfolio_state_with_currencies()[0]
 
-    def _portfolio_state_with_currencies(self) -> tuple:
+    def _portfolio_state_with_currencies(self, *, reporting: bool = False) -> tuple:
         """``(state, base_currency, pnl_currencies)`` — the state plus what
         currency its numbers are in.
 
@@ -2295,9 +2295,19 @@ class MMR:
             state.rpc_errors.append(f'portfolio: {type(e).__name__}: {e}')
 
         try:
-            store = self._proposal_store()
-            pending = store.query(status='PENDING')
-            if pending:
+            # Reports can ask the connected service for the scalar alone.
+            # Proposal creation still reads the store it is about to write.
+            value = None
+            if reporting:
+                try:
+                    value = self._rpc.rpc(return_type=float).get_pending_proposal_value()
+                except AttributeError:
+                    pass  # compatibility with older service adapters
+            if type(value) in (int, float):
+                state.pending_proposal_value = float(value)
+            else:
+                # Never use the default 50-row listing limit for exposure.
+                pending = self._proposal_store().query(status='PENDING', limit=None)
                 state.pending_proposal_value = sum(
                     p.amount for p in pending if p.amount is not None and p.amount == p.amount
                 )
@@ -2318,7 +2328,7 @@ class MMR:
         """
         from trader.trading.position_sizing import PositionSizingConfig, PositionSizer
         config = PositionSizingConfig.load()
-        state, base_currency, pnl_currencies = self._portfolio_state_with_currencies()
+        state, base_currency, pnl_currencies = self._portfolio_state_with_currencies(reporting=True)
         summary = PositionSizer(config, _gate_daily_loss_limit()).session_summary(state)
         return label_session_currency(summary, base_currency, pnl_currencies)
 
@@ -2382,7 +2392,7 @@ class MMR:
         analyzer = PortfolioRiskAnalyzer(duckdb_path, history_duckdb_path,
                                          history_cache=history_cache)
         try:
-            gs = self._group_store()
+            gs = self._group_store(report=True)
         except Exception:
             gs = None
 
@@ -2622,7 +2632,7 @@ class MMR:
             'timestamp': now,
         }
 
-    def _group_store(self):
+    def _group_store(self, *, report=False):
         """Lazy-init PositionGroupStore from config duckdb_path."""
         if not hasattr(self, '_grp_store'):
             cfg = self._container.config()
@@ -2630,6 +2640,8 @@ class MMR:
             if not duckdb_path:
                 raise ValueError("duckdb_path not configured")
             from trader.data.position_groups import PositionGroupStore
+            if report:
+                return PositionGroupStore(duckdb_path, report=True)
             self._grp_store = PositionGroupStore(duckdb_path)
         return self._grp_store
 

@@ -307,14 +307,15 @@ async def test_positions_read_before_the_failure_are_not_a_read(trader):
 async def test_sleeve_members_read_before_the_failure_are_not_a_read(trader, monkeypatch):
     """Two sleeves; the first one's members are read, the second read fails."""
     PositionGroupStore(trader.duckdb_path).create_group('sleeve_zz')
-    members = PositionGroupStore.get_members
+    list_groups = PositionGroupStore.list_groups
 
-    def get_members(self, name):
-        if name == 'sleeve_zz':
-            _locked()
-        return members(self, name)
+    def interrupted_groups(self):
+        for group in list_groups(self):
+            if group.name == 'sleeve_zz':
+                _locked()
+            yield group
 
-    monkeypatch.setattr(PositionGroupStore, 'get_members', get_members)
+    monkeypatch.setattr(PositionGroupStore, 'list_groups', interrupted_groups)
     report = await trader.reconcile_with_broker()
     assert list(report['unreadable']) == ['position_groups']
     assert _findings(report) == _sorted(INCOMPLETE['position_groups'][0])
