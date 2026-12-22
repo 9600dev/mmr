@@ -46,7 +46,9 @@ Safety rails, in the order they are checked:
   7. Everything the executioner already enforces server-side (trading
      filter, risk gate: position size, daily loss, open orders, signal rate).
 """
+import contextlib
 import datetime as dt
+import functools
 import hashlib
 import json
 import os
@@ -647,7 +649,58 @@ class AutoExecState:
         # OPEN intents whose exit rule could not be kept and has been said so:
         # apply_fill runs again for every later fill of the same order.
         self._unkept_rule_reported: set[str] = set()
+        self._pass_reads: Optional[tuple[int, dict]] = None     # (thread, answers), inside one_pass
+        self._writes = 0
         self._ensure_tables()
+
+    # -- one read per management pass ------------------------------------------
+    #
+    # A pass asks for the same rows again and again: about eleven times for
+    # each holding, every second, and the file is closed to every other
+    # process while it is open here - the risk gate gives up on its order
+    # history after 2 s and refuses the opening. Inside ``one_pass`` the
+    # thread that entered it reads each of them once. These tables have one
+    # writer, this object, and whatever it writes drops the answers kept: an
+    # answer is never older than the last write (STRAT-2, review of 2026-12-22).
+
+    @contextlib.contextmanager
+    def one_pass(self):
+        if self._pass_reads is not None:
+            yield
+            return
+        self._pass_reads = (threading.get_ident(), {})
+        try:
+            yield
+        finally:
+            self._pass_reads = None
+
+    def _in_pass(self) -> bool:
+        reads = self._pass_reads
+        return reads is not None and reads[0] == threading.get_ident()
+
+    def _once(self, what: str, read: Callable[[], Any]) -> Any:
+        """``read()``, or what it answered earlier in this pass."""
+        reads = self._pass_reads
+        if reads is None or reads[0] != threading.get_ident():
+            return read()
+        answers = reads[1]
+        if what not in answers:
+            writes, answer = self._writes, read()
+            if writes != self._writes:
+                return answer
+            answers[what] = answer
+        return answers[what]
+
+    def _write(self, run: Callable[..., Any], *args, **kwargs) -> Any:
+        """Every write to these tables: what a pass has read is dropped,
+        whether the write succeeded or not."""
+        try:
+            return run(*args, **kwargs)
+        finally:
+            self._writes += 1
+            reads = self._pass_reads
+            if reads is not None:
+                reads[1].clear()
 
     def _ensure_tables(self):
         def _create(conn):
@@ -734,7 +787,7 @@ class AutoExecState:
             conn.execute('DELETE FROM auto_exec_account')
             conn.execute('INSERT INTO auto_exec_account VALUES (?, ?, ?)',
                          [str(account), dt.datetime.now(), str(how)])
-        self.db.execute_atomic(_bind)
+        self._write(self.db.execute_atomic, _bind)
 
     def outstanding(self) -> list[dict]:
         """The OPEN holdings, each with the ids of the intents whose fills opened it.
@@ -768,7 +821,8 @@ class AutoExecState:
 
     def log_decision(self, strategy: str, conid: int, bar_ts, action: str,
                      decision: str, reason: str, *, intent_id: Optional[str] = None):
-        self.db.execute(
+        self._write(
+            self.db.execute,
             "INSERT INTO auto_exec_bar_log "
             "(strategy, conid, bar_ts, action, decision, reason, created, intent_id) "
             "VALUES (?, ?, ?, ?, ?, ?, ?, ?)",
@@ -804,30 +858,56 @@ class AutoExecState:
     # -- position attribution --------------------------------------------------
 
     def open_position(self, strategy: str, conid: int) -> Optional[dict]:
+        if not self._in_pass():
+            return self.db.execute_atomic(
+                lambda conn: next((self._holding(conn, row) for row in self._open_rows(
+                    conn, ' AND strategy=? AND conid=? LIMIT 1', [strategy, conid])), None))
+        found = self._once('holdings', self._every_open_position).get((strategy, int(conid)))
+        if isinstance(found, Exception):
+            raise found
+        return None if found is None else dict(found)
+
+    def _every_open_position(self) -> dict:
+        """Every OPEN holding as ``open_position`` answers it, by (strategy,
+        conid). A row that cannot be read is kept as its error, for whoever
+        asks for that holding: it is not the others' failure."""
         def _read(conn):
-            row = conn.execute(
-                "SELECT quantity, entry_bar_ts, close_by_time, max_hold_bars, proposal_id, "
-                "protective_order_id, lots, ownership_epoch, ownership_started_at "
-                "FROM auto_exec_positions WHERE strategy=? AND conid=? AND status='OPEN' LIMIT 1",
-                [strategy, conid]).fetchone()
-            if row is None:
-                return None
-            average, reason = self._owned_average_cost(conn, row[7], float(row[0]))
-            return {
-                'quantity': row[0],
-                'entry_bar_ts': row[1],
-                'close_by_time': dt.time.fromisoformat(row[2]) if row[2] else None,
-                'max_hold_bars': row[3],
-                'proposal_id': row[4],
-                'protective_order_id': row[5],
-                'lots': int(row[6]) if row[6] else 1,  # pre-migration rows = 1 lot
-                'ownership_epoch': row[7],
-                'ownership_started_at': row[8],
-                'avg_cost': average,
-                'cost_evaluable': average is not None,
-                'cost_unavailable_reason': reason,
-            }
+            holdings: dict = {}
+            for row in self._open_rows(conn):
+                key = (row[9], int(row[10]))
+                if key in holdings:
+                    continue
+                try:
+                    holdings[key] = self._holding(conn, row)
+                except Exception as exc:
+                    holdings[key] = exc
+            return holdings
         return self.db.execute_atomic(_read)
+
+    @staticmethod
+    def _open_rows(conn, which: str = '', params=()) -> list:
+        return conn.execute(
+            "SELECT quantity, entry_bar_ts, close_by_time, max_hold_bars, proposal_id, "
+            "protective_order_id, lots, ownership_epoch, ownership_started_at, strategy, conid "
+            f"FROM auto_exec_positions WHERE status='OPEN'{which}", list(params)).fetchall()
+
+    @classmethod
+    def _holding(cls, conn, row) -> dict:
+        average, reason = cls._owned_average_cost(conn, row[7], float(row[0]))
+        return {
+            'quantity': row[0],
+            'entry_bar_ts': row[1],
+            'close_by_time': dt.time.fromisoformat(row[2]) if row[2] else None,
+            'max_hold_bars': row[3],
+            'proposal_id': row[4],
+            'protective_order_id': row[5],
+            'lots': int(row[6]) if row[6] else 1,  # pre-migration rows = 1 lot
+            'ownership_epoch': row[7],
+            'ownership_started_at': row[8],
+            'avg_cost': average,
+            'cost_evaluable': average is not None,
+            'cost_unavailable_reason': reason,
+        }
 
     @staticmethod
     def _owned_average_cost(conn, epoch, expected_quantity):
@@ -904,25 +984,23 @@ class AutoExecState:
         Earlier missing endpoints and migrated holdings remain explicitly
         unknown; a present cumulative average cannot invent their fill split.
         """
-        query = (
-            'SELECT DISTINCT e.intent_id FROM auto_exec_cost_events e '
+        rows = self._once('unpriced', lambda: self.db.execute(
+            'SELECT DISTINCT e.intent_id, p.strategy, p.conid FROM auto_exec_cost_events e '
             'JOIN auto_exec_positions p ON p.ownership_epoch=e.ownership_epoch '
             'JOIN auto_exec_fill_progress f ON f.intent_id=e.intent_id '
             "WHERE p.status='OPEN' AND e.attributed_delta>0 "
             'AND e.end_quantity=f.quantity AND e.cumulative_quote_notional IS NULL '
-            'AND NOT e.price_conflict')
-        params = []
-        if strategy is not None:
-            query += ' AND p.strategy=?'
-            params.append(strategy)
-        if conid is not None:
-            query += ' AND p.conid=?'
-            params.append(conid)
-        rows = self.db.execute(query, params, fetch='all')
-        return {row[0] for row in rows}
+            'AND NOT e.price_conflict', fetch='all'))
+        return {row[0] for row in rows if (strategy is None or row[1] == strategy)
+                and (conid is None or int(row[2]) == int(conid))}
 
     def set_protective(self, strategy: str, conid: int, order_id: Optional[int]):
-        self.db.execute(
+        if self._in_pass():
+            holding = self.open_position(strategy, conid)
+            if holding is not None and holding['protective_order_id'] == order_id:
+                return      # recorded already: asked on every pass, of every holding
+        self._write(
+            self.db.execute,
             "UPDATE auto_exec_positions SET protective_order_id=?, updated=? "
             "WHERE strategy=? AND conid=? AND status='OPEN'",
             [order_id, dt.datetime.now(), strategy, conid])
@@ -930,7 +1008,8 @@ class AutoExecState:
     def record_open(self, strategy: str, conid: int, quantity: float, bar_ts,
                     proposal_id: Optional[int],
                     close_by_time: Optional[dt.time], max_hold_bars: Optional[int]):
-        self.db.execute(
+        self._write(
+            self.db.execute,
             "INSERT INTO auto_exec_positions "
             "(strategy, conid, quantity, entry_bar_ts, entry_time, proposal_id, "
             " close_by_time, max_hold_bars, status, closed_reason, close_proposal_id, "
@@ -980,7 +1059,7 @@ class AutoExecState:
                          [sequence, epoch, attestation, 0.0, quantity, quantity, avg_cost * quantity])
             return {'strategy': strategy, 'conid': conid, 'quantity': quantity, 'avg_cost': avg_cost,
                     'ownership_epoch': epoch, 'ownership_started_at': started}
-        return self.db.execute_atomic(_adopt)
+        return self._write(self.db.execute_atomic, _adopt)
 
     def record_exit_policy(self, strategy: str, conid: int, ownership_epoch: Optional[str],
                            bar_size_seconds: float, session_tz: str) -> bool:
@@ -1005,7 +1084,7 @@ class AutoExecState:
                 "UPDATE auto_exec_positions SET exit_bar_size_seconds=?, exit_session_tz=? "
                 "WHERE strategy=? AND conid=? AND status='OPEN'", [seconds, zone, strategy, conid])
             return True
-        return self.db.execute_atomic(_record)
+        return self._write(self.db.execute_atomic, _record)
 
     def record_add(self, strategy: str, conid: int, quantity_delta: float, bar_ts,
                    proposal_id: Optional[int],
@@ -1015,7 +1094,8 @@ class AutoExecState:
         the same semantics the backtester applies to stacked entries.
         ``proposal_id`` tracks the latest add; per-lot audit detail lives in
         the proposal store and event store."""
-        self.db.execute(
+        self._write(
+            self.db.execute,
             "UPDATE auto_exec_positions SET quantity = quantity + ?, "
             "lots = COALESCE(lots, 1) + 1, entry_bar_ts = ?, proposal_id = ?, "
             "close_by_time = ?, max_hold_bars = ?, updated = ? "
@@ -1026,16 +1106,17 @@ class AutoExecState:
 
     def record_close(self, strategy: str, conid: int, status: str, reason: str,
                      close_proposal_id: Optional[int] = None):
-        self.db.execute(
+        self._write(
+            self.db.execute,
             "UPDATE auto_exec_positions SET status=?, closed_reason=?, close_proposal_id=?, updated=? "
             "WHERE strategy=? AND conid=? AND status='OPEN'",
             [status, reason, close_proposal_id, dt.datetime.now(), strategy, conid])
 
     def all_open(self) -> list:
-        rows = self.db.execute(
+        rows = self._once('open', lambda: self.db.execute(
             "SELECT strategy, conid, quantity, entry_bar_ts, protective_order_id "
-            "FROM auto_exec_positions WHERE status='OPEN'", fetch='all')
-        return rows or []
+            "FROM auto_exec_positions WHERE status='OPEN'", fetch='all'))
+        return list(rows or [])
 
     def ownership_snapshot(self, intents: list[dict]) -> tuple[list[dict], dict[str, float]]:
         """Read owned inventory and its applied fill progress in one transaction.
@@ -1140,6 +1221,8 @@ class AutoExecState:
         if reducing and (payload.get('attribution_unresolved')
                          or payload.get('ownership_epoch') is None):
             return 0.0  # do not consume evidence until its ownership is proven
+        if reducing and not cumulative > 0:
+            return 0.0  # a working stop, on every pass: nothing executed, nothing to apply or to price
         strategy, conid = intent['strategy'], intent['conid']
         close_by, hold, dropped = None, None, []
         if intent['kind'] == 'OPEN':
@@ -1213,7 +1296,7 @@ class AutoExecState:
                     payload.get('ownership_epoch') is None or payload['ownership_epoch'] != position[1]):
                 return 0.0  # this receipt belongs to an older holding, not the current row
             return delta
-        applied_delta = self.db.execute_atomic(_apply)
+        applied_delta = self._write(self.db.execute_atomic, _apply)
         if applied_delta:
             self._say_rule_not_kept(intent, dropped)
         return applied_delta
@@ -1273,6 +1356,15 @@ class _FilledCells:
 # ---------------------------------------------------------------------------
 # The executor.
 # ---------------------------------------------------------------------------
+
+def _reading_each_table_once(method):
+    """The method, inside ``AutoExecState.one_pass``."""
+    @functools.wraps(method)
+    def in_one_pass(self, *args, **kwargs):
+        with self.state.one_pass():
+            return method(self, *args, **kwargs)
+    return in_one_pass
+
 
 class AutoExecutor:
     KILL_SWITCH_ENV = 'MMR_AUTO_EXECUTE_DISABLED'
@@ -1420,7 +1512,7 @@ class AutoExecutor:
             with self._view_lock:
                 if self._open_view:
                     return True
-            return any(row['status'] not in TERMINAL for row in self.intents.cached())
+            return bool(self.intents.cached(active=True))
         except Exception:
             return False
 
@@ -2947,7 +3039,11 @@ class AutoExecutor:
     def _load_open_view(self):
         # Hydrate every intent kind before the restart read model becomes
         # available: a CLOSE/protective fill can commit before its journal ack.
-        intents = self.intents.all()
+        # Read-only here: these are the store's own entries, not copies.
+        intents = self.intents.view()
+        by_owner: dict[tuple, list] = {}
+        for row in intents:
+            by_owner.setdefault((row['strategy'], row['conid']), []).append(row)
         positions, checkpoints = self.state.ownership_snapshot(intents)
         view = {}
         managed = []
@@ -2957,8 +3053,7 @@ class AutoExecutor:
             strategy, conid = position['strategy'], position['conid']
             entry_bar_ts = position['entry_bar_ts']
             view[(strategy, conid)] = entry_bar_ts
-            owned_intents = [row for row in intents
-                             if (row['strategy'], row['conid']) == (strategy, conid)]
+            owned_intents = by_owner.get((strategy, conid), [])
             history = [row for row in owned_intents if row['kind'] == 'OPEN']
             payload = history[-1]['payload'] if history else {}
             # The interval and session recorded with the holding itself
@@ -3006,6 +3101,7 @@ class AutoExecutor:
         with self._view_lock:
             self._status_view = metrics
 
+    @_reading_each_table_once
     def manage_positions(self):
         """Reconcile pending executions, retry exits and repair every holding.
 
@@ -3029,14 +3125,14 @@ class AutoExecutor:
         # Broker completion is separate from fulfilling the retained exit
         # request. A smaller old order can fill while a newer due request or
         # an unresolved opening still leaves owned inventory to reduce.
-        for intent in self.intents.all(kind='CLOSE'):
+        for intent in self.intents.all(kind='CLOSE', where=self._exit_still_wanted):
             self._isolated('finish close request', intent, self._finish_close_request)
         # An emergency SELL that was seen filled: the stop of the holding it
         # sold out. After every close has been advanced, and unable to stop
         # the repair of the other holdings' stops below.
         try:
-            marked = [intent for intent in self.intents.all(kind='CLOSE')
-                      if intent['payload'].get('stop_after_fill') in ('due', 'part')]
+            marked = self.intents.all(
+                kind='CLOSE', where=lambda intent: intent['payload'].get('stop_after_fill') in ('due', 'part'))
         except Exception:
             logging.exception('auto-executor: the stops of filled emergency SELLs could not be looked up; '
                               'asked again at the next management pass')
@@ -4825,8 +4921,7 @@ class AutoExecutor:
         try:
             # Last durable observations only: this runs on the exit path, which
             # must not depend on a journal read succeeding right now.
-            closes = [item for item in self.intents.cached()
-                      if (item['strategy'], item['conid'], item['kind']) == (strategy, conid, 'CLOSE')]
+            closes = self.intents.cached(strategy=strategy, conid=conid, kind='CLOSE')
             for other in closes:
                 if other['intent_id'] == intent['intent_id'] or other['status'] in TERMINAL:
                     continue
@@ -4863,8 +4958,7 @@ class AutoExecutor:
         try:
             openings = self.intents.all(strategy=strategy, conid=conid, kind='OPEN')
         except Exception:
-            openings = [item for item in self.intents.cached()
-                        if (item['strategy'], item['conid'], item['kind']) == (strategy, conid, 'OPEN')]
+            openings = self.intents.cached(strategy=strategy, conid=conid, kind='OPEN')
         openings = [item for item in openings if item['status'] not in TERMINAL
                     or cached_position and item['intent_id'] in self._unpublished_open_fills]
         return dict(positions=([dict(entry_bar_ts=self._entry_text(position['entry_bar_ts']),
@@ -4880,11 +4974,10 @@ class AutoExecutor:
             if (self._entry_matches(captured['entry_bar_ts'], position)
                     and captured.get('proposal_id') == position.get('proposal_id')):
                 return True
-        cached = {item['intent_id']: item for item in self.intents.cached()}
         for intent_id, captured in scope['openings'].items():
             proposal_id = captured.get('proposal_id')
             if proposal_id is None:
-                opening = cached.get(intent_id)
+                opening = self.intents.last_known(intent_id)
                 if (opening is not None and opening['kind'] == 'OPEN'
                         and self._entry_text(opening['payload']['bar_ts']) == captured['entry_bar_ts']):
                     proposal_id = opening['payload'].get('proposal_id')
@@ -4923,10 +5016,9 @@ class AutoExecutor:
             raise
         except Exception:
             logging.exception('auto-executor: durable exit journal unavailable; retaining emergency reduction')
-            parents = [item for item in self.intents.cached()
-                       if (item['strategy'], item['conid'], item['kind']) == (strategy_name, conid, 'CLOSE')
-                       and item['status'] not in TERMINAL
-                       and ((scope is not None and item['payload'].get('policy_entry_bar_ts') is None
+            parents = [item for item in self.intents.cached(strategy=strategy_name, conid=conid,
+                                                            kind='CLOSE', active=True)
+                       if ((scope is not None and item['payload'].get('policy_entry_bar_ts') is None
                              and merge_exit_scopes(item['payload'].get('explicit_exit_scope'), scope)
                              == item['payload'].get('explicit_exit_scope'))
                             or (scope is None and (
@@ -5011,14 +5103,21 @@ class AutoExecutor:
         return (self._entry_matches(intent['payload'].get('policy_entry_bar_ts'), position)
                 and self._entry_matches(intent['payload'].get('request_entry_bar_ts'), position))
 
+    @staticmethod
+    def _exit_still_wanted(intent) -> bool:
+        """A finished close attempt whose exit request is still to be met."""
+        if intent['status'] not in TERMINAL:
+            return False
+        payload = intent['payload']
+        return bool(payload.get('successor_exit')
+                    or payload.get('exit_request_active', intent['status'] in ('CANCELLED', 'REJECTED')))
+
     def _finish_close_request(self, intent):
         """Move terminal attempts' still-valid demand to one residual close."""
-        if intent['status'] not in TERMINAL:
+        if not self._exit_still_wanted(intent):
             return
         payload = intent['payload']
         successor = payload.get('successor_exit')
-        if not successor and not payload.get('exit_request_active', intent['status'] in ('CANCELLED', 'REJECTED')):
-            return
         strategy, conid = intent['strategy'], intent['conid']
         position = self.state.open_position(strategy, conid)
         token = successor['request_id'] if successor else None
@@ -6198,14 +6297,15 @@ class AutoExecutor:
         failed_keys = self._volatile('_reconcile_failed_keys', set)
         if every_intent:
             failed_keys.clear()
-        for intent in self.intents.all(strategy=strategy, conid=conid):
+        def can_change(intent) -> bool:
             if intent['status'] in ('REJECTED', 'RESOLVED'):
-                continue
-            if intent['status'] == 'FILLED' and not (intent['kind'] == 'OPEN'
-                                                     and intent['intent_id'] in unpriced):
-                continue
-            if intent['status'] == 'CANCELLED' and intent['payload'].get('reconciled_terminal'):
-                continue  # settled: fills checkpointed, nothing left to observe
+                return False
+            if intent['status'] == 'FILLED':
+                return intent['kind'] == 'OPEN' and intent['intent_id'] in unpriced
+            # CANCELLED and settled: fills checkpointed, nothing left to observe
+            return not (intent['status'] == 'CANCELLED' and intent['payload'].get('reconciled_terminal'))
+
+        for intent in self.intents.all(strategy=strategy, conid=conid, where=can_change):
             # Only broker-terminal statuses settle. An UNKNOWN/SUBMITTING
             # intent is re-read every cycle even without order ids: a failed
             # scoped read must be retried as soon as the transport recovers.
@@ -6730,7 +6830,11 @@ class AutoExecutor:
         orders = snapshot.get('orders', [])
         if hasattr(orders, 'to_dict'):
             orders = orders.to_dict('records')
-        existing = self.intents.all()
+        # Only these are compared below: the intents of the holdings asked
+        # about, and an emergency exit by its own id.
+        owners = {(row[0], int(row[1])) for row in positions}
+        existing = self.intents.all(where=lambda row: (row['strategy'], row['conid']) in owners
+                                    or row['intent_id'].startswith('emergency-'))
         for owner, instrument, _qty, entry, tracked in positions:
             position = self.state.open_position(owner, int(instrument))
             if position is None:

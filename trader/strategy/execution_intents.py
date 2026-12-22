@@ -6,6 +6,7 @@ inferred from the quantity requested or from an aggregate account position.
 """
 from __future__ import annotations
 
+import contextlib
 import datetime as dt
 import hashlib
 import copy
@@ -13,6 +14,7 @@ import threading
 import json
 import time
 import uuid
+from collections.abc import Callable
 from typing import Optional
 
 import deal
@@ -72,6 +74,10 @@ class IntentStore:
     def __init__(self, database_path: str):
         self.journal = ExecutionJournal(database_path)
         self._cache: dict[str, dict] = {}
+        # The stored row each cache entry was decoded from. A management pass
+        # reads every intent there ever was, several times; only a row that
+        # has changed is decoded again (STRAT-5, review of 2026-12-22).
+        self._cached_from: dict[str, tuple] = {}
         self._cache_lock = threading.RLock()
         # One checkpoint per entry epoch, not an ever-growing set of bars.
         # Hydrate before runtime admission begins so overflow decisions after
@@ -147,12 +153,31 @@ class IntentStore:
     def _remember(self, intent):
         with self._cache_lock:
             self._cache[intent['intent_id']] = copy.deepcopy(intent)
+            self._cached_from.pop(intent['intent_id'], None)
         return intent
 
-    def cached(self) -> list[dict]:
+    def _shared(self, row) -> dict:
+        """The cache's own entry for a stored row: to be read, never changed."""
+        stored = tuple(row)
+        with self._cache_lock:
+            if self._cached_from.get(stored[0]) != stored:
+                self._cache[stored[0]] = self._decode(row)
+                self._cached_from[stored[0]] = stored
+            return self._cache[stored[0]]
+
+    def cached(self, *, strategy=None, conid=None, kind=None, active=False) -> list[dict]:
         """Last durable observations, available during a local storage outage."""
         with self._cache_lock:
-            return copy.deepcopy(list(self._cache.values()))
+            return [copy.deepcopy(row) for row in self._cache.values()
+                    if (strategy is None or row['strategy'] == strategy)
+                    and (conid is None or row['conid'] == conid)
+                    and (kind is None or row['kind'] == kind)
+                    and not (active and row['status'] in TERMINAL)]
+
+    def last_known(self, intent_id: str) -> dict | None:
+        """One intent as last observed (``cached``), or None."""
+        with self._cache_lock:
+            return copy.deepcopy(self._cache.get(intent_id))
 
     def has_pending_open(self, strategy: str, conid: int) -> bool:
         """Loop-safe admission check using only last durable observations."""
@@ -173,7 +198,31 @@ class IntentStore:
             row = conn.execute('SELECT * FROM execution_intents WHERE intent_id=?', [intent_id]).fetchone()
         return self._remember(self._decode(row)) if row else None
 
-    def all(self, *, strategy=None, conid=None, kind=None, active=False) -> list[dict]:
+    def all(self, *, strategy=None, conid=None, kind=None, active=False,
+            where: Optional[Callable[[dict], bool]] = None) -> list[dict]:
+        """The stored intents, oldest change first, each the caller's own copy.
+
+        ``where`` leaves out rows the caller would skip anyway, before they
+        are copied; every row is remembered all the same. It is shown the
+        cache's entry and must not change it. A row it cannot judge is handed
+        over: what is wrong with it is met where the caller handles one
+        intent, not here, where it would stop the whole read.
+        """
+        def wanted(row) -> bool:
+            try:
+                return where is None or bool(where(row))
+            except Exception:
+                return True
+        with self._rows(strategy, conid, kind, active) as rows:
+            return [self._decode(row) for row in rows if wanted(self._shared(row))]
+
+    def view(self) -> list[dict]:
+        """Every stored intent, oldest change first, to be read and never changed."""
+        with self._rows() as rows:
+            return [self._shared(row) for row in rows]
+
+    @contextlib.contextmanager
+    def _rows(self, strategy=None, conid=None, kind=None, active=False):
         query = 'SELECT * FROM execution_intents WHERE 1=1'
         params = []
         for column, value in [('strategy', strategy), ('conid', conid), ('kind', kind)]:
@@ -184,7 +233,7 @@ class IntentStore:
             query += " AND status NOT IN ('FILLED','CANCELLED','REJECTED','RESOLVED')"
         query += ' ORDER BY updated, intent_id'
         with self.journal.transaction() as conn:
-            return [self._remember(self._decode(row)) for row in conn.execute(query, params).fetchall()]
+            yield conn.execute(query, params).fetchall()
 
     def create(self, strategy: str, conid: int, kind: str, payload: dict,
                status: str = 'CREATED') -> dict:
