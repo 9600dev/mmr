@@ -696,7 +696,8 @@ old basis), intraday bars fail the symbol with the repair command.
   current basis as it happens). The incremental path refuses a rebuild that
   would leave one on the old basis; the forced path does not look.
 - **I4. Vendor 1-minute bars that carry a cumulative day volume** (found
-  2026-12-09 while measuring M5; NOT fixed). TwelveData's 1-minute series
+  2026-12-09 while measuring M5; FIXED for new downloads 2026-12-23, stored
+  bars still OPEN). TwelveData's 1-minute series
   (`prepost=true`) contains isolated bars whose volume is the day's running
   total up to that minute, not the minute's: GOOGL 2026-12-04 has eight
   (10:02 5.2M, 10:28 6.9M, 11:06 8.5M, 11:12 8.8M, 11:14 8.9M, 11:20 9.3M,
@@ -708,17 +709,26 @@ old basis), intraday bars fail the symbol with the repair command.
   bar's. Rough prevalence, last 60 days, US vendor series, opening and closing
   minutes left out: 9,708 of 20,498 symbol-days have a bar holding more than
   15% of that day's 1-minute volume (an upper bound - thin names do that
-  honestly). IB-sourced 1-minute bars (they carry a trade count) do not show
-  the pattern but report about a tenth of the consolidated volume on this
-  account's feed, so one stored series mixes two volume scales day by day.
-  **Who reads it:** anything that uses 1-minute volume - a VWAP, ORB's
-  relative-volume filter - in a backtest over these series, and a live
-  frame's history half on the days the nightly refresh filled before the
-  runtime primed them. Prices are unaffected. A rule would be: a 1-minute
-  bar's volume above the day's daily volume is impossible, and one above a
-  large share of it outside the auctions is a warning; what to DO with such
-  a bar (drop the volume, re-derive it from neighbours, quarantine) is a
-  decision, not a patch.
+  honestly).
+  **The rule** (`trader/data/running_total.py`): a volume equal to what traded
+  before it that day, less 1% to plus five usual minutes, is a total, and what
+  traded before is subtracted. 31,818 stored bars of 512 instruments since July 2026
+  meet it, on nearly a third of the stock-days; 42 of 42 sampled were totals by Massive's bars. An excess
+  above that is often a real trade and is left alone.
+  **IB's tenth** had another cause: the bars were asked for on the stock's
+  listing exchange. Since 2026-12-23 stream and history go through SMART.
+  **Open:** the bars already stored, of both kinds. TwelveData's are repaired
+  from the stored series itself, by the same rule, with
+  `scripts/repair_running_totals.py --apply`; IB's need a forced download.
+  Until then a backtest that reads 1-minute volume (a VWAP, ORB's
+  relative-volume filter) reads them. Prices are unaffected by the first kind.
+- **I6. A market order in a stock with no stream has no value in the audit
+  trail** (found 2026-12-22): `could not value BUY ... (no limit, stop or cached
+  price)`, a WARNING of `TradeExecutioner._log_event` after the order went out on
+  a one-time quote. A daily turnover cap (off by default) values it at its fill
+  price; only while it is unfilled, or when it never fills, does the cap refuse
+  the day's further openings as unevaluable. The quote the order was judged on
+  is known at that point and could be recorded.
 - **I3. Sources that adjust for dividends.** None here does (measured on
   TwelveData; IB `TRADES` is split-adjusted only). One that did would read as
   rebased at every ex-date and be re-downloaded whole each time - correct, and
@@ -1045,7 +1055,7 @@ of E the snapshot subscriptions and the shortable-shares stream are done.
   traceback noise after a reconnect).
 - **Cluster H**: L1 (the rest) to L6, and the EARLY session.
 - **Cluster I**: I1 (priming writes are not checked for adjustment seams),
-  I2, I4 (vendor 1-minute volume), I3.
+  I2, I4 (1-minute volume: the bars already stored), I6, I3.
 - **Cluster J**: everything in it is something not established; J5 (nothing
   about a live gateway has been measured) stands before arming one.
 - **Cluster K**: K1 to K5.
