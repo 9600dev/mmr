@@ -53,8 +53,10 @@ WHAT IT RECORDS (history DuckDB, created by the first ``--apply``)
 WHICH SPLITS A RUN LOOKS AT
     With a basis on record, the splits executed since ``OVERLAP_DAYS`` before
     it - everything older was settled by the run that recorded it, and the
-    overlap picks up a split the vendor listed late. With no basis on record,
-    or with ``--full``, every split of every stored ticker (about 1,400 vendor
+    overlap picks up a split the vendor listed late. Every ticker on record in
+    pit_split_refusals is looked at as well, whenever its split was, so that a
+    refusal ends when its cause does. With no basis on record, or with
+    ``--full``, every split of every stored ticker (about 1,400 vendor
     requests). ``--since`` and ``--tickers`` narrow it by hand. The window
     always reaches back past the recorded basis, so a nightly run cannot leave
     a gap however long the job was down.
@@ -336,7 +338,8 @@ def run(db, split_rows: Iterable[Mapping[str, Any]], client, *, run_date: dt.dat
                     ``split_to``; any dated after ``run_date`` is ignored.
     ``client``      ``list_aggs(ticker, 1, 'day', from, to, adjusted=..., ...)``.
     ``tickers``     only these (the basis is then not recorded).
-    ``since``       only tickers with a split executed on or after this day.
+    ``since``       only tickers with a split executed on or after this day, and
+                    those already refused, whenever their split was.
     ``accept_refusals``  record the basis even though this run refuses a split
                     for the first time (the refused tickers are still refused,
                     recorded and named in the basis row; the exit is still 1).
@@ -356,6 +359,7 @@ def run(db, split_rows: Iterable[Mapping[str, Any]], client, *, run_date: dt.dat
         if missing not in spans:
             log(f'SKIP    {missing:<7} not stored in pit_daily_bars')
 
+    standing = _standing_refusals(db)
     selected: Dict[str, List[SplitEvent]] = {}
     for ticker, (first_day, _) in spans.items():
         relevant = pa.relevant_events(events_by_ticker.get(ticker, []), first_day, run_date)
@@ -363,16 +367,16 @@ def run(db, split_rows: Iterable[Mapping[str, Any]], client, *, run_date: dt.dat
             if wanted:
                 log(f'SKIP    {ticker:<7} no split after its first stored day ({first_day}): nothing to check')
             continue
-        if since is not None and not any(day >= since for day, _ in relevant):
+        if since is not None and ticker not in standing and not any(day >= since for day, _ in relevant):
             continue
         selected[ticker] = relevant
     names = sorted(selected)
-    scope = f', {len(names)} with a split to check' + (f' executed since {since}' if since else '')
+    scope = f', {len(names)} with a split to check' + (
+        f' executed since {since} or a refusal on record' if since else '')
     log(f'{"APPLY" if apply else "DRY RUN"}: run date {run_date}; {len(spans)} stored tickers{scope}')
 
     stored = _stored_closes(db, names)
     prior = _prior_adjustments(db)
-    standing = _standing_refusals(db)
     previous_basis = recorded_basis(db)
     if apply:
         for ddl in (AUDIT_DDL, REFUSALS_DDL, BASIS_DDL):
@@ -419,6 +423,9 @@ def run(db, split_rows: Iterable[Mapping[str, Any]], client, *, run_date: dt.dat
             log(f'NOTE     {ticker:<7} {note.day} stored close {note.stored_close:g} vs vendor '
                 f'{note.reference_close * note.factor:g} ({100 * (math.exp(note.residual) - 1):+.1f}%): '
                 'no split explains it; its basis follows its neighbours and the difference is left as it is')
+        for day in plan.unjudged_days:
+            log(f'NOTE     {ticker:<7} {day} the vendor\'s adjusted series has no bar for this day; it is not '
+                'before the last split, so it is on the current basis')
         if plan.verdict == pa.REFUSED:
             result.refused.append(plan)
             log(f'REFUSED  {ticker:<7} [{plan.reason}] {plan.detail}')

@@ -41,6 +41,13 @@ and off by an ordinary amount is given that basis and reported as a price
 discrepancy - its difference from the reference is kept exactly as it was,
 since no split explains it.
 
+A stored day on or after the ticker's LAST split was fetched after it and
+cannot lack it, so its basis is known without the reference: one or two such
+days in a row that the reference has no bar for are named and are not a
+refusal. (Friday 2026-12-11 was missing from the vendor's series of SNDK, SOXX
+and six more, and each was refused whole.) A longer hole is a series that is
+not this ticker's, and a hole before the last split is where a junction may be.
+
 Two things the reference cannot be taken at its word for:
 
 A SPLIT IT DOES NOT CARRY (PSTV 25:1 reverse, 2026-04-02: the vendor's own
@@ -89,6 +96,9 @@ MAX_TRAILING_SPLITS = 4
 # Newest stored days the vendor's adjusted series may not have reached yet
 # (see plan_ticker). More than this is a series that stopped, not a late bar.
 MAX_UNPUBLISHED_DAYS = 2
+# Days in a row, on or after the last split, that the reference may have no bar
+# for without the ticker being refused.
+MAX_UNCOVERED_RUN = 2
 # The diagnosis of a refusal tries 3**n combinations.
 _HINT_MAX_SPLITS = 8
 
@@ -148,6 +158,9 @@ class TickerPlan:
     # newest stored days the vendor's adjusted series has not reached yet: not
     # judged this run, on the current basis by construction (see plan_ticker)
     unpublished_days: int = 0
+    # days since the last split that the vendor's series has no bar for: not
+    # judged, on the current basis by construction
+    unjudged_days: Tuple[dt.date, ...] = ()
 
     @property
     def rows_to_change(self) -> int:
@@ -444,6 +457,15 @@ def plan_ticker(ticker: str,
         days = days[:len(days) - len(unpublished)]
     else:
         unpublished = []
+    # -- days since the last split that the reference has no bar for -------------
+    # On the current basis too, for the same reason (see the module docstring).
+    unjudged: List[dt.date] = []
+    for uncovered, group in itertools.groupby(
+            days, key=lambda d: all_dates[-1] <= d[0] < ref_days[-1] and d[0] not in ref and _usable(d[1])):
+        run = [day for day, _ in group]
+        if uncovered and len(run) <= MAX_UNCOVERED_RUN:
+            unjudged += run
+    days = [d for d in days if d[0] not in unjudged]
     if len(trailing) > MAX_TRAILING_SPLITS:
         hypotheses: List[Tuple[SplitEvent, ...]] = [tuple(trailing)]
     else:
@@ -503,7 +525,8 @@ def plan_ticker(ticker: str,
                             factor=_product(reading.missing[i]), residual=reading.residuals[i])
                   for i, state in enumerate(reading.states) if state == _NOTE)
     return TickerPlan(ticker=ticker, verdict=ADJUST if segments else CLEAN, stored_days=n_days,
-                      segments=segments, price_notes=notes, unpublished_days=len(unpublished))
+                      segments=segments, price_notes=notes, unpublished_days=len(unpublished),
+                      unjudged_days=tuple(unjudged))
 
 
 def already_applied(segment: Segment, prior: Sequence[AppliedAdjustment]) -> Optional[AppliedAdjustment]:

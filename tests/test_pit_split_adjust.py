@@ -533,6 +533,50 @@ class TestOneWrongDay:
         assert pa.plan_ticker('NEAR', stored, [small], reference(series)).verdict == pa.REFUSED
 
 
+class TestDaysAfterTheLastSplit:
+    """A day on or after a ticker's last split was fetched after it and is on
+    the current basis. One day there that the vendor's series missed refused
+    the whole ticker (Friday 2026-12-11: SNDK, SOXX and six more), and a
+    refused ticker is in no market cap (DATA-7)."""
+
+    AFTER = [d for d in DAYS if d >= FORWARD[0]]
+
+    def _plan(self, off=(), by=1.004, missing=(), fetched=lambda d: LATER):
+        series = Series([FORWARD])
+        ref = {d: c * by if d in off else c for d, c in reference(series).items() if d not in missing}
+        return pa.plan_ticker('X', closes(series, fetched), [FORWARD], ref)
+
+    @pytest.mark.parametrize('first, length', [(0, 1), (5, 1), (5, 2)], ids=['split day', 'one day', 'two days'])
+    def test_a_short_hole_in_the_vendors_series_is_not_a_refusal(self, first, length):
+        hole = self.AFTER[first:first + length]
+        plan = self._plan(missing=hole)
+        assert plan.verdict == pa.CLEAN and plan.unjudged_days == tuple(hole)
+
+    def test_the_hole_may_be_the_newest_stored_day(self):
+        """The vendor has a later bar than the store and none for that day."""
+        series = Series([FORWARD])
+        ref = reference(series, days=[d for d in DAYS if d != DAYS[-2]])
+        plan = pa.plan_ticker('X', closes(series, lambda d: LATER, days=DAYS[:-1]), [FORWARD], ref)
+        assert plan.verdict == pa.CLEAN and plan.unjudged_days == (DAYS[-2],) and plan.unpublished_days == 0
+
+    def test_the_stale_days_before_the_split_are_still_repaired(self):
+        whole, holed = self._plan(fetched=two_fetches), self._plan(fetched=two_fetches, missing=self.AFTER[5:6])
+        assert whole.verdict == holed.verdict == pa.ADJUST and whole.unjudged_days == ()
+        assert holed.segments == whole.segments
+
+    def test_a_longer_hole_is_a_series_that_is_not_this_tickers(self):
+        plan = self._plan(missing=self.AFTER[5:8])
+        assert plan.reason == 'reference_gap' and '3 of 80 stored days' in plan.detail
+
+    def test_before_the_last_split_a_hole_is_still_a_refusal(self):
+        before = [d for d in DAYS if d < FORWARD[0]]
+        assert self._plan(missing=before[-1:]).reason == 'reference_gap'
+
+    def test_a_wrong_price_beside_a_hole_is_still_a_refusal(self):
+        plan = self._plan(missing=self.AFTER[5:6], off=self.AFTER[8:9], by=1.2)
+        assert plan.reason == 'unexplained_quotient' and '1 of 80 stored days' in plan.detail
+
+
 class TestRelevantEvents:
     def test_an_announced_split_and_one_before_the_first_stored_day_are_left_out(self):
         events = [(D(2026, 5, 29), 2.0), (D(2026, 6, 1), 2.0), (D(2026, 8, 11), 2.0),
@@ -818,6 +862,35 @@ class TestRefusals:
         second, _ = run(db, vendor, apply=True)
         assert second.exit_code == 0 and table(db, 'pit_split_refusals', 'ticker') == []
         assert largest_step(db, 'LATE') < 0.03
+
+
+    @pytest.mark.parametrize('answers_again', [True, False])
+    def test_a_refusal_on_record_is_looked_at_again_however_old_its_split_is(self, db, answers_again):
+        """The nightly run looks at the splits since 45 days before the basis,
+        so a refusal outlived its cause until somebody ran --full (DATA-7)."""
+        series = Series([FORWARD])
+        store(db, 'BAD', series)
+        add_splits(db, 'BAD', [(FORWARD[0], 1, 2)])
+        vendor = FakeVendor()
+        first, _ = run(db, vendor, apply=True)                        # the vendor answers with nothing
+        assert [p.ticker for p in first.refused] == ['BAD'] and first.exit_code == 1
+        if answers_again:
+            vendor.serve('BAD', series)
+        vendor.calls.clear()
+        later, _ = run(db, vendor, apply=True, since=D(2026, 9, 1))
+        assert vendor.calls == [('BAD', True)] and later.exit_code == 0
+        assert bool(table(db, 'pit_split_refusals')) is not answers_again
+        assert later.rows_changed == (sum(1 for d in DAYS if d <= LAST_BULK_DAY) if answers_again else 0)
+
+    def test_a_day_the_vendor_has_no_bar_for_is_named(self, db):
+        series = Series([FORWARD])
+        store(db, 'HOLE', series, fetched=lambda d: LATER)
+        add_splits(db, 'HOLE', [(FORWARD[0], 1, 2)])
+        vendor = FakeVendor()
+        vendor.serve('HOLE', series, days=[d for d in DAYS if d != D(2026, 9, 11)])
+        result, lines = run(db, vendor, apply=True)
+        assert result.refused == [] and result.exit_code == 0
+        assert [line for line in lines if 'HOLE' in line and '2026-09-11' in line and 'no bar' in line]
 
 
 class TestDryRunAndIdempotence:
