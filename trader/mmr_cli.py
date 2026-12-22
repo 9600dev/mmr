@@ -17828,8 +17828,11 @@ def _handle_ideas(mmr: MMR, args: argparse.Namespace):
                           f"{escape(str(etp_summary['metadata_error']))}; only the curated "
                           f"leveraged/inverse list was applied.[/yellow]")
 
+    by_reason: Dict[str, List[str]] = {}
     for row in incomplete:
-        console.print(f"[yellow]{escape(str(row['ticker']))}: {escape(str(row['reason']))}[/yellow]")
+        by_reason.setdefault(str(row['reason']), []).append(str(row['ticker']))
+    for reason, names in by_reason.items():
+        console.print(f"[yellow]{escape(', '.join(names))}: {escape(reason)}[/yellow]")
 
     if df.empty:
         _print_etp_summary()
@@ -17853,12 +17856,12 @@ def _handle_ideas(mmr: MMR, args: argparse.Namespace):
         ticker = row.get('ticker', '')
         price = row.get('price', 0) or 0
         change_pct = row.get('change_pct', 0) or 0
+        change = f'{"+" if change_pct > 0 else ""}{change_pct:.2f}%' if change_pct == change_pct else 'change n/a'
         volume = row.get('volume', 0) or 0
         score = row.get('score', 0) or 0
         signal = row.get('signal', '')
 
         color = 'green' if change_pct >= 0 else 'red'
-        sign = '+' if change_pct > 0 else ''
         sig_color = 'green' if signal == 'BUY' else 'red' if signal == 'SELL' else 'yellow'
 
         # Header: ticker, price, change, signal, score
@@ -17873,7 +17876,7 @@ def _handle_ideas(mmr: MMR, args: argparse.Namespace):
             f'[bold]{escape(str(ticker))}[/bold]{name_str}  '
             f'{f"[dim]{escape(listing)}[/dim]  " if listing else ""}'
             f'{"" if currency and currency == currency and currency != "USD" else "$"}{price:,.2f}  '
-            f'[{color}]{sign}{change_pct:.2f}%[/{color}]  '
+            f'[{color}]{change}[/{color}]  '
             f'[{sig_color}]{escape(str(signal))}[/{sig_color}]  '
             f'[dim]score {escape(str(score))}[/dim]'
         )

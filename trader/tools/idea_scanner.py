@@ -10,7 +10,7 @@ When ``--location`` is provided, ``IBIdeaScanner`` uses IB's scanner API +
 import logging
 import math
 from concurrent.futures import ThreadPoolExecutor, as_completed
-from dataclasses import dataclass, field
+from dataclasses import dataclass, field, replace
 from typing import Any, Callable, Dict, List, Optional
 
 import pandas as pd
@@ -105,6 +105,19 @@ def refuse_if_none_left(universe: str, tickers: List[str], left_out: List[Dict[s
             f'no member of universe {universe!r} can be scanned this way: '
             + '; '.join(f'{row["ticker"]} {row["reason"]}' for row in left_out[:10])
             + (f'; and {len(left_out) - 10} more' if len(left_out) > 10 else ''))
+
+
+def _best_by_score(candidates: List[Dict[str, Any]], score_fn: Callable[[Dict], tuple],
+                   limit: int, what: str) -> tuple:
+    """``(kept, incomplete)``: the ``limit`` best candidates by the preset's own
+    score on what is known so far, and the rest by name. ``what`` is what is
+    only fetched for the best."""
+    if len(candidates) <= limit:
+        return candidates, []
+    ranked = sorted(candidates, key=lambda c: score_fn(c)[0], reverse=True)
+    reason = (f'not among the best {limit} of {len(candidates)} on the quote alone; '
+              f'{what} was fetched for those {limit} only')
+    return ranked[:limit], [{'ticker': c['ticker'], 'reason': reason} for c in ranked[limit:]]
 
 
 def _filter_etps(candidates: List[Dict[str, Any]], etp_mode: str,
@@ -548,13 +561,14 @@ def _score_volatile(c: Dict) -> tuple:
     score += min((c.get('rel_vol') or 0), 5) * 5
     # Absolute change % (0-25 points). Unsigned on purpose: the size of the
     # move is this preset's subject, and its signal below reads the sign.
-    score += min(abs(c.get('change_pct', 0)), 10) * 2.5
+    change = c.get('change_pct') or 0
+    score += min(abs(change), 10) * 2.5
     # RSI extremes bonus
     rsi = c.get('rsi')
     if rsi is not None and (rsi > 70 or rsi < 30):
         score += 10
 
-    signal = 'BUY' if c.get('change_pct', 0) < -3 else ('SELL' if c.get('change_pct', 0) > 3 else 'WATCH')
+    signal = 'BUY' if change < -3 else ('SELL' if change > 3 else 'WATCH')
     return (min(score, 100), signal)
 
 
@@ -596,9 +610,11 @@ def apply_filters(candidates: List[Dict], filters: ScanFilter,
         # let zero/unknown-volume names slip straight through the filter.
         if filters.min_volume > 0 and c['volume'] < filters.min_volume:
             continue
-        if filters.min_change_pct is not None and c['change_pct'] < filters.min_change_pct:
+        # An unknown (None) change cannot be shown to be inside a bound.
+        change = c['change_pct']
+        if filters.min_change_pct is not None and (change is None or change < filters.min_change_pct):
             continue
-        if filters.max_change_pct is not None and c['change_pct'] > filters.max_change_pct:
+        if filters.max_change_pct is not None and (change is None or change > filters.max_change_pct):
             continue
         # Unknown (None) rel_vol fails a positive minimum, as 0.0 did before;
         # unknown spread can't be shown to exceed the cap, so it passes.
@@ -793,6 +809,8 @@ class IdeaScanner:
 
         # Merge custom filters with preset defaults
         filters = merge_filters(scan_preset, custom_filters)
+        # What this scan could not look at in full: {'ticker', 'reason'} each.
+        self.incomplete: List[Dict[str, str]] = []
 
         # 1. Discover candidates
         # For market-scan presets using movers source, upgrade to full market scan
@@ -816,16 +834,13 @@ class IdeaScanner:
         # 4. Pre-score without indicators to rank candidates locally.
         #    This lets us cap indicator API calls for market-wide scans.
         score_fn = _SCORE_FUNCTIONS[scan_preset.score_fn]
-        for c in candidates:
-            score, signal = score_fn(c)
-            c['_pre_score'] = score
 
         # Cap indicator fetching: take the best candidates by pre-score,
         # up to 3x top_n (or all if pool is small), to limit API calls.
-        indicator_cap = max(top_n * 3, 30)
-        if len(candidates) > indicator_cap:
-            candidates.sort(key=lambda c: c['_pre_score'], reverse=True)
-            candidates = candidates[:indicator_cap]
+        candidates, cut = _best_by_score(
+            candidates, score_fn, max(top_n * 3, 30), 'indicators')
+        if source in ('tickers', 'universe'):       # names somebody asked for
+            self.incomplete += cut
 
         # 4b. ETP filter on the capped pool (one ticker-details call per
         # survivor, so after the cap rather than over a 10k-name market scan).
@@ -849,7 +864,6 @@ class IdeaScanner:
             score, signal = score_fn(c)
             c['score'] = round(score, 1)
             c['signal'] = signal
-            c.pop('_pre_score', None)
 
         # 7. Sort + top_n
         candidates.sort(key=lambda c: c['score'], reverse=True)
@@ -1337,8 +1351,13 @@ class IBIdeaScanner:
     The scoring/filtering/formatting logic is shared with :class:`IdeaScanner`.
     """
 
+    # Names one scan fetches daily history for, at least: IB paces historical
+    # requests (60 in ten minutes is its published bound for small bars).
+    HISTORY_FETCHES = 60
+
     def __init__(self, rpc_client):
         self._rpc = rpc_client
+        self.incomplete: List[Dict[str, str]] = []
 
     def scan(
         self,
@@ -1391,6 +1410,8 @@ class IBIdeaScanner:
 
         # symbol -> {'is_etp', 'type', 'name', 'source'} from IB stockType.
         self._instrument_meta: Dict[str, Dict[str, Any]] = {}
+        # What this scan could not look at in full: {'ticker', 'reason'} each.
+        self.incomplete = []
         # Check location against trading filters before doing any work
         from trader.trading.trading_filter import TradingFilter
         tf = TradingFilter.load()
@@ -1493,16 +1514,33 @@ class IBIdeaScanner:
             self._rpc.rpc(return_type=list[dict]).get_snapshots_batch(contracts, True)
         )
 
+        # 3b. Rank EVERY name on its snapshot (IB's close there is the previous
+        #    one) and keep the best that history can be fetched for. The
+        #    change and relative-volume bounds wait for the history.
+        from trader.trading.trading_filter import TradingFilter
+        tf = TradingFilter.load()
+        ranked = self._build_candidates(snapshots, {})
+        priced = {c['ticker'] for c in ranked}
+        self.incomplete += [{'ticker': c.symbol, 'reason': 'not scored: IB gave no price for it'}
+                            for c in contracts if c.symbol not in priced]
+        ranked = apply_filters(
+            ranked, replace(filters, min_change_pct=None, max_change_pct=None, min_relative_volume=0.0),
+            trading_filter=tf if not tf.is_empty() else None)
+        ranked, cut = _best_by_score(
+            ranked, score_fn, max(top_n * 3, self.HISTORY_FETCHES), 'price history')
+        self.incomplete += cut
+        chosen = {c['ticker'] for c in ranked}
+        contracts = [c for c in contracts if c.symbol in chosen]
+        snapshots = [snap for snap in snapshots if snap.get('symbol') in chosen]
+
         # 4. Get history for prev_close/prev_volume + local indicator computation
-        #    in parallel. Limit history fetches to top candidates. If >50%
-        #    of fetches fail, raise so we don't silently score on missing
-        #    indicators.
+        #    in parallel. If EVERY fetch fails, raise so we don't silently
+        #    score on missing indicators.
         #
         #    Was sequential: 30 fetches × ~0.5s = 15s of pure wait, the
         #    main reason a 50-symbol scan took ~20s end-to-end. With an
         #    8-way pool it drops to ~3-4s.
         history_map: Dict[str, list[dict]] = {}
-        history_limit = min(len(contracts), top_n * 2)
         history_failures: list = []
 
         def _fetch_one(contract):
@@ -1514,9 +1552,9 @@ class IBIdeaScanner:
             except Exception as ex:
                 return (contract.symbol, None, ex)
 
-        if history_limit > 0:
+        if contracts:
             with ThreadPoolExecutor(max_workers=8) as pool:
-                futures = {pool.submit(_fetch_one, c): c for c in contracts[:history_limit]}
+                futures = {pool.submit(_fetch_one, c): c for c in contracts}
                 for fut in as_completed(futures):
                     sym, bars, ex = fut.result()
                     if ex is not None:
@@ -1529,12 +1567,15 @@ class IBIdeaScanner:
 
         # When every history fetch fails, indicators will be None and scoring
         # becomes meaningless — better to fail than return nonsense rankings.
-        if history_limit > 0 and len(history_failures) == history_limit:
+        if contracts and len(history_failures) == len(contracts):
             raise IdeaScannerError(
-                f'All {history_limit} history fetches failed — cannot compute '
+                f'All {len(contracts)} history fetches failed — cannot compute '
                 f'indicators. First failure: {history_failures[0][0]}: '
                 f'{history_failures[0][1]}'
             )
+        self.incomplete += [
+            {'ticker': sym, 'reason': f'scored without indicators or relative volume: {why}'}
+            for sym, why in history_failures]
 
         # 5. Build candidates (same dict format as Massive path)
         candidates = self._build_candidates(snapshots, history_map)
@@ -1542,8 +1583,6 @@ class IBIdeaScanner:
             return pd.DataFrame()
 
         # 6. Filter
-        from trader.trading.trading_filter import TradingFilter
-        tf = TradingFilter.load()
         candidates = apply_filters(candidates, filters,
                                    trading_filter=tf if not tf.is_empty() else None)
         if not candidates:
@@ -1659,6 +1698,10 @@ class IBIdeaScanner:
                 return f'primaryExchange {pri} not in {sorted(valid_primaries)}'
             return ''
 
+        def unresolved(symbol: str, why: str) -> None:
+            self.incomplete.append(
+                {'ticker': symbol, 'reason': f'not scored: not resolved at {location} ({why})'})
+
         contracts = []
         conid_map: Dict[str, int] = {}
         for sym in symbols:
@@ -1670,6 +1713,7 @@ class IBIdeaScanner:
                 if not defs:
                     logger.warning('Could not resolve %s on %s (location=%s)',
                                    sym, resolution_exchange, location)
+                    unresolved(sym, 'IB knows no such ticker there')
                     continue
 
                 # Pick the FIRST definition that passes the currency/exchange
@@ -1700,6 +1744,7 @@ class IBIdeaScanner:
                     logger.warning('rejecting %s for location %s: no candidate on the intended '
                                    'market (%s); first was currency=%s primary=%s',
                                    sym, location, _mismatch(c0 or '', p0 or '') or 'mismatch', c0, p0)
+                    unresolved(sym, _mismatch(c0 or '', p0 or '') or 'mismatch')
                     continue
 
                 conid, dsym, primary, currency = chosen
@@ -1713,6 +1758,7 @@ class IBIdeaScanner:
                 # the scan (invisible at default log level) is exactly the kind of
                 # "confidently-wrong" gap the scanner should surface.
                 logger.warning('Failed to resolve symbol %s: %s', sym, ex)
+                unresolved(sym, f'{type(ex).__name__}: {ex}')
         return contracts, conid_map
 
     @staticmethod
@@ -1740,27 +1786,28 @@ class IBIdeaScanner:
             day_high = snap.get('high') or 0.0
             day_low = snap.get('low') or 0.0
 
-            # Derive prev_close and prev_volume from history bars
+            # Derive prev_close and prev_volume from history bars. Without
+            # history the snapshot's own close is the previous one, and the
+            # previous volume is unknown.
             bars = history_map.get(symbol, [])
-            prev_close = 0.0
+            prev_close = snap.get('close') or 0.0
             prev_volume = 0
             if len(bars) >= 2:
                 prev_bar = bars[-2]
                 prev_close = prev_bar.get('close', 0.0) or 0.0
                 prev_volume = prev_bar.get('volume', 0) or 0
 
-            # change_pct
-            change_pct = 0.0
+            # Unavailable inputs are None (null), not 0.0: a name that did not
+            # move is scored and one nothing is known about must not look like it.
+            change_pct: Optional[float] = None
             if prev_close > 0:
                 change_pct = ((price - prev_close) / prev_close) * 100.0
 
-            # gap_pct
-            gap_pct = 0.0
+            gap_pct: Optional[float] = None
             if prev_close > 0 and day_open > 0:
                 gap_pct = ((day_open - prev_close) / prev_close) * 100.0
 
-            # relative volume
-            rel_vol = 0.0
+            rel_vol: Optional[float] = None
             if prev_volume > 0 and volume > 0:
                 rel_vol = volume / prev_volume
 
@@ -1779,10 +1826,10 @@ class IBIdeaScanner:
             candidates.append({
                 'ticker': symbol,
                 'price': round(float(price), 2),
-                'change_pct': round(change_pct, 2),
+                'change_pct': round(change_pct, 2) if change_pct is not None else None,
                 'volume': int(volume) if volume and volume == volume else 0,
-                'gap_pct': round(gap_pct, 2),
-                'rel_vol': round(rel_vol, 2),
+                'gap_pct': round(gap_pct, 2) if gap_pct is not None else None,
+                'rel_vol': round(rel_vol, 2) if rel_vol is not None else None,
                 'range_pct': round(range_pct, 2),
                 'spread_pct': round(spread_pct, 3),
                 'vwap': 0.0,
@@ -1934,6 +1981,8 @@ class TwelveDataIdeaScanner:
         if not scan_preset:
             raise ValueError(f'Unknown preset: {preset}. Available: {", ".join(PRESETS.keys())}')
         filters = merge_filters(scan_preset, custom_filters)
+        # What this scan could not look at in full: {'ticker', 'reason'} each.
+        self.incomplete: List[Dict[str, str]] = []
 
         # 1. Discover.
         quotes = self._discover(source, tickers, universe_symbols, scan_preset)
@@ -1964,13 +2013,10 @@ class TwelveDataIdeaScanner:
 
         # 4. Pre-score to cap the indicator fetch.
         score_fn = _SCORE_FUNCTIONS[scan_preset.score_fn]
-        for c in candidates:
-            pre_score, _ = score_fn(c)
-            c['_pre_score'] = pre_score
-        indicator_cap = max(top_n * 3, 30)
-        if len(candidates) > indicator_cap:
-            candidates.sort(key=lambda c: c['_pre_score'], reverse=True)
-            candidates = candidates[:indicator_cap]
+        candidates, cut = _best_by_score(
+            candidates, score_fn, max(top_n * 3, 30), 'price history')
+        if source in ('tickers', 'universe'):       # names somebody asked for
+            self.incomplete += cut
 
         # 5. Fetch indicators for survivors.
         ticker_list = [c['ticker'] for c in candidates]
@@ -1984,7 +2030,6 @@ class TwelveDataIdeaScanner:
             score, signal = score_fn(c)
             c['score'] = round(score, 1)
             c['signal'] = signal
-            c.pop('_pre_score', None)
 
         # 7. Sort + truncate.
         candidates.sort(key=lambda c: c['score'], reverse=True)

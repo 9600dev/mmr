@@ -7536,7 +7536,7 @@ class MMR:
                     return pd.DataFrame()
 
             scanner = IBIdeaScanner(self._rpc)
-            return self._with_incomplete(left_out, scanner.scan(
+            return self._with_incomplete(left_out, scanner, scanner.scan(
                 preset=preset,
                 location=location,
                 top_n=top_n,
@@ -7572,7 +7572,7 @@ class MMR:
         if data_source == 'twelvedata':
             from trader.tools.idea_scanner import TwelveDataIdeaScanner
             scanner = TwelveDataIdeaScanner(self._twelvedata_client)
-            return self._with_incomplete(left_out, scanner.scan(
+            return self._with_incomplete(left_out, scanner, scanner.scan(
                 preset=preset,
                 source=source,
                 tickers=tickers,
@@ -7588,7 +7588,7 @@ class MMR:
         # Massive path (default): US markets
         from trader.tools.idea_scanner import IdeaScanner
         scanner = IdeaScanner(self._massive_client)
-        return self._with_incomplete(left_out, scanner.scan(
+        return self._with_incomplete(left_out, scanner, scanner.scan(
             preset=preset,
             source=source,
             tickers=tickers,
@@ -7602,8 +7602,10 @@ class MMR:
         ))
 
     @staticmethod
-    def _with_incomplete(rows: List[Dict[str, str]], df: pd.DataFrame) -> pd.DataFrame:
-        """Attach what a scan could not look at (``{'ticker', 'reason'}`` each)."""
+    def _with_incomplete(left_out: List[Dict[str, str]], scanner, df: pd.DataFrame) -> pd.DataFrame:
+        """Attach what a scan could not look at in full (``{'ticker', 'reason'}``
+        each): the members it was not given, and what the scanner says itself."""
+        rows = left_out + scanner.incomplete
         if rows:
             df.attrs['incomplete'] = rows
         return df

@@ -1052,10 +1052,11 @@ class TestIBIdeaScannerBuildCandidates:
         candidates = ib_scanner._build_candidates(snapshots, {})
         assert len(candidates) == 1
         c = candidates[0]
-        # Without history, no prev_close → gap_pct = 0, change_pct = 0, rel_vol = 0
-        assert c['gap_pct'] == 0.0
+        # Without history the snapshot's close (50) is the previous one; the
+        # previous volume, and with it rel_vol, is unknown - not zero.
+        assert c['gap_pct'] == -2.0
         assert c['change_pct'] == 0.0
-        assert c['rel_vol'] == 0.0
+        assert c['rel_vol'] is None
 
     def test_spread_pct_calculated(self, ib_scanner):
         snapshots = [_make_ib_snapshot('SPR', last=100.0, bid=99.50, ask=100.50)]
