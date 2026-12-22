@@ -10,6 +10,7 @@ import datetime as dt
 import importlib.util
 import json
 import os
+import re
 import subprocess
 import sys
 import time
@@ -184,6 +185,16 @@ def test_circuit_breaker_marker_is_reported(status, tmp_path):
     breaker = [line for line in lines if 'circuit-breaker' in line]
     assert breaker == ['side service pycron was stopped by the restart circuit-breaker (rc=1 restarts=5); '
                        'it stays down until the stack is restarted']
+
+
+def test_every_side_service_of_the_launcher_is_looked_at():
+    """report_worker was added to the launcher and not here: stopped by the breaker, it stayed
+    down and no monitor said so (2026-12-22)."""
+    script = (ROOT / 'scripts' / 'start_services.sh').read_text()
+    supervised = set(re.findall(r'^ *supervise (\w+) ', script, re.M))
+    trading = {'data_service', 'trader_service', 'strategy_service'}     # their breaker ends the stack
+    assert trading < supervised
+    assert set(reporter.SIDE_SERVICES) == supervised - trading
 
 
 def test_missing_or_corrupt_status_file_is_exit_2(tmp_path):

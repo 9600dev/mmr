@@ -7,9 +7,13 @@ Slow reads get a bounded number of slots and never run on a broker thread.
 import logging
 import os
 import socket
+import sys
 import threading
+import time
 from concurrent.futures import ThreadPoolExecutor
 from pathlib import Path
+
+_STARTED = time.time()    # before the imports below: see _code_changed
 
 from trader import cli_reports as wire
 from trader import mmr_cli as cli
@@ -22,6 +26,24 @@ from trader.sdk import MMR
 def _version(path):
     info = path.stat()
     return info.st_dev, info.st_ino, info.st_size, info.st_mtime_ns, info.st_ctime_ns
+
+
+def _code_changed():
+    """Has a ``trader`` file this process runs been replaced since it started?
+
+    `./docker.sh -s` does that under a running worker, which would go on
+    answering with the code it loaded. The change time and not the modification
+    time: a copy into a container keeps the latter."""
+    for name, module in list(sys.modules.items()):
+        if name != '__main__' and name.partition('.')[0] != 'trader':
+            continue
+        path = getattr(module, '__file__', None)
+        try:
+            if path and os.stat(path).st_ctime > _STARTED:
+                return True
+        except OSError:
+            return True
+    return False
 
 
 def render(key, client):
@@ -74,6 +96,9 @@ class Reports:
         self.clients = set()
         self.lock = threading.Lock()
 
+    def stale(self):
+        return _version(self.path) != self.version or _code_changed()
+
     def client(self):
         view = MMR(timeout=1)
         existing = getattr(self.local, 'connection', None)
@@ -100,10 +125,10 @@ class Reports:
                     return
                 with peer.makefile('rb') as stream:
                     key = stream.read(32).decode('ascii')
-                if key not in wire.REPORTS or _version(self.path) != self.version:
+                if key not in wire.REPORTS or self.stale():
                     return
                 document = render(key, self.client)
-                if document is None or _version(self.path) != self.version:
+                if document is None or self.stale():
                     return
                 payload = document.encode('utf-8') + b'\n'
                 if len(payload) <= wire.MAX_BYTES:
@@ -117,6 +142,7 @@ class Reports:
 
 
 def serve(listener, path, workers=6):
+    """Answer until the code of this process has been replaced on disk."""
     # No unbounded work queue. Overload and a changed config simply defer
     # to the original CLI while the previous generation drains.
     slots = threading.BoundedSemaphore(workers)
@@ -133,6 +159,8 @@ def serve(listener, path, workers=6):
                         continue
                     job = pool.submit(reports.respond, peer)
                     job.add_done_callback(lambda _: slots.release())
+                    if _code_changed():
+                        return
         finally:
             reports.close()
 
@@ -149,6 +177,9 @@ def main():
             serve(listener, Path.home() / '.config/mmr/trader.yaml')
     finally:
         restore()
+    # The new code, in the same process: an exit here would count towards the
+    # supervisor's circuit-breaker.
+    os.execv(sys.executable, [sys.executable, '-m', 'trader.report_worker'])
 
 
 if __name__ == '__main__':

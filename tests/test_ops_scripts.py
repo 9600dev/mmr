@@ -519,6 +519,24 @@ def test_the_start_script_does_not_hand_the_services_to_the_scheduler():
     assert not services & set(_scheduled_jobs_started_by_the_script())
 
 
+def test_the_scheduler_is_the_process_whose_pid_is_kept(tmp_path):
+    """supervise() keeps the PID of what it started, and a stop signals that one. For pycron it
+    was the subshell its function ran in, and pycron itself was never told (2026-12-22)."""
+    text = START_SERVICES.read_text()
+    body = text[text.index('run_pycron() {'):]
+    body = body[:body.index('\n}') + 2]
+    logs = tmp_path / '.local/share/mmr/logs'
+    logs.mkdir(parents=True)
+    script = f'PY="$1"\n{body}\nrun_pycron & echo $!\nwait\n'
+    recorder = tmp_path / 'python3'
+    recorder.write_text('#!/bin/sh\necho "pid $$"\n')
+    recorder.chmod(0o755)
+    done = subprocess.run(['/bin/bash', '-c', script, 'bash', str(recorder)], env={**os.environ, 'HOME': str(tmp_path)},
+                          capture_output=True, text=True, timeout=30)
+    assert done.returncode == 0, done.stderr
+    assert (logs / 'pycron_cron.log').read_text() == f'pid {done.stdout.strip()}\n'
+
+
 # ── start_services.sh: the restart circuit-breaker ────────────────────────────────
 
 SUPERVISE_HARNESS = r'''

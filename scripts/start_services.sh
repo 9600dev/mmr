@@ -1767,8 +1767,11 @@ fi
 # been run by hand). tests/test_ops_scripts.py holds this list to the
 # template's scheduled jobs. Its web port (7425) doubles as a double-start
 # guard: a second instance fails the bind and exits before scheduling anything.
+#
+# `exec`: supervise() writes down the PID of what it started. Without it that is
+# the subshell this function runs in, and a stop signalled the shell, not pycron.
 run_pycron() {
-    $PY -m pycron.pycron --config "$HOME/.config/mmr/pycron.yaml" \
+    exec $PY -m pycron.pycron --config "$HOME/.config/mmr/pycron.yaml" \
         -s db_backup -s data_refresh_us -s data_refresh_asx -s data_audit \
         -s sleeve_upkeep -s preflight_us -s preflight_asx \
         --no-health-check \

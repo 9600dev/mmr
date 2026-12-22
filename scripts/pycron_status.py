@@ -40,7 +40,7 @@ PROBLEM_OUTCOMES = {
 
 # Side services scripts/start_services.sh stops restarting (instead of tearing the stack
 # down) when they crash-loop. Their breaker file is the only trace.
-SIDE_SERVICES = ('pycron', 'web_dashboard')
+SIDE_SERVICES = ('pycron', 'web_dashboard', 'report_worker')
 
 
 def default_status_file():

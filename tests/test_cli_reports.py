@@ -164,6 +164,55 @@ def test_real_socket_freshness_and_config_change(local_wire, tmp_path, monkeypat
     assert _exchange(local_wire, reports.respond) is None
 
 
+def _sync_a_module(monkeypatch, tmp_path):
+    """What `./docker.sh -s` does to a running worker: a loaded file is replaced, its old
+    modification time kept (docker cp keeps it)."""
+    path = tmp_path / 'synced.py'
+    path.write_text('NEW = 1')
+    os.utime(path, (1, 1))
+    monkeypatch.setitem(sys.modules, 'trader.synced', SimpleNamespace(__file__=str(path)))
+
+
+def test_a_worker_whose_code_was_replaced_answers_nothing_more(local_wire, tmp_path, monkeypatch):
+    path = tmp_path / 'trader.yaml'
+    path.write_text('first')
+    reports = worker.Reports(path, worker._version(path))
+    payload = json.dumps({'title': 'Session Status', 'data': {}})
+    monkeypatch.setattr(worker, 'render', lambda *_: payload)
+    assert _exchange(local_wire, reports.respond) == payload
+    _sync_a_module(monkeypatch, tmp_path)
+    assert _exchange(local_wire, reports.respond) is None      # the caller runs the new code itself
+
+
+def test_a_replaced_file_that_is_gone_counts_as_changed(monkeypatch, tmp_path):
+    assert not worker._code_changed()
+    monkeypatch.setitem(sys.modules, 'trader.gone', SimpleNamespace(__file__=str(tmp_path / 'gone.py')))
+    assert worker._code_changed()
+
+
+def test_the_worker_starts_again_on_the_new_code(local_wire, tmp_path, monkeypatch):
+    """In the same process: five exits in a row would open the supervisor's circuit-breaker."""
+    path = tmp_path / 'trader.yaml'
+    path.write_text('first')
+    monkeypatch.setattr(worker.Container, 'create', Mock())
+    monkeypatch.setattr(worker, 'render', lambda *_: json.dumps({'title': 'Session Status', 'data': {}}))
+    _sync_a_module(monkeypatch, tmp_path)
+    serving = threading.Thread(target=worker.serve, args=(local_wire, path), daemon=True)
+    serving.start()
+    assert wire.request(['--json', 'session'], {}) is None
+    serving.join(timeout=3)
+    assert not serving.is_alive()
+
+    started_again = Mock()
+    monkeypatch.setattr(worker, 'serve', Mock())
+    monkeypatch.setattr(worker.socket, 'socket', Mock(return_value=Mock(__enter__=Mock(), __exit__=Mock(return_value=None))))
+    monkeypatch.setattr(worker, 'command_line_logging', Mock())
+    monkeypatch.setattr(worker.logging, 'disable', Mock())
+    monkeypatch.setattr(worker.os, 'execv', started_again)
+    worker.main()
+    started_again.assert_called_once_with(sys.executable, [sys.executable, '-m', 'trader.report_worker'])
+
+
 @pytest.mark.parametrize('payload', [b'incomplete', b'broken\n', b'[]\n', b'{"title":"Wrong","data":{}}\n',
                                      b'{"title":"Session Status","data":[]}\n', b'\xff\n'])
 def test_invalid_reply_never_appears_on_stdout(local_wire, capsys, payload):
