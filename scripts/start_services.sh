@@ -1603,12 +1603,18 @@ fi
 echo ""
 step "Verifying IB Gateway API connectivity..."
 info "  giving IB ${C_BOLD}8s${C_RESET}${C_DIM} to finish authentication / disclaimer handling..."
+# Real seconds. The limit said 180 and added 5 per attempt, whatever an attempt
+# took: 35 attempts of up to 8 s (the connect), a second (the interpreter) and
+# the 5 s pause, after the first 8 s - about 500 s for a gateway that is slow to
+# log in. 510 leaves it no less than that; what is new is that it is true.
+WAIT_STARTED=$SECONDS
 sleep 8
 
-ELAPSED=8
-TIMEOUT=180
+TIMEOUT=510
 LAST_ERROR=""
-while [ $ELAPSED -lt $TIMEOUT ]; do
+ATTEMPTS=0
+API_CONNECTED=false
+while [ $((SECONDS - WAIT_STARTED)) -lt $TIMEOUT ]; do
     # Random clientId per attempt so a lingering prior connection doesn't
     # bounce us with "clientId X already in use".
     CID=$(( (RANDOM % 40000) + 2000 ))
@@ -1625,19 +1631,21 @@ try:
 except Exception as e:
     print(f'FAILED: {e}')
 " 2>&1) || true
-    if echo "$HC_OUTPUT" | grep -q "CONNECTED"; then
-        ok "IB Gateway API connection verified (${ELAPSED}s)"
+    # The whole line: NOT_CONNECTED holds the word too, and was taken for it.
+    if echo "$HC_OUTPUT" | grep -qx "CONNECTED"; then
+        ok "IB Gateway API connection verified ($((SECONDS - WAIT_STARTED))s)"
+        API_CONNECTED=true
         break
     fi
     LAST_ERROR="$HC_OUTPUT"
     sleep 5
-    ELAPSED=$((ELAPSED + 5))
-    if [ $((ELAPSED % 15)) -eq 0 ]; then
-        info "  still waiting... (${ELAPSED}s)"
+    ATTEMPTS=$((ATTEMPTS + 1))
+    if [ $((ATTEMPTS % 3)) -eq 0 ]; then
+        info "  still waiting... ($((SECONDS - WAIT_STARTED))s)"
     fi
 done
 
-if [ $ELAPSED -ge $TIMEOUT ]; then
+if [ "$API_CONNECTED" != true ]; then
     fail "IB Gateway API not reachable after ${TIMEOUT}s"
     info "Port is open but IB may not be fully authenticated."
     info "Last output: $LAST_ERROR"
