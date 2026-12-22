@@ -61,10 +61,13 @@ import pytest
 import yaml
 from hypothesis import assume, given, settings
 from hypothesis import strategies as st
+from ib_async import Contract
 
 import trader.mmr_cli as cli
-from agent_surface_harness import (PARSER, REPO, load_helpers, load_loop_engine,  # noqa: F401 (fixtures)
-                                   no_role_from_the_shell, nothing_leaves_the_process, outlives_its_budget)
+from agent_surface_harness import (PARSER, REPO, RecordingRpc, load_helpers,  # noqa: F401 (fixtures)
+                                   load_loop_engine, no_role_from_the_shell, nothing_leaves_the_process,
+                                   outlives_its_budget, run_mmr, sdk_over)
+from trader.common.ib_compat import new_ticker
 from trader.sdk import normalize_ib_quote
 
 DECISION_22E = pytest.mark.xfail(strict=True, reason=(
@@ -295,6 +298,45 @@ def test_a_batch_that_raises_falls_back_to_one_quote_per_symbol():
     assert quotes.asked == [('batch', ['BHP', 'PLS'], 'ASX', 'AUD'), ('single', 'BHP', 'ASX', 'AUD'),
                             ('single', 'PLS', 'ASX', 'AUD')]
     assert alerts[0].startswith('STOP-LOSS BHP') and _named_degraded(alerts) == {'PLS'}
+
+
+def test_one_name_that_cannot_be_resolved_costs_only_itself_its_price():
+    """The CLI refuses a whole batch for one symbol it cannot resolve - and the helper
+    does not raise for that, it hands the refusal back. The per-symbol fallback was
+    written for a helper that raises, so it never ran: one mistyped symbol on the
+    watchlist and every tracked stop went unchecked, on every pass. Here with the
+    real helper and the real CLI: BHP is judged, and the alert names ZZZZ alone."""
+    def resolve(symbol, exchange='', currency='', **_):
+        if symbol == 'ZZZZ':
+            raise ValueError("Could not resolve symbol: ZZZZ")
+        return Contract(conId=4036812, symbol=symbol, secType='STK', exchange='ASX', currency='AUD')
+
+    sdk = sdk_over(RecordingRpc(get_status=lambda: {'ib_upstream_connected': True},
+                                get_snapshot=lambda contract, delayed=False: new_ticker(contract, last=48.0),
+                                get_snapshots_batch=lambda contracts, delayed=False: [
+                                    {'symbol': c.symbol, 'last': 48.0} for c in contracts]))
+    sdk._resolve_contract = resolve
+    module, fake = load_helpers(respond=lambda run: run_mmr(run.cli_argv, sdk))
+    engine = load_loop_engine(helpers=module.MMRHelpers)
+    engine.TradingLoop.config.update(exchange='ASX', currency='AUD')
+    asyncio.run(engine.track_position('BHP', 'LONG', 50.00, 350, -1.5, 2.0))
+    asyncio.run(engine.track_position('ZZZZ', 'LONG', 50.00, 350, -1.5, 2.0))
+
+    alerts = asyncio.run(engine.TradingLoop._check_tracked_positions())
+
+    assert alerts[0].startswith('STOP-LOSS BHP') and _named_degraded(alerts) == {'ZZZZ'}
+    assert [run.cli_argv[1] for run in fake.runs] == ['snapshot-batch', 'snapshot', 'snapshot']
+
+
+@pytest.mark.parametrize('outage', [
+    pytest.param({'data': None, 'error': 'timed out after 60s', 'timed_out': True}, id='the batch timed out'),
+    pytest.param({'error': True, 'message': 'IB Gateway is not connected to IBKR servers'}, id='IB is not connected'),
+])
+def test_an_outage_is_not_asked_about_once_more_for_every_symbol(outage):
+    """Only a batch the CLI REFUSED is asked again symbol by symbol. In an outage each
+    of those questions would wait out its own budget, one after the other."""
+    alerts, _, quotes = _monitor(outage, [('BHP', 'LONG', 50.00, 350), ('PLS', 'SHORT', 4.58, 3800)])
+    assert [asked[0] for asked in quotes.asked] == ['batch'] and _named_degraded(alerts) == {'BHP', 'PLS'}
 
 
 # --------------------------------------------------------------------------- BUG-100: the answers it could not take

@@ -552,7 +552,14 @@ CRITICAL: Do NOT emit long analysis text. Keep output minimal. The summary in me
                 symbols, exchange=exchange, currency=currency,
             )
             snapshots = result.get("data", []) if isinstance(result, dict) else []
+            # The CLI refuses the whole batch for ONE symbol it cannot resolve,
+            # and the helper hands that refusal back ({"success": false}). A
+            # timeout is not one: asked again per symbol, each would wait out
+            # its own budget.
+            refused = isinstance(result, dict) and result.get("success") is False
         except Exception:
+            refused = True
+        if refused:
             # Fall back to individual snapshots if batch fails
             snapshots = []
             for sym in symbols:
