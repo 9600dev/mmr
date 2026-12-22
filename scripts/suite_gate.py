@@ -133,7 +133,11 @@ def verdict_of(status: int, text: str) -> tuple[bool, str, list[str]]:
     return status == 0 and bool(summaries), summary, sorted(set(FAILED.findall(text)))
 
 
-def run(root: Path, out: Path, shards: int) -> int:
+def run(root: Path, out: Path, shards: int, measure: Path | None = None) -> int:
+    """0 when the whole suite passed. With ``measure`` the processes run under coverage and
+    leave their data there (`scripts/coverage_gate.py run`); a file that is run again alone
+    is not traced: what it executes was recorded the first time, and tracing is what makes a
+    test with a bound on real time fail."""
     before = digest(root)
     files = test_files(root)
     out.mkdir(parents=True, exist_ok=True)
@@ -141,17 +145,20 @@ def run(root: Path, out: Path, shards: int) -> int:
     env.update(MMR_PYTEST='1', MMR_NO_CONTAINER_PROXY='1', MMR_LOG_DIR=str(out / 'logs'))
     times = read_records(records_file(root).with_name('mmr-suite-times.json'))
     hands = deal(files, times, shards)
-    command = [python_of(root), '-m', 'pytest', '--timeout=900', '-q', '-p', 'no:cacheprovider', '-rfE']
+    pytest = ['-m', 'pytest', '--timeout=900', '-q', '-p', 'no:cacheprovider', '-rfE']
+    traced = [] if measure is None else ['-m', 'coverage', 'run', '--parallel-mode', '--branch', '--source=trader']
+    if measure is not None:
+        env['COVERAGE_FILE'] = str(measure / '.coverage')
     started = time.time()
     print(f'{len(files)} test files in {len(hands)} processes; output in {out}', flush=True)
 
-    def begin(name: str, hand: list[str]):
+    def begin(name: str, hand: list[str], under: list[str]):
         (out / f'{name}.files').write_text('\n'.join(hand) + '\n')
         log = open(out / f'{name}.txt', 'w')
-        return subprocess.Popen([*command, f'--junitxml={out / name}.xml', f'@{out / name}.files'],
+        return subprocess.Popen([python_of(root), *under, *pytest, f'--junitxml={out / name}.xml', f'@{out / name}.files'],
                                 cwd=root, env=env, stdout=log, stderr=subprocess.STDOUT)
 
-    running = [(f'shard_{index}', hand, begin(f'shard_{index}', hand)) for index, hand in enumerate(hands)]
+    running = [(f'shard_{index}', hand, begin(f'shard_{index}', hand, traced)) for index, hand in enumerate(hands)]
     again: set[str] = set()
     for name, hand, process in running:
         good, summary, named = verdict_of(process.wait(), (out / f'{name}.txt').read_text(errors='replace'))
@@ -161,7 +168,7 @@ def run(root: Path, out: Path, shards: int) -> int:
     passed = True
     if again:
         print(f'running {len(again)} file(s) again, alone', flush=True)
-        process = begin('again', sorted(again))
+        process = begin('again', sorted(again), [])
         text_status = process.wait()
         text = (out / 'again.txt').read_text(errors='replace')
         passed, summary, named = verdict_of(text_status, text)

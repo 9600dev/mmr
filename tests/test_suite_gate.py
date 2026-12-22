@@ -74,6 +74,27 @@ def test_a_whole_green_run_is_recorded_and_then_the_code_passes(clone):
     assert clone.gate('check').returncode == 0
 
 
+def test_a_run_under_coverage_measures_every_process_and_is_a_pass_as_well(clone):
+    """`coverage_gate.py run` is the same whole run, traced: one run answers both gates. A test that only
+    fails because it is traced is run again alone without it."""
+    shutil.copyfile(ROOT / 'scripts/coverage_gate.py', clone.path / 'scripts/coverage_gate.py')
+    clone.write('.gitignore', 'scratch/\n__pycache__/\n.coverage_gate/\n')
+    clone.write('trader/core.py', 'def one():\n    return 1\n\n\ndef two():\n    return 2\n')
+    clone.write('tests/test_one.py', 'from trader.core import one\n\n\ndef test_one():\n    assert one() == 1\n')
+    clone.write('tests/test_two.py', 'import sys\nfrom trader.core import two\n\n\ndef test_two():\n'
+                                     "    assert two() == 2\n    assert 'coverage' not in sys.modules\n")
+    ran = subprocess.run([sys.executable, 'scripts/coverage_gate.py', 'run', '--shards', '2'], cwd=clone.path,
+                         env=clone.env, capture_output=True, text=True, timeout=120)
+    assert ran.returncode == 0 and 'passed only alone: tests/test_two.py' in ran.stdout, ran.stdout + ran.stderr
+    assert clone.gate('check').returncode == 0
+    measured = clone.path / '.coverage_gate'
+    meta = json.loads((measured / 'run.json').read_text())
+    assert meta['full_suite'] is True and meta['suite_exit'] == meta['report_exit'] == 0
+    data = json.loads((measured / 'coverage.json').read_text())
+    assert data['meta']['branch_coverage'] is True
+    assert data['files']['trader/core.py']['missing_lines'] == []      # each process ran half of it
+
+
 @pytest.fixture
 def passed(clone):
     """A clone whose code is on record. (Written, not run: `run` has its own tests.)"""

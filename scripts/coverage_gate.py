@@ -19,7 +19,7 @@ number may only go down. Counts, not percentages: deleting covered code
 lowers a percentage without anything getting worse, and adding untested code
 to a large file barely moves one.
 
-    uv run python scripts/coverage_gate.py run         # the whole suite under coverage (line + branch)
+    uv run python scripts/coverage_gate.py run         # the whole suite under coverage (line + branch), [--shards N]
     uv run python scripts/coverage_gate.py report      # by package, the order path file by file, the least covered
     uv run python scripts/coverage_gate.py functions   # order-path functions with statements no test executes
     uv run python scripts/coverage_gate.py check       # against scripts/coverage_baseline.json; non-zero on a regression
@@ -43,6 +43,7 @@ import argparse
 import ast
 import collections
 import hashlib
+import importlib.util
 import json
 import os
 import pathlib
@@ -91,11 +92,6 @@ ORDER_PATH_FILES: Tuple[str, ...] = (
 # not in others, and a gate that fails by itself is a gate that gets ignored.
 LINE_SLACK = 2
 BRANCH_SLACK = 3
-
-# The suite, as the gate runs it. `--timeout=300`: tracing slows every test.
-SUITE_ARGS: Tuple[str, ...] = (
-    'tests/', '--timeout=300', '-q', '--ignore=tests/test_ibrx_async.py', '-p', 'no:cacheprovider',
-)
 
 
 def in_order_path(path: str) -> bool:
@@ -381,19 +377,36 @@ def function_lines(data: Dict[str, Any], paths: List[str], top: int, root: pathl
 # ---------------------------------------------------------------------------
 # commands
 
-def cmd_run(pytest_args: List[str]) -> int:
+def _suite_gate():
+    """scripts/suite_gate.py, which runs the suite whole in several processes."""
+    spec = importlib.util.spec_from_file_location('suite_gate', REPO / 'scripts' / 'suite_gate.py')
+    assert spec is not None and spec.loader is not None
+    module = importlib.util.module_from_spec(spec)
+    spec.loader.exec_module(module)
+    return module
+
+
+def cmd_run(pytest_args: List[str], shards: int = 6) -> int:
+    """The whole suite as `scripts/suite_gate.py run` runs it - so a pass is recorded for the
+    deploy gate as well - or, with ``pytest_args``, those tests in one process."""
     out = measurement_dir()
     out.mkdir(parents=True, exist_ok=True)
-    for stale in ('coverage.json', 'run.json', '.coverage'):
-        (out / stale).unlink(missing_ok=True)
+    for stale in [out / 'coverage.json', out / 'run.json', *out.glob('.coverage*')]:
+        stale.unlink(missing_ok=True)
     env = dict(os.environ, COVERAGE_FILE=str(out / '.coverage'))
     before = fingerprint()
-    suite = list(pytest_args) if pytest_args else list(SUITE_ARGS)
-    command = [sys.executable, '-m', 'coverage', 'run', '--branch', '--source=trader', '-m', 'pytest', *suite]
-    print('coverage gate: ' + ' '.join(command), flush=True)
-    suite_exit = subprocess.call(command, cwd=REPO, env=env)
-    report_exit = subprocess.call(
-        [sys.executable, '-m', 'coverage', 'json', '-q', '-o', str(out / 'coverage.json')], cwd=REPO, env=env)
+    coverage = [sys.executable, '-m', 'coverage']
+    combine_exit = 0
+    if pytest_args:
+        command = [*coverage, 'run', '--branch', '--source=trader', '-m', 'pytest', *pytest_args]
+        print('coverage gate: ' + ' '.join(command), flush=True)
+        suite_exit = subprocess.call(command, cwd=REPO, env=env)
+    else:
+        command = ['scripts/suite_gate.py', 'run', '--shards', str(shards)]
+        suite_exit = _suite_gate().run(REPO, (out / 'suite').resolve(), shards, measure=out.resolve())
+        combine_exit = subprocess.call([*coverage, 'combine', '-q', str(out)], cwd=REPO, env=env)
+    report_exit = combine_exit or subprocess.call(
+        [*coverage, 'json', '-q', '-o', str(out / 'coverage.json')], cwd=REPO, env=env)
     meta = {
         'command': command,
         'full_suite': not pytest_args,
@@ -417,7 +430,7 @@ def _measurement() -> Tuple[Optional[Dict[str, Any]], Optional[Dict[str, Any]]]:
 def main(argv: Optional[List[str]] = None) -> int:
     parser = argparse.ArgumentParser(description=(__doc__ or '').split('\n')[0])
     sub = parser.add_subparsers(dest='command', required=True)
-    run = sub.add_parser('run', help='run the suite under coverage (line + branch)')
+    run = sub.add_parser('run', help='run the suite under coverage (line + branch), in --shards N processes')
     run.add_argument('pytest_args', nargs='*',
                      help='run THESE pytest arguments instead of the whole suite (a partial run: '
                           'readable with report / functions, refused by check / baseline)')
@@ -431,6 +444,8 @@ def main(argv: Optional[List[str]] = None) -> int:
     if arguments[:1] == ['run'] and not {'-h', '--help'} & set(arguments[1:2]):
         # pytest's own options (-k, -q, -p ...) are not this parser's to judge.
         rest = arguments[1:]
+        if len(rest) == 2 and rest[0] == '--shards':
+            return cmd_run([], shards=max(1, int(rest[1])))
         return cmd_run(rest[1:] if rest[:1] == ['--'] else rest)
     args = parser.parse_args(arguments)
 
