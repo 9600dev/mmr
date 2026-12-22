@@ -14,8 +14,8 @@ over a working stack. The first recorded pass switches the refusal on.
 
 WHAT IS COMPARED. Not the commit: a deploy copies the WORKING TREE, edits that
 were never committed included. A pass is recorded for the digest of every file
-that can reach the running stack or change what it does (`shipped`): documents
-and tests are left out, so a commit of documents needs no new run and an
+that can reach the running stack or change what it does (`shipped`): documents,
+tests and the other gates' records are left out, so a commit of documents needs no new run and an
 uncommitted edit of the trader does. A run counts only when the digest is the
 same at its end as at its start.
 
@@ -37,7 +37,11 @@ import sys
 import time
 from pathlib import Path
 
-NOT_SHIPPED = ('docs/', 'tests/', 'scratch/', '.github/', '.claude/')
+NOT_SHIPPED = ('docs/', 'tests/', 'scratch/', '.github/', '.claude/',
+               # What the other gates have on record. Nothing in the running stack reads these, and a floor is
+               # recorded from the very run that passed. data_quality_baseline.json is not one: the stack reads it.
+               'scripts/coverage_baseline.json', 'scripts/mutation_baseline.json', 'scripts/ty_baseline.json',
+               'scripts/ty_baseline_advisory.json', 'scripts/execution_reach_baseline.json')
 # It mixes long-lived asyncio tasks with a mocked loop and runs alone only (CLAUDE.md, "Testing").
 LEFT_OUT = {'tests/test_ibrx_async.py'}
 # What the shell may carry that changes what a test sees.

@@ -112,7 +112,8 @@ def test_an_edit_that_was_never_committed_is_other_code(passed):
 
 
 @pytest.mark.parametrize('name', ['trader/new.py', 'scripts/new.sh', 'config_defaults/x.yaml', 'docker-compose.yml',
-                                  'requirements.txt', 'web/app.py', 'strategies/s.py'])
+                                  'requirements.txt', 'web/app.py', 'strategies/s.py',
+                                  'scripts/data_quality_baseline.json'])
 def test_a_new_file_that_ships_is_other_code_before_it_is_added(passed, name):
     passed.write(name, 'x\n')
     assert passed.gate('check').returncode == 1
@@ -123,8 +124,10 @@ def test_a_file_moved_is_other_code_though_its_content_is_the_same(passed):
     assert passed.gate('check').returncode == 1
 
 
-@pytest.mark.parametrize('name', ['docs/new.md', 'README.md', 'tests/test_three.py', 'scratch/notes.py'])
-def test_documents_tests_and_scratch_need_no_new_run(passed, name):
+@pytest.mark.parametrize('name', ['docs/new.md', 'README.md', 'tests/test_three.py', 'scratch/notes.py',
+                                  'scripts/coverage_baseline.json', 'scripts/mutation_baseline.json',
+                                  'scripts/ty_baseline.json', 'scripts/execution_reach_baseline.json'])
+def test_documents_tests_and_the_gates_own_records_need_no_new_run(passed, name):
     passed.write(name, 'x = 1\n')
     passed.commit()
     assert passed.gate('check').returncode == 0
