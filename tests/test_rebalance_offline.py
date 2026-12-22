@@ -10,6 +10,7 @@ import os
 from pathlib import Path
 
 import duckdb
+import pandas as pd
 import pytest
 
 from rebalance_fakes import AS_OF, FakeGateway, make_doc, write_targets
@@ -174,11 +175,14 @@ def _research_config_available() -> bool:
 
 
 @pytest.mark.skipif(not _research_config_available(), reason='research dev DB not available')
-def test_end_to_end_targets_on_the_dev_db_then_offline_plan_stays_within_capital(tmp_path):
+def test_end_to_end_targets_on_the_dev_db_then_offline_plan_stays_within_capital(tmp_path, monkeypatch):
     """Acceptance pin: ``lowfreq_live targets equity/s2p_top_quintile --as-of 2024-06-03`` on the research
     dev DB, then ``rebalance plan --offline`` on the file it wrote (empty sleeve). Found on the first run:
     the writer emitted 69 x repr(1/69), which the reader's exact-decimal sum called 1.000000000000000014."""
+    from trader.lowfreq_live import targets as live_targets
     from trader.lowfreq_live.__main__ import main as live_main
+    # The dev DB is a snapshot taken years after that session; it has no table of refreshes.
+    monkeypatch.setattr(live_targets, 'recorded_refreshes', lambda: [(pd.Timestamp('2024-06-03 21:00', tz='UTC'), None)])
     out_file = tmp_path / 's2p_2024-06-03.json'
     assert live_main(['targets', 'equity/s2p_top_quintile', '--sleeve', 's2p', '--capital', '100000',
                       '--as-of', '2024-06-03', '--out', str(out_file)]) == 0
