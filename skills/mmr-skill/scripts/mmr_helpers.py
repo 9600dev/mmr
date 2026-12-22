@@ -3398,6 +3398,12 @@ class MMRHelpers:
                     timeout=per_job_timeout,
                 )
                 parsed = json.loads(raw)
+                # The JSON helper answers these; it does not raise them.
+                if not isinstance(parsed, dict) or not isinstance(parsed.get("data"), dict):
+                    answer = parsed if isinstance(parsed, dict) else {}
+                    said = [answer.get("message"), answer.get("error"), answer.get("data")]
+                    return {"status": "timeout" if answer.get("timed_out") else "error", "input": job,
+                            "error": ": ".join(str(words) for words in said if words) or "no result"}
                 return {"status": "ok", "input": job, "result": parsed}
             except asyncio.TimeoutError:
                 return {"status": "timeout", "input": job}
