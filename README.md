@@ -174,7 +174,7 @@ The live DuckDB files are in a Docker named volume, not in a host directory. A d
 - **Live auto-execution needs two switches**: `trading_mode: live` *and* `MMR_AUTO_EXECUTE_LIVE=1`. With only the first, a strategy's opening orders are refused and logged; its exits are never gated.
 - **A strategy that may place orders needs a gauntlet PASS** for the exact SHA-256 of its source file ("no hash, no live"): see [Auto-execution](#auto-execution).
 - **After any restart run `mmr verify`.** A container that reads "Up" is not the same as a stack that can trade; `verify` asks IB a live question instead of reading cached status flags.
-- **Two known limits are worth reading before the first order.** For a moment after a fill the next order can be judged on the position as it was before the fill (the [example](#one-example-end-to-end) below), and a `close` asked in the first moments of a connection, on a halted or stale quote, can be refused once. Both are described under "KNOWN LIMIT" in [CLAUDE.md](CLAUDE.md).
+- **Two known limits are worth reading before the first order.** For a moment after a fill the next order can be judged on the position as it was before the fill (the [example](#one-example-end-to-end) below), and a `close` asked in the first moments of a connection, on a halted or stale quote, can be refused once. Both are described under "KNOWN LIMIT" in [docs/BEHAVIOUR.md](docs/BEHAVIOUR.md).
 - **Everything on this page was measured on a paper account.** Read [what this does not show](#what-this-does-not-show) first.
 
 ### Gateway recovery
@@ -557,7 +557,7 @@ mmr --json portfolio-risk         # check risk before approving
 mmr approve 42                    # execute the trade - or leave this step to a human
 ```
 
-What to give the agent to read: [CLAUDE.md](CLAUDE.md) is the operating manual, and it is long - most of it is dated notes on how each behaviour came to be. The working set is the four skills under `skills/`: `mmr-skill` (the commands), `mmr-loop-skill` (the monitoring loop below), `mmr-verification` (the rules for changing trading code) and `news`.
+What to give the agent to read: [CLAUDE.md](CLAUDE.md) is the operating manual; how each behaviour came to be, and its limits, is in [docs/BEHAVIOUR.md](docs/BEHAVIOUR.md), to search and not to read through. The working set is the four skills under `skills/`: `mmr-skill` (the commands), `mmr-loop-skill` (the monitoring loop below), `mmr-verification` (the rules for changing trading code) and `news`.
 
 ### Autonomous Trading Loop
 
@@ -1054,7 +1054,7 @@ Use `uv run`, after `uv sync --all-extras`: a bare system interpreter lacks some
 
 </details>
 
-Counts, timings and what each whole run found are in [docs/VERIFICATION_2026-12.md](docs/VERIFICATION_2026-12.md), section 5, and [CLAUDE.md](CLAUDE.md), "Testing".
+Counts, timings and what each whole run found are in [docs/VERIFICATION_2026-12.md](docs/VERIFICATION_2026-12.md), section 5, and [docs/BEHAVIOUR.md](docs/BEHAVIOUR.md), "Testing".
 
 ## Documentation Map
 
@@ -1062,7 +1062,8 @@ Counts, timings and what each whole run found are in [docs/VERIFICATION_2026-12.
 
 | Document | What it is for |
 |---|---|
-| [CLAUDE.md](CLAUDE.md) | The operating manual: architecture, every dated behaviour change, the full CLI, configuration, logging, testing, the state of each gate. Long; a reference to search, not an introduction |
+| [CLAUDE.md](CLAUDE.md) | The operating manual: architecture, the rules, the full CLI, configuration, logging, testing |
+| [docs/BEHAVIOUR.md](docs/BEHAVIOUR.md) | The long record behind it: every dated behaviour change with its reasons, measurements and limits. A reference to search |
 | [docs/VERIFICATION_2026-12.md](docs/VERIFICATION_2026-12.md) | The verification in one document: the question, the method, the work packages, the defect register, how to run the gates, the limits |
 | [docs/REMEDIATION_2026-12.md](docs/REMEDIATION_2026-12.md) | The record: every merged repair unit by unit, what it changed for exits, what is not built, the checks on the paper account, the open questions for the owner |
 | [docs/EXECUTION_MODEL.md](docs/EXECUTION_MODEL.md) | Manual of the execution model: what it claims, what it cannot show, how to run it and read a verdict, the pinned findings |

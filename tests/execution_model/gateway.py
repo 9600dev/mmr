@@ -149,7 +149,7 @@ def _behaviours(*entries) -> dict:
     return table
 
 
-_CLAUDE = 'CLAUDE.md'
+_CLAUDE = 'docs/BEHAVIOUR.md'         # until 2026-12-22 this text stood in CLAUDE.md
 _AUDIT = 'docs/AUDIT_2026-11-14.md'
 _SEVERITY = 'trader/listeners/ib_informational.py'
 _COMPAT = 'trader/common/ib_compat.py'

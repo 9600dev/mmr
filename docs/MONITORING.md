@@ -646,10 +646,10 @@ against that one entry only (s78, s79).
 `tests/test_gateway_wrong_code_lists.py` runs in the suite and holds both
 lists to the code (every entry still finds its text exactly once and names a
 test that exists) and the documents to the lists (the counts given here and in
-CLAUDE.md): it does not run the wrong versions. (Three reviews on 2026-12-11, and
+BEHAVIOUR.md): it does not run the wrong versions. (Three reviews on 2026-12-11, and
 a pass made this way after the second, each found rules that the script had and
 no test held - after "every gate has a case that stops it" had been the claim.
-CLAUDE.md "Behaviours changed 2026-12-11" lists them.)
+BEHAVIOUR.md "Behaviours changed 2026-12-11" lists them.)
 
 The trader's half has the same kind of list. After changing
 `Trader._publish_gateway_state` and the methods beside it,
@@ -1841,7 +1841,7 @@ is an open line of the remediation record):
   Repair a symbol (a ticker stored under more than one instrument is named
   as `X.EXCHANGE`, e.g. `BHP.ASX`) with `mmr history ib --symbol X --bar_size "1 day"
   --prev_days N --force`. IB daily volume also runs below consolidated
-  volume. See CLAUDE.md "IB market-data semantics".
+  volume. See BEHAVIOUR.md "IB market-data semantics".
 - **Null `change_pct`/`volume` in `mmr scan`** on a cold run was a
   snapshot race (fixed 2026-11-06, 2s close/volume grace). After hours,
   `volume: 0` for small caps is what IB reports, not a bug.

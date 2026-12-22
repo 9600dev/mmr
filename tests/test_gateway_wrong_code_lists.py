@@ -127,8 +127,8 @@ def test_the_runners_say_which_test_failed(runner):
 
 
 @pytest.mark.parametrize('document,sentence', [
-    ('CLAUDE.md', 'holds {shell} wrong scripts'),
-    ('CLAUDE.md', '({glue} changes, each made in a temporary copy of the checkout'),
+    ('docs/BEHAVIOUR.md', 'holds {shell} wrong scripts'),
+    ('docs/BEHAVIOUR.md', '({glue} changes, each made in a temporary copy of the checkout'),
     ('docs/MONITORING.md', '({glue} today'),
 ])
 def test_the_documents_give_the_numbers_the_lists_have(document, sentence):
@@ -140,7 +140,7 @@ def test_the_documents_give_the_numbers_the_lists_have(document, sentence):
 
 def test_the_documents_name_the_trader_s_part_method_by_method():
     """(``tests/test_gateway_recovery_trader.py`` holds the code to this list.)"""
-    text = (ROOT / 'CLAUDE.md').read_text()
+    text = (ROOT / 'docs/BEHAVIOUR.md').read_text()
     assert "the Trader's part is nine methods" in text
     for method in ('_publish_gateway_state', '_say_gateway_state', '_gateway_unstated_reason', '_gateway_prospect',
                    '_say_gateway_prospect_change', '_gateway_files_seen', '_gateway_pulse_text', '_gateway_status',

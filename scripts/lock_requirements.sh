@@ -25,7 +25,7 @@ set -euo pipefail
 cd "$(dirname "$0")/.."
 
 # A calling environment's VIRTUAL_ENV / conda prefix redirects uv at ITS
-# interpreter (see CLAUDE.md, "Driving uv from another Python environment").
+# interpreter (see CLAUDE.md, "Testing").
 unset VIRTUAL_ENV UV_PROJECT_ENVIRONMENT UV_RUN_RECURSION_DEPTH CONDA_PREFIX
 
 if [ "${1:-}" = "--upgrade" ]; then

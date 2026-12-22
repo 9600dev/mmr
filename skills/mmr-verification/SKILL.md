@@ -23,7 +23,8 @@ results, on purpose, so that it does not go stale. They are in:
 - `docs/EXECUTION_MODEL.md` - the manual of the end-to-end execution model.
 - `docs/REMEDIATION_2026-12.md` - the record: every repair, unit by unit, and
   at its end what is still open with the owner.
-- `CLAUDE.md`, "Verification toolchain" and "Testing" - the gates in full.
+- `docs/BEHAVIOUR.md`, "Verification toolchain" and "Testing" - the gates in
+  full; `CLAUDE.md` has the short version of both.
 
 Run everything through `uv run` (the project is uv-managed; `ty`, CrossHair,
 mutmut, `pre-commit` and Hypothesis are dev-only and never enter the
@@ -141,7 +142,7 @@ Notes on the table:
 - **The suite.** It is large, and for iteration it is run as whole files in
   several processes: `docs/VERIFICATION_2026-12.md`, where it says how the
   gates are run, has the commands. A file that fails in a shard is re-run
-  alone, serially, and that run is its verdict. `CLAUDE.md` ("Testing") lists
+  alone, serially, and that run is its verdict. `docs/BEHAVIOUR.md` ("Testing") lists
   the tests known to be unstable under load.
 - **Hooks.** They are local: install them once per clone with
   `uv run python scripts/install_git_hooks.py`. `uv run pre-commit run --all-files`
@@ -304,9 +305,9 @@ fail the suite, and a number in a document can be held to the code.
   `tests/invariants/README.md`: an `FN-` id written there must be a row of
   the manual's section 10.
 - `tests/test_execution_model_gateway.py` holds verbatim quotations of
-  `CLAUDE.md` that the simulated gateway cites as measurements. Reword a
+  `docs/BEHAVIOUR.md` that the simulated gateway cites as measurements. Reword a
   quoted sentence and it fails.
-- `tests/test_gateway_wrong_code_lists.py` holds what `CLAUDE.md` and
+- `tests/test_gateway_wrong_code_lists.py` holds what `docs/BEHAVIOUR.md` and
   `docs/MONITORING.md` say of the gateway watchdog's two wrong-code lists
   (their sizes) and of the Trader's part in gateway recovery (its methods,
   by name).
