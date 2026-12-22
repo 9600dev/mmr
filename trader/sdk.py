@@ -2401,12 +2401,13 @@ class MMR:
 
         analyzer = PortfolioRiskAnalyzer(duckdb_path, history_duckdb_path,
                                          history_cache=history_cache)
+        gs, no_groups = None, ''
         try:
             gs = self._group_store(report=True)
-        except Exception:
-            gs = None
+        except Exception as ex:
+            no_groups = f'{type(ex).__name__}: {ex}'
 
-        report = analyzer.analyze(positions, net_liq, group_store=gs)
+        report = analyzer.analyze(positions, net_liq, group_store=gs, groups_unavailable=no_groups)
         out = report.to_dict()
         # Values in the report are account-base-currency (positions are FX-
         # converted before analysis); say which currency that is.

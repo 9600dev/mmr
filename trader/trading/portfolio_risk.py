@@ -106,6 +106,9 @@ class RiskReport:
     correlation_clusters: List[dict] = field(default_factory=list)
     data_coverage: int = 0
     warnings: List[dict] = field(default_factory=list)
+    # The checks that could NOT be made and why ("group budgets: <reason>"):
+    # an empty group or cluster list beside one of these is not a clean one.
+    unavailable: List[str] = field(default_factory=list)
     summary: str = ''
 
     def to_dict(self) -> dict:
@@ -206,6 +209,8 @@ class PortfolioRiskAnalyzer:
         positions: List[dict],
         net_liquidation: float,
         group_store=None,
+        *,
+        groups_unavailable: str = '',
     ) -> RiskReport:
         """Build a risk report from live portfolio positions.
 
@@ -217,6 +222,8 @@ class PortfolioRiskAnalyzer:
             Total account net liquidation value.
         group_store : PositionGroupStore, optional
             For group allocation analysis.
+        groups_unavailable : str, optional
+            Why the caller has no group store to pass although one was meant.
         """
         report = RiskReport(
             total_positions=len(positions),
@@ -312,6 +319,8 @@ class PortfolioRiskAnalyzer:
             })
 
         # Group allocations
+        if groups_unavailable:
+            report.unavailable.append(f'group budgets: {groups_unavailable}')
         if group_store:
             try:
                 groups = group_store.list_groups()
@@ -349,14 +358,20 @@ class PortfolioRiskAnalyzer:
                 # Don't silently drop over-budget warnings — a group breach is a
                 # risk signal the operator needs to see.
                 logging.warning('group-budget analysis failed: %s', ex, exc_info=True)
+                report.unavailable.append(f'group budgets: {type(ex).__name__}: {ex}')
 
         # Correlation analysis.
         # We pass signed_weights through so clusters can report combined NET
         # exposure. A long AAPL + short MSFT pair may be highly correlated, but
         # it hedges risk rather than concentrating it — warn only on net.
-        correlation_clusters, data_coverage = self._compute_correlations(
-            list(weights), weights, signed_weights, net_liquidation
-        )
+        try:
+            correlation_clusters, data_coverage = self._compute_correlations(
+                list(weights), weights, signed_weights, net_liquidation
+            )
+        except Exception as ex:
+            # Clustering is advisory: the report is made without it, and says so.
+            correlation_clusters, data_coverage = [], 0
+            report.unavailable.append(f'correlated clusters: {type(ex).__name__}: {ex}')
         report.correlation_clusters = correlation_clusters
         report.data_coverage = data_coverage
 
@@ -373,6 +388,9 @@ class PortfolioRiskAnalyzer:
                     'symbols': cluster['symbols'],
                 })
 
+        for said in report.unavailable:
+            warnings.append({'level': 'warning', 'message': f'NOT CHECKED - {said}', 'symbols': []})
+
         report.warnings = warnings
         report.summary = self._generate_summary(report)
         return report
@@ -388,7 +406,8 @@ class PortfolioRiskAnalyzer:
 
         Returns (clusters, data_coverage_count). Each cluster dict carries
         ``combined_weight_pct`` (absolute, concentration view) and
-        ``net_weight_pct`` (signed, true exposure after hedging).
+        ``net_weight_pct`` (signed, true exposure after hedging). A read that
+        fails is logged and raised: ``analyze`` reports it.
 
         Positions on different exchange calendars are compared on the session
         dates both traded (``session_dates``), pair by pair, and a pair needs
@@ -531,11 +550,10 @@ class PortfolioRiskAnalyzer:
             return clusters, data_coverage
 
         except Exception as ex:
-            # Correlation clustering is advisory — degrade gracefully, but log so
-            # a genuine breakage (like the API-signature bugs this replaced) is
-            # visible instead of silently disabling all cluster warnings.
+            # Logged with its traceback so that a genuine breakage (like the
+            # API-signature bugs this replaced) can be found.
             logging.warning('correlation clustering failed: %s', ex, exc_info=True)
-            return [], 0
+            raise
 
     def _generate_summary(self, report: RiskReport) -> str:
         """Generate a plain-English summary paragraph."""
@@ -584,6 +602,9 @@ class PortfolioRiskAnalyzer:
             if over_budget:
                 names = ', '.join(g['name'] for g in over_budget)
                 parts.append(f'Groups over budget: {names}.')
+
+        if report.unavailable:
+            parts.append(f'Not checked: {", ".join(said.split(":", 1)[0] for said in report.unavailable)}.')
 
         if not report.warnings:
             parts.append('No risk issues detected.')

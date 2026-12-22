@@ -70,6 +70,8 @@ def render(key, client):
             return None
     elif key == 'risk':
         data = mmr.risk_report()
+        if data.get('unavailable'):         # a check it could not make: the command reads again
+            return None
     elif key == 'universes':
         data = mmr._rpc.rpc(return_type=dict).get_universes()
         if not isinstance(data, dict) or not all(
