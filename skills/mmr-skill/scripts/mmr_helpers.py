@@ -4424,7 +4424,7 @@ class MMRHelpers:
         from_currency: str,
         to_currency: str,
         amount: float,
-        source: str = "massive",
+        source: Optional[str] = None,
     ) -> str:
         """
         Convert an amount between currencies.
@@ -4432,16 +4432,17 @@ class MMRHelpers:
         :param from_currency: Base currency (e.g. "EUR")
         :param to_currency: Quote currency (e.g. "USD")
         :param amount: Amount in the base currency
-        :param source: "massive" (default, returns bid/ask + converted) or
-            "twelvedata" (uses /currency_conversion; returns rate + converted).
+        :param source: None (default) leaves it to the command line, whose own
+            default is `default_data_source` ("twelvedata": rate + converted).
+            "massive" returns bid/ask + converted and needs a plan with forex.
 
         Example:
         result = await MMRHelpers.forex_convert("EUR", "USD", 100.0)
-        result = await MMRHelpers.forex_convert("EUR", "USD", 100.0, source="twelvedata")
+        result = await MMRHelpers.forex_convert("EUR", "USD", 100.0, source="massive")
         """
         return await _run_cli(
             "forex", "convert", from_currency, to_currency, str(amount),
-            "--source", source,
+            *(["--source", source] if source else []),
         )
 
     @staticmethod

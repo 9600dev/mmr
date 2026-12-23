@@ -470,15 +470,19 @@ _ACTS_AT_THE_BROKER = frozenset({
     'resize-positions', 'resize', 'approve', 'options', 'strategies', 'strat', 'reservations'})
 
 
+def wide_unless_stated() -> None:
+    """A file or a pipe is taken for 80 columns, and a table is cut to fit: `mmr data
+    summary > file` lost what did not, and so did every table an agent reads through
+    the skill's helper. COLUMNS=0, which a shell without a terminal hands on, is no
+    width either."""
+    if sys.stdout is not None and not sys.stdout.isatty() and not os.environ.get('COLUMNS', '').strip().strip('0'):
+        os.environ['COLUMNS'] = '220'
+
+
 def main():
     """The ``mmr`` console script. Ctrl+C ends it with a line and status 130,
     as a shell expects, where it printed the stack of wherever it stood."""
-    if sys.stdout is not None and not sys.stdout.isatty():
-        # A file or a pipe is taken for 80 columns, and a table is cut to fit:
-        # `mmr data summary > file` lost what did not.
-        # COLUMNS=0 is what a shell without a terminal hands on: no width either.
-        if not os.environ.get('COLUMNS', '').strip().strip('0'):
-            os.environ['COLUMNS'] = '220'
+    wide_unless_stated()
     try:
         hand_over_if_plain()
         from trader.mmr_cli import main as whole_cli

@@ -1303,3 +1303,30 @@ def test_the_frame_the_executor_reads_has_no_price_unless_it_is_asked_for(monkey
     monkeypatch.setattr(sdk, '_latest_trades', lambda: [trade], raising=False)
     assert not {'auxPrice', 'avgFillPrice'} & set(sdk.trades().columns)
     assert list(sdk.trades(with_prices=True)['avgFillPrice']) == [12.5]
+
+
+def test_the_cli_run_as_a_module_is_wide_in_a_pipe_too():
+    """The skill's helper runs `python -m trader.mmr_cli`: an agent read a total of "831....".
+    The width is stated before the hand-over and before the console is made."""
+    import ast
+    module = ast.parse(open(cli.__file__).read())
+    block = next(node for node in module.body if isinstance(node, ast.If))
+    asked = [node.value.func.id for node in block.body if isinstance(node, ast.Expr) and isinstance(node.value, ast.Call)]
+    made = next(node.lineno for node in module.body if isinstance(node, ast.Assign) and getattr(node.targets[0], 'id', '') == 'console')
+    assert asked == ['_wide_unless_stated', '_hand_over_if_plain'] and block.lineno < made
+
+
+def test_the_agent_s_conversion_leaves_the_source_to_the_command_line(monkeypatch):
+    """It named Massive, whose forex is not in every plan, and was refused."""
+    import asyncio
+    from agent_surface_harness import load_helpers
+    module, _ = load_helpers()
+    sent = []
+
+    async def run_cli(*argv, **_):
+        sent.append(argv)
+        return ''
+    monkeypatch.setattr(module, '_run_cli', run_cli)
+    asyncio.run(module.MMRHelpers.forex_convert('USD', 'CAD', 10.0))
+    asyncio.run(module.MMRHelpers.forex_convert('USD', 'CAD', 10.0, source='massive'))
+    assert sent == [('forex', 'convert', 'USD', 'CAD', '10.0'), ('forex', 'convert', 'USD', 'CAD', '10.0', '--source', 'massive')]

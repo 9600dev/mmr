@@ -466,6 +466,7 @@ Must specify either `symbol` or `universe`. All three require `data_service` to 
 | Method | Service? | Description |
 |--------|----------|-------------|
 | `MMRHelpers.forex_snapshot(pair, source="ib")` | Yes/No* | Forex pair snapshot |
+| `MMRHelpers.forex_convert(from_currency, to_currency, amount, source=None)` | No | Convert an amount; the source is the command line's default (`twelvedata`) |
 | `MMRHelpers.forex_movers(losers=False)` | No* | Top forex movers |
 
 *Requires `massive_api_key` for massive source.

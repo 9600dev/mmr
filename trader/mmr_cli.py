@@ -16,7 +16,8 @@ if __name__ == '__main__':
     # (0.6 s of pandas, ib_async and the SDK that the container loads again).
     # Returns, and this module goes on as it always did, in every case that is
     # not plainly that one (trader/cli_front.py says which).
-    from trader.cli_front import hand_over_if_plain as _hand_over_if_plain
+    from trader.cli_front import hand_over_if_plain as _hand_over_if_plain, wide_unless_stated as _wide_unless_stated
+    _wide_unless_stated()
     _hand_over_if_plain()
 
 from pathlib import Path
@@ -388,7 +389,8 @@ def print_df(df, title=None, notes=None):
     # Columns that benefit from wrapping (long text)
     wrap_cols = {'reasoning', 'thesis', 'rejection_reason'}
 
-    table = Table(title=title, show_lines=False, expand=True)
+    # Stretched over a terminal; in a file, a pipe or an agent's hands that is padding.
+    table = Table(title=title, show_lines=False, expand=console.is_terminal)
     for col in df.columns:
         # ('%': the portfolio's Return % holds "n/a" beside its numbers for a
         # contract with a multiplier, and stays a column of numbers on screen)
