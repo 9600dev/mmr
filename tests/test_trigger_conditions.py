@@ -28,7 +28,7 @@ def test_what_is_no_duration(stated):
 
 
 @pytest.mark.parametrize('document, kind, subject, test, level', [
-    ({'price': 'AAPL', 'above': 200}, 'price', 'AAPL', 'above', 200), ({'price': 'EURUSD', 'moves_pct': 0.5, 'sec_type': 'CASH'}, 'price', 'EURUSD', 'moves_pct', 0.5),
+    ({'price': 'AAPL', 'above': 200}, 'price', 'AAPL', 'above', 200), ({'price': 'EURUSD', 'moves_pct': 0.5, 'sectype': 'CASH'}, 'price', 'EURUSD', 'moves_pct', 0.5),
     ({'signal': 'any'}, 'signal', '*', '', 0), ({'signal': 'orb_*', 'action': 'buy'}, 'signal', 'orb_*', '', 0),
     ({'order': 'Filled', 'symbol': 'F'}, 'order', 'filled', '', 0), ({'position': 'ANY', 'loses_pct': 5}, 'position', 'any', 'loses_pct', 5)])
 def test_a_leaf(document, kind, subject, test, level):
@@ -53,8 +53,8 @@ def test_joins_nest_and_number_their_leaves():
     ({'count': {'then': [A, B], 'within': 5}, 'times': 2, 'within': 9}, 'of one thing that happens'),
     ({'all': [{'price': 'AAPL', 'above': 1}, {'price': 'MSFT', 'above': 1}], 'within': 5}, 'AAPL and MSFT are different instruments'),
     ({'then': [{'signal': 'a', 'symbol': 'F'}, A, {'order': 'filled', 'symbol': 'GM'}], 'within': 5}, 'F and GM are different instruments'),
-    ({'all': [{'all': [A, B], 'within': 5, 'same_symbol': False}, C], 'within': 5}, 'say it here too'), ({'price': 'F', 'above': 1, 'sec_type': 'OPT'}, 'the price of OPT cannot be watched'),
-    ({'price': 'F', 'above': 1, 'sec_type': 'CASH', 'expiration': '2027-03'}, "an \"expiration\" is a future's"), ({'price': 'ES', 'above': 1, 'sec_type': 'FUT'}, 'named by its month'),
+    ({'all': [{'all': [A, B], 'within': 5, 'same_symbol': False}, C], 'within': 5}, 'say it here too'), ({'price': 'F', 'above': 1, 'sectype': 'OPT'}, 'the price of OPT cannot be watched'),
+    ({'price': 'F', 'above': 1, 'sectype': 'CASH', 'expiration': '2027-03'}, "an \"expiration\" is a future's"), ({'price': 'ES', 'above': 1, 'sectype': 'FUT'}, 'named by its month'),
     ({'any': [A] * 21}, 'at most 12'), ({'all': [A, B], 'within': 5, 'same_symbol': 'no'}, 'true or false')])
 def test_a_document_that_is_no_condition_is_told_why(document, says):
     with pytest.raises(ValueError) as refused:
@@ -246,7 +246,7 @@ def test_a_join_that_nothing_can_complete_is_refused(document, says):
 def test_two_months_of_one_future_are_two_instruments():
     """ES in March and ES in June have one name, and only the contracts tell them apart."""
     from trader.triggers.conditions import check_instruments
-    march, june = ({'price': 'ES', 'above': 1, 'sec_type': 'FUT', 'expiration': month} for month in ('2027-03', '2027-06'))
+    march, june = ({'price': 'ES', 'above': 1, 'sectype': 'FUT', 'expiration': month} for month in ('2027-03', '2027-06'))
     tree = parse({'then': [march, june], 'within': 60})
     with pytest.raises(ValueError, match='these prices are of two'):
         check_instruments(tree, {0: 11, 1: 12})

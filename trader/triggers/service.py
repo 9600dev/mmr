@@ -389,7 +389,7 @@ class TriggerService:
 
     def _listing(self, leaf: conditions.Leaf) -> Dict[str, Any]:
         hints = dict(leaf.listing)
-        kind, month = hints.pop('sec_type', '').upper(), hints.pop('expiration', '')
+        kind, month = hints.pop('sectype', '').upper(), hints.pop('expiration', '')
         symbol, exchange, currency = leaf.subject.upper(), hints.get('exchange', ''), hints.get('currency', '')
         if kind == 'CASH' and len(symbol) == 6 and not currency:
             symbol, currency = symbol[:3], symbol[3:]

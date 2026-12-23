@@ -58,7 +58,7 @@ class Leaf:
     symbol: str = ''             # '' = every instrument (a signal, an order)
     action: str = ''
     strategy: str = ''
-    listing: Tuple[Tuple[str, str], ...] = ()        # exchange / currency / sec_type / expiration of a price
+    listing: Tuple[Tuple[str, str], ...] = ()        # exchange / currency / sectype / expiration of a price
 
     @property
     def names_an_instrument(self) -> str:
@@ -154,13 +154,13 @@ def _leaf(document: dict, kind: str, index: int) -> Leaf:
     if not subject:
         raise ValueError(f'"{kind}" names nothing')
     if kind == PRICE:
-        _only(document, PRICE, 'above', 'below', 'moves_pct', 'exchange', 'currency', 'sec_type', 'expiration')
+        _only(document, PRICE, 'above', 'below', 'moves_pct', 'exchange', 'currency', 'sectype', 'expiration')
         test = _one_of(document, 'above', 'below', 'moves_pct')
-        listing = tuple((name, _text(document, name)) for name in ('exchange', 'currency', 'sec_type', 'expiration')
+        listing = tuple((name, _text(document, name)) for name in ('exchange', 'currency', 'sectype', 'expiration')
                         if _text(document, name))
-        kind_of, month = dict(listing).get('sec_type', '').upper(), dict(listing).get('expiration')
+        kind_of, month = dict(listing).get('sectype', '').upper(), dict(listing).get('expiration')
         if kind_of not in ('', *PRICED):
-            raise ValueError(f'the price of {kind_of} cannot be watched; the type (--sectype, "sec_type") is one of {", ".join(PRICED)}')
+            raise ValueError(f'the price of {kind_of} cannot be watched; the type ("sectype") is one of {", ".join(PRICED)}')
         if month and kind_of not in ('', 'FUT'):
             raise ValueError(f'an "expiration" is a future\'s, and this says {kind_of}')
         if kind_of == 'FUT' and not month:

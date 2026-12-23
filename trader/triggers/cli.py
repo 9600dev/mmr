@@ -238,17 +238,21 @@ def in_words(event: Dict[str, Any]) -> str:
 
 
 def document_in_words(node: Any) -> str:
-    """A condition, short: ``AAPL above 200``, ``orb_* signal then order filled within 10m``."""
+    """A condition, short: ``AAPL above 200``, ``signal orb_*, then (order filled or order cancelled) within 10m``."""
     if not isinstance(node, dict):
         return str(node)
+
+    def inner(part: Any) -> str:
+        words = document_in_words(part)
+        return f'({words})' if isinstance(part, dict) and not part.keys().isdisjoint(('any', 'all', 'then', 'count', 'after')) else words
     within = f' within {node["within"]}{"s" if isinstance(node.get("within"), (int, float)) else ""}' if 'within' in node else ''
     for how, word in (('any', ' or '), ('all', ' and '), ('then', ', then ')):
         if how in node:
-            return word.join(map(document_in_words, node[how])) + within
+            return word.join(map(inner, node[how])) + within
     if 'count' in node:
-        return f'{node["times"]} times {document_in_words(node["count"])}{within}'
+        return f'{node["times"]} times {inner(node["count"])}{within}'
     if 'after' in node:
-        return f'{document_in_words(node["after"])} and no {document_in_words(node["unless"])}{within}'
+        return f'{inner(node["after"])} and no {inner(node["unless"])}{within}'
     kind = next(iter(node))
     rest = ' '.join(f'{key.replace("_pct", "")} {value:g}{"%" if key.endswith("_pct") else ""}' if isinstance(value, (int, float)) else str(value)
                     for key, value in node.items() if key != kind)
@@ -383,7 +387,7 @@ def handle(args: argparse.Namespace, config: Dict[str, Any], say: Callable[..., 
         if action == 'add':
             if not args.when:
                 raise ValueError('state what to wait for: --price, --signal, --order, --position, or --when with a condition in JSON')
-            hints = {'currency': args.currency, 'exchange': args.exchange, 'sec_type': args.sectype, 'expiration': args.expiration}
+            hints = {'currency': args.currency, 'exchange': args.exchange, 'sectype': args.sectype, 'expiration': args.expiration}
             for document in args.when:
                 if isinstance(document, dict) and 'price' in document:
                     document.update({name: value for name, value in hints.items() if value and name not in document})

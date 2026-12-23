@@ -343,7 +343,10 @@ def test_a_condition_that_cannot_be_read_ends_with_the_usage(words, capsys):
 
 def test_a_condition_is_said_in_words():
     assert command.document_in_words({'then': [{'signal': 'orb_*', 'action': 'BUY'}, {'any': [{'order': 'filled'}, {'price': 'F', 'moves_pct': 3}]}], 'within': '10m'}) == (
-        'signal orb_* BUY, then order filled or F moves 3% within 10m')
+        'signal orb_* BUY, then (order filled or F moves 3%) within 10m')
+    a, b, c = {'signal': 'a'}, {'signal': 'b'}, {'signal': 'c'}                     # these two read alike
+    assert command.document_in_words({'any': [a, {'all': [b, c], 'within': 5}]}) == 'signal a or (signal b and signal c within 5s)'
+    assert command.document_in_words({'all': [{'any': [a, b]}, c], 'within': 5}) == '(signal a or signal b) and signal c within 5s'
     assert command.document_in_words({'after': {'signal': 'a'}, 'unless': {'order': 'filled'}, 'within': 60}) == 'signal a and no order filled within 60s'
 
 
@@ -692,8 +695,8 @@ def test_what_expired_without_a_word_is_said_to_who_waits(served, mmr):
 def test_wide_and_contradictory_questions_are_not_put_to_the_broker():
     """A bare option chain stalls trader_service. What a person may not ask at the prompt, a trigger may not."""
     from trader.triggers.conditions import parse
-    for leaf in ({'price': 'F', 'above': 1, 'sec_type': 'OPT'}, {'price': 'F', 'above': 1, 'sec_type': 'WAR'}, {'price': 'F', 'above': 1, 'sec_type': 'OPT', 'expiration': '2027-01'},
-                 {'price': 'MES', 'above': 1, 'sec_type': 'FUT'}, {'price': 'F', 'above': 1, 'expiration': '2027-01', 'sec_type': 'STK'}):
+    for leaf in ({'price': 'F', 'above': 1, 'sectype': 'OPT'}, {'price': 'F', 'above': 1, 'sectype': 'WAR'}, {'price': 'F', 'above': 1, 'sectype': 'OPT', 'expiration': '2027-01'},
+                 {'price': 'MES', 'above': 1, 'sectype': 'FUT'}, {'price': 'F', 'above': 1, 'expiration': '2027-01', 'sectype': 'STK'}):
         with pytest.raises(ValueError):
             parse(leaf)
 
