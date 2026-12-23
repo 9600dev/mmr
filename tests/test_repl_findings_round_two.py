@@ -1505,3 +1505,33 @@ def test_a_table_built_by_hand_keeps_its_figures_or_becomes_text(screen, monkeyp
     assert ('┃' in said) is table and '…' not in said and all(len(line) <= width for line in said.splitlines())
     for word in ('OpeningRangeBreakoutAndSomeMoreOfIt', 'RANGE_MINUTES_OF_THE_MORNING=45,', '+0.17%', '+3.4912345'):
         assert word in said, word
+
+
+# ── writing a strategy, from `create` to `deploy` ────────────────────────────
+
+@pytest.mark.parametrize('fills, held', [
+    ([(1, 'BUY', 30), (1, 'SELL', 30), (1, 'BUY', 29), (1, 'BUY', 26), (2, 'BUY', 5), (2, 'SELL', 5)], {1: 55}),
+    ([(3, 'SELL', 7)], {3: -7}),
+    ([], {})])
+def test_what_a_backtest_still_held_at_its_end_is_stated(fills, held):
+    """A return of -3.77% stood beside a win rate of 100%, and nothing said that 77 shares were left."""
+    trades = [SimpleNamespace(conid=conid, action=action, quantity=quantity) for conid, action, quantity in fills]
+    assert cli._bt_still_held(SimpleNamespace(trades=trades)) == held
+
+
+@pytest.mark.parametrize('stage, speaks_of_a_pass', [('record-only', True), ('fail', False)])
+def test_a_gauntlet_that_failed_does_not_speak_of_its_pass(stage, speaks_of_a_pass):
+    from trader.data.gauntlet_store import assess_statistical_edge
+    gate = {'min_psr': 0.7} if stage == 'fail' else {}
+    found = assess_statistical_edge({'s4_psr': {'psr': 0.0005, 'status': stage, **gate}})
+    assert found['edge_credible'] is False
+    assert any('PASS' in line for line in found['warnings']) is speaks_of_a_pass
+
+
+@pytest.mark.parametrize('words', ['smi_crossover', 'smi_crossover.py', 'strategies/smi_crossover.py',
+                                   '--strategy strategies/smi_crossover.py'])
+def test_one_strategy_is_inspected_by_its_name_or_its_file(words, capsys, monkeypatch):
+    monkeypatch.setattr(cli, '_json_mode', True)
+    cli._handle_strategies_inspect(cli.build_parser().parse_args(['strategies', 'inspect', *shlex.split(words)]))
+    (row,) = json.loads(capsys.readouterr().out)['data']
+    assert row['file'] == 'strategies/smi_crossover.py'

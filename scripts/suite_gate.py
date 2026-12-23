@@ -211,17 +211,36 @@ def keep_times(root: Path, out: Path, times: dict) -> None:
         records_file(root).with_name('mmr-suite-times.json').write_text(json.dumps({**times, **taken}) + '\n')
 
 
+def changed_since_the_last_pass(root: Path, records: dict) -> list[str]:
+    """The shipped files that differ from the commit of the newest recorded pass, new ones included.
+    Only to name them: a pass can have been recorded for edits nobody committed, so an empty
+    answer does not say that nothing changed, and the digest alone decides."""
+    newest = max(records.values(), key=lambda entry: entry.get('at', ''), default={})
+    try:
+        named = git(root, 'diff', '--name-only', '-z', str(newest.get('commit')), '--')
+        named += git(root, 'ls-files', '-z', '--others', '--exclude-standard')
+    except (OSError, subprocess.CalledProcessError):
+        return []                       # the commit is not in this clone (any more)
+    return sorted({name for name in named.split('\0') if name and shipped(name)})
+
+
 def check(root: Path) -> int:
     if not records_file(root).exists():
         print('No run of the test suite was ever recorded in this clone: nothing to compare this code with.',
               file=sys.stderr)
         return NEVER_RECORDED
-    found = read_records(records_file(root)).get(digest(root))
+    records = read_records(records_file(root))
+    found = records.get(digest(root))
     if found:
         print(f'This code passed the whole suite on {found.get("at")} (commit {str(found.get("commit"))[:12]}).')
         return 0
-    print('This code has NOT passed a whole run of the test suite (its files are not those of any recorded run).\n'
-          'Run it with:  scripts/suite_gate.py run', file=sys.stderr)
+    print('This code has NOT passed a whole run of the test suite (its files are not those of any recorded run).',
+          file=sys.stderr)
+    changed = changed_since_the_last_pass(root, records)
+    if changed:
+        more = f' and {len(changed) - 8} more' if len(changed) > 8 else ''
+        print(f'Not as they were in the last run that passed: {", ".join(changed[:8])}{more}', file=sys.stderr)
+    print('Run it with:  scripts/suite_gate.py run', file=sys.stderr)
     return 1
 
 

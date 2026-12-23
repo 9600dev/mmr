@@ -1496,8 +1496,10 @@ def build_parser() -> argparse.ArgumentParser:
                                              help='Discover tunable params + dispatch mode for every strategy (AST scan, no exec)')
     strat_inspect_p.add_argument('--directory', default=None,
                                    help='Override strategies directory')
+    strat_inspect_p.add_argument('file', nargs='?', default=None,
+                                   help='Inspect this strategy only: its file (strategies/my_strategy.py) or its name (my_strategy)')
     strat_inspect_p.add_argument('--strategy', default=None,
-                                   help='Inspect a single strategy file (absolute or relative)')
+                                   help='The same as FILE')
 
     # strategies gauntlet — the "no hash, no live" machine gate. Runs the
     # import-allowlist scan, lookahead check, nasty-market battery, and PSR
@@ -7859,8 +7861,12 @@ def _handle_strategies_inspect(args: argparse.Namespace):
         default_dir = 'strategies'
 
     targets: List[Path] = []
-    if args.strategy:
-        p = Path(args.strategy).expanduser()
+    wanted = args.strategy or getattr(args, 'file', None)
+    if wanted:
+        p = Path(wanted).expanduser()
+        if len(p.parts) == 1 and not p.exists():
+            # `inspect my_strategy`: the name `strategies create` was given.
+            p = Path(args.directory or default_dir).expanduser() / (p.name if p.suffix == '.py' else f'{p.name}.py')
         if not p.is_absolute():
             cur = Path(__file__).resolve().parent
             while cur != cur.parent:
@@ -7870,7 +7876,7 @@ def _handle_strategies_inspect(args: argparse.Namespace):
                     break
                 cur = cur.parent
         if not p.exists():
-            print_status(f'File not found: {args.strategy}', success=False)
+            print_status(f'File not found: {wanted}', success=False)
             return
         targets = [p]
     else:
@@ -12100,6 +12106,19 @@ def _bt_result_count_fields(result) -> Dict[str, int]:
     return {'n_fills': counts.n_fills, 'n_exits': counts.n_exits, 'n_lots': counts.n_lots}
 
 
+def _bt_still_held(result) -> Dict[int, float]:
+    """What a just-finished backtest still held after its last bar, by conId.
+
+    It is in the return and the final equity at the last close, and in none of
+    the figures counted over exits: a run could read a return of -3.77% beside
+    a win rate of 100% and a profit factor of infinity, and nothing said why.
+    """
+    held: Dict[int, float] = {}
+    for t in (result.trades or []):
+        held[t.conid] = held.get(t.conid, 0.0) + (t.quantity if str(t.action) == 'BUY' else -t.quantity)
+    return {conid: quantity for conid, quantity in held.items() if abs(quantity) > 1e-9}
+
+
 def _market_session_label(phase: str) -> str:
     """The `market-hours` Session column: what is trading besides the regular
     session, which the Status column already states."""
@@ -14912,6 +14931,7 @@ def _handle_backtest(args: argparse.Namespace):
                 # total_trades is FILLS. Exits are what win_rate /
                 # profit_factor / expectancy_bps are counted over.
                 **_bt_result_count_fields(result),
+                'still_held':         {str(conid): quantity for conid, quantity in _bt_still_held(result).items()},
                 **_bt_session_bar_fields(result),
                 'commission':         _commission_text(config),
                 'start_date':         str(result.start_date)[:10],
@@ -14933,6 +14953,12 @@ def _handle_backtest(args: argparse.Namespace):
 
     # Rich output
     print_dict(summary, title=f'Backtest: {args.class_name}')
+    still_held = _bt_still_held(result)
+    if still_held:
+        few = ', '.join(f'{"short " if quantity < 0 else ""}{_size_in_full(quantity)} of conId {conid}' for conid, quantity in list(still_held.items())[:5])
+        more = f' and {len(still_held) - 5} more' if len(still_held) > 5 else ''
+        _print_words(f'Still held after the last bar: {few}{more} - in the return at the last close, '
+                     f'not in win rate, profit factor or expectancy (they count exits)', 'dim')
 
     if result.trades and summary_only:
         console.print(f'[dim]{len(result.trades)} trades, not listed (--summary-only)[/dim]')

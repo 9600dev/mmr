@@ -111,6 +111,25 @@ def test_an_edit_that_was_never_committed_is_other_code(passed):
     assert passed.gate('check').returncode == 0
 
 
+def test_the_refusal_names_the_files_that_are_not_as_they_were(clone):
+    """One new strategy file refused every deploy, and the answer did not say which file it was."""
+    commit = clone.git('rev-parse', 'HEAD').strip()
+    clone.records.write_text(json.dumps({clone.gate('digest').stdout.strip(): {'at': '2026-12-22', 'commit': commit}}))
+    clone.write('strategies/mine.py', 'x\n')
+    clone.write('trader/core.py', 'ANSWER = 2\n')
+    clone.write('docs/manual.md', 'other words\n')
+    asked = clone.gate('check')
+    assert asked.returncode == 1
+    (line,) = [line for line in asked.stderr.splitlines() if 'Not as they were' in line]
+    assert line.endswith(': strategies/mine.py, trader/core.py')
+
+
+def test_a_pass_of_a_commit_this_clone_does_not_have_is_still_an_answer(clone):
+    clone.records.write_text(json.dumps({'another digest': {'at': '2026-12-22', 'commit': 'f' * 40}}))
+    asked = clone.gate('check')
+    assert asked.returncode == 1 and 'NOT passed' in asked.stderr and 'Not as they were' not in asked.stderr
+
+
 @pytest.mark.parametrize('name', ['trader/new.py', 'scripts/new.sh', 'config_defaults/x.yaml', 'docker-compose.yml',
                                   'requirements.txt', 'web/app.py', 'strategies/s.py',
                                   'scripts/data_quality_baseline.json'])

@@ -848,6 +848,7 @@ restore-ack --status         # Is a restore-time marker refusing opens?
 ```bash
 # Discover what is backtest-able and what knobs exist (AST scan, no execution)
 strategies inspect
+strategies inspect my_strategy          # one strategy only, by name or file
 
 # Single run. Add --summary-only to keep multi-MB trade arrays out of a --json response
 backtest -s strategies/keltner_breakout.py --class KeltnerBreakout --conids 756733 --days 365
@@ -921,6 +922,8 @@ mmr backtest -s strategies/my_strategy.py --class MyStrategy --conids 265598 --d
 mmr strategies gauntlet strategies/my_strategy.py --class MyStrategy
 mmr strategies deploy my_strategy --conids 265598 --paper-only
 ```
+
+In a clone where a whole run of the test suite was ever recorded (`scripts/suite_gate.py run`), a new or edited strategy file is changed code like any other: `./run.sh sync` refuses until that code has passed as well, and names the files. `MMR_DEPLOY_UNTESTED=1 ./run.sh sync` copies it all the same; the gauntlet judges the strategy either way.
 
 The entry it writes looks like this (`config_defaults/strategy_runtime.yaml` is only the template copied on a first run; editing it does not affect a running system):
 

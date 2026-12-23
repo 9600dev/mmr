@@ -85,10 +85,12 @@ def assess_statistical_edge(checks: Dict[str, Any]) -> Dict[str, Any]:
                 f'{stage}: {label} {value:.4f}{trials} is below {bar:g} ({mode}) '
                 f'- no statistically credible edge')
     if below:
-        warnings.append(
-            'PASS reflects only the safety stages (s1 imports, s2 lookahead, '
-            's3 battery); gate the statistics with --min-dsr '
-            f'{ADVISORY_MIN_DSR:g} to make them block')
+        # Said of a PASS only: under a FAIL it read as if there were one.
+        if not any((check or {}).get('status') == 'fail' for check in (checks or {}).values()):
+            warnings.append(
+                'PASS reflects only the safety stages (s1 imports, s2 lookahead, '
+                's3 battery); gate the statistics with --min-dsr '
+                f'{ADVISORY_MIN_DSR:g} to make them block')
         return {'edge_credible': False, 'warnings': warnings}
     if values['dsr'] is None:
         dsr_check = (checks or {}).get('s5_dsr') or {}
