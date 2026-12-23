@@ -972,7 +972,7 @@ class MMR:
                     return value
             return '?'
         name = stated('symbol')
-        if stated('secType').upper() == 'FUT':
+        if stated('secType').upper() == 'FUT' and stated('contractMonth', 'lastTradeDateOrContractMonth') != '?':
             # Five MES were five identical lines, and nothing said which was which.
             # DAX has three with one last trade date, for 25, 5 and 1 euro a point.
             name = (f"{name} {_dashed(stated('contractMonth'))} (last trade {_dashed(stated('lastTradeDateOrContractMonth'))}, "

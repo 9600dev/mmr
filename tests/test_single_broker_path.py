@@ -103,6 +103,7 @@ MENTIONS: Dict[str, Dict[Tuple[str, str], int]] = {
     'whatIfOrder': {
         (RUNTIME, 'Trader._margin_impact_or_refusal'): 2,             # "whatIfOrder failed": the leverage refusal
         (RUNTIME, 'Trader.check_order_margin'): 3,                    # the margin preview's own errors
+        ('trader/mmr_cli.py', '_the_reason'): 1,                      # reads IB's reason out of that refusal, for the screen
     },
     # NOT prose: the execution model's reach ledger names the placement functions it measures.
     # One of the two is a name in a table (which kernel helper belongs to which function). The
