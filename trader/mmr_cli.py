@@ -14457,8 +14457,8 @@ def _handle_backtest(args: argparse.Namespace):
             if not _json_mode:
                 console.print(f'[yellow]Could not persist backtest run: {escape(str(ex))}[/yellow]')
 
+    summary_only = getattr(args, 'summary_only', False)
     if _json_mode:
-        summary_only = getattr(args, 'summary_only', False)
         trades_data: List[Dict[str, Any]] = []
         if not summary_only:
             for t in result.trades:
@@ -14518,7 +14518,9 @@ def _handle_backtest(args: argparse.Namespace):
     # Rich output
     print_dict(summary, title=f'Backtest: {args.class_name}')
 
-    if result.trades:
+    if result.trades and summary_only:
+        console.print(f'[dim]{len(result.trades)} trades, not listed (--summary-only)[/dim]')
+    elif result.trades:
         rows = []
         for t in result.trades:
             rows.append({

@@ -285,3 +285,16 @@ def test_a_panel_book_pays_the_minimum_and_never_borrows_for_it():
     assert all(t.action == Action.BUY for t in result.trades)
     assert sum(t.quantity * t.price + t.commission for t in result.trades) <= 1_000.0
     assert result.diagnostics['panel_min_cash'] >= 0.0
+
+
+@pytest.mark.parametrize('flags, listed', [((), True), (('--summary-only',), False)])
+def test_summary_only_leaves_the_trades_out_on_the_screen_too(stack, monkeypatch, flags, listed):
+    """It did so under `--json` alone: on the screen 143 trades followed, in a pager."""
+    monkeypatch.setattr(cli, '_json_mode', False)
+    drawn = []
+    monkeypatch.setattr(cli, 'print_df', lambda df, title=None, notes=None: drawn.append(title))
+    monkeypatch.setattr(cli, 'print_dict', lambda d, title=None: drawn.append(title))
+    cli._handle_backtest(cli.build_parser().parse_args(
+        ['backtest', '-s', stack.strategy, '--class', 'Flip', '--bar-size', '1 day', '--conids', str(US), '--days', '60', *flags]))
+    assert drawn[0] == 'Backtest: Flip' and ('Trades' in drawn) is listed
+    assert any('trades, not listed (--summary-only)' in line for line in stack.said) is not listed

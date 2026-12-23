@@ -982,3 +982,13 @@ def test_a_strategy_service_that_is_down_is_not_one_without_strategies(screen, m
         cli._handle_strategies_list(_make_mmr_with_mock(rpc))
         assert said in ' '.join(screen.getvalue().split())
         screen.seek(0), screen.truncate()
+
+
+@pytest.mark.parametrize('raised, kept', [
+    (RuntimeError('dependency not ready'), 'RuntimeError: dependency not ready'), (RuntimeError(), 'RuntimeError: the error carried no message'),
+    (RuntimeError('RuntimeError: UnsupportedStrategyAPI: no on_prices'), 'RuntimeError: UnsupportedStrategyAPI: no on_prices')])
+def test_a_failed_load_names_the_kind_of_its_error_once(raised, kept):
+    from trader.strategy.strategy_runtime import StrategyRuntime
+    runtime = StrategyRuntime.__new__(StrategyRuntime)
+    runtime._note_load_failure('x', 'X', None, raised)
+    assert runtime._load_failures['x']['error'] == kept

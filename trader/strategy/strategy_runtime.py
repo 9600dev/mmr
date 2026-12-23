@@ -2902,7 +2902,9 @@ class StrategyRuntime():
             record = {'attempts': 0, 'fingerprint': None}
         record['attempts'] = int(record.get('attempts') or 0) + 1
         record['fingerprint'] = fingerprint or record.get('fingerprint')
-        record['error'] = _error_words(ex) if isinstance(ex, BaseException) else str(ex)
+        # A worker's failure states its own kind in its text already.
+        said = str(ex).strip()
+        record['error'] = _error_words(ex) if isinstance(ex, BaseException) and not said.startswith(type(ex).__name__) else said
         failures[name] = record
         if record['attempts'] >= _MAX_LOAD_ATTEMPTS:
             logging.error('failed to load strategy %s (%s) after %d attempts — giving up until its YAML '
