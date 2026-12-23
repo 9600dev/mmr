@@ -96,7 +96,7 @@ def served(tmp_path, monkeypatch):
     monkeypatch.setattr(signal_log, 'BEAT_S', 0.05)
     service = TriggerService(path, zmq_trigger_rpc_server_port=port)
     service.TROUBLE_AFTER_S = 0.1
-    desk = SimpleNamespace(service=service, signals=SignalLog(path), journal=ExecutionJournal(path), holdings=pd.DataFrame(), running=['orb_gld'], asked=[], catalogue={}, link='', written=True, sold=set(),
+    desk = SimpleNamespace(service=service, signals=SignalLog(path).start(), journal=ExecutionJournal(path), holdings=pd.DataFrame(), running=['orb_gld'], asked=[], catalogue={}, link='', written=True, sold=set(),
                            config={'zmq_strategy_rpc_server_address': 'tcp://127.0.0.1', 'zmq_trigger_rpc_server_port': port})
 
     def resolve(symbol, sec_type='STK', exchange='', currency=''):

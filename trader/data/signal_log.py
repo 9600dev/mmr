@@ -34,7 +34,8 @@ def path_of(duckdb_path: str) -> str:
 
 class SignalLog:
     """``put`` neither waits nor raises: the strategy service has better things to do. What cannot be written now is
-    kept and tried again, up to ``MOST_WAITING``; what is lost beyond that is counted, and the file says so."""
+    kept and tried again, up to ``MOST_WAITING``; what is lost beyond that is counted, and the file says so.
+    Nothing is written before ``start``: who only makes one (a connection that failed and is tried again) leaves no thread."""
 
     def __init__(self, duckdb_path: str):
         self.path = path_of(duckdb_path)
@@ -44,7 +45,10 @@ class SignalLog:
         self.db: Optional[sqlite3.Connection] = None
         self.pruned = self.said = 0.0
         self.thread = threading.Thread(target=self._keep_writing, name='signal-log', daemon=True)
+
+    def start(self) -> 'SignalLog':
         self.thread.start()
+        return self
 
     def put(self, event: Any) -> None:
         """``event``: a ``TradingEvent``, written as the order journal writes one."""
@@ -64,7 +68,8 @@ class SignalLog:
         with self.changed:
             self.ended = True
             self.changed.notify()
-        self.thread.join(timeout=3.0)
+        if self.thread.ident is not None:
+            self.thread.join(timeout=3.0)
 
     def _keep_writing(self) -> None:
         while True:

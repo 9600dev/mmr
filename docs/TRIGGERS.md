@@ -224,11 +224,11 @@ becomes of them until the call at hand is done:
 |---|---|
 | `latest` | only the newest is kept. What a price does if nothing is stated |
 | `batch[:SECONDS[:MAX]]` | held that long from the first, or until there are MAX, and given as one. `batch:2:20` is what everything else does, so that two strategies at the same bar are one call |
-| `queue[:MAX]` | each a call of its own, in order; beyond MAX the oldest is dropped |
+| `queue[:MAX]` | each a call of its own, in order; beyond MAX the oldest is dropped. What has a lower `--priority` waits until the queue is empty |
 | `drop` | not kept |
 
 Nothing disappears in silence: a signal says how many it stands for (`merged`)
-and since when, and the next call names what was `dropped`; a trigger that expired
+and since when, and the next call counts what was `dropped` since the one before it; a trigger that expired
 without having fired is named by the `wait` that ends with nothing, and `remove` says
 how many of its signals were never told. A trigger on orders or holdings takes
 neither `latest` nor `drop`.

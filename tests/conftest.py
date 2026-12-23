@@ -95,6 +95,11 @@ import config_dir_guard
 
 config_dir_guard.install()
 
+# End this process before it has thousands of threads: see tests/thread_guard.py.
+import thread_guard
+
+thread_guard.install()
+
 import numpy as np
 import pandas as pd
 import pytest

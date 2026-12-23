@@ -47,7 +47,7 @@ def path(tmp_path):
 
 
 def test_a_signal_is_what_the_order_journal_makes_of_an_event(path):
-    log = SignalLog(path)
+    log = SignalLog(path).start()
     log.put(_signal(at=dt.datetime(2026, 12, 23, 11, 0)))
     log.close()
     said = json.loads(_rows(path)[0])
@@ -63,7 +63,7 @@ def test_the_file_says_up_to_when_it_is_complete(path, monkeypatch):
     def up_to():
         with sqlite3.connect(path_of(path)) as db:
             return db.execute('SELECT up_to FROM complete').fetchone()[0]
-    log = SignalLog(path)
+    log = SignalLog(path).start()
     assert _soon(up_to)
     first = up_to()
     assert _soon(lambda: up_to() > first)
@@ -80,7 +80,7 @@ def test_the_file_says_up_to_when_it_is_complete(path, monkeypatch):
 
 
 def test_what_is_older_than_a_trigger_can_be_goes_while_it_runs_and_no_number_comes_again(path):
-    log = SignalLog(path)
+    log = SignalLog(path).start()
     log.put(_signal('OLD', dt.datetime.now() - dt.timedelta(days=KEPT_DAYS + 1)))
     assert _soon(lambda: log.pruned) and KEPT_DAYS > 90
     log.pruned -= 90_000                                                                       # a day later
@@ -93,7 +93,7 @@ def test_a_file_that_cannot_be_written_holds_up_nothing_and_grows_nothing(tmp_pa
     """A thousand signals waited in memory, without a bound, inside the strategy service; what was lost was lost in silence."""
     monkeypatch.setattr(signal_log, 'MOST_WAITING', 10)
     place = tmp_path / 'not-yet'
-    log = SignalLog(str(place / 'mmr.duckdb'))
+    log = SignalLog(str(place / 'mmr.duckdb')).start()
     began = time.perf_counter()
     for number in range(1000):
         log.put(_signal(f'S{number}'))
@@ -108,7 +108,7 @@ def test_the_strategy_service_writes_it_beside_its_other_record(path):
     """`trading_events` may be busy for a minute: the signal is in this file at once all the same, and the loop waits for neither."""
     busy, tasks = threading.Event(), []
     runtime = StrategyRuntime.__new__(StrategyRuntime)
-    runtime._signal_log = SignalLog(path)
+    runtime._signal_log = SignalLog(path).start()
     runtime._loop = SimpleNamespace(create_task=lambda job: tasks.append(job) or MagicMock())
     runtime.event_store = SimpleNamespace(append=lambda _: busy.wait(10))
     began = time.perf_counter()

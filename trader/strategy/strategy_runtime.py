@@ -3846,6 +3846,8 @@ class StrategyRuntime():
 
     async def run(self):
         try:
+            if self._signal_log is not None:
+                self._signal_log.start()
             await self._run_services()
         finally:
             # The worker rechecks authority after sizing a proposal. Revoke
