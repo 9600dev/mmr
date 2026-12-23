@@ -370,6 +370,30 @@ def _rows_as_text(table, width: int) -> list:
     return said
 
 
+def _fitted(table):
+    """``table``, or its rows as text where it has no room: a table built by hand, whose
+    texts already wrap. On a terminal of 80 `mmr backtests` drew every figure of a run
+    as "+...". A column that wraps gives way down to its longest word, and no further
+    than the widest column of figures: Rich takes from the widest first."""
+    from rich.text import Text
+
+    def cells(column) -> list:
+        return [cell if isinstance(cell, Text) else Text.from_markup(str(cell or '')) for cell in (column.header, *column._cells)]
+    room = console.width - 3 * len(table.columns) - 1
+    natural = [column.width or max(cell.cell_len for cell in cells(column)) for column in table.columns]
+    if sum(natural) <= room:
+        return table
+    figures = [size for size, column in zip(natural, table.columns)
+               if size <= 14 or column.justify == 'right' or column.no_wrap]
+    # A path or a link is one word: beyond 40 it is cut as it always was.
+    words = [min(40, max(len(word) for cell in cells(column) for word in (cell.plain.split() or [''])))
+             for size, column in zip(natural, table.columns)
+             if not (size <= 14 or column.justify == 'right' or column.no_wrap)]
+    if words and sum(figures) + sum(max(word, *figures, 12) for word in words) <= room:
+        return table
+    return Group(*_rows_as_text(table, console.width))
+
+
 def print_df(df, title=None, notes=None):
     """Render a pandas DataFrame as a rich table (or JSON if _json_mode).
 
@@ -7786,7 +7810,7 @@ def _handle_strategies_list(mmr: MMR):
             params_disp,
         )
 
-    console.print(table)
+    console.print(_fitted(table))
     in_error = [row for _, row in df.iterrows() if str(row.get('state', '')) == 'ERROR']
     unknown = [str(row.get('name', '?')) for row in in_error
                if catalogue_read and any(c not in sym_lookup for c in (row.get('conids') or []))]
@@ -8007,7 +8031,7 @@ def _handle_strategies_inspect(args: argparse.Namespace):
         tuns = ', '.join(f'{k}={v}' for k, v in r['tunables'].items())
         tbl.add_row(_cell(r['class']), _cell(r['file']), mode_cell, _cell(tuns or '—'),
                      _cell((r['docstring'] or '')[:80]))
-    console.print(tbl)
+    console.print(_fitted(tbl))
 
 
 def _handle_strategies_available(args: argparse.Namespace):
@@ -11478,7 +11502,7 @@ def _handle_backtests(args: argparse.Namespace):
                      style=_bt_style(_bt_class_tim, r.time_in_market_pct)),
                 Text((r.note or '')[:20]),
             )
-        console.print(table)
+        console.print(_fitted(table))
         console.print(
             '[dim]Colors: [bold green]green[/] = strong by practitioner '
             'threshold, [yellow]yellow[/] = marginal, [red]red[/] = weak. '
@@ -11647,7 +11671,7 @@ def _handle_backtests(args: argparse.Namespace):
         # --- Statistical confidence section ---
         _append_stat_confidence_rows(tbl, r, add)
 
-        console.print(tbl)
+        console.print(_fitted(tbl))
         if strong:
             console.print(
                 '[dim]✓ This run has 4+ quality metrics in the green threshold '
@@ -11781,7 +11805,7 @@ def _handle_backtests(args: argparse.Namespace):
                 f'{skew:+.2f}' if skew is not None else '—',
                 f'{kurt:+.2f}' if kurt is not None else '—',
             )
-        console.print(tbl)
+        console.print(_fitted(tbl))
         _say_what_every_run_shares(shared)
         return
 
@@ -13452,7 +13476,7 @@ def _handle_sweep_list(args: argparse.Namespace):
             dur,
             _cell(s.digest_path or '—'),
         )
-    console.print(tbl)
+    console.print(_fitted(tbl))
 
 
 def _handle_sweep_overfit(args: argparse.Namespace):
@@ -13759,7 +13783,7 @@ def _handle_sweep_show(args: argparse.Namespace):
             _Text(pf_d, style=_bt_style(_bt_class_pf, pf)),
             _cell(str(r.total_trades)),
         )
-    console.print(tbl)
+    console.print(_fitted(tbl))
     _say_what_every_run_shares(shared)
 
 
@@ -14603,7 +14627,7 @@ def _handle_backtest_sweep(args: argparse.Namespace):
             Text(f'{r.expectancy_bps:+.1f}',
                  style=_bt_style(_bt_class_exp_bps, r.expectancy_bps)),
         )
-    console.print(table)
+    console.print(_fitted(table))
 
     if errors:
         console.print(
@@ -17210,7 +17234,7 @@ def _handle_data_status(now=None):
         table.add_row(_cell(r['job']), _cell(r['universe'] or '—'), _cell(r['bar_size']), _cell(cov),
                       _cell(newest), f'[{style}]{escape(str(oldest))}[/{style}]',
                       f'[{style}]{escape(str(behind))}[/{style}]', f'[{style}]{escape(str(stale))}[/{style}]')
-    console.print(table)
+    console.print(_fitted(table))
 
 
 def _session_date(iso: Optional[str], timezone: str) -> str:
@@ -17481,7 +17505,7 @@ def _handle_history(mmr: MMR, args: argparse.Namespace):
                 f"{int(row['rows']):,}",
             )
 
-        console.print(table)
+        console.print(_fitted(table))
         total_rows = int(df['rows'].sum())
         console.print(f'[dim]{len(df)} entries, {total_rows:,} total rows[/dim]')
         return

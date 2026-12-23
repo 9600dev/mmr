@@ -1488,3 +1488,20 @@ def test_an_amount_that_is_none_is_refused_where_it_is_typed(amount, capsys):
     with pytest.raises(SystemExit):
         cli.build_parser().parse_args(['strategies', 'deploy', 'tour', '--trade-amount', amount])
     assert '--trade-amount' in capsys.readouterr().err
+
+
+@pytest.mark.parametrize('width, table', [(80, False), (100, False), (110, True), (200, True)])
+def test_a_table_built_by_hand_keeps_its_figures_or_becomes_text(screen, monkeypatch, width, table):
+    """`mmr backtests` on a terminal of 80 drew every figure of a run as "+..."."""
+    from rich.table import Table
+    from rich.text import Text
+    monkeypatch.setattr(cli, 'console', Console(file=screen, width=width, no_color=True))
+    drawn = Table(title='Runs')
+    for name, justify in (('id', 'right'), ('class', 'left'), ('params', 'left'), ('return', 'right'), ('sharpe', 'right')):
+        drawn.add_column(name, justify=justify, no_wrap=name == 'class')
+    drawn.add_row('22', 'OpeningRangeBreakoutAndSomeMoreOfIt', 'RANGE_MINUTES_OF_THE_MORNING=45, VOLUME_MULT=1.3, ' * 2, Text('+0.17%'), '+3.4912345')
+    cli.console.print(cli._fitted(drawn))
+    said = screen.getvalue()
+    assert ('┃' in said) is table and '…' not in said and all(len(line) <= width for line in said.splitlines())
+    for word in ('OpeningRangeBreakoutAndSomeMoreOfIt', 'RANGE_MINUTES_OF_THE_MORNING=45,', '+0.17%', '+3.4912345'):
+        assert word in said, word

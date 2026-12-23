@@ -16,6 +16,7 @@ from types import SimpleNamespace
 import exchange_calendars
 import pandas as pd
 import pytest
+from rich.console import Console
 from ib_async import Contract, ContractDetails
 
 import trader.mmr_cli as cli
@@ -173,6 +174,8 @@ def test_rich_table_shows_stalest_date_and_stale_count(tmp_path, monkeypatch):
             'duckdb_path': main, 'history_duckdb_path': history})))
     monkeypatch.setattr(cli, '_json_mode', False)
     printed = []
+    # (With room for a table: without it the same cells are printed as text, `_fitted`.)
+    monkeypatch.setattr(cli, 'console', Console(width=200))
     monkeypatch.setattr(cli.console, 'print', lambda obj, *a, **k: printed.append(obj))
     cli._handle_data_status(now=NOW)
     table = printed[0]

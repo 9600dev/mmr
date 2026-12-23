@@ -84,6 +84,8 @@ RENDERABLES = frozenset({
     'Table', 'Panel', 'Text', 'Group', 'Columns', 'Markdown', 'Syntax', 'Rule',
     'Padding', 'Align', 'Tree', 'Pretty', '_Text', '_RTable', 'RichTable', '_RPanel',
     '_build_portfolio_cards', 'render_depth_table', '_cell', '_helper_cell',
+    # A table built where it is printed, or its own cells as lines of ``Text``.
+    '_fitted',
     # `backtests list`: a metric as a coloured ``Text``. It was a second,
     # three-argument `_cell` inside `_handle_backtests` and passed here under
     # that name while it made the module's `_cell` unreachable in the rest of
