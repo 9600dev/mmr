@@ -684,3 +684,92 @@ def test_an_empty_ticker_is_refused_where_it_is_typed(line, capsys):
     with pytest.raises(SystemExit):
         cli.build_parser().parse_args(shlex.split(line))
     assert 'the ticker is empty' in capsys.readouterr().err
+
+
+# ── a paste ──────────────────────────────────────────────────────────────────
+
+@pytest.mark.parametrize('text, commands', [
+    ('orders\nreservations\n', ['orders', 'reservations']),
+    ('orders   # what is open', ['orders']), ('# only a remark', []), ('close #1', ['close #1']), ('  ', []),
+    ('bt-sweep -s a.py \\\n   --days 30\norders', ['bt-sweep -s a.py    --days 30', 'orders']),
+    ('propose F BUY --reasoning "one # 1\ntwo"\norders', ['propose F BUY --reasoning "one # 1\ntwo"', 'orders']),
+    ('buy F --market  # first\n# then\n\nsell F --market', ['buy F --market', 'sell F --market']),
+    ("news 'x\\' # y", ["news 'x\\'"]), ('news "a\\" # b"', ['news "a\\" # b"'])])
+def test_a_paste_is_one_command_per_line(text, commands):
+    """`orders` and `reservations` pasted together were one command that did not parse, and
+    `universe add X AAPL` took the words of the line after it for tickers."""
+    assert cli.lines_typed(text) == commands
+
+
+def _pasted(monkeypatch, tmp_path, lines, does=lambda tokens: None):
+    from test_repl_mode_prompt import _run_repl, _Sdk
+    ran = []
+
+    def dispatched(mmr, args, tokens):
+        ran.append(' '.join(tokens))
+        does(tokens)
+        return True
+    monkeypatch.setattr(cli, '_exit_code', 0)
+    monkeypatch.setattr(cli, '_dispatch_repl', dispatched)
+    out = _run_repl(_Sdk('paper'), '\x1b[200~' + '\n'.join(lines) + '\x1b[201~\rstatus\r\x04', tmp_path, monkeypatch)
+    return ran, ' '.join(out.split())
+
+
+def test_pasted_lines_run_in_their_order(monkeypatch, tmp_path):
+    ran, out = _pasted(monkeypatch, tmp_path, ['orders  # first', '', 'mmr portfolio', 'trades'])
+    assert ran == ['orders', 'portfolio', 'trades', 'status']
+    assert '[paper] mmr> trades' in out and 'NOT run' not in out
+
+
+def _fails(tokens):
+    if tokens == ['portfolio']:
+        cli.print_status('no', success=False)
+
+
+def _in_the_container(tokens):
+    if tokens == ['portfolio']:
+        cli._container_status = 1
+
+
+def _stopped(tokens):
+    if tokens == ['portfolio']:
+        raise KeyboardInterrupt
+
+
+def _breaks(tokens):
+    if tokens == ['portfolio']:
+        raise RuntimeError('broken')
+
+
+@pytest.mark.parametrize('does', [_fails, _in_the_container, _stopped, _breaks])
+def test_the_lines_after_one_that_failed_are_not_run(monkeypatch, tmp_path, does):
+    ran, out = _pasted(monkeypatch, tmp_path, ['orders', 'portfolio', 'buy F --market --quantity 1', 'trades'], does)
+    assert ran == ['orders', 'portfolio', 'status']                      # and the next one typed is
+    assert '2 pasted line(s) after it NOT run, from: buy F --market --quantity 1' in out
+
+
+@pytest.mark.parametrize('lines, ran_first', [(['orders', 'nonsense', 'trades'], ['orders']), (['orders', "news 'x", 'trades'], [])])
+def test_a_line_that_does_not_parse_stops_a_paste(monkeypatch, tmp_path, lines, ran_first):
+    ran, out = _pasted(monkeypatch, tmp_path, lines)
+    assert ran == [*ran_first, 'status']
+    assert 'NOT run' in out or 'none of the pasted lines was run' in out
+
+
+def test_a_paste_stops_when_the_service_changes_account(monkeypatch, tmp_path):
+    from test_repl_mode_prompt import _run_repl, _Sdk
+    sdk, ran = _Sdk('paper'), []
+
+    def dispatched(mmr, args, tokens):
+        ran.append(' '.join(tokens))
+        monkeypatch.setattr(cli.ReplMode, 'current', lambda self: 'live')
+        return True
+    monkeypatch.setattr(cli, '_dispatch_repl', dispatched)
+    out = _run_repl(sdk, '\x1b[200~orders\nbuy F --market --quantity 1\x1b[201~\r\x04', tmp_path, monkeypatch)
+    assert ran == ['orders'] and 'The service is on another account now: 1 pasted line(s)' in ' '.join(out.split())
+
+
+def test_a_failure_does_not_mark_the_commands_after_it(monkeypatch, tmp_path):
+    """`--json` in the REPL answered `success: false` for ever after one failed command."""
+    seen = []
+    _pasted(monkeypatch, tmp_path, ['orders'], lambda tokens: (seen.append(cli._exit_code), cli._set_exit_code(1)))
+    assert seen == [0, 0] and cli._exit_code == 1                        # what the session ends with is unchanged

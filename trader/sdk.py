@@ -6031,6 +6031,9 @@ class MMR:
                 while the service has not counted them (after a start, until
                 the journal's rows are first read whole). Absent from an
                 older trader_service
+            daily_loss_refuses_openings: {daily_pnl, max_daily_loss} - only
+                while the daily-loss check refuses every opening: the ACCOUNT's
+                figure it reads, which ``pnl`` is not
             streaming: int (count of contracts being streamed)
             pending_proposals: int
         """
@@ -6072,6 +6075,8 @@ class MMR:
             # own "not counted yet" and is passed on as it is.
             if 'unsettled_reservations' in svc_status:
                 result['unsettled_reservations'] = svc_status['unsettled_reservations']
+            if isinstance(svc_status.get('daily_loss_refuses_openings'), dict):
+                result['daily_loss_refuses_openings'] = svc_status['daily_loss_refuses_openings']
         except Exception:
             pass
 

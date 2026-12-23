@@ -449,3 +449,20 @@ def test_concurrent_refreshes_share_only_inflight_reads(client, monkeypatch):
         assert first.result() is second.result()
         assert first.result() is not third.result()
         assert len(reads) == 2
+
+
+@pytest.mark.parametrize('stated, said', [({'daily_pnl': -2345.67, 'max_daily_loss': 1000.0}, True), (None, False)])
+def test_the_page_says_that_the_daily_loss_refuses_every_opening(client, monkeypatch, stated, said):
+    """The page adds up the positions' figure; the check reads the account's. From the
+    service's answer, through the SDK, to the page."""
+    from test_sdk import _make_mmr_with_mock, _make_mock_rpc
+    rpc = _make_mock_rpc()
+    rpc.rpc.return_value.get_ib_account.return_value = 'U1234567'
+    rpc.rpc.return_value.get_status.return_value = {'daily_loss_refuses_openings': stated} if stated else {}
+    sdk = _make_mmr_with_mock(rpc)
+    sdk._container.config.return_value = {}              # no database: this is about the service's answer
+    status = sdk.status()
+    assert status.get('daily_loss_refuses_openings') == stated
+    monkeypatch.setattr(webapp, 'fetch_status', lambda: status)
+    page = client[0].get('/').text
+    assert ('Every new position is refused' in page) is said and ('-2,345.67' in page) is said

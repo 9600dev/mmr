@@ -132,6 +132,8 @@
 <main>
 
   {% if status and status.connected is sameas false %}<p class="banner err">Trader disconnected. Account data may be unavailable.</p>{% endif %}
+  {% set loss = status.daily_loss_refuses_openings if status else none %}
+  {% if loss and loss.daily_pnl is number and loss.max_daily_loss is number %}<p class="banner err">Every new position is refused: IB puts the account at {{ num(loss.daily_pnl) }} for the day, past max_daily_loss {{ num(loss.max_daily_loss, 0) }}. Exits still go out.</p>{% endif %}
   <!-- Currencies -->
   <section>
     <h2>Cash by currency</h2>

@@ -171,6 +171,8 @@ def _json_document_owed(wrote: bool) -> None:
 # sets it, and main() exits with it — so `mmr ...` callers (the LLM loop,
 # cron, scripts) can detect failure from the exit status, not by parsing.
 _exit_code = 0
+# What the last command the REPL handed to the container ended with.
+_container_status = 0
 
 
 def _set_exit_code(code: int = 1) -> None:
@@ -19527,6 +19529,35 @@ def repl_prompt(service_mode: ReplMode, vi_enabled: bool, get_app: Any = None,
     return repl_prompt_fragments(service_mode.current(), vi_tag, link=link)
 
 
+def lines_typed(text: str) -> List[str]:
+    """The commands in what was typed or pasted, one per line, as a shell reads
+    them: a line that ends in a backslash goes on in the next, a quote may span
+    lines, and `# ...` after a space or at the start of a line is a comment (`#5`
+    after a command is a word). Pasted lines were joined into ONE command, which
+    was refused, or took the next line's words for its own."""
+    commands, held, quote, i = [], '', '', 0
+    while i < len(text):
+        ch, following = text[i], text[i + 1:i + 2]
+        if ch == '\\' and quote != "'":
+            held += '' if following == '\n' else ch + following
+            i += 2
+            continue
+        if quote:
+            quote = '' if ch == quote else quote
+        elif ch in '"\'':
+            quote = ch
+        elif ch == '\n':
+            commands.append(held)
+            held, ch = '', ''
+        elif ch == '#' and (not held.strip() or (held[-1].isspace() and not following.strip())):
+            end = text.find('\n', i)
+            i = len(text) if end < 0 else end
+            continue
+        held += ch
+        i += 1
+    return [command.strip() for command in (*commands, held) if command.strip()]
+
+
 def _say_interrupted(capability: Optional[str]) -> None:
     """What Ctrl+C did to the command that was running. Leaning on the keys
     interrupts this line too, and that ends nothing either."""
@@ -19542,7 +19573,7 @@ def _say_interrupted(capability: Optional[str]) -> None:
 
 def repl(mmr: MMR):
     """Interactive REPL with prompt_toolkit."""
-    global _interactive
+    global _interactive, _exit_code, _container_status
     _interactive = True
     from prompt_toolkit import PromptSession
     from prompt_toolkit.auto_suggest import AutoSuggestFromHistory
@@ -19607,6 +19638,13 @@ def repl(mmr: MMR):
                       ' (see `status`)')
 
     _last_interrupt = [0.0]
+    pasted: List[str] = []          # the lines of a paste that have not run yet
+    pasted_on = started_on
+
+    def _leave_the_rest(why: str) -> None:
+        if pasted:
+            _print_words(f'{why}: {len(pasted)} pasted line(s) after it NOT run, from: {pasted[0]}', 'yellow')
+            pasted.clear()
 
     while True:
         try:
@@ -19614,7 +19652,13 @@ def repl(mmr: MMR):
             # restarted on the other account, or went away, shows in the
             # prompt the next time it is drawn.
             _refresh_service()
-            text = session.prompt(_get_prompt).strip()
+            if pasted and service_mode.current() != pasted_on:
+                _leave_the_rest('The service is on another account now')
+            if pasted:
+                text = pasted.pop(0)
+                _print_words(f'[{pasted_on}] mmr> {text}', 'dim')
+            else:
+                text = session.prompt(_get_prompt).strip()
             _last_interrupt[0] = 0.0
         except KeyboardInterrupt:
             now = time.monotonic()
@@ -19626,8 +19670,19 @@ def repl(mmr: MMR):
         except EOFError:
             break
 
-        if not text:
+        lines = lines_typed(text)
+        if not lines:
             continue
+        if len(lines) > 1:
+            try:
+                for line in lines:
+                    shlex.split(line)
+            except ValueError:
+                console.print('[red]Invalid input: a quote is not closed; none of the pasted lines was run[/red]')
+                continue
+            pasted[:], pasted_on = lines, service_mode.current()
+            continue
+        text = lines[0]
 
         # Toggle input mode
         if text in ('set vi', 'set vim'):
@@ -19645,24 +19700,30 @@ def repl(mmr: MMR):
             tokens = shlex.split(text)
         except ValueError:
             console.print('[red]Invalid input: a quote is not closed[/red]')
+            _leave_the_rest('That line failed')
             continue
         if len(tokens) > 1 and tokens[0] == 'mmr':
             tokens = tokens[1:]             # typed as in a shell, and as the documents write it
 
         try:
             args = parser.parse_args(tokens)
-        except SystemExit:
+        except SystemExit as refused:
             # argparse calls sys.exit on parse errors; catch it in REPL
+            if refused.code:
+                _leave_the_rest('That line failed')
             continue
 
+        failed_before, _exit_code, _container_status = _exit_code, 0, 0
         try:
             go_on = _dispatch_repl(mmr, args, tokens)
         except KeyboardInterrupt:
             # Ctrl+C ends the command, not the session: it closed the REPL with
             # a traceback, in the middle of whatever was being looked at.
             _say_interrupted(_capability_of(args.command, args))
+            _leave_the_rest('Interrupted')
             continue
         except SystemExit:
+            _leave_the_rest('That line failed')
             continue                        # a command that ends a shell's process; it has said why
         except Exception as error:
             # A command that raised where the dispatcher has no guard of its
@@ -19674,9 +19735,15 @@ def repl(mmr: MMR):
             _print_words(f'{type(error).__name__}: {error}', 'red')
             _print_words('The command above ended in an error and may not have completed: check its '
                          'effect (`orders`, `portfolio`) before repeating it.', 'yellow')
+            _leave_the_rest('That line failed')
             continue
+        finally:
+            failed = bool(_exit_code or _container_status)
+            _exit_code = failed_before or _exit_code
         if not go_on:
             break
+        if failed:
+            _leave_the_rest('That line failed')
 
     console.print('[dim]Goodbye.[/dim]')
 
@@ -19753,6 +19820,7 @@ def _terminal_command(docker: str, name: str, tokens: List[str]) -> List[str]:
 
 def _dispatch_repl(mmr: MMR, args: argparse.Namespace, tokens: List[str]) -> bool:
     """Run one command without replacing the prompt or replaying a failed request."""
+    global _container_status
     cmd = args.command
     if _database_command(cmd, tokens) in _DB_BACKED_COMMANDS:
         refusal = _role_allows(cmd, args)
@@ -19767,10 +19835,10 @@ def _dispatch_repl(mmr: MMR, args: argparse.Namespace, tokens: List[str]) -> boo
                 # Keep Docker's post-command tips out of the trading prompt.
                 env = os.environ.copy()
                 env.setdefault('DOCKER_CLI_HINTS', 'false')
-                subprocess.run(_terminal_command(docker, name, tokens), env=env)
+                _container_status = subprocess.run(_terminal_command(docker, name, tokens), env=env).returncode
             else:
                 # Piped lines after this one belong to the parent prompt.
-                _run_proxied(docker, name, tokens, forward_stdin=False)
+                _container_status = _run_proxied(docker, name, tokens, forward_stdin=False)
             return True
     return dispatch(mmr, args)
 
