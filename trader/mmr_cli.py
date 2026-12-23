@@ -2646,6 +2646,11 @@ def build_parser() -> argparse.ArgumentParser:
     wf_p.add_argument('--test-days', type=int, default=30,
                       help='Length of each out-of-sample window, and the step '
                            'between folds (default 30)')
+    wf_p.add_argument('--warmup-days', type=int, default=None, metavar='N',
+                      help='Calendar days of data before each window, traded and not '
+                           'measured, so that indicators are ready at its first bar. '
+                           'Default: from the largest parameter named LOOKBACK in the '
+                           'grid, else 0')
     wf_p.add_argument('--anchored', action='store_true',
                       help='Expand the training window from a fixed start '
                            'instead of rolling it. More data per fit, at the '
@@ -14219,6 +14224,11 @@ def _handle_walk_forward(args: argparse.Namespace, now=None):
 
     try:
         grid = json.loads(args.grid)
+        if not isinstance(grid, dict) or not grid:
+            raise ValueError('it has to be an object, {"NAME": [value, ...]}')
+        for name, values in grid.items():
+            if not isinstance(values, list) or not values:
+                raise ValueError(f'{name} needs a list of values: {{"{name}": [{json.dumps(values)}]}}')
         cells = [dict(zip(grid, combo))
                  for combo in itertools.product(*grid.values())]
     except (ValueError, TypeError) as exc:
@@ -14245,11 +14255,20 @@ def _handle_walk_forward(args: argparse.Namespace, now=None):
     lookbacks = [v for cell in cells for k, v in cell.items()
                  if 'LOOKBACK' in k.upper() and isinstance(v, (int, float))]
     warmup = int(max(lookbacks) * 1.45) + 10 if lookbacks else 0
+    if getattr(args, 'warmup_days', None) is not None:
+        if args.warmup_days < 0:
+            print_status('--warmup-days cannot be negative', success=False)
+            return
+        warmup = args.warmup_days
     folds = resolve_folds(period_start, offsets, warmup_days=warmup)
     if warmup and not _json_mode:
-        console.print(f'  warm-up: {warmup} calendar days before each window '
-                      f'(traded, not measured), from the largest LOOKBACK in '
-                      f'the grid')
+        console.print(f'  warm-up: {escape(str(warmup))} calendar days before each window '
+                      f'(traded, not measured), '
+                      + ('as stated' if getattr(args, 'warmup_days', None) is not None else
+                         'from the largest LOOKBACK in the grid'))
+    if not warmup and not _json_mode:
+        console.print('[dim]  no warm-up: a strategy that needs bars before its first signal sits out the '
+                      'start of each window (--warmup-days N gives it those)[/dim]')
 
     cfg = Container.instance().config()
     storage = TickStorage(cfg.get('history_duckdb_path', '')
@@ -14294,6 +14313,8 @@ def _handle_walk_forward(args: argparse.Namespace, now=None):
             config.short_borrow_bps_annual = args.borrow_bps
         return config
 
+    failures: List[str] = []
+
     def run_backtest(cell, start, end, measure_start):
         config = _config(start, end, measure_start)
         try:
@@ -14303,6 +14324,7 @@ def _handle_walk_forward(args: argparse.Namespace, now=None):
         except Exception as exc:                         # noqa: BLE001
             logging.warning('walk-forward: %s %s..%s failed: %s',
                             cell, start, end, exc)
+            failures.append(f'{type(exc).__name__}: {exc}')
             return None
         diag = r.diagnostics or {}
         return {
@@ -14384,6 +14406,9 @@ def _handle_walk_forward(args: argparse.Namespace, now=None):
         'oos_folds_profitable': sum(1 for x in oos_returns if x > 0),
         'oos_folds_tested': len(oos_returns),
         'selection_stability': stability,
+        # A fold whose every backtest failed looks like one that did not trade.
+        'failed_backtests': len(failures),
+        'first_failure': failures[0] if failures else None,
         'per_fold': [{
             'fold': r.fold.index,
             'train': [str(r.fold.train_start), str(r.fold.train_end)],
@@ -14392,11 +14417,15 @@ def _handle_walk_forward(args: argparse.Namespace, now=None):
             **{k: v for k, v in (r.test_metrics or {}).items()},
         } for r in results],
     }
+    if failures and not oos_returns:
+        _set_exit_code(1)               # nothing was measured, and this is why
     if _json_mode:
         print_json_result(payload, title='walk-forward')
         return
 
     console.print()
+    if failures:
+        _print_words(f'{len(failures)} backtest(s) failed; the first: {failures[0]}', 'red')
     if not oos_returns:
         console.print('[yellow]no fold produced a tested result — nothing to '
                       'report out-of-sample[/yellow]')
