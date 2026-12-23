@@ -212,7 +212,10 @@ def test_status_and_verify_say_that_the_daily_loss_refuses_every_opening(daily_p
     assert trader._daily_loss_refusing_openings() is None
 
 
-def test_the_reservations_are_a_table_that_can_be_read(screen):
+@pytest.mark.parametrize('width', [80, 129, 250])
+def test_the_reservations_are_a_table_that_can_be_read(screen, monkeypatch, width):
+    # At 80 the three ids filled the table and every other column was empty.
+    monkeypatch.setattr(cli, 'console', Console(file=screen, width=width, no_color=True))
     row = {'intent_id': 'direct:0123456789abcdef0123456789abcdef', 'client_id': 5, 'order_id': 77, 'account': 'DUM000001',
            'conid': 193494541, 'action': 'SELL', 'quantity': 100.0, 'reserved_at': '2026-12-23T02:34:40.169179+00:00',
            'observation': {'status': 'Submitted', 'filled': 25.0}, 'blocking': True, 'reserved_quantity': 75.0, 'note': None}
@@ -1146,3 +1149,15 @@ def test_a_proposal_says_which_of_two_statements_it_was_made_with(said, notes):
     args = cli.build_parser().parse_args(['propose', 'F', 'BUY', *said.split()])
     found = cli._stated_and_not_used(args)
     assert len(found) == len(notes) and all(note in line for note, line in zip(notes, found))
+
+
+@pytest.mark.parametrize('stated, width', [(None, '220'), ('', '220'), ('0', '220'), ('100', '100')])
+def test_a_file_or_a_pipe_is_wide_unless_a_width_is_stated(monkeypatch, stated, width):
+    from trader import cli_front
+    monkeypatch.setattr(cli_front.sys, 'stdout', io.StringIO())
+    monkeypatch.setattr(cli_front, 'hand_over_if_plain', lambda: None)
+    monkeypatch.setattr(cli, 'main', lambda: cli_front.os.environ['COLUMNS'])
+    monkeypatch.delenv('COLUMNS', raising=False)
+    if stated is not None:
+        monkeypatch.setenv('COLUMNS', stated)
+    assert cli_front.main() == width

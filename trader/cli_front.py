@@ -476,7 +476,9 @@ def main():
     if sys.stdout is not None and not sys.stdout.isatty():
         # A file or a pipe is taken for 80 columns, and a table is cut to fit:
         # `mmr data summary > file` lost what did not.
-        os.environ.setdefault('COLUMNS', '220')
+        # COLUMNS=0 is what a shell without a terminal hands on: no width either.
+        if not os.environ.get('COLUMNS', '').strip().strip('0'):
+            os.environ['COLUMNS'] = '220'
     try:
         hand_over_if_plain()
         from trader.mmr_cli import main as whole_cli

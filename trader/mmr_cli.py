@@ -5335,21 +5335,33 @@ def _handle_reservations(mmr: MMR, args: argparse.Namespace):
         return
     # Every field of a row in one table squeezed most columns to nothing. The
     # ids `settle` takes come first and whole; --json has the rest.
-    table = Table(title='Order reservations', show_lines=False)
-    for column in ('intent_id', 'client_id', 'order_id'):
-        table.add_column(column, no_wrap=True, overflow='fold')
-    for column in ('conId', 'order', 'at the broker', 'holds', 'since', 'note'):
-        table.add_column(column)
+    named = ('intent_id', 'client_id', 'order_id', 'conId', 'order', 'at the broker', 'holds', 'since', 'note')
+    shown = []
     for row in rows:
         seen = row.get('observation') or {}
-        table.add_row(
-            _cell(row.get('intent_id')), _cell(row.get('client_id')), _cell(row.get('order_id')), _cell(row.get('conid')),
-            _cell(f"{row.get('action')} {figure_in_full(row.get('quantity'))}"
-                  + (' (settled)' if row.get('settled') else '')),
-            _cell(f"{seen.get('status')}, {figure_in_full(seen.get('filled'))} filled" if seen else 'not reported'),
-            _cell(figure_in_full(row.get('reserved_quantity')) if row.get('blocking') else '-'),
-            _cell(str(row.get('reserved_at') or row.get('created') or '-')[:19].replace('T', ' ')), _cell(row.get('note') or ''))
-    console.print(table)
+        shown.append((
+            row.get('intent_id'), row.get('client_id'), row.get('order_id'), row.get('conid'),
+            f"{row.get('action')} {figure_in_full(row.get('quantity'))}" + (' (settled)' if row.get('settled') else ''),
+            f"{seen.get('status')}, {figure_in_full(seen.get('filled'))} filled" if seen else 'not reported',
+            figure_in_full(row.get('reserved_quantity')) if row.get('blocking') else '-',
+            str(row.get('reserved_at') or row.get('created') or '-')[:19].replace('T', ' '), row.get('note') or ''))
+    if console.width < 130:
+        # The three ids alone fill a terminal of 80, and the other columns were
+        # drawn with nothing in them: two lines a row there.
+        console.print('[bold]Order reservations[/bold] (intent_id client_id order_id)')
+        for values in shown:
+            _print_words(' '.join(str(value) for value in values[:3]), 'default')
+            _print_words('  ' + '; '.join(f'{name} {value}' for name, value in zip(named[3:], values[3:]) if value), 'dim')
+    else:
+        table = Table(title='Order reservations', show_lines=False)
+        for column in named[:3]:
+            table.add_column(column, no_wrap=True, overflow='fold')
+        for column in named[3:]:
+            table.add_column(column)
+        for v in shown:
+            table.add_row(_cell(v[0]), _cell(v[1]), _cell(v[2]), _cell(v[3]), _cell(v[4]), _cell(v[5]), _cell(v[6]),
+                          _cell(v[7]), _cell(v[8]))
+        console.print(table)
     blocking = [r for r in rows if r.get('blocking')]
     if blocking:
         console.print(f'[yellow]{len(blocking)} reservation(s) currently hold reduction capacity. '
