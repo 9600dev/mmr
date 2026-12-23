@@ -244,7 +244,7 @@ CANCEL_CONFIRMED = 'Error 202, reqId 2467: Order Canceled - reason:'
 ALREADY_CANCELLED = 'Error 10148, reqId 2467: OrderId 2467 that needs to be cancelled cannot be cancelled, state: Cancelled'
 SDK_HOLD_NOTE = ('XNYS has no regular session on 2026-11-14: a market order sent now is held until the next one. '
                  'A limit order can trade before that (extended hours, and the overnight session for US stocks): '
-                 '`mmr sell SYMBOL --limit PRICE`')
+                 'state `--limit PRICE` in place of `--market`')
 HELD_SENTENCE = 'IB is holding this order until the venue opens'
 
 

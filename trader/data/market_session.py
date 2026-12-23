@@ -498,7 +498,7 @@ def market_order_hold(order_at, exchange: str, primary_exchange: str = '', sec_t
     if inside is None or inside:
         return None
     return (f'{why}. A limit order can trade before that (extended hours, and the overnight session for US '
-            f'stocks): `mmr sell SYMBOL --limit PRICE`')
+            f'stocks): state `--limit PRICE` in place of `--market`')
 
 
 def session_bar_mask(index: pd.DatetimeIndex, calendar_name: str):

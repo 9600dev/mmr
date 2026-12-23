@@ -1314,7 +1314,7 @@ class TestMarketOrderHold:
         assert said.startswith('NYSE regular session closed at 16:00; a market order sent at 21:15 '
                                'America/New_York is held until the next session')
         assert said.endswith('A limit order can trade before that (extended hours, and the overnight session '
-                             'for US stocks): `mmr sell SYMBOL --limit PRICE`')
+                             'for US stocks): state `--limit PRICE` in place of `--market`')
 
     def test_before_the_open_it_names_the_open(self):
         assert 'has not opened (09:30)' in market_order_hold(_ny(9, 4, 30), 'SMART', 'NYSE', 'STK')
