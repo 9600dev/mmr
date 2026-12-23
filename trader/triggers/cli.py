@@ -302,7 +302,8 @@ def document_in_words(node: Any, whose: bool = False) -> str:
         within += ', of one order' if node.get('same_order') else ', of one instrument' if whose and node.get('same_symbol', True) else ''
     for how, word in (('any', ' or '), ('all', ' and '), ('then', ', then ')):
         if how in node:
-            return word.join(map(inner, node[how])) + within
+            words = word.join(map(inner, node[how]))
+            return words + (f', all{within}' if within and ' within ' in words else within)
     if 'no' in node:
         return f'no {inner(node["no"])} for {node.get("for")}{"s" if isinstance(node.get("for"), (int, float)) else ""}'
     if 'on' in node:
