@@ -1367,7 +1367,7 @@ if [ "$CLI_MODE" = true ]; then
     if [ "$SERVICES_OK" = false ]; then
         echo ""
         fail "one or more services are not running"
-        info "Start services first with: ./run.sh   (./run.sh --help lists the ways to run)"
+        info "Start services first with: ./run.sh start   (./run.sh --help lists the ways to run)"
         exit 1
     fi
 

@@ -1600,7 +1600,7 @@ class MMRHelpers:
         if not ts["connected"]:
             recs.append(
                 "trader_service is unreachable — start it with "
-                "`./run.sh` (see `./run.sh --help`) and re-run preflight."
+                "`./run.sh start` (see `./run.sh --help`) and re-run preflight."
             )
         elif not ts["ib_upstream"]:
             recs.append(

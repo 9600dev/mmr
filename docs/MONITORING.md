@@ -20,7 +20,7 @@ gateway and the paper account; none of them on a live account.
 ## Quick start
 
 ```bash
-# after ./run.sh (./docker.sh -u, or the services' launcher) — assert the stack can actually trade:
+# after ./run.sh start (./docker.sh -u, or the services' launcher) — assert the stack can actually trade:
 mmr verify                       # non-zero exit on FAIL; --json for scripts
 
 # then keep these open for the session (host or container — same paths):
@@ -60,7 +60,7 @@ message says so. Stops already working at IBKR stay there.
    drive is mounted.
 2. `docker ps` until both containers read `(healthy)`. The MMR container starts
    its services only once the gateway has logged in; on live that is an attended
-   login (IBKR Mobile). If a container is missing: `./run.sh`.
+   login (IBKR Mobile). If a container is missing: `./run.sh start`.
 3. `mmr verify`, then `./scripts/pycron_status.py --all` for the jobs that were
    missed, and re-arm both monitors.
 

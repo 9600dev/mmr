@@ -360,7 +360,7 @@ echo_usage() {
     echo "      'mmr verify' from the HOST and print the result. Exits non-zero"
     echo "      on FAIL. Does NOT shell in — use -e, or MMR_GO_SHELL=1 to land"
     echo "      in a container shell as it used to.)"
-    echo "  --start (start: what ./run.sh runs. A stack that is already running is"
+    echo "  --start (what ./run.sh start runs. A stack that is already running is"
     echo "      left EXACTLY as it is - no build, no pull, no compose; otherwise as -u."
     echo "      Then, like -g: wait for healthy, run 'mmr verify' from the HOST, print"
     echo "      the result and exit non-zero on FAIL. Never rebuilds: -g does.)"

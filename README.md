@@ -52,20 +52,20 @@ Most trading platforms are built for humans staring at charts. MMR is built for 
 
 ## Getting Started
 
-One script at the root starts, stops and inspects MMR: `./run.sh`. `./run.sh --help` lists every command and option. There are three ways to run, and the first is the one to begin with.
+One script at the root starts, stops and inspects MMR: `./run.sh`. Typed alone it starts nothing: it lists every command and option. There are three ways to run, and the first is the one to begin with.
 
 ```bash
 git clone https://github.com/9600dev/mmr.git
 cd mmr
-./run.sh                 # 1. everything in Docker (or Podman; the script detects which you have)
+./run.sh start           # 1. everything in Docker (or Podman; the script detects which you have)
 ./run.sh --no-docker     # 2. nothing in a container: the services here, beside your own TWS / IB Gateway
 ./run.sh --hybrid        # 3. the services here, IB Gateway in a container (the developer's mode)
 ./run.sh doctor          # what each of the three needs on this machine, and what is missing
 ```
 
-### 1. Everything in Docker: `./run.sh`
+### 1. Everything in Docker: `./run.sh start`
 
-`./run.sh` does everything, in this order:
+`./run.sh start` does everything, in this order:
 
 1. on the first run asks for the trading mode (paper is the default), your IB username, password, the account number of that mode (`DU...` for paper, `U...` for live: a number that does not fit the mode is not taken), timezone and a VNC password, and writes them to `.env` (gitignored, mode 600). An `.env` that is already there is checked the same way before anything is built or stopped;
 2. pulls the IB Gateway image, and builds the MMR image if there is none;
@@ -120,7 +120,8 @@ This needs `uv`, and Docker or Podman unless an IB Gateway or TWS is already lis
 
 | Command | What it does |
 |---------|--------------|
-| `./run.sh [start]` | Start MMR: in Docker, or with `--no-docker` / `--hybrid` on this machine |
+| `./run.sh` | Lists every command and option; starts nothing |
+| `./run.sh start` | Start MMR: in Docker, or with `--no-docker` / `--hybrid` on this machine |
 | `./run.sh stop` | Stop what start started: the services on this machine and the Docker stack (with `--no-docker` / `--hybrid`: the services only) |
 | `./run.sh restart` | A clean restart (Docker: rebuild, recreate, verify; on the host, type `--live` / `--config` again) |
 | `./run.sh status` | What is running and where: the services' launcher, the service ports, the gateway port, the containers |
@@ -149,7 +150,7 @@ Re-run it anytime with `./run.sh setup`. The wizard rewrites the line of a key a
 ```bash
 ./docker.sh -b            # Build the MMR image only
 ./docker.sh -u            # Start the containers (a stack that is already running is left untouched)
-./docker.sh --start       # What ./run.sh runs: up without a rebuild, wait for healthy, mmr verify
+./docker.sh --start       # What ./run.sh start runs: up without a rebuild, wait for healthy, mmr verify
 ./docker.sh -g            # Rebuild, recreate, wait for healthy, mmr verify (what ./run.sh restart runs)
 ./docker.sh -d            # Stop and remove the containers
 ./docker.sh -e            # Shell into the running MMR container
@@ -183,7 +184,7 @@ A watchdog inside the gateway container restarts the container, through Docker's
 
 ### Requirements
 
-- Docker or Podman for the whole stack (`./run.sh`) or for the IB Gateway container (`./run.sh --hybrid`); neither is needed with `./run.sh --no-docker`
+- Docker or Podman for the whole stack (`./run.sh start`) or for the IB Gateway container (`./run.sh --hybrid`); neither is needed with `./run.sh --no-docker`
 - [uv](https://docs.astral.sh/uv/) for the services and the CLI on the host - it installs Python >= 3.12 and the locked packages. `./run.sh doctor` says what is missing
 - An Interactive Brokers account. IB Gateway or TWS must be 10.51 or newer - `ib_async` 3 refuses anything older; the compose file pins gateway 10.53.1b
 - Market data subscriptions for the exchanges you trade

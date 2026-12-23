@@ -315,7 +315,7 @@ def test_up_leaves_a_running_stack_alone(docker_sh, scenario):
     assert 'already running' in output
 
 
-# `--start` is what ./run.sh runs for a newcomer's "start". `up` (above) still hands a running
+# `--start` is what ./run.sh start runs for a newcomer's "start". `up` (above) still hands a running
 # stack to `compose up -d`, which recreates the MMR container when the image or the compose
 # file has changed since it was created; `--start` does not hand it to compose at all.
 @pytest.mark.parametrize('scenario', ['healthy', 'starting', 'nohealth'])

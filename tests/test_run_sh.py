@@ -1,6 +1,7 @@
 """run.sh, the front door: each command and option reaches what it should, and nothing else.
 
-    ./run.sh [start]              everything in Docker        -> ./docker.sh --start
+    ./run.sh                      the help, and nothing is started
+    ./run.sh start                everything in Docker        -> ./docker.sh --start
     ./run.sh [start] --no-docker  nothing in a container      -> uv sync, then the engine with --no-docker
     ./run.sh [start] --hybrid     services here, gateway in a container -> the engine, as it always started
     stop | restart | status | cli | setup | doctor | logs | shell | backup [name] | sync | help
@@ -69,7 +70,7 @@ def container_calls(run):
 # ── each command and option reaches what it should ───────────────────────────────────────────
 #: argv of run.sh -> (what ./docker.sh is handed, what the engine is handed); None = not called.
 REACHES = [
-    ((), (['--start'], None)),
+    ((), (None, None)),                                  # the help: see the test below
     (('start',), (['--start'], None)),
     (('--news',), (['-n', '--start'], None)),
     (('restart',), (['-g'], None)),
@@ -107,6 +108,24 @@ def test_each_command_reaches_what_it_should(box, argv, reaches):
     assert handed(run, ENGINE) == ([to_engine] if to_engine is not None else []), run.output
     if '--no-docker' in argv:
         assert container_calls(run) == [], 'with --no-docker nothing may reach docker or podman'
+
+
+@pytest.mark.parametrize('inside_the_container', [False, True])
+def test_with_nothing_typed_it_prints_the_help_and_starts_nothing(box, inside_the_container):
+    engine_recorder(box)
+    if inside_the_container:
+        (box.home / '.mmr_env').write_text('export TRADING_MODE="paper"\n')
+    run, asked = run_sh(box), run_sh(box, '--help')
+    assert run.returncode == 0 and run.output == asked.output
+    assert 'usage: ./run.sh' in run.output and '  start  ' in run.output and '  --hybrid  ' in run.output
+    assert run.commands(ENGINE) == [] and container_calls(run) == [] and run.launches() == {}
+
+
+def test_no_message_tells_anyone_to_start_mmr_with_the_bare_command():
+    """It would answer with the help: a dead end for somebody who was told to type it."""
+    for script in ('run.sh', 'docker.sh', 'scripts/start_services.sh'):
+        bare = re.findall(r'^.*\./run\.sh(?:"|\s*$|  ).*$', (REPO / script).read_text(), re.M)
+        assert bare == [], (script, bare)
 
 
 #: the mode and file options, as typed -> what the engine is handed after the mode's own word.
@@ -357,7 +376,7 @@ def test_a_host_start_beside_a_launcher_whose_services_do_not_answer_yet_install
     assert process.poll() is None
 
 
-@pytest.mark.parametrize('command', [(), ('start',), ('restart',)])
+@pytest.mark.parametrize('command', [('start',), ('restart',)])
 def test_the_docker_stack_is_not_started_beside_services_running_on_this_machine(box, running_launcher, command):
     process, _ = running_launcher
     run = run_sh(box, *command)
@@ -366,7 +385,7 @@ def test_the_docker_stack_is_not_started_beside_services_running_on_this_machine
     assert process.poll() is None
 
 
-@pytest.mark.parametrize('command', [(), ('start',), ('restart',)])
+@pytest.mark.parametrize('command', [('start',), ('restart',)])
 def test_without_docker_or_podman_the_docker_way_says_what_the_choices_are(box, command):
     (box.bin / 'docker').unlink()
     (box.bin / 'podman').unlink()
@@ -378,7 +397,7 @@ def test_without_docker_or_podman_the_docker_way_says_what_the_choices_are(box, 
 
 
 # ── inside the MMR container ─────────────────────────────────────────────────────────────────
-@pytest.mark.parametrize('argv', [(), ('start',), ('start', '--hybrid'), ('--no-docker',), ('restart',), ('stop',),
+@pytest.mark.parametrize('argv', [('start',), ('start', '--hybrid'), ('--no-docker',), ('restart',), ('stop',),
                                   ('logs',), ('shell',)], ids=lambda argv: ' '.join(argv) or '(nothing)')
 def test_inside_the_container_nothing_is_started_or_stopped_and_mmr_is_named(box, argv):
     engine_recorder(box)
@@ -397,7 +416,7 @@ def _verdicts(output):
     block = output.split('Can it start?')[1]
     found = {}
     for line in block.splitlines():
-        match = re.match(r'\s+(yes|NO|skipped)\s+(\./run\.sh(?: --[a-z-]+)?)\s', line)
+        match = re.match(r'\s+(yes|NO|skipped)\s+(\./run\.sh(?: start| --[a-z-]+))\s', line)
         if match:
             found[match.group(2)] = match.group(1)
     return found
@@ -407,7 +426,7 @@ def test_doctor_with_everything_there_says_every_way_can_start_and_changes_nothi
     before = sorted(str(path) for path in box.home.rglob('*'))
     run = run_sh(box, 'doctor')
     assert run.returncode == 0, run.output
-    assert _verdicts(run.output) == {'./run.sh': 'yes', './run.sh --hybrid': 'yes', './run.sh --no-docker': 'yes'}
+    assert _verdicts(run.output) == {'./run.sh start': 'yes', './run.sh --hybrid': 'yes', './run.sh --no-docker': 'yes'}
     assert sorted(str(path) for path in box.home.rglob('*')) == before
     # It asks; it starts, builds and installs nothing.
     assert {tuple(call['argv'][:2]) for call in run.calls if call['cmd'] in ('docker', 'podman')} <= {
@@ -418,13 +437,13 @@ def test_doctor_with_everything_there_says_every_way_can_start_and_changes_nothi
 
 MISSING = [
     # what is taken away, the way asked for -> status, what must be said, the verdicts
-    ('uv', (), 0, 'uv is not installed', {'./run.sh': 'yes', './run.sh --hybrid': 'NO', './run.sh --no-docker': 'NO'}),
+    ('uv', (), 0, 'uv is not installed', {'./run.sh start': 'yes', './run.sh --hybrid': 'NO', './run.sh --no-docker': 'NO'}),
     ('uv', ('--hybrid',), 1, 'curl -LsSf https://astral.sh/uv/install.sh | sh', None),
     ('uv', ('--no-docker',), 1, 'uv is not installed', None),
-    ('runtime', (), 1, 'neither docker nor podman', {'./run.sh': 'NO', './run.sh --hybrid': 'yes', './run.sh --no-docker': 'yes'}),
+    ('runtime', (), 1, 'neither docker nor podman', {'./run.sh start': 'NO', './run.sh --hybrid': 'yes', './run.sh --no-docker': 'yes'}),
     ('runtime', ('--hybrid',), 0, 'https://docker.com/products/docker-desktop', None),
     ('runtime', ('--no-docker',), 0, 'not looked at: --no-docker never calls docker or podman', None),
-    ('gateway', (), 0, 'nothing listening on 127.0.0.1:7497', {'./run.sh': 'yes', './run.sh --hybrid': 'yes', './run.sh --no-docker': 'NO'}),
+    ('gateway', (), 0, 'nothing listening on 127.0.0.1:7497', {'./run.sh start': 'yes', './run.sh --hybrid': 'yes', './run.sh --no-docker': 'NO'}),
     ('gateway', ('--no-docker',), 1, 'start TWS or IB Gateway with its API enabled', None),
     ('gateway and runtime', ('--hybrid',), 1, 'neither docker nor podman is installed to run one', None),
     ('configuration', ('--hybrid',), 0, 'the first start creates it', None),
@@ -460,14 +479,14 @@ def _docker_without_compose(box):
 
 MORE_MISSING = [
     # staged by, the way asked for -> status, what must be said, the verdicts
-    ('compose', (), 1, 'docker has no compose command', {'./run.sh': 'NO', './run.sh --hybrid': 'yes', './run.sh --no-docker': 'yes'}),
+    ('compose', (), 1, 'docker has no compose command', {'./run.sh start': 'NO', './run.sh --hybrid': 'yes', './run.sh --no-docker': 'yes'}),
     ('compose', ('--hybrid',), 0, 'install the compose plugin', None),
     ('compose and gateway', ('--hybrid',), 1, 'docker has no compose command to start one', None),
-    ('trader.yaml', (), 0, 'trader.yaml is not there', {'./run.sh': 'yes', './run.sh --hybrid': 'NO', './run.sh --no-docker': 'NO'}),
+    ('trader.yaml', (), 0, 'trader.yaml is not there', {'./run.sh start': 'yes', './run.sh --hybrid': 'NO', './run.sh --no-docker': 'NO'}),
     ('trader.yaml', ('--hybrid',), 1, './run.sh setup', None),
     ('trader.yaml', ('--no-docker',), 1, 'does not exist', None),
     ('launcher', (), 1, "MMR's services are already running on this machine (launcher PID",
-     {'./run.sh': 'NO', './run.sh --hybrid': 'NO', './run.sh --no-docker': 'NO'}),
+     {'./run.sh start': 'NO', './run.sh --hybrid': 'NO', './run.sh --no-docker': 'NO'}),
 ]
 
 
@@ -496,11 +515,11 @@ def test_doctor_names_a_missing_compose_a_missing_file_and_a_launcher_that_is_ru
 MARKER = '.db_in_container_volume'
 SHADOWED = [
     # the way asked for, MMR_ALLOW_HOST_DB -> status, the verdicts
-    ((), None, 0, {'./run.sh': 'yes', './run.sh --hybrid': 'NO', './run.sh --no-docker': 'NO'}),
+    ((), None, 0, {'./run.sh start': 'yes', './run.sh --hybrid': 'NO', './run.sh --no-docker': 'NO'}),
     (('--hybrid',), None, 1, None),
     (('--no-docker',), None, 1, None),
     (('--hybrid',), '0', 1, None),
-    ((), '1', 0, {'./run.sh': 'yes', './run.sh --hybrid': 'yes', './run.sh --no-docker': 'yes'}),
+    ((), '1', 0, {'./run.sh start': 'yes', './run.sh --hybrid': 'yes', './run.sh --no-docker': 'yes'}),
     (('--hybrid',), '1', 0, None),
     (('--no-docker',), '1', 0, None),
 ]
@@ -808,14 +827,14 @@ def test_doctor_on_a_live_docker_stack_judges_the_host_modes_on_the_port_they_wo
     run = run_sh(box, 'doctor')
     assert 'answering on 127.0.0.1:7496 (live port; .env says TRADING_MODE=live)' in run.output, run.output
     assert 'nothing listening on 127.0.0.1:7497 (paper port: where --hybrid / --no-docker look without --live)' in run.output
-    assert _verdicts(run.output) == {'./run.sh': 'NO', './run.sh --hybrid': 'NO', './run.sh --no-docker': 'NO'}, run.output
+    assert _verdicts(run.output) == {'./run.sh start': 'NO', './run.sh --hybrid': 'NO', './run.sh --no-docker': 'NO'}, run.output
     assert 'nothing is listening on 127.0.0.1:7497' in run.output.split('Can it start?')[1]
     # ... and the other way round: only the paper port answers.
     box.close_ports(*SERVICE_PORTS, '7424', '7496')
     run = run_sh(box, 'doctor')
     assert 'nothing listening on 127.0.0.1:7496 (live port; .env says TRADING_MODE=live)' in run.output, run.output
     assert 'answering on 127.0.0.1:7497 (paper port: where --hybrid / --no-docker look without --live)' in run.output
-    assert _verdicts(run.output) == {'./run.sh': 'NO', './run.sh --hybrid': 'yes', './run.sh --no-docker': 'yes'}, run.output
+    assert _verdicts(run.output) == {'./run.sh start': 'NO', './run.sh --hybrid': 'yes', './run.sh --no-docker': 'yes'}, run.output
 
 
 def test_a_lock_that_is_not_a_running_launcher_here_is_not_believed(box, running_launcher):

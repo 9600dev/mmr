@@ -353,7 +353,8 @@ Storage layout (host paths):
 
 ```bash
 # The front door (./run.sh --help lists every command and option)
-./run.sh                    # Everything in Docker = ./docker.sh --start: build the image if it is missing, start
+./run.sh                    # Prints the help and starts nothing
+./run.sh start              # Everything in Docker = ./docker.sh --start: build the image if it is missing, start
                             #   IB Gateway + MMR, wait for healthy, `mmr verify` (non-zero exit on FAIL). A stack that
                             #   is already running is left exactly as it is (nothing built, pulled or recreated), then verified.
 ./run.sh --no-docker        # Nothing in a container: uv checked (the official installer is OFFERED on a terminal, default No;
@@ -374,7 +375,7 @@ Storage layout (host paths):
                             #   while a launcher is running here. An unknown command or option: a short usage, exit 2.
 
 # Docker (first-time prompts for IB credentials, writes .env)
-./docker.sh --start         # What ./run.sh runs: as -u, except that a running stack is not handed to compose at all;
+./docker.sh --start         # What ./run.sh start runs: as -u, except that a running stack is not handed to compose at all;
                             #   then wait for healthy + `mmr verify` like -g. Never rebuilds.
 ./docker.sh -g              # Build + start + wait for healthy + `mmr verify` from the HOST
                             #   (non-zero exit on FAIL; does NOT shell in —

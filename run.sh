@@ -4,7 +4,7 @@
 #
 # Three ways to run MMR, one command for each:
 #
-#   ./run.sh                everything in Docker (IB Gateway + MMR)
+#   ./run.sh start          everything in Docker (IB Gateway + MMR)
 #   ./run.sh --no-docker    nothing in a container: the services on this machine,
 #                           beside an IB Gateway or TWS you run yourself
 #   ./run.sh --hybrid       the services on this machine, IB Gateway in a container
@@ -16,7 +16,8 @@
 # It decides nothing about paper or live: --paper, --live and --config are
 # handed to the engine exactly as they were typed.
 #
-# `./run.sh --help` lists every command and option.
+# `./run.sh` with nothing after it starts nothing: it prints the help, as
+# `./run.sh --help` does.
 
 set -u
 
@@ -62,15 +63,15 @@ full_help() {
     cat <<'HELP'
 usage: ./run.sh [command] [options]
 
-MMR's front door. With no command it starts MMR; with no option, in Docker.
+MMR's front door. With nothing after it, it prints this help; `./run.sh start` starts MMR.
 
-Where MMR runs (pick one):
+Where MMR runs (pick one; with --no-docker or --hybrid the word `start` can be left out):
   (no option)      Everything in Docker: IB Gateway and MMR, a container each. Start here.
   --no-docker      Nothing in a container: the services here, beside YOUR OWN TWS / IB Gateway. Needs uv.
   --hybrid         The services here, IB Gateway in a container (the developer's mode). Needs uv.
 
 Commands:
-  start            Start MMR (the default). Docker: up, wait for healthy, `mmr verify`; a running stack is left as it is.
+  start            Start MMR. Docker: up, wait for healthy, `mmr verify`; a running stack is left as it is.
   stop             Stop it: the services on this machine and the Docker stack (--no-docker / --hybrid: the services only).
   restart          A clean restart (Docker: rebuild, recreate both containers, verify; host: type --live / --config again).
   status           What is running and where: the launcher, the service ports, the gateway port, the containers.
@@ -92,7 +93,7 @@ Options:
   -h, --help       This help.
 
 Examples:
-  ./run.sh                        # everything in Docker, then `mmr verify`
+  ./run.sh start                  # everything in Docker, then `mmr verify`
   ./run.sh --no-docker            # on this machine, beside your own TWS / IB Gateway
   ./run.sh --hybrid --live        # the services here, the gateway in a container, the live account
   ./run.sh doctor --no-docker     # what is missing for that way of running?
@@ -100,6 +101,12 @@ Examples:
 The services are started by scripts/start_services.sh and the containers by ./docker.sh; both take their own options.
 HELP
 }
+
+# Nothing typed: say what there is, and start nothing.
+if [ $# -eq 0 ]; then
+    full_help
+    exit 0
+fi
 
 # ── parser ── (tests/test_run_sh.py reads the words of this block and holds
 # the help text to them, both ways)
@@ -158,6 +165,7 @@ while [ $# -gt 0 ]; do
 done
 # ── end parser ──
 
+# Options and no command (./run.sh --hybrid): a start.
 if [ -z "$COMMAND" ]; then
     COMMAND=start
 fi
@@ -220,14 +228,6 @@ env_trading_mode() {
     printf '%s' "${line#TRADING_MODE=}" | tr '[:upper:]' '[:lower:]' | tr -d "[:space:]\"'"
 }
 
-# Where the gateway is looked for: GW_HOST, GW_PORT, GW_MODE (and GW_WHY, when
-# the mode was read from .env). With --no-docker the gateway is the user's
-# own, at the host and port the services will connect to (trader.yaml);
-# otherwise it is the gateway container's mapping on this machine (7497
-# paper, 7496 live). Which of the two: the flag that was typed; without one,
-# for the Docker stack, the mode its .env states (a live stack's gateway is
-# on 7496); otherwise paper, the default of a start on this machine.
-# `gateway_target host` leaves .env out: where a start on this machine looks.
 # Why the Docker stack cannot start on the mode and account number .env states;
 # nothing when it can. The rule is trader_service's (a paper account's number
 # starts with "D", a live one's does not) and ./docker.sh asks it before a start
@@ -246,6 +246,14 @@ env_account_problem() {
     esac
 }
 
+# Where the gateway is looked for: GW_HOST, GW_PORT, GW_MODE (and GW_WHY, when
+# the mode was read from .env). With --no-docker the gateway is the user's
+# own, at the host and port the services will connect to (trader.yaml);
+# otherwise it is the gateway container's mapping on this machine (7497
+# paper, 7496 live). Which of the two: the flag that was typed; without one,
+# for the Docker stack, the mode its .env states (a live stack's gateway is
+# on 7496); otherwise paper, the default of a start on this machine.
+# `gateway_target host` leaves .env out: where a start on this machine looks.
 gateway_target() {
     local stated=""
     GW_MODE="${ASKED_MODE:-paper}"
@@ -356,7 +364,7 @@ refuse_inside_the_container() {
     err "started them (scripts/start_services.sh) and restarts any that stops. A second set started from this"
     err "shell would fight the first for the RPC ports and the IB client ids, so nothing was started and nothing"
     err "was stopped. To work with the running services, use the CLI:  mmr   (for example: mmr status)."
-    err "To start, stop or restart the stack, run ./run.sh on the machine that hosts this container."
+    err "To start, stop or restart the stack, use ./run.sh on the machine that hosts this container."
     exit 1
 }
 
@@ -378,7 +386,7 @@ refuse_mode_options_in_docker() {
             stated="$(grep -E '^TRADING_MODE=' "$env_file" 2>/dev/null | tail -n 1)"
             err "  That file says now: ${stated:-no TRADING_MODE line (which is paper)}"
         else
-            err "  There is no .env yet: the first ./run.sh asks for the IB login and the mode, and writes it."
+            err "  There is no .env yet: the first ./run.sh start asks for the IB login and the mode, and writes it."
         fi
         err "  To run the Docker stack in $ASKED_MODE mode: set TRADING_MODE=$ASKED_MODE (and that account's login) in .env,"
         err "  then ./run.sh restart  - the containers are recreated, which is a new IB login."
@@ -550,7 +558,7 @@ refuse_docker_beside_host_services() {
     err "started with --hybrid or --no-docker). The Docker stack would be a second set on the same ports,"
     err "so nothing was started."
     err "  The CLI for them:              ./run.sh cli"
-    err "  To move to the Docker stack:   ./run.sh stop   first, then ./run.sh"
+    err "  To move to the Docker stack:   ./run.sh stop   first, then ./run.sh start"
     exit 1
 }
 
@@ -562,7 +570,7 @@ need_a_container_runtime() {
     if command -v docker >/dev/null 2>&1 || command -v podman >/dev/null 2>&1; then
         return 0
     fi
-    err "run.sh: neither docker nor podman is installed, and without an option ./run.sh runs MMR in containers."
+    err "run.sh: neither docker nor podman is installed, and without an option ./run.sh start runs MMR in containers."
     err "  Get Docker Desktop:      https://docker.com/products/docker-desktop   (or: brew install podman)"
     err "  Or run without one:      ./run.sh --no-docker   (the services on this machine, beside your own TWS / IB Gateway)"
     err "  What each way needs:     ./run.sh doctor"
@@ -628,7 +636,7 @@ refuse_beside_the_volume_marker() {
     err "run.sh: nothing was started. The Docker stack has run on this machine, so its databases are in the"
     err "container's volume, and beside this marker every service started here refuses its database:"
     err "    $marker"
-    err "  To use the Docker stack:                       ./run.sh"
+    err "  To use the Docker stack:                       ./run.sh start"
     err "  The Docker stack is no longer used here:       delete the marker, then run this again"
     err "  To run here on the host-side databases anyway: MMR_ALLOW_HOST_DB=1 ./run.sh $*"
     exit 1
@@ -1045,13 +1053,13 @@ cmd_doctor() {
     say ""
     say "Can it start?"
     if [ "$WHERE" = no-docker ]; then
-        row "skipped" "./run.sh" "Docker: not looked at"
+        row "skipped" "./run.sh start" "Docker: not looked at"
         row "skipped" "./run.sh --hybrid" "not looked at"
     else
         if [ -z "$DOCTOR_BLOCKED_DOCKER" ]; then
-            row "yes" "./run.sh" "everything in Docker"
+            row "yes" "./run.sh start" "everything in Docker"
         else
-            row "NO" "./run.sh" "$DOCTOR_BLOCKED_DOCKER"
+            row "NO" "./run.sh start" "$DOCTOR_BLOCKED_DOCKER"
         fi
         if [ -z "$DOCTOR_BLOCKED_HYBRID" ]; then
             row "yes" "./run.sh --hybrid" "services here, gateway in a container"

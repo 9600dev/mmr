@@ -1454,7 +1454,7 @@ def build_parser() -> argparse.ArgumentParser:
         'verify',
         help='Post-restart stack verification (services, IB socket, roster, tick flow)',
         epilog='Examples:\n'
-               '  verify                      # after ./run.sh (./docker.sh -u, scripts/start_services.sh)\n'
+               '  verify                      # after ./run.sh start (./docker.sh -u, scripts/start_services.sh)\n'
                '  verify --expect-running 5   # assert exactly 5 RUNNING strategies\n'
                '  verify --exchanges NYSE,ASX # markets whose open hours require tick flow\n',
         formatter_class=fmt)
