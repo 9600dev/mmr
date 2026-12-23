@@ -9,6 +9,7 @@ and close-clamping to the live position.
 import datetime as dt
 import logging
 import threading
+import time
 from types import SimpleNamespace
 
 import pandas as pd
@@ -429,6 +430,38 @@ class TestWhatTheLogSays:
         assert errors == ['auto-executor: OPEN failed for orb_test conId 1111 (refused, nothing sent): '
                           'rejected by risk gate: position concentration too high']
         assert not any('OPENING' in line or 'OPENED' in line for line in self._lines(caplog))
+
+    def test_an_opening_refused_bar_after_bar_is_one_error_and_not_one_a_minute(self, executor, caplog, monkeypatch):
+        """Paper, 2026-12-22: every bar an ERROR while the daily-loss check refused. The strategy
+        still asks on every signal; a new reason, an order that went out and an hour make it loud."""
+        import trader.strategy.auto_executor as module
+        ex, sdk = executor
+        clock = [time.time()]
+        monkeypatch.setattr(module.time, 'time', lambda: clock[0])
+
+        def signal(minute, error=None, action=Action.BUY):
+            before = len(sdk.proposals)
+            sdk.approve_results[100 + before] = FakeResult(ok=False, error=error) if error else None
+            if error is None:
+                del sdk.approve_results[100 + before]
+            caplog.clear()
+            with caplog.at_level(logging.INFO):
+                ex._process_signal(make_work(action=action, bar_ts=TS + pd.Timedelta(minutes=minute)))
+            assert len(sdk.proposals) == before + 1                      # it was asked for every time
+            return [r.levelname for r in caplog.records if 'OPEN failed' in r.getMessage() or 'CLOSE FAILED' in r.getMessage()]
+        loss = 'Risk gate: daily loss limit exceeded: -{} < -100.0'
+        assert signal(0, loss.format(199.688)) == ['ERROR']
+        assert signal(1, loss.format(198.05)) == ['INFO'] and 'refused 2 times in a row' in caplog.text
+        assert signal(2, loss.format(201)) == ['INFO'] and 'refused 3 times in a row' in caplog.text
+        assert signal(3, 'Risk gate: max open orders exceeded: 15 >= 15') == ['ERROR']
+        assert signal(4, 'Risk gate: max open orders exceeded: 16 >= 15') == ['INFO']
+        clock[0] += 3601
+        assert signal(5, 'Risk gate: max open orders exceeded: 15 >= 15') == ['ERROR']
+        assert signal(6) == []                                           # it goes out
+        clock[0] += 400
+        assert signal(40, 'the order was refused', Action.SELL) == ['ERROR']
+        clock[0] += 400
+        assert signal(50, 'the order was refused', Action.SELL) == ['ERROR']     # a close is never quiet
 
     def test_a_failed_close_says_the_position_is_still_open(self, executor, caplog):
         ex, sdk = executor

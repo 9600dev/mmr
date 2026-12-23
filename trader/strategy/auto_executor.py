@@ -4243,6 +4243,8 @@ class AutoExecutor:
                             'proposal #%s (%s conId %s): %s',
                             proposal_id, intent['strategy'], intent['conid'], line)
         self._last_exec[(intent['strategy'], intent['conid'])] = time.time()
+        if action == 'BUY':
+            self.__dict__.get('_refusals_said', {}).pop((intent['strategy'], intent['conid']), None)
         self._reconcile_intent(intent)
 
     def _file_failed_submission(self, intent: dict, action: str, error: str, explicit_rejection: bool) -> None:
@@ -4252,7 +4254,8 @@ class AutoExecutor:
         is REJECTED, the refusal is an ORDER_REJECTED event, and a close arms
         its retry backoff (the durable exit request stays; the next attempt is
         a new intent). Otherwise the outcome is not known and the intent is
-        UNKNOWN. Either way: one decision row and one ERROR line.
+        UNKNOWN. Either way: one decision row and one ERROR line - INFO for an
+        opening refused again for the reason it was last refused for.
 
         These are the statements _submit_intent has always filed a failed
         approval with. They live here so that the one other place that files a
@@ -4265,15 +4268,39 @@ class AutoExecutor:
         self.state.log_decision(intent['strategy'], intent['conid'],
                                 dt.datetime.fromisoformat(payload['bar_ts']), action,
                                 'open_failed' if action == 'BUY' else 'close_failed', error)
-        logging.error('auto-executor: %s for %s conId %s (%s): %s',
-                      'OPEN failed' if action == 'BUY' else 'CLOSE FAILED - position remains OPEN',
-                      intent['strategy'], intent['conid'],
-                      'refused, nothing sent' if explicit_rejection else 'outcome UNKNOWN', error)
+        again = self._times_refused_for_this(intent, error) if action == 'BUY' and explicit_rejection else 1
+        say = logging.error if again == 1 else logging.info
+        say('auto-executor: %s for %s conId %s (%s): %s%s',
+            'OPEN failed' if action == 'BUY' else 'CLOSE FAILED - position remains OPEN',
+            intent['strategy'], intent['conid'],
+            'refused, nothing sent' if explicit_rejection else 'outcome UNKNOWN', error,
+            '' if again == 1 else f' (refused {again} times in a row for this; an ERROR once an hour)')
         if explicit_rejection:
             self._append_event(EventType.ORDER_REJECTED, intent['strategy'], intent['conid'],
                                action, payload.get('quantity') or 0.0, error)
             if action == 'SELL':
                 self._retry_failed('close', intent['strategy'], intent['conid'])
+
+    REFUSAL_SAID_AGAIN_S = 3600.0
+
+    def _times_refused_for_this(self, intent: dict, error: str) -> int:
+        """1 for a refusal to be said at ERROR; else how often in a row it came.
+
+        A strategy asks again on every signal, on purpose: the block may be
+        over by the next bar. While max_daily_loss refused every opening that
+        was one ERROR a minute for each strategy, in the log where every other
+        error has to be seen. The same reason is one whose words are the same
+        with the figures and ids left out. Decides how loud a line is and
+        nothing else."""
+        reason = re.sub(r'\b(?:auto-)?[0-9a-f]{16,}\b|-?\d[\d.,]*', '#', str(error))
+        said = self.__dict__.setdefault('_refusals_said', {})
+        key, now = (intent['strategy'], intent['conid']), time.time()
+        last, since, times = said.get(key, ('', 0.0, 0))
+        if reason != last or not 0 <= now - since < self.REFUSAL_SAID_AGAIN_S:
+            said[key] = (reason, now, 1)
+            return 1
+        said[key] = (reason, since, times + 1)
+        return times + 1
 
     def _say_opening_stopped_before_approval(self, intent: dict, proposal_id, why: str) -> None:
         """One WARNING and one decision row for an opening stopped between its
