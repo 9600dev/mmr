@@ -18118,7 +18118,17 @@ def _handle_forex(mmr: MMR, args: argparse.Namespace):
         else:
             console.print(f'[yellow]Unknown forex action: {escape(str(action))}[/yellow]')
     except ValueError as e:
-        console.print(f'[red]{escape(str(e))}[/red]')
+        console.print(f'[red]{escape(str(e) + _the_pair_the_other_way_round(str(e), getattr(args, "source", "")))}[/red]')
+
+
+def _the_pair_the_other_way_round(error: str, source: str) -> str:
+    """What to ask IB for instead: it lists a currency pair one way round only."""
+    import re
+    asked = re.fullmatch(r'Could not resolve symbol: ([A-Z]{3})([A-Z]{3})', error)
+    if source != 'ib' or not asked:
+        return ''
+    base, quote_currency = asked.groups()
+    return f' (IB lists a pair one way round: ask for {quote_currency}{base})'
 
 
 SCAN_PRESETS = {

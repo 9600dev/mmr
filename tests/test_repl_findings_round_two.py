@@ -1089,3 +1089,18 @@ def test_a_dry_run_names_a_strategy_file_that_is_not_there(tmp_path, monkeypatch
     monkeypatch.setattr(cli, '_json_mode', True)
     cli._handle_sweep_run(cli.build_parser().parse_args(['sweep', 'run', str(manifest), '--dry-run']))
     assert cli._exit_code == status
+
+
+# ── currency pairs ───────────────────────────────────────────────────────────
+
+@pytest.mark.parametrize('line, says', [
+    (['forex', 'quote', 'gbp', 'eur', '--source', 'ib'], 'ask for EURGBP'),
+    (['forex', 'snapshot', 'GBPEUR', '--source', 'ib'], 'ask for EURGBP'),
+    (['forex', 'quote', 'GBP', 'EUR', '--source', 'massive'], None)])
+def test_a_pair_that_ib_lists_the_other_way_round_is_named(screen, line, says):
+    def refused(*_args, **_kwargs):
+        raise ValueError('Could not resolve symbol: GBPEUR')
+    cli._handle_forex(SimpleNamespace(forex_quote=refused, forex_snapshot=refused), cli.build_parser().parse_args(line))
+    said = ' '.join(screen.getvalue().split())
+    assert 'Could not resolve symbol: GBPEUR' in said
+    assert says in said if says else 'one way round' not in said
