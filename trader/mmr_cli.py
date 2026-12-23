@@ -18806,7 +18806,9 @@ def _handle_scan(mmr: MMR, args: argparse.Namespace):
 
 def _handle_ideas(mmr: MMR, args: argparse.Namespace):
     """Scan for trading ideas using preset-based scoring."""
+    import datetime as dt
     import logging as _logging
+    from zoneinfo import ZoneInfo
     _logging.getLogger('urllib3').setLevel(_logging.WARNING)
 
     # --presets flag: list presets and exit
@@ -18975,6 +18977,12 @@ def _handle_ideas(mmr: MMR, args: argparse.Namespace):
                           f"{escape(str(etp_summary['metadata_error']))}; only the curated "
                           f"leveraged/inverse list was applied.[/yellow]")
 
+    session = (looked_at or {}).get('session')
+    if session and session < f'{dt.datetime.now(ZoneInfo("America/New_York")):%Y-%m-%d}':
+        # Before the open a gap of yesterday read as one of this morning.
+        console.print(f'[dim]Prices, changes and gaps are those of the session of {escape(str(session))}; '
+                      f'`--source massive` has the pre-market from 04:00 New York.[/dim]')
+
     by_reason: Dict[str, List[str]] = {}
     for row in incomplete:
         by_reason.setdefault(str(row['reason']), []).append(str(row['ticker']))
@@ -19046,7 +19054,8 @@ def _handle_ideas(mmr: MMR, args: argparse.Namespace):
             indicators.append(f'rvol {rel_vol:.1f}x')
         avg_volume = row.get('avg_volume')
         if row.get('volume_partial') is True and avg_volume and avg_volume == avg_volume:
-            indicators.insert(0, f'not the whole market yet; avg day {avg_volume:,.0f}')
+            indicators.insert(0, f'pre-market so far; the day before {avg_volume:,.0f}' if row.get('before_open') is True
+                              else f'not the whole market yet; avg day {avg_volume:,.0f}')
         range_pct = row.get('range_pct')
         if range_pct is not None and range_pct == range_pct:
             indicators.append(f'range {range_pct:.1f}%')

@@ -622,7 +622,7 @@ def _score_volatile(c: Dict) -> tuple:
     """Score based on intraday range, relative volume, and absolute change."""
     score = 0.0
     # Range % (0-40 points)
-    score += min(c.get('range_pct', 0), 20) * 2
+    score += min((c.get('range_pct') or 0), 20) * 2
     # Relative volume (0-25 points)
     score += min((c.get('rel_vol') or 0), 5) * 5
     # Absolute change % (0-25 points). Unsigned on purpose: the size of the
@@ -652,6 +652,25 @@ _SCORE_FUNCTIONS: Dict[str, Callable] = {
 # ------------------------------------------------------------------
 # Module-level filtering and formatting (shared by both scanners)
 # ------------------------------------------------------------------
+
+def traded_before_the_open(snap) -> Optional[tuple]:
+    """``(price, volume)`` of the pre-market so far, from a Massive stock
+    snapshot; None once the regular session has begun, and for a name that
+    has no price at all.
+
+    Until 09:30 New York the snapshot's bar of the day is all zeros. Read as
+    a price it made every name of the market "price below 5" (12,443 of them
+    on 2026-12-23), so no scan of this source ever found anything before the
+    open. What has traded is in the last trade, which is also what the
+    vendor's own change is counted from, and in the last minute's bar, whose
+    accumulated volume starts at 04:00.
+    """
+    if getattr(getattr(snap, 'day', None), 'close', None):
+        return None
+    minute = getattr(snap, 'min', None)
+    price = getattr(getattr(snap, 'last_trade', None), 'price', None) or getattr(minute, 'close', None)
+    return (price, getattr(minute, 'accumulated_volume', None) or 0) if price else None
+
 
 def _why_filtered(c: Dict, filters: ScanFilter, trading_filter=None) -> Optional[str]:
     """The first criterion ``c`` fails, in words; None for one that passes."""
@@ -905,6 +924,12 @@ class IdeaScanner:
         if source == 'movers' and scan_preset.use_market_scan:
             effective_source = 'market'
         snapshots = self._discover(effective_source, tickers, universe_symbols)
+        if effective_source == 'movers' and snapshots and not any(
+                getattr(getattr(snap, 'day', None), 'close', None) for snap in snapshots):
+            # Before the open the vendor's movers are warrants and shells (1
+            # of 34 names passed the price floor on 2026-12-23): the whole
+            # market is one request as well.
+            snapshots = self._discover('market', None, None)
 
         # 2. Build candidate dicts from snapshots
         candidates = self._build_candidates(snapshots)
@@ -1050,7 +1075,11 @@ class IdeaScanner:
     # ------------------------------------------------------------------
 
     def _build_candidates(self, snapshots: list) -> List[Dict[str, Any]]:
-        """Extract structured data from TickerSnapshot objects."""
+        """Extract structured data from TickerSnapshot objects.
+
+        Before the regular session the gap is the one so far: where the name
+        trades now against the last close.
+        """
         candidates = []
         seen = set()
         for snap in snapshots:
@@ -1073,9 +1102,10 @@ class IdeaScanner:
             if not day:
                 continue
 
-            price = getattr(day, 'close', None) or 0.0
-            volume = getattr(day, 'volume', None) or 0
-            day_open = getattr(day, 'open', None) or 0.0
+            before_open = traded_before_the_open(snap)
+            price, volume = (before_open if before_open else
+                             (getattr(day, 'close', None) or 0.0, getattr(day, 'volume', None) or 0))
+            day_open = price if before_open else (getattr(day, 'open', None) or 0.0)
             day_high = getattr(day, 'high', None) or 0.0
             day_low = getattr(day, 'low', None) or 0.0
             vwap = getattr(day, 'vwap', None) or 0.0
@@ -1095,7 +1125,7 @@ class IdeaScanner:
 
             # Relative volume
             rel_vol = 0.0
-            if prev_volume > 0:
+            if prev_volume > 0 and not before_open:
                 rel_vol = volume / prev_volume
 
             # Intraday range %
@@ -1122,10 +1152,14 @@ class IdeaScanner:
                 'change_pct': round(change_pct, 2),
                 'volume': int(volume),
                 'gap_pct': round(gap_pct, 2),
-                'rel_vol': round(rel_vol, 2),
-                'range_pct': round(range_pct, 2),
+                # A pre-market against a whole day says nothing; the volume
+                # floor is asked of the day before (`_why_filtered`).
+                'rel_vol': None if before_open else round(rel_vol, 2),
+                'range_pct': None if before_open else round(range_pct, 2),
                 'spread_pct': round(spread_pct, 3),
-                'vwap': round(vwap, 2),
+                'vwap': None if before_open else round(vwap, 2),
+                **({'before_open': True, 'volume_partial': True, 'avg_volume': int(prev_volume) or None}
+                   if before_open else {}),
             })
 
         return candidates
@@ -2088,6 +2122,8 @@ class TwelveDataIdeaScanner:
     universe here — TwelveData doesn't expose a bulk snapshot endpoint.
     """
 
+    session: Optional[str] = None       # the day the vendor's prices are of, YYYY-MM-DD
+
     # TwelveData statistics → scanner canonical field-name map.
     # Source path (flattened from get_statistics) → destination column.
     # NOTE: TwelveData's top-level group is "valuations_metrics" (with the
@@ -2135,6 +2171,7 @@ class TwelveDataIdeaScanner:
         # What this scan could not look at in full: {'ticker', 'reason'} each.
         self.incomplete = []
         self.looked_at, self.removed = 0, {}
+        self.session = None
         from trader.trading.trading_filter import TradingFilter
         tf = TradingFilter.load()
         policy = tf if not tf.is_empty() else None
@@ -2404,6 +2441,7 @@ class TwelveDataIdeaScanner:
             day_low = _f('low')
             prev_close = _f('previous_close')
             avg_volume = _i('average_volume')
+            self.session = max(self.session or '', str(q.get('datetime') or '')[:10]) or None
 
             change_pct = _f('percent_change')
             # Unavailable inputs are None (null), not 0.0 — a zero gap or zero

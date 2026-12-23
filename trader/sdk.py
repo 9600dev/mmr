@@ -7362,6 +7362,7 @@ class MMR:
                 ).reset_index(drop=True)
             return df
 
+        from trader.tools.idea_scanner import traded_before_the_open
         snaps = self._massive_client.get_snapshot_direction(
             market_type=market, direction=direction,
         )
@@ -7371,6 +7372,9 @@ class MMR:
             if snap.day:
                 row['close'] = getattr(snap.day, 'close', None)
                 row['volume'] = getattr(snap.day, 'volume', None)
+            before_open = traded_before_the_open(snap)
+            if before_open:                     # the day's bar is all zeros until 09:30
+                row['close'], row['volume'] = before_open
             if snap.todays_change is not None:
                 row['change'] = snap.todays_change
             if snap.todays_change_percent is not None:
@@ -7460,6 +7464,7 @@ class MMR:
                 })
             return results
 
+        from trader.tools.idea_scanner import traded_before_the_open
         snaps = self._massive_client.get_snapshot_direction(
             market_type=market, direction=direction,
         )
@@ -7478,6 +7483,9 @@ class MMR:
                 'change': snap.todays_change,
                 'change_pct': snap.todays_change_percent,
             }
+            before_open = traded_before_the_open(snap)
+            if before_open:                     # nothing has opened yet: no `open`
+                row['open'], (row['close'], row['volume']) = None, before_open
             movers.append(row)
 
         if not movers:
@@ -7725,6 +7733,8 @@ class MMR:
         # How many names were looked at and what took how many of them out.
         df.attrs['looked_at'] = {'names': getattr(scanner, 'looked_at', 0),
                                  'removed': dict(getattr(scanner, 'removed', {}))}
+        if getattr(scanner, 'session', None):
+            df.attrs['looked_at']['session'] = scanner.session
         return df
 
     #: rows asked for beyond the number wanted, to replace the ones a scan leaves out
