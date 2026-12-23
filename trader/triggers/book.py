@@ -287,10 +287,10 @@ class TriggerBook:
         """From here on it is counted how long nothing came. Each "no" has starts of its own; one that can never be complete is forgotten."""
         ended = [each.number for each in trigger.happened if silence.start in each.leaves and each.at <= at <= each.at + silence.within]
         self._forget(trigger, ended)
-        if not (silence.for_good and since == 'it came'):
+        if not silence.for_good or since != 'it came' and not any(at <= each.at <= at + silence.within and not silence.ends.isdisjoint(each.leaves) for each in trigger.happened):
             self._remember(trigger, Occurrence(self.advance('events', 1), at, (silence.start,), data={'kind': START, 'at': at, 'since': since}))
-        elif trigger.tree.how == 'no':
-            self._end(trigger, _OVER)                        # it came, and does not come twice: nothing is waited for any more
+        elif trigger.tree.how == 'no' and not any(silence.start in each.leaves for each in trigger.happened):
+            self._end(trigger, _OVER)                        # it came, and does not come twice: nothing is waited for any more, or still to be told
 
     def _forget(self, trigger: Trigger, numbers: List[int]) -> None:
         if numbers:
@@ -559,7 +559,9 @@ class TriggerBook:
         never come nothing is known."""
         if any(leaf.kind == PRICE and leaf.index not in trigger.states and trigger.watched.get(str(leaf.index)) is None for leaf in trigger.leaves):
             return -math.inf
-        return min([now, *(self.known.get(kind, -math.inf) for kind in trigger.kinds - {TIME, START})])
+        # What comes after a moment of its clock that was not dealt with yet is not known before that.
+        clocks = [math.nextafter(self._next_time(trigger, now)[0], -math.inf)] if TIME in trigger.kinds else []
+        return min([now, *clocks, *(self.known.get(kind, -math.inf) for kind in trigger.kinds - {TIME, START})])
 
     def _over(self, trigger: Trigger, now: float) -> bool:
         """Its time is up, and nothing from before that can turn up any more. A row of a log can, however long the log
@@ -597,7 +599,9 @@ class TriggerBook:
         for silence in trigger.silences:
             if trigger.state == _ACTIVE and not silence.ends.isdisjoint(leaves):
                 self._begins(trigger, at, silence, 'it came')
-        return trigger.state == _ACTIVE and self._look(trigger, known, now) or fired
+        for moment in (min(at, known), known):               # what it completes comes before what is due after it
+            fired = trigger.state == _ACTIVE and self._look(trigger, moment, now) or fired
+        return fired
 
     def _look(self, trigger: Trigger, known: float, now: float) -> bool:
         """Fire for every match there is: first, one after the other, for what was due up to ``known`` because
@@ -628,22 +632,32 @@ class TriggerBook:
             if match is None:
                 break
             used = [each for each in happened if each.number in match.used]
-            happened, trigger.happened = (self._spend(trigger, each, match.used) for each in (happened, trigger.happened))
+            trigger.happened = self._spend(trigger, trigger.happened, match.used)
             self.db.executemany('UPDATE happened SET spent = 1 WHERE trigger_id = ? AND number = ?' if trigger.waits else
                                 'DELETE FROM happened WHERE trigger_id = ? AND number = ?', [(trigger.id, number) for number in match.used])
             complete = match.last[0]
-            for silence in trigger.silences:                 # its start is not among what did happen, and stands in the way of nothing
-                if any(silence.start in each.leaves for each in used):
-                    self._forget(trigger, list(match.used))
-                    if trigger.spec['repeat']:
-                        self._begins(trigger, complete, silence, 'it was told')
-            if self._cooling(trigger, complete):
-                continue
-            trigger.fired, trigger.last_fired_at, fired = trigger.fired + 1, complete, True
-            self._found(trigger, [each.data for each in used], complete, now, self._not_known(trigger, match))
-            if not trigger.spec['repeat']:
-                self._end(trigger, _DONE)
+            over = [silence for silence in trigger.silences if any(silence.start in each.leaves for each in used)]
+            if over:                                         # its start is not among what did happen, and stands in the way of nothing
+                self._forget(trigger, list(match.used))
+            if not self._cooling(trigger, complete):
+                trigger.fired, trigger.last_fired_at, fired = trigger.fired + 1, complete, True
+                self._found(trigger, [each.data for each in used], complete, now, self._not_known(trigger, match))
+                if not trigger.spec['repeat']:
+                    self._end(trigger, _DONE)
+                    break
+                self._rests(trigger, complete)
+            for silence in over:
+                self._begins(trigger, complete, silence, 'it was told')
+            now_ = {each.number: each for each in trigger.happened}
+            happened = [now_[each.number] for each in happened if each.number in now_]
         return fired
+
+    def _rests(self, trigger: Trigger, since: float) -> None:
+        """What came in the rest that begins now, and was read already, begins nothing: as if it had been read when it came."""
+        asleep = [each.number for each in trigger.happened if since < each.at < since + trigger.spec['cooldown_s'] and not each.spent and each.data.get('kind') != START]
+        if asleep:
+            trigger.happened = [replace(each, spent=True) if each.number in asleep else each for each in trigger.happened]
+            self.db.executemany('UPDATE happened SET spent = 1 WHERE trigger_id = ? AND number = ?', [(trigger.id, number) for number in asleep])
 
     @staticmethod
     def _spend(trigger: Trigger, happened: List[Occurrence], used: Tuple[int, ...]) -> List[Occurrence]:
