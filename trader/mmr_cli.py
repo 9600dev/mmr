@@ -3495,6 +3495,8 @@ def _dispatch(mmr: MMR, args: argparse.Namespace) -> bool:
                                   source=source)
             title = f'Snapshot: {args.symbol}' + (f' ({source})' if source != 'ib' else '')
             print_dict(result, title=title)
+            if not _json_mode and result.get('price_magnifier'):
+                _print_words(f'note: {_price_unit_note(mmr, args.symbol)}', 'yellow')
 
         elif cmd == 'snapshot-batch':
             source = _effective_snapshot_source(args)
@@ -3583,7 +3585,7 @@ def _dispatch(mmr: MMR, args: argparse.Namespace) -> bool:
                 currency=args.currency,
                 allow_overnight=bool(getattr(args, 'overnight', False)),
             )
-            _print_trade_result(result, 'BUY', args.symbol)
+            _print_direct_order(mmr, result, 'BUY', args.symbol)
 
         elif cmd == 'sell':
             result = mmr.sell(
@@ -3597,7 +3599,7 @@ def _dispatch(mmr: MMR, args: argparse.Namespace) -> bool:
                 currency=args.currency,
                 allow_overnight=bool(getattr(args, 'overnight', False)),
             )
-            _print_trade_result(result, 'SELL', args.symbol)
+            _print_direct_order(mmr, result, 'SELL', args.symbol)
 
         elif cmd == 'cancel':
             result = mmr.cancel(args.order_id)
@@ -4228,6 +4230,47 @@ CURRENCY_DAY_NOTE = ("IB counts a currency trade in the account's daily loss, fo
                      '(exits still go out; `mmr status` says so while it lasts)')
 
 
+def _price_unit_note(mmr, typed: str) -> Optional[str]:
+    """What an instrument quoted in hundredths of its currency does to a size and
+    a value. For the listing the command resolved ``typed`` to; None for every other."""
+    from trader.sdk import price_magnifier
+    listing = getattr(mmr, 'last_resolved', None)
+    magnifier = price_magnifier(listing)
+    if magnifier == 1 or str(getattr(listing, 'symbol', '')).upper() != str(typed).upper():
+        return None
+    symbol, currency = getattr(listing, 'symbol', ''), getattr(listing, 'currency', '')
+    return (f'IB quotes and trades {symbol} in 1/{magnifier:g} of a {currency}, and MMR reads the figure as {currency}: '
+            f'an --amount buys {magnifier:g} times too few, and the risk gate values an order {magnifier:g} times too high. '
+            f'State a --quantity, and limits and stops in the unit of the quote')
+
+
+def _no_rate_note(mmr, error) -> Optional[str]:
+    """`no price available` was said of a share with a live quote: what was missing
+    is the exchange rate, which IB states only for a currency the account holds."""
+    if 'no price available to value the position' not in str(error or ''):
+        return None
+    currency = str(getattr(getattr(mmr, 'last_resolved', None), 'currency', '') or '')
+    try:
+        if not currency or currency in mmr._fx_rates():
+            return None
+    except Exception as ex:
+        logging.debug('the exchange rates could not be read for the note: %s', ex)
+        return None
+    return (f'the account holds no {currency}, and IB states an exchange rate only for a currency that is held: '
+            f'buy a little of it first, e.g. `mmr buy {currency} --sectype CASH --market --quantity 30`')
+
+
+def _print_direct_order(mmr, result, action: str, symbol: str):
+    """The answer to `buy` / `sell`, and on the screen what its price unit or a
+    missing exchange rate has to do with it."""
+    _print_trade_result(result, action, symbol)
+    if _json_mode:
+        return
+    for note in (_price_unit_note(mmr, symbol), None if result.is_success() else _no_rate_note(mmr, result.error)):
+        if note:
+            _print_words(f'  note: {note}', 'yellow')
+
+
 def _print_trade_result(result, action: str, symbol: str):
     status, ib_messages = _order_status(result.obj) if result.is_success() and result.obj else ('', [])
     # Working exits this order CANCELLED to stay within the position: a sell
@@ -4710,7 +4753,7 @@ def _handle_propose(mmr: MMR, args: argparse.Namespace):
             result['quantity_unit'] = 'contracts'
         if group_warning:
             result['group_warning'] = group_warning
-        notes = _stated_and_not_used(args)
+        notes = _stated_and_not_used(args) + [note for note in (_price_unit_note(mmr, args.symbol),) if note]
         print(_json_dumps({"data": result, "title": f"Proposal #{proposal_id}",
                            **({'notes': notes} if notes else {})}))
         return
@@ -4730,8 +4773,9 @@ def _handle_propose(mmr: MMR, args: argparse.Namespace):
         summary += f' [{exit_type}]'
 
     print_status(f'Proposal #{proposal_id} created (PENDING): {summary}')
-    for note in _stated_and_not_used(args):
-        _print_words(f'note: {note}', 'yellow')
+    for note in _stated_and_not_used(args) + [_price_unit_note(mmr, args.symbol)]:
+        if note:
+            _print_words(f'note: {note}', 'yellow')
     if option is not None:
         # What IB has just confirmed the pin to be - the line `proposals show`
         # prints under TRUSTED - or why it could not be confirmed.
@@ -5093,6 +5137,9 @@ def _handle_approve(mmr: MMR, args: argparse.Namespace):
 
     result = mmr.approve(args.proposal_id, approver_key=approver_key)
     succeeded, message = _approval_message(args.proposal_id, result)
+    no_rate = None if succeeded else _no_rate_note(mmr, message)
+    if no_rate:
+        message = f'{message}. {no_rate}'
     if succeeded and not _json_mode and getattr(result, 'warnings', None):
         # Asked only when exits were cancelled for it; a report, after the order.
         try:
@@ -6509,6 +6556,39 @@ def _protect_placed_nothing(mmr: MMR, args: argparse.Namespace, order_type: str,
     return f'{symbol}: no open position found — protect only applies to existing positions'
 
 
+# The currencies whose home market is quoted in hundredths (IB's priceMagnifier:
+# London, Johannesburg, Tel Aviv). Only for them is the listing asked: nothing is
+# added to the way of a protective order on any other share.
+_QUOTED_IN_HUNDREDTHS = frozenset({'GBP', 'ZAR', 'ILS'})
+
+
+def _quote_units_per_currency(mmr: MMR, con_id: Optional[int], currency: str) -> float:
+    """100 where the portfolio's price is in pounds and the order's in pence.
+
+    `protect VOD --stop 115` was refused as above the market (1.2644 GBP) and
+    `--stop 1.15`, a stop at 1.15 pence that cannot trigger, was placed as
+    protection (paper, 2026-12-23).
+    """
+    if con_id is None or str(currency or '').upper() not in _QUOTED_IN_HUNDREDTHS:
+        return 1.0
+    from trader.sdk import price_magnifier
+    try:
+        mmr._resolve_contract(con_id)
+        return price_magnifier(mmr.last_resolved)
+    except Exception as ex:
+        logging.warning('protect: the price unit of conId %s could not be read (%s: %s); the trigger is judged '
+                        'against the price the portfolio states', con_id, type(ex).__name__, ex)
+        return 1.0
+
+
+def _far_from_the_market(value: float, mark: Optional[float], order_type: str) -> Optional[str]:
+    """A stop at half the price or less, or at twice it: a slip of the unit or the point."""
+    if order_type != 'STP' or mark is None or not (math.isfinite(mark) and mark > 0) or 0.5 < value / mark < 2:
+        return None
+    return (f'this stop is {abs(1 - value / mark):.0%} away from the market ({mark:g}): '
+            f'it protects nothing until the price has gone that far')
+
+
 def _handle_protect(mmr: MMR, args: argparse.Namespace):
     symbol = args.symbol
     # Exactly one protection type.
@@ -6542,6 +6622,8 @@ def _handle_protect(mmr: MMR, args: argparse.Namespace):
                     mark = float(match.iloc[0].get('mktPrice'))
                 except (TypeError, ValueError):
                     mark = None
+                if mark is not None:
+                    mark *= _quote_units_per_currency(mmr, con_id, currency)
 
     qty = abs(args.quantity) if args.quantity else (abs(pos_size) if pos_size else None)
     if not qty:
@@ -6625,8 +6707,11 @@ def _handle_protect(mmr: MMR, args: argparse.Namespace):
     placed_for = _size_in_full(qty) if cut_sent is None else f'{_size_in_full(cut_sent)} (of {_size_in_full(qty)} asked)'
     # A stop IB accepted outside trading hours and is holding for the open is
     # shown with the broker's status; that it is not working yet is said in
-    # words (BUG-441). `protect` has no other note.
+    # words (BUG-441), and so is one that is far from the market.
     held_notes = held_order_notes(trade, broker_status, []) if ok else []
+    far = _far_from_the_market(value, mark, order_type) if ok else None
+    if far:
+        held_notes = [*held_notes, far]
     if _json_mode:
         document = {'success': ok,
                     'order_id': order_id,

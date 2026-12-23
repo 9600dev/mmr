@@ -1161,3 +1161,75 @@ def test_a_file_or_a_pipe_is_wide_unless_a_width_is_stated(monkeypatch, stated, 
     if stated is not None:
         monkeypatch.setenv('COLUMNS', stated)
     assert cli_front.main() == width
+
+
+# ── shares quoted in hundredths of their currency ────────────────────────────
+# Paper, 2026-12-23: VOD in London quoted, sent and filled at 126.45 (pence), held at 1.2644 (GBP).
+
+def _in_london(magnifier=100, mark=1.2644, currency='GBP'):
+    import pandas as pd
+    listing = SimpleNamespace(symbol='VOD', currency=currency, priceMagnifier=magnifier)
+    sent = []
+    mmr = SimpleNamespace(last_resolved=listing, asked=[], sent=sent, _fx_rates=lambda: {'CAD': 1.0, 'USD': 1.4},
+                          portfolio=lambda: pd.DataFrame([{'symbol': 'VOD', 'conId': 7001, 'position': 3.0,
+                                                           'mktPrice': mark, 'currency': currency}]))
+    mmr._resolve_contract = lambda con_id: mmr.asked.append(con_id)
+    mmr.place_protective_order = lambda **order: sent.append(order) or SuccessFail.success(obj=None)
+    return mmr
+
+
+def _protect(mmr, *words):
+    cli._handle_protect(mmr, cli.build_parser().parse_args(['protect', 'VOD', *words]))
+
+
+def test_a_stop_in_pence_is_judged_against_the_price_in_pence(screen):
+    """`--stop 115` was refused as above 1.2644, and `--stop 1.15`, which cannot trigger, was protection."""
+    mmr = _in_london()
+    _protect(mmr, '--stop', '115')
+    assert [order['aux_price'] for order in mmr.sent] == [115.0] and 'away from the market' not in screen.getvalue()
+    _protect(mmr, '--stop', '130')
+    assert len(mmr.sent) == 1 and 'at or above the market (126.44)' in ' '.join(screen.getvalue().split())
+    _protect(mmr, '--stop', '1.15')          # placed as before, and said to be no protection
+    assert len(mmr.sent) == 2 and '99% away from the market (126.44)' in ' '.join(screen.getvalue().split())
+
+
+def test_no_other_share_waits_for_a_question_about_its_unit(screen):
+    mmr = _in_london(magnifier=1, mark=126.44, currency='USD')
+    _protect(mmr, '--stop', '115')
+    assert mmr.asked == [] and len(mmr.sent) == 1
+
+
+def test_a_unit_that_cannot_be_read_leaves_the_judgement_as_it_was(screen):
+    mmr = _in_london()
+    def broken(_con_id):
+        raise ValueError('Could not resolve symbol: 7001')
+    mmr._resolve_contract = broken
+    _protect(mmr, '--stop', '1.15')
+    assert len(mmr.sent) == 1
+
+
+@pytest.mark.parametrize('stated, magnifier', [(100, 100), (1, 1), (0, 1), (None, 1), ('100', 100), ('x', 1), (float('nan'), 1),
+                                               (float('inf'), 1), (-100, 1)])
+def test_a_price_magnifier_is_read_as_a_number_or_as_one(stated, magnifier):
+    from trader.sdk import price_magnifier
+    assert price_magnifier(SimpleNamespace(priceMagnifier=stated)) == magnifier
+    assert price_magnifier(None) == 1
+
+
+@pytest.mark.parametrize('typed, magnifier, said', [('vod', 100, True), ('F', 100, False), ('VOD', 1, False)])
+def test_an_order_in_pence_says_what_its_unit_does(screen, typed, magnifier, said):
+    mmr = _in_london(magnifier=magnifier)
+    cli._print_direct_order(mmr, SuccessFail.success(obj=None), 'BUY', typed)
+    assert ('IB quotes and trades VOD in 1/100 of a GBP' in ' '.join(screen.getvalue().split())) is said
+
+
+@pytest.mark.parametrize('error, currency, said', [
+    ('risk gate rejected: no price available to value the position — refusing', 'GBP', True),
+    ('risk gate rejected: no price available to value the position — refusing', 'USD', False),
+    ('risk gate rejected: daily loss limit exceeded', 'GBP', False), (None, 'GBP', False)])
+def test_a_missing_exchange_rate_is_named(screen, error, currency, said):
+    mmr = _in_london(magnifier=1, currency=currency)
+    cli._print_direct_order(mmr, SuccessFail.fail(error=error or 'x'), 'BUY', 'VOD')
+    assert ('the account holds no GBP' in ' '.join(screen.getvalue().split())) is said
+    mmr._fx_rates = lambda: 1 / 0                      # a note: it never fails the command
+    assert cli._no_rate_note(mmr, error) is None

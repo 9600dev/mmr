@@ -401,6 +401,19 @@ def _clean_author(author: Any) -> str:
     return '' if s.lower() in _PLACEHOLDER_AUTHORS else s
 
 
+def price_magnifier(definition: Any) -> float:
+    """How many units of an instrument's quote make one of its currency: 1, or 100
+    for London, Johannesburg and Tel Aviv, whose shares IB quotes, trades and fills
+    in pence, cents and agorot (measured on paper 2026-12-23: VOD quoted and filled
+    at 126.45, held at 1.2644 GBP). 1 when nothing usable is stated.
+    """
+    try:
+        stated = float(getattr(definition, 'priceMagnifier', 1) or 1)
+    except (TypeError, ValueError, OverflowError):
+        return 1.0
+    return stated if math.isfinite(stated) and stated > 0 else 1.0
+
+
 def normalize_ib_quote(q: dict) -> dict:
     """Common snapshot schema for IB quotes (see MMR.snapshot).
 
@@ -980,6 +993,7 @@ class MMR:
                              'name one listing with --exchange / --currency, or by its conId '
                              '(for a position: `mmr close --conid N`)')
         sec = matching[0]
+        self.last_resolved = sec    # for what the screen says of it; no order reads it
 
         # SMART is a capability of this exact listing, not a universal venue.
         # Some Hong Kong listings accept only SEHK and reject SMART outright.
@@ -5332,10 +5346,14 @@ class MMR:
                 sym = tc.symbol
                 con_id = tc.conId
 
+        magnifier = price_magnifier(self.last_resolved)
         return self._strip_own_quotes([normalize_ib_quote({
             'source': 'ib',
             'symbol': sym,
             'conId': con_id,
+            # Only where it is not 1: the figures below are then in hundredths
+            # of the currency (pence in London), not in the currency.
+            **({'price_magnifier': magnifier} if magnifier != 1 else {}),
             'time': getattr(ticker, 'time', None),
             'bid': getattr(ticker, 'bid', float('nan')),
             'bidSize': getattr(ticker, 'bidSize', float('nan')),

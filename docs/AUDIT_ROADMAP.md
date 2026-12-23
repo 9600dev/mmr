@@ -1040,6 +1040,40 @@ connection during the handshake` and a reconnection on the third attempt,
   share is about 0.1 s; the rest is the container starting Python and
   loading the CLI.
 
+## Cluster L - shares quoted in hundredths of their currency (2026-12-23)
+
+IB quotes shares of London, Johannesburg and Tel Aviv in pence, cents and
+agorot, and says so in one field of the contract's details, `priceMagnifier`
+(100; 1 everywhere else that was asked: Xetra, Hong Kong, the ASX, New York).
+MMR stores the field and multiplies nothing by it. Measured on the paper
+account with VOD, conId 140148322, on 2026-12-23:
+
+| figure | unit | seen |
+|---|---|---|
+| quote, order price, stop trigger, fill (`ORDER_FILLED`) | pence | 126.45 |
+| `portfolio`: `mktPrice`, `avgCost`, `marketValue` | pounds | 1.2644, with the commission 1.8705 |
+
+So a stop that a strategy plans from its own fills is in the right unit, and
+`protect` is since that day (it compared pence with pounds). What is wrong, all
+of it by the factor 100:
+
+- **L1 - an `--amount` buys 100 times too few shares**, in `buy`, in `approve`
+  and in a strategy with `trade_amount` or automatic sizing.
+- **L2 - the risk gate values an opening 100 times too high**, so one above
+  about a thousandth of the account is refused as too concentrated. That is the
+  safe side. `value / priceMagnifier` in place of `value` is right, and it lets
+  through what is refused today: it waits for the owner's word. The trader would
+  have to know the magnifier of a contract that is in no universe, and refuse the
+  opening when it cannot.
+- **L3 - `strategies pnl` and the value column of `orders` are 100 times too
+  high** for these shares.
+- **L4 - `strategies adopt` without `--avg-cost`** takes the broker's average
+  cost, in pounds, for a stop that is sent in pence: it would never trigger.
+  State `--avg-cost` in pence.
+
+Until then `snapshot`, `buy`, `sell` and `propose` say so for such a share, and
+`--json snapshot` carries `price_magnifier`. No strategy is deployed on one.
+
 ## What is open (2026-12-20)
 
 This replaces the "Recommended sequence" of July 2026, which ordered
@@ -1062,6 +1096,8 @@ of E the snapshot subscriptions and the shortable-shares stream are done.
   are not built), G4 (two open-order counts that can differ), G5 (decoder
   traceback noise after a reconnect).
 - **Cluster H**: L1 (the rest) to L6, and the EARLY session.
+- **Cluster L**: L1 to L4, shares quoted in pence (sizes and values are off by
+  100, on the safe side); L2 is the owner's decision.
 - **Cluster I**: I1 (priming writes are not checked for adjustment seams),
   I2, I4 (1-minute volume: the bars already stored), I6, I3.
 - **Cluster J**: everything in it is something not established; J5 (nothing
