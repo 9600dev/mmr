@@ -4160,6 +4160,13 @@ def _bare_shares_note(symbol: str, left: float) -> str:
             f'`mmr protect {symbol} --stop PRICE` (or --trail PERCENT) places one')
 
 
+# Said where a trade of a currency pair is proposed and where one was sent: the
+# refusals it can lead to come later, on orders that have nothing to do with it.
+CURRENCY_DAY_NOTE = ("IB counts a currency trade in the account's daily loss, for about its whole amount: past max_daily_loss "
+                     'every new position is refused for the rest of the day, selling the currency back included '
+                     '(exits still go out; `mmr status` says so while it lasts)')
+
+
 def _print_trade_result(result, action: str, symbol: str):
     status, ib_messages = _order_status(result.obj) if result.is_success() and result.obj else ('', [])
     # Working exits this order CANCELLED to stay within the position: a sell
@@ -4180,6 +4187,8 @@ def _print_trade_result(result, action: str, symbol: str):
         left_bare = left_without_an_exit(replaced, _order_size_placed(result.obj))
         if left_bare and not _json_mode and getattr(getattr(result.obj, 'contract', None), 'secType', '') == 'STK':
             notes.append(_bare_shares_note(symbol, left_bare))
+        if not _json_mode and getattr(getattr(result.obj, 'contract', None), 'secType', '') == 'CASH':
+            notes.append(CURRENCY_DAY_NOTE)
     outcome = result.obj if (not result.is_success() and isinstance(result.obj, dict)
                              and 'reduction' in result.obj) else None
     reduction_ids = list((outcome or {}).get('reduction', {}).get('order_ids', []) or [])
@@ -4655,6 +4664,8 @@ def _handle_propose(mmr: MMR, args: argparse.Namespace):
         console.print(f'[yellow]warning: {escape(group_warning)}[/yellow]')
     if beyond:
         _print_words(_beyond_holding_words(args.action, args.symbol, beyond), 'yellow')
+    if str(args.sectype or '').strip().upper() == 'CASH':
+        _print_words(f'note: {CURRENCY_DAY_NOTE}', 'yellow')
     if duplicates:
         _print_words(f'warning: already pending for {args.action} {args.symbol}: '
                      + ', '.join(f'#{other["proposal_id"]}' for other in duplicates)
@@ -9955,8 +9966,8 @@ def daily_loss_line(raw: Any) -> Optional[str]:
     except (TypeError, KeyError, ValueError):
         return None
     return (f'every new position is refused: IB puts the account at {figure:,.2f} for the day, past max_daily_loss '
-            f'{limit:,.0f} (account base currency). Exits still go out. A currency purchase counts as a loss of '
-            f'its whole amount until IB resets the day')
+            f'{limit:,.0f} (account base currency). Exits still go out. A currency trade of today counts as '
+            f'a loss of about its whole amount')
 
 
 def failed_self_checks_in(raw: Any) -> dict:

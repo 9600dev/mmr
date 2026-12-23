@@ -773,3 +773,18 @@ def test_a_failure_does_not_mark_the_commands_after_it(monkeypatch, tmp_path):
     seen = []
     _pasted(monkeypatch, tmp_path, ['orders'], lambda tokens: (seen.append(cli._exit_code), cli._set_exit_code(1)))
     assert seen == [0, 0] and cli._exit_code == 1                        # what the session ends with is unchanged
+
+
+@pytest.mark.parametrize('sec_type, said', [('CASH', True), ('STK', False)])
+def test_a_currency_trade_says_what_it_does_to_the_day_s_loss(screen, monkeypatch, sec_type, said):
+    """Before it is sent, and in the reply to it: the refusals come later, on other orders."""
+    monkeypatch.setattr(cli, '_order_status', lambda trade: ('Filled', []))
+    monkeypatch.setattr(cli, 'held_order_notes', lambda *a: [])
+    cli._print_trade_result(SuccessFail.success(obj=SimpleNamespace(
+        order=SimpleNamespace(orderId=91, totalQuantity=20.0), contract=SimpleNamespace(secType=sec_type))), 'BUY', 'EUR')
+    reply, _ = ' '.join(screen.getvalue().split()), (screen.seek(0), screen.truncate())
+    from test_cli_sectype_wiring import _recording_sdk
+    cli._handle_propose(_recording_sdk(), cli.build_parser().parse_args(
+        ['propose', 'EUR', 'BUY', '--market', '--quantity', '20', '--sectype', sec_type]))
+    for text in (reply, ' '.join(screen.getvalue().split())):
+        assert ("in the account's daily loss" in text) is said, text
