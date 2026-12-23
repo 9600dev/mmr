@@ -223,9 +223,10 @@ class StrategyServiceApi(RPCHandler):
                 [StrategyConfig.from_strategy(s) for s in self.strategy.get_strategies()]
             )
             result.warnings = list(warnings)
-            not_loaded = getattr(self.strategy, 'not_loaded_warnings', None)
-            if callable(not_loaded):
-                result.warnings += [line for line in not_loaded() if isinstance(line, str)]
+            try:
+                result.warnings += self.strategy.not_loaded_warnings()
+            except Exception:
+                pass        # a report beside the answer: the file was applied, and the service's log names them
             return result
         except Exception as ex:
             return SuccessFail.fail(error=str(ex) or type(ex).__name__, exception=ex)

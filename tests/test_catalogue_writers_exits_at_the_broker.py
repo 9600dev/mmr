@@ -55,7 +55,8 @@ on the tree with the repair, where that differed from today:
                    `portfolio`, a trader start, and an accident row from each
                    writer. Today `mmr close`, the SELL signal, the time exit
                    and the re-placing of the stop go out; repaired - and
-                   today wherever no row was stored (E0b, E0c) - none does:
+                   today wherever no row was stored (E0b; E0c until
+                   2026-12-23) - none does:
                    a stop that has to grow is cancelled and none is placed
                    for the whole holding, and a stop the operator cancelled
                    is not placed again.
@@ -470,11 +471,14 @@ AUD_HINT = ('au_watch', 'BHP', '--currency', 'AUD')       # a request for the OT
 EXECUTOR = {
     'E0b the row is only in `portfolio`, nothing typed, and the trader has just started': dict(
         catalogue=dict(portfolio=[TRADED]), steps=[restart], serves=False),
-    # How a strategy's conId comes to be in `portfolio` and nowhere else: `strategies deploy`
-    # registers a conId in `downloads` only when NO universe holds it, so a deploy for an
-    # instrument that is already held registers nothing - and `portfolio` is emptied at a start.
-    'E0c deploy --conids 4721 while `portfolio` holds it (nothing is registered), then the trader starts': dict(
-        catalogue=dict(portfolio=[TRADED]), steps=[deploy(4721), restart], serves=False),
+    # How a strategy's conId came to be in `portfolio` and nowhere else: until 2026-12-23
+    # `strategies deploy` registered a conId only when NO universe held it, so a deploy for an
+    # instrument that was already held registered nothing - and `portfolio` is emptied at a start.
+    # None of the three acts below reached the broker. It registers the conId it was given in a
+    # universe that lasts now, and all three go out as they do in E1 (seen on paper: a strategy
+    # RUNNING without a bar after a restart). No row is withheld: decision 19 is not touched.
+    'E0c deploy --conids 4721 while `portfolio` alone holds it (it is registered), then the trader starts': dict(
+        catalogue=dict(portfolio=[TRADED]), steps=[deploy(4721), restart], serves=True),
     'E1 the conId is in a universe of its own; --currency AUD is typed and the trader starts': dict(
         catalogue=dict(downloads=[TRADED], portfolio=[TRADED]), steps=[add(*AUD_HINT), restart], serves=True),
     'E2 the row is only in `portfolio`; --currency AUD is typed and the trader starts': dict(
@@ -654,7 +658,8 @@ def test_what_a_strategys_holding_is_sent_today(tmp_path, monkeypatch, state, ac
         today: `mmr close` fails - the operator's own 100 included -, the SELL signal and the
         time exit leave no order and no durable CLOSE intent, and a stop that the operator
         cancelled, or that had to be resized, is not placed again. A strategy deployed on an
-        instrument that was already held is in that state after every trader start (E0c);
+        instrument that was already held was in that state after every trader start (E0c)
+        until its deployment registered the conId;
       * a universe of the strategy's own serves it (E1), and so does the row a writer stored
         by accident (E2, E3, E5, E6): the exits go out and the stop is placed for the whole
         holding. That row is the ONLY thing that serves them there.

@@ -261,7 +261,8 @@ STRATEGY_ENDPOINTS: Dict[str, Row] = {
     # subscribes the replacement, in the same act, as the reload below does.
     'enable_strategy': _row(OPERATOR_ACT, 'get_strategy', 'enable_strategy', '_reconcile', 'get_strategies'),
     'disable_strategy': _row(OPERATOR_ACT, 'get_strategy', 'disable_strategy', 'get_strategies'),
-    'reload_strategies': _row(OPERATOR_ACT, 'config_loader', 'strategy_config_file', '_reconcile', 'get_strategies'),
+    'reload_strategies': _row(OPERATOR_ACT, 'config_loader', 'strategy_config_file', '_reconcile', 'get_strategies',
+                              'not_loaded_warnings'),          # read: why a configured strategy is not running
     'adopt_legacy_holding': _row(OPERATOR_ACT, 'auto_executor', 'auto_executor.adopt_legacy_holding'),
     'resolve_execution_intent': _row(OPERATOR_ACT, 'auto_executor', 'auto_executor.resolve_execution_intent'),
     'close_strategy_holding': _row(REDUCE_ONLY, 'auto_executor', 'auto_executor.operator_close'),
