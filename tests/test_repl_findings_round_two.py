@@ -1466,3 +1466,25 @@ def test_an_outcome_that_cannot_be_read_never_fails_the_report_of_an_order(outco
     result = _through_zero()
     result.execution_outcome = outcome
     assert cli._crossed_zero(result, 'SELL') is None and cli._crossed_zero(_through_zero('REJECTED'), 'SELL') is None
+
+
+@pytest.mark.parametrize('words, entry, note', [
+    (['--auto-execute', '--trade-amount', '300'], {'auto_execute': True, 'trade_amount': 300.0}, False),
+    (['--trade-amount', '300'], {'trade_amount': 300.0}, True), (['--auto-execute'], {'auto_execute': True}, False)])
+def test_a_deployment_can_state_the_amount_of_each_opening(tmp_path, monkeypatch, screen, words, entry, note):
+    import yaml
+    path = tmp_path / 'strategy_runtime.yaml'
+    monkeypatch.setattr(cli, '_strategy_config_path', lambda: path)
+    monkeypatch.setattr(cli, '_gauntlet_pass_refusal', lambda *_a: None)
+    args = cli.build_parser().parse_args(['strategies', 'deploy', 'tour', '--module', 'strategies/g6_validation.py', '--class', 'G6Validation', *words])
+    cli._handle_strategy_deploy(args)
+    (written,) = yaml.safe_load(path.read_text())['strategies']
+    assert {key: value for key, value in written.items() if key in ('auto_execute', 'trade_amount')} == entry
+    assert ('of no effect without --auto-execute' in ' '.join(screen.getvalue().split())) is note
+
+
+@pytest.mark.parametrize('amount', ['0', '-5', 'nan', 'lots'])
+def test_an_amount_that_is_none_is_refused_where_it_is_typed(amount, capsys):
+    with pytest.raises(SystemExit):
+        cli.build_parser().parse_args(['strategies', 'deploy', 'tour', '--trade-amount', amount])
+    assert '--trade-amount' in capsys.readouterr().err

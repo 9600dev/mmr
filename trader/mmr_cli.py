@@ -1560,6 +1560,10 @@ def build_parser() -> argparse.ArgumentParser:
                                        'runtime reads the same params via StrategyContext.params and '
                                        'upper-case keys shadow class attrs.')
 
+    strat_deploy_p.add_argument('--trade-amount', type=_number_between(1, 1e9), default=None, metavar='AMOUNT',
+                                  help="With --auto-execute: a fixed amount per opening, in the ACCOUNT's base currency, "
+                                       'in place of automatic sizing (`trade_amount` in the file)')
+
     # strategies undeploy
     strat_undeploy_p = strat_sub.add_parser('undeploy', help='Remove strategy from config')
     strat_undeploy_p.add_argument('name', help='Strategy name')
@@ -9846,6 +9850,11 @@ def _handle_strategy_deploy(args: argparse.Namespace, mmr=None):
         entry['paper_only'] = True
     if auto_execute:
         entry['auto_execute'] = True
+    trade_amount = getattr(args, 'trade_amount', None)
+    if trade_amount is not None:
+        entry['trade_amount'] = trade_amount
+        if not auto_execute:
+            _print_words('note: --trade-amount is of no effect without --auto-execute: the strategy only signals', 'yellow')
 
     if args.conids:
         entry['conids'] = args.conids
