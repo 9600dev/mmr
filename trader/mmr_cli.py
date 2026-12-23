@@ -11414,6 +11414,7 @@ def _handle_strategy_fills(args: argparse.Namespace):
         'time': str(e.timestamp)[:19],
         'strategy': e.strategy_name,
         'symbol': e.symbol,
+        'conId': e.conid,           # `F` at 0.44 is an option on it
         'action': e.action,
         'qty': e.quantity,
         'price': fill_price_or_none(
