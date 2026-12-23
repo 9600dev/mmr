@@ -533,3 +533,9 @@ def test_the_prompt_completes_subcommands_options_and_values(completes, typed, a
     ('MET', 0.0, 'minimum price variation', None), ('MET', None, 'minimum price variation', None)])
 def test_a_price_on_no_step_is_told_the_step(typed, step, error, note):
     assert cli._price_step_note(SimpleNamespace(last_resolved=SimpleNamespace(symbol='MET', minTick=step)), typed, error) == note
+
+
+@pytest.mark.parametrize('row, unit', [({'secType': 'STK'}, 'shares'), ({}, 'shares'), ({'secType': 'OPT'}, 'contracts'),
+                                       ({'secType': 'FUT'}, 'contracts'), ({'secType': 'CASH'}, 'units')])
+def test_a_holding_is_counted_in_its_own_unit(row, unit):
+    assert cli._unit_of(row) == unit

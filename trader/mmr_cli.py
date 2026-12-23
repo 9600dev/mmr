@@ -6507,7 +6507,7 @@ def _handle_close_all(mmr: MMR, args: Optional[argparse.Namespace] = None):
                          f'{by_name(row["symbol"])}', 'yellow')
             continue
         direction = 'LONG' if pos > 0 else 'SHORT'
-        console.print(f'  {escape(str(row["symbol"]))}: {_size_in_full(pos)} shares ({direction})')
+        console.print(f'  {escape(str(row["symbol"]))}: {_size_in_full(pos)} {escape(_unit_of(row))} ({direction})')
 
     if dry_run:
         console.print('[dim]--dry-run: nothing placed[/dim]')
@@ -6997,6 +6997,12 @@ def _far_from_the_market(value: float, mark: Optional[float], order_type: str) -
         return None
     return (f'this stop is {abs(1 - value / mark):.0%} away from the market ({mark:g}): '
             f'it protects nothing until the price has gone that far')
+
+
+def _unit_of(row) -> str:
+    """What a holding is counted in, for the screen."""
+    return {'OPT': 'contracts', 'FOP': 'contracts', 'FUT': 'contracts', 'CASH': 'units', 'CRYPTO': 'units'}.get(
+        str(row.get('secType') or 'STK').upper(), 'shares')
 
 
 def _derivatives_on(symbol: str, frame) -> Dict[int, str]:
@@ -13789,7 +13795,7 @@ def _handle_sweep_list(args: argparse.Namespace):
         }.get(s.status, '')
         runs = f'{s.n_runs_successful}/{s.n_runs_planned}'
         if s.n_runs_failed:
-            runs += f' (-{s.n_runs_failed})'
+            runs += f', {s.n_runs_failed} failed'
         tbl.add_row(
             _cell(str(s.id)), _cell(s.name),
             f'[{status_style}]{escape(str(s.status))}[/]' if status_style else _cell(s.status),
