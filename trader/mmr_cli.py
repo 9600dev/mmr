@@ -4868,8 +4868,8 @@ def _proposed_option(args: argparse.Namespace):
     if args.bracket or args.stop_loss is not None or args.trailing_stop_pct is not None \
             or args.trailing_stop_amt is not None:
         return ('an option proposal carries no bracket, stop or trailing stop: the leg would be judged against '
-                'the price of the stock, not of the option. Propose the entry alone; exit with a proposal of '
-                'the other side or `mmr close`')
+                'the price of the stock, not of the option. Propose the entry alone; once it is held '
+                '`mmr protect --conid N --stop PRICE` places a stop on it, and `mmr close` ends it')
     if getattr(args, 'exchange', ''):
         return 'an option proposal takes no --exchange: IB routes a US option through SMART'
     return terms
