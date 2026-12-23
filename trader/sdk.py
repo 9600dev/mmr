@@ -1030,7 +1030,9 @@ class MMR:
                 self._rpc.rpc(return_type=list[SecurityDefinition]).resolve_contract(
                     Contract(conId=int(symbol))))
         if not definitions:
-            raise ValueError(f"Could not resolve symbol: {symbol}")
+            whole = (f'. A currency pair is named whole: {str(symbol).upper()}{currency.upper()}'
+                     if str(sec_type).upper() == 'CASH' and currency and len(str(symbol)) == 3 else '')
+            raise ValueError(f"Could not resolve symbol: {symbol}{whole}")
 
         def matches(definition):
             con_id = getattr(definition, 'conId', None)

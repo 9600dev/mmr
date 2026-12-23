@@ -1176,6 +1176,10 @@ _SECURITY_TYPES = ('STK', 'OPT', 'FUT', 'FOP', 'IND', 'CASH', 'CRYPTO', 'CMDTY',
                    'CONTFUT', 'BAG', 'NEWS', 'EC')
 
 
+def _is_a_bare_currency(symbol, sectype) -> bool:
+    return str(sectype or '').upper() == 'CASH' and len(str(symbol)) == 3 and str(symbol).isalpha()
+
+
 def _sectype_arg(text: str) -> str:
     """`resolve AAPL --sectype STOCK` was answered "IB has no listing for this symbol"."""
     if text and text.upper() not in _SECURITY_TYPES:
@@ -3735,7 +3739,10 @@ def _dispatch(mmr: MMR, args: argparse.Namespace) -> bool:
             if args.expiration:
                 defs = [mmr.future_contract(args.symbol, args.expiration, args.exchange, args.currency, args.multiplier)]
             else:
-                defs = _distinct_listings(mmr.resolve(args.symbol, sec_type=args.sectype,
+                # `resolve EUR --sectype CASH --currency GBP` showed EUR.USD: the SDK completes a
+                # bare currency with USD whatever currency is stated. The pair is asked for whole.
+                pair = _is_a_bare_currency(args.symbol, args.sectype) and args.currency
+                defs = _distinct_listings(mmr.resolve(f'{args.symbol}{args.currency}' if pair else args.symbol, sec_type=args.sectype,
                                                       exchange=args.exchange, currency=args.currency))
             terms = _contract_terms(defs)
             if not defs:
@@ -19688,6 +19695,13 @@ def _handle_universe(mmr: MMR, args: argparse.Namespace):
                     f'(conId={escape(str(defs[0].conId))}, exchange={escape(str(defs[0].primaryExchange or defs[0].exchange))}) '
                     f'to {escape(str(args.name))}[/green]'
                 )
+                if currency and str(defs[0].currency).upper() != currency.upper():
+                    # What is stored is an open decision of the owner (BUG-70); that it is not
+                    # what was asked for is said.
+                    print_status(f'{symbol}: {MMR._listing_text(defs[0])} was added, NOT one in {currency.upper()}'
+                                 + (f': name the pair whole, `universe add {args.name} {symbol}{currency.upper()} --sectype CASH`, '
+                                    f'after `universe remove {args.name} {defs[0].symbol} --conid {defs[0].conId}`'
+                                    if _is_a_bare_currency(symbol, sec_type) else ''), success=False)
                 others = [row for row in _distinct_listings(defs) if row.conId != defs[0].conId]
                 if others:
                     # It was taken without a word: March for any MES, New York for the BHP of

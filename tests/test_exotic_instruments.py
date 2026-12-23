@@ -363,3 +363,52 @@ def test_a_security_type_ib_does_not_know_is_refused_as_that(command, capsys):
     with pytest.raises(SystemExit):
         cli.build_parser().parse_args(f'{command} --sectype STOCK'.split())
     assert "'STOCK' is no security type of IB: one of STK, OPT" in capsys.readouterr().err
+
+
+# ── currency pairs ───────────────────────────────────────────────────────────
+
+PAIRS = {('EUR', 'USD'): 12087792, ('EUR', 'GBP'): 12087807, ('USD', 'JPY'): 15016059}
+
+
+@pytest.fixture
+def idealpro(sdk, monkeypatch):
+    """IB's answer to a pair is the pair, or nothing."""
+    def lookup(contract):
+        sdk.asked.append(contract)
+        con_id = PAIRS.get((contract.symbol, contract.currency))
+        return [SimpleNamespace(**{**vars(_future('', '', con_id, 'IDEALPRO', contract.symbol, '')), 'secType': 'CASH',
+                                   'currency': contract.currency})] if con_id else []
+    rpc = SimpleNamespace(rpc=lambda return_type=None: SimpleNamespace(resolve_contract=lookup, resolve_symbol=lambda *a: []))
+    monkeypatch.setattr(MMR, '_rpc', property(lambda self: rpc))
+    return sdk
+
+
+@pytest.mark.parametrize('words, pair', [('EUR --currency GBP', ('EUR', 'GBP')), ('USD --currency JPY', ('USD', 'JPY')),
+                                         ('EUR', ('EUR', 'USD')), ('EURGBP', ('EUR', 'GBP'))])
+def test_resolve_shows_the_pair_that_was_named(idealpro, words, pair, monkeypatch, capsys):
+    """`resolve EUR --sectype CASH --currency GBP` showed EUR.USD."""
+    monkeypatch.setattr(cli, '_json_mode', True)
+    idealpro.check_ib_upstream = lambda: None
+    cli.dispatch(idealpro, cli.build_parser().parse_args(['--json', 'resolve', *words.split(), '--sectype', 'CASH']))
+    row, = json.loads(capsys.readouterr().out)['data']
+    assert (row['symbol'], row['currency'], row['conId']) == (*pair, PAIRS[pair])
+
+
+def test_an_unknown_pair_says_how_one_is_named(idealpro):
+    with pytest.raises(ValueError, match='Could not resolve symbol: USD. A currency pair is named whole: USDJPY'):
+        idealpro._resolve_contract('USD', sec_type='CASH', currency='jpy')
+    assert idealpro._resolve_contract('EUR', sec_type='CASH', currency='GBP').conId == 12087807        # as an order always asked
+
+
+def test_a_universe_says_that_it_stored_another_currency(idealpro, monkeypatch, capsys):
+    from trader.data import universe
+    added = []
+    monkeypatch.setattr(universe.UniverseAccessor, '__init__', lambda self, *a, **k: None)
+    monkeypatch.setattr(universe.UniverseAccessor, 'insert', lambda self, name, row, **_: added.append(row.conId))
+    monkeypatch.setattr(cli, '_json_mode', False)
+    monkeypatch.setattr(cli, '_exit_code', 0)
+    cli._handle_universe(idealpro, cli.build_parser().parse_args('universe add fx EUR --sectype CASH --currency GBP'.split()))
+    out = capsys.readouterr()
+    said = ' '.join((out.out + out.err).split())
+    assert added == [12087792] and cli._exit_code == 1            # what is stored waits for the owner's word (BUG-70)
+    assert 'was added, NOT one in GBP' in said and '`universe add fx EURGBP --sectype CASH`' in said
