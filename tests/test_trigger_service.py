@@ -993,3 +993,39 @@ def test_readers_that_never_stop_hold_up_no_writer(served):
     for each in readers:
         each.join(10)
     assert beside <= alone + 6                             # one in ten: what a loaded machine does by itself
+
+
+# ── a time, a silence, a while, one order ────────────────────────────────────
+
+@pytest.mark.parametrize('words, document', [
+    (['--at', 'close-10m NYSE'], {'time': 'close-10m NYSE'}), (['--order', 'filled #1934'], {'order': 'filled', 'order_id': 1934}), (['--order', 'any 1934'], {'order': 'any', 'symbol': '1934'})])
+def test_the_newer_conditions_in_words(words, document):
+    assert cli.build_parser().parse_args(['triggers', 'add', 'x', *words, '--expires', '1h']).when == [document]
+
+
+def test_nested_and_newer_conditions_are_said_in_words():
+    no, on = {'no': {'order': 'filled', 'order_id': 1934}, 'for': '10m'}, {'on': {'price': 'GLD', 'below': 330}, 'while': {'all': [{'price': 'SPY', 'above': 700}, {'position': 'any', 'loses_pct': 2}]}}
+    assert command.document_in_words(no) == 'no order filled order_id 1934 for 10m' and command.document_in_words({'any': [no, {'time': 'open NYSE'}]}) == '(no order filled order_id 1934 for 10m) or it is open NYSE'
+    assert command.document_in_words(on) == 'GLD below 330 while (SPY above 700 and holding any loses 2%)'
+
+
+def test_a_time_and_what_is_so_from_the_command_to_the_call(served, mmr):
+    served.feed.first = {'AAPL': 199.0}
+    added = mmr('add', 'x', '--expires', '2d', '--when', '{"on": {"any": [{"signal": "any"}, {"time": "every 1h"}]}, "while": {"price": "AAPL", "below": 200}}')
+    assert added['notes'][0] == 'AAPL (NYSE, USD) is at 199: AAPL below 200 is so now' and added['notes'][1].startswith('every 1h is next 20')
+    _record(served, EventType.SIGNAL)
+    signal = mmr('wait', '--timeout', '10')['signals'][0]
+    assert signal['what'][0].startswith('orb_gld: BUY signal on GLD (conId 77) at 12.5 while AAPL at 199 (20') and signal['condition'] == '(signal any or it is every 1h) while AAPL below 200'
+
+
+def test_silver_of_two_sizes(served, mmr, monkeypatch):
+    """`SI 2027-03 names 2 futures: add --multiplier`, and there was none to add."""
+    asked = []
+    def future(symbol, month, **more):
+        asked.append((symbol, month, more))
+        return SimpleNamespace(conId=8)
+    monkeypatch.setattr(served.service.mmr, 'future_contract', future, raising=False)
+    monkeypatch.setattr(served.service.mmr, '_resolve_contract', lambda conid, **_: Contract(conId=conid, symbol='SI', secType='FUT', exchange='COMEX', currency='USD', lastTradeDateOrContractMonth='20270329'))
+    served.feed.first = {'SI': 55.0}
+    mmr('add', 'x', '--price', 'SI above 60', '--sectype', 'FUT', '-e', '2027-03', '--multiplier', '1000', '--expires', '1h')
+    assert asked == [('SI', '2027-03', {'exchange': '', 'currency': '', 'multiplier': '1000'})]

@@ -4,6 +4,7 @@ Time is handed in. The conditions themselves are tests/test_trigger_conditions.p
 were found by a review of the first version that ran it (2026-12-23) and are named after what it saw.
 """
 
+import datetime as dt
 import itertools
 import json
 import sqlite3
@@ -896,3 +897,108 @@ def test_a_trigger_that_a_later_release_does_not_understand_ends_alone(tmp_path)
     assert [each['trigger'] for each in told] == ['old'] and 'add it again' in told[0]['why']
     assert {each['name']: each['state'] for each in book.listed(None, True)}['old'] == 'not understood'
     book.close()
+
+
+# ── a time, a silence, and what has to be so ─────────────────────────────────
+
+NOON = dt.datetime(2026, 12, 24, 17, 20, tzinfo=dt.timezone.utc).timestamp()             # 12:20 in New York, which closes at 13:00 that day
+
+
+def _events(book, now, agent='default'):
+    call, _why = book.take(agent, now)
+    book.done(agent, call['call'], now=now)
+    return [event for signal in call['signals'] for found in signal['found'] for event in found['events']]
+
+
+def test_a_time_comes_on_every_trading_day(book):
+    _add(book, when={'time': 'close-10m NYSE'}, now=NOON, repeat=True, expires_s=10 * 86400)
+    assert book.tick(NOON + 1799, NOON + 1799) == [] and book.tick(NOON + 1800.5, NOON + 1800) == ['t']
+    event = _events(book, NOON + 1810)[0]
+    assert (event['kind'], event['at'], event['says'], 'missed' in event) == ('time', NOON + 1800, 'NYSE is open from 09:30 to 13:00 today (America/New_York)', False)
+    monday = NOON + 4 * 86400 + 3 * 3600 + 1800
+    assert book.tick(monday - 1, monday - 1) == [] and book.tick(monday, monday) == ['t']
+
+
+def test_a_time_that_came_while_the_service_was_away_is_told_when_it_is_back(tmp_path):
+    path = str(tmp_path / 'triggers.sqlite')
+    book = TriggerBook(path)
+    _add(book, when={'time': 'every 10m'}, repeat=True, expires_s=86400)
+    book.close()
+    book = TriggerBook(path)
+    assert book.tick(T0 + 3000, T0 + 3000) == ['t'] and [(event['at'], event['missed']) for event in _events(book, T0 + 3010)] == [(T0 + 600, 4)]
+    assert book.tick(T0 + 3599, T0 + 3599) == [] and book.tick(T0 + 3600, T0 + 3600) == ['t']
+    book.close()
+
+
+@pytest.mark.parametrize('when, says', [({'time': '2001-01-01T00:00Z'}, 'is over'), ({'time': 'every 2h'}, 'expires before it is every 2h')])
+def test_a_time_that_never_comes_is_refused(book, when, says):
+    with pytest.raises(ValueError, match=says):
+        _add(book, when=when, now=NOON)
+    assert book.active() == [] and book.listed(None, True) == [] and _add(book, when={'any': [when, SIGNAL]} if says != 'is over' else SIGNAL, now=NOON)
+
+
+def test_nothing_for_an_hour_is_told_every_hour_that_nothing_comes(book):
+    _add(book, when={'no': {'any': [SIGNAL, FILLED]}, 'for': '1h'}, repeat=True, expires_s=86400)
+    assert book.tick(T0 + 3000, T0 + 3000) == []
+    _signal(book, T0 + 3500)
+    assert book.tick(T0 + 7090, T0 + 7090) == [] and book.tick(T0 + 7103, T0 + 7103) == ['t']                    # an hour from the signal
+    assert _events(book, T0 + 7200)[0]['kind'] == 'signal'
+    assert book.tick(T0 + 10_690, T0 + 10_690) == [] and book.tick(T0 + 10_703, T0 + 10_703) == ['t'] and _events(book, T0 + 10_800)[0]['kind'] == 'start'
+
+
+def test_a_silence_is_counted_while_the_trigger_rests(book):
+    """What came during the rest began nothing, and nothing began it anew: it was never told again."""
+    _add(book, when={'no': SIGNAL, 'for': 10}, repeat=True, cooldown_s=30, expires_s=86400)
+    assert book.tick(T0 + 13, T0 + 13) == ['t']
+    _signal(book, T0 + 20)
+    assert [second for second in range(21, 80) if book.tick(T0 + second, T0 + second)] == [42, 72]              # every ten seconds it is so, and every thirty it is told
+
+
+def test_one_order_that_is_not_filled(book):
+    """An LLM that has just placed it could not say: tell me in ten minutes if #1934 is still not filled."""
+    def fill(at, number):
+        return book.event(at, at, 5, {'kind': 'filled', 'symbol': 'F', 'order_id': number})
+    for name in ('this', 'filled'):
+        _add(book, name, when={'no': {'order': 'filled', 'order_id': 1934 if name == 'this' else 7}, 'for': '10m'})
+    fill(T0 + 100, 7), fill(T0 + 101, 8)
+    assert book.tick(T0 + 602.5, T0 + 602.5) == ['this'] and [each.name for each in book.active()] == ['filled']
+
+
+WHILE = {'on': SIGNAL, 'while': {'price': 'SPY', 'below': 730}}
+
+
+def test_what_has_to_be_so_when_it_happens(book):
+    """`EURUSD above 1.08 while SPY is under 730` was registered as two things that happen within an hour."""
+    _add(book, when=WHILE, listings={'1': {'conId': 9}}, repeat=True)
+    assert _price(book, T0 + 1, 734.0, 9) == [] and _signal(book, T0 + 2) == []
+    assert _price(book, T0 + 3, 729.0, 9) == [] and _price(book, T0 + 4, 728.0, 9) == [] and _signal(book, T0 + 5) == ['t']           # to get there is not what is asked
+    assert _events(book, T0 + 20)[0]['while'] == [{'kind': 'price', 'of': 'SPY', 'is_at': 728.0, 'at': T0 + 4}]
+    assert _price(book, T0 + 30, 731.0, 9) == [] and _signal(book, T0 + 31) == []
+
+
+def test_what_has_to_be_so_is_known_after_a_restart(tmp_path):
+    path = str(tmp_path / 'triggers.sqlite')
+    book = TriggerBook(path)
+    _add(book, when=WHILE, listings={'1': {'conId': 9}}, repeat=True)
+    _price(book, T0 + 1, 729.0, 9)
+    book.close()
+    book = TriggerBook(path)
+    assert _signal(book, T0 + 5) == ['t']
+    book.close()
+
+
+def test_what_nobody_knows_is_so_or_not_is_told_with_it(book):
+    _add(book, when=WHILE, listings={'1': {'conId': 9}}, repeat=True)
+    assert _signal(book, T0 + 1) == ['t']
+    call, _why = book.take('default', T0 + 9)
+    assert call['signals'][0]['found'][0]['not_known'] == [{'leaf': 'state', 'of': 'SPY below 730', 'from_at': T0 + 1, 'to_at': T0 + 1}]
+
+
+def test_a_holding_that_is_gone_loses_nothing_any_more(book):
+    _add(book, when={'on': SIGNAL, 'while': {'position': 'any', 'loses_pct': 3}}, repeat=True)
+    book.tick(T0 + 5, T0 + 5)
+    assert _signal(book, T0 + 6) == []                                                                           # the holdings were read, and there are none
+    book.level(T0 + 7, 5, 'position', -4.0, {'kind': 'position', 'symbol': 'F'}), book.level(T0 + 7, 6, 'position', 1.0, {'kind': 'position', 'symbol': 'GM'})
+    assert _signal(book, T0 + 8) == ['t']
+    book.held({6})
+    assert _signal(book, T0 + 9) == [] and book.active()[0].watched.keys() & {'1:5', '1:6'} == {'1:6'}

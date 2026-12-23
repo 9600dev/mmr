@@ -26,6 +26,7 @@ from concurrent.futures import ThreadPoolExecutor
 from pathlib import Path
 from typing import Any, Callable, Dict, List, Optional
 
+from trader.triggers import clock
 from trader.triggers.book import named
 from trader.triggers.conditions import seconds
 
@@ -36,12 +37,18 @@ EXAMPLES = '''Examples:
   triggers add pain --position "any loses 5%" --expires 5d --repeat --cooldown 1h
   triggers add orb --signal "orb_*" --attach "snapshot {symbol}" --attach portfolio-snapshot --expires 1d --repeat
   triggers add both --expires 1d --when '{"then": [{"signal": "orb_*", "action": "BUY"}, {"order": "filled"}], "within": "10m"}'
+  triggers add flat --at "close-10m NYSE" --expires 5d --repeat --ask "Close everything."      # on every trading day, short ones included
+  triggers add stuck --expires 1h --when '{"no": {"order": "filled", "order_id": 1934}, "for": "10m"}'   # order 1934 is still not filled
+  triggers add dip --expires 1d --when '{"on": {"price": "GLD", "below": 330}, "while": {"price": "SPY", "above": 700}}'
   triggers wait --timeout 10m               # blocks until something fires, prints it and ends
   triggers wait --done 5 --outcome "bought 10" --timeout 10m
   triggers list                             # what is being watched, and how each one stands
 
 Joins of --when: any, all, then (in order), count (times), after ... unless (something that does NOT follow);
-all but any need a "within", and join things about one instrument unless "same_symbol" is false.
+all of these but any need a "within", and join things about one instrument unless "same_symbol" is false.
+"all" is of things that HAPPEN: "GLD goes below 330 and SPY goes above 700, within an hour". What only has to
+be so at that moment is "on" ... "while". "no" ... "for" is a time in which something did not happen.
+There is no trigger on volume or on news: use --at "every 30m NYSE" and --attach "news AAPL".
 
 While you are busy with a call, --when-busy says what becomes of the next signals of a trigger:
   latest   only the newest is kept (what a price does if nothing is stated)
@@ -93,8 +100,19 @@ def _position(text: str) -> Dict[str, Any]:
 
 
 def _order(text: str) -> Dict[str, Any]:
-    event, _, symbol = str(text).strip().partition(' ')
-    return {'order': event, **({'symbol': symbol.strip()} if symbol.strip() else {})}
+    event, _, which = str(text).strip().partition(' ')
+    which = which.strip()
+    if re.fullmatch(r'#\d+', which):
+        return {'order': event, 'order_id': int(which[1:])}
+    return {'order': event, **({'symbol': which} if which else {})}
+
+
+def _at(text: str) -> Dict[str, Any]:
+    try:
+        clock.read(text)
+    except ValueError as ex:
+        raise argparse.ArgumentTypeError(str(ex))
+    return {'time': text}
 
 
 def _usd(text: str) -> float:
@@ -135,12 +153,14 @@ def add_parser(sub: Any, formatter: Any) -> None:
     add.add_argument('--when', type=_document, action='append', help='The condition in JSON, or @FILE')
     add.add_argument('--price', dest='when', type=_price, action='append', help='"AAPL above 200", "AAPL below 180", "AAPL moves 3%%"')
     add.add_argument('--signal', dest='when', type=lambda text: {'signal': text}, action='append', help='A strategy, a pattern like orb_*, or any')
-    add.add_argument('--order', dest='when', type=_order, action='append', help='filled, cancelled, rejected, any of the three, or partly_filled; with a symbol: "filled AAPL"')
+    add.add_argument('--order', dest='when', type=_order, action='append', help='filled, cancelled, rejected, any of the three, or partly_filled; with a symbol: "filled AAPL"; or of one order: "filled #1934"')
+    add.add_argument('--at', dest='when', type=_at, action='append', help='"close-10m NYSE", "open+5m ASX", "15:50 NYSE", "08:00 Europe/London", "every 30m NYSE", or a date and time with its zone')
     add.add_argument('--position', dest='when', type=_position, action='append', help='"any loses 5%%", "AAPL gains 10%%", on the day')
     for flag, words in (('--currency', 'Which listing the --price of a ticker means: USD, GBP, ...'), ('--exchange', 'The same, by its exchange'),
                         ('--sectype', 'What it is, when it is no stock: FUT, CASH, IND, ...')):
         add.add_argument(flag, default='', help=words)
     add.add_argument('-e', '--expiration', default='', help='A future by its month: YYYY-MM')
+    add.add_argument('--multiplier', default='', help='And by its size, where there are two of one month: 5000 or 1000 ounces of silver')
     add.add_argument('--expires', type=_duration, required=True, help=f'How long it watches: {NO_TIME}')
     add.add_argument('--ask', default='', help='The question to be asked when it fires')
     add.add_argument('--note', default='', help='What you want to be reminded of: why you set it')
@@ -229,6 +249,10 @@ def in_words(event: Dict[str, Any]) -> str:
     if kind == 'price':
         was = f' (was {event["was"]:g})' if event.get('was') is not None else ''
         return f'{symbol} is at {price:g}{unit}{was}' + (f', {event["data"]} data' if event.get('data') else '')
+    if kind == 'time':
+        return f'it is {event["time"]}' + (f': {event["says"]}' if event.get('says') else '') + (f' (it came {event["missed"]} times more while nobody was here)' if event.get('missed') else '')
+    if kind == 'start':
+        return 'nothing came since'
     if kind == 'position':
         return f'{symbol} is {"down" if event["day_pct"] < 0 else "up"} {abs(event["day_pct"]):g}% on the day'
     at = f' at {price:g}{unit}' if price else ''
@@ -238,6 +262,11 @@ def in_words(event: Dict[str, Any]) -> str:
     return f'order {event.get("order_id")} {str(kind).replace("_", " ")}: {event.get("action")} {event.get("quantity") or 0:g} {symbol}{at}{left} ({event.get("strategy")})'
 
 
+def _while(event: Dict[str, Any]) -> str:
+    said = [f'{each["of"]} at {each["is_at"]:g}{"" if each["kind"] == "price" else "%"}' + (f' ({_when(each["at"])})' if each.get('at') else '') for each in event.get('while', [])]
+    return f' while {" and ".join(said)}' if said else ''
+
+
 def document_in_words(node: Any) -> str:
     """A condition, short: ``AAPL above 200``, ``signal orb_*, then (order filled or order cancelled) within 10m``."""
     if not isinstance(node, dict):
@@ -245,11 +274,15 @@ def document_in_words(node: Any) -> str:
 
     def inner(part: Any) -> str:
         words = document_in_words(part)
-        return f'({words})' if isinstance(part, dict) and not part.keys().isdisjoint(('any', 'all', 'then', 'count', 'after')) else words
+        return f'({words})' if isinstance(part, dict) and not part.keys().isdisjoint(('any', 'all', 'then', 'count', 'after', 'no', 'on')) else words
     within = f' within {node["within"]}{"s" if isinstance(node.get("within"), (int, float)) else ""}' if 'within' in node else ''
     for how, word in (('any', ' or '), ('all', ' and '), ('then', ', then ')):
         if how in node:
             return word.join(map(inner, node[how])) + within
+    if 'no' in node:
+        return f'no {inner(node["no"])} for {node.get("for")}{"s" if isinstance(node.get("for"), (int, float)) else ""}'
+    if 'on' in node:
+        return f'{inner(node["on"])} while {inner(node["while"])}'
     if 'count' in node:
         return f'{node["times"]} times {inner(node["count"])}{within}'
     if 'after' in node:
@@ -257,7 +290,7 @@ def document_in_words(node: Any) -> str:
     kind = next(iter(node))
     rest = ' '.join(f'{key.replace("_pct", "")} {value:g}{"%" if key.endswith("_pct") else ""}' if isinstance(value, (int, float)) else str(value)
                     for key, value in node.items() if key != kind)
-    return ' '.join(part for part in ({'price': '', 'position': 'holding'}.get(kind, kind), str(node[kind]), rest) if part)
+    return ' '.join(part for part in ({'price': '', 'position': 'holding', 'time': 'it is'}.get(kind, kind), str(node[kind]), rest) if part)
 
 
 # ── what is attached ─────────────────────────────────────────────────────────
@@ -399,8 +432,8 @@ def handle(args: argparse.Namespace, config: Dict[str, Any], say: Callable[..., 
             raise ValueError('you are being called by `mmr triggers run` just now: decide, act and end; it calls again when something fires')
         if action == 'add':
             if not args.when:
-                raise ValueError('state what to wait for: --price, --signal, --order, --position, or --when with a condition in JSON')
-            hints = {'currency': args.currency, 'exchange': args.exchange, 'sectype': args.sectype, 'expiration': args.expiration}
+                raise ValueError('state what to wait for: --price, --signal, --order, --position, --at, or --when with a condition in JSON')
+            hints = {'currency': args.currency, 'exchange': args.exchange, 'sectype': args.sectype, 'expiration': args.expiration, 'multiplier': args.multiplier}
             for document in args.when:
                 if isinstance(document, dict) and 'price' in document:
                     document.update({name: value for name, value in hints.items() if value and name not in document})
@@ -440,12 +473,12 @@ def handle(args: argparse.Namespace, config: Dict[str, Any], say: Callable[..., 
 def _in_full(answer: Dict[str, Any], agent: str) -> Dict[str, Any]:
     """A call as it is handed over: in words, with what is attached read now."""
     for each in answer['signals']:
-        each['what'] = [in_words(event) for found in each['found'] for event in found['events']]
-        if any(join in each['when'] for join in ('all', 'then', 'count', 'after')):         # what was found is not all that was asked: something did not happen, or it was the third time
+        each['what'] = [in_words(event) + _while(event) for found in each['found'] for event in found['events']]
+        if any(join in each['when'] for join in ('all', 'then', 'count', 'after', 'no', 'on')):         # what was found is not all that was asked: something did not happen, or it was the third time
             each['condition'] = document_in_words(each['when'])
         gaps = [gap for found in each['found'] for gap in found.pop('not_known', [])]
         if gaps:
-            what = {'price': 'the price of {} got there', 'position': 'the holding {} got there', 'signal': 'a signal of {} came', 'order': 'an order was {}'}
+            what = {'state': '{} was so', 'price': 'the price of {} got there', 'position': 'the holding {} got there', 'signal': 'a signal of {} came', 'order': 'an order was {}'}
             each['not_known'] = [f'whether {what[gap["leaf"]].format(gap["of"])} between {_when(gap["from_at"])} and {_when(gap["to_at"])}: nobody could see it then' for gap in gaps]
     asked = f' --as {agent}' if agent != 'default' else ''
     data = {**answer, 'attached': attached(answer['signals']), 'next': f'mmr triggers wait{asked} --done {answer["call"]}'}

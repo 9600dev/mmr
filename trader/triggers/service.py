@@ -29,9 +29,9 @@ from ib_async.contract import Contract
 from trader.data.signal_log import LOST, path_of
 from trader.messaging.clientserver import RPCServer
 from trader.messaging.trigger_service_api import TriggerServiceApi
-from trader.triggers import conditions
+from trader.triggers import clock, conditions
 from trader.triggers.book import Trigger, TriggerBook, named
-from trader.triggers.conditions import ORDER, POSITION, PRICE, SIGNAL
+from trader.triggers.conditions import ORDER, POSITION, PRICE, SIGNAL, TIME
 from trader.trading.price_units import may_be_magnified
 from trader.triggers.feed import PriceFeed, contract_record, name_of
 
@@ -358,6 +358,7 @@ class TriggerService:
             self.trouble['the day of a holding'] = f'IB states no result of the day for {", ".join(unknown[:20])}'
         else:
             self.trouble.pop('the day of a holding', None)
+            self.book.held({conid for conid, _symbol in days})
             if self.trader_at is not None:      # without IB no holding is where it was, and an empty answer says nothing
                 self.read_to[POSITION] = min(began, self.trader_at)
         return days
@@ -425,11 +426,12 @@ class TriggerService:
         hints = dict(leaf.listing)
         kind, month = hints.pop('sectype', '').upper(), hints.pop('expiration', '')
         symbol, exchange, currency = leaf.subject.upper(), hints.get('exchange', ''), hints.get('currency', '')
+        multiplier = hints.pop('multiplier', '')
         if kind == 'CASH':
             return self._pair(symbol.replace('/', '') if len(symbol) > 3 else symbol + (currency or 'USD'), currency)
         asked: Any = symbol
         if month:
-            asked, kind = self.mmr.future_contract(symbol, month, exchange=exchange, currency=currency).conId, 'FUT'
+            asked, kind = self.mmr.future_contract(symbol, month, exchange=exchange, currency=currency, multiplier=multiplier).conId, 'FUT'
         contract = self.mmr._resolve_contract(asked, sec_type=kind or 'STK', exchange=exchange, currency=currency)
         return {'conId': contract.conId, 'contract': contract_record(contract), 'quoted_in': self._quoted_in(contract)}
 
@@ -476,17 +478,24 @@ class TriggerService:
             data = self.feed.quotes.get(listing['conId'], {}).get('data')
             if value is None:
                 notes.append(f'{what}: no price has come yet (is its market open, and has the account its data?)')
+            elif leaf.index in trigger.states:
+                notes.append(f'{what} is at {value:g}: {conditions.leaf_in_words(leaf)} is {"so" if conditions.is_there(leaf, value) else "not so"} now')
             elif conditions.is_there(leaf, value):
                 notes.append(f'{what} is at {value:g}, {leaf.test} {leaf.level:g} already: it fires when it comes back there')
             else:
                 notes.append(f'{what} is at {value:g}')
             if data:
                 notes.append(f'{what}: IB sends {data} data, the account has no live data for it')
+        for leaf in trigger.leaves:
+            if leaf.kind == TIME:
+                comes = trigger.watched.get(f'next:{leaf.index}')
+                notes.append(f'{leaf.subject} is next {dt.datetime.fromtimestamp(comes or 0).astimezone().isoformat(timespec="minutes")} {clock.in_words(clock.read(leaf.subject), comes or 0)}'.strip()
+                             + (': after it expires' if (comes or 0) >= trigger.expires_at else ''))
         return list(dict.fromkeys(notes))
 
     async def _which_are_there(self, trigger: Trigger) -> List[str]:
         """The holdings that a trigger asks for and that have come to its level already: they are not told of."""
-        leaves = [leaf for leaf in trigger.leaves if leaf.kind == POSITION]
+        leaves = [leaf for leaf in trigger.leaves if leaf.kind == POSITION and leaf.index not in trigger.states]
         if not leaves:
             return []
         try:

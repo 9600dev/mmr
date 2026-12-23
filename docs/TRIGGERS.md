@@ -29,6 +29,8 @@ wait for a trigger**, and must not: an LLM that is slow or gone protects nothing
 | an order ends | `--order filled`, `--order "any F"` (filled, cancelled or rejected) | `{"order": "filled", "symbol": "F", "strategy": "orb_*"}` |
 | a part of it is filled | `--order "partly_filled F"` | `{"order": "partly_filled", "symbol": "F"}` |
 | a holding's day | `--position "any loses 5%"`, `"F gains 10%"` | `{"position": "any", "loses_pct": 5}` |
+| one order | `--order "filled #1934"` | `{"order": "filled", "order_id": 1934}` |
+| a time | `--at "close-10m NYSE"`, `"open+5m ASX"`, `"15:50 NYSE"`, `"08:00 Europe/London"`, `"every 30m NYSE"` | `{"time": "close-10m NYSE"}` |
 
 Several of the short ones are joined by "or". The rest is said with `--when`, in
 JSON or `@FILE`, and joins may stand inside joins:
@@ -40,6 +42,8 @@ JSON or `@FILE`, and joins may stand inside joins:
 | `{"then": [A, B], "within": "30m"}` | A, and B after it |
 | `{"count": A, "times": 3, "within": "10m"}` | three of them |
 | `{"after": A, "unless": B, "within": "5m"}` | A, and five minutes without B |
+| `{"no": A, "for": "2h"}` | two hours without A, from when it was set or from the last A |
+| `{"on": A, "while": S}` | A happens, and S is so at that moment: a price `above` or `below` a level, a holding that `loses_pct` or `gains_pct`, or an `all` / `any` of them |
 
 - All but `any` join things about ONE instrument, unless the join says
   `"same_symbol": false`.
@@ -52,6 +56,20 @@ JSON or `@FILE`, and joins may stand inside joins:
   {"any": [{"after": {"signal": "orb_*", "action": "BUY"}, "unless": {"order": "filled"}, "within": "5m"}, {"order": "rejected"}]}
   {"count": {"any": [{"order": "rejected"}, {"order": "cancelled"}]}, "times": 3, "within": "10m", "same_symbol": false}
   ```
+- **`all` is of things that happen, `while` of what is so.** `{"all": [EURUSD above 1.08,
+  SPY below 730]}` waits until both have GOT there within the time stated; when SPY has
+  been under 730 since yesterday it does not fire. `{"on": EURUSD above 1.08, "while": SPY
+  below 730}` does. Where nobody knows yet whether it is so, it fires and says that.
+- "Tell me if order 1934 is not filled ten minutes from now" is
+  `{"no": {"order": "filled", "order_id": 1934}, "for": "10m"}`. With `--repeat` a silence is
+  told again for as long as it lasts, each time after the same time.
+- **A time of an exchange is one of its trading days**: `close-10m NYSE` is 12:50 on a day
+  that ends at 13:00, and does not come on a holiday, where `15:50 NYSE` is after the close
+  of the short day (the event says the hours of the day). `every 30m NYSE` is during the
+  regular session only. A time that came while the service was away is told once, when it is
+  back, with how often it was `missed`. A time is about every instrument.
+- There is no trigger on volume or on news. `--at "every 30m NYSE" --attach "news AAPL"`
+  has an LLM look at them every half hour.
 - What a match used is spent: it takes no part in a second one. It still stands in
   the way of an `unless`.
 - **"It did not happen" is said only of what could have been seen.** No `unless` fires
