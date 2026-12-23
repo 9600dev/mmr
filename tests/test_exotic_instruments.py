@@ -286,6 +286,14 @@ def test_protect_names_a_position_by_its_contract(words, sent, monkeypatch, caps
         assert [(row['symbol'], row['con_id'], row['quantity'], row.get('sec_type')) for row in asked] == [sent]
 
 
+@pytest.mark.parametrize('typed, found', [('MET', {31: 'METF7'}), ('ME', {}), ('F', {23: 'F 270115C00014000'}), ('M', {}),
+                                          ('MES', {32: 'MESH27'}), ('METF7', {})])
+def test_what_is_held_on_a_name_is_found_under_ibs_name_of_it(typed, found):
+    """`close MET` beside a held METF7 said that there is no position and nothing more."""
+    futures = [{**HELD[2], 'symbol': name, 'secType': 'FUT', 'conId': con_id} for name, con_id in (('METF7', 31), ('MESH27', 32))]
+    assert cli._derivatives_on(typed, pd.DataFrame(HELD + futures)) == found
+
+
 OPTION = {'conId': 23, 'symbol': 'F', 'secType': 'OPT', 'exchange': 'SMART', 'currency': 'USD', 'multiplier': '100',
           'lastTradeDateOrContractMonth': '20270115', 'strike': 14.0, 'right': 'C'}
 

@@ -6990,13 +6990,16 @@ def _far_from_the_market(value: float, mark: Optional[float], order_type: str) -
 
 def _derivatives_on(symbol: str, frame) -> Dict[int, str]:
     """The options and futures held ON a name, conId -> IB's name of it: IB lists them under a name
-    of their own (`F     270115C00014000`), which nobody types. For words only."""
+    of their own (`F     270115C00014000`, `METF7`), which nobody types. For words only."""
+    import re
     from trader.trading.close_order import finite_size
     if frame is None or frame.empty or not {'symbol', 'secType', 'conId', 'position'} <= set(frame.columns):
         return {}
     return {int(row['conId']): ' '.join(str(row['symbol']).split()) for _, row in frame.iterrows()
             if str(row['secType']) in ('OPT', 'FOP', 'FUT') and finite_size(row['position'])
-            and str(row['symbol']).split()[:1] == [symbol]}
+            # A future is its name, the letter of its month and one or two digits of the year.
+            and re.fullmatch(re.escape(symbol) + ('[FGHJKMNQUVXZ][0-9]{1,2}' if row['secType'] == 'FUT' else ' .*'),
+                             str(row['symbol']))}
 
 
 def _handle_protect(mmr: MMR, args: argparse.Namespace):
