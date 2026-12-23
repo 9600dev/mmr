@@ -2450,9 +2450,10 @@ def test_what_a_bridge_reaches_of_the_sdk_is_reviewed_and_so_is_every_clock_it_r
         'MMR._proposal_store', 'MMR._proposal_ttl',
         'MMR._recorded_request', 'MMR._resolve_contract', 'MMR._cut_of', 'MMR._to_base', 'MMR._record_request',
         'MMR._fx_rates', 'MMR._lost_final_transition', 'MMR.execution_snapshot', 'MMR.resolve',
-        'MMR._dedupe_venue_duplicates', 'MMR._listing_text', '_cut_of', 'MMR._refuse_numeric_symbol_that_is_a_conid',
+        'MMR._dedupe_venue_duplicates', '_terms_of', 'MMR._listing_text', '_cut_of', 'MMR._refuse_numeric_symbol_that_is_a_conid',
         '_dashed')
-    # (`_dashed` writes the month of a future in the name of a listing, 2026-12-23: text only, no clock.)
+    # (`_dashed` writes the month of a future in the name of a listing, and `_terms_of` reads the terms of an option
+    # or a future off IB's definition of the conId, a block of `_resolve_contract` until 2026-12-23: no clock in either.)
     # (Two joined on the trunk of fast-batch-25, and neither reads a clock: what is held of the instrument, and
     # the server's quote for an opening, which a conversion and an approval by amount ask before they act: D61.)
     # (Three joined on the trunk of fast-batch-17, and none reads a clock: what an approval says of an exit that

@@ -18,6 +18,7 @@ from trader.strategy.strategy_runtime import (
     _last_trade_age,
     build_runtime_status,
     format_pulse,
+    quiet_and_unfollowed,
 )
 from trader.trading.strategy import StrategyState
 
@@ -465,3 +466,26 @@ class TestOosBarsCountsDistinctBars:
         rt._note_out_of_session(1111, bar)
         rt._note_out_of_session(2222, bar)
         assert rt._oos_bars == {1111: 1, 2222: 1}
+
+
+class TestQuietInstrumentsNobodyFollows:
+    """Every quote somebody asks for is broadcast: after a morning of option quotes the line held
+    forty zeros, and a zero there is the sign of a dead feed (2026-12-23)."""
+
+    FRESH, OLD = ['2026-07-16 14:59:30'], ['2026-07-16 14:40:00']
+
+    def _left_out(self, followed, **streams):
+        return quiet_and_unfollowed({int(k[1:]): _stream(v) for k, v in streams.items()}, followed, NOW_UTC)
+
+    def test_only_what_is_silent_and_followed_by_nobody(self):
+        assert self._left_out({2}, c1=self.FRESH, c2=self.OLD, c3=self.OLD) == [3]
+
+    def test_a_dead_feed_keeps_every_zero(self):
+        assert self._left_out(set(), c1=self.OLD, c2=self.OLD) == []
+
+    def test_a_quarter_of_an_hour_is_not_quiet(self):
+        assert self._left_out(set(), c1=self.FRESH, c2=['2026-07-16 14:45:01']) == []
+
+    def test_the_line_leaves_them_out_and_the_status_has_them(self):
+        status = {'ticks_60s': {1: 7, 2: 0, 3: 0}, 'quiet_unfollowed': [3]}
+        assert 'ticks_60s=[1:7,2:0]' in format_pulse(status)

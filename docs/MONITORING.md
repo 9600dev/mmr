@@ -810,6 +810,9 @@ Reads:
   counted from the RAW tick stream, which is retained only as a health/sample
   view: once a bar buffer exists for the conId the stream is capped at its last
   **2,048 ticks**, so the count saturates at 2048 (read it as "≥ 2048").
+  An instrument no strategy and no managed holding follows is left out once it
+  has been silent for 15 minutes (every quote somebody asks for passes through
+  the broadcast); while nothing at all ticks every one of them is shown.
 - `bar_age_s` ≳ 2–3× the strategy's bar size during market hours → bars are
   not forming / not dispatching. **It is not a data-freshness metric** — see
   the pair rule below.

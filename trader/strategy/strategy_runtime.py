@@ -496,6 +496,21 @@ def build_runtime_status(
     }
 
 
+#: How long an instrument nobody here follows may be silent before the pulse line leaves it out.
+QUIET_AFTER_S = 900
+
+
+def quiet_and_unfollowed(streams: Dict[int, pd.DataFrame], followed, now_utc: pd.Timestamp) -> list:
+    """The instruments the pulse line leaves out: no strategy and no managed holding follows them, and
+    their last tick is 15 minutes old. Every quote somebody asks for passes through the broadcast, so
+    after a morning of quotes forty options stood in ``ticks_60s`` with a zero, and a zero there is
+    the sign of a dead feed (2026-12-23). None is left out while NOTHING ticks: that IS the sign."""
+    ages = {conid: _age_seconds(df.index[-1], now_utc) if len(df) else None for conid, df in list(streams.items())}
+    if not any(age is not None and age <= QUIET_AFTER_S for age in ages.values()):
+        return []
+    return sorted(int(conid) for conid, age in ages.items() if conid not in followed and (age is None or age > QUIET_AFTER_S))
+
+
 def format_pulse(status: dict) -> str:
     """One greppable INFO line per interval. ``ticks_60s=0`` for a subscribed
     conId during market hours is the escalate condition — a dead feed shows
@@ -505,7 +520,8 @@ def format_pulse(status: dict) -> str:
     only readable together. A small ``bar_age_s`` beside a large or missing
     ``trade_age_s`` means bars are being manufactured from quotes, not trades —
     which looks identical to health if you read ``bar_age_s`` alone."""
-    ticks = ','.join(f'{k}:{v}' for k, v in sorted(status.get('ticks_60s', {}).items()))
+    left_out = set(status.get('quiet_unfollowed') or ())
+    ticks = ','.join(f'{k}:{v}' for k, v in sorted(status.get('ticks_60s', {}).items()) if k not in left_out)
     ages = ','.join(f'{k}:{v}' for k, v in sorted(status.get('bar_age_s', {}).items()))
     trades = ','.join(f'{k}:{v}' for k, v in sorted(status.get('trade_age_s', {}).items()))
     oos = ','.join(f'{k}:{v}' for k, v in sorted(status.get('oos_bars', {}).items()))
@@ -1200,6 +1216,9 @@ class StrategyRuntime():
             auto_exec_open=auto_open,
             last_trade_ts=getattr(self, '_last_trade_ts', None),
         )
+        followed = {conid for conid, attached in list(getattr(self, 'strategies', {}).items()) if attached}
+        followed |= {conid for _name, conid in list(getattr(self, '_managed_contexts', {}))}
+        status['quiet_unfollowed'] = quiet_and_unfollowed(self.streams, followed, pd.Timestamp.now(tz='UTC'))
         if executor is not None and hasattr(executor, 'status_metrics'):
             status['execution'] = executor.status_metrics()
             # Whose holdings the executor's stores are: 'frozen' while the
