@@ -854,3 +854,119 @@ def test_output_that_goes_to_a_file_is_not_cut_at_80_columns(monkeypatch, typed,
         monkeypatch.delenv('COLUMNS')
     front.main()
     assert front.os.environ['COLUMNS'] == wide
+
+
+# ── a strategy that does not load ────────────────────────────────────────────
+
+def test_a_strategy_that_cannot_run_live_says_so_where_it_is_deployed(tmp_path, monkeypatch, screen):
+    """KeltnerBreakout has only the backtester's `on_bar`. Its deployment was "unconfirmed: runtime did
+    not acknowledge a loaded generation" and a reload said "Strategies reloaded": why stood in the
+    service's log alone (paper, 2026-12-22)."""
+    import yaml
+    from test_runtime_load_retry import _runtime, _write
+    from trader.messaging.strategy_service_api import StrategyServiceApi
+    _write(tmp_path, tmp_path / 'never')
+    runtime = _runtime(tmp_path)
+
+    async def reconciled():
+        return None
+    runtime._reconcile = reconciled
+    reply = asyncio.run(StrategyServiceApi(runtime).reload_strategies())
+    assert reply.is_success() and reply.obj == []
+    sdk = SimpleNamespace(reload_strategies=lambda **k: reply)
+    said = lambda: (' '.join(screen.getvalue().split()), screen.seek(0), screen.truncate())[0]     # noqa: E731
+    assert cli._ack_strategy_config(sdk, 'flaky', present=True) is False
+    assert 'the strategy did not load and is not running: RuntimeError: transient: dependency not ready' in said()
+    reload = cli.build_parser().parse_args(['strategies', 'reload'])
+    cli._handle_strategies(sdk, reload)
+    assert 'Warning: strategy flaky did NOT load and is not running: RuntimeError: transient' in said()
+    # Another strategy's failure does not make a deployment unconfirmed, and a removed entry is forgotten.
+    assert cli._ack_strategy_config(sdk, 'other', present=False) is True
+    (tmp_path / 'strategy_runtime.yaml').write_text(yaml.safe_dump({'strategies': []}))
+    reply = asyncio.run(StrategyServiceApi(runtime).reload_strategies())
+    cli._handle_strategies(sdk, reload)
+    assert 'did NOT load' not in said()
+
+
+# ── tables on a narrow terminal ──────────────────────────────────────────────
+
+@pytest.mark.parametrize('width', [70, 80, 100, 120, 200])
+def test_a_table_gives_up_its_texts_before_its_figures(monkeypatch, width):
+    """`mmr risk` on a terminal of 80 printed each limit without its value."""
+    import pandas as pd
+    out = io.StringIO()
+    monkeypatch.setattr(cli, 'console', Console(file=out, width=width, no_color=True))
+    cli.print_df(pd.DataFrame([
+        dict(limit='max_daily_loss', value=3000.0, count=15, description='Max daily loss before new openings are blocked (account)'),
+        dict(limit='max_leverage', value=1.0, count=7, description='x' * 400)]), title='Risk Limits')
+    lines = out.getvalue().splitlines()
+    assert max(map(len, lines)) <= width
+    row = next(line for line in lines if 'max_daily_loss' in line)
+    assert '3,000.00' in row and ' 15 ' in row
+    said = ' '.join(' '.join(line.split('│')[4].split()) for line in lines if line.startswith('│'))
+    assert 'Max daily loss before new openings are blocked (account)' in said        # wraps, and is whole
+    assert len(lines) < 14                                                            # 400 letters are cut
+
+
+def test_a_table_that_fits_or_cannot_be_helped_is_left_as_it_was(monkeypatch):
+    from rich.table import Table
+    for columns, width in ((['a', 'b'], 80), ([f'column_{i}' for i in range(30)], 80)):
+        table = Table()
+        for name in columns:
+            table.add_column(name, no_wrap=True)
+        table.add_row(*['1'] * len(columns))
+        cli._give_figures_their_width(table, width)
+        assert all(column.no_wrap and column.width is None and column.min_width is None for column in table.columns)
+
+
+# ── an instrument a strategy trades has to stay known ────────────────────────
+
+@pytest.mark.parametrize('currency, primary, universe', [
+    ('USD', 'NASDAQ', 'downloads'), ('USD', 'ARCA', 'downloads'), ('AUD', 'ASX', 'asx'), ('HKD', 'SEHK', 'strategies'), ('GBP', 'LSE', 'strategies')])
+def test_a_stock_is_registered_where_its_refresh_job_can_serve_it(currency, primary, universe):
+    """One ASX stock in `downloads` failed the nightly US refresh, every night."""
+    row = SimpleNamespace(currency=currency, primaryExchange=primary, exchange='SMART')
+    assert cli.universe_an_instrument_is_registered_in(row) == universe
+
+
+def test_verify_fails_for_a_strategy_that_runs_without_bars():
+    """The trader empties `portfolio` at its start. A strategy whose instrument stood there alone was
+    RUNNING and blind after a restart, and `verify` passed (paper, 2026-12-22)."""
+    from trader.strategy.strategy_runtime import StrategyRuntime
+    runtime = StrategyRuntime.__new__(StrategyRuntime)
+    held = Contract(conId=71294096, symbol='PLS', secType='STK', exchange='ASX', currency='AUD')
+    strategy = SimpleNamespace(name='rsi')
+    runtime.strategy_implementations = [strategy]
+    runtime._say_declared_conid(strategy, 71294096, [], reconciling=True)
+    runtime._say_declared_conid(SimpleNamespace(name='retired'), 5437, [], reconciling=True)
+    assert runtime._unanswered_conids() == {'rsi': ['71294096']}
+    said = cli.blind_strategies_words({'unanswered_conids': runtime._unanswered_conids()})
+    assert said.startswith('rsi: conId 71294096 - no row in the local catalogue') and 'NO bars' in said
+    runtime._say_declared_conid(strategy, 71294096, [held], reconciling=True)            # registered again
+    assert runtime._unanswered_conids() == {}
+    assert cli.blind_strategies_words({'unanswered_conids': {}}) is None is cli.blind_strategies_words({}) is cli.blind_strategies_words(None)
+
+
+@pytest.mark.parametrize('blocking, said', [('none', False), (None, False), ('opens until its fills are known', True)])
+def test_a_working_stop_is_not_an_intent_to_resolve_by_hand(screen, blocking, said):
+    """`strategies intents` counted two healthy protective stops as blocking and said how to resolve them."""
+    row = dict(intent_id='auto-1', kind='PROTECTIVE', status='WORKING', strategy='g6', conid=1, blocking=blocking)
+    cli._handle_strategy_intents(SimpleNamespace(list_execution_intents=lambda *a, **k: [row]),
+                                 SimpleNamespace(strategy=None, conid=None, all=False))
+    assert ('resolve-intent' in screen.getvalue()) is said
+
+
+@pytest.mark.parametrize('rows, said', [
+    ([dict(strategy='g6', conid=193494541, quantity=137.0, protective_order_id=328), dict(strategy='other', conid=1, quantity=5.0)], 'stop (order 328) stays'),
+    ([dict(strategy='g6', conid=193494541, quantity=137.0, protective_order_id=None)], 'it has NO protective stop'),
+    ([dict(strategy='other', conid=1, quantity=5.0)], False), ([dict(strategy='g6', conid=2, quantity=0.0)], False), (None, False)])
+def test_switching_a_strategy_off_says_what_it_still_holds(screen, rows, said):
+    def holdings():
+        if rows is None:
+            raise ConnectionError('strategy_service is down')
+        return rows
+    sdk = SimpleNamespace(disable_strategy=lambda name: SuccessFail.success(), strategy_holdings=holdings)
+    cli._handle_strategies(sdk, cli.build_parser().parse_args(['strategies', 'disable', 'g6']))
+    out = ' '.join(screen.getvalue().split())
+    assert 'Disabled: g6' in out and ('It still holds 137 of conId 193494541: ' in out) is bool(said) and 'conId 1:' not in out
+    assert not said or said in out

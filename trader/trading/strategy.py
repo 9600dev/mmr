@@ -403,9 +403,25 @@ class StrategyConfig():
 _REFUSED_ENTRY = 'strategy_runtime.yaml entry refused, its deployment retired, every other entry applied - '
 
 
+# And for one that was accepted and whose strategy could not be loaded: its file
+# raised, or has nothing the live service can call.
+_NOT_LOADED = 'strategy_runtime.yaml entry accepted, its strategy did not load - '
+
+
 def refused_entry_warning(name: str, reason: str) -> str:
     import json
     return '{}{}: {}'.format(_REFUSED_ENTRY, json.dumps(str(name)), reason)
+
+
+def not_loaded_warning(name: str, reason: str) -> str:
+    import json
+    return '{}{}: {}'.format(_NOT_LOADED, json.dumps(str(name)), reason)
+
+
+def not_loaded_in(warnings: Optional[List[Any]]) -> Dict[str, str]:
+    """The strategies a reload's warnings say did not load: {name: reason}."""
+    return refused_entries_in([_REFUSED_ENTRY + line[len(_NOT_LOADED):] for line in warnings or []
+                               if isinstance(line, str) and line.startswith(_NOT_LOADED)])
 
 
 def refused_entries_in(warnings: Optional[List[Any]]) -> Dict[str, str]:

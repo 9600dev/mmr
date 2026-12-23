@@ -731,8 +731,8 @@ tests always do). The routing, the reasons and every pulse word in full are in
 - `event loop lag` at WARNING means something blocked the loop; run with
   `MMR_ASYNCIO_DEBUG=1` to name it. `TRADER_NODEBUG` is a log level only.
 - After a restart run `mmr verify`: it asks IB live and exits non-zero on FAIL.
-  Its rows `executor`, `disk` and `daily_loss` are there only when something is
-  wrong.
+  Its rows `executor`, `disk`, `daily_loss` and `strategy_instruments` are there
+  only when something is wrong.
 
 ## Key ZMQ Ports
 

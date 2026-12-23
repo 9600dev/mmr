@@ -24,7 +24,7 @@ from trader.strategy.auto_executor import AutoExecutor, read_trader_identity
 from trader.strategy.parameters import session_bar_ts
 from trader.strategy.signal_handoff import build_signal_work
 from trader.trading.strategy import Signal, Strategy, StrategyConfig, StrategyContext, StrategyState
-from trader.trading.strategy import refused_entry_warning
+from trader.trading.strategy import not_loaded_warning, refused_entry_warning
 from collections.abc import Mapping
 from typing import Any, cast, Dict, List, Optional
 
@@ -1227,6 +1227,9 @@ class StrategyRuntime():
         # Entries of the applied strategy_runtime.yaml the runtime refused
         # ({name: reason}): each is retired until the file changes.
         status['refused_entries'] = dict(self.__dict__.get('_refused_entries') or {})
+        # Instruments a loaded strategy declares and the catalogue has no row
+        # for ({name: [conId as written]}): it receives no bars for them.
+        status['unanswered_conids'] = self._unanswered_conids()
         status['event_loop_lag_seconds'] = getattr(self, '_event_loop_lag_seconds', 0.0)
         status['signal_audit_pending'] = len(getattr(self, '_signal_audit_tasks', ()))
         status['signal_audit_overflow'] = getattr(self, '_signal_audit_overflow', 0)
@@ -2899,6 +2902,7 @@ class StrategyRuntime():
             record = {'attempts': 0, 'fingerprint': None}
         record['attempts'] = int(record.get('attempts') or 0) + 1
         record['fingerprint'] = fingerprint or record.get('fingerprint')
+        record['error'] = _error_words(ex) if isinstance(ex, BaseException) else str(ex)
         failures[name] = record
         if record['attempts'] >= _MAX_LOAD_ATTEMPTS:
             logging.error('failed to load strategy %s (%s) after %d attempts — giving up until its YAML '
@@ -2906,6 +2910,20 @@ class StrategyRuntime():
         else:
             logging.error('failed to load strategy %s (%s): %s — will retry on the next reconcile '
                           '(attempt %d/%d)', name, class_name, ex, record['attempts'], _MAX_LOAD_ATTEMPTS)
+
+    def _unanswered_conids(self) -> Dict[str, List[str]]:
+        loaded = {strategy.name for strategy in list(self.strategy_implementations)}
+        unanswered: Dict[str, List[str]] = {}
+        for name, written in sorted(self.__dict__.get('_declared_conids_unanswered') or ()):
+            if name in loaded:
+                unanswered.setdefault(name, []).append(written)
+        return unanswered
+
+    def not_loaded_warnings(self) -> List[str]:
+        """One line per configured strategy that is not running because its load
+        failed, for the reply to a reload: only the service's log said why."""
+        return [not_loaded_warning(name, str(record.get('error') or 'see the strategy service log'))
+                for name, record in sorted((self.__dict__.get('_load_failures') or {}).items())]
 
     def _say_refused_entries(self, refusal: StrategyEntriesRefused, file_mtime: float) -> None:
         """Name the entries ``config_loader`` refused, at ERROR, once per
@@ -2957,6 +2975,10 @@ class StrategyRuntime():
         for strategy in list(self.strategy_implementations):
             if strategy.name not in names:
                 self._retire_strategy(strategy)
+        # A failed load of an entry that is gone is nobody's: it was "retried" on
+        # every reconcile for as long as the service ran.
+        for gone in set(self.__dict__.get('_load_failures') or {}) - set(names):
+            del self._load_failures[gone]
         # From here the file is applied entry by entry (owner decision 22). An
         # entry that cannot be offered to the loader is a REFUSED ENTRY: the
         # deployment loaded under its name is retired (it opens nothing; its

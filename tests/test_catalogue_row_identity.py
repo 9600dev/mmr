@@ -4675,6 +4675,15 @@ def test_deploy_does_not_register_a_conid_some_universe_already_holds(db, tmp_pa
     assert stored(db, 'downloads') == [] and service.ib_requests == []
 
 
+def test_deploy_registers_an_instrument_that_only_the_portfolio_knows(db, tmp_path, monkeypatch, capsys):
+    """`portfolio` is emptied at every start of trader_service: a strategy whose instrument stood
+    there alone was RUNNING without a bar after the next restart (paper, 2026-12-22)."""
+    accessor_for(db).update(Universe('portfolio', [definition(**AAPL)]))
+    _deploy(db, tmp_path, monkeypatch, capsys, lambda contract: [details(**AAPL)], 265598)
+    accessor_for(db).update(Universe('portfolio', []))
+    assert [row.conId for row in stored(db, 'downloads')] == [265598]
+
+
 @pytest.mark.xfail(strict=True, reason='decision needed: 19 (what a catalogue writer may store; BUG-70, handed back by '
                                        'fix unit U23) - the deploy-time registration appends resolved[0] to '
                                        '`downloads` without comparing its conId with the one deployed')

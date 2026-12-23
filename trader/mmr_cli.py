@@ -311,6 +311,42 @@ def _frame_json(df, title, notes=None):
     return _json_dumps(document)
 
 
+def _give_figures_their_width(table, width: int) -> None:
+    """Take what a table is too wide by from its long texts, not from every
+    column alike: that took a narrow column whole. `mmr risk` on a terminal of 80
+    printed each limit without its value. A text of up to three lines wraps, a
+    longer one is cut as before. Nothing changes for a table that fits, or that
+    has no text long enough to give way."""
+    from rich.text import Text
+
+    def drawn(cell) -> Text:
+        return cell if isinstance(cell, Text) else Text.from_markup(str(cell))
+    natural = [max(drawn(cell).cell_len for cell in (column.header, *column.cells)) for column in table.columns]
+    room = width - 3 * len(natural) - 1
+    if sum(natural) <= room:
+        return
+    texts = sorted((size, at) for at, size in enumerate(natural)
+                   if size > 14 and table.columns[at].justify != 'right')
+    left = room - (sum(natural) - sum(size for size, _ in texts))
+    if not texts or left < 8 * len(texts):
+        return
+    for done, (size, at) in enumerate(texts):
+        share = min(size, left // (len(texts) - done))
+        left -= share
+        column = table.columns[at]
+        column.width, column.ratio, column.min_width = share, None, None
+        column.no_wrap, column.overflow = False, 'fold'
+        for row, cell in enumerate(column._cells):
+            text = drawn(cell)
+            if text.cell_len > 3 * share:
+                text = text.copy()
+                text.truncate(3 * share, overflow='ellipsis')
+                column._cells[row] = text
+    for at, size in enumerate(natural):
+        if all(at != other for _, other in texts):
+            table.columns[at].min_width = size
+
+
 def print_df(df, title=None, notes=None):
     """Render a pandas DataFrame as a rich table (or JSON if _json_mode).
 
@@ -368,6 +404,7 @@ def print_df(df, title=None, notes=None):
             else:
                 cells.append('[dim]-[/dim]' if val is None or type(val).__name__ == 'NaTType' else _helper_cell(val))
         table.add_row(*cells)
+    _give_figures_their_width(table, console.width)
 
     # Use pager for tall output (more rows than terminal height)
     import shutil
@@ -5325,7 +5362,9 @@ def _handle_strategy_intents(mmr: MMR, args: argparse.Namespace):
         console.print('[green]No ' + ('' if args.all else 'active ') + 'execution intents.[/green]')
         return
     print_df(pd.DataFrame(_flatten_for_table(rows)), title='Execution intents' + ('' if args.all else ' (active)'))
-    blocking = [r for r in rows if r.get('blocking')]
+    # The executor says "none" in words: a working protective stop was counted, and
+    # the advice below is the last thing to do with one.
+    blocking = [r for r in rows if str(r.get('blocking') or 'none') != 'none']
     if blocking:
         console.print(f'[yellow]{len(blocking)} intent(s) currently block opens or exits. An intent with NO '
                       'broker order (check `mmr orders`/`mmr trades`) can be resolved with:\n'
@@ -7247,6 +7286,7 @@ def _handle_strategies(mmr: MMR, args: argparse.Namespace):
         result = mmr.disable_strategy(args.name)
         if result.is_success():
             print_status(f'Disabled: {args.name}')
+            _say_what_it_still_holds(mmr, args.name)
         else:
             print_status(f'Disable failed: {result.error}', success=False)
     elif action == 'reload':
@@ -7256,15 +7296,19 @@ def _handle_strategies(mmr: MMR, args: argparse.Namespace):
         # (`_ack_strategy_config`) does not say this, and arms nothing.
         result = mmr.reload_strategies(recheck_arming=True)
         if result.is_success():
-            from trader.trading.strategy import refused_entries_in
+            from trader.trading.strategy import not_loaded_in, refused_entries_in
             refused = refused_entries_in(getattr(result, 'warnings', None))
-            if refused and _json_mode:
+            not_loaded = not_loaded_in(getattr(result, 'warnings', None))
+            if (refused or not_loaded) and _json_mode:
                 print(_json_dumps({'success': True, 'message': 'Strategies reloaded',
-                                   'refused_entries': refused}))
+                                   **({'refused_entries': refused} if refused else {}),
+                                   **({'not_loaded': not_loaded} if not_loaded else {})}))
             else:
                 print_status('Strategies reloaded')
                 for name, reason in refused.items():
                     _say_refused_entry(name, reason)
+                for name, reason in not_loaded.items():
+                    _print_words(f'Warning: strategy {name} did NOT load and is not running: {reason}', 'yellow')
         else:
             print_status(f'Reload failed: {result.error}', success=False)
     elif action == 'adopt':
@@ -9270,7 +9314,7 @@ def _ack_strategy_config(mmr, name, present, expected=None, source_hash=None):
         # applied the rest (owner decision 22). This acknowledgment judges its
         # own entry: another entry's refusal is said and does not make this
         # one unconfirmed; its own is the failure, with the runtime's reason.
-        from trader.trading.strategy import refused_entries_in
+        from trader.trading.strategy import not_loaded_in, refused_entries_in
         refused = refused_entries_in(getattr(result, 'warnings', None))
         for other, reason in refused.items():
             if other != name:
@@ -9282,6 +9326,9 @@ def _ack_strategy_config(mmr, name, present, expected=None, source_hash=None):
             raise RuntimeError('runtime did not return an applied deployment snapshot')
         deployed = next((s for s in strategies if s.name == name), None)
         if present:
+            not_loaded = not_loaded_in(getattr(result, 'warnings', None))
+            if deployed is None and name in not_loaded:
+                raise RuntimeError(f'the strategy did not load and is not running: {not_loaded[name]}')
             if deployed is None or not getattr(deployed, 'deployment_generation', ''):
                 raise RuntimeError('runtime did not acknowledge a loaded generation')
             if expected is not None:
@@ -9307,6 +9354,35 @@ def _ack_strategy_config(mmr, name, present, expected=None, source_hash=None):
     except Exception as ex:
         print_status(f'Configuration saved for {name}, but runtime application is unconfirmed: {ex}', success=False)
         return False
+
+
+def _say_what_it_still_holds(mmr: Any, name: str) -> None:
+    """Switched off or removed, a strategy sells nothing by that alone, and the
+    command said nothing of the shares it had. A report: it never fails."""
+    if _json_mode or mmr is None:
+        return
+    try:
+        for row in mmr.strategy_holdings():
+            quantity = float(row.get('quantity') or 0)
+            if row.get('strategy') != name or not quantity:
+                continue
+            stop = row.get('protective_order_id')
+            _print_words(f'It still holds {figure_in_full(quantity)} of conId {row["conid"]}: '
+                         + (f'its protective stop (order {stop}) stays' if stop else 'it has NO protective stop')
+                         + ', and so does a timed exit if it has one. `mmr close` with the ticker sells them now.', 'yellow')
+    except Exception as ex:
+        logging.debug('what %s still holds could not be read: %s', name, ex)
+
+
+def universe_an_instrument_is_registered_in(definition: Any) -> str:
+    """The universe an instrument is registered in when a strategy is deployed on
+    it or its bars are downloaded. The nightly refresh of `downloads` asks a vendor of US listings: one ASX
+    stock in it made the whole job fail, every night. `asx` is what the template's
+    ASX jobs refresh; no job touches `strategies`."""
+    if str(getattr(definition, 'currency', '') or '') == 'USD':
+        return 'downloads'
+    venue = str(getattr(definition, 'primaryExchange', '') or getattr(definition, 'exchange', '') or '')
+    return 'asx' if venue == 'ASX' else 'strategies'
 
 
 def _handle_strategy_deploy(args: argparse.Namespace, mmr=None):
@@ -9464,13 +9540,18 @@ def _handle_strategy_deploy(args: argparse.Namespace, mmr=None):
                 duckdb_path,
                 container_cfg.get('universe_library', 'Universes'),
             )
-            # Which conids aren't already in ANY universe?
+            # Which conids aren't already in a universe that LASTS? `portfolio`
+            # is emptied at every start of trader_service and filled with what is
+            # held then: a strategy whose instrument stood there alone went on
+            # RUNNING without a bar after the next restart.
             unregistered = []
             for cid in args.conids:
                 found = False
                 try:
                     # Iterate all universes to check membership
                     for u_name in accessor.list_universes():
+                        if u_name == 'portfolio':
+                            continue
                         u = accessor.get(u_name)
                         if u and any(sd.conId == int(cid) for sd in u.security_definitions):
                             found = True
@@ -9489,13 +9570,6 @@ def _handle_strategy_deploy(args: argparse.Namespace, mmr=None):
                 )
                 try:
                     rpc_mmr.connect()
-                    target_universe = 'downloads'
-                    # Not wrapped: get() returns an EMPTY universe for a name
-                    # that does not exist, so it only raises when the stored
-                    # one could not be read — and replacing a universe that
-                    # could not be read with a new one-member universe is how
-                    # `downloads` would be lost. The outer handler reports it.
-                    u = accessor.get(target_universe)
                     # Resolve each conid via IB. SDK.resolve(int) is
                     # local-DB-only by design — we have to go through
                     # resolve_contract (live IB reqContractDetails) for
@@ -9512,18 +9586,25 @@ def _handle_strategy_deploy(args: argparse.Namespace, mmr=None):
                         except Exception as ex:
                             if not _json_mode:
                                 console.print(f'[yellow]  could not resolve conId {escape(str(cid))}: {escape(str(ex))}[/yellow]')
-                    if new_defs:
+                    for target_universe in sorted({universe_an_instrument_is_registered_in(sd) for sd in new_defs}):
+                        mine = [sd for sd in new_defs if universe_an_instrument_is_registered_in(sd) == target_universe]
+                        # Not wrapped: get() returns an EMPTY universe for a name
+                        # that does not exist, so it only raises when the stored
+                        # one could not be read — and replacing a universe that
+                        # could not be read with a new one-member universe is how
+                        # `downloads` would be lost. The outer handler reports it.
+                        u = accessor.get(target_universe)
                         if u is None:
-                            u = Universe(name=target_universe, security_definitions=list(new_defs))
+                            u = Universe(name=target_universe, security_definitions=list(mine))
                         else:
                             existing_ids = {sd.conId for sd in u.security_definitions}
-                            for sd in new_defs:
+                            for sd in mine:
                                 if sd.conId not in existing_ids:
                                     u.security_definitions.append(sd)
                         accessor.update(u)
                         if not _json_mode:
-                            for sd in new_defs:
-                                console.print(f'[dim]  registered {escape(str(sd.symbol))} (conId {escape(str(sd.conId))}) in universe {target_universe!r}[/dim]')
+                            for sd in mine:
+                                console.print(f'[dim]  registered {escape(str(sd.symbol))} (conId {escape(str(sd.conId))}) in universe {escape(repr(target_universe))}[/dim]')
                 finally:
                     try: rpc_mmr.close()
                     except Exception: pass
@@ -9583,6 +9664,7 @@ def _handle_strategy_undeploy(args: argparse.Namespace, mmr=None):
         return
 
     print_status(f'Undeployed strategy: {name}')
+    _say_what_it_still_holds(mmr, name)
 
 
 def _executor_account_check(runtime_status: Optional[dict]) -> Optional[tuple]:
@@ -9956,6 +10038,18 @@ def login_account_row(raw: Any) -> Optional[tuple]:
                     'the gateway is logged in as')
 
 
+def blind_strategies_words(runtime_status: Any) -> Optional[str]:
+    """What `mmr verify` says while a loaded strategy declares an instrument the
+    catalogue has no row for: it is RUNNING and receives no bars. None when there
+    is none, and for a service that does not say. Pure."""
+    stated = runtime_status.get('unanswered_conids') if isinstance(runtime_status, dict) else None
+    if not isinstance(stated, dict) or not stated:
+        return None
+    return ('; '.join(f'{name}: conId {", ".join(str(conid) for conid in conids)}' for name, conids in sorted(stated.items()))
+            + ' - no row in the local catalogue, so the strategy receives NO bars for it whatever its state says. '
+              '`mmr universe add downloads TICKER --exchange X --currency Y` brings it back within 30 s')
+
+
 def daily_loss_line(raw: Any) -> Optional[str]:
     """What `mmr status` and `mmr verify` say while the daily-loss check
     refuses every opening of the account; None otherwise, and for a service
@@ -10219,6 +10313,9 @@ def _collect_stack_checks(exchanges: str = 'NYSE,ASX',
         record('strategy_roster', 'SKIP', 'no auto_execute strategies in strategy_runtime.yaml')
     else:
         record('strategy_roster', 'SKIP', 'strategy_service unreachable')
+    _blind = blind_strategies_words(runtime_status)
+    if _blind is not None:
+        record('strategy_instruments', 'FAIL', _blind)
 
     # -- the executor's holdings belong to another account than the trader's (decision 2) --
     frozen = _executor_account_check(runtime_status)
@@ -14885,10 +14982,11 @@ def _resolve_download_listing(symbol: str, source: str, accessor, rpc_mmr,
     # get() gives an empty universe for a missing name; it raises only when
     # the stored universe could not be read, and that must not be answered by
     # writing a new one over it.
-    universe = accessor.get('downloads')
+    lasting = universe_an_instrument_is_registered_in(sec_def)
+    universe = accessor.get(lasting)
     if universe is None:
         from trader.data.universe import Universe
-        universe = Universe(name='downloads', security_definitions=[sec_def])
+        universe = Universe(name=lasting, security_definitions=[sec_def])
     elif not any(sd.conId == sec_def.conId for sd in universe.security_definitions):
         universe.security_definitions.append(sec_def)
     accessor.update(universe)
@@ -15060,7 +15158,7 @@ def _handle_data_download(args: argparse.Namespace):
                 symbol, source, accessor, rpc_mmr,
                 exchange=exchange_hint, currency=currency_hint)
             if registered and not _json_mode:
-                console.print(f'[dim]  registered {escape(str(symbol))} → conId {escape(str(sec_def.conId))} in universe "downloads"[/dim]')
+                console.print(f'[dim]  registered {escape(str(symbol))} → conId {escape(str(sec_def.conId))} in universe "{escape(universe_an_instrument_is_registered_in(sec_def))}"[/dim]')
         if sec_def is not None and not refusal:
             refusal = _listing_source_mismatch(sec_def, source)
         if refusal:
