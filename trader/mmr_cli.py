@@ -6664,7 +6664,7 @@ def _quote_units_per_currency(mmr: MMR, con_id: Optional[int], currency: str) ->
     from trader.sdk import price_magnifier
     try:
         mmr._resolve_contract(con_id)
-        return price_magnifier(mmr.last_resolved)
+        return price_magnifier(getattr(mmr, 'last_resolved', None))
     except Exception as ex:
         logging.warning('protect: the price unit of conId %s could not be read (%s: %s); the trigger is judged '
                         'against the price the portfolio states', con_id, type(ex).__name__, ex)
@@ -6712,7 +6712,7 @@ def _handle_protect(mmr: MMR, args: argparse.Namespace):
                     mark = float(match.iloc[0].get('mktPrice'))
                 except (TypeError, ValueError):
                     mark = None
-                if mark is not None:
+                if mark is not None and str(match.iloc[0].get('secType') or 'STK') == 'STK' and not getattr(args, 'force', False):
                     mark *= _quote_units_per_currency(mmr, con_id, currency)
 
     qty = abs(args.quantity) if args.quantity else (abs(pos_size) if pos_size else None)

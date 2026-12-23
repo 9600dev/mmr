@@ -899,6 +899,7 @@ def test_a_table_gives_up_its_texts_before_its_figures(monkeypatch, width):
     import pandas as pd
     out = io.StringIO()
     monkeypatch.setattr(cli, 'console', Console(file=out, width=width, no_color=True))
+    monkeypatch.setattr(cli, '_json_mode', False)      # a test before this one may have left it on
     cli.print_df(pd.DataFrame([
         dict(limit='max_daily_loss', value=3000.0, count=15, description='Max daily loss before new openings are blocked (account)'),
         dict(limit='max_leverage', value=1.0, count=7, description='x' * 400)]), title='Risk Limits')
@@ -1166,13 +1167,13 @@ def test_a_file_or_a_pipe_is_wide_unless_a_width_is_stated(monkeypatch, stated, 
 # ── shares quoted in hundredths of their currency ────────────────────────────
 # Paper, 2026-12-23: VOD in London quoted, sent and filled at 126.45 (pence), held at 1.2644 (GBP).
 
-def _in_london(magnifier=100, mark=1.2644, currency='GBP'):
+def _in_london(magnifier=100, mark=1.2644, currency='GBP', sec_type='STK'):
     import pandas as pd
     listing = SimpleNamespace(symbol='VOD', currency=currency, priceMagnifier=magnifier)
     sent = []
     mmr = SimpleNamespace(last_resolved=listing, asked=[], sent=sent, _fx_rates=lambda: {'CAD': 1.0, 'USD': 1.4},
                           portfolio=lambda: pd.DataFrame([{'symbol': 'VOD', 'conId': 7001, 'position': 3.0,
-                                                           'mktPrice': mark, 'currency': currency}]))
+                                                           'mktPrice': mark, 'currency': currency, 'secType': sec_type}]))
     mmr._resolve_contract = lambda con_id: mmr.asked.append(con_id)
     mmr.place_protective_order = lambda **order: sent.append(order) or SuccessFail.success(obj=None)
     return mmr
@@ -1193,9 +1194,10 @@ def test_a_stop_in_pence_is_judged_against_the_price_in_pence(screen):
     assert len(mmr.sent) == 2 and '99% away from the market (126.44)' in ' '.join(screen.getvalue().split())
 
 
-def test_no_other_share_waits_for_a_question_about_its_unit(screen):
-    mmr = _in_london(magnifier=1, mark=126.44, currency='USD')
-    _protect(mmr, '--stop', '115')
+@pytest.mark.parametrize('currency, sec_type, words', [('USD', 'STK', ()), ('GBP', 'CASH', ()), ('GBP', 'STK', ('--force',))])
+def test_no_other_holding_waits_for_a_question_about_its_unit(screen, currency, sec_type, words):
+    mmr = _in_london(magnifier=1, mark=126.44, currency=currency, sec_type=sec_type)
+    _protect(mmr, '--stop', '115', *words)
     assert mmr.asked == [] and len(mmr.sent) == 1
 
 

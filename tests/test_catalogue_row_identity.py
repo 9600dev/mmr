@@ -2280,7 +2280,11 @@ def test_protect_of_a_text_that_is_only_near_a_held_ticker_places_nothing(db, ca
     assert [(order['contract'].conId, order['contract'].symbol, order['action'], order['quantity'],
              order['order_type'], order['aux_price']) for order in service.orders] == [
         (held['con_id'], held['symbol'], 'SELL', 140.0, 'STP', 64.5)]
-    assert service.ib_requests == [] and service.local_questions == []
+    # Nothing is asked - but for a holding in pounds the unit its orders are in (pence, for a
+    # London share: 2026-12-23), once, by the held conId and with no text to look up.
+    in_pounds = held['currency'] == 'GBP'
+    assert [(asked.conId, asked.symbol) for asked in service.ib_requests] == [(held['con_id'], '')] * in_pounds
+    assert [question[0] for question in service.local_questions] == [held['con_id']] * in_pounds
 
 
 def holding_sdk(accessor, held, ib=None):
@@ -2380,8 +2384,11 @@ def test_a_dispatched_order_for_the_text_before_a_dot_is_not_traded_from_the_hel
         run_cli(sdk, capsys, *argv)
     assert [(order['contract'].conId, order['contract'].symbol, order['quantity']) for order in service.orders] == [
         (held['con_id'], whole, 25)] * 3
-    assert set(service.asked_of_ib()) == {(typed, 'STK', exchange, '')}, service.asked_of_ib()
-    assert service.local_questions == [(typed, exchange, '', 'STK')] * 3, (
+    # (`protect` asks for the unit of a holding in pounds, by its conId and with no text: 2026-12-23.)
+    in_pounds = held['currency'] == 'GBP'
+    unit = {('', '', '', '')} if in_pounds else set()
+    assert set(service.asked_of_ib()) == {(typed, 'STK', exchange, '')} | unit, service.asked_of_ib()
+    assert service.local_questions == [(typed, exchange, '', 'STK')] * 3 + [(held['con_id'], '', '', 'STK')] * in_pounds, (
         f'the catalogue was asked {service.local_questions}: only the text as typed, once for each of the three '
         f'commands that typed it, and nothing for the held ticker')
 

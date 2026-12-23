@@ -5354,7 +5354,7 @@ class MMR:
                 sym = tc.symbol
                 con_id = tc.conId
 
-        magnifier = price_magnifier(self.last_resolved)
+        magnifier = price_magnifier(getattr(self, 'last_resolved', None))
         return self._strip_own_quotes([normalize_ib_quote({
             'source': 'ib',
             'symbol': sym,
