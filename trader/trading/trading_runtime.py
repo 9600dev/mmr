@@ -5667,6 +5667,25 @@ class Trader():
                     self._invalidate_account_pnl()
                 logging.warning('account PnL subscription unavailable: %s', ex)
 
+    def _daily_loss_refusing_openings(self) -> Optional[dict]:
+        """``{'daily_pnl', 'max_daily_loss'}`` while the daily-loss check
+        refuses every opening of the account, else None. For ``status()``.
+
+        The check reads the ACCOUNT's figure, which nothing showed: `mmr
+        status` adds up the positions'. IB counts a currency purchase as a
+        loss of its whole amount, so the two can be far apart, and every
+        opening was refused with nothing in the status that said why."""
+        try:
+            gate = self.risk_gate
+            daily_pnl, evaluable = self._read_account_daily_pnl()
+            if gate is None or not evaluable:
+                return None
+            limit = float(gate.limits.max_daily_loss)
+            return {'daily_pnl': daily_pnl, 'max_daily_loss': limit} if daily_pnl < -limit else None
+        except Exception as ex:
+            logging.debug('the daily-loss line of the status could not be built: %s', ex)
+            return None
+
     def _read_account_daily_pnl(self) -> tuple[float, bool]:
         """Read one coherent callback checkpoint, without requesting data."""
         lock = getattr(self, '_account_pnl_lock', None)
@@ -11656,6 +11675,9 @@ class Trader():
         # ones that do not block included.
         status['unsettled_reservations'] = self._unsettled_reservation_count()
         status['dropped_ticks'] = getattr(self, 'zmq_pubsub_dropped_ticks', 0)
+        _daily_loss = self._daily_loss_refusing_openings()
+        if _daily_loss is not None:
+            status['daily_loss_refuses_openings'] = _daily_loss
         # Policy a client needs BEFORE it does something irreversible (e.g.
         # cancelling an order it means to replace): the effective value in
         # this process, env overrides included.

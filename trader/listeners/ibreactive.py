@@ -563,6 +563,7 @@ class IBAIORx():
                             contract=c, genericTickList='',
                             snapshot=False, regulatorySnapshot=False),
                         asend_result=False)
+                    self._note_stream_made(hash(c))
                 finally:
                     if delayed:
                         self.ib.reqMarketDataType(1)        # the bracket's close: back to live
@@ -589,10 +590,20 @@ class IBAIORx():
         was made first, the way it was made."""
         self._streaming_contracts[stream_key] = contract
         if made:
+            self._note_stream_made(stream_key)
             if delayed:
                 self._streaming_delayed.add(stream_key)
             else:
                 self._streaming_delayed.discard(stream_key)
+
+    def _note_stream_made(self, stream_key: int) -> None:
+        """When a stream request went out, by the event loop's clock, which is
+        also what a quote's wait is timed by. Off the loop nothing is known."""
+        made_at = self.__dict__.setdefault('_stream_made_at', {})
+        try:
+            made_at[stream_key] = asyncio.get_running_loop().time()
+        except RuntimeError:
+            made_at.pop(stream_key, None)
 
     def _cancel_stream_quietly(self, contract: Contract) -> None:
         """Cancel the contract's current streaming request, if it has one.
@@ -622,6 +633,20 @@ class IBAIORx():
         self._streaming_delayed.discard(key)
         self._cancel_stream_quietly(contract)
         return True
+
+    def _stream_has_settled(self, contract: Contract) -> bool:
+        """Has the instrument's stream run for longer than a quote is waited for?
+
+        Then what it does not show is not on its way: a quiet name has no last
+        trade all night, and every quote of it waited out the four seconds for
+        one, although a request beside a live stream sends nothing (4.1 s each
+        time, 2026-12-22, and `mmr orders` as much). False
+        for a stream whose start is not known: it is waited for as before."""
+        try:
+            made_at = self.__dict__.get('_stream_made_at', {}).get(hash(contract))
+            return made_at is not None and asyncio.get_running_loop().time() - made_at >= PARTIAL_WAIT + EXTRAS_GRACE
+        except (TypeError, ValueError, RuntimeError):
+            return False                    # an unqualified contract has no hash
 
     def _live_ticker(self, contract: Contract):
         """``(ticker, has_stream)``: the instrument's live Ticker, and whether
@@ -1428,6 +1453,9 @@ class IBAIORx():
             if had_stream and existing is not None and any(
                     _populated(x) for x in (existing.last, existing.bid, existing.ask, existing.close)):
                 on_next(existing)
+                if self._stream_has_settled(contract):
+                    _complete_event.set()
+                    _extras_event.set()
 
             # Two-phase wait:
             #   Phase 1 — wait up to PARTIAL_WAIT for bid+ask+last all populated

@@ -442,8 +442,9 @@ mmr                          # trader.cli_front:main (hands a database command t
 ```
 status                       # Service connectivity check; under its table, when the service states them: trader.yaml findings,
                              #   limits changed on the running service, the policy files in force, a gate with no trading filter,
-                             #   self-checks of the order path that failed (`--json`: config_findings, risk_limits_changed,
-                             #   policy_files, trading_filter, failed_self_checks); a failed self-check that is guarded is
+                             #   self-checks of the order path that failed, a daily loss that refuses every opening (`--json`:
+                             #   config_findings, risk_limits_changed, policy_files, trading_filter, failed_self_checks,
+                             #   daily_loss_refuses_openings); a failed self-check that is guarded is
                              #   marked `guarded: the order went on` (`went_on: true` in its entry)
 verify                       # Post-restart stack verification (services, live IB round-trip, the login's account after a reconnect, roster, tick flow); exits non-zero on FAIL
 verify --expect-running 5    # Also assert exactly 5 RUNNING strategies
@@ -730,7 +731,8 @@ tests always do). The routing, the reasons and every pulse word in full are in
 - `event loop lag` at WARNING means something blocked the loop; run with
   `MMR_ASYNCIO_DEBUG=1` to name it. `TRADER_NODEBUG` is a log level only.
 - After a restart run `mmr verify`: it asks IB live and exits non-zero on FAIL.
-  Its rows `executor` and `disk` are there only when something is wrong.
+  Its rows `executor`, `disk` and `daily_loss` are there only when something is
+  wrong.
 
 ## Key ZMQ Ports
 

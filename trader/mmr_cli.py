@@ -1014,6 +1014,15 @@ def _bar_size_arg(text: str) -> str:
     if text not in BarSize.bar_sizes():
         raise argparse.ArgumentTypeError(f'unknown bar size {text!r}: one of {", ".join(BarSize.bar_sizes())}')
     return text
+
+
+def _ticker_arg(text: str) -> str:
+    """A ticker as it is typed: `buy ""` was carried to IB before it failed."""
+    if not text.strip():
+        raise argparse.ArgumentTypeError('the ticker is empty')
+    return text
+
+
 _AMOUNT_HELP = ("Amount in the ACCOUNT's base currency (the one `mmr session` reports as base_currency), "
                 "not the instrument's; converted at the account's FX rate. Auto-calculates quantity")
 
@@ -1119,7 +1128,7 @@ def build_parser() -> argparse.ArgumentParser:
                                    '  snapshot AAPL\n'
                                    '  snap AMD --delayed',
                             formatter_class=fmt)
-    snap_p.add_argument('symbol', help='Symbol to snapshot')
+    snap_p.add_argument('symbol', type=_ticker_arg, help='Symbol to snapshot')
     snap_p.add_argument('--delayed', action='store_true', default=False, help='Use delayed market data')
     snap_p.add_argument('--exchange', default='', help='Exchange hint (e.g. ASX, TSE, SEHK)')
     snap_p.add_argument('--currency', default='', help='Currency hint (e.g. AUD, JPY, HKD)')
@@ -1153,7 +1162,7 @@ def build_parser() -> argparse.ArgumentParser:
                                      '  depth AAPL --no-chart\n'
                                      '  depth AAPL --no-open',
                               formatter_class=fmt)
-    depth_p.add_argument('symbol', help='Symbol to query')
+    depth_p.add_argument('symbol', type=_ticker_arg, help='Symbol to query')
     depth_p.add_argument('--rows', type=int, default=5, help='Number of price levels (default: 5)')
     depth_p.add_argument('--exchange', default='', help='Exchange hint (e.g. ASX, TSE, SEHK)')
     depth_p.add_argument('--currency', default='', help='Currency hint (e.g. AUD, JPY, HKD)')
@@ -1167,7 +1176,7 @@ def build_parser() -> argparse.ArgumentParser:
                                   '  resolve AMD\n'
                                   '  resolve 4391',
                            formatter_class=fmt)
-    res_p.add_argument('symbol', help='Symbol or conId')
+    res_p.add_argument('symbol', type=_ticker_arg, help='Symbol or conId')
     res_p.add_argument('--sectype', default='STK', help='Security type (STK, CASH, OPT, FUT, etc.)')
     res_p.add_argument('--exchange', default='', help='Exchange hint (e.g. ASX, TSE, SEHK)')
     res_p.add_argument('--currency', default='', help='Currency hint (e.g. AUD, JPY, HKD)')
@@ -1179,7 +1188,7 @@ def build_parser() -> argparse.ArgumentParser:
                                   '  buy AAPL --market --amount 5000\n'
                                   '  buy MSFT --limit 420.50 --quantity 25',
                            formatter_class=fmt)
-    buy_p.add_argument('symbol', help='Symbol to buy')
+    buy_p.add_argument('symbol', type=_ticker_arg, help='Symbol to buy')
     buy_p.add_argument('--market', action='store_true', default=False, help='Market order')
     buy_p.add_argument('--limit', type=float, default=None, help='Limit price')
     buy_p.add_argument('--quantity', type=float, default=None, help='Number of shares')
@@ -1198,7 +1207,7 @@ def build_parser() -> argparse.ArgumentParser:
                                    '  sell AAPL --limit 250.00 --quantity 50\n'
                                    '  sell MSFT --market --amount 5000',
                             formatter_class=fmt)
-    sell_p.add_argument('symbol', help='Symbol to sell')
+    sell_p.add_argument('symbol', type=_ticker_arg, help='Symbol to sell')
     sell_p.add_argument('--market', action='store_true', default=False, help='Market order')
     sell_p.add_argument('--limit', type=float, default=None, help='Limit price')
     sell_p.add_argument('--quantity', type=float, default=None, help='Number of shares')
@@ -1263,7 +1272,7 @@ def build_parser() -> argparse.ArgumentParser:
                '  protect AAPL --take-profit 260               # take-profit LMT\n'
                '  protect XYZ --stop 10 --exchange ASX --currency AUD --action SELL',
         formatter_class=fmt)
-    protect_p.add_argument('symbol', help='Symbol to protect (must be an existing position)')
+    protect_p.add_argument('symbol', type=_ticker_arg, help='Symbol to protect (must be an existing position)')
     protect_p.add_argument('--stop', type=float, default=None, help='Stop (STP) trigger price')
     protect_p.add_argument('--trail', type=float, default=None, help='Trailing stop percent (TRAIL)')
     protect_p.add_argument('--take-profit', type=float, default=None, dest='take_profit',
@@ -1509,7 +1518,7 @@ def build_parser() -> argparse.ArgumentParser:
                                      '  listen AAPL\n'
                                      '  listen AMD --topic ticker',
                               formatter_class=fmt)
-    listen_p.add_argument('symbol', help='Symbol to stream')
+    listen_p.add_argument('symbol', type=_ticker_arg, help='Symbol to stream')
     listen_p.add_argument('--topic', default='ticker', help='ZMQ topic filter (default: ticker)')
     listen_p.add_argument('--exchange', default='', help='Exchange hint (e.g. ASX, TSE, SEHK)')
     listen_p.add_argument('--currency', default='', help='Currency hint (e.g. AUD, JPY, HKD)')
@@ -1749,7 +1758,7 @@ def build_parser() -> argparse.ArgumentParser:
     fin_sub = fin_p.add_subparsers(dest='fin_action')
 
     fin_balance_p = fin_sub.add_parser('balance', help='Balance sheet')
-    fin_balance_p.add_argument('symbol', help='Stock ticker (e.g. AAPL)')
+    fin_balance_p.add_argument('symbol', type=_ticker_arg, help='Stock ticker (e.g. AAPL)')
     fin_balance_p.add_argument('--limit', type=int, default=4, help='Number of periods (default: 4)')
     fin_balance_p.add_argument('--timeframe', default='quarterly', choices=['quarterly', 'annual'],
                                help='Timeframe (default: quarterly)')
@@ -1758,7 +1767,7 @@ def build_parser() -> argparse.ArgumentParser:
                                help='Data source (default: %(default)s)')
 
     fin_income_p = fin_sub.add_parser('income', help='Income statement')
-    fin_income_p.add_argument('symbol', help='Stock ticker (e.g. AAPL)')
+    fin_income_p.add_argument('symbol', type=_ticker_arg, help='Stock ticker (e.g. AAPL)')
     fin_income_p.add_argument('--limit', type=int, default=4, help='Number of periods (default: 4)')
     fin_income_p.add_argument('--timeframe', default='quarterly', choices=['quarterly', 'annual'],
                               help='Timeframe (default: quarterly)')
@@ -1767,7 +1776,7 @@ def build_parser() -> argparse.ArgumentParser:
                               help='Data source (default: %(default)s)')
 
     fin_cashflow_p = fin_sub.add_parser('cashflow', help='Cash flow statement')
-    fin_cashflow_p.add_argument('symbol', help='Stock ticker (e.g. AAPL)')
+    fin_cashflow_p.add_argument('symbol', type=_ticker_arg, help='Stock ticker (e.g. AAPL)')
     fin_cashflow_p.add_argument('--limit', type=int, default=4, help='Number of periods (default: 4)')
     fin_cashflow_p.add_argument('--timeframe', default='quarterly', choices=['quarterly', 'annual'],
                                 help='Timeframe (default: quarterly)')
@@ -1776,13 +1785,13 @@ def build_parser() -> argparse.ArgumentParser:
                                 help='Data source (default: %(default)s)')
 
     fin_ratios_p = fin_sub.add_parser('ratios', help='Financial ratios (TTM)')
-    fin_ratios_p.add_argument('symbol', help='Stock ticker (e.g. AAPL)')
+    fin_ratios_p.add_argument('symbol', type=_ticker_arg, help='Stock ticker (e.g. AAPL)')
     fin_ratios_p.add_argument('--source', choices=['massive', 'twelvedata'],
                               default=_src_default(['massive', 'twelvedata'], 'massive'),
                               help='Data source (default: %(default)s)')
 
     fin_filing_p = fin_sub.add_parser('filing', help='10-K filing sections (business, risk_factors)')
-    fin_filing_p.add_argument('symbol', help='Stock ticker (e.g. AAPL)')
+    fin_filing_p.add_argument('symbol', type=_ticker_arg, help='Stock ticker (e.g. AAPL)')
     fin_filing_p.add_argument('--section', default='business', choices=['business', 'risk_factors'],
                               help='Section (default: business)')
     fin_filing_p.add_argument('--limit', type=int, default=1, help='Number of filings (default: 1, most recent)')
@@ -1894,10 +1903,10 @@ def build_parser() -> argparse.ArgumentParser:
     opt_sub = opt_p.add_subparsers(dest='opt_action')
 
     opt_exp_p = opt_sub.add_parser('expirations', aliases=['exp'], help='List expiration dates')
-    opt_exp_p.add_argument('symbol', help='Underlying symbol')
+    opt_exp_p.add_argument('symbol', type=_ticker_arg, help='Underlying symbol')
 
     opt_chain_p = opt_sub.add_parser('chain', help='Options chain snapshot')
-    opt_chain_p.add_argument('symbol', help='Underlying symbol')
+    opt_chain_p.add_argument('symbol', type=_ticker_arg, help='Underlying symbol')
     opt_chain_p.add_argument('-e', '--expiration', default=None,
                              help='Expiration: YYYY-MM-DD, or relative like "90d", "3m" (default: nearest)')
     opt_chain_p.add_argument('--type', dest='contract_type', default=None, choices=['call', 'put'],
@@ -1909,13 +1918,13 @@ def build_parser() -> argparse.ArgumentParser:
     opt_snap_p.add_argument('ticker', help='Option ticker (e.g. O:AAPL270319C00250000)')
 
     opt_impl_p = opt_sub.add_parser('implied', help='Implied probability distribution')
-    opt_impl_p.add_argument('symbol', help='Underlying symbol')
+    opt_impl_p.add_argument('symbol', type=_ticker_arg, help='Underlying symbol')
     opt_impl_p.add_argument('-e', '--expiration', default=None,
                              help='Expiration: YYYY-MM-DD, or relative like "90d", "3m" (default: ~3 months)')
     opt_impl_p.add_argument('--risk-free-rate', type=float, default=0.05, help='Risk-free rate (default: 0.05)')
 
     opt_buy_p = opt_sub.add_parser('buy', help='Buy option contracts')
-    opt_buy_p.add_argument('symbol', help='Underlying symbol')
+    opt_buy_p.add_argument('symbol', type=_ticker_arg, help='Underlying symbol')
     opt_buy_p.add_argument('-e', '--expiration', required=True,
                             help='Expiration: YYYY-MM-DD, or relative like "90d", "3m"')
     opt_buy_p.add_argument('-s', '--strike', type=float, required=True, help='Strike price')
@@ -1925,7 +1934,7 @@ def build_parser() -> argparse.ArgumentParser:
     opt_buy_p.add_argument('--limit', type=float, default=None, help='Limit price per contract')
 
     opt_sell_p = opt_sub.add_parser('sell', help='Sell option contracts')
-    opt_sell_p.add_argument('symbol', help='Underlying symbol')
+    opt_sell_p.add_argument('symbol', type=_ticker_arg, help='Underlying symbol')
     opt_sell_p.add_argument('-e', '--expiration', required=True,
                             help='Expiration: YYYY-MM-DD, or relative like "90d", "3m"')
     opt_sell_p.add_argument('-s', '--strike', type=float, required=True, help='Strike price')
@@ -2098,7 +2107,7 @@ def build_parser() -> argparse.ArgumentParser:
                                        '  propose F BUY --expiration 2027-01-15 --strike 12.5 --right C --quantity 2 --limit 0.35\n'
                                        '                                # ONE option contract: 2 contracts, a limit per unit',
                                 formatter_class=fmt)
-    propose_p.add_argument('symbol', help='Symbol to trade')
+    propose_p.add_argument('symbol', type=_ticker_arg, help='Symbol to trade')
     propose_p.add_argument('action', choices=['BUY', 'SELL'], help='BUY or SELL')
     propose_p.add_argument('--quantity', '-q', type=float, default=None, help='Number of shares')
     propose_p.add_argument('--amount', '-a', type=float, default=None, help=_AMOUNT_HELP)
@@ -3637,6 +3646,8 @@ def _dispatch(mmr: MMR, args: argparse.Namespace) -> bool:
                     # The login of the service's IB session does not manage its
                     # account: nothing for a service that does not state so.
                     result.update(login_account_stated(_raw_status))
+                    if daily_loss_line(_raw_status) is not None:
+                        result['daily_loss_refuses_openings'] = _raw_status['daily_loss_refuses_openings']
                 except Exception:       # noqa: BLE001 - one more thing status could not read
                     _journal_block = None
                     _configuration = {}
@@ -3686,6 +3697,9 @@ def _dispatch(mmr: MMR, args: argparse.Namespace) -> bool:
                     console.print(line)
                 for line in failed_self_check_lines(result.get('failed_self_checks')):
                     console.print(line)
+                _daily_loss = daily_loss_line(result)
+                if _daily_loss is not None:
+                    console.print(f'\n[bold yellow]Daily loss:[/bold yellow] {escape(_daily_loss)}.')
                 _login_row = login_account_row(result)
                 if _login_row is not None:
                     console.print(f'\n[bold red]IB account:[/bold red] {escape(_login_row[1])}')
@@ -4120,6 +4134,30 @@ def _order_size_placed(trade) -> Optional[float]:
     return size if math.isfinite(size) and 0 < size < 1e300 else None
 
 
+def left_without_an_exit(replaced, sent) -> float:
+    """How many of the shares whose working exit an order cancelled are still
+    held and have none now: the largest exit it cancelled less its own size.
+
+    Selling 20 of 120 held behind a trailing stop on all of them cancels that
+    stop - a reduction may not exceed the position - and the reply named the
+    stop and not the 100 it had left bare. 0 when the
+    order is as large as what it cancelled, or its size is not known."""
+    import re
+    try:
+        size = float(sent)
+        cancelled = [float(found.group(1)) for line in (replaced or [])
+                     if (found := re.match(r'cancelled working .+? (?:BUY|SELL) (\S+) ', str(line)))]
+    except (TypeError, ValueError):
+        return 0.0
+    left = max(cancelled, default=0.0) - size
+    return left if math.isfinite(left) and size > 0 and left > 0 else 0.0
+
+
+def _bare_shares_note(symbol: str, left: float) -> str:
+    return (f'{figure_in_full(left)} {symbol} that had a working exit have none now: '
+            f'`mmr protect {symbol} --stop PRICE` (or --trail PERCENT) places one')
+
+
 def _print_trade_result(result, action: str, symbol: str):
     status, ib_messages = _order_status(result.obj) if result.is_success() and result.obj else ('', [])
     # Working exits this order CANCELLED to stay within the position: a sell
@@ -4135,6 +4173,11 @@ def _print_trade_result(result, action: str, symbol: str):
     # it is said in IB's words, beside the broker's status (BUG-441).
     if result.is_success() and result.obj:
         notes += held_order_notes(result.obj, status, notes)
+        # On the screen only: the document is the server's answer. A stock's
+        # only: `protect` takes a ticker.
+        left_bare = left_without_an_exit(replaced, _order_size_placed(result.obj))
+        if left_bare and not _json_mode and getattr(getattr(result.obj, 'contract', None), 'secType', '') == 'STK':
+            notes.append(_bare_shares_note(symbol, left_bare))
     outcome = result.obj if (not result.is_success() and isinstance(result.obj, dict)
                              and 'reduction' in result.obj) else None
     reduction_ids = list((outcome or {}).get('reduction', {}).get('order_ids', []) or [])
@@ -4219,7 +4262,7 @@ def _print_trade_result(result, action: str, symbol: str):
         console.print(f'[red]{escape(str(action))} {escape(str(symbol))}: failed[/red]')
         if result.error:
             _print_words(f'  {result.error}', 'red')
-        if result.exception and str(result.exception) not in str(result.error or ''):
+        if result.exception and str(result.exception).strip() != str(result.error or '').strip():
             _print_words(f'  {result.exception}', 'red')
         if outcome is not None:
             console.print(f'[yellow]  reduction order(s) working: {escape(str(reduction_ids))}[/yellow]')
@@ -4952,6 +4995,15 @@ def _handle_approve(mmr: MMR, args: argparse.Namespace):
 
     result = mmr.approve(args.proposal_id, approver_key=approver_key)
     succeeded, message = _approval_message(args.proposal_id, result)
+    if succeeded and not _json_mode and getattr(result, 'warnings', None):
+        # Asked only when exits were cancelled for it; a report, after the order.
+        try:
+            proposal = mmr.proposal_detail(args.proposal_id) or {}
+            left_bare = left_without_an_exit(result.warnings, proposal.get('quantity'))
+            if left_bare and str(proposal.get('sec_type')) == 'STK':
+                message = f"{message}. {_bare_shares_note(str(proposal.get('symbol')), left_bare)}"
+        except Exception as ex:
+            logging.debug('approve: the shares left without an exit could not be counted: %s', ex)
     print_status(message, success=succeeded)
 
 
@@ -5003,7 +5055,8 @@ def _handle_reject(mmr: MMR, args: argparse.Namespace):
     elif success:
         print_status(f'Proposal #{args.proposal_id} rejected')
     else:
-        print_status(f'Reject failed: proposal #{args.proposal_id} not found or not PENDING/APPROVED',
+        found = 'not found' if before is None else f'is {before.status}, not PENDING or APPROVED'
+        print_status(f'Reject failed: proposal #{args.proposal_id} {found}',
                      success=False)
 
 
@@ -5182,7 +5235,23 @@ def _handle_reservations(mmr: MMR, args: argparse.Namespace):
     if not rows:
         console.print('[green]No order reservations' + (' (including settled)' if include_settled else '') + '.[/green]')
         return
-    print_df(pd.DataFrame(_flatten_for_table(rows)), title='Order reservations')
+    # Every field of a row in one table squeezed most columns to nothing. The
+    # ids `settle` takes come first and whole; --json has the rest.
+    table = Table(title='Order reservations', show_lines=False)
+    for column in ('intent_id', 'client_id', 'order_id'):
+        table.add_column(column, no_wrap=True, overflow='fold')
+    for column in ('conId', 'order', 'at the broker', 'holds', 'since', 'note'):
+        table.add_column(column)
+    for row in rows:
+        seen = row.get('observation') or {}
+        table.add_row(
+            _cell(row.get('intent_id')), _cell(row.get('client_id')), _cell(row.get('order_id')), _cell(row.get('conid')),
+            _cell(f"{row.get('action')} {figure_in_full(row.get('quantity'))}"
+                  + (' (settled)' if row.get('settled') else '')),
+            _cell(f"{seen.get('status')}, {figure_in_full(seen.get('filled'))} filled" if seen else 'not reported'),
+            _cell(figure_in_full(row.get('reserved_quantity')) if row.get('blocking') else '-'),
+            _cell(str(row.get('reserved_at') or row.get('created') or '-')[:19].replace('T', ' ')), _cell(row.get('note') or ''))
+    console.print(table)
     blocking = [r for r in rows if r.get('blocking')]
     if blocking:
         console.print(f'[yellow]{len(blocking)} reservation(s) currently hold reduction capacity. '
@@ -9874,6 +9943,20 @@ def login_account_row(raw: Any) -> Optional[tuple]:
                     'the gateway is logged in as')
 
 
+def daily_loss_line(raw: Any) -> Optional[str]:
+    """What `mmr status` and `mmr verify` say while the daily-loss check
+    refuses every opening of the account; None otherwise, and for a service
+    that states nothing. Pure."""
+    stated = raw.get('daily_loss_refuses_openings') if isinstance(raw, dict) else None
+    try:
+        figure, limit = float(stated['daily_pnl']), float(stated['max_daily_loss'])     # type: ignore[index]
+    except (TypeError, KeyError, ValueError):
+        return None
+    return (f'every new position is refused: IB puts the account at {figure:,.2f} for the day, past max_daily_loss '
+            f'{limit:,.0f} (account base currency). Exits still go out. A currency purchase counts as a loss of '
+            f'its whole amount until IB resets the day')
+
+
 def failed_self_checks_in(raw: Any) -> dict:
     """``{'failed_self_checks': block}`` when the trader_service status ``raw``
     states that a self-check of the order path failed while an order was being
@@ -10061,6 +10144,9 @@ def _collect_stack_checks(exchanges: str = 'NYSE,ASX',
         # The gateway came back on a login that does not manage the account:
         # the service is up, serves every exit and sends no opening until a
         # connection whose login manages it. No row otherwise.
+        _daily_loss = daily_loss_line(service_status)
+        if _daily_loss is not None:
+            record('daily_loss', 'WARN', _daily_loss)
         _login_row = login_account_row(service_status)
         if _login_row is not None:
             record('ib_account', *_login_row)
@@ -11272,7 +11358,11 @@ def _handle_backtests(args: argparse.Namespace):
         if _json_mode:
             print(_json_dumps({'data': rows, 'title': 'Backtest Comparison'}))
             return
-        print_df(pd.DataFrame(rows), title='Backtest Comparison')
+        # A column per run and a row per figure: sixteen columns side by side
+        # left the run's own number blank on a terminal of 150.
+        print_df(pd.DataFrame([{'run': figure, **{f"#{row['id']}": str(row[figure]) for row in rows}}
+                               for figure in rows[0] if figure != 'id' and any(str(row[figure]) for row in rows)]),
+                 title='Backtest Comparison')
         return
 
     if action == 'delete':
@@ -14028,7 +14118,7 @@ def _handle_backtest(args: argparse.Namespace):
     from trader.data.data_access import TickStorage
     from trader.data.universe import UniverseAccessor
     from trader.objects import BarSize
-    from trader.simulation.backtester import Backtester, BacktestConfig
+    from trader.simulation.backtester import Backtester, BacktestConfig, NoSuchStrategyClass
 
     container = Container.instance()
     cfg = container.config()
@@ -14114,7 +14204,7 @@ def _handle_backtest(args: argparse.Namespace):
     except FileNotFoundError as e:
         print_status(str(e), success=False)
         return
-    except ValueError as e:
+    except (ValueError, NoSuchStrategyClass) as e:
         print_status(str(e), success=False)
         return
     except Exception as e:
@@ -19437,6 +19527,19 @@ def repl_prompt(service_mode: ReplMode, vi_enabled: bool, get_app: Any = None,
     return repl_prompt_fragments(service_mode.current(), vi_tag, link=link)
 
 
+def _say_interrupted(capability: Optional[str]) -> None:
+    """What Ctrl+C did to the command that was running. Leaning on the keys
+    interrupts this line too, and that ends nothing either."""
+    from trader.cli_front import INTERRUPTED, INTERRUPTED_ORDER
+    may_have_acted = capability in (_CAP_REDUCE, _CAP_OPERATOR, _CAP_APPROVE)
+    for _ in range(3):
+        try:
+            _print_words(INTERRUPTED + (f' {INTERRUPTED_ORDER}' if may_have_acted else ''), 'yellow')
+            return
+        except KeyboardInterrupt:
+            continue
+
+
 def repl(mmr: MMR):
     """Interactive REPL with prompt_toolkit."""
     global _interactive
@@ -19554,6 +19657,13 @@ def repl(mmr: MMR):
 
         try:
             go_on = _dispatch_repl(mmr, args, tokens)
+        except KeyboardInterrupt:
+            # Ctrl+C ends the command, not the session: it closed the REPL with
+            # a traceback, in the middle of whatever was being looked at.
+            _say_interrupted(_capability_of(args.command, args))
+            continue
+        except SystemExit:
+            continue                        # a command that ends a shell's process; it has said why
         except Exception as error:
             # A command that raised where the dispatcher has no guard of its
             # own (the link check before the command; a report the console

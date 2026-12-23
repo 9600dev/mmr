@@ -355,6 +355,10 @@ class _BarTimeline:
         return self._bars.iloc[pos]
 
 
+class NoSuchStrategyClass(AttributeError):
+    """The strategy file has no class of the name asked for; the text lists those it has."""
+
+
 class Backtester:
     def __init__(
         self,
@@ -436,7 +440,7 @@ class Backtester:
             defined = sorted(name for name, item in vars(module).items()
                              if inspect.isclass(item) and issubclass(item, Strategy)
                              and item.__module__ == module_name)
-            raise ValueError(f'{module_path} defines no class {class_name!r}. '
+            raise NoSuchStrategyClass(f'{module_path} defines no class {class_name!r}. '
                              + (f'Its strategies: {", ".join(defined)}' if defined else 'It defines no strategy'))
         if not (inspect.isclass(class_object) and issubclass(class_object, Strategy)):
             raise TypeError(f'{class_name} is not a subclass of Strategy')

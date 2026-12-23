@@ -461,11 +461,32 @@ def hand_over_if_plain(argv: Optional[List[str]] = None) -> None:
     sys.exit(_run_proxied(runtime, name, argv))
 
 
+INTERRUPTED = 'Interrupted.'
+INTERRUPTED_ORDER = ('A request that had already been sent is not taken back: check `mmr orders` and `mmr positions` '
+                     'before typing it again.')
+# The commands that can have changed something at the broker when they are cut short.
+_ACTS_AT_THE_BROKER = frozenset({
+    'buy', 'sell', 'cancel', 'cancel-all', 'to-market', 'close', 'c', 'protect', 'close-all-positions',
+    'resize-positions', 'resize', 'approve', 'options', 'strategies', 'strat', 'reservations'})
+
+
 def main():
-    """The ``mmr`` console script."""
-    hand_over_if_plain()
-    from trader.mmr_cli import main as whole_cli
-    return whole_cli()
+    """The ``mmr`` console script. Ctrl+C ends it with a line and status 130,
+    as a shell expects, where it printed the stack of wherever it stood."""
+    try:
+        hand_over_if_plain()
+        from trader.mmr_cli import main as whole_cli
+        return whole_cli()
+    except KeyboardInterrupt:
+        acts = command_of(sys.argv[1:]) in _ACTS_AT_THE_BROKER
+        print(f'\n{INTERRUPTED}' + (f' {INTERRUPTED_ORDER}' if acts else ''), file=sys.stderr)
+        for stream in (sys.stdout, sys.stderr):
+            try:
+                stream.flush()
+            except Exception:
+                pass
+        # Not sys.exit(): it waits for the threads of a cut-short request.
+        os._exit(130)
 
 
 if __name__ == '__main__':

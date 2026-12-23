@@ -17,6 +17,7 @@ import datetime as dt
 import symtable
 
 import pytest
+from rich.console import Console
 
 from trader import container, mmr_cli
 from trader.data.backtest_store import BacktestRecord, BacktestStore
@@ -82,6 +83,14 @@ def test_confidence_draws_the_row_of_a_run_it_did_not_find(two_runs, capsys):
 def test_the_other_screens_draw_as_they_did(two_runs, capsys, action, shown):
     """Controls: these three passed before and after."""
     assert shown in _draw(capsys, **action)
+
+
+def test_a_comparison_names_every_run_on_a_narrow_screen(two_runs, capsys, monkeypatch):
+    """The run's own number was the column that was squeezed to nothing."""
+    monkeypatch.setattr(mmr_cli, 'console', Console(width=60, no_color=True))
+    out = _draw(capsys, bts_action='compare', run_ids=[2, 1])
+    assert '┃ run ┃ #2 ┃ #1 ┃' in out and '│ class │ Odd [/x] [b] │ RSIStrategy │' in out
+    assert '│ note │' not in out          # a figure no run has takes no row
 
 
 def test_no_function_of_the_command_line_redefines_the_text_cell():

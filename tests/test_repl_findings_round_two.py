@@ -10,13 +10,14 @@ from __future__ import annotations
 import asyncio
 import io
 import logging
+import shlex
 from types import SimpleNamespace
 
 import pytest
 from ib_async import Contract
 from rich.console import Console
 
-from agent_surface_harness import nothing_leaves_the_process  # noqa: F401 (fixture)
+from agent_surface_harness import no_role_from_the_shell, nothing_leaves_the_process  # noqa: F401 (fixtures)
 from approve_pipeline_fakes import CATALOGUE, FX, RecordingRpc, make_sdk
 from test_clientserver_rpc import _free_port
 from test_ideas_score_every_name import Ib
@@ -30,6 +31,7 @@ from trader.sdk import MMR
 from trader.simulation.backtester import Backtester
 from trader.tools.idea_scanner import data_route, IBIdeaScanner
 from trader.trading.order_structure import structural_rejection
+from trader.trading.trading_runtime import Trader
 
 TENCENT = Contract(conId=152791428, symbol='700', secType='STK', exchange='SEHK', primaryExchange='SEHK',
                    currency='HKD')
@@ -151,7 +153,8 @@ def test_a_scan_with_no_price_for_any_row_says_so(monkeypatch):
 # ── an order that is refused, or is not what it looks like ───────────────────
 
 def test_one_refusal_is_printed_once_and_a_second_reason_still_is(screen):
-    cli._print_trade_result(SuccessFail.fail(error='REJECTED: too large', exception=Exception('too large')), 'BUY', 'F')
+    said = 'REJECTED: intent direct:1: too large'
+    cli._print_trade_result(SuccessFail.fail(error=said, exception=Exception(said)), 'BUY', 'F')
     assert screen.getvalue().count('too large') == 1
     cli._print_trade_result(SuccessFail.fail(error='REJECTED', exception=Exception('the cause')), 'BUY', 'F')
     assert 'the cause' in screen.getvalue()
@@ -161,6 +164,63 @@ def test_a_size_that_is_none_is_said_as_a_number():
     from decimal import Decimal
     said = structural_rejection('BUY', Decimal('-1.0'), 'MKT', 0.0, 0.0)      # type: ignore[arg-type]
     assert said == 'the quantity has to be a positive number (got -1.0)'
+
+
+# ── from trading on the paper account ────────────────────────────────────────
+
+TRAIL_120 = 'cancelled working TRAIL SELL 120 S32 (order 89) — reducing orders may not exceed the position'
+
+
+@pytest.mark.parametrize('replaced, sent, left', [
+    ([TRAIL_120], 20, 100.0), ([TRAIL_120], 120, 0.0), ([TRAIL_120], 150, 0.0), ([TRAIL_120], None, 0.0), ([], 20, 0.0),
+    (['cancelled working LMT SELL 130 S32 limit 5.1 (order 102) — reducing', 'cancelled working STP SELL 130 S32 stop 4.3 '
+      '(order 103) — reducing'], 30, 100.0),                                     # a bracket's two legs cover the same shares
+    (['cancelled working STP LMT BUY 40 F stop 9 limit 9.1 (order 7) — reducing'], 15, 25.0),
+    (['a cancel was requested for working STP SELL 50 F (order 4) and its end has not been seen'], 10, 0.0)])
+def test_a_part_exit_counts_the_shares_whose_stop_it_took(replaced, sent, left):
+    assert cli.left_without_an_exit(replaced, sent) == left
+
+
+def test_a_part_sale_that_cancels_the_stop_says_what_is_left_bare(screen, monkeypatch):
+    monkeypatch.setattr(cli, '_order_status', lambda trade: ('Submitted', []))
+    monkeypatch.setattr(cli, 'held_order_notes', lambda *a: [])
+    def printed(sec_type):
+        reply = SuccessFail.success(obj=SimpleNamespace(order=SimpleNamespace(orderId=91, totalQuantity=20.0),
+                                                        contract=SimpleNamespace(secType=sec_type)))
+        reply.warnings = [TRAIL_120]
+        cli._print_trade_result(reply, 'SELL', 'S32')
+        said, _ = ' '.join(screen.getvalue().split()), (screen.seek(0), screen.truncate())
+        return said
+    said = printed('STK')
+    assert '100 S32 that had a working exit have none now' in said and 'mmr protect S32 --stop PRICE' in said
+    assert 'none now' not in printed('OPT')                     # `protect` takes a ticker
+
+
+@pytest.mark.parametrize('daily_pnl, evaluable, said', [
+    (-2345.67, True, True), (-1000.0, True, False), (-10.0, True, False), (-2345.67, False, False)])
+def test_status_and_verify_say_that_the_daily_loss_refuses_every_opening(daily_pnl, evaluable, said):
+    trader = Trader.__new__(Trader)
+    trader.risk_gate = SimpleNamespace(limits=SimpleNamespace(max_daily_loss=1000.0))
+    trader._read_account_daily_pnl = lambda: (daily_pnl, evaluable)               # type: ignore[method-assign]
+    stated = trader._daily_loss_refusing_openings()
+    line = cli.daily_loss_line({'daily_loss_refuses_openings': stated} if stated else {})
+    assert (line is not None) is said
+    if line:
+        assert '-2,345.67' in line and 'Exits still go out' in line
+    trader.risk_gate = None                                                       # a report: it never raises
+    assert trader._daily_loss_refusing_openings() is None
+
+
+def test_the_reservations_are_a_table_that_can_be_read(screen):
+    row = {'intent_id': 'direct:0123456789abcdef0123456789abcdef', 'client_id': 5, 'order_id': 77, 'account': 'DUM000001',
+           'conid': 193494541, 'action': 'SELL', 'quantity': 100.0, 'reserved_at': '2026-12-23T02:34:40.169179+00:00',
+           'observation': {'status': 'Submitted', 'filled': 25.0}, 'blocking': True, 'reserved_quantity': 75.0, 'note': None}
+    mmr = SimpleNamespace(list_order_reservations=lambda account, settled: [row, {**row, 'observation': None, 'blocking': False}])
+    cli._handle_reservations(mmr, SimpleNamespace(res_action=None))
+    said = ' '.join(screen.getvalue().split())
+    for cell in ('direct:0123456789abcdef0123456789abcdef', '77', 'SELL 100', 'Submitted, 25 filled', '75',
+                 '2026-12-23 02:34:40', 'not reported', '1 reservation(s) currently hold reduction capacity'):
+        assert cell in said, cell
 
 
 @pytest.mark.parametrize('order, flags', [
@@ -219,7 +279,7 @@ def test_a_class_the_file_does_not_define_is_answered_with_those_it_does(tmp_pat
     source.write_text('from trader.trading.strategy import Strategy\n'
                       'class First(Strategy):\n    pass\nclass Second(Strategy):\n    pass\n')
     load = Backtester.__new__(Backtester)._load_strategy_class
-    with pytest.raises(ValueError, match="defines no class 'Nope'. Its strategies: First, Second$"):
+    with pytest.raises(AttributeError, match="defines no class 'Nope'. Its strategies: First, Second$"):
         load(str(source), 'Nope')
     assert load(str(source), 'First').__name__ == 'First'
 
@@ -550,3 +610,77 @@ def test_ideas_name_a_ticker_that_was_asked_for_and_is_not_listed(screen):
     cli._handle_ideas(SimpleNamespace(scan_ideas=lambda **k: df), args)
     said = ' '.join(screen.getvalue().split())
     assert 'Not in the list: csl.' in said and '1 volume below 500,000' in said
+
+
+# ── Ctrl+C ───────────────────────────────────────────────────────────────────
+
+@pytest.mark.parametrize('line, says_check', [
+    ('ideas momentum', False), ('orders', False), ('buy F --market --quantity 1', True), ('close F --yes', True),
+    ('approve 3', True), ('protect F --stop 5', True), ('options buy F -e 2027-01-15 -s 5 -r C -q 1 --market', True)])
+def test_ctrl_c_ends_the_command_and_not_the_session(tmp_path, monkeypatch, line, says_check):
+    from test_repl_mode_prompt import _run_repl, _Sdk
+    ran = []
+
+    def dispatched(mmr, args, tokens):
+        ran.append(tokens)
+        if len(ran) == 1:
+            raise KeyboardInterrupt
+        return True
+    monkeypatch.setattr(cli, '_dispatch_repl', dispatched)
+    out = ' '.join(_run_repl(_Sdk('paper'), f'{line}\rstatus\r\x04', tmp_path, monkeypatch).split())
+    assert ran[-1] == ['status'] and len(ran) == 2              # the next command runs, in the same session
+    assert out.count('Interrupted.') == 1 and ('check `mmr orders`' in out) is says_check
+
+
+def test_leaning_on_ctrl_c_does_not_end_it_either(monkeypatch):
+    calls = []
+
+    def print_(words, style):
+        calls.append(words)
+        if len(calls) < 3:
+            raise KeyboardInterrupt
+    monkeypatch.setattr(cli, '_print_words', print_)
+    cli._say_interrupted(cli._CAP_READ)
+    assert calls == ['Interrupted.'] * 3
+
+
+def test_a_command_that_ends_a_shell_s_process_does_not_end_the_session(tmp_path, monkeypatch):
+    from test_repl_mode_prompt import _run_repl, _Sdk
+    ran = []
+
+    def dispatched(mmr, args, tokens):
+        ran.append(tokens)
+        raise SystemExit(1)                                     # `news-search` with the news service down
+    monkeypatch.setattr(cli, '_dispatch_repl', dispatched)
+    _run_repl(_Sdk('paper'), 'news-search x\rstatus\r\x04', tmp_path, monkeypatch)
+    assert ran == [['news-search', 'x'], ['status']]
+
+
+@pytest.mark.parametrize('argv, says_check', [(['ideas'], False), (['--json', 'buy', 'F', '--market'], True), ([], False)])
+def test_ctrl_c_on_a_typed_command_is_a_line_and_status_130(monkeypatch, capsys, argv, says_check):
+    def interrupted():
+        raise KeyboardInterrupt
+    ended = []
+    monkeypatch.setattr(front, 'hand_over_if_plain', interrupted)
+    monkeypatch.setattr(front.os, '_exit', ended.append)
+    monkeypatch.setattr(front.sys, 'argv', ['mmr', *argv])
+    front.main()
+    err = capsys.readouterr().err
+    assert ended == [130] and 'Interrupted.' in err and 'Traceback' not in err
+    assert ('check `mmr orders`' in err) is says_check
+
+
+def test_a_proposal_that_cannot_be_rejected_says_what_it_is(sdk, screen):
+    from trader.trading.proposal import TradeProposal
+    number = sdk._proposal_store().add(TradeProposal(symbol='AMD', action='BUY', quantity=1.0))
+    reject = lambda: cli._handle_reject(sdk, cli.build_parser().parse_args(['reject', str(number)]))      # noqa: E731
+    reject(), reject()
+    assert f'Reject failed: proposal #{number} is REJECTED, not PENDING or APPROVED' in ' '.join(screen.getvalue().split())
+
+
+@pytest.mark.parametrize('line', ['buy "" --market --quantity 1', 'sell " " --market --quantity 1', 'snapshot ""',
+                                  'propose "" BUY --market', 'options buy "" -e 2027-01-15 -s 5 -r C -q 1 --market'])
+def test_an_empty_ticker_is_refused_where_it_is_typed(line, capsys):
+    with pytest.raises(SystemExit):
+        cli.build_parser().parse_args(shlex.split(line))
+    assert 'the ticker is empty' in capsys.readouterr().err
