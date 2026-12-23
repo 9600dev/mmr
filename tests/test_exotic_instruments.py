@@ -494,3 +494,26 @@ def test_listen_follows_a_future_or_an_index(sdk, words, asked, said, monkeypatc
 @pytest.mark.parametrize('pair, hint', [('XAUUSD', '`mmr snapshot XAUUSD --sectype CMDTY`'), ('GBPEUR', 'ask for EURGBP')])
 def test_a_metal_is_no_currency_pair_the_other_way_round(pair, hint):
     assert hint in cli._the_pair_the_other_way_round(f'Could not resolve symbol: {pair}', 'ib')
+
+
+# ── the completion of the prompt ─────────────────────────────────────────────
+
+@pytest.fixture(scope='module')
+def completes():
+    from prompt_toolkit.completion import CompleteEvent
+    from prompt_toolkit.document import Document
+    completer = cli._build_completer(cli.build_parser())
+    return lambda typed: [found.text for found in completer.get_completions(Document(typed), CompleteEvent())]
+
+
+@pytest.mark.parametrize('typed, among, never', [
+    ('po', ['portfolio', 'portfolio-risk'], ['orders']), ('--js', ['--json'], ['portfolio']),
+    ('options ', ['buy', 'chain', 'expirations'], []), ('options b', ['buy'], ['chain']),
+    ('options buy F --s', ['--strike'], ['--stop', '--sectype']),                          # were completed for no subcommand
+    ('options buy F -r ', ['C', 'P'], ['--strike']), ('buy MET --e', ['--exchange', '--expiration'], ['--limit']),
+    ('buy MET --sectype f', ['FUT', 'FOP', 'FUND'], ['STK']), ('protect F --action ', ['BUY', 'SELL'], []),
+    ('universe add x --cu', ['--currency'], []), ('buy MET --quantity ', [], ['--limit']), ('nonsense --', [], ['--json']),
+    ('buy MET ', [], ['BUY', '--limit'])])
+def test_the_prompt_completes_subcommands_options_and_values(completes, typed, among, never):
+    offered = completes(typed)
+    assert set(among) <= set(offered) and not set(never) & set(offered) and (among or not offered)

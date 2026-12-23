@@ -1187,6 +1187,9 @@ def _sectype_arg(text: str) -> str:
     return text
 
 
+_sectype_arg.choices = _SECURITY_TYPES      # type: ignore[attr-defined]      # for the completion of the prompt
+
+
 def _refuse_what_is_only_quoted(symbol: str, sectype: str) -> None:
     """An order for an index or for the continuous series of a future: there is no such contract."""
     kind = str(sectype or '').upper()
@@ -20289,67 +20292,45 @@ def _handle_watch(mmr: MMR, args: argparse.Namespace | None = None):
 # ------------------------------------------------------------------
 
 def _build_completer(parser: argparse.ArgumentParser):
-    """Build a prompt_toolkit completer from the argparse parser."""
+    """Build a prompt_toolkit completer from the argparse parser: the commands, their subcommands, the
+    options of either, and the values of an option that takes one of a list."""
     from prompt_toolkit.completion import Completer, Completion
 
-    # Extract top-level commands and their subcommands + flags
-    commands = {}  # command -> {subcommands: [...], flags: [...]}
-    for action in parser._subparsers._group_actions:
-        for name, subparser in action.choices.items():
-            entry = {'flags': [], 'subcommands': []}
-            for sub_action in subparser._actions:
-                if isinstance(sub_action, argparse._SubParsersAction):
-                    entry['subcommands'] = list(sub_action.choices.keys())
-                elif sub_action.option_strings:
-                    entry['flags'].extend(sub_action.option_strings)
-            commands[name] = entry
+    def read(of: argparse.ArgumentParser) -> dict:
+        """``subcommands`` (name -> what this function reads of it), ``flags`` and, by option, ``values``."""
+        entry: dict = {'subcommands': {}, 'flags': [], 'values': {}}
+        for action in of._actions:
+            if isinstance(action, argparse._SubParsersAction):
+                entry['subcommands'] = {name: read(sub) for name, sub in action.choices.items()}
+            else:
+                entry['flags'].extend(action.option_strings)
+                values = action.choices or getattr(action.type, 'choices', None)
+                if values:
+                    entry['values'].update(dict.fromkeys(action.option_strings, [str(value) for value in values]))
+        return entry
 
-    # Global flags
-    global_flags = []
-    for action in parser._actions:
-        if action.option_strings:
-            global_flags.extend(action.option_strings)
+    whole = read(parser)
 
     class MMRCompleter(Completer):
         def get_completions(self, document, complete_event):
-            text = document.text_before_cursor
-            words = text.split()
+            typed = document.text_before_cursor.split()
             word = document.get_word_before_cursor(WORD=True)
-
-            if not words or (len(words) == 1 and not text.endswith(' ')):
-                # Completing the command itself
-                for cmd in sorted(commands.keys()):
-                    if cmd.startswith(word):
-                        yield Completion(cmd, start_position=-len(word))
-                for flag in global_flags:
-                    if flag.startswith(word):
-                        yield Completion(flag, start_position=-len(word))
-            elif len(words) >= 1:
-                cmd = words[0]
-                entry = commands.get(cmd, {})
-                subs = entry.get('subcommands', [])
-                flags = entry.get('flags', [])
-
-                if len(words) == 1 and text.endswith(' '):
-                    # Just typed command + space — show subcommands first, then flags
-                    for sub in sorted(subs):
-                        yield Completion(sub)
-                    for flag in sorted(flags):
-                        yield Completion(flag)
-                elif len(words) == 2 and not text.endswith(' ') and subs:
-                    # Completing subcommand
-                    for sub in sorted(subs):
-                        if sub.startswith(word):
-                            yield Completion(sub, start_position=-len(word))
-                    for flag in sorted(flags):
-                        if flag.startswith(word):
-                            yield Completion(flag, start_position=-len(word))
-                else:
-                    # Completing flags
-                    if word.startswith('-'):
-                        for flag in sorted(flags):
-                            if flag.startswith(word):
-                                yield Completion(flag, start_position=-len(word))
+            before = typed[:-1] if word else typed          # the words that are finished
+            entry, rest = whole, list(before)
+            while rest and rest[0] in entry['subcommands']:     # `options`, then `buy`
+                entry = entry['subcommands'][rest.pop(0)]
+            if rest and rest[-1] in entry['values']:
+                offered = entry['values'][rest[-1]]
+            elif rest and entry is whole:
+                offered = []                                 # no command of that name
+            else:
+                offered = [] if rest else sorted(entry['subcommands'])
+                # Options: when one is begun, and where a command has just been named.
+                if word.startswith('-') or (before and not rest and not word):
+                    offered = offered + sorted(set(entry['flags']))
+            for text in offered:
+                if text.lower().startswith(word.lower()):
+                    yield Completion(text, start_position=-len(word))
 
     return MMRCompleter()
 
