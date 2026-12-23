@@ -200,7 +200,7 @@ def test_protect_reads_as_it_did_for_a_whole_size_and_a_two_decimal_price():
 # --------------------------------------------------------------------------- proposals
 
 def _proposal(number, **over):
-    fields = dict(id=number, action='BUY', symbol='AMD', quantity=10.0, amount=None, status='PENDING',
+    fields = dict(id=number, action='BUY', symbol='AMD', sec_type='STK', quantity=10.0, amount=None, status='PENDING',
                   execution=SimpleNamespace(order_type='MARKET', limit_price=None, exit_type='NONE'),
                   reasoning='', confidence=0.0, metadata={}, created_at=dt.datetime(2026, 12, 14, 9, 30))
     fields.update(over)

@@ -42,7 +42,7 @@ FOREIGN = [CLOSING, VANISHING, RESTYLING, CONCEALING, LINK, CODES]
 def _proposal(number: int, reasoning: str = '', *, symbol: str = 'AMD', status: str = 'PENDING',
               quantity=10.0, order_type: str = 'MARKET', limit_price=None, exit_type: str = 'NONE'):
     return SimpleNamespace(
-        id=number, action='BUY', symbol=symbol, quantity=quantity, amount=None, status=status,
+        id=number, action='BUY', symbol=symbol, sec_type='STK', quantity=quantity, amount=None, status=status,
         execution=SimpleNamespace(order_type=order_type, limit_price=limit_price, exit_type=exit_type),
         reasoning=reasoning, confidence=0.0, metadata={}, created_at=dt.datetime(2026, 12, 14, 9, 30))
 
