@@ -177,7 +177,10 @@ TRADER_ENDPOINTS: Dict[str, Row] = {
         # the owner's answer A of 2026-12-16: a local question (is the position picture this
         # endpoint's own look was made on known to be incomplete or behind?) and, only then, a
         # bounded wait before the look is taken again. Neither places, cancels or refuses anything.
-        '_position_picture_behind', '_wait_for_the_position_picture'),
+        '_position_picture_behind', '_wait_for_the_position_picture',
+        # an order given as an amount: in what unit is the instrument quoted (pence)? Asks IB's contract
+        # details once, 2 s at most, and refuses nothing (Cluster L, 2026-12-23)
+        '_learn_the_price_unit'),
     'place_expressive_order': _row(
         GATED_OPEN, 'require_proposal_approval', 'duckdb_path', '_tier_notional', 'proposal_ttl',
         'split_for_order', 'place_expressive_order', 'routable_contract',
@@ -2781,6 +2784,7 @@ _NAMES_FROM_THE_MODULE: Dict[type, FrozenSet[str]] = {
         'asyncio', 'math', 'dt', 'logging', 'num', 'ops',           # plumbing: no reference to any service
         'Observer', 'Disposable', 'DisposableBase',                 # the observer place_order_simple waits on
         '_routed', 'Contract', 'is_inventory_listing_route',        # the routing helper and what it reads
+        'price_unit_registry',      # what IB has said of an instrument's unit: a dictionary that is read
         'account_money',                                            # the account-row number reader: text in, a float or None out
         # D42, place_order_simple: the id generator (the intent id the Trader would have generated,
         # made where the deadline's answer can name it) and the RPC module's holder of a task the

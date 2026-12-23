@@ -2447,11 +2447,13 @@ def test_what_a_bridge_reaches_of_the_sdk_is_reviewed_and_so_is_every_clock_it_r
     assert reached == (
         'MMR.to_market', 'MMR.approve', 'MMR.cancel', 'MMR._entry_reduces_position', 'MMR._approval_required',
         'MMR._held_quantity', 'MMR._rpc', 'MMR._another_clients_order', 'MMR._opening_quote_for',
-        'MMR._proposal_store', 'MMR._proposal_ttl',
-        'MMR._recorded_request', 'MMR._resolve_contract', 'MMR._cut_of', 'MMR._to_base', 'MMR._record_request',
-        'MMR._fx_rates', 'MMR._lost_final_transition', 'MMR.execution_snapshot', 'MMR.resolve',
-        'MMR._dedupe_venue_duplicates', '_terms_of', 'MMR._listing_text', '_cut_of', 'MMR._refuse_numeric_symbol_that_is_a_conid',
-        '_dashed')
+        'MMR._proposal_store', 'MMR._proposal_ttl', 'MMR._recorded_request', 'MMR._resolve_contract', 'MMR._cut_of',
+        'MMR._to_base', 'MMR._record_request', 'MMR._fx_rates', 'MMR._price_magnifier_of',
+        'MMR._lost_final_transition', 'MMR.execution_snapshot', 'MMR.resolve', 'MMR._dedupe_venue_duplicates',
+        '_terms_of', 'MMR._listing_text', '_cut_of', 'price_magnifier',
+        'MMR._refuse_numeric_symbol_that_is_a_conid', '_dashed')
+    # (`_price_magnifier_of` and `price_magnifier` say in what unit an instrument is quoted, for the size of an
+    # approved amount: Cluster L, 2026-12-23. No clock in either.)
     # (`_dashed` writes the month of a future in the name of a listing, and `_terms_of` reads the terms of an option
     # or a future off IB's definition of the conId, a block of `_resolve_contract` until 2026-12-23: no clock in either.)
     # (Two joined on the trunk of fast-batch-25, and neither reads a clock: what is held of the instrument, and

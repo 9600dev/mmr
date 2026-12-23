@@ -212,6 +212,11 @@ CENSUS = [
      "await_acceptance(timeout=getattr(self, 'ACCEPTANCE_TIMEOUT_S', 4.0))", 1, 4.0, HERE),
     ('Trader.check_order_margin',
      'asyncio.wait_for(self.client.ib.whatIfOrderAsync, timeout=self.WHATIF_TIMEOUT_S)', 1, 10.0, HERE),
+    # IB is asked in what unit an instrument is quoted (Cluster L, 2026-12-23): PRICE_UNIT_WAIT_S, once per
+    # instrument and process. On this list because Trader._tier_notional, which can run under the lock, calls
+    # it - and only where this task does NOT hold the lock: under it nothing is asked
+    # (tests/test_prices_in_hundredths.py holds the lock's owner beside every question).
+    ('Trader._learn_the_price_unit', 'contract_details_within()', 1, 2.0, HERE),
     # the gate's order history, read in the gate's worker thread (owner decision 16a, D43): each
     # read is given RiskGate.HISTORY_READ_DEADLINE_S, and an opening makes at most two - the hour's
     # submissions, and the day's turnover when a cap is on. One row per order path.

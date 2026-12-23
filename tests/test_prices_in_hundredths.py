@@ -113,10 +113,11 @@ def desk(tmp_path):
     stack = staged_stack(tmp_path, gate=True)
     stated = {LONDON: 100, FUND: 1, CORN: 100}
     contracts = {LONDON: london(), FUND: london(FUND), CORN: corn()}
-    stack.asked = []
+    stack.asked, stack.under_the_lock = [], []
 
     async def details(contract):
         stack.asked.append((contract.conId, len(stack.broker.sent)))
+        stack.under_the_lock += [contract.conId] if getattr(stack.trader, '_order_lock_owner', None) is not None else []
         if stated[contract.conId] is None:
             raise ConnectionError('no answer')
         return [_details(contracts[contract.conId], stated[contract.conId])]
@@ -130,6 +131,7 @@ def desk(tmp_path):
         stack.broker.quote(contract, bid=price - 0.5, ask=price, last=price)
     yield stack
     stack.close()
+    assert stack.under_the_lock == []           # no question while an order of the account holds the others up
 
 
 async def _order(stack, path, contract, action, quantity=None, *, amount=None, limit=None):
@@ -201,6 +203,15 @@ async def test_the_part_that_closes_is_sent_before_the_unit_is_asked_for(desk):
     sent, _ = await _order(desk, 'expressive', london(), 'SELL', 160)
     assert sent[0] == ('SELL', 100)
     assert all(already_sent for _con_id, already_sent in desk.asked)
+
+
+@pytest.mark.asyncio
+async def test_an_opening_part_that_is_valued_under_the_lock_asks_nothing_there(desk):
+    """The approver tier values the opening half of an order through zero while the lock is held: too high, and refused."""
+    desk.trader.approver_required_above_usd, desk.trader.approver_key = 2000.0, 'a-key-nobody-sends'
+    desk.broker.hold(london(), 100)
+    sent, _ = await _order(desk, 'expressive', london(), 'SELL', 160)
+    assert sent == [('SELL', 100)] and desk.asked == []
 
 
 @pytest.mark.asyncio
