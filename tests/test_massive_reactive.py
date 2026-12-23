@@ -86,12 +86,12 @@ class TestTradeToTicker:
             universe_library='Universes',
         )
 
-    def _make_equity_trade(self, symbol='MSFT', price=420.0, size=100, ts_ns=None):
+    def _make_equity_trade(self, symbol='MSFT', price=420.0, size=100, ts_ms=None):
         trade = MagicMock()
         trade.symbol = symbol
         trade.price = price
         trade.size = size
-        trade.timestamp = ts_ns or int(dt.datetime(2024, 6, 1, 14, 30, tzinfo=dt.timezone.utc).timestamp() * 1_000_000_000)
+        trade.timestamp = ts_ms or int(dt.datetime(2024, 6, 1, 14, 30, tzinfo=dt.timezone.utc).timestamp() * 1_000)
         return trade
 
     def test_trade_to_ticker_basic(self):
@@ -104,7 +104,7 @@ class TestTradeToTicker:
         assert ticker.contract.symbol == 'MSFT'
         assert ticker.last == 420.0
         assert ticker.lastSize == 100.0
-        assert ticker.time is not None
+        assert ticker.time == dt.datetime(2024, 6, 1, 14, 30, tzinfo=dt.timezone.utc)
 
     def test_trade_to_ticker_none_values(self):
         reactive = self._make_reactive()

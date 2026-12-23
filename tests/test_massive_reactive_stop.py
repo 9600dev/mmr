@@ -199,7 +199,7 @@ def test_stop_called_from_a_message_handler_does_not_wait_on_itself(fake_client)
 def test_messages_reach_the_subjects_on_the_stream_thread(fake_client):
     from massive.websocket.models.models import EquityTrade
     fake_client.to_deliver = [EquityTrade(symbol='AAPL', price=270.5, size=10,
-                                          timestamp=1793980800000000000)]
+                                          timestamp=1793980800000)]
     reactive = _reactive()
     seen = []
     reactive.trade_subject.subscribe(on_next=lambda t: seen.append((t, threading.current_thread())))

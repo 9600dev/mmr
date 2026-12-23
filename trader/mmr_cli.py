@@ -18806,9 +18806,7 @@ def _handle_scan(mmr: MMR, args: argparse.Namespace):
 
 def _handle_ideas(mmr: MMR, args: argparse.Namespace):
     """Scan for trading ideas using preset-based scoring."""
-    import datetime as dt
     import logging as _logging
-    from zoneinfo import ZoneInfo
     _logging.getLogger('urllib3').setLevel(_logging.WARNING)
 
     # --presets flag: list presets and exit
@@ -18978,7 +18976,7 @@ def _handle_ideas(mmr: MMR, args: argparse.Namespace):
                           f"leveraged/inverse list was applied.[/yellow]")
 
     session = (looked_at or {}).get('session')
-    if session and session < f'{dt.datetime.now(ZoneInfo("America/New_York")):%Y-%m-%d}':
+    if session and session < _new_york_day():
         # Before the open a gap of yesterday read as one of this morning.
         console.print(f'[dim]Prices, changes and gaps are those of the session of {escape(str(session))}; '
                       f'`--source massive` has the pre-market from 04:00 New York.[/dim]')
@@ -19115,6 +19113,28 @@ def _handle_ideas(mmr: MMR, args: argparse.Namespace):
         console.print()
 
 
+def _new_york_clock(moment, digits: int = 0) -> str:
+    """The time of day of a streamed event in New York, where the tables of
+    stored bars are in too. The vendors' stamps are UTC, and were printed so
+    without a word."""
+    from zoneinfo import ZoneInfo
+    if not moment:
+        return ''
+    clock = moment.astimezone(ZoneInfo('America/New_York')).strftime('%H:%M:%S.%f')
+    return clock[:9 + digits] if digits else clock[:8]
+
+
+def _stream_ended(reactive, vendor: str) -> None:
+    """Say why a live feed is over that nobody stopped."""
+    why = getattr(reactive, 'failure', None)
+    hint = ''
+    if '1008' in str(why):
+        hint = (f'. {vendor} closes a connection like this when its key is used by another one: '
+                f'end the other `stream` or `watch`')
+    print_status(f'The {vendor} stream has ended'
+                 + (f': {type(why).__name__}: {why}{hint}' if why else ': the vendor closed it'), success=False)
+
+
 def _handle_stream(args: argparse.Namespace):
     """Stream live ticks from Massive.com until Ctrl+C."""
     from trader.container import Container
@@ -19125,7 +19145,7 @@ def _handle_stream(args: argparse.Namespace):
 
     massive_api_key = config.get('massive_api_key', '')
     if not massive_api_key:
-        console.print('[red]massive_api_key not configured in trader.yaml[/red]')
+        print_status('massive_api_key not configured in trader.yaml', success=False)
         return
 
     massive_feed = args.feed or config.get('massive_feed', 'stocks')
@@ -19163,17 +19183,17 @@ def _handle_stream(args: argparse.Namespace):
         accessor = UniverseAccessor(duckdb_path, universe_library)
         universe = accessor.get(args.universe)
         if not universe.security_definitions:
-            console.print(f'[red]Universe "{escape(str(args.universe))}" is empty or does not exist[/red]')
+            print_status(f'Universe "{args.universe}" is empty or does not exist', success=False)
             return
         symbols = [d.symbol for d in universe.security_definitions]
     elif args.symbols:
-        symbols = args.symbols
+        symbols = [_as_a_ticker(symbol) for symbol in args.symbols]
     else:
-        console.print('[red]Specify symbols or --universe[/red]')
+        print_status('Specify symbols or --universe', success=False)
         return
 
     mode_label = 'quotes' if use_quotes else ('trades' if args.trades else 'aggs')
-    console.print(f'[dim]Streaming {escape(str(", ".join(symbols)))} ({mode_label}, feed={escape(str(massive_feed))}, Ctrl+C to stop)...[/dim]')
+    console.print(f'[dim]Streaming {escape(str(", ".join(symbols)))} ({mode_label}, feed={escape(str(massive_feed))}, times in New York, Ctrl+C to stop)...[/dim]')
 
     # Price format: 5 decimal places for forex, 2 for everything else
     pfmt = '.5f' if is_forex else '.2f'
@@ -19182,25 +19202,25 @@ def _handle_stream(args: argparse.Namespace):
         sym = ticker.contract.symbol if ticker.contract else '?'
         ccy = ticker.contract.currency if ticker.contract else ''
         label = f'{sym}/{ccy}' if is_forex and ccy else sym
-        t = ticker.time.strftime('%H:%M:%S') if ticker.time else ''
+        t = _new_york_clock(ticker.time)
         console.print(
-            f'  {t}  {escape(str(label)):8s}'
+            f'  {escape(t)}  {escape(str(label)):8s}'
             f'  O={ticker.open:{pfmt}}  H={ticker.high:{pfmt}}  L={ticker.low:{pfmt}}  C={ticker.close:{pfmt}}'
-            f'  V={escape(str(ticker.volume))}'
+            f'  V={ticker.volume:,.0f}'
         )
 
     def on_trade(ticker):
         sym = ticker.contract.symbol if ticker.contract else '?'
-        t = ticker.time.strftime('%H:%M:%S.%f')[:12] if ticker.time else ''
-        console.print(f'  {t}  {escape(str(sym)):6s}  last={ticker.last:{pfmt}}  size={escape(str(ticker.lastSize))}')
+        t = _new_york_clock(ticker.time, digits=3)
+        console.print(f'  {escape(t)}  {escape(str(sym)):6s}  last={ticker.last:{pfmt}}  size={ticker.lastSize:,.0f}')
 
     def on_quote(ticker):
         sym = ticker.contract.symbol if ticker.contract else '?'
         ccy = ticker.contract.currency if ticker.contract else ''
         label = f'{sym}/{ccy}' if is_forex and ccy else sym
-        t = ticker.time.strftime('%H:%M:%S.%f')[:12] if ticker.time else ''
+        t = _new_york_clock(ticker.time, digits=3)
         console.print(
-            f'  {t}  {escape(str(label)):8s}'
+            f'  {escape(t)}  {escape(str(label)):8s}'
             f'  bid={ticker.bid:{pfmt}}  ask={ticker.ask:{pfmt}}  mid={ticker.last:{pfmt}}'
         )
 
@@ -19214,8 +19234,9 @@ def _handle_stream(args: argparse.Namespace):
     reactive.start(symbols=symbols, data_type=data_type)
 
     try:
-        while True:
+        while not reactive.ended:
             time.sleep(0.5)
+        _stream_ended(reactive, 'Massive')
     except KeyboardInterrupt:
         pass
     finally:
@@ -19435,6 +19456,66 @@ def _handle_universe(mmr: MMR, args: argparse.Namespace):
         console.print(f'[yellow]Unknown universe action: {escape(str(action))}[/yellow]')
 
 
+def _new_york_day() -> str:
+    """Today's date in New York, YYYY-MM-DD."""
+    import datetime as dt
+    from zoneinfo import ZoneInfo
+    return f"{dt.datetime.now(ZoneInfo('America/New_York')):%Y-%m-%d}"
+
+
+def _outermost(pick, *values) -> Optional[float]:
+    """The highest (``max``) or lowest (``min``) of the values there are: None, 0 and NaN are none."""
+    known = [float(value) for value in values if value and value == value]
+    return pick(known) if known else None
+
+
+def _watch_start_massive(snap) -> tuple:
+    """``(close of the session before, the day so far)`` of one stock, from its Massive snapshot."""
+    from trader.tools.idea_scanner import traded_before_the_open
+    before = getattr(getattr(snap, 'prev_day', None), 'close', None)
+    pre_market, day = traded_before_the_open(snap), getattr(snap, 'day', None)
+    if pre_market:
+        so_far = {'last': pre_market[0], 'volume': pre_market[1]}
+    else:
+        so_far = {'last': getattr(getattr(snap, 'last_trade', None), 'price', None) or getattr(day, 'close', None),
+                  **{name: getattr(day, name, None) for name in ('high', 'low', 'volume')}}
+    return (float(before) if before else None), {name: value for name, value in so_far.items() if value}
+
+
+def _watch_start_twelvedata(quote: Dict[str, Any], today: str) -> tuple:
+    """``(close of the session before, the day so far)`` of one stock, from its TwelveData quote.
+
+    Until the session opens the quote is the last session's: ITS close is what
+    today is measured against, and its ``previous_close`` is the close of the
+    session before that one (NVDA 141.44 for 134.93 on 2026-12-23, which made
+    a rise of half a percent a fall of 4%).
+    """
+    def number(name):
+        try:
+            return float(quote.get(name) or 0) or None
+        except (TypeError, ValueError):
+            return None
+    if str(quote.get('datetime') or today)[:10] < today:
+        return number('close'), {}
+    so_far = {'last': number('close'), 'high': number('high'), 'low': number('low')}
+    return number('previous_close'), {name: value for name, value in so_far.items() if value}
+
+
+def _as_a_ticker(symbol: str) -> str:
+    """What was typed, as the vendors' streams know it. Only a word typed all in lower case is
+    changed: a preferred share has a lower-case letter in the middle (``KKRpD``)."""
+    return symbol.upper() if symbol.islower() else symbol
+
+
+def _watch_key(what) -> str:
+    """One name for an instrument, from the symbol a row was asked for with or from the contract of
+    an event. A currency pair's contract carries its two halves apart, and `watch EURUSD` counted its
+    updates and showed none of them."""
+    if isinstance(what, str) or what is None:
+        return (what or '').replace('C:', '').replace('/', '').upper()
+    return _watch_key(what.symbol + (what.currency if what.secType == 'CASH' else ''))
+
+
 def _handle_watch_dashboard(args: argparse.Namespace):
     """Refreshing-table dashboard for arbitrary tickers, fed by either
     the Massive.com (Polygon) WebSocket or the TwelveData WebSocket.
@@ -19461,13 +19542,13 @@ def _handle_watch_dashboard(args: argparse.Namespace):
         accessor = UniverseAccessor(duckdb_path, universe_library)
         universe = accessor.get(args.universe)
         if not universe.security_definitions:
-            console.print(f'[red]Universe "{escape(str(args.universe))}" is empty or does not exist[/red]')
+            print_status(f'Universe "{args.universe}" is empty or does not exist', success=False)
             return
         symbols = [d.symbol for d in universe.security_definitions]
     elif args.symbols:
-        symbols = args.symbols
+        symbols = [_as_a_ticker(symbol) for symbol in args.symbols]
     else:
-        console.print('[red]Specify symbols or --universe[/red]')
+        print_status('Specify symbols or --universe', success=False)
         return
 
     feed = args.feed or config.get('massive_feed', 'stocks')
@@ -19487,10 +19568,8 @@ def _handle_watch_dashboard(args: argparse.Namespace):
             import os as _os
             td_api_key = _os.getenv('TWELVEDATA_API_KEY', '')
         if not td_api_key:
-            console.print(
-                '[red]twelvedata_api_key not configured (set in trader.yaml '
-                'or the TWELVEDATA_API_KEY env var)[/red]'
-            )
+            print_status('twelvedata_api_key not configured (set in trader.yaml '
+                         'or the TWELVEDATA_API_KEY env var)', success=False)
             return
 
         if use_trades:
@@ -19512,7 +19591,7 @@ def _handle_watch_dashboard(args: argparse.Namespace):
 
         massive_api_key = config.get('massive_api_key', '')
         if not massive_api_key:
-            console.print('[red]massive_api_key not configured in trader.yaml[/red]')
+            print_status('massive_api_key not configured in trader.yaml', success=False)
             return
 
         reactive = MassiveReactive(
@@ -19532,7 +19611,7 @@ def _handle_watch_dashboard(args: argparse.Namespace):
         elif use_trades:
             data_type = 'T'   # per-trade
         else:
-            data_type = 'A'   # 1-min aggs
+            data_type = 'A'   # one aggregate a second
 
     pfmt = '.5f' if is_forex else '.2f'
     mode_label = 'quotes' if use_quotes else ('trades' if use_trades else 'aggs')
@@ -19541,10 +19620,10 @@ def _handle_watch_dashboard(args: argparse.Namespace):
 
     # Fetch prior-session close once at startup so Δ% can be computed
     # against the conventional baseline (today vs prior session) instead
-    # of the current 1-min bar's open. Stocks only — forex/crypto are
-    # 24h markets where "prev close" is ill-defined; we fall back to
-    # bar-open Δ% for those.
+    # of the first price this screen saw. Stocks only — forex/crypto are
+    # 24h markets where "prev close" is ill-defined; there it is that price.
     prev_close: dict[str, float] = {}
+    day_so_far: dict[str, dict] = {}        # what the day had before this screen was opened
     if not (is_forex or is_crypto):
         if source == 'massive':
             try:
@@ -19555,15 +19634,14 @@ def _handle_watch_dashboard(args: argparse.Namespace):
                 ))
                 for s in snaps:
                     t = (getattr(s, 'ticker', None) or '').upper()
-                    pd_ = getattr(s, 'prev_day', None)
-                    if t and pd_ is not None:
-                        c = getattr(pd_, 'close', None)
+                    if t:
+                        c, day_so_far[t] = _watch_start_massive(s)
                         if c:
-                            prev_close[t] = float(c)
+                            prev_close[t] = c
             except Exception as e:
                 console.print(
                     f'[yellow]Could not fetch prior closes for Δ% baseline '
-                    f'({escape(str(type(e).__name__))}: {escape(str(e))}). Falling back to bar-open Δ%.[/yellow]'
+                    f'({escape(str(type(e).__name__))}: {escape(str(e))}). Δ% is the change since this screen was opened.[/yellow]'
                 )
         else:  # twelvedata — pull previous_close from TD /quote per symbol (cheap, ~1 credit each)
             try:
@@ -19577,47 +19655,46 @@ def _handle_watch_dashboard(args: argparse.Namespace):
                 if isinstance(payload, dict):
                     for sym in symbols:
                         p = payload.get(sym.upper()) or payload.get(sym) or {}
-                        pc = p.get('previous_close')
-                        if pc not in (None, ''):
-                            try:
-                                prev_close[sym.upper()] = float(pc)
-                            except (TypeError, ValueError):
-                                pass
+                        pc, day_so_far[sym.upper()] = _watch_start_twelvedata(p, _new_york_day())
+                        if pc:
+                            prev_close[sym.upper()] = pc
             except Exception as e:
                 console.print(
                     f'[yellow]Could not fetch prior closes for Δ% baseline '
-                    f'({escape(str(type(e).__name__))}: {escape(str(e))}). Falling back to bar-open Δ%.[/yellow]'
+                    f'({escape(str(type(e).__name__))}: {escape(str(e))}). Δ% is the change since this screen was opened.[/yellow]'
                 )
 
     # Per-symbol state, written by reactive callbacks (different threads),
     # read by the render loop. Lock keeps reads coherent.
-    state: dict[str, dict] = {sym: {'symbol': sym} for sym in symbols}
+    state: dict[str, dict] = {sym: {**day_so_far.get(sym.upper(), {}), 'symbol': sym} for sym in symbols}
+    rows = {_watch_key(sym): sym for sym in symbols}       # an event's instrument -> the row that asked for it
     state_lock = Lock()
     update_count = 0
 
     def on_agg(ticker):
         nonlocal update_count
-        sym = ticker.contract.symbol if ticker.contract else None
-        if not sym:
+        entry_of = rows.get(_watch_key(ticker.contract))
+        if entry_of is None:
             return
         with state_lock:
-            entry = state.setdefault(sym, {'symbol': sym})
+            entry = state[entry_of]
             entry['time'] = ticker.time
-            entry['open'] = ticker.open
-            entry['high'] = ticker.high
-            entry['low'] = ticker.low
             entry['close'] = ticker.close
+            entry.setdefault('start', _outermost(max, ticker.last, ticker.close))
             entry['last'] = ticker.last if ticker.last == ticker.last else ticker.close
+            # An aggregate is one second's: the day's range is the widest seen.
+            entry['high'] = _outermost(max, entry.get('high'), ticker.high, entry['last'])
+            entry['low'] = _outermost(min, entry.get('low'), ticker.low, entry['last'])
             entry['volume'] = ticker.volume
             update_count += 1
 
     def on_trade(ticker):
         nonlocal update_count
-        sym = ticker.contract.symbol if ticker.contract else None
-        if not sym:
+        entry_of = rows.get(_watch_key(ticker.contract))
+        if entry_of is None:
             return
         with state_lock:
-            entry = state.setdefault(sym, {'symbol': sym})
+            entry = state[entry_of]
             entry['time'] = ticker.time
             entry['last'] = ticker.last
             entry['last_size'] = ticker.lastSize
@@ -19625,17 +19702,15 @@ def _handle_watch_dashboard(args: argparse.Namespace):
 
     def on_quote(ticker):
         nonlocal update_count
-        sym = ticker.contract.symbol if ticker.contract else None
-        if not sym:
+        entry_of = rows.get(_watch_key(ticker.contract))
+        if entry_of is None:
             return
         with state_lock:
-            entry = state.setdefault(sym, {'symbol': sym})
+            entry = state[entry_of]
             entry['time'] = ticker.time
             entry['bid'] = ticker.bid
             entry['ask'] = ticker.ask
             entry['last'] = ticker.last  # mid
-            if ticker.contract and ticker.contract.currency:
-                entry['ccy'] = ticker.contract.currency
             update_count += 1
 
     if use_quotes:
@@ -19674,12 +19749,23 @@ def _handle_watch_dashboard(args: argparse.Namespace):
     def _fmt_time(t):
         if not t:
             return '[dim]–[/dim]'
-        try:
-            return t.strftime('%H:%M:%S')
-        except AttributeError:
-            return str(t)
+        return _new_york_clock(t)
 
     def _build_table() -> Table:
+        tbl = _rows_table()
+        refused = getattr(reactive, 'refused', None)
+        said = [f'{source_label} does not stream: {", ".join(refused)}'] if refused else []
+        if not update_count and source == 'twelvedata' and use_quotes:
+            said.append('No bid and ask has arrived yet: TwelveData streams prices. For a quote use '
+                        '`listen SYMBOL` (IB) or --source massive.')
+        elif not update_count and source == 'twelvedata' and not (is_forex or is_crypto):
+            said.append('No price has arrived yet. Outside the regular session try --source massive: '
+                        'it has the pre-market and the after-hours trades.')
+        if said:
+            tbl.caption = Text('\n'.join(said))
+        return tbl
+
+    def _rows_table() -> Table:
         with state_lock:
             snap = {sym: dict(state[sym]) for sym in state}
             count = update_count
@@ -19692,7 +19778,7 @@ def _handle_watch_dashboard(args: argparse.Namespace):
 
         if use_quotes:
             tbl = Table(title=title, expand=False)
-            tbl.add_column('Time', style='dim')
+            tbl.add_column('New York', style='dim')
             tbl.add_column('Pair' if (is_forex or is_crypto) else 'Symbol', style='cyan bold')
             tbl.add_column('Bid', justify='right')
             tbl.add_column('Ask', justify='right')
@@ -19701,8 +19787,7 @@ def _handle_watch_dashboard(args: argparse.Namespace):
             for sym in symbols:
                 e = snap.get(sym, {'symbol': sym})
                 bid = e.get('bid'); ask = e.get('ask'); mid = e.get('last')
-                ccy = e.get('ccy', '')
-                label = f'{sym}/{ccy}' if (is_forex or is_crypto) and ccy else sym
+                label = sym
                 spread = ''
                 try:
                     if bid is not None and ask is not None:
@@ -19716,7 +19801,7 @@ def _handle_watch_dashboard(args: argparse.Namespace):
 
         if use_trades:
             tbl = Table(title=title, expand=False)
-            tbl.add_column('Time', style='dim')
+            tbl.add_column('New York', style='dim')
             tbl.add_column('Symbol', style='cyan bold')
             tbl.add_column('Last', justify='right')
             tbl.add_column('Size', justify='right', style='dim')
@@ -19727,22 +19812,21 @@ def _handle_watch_dashboard(args: argparse.Namespace):
                             _fmt_volume(e.get('last_size')))
             return tbl
 
-        baseline_label = 'Δ%' if prev_close else 'Δ%(bar)'
+        # With no session before (forex, crypto) the change is the one since this screen was opened.
+        baseline_label = 'Δ%' if prev_close else 'Δ%(start)'
         tbl = Table(title=title, expand=False)
-        tbl.add_column('Time', style='dim')
+        tbl.add_column('New York', style='dim')
         tbl.add_column('Symbol', style='cyan bold')
         tbl.add_column('Last', justify='right')
         tbl.add_column(baseline_label, justify='right')
-        tbl.add_column('PrevC' if prev_close else 'Open', justify='right', style='dim')
+        tbl.add_column('PrevC' if prev_close else 'Start', justify='right', style='dim')
         tbl.add_column('High', justify='right', style='dim')
         tbl.add_column('Low', justify='right', style='dim')
         tbl.add_column('Volume', justify='right', style='dim')
         for sym in symbols:
             e = snap.get(sym, {'symbol': sym})
-            o = e.get('open'); c = e.get('close'); last = e.get('last') or c
-            base = prev_close.get(sym.upper())
-            if base is None:
-                base = o
+            last = e.get('last') or e.get('close')
+            base = prev_close.get(sym.upper()) or (None if prev_close else e.get('start'))
             pct_str = '[dim]–[/dim]'
             try:
                 if base is not None and last is not None and float(base) != 0:
@@ -19751,11 +19835,10 @@ def _handle_watch_dashboard(args: argparse.Namespace):
                     pct_str = f'[{color}]{pct:+.2f}%[/{color}]'
             except (TypeError, ValueError):
                 pass
-            baseline_cell = _fmt_price(base) if prev_close else _fmt_price(o)
             tbl.add_row(
                 _fmt_time(e.get('time')), _cell(sym),
                 _fmt_price(last), pct_str,
-                baseline_cell, _fmt_price(e.get('high')), _fmt_price(e.get('low')),
+                _fmt_price(base), _fmt_price(e.get('high')), _fmt_price(e.get('low')),
                 _fmt_volume(e.get('volume')),
             )
         return tbl
@@ -19777,9 +19860,10 @@ def _handle_watch_dashboard(args: argparse.Namespace):
 
     try:
         with Live(console=console, refresh_per_second=4, screen=False) as live:
-            while True:
+            while not getattr(reactive, 'ended', False):
                 live.update(_build_table())
                 time.sleep(0.25)
+        _stream_ended(reactive, source_label)
     except KeyboardInterrupt:
         pass
     finally:

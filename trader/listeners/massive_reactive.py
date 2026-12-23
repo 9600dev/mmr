@@ -42,6 +42,9 @@ class MassiveReactive:
         self.trade_subject: Subject[Ticker] = Subject()
         self.quote_subject: Subject[Ticker] = Subject()
 
+        # What ended the stream, when it was not stop(): see `ended`.
+        self.failure: Optional[Exception] = None
+
         self._symbol_cache: Dict[str, Optional[SecurityDefinition]] = {}
         self._ws_client: Optional[WebSocketClient] = None
         self._thread: Optional[threading.Thread] = None
@@ -137,7 +140,7 @@ class MassiveReactive:
 
         ts = None
         if quote.timestamp:
-            ts = dt.datetime.fromtimestamp(quote.timestamp / 1000000000, tz=pytz.utc)
+            ts = dt.datetime.fromtimestamp(quote.timestamp / 1000, tz=pytz.utc)     # Unix ms, as every stream event's
 
         bid = quote.bid_price if quote.bid_price is not None else float('nan')
         ask = quote.ask_price if quote.ask_price is not None else float('nan')
@@ -178,7 +181,9 @@ class MassiveReactive:
 
         ts = None
         if trade.timestamp:
-            ts = dt.datetime.fromtimestamp(trade.timestamp / 1000000000, tz=pytz.utc)
+            # Unix ms (the REST API's trades are in ns). Read as ns until
+            # 2026-12-23: every trade was printed at 00:29:58.030, of 1970.
+            ts = dt.datetime.fromtimestamp(trade.timestamp / 1000, tz=pytz.utc)
 
         ticker = new_ticker()
         ticker.contract = contract
@@ -222,6 +227,7 @@ class MassiveReactive:
             subscriptions=subscriptions,
         )
         self._ws_client = client
+        self.failure = None
         with self._lifecycle:
             self._stopped = False
             self._loop = None
@@ -247,10 +253,21 @@ class MassiveReactive:
                 asyncio.run(_stream())
             except asyncio.CancelledError:
                 pass            # how stop() ends the stream; see _close_stream
+            except Exception as ex:
+                # The client gives up after five reconnects (or at a refused
+                # key). The thread died of it with a traceback, and a screen
+                # fed by it stood still for ever.
+                self.failure = ex
+                logging.error('massive stream ended: %r', ex)
 
         self._thread = threading.Thread(target=_run, daemon=True)
         self._thread.start()
         logging.info('MassiveReactive started with subscriptions: {}'.format(subscriptions))
+
+    @property
+    def ended(self) -> bool:
+        """The stream is over and nobody asked for that; ``failure`` is why, when there is a reason."""
+        return self._thread is not None and not self._thread.is_alive() and not self._stopped
 
     @staticmethod
     async def _close_stream(client, stream_task) -> None:

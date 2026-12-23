@@ -107,6 +107,7 @@ class TwelveDataReactive:
         self._client: Optional[TDClient] = None
         self._ws = None  # twelvedata.websocket.TDWebSocket
         self._symbols: List[str] = []
+        self.refused: List[str] = []        # the symbols the vendor does not stream
 
     # ------------------------------------------------------------------
     # Symbol/contract resolution (kept congruent with MassiveReactive)
@@ -218,7 +219,10 @@ class TwelveDataReactive:
             if etype == 'subscribe-status':
                 # Surface bad symbols / plan-tier failures clearly.
                 status = event.get('status', '')
-                if status and status != 'ok':
+                # `fails` can name symbols beside a status of `ok`.
+                self.refused += [str(row.get('symbol') if isinstance(row, dict) else row)
+                                 for row in event.get('fails') or []]
+                if self.refused or (status and status != 'ok'):
                     logging.warning('TD subscribe status: {}'.format(event))
                 return
             if etype != 'price':
