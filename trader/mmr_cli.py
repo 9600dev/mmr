@@ -9524,17 +9524,69 @@ def _strategy_config_path():
     return Path(configured or '~/.config/mmr/strategy_runtime.yaml').expanduser()
 
 
+def _strategy_file_with_its_comments(text: str, config: dict) -> Optional[str]:
+    """``text`` changed to say ``config`` in the entries that differ and nowhere else.
+
+    `strategies deploy` wrote the whole file from the parsed document, and every
+    comment in it was gone: what each strategy is for, and why another is not
+    there. An entry that did not change keeps its lines, a new one is added at the
+    end, one that is removed takes its own lines with it. None when that cannot be
+    done, or when the text made this way does not read as exactly ``config``.
+    """
+    import yaml
+    try:
+        old = yaml.safe_load(text)
+        root = yaml.compose(text)
+        listed = next(value for key, value in root.value if key.value == 'strategies')
+        entries, wanted = old['strategies'], {entry['name']: entry for entry in config['strategies']}
+        if listed.flow_style or not entries or len(wanted) != len(config['strategies']):
+            return None
+        lines = text.splitlines(keepends=True)
+        if not lines[-1].endswith('\n'):
+            lines[-1] += '\n'
+        indent = ' ' * (listed.value[0].start_mark.column - 2)
+
+        def drawn(entry) -> list:
+            dumped = yaml.safe_dump([entry], default_flow_style=False, sort_keys=False)
+            return [indent + line for line in dumped.splitlines(keepends=True)]
+
+        made, at, last = [], 0, 0
+        for entry, node in zip(entries, listed.value):
+            begins, ends = node.start_mark.line, node.end_mark.line
+            while not lines[ends - 1].strip() or lines[ends - 1].lstrip().startswith('#'):
+                ends -= 1                      # what follows an entry is not part of it
+            made += lines[at:begins]
+            kept = wanted.pop(entry['name'], None)
+            if kept is not None:
+                made += lines[begins:ends] if kept == entry else drawn(kept)
+                last = len(made)
+            elif len(made) > last and not made[-1].strip():
+                made.pop()                     # the empty line above it goes with it
+            at = ends
+        added = [line for entry in config['strategies'] if entry['name'] in wanted for line in ['\n', *drawn(entry)]]
+        made += lines[at:]
+        result = ''.join(made[:last] + added + made[last:])
+        return result if last and yaml.safe_load(result) == config else None
+    except Exception as ex:
+        logging.debug('strategy_runtime.yaml: its comments could not be kept (%s: %s)', type(ex).__name__, ex)
+        return None
+
+
 def _write_strategy_config(config_path, config):
     """Readers see a complete old or new generation, never half a YAML file."""
     import os
     import tempfile
     import yaml
     temporary = None
+    kept = _strategy_file_with_its_comments(config_path.read_text(), config) if config_path.exists() else None
     try:
         with tempfile.NamedTemporaryFile(mode='w', dir=config_path.parent,
                                          prefix='.strategy-', suffix='.yaml', delete=False) as file:
             temporary = file.name
-            yaml.safe_dump(config, file, default_flow_style=False, sort_keys=False)
+            if kept is None:
+                yaml.safe_dump(config, file, default_flow_style=False, sort_keys=False)
+            else:
+                file.write(kept)
             file.flush()
             os.fsync(file.fileno())
         os.replace(temporary, config_path)

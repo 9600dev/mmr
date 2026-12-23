@@ -1333,3 +1333,82 @@ def test_the_agent_s_conversion_leaves_the_source_to_the_command_line(monkeypatc
     asyncio.run(module.MMRHelpers.forex_convert('USD', 'CAD', 10.0))
     asyncio.run(module.MMRHelpers.forex_convert('USD', 'CAD', 10.0, source='massive'))
     assert sent == [('forex', 'convert', 'USD', 'CAD', '10.0'), ('forex', 'convert', 'USD', 'CAD', '10.0', '--source', 'massive')]
+
+
+# ── strategy_runtime.yaml keeps its comments ─────────────────────────────────
+
+_FILE = '''# mine
+env: X=1
+strategies:
+  - name: global            # the no-op
+    module: strategies/global.py
+    bar_size: '1 min'
+
+  # ---- why orb is here ----
+  - name: orb
+    description: >-
+      two lines
+      of text
+    conids: [51529211]      # GLD
+    params:
+      RANGE_MINUTES: 45
+
+  # the end
+'''
+
+
+def _change(text, how):
+    import yaml
+    config = yaml.safe_load(text)
+    how(config['strategies'])
+    return cli._strategy_file_with_its_comments(text, config), config
+
+
+def test_a_deployment_keeps_the_comments_and_undeploying_it_gives_the_file_back():
+    import yaml
+    entry = {'name': 'new', 'module': 'strategies/x.py', 'class_name': 'X', 'conids': [1, 2], 'bar_size': '1 min', 'params': {'A': 1.5}}
+    deployed, config = _change(_FILE, lambda entries: entries.append(entry))
+    assert yaml.safe_load(deployed) == config
+    assert all(line in deployed for line in _FILE.splitlines(keepends=True))
+    assert deployed.index('RANGE_MINUTES: 45') < deployed.index('name: new') < deployed.index('# the end')
+    undeployed, _ = _change(deployed, lambda entries: entries.pop())
+    assert undeployed == _FILE
+
+
+def test_a_changed_entry_is_rewritten_and_the_others_are_not_touched():
+    import yaml
+    text, config = _change(_FILE, lambda entries: entries[1].update(auto_execute=True))
+    assert yaml.safe_load(text) == config
+    assert '# the no-op' in text and '# ---- why orb is here ----' in text and '# the end' in text and '# GLD' not in text
+    first, _ = _change(_FILE, lambda entries: entries.pop(0))
+    assert '# the no-op' not in first and '# ---- why orb is here ----' in first and '# GLD' in first
+
+
+@pytest.mark.parametrize('text, how', [
+    ('strategies: [{name: a}]\n', lambda entries: entries.append({'name': 'b'})),                # not a block list
+    ('strategies: []\n', lambda entries: entries.append({'name': 'b'})),
+    (_FILE, lambda entries: entries.reverse()),                                                  # an order it cannot keep
+    (_FILE, lambda entries: entries.clear()),
+    ('strategies:\n- name: a\n  text: |\n    x\n    # not a comment\n', lambda entries: entries.append({'name': 'b'}))])
+def test_what_cannot_be_kept_is_left_to_the_whole_rewrite(tmp_path, text, how):
+    import yaml
+    said, config = _change(text, how)
+    assert said is None or yaml.safe_load(said) == config
+    path = tmp_path / 'strategy_runtime.yaml'
+    path.write_text(text)
+    cli._write_strategy_config(path, config)
+    assert yaml.safe_load(path.read_text()) == config
+
+
+def test_the_shipped_file_and_a_real_write_keep_every_comment(tmp_path):
+    import pathlib
+    import yaml
+    shipped = (pathlib.Path(cli.__file__).parent.parent / 'config_defaults' / 'strategy_runtime.yaml').read_text()
+    path = tmp_path / 'strategy_runtime.yaml'
+    path.write_text(shipped)
+    config = yaml.safe_load(shipped)
+    config['strategies'].append({'name': 'new', 'module': 'strategies/x.py', 'class_name': 'X', 'conids': [1]})
+    cli._write_strategy_config(path, config)
+    comments = [line for line in shipped.splitlines() if line.lstrip().startswith('#')]
+    assert comments and all(line in path.read_text().splitlines() for line in comments)
+    assert yaml.safe_load(path.read_text()) == config
