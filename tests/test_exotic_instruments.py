@@ -467,3 +467,13 @@ def test_the_month_a_bare_name_was_taken_for_is_said(typed, stated, kind, said):
     listing = SimpleNamespace(**{**vars(MES[0]), 'secType': kind})
     note = cli._which_future_note(SimpleNamespace(last_resolved=listing), typed, stated)
     assert bool(note) is said and (not said or 'MES 2027-03' in note and '--expiration YYYY-MM' in note)
+
+
+@pytest.mark.parametrize('flag', [None, '0.85'])
+@pytest.mark.parametrize('kind, multiplier, said', [('FUT', '5', True), ('OPT', '100', True), ('STK', '', False), ('FUT', '1', False)])
+def test_a_backtest_says_that_it_buys_units_and_not_contracts(kind, multiplier, said, flag, monkeypatch, capsys):
+    monkeypatch.setattr(cli, '_json_mode', False)
+    row = SimpleNamespace(conId=11, symbol='MES', secType=kind, multiplier=multiplier, currency='USD')
+    rules = cli._commission_rules_for([11, 12], SimpleNamespace(get_all=lambda: [SimpleNamespace(security_definitions=[row])]), flag)
+    out = capsys.readouterr()
+    assert ('ONE unit at the quoted price' in ' '.join((out.out + out.err).split())) is said and set(rules) == {11, 12}

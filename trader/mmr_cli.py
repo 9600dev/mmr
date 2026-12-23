@@ -14339,9 +14339,7 @@ def _commission_rules_for(conids, accessor, flag: Optional[str] = None) -> Dict[
     """
     from trader.simulation.commission import CommissionRule, IBKR_FIXED_STOCK, parse_commission
 
-    if flag is not None:
-        rule = parse_commission(flag)
-        return {int(conid): rule for conid in conids or []}
+    stated = parse_commission(flag) if flag is not None else None
 
     # One pass over the catalogue: a book of 500 names is 500 reads otherwise.
     definitions: Dict[int, Any] = {}
@@ -14353,6 +14351,18 @@ def _commission_rules_for(conids, accessor, flag: Optional[str] = None) -> Dict[
     except Exception as exc:                              # noqa: BLE001
         catalogue = f'the catalogue could not be read ({type(exc).__name__})'
         logging.warning('backtest: %s: %s', catalogue, exc)
+
+    # The simulator buys units at the quoted price. For an option or a future that is
+    # not a contract, and nothing said so: ten MES were ten times the index.
+    contracts = [f'{row.symbol} ({row.secType}, multiplier {row.multiplier})' for row in
+                 (definitions.get(int(conid)) for conid in conids or [])
+                 if row is not None and str(getattr(row, 'multiplier', '') or '').strip() not in ('', '0', '1', '1.0')]
+    if contracts:
+        _print_words(f'{", ".join(contracts[:5])}{", ..." if len(contracts) > 5 else ""}: simulated like a share, ONE unit at the '
+                     'quoted price. The returns are those of the price; sizes, money and commission are not those of a contract',
+                     'yellow')
+    if stated is not None:
+        return {int(conid): stated for conid in conids or []}
 
     rules: Dict[int, Any] = {}
     unlisted: Dict[str, List[int]] = {}
