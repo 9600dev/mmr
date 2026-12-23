@@ -89,14 +89,14 @@ Returns a dict like:
 |---|---|---|
 | `snapshot()` / `history_*` time out on *every* symbol, including liquid US ones (AAPL, SPY) | IB Gateway logged in but data farms aren't connected (codes 2103/2105 broken). Almost always downstream of a session conflict — IBKR Mobile / TWS desktop / web logged in elsewhere as the same user is bumping the Gateway off. | `pf["ib_data_farms"]["ok"]` is false; check `session_conflict`, `farms` map for `"broken"` entries. Drill in with `MMRHelpers.ib_data_farms()` for fresh details. |
 | `snapshot()` returns `{"data": null, "timed_out": true}` for every symbol | IB Gateway connected but paper account has no live market-data subscription. `status()` says "connected" — that's misleading. | `pf["ib_market_data"]["works"]` |
-| `options_chain()` returns `BadResponse: NOT_AUTHORIZED` | Polygon plan tier doesn't include options. `options_expirations` works (free endpoint) but chain/snapshot don't. | `pf["polygon_options"]["chain_endpoint"]` |
+| `options_chain()` returns `BadResponse: NOT_AUTHORIZED` | Polygon plan tier doesn't include options. `options_expirations` works (free endpoint). Chain and snapshot are then answered by IB when `trader_service` is connected (bid, ask, last, volume; no greeks; a `notes` line says so); the refusal means IB had nothing for the question either. | `pf["polygon_options"]["chain_endpoint"]` |
 | `data_query("...", bar_size="1 day")` returns `[]` despite `data_summary` listing the symbol | Symbol is registered in the universe (so `data summary` shows it), but the actual stored bars are at a different `bar_size` (often 1 min only). | `pf["local_data"]["bar_sizes"]`, or just look at `data_query()`'s new `hint` field on empty results |
 | Local DuckDB has the symbol but only ~10 bars | Contract registered far back but data was never backfilled. Realized-vol estimates need ≥20–30 bars. | `pf["local_data"]["canary_daily_rows"]`; top up via `history_massive()` or `data_download()` |
 
 When `ib_market_data.works` is False — the most common failure mode on paper accounts — every price/quote question routes through:
 - **prices**: `data_query()` → fall back to `history_massive()` (downloads then queries)
 - **expected move / vol**: `implied_move()` (handles fallback chain internally)
-- **options chains**: only available on paid Polygon tier; otherwise pivot to `implied_move()` for vol estimates
+- **options chains**: with greeks only on the paid Polygon tier; otherwise IB's quotes (at most 40 contracts, no greeks), or `implied_move()` for vol estimates
 
 ## Earnings / event-driven moves — `implied_move()`
 
@@ -370,7 +370,7 @@ Shapes deliberately differ between sources — we pass through what each provide
 | `MMRHelpers.sell_option(symbol, expiration, strike, right, quantity, limit_price=, market=)` | **Yes** | Sell option contracts. For `buy_option` / `sell_option` a `failed` answer beginning `PARTIAL:` means the reduction IS working and the opening part is not; `UNKNOWN: option order ...` means the order may be at the broker - check `orders` before retrying |
 
 \* Requires `massive_api_key` (free Polygon tier is enough).
-\** Requires the **paid Polygon options tier**. Free tier returns `NOT_AUTHORIZED`. Use `preflight()` to check `pf["polygon_options"]["chain_endpoint"]`.
+\** The **paid Polygon options tier**, or a connected `trader_service` (IB's quotes, without greeks). With neither: `NOT_AUTHORIZED`. Use `preflight()` to check `pf["polygon_options"]["chain_endpoint"]`.
 \*** Requires `massive_api_key` for ATM-straddle method, OR local OHLCV (any tier) for realized-vol fallback. Always returns *something* — handle the `method` field to know how confident the answer is.
 
 `right`: `"C"` for call, `"P"` for put. `option_ticker` format: `O:AAPL260320C00250000` (symbol + YYMMDD + C/P + strike*1000 zero-padded to 8 digits).

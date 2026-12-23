@@ -18689,37 +18689,32 @@ def _handle_options(mmr: MMR, args: argparse.Namespace):
             return
 
         title = f'Options Chain: {symbol} ({df.iloc[0]["expiration"]})'
+        note = df.attrs.get('note')
         if _json_mode:
-            print_df(df, title=title)
+            print_df(df, title=title, notes=[note] if note else None)
             return
 
         # Format for display
         table = Table(title=title)
         table.add_column('type', style='bold')
-        for col in ['strike', 'bid', 'ask', 'mid', 'last', 'volume', 'OI', 'iv%',
-                     'delta', 'gamma', 'theta', 'vega', 'break_even']:
+        columns = {'strike': ('strike', '.2f'), 'bid': ('bid', '.2f'), 'ask': ('ask', '.2f'), 'mid': ('mid', '.2f'),
+                   'last': ('last', '.2f'), 'volume': ('volume', '.0f'), 'OI': ('open_interest', '.0f'), 'iv%': ('iv', '.1f'),
+                   'delta': ('delta', '.4f'), 'gamma': ('gamma', '.4f'), 'theta': ('theta', '.4f'), 'vega': ('vega', '.4f'),
+                   'break_even': ('break_even', '.2f')}
+        # A column nobody has a number for is not shown (IB's chain: no greeks).
+        columns = {head: column for head, column in columns.items() if df[column[0]].notna().any()}
+        for col in columns:
             table.add_column(col, justify='right')
 
         for _, row in df.iterrows():
             ct = row['type']
             type_style = '[cyan]call[/cyan]' if ct == 'call' else '[magenta]put[/magenta]'
-            table.add_row(
-                type_style,
-                f'{row["strike"]:.2f}',
-                f'{row["bid"]:.2f}',
-                f'{row["ask"]:.2f}',
-                f'{row["mid"]:.2f}',
-                f'{row["last"]:.2f}',
-                f'{row["volume"]:.0f}',
-                f'{row["open_interest"]:.0f}',
-                f'{row["iv"]:.1f}%',
-                f'{row["delta"]:.4f}',
-                f'{row["gamma"]:.4f}',
-                f'{row["theta"]:.4f}',
-                f'{row["vega"]:.4f}',
-                f'{row["break_even"]:.2f}',
-            )
+            table.add_row(type_style, *(
+                '-' if row[name] is None or row[name] != row[name] else f'{row[name]:{form}}' + ('%' if head == 'iv%' else '')
+                for head, (name, form) in columns.items()))
         console.print(table)
+        if note:
+            _print_words(note, 'dim')
 
     elif action in ('snapshot', 'snap'):
         result = mmr.options_snapshot(args.ticker)

@@ -769,7 +769,7 @@ data backup                  # Consistent snapshot of the databases (on a Docker
 options expirations AAPL
 options chain AAPL --expiration 2027-03-19 --type call
 options chain AAPL -e 2027-03-19 --strike-min 200 --strike-max 250
-options snapshot O:AAPL270319C00250000
+options snapshot O:AAPL270319C00250000               # Without option quotes in the Massive plan, chain and snapshot are IB's
 options implied AAPL -e 2027-03-19
 options buy AAPL -e 2027-03-19 -s 250 -r C -q 5 --market
 ```

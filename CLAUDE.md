@@ -547,7 +547,7 @@ options chain AAPL                                    # Full chain snapshot (nea
 options chain AAPL --expiration 2027-03-19            # Specific expiration
 options chain AAPL -e 2027-03-19 --type call          # Calls only
 options chain AAPL -e 2027-03-19 --strike-min 200 --strike-max 250
-options snapshot O:AAPL270319C00250000                # Single contract detail
+options snapshot O:AAPL270319C00250000                # Single contract detail. Without option quotes in the Massive plan, chain and snapshot are IB's (no greeks; at most 40 contracts)
 options implied AAPL -e 2027-03-19                    # Probability distribution
 options buy AAPL -e 2027-03-19 -s 250 -r C -q 5 --market
 options sell AAPL -e 2027-03-19 -s 250 -r C -q 5 --limit 3.50

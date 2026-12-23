@@ -6706,7 +6706,7 @@ class MMR:
         from datetime import datetime
         dt_obj = datetime.strptime(expiration, '%Y-%m-%d')
         date_str = dt_obj.strftime('%y%m%d')
-        strike_int = int(strike * 1000)
+        strike_int = round(strike * 1000)       # int(32.3 * 1000) is 32299
         return f'O:{symbol}{date_str}{right.upper()}{strike_int:08d}'
 
     def _resolve_option_contract(
@@ -6802,7 +6802,103 @@ class MMR:
         api_key = cfg.get('massive_api_key', '')
         return get_option_dates(symbol, api_key=api_key)
 
+    #: The most quotes a chain asks of IB: each is a market-data line, of a hundred, while it is waited for.
+    IB_CHAIN_MOST = 40
+
     def options_chain(
+        self,
+        symbol: str,
+        expiration: Optional[str] = None,
+        contract_type: Optional[str] = None,
+        strike_min: Optional[float] = None,
+        strike_max: Optional[float] = None,
+    ) -> pd.DataFrame:
+        """The options chain of Massive.com or, where the plan has no option quotes, of IB.
+
+        The columns are the same; IB's answer has no open interest, implied
+        volatility or greeks (None). ``attrs['source']`` is then ``'ib'`` and
+        ``attrs['note']`` says so. The refusal of the plan stands where IB has
+        nothing for the question either: it is how the skill tells the plan.
+        """
+        try:
+            return self._options_chain_of_massive(symbol, expiration, contract_type, strike_min, strike_max)
+        except Exception as refused:
+            if not self._plan_has_no_options(refused):
+                raise
+            if not expiration:
+                dates = self.options_expirations(symbol)
+                if not dates:
+                    raise
+                expiration = dates[0]
+            try:
+                chain = self._options_chain_of_ib(symbol, expiration, contract_type, strike_min, strike_max)
+            except ValueError:
+                raise
+            except Exception as ex:
+                logger.warning('options chain: IB could not be asked either: %s', ex)
+                raise refused
+            if chain.empty:
+                raise
+            return chain
+
+    @staticmethod
+    def _plan_has_no_options(refused: BaseException) -> bool:
+        return type(refused).__name__ == 'BadResponse' and 'NOT_AUTHORIZED' in str(refused)
+
+    def _options_chain_of_ib(self, symbol: str, expiration: str, contract_type: Optional[str] = None,
+                             strike_min: Optional[float] = None, strike_max: Optional[float] = None) -> pd.DataFrame:
+        """Every listed contract of one expiration (one lookup), then a quote of each: at most
+        ``IB_CHAIN_MOST``, the ones nearest to the price of the underlying."""
+        symbol, last_day = symbol.upper(), str(expiration).replace('-', '')
+        listed = self._dedupe_venue_duplicates(consume(
+            self._rpc.rpc(return_type=list[SecurityDefinition]).resolve_contract(Contract(
+                symbol=symbol, secType='OPT', exchange='SMART', currency='USD', lastTradeDateOrContractMonth=last_day))) or [])
+        kinds = {'C': 'call', 'P': 'put'}
+        wanted = {row.conId: row for row in listed
+                  if row.secType == 'OPT' and str(row.symbol).upper() == symbol and row.right in kinds
+                  and str(row.lastTradeDateOrContractMonth) == last_day
+                  and (not contract_type or kinds[row.right] == contract_type.lower())
+                  and (strike_min is None or row.strike >= strike_min) and (strike_max is None or row.strike <= strike_max)}
+        if not wanted:
+            return pd.DataFrame()
+        note = 'quotes of IB: no open interest, implied volatility or greeks'
+        if len(wanted) > self.IB_CHAIN_MOST:
+            try:
+                quote = self.snapshot(symbol, currency='USD', source='ib')
+                price = next(float(quote[name]) for name in ('last', 'close') if float(quote.get(name) or 0) > 0)
+            except Exception as ex:
+                raise ValueError(f'{symbol} {expiration} has {len(wanted)} contracts and IB is asked for {self.IB_CHAIN_MOST} at '
+                                 f'most; the price of {symbol} to choose by is not known{f" ({ex})" if str(ex) else ""}: narrow it with --type, '
+                                 '--strike-min and --strike-max') from ex
+            note = f'the {self.IB_CHAIN_MOST} of {len(wanted)} contracts nearest to {price:g}; ' + note
+            wanted = dict(sorted(wanted.items(), key=lambda item: abs(item[1].strike - price))[:self.IB_CHAIN_MOST])
+        quotes = {int(row['conId']): normalize_ib_quote(dict(row)) for row in consume(
+            self._rpc.rpc(return_type=list[dict]).get_snapshots_batch([Contract(
+                conId=row.conId, symbol=row.symbol, secType='OPT', exchange='SMART', currency=row.currency,
+                multiplier=str(row.multiplier or ''), lastTradeDateOrContractMonth=last_day, strike=row.strike, right=row.right)
+                for row in wanted.values()], False)) or []}
+
+        def known(quote: dict, name: str) -> Optional[float]:
+            value = num_or_none(quote.get(name))
+            return value if value is not None and math.isfinite(value) else None
+        rows = []
+        for con_id, row in wanted.items():
+            quote = quotes.get(con_id, {})
+            bid, ask = known(quote, 'bid'), known(quote, 'ask')
+            mid = (bid + ask) / 2.0 if bid is not None and ask is not None else None
+            rows.append({
+                'ticker': self._build_massive_option_ticker(symbol, expiration, row.strike, row.right),
+                'type': kinds[row.right], 'strike': row.strike, 'expiration': expiration, 'bid': bid, 'ask': ask, 'mid': mid,
+                'last': known(quote, 'last'), 'volume': known(quote, 'volume'),
+                **dict.fromkeys(('open_interest', 'iv', 'delta', 'gamma', 'theta', 'vega')),
+                'break_even': None if mid is None else row.strike + (mid if row.right == 'C' else -mid),
+                'underlying_price': None, 'conId': con_id,
+            })
+        chain = pd.DataFrame(rows).sort_values(by=['type', 'strike']).reset_index(drop=True)
+        chain.attrs.update(source='ib', note=note)
+        return chain
+
+    def _options_chain_of_massive(
         self,
         symbol: str,
         expiration: Optional[str] = None,
@@ -6941,10 +7037,26 @@ class MMR:
 
         from massive import RESTClient
         client = RESTClient(api_key=api_key)
-        snap = client.get_snapshot_option(
-            underlying_asset=parsed['symbol'],
-            option_contract=ticker_clean,
-        )
+        try:
+            snap = client.get_snapshot_option(
+                underlying_asset=parsed['symbol'],
+                option_contract=ticker_clean,
+            )
+        except Exception as refused:
+            # The plan has no option quotes, and IB has this one.
+            if not self._plan_has_no_options(refused):
+                raise
+            try:
+                of_ib = self._options_chain_of_ib(parsed['symbol'], parsed['expiration'], {'C': 'call', 'P': 'put'}.get(parsed['right']),
+                                                  parsed['strike'], parsed['strike'])
+            except Exception as ex:
+                logger.warning('option snapshot: IB could not be asked either: %s', ex)
+                raise refused
+            if of_ib.empty:
+                raise
+            row = of_ib.iloc[0].to_dict()
+            return {'source': 'ib', 'ticker': option_ticker, **parsed,
+                    **{name: row[name] for name in ('conId', 'bid', 'ask', 'mid', 'last', 'volume', 'break_even')}}
 
         result = {
             'ticker': option_ticker,
