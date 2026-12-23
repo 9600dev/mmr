@@ -393,6 +393,8 @@ _SUB_ACTION_CLASS: Dict[str, Dict[Optional[str], str]] = {
     "proposals": {None: _READ, "show": _READ, "expire": _OTHER},
     "group": {None: _READ, "list": _READ, "show": _READ, "create": _OTHER, "delete": _OTHER, "add": _OTHER,
               "remove": _OTHER, "set": _OTHER},
+    "triggers": {None: _READ, "list": _READ, "calls": _READ, "add": _OTHER, "remove": _OTHER, "wait": _OTHER,
+                 "limit": _OTHER, "run": _OTHER},
     "reservations": {None: _READ, "list": _READ, "settle": _OTHER},
     "universe": {None: _READ, "list": _READ, "show": _READ, "create": _OTHER, "delete": _OTHER, "add": _OTHER,
                  "remove": _OTHER, "import": _OTHER},

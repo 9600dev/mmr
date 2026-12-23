@@ -665,6 +665,24 @@ if not risk["data"]["warnings"]:
 
 Key for loop efficiency: `portfolio_snapshot()` and `portfolio_diff()` return small JSON (~500 tokens) vs `portfolio()` (~1000 tokens JSON). Use snapshot/diff for every cycle, full portfolio only when investigating.
 
+### Pattern 2b: Be told instead of asking (triggers)
+
+Say once what should wake you, then wait for it. The full guide is `docs/TRIGGERS.md`.
+
+```bash
+mmr triggers add breakout --price "AAPL above 200" --currency USD --expires 6h \
+    --ask "Does the breakout hold? Buy or leave it." --note "why I set this" \
+    --attach "snapshot {symbol} --currency USD" --attach portfolio-snapshot
+mmr triggers add exits --order any --expires 5d --repeat          # fills, cancels, rejections
+mmr --json triggers wait --timeout 8h      # in the background: its end wakes you, with the event and the data
+mmr --json triggers wait --done 1 --outcome "bought 10" --timeout 8h
+```
+
+- `--done N` says that you are finished with call N. Without it the same call is given again.
+- Read `merged`, `first_at` and `dropped`: one signal may stand for many. `attached` is what is true NOW; the event is what was true then.
+- A trigger protects nothing. A stop is an order: `mmr protect`, or a bracket.
+- When `watching` is empty you will not be woken again: set new triggers, or end.
+
 ### Pattern 3: Manage Position Groups
 
 ```python

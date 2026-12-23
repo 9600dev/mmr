@@ -48,6 +48,7 @@ Most trading platforms are built for humans staring at charts. MMR is built for 
 - **ATR-inverse position sizing** - the LLM does not need to reason about how much to buy. Volatile stocks automatically get smaller positions; stable stocks get larger ones. The sizing pipeline: `base × risk_multiplier × confidence × ATR_volatility_adjustment`.
 - **Portfolio snapshots and diffs** - compact state summaries designed for a context window. The LLM calls `portfolio-snapshot` every cycle and `portfolio-diff` to see what changed; if nothing moved, it skips analysis entirely.
 - **Risk reports before and after** - `portfolio-risk` returns concentration (HHI), group budget compliance, correlation clusters and plain-English warnings. Run it before proposing to catch existing issues; run it after to catch issues the new trade would create.
+- **Triggers instead of polling** - the LLM says what it wants to be told ("AAPL above 200", "a signal of `orb_*` and then a fill within 10 minutes", "a holding loses 5%"), with the question and the data to attach, and `mmr triggers wait` blocks until it happens. What becomes of signals that arrive while it is busy is its own choice, per trigger ([docs/TRIGGERS.md](docs/TRIGGERS.md)).
 - **Position groups with budgets** - tag trades into named groups (for example "mining" at 20% max allocation) so the LLM can manage sector exposure without manual tracking.
 
 ## Getting Started
@@ -504,6 +505,7 @@ Shared storage:  DuckDB  - bars, events, proposals, backtests, gauntlet records
 | **trader_service** | 42001 (RPC), 42002 (PubSub), 42006 (MessageBus) | The trading runtime, and the only service that places orders. Portfolio, market data streaming, trading filter, risk gate, order journals. Follows the gateway's connection to IBKR and reports it through `status` |
 | **data_service** | 42003 (RPC) | Historical data downloads (TwelveData, Massive.com, IB) into DuckDB |
 | **strategy_service** | 42005 (RPC) | Loads and runs strategies, turns the tick stream into bars, hands signals to the AutoExecutor. A reconciliation loop (30 s) picks up new strategies and portfolio changes |
+| **trigger_service** | 42007 (RPC) | Watches what `mmr triggers` registered and answers whoever waits for it. Places no order; nothing depends on it |
 | **web dashboard** | 7424 (HTTP, loopback) | Account, positions, strategies, proposals with approve / reject. Optional shared secret: `MMR_WEB_TOKEN` |
 | **pycron** | 7425 (status page) | Scheduled jobs only: data refreshes, the nightly data audit, database backup, the paper sleeves' upkeep, pre-open preflight checks. The services themselves are started and supervised by `scripts/start_services.sh` |
 | **mmr CLI** | - | Interactive REPL or one-shot commands; talks to the services over ZMQ |
@@ -574,6 +576,8 @@ MONITOR → ANALYZE → PROPOSE → DIGEST → (sleep) → repeat
 **PROPOSE** - `propose` with auto-sizing, group tagging, a confidence score and the reasoning. `propose` never places an order: proposals wait for `approve`.
 
 **DIGEST** - save observations, sleep until the next cycle.
+
+Between cycles the agent need not sleep: [triggers](docs/TRIGGERS.md) wake it when something happens. Claude Code starts `mmr --json triggers wait --timeout 8h` as a background command and is woken, in the same session, when it ends.
 
 The loop can be run with Claude Code's `/loop` command or by asking the agent to monitor on an interval; it can be interrupted at any time for a person to approve or reject. Run the proposing agent with `MMR_ROLE=proposer` and `require_proposal_approval: true`, and approve from your own shell or the dashboard: text that reaches an LLM through news and scans is a prompt-injection channel, and the same context should not both read it and approve trades. The staged design is in [docs/SAFETY_ROADMAP.md](docs/SAFETY_ROADMAP.md).
 
@@ -1089,6 +1093,7 @@ Counts, timings and what each whole run found are in [docs/VERIFICATION_2026-12.
 | [docs/VERIFICATION_TUTORIAL.md](docs/VERIFICATION_TUTORIAL.md) | "Hardening the LLM programming loop": types, properties, contracts, symbolic execution and mutation testing taught from scratch |
 | [tests/invariants/README.md](tests/invariants/README.md) | The specification's policy, and the four-point protocol for revising a property (its contents table describes 16 of the 98 test files) |
 | [docs/STRATEGY_EXECUTION_CONTRACT.md](docs/STRATEGY_EXECUTION_CONTRACT.md) | What the execution path promises, and its supported limits |
+| [docs/TRIGGERS.md](docs/TRIGGERS.md) | Being woken instead of polling: conditions and their joins, `triggers wait`, what happens to signals while the agent is busy |
 | [docs/MONITORING.md](docs/MONITORING.md) | Operating a live session: monitors, pulse lines, gateway recovery, escalation policy, triage order |
 | [docs/STRATEGY_EVALUATION.md](docs/STRATEGY_EVALUATION.md) | What a backtest cannot tell you about itself, and the thresholds for arming a strategy |
 | [docs/RESEARCH_LOG.md](docs/RESEARCH_LOG.md) | Dated research findings with their numbers; append-only |

@@ -13,6 +13,7 @@ history. Where this file and the code disagree, the code is what runs: say so.
 | resuming operational work | `docs/OPERATIONAL_STATE.md`: armed strategies, positions, restart policy. Local only, never in a clone ([why](docs/OPERATIONAL_STATE.README.md)) |
 | watching a live session, or a gateway problem | [`docs/MONITORING.md`](docs/MONITORING.md) |
 | believing a backtest | [`docs/STRATEGY_EVALUATION.md`](docs/STRATEGY_EVALUATION.md) and [`docs/RESEARCH_LOG.md`](docs/RESEARCH_LOG.md). **No positive research result survives.** PSR is not a gate |
+| being woken by prices, signals, fills | [`docs/TRIGGERS.md`](docs/TRIGGERS.md) |
 | looking for open work | [`docs/AUDIT_2026-12-22.md`](docs/AUDIT_2026-12-22.md), [`docs/AUDIT_ROADMAP.md`](docs/AUDIT_ROADMAP.md) ("What is open"), Part B of [`docs/AUDIT_2026-11-14.md`](docs/AUDIT_2026-11-14.md) |
 
 **Rules that hold everywhere**
@@ -66,6 +67,9 @@ trader.data_service ──► DataService (data_service.py)
                           ├── Concurrent history downloads (asyncio + to_thread)
                           ├── MassiveHistoryWorker, IBHistoryWorker
                           └── ZMQ RPC Server (port 42003)
+
+trader.trigger_service ──► TriggerService (triggers/service.py): tells `mmr triggers wait` when a price, signal, order or holding does what was asked
+                             └── ZMQ RPC Server (port 42007); a side service: no order, and nothing waits for it
 
 trader.mmr_cli ──► ZMQ RPC Client → trader_service / strategy_service
 pycron/pycron.py ──► Cron scheduler (db_backup, data_refresh_*, data_audit, sleeve_upkeep, preflight_*) — services are launched directly by scripts/start_services.sh (the engine behind ./run.sh)
@@ -618,6 +622,10 @@ resize-positions --max-bound 500000          # Trim portfolio to $500k
 resize-positions --min-bound 300000          # A grow: every row is shown DEFERRED and nothing is sent (a grow is an opening: use a reviewed proposal)
 resize-positions --max-bound 500000 --min-bound 300000  # Both bounds
 resize-positions --max-bound 500000 --dry-run  # Preview without executing (a negative or non-number bound is refused before anything is read)
+triggers add up --price "AAPL above 200" --currency USD --expires 6h --ask "Buy?"   # be told when it happens (docs/TRIGGERS.md)
+triggers add fills --order any --expires 5d --repeat      # also --signal "orb_*", --position "any loses 5%", or --when with a condition in JSON
+triggers wait --timeout 10m                  # blocks until something fires, prints it and ends; next time with --done N
+triggers                                     # what is watched and how each one stands
 forex snapshot EURUSD                        # Forex snapshot (TwelveData by default; --source ib for bid/ask)
 forex snapshot EURUSD --source massive       # Forex snapshot via Massive
 forex quote EUR USD                          # Last price (TwelveData by default; --source ib for bid/ask)
@@ -751,6 +759,7 @@ tests always do). The routing, the reasons and every pulse word in full are in
 | 42003 | RPC      | data_service |
 | 42005 | RPC      | strategy_service |
 | 42006 | MessageBus | strategy signals |
+| 42007 | RPC      | trigger_service |
 
 ## Dependencies
 

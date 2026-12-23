@@ -1014,6 +1014,32 @@ def _src_default(choices, fallback):
     return _DEFAULT_DATA_SOURCE if _DEFAULT_DATA_SOURCE in choices else fallback
 
 
+def _command_capability(words: List[str]) -> Optional[str]:
+    """What the role table says of a command line, or None for one the parser refuses."""
+    import contextlib
+    import io
+    try:
+        with contextlib.redirect_stderr(io.StringIO()), contextlib.redirect_stdout(io.StringIO()):
+            args = build_parser().parse_args(words)
+    except SystemExit:
+        return None
+    return _capability_of(args.command, args)
+
+
+def _handle_triggers(args) -> None:
+    from trader.container import Container
+    from trader.triggers.cli import handle
+
+    def say(document, title: str, lines) -> None:
+        if _json_mode:
+            print(_json_dumps({'data': document, 'title': title}))
+            return
+        for line in lines:
+            _print_words(line, '')
+    if handle(args, Container.instance().config(), say, _command_capability):
+        _set_exit_code(1)
+
+
 def _named_future(mmr, args) -> tuple:
     """``(what to ask for, security type)`` of a command that takes ``--expiration``: with one, the
     conId of exactly that future; without, the symbol and the type as they were typed."""
@@ -2456,6 +2482,9 @@ def build_parser() -> argparse.ArgumentParser:
     group_set_p.add_argument('--budget', type=_number_between(0, 100), default=None, help='Max allocation %% (e.g. 25 = 25%%)')
     group_set_p.add_argument('--description', default=None, help='Group description')
 
+    from trader.triggers.cli import add_parser as add_triggers
+    add_triggers(sub, fmt)
+
     # portfolio-risk
     prisk_p = sub.add_parser('portfolio-risk', aliases=['prisk'], help='Portfolio risk analysis',
                               epilog='Examples:\n'
@@ -3127,6 +3156,7 @@ _ROLE_TABLE: Dict[Tuple[str, Optional[str]], str] = {
         ('data', None, 'summary', 'query', 'status', 'audit'),
         ('strategies', None, 'intents', 'available', 'inspect', 'signals', 'pnl', 'fills'),
         ('group', None, 'list', 'show'),
+        ('triggers', None, 'list', 'calls'),
         ('options', None, 'expirations', 'chain', 'snapshot', 'implied'),
         ('forex', None, 'snapshot', 'snapshot-all', 'movers', 'quote', 'convert'),
         # The REPL's own two. main() and _dispatch answer them without asking
@@ -3145,6 +3175,7 @@ _ROLE_TABLE: Dict[Tuple[str, Optional[str]], str] = {
         ('strategies', 'create', 'backtest', 'gauntlet'),
         ('universe', 'create', 'delete', 'add', 'remove', 'import'),
         ('group', 'create', 'delete', 'add', 'remove', 'set'),
+        ('triggers', 'add', 'remove', 'wait', 'limit', 'run'),
     ),
     **_role_rows(_CAP_PROPOSE, 'propose'),
     **_role_rows(_CAP_APPROVE, 'approve'),
@@ -4136,6 +4167,9 @@ def _dispatch(mmr: MMR, args: argparse.Namespace) -> bool:
 
         elif cmd == 'group':
             _handle_group(mmr, args)
+
+        elif cmd == 'triggers':
+            _handle_triggers(args)
 
         elif cmd in ('portfolio-risk', 'prisk'):
             _handle_portfolio_risk(mmr, args)
@@ -20997,6 +21031,8 @@ def main():
         if cmd in ('watch', 'w'):
             if getattr(args, 'symbols', None) or getattr(args, 'universe', None):
                 is_local = True
+        if cmd == 'triggers':
+            is_local = True             # its own service answers
         # Snapshot commands routed via TwelveData (or any non-ib source) skip
         # trader_service entirely — they hit a REST endpoint directly.
         if cmd in ('snapshot', 'snap', 'snapshot-batch') and _effective_snapshot_source(args) != 'ib':

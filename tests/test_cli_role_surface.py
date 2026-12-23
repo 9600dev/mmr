@@ -121,6 +121,7 @@ _classify(
     ('strategies', None), ('strategies', 'available'), ('strategies', 'fills'), ('strategies', 'inspect'),
     ('strategies', 'intents'), ('strategies', 'pnl'), ('strategies', 'signals'),
     ('sweep', None), ('sweep', 'list'), ('sweep', 'overfit'), ('sweep', 'show'), ('sweep', 'watch'),
+    ('triggers', None), ('triggers', 'list'), ('triggers', 'calls'),
     ('universe', None), ('universe', 'list'), ('universe', 'show'),
 )
 _classify(
@@ -134,6 +135,9 @@ _classify(
     ('history', 'ib'), ('history', 'massive'), ('history', 'twelvedata'),
     ('strategies', 'backtest'), ('strategies', 'create'), ('strategies', 'gauntlet'),
     ('sweep', 'run'),
+    # What an agent is told, and when: its own inbox, no order and no policy. An attached command only reads.
+    ('triggers', 'add'), ('triggers', 'remove'), ('triggers', 'wait'), ('triggers', 'limit'),
+    ('triggers', 'run'),        # what it calls runs in this shell, with this shell's role
     ('universe', 'add'), ('universe', 'create'), ('universe', 'delete'), ('universe', 'import'),
     ('universe', 'remove'),
 )
@@ -241,10 +245,10 @@ def _verdict(command, namespace, role: str) -> str:
 
 
 def test_the_walk_finds_the_whole_surface():
-    """Guard the guard: 218 (command, sub-action) rows were counted at bb94882."""
+    """Guard the guard: 218 (command, sub-action) rows were counted at bb94882, and seven of `triggers` came since."""
     with_sub = [row for row in WALKED if row.sub is not None or row.dest is None]
-    assert len(with_sub) == 218
-    assert len({row.key for row in WALKED}) == 154
+    assert len(with_sub) == 225
+    assert len({row.key for row in WALKED}) == 162
     assert {'buy', 'approve', 'strategies', 'strat', 'to-market', 'risk'} <= {row.command for row in WALKED}
 
 

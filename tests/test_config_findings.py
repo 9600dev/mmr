@@ -65,8 +65,9 @@ class TestTheKnownKeys:
         that is here and read by nothing is a typo nobody is told about."""
         from trader.data_service import DataService
         from trader.strategy.strategy_runtime import StrategyRuntime
+        from trader.triggers.service import TriggerService
         parameters = set()
-        for resolved in (Trader, StrategyRuntime, DataService):
+        for resolved in (Trader, StrategyRuntime, DataService, TriggerService):
             parameters |= {
                 name for name, parameter in inspect.signature(resolved.__init__).parameters.items()
                 if name != 'self' and parameter.kind not in (parameter.VAR_POSITIONAL, parameter.VAR_KEYWORD)}

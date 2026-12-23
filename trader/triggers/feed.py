@@ -1,0 +1,127 @@
+"""Live prices for the triggers: one listener for every instrument, on trader_service's ticker broadcast.
+
+``MMR.subscribe_ticks`` opens a thread and a socket per instrument, and each reads every tick of
+all of them. Here one thread reads the broadcast once and hands on the instruments that are wanted.
+The streams are asked for as a VIEWER (``view_contract``): trader_service ends them by itself
+90 s after this process is gone.
+"""
+
+from __future__ import annotations
+
+import logging
+import math
+import threading
+import time
+import uuid
+from typing import Any, Callable, Dict, Optional
+
+import zmq
+from ib_async.contract import Contract
+
+from trader.messaging.clientserver import consume, unpack
+
+#: What names a contract, and is kept with a trigger for the next start of the service.
+CONTRACT_FIELDS = ('conId', 'symbol', 'secType', 'exchange', 'primaryExchange', 'currency', 'multiplier',
+                   'lastTradeDateOrContractMonth', 'strike', 'right')
+
+
+def contract_record(contract: Any) -> Dict[str, Any]:
+    return {name: getattr(contract, name) for name in CONTRACT_FIELDS if getattr(contract, name, None)}
+
+
+def name_of(contract: Any) -> str:
+    """The symbol; a currency pair by both its halves, as it is typed."""
+    symbol = str(getattr(contract, 'symbol', '') or '')
+    return symbol + str(getattr(contract, 'currency', '') or '') if getattr(contract, 'secType', '') == 'CASH' else symbol
+
+
+def _positive(value: Any) -> Optional[float]:
+    try:
+        number = float(value)
+    except (TypeError, ValueError):
+        return None
+    return number if math.isfinite(number) and number > 0 else None
+
+
+def price_of(ticker: Any) -> Optional[Dict[str, Any]]:
+    """``{'price', 'bid', 'ask', 'symbol'}`` of a published tick: the last trade; for a currency pair,
+    which has none, the middle of bid and ask. None without either: an index value or a lone bid is no price."""
+    contract = getattr(ticker, 'contract', None)
+    bid, ask, last = (_positive(getattr(ticker, name, None)) for name in ('bid', 'ask', 'last'))
+    price = (bid + ask) / 2 if getattr(contract, 'secType', '') == 'CASH' and bid and ask else last
+    return None if price is None else {'price': price, 'bid': bid, 'ask': ask, 'symbol': name_of(contract)}
+
+
+class PriceFeed:
+    """``on_price(conid, quote)`` is called on the listener's thread."""
+
+    def __init__(self, mmr: Any, address: str, on_price: Callable[[int, Dict[str, Any]], None]):
+        self.mmr, self.address, self.on_price = mmr, address, on_price
+        self.viewer, self.renew_every = uuid.uuid4().hex, 30.0
+        self.wanted: Dict[int, Contract] = {}
+        self.last_seen: Dict[int, float] = {}            # conId -> when its last price came (epoch)
+        self._stop = threading.Event()
+        self._thread: Optional[threading.Thread] = None
+
+    def want(self, contract: Contract) -> None:
+        """Ask for the stream; raises what the service says of the contract. Blocking."""
+        lease = consume(self.mmr._rpc.rpc(return_type=float).view_contract(contract, False, self.viewer))
+        self.renew_every = max(5.0, float(lease) / 3)
+        self.wanted = {**self.wanted, int(contract.conId): contract}
+        if self._thread is None:
+            self._thread = threading.Thread(target=self._listen, name='trigger-prices', daemon=True)
+            self._thread.start()
+
+    def release(self, conid: int) -> None:
+        self.wanted = {number: contract for number, contract in self.wanted.items() if number != conid}
+        self.last_seen.pop(conid, None)
+        try:
+            consume(self.mmr._rpc.rpc(return_type=bool, timeout=5.0).release_view(conid, self.viewer))
+        except Exception as ex:
+            logging.debug('the stream of %s was not released, it ends by itself: %s', conid, ex)
+
+    def renew(self) -> Dict[int, str]:
+        """Say that every stream is still wanted (which also opens it again after a restart of
+        trader_service). ``{conId: what went wrong}``. Blocking."""
+        failed = {}
+        for conid, contract in self.wanted.items():
+            try:
+                consume(self.mmr._rpc.rpc(return_type=float, timeout=5.0).view_contract(contract, False, self.viewer))
+            except Exception as ex:
+                failed[conid] = f'{type(ex).__name__}: {ex}'
+        return failed
+
+    def stop(self) -> None:
+        self._stop.set()
+        if self._thread is not None:
+            self._thread.join(timeout=3)
+
+    def _listen(self) -> None:
+        context = zmq.Context()
+        socket = context.socket(zmq.SUB)
+        socket.connect(self.address)
+        socket.setsockopt_string(zmq.SUBSCRIBE, 'ticker')
+        socket.setsockopt(zmq.RCVTIMEO, 500)
+        said = 0.0
+        try:
+            while not self._stop.is_set():
+                try:
+                    frames = socket.recv_multipart()
+                except zmq.Again:
+                    continue
+                try:
+                    ticker = unpack(frames[1]) if len(frames) > 1 else None
+                    conid = int(getattr(getattr(ticker, 'contract', None), 'conId', 0) or 0)
+                    if conid not in self.wanted:
+                        continue
+                    quote = price_of(ticker)
+                    if quote is not None:
+                        self.last_seen[conid] = time.time()
+                        self.on_price(conid, quote)
+                except Exception as ex:
+                    if time.monotonic() - said > 60:
+                        said = time.monotonic()
+                        logging.warning('triggers: a published tick could not be read (%s: %s); said once a minute', type(ex).__name__, ex)
+        finally:
+            socket.close(0)
+            context.term()

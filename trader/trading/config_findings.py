@@ -106,12 +106,12 @@ KNOWN_TOP_LEVEL_KEYS = frozenset({
     'zmq_messagebus_server_address', 'zmq_messagebus_server_port', 'zmq_pubsub_server_address',
     'zmq_pubsub_server_port', 'zmq_rpc_server_address', 'zmq_rpc_server_port',
     'zmq_strategy_rpc_server_address', 'zmq_strategy_rpc_server_port',
-    # -- constructor parameters of Trader, StrategyRuntime and DataService not named above
+    # -- constructor parameters of Trader, StrategyRuntime, DataService and TriggerService not named above
     'approver_key', 'approver_required_above_usd', 'gateway_lost_after_s', 'ib_market_data_type',
     'opening_quote_max_age_s', 'paper_trading', 'proposal_ttl_hours', 'require_proposal_approval', 'simulation',
     'strategy_callback_timeout_s', 'strategy_isolate_callbacks', 'strategy_max_frame_bytes',
     'strategy_memory_limit_bytes', 'strategy_startup_timeout_s', 'trader_config',
-    'zmq_data_rpc_server_address', 'zmq_data_rpc_server_port',
+    'zmq_data_rpc_server_address', 'zmq_data_rpc_server_port', 'zmq_trigger_rpc_server_port',
     # -- read by name elsewhere (READ_BY_NAME) and not named above
     'risk_limits', 'default_data_source', 'equity_decimation', 'sec_api_key',
 })

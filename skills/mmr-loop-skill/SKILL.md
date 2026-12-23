@@ -60,6 +60,10 @@ await TradingLoop.start()
 
 The loop will run until you say "stop" or call `await TradingLoop.stop()`.
 
+## Waking up instead of polling
+
+A cycle that finds nothing costs as much as one that finds something. Where the harness can run a command in the background and be woken by its end (Claude Code can), set triggers for what would change your mind and wait for them: `mmr triggers add ...`, then `mmr --json triggers wait --timeout 8h` in the background. See `docs/TRIGGERS.md`. Keep a slow cycle beside it for what no trigger covers.
+
 ## User Interaction
 
 While the loop is running, you can interrupt at any time:

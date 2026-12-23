@@ -135,6 +135,8 @@ zmq_pubsub_server_address: tcp://127.0.0.1
 zmq_pubsub_server_port: 42002
 zmq_strategy_rpc_server_address: tcp://127.0.0.1
 zmq_strategy_rpc_server_port: 42005
+# trigger_service (`mmr triggers`) listens on the strategy service's address.
+zmq_trigger_rpc_server_port: 42007
 zmq_messagebus_server_address: tcp://127.0.0.1
 zmq_messagebus_server_port: 42006
 zmq_data_rpc_server_address: tcp://127.0.0.1

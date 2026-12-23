@@ -1228,6 +1228,7 @@ SHUTDOWN_FLAG="$RUN_DIR/start_mmr.shutdown"
 SUPERVISED_MODE=false
 REPORT_PID=""
 REPORT_SUP_PID=""
+TRIGGER_SUP_PID=""
 CLEANUP_EXIT_CODE=0
 
 supervise() {
@@ -1283,6 +1284,7 @@ cleanup() {
         WEB_PID=$(_svc_pid web_dashboard)
         REPORT_PID=$(_svc_pid report_worker)
         PYCRON_PID=$(_svc_pid pycron)
+        TRIGGER_PID=$(_svc_pid trigger_service)
     fi
     # Send SIGINT first (services handle it gracefully)
     for pid in $STRATEGY_PID $TRADER_PID $DATA_PID; do
@@ -1314,7 +1316,7 @@ cleanup() {
     done
     # Side services + supervisor loops (supervisors exit on their own once
     # the shutdown flag is up; kill covers ones parked in `sleep backoff`).
-    for pid in $WEB_PID $PYCRON_PID $REPORT_PID $REPORT_SUP_PID \
+    for pid in $WEB_PID $PYCRON_PID $REPORT_PID $REPORT_SUP_PID $TRIGGER_PID $TRIGGER_SUP_PID \
                $DATA_SUP_PID $TRADER_SUP_PID $STRATEGY_SUP_PID $WEB_SUP_PID $PYCRON_SUP_PID; do
         if [ -n "$pid" ] && kill -0 "$pid" 2>/dev/null; then
             kill "$pid" 2>/dev/null || true
@@ -1752,6 +1754,13 @@ supervise web_dashboard env \
     $PY -m web.app &
 WEB_SUP_PID=$!
 
+# trigger_service — tells an LLM (or a person) that waits in `mmr triggers wait`
+# when a price, a signal, an order or a holding does what it asked for. It places
+# no order, and the trading services do not know it is there.
+step "Starting trigger_service (supervised)..."
+supervise trigger_service $PY -m trader.trigger_service &
+TRIGGER_SUP_PID=$!
+
 # Optional container-local JSON reports. Losing this helper returns clients
 # to the ordinary CLI, and must never restart the trading services.
 if [ "$IN_DOCKER" = true ] && $PY -c 'import os, sys; from trader.cli_reports import default_install; sys.exit(not default_install(os.environ))'; then
@@ -1796,6 +1805,7 @@ kv "data_service"     "PID $(_svc_pid data_service)"
 kv "trader_service"   "PID $(_svc_pid trader_service)"
 kv "strategy_service" "PID $(_svc_pid strategy_service)"
 kv "web_dashboard"    "PID $(_svc_pid web_dashboard) (http://localhost:${WEB_PORT:-7424})"
+kv "trigger_service"  "PID $(_svc_pid trigger_service)"
 if [ -n "$PYCRON_SUP_PID" ]; then
     kv "pycron (cron)" "PID $(_svc_pid pycron)"
 fi
@@ -1817,7 +1827,7 @@ echo ""
 # whole stack down with the breaker's exit code so `restart: unless-stopped`
 # recreates a clean container.
 while true; do
-    for pid_info in "$DATA_SUP_PID:data_service" "$TRADER_SUP_PID:trader_service" "$STRATEGY_SUP_PID:strategy_service" "$WEB_SUP_PID:web_dashboard" "$PYCRON_SUP_PID:pycron" "$REPORT_SUP_PID:report_worker"; do
+    for pid_info in "$DATA_SUP_PID:data_service" "$TRADER_SUP_PID:trader_service" "$STRATEGY_SUP_PID:strategy_service" "$WEB_SUP_PID:web_dashboard" "$PYCRON_SUP_PID:pycron" "$REPORT_SUP_PID:report_worker" "$TRIGGER_SUP_PID:trigger_service"; do
         pid="${pid_info%%:*}"
         name="${pid_info##*:}"
         if [ -n "$pid" ] && ! kill -0 "$pid" 2>/dev/null; then
@@ -1827,7 +1837,7 @@ while true; do
             # trader_service and strategy_service every ~75 s, for ever. The
             # breaker file stays in place (scripts/monitor_health.sh reports
             # it) until the next start clears it.
-            if [ -f "$RUN_DIR/$name.breaker" ] && { [ "$name" = "pycron" ] || [ "$name" = "web_dashboard" ] || [ "$name" = "report_worker" ]; }; then
+            if [ -f "$RUN_DIR/$name.breaker" ] && { [ "$name" = "pycron" ] || [ "$name" = "web_dashboard" ] || [ "$name" = "report_worker" ] || [ "$name" = "trigger_service" ]; }; then
                 echo ""
                 fail "$name hit the restart circuit-breaker ($(cat "$RUN_DIR/$name.breaker")) — NOT restarting it again"
                 fail "$name is DOWN and stays down until the stack is restarted; the trading services are left running"
@@ -1840,6 +1850,9 @@ while true; do
                     PYCRON_SUP_PID=""
                 elif [ "$name" = "report_worker" ]; then
                     REPORT_SUP_PID=""
+                elif [ "$name" = "trigger_service" ]; then
+                    fail "nothing that \`mmr triggers\` watches will be told until then (\`mmr logs\` says why)"
+                    TRIGGER_SUP_PID=""
                 else
                     WEB_SUP_PID=""
                 fi
@@ -1862,6 +1875,7 @@ while true; do
                 strategy_service) STRATEGY_SUP_PID="" ;;
                 web_dashboard)    WEB_SUP_PID="" ;;
                 report_worker)    REPORT_SUP_PID="" ;;
+                trigger_service)  TRIGGER_SUP_PID="" ;;
                 pycron)           PYCRON_SUP_PID="" ;;
             esac
             if [ -z "$DATA_SUP_PID" ] && [ -z "$TRADER_SUP_PID" ] && [ -z "$STRATEGY_SUP_PID" ]; then

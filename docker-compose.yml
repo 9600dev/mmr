@@ -150,6 +150,7 @@ services:
       - "127.0.0.1:42003:42003"   # data_service RPC
       - "127.0.0.1:42005:42005"   # strategy_service RPC
       - "127.0.0.1:42006:42006"   # strategy MessageBus
+      - "127.0.0.1:42007:42007"   # trigger_service RPC (`mmr triggers`)
     # Health == both trading services answer RPC (trader 42001, strategy
     # 42005). NOT gated on IB connectivity — that's the gateway healthcheck's
     # and `mmr verify`'s job. Requires an image rebuild to pick up the probe
