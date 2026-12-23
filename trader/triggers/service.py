@@ -69,7 +69,7 @@ def recorded_event(payload: str, executed: Optional[str] = None) -> Optional[Tup
         event['probability'] = row.get('signal_probability')
     else:
         left = more.get('remaining')
-        event.update(order_id=row.get('order_id'), quantity=row.get('quantity'), filled_in_all=more.get('cumulative_filled'), left=left, status=more.get('status'))
+        event.update(order_id=row.get('order_id'), quantity=row.get('quantity'), filled_in_all=more.get('cumulative_filled'), left=left)
         if executed:
             event['at'] = min(at, dt.datetime.fromisoformat(executed).timestamp())
         elif kind == 'filled':

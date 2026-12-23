@@ -359,7 +359,7 @@ def test_a_row_of_the_event_log():
     at = dt.datetime(2026, 12, 23, 11, 0).timestamp()
     assert recorded_event(_row('ORDER_SUBMITTED')) is None and recorded_event(_row('ORDER_REJECTED')) == (at, 5, {
         'kind': 'rejected', 'at': at, 'strategy': 'global', 'symbol': 'F', 'conid': 5, 'action': 'SELL', 'price': None, 'currency': None, 'quantity': 2.0, 'order_id': 9,
-        'filled_in_all': None, 'left': None, 'status': None})
+        'filled_in_all': None, 'left': None})
 
 
 @pytest.mark.parametrize('metadata, kind', [({'status': 'Submitted', 'remaining': 8, 'cumulative_filled': 2}, 'partly_filled'), ({'status': 'Filled', 'remaining': 0}, 'filled'),
