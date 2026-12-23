@@ -525,3 +525,11 @@ def completes():
 def test_the_prompt_completes_subcommands_options_and_values(completes, typed, among, never):
     offered = completes(typed)
     assert set(among) <= set(offered) and not set(never) & set(offered) and (among or not offered)
+
+
+@pytest.mark.parametrize('typed, step, error, note', [
+    ('met', 0.5, 'whatIf: 110 The price does not conform to the minimum price variation for this contract.', 'the smallest price step of met is 0.5'),
+    ('MET', 0.5, 'order rate limit exceeded', None), ('MES', 0.5, 'minimum price variation', None),
+    ('MET', 0.0, 'minimum price variation', None), ('MET', None, 'minimum price variation', None)])
+def test_a_price_on_no_step_is_told_the_step(typed, step, error, note):
+    assert cli._price_step_note(SimpleNamespace(last_resolved=SimpleNamespace(symbol='MET', minTick=step)), typed, error) == note

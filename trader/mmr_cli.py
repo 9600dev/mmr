@@ -4510,6 +4510,16 @@ def _which_future_note(mmr, typed: str, stated=None) -> Optional[str]:
     return f'{typed} was taken for {MMR._listing_text(listing)}, the one a universe holds: --expiration YYYY-MM names another'
 
 
+def _price_step_note(mmr, typed: str, error) -> Optional[str]:
+    """IB says that a price is on no step and not what the steps are."""
+    listing = getattr(mmr, 'last_resolved', None)
+    step = getattr(listing, 'minTick', None)
+    if 'minimum price variation' not in str(error or '') or not isinstance(step, (int, float)) or not step > 0 \
+            or str(getattr(listing, 'symbol', '')).upper() != str(typed).upper():
+        return None
+    return f'the smallest price step of {typed} is {figure_in_full(step)}'
+
+
 def _no_rate_note(mmr, error) -> Optional[str]:
     """`no price available` was said of a share with a live quote: what was missing
     is the exchange rate, which IB states only for a currency the account holds."""
@@ -4533,7 +4543,8 @@ def _print_direct_order(mmr, result, action: str, symbol: str, stated_month=None
     if _json_mode:
         return
     for note in (_price_unit_note(mmr, symbol), _which_future_note(mmr, symbol, stated_month),
-                 None if result.is_success() else _no_rate_note(mmr, result.error)):
+                 None if result.is_success() else _no_rate_note(mmr, result.error),
+                 None if result.is_success() else _price_step_note(mmr, symbol, result.error)):
         if note:
             _print_words(f'  note: {note}', 'yellow')
 
