@@ -220,7 +220,7 @@ def test_the_return_column_stays_a_column_of_numbers_when_a_row_has_none(operato
     always were - against the right edge - so a stock row's figure stands where it stood
     (the control: the table of stocks alone)."""
     def against_the_right_edge(cell):
-        return cell == cell.strip().rjust(len(cell) - 1) + ' ' and cell.startswith('  ')
+        return cell == cell.strip().rjust(len(cell) - 1) + ' '
 
     with no_role_and_no_key(), a_wide_screen():
         stocks, _rpc = sdk_over(Desk(holdings=_desk().holdings[:2]))
@@ -235,6 +235,8 @@ def test_the_return_column_stays_a_column_of_numbers_when_a_row_has_none(operato
     cells = _last_cells_as_drawn(capsys.readouterr().out)
     assert [cell.strip() for cell in cells] == ['+10.00%', '+25.00%', 'n/a']
     assert all(against_the_right_edge(cell) for cell in cells), cells
+    # Off a terminal a column is as wide as its widest cell: this is the one that shows the side.
+    assert cells[2].startswith('  '), cells
 
 
 def _card_of(frame, **kwargs):
