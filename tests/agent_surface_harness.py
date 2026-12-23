@@ -520,10 +520,21 @@ def _subparsers(parser: argparse.ArgumentParser):
     return None
 
 
+def takes_a_number(action: argparse.Action) -> bool:
+    """int, float, and a converter of the CLI's own that refuses a word (`_count_arg`)."""
+    if action.type is None:
+        return False
+    try:
+        action.type('X')
+    except (ValueError, argparse.ArgumentTypeError):
+        return True
+    return False
+
+
 def _placeholder(action: argparse.Action) -> str:
     if action.choices:
         return str(next(iter(action.choices)))
-    return '1' if action.type in (int, float) else 'X'
+    return '1' if takes_a_number(action) else 'X'
 
 
 def _required_arguments(parser: argparse.ArgumentParser) -> list:

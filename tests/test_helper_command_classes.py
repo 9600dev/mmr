@@ -42,7 +42,7 @@ from hypothesis import strategies as st
 
 from agent_surface_harness import (PARSER, STATE_CHANGING_COMMANDS, cli_rows, command_of,  # noqa: F401 (fixtures)
                                    load_helpers, no_role_from_the_shell, nothing_leaves_the_process,
-                                   outlives_its_budget)
+                                   outlives_its_budget, takes_a_number)
 
 MODULE, _ = load_helpers(respond=outlives_its_budget)
 READ, ORDER, CONTROL, OTHER = MODULE._READ, MODULE._ORDER, MODULE._CONTROL, MODULE._OTHER
@@ -157,7 +157,7 @@ def _argv_with_options_before_the_sub_action(draw):
             argv.append(action.option_strings[0])
             continue
         value = (draw(st.sampled_from(sorted(action.choices))) if action.choices
-                 else str(draw(st.integers(1, 99))) if action.type is int else draw(st.sampled_from(_WORDS)))
+                 else str(draw(st.integers(1, 99))) if takes_a_number(action) else draw(st.sampled_from(_WORDS)))
         argv.extend([f'{action.option_strings[0]}={value}'] if draw(st.booleans())
                     else [action.option_strings[0], value])
     tail = draw(st.sampled_from([row for row in ROWS if row.command == command]))

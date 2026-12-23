@@ -1041,10 +1041,33 @@ AMOUNT_CURRENCY = 'account base currency'
 
 def _days_arg(text: str) -> int:
     """A number of days back: `data download X --days -3` answered "already up to date"."""
-    days = int(text)
-    if days < 1:
-        raise argparse.ArgumentTypeError(f'{text} is not a number of days (1 or more)')
-    return days
+    return _whole_number_from_one(text, 'a number of days')
+
+
+def _count_arg(text: str) -> int:
+    """How many rows to show: `proposals --limit -1` was an SQL error, `movers --num 0` showed them all."""
+    return _whole_number_from_one(text, 'a number of rows')
+
+
+def _whole_number_from_one(text: str, what: str) -> int:
+    try:
+        number = int(text)
+    except ValueError:
+        number = 0
+    if number < 1:
+        raise argparse.ArgumentTypeError(f'{text} is not {what} (1 or more)')
+    return number
+
+
+def _amount_arg(text: str) -> float:
+    """An amount to convert: `nan` was converted to nan."""
+    try:
+        amount = float(text)
+    except ValueError:
+        amount = math.nan
+    if not math.isfinite(amount):
+        raise argparse.ArgumentTypeError(f'{text} is not an amount')
+    return amount
 
 
 def _bar_size_arg(text: str) -> str:
@@ -1202,7 +1225,7 @@ def build_parser() -> argparse.ArgumentParser:
                                      '  depth AAPL --no-open',
                               formatter_class=fmt)
     depth_p.add_argument('symbol', type=_ticker_arg, help='Symbol to query')
-    depth_p.add_argument('--rows', type=int, default=5, help='Number of price levels (default: 5)')
+    depth_p.add_argument('--rows', type=_count_arg, default=5, help='Number of price levels (default: 5)')
     depth_p.add_argument('--exchange', default='', help='Exchange hint (e.g. ASX, TSE, SEHK)')
     depth_p.add_argument('--currency', default='', help='Currency hint (e.g. AUD, JPY, HKD)')
     depth_p.add_argument('--smart', action='store_true', default=False, help='Use SMART depth aggregation')
@@ -1517,7 +1540,7 @@ def build_parser() -> argparse.ArgumentParser:
     # strategies signals
     strat_signals_p = strat_sub.add_parser('signals', help='View recent strategy signals')
     strat_signals_p.add_argument('name', help='Strategy name')
-    strat_signals_p.add_argument('--limit', type=int, default=20, help='Number of signals (default: 20)')
+    strat_signals_p.add_argument('--limit', type=_count_arg, default=20, help='Number of signals (default: 20)')
 
     # strategies pnl — per-strategy realized/unrealized PnL from attributed fills
     strat_pnl_p = strat_sub.add_parser(
@@ -1529,7 +1552,7 @@ def build_parser() -> argparse.ArgumentParser:
     strat_fills_p = strat_sub.add_parser(
         'fills', help='List ORDER_FILLED events with ids + ledger-exclusion state')
     strat_fills_p.add_argument('--strategy', default=None, help='Filter by strategy name')
-    strat_fills_p.add_argument('--limit', type=int, default=50,
+    strat_fills_p.add_argument('--limit', type=_count_arg, default=50,
                                help='Number of fills (default: 50)')
 
     # strategies exclude-fill / include-fill — ledger annotations
@@ -1665,7 +1688,7 @@ def build_parser() -> argparse.ArgumentParser:
                                    '  logs --service trader       # trader service only\n'
                                    '  logs --today                # only today\'s logs',
                             formatter_class=fmt)
-    logs_p.add_argument('--tail', '-n', type=int, default=50, help='Number of lines to show (default: 50)')
+    logs_p.add_argument('--tail', '-n', type=_count_arg, default=50, help='Number of lines to show (default: 50)')
     logs_p.add_argument('--level', '-l', default='WARNING',
                         choices=['DEBUG', 'INFO', 'WARNING', 'ERROR', 'CRITICAL'],
                         help='Minimum log level (default: WARNING)')
@@ -1798,7 +1821,7 @@ def build_parser() -> argparse.ArgumentParser:
 
     fin_balance_p = fin_sub.add_parser('balance', help='Balance sheet')
     fin_balance_p.add_argument('symbol', type=_ticker_arg, help='Stock ticker (e.g. AAPL)')
-    fin_balance_p.add_argument('--limit', type=int, default=4, help='Number of periods (default: 4)')
+    fin_balance_p.add_argument('--limit', type=_count_arg, default=4, help='Number of periods (default: 4)')
     fin_balance_p.add_argument('--timeframe', default='quarterly', choices=['quarterly', 'annual'],
                                help='Timeframe (default: quarterly)')
     fin_balance_p.add_argument('--source', choices=['massive', 'twelvedata'],
@@ -1807,7 +1830,7 @@ def build_parser() -> argparse.ArgumentParser:
 
     fin_income_p = fin_sub.add_parser('income', help='Income statement')
     fin_income_p.add_argument('symbol', type=_ticker_arg, help='Stock ticker (e.g. AAPL)')
-    fin_income_p.add_argument('--limit', type=int, default=4, help='Number of periods (default: 4)')
+    fin_income_p.add_argument('--limit', type=_count_arg, default=4, help='Number of periods (default: 4)')
     fin_income_p.add_argument('--timeframe', default='quarterly', choices=['quarterly', 'annual'],
                               help='Timeframe (default: quarterly)')
     fin_income_p.add_argument('--source', choices=['massive', 'twelvedata'],
@@ -1816,7 +1839,7 @@ def build_parser() -> argparse.ArgumentParser:
 
     fin_cashflow_p = fin_sub.add_parser('cashflow', help='Cash flow statement')
     fin_cashflow_p.add_argument('symbol', type=_ticker_arg, help='Stock ticker (e.g. AAPL)')
-    fin_cashflow_p.add_argument('--limit', type=int, default=4, help='Number of periods (default: 4)')
+    fin_cashflow_p.add_argument('--limit', type=_count_arg, default=4, help='Number of periods (default: 4)')
     fin_cashflow_p.add_argument('--timeframe', default='quarterly', choices=['quarterly', 'annual'],
                                 help='Timeframe (default: quarterly)')
     fin_cashflow_p.add_argument('--source', choices=['massive', 'twelvedata'],
@@ -1833,7 +1856,7 @@ def build_parser() -> argparse.ArgumentParser:
     fin_filing_p.add_argument('symbol', type=_ticker_arg, help='Stock ticker (e.g. AAPL)')
     fin_filing_p.add_argument('--section', default='business', choices=['business', 'risk_factors'],
                               help='Section (default: business)')
-    fin_filing_p.add_argument('--limit', type=int, default=1, help='Number of filings (default: 1, most recent)')
+    fin_filing_p.add_argument('--limit', type=_count_arg, default=1, help='Number of filings (default: 1, most recent)')
 
     # news
     news_p = sub.add_parser('news', help='Market news from Polygon/Benzinga (headlines)',
@@ -1847,7 +1870,7 @@ def build_parser() -> argparse.ArgumentParser:
                                     '  See also: news-fetch / news-search / news-enrich (~/dev/scraper scraper service)',
                              formatter_class=fmt)
     news_p.add_argument('ticker', nargs='?', default=None, help='Ticker to filter (optional)')
-    news_p.add_argument('--limit', type=int, default=10, help='Number of articles (default: 10)')
+    news_p.add_argument('--limit', type=_count_arg, default=10, help='Number of articles (default: 10)')
     news_p.add_argument('--source', default='polygon', choices=['polygon', 'benzinga'],
                          help='News source (default: polygon)')
     news_p.add_argument('--detail', action='store_true', default=False,
@@ -1881,7 +1904,7 @@ def build_parser() -> argparse.ArgumentParser:
     news_search_p.add_argument('--engine', default='google_news',
                                choices=['auto', 'ddg', 'google', 'google_news'],
                                help='Search engine (default: google_news for recency)')
-    news_search_p.add_argument('--limit', type=int, default=10,
+    news_search_p.add_argument('--limit', type=_count_arg, default=10,
                                help='Max results (default: 10)')
 
     news_enrich_p = sub.add_parser('news-enrich',
@@ -1891,7 +1914,7 @@ def build_parser() -> argparse.ArgumentParser:
                                           '  news-enrich BHP --exchange ASX --limit 3\n',
                                    formatter_class=fmt)
     news_enrich_p.add_argument('ticker', help='Ticker symbol')
-    news_enrich_p.add_argument('--limit', type=int, default=5,
+    news_enrich_p.add_argument('--limit', type=_count_arg, default=5,
                                help='Max articles to scrape (default: 5)')
     news_enrich_p.add_argument('--exchange', default=None,
                                help='Exchange hint for the search query (e.g. ASX, SEHK)')
@@ -1908,7 +1931,7 @@ def build_parser() -> argparse.ArgumentParser:
                                             'Tickers with no fresh news are omitted (use --show-empty to include).\n',
                                      formatter_class=fmt)
     news_universe_p.add_argument('universe', help='Universe name (mmr universe list)')
-    news_universe_p.add_argument('--limit', type=int, default=2,
+    news_universe_p.add_argument('--limit', type=_count_arg, default=2,
                                  help='Max articles per ticker (default: 2)')
     news_universe_p.add_argument('--since-hours', type=int, default=24,
                                  help='Only include articles published within last N hours (default: 24). '
@@ -2017,7 +2040,7 @@ def build_parser() -> argparse.ArgumentParser:
     fx_convert_p = fx_sub.add_parser('convert', help='Currency conversion (Massive only)')
     fx_convert_p.add_argument('from_currency', help='From currency (e.g. EUR)')
     fx_convert_p.add_argument('to_currency', help='To currency (e.g. USD)')
-    fx_convert_p.add_argument('amount', type=float, help='Amount to convert')
+    fx_convert_p.add_argument('amount', type=_amount_arg, help='Amount to convert')
     fx_convert_p.add_argument('--source', choices=['massive', 'twelvedata'],
                               default=_src_default(['massive', 'twelvedata'], 'massive'),
                               help='Data source (default: %(default)s). twelvedata uses TD\'s '
@@ -2032,7 +2055,7 @@ def build_parser() -> argparse.ArgumentParser:
                            help='Show losers instead of gainers')
     movers_p.add_argument('--detail', action='store_true', default=False,
                            help='Enrich with company name, ratios, and news (card view; Massive only)')
-    movers_p.add_argument('--num', '-n', type=int, default=20,
+    movers_p.add_argument('--num', '-n', type=_count_arg, default=20,
                            help='Number of results (default: 20)')
     movers_p.add_argument('--source', choices=['massive', 'twelvedata'],
                           default=_src_default(['massive', 'twelvedata'], 'massive'),
@@ -2057,7 +2080,7 @@ def build_parser() -> argparse.ArgumentParser:
                          help='Instrument type (default: STK)')
     scan_p.add_argument('--location', default='STK.US.MAJOR',
                          help='Location code (default: STK.US.MAJOR)')
-    scan_p.add_argument('--num', '-n', type=int, default=20,
+    scan_p.add_argument('--num', '-n', type=_count_arg, default=20,
                          help='Number of results (default: 20)')
     scan_p.add_argument('--above-price', type=float, default=0.0,
                          help='Min price filter')
@@ -2093,7 +2116,7 @@ def build_parser() -> argparse.ArgumentParser:
                           help='Explicit ticker list to scan')
     ideas_p.add_argument('--universe', '-u', default=None,
                           help='Universe name to scan')
-    ideas_p.add_argument('--num', '-n', type=int, default=15,
+    ideas_p.add_argument('--num', '-n', type=_count_arg, default=15,
                           help='Top N results (default: 15)')
     ideas_p.add_argument('--min-price', type=float, default=None,
                           help='Override min price filter')
@@ -2214,7 +2237,7 @@ def build_parser() -> argparse.ArgumentParser:
                              choices=['PENDING', 'APPROVED', 'EXECUTED', 'REJECTED', 'EXPIRED', 'FAILED'],
                              help='Filter by status')
     proposals_p.add_argument('--all', action='store_true', default=False, help='Show all statuses')
-    proposals_p.add_argument('--limit', type=int, default=50, help='Max results (default: 50)')
+    proposals_p.add_argument('--limit', type=_count_arg, default=50, help='Max results (default: 50)')
 
     # approve
     approve_p = sub.add_parser('approve', help='Approve and execute a trade proposal',
@@ -2491,7 +2514,7 @@ def build_parser() -> argparse.ArgumentParser:
 
     swp_show_p = swp_sub.add_parser('show', help='Show sweep detail + leaderboard')
     swp_show_p.add_argument('sweep_id', type=int)
-    swp_show_p.add_argument('--top', type=int, default=10)
+    swp_show_p.add_argument('--top', type=_count_arg, default=10)
 
     swp_overfit_p = swp_sub.add_parser(
         'overfit',
@@ -2518,7 +2541,7 @@ def build_parser() -> argparse.ArgumentParser:
     swp_watch_p.add_argument('sweep_id', type=int)
     swp_watch_p.add_argument('--interval', type=float, default=5.0,
                               help='Refresh interval in seconds (default: 5.0)')
-    swp_watch_p.add_argument('--top', type=int, default=10,
+    swp_watch_p.add_argument('--top', type=_count_arg, default=10,
                               help='Leaderboard rows to show (default: 10)')
 
     # bt-sweep — cartesian-product parameter sweep. One process, N backtests.
@@ -2588,7 +2611,7 @@ def build_parser() -> argparse.ArgumentParser:
     sw_p.add_argument('--grid', required=True, metavar='JSON',
                        help='JSON object mapping param name → list of values. '
                             'Cartesian product is swept.')
-    sw_p.add_argument('--top', type=int, default=10,
+    sw_p.add_argument('--top', type=_count_arg, default=10,
                        help='Show only the top-N results in the leaderboard (default: 10)')
     sw_p.add_argument('--note', default='', help='Note stamped on every sweep run')
     sw_p.add_argument('--slippage-bps', type=float, default=1.0)
@@ -2695,13 +2718,13 @@ def build_parser() -> argparse.ArgumentParser:
 
     data_query_p = data_sub.add_parser('query', help='Query local OHLCV data')
     data_query_p.add_argument(
-        'symbol',
+        'symbol', type=_ticker_arg,
         help='Ticker, TICKER.EXCHANGE, or a conId. A digits-only argument is read as a conId by '
              'this command (every other command reads it as a ticker); the answer names the '
              'instrument the bars belong to')
     data_query_p.add_argument('--bar-size', type=_bar_size_arg, default='1 day', help='Bar size (default: "1 day")')
     data_query_p.add_argument('--days', type=_days_arg, default=30, help='Days of history (default: 30)')
-    data_query_p.add_argument('--tail', type=int, default=None, help='Show only last N rows')
+    data_query_p.add_argument('--tail', type=_count_arg, default=None, help='Show only last N rows')
     data_query_p.add_argument('--include-placeholders', action='store_true', default=False,
                               help='Keep all-NULL placeholder rows (weekends / empty sessions)')
 
@@ -3500,6 +3523,7 @@ def _dispatch(mmr: MMR, args: argparse.Namespace) -> bool:
                     print(_json_dumps({'success': False, 'data': [],
                                       'message': f'Could not resolve: {args.symbol}'}))
                 else:
+                    _set_exit_code(1)  # as under --json
                     console.print(f'[yellow]Could not resolve: {escape(str(args.symbol))}[/yellow]')
                     if not args.exchange and not args.currency:
                         console.print(
@@ -4469,6 +4493,26 @@ def _proposed_option(args: argparse.Namespace):
     return terms
 
 
+def _stated_and_not_used(args: argparse.Namespace) -> List[str]:
+    """What a proposal states twice and which of the two it is made with.
+
+    `--trailing-stop-pct 2 --stop-loss 140` lost its stop and `--market --limit 4`
+    became a limit order, both without a word. Said and not refused: a proposal
+    may be an exit.
+    """
+    said = []
+    if args.market and args.limit is not None:
+        said.append('--market and --limit are both stated: this is a LIMIT order')
+    if args.quantity is not None and args.amount is not None:
+        said.append('--quantity and --amount are both stated: the quantity is used, the amount is not')
+    exits = [option for option, value in (
+        ('--bracket', args.bracket), ('--trailing-stop-pct', args.trailing_stop_pct),
+        ('--trailing-stop-amt', args.trailing_stop_amt), ('--stop-loss', args.stop_loss)) if value is not None]
+    if len(exits) > 1:
+        said.append(f'{" and ".join(exits)} are stated together: only {exits[0]} is used')
+    return said
+
+
 def _handle_propose(mmr: MMR, args: argparse.Namespace):
     from trader.trading.proposal import ExecutionSpec
 
@@ -4666,7 +4710,9 @@ def _handle_propose(mmr: MMR, args: argparse.Namespace):
             result['quantity_unit'] = 'contracts'
         if group_warning:
             result['group_warning'] = group_warning
-        print(_json_dumps({"data": result, "title": f"Proposal #{proposal_id}"}))
+        notes = _stated_and_not_used(args)
+        print(_json_dumps({"data": result, "title": f"Proposal #{proposal_id}",
+                           **({'notes': notes} if notes else {})}))
         return
 
     summary = f'{args.action} {args.symbol}'
@@ -4684,6 +4730,8 @@ def _handle_propose(mmr: MMR, args: argparse.Namespace):
         summary += f' [{exit_type}]'
 
     print_status(f'Proposal #{proposal_id} created (PENDING): {summary}')
+    for note in _stated_and_not_used(args):
+        _print_words(f'note: {note}', 'yellow')
     if option is not None:
         # What IB has just confirmed the pin to be - the line `proposals show`
         # prints under TRUSTED - or why it could not be confirmed.
@@ -11390,6 +11438,8 @@ def _handle_backtests(args: argparse.Namespace):
                     'unavailable_reason': reason,
                 },
             })
+        if any('error' in row for row in rows):
+            _set_exit_code(1)
         if _json_mode:
             print(_json_dumps(
                 {'data': rows, 'title': 'Backtest Confidence Batch'}))

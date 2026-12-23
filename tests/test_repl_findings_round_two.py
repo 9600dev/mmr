@@ -1104,3 +1104,45 @@ def test_a_pair_that_ib_lists_the_other_way_round_is_named(screen, line, says):
     said = ' '.join(screen.getvalue().split())
     assert 'Could not resolve symbol: GBPEUR' in said
     assert says in said if says else 'one way round' not in said
+
+
+# ── what cannot be meant is refused where it is typed ────────────────────────
+
+@pytest.mark.parametrize('line, says', [
+    ('proposals --limit -1', '-1 is not a number of rows (1 or more)'), ('movers --num 0', '0 is not a number of rows'),
+    ('news AAPL --limit 0', '0 is not a number of rows'), ('depth NVDA --rows -4', '-4 is not a number of rows'),
+    ('ideas momentum --num many', 'many is not a number of rows'), ('data query GOOGL --days few', 'few is not a number of days'),
+    ('forex convert USD CAD nan', 'nan is not an amount'), ('forex convert USD CAD lots', 'lots is not an amount'),
+    ('data query ""', 'the ticker is empty')])
+def test_a_count_or_an_amount_that_is_none_is_refused_in_words(capsys, line, says):
+    import shlex
+    with pytest.raises(SystemExit):
+        cli.build_parser().parse_args(shlex.split(line))
+    assert says in capsys.readouterr().err
+
+
+@pytest.mark.parametrize('line', ['proposals --limit 5', 'movers -n 3', 'forex convert USD CAD -5', 'backtests --limit 0',
+                                  'backtests --limit -1', 'sweep list --limit 0', 'data query 4391 --tail 3'])
+def test_what_can_be_meant_is_taken(line):
+    cli.build_parser().parse_args(line.split())   # 0 and -1 mean "all" for the lists that say so
+
+
+def test_a_symbol_that_resolves_to_nothing_is_a_failure_without_json_too(monkeypatch, screen):
+    monkeypatch.setattr(cli, '_exit_code', 0)
+    args = cli.build_parser().parse_args(['resolve', 'NOSUCHX'])
+    cli._dispatch(SimpleNamespace(resolve=lambda *a, **k: [], check_ib_upstream=lambda *a, **k: None), args)
+    assert 'Could not resolve: NOSUCHX' in screen.getvalue() and cli._exit_code == 1
+
+
+# ── a proposal that states a thing twice ─────────────────────────────────────
+
+@pytest.mark.parametrize('said, notes', [
+    ('--market --quantity 5', []), ('--limit 4 --quantity 5 --bracket 12 3', []),
+    ('--market --limit 4 --quantity 5', ['this is a LIMIT order']),
+    ('--quantity 5 --amount 500', ['the quantity is used, the amount is not']),
+    ('--quantity 5 --trailing-stop-pct 2 --stop-loss 9', ['--trailing-stop-pct and --stop-loss are stated together: only --trailing-stop-pct is used']),
+    ('--quantity 5 --market --limit 9 --bracket 12 8 --stop-loss 7', ['LIMIT', 'only --bracket is used'])])
+def test_a_proposal_says_which_of_two_statements_it_was_made_with(said, notes):
+    args = cli.build_parser().parse_args(['propose', 'F', 'BUY', *said.split()])
+    found = cli._stated_and_not_used(args)
+    assert len(found) == len(notes) and all(note in line for note, line in zip(notes, found))
