@@ -32,9 +32,11 @@ from __future__ import annotations
 import bisect
 import contextlib
 import json
+import logging
 import math
 import re
 import sqlite3
+import time
 from dataclasses import dataclass, field, replace
 from typing import Any, Dict, Iterator, List, Optional, Sequence, Tuple, Union
 
@@ -56,7 +58,7 @@ MAX_WORDS, MAX_COMMAND = 4000, 300    # of what is to be asked, of a note; of a 
 BLIND_S = {PRICE: 30.0, POSITION: 60.0}     # a source that said nothing for longer was not looked at meanwhile
 KEPT_S = 90 * 86400.0                 # how long what is over can be looked up, and what nobody collects is kept
 SHOWN = 20                            # single events named in one signal
-_ACTIVE, _DONE, _REMOVED, _EXPIRED = 'active', 'fired', 'removed', 'expired'
+_ACTIVE, _DONE, _REMOVED, _EXPIRED, _UNREAD = 'active', 'fired', 'removed', 'expired', 'not understood'
 _VERSION = 1
 
 _SCHEMA = '''
@@ -172,8 +174,13 @@ class TriggerBook:
         self._load()
 
     def _load(self) -> None:
-        self._active: Dict[int, Trigger] = {row['id']: self._read(row) for row in self.db.execute(
-            'SELECT * FROM triggers WHERE state = ? ORDER BY id', [_ACTIVE])}
+        self._active: Dict[int, Trigger] = {}
+        for row in self.db.execute('SELECT * FROM triggers WHERE state = ? ORDER BY id', [_ACTIVE]).fetchall():
+            try:
+                self._active[row['id']] = self._read(row)
+            except (ValueError, KeyError, TypeError) as ex:          # written by an earlier release that took it: the others go on
+                logging.warning('triggers: %s of %s is not understood any more and has ended: %s', row['name'], row['agent'], ex)
+                self.db.execute('UPDATE triggers SET state = ?, expires_at = MIN(expires_at, ?) WHERE id = ?', [_UNREAD, time.time(), row['id']])
 
     def close(self) -> None:
         self.db.close()
@@ -648,10 +655,11 @@ class TriggerBook:
                  **{key: value for key, value in json.loads(row['spec']).items() if key != 'listings'}} for row in rows]
 
     def expired_lately(self, agent: str, now: float) -> List[Dict[str, Any]]:
-        """Those that ran out within a week without ever having fired: nobody else will say so."""
-        return [{'trigger': row['name'], 'expired_at': row['expires_at']} for row in self.db.execute(
-            'SELECT name, expires_at FROM triggers WHERE state = ? AND agent = ? AND fired = 0 AND expires_at > ? ORDER BY expires_at DESC LIMIT 20',
-            [_EXPIRED, agent, now - 7 * 86400])]
+        """Those that ran out within a week without ever having fired, or that this release does not understand: nobody else will say so."""
+        return [{'trigger': row['name'], 'expired_at': row['expires_at'], **({'why': 'this release of MMR does not understand its condition: add it again'} if row['state'] == _UNREAD else {})}
+                for row in self.db.execute(
+            'SELECT name, state, expires_at FROM triggers WHERE (state = ? AND fired = 0 OR state = ?) AND agent = ? AND expires_at > ? ORDER BY expires_at DESC LIMIT 20',
+            [_EXPIRED, _UNREAD, agent, now - 7 * 86400])]
 
     def calls(self, agent: Optional[str], limit: int = 20) -> List[Dict[str, Any]]:
         return [{'call': row['id'], 'agent': row['agent'], 'given_at': row['given_at'], 'times': row['times'], 'begun': row['begun'], 'begun_at': row['begun_at'],

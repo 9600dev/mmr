@@ -881,3 +881,18 @@ def test_a_row_that_came_late_counts_as_from_one_moment_whatever_the_restarts(tm
     again = TriggerBook(path)
     assert again.known['signal'] == T0 + 106
     again.close()
+
+
+def test_a_trigger_that_a_later_release_does_not_understand_ends_alone(tmp_path):
+    """One stored condition that the parser had begun to refuse, and the service did not start for anybody."""
+    path = str(tmp_path / 'triggers.sqlite')
+    book = TriggerBook(path)
+    _add(book, 'old'), _add(book, 'good'), _add(book, 'other', agent='else')
+    book.db.execute("UPDATE triggers SET spec = replace(spec, '\"signal\": \"any\"', '\"signal\": \"any\", \"mood\": 1') WHERE name = 'old'")
+    book.close()
+    book = TriggerBook(path)
+    assert [each.name for each in book.active()] == ['good', 'other'] and _signal(book, T0 + 1) == ['good', 'other']
+    told = book.expired_lately('default', T0)
+    assert [each['trigger'] for each in told] == ['old'] and 'add it again' in told[0]['why']
+    assert {each['name']: each['state'] for each in book.listed(None, True)}['old'] == 'not understood'
+    book.close()

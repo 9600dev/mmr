@@ -537,7 +537,8 @@ def _wait(args: argparse.Namespace, agent: str, client: TriggerClient, say: Call
     answer = wait_for_call(client, agent, args.timeout, args.done, args.outcome)
     if answer['call'] is None:
         why = answer.get('why') or ('nothing fired' if answer['watching'] or answer['still_waiting'] else 'nothing is watched: every trigger has fired, expired or been removed')
-        more = [f'  {each["trigger"]} expired {_when(each["expired_at"])} and had never fired' for each in answer.get('expired', [])]
+        more = [f'  {each["trigger"]} ended {_when(each["expired_at"])}: {each["why"]}' if each.get('why') else f'  {each["trigger"]} expired {_when(each["expired_at"])} and had never fired'
+                for each in answer.get('expired', [])]
         more += [f'  {what} cannot be read just now: {said}' for what, said in answer.get('trouble', {}).items()]
         more += [f'  the last price of {each["symbol"]} came {each["seconds_ago"] / 60:.0f} min ago' if each['seconds_ago'] is not None else f'  no price of {each["symbol"]} has come'
                  for each in answer.get('last_prices', []) if each['seconds_ago'] is None or each['seconds_ago'] > 120]
