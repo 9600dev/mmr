@@ -1686,8 +1686,13 @@ class MMR:
             df = df.sort_values(by='orderId', ascending=True)
         return df
 
-    def trades(self) -> pd.DataFrame:
-        """Current and ended trades, one row per broker order identity."""
+    def trades(self, with_prices: bool = False) -> pd.DataFrame:
+        """Current and ended trades, one row per broker order identity.
+
+        ``with_prices``: also a stop's trigger (``auxPrice``) and the average fill
+        price, for `mmr trades`. Never by default: the strategy executor reads this
+        frame, and a price in it becomes the cost of a holding.
+        """
         rows = []
         for t in self._latest_trades():
             rows.append({
@@ -1708,6 +1713,9 @@ class MMR:
                 'lmtPrice': num_or_none(t.order.lmtPrice),
                 'totalQuantity': num(t.order.totalQuantity, 0.0),
             })
+            if with_prices:
+                rows[-1]['auxPrice'] = num_or_none(getattr(t.order, 'auxPrice', None))
+                rows[-1]['avgFillPrice'] = num_or_none(getattr(t.orderStatus, 'avgFillPrice', None))
 
         df = pd.DataFrame(rows)
         if not df.empty:

@@ -20,7 +20,7 @@ if __name__ == '__main__':
     _hand_over_if_plain()
 
 from pathlib import Path
-from rich.console import Console
+from rich.console import Console, Group
 from rich.columns import Columns
 from rich.live import Live
 from rich.pager import Pager as _RichPager
@@ -311,12 +311,12 @@ def _frame_json(df, title, notes=None):
     return _json_dumps(document)
 
 
-def _give_figures_their_width(table, width: int) -> None:
+def _give_figures_their_width(table, width: int) -> bool:
     """Take what a table is too wide by from its long texts, not from every
     column alike: that took a narrow column whole. `mmr risk` on a terminal of 80
     printed each limit without its value. A text of up to three lines wraps, a
-    longer one is cut as before. Nothing changes for a table that fits, or that
-    has no text long enough to give way."""
+    longer one is cut as before. Nothing changes for a table that fits. False for
+    one that has no text long enough to give way: drawn, it would cut its figures."""
     from rich.text import Text
 
     def drawn(cell) -> Text:
@@ -324,12 +324,12 @@ def _give_figures_their_width(table, width: int) -> None:
     natural = [max(drawn(cell).cell_len for cell in (column.header, *column.cells)) for column in table.columns]
     room = width - 3 * len(natural) - 1
     if sum(natural) <= room:
-        return
+        return True
     texts = sorted((size, at) for at, size in enumerate(natural)
                    if size > 14 and table.columns[at].justify != 'right')
     left = room - (sum(natural) - sum(size for size, _ in texts))
     if not texts or left < 8 * len(texts):
-        return
+        return False
     for done, (size, at) in enumerate(texts):
         share = min(size, left // (len(texts) - done))
         left -= share
@@ -345,6 +345,28 @@ def _give_figures_their_width(table, width: int) -> None:
     for at, size in enumerate(natural):
         if all(at != other for _, other in texts):
             table.columns[at].min_width = size
+    return True
+
+
+def _rows_as_text(table, width: int) -> list:
+    """The rows of a table that has no room, as `name value` pairs and nothing cut:
+    `mmr positions` on a terminal of 80 read "831...." and a quote "13..."."""
+    from rich.text import Text
+    said = [Text(str(table.title), style='bold')] if table.title else []
+    for at in range(table.row_count):
+        line, begun = Text(), False
+        for column in table.columns:
+            cell = column._cells[at]
+            pair = Text.assemble((f'{column.header} ', 'dim'), cell if isinstance(cell, Text) else Text.from_markup(str(cell)))
+            if begun and line.cell_len + 2 + pair.cell_len > width:
+                said.append(line)
+                line = Text('  ')
+            elif begun:
+                line.append('  ')
+            line.append_text(pair)
+            begun = True
+        said.append(line)
+    return said
 
 
 def print_df(df, title=None, notes=None):
@@ -404,12 +426,15 @@ def print_df(df, title=None, notes=None):
             else:
                 cells.append('[dim]-[/dim]' if val is None or type(val).__name__ == 'NaTType' else _helper_cell(val))
         table.add_row(*cells)
-    _give_figures_their_width(table, console.width)
+    fits = _give_figures_their_width(table, console.width)
+    lines = [] if fits else _rows_as_text(table, console.width)
 
     # Use pager for tall output (more rows than terminal height)
     import shutil
     term_height = shutil.get_terminal_size().lines
-    if len(df) > term_height - 6:
+    if not fits:
+        table = Group(*lines)
+    if (len(df) if fits else len(lines)) > term_height - 6:
         with console.pager(pager=_LessPager(), styles=True):
             console.print(table)
     else:
@@ -3184,6 +3209,49 @@ def _say_config_findings_once(mmr) -> None:
         pass
 
 
+def _placed_by(order_ref: str) -> str:
+    """`proposal|mmr:proposal:39` -> `proposal 39`, `orb_gld|mmr:auto-1f...` -> `orb_gld`.
+
+    The reference is two lines of a table for each order, most of it a hash.
+    """
+    owner, marked, intent = str(order_ref or '').partition('|mmr:')
+    if not marked:
+        return owner or '-'
+    kind, _, number = intent.partition(':')
+    if number.isdigit():
+        kind = f'{kind} {number}'
+    if owner and kind.startswith(owner):
+        return kind
+    return ' '.join(part for part in (owner, kind if number and kind != 'simple' else '') if part) or '-'
+
+
+def _trades_on_the_screen(df):
+    """One line an order: what was asked, what became of it, who placed it.
+    The limit is shown for an order that has one and the trigger for a stop, which
+    the table did not show at all; `--json` keeps every field."""
+    import pandas as pd
+
+    def asked(row) -> str:
+        kind = str(row['orderType'] or '')
+        figures = (('limit', row.get('lmtPrice'), 'LMT' in kind.upper()),
+                   ('trail' if kind.upper().startswith('TRAIL') else 'stop', row.get('auxPrice'),
+                    kind.upper().startswith(('STP', 'TRAIL'))))
+        return ' '.join([str(row['action']), figure_in_full(row['totalQuantity']), kind,
+                         *(f'{word} {figure_in_full(value)}' for word, value, shown in figures
+                           if shown and value is not None and value == value and value > 0)])
+
+    def became(row) -> str:
+        filled = row['filled']
+        if not filled:
+            return str(row['status'])
+        average = row.get('avgFillPrice')
+        return (f"{row['status']} {figure_in_full(filled)}"
+                + (f' at {figure_in_full(average)}' if average is not None and average == average and average > 0 else ''))
+
+    return pd.DataFrame([{'orderId': row['orderId'], 'symbol': row['symbol'], 'order': asked(row),
+                          'status': became(row), 'placed by': _placed_by(row['orderRef'])} for _, row in df.iterrows()])
+
+
 def dispatch(mmr: MMR, args: argparse.Namespace) -> bool:
     """Execute a parsed command.  Returns True to continue the REPL, False to exit.
 
@@ -3486,7 +3554,8 @@ def _dispatch(mmr: MMR, args: argparse.Namespace) -> bool:
                     )
 
         elif cmd == 'trades':
-            print_df(mmr.trades(), title='Trades')
+            df = mmr.trades(with_prices=True)
+            print_df(df if _json_mode or df.empty else _trades_on_the_screen(df), title='Trades')
 
         elif cmd in ('snapshot', 'snap'):
             source = _effective_snapshot_source(args)
@@ -5468,7 +5537,26 @@ def _handle_strategy_intents(mmr: MMR, args: argparse.Namespace):
     if not rows:
         console.print('[green]No ' + ('' if args.all else 'active ') + 'execution intents.[/green]')
         return
-    print_df(pd.DataFrame(_flatten_for_table(rows)), title='Execution intents' + ('' if args.all else ' (active)'))
+    # 22 fields a row were a table of empty columns at any width. The id is whole
+    # (`resolve-intent` takes it) and what it waits for is in words; --json has all.
+    console.print(f"[bold]Execution intents{'' if args.all else ' (active)'}[/bold]")
+    # Said in the two lines, or of use to a program only. A field that is not named
+    # here is printed with its name.
+    known = {'intent_id', 'kind', 'status', 'strategy', 'conid', 'cumulative_filled', 'quantity', 'order_ids', 'proposal_id',
+             'created', 'blocking', 'reason', 'error', 'deferred_reason', 'operator_reason', 'updated', 'submitted_at', 'bar_ts',
+             'ownership_epoch', 'flags', 'deferred_at', 'deferred_count'}
+    for row in rows:
+        orders = ', '.join(str(number) for number in row.get('order_ids') or [])
+        why = '; '.join([str(row[key]) for key in ('reason', 'error', 'deferred_reason', 'operator_reason') if row.get(key)]
+                        + [f'{key} {value}' for key, value in row.items() if key not in known and value])
+        _print_words(f"{row.get('intent_id')}  {row.get('kind')} {row.get('status')}", 'bold')
+        asked = '' if row.get('quantity') is None else f" of {figure_in_full(row['quantity'])}"    # none: sized at the send
+        _print_words(f"  {row.get('strategy')}, conId {row.get('conid')}: {figure_in_full(row.get('cumulative_filled') or 0)}"
+                     f"{asked} filled"
+                     + (f', order {orders}' if orders else ', no order')
+                     + (f", proposal {row['proposal_id']}" if row.get('proposal_id') else '')
+                     + f", {str(row.get('created') or '-')[:19].replace('T', ' ')} UTC"
+                     + f"; blocks: {row.get('blocking') or 'none'}" + (f'; {why}' if why else ''), 'default')
     # The executor says "none" in words: a working protective stop was counted, and
     # the advice below is the last thing to do with one.
     blocking = [r for r in rows if str(r.get('blocking') or 'none') != 'none']

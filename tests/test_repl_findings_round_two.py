@@ -1233,3 +1233,73 @@ def test_a_missing_exchange_rate_is_named(screen, error, currency, said):
     assert ('the account holds no GBP' in ' '.join(screen.getvalue().split())) is said
     mmr._fx_rates = lambda: 1 / 0                      # a note: it never fails the command
     assert cli._no_rate_note(mmr, error) is None
+
+
+# ── trades ───────────────────────────────────────────────────────────────────
+
+@pytest.mark.parametrize('order_ref, who', [
+    ('global|mmr:direct:9c68a49c3f9547b6a703a5aa31abf963', 'global direct'), ('proposal|mmr:proposal:39', 'proposal 39'),
+    ('|mmr:protective:3b8803bbfb80476cbd8e96f60171615b', 'protective'), ('orb_gld|mmr:auto-223fe06b0a5c4435', 'orb_gld'),
+    ('global|mmr:simple:7622def9b3344291b15893560d656905', 'global'), ('orb_gld', 'orb_gld'), ('', '-'), (None, '-')])
+def test_who_placed_an_order_is_said_without_the_hash(order_ref, who):
+    assert cli._placed_by(order_ref) == who
+
+
+def test_the_trades_are_one_line_an_order_with_the_trigger_of_a_stop(screen):
+    import pandas as pd
+    def row(number, kind, **fields):
+        return {'conId': 7001, 'symbol': 'SAP', 'orderId': number, 'clientId': 5, 'permId': 449544190 + number,
+                'orderRef': 'global|mmr:direct:9c68a49c3f9547b6a703a5aa31abf963', 'action': 'SELL', 'status': 'Submitted',
+                'filled': 0.0, 'orderType': kind, 'lmtPrice': None, 'totalQuantity': 3.0, 'auxPrice': None, 'avgFillPrice': 0.0, **fields}
+    frame = pd.DataFrame([row(1, 'MKT', lmtPrice=126.55, filled=3.0, avgFillPrice=126.45), row(2, 'STP', auxPrice=115.0, lmtPrice=0.0),
+                          row(3, 'LMT', lmtPrice=0.00012), row(4, 'STP LMT', lmtPrice=114.0, auxPrice=115.0)])
+    shown = cli._trades_on_the_screen(frame)
+    assert list(shown['order']) == ['SELL 3 MKT', 'SELL 3 STP stop 115', 'SELL 3 LMT limit 0.00012',
+                                    'SELL 3 STP LMT limit 114 stop 115']
+    assert list(shown['status']) == ['Submitted 3 at 126.45', 'Submitted', 'Submitted', 'Submitted']
+    cli._dispatch(SimpleNamespace(trades=lambda with_prices: frame, check_ib_upstream=lambda: None), cli.build_parser().parse_args(['trades']))
+    lines = [line for line in screen.getvalue().splitlines() if 'SAP' in line]
+    assert len(lines) == 4 and '9c68a49c' not in screen.getvalue()
+
+
+# ── a terminal of 80 columns ─────────────────────────────────────────────────
+
+@pytest.mark.parametrize('width, table', [(80, False), (250, True)])
+def test_a_table_without_room_prints_its_rows_with_nothing_cut(screen, monkeypatch, width, table):
+    """`mmr positions` at 80 read "831...." and `mmr snapshot-batch` a price of "13..."."""
+    import pandas as pd
+    monkeypatch.setattr(cli, 'console', Console(file=screen, width=width, no_color=True))
+    rows = [{'#': at, 'account': f'DUM00000{at}', 'conId': 700000000 + at, 'symbol': f'NAME{at}', 'secType': 'STK',
+             'position': 40.0 + at, 'avgCost': 12.34, 'currency': 'USD', 'total': 493.6 + at, 'volume': 4940000 + at} for at in (1, 2)]
+    cli.print_df(pd.DataFrame(rows), title='Positions')
+    said = screen.getvalue()
+    assert ('┃' in said) is table and '…' not in said and 'Positions' in said
+    assert all(len(line) <= width for line in said.splitlines())
+    for figure in ('700000001', '700000002', 'NAME2', '42.00', '12.34', '495.60', '4,940,002', 'DUM000002'):
+        assert figure in said, figure
+
+
+def test_the_intents_of_the_executor_can_be_read(screen, monkeypatch):
+    monkeypatch.setattr(cli, 'console', Console(file=screen, width=100, no_color=True))
+    row = {'intent_id': 'auto-d05a66acb2c0488d940e7357a9d2ddcf', 'kind': 'CLOSE', 'status': 'FILLED', 'strategy': 'orb', 'conid': 7001,
+           'created': '2026-12-23T04:06:00.746328+00:00', 'order_ids': [239, 240], 'proposal_id': 13, 'quantity': 137.0,
+           'cumulative_filled': 37.0, 'reason': 'time exit: max_hold_bars=2', 'error': None, 'blocking': 'none'}
+    waiting = {**row, 'intent_id': 'auto-0000000000000000000000000000ffff', 'status': 'UNKNOWN', 'order_ids': [], 'proposal_id': None,
+               'cumulative_filled': None, 'reason': None, 'blocking': 'opens'}
+    cli._handle_strategy_intents(SimpleNamespace(list_execution_intents=lambda *_a, **_k: [row, waiting]),
+                                 SimpleNamespace(strategy=None, conid=None, all=True))
+    said = ' '.join(screen.getvalue().split())
+    for words in ('auto-d05a66acb2c0488d940e7357a9d2ddcf CLOSE FILLED', 'orb, conId 7001: 37 of 137 filled, order 239, 240, proposal 13',
+                  '2026-12-23 04:06:00 UTC', 'time exit: max_hold_bars=2', '0 of 137 filled, no order', 'blocks: opens', 'resolve-intent'):
+        assert words in said, words
+
+
+def test_the_frame_the_executor_reads_has_no_price_unless_it_is_asked_for(monkeypatch):
+    """A price in it becomes the cost of a holding (`_row_price`): only `mmr trades` asks."""
+    from ib_async import MarketOrder, OrderStatus, Stock, Trade
+    trade = Trade(contract=Stock(symbol='F'), order=MarketOrder('BUY', 3, orderId=7, tif='DAY'),
+                  orderStatus=OrderStatus(orderId=7, status='Filled', filled=3, avgFillPrice=12.5))
+    sdk = MMR.__new__(MMR)
+    monkeypatch.setattr(sdk, '_latest_trades', lambda: [trade], raising=False)
+    assert not {'auxPrice', 'avgFillPrice'} & set(sdk.trades().columns)
+    assert list(sdk.trades(with_prices=True)['avgFillPrice']) == [12.5]
