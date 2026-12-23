@@ -547,6 +547,10 @@ TARGETS = [
     # (a number of seconds from 1 to 86400, or ValueError).
     "trader.trading.quote_usability.opening_quote_gap",
     "trader.trading.quote_usability.max_age_seconds",
+    # Cluster L (2026-12-23): what a price of 1 makes one unit worth where IB
+    # quotes in hundredths. A value that is too low lets an opening past the
+    # gate, so: never lowered but by a magnifier IB uses, and never to nothing.
+    "trader.trading.price_units.checked_money_multiplier",
     # D16 (BUG-45, owner decision 50): which rows of ONE order number are one
     # submission's - from its own ORDER_SUBMITTED row (else from the first
     # row) up to the next submission row that is not its own. The decision

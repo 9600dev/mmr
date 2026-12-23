@@ -24,6 +24,7 @@ from trader.messaging.clientserver import consume, RPCClient, TopicPubSub, pack,
 from trader.trading.base_currency import to_base
 from trader.trading.close_order import (close_order, close_source, finite_size, may_close_from_positions_report,
                                         unreadable_size_refusal)
+from trader.trading.price_units import may_be_magnified, money_multiplier, usable_magnifier
 from typing import TYPE_CHECKING, Any, Callable, Dict, List, Optional, Union
 
 if TYPE_CHECKING:
@@ -429,17 +430,16 @@ def _clean_author(author: Any) -> str:
     return '' if s.lower() in _PLACEHOLDER_AUTHORS else s
 
 
-def price_magnifier(definition: Any) -> float:
+def price_magnifier(definition: Any) -> int:
     """How many units of an instrument's quote make one of its currency: 1, or 100
-    for London, Johannesburg and Tel Aviv, whose shares IB quotes, trades and fills
-    in pence, cents and agorot (measured on paper 2026-12-23: VOD quoted and filled
-    at 126.45, held at 1.2644 GBP). 1 when nothing usable is stated.
+    for shares IB quotes, trades and fills in pence, cents and agorot (measured on
+    paper 2026-12-23: VOD quoted and filled at 126.45, held at 1.2644 GBP) and for
+    futures on grain, livestock and softs. 1 when nothing usable is stated, and for
+    an instrument that is never quoted that way, whatever its row says.
     """
-    try:
-        stated = float(getattr(definition, 'priceMagnifier', 1) or 1)
-    except (TypeError, ValueError, OverflowError):
-        return 1.0
-    return stated if math.isfinite(stated) and stated > 0 else 1.0
+    if not may_be_magnified(getattr(definition, 'secType', ''), getattr(definition, 'currency', '')):
+        return 1
+    return usable_magnifier(getattr(definition, 'priceMagnifier', None)) or 1
 
 
 def normalize_ib_quote(q: dict) -> dict:
@@ -1123,6 +1123,29 @@ class MMR:
             setattr(resolved, name, value)
         return resolved
 
+    def _price_magnifier_of(self, contract) -> int:
+        """``price_magnifier`` of the listing with this contract's conId, from the
+        catalogue or else from IB, asked once; 1 when neither can say it (a size is
+        then too small and a value too high, never the reverse)."""
+        con_id = getattr(contract, 'conId', 0)
+        if type(con_id) is not int or con_id <= 0 or not may_be_magnified(
+                getattr(contract, 'secType', ''), getattr(contract, 'currency', '')):
+            return 1
+        known = self.__dict__.setdefault('_price_magnifiers', {})
+        if con_id not in known:
+            try:
+                rows = [row for row in self.resolve(con_id, sec_type='') if row.conId == con_id]
+                if not any(usable_magnifier(getattr(row, 'priceMagnifier', None)) for row in rows):
+                    rows = [row for row in consume(self._rpc.rpc(
+                        return_type=list[SecurityDefinition]).resolve_contract(Contract(conId=con_id)))
+                        if row.conId == con_id]
+                known[con_id] = price_magnifier(rows[0])
+            except Exception as ex:
+                logger.warning('the unit in which conId %s is quoted could not be read (%s: %s); its price is '
+                               'read as whole currency', con_id, type(ex).__name__, ex)
+                return 1
+        return known[con_id]
+
     # ------------------------------------------------------------------
     # Portfolio & Positions
     # ------------------------------------------------------------------
@@ -1683,6 +1706,8 @@ class MMR:
             # multiplier cannot be read is not valued.
             _sec_type = str(getattr(t.contract, 'secType', '') or '').upper()
             _units = _contract_units(t.contract)
+            if _units:
+                _units = money_multiplier(_units, self._price_magnifier_of(t.contract))
             order_value = price * _qty * _units if price and _units else None
             currency = getattr(t.contract, 'currency', '')
             acct_pct = None
@@ -3043,8 +3068,10 @@ class MMR:
                                 logger.info('sizing %s: %s', symbol, _n)
                         except Exception as _ex:
                             logger.debug('own-quote check skipped for %s: %s', symbol, _ex)
+                        # The sizer reads a price as money (its cap by volume).
+                        _in_one = snap.get('price_magnifier') or 1
                         liq = LiquidityInfo(
-                            bid=_bid, ask=_ask, last=_last,
+                            bid=_bid / _in_one, ask=_ask / _in_one, last=_last / _in_one,
                             bid_size=_bid_sz, ask_size=_ask_sz,
                         )
                         # Try to get ADV + ATR from local historical data.
@@ -3253,7 +3280,9 @@ class MMR:
                         metadata.get('con_id', metadata.get('conId', symbol)),
                         sec_type=sec_type, exchange=exchange, currency=currency)
                     local_value, evaluable = order_notional(
-                        (price,), quantity, TradeExecutioner._multiplier(valuation_contract))
+                        (price,), quantity, money_multiplier(
+                            TradeExecutioner._multiplier(valuation_contract),
+                            self._price_magnifier_of(valuation_contract)))
                     if not evaluable:
                         raise ValueError('proposal leverage notional is unavailable')
                     order_value = self._to_base(local_value, valuation_contract.currency, self._fx_rates())
@@ -4214,7 +4243,9 @@ class MMR:
                 # bare premium and over-sized by the multiplier (100x). Stocks/forex
                 # report no multiplier → default 1.
                 from trader.trading.executioner import TradeExecutioner
-                _mult = TradeExecutioner._multiplier(contract)
+                # ... over the price magnifier: 126.45 for a share in London is
+                # pence, and `amount` was divided by it as if it were pounds.
+                _mult = money_multiplier(TradeExecutioner._multiplier(contract), self._price_magnifier_of(contract))
                 from trader.trading.order_math import whole_shares_for_notional
                 try:
                     qty = whole_shares_for_notional(

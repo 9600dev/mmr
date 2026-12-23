@@ -187,6 +187,11 @@ SELF_CHECKS = {
     'trader/trading/position_picture.py': ('checked_after_own_fill', 'checked_after_position_message',
                                            'checked_behind_until'),
     'trader/trading/position_sizing.py': ('_confidence_scale', '_volatility_multiplier', 'compute_atr'),
+    # checked_money_multiplier - Cluster L (2026-12-23): what a price of 1 makes one unit worth where
+    # IB quotes in hundredths. The contracted form that CrossHair and tests/test_prices_in_hundredths.py
+    # ask; nothing under trader/ calls it (TradeExecutioner._multiplier runs the plain
+    # money_multiplier, for the audit row of every order, an exit's included), so no order meets it.
+    'trader/trading/price_units.py': ('checked_money_multiplier',),
     'trader/trading/proposal.py': ('exit_geometry_errors', 'market_entry_reference', 'protective_trigger_error'),
     'trader/trading/proposal_authorization.py': ('size_approved', 'proposal_authorizes'),
     'trader/trading/proposal_outcome.py': ('submission_span', '_selected_events'),

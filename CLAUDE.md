@@ -124,6 +124,7 @@ pycron/pycron.py ──► Cron scheduler (db_backup, data_refresh_*, data_audit
 
 **What IB's data means** (measured; more in `docs/BEHAVIOUR.md`):
 - Daily bars of stocks are the regular session. Stored daily IB bars from before 2026-11-06 include extended hours.
+- London shares are quoted in pence and grain futures in cents (`priceMagnifier`, per contract): limits, stops and fills are in that unit, the portfolio in whole currency. Value an order through `TradeExecutioner._multiplier`, never by price x multiplier.
 - IB's volume is not the consolidated volume: never compare it with another source's.
 - A US stock's stream or history asked for on its listing exchange is that exchange's alone, about a sixth of the market: `ib_compat.whole_market_route` sends it through SMART. IB bars stored before 2026-12-23 are one exchange's.
 - An all-empty row marks a whole day without data and is written only for a day that is over.
@@ -253,6 +254,7 @@ mmr/
 │   │   ├── order_status.py    # ACTIVE: the order statuses that mean an order is still working (ib_async's ActiveStates, written out) - the executor's set
 │   │   ├── executor_account.py # pure: do the executor's holdings and intents belong to the account the trader states? (bind / rebind / unbound / mismatch)
 │   │   ├── quote_usability.py # pure: is this quote usable for an OPENING (received within the bound, after any recorded loss, LIVE, not halted)? + the setting's validator; asked by the server's opening paths (`Trader._opening_quote_gap`) and, through the RPC `get_opening_quote`, by `approve` and `to-market`
+│   │   ├── price_units.py     # pure: what a price of 1 is worth where IB quotes in hundredths (pence, cents); price_unit_registry.py keeps what IB said
 │   │   ├── position_picture.py # pure: is the broker's position report for an instrument behind this service's own fills (size told, signed gap, when the latest own fill was counted, when the gap last moved)? - one of the three states in which an order waits up to 3 s before the account order lock (the module is handed the bound and holds none)
 │   │   ├── direct_order_request.py # pure: does a direct order say two things at once (market AND a limit; a quantity of 0 AND an amount)? + the refusal's words and the note of the reading a reduction got
 │   │   ├── gateway_recovery.py # pure: is the gateway logged out of IBKR with its API port up? + the watchdog's specification

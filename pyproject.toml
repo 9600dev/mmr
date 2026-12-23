@@ -457,6 +457,11 @@ only_mutate = [
     # at a stale, delayed or halted price; nothing on an order path calls it
     # yet, so the tests named below are all that hold it.
     "trader/trading/quote_usability.py",
+    # Cluster L (2026-12-23): sizes and values of what IB quotes in hundredths
+    # of its currency. A clause that is missed is an opening valued at a
+    # hundredth of what it costs, or an amount that buys a hundred times too
+    # many. No mutation pass was run for it and the baseline has no floor yet.
+    "trader/trading/price_units.py",
     # D37 (owner decision 12, BUG-34): who an order is and whether this client
     # placed it. A clause that is missed is two orders counted as one, or an
     # order of this client judged by an all-clients answer (and released on

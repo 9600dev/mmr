@@ -1169,7 +1169,7 @@ def test_a_file_or_a_pipe_is_wide_unless_a_width_is_stated(monkeypatch, stated, 
 
 def _in_london(magnifier=100, mark=1.2644, currency='GBP', sec_type='STK'):
     import pandas as pd
-    listing = SimpleNamespace(symbol='VOD', currency=currency, priceMagnifier=magnifier)
+    listing = SimpleNamespace(symbol='VOD', currency=currency, secType=sec_type, priceMagnifier=magnifier)
     sent = []
     mmr = SimpleNamespace(last_resolved=listing, asked=[], sent=sent, _fx_rates=lambda: {'CAD': 1.0, 'USD': 1.4},
                           portfolio=lambda: pd.DataFrame([{'symbol': 'VOD', 'conId': 7001, 'position': 3.0,
@@ -1214,7 +1214,8 @@ def test_a_unit_that_cannot_be_read_leaves_the_judgement_as_it_was(screen):
                                                (float('inf'), 1), (-100, 1)])
 def test_a_price_magnifier_is_read_as_a_number_or_as_one(stated, magnifier):
     from trader.sdk import price_magnifier
-    assert price_magnifier(SimpleNamespace(priceMagnifier=stated)) == magnifier
+    assert price_magnifier(SimpleNamespace(priceMagnifier=stated, secType='STK', currency='GBP')) == magnifier
+    assert price_magnifier(SimpleNamespace(priceMagnifier=stated, secType='STK', currency='USD')) == 1
     assert price_magnifier(None) == 1
 
 

@@ -4488,17 +4488,16 @@ CURRENCY_DAY_NOTE = ("IB counts a currency trade in the account's daily loss, fo
 
 
 def _price_unit_note(mmr, typed: str) -> Optional[str]:
-    """What an instrument quoted in hundredths of its currency does to a size and
-    a value. For the listing the command resolved ``typed`` to; None for every other."""
+    """In what unit a limit and a stop are stated for an instrument quoted in hundredths of
+    its currency. For the listing the command resolved ``typed`` to; None for every other."""
     from trader.sdk import price_magnifier
     listing = getattr(mmr, 'last_resolved', None)
     magnifier = price_magnifier(listing)
     if magnifier == 1 or str(getattr(listing, 'symbol', '')).upper() != str(typed).upper():
         return None
     symbol, currency = getattr(listing, 'symbol', ''), getattr(listing, 'currency', '')
-    return (f'IB quotes and trades {symbol} in 1/{magnifier:g} of a {currency}, and MMR reads the figure as {currency}: '
-            f'an --amount buys {magnifier:g} times too few, and the risk gate values an order {magnifier:g} times too high. '
-            f'State a --quantity, and limits and stops in the unit of the quote')
+    return (f'IB quotes and trades {symbol} in 1/{magnifier:g} of a {currency}: state limits and stops in that unit. '
+            f'An --amount is money, and is converted')
 
 
 def _which_future_note(mmr, typed: str, stated=None) -> Optional[str]:
@@ -6966,22 +6965,18 @@ def _protect_placed_nothing(mmr: MMR, args: argparse.Namespace, order_type: str,
     return f'{symbol}: no open position found — protect only applies to existing positions'
 
 
-# The currencies whose home market is quoted in hundredths (IB's priceMagnifier:
-# London, Johannesburg, Tel Aviv). Only for them is the listing asked: nothing is
-# added to the way of a protective order on any other share.
-_QUOTED_IN_HUNDREDTHS = frozenset({'GBP', 'ZAR', 'ILS'})
-
-
 def _quote_units_per_currency(mmr: MMR, con_id: Optional[int], currency: str) -> float:
     """100 where the portfolio's price is in pounds and the order's in pence.
 
     `protect VOD --stop 115` was refused as above the market (1.2644 GBP) and
     `--stop 1.15`, a stop at 1.15 pence that cannot trigger, was placed as
-    protection (paper, 2026-12-23).
+    protection (paper, 2026-12-23). Only a listing in a currency whose home market
+    is quoted so is asked: nothing is added to the way of any other protective order.
     """
-    if con_id is None or str(currency or '').upper() not in _QUOTED_IN_HUNDREDTHS:
-        return 1.0
     from trader.sdk import price_magnifier
+    from trader.trading.price_units import may_be_magnified
+    if con_id is None or not may_be_magnified('STK', currency):
+        return 1.0
     try:
         mmr._resolve_contract(con_id)
         return price_magnifier(getattr(mmr, 'last_resolved', None))
@@ -11254,14 +11249,16 @@ def _handle_strategy_pnl(args: argparse.Namespace):
         print_status('duckdb_path not configured', success=False)
         return
 
-    # The catalogue's word on a conId whose fills recorded no currency: read
+    # The catalogue's word on a conId whose fills recorded no currency, and on
+    # the unit of one in a currency that has shares quoted in hundredths: read
     # once, and only if such a fill exists. A conId the universes hold in two
     # currencies, or not at all, has no answer here ('').
     catalogue: dict = {}
+    from trader.sdk import price_magnifier
 
-    def _catalogue_currency(conid) -> str:
+    def _in_the_catalogue() -> dict:
         if 'read' not in catalogue:
-            catalogue['read'] = {}        # a catalogue that cannot be read answers nothing, once
+            catalogue['read'], catalogue['magnifiers'] = {}, {}   # one that cannot be read answers nothing, once
             from trader.data.universe import UniverseAccessor
             accessor = UniverseAccessor(duckdb_path, cfg.get('universe_library', 'Universes'))
             listed: dict = {}
@@ -11270,15 +11267,28 @@ def _handle_strategy_pnl(args: argparse.Namespace):
                     currency = str(getattr(definition, 'currency', '') or '').strip().upper()
                     if currency:
                         listed.setdefault(int(definition.conId), set()).add(currency)
+                    magnifier = price_magnifier(definition)
+                    if magnifier != 1:
+                        catalogue['magnifiers'][int(definition.conId)] = magnifier
             catalogue['read'] = listed
+        return catalogue
+
+    def _catalogue_magnifier(conid) -> int:
         try:
-            found = catalogue['read'].get(int(conid), set())
+            return _in_the_catalogue()['magnifiers'].get(int(conid), 1)
+        except Exception as ex:
+            logging.warning('strategies pnl: the price unit of conId %s was not read: %s', conid, ex)
+            return 1
+
+    def _catalogue_currency(conid) -> str:
+        try:
+            found = _in_the_catalogue()['read'].get(int(conid), set())
         except (TypeError, ValueError):
             return ''
         return next(iter(found)) if len(found) == 1 else ''
 
     store = EventStore(duckdb_path)
-    report = store.realized_pnl_by_strategy(currency_of=_catalogue_currency)
+    report = store.realized_pnl_by_strategy(currency_of=_catalogue_currency, magnifier_of=_catalogue_magnifier)
     strategies = report['strategies']
     if not getattr(args, 'all', False):
         strategies = {k: v for k, v in strategies.items()

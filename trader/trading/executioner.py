@@ -20,6 +20,7 @@ from trader.common.reactivex import REFUSAL_PLAIN
 from trader.data.event_store import EventStore, EventType, TradingEvent
 from trader.data.universe import Universe, UniverseAccessor
 from trader.objects import Action, Basket, ContractOrderPair, ExecutorCondition
+from trader.trading import price_unit_registry
 from trader.trading.approved_order import ApprovedOrder, ExitReason, mint_approved_order
 from trader.trading.gate_decision import ORDER_HISTORY_UNREADABLE
 from trader.trading.gate_evidence import record_refusal
@@ -29,6 +30,7 @@ from trader.trading.order_math import order_notional, whole_shares_for_notional
 from trader.trading.order_structure import rejection_for_order
 from trader.trading.order_reference import order_owner, split_order_reference
 from trader.trading.order_validator import OrderValidator
+from trader.trading.price_units import money_multiplier
 from trader.trading.reduction_capacity import reserved_capacity, working_quantity
 from trader.trading.risk_gate import RiskGate, RiskGateResult, note_opening_without_filter
 from typing import cast, List, Optional, TYPE_CHECKING
@@ -804,7 +806,10 @@ class TradeExecutioner():
 
     @staticmethod
     def _multiplier(contract: Contract) -> float:
-        """What one unit of the contract controls, as the contract states it.
+        """What a price of 1 makes one unit of the contract worth: the
+        multiplier as the contract states it, over the price magnifier IB
+        stated for it in this process (``price_units``: 100 for shares quoted
+        in pence and for grain futures; not asked, it changes nothing).
 
         A BLANK multiplier is 1 for anything but a derivative, whose size is
         then not known (NaN). A STATED one counts only when it is a positive
@@ -819,11 +824,14 @@ class TradeExecutioner():
         """
         try:
             if not contract.multiplier:
-                return float('nan') if getattr(contract, 'secType', '') in {'OPT', 'FUT', 'FOP'} else 1.0
-            value = float(contract.multiplier)
+                value = float('nan') if getattr(contract, 'secType', '') in {'OPT', 'FUT', 'FOP'} else 1.0
+            else:
+                value = float(contract.multiplier)
         except (TypeError, ValueError):
             return float('nan')
-        return value if math.isfinite(value) and value > 0 else float('nan')
+        if not (math.isfinite(value) and value > 0):
+            return float('nan')
+        return money_multiplier(value, price_unit_registry.stated_magnifier(getattr(contract, 'conId', None)))
 
     def _cached_prices(self, contract: Contract) -> tuple:
         """Live prices for ``contract`` from ib_async's ticker cache, best

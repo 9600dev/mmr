@@ -249,6 +249,19 @@ def _an_orders_position_picture_notes_start_clean():
 
 
 # ---------------------------------------------------------------------------
+# Autouse: IB has stated no price unit yet
+# ---------------------------------------------------------------------------
+# What IB said an instrument is quoted in is kept for the life of a process
+# (trader/trading/price_unit_registry.py), by conId - and fixtures share theirs.
+
+
+@pytest.fixture(autouse=True)
+def _no_price_unit_is_known():
+    from trader.trading import price_unit_registry
+    price_unit_registry.forget()
+
+
+# ---------------------------------------------------------------------------
 # DuckDB temp path
 # ---------------------------------------------------------------------------
 

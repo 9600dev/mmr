@@ -21,6 +21,7 @@ from trader.common.logging_helper import setup_logging
 from trader.common.reactivex import EventSubject
 from trader.listeners.ib_history_worker import IBHistoryWorker
 from trader.objects import BarSize, TickList, WhatToShow
+from trader.trading import price_unit_registry
 from typing import Callable, cast, Dict, Iterator, List, Optional, Set, TypeVar, Union
 
 from decimal import Decimal
@@ -174,7 +175,9 @@ async def answered_within(request, timeout: float, what: str):
 async def contract_details_within(ib, contract: Contract, timeout: float = LOOKUP_TIMEOUT_S):
     """``reqContractDetailsAsync``, bounded and named in its timeout."""
     asked = f'conId {contract.conId}' if contract.conId else f'{contract.symbol} {contract.secType}'
-    return await answered_within(ib.reqContractDetailsAsync(contract), timeout, f'contract details of {asked}')
+    details = await answered_within(ib.reqContractDetailsAsync(contract), timeout, f'contract details of {asked}')
+    price_unit_registry.remember(details)
+    return details
 
 
 class EventLayoutError(RuntimeError):

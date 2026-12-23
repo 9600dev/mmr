@@ -1040,39 +1040,48 @@ connection during the handshake` and a reconnection on the third attempt,
   share is about 0.1 s; the rest is the container starting Python and
   loading the CLI.
 
-## Cluster L - shares quoted in hundredths of their currency (2026-12-23)
+## Cluster L - instruments quoted in hundredths of their currency (2026-12-23) - done the same day, but for L5
 
 IB quotes shares of London, Johannesburg and Tel Aviv in pence, cents and
-agorot, and says so in one field of the contract's details, `priceMagnifier`
-(100; 1 everywhere else that was asked: Xetra, Hong Kong, the ASX, New York).
-MMR stores the field and multiplies nothing by it. Measured on the paper
-account with VOD, conId 140148322, on 2026-12-23:
+agorot, futures on grain, livestock and softs in cents, and says so in one
+field of the contract's details, `priceMagnifier`. The currency does not say
+it: 100 for VOD, BP. and ISF and 1 for VUSA, all in London and in GBP; 100 for
+ZC, ZS, HE, LE, KC, CT and SB and 1 for CL, ES and GC, all in USD; 100 for the
+FTSE future. MMR stored the field and multiplied nothing by it. Measured on the
+paper account with VOD, conId 140148322, on 2026-12-23:
 
 | figure | unit | seen |
 |---|---|---|
 | quote, order price, stop trigger, fill (`ORDER_FILLED`) | pence | 126.45 |
 | `portfolio`: `mktPrice`, `avgCost`, `marketValue` | pounds | 1.2644, with the commission 1.8705 |
 
-So a stop that a strategy plans from its own fills is in the right unit, and
-`protect` is since that day (it compared pence with pounds). What is wrong, all
-of it by the factor 100:
+Repaired, the owner's word of 2026-12-23 ("fix it") for L2 included:
 
-- **L1 - an `--amount` buys 100 times too few shares**, in `buy`, in `approve`
-  and in a strategy with `trade_amount` or automatic sizing.
-- **L2 - the risk gate values an opening 100 times too high**, so one above
-  about a thousandth of the account is refused as too concentrated. That is the
-  safe side. `value / priceMagnifier` in place of `value` is right, and it lets
-  through what is refused today: it waits for the owner's word. The trader would
-  have to know the magnifier of a contract that is in no universe, and refuse the
-  opening when it cannot.
-- **L3 - `strategies pnl` and the value column of `orders` are 100 times too
-  high** for these shares.
-- **L4 - `strategies adopt` without `--avg-cost`** takes the broker's average
-  cost, in pounds, for a stop that is sent in pence: it would never trigger.
-  State `--avg-cost` in pence.
+- **L1 - an `--amount` bought 100 times too few**, in `buy`, in `approve` and in
+  a strategy with `trade_amount` or automatic sizing.
+- **L2 - the risk gate valued an opening 100 times too high**, so one above
+  about a thousandth of the account was refused as too concentrated.
+- **L3 - `strategies pnl` and the value of a working order were 100 times too
+  high.**
+- **L4 - `strategies adopt` without `--avg-cost`** took the broker's average
+  cost, in pounds, for a stop that is sent in pence. It asks for the cost now.
 
-Until then `snapshot`, `buy`, `sell` and `propose` say so for such a share, and
-`--json snapshot` carries `price_magnifier`. No strategy is deployed on one.
+How, and what is left:
+
+- One rule (`trader/trading/price_units.py`), and only IB's own answer lowers a
+  value on the server (`price_unit_registry.py`, per conId, for the life of the
+  process). An opening, and an order given as an amount, asks IB when that is
+  not known yet - 2 s at most, once per instrument, only for a future or for an
+  instrument in GBP, ZAR or ILS. An exit that states its quantity asks nothing.
+  With no answer the value stays too high and an amount too small, which is
+  what it was, and the log says so.
+- **L5 - a backtest reads such prices as whole currency.** Its bars are in
+  pence, so a position of a fixed amount is 100 times too small and the minimum
+  commission weighs 100 times too much. Not repaired: the stored bars do not
+  say their unit. Read a backtest of such an instrument in pence throughout
+  (capital included), with the commission stated.
+- **Not measured:** the unit of the PORTFOLIO's price for a grain future. A
+  protective order on one is not judged against the market.
 
 ## What is open (2026-12-20)
 
@@ -1096,8 +1105,7 @@ of E the snapshot subscriptions and the shortable-shares stream are done.
   are not built), G4 (two open-order counts that can differ), G5 (decoder
   traceback noise after a reconnect).
 - **Cluster H**: L1 (the rest) to L6, and the EARLY session.
-- **Cluster L**: L1 to L4, shares quoted in pence (sizes and values are off by
-  100, on the safe side); L2 is the owner's decision.
+- **Cluster L**: L5, a backtest of an instrument quoted in hundredths.
 - **Cluster I**: I1 (priming writes are not checked for adjustment seams),
   I2, I4 (1-minute volume: the bars already stored), I6, I3.
 - **Cluster J**: everything in it is something not established; J5 (nothing

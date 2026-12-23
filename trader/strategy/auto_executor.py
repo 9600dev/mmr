@@ -83,6 +83,7 @@ from trader.objects import Action
 from trader.trading.emergency_quantity import OnDemand, emergency_inventory_as_reached, emergency_reduction_quantity
 from trader.trading import executor_account
 from trader.trading.order_math import reducible_quantity
+from trader.trading.price_units import QUOTED_IN_HUNDREDTHS, usable_magnifier
 from trader.trading.protective_stop import protective_stop_plan
 from trader.trading.signal_codec import close_by_time_note
 from trader.trading.signal_decision import RETIRED_SELL_REASON, decide, opening_rules, retired_deployments_sell
@@ -2573,6 +2574,14 @@ class AutoExecutor:
                     f'{strategy}/{conid} has a contract multiplier of {multiplier}: the broker average cost '
                     f'is per contract (price x multiplier), not the price a protective stop is planned from; '
                     f'pass the cost per unit explicitly (--avg-cost)')
+            # In London a fill, a stop and a quote are in pence, and the
+            # broker's average cost is in pounds: adopted at 1.26, a holding
+            # quoted at 126 had its stop sent at 1.16 pence, which never triggers.
+            in_hundredths = self._quoted_in_hundredths(conid)
+            if in_hundredths is not None:
+                raise AutoExecutionError(
+                    f'{strategy}/{conid} {in_hundredths}: the broker average cost is in whole currency and a '
+                    f'protective stop is sent in the unit of the quote; pass the cost in that unit (--avg-cost)')
             avg_cost = self._broker_average_cost(conid)
             if avg_cost is None:
                 raise AutoExecutionError('broker average cost is unavailable; pass the cost basis explicitly')
@@ -2981,15 +2990,17 @@ class AutoExecutor:
                 if self._matches_intent_order(row, self._broker_intent_id(intent), ids)
                 and int(row.get('conId', 0) or 0) == int(intent['conid'])]
 
-    def _broker_average_cost(self, conid: int) -> Optional[float]:
+    def _position_rows(self) -> list:
+        """The rows of the broker's own position read."""
         sdk = self._get_sdk()
         if callable(getattr(sdk, 'execution_snapshot', None)):
             raw = self._execution_snapshot().get('positions', [])
-            rows = raw.to_dict('records') if hasattr(raw, 'to_dict') else raw
-        else:
-            frame = sdk.positions()
-            rows = frame.to_dict('records') if frame is not None and not frame.empty else []
-        for row in rows:
+            return raw.to_dict('records') if hasattr(raw, 'to_dict') else raw
+        frame = sdk.positions()
+        return frame.to_dict('records') if frame is not None and not frame.empty else []
+
+    def _broker_average_cost(self, conid: int) -> Optional[float]:
+        for row in self._position_rows():
             if int(row.get('conId', 0) or 0) != conid:
                 continue
             try:
@@ -3010,14 +3021,7 @@ class AutoExecutor:
         asks whether the broker's average cost may stand in for a price, and a
         stock's adoption does not depend on a catalogue being readable.
         """
-        sdk = self._get_sdk()
-        if callable(getattr(sdk, 'execution_snapshot', None)):
-            raw = self._execution_snapshot().get('positions', [])
-            rows = raw.to_dict('records') if hasattr(raw, 'to_dict') else raw
-        else:
-            frame = sdk.positions()
-            rows = frame.to_dict('records') if frame is not None and not frame.empty else []
-        for row in rows:
+        for row in self._position_rows():
             if int(row.get('conId', 0) or 0) != conid:
                 continue
             contract = row.get('contract')
@@ -3026,15 +3030,34 @@ class AutoExecutor:
                 else getattr(contract, 'multiplier', None))
             if stated is not None:
                 return stated
-        try:
-            definitions = list(sdk.resolve(int(conid), sec_type='') or [])
-        except Exception:
-            definitions = []
-        for definition in definitions:
+        for definition in self._catalogue_rows(conid):
             stated = _multiplier_other_than_one(getattr(definition, 'multiplier', None))
             if stated is not None:
                 return stated
         return None
+
+    def _catalogue_rows(self, conid: int) -> list:
+        try:
+            return list(self._get_sdk().resolve(int(conid), sec_type='') or [])
+        except Exception:
+            return []
+
+    def _quoted_in_hundredths(self, conid: int) -> Optional[str]:
+        """What to say of a holding whose quote is not in whole currency (a share
+        in London: pence), or is in a currency that has such shares and whose
+        catalogue row does not say; None for every other."""
+        currencies = {str((contract.get('currency') if isinstance(contract, dict)
+                           else getattr(contract, 'currency', None)) or row.get('currency') or '').upper()
+                      for row in self._position_rows() if int(row.get('conId', 0) or 0) == conid
+                      for contract in (row.get('contract'),)}
+        for definition in self._catalogue_rows(conid):
+            stated = usable_magnifier(getattr(definition, 'priceMagnifier', None))
+            if stated == 1:
+                return None
+            if stated is not None:
+                return f'is quoted in 1/{stated} of a {getattr(definition, "currency", "") or "unit of its currency"}'
+        unsaid = sorted(currencies & QUOTED_IN_HUNDREDTHS)
+        return f'may be quoted in hundredths of a {unsaid[0]}, and no catalogue row says' if unsaid else None
 
     def _load_open_view(self):
         # Hydrate every intent kind before the restart read model becomes

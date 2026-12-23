@@ -59,6 +59,7 @@ from trader.trading.submission_outcome import claim_never_sent
 from trader.listeners.ibreactive import contract_details_within, IBAIORx, IBAIORxError, single_flight
 from trader.messaging.clientserver import MessageBusServer, MultithreadedTopicPubSub, RPCClient, RPCServer
 from trader.objects import Action, ContractOrderPair, ExecutorCondition
+from trader.trading import price_unit_registry
 from trader.trading.book import BookSubject
 from trader.trading.executioner import (
     OrderNotSentRefusal, TradeExecutioner, WorkingOrdersUnreadableError, _working_reduction_quantity,
@@ -4417,6 +4418,45 @@ class Trader():
                 'read again under the lock')
         return handed.tick
 
+    #: How long an order that needs it waits for IB to say in what unit an instrument is quoted.
+    PRICE_UNIT_WAIT_S = 2.0
+
+    async def _learn_the_price_unit(self, contract: Contract) -> None:
+        """Ask IB in what unit the instrument is quoted, where that is in
+        question and it has not been told (``price_unit_registry.not_known``:
+        a future, a share in GBP, ZAR or ILS), and keep the answer. Asked
+        once per instrument and process.
+
+        For an order that opens, and for one sized from an amount: its value
+        and its size depend on it. An exit that states its quantity never
+        comes here. No answer within ``PRICE_UNIT_WAIT_S`` is a WARNING and
+        no failure: the order is then valued as if the price were in whole
+        currency, which is too high, never too low."""
+        if not price_unit_registry.not_known(contract):
+            return
+        try:
+            await contract_details_within(self.client.ib, Contract(conId=contract.conId), self.PRICE_UNIT_WAIT_S)
+            if not price_unit_registry.not_known(contract):
+                return
+            why = 'its answer does not say it'
+        except Exception as ex:
+            why = f'{type(ex).__name__}: {ex}'
+        logging.warning(
+            'IB was asked in what unit %s (conId %s) is quoted, and %s. Read as whole %s: if it is quoted in '
+            'hundredths, its orders are valued 100 times too high and an amount buys 100 times too few',
+            getattr(contract, 'symbol', '?'), contract.conId, why, getattr(contract, 'currency', '') or 'currency')
+
+    def _only_opens_at_the_look(self, contract: Contract, action: Any, quantity: Any, force_open: bool) -> bool:
+        """Does this order open, and reduce nothing - by the look taken before
+        the lock? One that cannot be looked at is taken for one that reduces."""
+        if force_open:
+            return True
+        try:
+            plan = _split_at_the_look(self, contract, str(action).strip().upper(), quantity)
+            return plan.open_qty > 0 and plan.reduce_qty <= 0
+        except Exception:
+            return False
+
     @asynccontextmanager
     async def _quote_read_before_the_lock(self, contract: Contract, wanted: bool):
         """Read the quote of the order that is about to be placed, BEFORE it
@@ -4444,10 +4484,15 @@ class Trader():
             return
         tick: Any = None
         error: Optional[BaseException] = None
+        # Beside the quote, not after it: what unit the quote is in.
+        unit = (asyncio.ensure_future(self._learn_the_price_unit(contract))
+                if price_unit_registry.not_known(contract) else None)
         try:
             tick = await self.client.get_snapshot(contract)
         except Exception as ex:
             error = ex
+        if unit is not None:
+            await unit
         if tick is None and error is None:
             error = LookupError('market data answered with no quote')
         token = _QUOTE_HANDED_ON.set(_QuoteHandedOn(conid, tick, error, time.monotonic()))
@@ -5337,6 +5382,12 @@ class Trader():
         proposal with, so the budget match re-derives the same figure instead
         of a systematically higher marketable one.
         """
+        # Under the account order lock nothing is asked for it: what is not
+        # known there is valued too high, and an opening is refused for it.
+        if (price_unit_registry.not_known(contract)
+                and getattr(self, '_order_lock_owner', None) is not asyncio.current_task()
+                and self._only_opens_at_the_look(contract, action, quantity, False)):
+            await self._learn_the_price_unit(contract)
         multiplier = TradeExecutioner._multiplier(contract)
 
         # The quote, or nothing: a failed snapshot, a snapshot without the side
@@ -5945,6 +5996,10 @@ class Trader():
                 await self._wait_for_the_position_picture(contract)
                 uses_a_quote = self._expressive_order_uses_a_quote(
                     contract, action, quantity, execution_spec, force_open, allow_open)
+            # A BUY with a limit asks for no quote, and is valued all the same.
+            if (allow_open and not uses_a_quote and price_unit_registry.not_known(contract)
+                    and self._only_opens_at_the_look(contract, action, quantity, force_open)):
+                await self._learn_the_price_unit(contract)
             _position_picture_wait_is_over()    # this order waits nowhere after this
         # What the budget match of an approved amount found about the quote
         # it compared the amount on is taken HERE, at the first line that

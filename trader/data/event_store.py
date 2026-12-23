@@ -10,6 +10,7 @@ from trader.data.fill_pairing import (  # noqa: F401
     fill_price_or_none,
     pair_fills_long_only,
 )
+from trader.trading.price_units import QUOTED_IN_HUNDREDTHS
 from typing import Any, Dict, List, Optional
 
 import contextlib
@@ -273,7 +274,7 @@ class EventStore:
         account = str(metadata.get('broker_identity') or '').partition(':')[0]
         return times.get(f'{account}:{metadata["execId"]}', recorded)
 
-    def realized_pnl_by_strategy(self, currency_of=None) -> dict:
+    def realized_pnl_by_strategy(self, currency_of=None, magnifier_of=None) -> dict:
         """Aggregate ORDER_FILLED events into per-strategy realized PnL.
 
         Every figure is per (strategy, currency) and no rate is applied
@@ -289,6 +290,11 @@ class EventStore:
         and an instrument recorded in two currencies, are ``unknown``, a
         currency of its own: with no resolver a ledger of old rows is one
         bucket per strategy, with exactly the keys it always had.
+
+        A fill in London is recorded in pence. ``magnifier_of(conid)`` says how
+        many units of the quote make one of the currency (100); it is asked for
+        a fill in GBP, ZAR or ILS, and for one that recorded no currency, and
+        every price of the answer is then in the currency.
 
         Requires fills tagged with the strategy name via orderRef (approve
         derives it from proposal.metadata['strategy']); fills recorded before
@@ -319,6 +325,15 @@ class EventStore:
         kept, excluded = [], 0
         times = self._execution_times() if rows else {}
         recorded: Dict[Any, set] = {}
+        magnifiers: Dict[Any, float] = {}
+
+        def _in_the_currency(price: Optional[float], conid, currency: str) -> Optional[float]:
+            if price is None or magnifier_of is None or currency not in ('', *QUOTED_IN_HUNDREDTHS):
+                return price
+            if conid not in magnifiers:
+                magnifiers[conid] = magnifier_of(conid)
+            return price / magnifiers[conid]
+
         for r in (rows or []):
             try:
                 meta = json.loads(r[6]) if r[6] else {}
@@ -332,8 +347,9 @@ class EventStore:
                 # Replay can prove filled quantity without a price. Keep that
                 # inventory movement in pairing, but never use a placeholder
                 # or explicitly unproven price as its cost basis.
-                kept.append((*r[:4], fill_price_or_none(
-                    r[4], price_evaluable=meta.get('price_evaluable', True)), self._traded_at(r[5], meta, times),
+                kept.append((*r[:4], _in_the_currency(
+                    fill_price_or_none(r[4], price_evaluable=meta.get('price_evaluable', True)),
+                    r[1], str(meta.get('currency') or '')), self._traded_at(r[5], meta, times),
                     fill_order_key(meta, r[7])))
                 recorded.setdefault(r[1], set()).add(str(meta.get('currency') or ''))
         closed, open_lots, unmatched = pair_fills_long_only(kept)

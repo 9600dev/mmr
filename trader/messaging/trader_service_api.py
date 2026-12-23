@@ -13,6 +13,7 @@ from trader.data.data_access import PortfolioSummary, SecurityDefinition
 from trader.data.universe import Universe
 from trader.messaging.clientserver import hold_until_done, RPCHandler, rpcmethod
 from trader.objects import TickList, TradeLogSimple
+from trader.trading import price_unit_registry
 from trader.trading.strategy import StrategyConfig, StrategyState
 from typing import List, Optional, Tuple, Union
 
@@ -253,6 +254,8 @@ class TraderServiceApi(RPCHandler):
                     # gets here; this is for a caller that goes round it.)
                     return SuccessFail.never_sent(error='equity_amount or quantity need to be specified')
                 try:
+                    if price_unit_registry.not_known(contract):
+                        await self.trader._learn_the_price_unit(contract)
                     tick = await self.trader.client.get_snapshot(contract)
                     rate = self.trader.convert_notional(1.0, contract.currency)
                     if rate is None or rate <= 0 or equity_amount is None:
