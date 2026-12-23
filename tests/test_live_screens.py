@@ -6,6 +6,7 @@ milliseconds read as nanoseconds); the previous close was the one before it (NVD
 one with a traceback, and the screen stood still for ever after.
 """
 import datetime as dt
+import json
 import threading
 from types import SimpleNamespace
 
@@ -213,3 +214,28 @@ def test_a_word_too_many_is_refused_by_the_command_it_was_given_to(line, command
     ('strategies list', 'strategies'), ('strat list', 'strat'), ('proposals list --all', 'proposals --all'), ('proposals list', 'proposals')])
 def test_list_is_a_word_every_family_takes(line, same):
     assert cli.build_parser().parse_args(line.split()) == cli.build_parser().parse_args(same.split())
+
+
+# ── ratios ───────────────────────────────────────────────────────────────────
+
+def test_a_small_ratio_keeps_its_figures_and_a_program_gets_numbers(monkeypatch, capsys):
+    """A return on assets of 0.34% read 0.00, and `--json` answered "187.74B"."""
+    import pandas as pd
+    row = pd.DataFrame([{'symbol': 'F', 'return_on_assets_ttm': 0.0034, 'enterprise_value': 187_740_000_000, 'peg_ratio': None}])
+    mmr = SimpleNamespace(ratios=lambda symbol, source: row)
+    asked = cli.build_parser().parse_args(['financials', 'ratios', 'F', '--source', 'twelvedata'])
+    monkeypatch.setattr(cli, '_json_mode', False)
+    cli._handle_financials(mmr, asked)
+    out = capsys.readouterr()
+    assert '0.0034' in out.out + out.err and '187.74B' in out.out + out.err
+    monkeypatch.setattr(cli, '_json_mode', True)
+    cli._handle_financials(mmr, asked)
+    data = json.loads(capsys.readouterr().out)['data']
+    assert data == {'Return On Assets Ttm': 0.0034, 'Enterprise Value': 187_740_000_000, 'Peg Ratio': None}
+
+
+def test_a_cell_of_a_table_is_a_number_in_a_document():
+    import numpy as np
+    cells = {'whole': np.int64(49995082674), 'single': np.float32(0.5), 'no': np.bool_(False), 'none': np.float32('nan'),
+             'nested': [{'n': np.uint8(7)}]}
+    assert json.loads(cli._json_dumps(cells)) == {'whole': 49995082674, 'single': 0.5, 'no': False, 'none': None, 'nested': [{'n': 7}]}

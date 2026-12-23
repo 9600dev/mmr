@@ -220,8 +220,14 @@ def _json_dumps(payload) -> str:
     """
     import math
     from decimal import Decimal
+    import numpy as np
 
     def _clean(o):
+        if isinstance(o, (np.integer, np.floating, np.bool_)):
+            # A cell of a DataFrame. Only a numpy float64 is a Python number:
+            # an int64 left as "49995082674" and a bool_ as "False", by the
+            # `default=str` below.
+            o = o.item()
         if isinstance(o, float):
             return o if math.isfinite(o) else None
         if isinstance(o, Decimal):
@@ -17709,6 +17715,8 @@ def _fmt_financial_value(val) -> str:
             return f'{val / 1_000_000:,.1f}M'
         elif abs_val >= 1_000:
             return f'{val:,.0f}'
+        elif 0 < abs_val < 1:
+            return f'{val:,.4f}'        # a margin of 0.0034 is not 0.00
         else:
             return f'{val:,.2f}'
     return str(val)
@@ -17789,7 +17797,7 @@ def _handle_financials(mmr: MMR, args: argparse.Namespace):
             row = df.iloc[0]
             skip = {'cik', 'ticker', 'symbol', 'name', 'exchange', 'currency'}
             data = {
-                k.replace('_', ' ').title(): _fmt_financial_value(row[k])
+                k.replace('_', ' ').title(): row[k] if _json_mode else _fmt_financial_value(row[k])
                 for k in df.columns if k not in skip
             }
             title_suffix = ' (TTM)' if source == 'massive' else ' — TwelveData'
