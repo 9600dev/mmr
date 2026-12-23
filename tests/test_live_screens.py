@@ -207,3 +207,9 @@ def test_a_word_too_many_is_refused_by_the_command_it_was_given_to(line, command
     said = capsys.readouterr().err
     assert ended.value.code == 2
     assert said == f'{command}: error: unrecognized arguments: {left} (`{command} --help` shows what it takes)\n'
+
+
+@pytest.mark.parametrize('line, same', [
+    ('strategies list', 'strategies'), ('strat list', 'strat'), ('proposals list --all', 'proposals --all'), ('proposals list', 'proposals')])
+def test_list_is_a_word_every_family_takes(line, same):
+    assert cli.build_parser().parse_args(line.split()) == cli.build_parser().parse_args(same.split())

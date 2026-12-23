@@ -1163,6 +1163,8 @@ class _CommandParser(argparse.ArgumentParser):
     def parse_known_args(self, args=None, namespace=None):
         if self.prog == 'mmr':
             _CommandParser.left_over_of = ''
+        if self.prog in ('mmr strategies', 'mmr proposals') and list(args or ())[:1] == ['list']:
+            args = args[1:]     # alone they list, as `group list` and `universe list` do: the word says no more
         found, left = super().parse_known_args(args, namespace)
         if left and not _CommandParser.left_over_of:        # the innermost parser returns first
             _CommandParser.left_over_of = self.prog
