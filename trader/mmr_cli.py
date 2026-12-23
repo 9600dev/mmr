@@ -3441,8 +3441,11 @@ def _dispatch(mmr: MMR, args: argparse.Namespace) -> bool:
                         if not price_parts:
                             price_parts.append('trailing stop')
                     else:
+                        # So can a plain STOP: IB's figure again, with its
+                        # noise (13.229999999999999 beside a stop of 13.20).
+                        ibs_own = is_market or str(otype).upper() == 'STP'
                         if lmt:
-                            price_parts.append(f'IB reports limit {unit}{_price_in_full(lmt)}' if is_market
+                            price_parts.append(f'IB reports limit {unit}{_price_in_full(round(lmt, 8))}' if ibs_own
                                                else f'limit {unit}{_price_in_full(lmt)}')
                         if aux:
                             price_parts.append(f'stop {unit}{_price_in_full(aux)}')
@@ -4345,6 +4348,25 @@ def _print_direct_order(mmr, result, action: str, symbol: str):
             _print_words(f'  note: {note}', 'yellow')
 
 
+def _crossed_zero(result, action: str) -> Optional[Dict[str, Any]]:
+    """An order larger than what was held is sent as two: one closes the holding, the
+    other opens the other way. Both went out, and the answer named the first alone:
+    `sell F --quantity 5` beside 2 held said "quantity 2" and nothing of the short."""
+    outcome = getattr(result, 'execution_outcome', None) if result.is_success() else None
+    try:
+        closing, opening = outcome['reduction'], outcome['opening']         # type: ignore[index]
+        if opening['status'] != 'SUBMITTED':
+            return None
+        closed, opened = float(closing['quantity']), float(opening['quantity'])
+        ids, opening_ids = list(closing['order_ids']), list(opening['order_ids'])
+    except (TypeError, KeyError, ValueError):
+        return None
+    return {'quantity': closed + opened, 'reduction_order_ids': ids, 'opening_order_ids': opening_ids,
+            'note': f"this order went through zero: {figure_in_full(closed)} closed what was held (order "
+                    f"{', '.join(map(str, ids))}) and {figure_in_full(opened)} opened a {'short' if action == 'SELL' else 'long'} "
+                    f"position (order {', '.join(map(str, opening_ids))})"}
+
+
 def _print_trade_result(result, action: str, symbol: str):
     status, ib_messages = _order_status(result.obj) if result.is_success() and result.obj else ('', [])
     # Working exits this order CANCELLED to stay within the position: a sell
@@ -4367,6 +4389,9 @@ def _print_trade_result(result, action: str, symbol: str):
             notes.append(_bare_shares_note(symbol, left_bare))
         if not _json_mode and getattr(getattr(result.obj, 'contract', None), 'secType', '') == 'CASH':
             notes.append(CURRENCY_DAY_NOTE)
+    crossed = _crossed_zero(result, action)
+    if crossed:
+        notes.append(crossed['note'])
     outcome = result.obj if (not result.is_success() and isinstance(result.obj, dict)
                              and 'reduction' in result.obj) else None
     reduction_ids = list((outcome or {}).get('reduction', {}).get('order_ids', []) or [])
@@ -4403,6 +4428,8 @@ def _print_trade_result(result, action: str, symbol: str):
             placed = _order_size_placed(result.obj)
             if placed is not None:
                 data['quantity'] = placed
+            if crossed:
+                data.update({key: value for key, value in crossed.items() if key != 'note'})
             if notes:
                 data['notes'] = notes
             with_cut(data)
@@ -4434,6 +4461,9 @@ def _print_trade_result(result, action: str, symbol: str):
                 'status': status or '',
             }
             placed = _order_size_placed(result.obj) if cut_sent is None else None
+            if crossed:
+                placed = crossed['quantity']
+                shown['orderId'] = ', '.join(map(str, crossed['reduction_order_ids'] + crossed['opening_order_ids']))
             if placed is not None:
                 shown['quantity'] = _size_in_full(placed)
             print_dict(shown)

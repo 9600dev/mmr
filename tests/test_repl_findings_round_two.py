@@ -1430,3 +1430,39 @@ def test_the_confidence_table_says_once_how_the_runs_were_made(tmp_path, monkeyp
     said = ' '.join(screen.getvalue().split())
     assert 'RANGE_MINUTES=30' in said and 'RANGE_MINUTES=45' in said and 'not found' in said and cli._exit_code == 1
     assert said.count('0.005/share') == 1 and 'every run: commission=0.005/share, execution_mode=live' in said
+
+
+# ── an order that goes through zero ──────────────────────────────────────────
+
+def _through_zero(opening='SUBMITTED'):
+    from ib_async import LimitOrder, OrderStatus, Stock, Trade
+    result = SuccessFail.success(obj=Trade(contract=Stock(symbol='F'), order=LimitOrder('SELL', 2, 12.4, orderId=646, tif='DAY'),
+                                           orderStatus=OrderStatus(orderId=646, status='Filled')))
+    result.execution_outcome = {'reduction': {'status': 'SUBMITTED', 'quantity': 2.0, 'order_ids': [646]},
+                                'opening': {'status': opening, 'quantity': 3.0, 'order_ids': [648]}}
+    return result
+
+
+def test_an_order_through_zero_names_both_of_its_orders(screen):
+    """2 held, `sell F --quantity 5`: "quantity 2", and nothing of the short of 3 (paper, 2026-12-23)."""
+    cli._print_trade_result(_through_zero(), 'SELL', 'F')
+    said = ' '.join(screen.getvalue().split())
+    assert '646, 648' in said and '2 closed what was held (order 646) and 3 opened a short position (order 648)' in said
+    assert '│ quantity │ 5' in said
+    assert 'opened a long position' in cli._crossed_zero(_through_zero(), 'BUY')['note']
+
+
+def test_a_program_is_told_the_whole_quantity_and_both_orders(monkeypatch, capsys):
+    import json
+    monkeypatch.setattr(cli, '_json_mode', True)
+    cli._print_trade_result(_through_zero(), 'SELL', 'F')
+    data = json.loads(capsys.readouterr().out)
+    assert (data['success'], data['quantity'], data['reduction_order_ids'], data['opening_order_ids']) == (True, 5.0, [646], [648])
+    assert 'opened a short position' in data['notes'][0]
+
+
+@pytest.mark.parametrize('outcome', [None, {}, {'reduction': {}}, 'x', {'reduction': {'quantity': 'x'}, 'opening': {'status': 'SUBMITTED'}}])
+def test_an_outcome_that_cannot_be_read_never_fails_the_report_of_an_order(outcome):
+    result = _through_zero()
+    result.execution_outcome = outcome
+    assert cli._crossed_zero(result, 'SELL') is None and cli._crossed_zero(_through_zero('REJECTED'), 'SELL') is None
