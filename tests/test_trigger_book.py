@@ -945,8 +945,8 @@ def test_nothing_for_an_hour_is_told_every_hour_that_nothing_comes(book):
     assert book.tick(T0 + 3000, T0 + 3000) == []
     _signal(book, T0 + 3500)
     assert book.tick(T0 + 7090, T0 + 7090) == [] and book.tick(T0 + 7103, T0 + 7103) == ['t']                    # an hour from the signal
-    assert _events(book, T0 + 7200) == [{'kind': 'start', 'at': T0 + 3500, 'since': 'it came'}]
-    assert book.tick(T0 + 10_690, T0 + 10_690) == [] and book.tick(T0 + 10_703, T0 + 10_703) == ['t'] and _events(book, T0 + 10_800) == [{'kind': 'start', 'at': T0 + 7100, 'since': 'it was told'}]
+    assert _events(book, T0 + 7200) == [{'kind': 'start', 'at': T0 + 3500, 'since': 'it came', 'of': 'signal * or order filled'}]
+    assert book.tick(T0 + 10_690, T0 + 10_690) == [] and book.tick(T0 + 10_703, T0 + 10_703) == ['t'] and _events(book, T0 + 10_800) == [{'kind': 'start', 'at': T0 + 7100, 'since': 'it was told', 'of': 'signal * or order filled'}]
 
 
 def test_a_silence_is_counted_while_the_trigger_rests(book):
@@ -1095,10 +1095,14 @@ def test_nobody_knows_what_was_so_while_nobody_could_look(tmp_path):
     book.away.add('price')
     assert _signal(book, T0 + 20) == ['t'] and _said(book, T0 + 30) == [('SPY below 730', 20, 20)]                 # it goes on
     book.missed('price', T0 + 60), book.away.clear()
-    assert _signal(book, T0 + 40, now=T0 + 61) == ['t'] and _said(book, T0 + 70) == [('SPY below 730', 40, 40)] and _signal(book, T0 + 71) == []           # and is over
+    assert _signal(book, T0 + 40, now=T0 + 61) == ['t'] and _said(book, T0 + 70) == [('SPY below 730', 40, 40)]
+    assert _signal(book, T0 + 71) == ['t'] and _said(book, T0 + 75) == [('SPY below 730', 71, 71)]                 # what was seen before it says nothing after it
+    assert _price(book, T0 + 76, 731.0, 9) == [] and _signal(book, T0 + 77) == []                                    # and is over
     book.close()
     book = TriggerBook(str(tmp_path / 'triggers.sqlite'))
-    assert _signal(book, T0 + 72) == [] and _price(book, T0 + 73, 729.0, 9) == []
+    # A new process has seen no price yet: what the last one saw is from before nobody listened.
+    assert _signal(book, T0 + 82) == ['t'] and _said(book, T0 + 90) == [('SPY below 730', 82, 82)]
+    assert _price(book, T0 + 91, 731.0, 9) == [] and _signal(book, T0 + 92) == []
     book.close()
 
 
@@ -1201,3 +1205,115 @@ def test_a_price_from_before_is_where_it_starts_and_nothing_that_happened(book):
     """Prices that waited when the trigger was set, for another one."""
     _add(book, when={'price': 'F', 'above': 10}, listings={'0': {'conId': 5}})
     assert [_price(book, T0 + second, price) for second, price in ((-3, 9.0), (-2, 11.0), (1, 9.5), (2, 10.5))] == [[], [], [], ['t']]
+
+
+# ── what the seventh review saw ──────────────────────────────────────────────
+
+TRAIL = {'price': 'F', 'falls_pct': 2}
+
+
+def test_the_highest_price_outlives_a_trigger_that_was_refused(book):
+    """100, 110, and another trigger that is refused: then 107 was no fall any more."""
+    _add(book, when=TRAIL)
+    _price(book, T0 + 1, 100.0), _price(book, T0 + 2, 110.0)
+    with pytest.raises(ValueError, match='expires before'):
+        _add(book, 'other', when={'time': 'every 1h'}, expires_s=1800, now=T0 + 3)
+    assert _price(book, T0 + 4, 107.0) == ['t']
+
+
+@pytest.mark.parametrize('when', [TRAIL, {**TRAIL, 'within': '10m'}])
+def test_a_fall_that_could_not_be_written_down_is_one_when_it_is_read_again(book, when):
+    _add(book, when=when)
+    _add(book, 'untouched', when={'price': 'GM', 'falls_pct': 2}, listings={'0': {'conId': 6}})
+    book.active()[0].spec['listings'] = {'0': {'conId': 5}}
+    _price(book, T0 + 1, 100.0), _price(book, T0 + 2, 110.0), _price(book, T0 + 2, 50.0, 6)
+    book.db.execute("CREATE TRIGGER full BEFORE INSERT ON inbox BEGIN SELECT RAISE(ABORT, 'disk is full'); END")
+    for _ in range(2):
+        with pytest.raises(sqlite3.Error, match='disk is full'):
+            _price(book, T0 + 3, 107.0)
+    book.db.execute('DROP TRIGGER full')
+    assert book.active()[1].watched['0'] == 50.0
+    book.active()[0].spec['listings'] = {'0': {'conId': 5}}
+    assert _price(book, T0 + 3, 107.0) == ['t']
+
+
+def test_a_moment_is_one_thing_that_happened_however_many_ask_for_it(book):
+    """`every 1m, then every 1m` fired at the first minute, with two copies of it."""
+    _add(book, when={'then': [{'time': 'every 1m'}, {'time': 'every 1m'}], 'within': '5m'})
+    _add(book, 'either', agent='me', when={'any': [{'time': 'every 1m'}, {'time': 'every 2m'}]}, repeat=True, when_busy='queue')
+    assert [book.tick(T0 + second, T0 + second) for second in (61, 121)] == [['either'], ['t', 'either']]
+    assert [event['at'] - T0 for event in _events(book, T0 + 122)] == [60, 120]
+    assert [[event['time'] for event in _events(book, T0 + 123, 'me')] for _ in range(2)] == [['every 1m'], ['every 1m and every 2m']]
+    assert _taken(book, T0 + 125, 'me') is None
+
+
+def test_a_silence_goes_on_while_much_else_happens(book):
+    """319 signals of b, and that a had been silent for an hour was forgotten."""
+    _add(book, when={'any': [{'no': {'signal': 'a'}, 'for': '1h'}, {'signal': 'b'}]}, repeat=True, when_busy='queue:500', expires_s=8000)
+    for number in range(books.MAX_KEPT + 19):
+        _signal(book, T0 + number, strategy='b')
+    assert book.tick(T0 + 3610, T0 + 3610) == ['t'] and book.tick(T0 + 7210, T0 + 7210) == ['t']
+
+
+@pytest.mark.parametrize('came, silent', [('a', 'b'), ('b', 'a')])
+def test_which_of_two_was_silent(book, came, silent):
+    _add(book, when={'any': [{'no': {'signal': 'a'}, 'for': 60}, {'no': {'signal': 'b'}, 'for': 60}]})
+    _signal(book, T0 + 30, strategy=came)
+    book.tick(T0 + 65, T0 + 65)
+    assert [(event['kind'], event['of'], event['at'] - T0) for event in _events(book, T0 + 70)] == [('start', f'signal {silent}', 0)]
+
+
+def test_what_did_not_follow_is_named(book):
+    _add(book, when={'any': [{'after': SIGNAL, 'unless': {'order': 'filled'}, 'within': 10}, {'after': SIGNAL, 'unless': {'order': 'cancelled', 'order_id': 7}, 'within': 20}]})
+    _signal(book, T0 + 1), _fill(book, T0 + 5)
+    book.tick(T0 + 30, T0 + 30)
+    call, _why = book.take('default', T0 + 35)
+    assert call['signals'][0]['found'][0]['absent'] == [{'of': 'order cancelled #7', 'from_at': T0 + 1, 'to_at': T0 + 21}]
+
+
+def test_a_state_of_a_moment_ago_is_told_without_a_number_of_now(book):
+    """110 at 20, 115 at 30, 95 at 40: a signal of 35 that was read at 41 said that F was at 110 at 40."""
+    _add(book, when={'on': SIGNAL, 'while': {'price': 'F', 'above': 100}}, repeat=True, listings={'1': {'conId': 5}})
+    for second, price in ((20, 110.0), (30, 115.0), (40, 95.0)):
+        _price(book, T0 + second, price)
+    assert _signal(book, T0 + 35, now=T0 + 41) == ['t'] and _signal(book, T0 + 41) == []
+    assert _events(book, T0 + 45)[0]['while'] == [{'kind': 'price', 'of': 'F', 'price': 115.0, 'quoted_in': 'not known', 'at': T0 + 30}]
+    for number in range(books.LAST_ONES):
+        _price(book, T0 + 45 + number / 100, 95.0)
+    assert _signal(book, T0 + 36, now=T0 + 47) == ['t']      # of longer ago it is known on which side it was, and not where
+    assert _events(book, T0 + 50)[0]['while'] == [{'kind': 'price', 'of': 'F', 'is': 'F above 100', 'so': True, 'since_at': T0 + 20}]
+    book.level(T0 + 50, 5, 'price', 101.0, {'kind': 'price', 'symbol': 'F', 'price': 101.0, 'data': 'delayed', 'traded_at': T0 - 850})
+    assert _signal(book, T0 + 51) == ['t']
+    assert _events(book, T0 + 55)[0]['while'] == [{'kind': 'price', 'of': 'F', 'price': 101.0, 'quoted_in': 'not known', 'at': T0 + 50, 'data': 'delayed', 'traded_at': T0 - 850}]
+
+
+def test_one_order_is_the_journals_and_not_its_number(book):
+    """IB gave 17 again in another session: a part of the one and the end of the other were taken for one order."""
+    _add(book, when={'then': [{'order': 'partly_filled'}, FILLED], 'within': 60, 'same_order': True})
+    def order(at, kind, name, number=17):
+        return book.event(at, at, 1, {'kind': kind, 'strategy': 'x', 'symbol': 'F', 'order_id': number, '_order': name})
+    assert order(T0 + 1, 'partly_filled', 'one') == [] == order(T0 + 2, 'filled', 'another') and order(T0 + 3, 'filled', 'one', 18) == ['t']
+    assert all('_order' not in event for event in _events(book, T0 + 6))
+
+
+def test_an_order_that_ended_in_any_way_is_not_waited_for_again(book):
+    _add(book, when={'no': {'order': 'any', 'order_id': 7}, 'for': 10}, repeat=True)
+    assert _fill(book, T0 + 5) == [] and book.active() == []
+
+
+def test_leave_to_act_is_on_the_disk_before_it_is_given(book):
+    """`synchronous=NORMAL` loses the last of what was written when the power fails: a call that somebody had begun was given as new."""
+    _add(book)
+    _signal(book, T0 + 1)
+    said = []
+    book.db.set_trace_callback(said.append)
+    call, _why = book.take('default', T0 + 10, by='run:1')
+    assert not any('FULL' in each for each in said)
+    assert book.begin('default', call['call'], 'run:1', T0 + 11)
+    begun = next(place for place, each in enumerate(said) if each.startswith('UPDATE calls SET begun'))
+    assert max(place for place, each in enumerate(said[:begun]) if 'synchronous' in each and 'FULL' in each) >= 0 and book.db.execute('PRAGMA synchronous').fetchone()[0] == 1
+    book.done('default', call['call'])
+    said.clear()
+    _add(book, 'u', now=T0 + 12), _signal(book, T0 + 13), book.take('default', T0 + 20)
+    assert any('synchronous=FULL' in each for each in said)
+    book.db.set_trace_callback(None)

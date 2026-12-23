@@ -346,8 +346,10 @@ def run(agent: str, harness: Harness, options: Dict[str, Any], directory: Path, 
                          f'{options["max_usd"]:g} does not fit into {options["max_usd_per_day"]:g} a day. What fires waits')
                     sleep(0 if room else 60)
                     continue
-                name, fresh = run_of(call), not call['begun'] or call['call'] in unstarted
+                name = run_of(call)
                 before = journal.runs.get(name, {})
+                # What this runner wrote down counts as well as what the service remembers: a service that was set back to an earlier state knows of no beginning.
+                fresh = call['call'] in unstarted or not (call['begun'] or 'epoch' in before)
                 if not fresh and ('outcome' not in before or before.get('cut_off')):
                     ran = acted(gate.done_in(journal.place_of(name)))
                     if 'epoch' in before:

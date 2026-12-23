@@ -371,3 +371,13 @@ def test_the_most_that_a_condition_can_have():
     assert len(leaves(parse({'any': [three] * 3}))) == 12
     with pytest.raises(ValueError, match='at most 12'):
         parse({'any': [three, three, three, A]})
+
+
+def test_what_begins_with_a_time_is_ended_by_any_instrument_inside_a_join_about_one_as_well():
+    """`signal a and (every minute, and no fill within 10 s)`: the fill of GM did not count, for the signal was of F."""
+    document = {'all': [{'signal': 'a'}, {'after': {'time': 'every 1m'}, 'unless': {'order': 'filled'}, 'within': 10}], 'within': 20}
+    tree = parse(document)
+    signal, minute = Occurrence(1, 55.0, (0,), 1, 'F'), Occurrence(2, 60.0, (1,), data={'kind': 'time'})
+    assert find(tree, [signal, minute], 75.0).used == (1, 2)
+    for conid, symbol in ((2, 'GM'), (1, 'F')):
+        assert find(tree, [signal, minute, Occurrence(3, 65.0, (2,), conid, symbol)], 75.0) is None

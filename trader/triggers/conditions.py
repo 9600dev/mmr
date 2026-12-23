@@ -111,6 +111,11 @@ class Occurrence:
         return self.conid or self.symbol.upper() or ('unknown', self.number)
 
     @property
+    def order(self) -> Any:
+        """Which order: its number is given again to another one in another session with IB, so the journal's own name of it goes first."""
+        return self.data.get('_order') or self.data.get('order_id')
+
+    @property
     def is_of_every_instrument(self) -> bool:
         return self.data.get('kind') == TIME
 
@@ -418,7 +423,7 @@ def find(node: Any, happened: Sequence[Occurrence], now: float) -> Optional[Matc
     """The match of the condition that ended last (of those, the one that started last) among what
     ``happened``, which is in order of ``moment``; None when there is none. ``now``: up to when it is known
     what happened, which is what the absence of something is judged on."""
-    return max(_matches(node, happened, now), key=lambda match: (match.last, match.first), default=None)
+    return max(_matches(node, happened, now, happened), key=lambda match: (match.last, match.first), default=None)
 
 
 def _tightest(matches: Iterable[Match]) -> List[Match]:
@@ -432,26 +437,27 @@ def _tightest(matches: Iterable[Match]) -> List[Match]:
     return [best[last] for last in sorted(best)]
 
 
-def _matches(node: Any, happened: Sequence[Occurrence], now: float) -> List[Match]:
+def _matches(node: Any, happened: Sequence[Occurrence], now: float, everything: Sequence[Occurrence]) -> List[Match]:
+    """``happened``: what it may be made of, which is of one instrument inside a join that says so. ``everything``: what can stand in its way."""
     if isinstance(node, Leaf):
         return [Match((each.number,), each.moment, each.moment) for each in happened if node.index in each.leaves and not each.spent]
     if node.how == 'any':
-        return _tightest(match for part in node.parts for match in _matches(part, happened, now))
+        return _tightest(match for part in node.parts for match in _matches(part, happened, now, everything))
     if node.how == 'on':
-        return _while_it_is_so(node, happened, now)
+        return _while_it_is_so(node, happened, now, everything)
     if node.how == 'after':
-        return _tightest(_nothing_followed(node, happened, now))
+        return _tightest(_nothing_followed(node, happened, now, everything))
     if node.how == 'no':                                     # after its start, unless it comes: the book sets a start anew whenever it came or was told
-        return _tightest(_nothing_followed(Join('after', node.parts, node.within, same_symbol=False), happened, now))
+        return _tightest(_nothing_followed(Join('after', node.parts, node.within, same_symbol=False), happened, now, everything))
     by_instrument: Dict[Any, List[Occurrence]] = {}
     for each in happened:
         if not (node.same_symbol and each.is_of_every_instrument):
-            by_instrument.setdefault((each.instrument, each.data.get('order_id') if node.same_order else None) if node.same_symbol else None, []).append(each)
+            by_instrument.setdefault((each.instrument, each.order if node.same_order else None) if node.same_symbol else None, []).append(each)
     everywhere = [each for each in happened if node.same_symbol and each.is_of_every_instrument]
     if everywhere:
         by_instrument = {name: sorted([*group, *everywhere], key=lambda each: each.moment) for name, group in by_instrument.items()} or {None: everywhere}
     join = {'all': _all_of, 'then': _one_after_the_other, 'count': _so_many}[node.how]
-    return _tightest(match for group in by_instrument.values() for match in join(node, group, now) if match.last[0] - match.first[0] <= node.within)
+    return _tightest(match for group in by_instrument.values() for match in join(node, group, now, everything) if match.last[0] - match.first[0] <= node.within)
 
 
 def _newest_start(matches: Sequence[Match]) -> List[Match]:
@@ -459,11 +465,11 @@ def _newest_start(matches: Sequence[Match]) -> List[Match]:
     return list(itertools.accumulate(matches, lambda best, match: match if match.first >= best.first else best))
 
 
-def _all_of(node: Join, happened: Sequence[Occurrence], now: float) -> Iterable[Match]:
+def _all_of(node: Join, happened: Sequence[Occurrence], now: float, everything: Sequence[Occurrence]) -> Iterable[Match]:
     """For every moment at which one part is complete: that part, and of each other the newest up to there."""
     parts = []
     for part in sorted(node.parts, key=lambda each: isinstance(each, Join)):         # the cheap ones first: while one is missing there is nothing to put together
-        parts.append(_matches(part, happened, now))
+        parts.append(_matches(part, happened, now, everything))
         if not parts[-1]:
             return
     ends = [[match.last for match in part] for part in parts]
@@ -475,13 +481,13 @@ def _all_of(node: Join, happened: Sequence[Occurrence], now: float) -> Iterable[
                 yield _together([match if other == index else newest[other][place - 1] for other, place in enumerate(places)])
 
 
-def _one_after_the_other(node: Join, happened: Sequence[Occurrence], now: float) -> Iterable[Match]:
-    if any(isinstance(part, Leaf) and not _matches(part, happened, now) for part in reversed(node.parts)):
+def _one_after_the_other(node: Join, happened: Sequence[Occurrence], now: float, everything: Sequence[Occurrence]) -> Iterable[Match]:
+    if any(isinstance(part, Leaf) and not _matches(part, happened, now, everything) for part in reversed(node.parts)):
         return []
-    chains = _matches(node.parts[0], happened, now)
+    chains = _matches(node.parts[0], happened, now, everything)
     for part in node.parts[1:]:
         ends, newest, longer = [chain.last for chain in chains], _newest_start(chains), []
-        for match in _matches(part, happened, now):
+        for match in _matches(part, happened, now, everything):
             place = bisect.bisect_left(ends, match.first)
             if place:
                 longer.append(_together([newest[place - 1], match]))
@@ -489,8 +495,8 @@ def _one_after_the_other(node: Join, happened: Sequence[Occurrence], now: float)
     return chains
 
 
-def _so_many(node: Join, happened: Sequence[Occurrence], now: float) -> Iterable[Match]:
-    events = _matches(node.parts[0], happened, now)
+def _so_many(node: Join, happened: Sequence[Occurrence], now: float, everything: Sequence[Occurrence]) -> Iterable[Match]:
+    events = _matches(node.parts[0], happened, now, everything)
     if node.distinct:
         return _of_different_strategies(node, events, {each.number: str(each.data.get('strategy') or '') for each in happened})
     return (_together(events[end - node.times:end]) for end in range(node.times, len(events) + 1))
@@ -508,11 +514,11 @@ def _of_different_strategies(node: Join, events: Sequence[Match], strategy: Dict
             yield _together(list(chosen.values()))
 
 
-def _while_it_is_so(node: Join, happened: Sequence[Occurrence], now: float) -> List[Match]:
+def _while_it_is_so(node: Join, happened: Sequence[Occurrence], now: float, everything: Sequence[Occurrence]) -> List[Match]:
     """An occurrence has among its leaves those that were so at that moment, and ``~index`` of those that nobody knew."""
     at = {each.number: each.leaves for each in happened}
     kept = []
-    for match in _matches(node.parts[0], happened, now):
+    for match in _matches(node.parts[0], happened, now, everything):
         so = at[match.used[0]]
         if is_so(node.parts[1], so) is not False:
             unknown = tuple(leaf.index for leaf in leaves(node.parts[1]) if ~leaf.index in so)
@@ -529,14 +535,15 @@ def is_so(node: Any, so: Sequence[int]) -> Optional[bool]:
     return decides if decides in parts else None if None in parts else not decides
 
 
-def _nothing_followed(node: Join, happened: Sequence[Occurrence], now: float) -> Iterable[Match]:
-    """What begins with something of one instrument is ended by that instrument alone, or by a time; what begins with a time by any."""
+def _nothing_followed(node: Join, happened: Sequence[Occurrence], now: float, everything: Sequence[Occurrence]) -> Iterable[Match]:
+    """What begins with something of one instrument is ended by that instrument alone, or by a time; what begins with a time by any,
+    also inside a join that is about one instrument."""
     first, veto = ({leaf.index for leaf in leaves(part)} for part in node.parts)
     vetoes: Dict[Any, List[Tuple[float, float]]] = {'any': [], 'time': []}
 
     def whose(each: Occurrence) -> Any:
-        return each.instrument, each.data.get('order_id') if node.same_order else None
-    for each in happened:
+        return each.instrument, each.order if node.same_order else None
+    for each in everything:
         if veto.intersection(each.leaves):                   # spent or not: it happened
             for scope in ('any', 'time' if each.is_of_every_instrument else whose(each)):
                 vetoes.setdefault(scope, []).append(each.moment)
@@ -584,7 +591,7 @@ def silences(node: Any) -> List[Silence]:
         return []
     if node.how == 'no':
         what = leaves(node.parts[1])
-        return [Silence(node.parts[0].index, frozenset(leaf.index for leaf in what), node.within, all(leaf.order_id is not None and leaf.subject in ORDER_ENDS for leaf in what))]
+        return [Silence(node.parts[0].index, frozenset(leaf.index for leaf in what), node.within, all(leaf.order_id is not None and leaf.subject in (*ORDER_ENDS, 'any') for leaf in what))]
     return [each for part in node.parts for each in silences(part)]
 
 
@@ -599,8 +606,16 @@ def extreme_of(leaf: Leaf, window: List[Tuple[float, float]], at: float, value: 
     return window[0][1]
 
 
+def figure(value: float) -> str:
+    """With all its digits: `:g` has six, and 28242.75 was told as 28242.8. Ten, for the middle of a bid and an ask has seventeen."""
+    return f'{value:.10g}'
+
+
 def leaf_in_words(leaf: Leaf) -> str:
-    return f'{"the holding " if leaf.kind == POSITION else ""}{leaf.subject} {leaf.test.replace("_pct", "")} {leaf.level:g}{"%" if leaf.test.endswith("_pct") else ""}'
+    if leaf.kind not in (PRICE, POSITION):
+        return ' '.join(part for part in ('' if leaf.kind == TIME else leaf.kind, leaf.subject, leaf.action, '' if leaf.order_id is None else f'#{leaf.order_id}',
+                                          leaf.symbol and f'of {leaf.symbol}', leaf.strategy and f'by {leaf.strategy}') if part)
+    return f'{"the holding " if leaf.kind == POSITION else ""}{leaf.subject} {leaf.test.replace("_pct", "")} {figure(leaf.level)}{"%" if leaf.test.endswith("_pct") else ""}{f" within {leaf.within:g} s" if leaf.within else ""}'
 
 
 # ── what an event is to a leaf ───────────────────────────────────────────────

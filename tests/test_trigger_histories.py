@@ -34,7 +34,7 @@ def _fires(when, happened, wakes, cooldown, lives):
     fired, real = [], TriggerBook._found
     with tempfile.TemporaryDirectory() as directory:
         path = str(Path(directory) / 'triggers.sqlite')
-        TriggerBook._found = lambda self, trigger, events, at, now, not_known=(): fired.append(at - T0) or real(self, trigger, events, at, now, not_known)
+        TriggerBook._found = lambda self, trigger, events, at, *more: fired.append(at - T0) or real(self, trigger, events, at, *more)
         try:
             book = TriggerBook(path)
             book.add('default', 't', {'when': when, 'expires_s': lives, 'repeat': True, 'cooldown_s': cooldown or None}, T0)

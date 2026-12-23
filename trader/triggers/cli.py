@@ -28,7 +28,7 @@ from typing import Any, Callable, Dict, List, Optional
 
 from trader.triggers import clock
 from trader.triggers.book import named
-from trader.triggers.conditions import seconds
+from trader.triggers.conditions import figure, seconds
 
 EXAMPLES = '''Examples:
   triggers add breakout --price "AAPL above 200" --currency USD --expires 6h --ask "Does the breakout hold? Buy or leave it."
@@ -242,35 +242,48 @@ def dated(value: Any) -> Any:
     return [dated(each) for each in value] if isinstance(value, list) else value
 
 
+def _old(event: Dict[str, Any]) -> str:
+    """Of a price that is not live."""
+    traded = event.get('traded_at', 'not known')
+    return '' if not event.get('data') else f', {event["data"]} data' + (', how old is not known' if traded == 'not known' else f' of {traded if isinstance(traded, str) else _when(traded)}')
+
+
 def in_words(event: Dict[str, Any]) -> str:
     kind, symbol, price, what = event.get('kind'), event.get('symbol') or event.get('conid'), event.get('price'), event.get('instrument') or {}
     symbol = _named_by(event) or symbol
     if what.get('type', 'not known') == 'not known':
         symbol = f'{symbol} (conId {event["conid"]})' if event.get('conid') else symbol
     elif what['type'] not in ('STK', 'CASH'):
-        symbol = ' '.join(str(part) for part in (symbol, what.get('last_trade'), f'{what["strike"]:g}' if what.get('strike') else None, what.get('right'), what['type']) if part)
+        symbol = ' '.join(str(part) for part in (symbol, what.get('last_trade'), figure(what['strike']) if what.get('strike') else None, what.get('right'), what['type']) if part)
     quoted = what.get('quoted_in', 'not known')
     unit = '' if quoted == 'not known' or what.get('type') == 'CASH' else f' (in {quoted})' if '/' in quoted else f' {quoted}'
     if kind == 'price':
-        was = f' (was {event["was"]:g})' if event.get('was') is not None else ''
-        traded = event.get('traded_at', 'not known')
-        return f'{symbol} is at {price:g}{unit}{was}' + (f', {event["data"]} data' + (f' of {traded if isinstance(traded, str) else _when(traded)}' if traded != 'not known' else ', how old is not known')
-                                                         if event.get('data') else '')
+        was = f' (was {figure(event["was"])})' if event.get('was') is not None else ''
+        return f'{symbol} is at {figure(price)}{unit}{was}{_old(event)}'
     if kind == 'time':
         return f'it is time, {event["time"]}' + (f' ({event["says"]})' if event.get('says') else '') + (f' (it came {event["missed"]} times more while nobody was here)' if event.get('missed') else '')
     if kind == 'start':
-        return f'nothing since {_when(event["at"])} ({event["since"]})'
+        return f'no {event.get("of", "such thing")} since {_when(event["at"])} ({event["since"]})'
     if kind == 'position':
-        return f'{symbol} is {"down" if event["day_pct"] < 0 else "up"} {abs(event["day_pct"]):g}% on the day'
-    at = f' at {price:g}{unit}' if price else ''
+        return f'{symbol} is {"down" if event["day_pct"] < 0 else "up"} {figure(abs(event["day_pct"]))}% on the day'
+    at = f' at {figure(price)}{unit}' if price else ''
     if kind == 'signal':
         return f'{event.get("strategy")}: {event.get("action")} signal on {symbol}{at}'
-    left = f', {event["left"]:g} left' if event.get('left') else ''
-    return f'order {event.get("order_id")} {str(kind).replace("_", " ")}: {event.get("action")} {event.get("quantity") or 0:g} {symbol}{at}{left} ({event.get("strategy")})'
+    left = f', {figure(event["left"])} left' if event.get('left') else ''
+    return f'order {event.get("order_id")} {str(kind).replace("_", " ")}: {event.get("action")} {figure(event.get("quantity") or 0)} {symbol}{at}{left} ({event.get("strategy")})'
+
+
+def _found_in_words(found: Dict[str, Any]) -> List[str]:
+    """What happened, and what did not: with two silences asked for, which one it was."""
+    begun = [event['at'] for event in found['events'] if event.get('kind') == 'start']
+    left = found.get('of', 0) - len(found['events'])
+    return ([f'{left} earlier ones that are not shown'] if left > 0 else []) + [in_words(event) + _while(event) for event in found['events']] + [
+        f'no {each["of"]} from then to {_when(each["to_at"])}' for each in found.get('absent', []) if each['from_at'] not in begun]
 
 
 def _while(event: Dict[str, Any]) -> str:
-    said = [f'{each["of"]} at ' + (f'{each["day_pct"]:g}%' if 'day_pct' in each else f'{each["price"]:g}') + (f' ({_when(each["at"])})' if each['at'] != 'not known' else '') for each in event.get('while', [])]
+    said = [f'{each["is"]} was {"so" if each["so"] else "not so"} (since {_when(each["since_at"])}; the number at that moment is not known)' if 'so' in each else
+            f'{each["of"]} at ' + (f'{figure(each["day_pct"])}%' if 'day_pct' in each else f'{figure(each["price"])}{_old(each)}') + f' ({_when(each["at"])})' for each in event.get('while', [])]
     return f' while {" and ".join(said)}' if said else ''
 
 
@@ -298,8 +311,8 @@ def document_in_words(node: Any, whose: bool = False) -> str:
         return f'{node["times"]} times {inner(node["count"])}{within}'
     if 'after' in node:
         return f'{inner(node["after"])} and no {inner(node["unless"])}{within}'
-    kind = next(iter(node))
-    rest = ' '.join(f'{key.replace("_pct", "")} {value:g}{"%" if key.endswith("_pct") else ""}' if isinstance(value, (int, float)) else str(value)
+    kind = next((each for each in ('price', 'signal', 'order', 'position', 'time') if each in node), next(iter(node)))
+    rest = ' '.join(f'{key.replace("_pct", "")} {value if isinstance(value, int) else figure(value)}{"%" if key.endswith("_pct") else ""}' if isinstance(value, (int, float)) else str(value)
                     for key, value in node.items() if key not in (kind, 'within')) + within
     return ' '.join(part for part in ({'price': '', 'position': 'holding', 'time': 'it is'}.get(kind, kind), str(node[kind]), rest) if part)
 
@@ -342,7 +355,7 @@ def names_what_fired(args: Any, event: Dict[str, Any]) -> None:
     """``args``: the command as the parser read it. ``ValueError`` where a command that names the symbol of what fired could mean another instrument: the share of an
     option, New York's BHP for Sydney's. What the command states is compared, not whether it states something."""
     what, symbol = event.get('instrument') or {}, str(_named_by(event) or '')
-    if not any(symbol == value or isinstance(value, list) and symbol in value for value in vars(args).values()):
+    if not any(str(each).upper() == symbol.upper() for value in vars(args).values() for each in (value if isinstance(value, list) else [value])):
         return
     if getattr(args, 'source', None) in ('twelvedata', 'massive') and args.command != 'forex' and what.get('type') != 'STK':
         raise ValueError(f'{symbol} is {what.get("type", "not known")} here, and {args.source} quotes shares: leave --source out, or state --source ib')
@@ -387,7 +400,8 @@ def attached(signals: List[Dict[str, Any]]) -> Dict[str, Any]:
                     line = shlex.join(words)
                     if line not in read:
                         read[line] = only_reads(words)
-                    names_what_fired(read[line], event)
+                    for each in [event] if '{' in command else events:       # one that is written out is run once, for all of them
+                        names_what_fired(read[line], each)
                     lines.setdefault(line, words)
                 except ValueError as ex:
                     answers[command] = {'error': str(ex)}
@@ -489,13 +503,14 @@ def handle(args: argparse.Namespace, config: Dict[str, Any], say: Callable[..., 
 def _in_full(answer: Dict[str, Any], agent: str) -> Dict[str, Any]:
     """A call as it is handed over: in words, with what is attached read now."""
     for each in answer['signals']:
-        each['what'] = [in_words(event) + _while(event) for found in each['found'] for event in found['events']]
-        if any(join in each['when'] for join in ('all', 'then', 'count', 'after', 'no', 'on')):         # what was found is not all that was asked: something did not happen, or it was the third time
+        each['what'] = [words for found in each['found'] for words in _found_in_words(found)]
+        if re.search(r'"(all|then|count|after|no|on)":', json.dumps(each['when'])):                      # what was found is not all that was asked: it was the third time, or in an order
             each['condition'] = document_in_words(each['when'])
         gaps = [gap for found in each['found'] for gap in found.pop('not_known', [])]
         if gaps:
             what = {'state': '{} was so', 'price': 'the price of {} got there', 'position': 'the holding {} got there', 'signal': 'a signal of {} came', 'order': 'an order was {}'}
-            each['not_known'] = [f'whether {what[gap["leaf"]].format(gap["of"])} between {_when(gap["from_at"])} and {_when(gap["to_at"])}: nobody could see it then' for gap in gaps]
+            each['not_known'] = [f'whether {what[gap["leaf"]].format(gap["of"])} ' + (f'between {_when(gap["from_at"])} and {_when(gap["to_at"])}' if gap['to_at'] - gap['from_at'] >= 1.0 else f'at {_when(gap["from_at"])}')
+                                 + ': nobody could see it then' for gap in gaps]
     asked = f' --as {agent}' if agent != 'default' else ''
     data = {**answer, 'attached': attached(answer['signals']), 'next': f'mmr triggers wait{asked} --done {answer["call"]}'}
     return dated(data) | {'now': _when(time.time())}
@@ -616,8 +631,8 @@ def _stands(price: Dict[str, Any]) -> str:
     if price['price'] is None:
         return f'{symbol}: no price yet'
     seconds_ago = price['seconds_ago']
-    return f'{symbol} at {price["price"]:g} {unit}' + (f' ({price["data"]})' if price['data'] != 'live' else '') + (
-        f', {seconds_ago / 60:.0f} min ago' if seconds_ago >= 60 else '') + (f', moves from {price["moves_from"]:g}' if price.get('moves_from') is not None else '')
+    return f'{symbol} at {figure(price["price"])} {unit}' + (f' ({price["data"]})' if price['data'] != 'live' else '') + (
+        f', {seconds_ago / 60:.0f} min ago' if seconds_ago >= 60 else '') + (f', moves from {figure(price["moves_from"])}' if price.get('moves_from') is not None else '')
 
 
 def _list(args: argparse.Namespace, agent: Optional[str], client: TriggerClient, say: Callable[..., None]) -> None:

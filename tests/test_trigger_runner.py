@@ -187,6 +187,13 @@ def test_calls_that_nobody_knows_the_end_of_count_as_failures(run):
     assert ran.status == 1 and [number for number, _ in ran.finished] == [1, 2, 3]
 
 
+def test_a_call_that_this_runner_began_is_not_new_because_the_service_forgot_it(run, tmp_path):
+    """The service came back from a failure as it was a moment before it was told that the call begins."""
+    _cut_off(tmp_path)
+    ran = run([_call(1, begun=0)])
+    assert 'did not come to its end' in _said(ran.prompts[-1])['only_reduces'] and ran.finished == [(1, 'left it')]
+
+
 def test_the_answer_to_begin_was_lost_and_the_call_is_made_once(run):
     desk = _Desk([_call(1)])
     desk.lost_answers['begin'] = 1

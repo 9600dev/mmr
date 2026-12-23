@@ -118,7 +118,7 @@ def served(tmp_path, monkeypatch):
         server = RPCServer(TriggerServiceApi(service), 'tcp://127.0.0.1', port)
         await server.serve()
         loops = [asyncio.ensure_future(service._every(0.05, name, step)) for name, step in (
-            ('trader_service', service.ask_trader), ('signals', lambda: service.read_log('signal')), ('orders', lambda: service.read_log('order')), ('time', service.pass_time), ('holdings', service.read_holdings), ('prices', service.keep_streams))]
+            ('trader_service', service.ask_trader), ('logs', service.read_logs), ('time', service.pass_time), ('holdings', service.read_holdings), ('prices', service.keep_streams))]
         ready.set()
         await stop.wait()
         for each in loops:
@@ -357,16 +357,16 @@ def _row(kind='ORDER_FILLED', order_id=9, metadata=None):
 
 def test_a_row_of_the_event_log():
     at = dt.datetime(2026, 12, 23, 11, 0).timestamp()
-    assert recorded_event(_row('ORDER_SUBMITTED')) is None and recorded_event(_row('ORDER_REJECTED')) == (at, 5, {
+    assert recorded_event(_row('ORDER_SUBMITTED')) is None and recorded_event(_row('ORDER_REJECTED')) == {
         'kind': 'rejected', 'at': at, 'strategy': 'global', 'symbol': 'F', 'conid': 5, 'action': 'SELL', 'price': None, 'currency': None, 'quantity': 2.0, 'order_id': 9,
-        'filled_in_all': None, 'left': None})
+        'filled_in_all': None, 'left': None}
 
 
 @pytest.mark.parametrize('metadata, kind', [({'status': 'Submitted', 'remaining': 8, 'cumulative_filled': 2}, 'partly_filled'), ({'status': 'Filled', 'remaining': 0}, 'filled'),
                                             ({'status': 'Submitted', 'remaining': 0}, 'filled'), ({'status': 'Filled'}, 'filled'), ({'status': 'PreSubmitted'}, 'partly_filled'), (None, 'partly_filled'), ('no mapping', 'partly_filled'), ([1], 'partly_filled')])
 def test_an_execution_is_not_a_filled_order(metadata, kind):
     """The log has a row ORDER_FILLED for every execution. Two of ten were told as "order 77 filled"."""
-    event = recorded_event(_row(metadata=metadata))[2]
+    event = recorded_event(_row(metadata=metadata))
     assert event['kind'] == kind
     if metadata == {'status': 'Submitted', 'remaining': 8, 'cumulative_filled': 2}:
         assert command.in_words(event) == 'order 9 partly filled: SELL 2 F (conId 5), 8 left (global)'
@@ -605,12 +605,12 @@ def test_a_market_that_storms_is_not_kept_waiting_in_memory(served, mmr):
     mmr('add', 'x', '--price', 'AAPL above 200', '--expires', '1h')
     held, contract = threading.Event(), served.feed.wanted[AAPL]
     served.service.loop.call_soon_threadsafe(held.wait, 10)
-    for number in range(5000):
-        served.feed.price(contract, 1.0 + number / 100_000)
+    for number in range(services.PRICES_AT_ONCE):
+        served.feed.price(contract, 1.0 + number / 1_000_000)
     served.feed.price(contract, 201.0)
     for number in range(500):
         served.feed.price(contract, 2.0)                    # it was there, and is gone again
-    waiting = len(served.service.prices[AAPL])
+    waiting = len(served.service.prices)
     held.set()
     assert waiting <= services.PRICES_AT_ONCE and mmr('wait', '--timeout', '10')['signals'][0]['what'][0].startswith('AAPL is at 201 USD')
 
@@ -865,9 +865,9 @@ def test_prices_that_waited_are_looked_at_with_their_times_and_none_is_made_up(s
     served.service.loop.call_soon_threadsafe(held.wait, 10)
     for number in range(201):
         served.service._price(AAPL, {'price': 100 + number / 20, 'bid': 1.0, 'ask': 1.0, 'symbol': 'AAPL', 'at': now + number / 4})
-    assert len(served.service.prices[AAPL]) == 201
+    assert len(served.service.prices) == 201
     held.set()
-    assert _soon(lambda: AAPL not in served.service.prices) and served.service.book.active()[0].fired == 0 and served.service.book.active()[0].watched['0'] == 110.0
+    assert _soon(lambda: not served.service.prices) and served.service.book.active()[0].fired == 0 and served.service.book.active()[0].watched['0'] == 110.0
 
 
 def test_what_is_given_up_of_a_backlog_is_said(served, mmr, monkeypatch):
@@ -883,7 +883,7 @@ def test_what_is_given_up_of_a_backlog_is_said(served, mmr, monkeypatch):
         served.feed.price(contract, price)
     held.set()
     call = mmr('wait', '--timeout', '10')
-    assert 'came faster than they could be' in call['trouble']['prices that were not looked at'] and 'the price of AAPL got there between' in call['signals'][0]['not_known'][0]
+    assert 'came faster than they could be' in call['trouble']['prices that were not looked at'] and 'the price of AAPL got there' in call['signals'][0]['not_known'][0]
 
 
 def test_a_fill_that_is_heard_of_after_an_outage_counts_as_from_when_it_was(served, mmr):
@@ -1184,6 +1184,22 @@ def test_a_state_is_told_as_a_number_of_what_it_is(served, mmr):
     signal = mmr('wait', '--timeout', '10')['signals'][0]
     price, holding = signal['found'][0]['events'][0]['while']
     assert (price['price'], price['quoted_in'], holding['of'], holding['day_pct']) == (729.0, 'USD', 'GM', -5.0) and price['at'].startswith('20') and 'GM at -5%' in signal['what'][0]
+
+
+def test_what_is_attached_is_about_all_that_fired_however_it_is_spelled(ran):
+    """`snapshot F` was run for an option on F because something of GM fired after it, and `news bhp` for Sydney's BHP."""
+    def event(symbol, kind='STK', currency='USD', exchange='NYSE'):
+        return {'symbol': symbol, 'conid': 8, 'instrument': {'type': kind, 'currency': currency, 'exchange': exchange}}
+    option, share = event('F', 'OPT', exchange='SMART'), event('GM')
+    answers = command.attached([{'attach': ['snapshot F --currency USD', 'snapshot f --currency USD', 'orders'], 'found': [{'events': [option, share]}]}])
+    assert all('no command finds it by its symbol' in answers[line]['error'] for line in ('snapshot F --currency USD', 'snapshot f --currency USD')) and len(ran) == 1
+    assert 'another listing' in command.attached([{'attach': ['news bhp'], 'found': [{'events': [event('BHP', currency='AUD', exchange='ASX')]}]}])['news bhp']['error']
+
+
+def test_a_condition_in_words_has_the_numbers_that_were_stated():
+    assert command.document_in_words({'order_id': 1234567, 'order': 'filled'}) == 'order filled order_id 1234567'
+    assert command.document_in_words({'above': 28212.25, 'price': 'NQ'}) == 'NQ above 28212.25'
+    assert command.in_words({'kind': 'price', 'symbol': 'NQ', 'price': 28242.75, 'was': 1234567.5}) == 'NQ is at 28242.75 (was 1234567.5)'
 
 
 def test_a_command_about_another_size_of_a_future_is_not_run(ran):
