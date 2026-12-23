@@ -19,6 +19,14 @@ tests and the other gates' records are left out, so a commit of documents needs 
 uncommitted edit of the trader does. A run counts only when the digest is the
 same at its end as at its start.
 
+STRATEGIES ARE LEFT OUT TOO (the owner's decision, 2026-12-23): a new or edited
+file under strategies/ is judged by the strategy gauntlet, not by this suite, and
+goes to the stack without a new run. The gauntlet stops `strategies deploy` and
+`strategies enable`. It does not stop a strategy that is ALREADY armed: the
+service loads the new source within 30 s of the copy and only warns when it has
+no gauntlet PASS (unless MMR_GAUNTLET_ENFORCE is set). So `check` names every
+strategy file that is not as it was in the last run that passed.
+
 WHAT A PASS IS. Every test file was handed to pytest, every process ended with
 status 0 and with a summary line, and nothing failed. A file that fails beside
 the others and passes alone is counted as passed and is NAMED in the record:
@@ -37,7 +45,8 @@ import sys
 import time
 from pathlib import Path
 
-NOT_SHIPPED = ('docs/', 'tests/', 'scratch/', '.github/', '.claude/',
+STRATEGIES = 'strategies/'
+NOT_SHIPPED = ('docs/', 'tests/', 'scratch/', '.github/', '.claude/', STRATEGIES,
                # What the other gates have on record. Nothing in the running stack reads these, and a floor is
                # recorded from the very run that passed. data_quality_baseline.json is not one: the stack reads it.
                'scripts/coverage_baseline.json', 'scripts/mutation_baseline.json', 'scripts/ty_baseline.json',
@@ -211,8 +220,8 @@ def keep_times(root: Path, out: Path, times: dict) -> None:
         records_file(root).with_name('mmr-suite-times.json').write_text(json.dumps({**times, **taken}) + '\n')
 
 
-def changed_since_the_last_pass(root: Path, records: dict) -> list[str]:
-    """The shipped files that differ from the commit of the newest recorded pass, new ones included.
+def changed_since_the_last_pass(root: Path, records: dict, counts=shipped) -> list[str]:
+    """The files that count (the shipped ones) and differ from the commit of the newest recorded pass, new ones included.
     Only to name them: a pass can have been recorded for edits nobody committed, so an empty
     answer does not say that nothing changed, and the digest alone decides."""
     newest = max(records.values(), key=lambda entry: entry.get('at', ''), default={})
@@ -221,7 +230,7 @@ def changed_since_the_last_pass(root: Path, records: dict) -> list[str]:
         named += git(root, 'ls-files', '-z', '--others', '--exclude-standard')
     except (OSError, subprocess.CalledProcessError):
         return []                       # the commit is not in this clone (any more)
-    return sorted({name for name in named.split('\0') if name and shipped(name)})
+    return sorted({name for name in named.split('\0') if name and counts(name)})
 
 
 def check(root: Path) -> int:
@@ -233,6 +242,11 @@ def check(root: Path) -> int:
     found = records.get(digest(root))
     if found:
         print(f'This code passed the whole suite on {found.get("at")} (commit {str(found.get("commit"))[:12]}).')
+        edited = changed_since_the_last_pass(root, records, lambda name: name.startswith(STRATEGIES) and name.endswith('.py'))
+        if edited:
+            print(f'Not judged by the suite: {", ".join(edited)}. A strategy is judged by the gauntlet '
+                  '(`mmr strategies gauntlet FILE --class NAME`), which deploy and enable ask for. One that is ALREADY '
+                  'trading runs the new code within 30 seconds of the copy: disable it first.')
         return 0
     print('This code has NOT passed a whole run of the test suite (its files are not those of any recorded run).',
           file=sys.stderr)

@@ -28,7 +28,8 @@ history. Where this file and the code disagree, the code is what runs: say so.
 4. **This repository is public.** No account number, login, balance, position or
    key in code, tests, commits, documents or printed output.
 5. A deploy (`./docker.sh -b/-g/-s/-a`) refuses code that has not passed a whole
-   run of the test suite: `scripts/suite_gate.py run`.
+   run of the test suite: `scripts/suite_gate.py run`. Strategies are exempt: the
+   gauntlet judges them, but an armed one runs its new source after a sync.
 
 ## Project Overview
 

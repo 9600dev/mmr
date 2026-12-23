@@ -115,13 +115,30 @@ def test_the_refusal_names_the_files_that_are_not_as_they_were(clone):
     """One new strategy file refused every deploy, and the answer did not say which file it was."""
     commit = clone.git('rev-parse', 'HEAD').strip()
     clone.records.write_text(json.dumps({clone.gate('digest').stdout.strip(): {'at': '2026-12-22', 'commit': commit}}))
-    clone.write('strategies/mine.py', 'x\n')
+    clone.write('web/mine.py', 'x\n')
     clone.write('trader/core.py', 'ANSWER = 2\n')
     clone.write('docs/manual.md', 'other words\n')
+    clone.write('strategies/mine.py', 'x\n')
     asked = clone.gate('check')
     assert asked.returncode == 1
     (line,) = [line for line in asked.stderr.splitlines() if 'Not as they were' in line]
-    assert line.endswith(': strategies/mine.py, trader/core.py')
+    assert line.endswith(': trader/core.py, web/mine.py')
+
+
+def test_a_strategy_needs_no_new_run_and_is_named(clone):
+    """The owner's decision of 2026-12-23. The gauntlet stops a deploy, and not a strategy that is already
+    armed: the service loads its new source and warns. So the copy goes on and says which files it is about."""
+    clone.write('strategies/old.py', 'x = 1\n')
+    clone.git('add', '-A')
+    clone.git('commit', '-qm', 'a strategy')
+    commit = clone.git('rev-parse', 'HEAD').strip()
+    clone.records.write_text(json.dumps({clone.gate('digest').stdout.strip(): {'at': '2026-12-22', 'commit': commit}}))
+    assert 'Not judged' not in clone.gate('check').stdout
+    clone.write('strategies/old.py', 'x = 2\n')
+    clone.write('strategies/new.py', 'x = 3\n')
+    asked = clone.gate('check')
+    assert asked.returncode == 0 and 'Not judged by the suite: strategies/new.py, strategies/old.py.' in asked.stdout
+    assert 'ALREADY trading' in asked.stdout and 'gauntlet' in asked.stdout
 
 
 def test_a_pass_of_a_commit_this_clone_does_not_have_is_still_an_answer(clone):
@@ -131,7 +148,7 @@ def test_a_pass_of_a_commit_this_clone_does_not_have_is_still_an_answer(clone):
 
 
 @pytest.mark.parametrize('name', ['trader/new.py', 'scripts/new.sh', 'config_defaults/x.yaml', 'docker-compose.yml',
-                                  'requirements.txt', 'web/app.py', 'strategies/s.py',
+                                  'requirements.txt', 'web/app.py',
                                   'scripts/data_quality_baseline.json'])
 def test_a_new_file_that_ships_is_other_code_before_it_is_added(passed, name):
     passed.write(name, 'x\n')

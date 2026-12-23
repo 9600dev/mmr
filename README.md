@@ -928,7 +928,7 @@ mmr strategies gauntlet strategies/my_strategy.py --class MyStrategy
 mmr strategies deploy my_strategy --conids 265598 --paper-only
 ```
 
-In a clone where a whole run of the test suite was ever recorded (`scripts/suite_gate.py run`), a new or edited strategy file is changed code like any other: `./run.sh sync` refuses until that code has passed as well, and names the files. `MMR_DEPLOY_UNTESTED=1 ./run.sh sync` copies it all the same; the gauntlet judges the strategy either way.
+`./run.sh sync` copies a new or edited strategy without a new run of the test suite: the gauntlet judges it, and `deploy` and `enable` refuse one that has not passed. A strategy that is ALREADY trading runs its new code within 30 seconds of the sync, with a warning when it has no pass: disable it first. (Other changed code is refused in a clone where a whole run was ever recorded, `scripts/suite_gate.py run`, until it has passed as well.)
 
 The entry it writes looks like this (`config_defaults/strategy_runtime.yaml` is only the template copied on a first run; editing it does not affect a running system):
 
