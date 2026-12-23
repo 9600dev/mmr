@@ -39,7 +39,7 @@ until IB's next orderStatus; the handling here leaves the status the broker
 gave, which is what every reader of an order's status was written against.
 """
 
-from typing import Any
+from typing import Any, Optional
 
 import logging
 import re
@@ -248,6 +248,26 @@ def ib_log_level(code: int, message: str = '') -> int:
 # status to this value until the next orderStatus callback ("the order is
 # STILL LIVE at the broker", ib_async.wrapper.error).
 ORDER_WARNING_STATUS = 'ValidationError'
+
+
+# How ``IBAIORxError`` writes itself, which is how a refusal reaches a caller.
+_REFUSAL = re.compile(r'reqId: -?\d+, errorCode: (\d+), errorString: (.*?)(?:, contract: (.*))?$', re.S)
+NO_MARKET_DATA_SUBSCRIPTION = 354
+
+
+def refusal_in_words(error: Any) -> Optional[str]:
+    """IB's refusal of a request as one sentence, or None when ``error`` is not
+    one. As raised it is a request id, a code and the whole contract; 354 says
+    where to click in an account menu and leaves out which venue it is about."""
+    read = _REFUSAL.search(str(error))
+    if read is None:
+        return None
+    code, said, contract = int(read.group(1)), read.group(2).strip(), read.group(3) or ''
+    if code == NO_MARKET_DATA_SUBSCRIPTION:
+        venue = re.search(r"primaryExchange='([^']+)'", contract) or re.search(r"exchange='([^']+)'", contract)
+        return ('this IB account has no market data subscription for '
+                + (venue.group(1) if venue else 'this instrument') + ' (IB error 354)')
+    return f'IB refused the request (error {code}): {said}'
 
 
 def _explains_the_marker(entry: Any) -> bool:

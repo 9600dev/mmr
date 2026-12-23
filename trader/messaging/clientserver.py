@@ -6,7 +6,7 @@ from reactivex.observable import Observable
 from reactivex.observer import Observer
 from reactivex.subject import Subject
 from trader.common.logging_helper import setup_logging
-from trader.common.reactivex import ObservableIterHelper
+from trader.common.reactivex import args_as_carried, ObservableIterHelper
 from typing import TYPE_CHECKING, Any, Callable, cast, Coroutine, Dict, Generic, Optional, Tuple, Type, TypeVar
 
 import asyncio
@@ -1519,7 +1519,7 @@ class RPCServer(Generic[T]):
                 'req_id': req_id,
                 'error': True,
                 'exc_type': type(exc).__name__,
-                'exc_args': exc.args,
+                'exc_args': args_as_carried(exc.args),
             }
 
         try:

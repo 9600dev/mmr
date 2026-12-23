@@ -70,6 +70,29 @@ REFUSAL_UNEVALUABLE = 'UNEVALUABLE'     # an input could not be read
 REFUSAL_CLASSES = (REFUSAL_PLAIN, REFUSAL_DEFERRED, REFUSAL_UNEVALUABLE)
 
 
+def _plain(value) -> bool:
+    """Is ``value`` one the wire carries whatever its allowlist says?"""
+    if value is None or type(value) in (bool, int, float, str, bytes):
+        return True
+    if type(value) in (list, tuple, set, frozenset):
+        return all(_plain(item) for item in value)
+    if type(value) is dict:
+        return all(_plain(key) and _plain(item) for key, item in value.items())
+    return False
+
+
+def args_as_carried(args) -> tuple:
+    """An exception's arguments as a client can read them: each one that is not
+    a plain value as its text.
+
+    IB's own refusals are raised as ``Exception(IBAIORxError(...))``. That
+    class is not on the wire's allowlist, so the client refused the WHOLE reply
+    and reported "outcome UNKNOWN" for a quote IB had refused in a second
+    (found 2026-12-22). The text of an exception with one argument is that
+    argument's text, so what is read is what was raised."""
+    return tuple(arg if _plain(arg) else str(arg) for arg in args)
+
+
 class SuccessFail(Generic[TSource]):
     def __init__(self, success_fail: SuccessFailEnum, error=None, exception=None, obj: Optional[TSource] = None, disposable=None):
         self.success_fail = success_fail
@@ -118,8 +141,15 @@ class SuccessFail(Generic[TSource]):
         # plainly. Carry non-builtin exceptions as their text instead.
         state = dict(self.__dict__)
         exception = state.get('exception')
-        if isinstance(exception, BaseException) and type(exception).__module__ != 'builtins':
-            state['exception'] = RuntimeError(f'{type(exception).__name__}: {exception}')
+        if isinstance(exception, BaseException):
+            if type(exception).__module__ != 'builtins':
+                state['exception'] = RuntimeError(f'{type(exception).__name__}: {exception}')
+            elif not _plain(exception.args) or not _plain(vars(exception)):
+                # A builtin one is refused just the same for what it HOLDS.
+                try:
+                    state['exception'] = type(exception)(*args_as_carried(exception.args))
+                except Exception:
+                    state['exception'] = RuntimeError(f'{type(exception).__name__}: {exception}')
         return state
 
     @staticmethod
