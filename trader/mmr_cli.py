@@ -1733,6 +1733,10 @@ def build_parser() -> argparse.ArgumentParser:
                               formatter_class=fmt)
     listen_p.add_argument('symbol', type=_ticker_arg, help='Symbol to stream')
     listen_p.add_argument('--topic', default='ticker', help='ZMQ topic filter (default: ticker)')
+    listen_p.add_argument('--sectype', type=_sectype_arg, default='STK', help='Security type (STK, IND, FUT, CASH, ...)')
+    listen_p.add_argument('--multiplier', default='', help=_MULTIPLIER_HELP)
+    listen_p.add_argument('--expiration', '-e', default=None,
+                          help='FUTURE: its month, YYYY-MM, or its last trade date, YYYY-MM-DD (with --sectype FUT)')
     listen_p.add_argument('--exchange', default='', help='Exchange hint (e.g. ASX, TSE, SEHK)')
     listen_p.add_argument('--currency', default='', help='Currency hint (e.g. AUD, JPY, HKD)')
 
@@ -17828,8 +17832,9 @@ def _handle_listen(mmr: MMR, args: argparse.Namespace):
         else:
             console.print(f'  {escape(str(tick))}')
 
-    sub = mmr.subscribe_ticks(args.symbol, on_tick, topic=args.topic,
-                              exchange=args.exchange, currency=args.currency)
+    asked, kind = _named_future(mmr, args)
+    sub = mmr.subscribe_ticks(asked, on_tick, topic=args.topic,
+                              exchange=args.exchange, currency=args.currency, **({'sec_type': kind} if kind != 'STK' else {}))
     try:
         while sub.is_active():
             time.sleep(0.5)
@@ -18862,6 +18867,8 @@ def _the_pair_the_other_way_round(error: str, source: str) -> str:
     if source != 'ib' or not asked:
         return ''
     base, quote_currency = asked.groups()
+    if {base, quote_currency} & {'XAU', 'XAG', 'XPT', 'XPD'}:
+        return f' (IB has a metal as a commodity and not as a currency pair: `mmr snapshot {base}{quote_currency} --sectype CMDTY`)'
     return f' (IB lists a pair one way round: ask for {quote_currency}{base})'
 
 

@@ -737,6 +737,7 @@ depth AAPL                   # Level 2 + PNG chart
 depth BHP --exchange ASX --currency AUD
 depth AAPL --rows 10 --smart
 listen AMD                   # Stream live ticks
+listen MET --sectype FUT -e 2027-01   # A future, an index (--sectype IND) or a pair (listen EURUSD --sectype CASH)
 watch                        # Live portfolio monitor
 stream AAPL MSFT AMD         # Massive.com stream
 stream EURUSD --feed forex --quotes

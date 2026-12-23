@@ -477,3 +477,20 @@ def test_a_backtest_says_that_it_buys_units_and_not_contracts(kind, multiplier, 
     rules = cli._commission_rules_for([11, 12], SimpleNamespace(get_all=lambda: [SimpleNamespace(security_definitions=[row])]), flag)
     out = capsys.readouterr()
     assert ('ONE unit at the quoted price' in ' '.join((out.out + out.err).split())) is said and set(rules) == {11, 12}
+
+
+@pytest.mark.parametrize('words, asked, said', [
+    ('MES --sectype FUT -e 2027-06', 12, {'sec_type': 'FUT'}), ('VIX --sectype IND', 'VIX', {'sec_type': 'IND'}), ('F', 'F', {})])
+def test_listen_follows_a_future_or_an_index(sdk, words, asked, said, monkeypatch):
+    """`listen VIX`: "Could not resolve symbol", with no way to say that it is an index."""
+    called = []
+    over = SimpleNamespace(is_active=lambda: False, stop=lambda: None)
+    monkeypatch.setattr(MMR, 'subscribe_ticks', lambda self, symbol, callback, **named: called.append((symbol, named)) or over)
+    cli._handle_listen(sdk, cli.build_parser().parse_args(['listen', *words.split()]))
+    (symbol, named), = called
+    assert symbol == asked and {key: named[key] for key in named if key == 'sec_type'} == said
+
+
+@pytest.mark.parametrize('pair, hint', [('XAUUSD', '`mmr snapshot XAUUSD --sectype CMDTY`'), ('GBPEUR', 'ask for EURGBP')])
+def test_a_metal_is_no_currency_pair_the_other_way_round(pair, hint):
+    assert hint in cli._the_pair_the_other_way_round(f'Could not resolve symbol: {pair}', 'ib')

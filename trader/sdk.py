@@ -5631,6 +5631,7 @@ class MMR:
         delayed: bool = False,
         exchange: str = '',
         currency: str = '',
+        sec_type: str = 'STK',
     ) -> Subscription:
         """Subscribe to live tick data for *symbol*.
 
@@ -5639,7 +5640,8 @@ class MMR:
         instrument's stream unless something else needs it. A process that is
         killed instead is noticed by the service within two minutes.
         """
-        contract = self._resolve_contract(symbol, exchange=exchange, currency=currency)
+        contract = self._resolve_contract(symbol, exchange=exchange, currency=currency,
+                                          **({'sec_type': sec_type} if sec_type != 'STK' else {}))
         # Tell trader_service to publish ticks for this contract, for as long
         # as this subscription renews its request.
         viewer = uuid.uuid4().hex

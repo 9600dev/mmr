@@ -517,6 +517,7 @@ depth AAPL --no-chart        # Table only, skip PNG rendering
 depth AAPL --no-open         # Render PNG but don't open in Preview
 depth AAPL --smart           # SMART depth aggregation across exchanges
 listen AMD                   # Stream live ticks via ZMQ
+listen MET --sectype FUT -e 2027-01   # A future, an index (--sectype IND) or a pair (listen EURUSD --sectype CASH)
 watch                        # Live portfolio monitor
 history list                     # List all downloaded history
 history list --symbol AAPL       # Filter by symbol
