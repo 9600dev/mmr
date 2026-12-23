@@ -1038,3 +1038,54 @@ def test_a_name_on_neither_list_is_not_removed(own_config, screen, monkeypatch, 
     cli._handle_filter(MMR.__new__(MMR), cli.build_parser().parse_args(['filter', 'remove', *names]))
     assert said in ' '.join(screen.getvalue().split()) and cli._exit_code == status
     assert TradingFilter.load().denylist == (['F'] if status == 0 else ['TSLA', 'F'])
+
+
+# ── sweeps ───────────────────────────────────────────────────────────────────
+
+def test_a_sweep_s_leaderboard_says_how_the_runs_were_made_once(tmp_path, monkeypatch, screen):
+    """`_commission`, `_execution_mode`, ... stood in every row: eight lines a run."""
+    from test_cli_backtests_text import _Container, _record
+    from trader import container
+    from trader.data.backtest_store import BacktestStore, SweepRecord
+    path = str(tmp_path / 'bt.duckdb')
+    store = BacktestStore(path)
+    number = store.create_sweep(SweepRecord(name='orb', manifest_yaml='', config_hash='x', n_runs_planned=2, concurrency=1))
+    for minutes in (30, 45):
+        run = _record('Orb')
+        run.params, run.sweep_id = {'RANGE_MINUTES': minutes, '_execution_mode': 'live', '_commission': '0.005/share'}, number
+        store.add(run)
+    monkeypatch.setattr(container.Container, 'instance', classmethod(lambda cls: _Container(path)))
+    monkeypatch.setattr(cli, '_format_conids_with_symbols', lambda conids: 'GOOGL')
+    cli._handle_sweep_show(cli.build_parser().parse_args(['sweep', 'show', str(number)]))
+    said = screen.getvalue()
+    assert 'RANGE_MINUTES=30' in said and 'RANGE_MINUTES=45' in said
+    assert said.count('live') == 1 and 'every run: commission=0.005/share, execution_mode=live' in ' '.join(said.split())
+
+
+@pytest.mark.parametrize('error, why', [
+    ('{"success": false, "message": "strategy module not found: strategies/nope.py"}\n', 'strategy module not found: strategies/nope.py'),
+    ('Traceback (most recent call last):\n  File "x.py"\nValueError: bad\n', 'ValueError: bad'), ('', 'error'), (None, 'error')])
+def test_a_failed_job_of_a_sweep_says_why_in_a_line(error, why):
+    assert cli._why_a_job_failed({'status': 'error', 'error': error}) == why
+
+
+@pytest.mark.parametrize('path, status', [('strategies/global.py', 0), ('strategies/nope.py', 1)])
+def test_a_dry_run_names_a_strategy_file_that_is_not_there(tmp_path, monkeypatch, screen, path, status):
+    import yaml
+    from test_cli_backtests_text import _Container
+    from trader import container
+    monkeypatch.setattr(container.Container, 'instance', classmethod(lambda cls: _Container(str(tmp_path / 'x.duckdb'))))
+    monkeypatch.setattr(cli, '_exit_code', 0)
+    manifest = tmp_path / 'nightly.yaml'
+    manifest.write_text(yaml.safe_dump({'sweeps': [{'name': 's', 'strategy': path, 'class': 'X', 'conids': [1],
+                                                    'param_grid': {'A': [1, 2]}, 'days': 5, 'bar_size': '1 min'}]}))
+    cli._handle_sweep_run(cli.build_parser().parse_args(['sweep', 'run', str(manifest), '--dry-run']))
+    said = ' '.join(screen.getvalue().split())
+    assert 'total jobs: 2' in said and ('strategy module not found: strategies/nope.py' in said) is bool(status)
+    assert cli._exit_code == status
+
+    # The same under --json: a script reads the status.
+    monkeypatch.setattr(cli, '_exit_code', 0)
+    monkeypatch.setattr(cli, '_json_mode', True)
+    cli._handle_sweep_run(cli.build_parser().parse_args(['sweep', 'run', str(manifest), '--dry-run']))
+    assert cli._exit_code == status

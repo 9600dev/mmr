@@ -12637,6 +12637,10 @@ def _handle_sweep_run(args: argparse.Namespace):
             'total_jobs': total_jobs,
             'est_cpu_seconds': total_cpu_seconds,
             'est_wall_seconds': int(wall_seconds),
+            # A path that is not there fails every one of its jobs.
+            'missing_strategies': sorted({
+                str(p['spec'].get('strategy')) for p in per_sweep_plans
+                if not Path(_resolve_strategy_path(str(p['spec'].get('strategy')))).exists()}),
             'sweeps': [
                 {
                     'name': p['spec']['name'],
@@ -12648,17 +12652,20 @@ def _handle_sweep_run(args: argparse.Namespace):
         }
         if _json_mode:
             print(_json_dumps({'data': plan, 'title': 'Sweep Dry-run'}))
+            _set_exit_code(1 if plan['missing_strategies'] else 0)
             return
         console.print(f'[bold]Dry-run: {escape(str(manifest_path.name))}[/]')
         console.print(f'  total jobs: {total_jobs}')
-        console.print(f'  est CPU-time: {total_cpu_seconds / 60:.1f} min '
-                       f'(~{est_per_job_seconds}s/job ×{total_jobs})')
-        console.print(f'  est wall time: {wall_seconds / 60:.1f} min')
+        console.print(f'  est CPU-time: up to {total_cpu_seconds / 60:.1f} min '
+                       f'(~{est_per_job_seconds}s/job ×{total_jobs}: a year of 1-min bars; a short window takes seconds)')
+        console.print(f'  est wall time: up to {wall_seconds / 60:.1f} min')
         for s in plan['sweeps']:
             console.print(
                 f'  • {escape(str(s["name"])):<30} {escape(str(s["jobs"])):>4} jobs  '
                 f'concurrency={escape(str(s["concurrency"]))}'
             )
+        for path in plan['missing_strategies']:
+            print_status(f'strategy module not found: {path} - every job of its sweep would fail', success=False)
         return
 
     # Freshness guard — check every conid touched by every sweep.
@@ -12794,6 +12801,13 @@ async def _run_sweeps_async(
                 f'  → sweep #{escape(str(sweep_id))} {status}: {ok}/{len(jobs)} ok '
                 f'in {elapsed/60:.1f}m  |  digest: {escape(str(digest_path))}'
             )
+            said: Dict[str, int] = {}
+            for result in results:
+                if result.get('status') != 'ok':
+                    why = _why_a_job_failed(result)
+                    said[why] = said.get(why, 0) + 1
+            for why, times in list(said.items())[:3]:
+                _print_words(f'    {times} failed: {why}', 'yellow')
 
         if cancel_requested['flag']:
             break
@@ -13393,10 +13407,13 @@ def _handle_sweep_show(args: argparse.Namespace):
     tbl.add_column('sharpe', justify='right', width=7)
     tbl.add_column('pf', justify='right', width=6)
     tbl.add_column('trades', justify='right', width=6)
+    # How every run was made (`_commission`, `_execution_mode`, ...) is said once:
+    # in each row it took eight lines a run and hid the grid that was swept.
+    shared = _settings_all_runs_share(records[:args.top])
     for rank, r in enumerate(records[:args.top], 1):
         pf = r.profit_factor
         pf_d = '∞' if pf > 1e15 else f'{pf:.2f}'
-        p_str = ', '.join(f'{k}={v}' for k, v in sorted((r.params or {}).items()))
+        p_str = ', '.join(f'{k}={v}' for k, v in sorted((r.params or {}).items()) if k not in shared)
         tbl.add_row(
             _cell(str(rank)), _cell(str(r.id)),
             _cell(_format_conids_with_symbols(r.conids)),
@@ -13410,6 +13427,28 @@ def _handle_sweep_show(args: argparse.Namespace):
             _cell(str(r.total_trades)),
         )
     console.print(tbl)
+    if shared:
+        _print_words('every run: ' + ', '.join(f'{key.lstrip("_")}={value}' for key, value in sorted(shared.items())), 'dim')
+
+
+def _settings_all_runs_share(records) -> Dict[str, Any]:
+    """The stamps (`_name`) that have one value in all of these runs."""
+    every = [r.params or {} for r in records]
+    return {key: value for key, value in (every[0] if every else {}).items()
+            if key.startswith('_') and all(params.get(key) == value for params in every)}
+
+
+def _why_a_job_failed(result: Dict[str, Any]) -> str:
+    """One line of what a sweep's child process said when it failed."""
+    lines = [line.strip() for line in str(result.get('error') or '').splitlines() if line.strip()]
+    for line in lines:
+        try:
+            said = json.loads(line)
+        except ValueError:
+            continue
+        if isinstance(said, dict) and said.get('message'):
+            return str(said['message'])
+    return lines[-1] if lines else str(result.get('status') or 'no output captured')
 
 
 def _handle_sweep_watch(args: argparse.Namespace):
