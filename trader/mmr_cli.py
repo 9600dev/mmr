@@ -16879,6 +16879,7 @@ def _handle_data_audit(args: argparse.Namespace):
     # for weeks, 534 vs 278, with nothing wrong). An empty bar on a SESSION
     # day is still a finding: that is data that should exist and does not.
     info: Counter = Counter()
+    in_no_universe: Counter = Counter()
     # The most recent findings per key, so "the number moved" comes with WHICH
     # series and dates — reviewing a regression used to mean re-deriving them.
     recent: dict = {}
@@ -16911,7 +16912,9 @@ def _handle_data_audit(args: argparse.Namespace):
                     unreadable_rows.append((universe.name, getattr(sd, 'symbol', ''), stored))
                     continue
                 definitions.setdefault(str(con_id), sd)
+        catalogue_read = True
     except Exception as ex:
+        catalogue_read = False
         _note(f'universes unreadable ({ex}); closed-day markers cannot be told '
               f'from missing sessions on this run')
     if unreadable_rows:
@@ -17049,6 +17052,13 @@ def _handle_data_audit(args: argparse.Namespace):
                 if f.rule == 'empty_bar' and stamp is not None and _closed_day(sym, stamp):
                     info[f'{bar_size}|closed_day_marker'] += 1
                     continue
+                if f.rule == 'empty_bar' and catalogue_read and sym.isdigit() and sym not in definitions:
+                    # An instrument that is in no universe any more: whose holidays
+                    # are these? Sydney's Saturdays, stored at 13:00 UTC of the
+                    # Friday, were 76 missing sessions to the nightly job
+                    # (2026-12-23), the morning after a universe was deleted.
+                    in_no_universe[sym] += 1
+                    continue
                 key = f'{bar_size}|{f.rule}'
                 tally[key] += 1
                 if stamp is not None:
@@ -17064,6 +17074,14 @@ def _handle_data_audit(args: argparse.Namespace):
                 if f.severity == 'error':
                     worst[key] = (tally[key], sym)
 
+    if in_no_universe:
+        listed = ', '.join(sorted(in_no_universe)[:10]) + (', ...' if len(in_no_universe) > 10 else '')
+        advisories.append(
+            f'{len(in_no_universe)} stored series belong to no instrument in a universe ({listed}): their '
+            f'{sum(in_no_universe.values())} no-data markers cannot be told from missing sessions and are not judged. '
+            f'`mmr universe add NAME SYMBOL --exchange X` lists the instrument again (not a finding)')
+        if not _json_mode:
+            console.print(f'[yellow]{escape(advisories[-1])}[/yellow]')
     current = dict(sorted(tally.items()))
     baseline = {}
     if DATA_QUALITY_BASELINE.exists():

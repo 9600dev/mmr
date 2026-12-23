@@ -231,6 +231,25 @@ class TestClosedDayMarkers:
         assert document['data']['counts'] == {}
         assert document['data']['info'] == {'1 day|closed_day_marker': 2}
 
+    def test_the_markers_of_an_instrument_in_no_universe_are_not_judged_and_that_is_said(self, tmp_path, monkeypatch, capsys):
+        """Three Sydney shares taken out of their universe: their Saturdays, stored at 13:00
+        UTC of the Friday, were 76 missing sessions, and the nightly job failed (2026-12-23)."""
+        import pandas as pd
+        from test_data_status_freshness import _definition
+        from trader.data.universe import Universe
+        frame = _daily(['2026-11-05', '2026-11-06', '2026-11-09'], empty=['2026-11-06'])
+        sydney = frame.set_axis(pd.DatetimeIndex(['2026-11-06', '2026-11-07', '2026-11-09'], tz='Australia/Sydney'))
+        document, code = _audit(tmp_path, monkeypatch, capsys, {'1': frame, '7002': sydney}, baseline={}, splits=True,
+                                catalogue=lambda accessor: accessor.update(Universe('us', [_definition(1, 'S1')])))
+        assert document['data']['counts'] == {'1 day|empty_bar': 1}          # the listed one's Friday still is
+        (advisory,) = document['data']['advisories']
+        assert '1 stored series belong to no instrument in a universe (7002)' in advisory
+        assert '1 no-data markers cannot be told from missing sessions' in advisory
+        (tmp_path / 'b').mkdir()
+        alone, code = _audit(tmp_path / 'b', monkeypatch, capsys, {'7002': sydney}, baseline={}, splits=True,
+                             catalogue=lambda accessor: accessor.update(Universe('us', [_definition(1, 'S1')])))
+        assert code == 0 and alone['success'] is True and alone['data']['advisories']
+
     def test_an_empty_bar_on_a_session_day_is_still_a_finding(self, tmp_path, monkeypatch, capsys):
         frame = _daily(['2026-11-05', '2026-11-06', '2026-11-09'], empty=['2026-11-06'])   # a Friday
         document, code = _audit(tmp_path, monkeypatch, capsys, {'1': frame}, baseline={})
