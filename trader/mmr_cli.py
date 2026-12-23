@@ -1158,8 +1158,22 @@ class _CommandParser(argparse.ArgumentParser):
     """argparse's parser, which remembers what it refused a command line for:
     ``--json`` owes a document for that too. Its sub-parsers are of this class."""
     refused_for = ''
+    left_over_of = ''       # the command whose words were left over; argparse has the TOP parser refuse them
+
+    def parse_known_args(self, args=None, namespace=None):
+        if self.prog == 'mmr':
+            _CommandParser.left_over_of = ''
+        found, left = super().parse_known_args(args, namespace)
+        if left and not _CommandParser.left_over_of:        # the innermost parser returns first
+            _CommandParser.left_over_of = self.prog
+        return found, left
 
     def error(self, message):
+        command = _CommandParser.left_over_of
+        if message.startswith('unrecognized arguments') and command not in ('', self.prog):
+            # `listen F AMD` was answered with the usage of `mmr`, which names no command.
+            _CommandParser.refused_for = f'{command}: {message}'
+            self.exit(2, f'{command}: error: {message} (`{command} --help` shows what it takes)\n')
         near = self._nearest_choice(message)
         if near is not None:
             message = near

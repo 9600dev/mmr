@@ -193,3 +193,17 @@ def test_a_symbol_the_vendor_does_not_stream_is_kept_by_name(fails, refused):
     reactive = TwelveDataReactive(twelvedata_api_key='k')
     reactive._on_event({'event': 'subscribe-status', 'status': 'ok', 'success': [], 'fails': fails})
     assert reactive.refused == refused
+
+
+# ── a word too many ──────────────────────────────────────────────────────────
+
+@pytest.mark.parametrize('line, command, left', [
+    ('listen F AMD', 'mmr listen', 'AMD'), ('orders x', 'mmr orders', 'x'), ('buy F --bogus', 'mmr buy', '--bogus'),
+    ('strategies enable a b', 'mmr strategies enable', 'b')])
+def test_a_word_too_many_is_refused_by_the_command_it_was_given_to(line, command, left, capsys):
+    """It was answered with `usage: mmr [-h] [--json] [--debug] COMMAND ...`, which helps with no command."""
+    with pytest.raises(SystemExit) as ended:
+        cli.build_parser().parse_args(line.split())
+    said = capsys.readouterr().err
+    assert ended.value.code == 2
+    assert said == f'{command}: error: unrecognized arguments: {left} (`{command} --help` shows what it takes)\n'
