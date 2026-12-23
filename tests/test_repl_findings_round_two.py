@@ -9,6 +9,7 @@ from __future__ import annotations
 
 import asyncio
 import io
+import json
 import logging
 import shlex
 from types import SimpleNamespace
@@ -661,6 +662,7 @@ def test_ctrl_c_on_a_typed_command_is_a_line_and_status_130(monkeypatch, capsys,
     def interrupted():
         raise KeyboardInterrupt
     ended = []
+    monkeypatch.setenv('COLUMNS', '80')                        # main() sets it for the process
     monkeypatch.setattr(front, 'hand_over_if_plain', interrupted)
     monkeypatch.setattr(front.os, '_exit', ended.append)
     monkeypatch.setattr(front.sys, 'argv', ['mmr', *argv])
@@ -788,3 +790,67 @@ def test_a_currency_trade_says_what_it_does_to_the_day_s_loss(screen, monkeypatc
         ['propose', 'EUR', 'BUY', '--market', '--quantity', '20', '--sectype', sec_type]))
     for text in (reply, ' '.join(screen.getvalue().split())):
         assert ("in the account's daily loss" in text) is said, text
+
+
+# ── without the REPL ─────────────────────────────────────────────────────────
+
+def _piped(monkeypatch, text, does=lambda tokens: None):
+    ran = []
+
+    def dispatched(mmr, args, tokens):
+        ran.append(' '.join(tokens))
+        does(tokens)
+        return tokens != ['exit']
+    monkeypatch.setattr(cli, '_exit_code', 0)
+    monkeypatch.setattr(cli, '_interactive', False)
+    monkeypatch.setattr(cli, '_dispatch_repl', dispatched)
+    monkeypatch.setattr(cli.sys, 'stdin', io.StringIO(text))
+    cli.repl(SimpleNamespace(trading_mode=lambda: 'paper'))
+    return ran, cli._exit_code
+
+
+def test_commands_from_a_file_are_run_without_a_prompt(monkeypatch, capsys):
+    ran, status = _piped(monkeypatch, '# first\norders\r\n\nresolve NVDA \\\n  --currency USD  # why\nmmr trades')
+    assert ran == ['orders', 'resolve NVDA --currency USD', 'trades'] and status == 0
+    out, err = capsys.readouterr()
+    assert out == '' and err == 'connected to: paper\n'
+
+
+@pytest.mark.parametrize('does, line', [(_fails, 'portfolio'), (_in_the_container, 'portfolio'), (_breaks, 'portfolio'),
+                                        (lambda tokens: None, 'nonsense'), (lambda tokens: None, "news 'x")])
+def test_a_line_that_fails_holds_back_no_exit_after_it_and_is_the_status(monkeypatch, screen, does, line):
+    ran, status = _piped(monkeypatch, f'{line}\nclose F --yes\n', does)
+    assert ran[-1] == 'close F --yes' and status == 1
+
+
+def test_ctrl_c_stops_a_file_of_commands(monkeypatch, screen):
+    with pytest.raises(KeyboardInterrupt):
+        _piped(monkeypatch, 'portfolio\nbuy F --market --quantity 1\n', _stopped)
+    assert _piped(monkeypatch, 'orders\nexit\ntrades\n')[0] == ['orders', 'exit']
+
+
+@pytest.mark.parametrize('text, said', [(None, 'configuration_file is not found'), ('a: [1\nb: 2\n', "expected ',' or ']'")])
+@pytest.mark.parametrize('as_json', [False, True])
+def test_a_configuration_that_cannot_be_used_is_a_sentence(monkeypatch, capsys, tmp_path, text, said, as_json):
+    from trader.container import Container
+    path = tmp_path / 'trader.yaml'
+    if text:
+        path.write_text(text)
+    monkeypatch.setenv('TRADER_CONFIG', str(path))
+    monkeypatch.setattr(cli, 'MMR', lambda: Container())
+    with pytest.raises(SystemExit) as ended:
+        cli._sdk_or_exit(as_json)
+    out, err = capsys.readouterr()
+    assert ended.value.code == 1 and said in (json.loads(out)['message'] if as_json else err)
+
+
+@pytest.mark.parametrize('typed, wide', [(None, '220'), ('100', '100')])
+def test_output_that_goes_to_a_file_is_not_cut_at_80_columns(monkeypatch, typed, wide):
+    monkeypatch.setattr(front, 'hand_over_if_plain', lambda: None)
+    monkeypatch.setattr(cli, 'main', lambda: None)
+    monkeypatch.setattr(front.sys, 'stdout', io.StringIO())
+    monkeypatch.setenv('COLUMNS', typed or '')
+    if typed is None:
+        monkeypatch.delenv('COLUMNS')
+    front.main()
+    assert front.os.environ['COLUMNS'] == wide

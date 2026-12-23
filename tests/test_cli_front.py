@@ -231,6 +231,7 @@ def test_not_plain_or_unable_to_tell_it_returns_and_the_whole_cli_runs(monkeypat
 
     called = []
     monkeypatch.setattr(mmr_cli, 'main', lambda: called.append('whole') or 'answer')
+    monkeypatch.setenv('COLUMNS', '80')          # main() sets it for the process when nobody has
     assert cli_front.main() == 'answer'
     assert called == ['whole']
 

@@ -473,6 +473,10 @@ _ACTS_AT_THE_BROKER = frozenset({
 def main():
     """The ``mmr`` console script. Ctrl+C ends it with a line and status 130,
     as a shell expects, where it printed the stack of wherever it stood."""
+    if sys.stdout is not None and not sys.stdout.isatty():
+        # A file or a pipe is taken for 80 columns, and a table is cut to fit:
+        # `mmr data summary > file` lost what did not.
+        os.environ.setdefault('COLUMNS', '220')
     try:
         hand_over_if_plain()
         from trader.mmr_cli import main as whole_cli

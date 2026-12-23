@@ -19582,9 +19582,106 @@ def _say_interrupted(capability: Optional[str]) -> None:
             continue
 
 
+def _run_line(mmr: MMR, parser: argparse.ArgumentParser, text: str) -> Tuple[bool, str]:
+    """Run one typed line: (go on with the session?, why it failed - '' when it
+    did not). Whatever the command does, the session goes on."""
+    global _exit_code, _container_status
+    failed = 'That line failed'
+    try:
+        tokens = shlex.split(text)
+    except ValueError:
+        console.print('[red]Invalid input: a quote is not closed[/red]')
+        return True, failed
+    if len(tokens) > 1 and tokens[0] == 'mmr':
+        tokens = tokens[1:]             # typed as in a shell, and as the documents write it
+
+    try:
+        args = parser.parse_args(tokens)
+    except SystemExit as refused:
+        # argparse calls sys.exit on parse errors; catch it in REPL
+        return True, failed if refused.code else ''
+
+    failed_before, _exit_code, _container_status = _exit_code, 0, 0
+    try:
+        go_on = _dispatch_repl(mmr, args, tokens)
+        return go_on, failed if _exit_code or _container_status else ''
+    except KeyboardInterrupt:
+        # Ctrl+C ends the command, not the session: it closed the REPL with
+        # a traceback, in the middle of whatever was being looked at.
+        _say_interrupted(_capability_of(args.command, args))
+        return True, 'Interrupted'
+    except SystemExit:
+        return True, failed             # a command that ends a shell's process; it has said why
+    except Exception as error:
+        # A command that raised where the dispatcher has no guard of its
+        # own (the link check before the command; a report the console
+        # could not print) used to end the whole session. It is reported
+        # - as text, by a print that cannot fail on what the text holds -
+        # and the prompt comes back: the next command typed is a new
+        # request, not a retry of this one.
+        _print_words(f'{type(error).__name__}: {error}', 'red')
+        _print_words('The command above ended in an error and may not have completed: check its '
+                     'effect (`orders`, `portfolio`) before repeating it.', 'yellow')
+        return True, failed
+    finally:
+        _exit_code = failed_before or _exit_code
+
+
+def _commands_are_piped() -> bool:
+    """Do the commands come from a file or another program? Not when the prompt
+    was given an input of its own."""
+    from prompt_toolkit.application import get_app_session
+    return (sys.stdin is not None and not sys.stdin.isatty()
+            and getattr(get_app_session(), '_input', None) is None)
+
+
+def run_piped(mmr: MMR, stream) -> None:
+    """`mmr < commands.txt`: a command per line, as the REPL takes them, and only
+    what they answer. The lines went through the prompt, which drew itself around
+    every one, and the status was 0 whatever had failed. A line that fails does
+    not hold back the ones after it - one of them may be an exit - and is the
+    status at the end."""
+    global _interactive
+    _interactive = True                 # `close 1` means the row of the list printed above it
+    parser = build_parser()
+    print(f'connected to: {mmr.trading_mode() or "no trader_service"}', file=sys.stderr)
+    held = ''
+    for line in iter(stream.readline, ''):
+        held += line
+        if held.rstrip('\r\n').endswith('\\'):
+            continue
+        commands, held = lines_typed(held.replace('\r\n', '\n')), ''
+        for command in commands:
+            go_on, why = _run_line(mmr, parser, command)
+            if why == 'Interrupted':
+                raise KeyboardInterrupt
+            if why:
+                _set_exit_code(1)
+            if not go_on:
+                return
+
+
+def _sdk_or_exit(as_json: bool) -> MMR:
+    """The SDK, or one sentence and status 1 when trader.yaml cannot be used: the
+    sentence came at the end of a stack trace."""
+    from yaml import YAMLError
+    try:
+        return MMR()
+    except (OSError, ValueError, YAMLError) as ex:
+        said = f'MMR cannot start: {ex}'
+        if as_json:
+            print(_json_dumps({'success': False, 'message': said}))
+        else:
+            print(said, file=sys.stderr)
+        sys.exit(1)
+
+
 def repl(mmr: MMR):
     """Interactive REPL with prompt_toolkit."""
-    global _interactive, _exit_code, _container_status
+    global _interactive
+    if _commands_are_piped():
+        run_piped(mmr, sys.stdin)
+        return
     _interactive = True
     from prompt_toolkit import PromptSession
     from prompt_toolkit.auto_suggest import AutoSuggestFromHistory
@@ -19707,54 +19804,11 @@ def repl(mmr: MMR):
             console.print('[dim]Input mode: emacs[/dim]')
             continue
 
-        try:
-            tokens = shlex.split(text)
-        except ValueError:
-            console.print('[red]Invalid input: a quote is not closed[/red]')
-            _leave_the_rest('That line failed')
-            continue
-        if len(tokens) > 1 and tokens[0] == 'mmr':
-            tokens = tokens[1:]             # typed as in a shell, and as the documents write it
-
-        try:
-            args = parser.parse_args(tokens)
-        except SystemExit as refused:
-            # argparse calls sys.exit on parse errors; catch it in REPL
-            if refused.code:
-                _leave_the_rest('That line failed')
-            continue
-
-        failed_before, _exit_code, _container_status = _exit_code, 0, 0
-        try:
-            go_on = _dispatch_repl(mmr, args, tokens)
-        except KeyboardInterrupt:
-            # Ctrl+C ends the command, not the session: it closed the REPL with
-            # a traceback, in the middle of whatever was being looked at.
-            _say_interrupted(_capability_of(args.command, args))
-            _leave_the_rest('Interrupted')
-            continue
-        except SystemExit:
-            _leave_the_rest('That line failed')
-            continue                        # a command that ends a shell's process; it has said why
-        except Exception as error:
-            # A command that raised where the dispatcher has no guard of its
-            # own (the link check before the command; a report the console
-            # could not print) used to end the whole session. It is reported
-            # - as text, by a print that cannot fail on what the text holds -
-            # and the prompt comes back: the next command typed is a new
-            # request, not a retry of this one.
-            _print_words(f'{type(error).__name__}: {error}', 'red')
-            _print_words('The command above ended in an error and may not have completed: check its '
-                         'effect (`orders`, `portfolio`) before repeating it.', 'yellow')
-            _leave_the_rest('That line failed')
-            continue
-        finally:
-            failed = bool(_exit_code or _container_status)
-            _exit_code = failed_before or _exit_code
+        go_on, why = _run_line(mmr, parser, text)
         if not go_on:
             break
-        if failed:
-            _leave_the_rest('That line failed')
+        if why:
+            _leave_the_rest(why)
 
     console.print('[dim]Goodbye.[/dim]')
 
@@ -19936,7 +19990,7 @@ def main():
             logging.disable(logging.INFO)
             _restore_logging = _logging_helper.command_line_logging(str(cmd))
 
-        mmr = MMR()
+        mmr = _sdk_or_exit(bool(getattr(args, 'json', False)))
         # Some local-first commands ENRICH from trader_service when it's up:
         # propose's position sizing wants a live snapshot + net-liq, and session
         # reports live portfolio capacity. Connect opportunistically for those
@@ -19991,7 +20045,7 @@ def main():
         logging.disable(logging.INFO)
         _restore_logging = _logging_helper.command_line_logging('(interactive)')
 
-        mmr = MMR()
+        mmr = _sdk_or_exit(False)
         try:
             mmr.connect()
         except Exception as e:
@@ -20003,6 +20057,8 @@ def main():
             mmr.close()
             logging.disable(logging.CRITICAL)
             _restore_logging()
+        if _exit_code and _commands_are_piped():
+            sys.exit(_exit_code)
 
 
 if __name__ == '__main__':
