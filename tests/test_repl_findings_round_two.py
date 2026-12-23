@@ -1412,3 +1412,21 @@ def test_the_shipped_file_and_a_real_write_keep_every_comment(tmp_path):
     comments = [line for line in shipped.splitlines() if line.lstrip().startswith('#')]
     assert comments and all(line in path.read_text().splitlines() for line in comments)
     assert yaml.safe_load(path.read_text()) == config
+
+
+def test_the_confidence_table_says_once_how_the_runs_were_made(tmp_path, monkeypatch, screen):
+    from test_cli_backtests_text import _Container, _record
+    from trader import container
+    from trader.data.backtest_store import BacktestStore
+    path = str(tmp_path / 'bt.duckdb')
+    store = BacktestStore(path)
+    for minutes in (30, 45):
+        run = _record('Orb')
+        run.params = {'RANGE_MINUTES': minutes, '_execution_mode': 'live', '_commission': '0.005/share'}
+        store.add(run)
+    monkeypatch.setattr(container.Container, 'instance', classmethod(lambda cls: _Container(path)))
+    monkeypatch.setattr(cli, '_exit_code', 0)
+    cli._handle_backtests(cli.build_parser().parse_args(['backtests', 'confidence', '1', '2', '99']))
+    said = ' '.join(screen.getvalue().split())
+    assert 'RANGE_MINUTES=30' in said and 'RANGE_MINUTES=45' in said and 'not found' in said and cli._exit_code == 1
+    assert said.count('0.005/share') == 1 and 'every run: commission=0.005/share, execution_mode=live' in said

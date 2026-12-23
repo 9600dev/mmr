@@ -5213,7 +5213,7 @@ def _handle_approve(mmr: MMR, args: argparse.Namespace):
     succeeded, message = _approval_message(args.proposal_id, result)
     no_rate = None if succeeded else _no_rate_note(mmr, message)
     if no_rate:
-        message = f'{message}. {no_rate}'
+        message = f'{message}. {no_rate[0].upper()}{no_rate[1:]}'
     if succeeded and not _json_mode and getattr(result, 'warnings', None):
         # Asked only when exits were cancelled for it; a report, after the order.
         try:
@@ -11702,13 +11702,14 @@ def _handle_backtests(args: argparse.Namespace):
         tbl.add_column('return CI', justify='right', width=18)
         tbl.add_column('skew', justify='right', width=6)
         tbl.add_column('kurt', justify='right', width=6)
+        shared = _settings_all_runs_share([row['params'] for row in rows if 'error' not in row])
         for row in rows:
             if 'error' in row:
                 tbl.add_row(_cell(str(row['run_id'])), _Text('not found', style='red'),
                              '', '', '', '', '', '')
                 continue
             sc = row['statistical_confidence']
-            p_str = ', '.join(f'{k}={v}' for k, v in sorted((row['params'] or {}).items()))
+            p_str = ', '.join(f'{k}={v}' for k, v in sorted((row['params'] or {}).items()) if k not in shared)
             psr = sc['probabilistic_sharpe']
             if psr is None:
                 psr_cell = _Text('—', style='dim')
@@ -11742,6 +11743,7 @@ def _handle_backtests(args: argparse.Namespace):
                 f'{kurt:+.2f}' if kurt is not None else '—',
             )
         console.print(tbl)
+        _say_what_every_run_shares(shared)
         return
 
     if action == 'compare':
@@ -13701,7 +13703,7 @@ def _handle_sweep_show(args: argparse.Namespace):
     tbl.add_column('trades', justify='right', width=6)
     # How every run was made (`_commission`, `_execution_mode`, ...) is said once:
     # in each row it took eight lines a run and hid the grid that was swept.
-    shared = _settings_all_runs_share(records[:args.top])
+    shared = _settings_all_runs_share([r.params for r in records[:args.top]])
     for rank, r in enumerate(records[:args.top], 1):
         pf = r.profit_factor
         pf_d = '∞' if pf > 1e15 else f'{pf:.2f}'
@@ -13719,13 +13721,17 @@ def _handle_sweep_show(args: argparse.Namespace):
             _cell(str(r.total_trades)),
         )
     console.print(tbl)
+    _say_what_every_run_shares(shared)
+
+
+def _say_what_every_run_shares(shared: Dict[str, Any]) -> None:
     if shared:
         _print_words('every run: ' + ', '.join(f'{key.lstrip("_")}={value}' for key, value in sorted(shared.items())), 'dim')
 
 
-def _settings_all_runs_share(records) -> Dict[str, Any]:
-    """The stamps (`_name`) that have one value in all of these runs."""
-    every = [r.params or {} for r in records]
+def _settings_all_runs_share(of_each_run) -> Dict[str, Any]:
+    """The stamps (`_name`) that have one value in the params of all of these runs."""
+    every = [params or {} for params in of_each_run]
     return {key: value for key, value in (every[0] if every else {}).items()
             if key.startswith('_') and all(params.get(key) == value for params in every)}
 
