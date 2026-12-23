@@ -19,7 +19,7 @@ from trader import mmr_cli as cli
 from trader.triggers import gate, runner
 
 NOW = 1_766_500_000.0
-OPTIONS = {'model': '', 'time_s': 20.0, 'max_usd': 1.0, 'max_usd_per_day': 5.0}
+OPTIONS = {'model': '', 'time_s': 20.0, 'max_usd': 1.0, 'max_usd_per_day': 5.0, 'environment': dict(os.environ)}
 SAYS = "sh -c 'cat >/dev/null; echo thinking; echo \"**OUTCOME:** left it\"'"
 
 
@@ -116,7 +116,7 @@ def test_a_call_that_failed_is_not_made_again_and_three_in_a_row_end_it(run, har
 def test_a_call_whose_answer_was_lost_is_simply_made(run):
     """It came as `again`, and was closed as UNKNOWN: nobody had acted on it and nobody ever did."""
     ran = run([_call(1, again=True)])
-    assert ran.finished == [(1, 'left it')] and len(ran.prompts) == 1 and 'again' not in _said(ran.prompts[0])
+    assert ran.finished == [(1, 'left it')] and len(ran.prompts) == 1 and 'only_reduces' not in _said(ran.prompts[0])
 
 
 def _said(prompt):
@@ -138,14 +138,34 @@ def _cut_off(tmp_path, number=1, name=None, may_cost=1.0):
         file.write('\n{"number": 2, "stat')
 
 
-def test_one_that_was_cut_off_is_given_once_more_to_one_that_is_told(run, tmp_path):
-    """It bought, and its stop was never placed. Closed as UNKNOWN, that would have been left so."""
+def test_one_that_was_cut_off_is_never_made_again_and_looked_after_once(run, tmp_path, monkeypatch):
+    """It bought, and its stop was never placed: somebody has to look. That one can place the stop, and cannot buy."""
     _cut_off(tmp_path)
-    ran = run([_call(1, again=True, begun=1), _call(2)])
+    tools = []
+    real = runner.subprocess.Popen
+    harness = runner.Harness(lambda _options, tool, _directory: tools.append(tool) or ['sh', '-c', 'cat >/dev/null; echo OUTCOME: looked'], runner._read_text)
+    ran = run([_call(1, again=True, begun=1), _call(2)], harness)
     recovery, next_one = _said(ran.prompts[1]), _said(ran.prompts[2])
-    assert recovery['again'] is True and recovery['it_ran'] == ['approve 12 [what it did is not known]'] and 'do not repeat what it did' in ran.prompts[1]
-    assert ran.finished == [(1, 'left it'), (2, 'left it')]
-    assert [each['outcome'][:7] for each in next_one['last_calls']] == ['UNKNOWN', 'left it'] and 'again' not in next_one
+    assert [tool[5:] for tool in tools] == [['only-reduces'], []] and real
+    assert 'did not come to its end' in recovery['only_reduces'] and recovery['it_ran'] == ['approve 12 [what it did is not known]'] and 'do NOT carry out `ask`' in ran.prompts[1]
+    assert ran.finished == [(1, 'looked'), (2, 'looked')]
+    assert [each['outcome'][:7] for each in next_one['last_calls']] == ['UNKNOWN', 'looked'] and 'only_reduces' not in next_one
+
+
+def test_the_one_that_was_to_look_is_called_even_if_the_runner_stopped_before_it(run, tmp_path):
+    _cut_off(tmp_path)
+    with open(tmp_path / 'me' / 'runs.jsonl', 'a') as file:
+        file.write('\n' + json.dumps({'run': runner.run_of(_call(1)), 'call': 1, 'epoch': NOW, 'at': 'x', 'may_cost': 1.0, 'cut_off': True, 'outcome': 'UNKNOWN: it was cut off'}) + '\n')
+    ran = run([_call(1, again=True, begun=1)])
+    assert ran.finished == [(1, 'left it')] and 'only_reduces' in _said(ran.prompts[-1])
+
+
+def test_the_word_about_the_one_that_looked_is_the_one_that_counts(run, tmp_path):
+    """Its answer was lost on the way to the service, which was then told of the first one: UNKNOWN."""
+    _cut_off(tmp_path)
+    desk = _Desk([_call(1, again=True, begun=1)])
+    desk.lost_answers['finish'] = 1
+    assert run([], desk=desk).finished == [(1, 'left it')]
 
 
 def test_one_that_was_cut_off_twice_is_closed_and_told(run, tmp_path):
@@ -171,7 +191,7 @@ def test_the_answer_to_begin_was_lost_and_the_call_is_made_once(run):
     desk = _Desk([_call(1)])
     desk.lost_answers['begin'] = 1
     ran = run([], desk=desk, max_usd=5.0)                      # what was set aside for it does not stand in its own way
-    assert ran.finished == [(1, 'left it')] and len(ran.prompts) == 1 and ran.begun == [1, 1] and 'again' not in _said(ran.prompts[0])
+    assert ran.finished == [(1, 'left it')] and len(ran.prompts) == 1 and ran.begun == [1, 1] and 'only_reduces' not in _said(ran.prompts[0])
 
 
 def test_a_service_that_goes_away_is_asked_again_and_told_the_outcome_later(run):
@@ -217,6 +237,17 @@ def test_what_was_spent_is_known_to_the_next_runner(run):
     run([_call(1)], _costs(4.5), clock=lambda: now[0], max_usd_per_day=10.0)
     ran = run([_call(2)], _costs(0.1), clock=lambda: now[0], sleep=lambda seconds: now.__setitem__(0, now[0] + seconds))
     assert min(at for at, new in ran.desk.asked_at if new) >= NOW + 86400
+
+
+def test_what_was_set_aside_yesterday_is_not_todays_price(run, tmp_path):
+    """4 spent, 1 set aside for a call that was not begun, and the runner started again with 2 a call and 5 a day: 6."""
+    now = [NOW]
+    (tmp_path / 'me').mkdir()
+    with open(tmp_path / 'me' / 'runs.jsonl', 'w') as file:
+        file.write(json.dumps({'run': 'x', 'call': 9, 'epoch': NOW, 'may_cost': 4.0, 'cost': 4.0, 'outcome': 'x'}) + '\n')
+        file.write(json.dumps({'run': runner.run_of(_call(1)), 'call': 1, 'epoch': NOW, 'may_cost': 1.0}) + '\n')
+    ran = run([_call(1, again=True)], _costs(2.0), clock=lambda: now[0], sleep=lambda seconds: now.__setitem__(0, now[0] + seconds), max_usd=2.0)
+    assert now[0] >= NOW + 86400 and ran.finished == [(1, 'x')]
 
 
 def test_a_harness_that_could_not_be_read_has_cost_what_it_may(run):
@@ -312,13 +343,25 @@ def test_claude_is_given_one_tool_and_none_of_its_own(tmp_path):
     assert json.loads(open(after['--mcp-config']).read()) == {'mcpServers': {'mmr': {'command': 'py', 'args': ['-m', 'gate', 'D']}}}
 
 
-def test_codex_is_given_one_tool_and_none_of_its_own(tmp_path, monkeypatch):
-    monkeypatch.setenv('MMR_ROLE', 'proposer')
-    monkeypatch.setenv('MASSIVE_API_KEY', 'the-secret')
-    argv = runner.HARNESSES['codex'].argv(OPTIONS, ['py', '-m', 'gate', 'D'], tmp_path)
-    assert argv[argv.index('--disable') + 1] == 'shell_tool' and argv[argv.index('--sandbox') + 1] == 'read-only' and '--ignore-user-config' in argv
+def test_codex_is_given_one_tool_and_none_of_its_own(tmp_path):
+    environment = {'MMR_ROLE': 'proposer', 'MASSIVE_API_KEY': 'the-secret', 'MMR_TRIGGER_CALL': '1', 'PATH': 'x', 'AWS_SECRET': 'y'}
+    argv = runner.HARNESSES['codex'].argv({**OPTIONS, 'environment': environment}, ['py', '-m', 'gate', 'D'], tmp_path)
+    assert {argv[at + 1] for at, word in enumerate(argv) if word == '--disable'} >= {'shell_tool', 'view_image', 'apps', 'plugins', 'browser_use', 'computer_use'}
+    assert '--no-subagents' in argv and argv[argv.index('--web-search') + 1] == 'disabled' and 'approval_policy="never"' in argv
+    assert argv[argv.index('--sandbox') + 1] == 'read-only' and '--ignore-user-config' in argv
     names = json.loads(next(word for word in argv if word.startswith('mcp_servers.mmr.env_vars=')).partition('=')[2])
-    assert {'MMR_ROLE', 'MASSIVE_API_KEY', 'MMR_TRIGGER_CALL', 'PATH'} <= set(names) and 'the-secret' not in ' '.join(argv)
+    assert names == ['MASSIVE_API_KEY', 'MMR_ROLE', 'MMR_TRIGGER_CALL', 'PATH'] and 'the-secret' not in ' '.join(argv)
+
+
+@pytest.mark.parametrize('own, asked, role, reduces', [('', ['operator'], '', False), ('', ['proposer'], 'proposer', False), ('approver', ['operator'], 'approver', False),
+                                                       ('proposer', ['proposer', 'operator'], 'proposer', False), ('approver', ['proposer'], 'approver', True), ('', ['proposer', 'approver'], 'approver', True)])
+def test_a_request_is_carried_out_with_the_rights_of_who_made_it(run, monkeypatch, own, asked, role, reduces):
+    """A shell that may only propose set a trigger for the runner of one that may do everything, and `ask` said "buy"."""
+    monkeypatch.setenv('MMR_ROLE', own)
+    seen = []
+    harness = runner.Harness(lambda options, tool, _: seen.append((options['environment'].get('MMR_ROLE'), tool[5:])) or ['sh', '-c', 'cat >/dev/null; echo OUTCOME: x'], runner._read_text)
+    ran = run([{**_call(1), 'signals': [{**_call(1)['signals'][0], 'asked_as': each} for each in asked]}], harness)
+    assert seen == [(role or own, ['only-reduces'] if reduces else [])] and ('only_reduces' in _said(ran.prompts[0])) == reduces
 
 
 @pytest.mark.parametrize('said, ok', [
@@ -389,6 +432,20 @@ def test_help_and_what_is_wrong_come_from_the_parser_and_nothing_is_run(opened, 
     assert says in text and not refused and opened.ran == []
 
 
+@pytest.mark.parametrize('line, runs', [('cancel 3', 1), ('close F', 1), ('protect F --stop 4', 1), ('reject 3', 1), ('orders', 1), ('triggers add x --signal any --expires 1h', 1), ('approve 3', 0), ('propose F BUY --limit 5 --quantity 1', 0),
+                                        ('buy F --market --quantity 1', 0), ('sell F --market --quantity 1', 0), ('to-market 3', 0), ('resize-positions --max-bound 1', 0)])
+def test_where_it_may_have_traded_before_it_opens_nothing(opened, line, runs):
+    text, refused = gate.run(opened.path, 'me', line, only_reduces=True)
+    assert len(opened.ran) == runs and ('only_reduces' in text) == (not runs) and refused
+
+
+def test_no_family_of_dangerous_commands_is_in_the_lists_of_the_gate():
+    changes = {each for each, capability in cli._ROLE_TABLE.items() if capability != 'READ'}
+    assert not {each for each in (gate.READS | gate.ACTS) & changes if each[0] in ('filter', 'strategies', 'session', 'backtest', 'bt-sweep', 'walk-forward', 'history', 'data', 'sweep', 'backtests',
+                                                                                 'reservations', 'restore-ack', 'news-fetch', 'news-enrich', 'news-universe', 'logs')}
+    assert gate.REDUCES <= gate.ACTS and {cli._ROLE_TABLE[each] for each in gate.REDUCES} <= {'REDUCE', 'RETIRE', 'LOCAL'}
+
+
 def test_the_triggers_are_the_agents_own(opened):
     for line in ('triggers', 'triggers list', 'triggers add x --signal any --expires 1h', 'triggers list --as me'):
         gate.run(opened.path, 'me', line)
@@ -409,7 +466,29 @@ def test_a_command_that_cannot_be_written_down_is_not_run(opened, monkeypatch):
     assert opened.ran == []
 
 
-def test_what_was_cut_off_in_its_writing_is_not_known_and_the_numbers_go_on(tmp_path):
+def test_a_command_whose_number_cannot_be_written_down_was_run_all_the_same(opened, monkeypatch):
+    """The disk was full just after the start: the LLM was told that it was not run, and could have sent it again."""
+    real = gate.Actions.write
+    monkeypatch.setattr(gate.Actions, 'write', lambda self, number, **line: (_ for _ in ()).throw(OSError('full')) if 'pid' in line else real(self, number, **line))
+    text, refused = gate.run(opened.path, 'me', 'approve 3')
+    assert len(opened.ran) == 1 and refused and 'what it did is not known' in text
+
+
+@pytest.mark.parametrize('lines, waits', [
+    ([{'command': 'approve 3', 'acts': True}], True), ([{'command': 'approve 3', 'acts': True}, {'pid': os.getpid()}], True), ([{'command': 'approve 3', 'acts': True}, {'pid': 999_999}], False)])
+def test_what_may_still_run_is_waited_for(tmp_path, monkeypatch, lines, waits):
+    """`ps` could not say what the process was, or its number was never written: that was taken for its end."""
+    monkeypatch.setattr(gate, 'SECONDS', -14.0)                      # its time is over one second after it was started
+    monkeypatch.setattr(gate.subprocess, 'run', lambda *_, **__: (_ for _ in ()).throw(PermissionError('ps')))
+    monkeypatch.setattr(gate.os, 'killpg', lambda *_: pytest.fail('it is not certain that this one is ours'))
+    for line in lines:
+        gate.Actions(tmp_path).write(1, **line)
+    began = time.time()
+    assert gate.done_in(tmp_path)[0]['status'] == 'unknown' and (time.time() - began > 0.5) == waits
+
+
+def test_what_was_cut_off_in_its_writing_is_not_known_and_the_numbers_go_on(tmp_path, monkeypatch):
+    monkeypatch.setattr(gate, 'SECONDS', -15.0)
     actions = gate.Actions(tmp_path)
     actions.write(1, command='approve 3', acts=True)
     with open(tmp_path / 'actions.jsonl', 'a') as file:
@@ -512,7 +591,7 @@ def _with_a_slow_mmr(tmp_path, monkeypatch, seconds, limit=120):
     (fake / '__init__.py').write_text(''), (fake / 'triggers' / '__init__.py').write_text('')
     (fake / 'cli_front.py').write_text(f'import time\ntime.sleep({seconds})\nprint("order 7 placed")\n')
     source = open(gate.__file__).read().replace('SECONDS, CHARS = 120,', f'SECONDS, CHARS = {limit},')
-    (fake / 'triggers' / 'gate.py').write_text(source.replace("line = read(words)\n", "line = Read('approve', None, 'APPROVE', '', '')\n"))
+    (fake / 'triggers' / 'gate.py').write_text(source.replace("line = read(words)\n", "line = Read('approve', None, 'APPROVE', None, '')\n"))
     monkeypatch.setenv('PYTHONPATH', str(tmp_path / 'fake'))
 
 

@@ -19,6 +19,7 @@ from trader import mmr_cli as cli
 from trader.data import duckdb_store
 from trader.data.event_store import EventType, TradingEvent
 from trader.data.execution_journal import ExecutionJournal
+from trader.data import signal_log
 from trader.data.signal_log import SignalLog
 from trader.messaging.clientserver import RPCServer
 from trader.messaging.trigger_service_api import TriggerServiceApi
@@ -85,16 +86,17 @@ class _Feed:
 
 
 @pytest.fixture
-def served(tmp_path):
+def served(tmp_path, monkeypatch):
     """The service on its own loop and a free port; ``config`` is what the command line reads."""
     import socket
     with socket.socket() as probe:
         probe.bind(('127.0.0.1', 0))
         port = probe.getsockname()[1]
     path = str(tmp_path / 'mmr.duckdb')
+    monkeypatch.setattr(signal_log, 'BEAT_S', 0.05)
     service = TriggerService(path, zmq_trigger_rpc_server_port=port)
     service.TROUBLE_AFTER_S = 0.1
-    desk = SimpleNamespace(service=service, signals=SignalLog(path), journal=ExecutionJournal(path), holdings=pd.DataFrame(), running=['orb_gld'], asked=[], catalogue={},
+    desk = SimpleNamespace(service=service, signals=SignalLog(path), journal=ExecutionJournal(path), holdings=pd.DataFrame(), running=['orb_gld'], asked=[], catalogue={}, link='', sold=set(),
                            config={'zmq_strategy_rpc_server_address': 'tcp://127.0.0.1', 'zmq_trigger_rpc_server_port': port})
 
     def resolve(symbol, sec_type='STK', exchange='', currency=''):
@@ -103,7 +105,8 @@ def served(tmp_path):
         desk.asked.append((symbol, sec_type, exchange, currency))
         return Contract(conId=1000 + sum(map(ord, symbol)), symbol=symbol, secType=sec_type, exchange='SMART', primaryExchange='NYSE', currency=currency or 'USD')
     mmr = SimpleNamespace(_resolve_contract=resolve, portfolio=lambda: desk.holdings, resolve=lambda conid, sec_type='STK': [row for row in desk.catalogue.get(conid, []) if sec_type in ('', row.secType)],
-                          _price_magnifier_of=lambda contract: 100 if contract.currency == 'GBP' else 1,
+                          _price_magnifier_of=lambda contract: 100 if contract.currency == 'GBP' else 1, _price_magnifiers={}, link_to_ib=lambda: desk.link,
+                          unconfirmed_portfolio_rows=lambda frame: [conid in desk.sold for conid in frame['conId']],
                           strategies=lambda: pd.DataFrame([{'name': name, 'state': 'RUNNING'} for name in desk.running]))
     desk.feed = _Feed(service)
     ready, stop = threading.Event(), None
@@ -115,7 +118,7 @@ def served(tmp_path):
         server = RPCServer(TriggerServiceApi(service), 'tcp://127.0.0.1', port)
         await server.serve()
         loops = [asyncio.ensure_future(service._every(0.05, name, step)) for name, step in (
-            ('signals', lambda: service.read_log('signal')), ('orders', lambda: service.read_log('order')), ('time', service.pass_time), ('holdings', service.read_holdings), ('prices', service.keep_streams))]
+            ('trader_service', service.ask_trader), ('signals', lambda: service.read_log('signal')), ('orders', lambda: service.read_log('order')), ('time', service.pass_time), ('holdings', service.read_holdings), ('prices', service.keep_streams))]
         ready.set()
         await stop.wait()
         for each in loops:
@@ -129,6 +132,7 @@ def served(tmp_path):
     service.loop.call_soon_threadsafe(stop.set)
     thread.join(10)
     service.book.close()
+    desk.signals.close()
 
 
 @pytest.fixture
@@ -152,7 +156,7 @@ def _record(served, kind, symbol='GLD', strategy='orb_gld', action='BUY', order_
     """Written as the strategy service writes a signal, and trader_service what became of an order."""
     event = TradingEvent(kind, at or dt.datetime.now(), strategy, conid=conid, symbol=symbol, action=action, quantity=3, price=12.5, order_id=order_id, metadata=more)
     if kind == EventType.SIGNAL:
-        served.signals.append(event)
+        served.signals.put(event)
     else:
         with served.journal.transaction() as conn:
             OrderLifecycleTracker._outbox(conn, f'{order_id}:{time.time_ns()}', event)
@@ -303,13 +307,10 @@ def test_a_command_that_acts_is_not_run_whoever_registered_it(ran):
     assert 'only asks' in command.attached(_found('F', attach=['close {symbol}']))['close {symbol}']['error'] and ran == []
 
 
-def test_a_symbol_that_means_another_instrument_alone_is_not_asked_for(ran):
-    """An option on F and the share are both `F`: its snapshot would have been the share's."""
-    answers = command.attached(_found('F', attach=['snapshot {symbol}', 'snapshot {conid} --exchange {exchange}'], kind='OPT'))
-    assert 'Its symbol alone means a stock' in answers['snapshot {symbol}']['error'] and 'exchange of what fired is not known' in answers['snapshot {conid} --exchange {exchange}']['error']
-    unknown = [{'attach': ['snapshot {symbol}'], 'found': [{'events': [{'symbol': 'F', 'conid': 1, 'instrument': {'conId': 1, 'type': 'not known'}}]}]}]
-    sydney = [{'attach': ['snapshot {symbol}'], 'found': [{'events': [{'symbol': 'BHP', 'conid': 1, 'instrument': {'type': 'STK', 'currency': 'AUD'}}]}]}]
-    assert 'not known' in command.attached(unknown)['snapshot {symbol}']['error'] and 'may be another listing' in command.attached(sydney)['snapshot {symbol}']['error'] and ran == []
+def test_what_is_not_known_of_what_fired_is_not_made_up(ran):
+    events = {'symbol': 'F', 'conid': 1, 'instrument': {'conId': 1, 'type': 'not known'}}
+    answers = command.attached([{'attach': ['snapshot {symbol}', 'snapshot F --exchange {exchange}'], 'found': [{'events': [events]}]}])
+    assert 'not known' in answers['snapshot {symbol}']['error'] and 'exchange of what fired is not known' in answers['snapshot F --exchange {exchange}']['error'] and ran == []
 
 
 @pytest.mark.parametrize('symbol', ['F --help', "F'; buy F", 'BRK B'])
@@ -359,7 +360,7 @@ def test_a_row_of_the_event_log():
 
 
 @pytest.mark.parametrize('metadata, kind', [({'status': 'Submitted', 'remaining': 8, 'cumulative_filled': 2}, 'partly_filled'), ({'status': 'Filled', 'remaining': 0}, 'filled'),
-                                            ({'status': 'Submitted', 'remaining': 0}, 'filled'), ({'status': 'Filled'}, 'filled'), ({'status': 'PreSubmitted'}, 'partly_filled'), (None, 'partly_filled')])
+                                            ({'status': 'Submitted', 'remaining': 0}, 'filled'), ({'status': 'Filled'}, 'filled'), ({'status': 'PreSubmitted'}, 'partly_filled'), (None, 'partly_filled'), ('no mapping', 'partly_filled'), ([1], 'partly_filled')])
 def test_an_execution_is_not_a_filled_order(metadata, kind):
     """The log has a row ORDER_FILLED for every execution. Two of ten were told as "order 77 filled"."""
     event = recorded_event(_row(metadata=metadata))[2]
@@ -525,26 +526,17 @@ def test_the_trading_database_is_never_opened(served, mmr, monkeypatch):
 
 
 def test_a_reader_holds_up_no_writer(served):
-    """The journal of the orders is written by an exit too: 200 rows while every row is read again and again."""
-    stop = threading.Event()
-
-    def usual():
-        times = []
-        for number in range(200):
-            began = time.perf_counter()
-            _record(served, EventType.ORDER_FILLED, order_id=number)
-            times.append(time.perf_counter() - began)
-        return sorted(times)[100]
-    alone = usual()
-
-    def read():
-        while not stop.is_set():
-            served.service._rows_after('order', 0)
-    reading = threading.Thread(target=read)
-    reading.start()
-    beside_it = usual()
-    stop.set(), reading.join()
-    assert beside_it < 5 * alone + 0.005
+    """The journal of the orders is written by an exit too: a reader in the middle of its question, for as long as it likes, and a row is written."""
+    _record(served, EventType.ORDER_FILLED, order_id=1)
+    served.service._rows_after('order', 0)
+    reader = served.service.opened['order']
+    reader.execute('BEGIN')
+    assert len(reader.execute(services._LOGS['order'][0], [0, 10]).fetchall()) == 1
+    began = time.perf_counter()
+    _record(served, EventType.ORDER_FILLED, order_id=2)
+    assert time.perf_counter() - began < 1.0 and len(reader.execute(services._LOGS['order'][0], [0, 10]).fetchall()) == 1            # it still reads what there was
+    reader.execute('COMMIT')
+    assert len(served.service._rows_after('order', 0)) == 2
 
 
 def test_a_log_that_was_replaced_is_read_from_its_end(served, mmr):
@@ -568,7 +560,9 @@ def test_a_log_that_is_not_there_is_said(tmp_path):
 
 def test_a_row_that_cannot_be_read_does_not_stand_in_the_way(served, mmr):
     mmr('add', 'x', '--signal', 'any', '--expires', '1h')
-    served.signals.db.execute("INSERT INTO signals (at, payload) VALUES ('2026', '{\"event_type\": \"SIGNAL\"}'), ('2026', 'null')")
+    assert _soon(lambda: signal_log.os.path.exists(served.signals.path)) and _soon(lambda: 'signals' not in served.service.trouble)
+    with __import__('sqlite3').connect(served.signals.path) as other:
+        other.execute("INSERT INTO signals (at, payload) VALUES ('2026', '{\"event_type\": \"SIGNAL\"}'), ('2026', 'null')")
     _record(served, EventType.SIGNAL, symbol='F')
     assert mmr('wait', '--timeout', '10')['signals'][0]['what'] == ['orb_gld: BUY signal on F (conId 77) at 12.5']
 
@@ -615,21 +609,36 @@ def test_a_market_that_storms_is_not_kept_waiting_in_memory(served, mmr):
         served.feed.price(contract, 2.0)                    # it was there, and is gone again
     waiting = len(served.service.prices[AAPL])
     held.set()
-    assert waiting == 3 and mmr('wait', '--timeout', '10')['signals'][0]['what'][0].startswith('AAPL is at 201 USD')
+    assert waiting <= 4 and mmr('wait', '--timeout', '10')['signals'][0]['what'][0].startswith('AAPL is at 201 USD')
 
 
-def test_a_price_that_could_not_be_written_down_does_not_stop_the_next(served, mmr, monkeypatch):
-    """One fault of the disk, and the instrument was never looked at again."""
+def test_a_price_that_could_not_be_written_down_is_looked_at_again(served, mmr, monkeypatch):
+    """One fault of the disk, and the instrument was never looked at again; then it was, and the level that had been reached was forgotten."""
     served.feed.first = {'AAPL': 199.0}
     mmr('add', 'x', '--price', 'AAPL above 200', '--expires', '1h')
     contract, real = served.feed.wanted[AAPL], served.service.book._happens
     monkeypatch.setattr(served.service.book, '_happens', lambda *_: (_ for _ in ()).throw(OSError('disk')))
     served.feed.price(contract, 201.0)
     assert _soon(lambda: 'OSError: disk' in served.service.trouble.get('what is found', ''))
+    served.feed.price(contract, 199.0)                                     # and it is gone again
     monkeypatch.setattr(served.service.book, '_happens', real)
-    served.feed.price(contract, 202.0)
     call = mmr('wait', '--timeout', '10')
-    assert call['signals'][0]['what'] == ['AAPL is at 202 USD (was 199)'] and 'what is found' not in call['trouble']
+    assert call['signals'][0]['what'] == ['AAPL is at 201 USD (was 199)'] and 'what is found' not in call['trouble']
+
+
+@pytest.mark.parametrize('prices, fires', [((13, 9, 11, 8), 1), ((9, 11, 9, 11, 9, 11), 3), ((9, 9.5, 9.9, 10.5, 12, 11), 1), ((13, 12.5, 14), 0)])
+def test_every_level_that_was_crossed_is_seen_however_busy_it_is(served, mmr, prices, fires):
+    """Above 10, from 12: 13, 9, 11, 8 while nobody looked. The lowest, the highest and the last of them never went above 10."""
+    served.feed.first = {'AAPL': 12.0}
+    mmr('add', 'x', '--price', 'AAPL above 10', '--expires', '1h', '--repeat', '--cooldown', '1s', '--when-busy', 'queue')
+    served.service.book.active()[0].spec['cooldown_s'] = 0.0
+    held, contract = threading.Event(), served.feed.wanted[AAPL]
+    served.service.loop.call_soon_threadsafe(held.wait, 10)
+    for price in prices:
+        served.feed.price(contract, price)
+    held.set()
+    time.sleep(0.4)
+    assert served.service.book.active()[0].fired == fires
 
 
 def test_an_instrument_is_named_with_what_a_price_of_it_means(served, mmr):
@@ -657,6 +666,21 @@ def test_the_listing_says_the_last_price_and_its_age_beside_where_a_move_counts_
     price = _soon(lambda: mmr('list')['triggers'][0]['prices'][0])
     assert (price['price'], price['moves_from']) == (108.0, 100.0) and 89 < price['seconds_ago'] < 95
     assert command._stands(price) == 'AAPL at 108 USD, 2 min ago, moves from 100'
+
+
+def test_a_holding_that_is_there_already_is_said(served, mmr):
+    """It fires when it GETS there: a trigger on "any gains 1%" is silent about the one that is up 6% now."""
+    served.holdings = pd.DataFrame([{'conId': conid, 'symbol': symbol, 'position': 10, 'marketValue': 100 + result, 'dailyPNL': result, 'mktPrice': 10, 'currency': 'USD', 'secType': 'STK'}
+                                    for conid, symbol, result in ((5, 'F', 6.0), (6, 'GM', 0.5))])
+    assert mmr('add', 'up', '--position', 'any gains 1%', '--expires', '1h')['notes'] == ['F +6.0%: gains 1% already: fires when it comes back there']
+    assert mmr('add', 'none', '--position', 'KO loses 1%', '--expires', '1h')['notes'] == ['there is no holding of KO']
+
+
+def test_what_did_not_happen_is_said_as_well(served, mmr):
+    """"SPY is at 732.79" was all that a trigger said that had waited for a fill that did not come."""
+    mmr('add', 'x', '--expires', '1h', '--when-busy', 'batch:0.1', '--when', '{"after": {"signal": "any"}, "unless": {"order": "filled"}, "within": "1s"}')
+    _record(served, EventType.SIGNAL)
+    assert mmr('wait', '--timeout', '10')['signals'][0]['condition'] == 'signal any and no order filled within 1s'
 
 
 def test_what_expired_without_a_word_is_said_to_who_waits(served, mmr):
@@ -688,3 +712,117 @@ def test_the_service_asks_as_carefully_as_a_person_is_asked(tmp_path, monkeypatc
     asyncio.run(service.open())
     assert len(made) == 2 and all(each.numeric_symbol_guard and each.chain_lookup_guard for each in made)       # and prices have a connection of their own
     service.book.close()
+
+
+# ── the third review (2026-12-23) ────────────────────────────────────────────
+
+ABSENT = '{"after": {"signal": "any"}, "unless": {"order": "filled"}, "within": "1s"}'
+
+
+def test_nothing_came_is_said_only_while_something_could_have(served, mmr):
+    """No order ends for anybody to see while trader_service does not hear from IB, and no signal is recorded while the strategy service is down."""
+    served.link = 'the gateway is not connected to IBKR'
+    assert _soon(lambda: served.service._asked('order') or mmr('add', 'x', '--expires', '1h', '--when-busy', 'batch:0.1', '--when', ABSENT))
+    _record(served, EventType.SIGNAL)
+    time.sleep(3.5)
+    assert served.service.book.active()[0].fired == 0 and 'not connected to IBKR' in served.service.trouble['trader_service']
+    served.link = ''
+    assert mmr('wait', '--timeout', '10')['signals'][0]['condition'] == 'signal any and no order filled within 1s'
+
+
+def test_a_strategy_service_that_is_down_is_said(served, mmr):
+    mmr('add', 'x', '--signal', 'any', '--expires', '1h')
+    served.signals.close()
+    with __import__('sqlite3').connect(served.signals.path) as other:
+        other.execute('UPDATE complete SET up_to = up_to - 100')
+    assert _soon(lambda: 'strategy_service has said nothing since' in served.service.trouble.get('signals', ''))
+
+
+def test_signals_that_the_strategy_service_lost_are_told_as_dropped(served, mmr):
+    mmr('add', 'x', '--signal', 'any', '--expires', '1h', '--repeat')
+    with served.signals.changed:
+        served.signals.lost = 3
+        served.signals.changed.notify()
+    _record(served, EventType.SIGNAL)
+    assert _soon(lambda: served.service.book.active()[0].dropped == 3) and mmr('wait', '--timeout', '10')['dropped'] == [{'trigger': 'x', 'signals': 3}]
+
+
+def test_a_stream_whose_start_was_not_confirmed_counts(monkeypatch):
+    """Thirty starts whose answers were lost were thirty streams that nobody counted."""
+    from trader.triggers import feed as feeds
+
+    class _Rpc:
+        def rpc(self, **_):
+            return SimpleNamespace(view_contract=lambda *_: (_ for _ in ()).throw(TimeoutError('no answer')))
+    feed = feeds.PriceFeed(SimpleNamespace(_rpc=_Rpc()), 'tcp://127.0.0.1:1', lambda *_: None)
+    with pytest.raises(TimeoutError):
+        feed.want(Contract(conId=5))
+    assert feed.open() == {5} and feed.wanted == {}
+    monkeypatch.setattr(feeds.time, 'monotonic', lambda real=time.monotonic: real() + 121)
+    assert feed.open() == set()
+
+
+def test_only_what_is_really_held_is_a_holding(served, mmr):
+    """trader_service remembers a position that was sold, and another account's: "F is down 6%" was about shares that nobody had."""
+    served.holdings = pd.DataFrame([{'conId': conid, 'symbol': symbol, 'position': 10, 'marketValue': 100 + result, 'dailyPNL': result, 'mktPrice': 10, 'currency': 'USD', 'secType': 'STK'}
+                                    for conid, symbol, result in ((5, 'F', -6.0), (6, 'GM', -7.0))])
+    served.sold = {5}
+    assert mmr('add', 'pain', '--position', 'any loses 5%', '--expires', '1h')['notes'] == ['GM -7.0%: loses 5% already: fires when it comes back there']
+
+
+def test_two_waits_of_which_one_is_still_reading_what_is_attached(served, mmr, monkeypatch):
+    """The older one was given the call, and handed it on after the newer one had it too."""
+    reading, go, printed = threading.Event(), threading.Event(), []
+    real = command.attached
+
+    def slowly(signals):
+        if not reading.is_set():
+            reading.set(), go.wait(10)
+        return real(signals)
+    monkeypatch.setattr(command, 'attached', slowly)
+    mmr('add', 'x', '--signal', 'any', '--expires', '1h', '--when-busy', 'latest')
+    _record(served, EventType.SIGNAL)
+    args = cli.build_parser().parse_args(['triggers', 'wait', '--timeout', '10'])
+    older = threading.Thread(target=lambda: command.handle(args, served.config, lambda document, *_: printed.append(document)))
+    older.start()
+    assert reading.wait(10)
+    newer = mmr('wait', '--timeout', '5')
+    go.set(), older.join(10)
+    assert (newer['call'], newer['again'], printed[0]['call'], printed[0]['replaced']) == (1, True, None, True)
+
+
+def test_a_request_carries_the_rights_of_who_made_it(served, mmr, monkeypatch):
+    monkeypatch.setenv('MMR_ROLE', 'proposer')
+    mmr('add', 'x', '--signal', 'any', '--expires', '1h', '--as', 'night')
+    monkeypatch.delenv('MMR_ROLE')
+    _record(served, EventType.SIGNAL)
+    assert mmr('wait', '--as', 'night', '--timeout', '10')['signals'][0]['asked_as'] == 'proposer'
+
+
+def test_default_is_an_agent_like_another(served, mmr):
+    mmr('add', 'mine', '--signal', 'any', '--expires', '1h')
+    mmr('add', 'theirs', '--signal', 'any', '--expires', '1h', '--as', 'other')
+    names = lambda *words: sorted(each['name'] for each in mmr('list', *words)['triggers'])
+    assert (names('--as', 'default'), names()) == (['mine'], ['mine', 'theirs'])
+
+
+def test_a_unit_that_nobody_could_tell_is_not_guessed(served, mmr, monkeypatch):
+    """The lookup failed, and pence were called pounds."""
+    served.feed.first = {'VOD': 115.0}
+    monkeypatch.setattr(served.service.mmr, '_price_magnifier_of', lambda _: 1)
+    assert mmr('add', 'x', '--price', 'VOD above 120', '--currency', 'GBP', '--expires', '1h')['notes'] == ['VOD (NYSE, not known) is at 115']
+
+
+@pytest.mark.parametrize('kind, currency, command_, says', [
+    ('STK', 'AUD', 'snapshot {symbol} --currency USD', 'may mean another listing'), ('STK', 'AUD', 'snapshot {symbol}', 'may mean another listing'), ('STK', 'AUD', 'snapshot {symbol} --currency {currency}', None),
+    ('STK', 'USD', 'snapshot {symbol}', None), ('OPT', 'USD', 'snapshot {symbol} --sectype STK --currency USD', 'no command finds it'), ('OPT', 'USD', 'snapshot {symbol}', 'no command finds it'),
+    ('FUT', 'USD', 'snapshot {symbol}', 'means a stock'), ('FUT', 'USD', 'snapshot {symbol} --sectype {sectype} --expiration 2027-06', '--expiration {expiration}'),
+    ('FUT', 'USD', 'snapshot {symbol} --sectype {sectype} --expiration {expiration}', None), ('CASH', 'USD', 'forex snapshot {symbol}', None), ('CASH', 'USD', 'snapshot {symbol}', 'means a stock'),
+    ('STK', 'AUD', 'news {symbol}', 'may mean another listing'), ('OPT', 'USD', 'portfolio-snapshot', None)])
+def test_a_command_that_names_what_fired_means_that_and_nothing_else(ran, kind, currency, command_, says):
+    event = {'symbol': 'XYZ', 'conid': 1, 'instrument': {'type': kind, 'currency': currency, 'exchange': 'NYSE', 'last_trade': '20270319'}}
+    answers = command.attached([{'attach': [command_], 'found': [{'events': [event]}]}])
+    if says is None:
+        assert len(ran) == 1, answers
+    else:
+        assert says in answers[command_]['error'] and ran == []

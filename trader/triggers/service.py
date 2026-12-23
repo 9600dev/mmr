@@ -25,17 +25,19 @@ from typing import Any, Awaitable, Callable, Dict, List, Optional, Set, Tuple
 
 from ib_async.contract import Contract
 
-from trader.data.signal_log import path_of
+from trader.data.signal_log import LOST, path_of
 from trader.messaging.clientserver import RPCServer
 from trader.messaging.trigger_service_api import TriggerServiceApi
 from trader.triggers import conditions
 from trader.triggers.book import Trigger, TriggerBook, named
 from trader.triggers.conditions import ORDER, POSITION, PRICE, SIGNAL
+from trader.trading.price_units import may_be_magnified
 from trader.triggers.feed import PriceFeed, contract_record, name_of
 
 DEFAULT_PORT = 42007
 MAX_STREAMS = 30                     # IB gives about 100 market-data lines, and strategies and holdings need theirs
 EVENTS_AT_ONCE = 500
+TURNS_AT_ONCE = 200                  # of one price that wait for this loop
 MAX_WAIT_S = 25.0                    # of one request; the command asks again
 # A runner says that it is there every ten seconds. Its LLM can do nothing more when it could not say so for 45, and
 # a command that was under way then ends within 120: after 180 nothing of it is left, and another may take over.
@@ -52,7 +54,8 @@ def recorded_event(payload: str) -> Optional[Tuple[float, int, Dict[str, Any]]]:
     kind = _EVENTS.get(row['event_type'])
     if kind is None:
         return None
-    at, conid, more = dt.datetime.fromisoformat(row['timestamp']).timestamp(), int(row.get('conid') or 0), row.get('metadata') or {}
+    at, conid, more = dt.datetime.fromisoformat(row['timestamp']).timestamp(), int(row.get('conid') or 0), row.get('metadata')
+    more = more if isinstance(more, dict) else {}
     event = {'kind': kind, 'at': at, 'strategy': str(row.get('strategy_name') or '').split('|')[0], 'symbol': row.get('symbol') or '', 'conid': conid,
              'action': str(row.get('action') or '').replace('Action.', ''), 'price': row.get('price') or None, 'currency': more.get('currency')}
     if kind == SIGNAL:
@@ -106,7 +109,8 @@ class TriggerService:
         self.opened: Dict[str, sqlite3.Connection] = {}
         self.trouble: Dict[str, str] = {}                            # what cannot be watched just now, by source
         self.read_to: Dict[str, float] = {}                          # kind -> when all there was of it had been read
-        self.prices: Dict[int, List[Dict[str, Any]]] = {}            # conId -> lowest, highest and last since the loop looked
+        self.trader_at: Optional[float] = None                       # when trader_service last said that it hears from IB
+        self.prices: Dict[int, List[Dict[str, Any]]] = {}            # conId -> the turns of its price since the loop looked
         self.prices_lock = threading.Lock()
         self.instruments: Dict[int, Dict[str, Any]] = {}             # as the catalogue has them
 
@@ -133,13 +137,14 @@ class TriggerService:
         logging.info('trigger_service answers on %s:%s; %s trigger(s) are active', self.address, self.port, len(self.book.active()))
         try:
             await asyncio.gather(self._every(0.5, 'signals', functools.partial(self.read_log, SIGNAL)), self._every(0.5, 'orders', functools.partial(self.read_log, ORDER)),
+                                 self._every(5.0, 'trader_service', self.ask_trader),
                                  self._every(1.0, 'time', self.pass_time), self._every(15.0, 'holdings', self.read_holdings), self._every(30.0, 'prices', self.keep_streams))
         finally:
             server.close()
             self.feed.stop()
             self.book.close()
 
-    async def _every(self, seconds: float, what: str, step: Callable[[], Awaitable[None]]) -> None:
+    async def _every(self, seconds: float, what: str, step: Callable[[], Awaitable[Any]]) -> None:
         """Again and again. A source that fails is trouble once it has failed for ten seconds."""
         failing_since: Optional[float] = None
         while True:
@@ -170,26 +175,36 @@ class TriggerService:
     # ── the sources ──────────────────────────────────────────────────────────
 
     def _price(self, conid: int, quote: Dict[str, Any]) -> None:
-        """From the listener's thread. While this loop is busy the lowest, the highest and the last price of an instrument
-        are kept: no level that was reached is missed, whatever the market does, and no more than three wait."""
+        """From the listener's thread. While this loop is busy the turns of a price are kept: between two of them it went one
+        way only, so that every level it crossed, however often, lies between them."""
         with self.prices_lock:
             seen = self.prices.get(conid)
-            self.prices[conid] = [quote] * 3 if seen is None else [min(seen[0], quote, key=lambda each: each['price']),
-                                                                   max(seen[1], quote, key=lambda each: each['price']), quote]
+            turns = self.prices[conid] = seen if seen is not None else []
+            if len(turns) > 1 and (turns[-1]['price'] - turns[-2]['price']) * (quote['price'] - turns[-1]['price']) >= 0:
+                turns[-1] = quote
+            else:
+                turns.append(quote)
+            if len(turns) > TURNS_AT_ONCE:
+                del turns[1]
+                self.trouble['prices that were not looked at'] = 'they came faster than they could be: a level that was reached for a moment may have been missed'
         if seen is None:
             self.loop.call_soon_threadsafe(self._look_at_prices, conid)
 
     def _look_at_prices(self, conid: int) -> None:
         with self.prices_lock:
-            seen = self.prices.pop(conid, [])
-        for quote in sorted({id(each): each for each in seen}.values(), key=lambda each: each['at']):
+            turns = self.prices.pop(conid, [])
+        for number, quote in enumerate(turns):
             try:
                 self.price(conid, quote)
                 self.trouble.pop('what is found', None)
-            except Exception as ex:                 # where it stood before is kept, and the next price is compared with that
+            except Exception as ex:                 # it is looked at again, and those after it: a level that was reached is not forgotten
                 if 'what is found' not in self.trouble:
                     logging.warning('triggers: what a price means cannot be written down (%s: %s)', type(ex).__name__, ex)
                 self.trouble['what is found'] = f'{type(ex).__name__}: {ex}'
+                with self.prices_lock:
+                    self.prices[conid] = [*turns[number:], *self.prices.get(conid, [])][:TURNS_AT_ONCE]
+                self.loop.call_later(1.0, self._look_at_prices, conid)
+                return
 
     def price(self, conid: int, quote: Dict[str, Any]) -> None:
         listing = next((each for trigger in self._asked(PRICE) for each in trigger.spec['listings'].values() if each['conId'] == conid), None)
@@ -197,10 +212,21 @@ class TriggerService:
             self._fired(self.book.level(quote['at'], conid, PRICE, quote['price'], {
                 'kind': PRICE, 'conid': conid, **quote, 'instrument': instrument_of(listing)}, now=self.clock()))
 
+    async def ask_trader(self) -> None:
+        """Does it hear from IB? While it does not, no order ends and no price moves for anybody here to see: that
+        nothing came then says nothing."""
+        if not self._asked(ORDER, PRICE, POSITION):
+            return
+        began = self.clock()
+        stated = await self._on('sdk', self.mmr.link_to_ib)
+        if stated:
+            raise ConnectionError(stated)
+        self.trader_at = began
+
     async def pass_time(self) -> None:
         now = self.clock()
-        if 'prices' not in self.trouble:
-            self.read_to[PRICE] = now
+        if 'prices' not in self.trouble and self.trader_at is not None:
+            self.read_to[PRICE] = min(now, self.trader_at)
         self._fired(self.book.tick(now, self.read_to))
         self.something.set()                # a batch may have become ready
 
@@ -225,13 +251,21 @@ class TriggerService:
         except FileNotFoundError:
             return 0                        # nothing was ever written; what is written later counts
 
+    def _complete(self) -> float:
+        """Up to when the strategy service says that the log of signals has all of them."""
+        row = self._log(SIGNAL).execute('SELECT up_to FROM complete').fetchone()
+        return float(row[0]) if row else 0.0
+
     async def read_log(self, kind: str) -> None:
-        """All that is new in a log. Only when that is all is it known what did not happen."""
+        """All that is new in a log. Only when that is all is it known what did not happen, and only up to where the log
+        is complete: the strategy service says it of the signals, trader_service of what becomes of orders."""
         asking = self._asked(kind)
         if not asking:
             return
         while True:
-            began, after = self.clock(), max(self.book.place(kind) or 0, min(trigger.since.get(kind, 0) for trigger in asking))
+            began = self.clock()
+            complete = await self._on('logs', self._complete) if kind == SIGNAL else self.trader_at
+            after = max(self.book.place(kind) or 0, min(trigger.since.get(kind, 0) for trigger in asking))
             rows = await self._on('logs', self._rows_after, kind, after)
             if not rows and after > (newest := await self._on('logs', self._newest, kind)):
                 logging.warning('triggers: the log of %ss ends at %s and was read to %s: another one was put in its place, and is read from its end', kind, newest, after)
@@ -239,24 +273,42 @@ class TriggerService:
                 for trigger in asking:
                     trigger.since[kind] = min(trigger.since.get(kind, 0), newest)
             for number, payload in rows:
-                try:
-                    said = recorded_event(payload)
-                except (ValueError, KeyError, TypeError, AttributeError) as ex:
-                    said = None             # one that cannot be read does not stand in the way of those after it
-                    logging.warning('triggers: row %s of the log of %ss cannot be read (%s: %s)', number, kind, type(ex).__name__, ex)
-                if said is None:
-                    self.book.set_place(kind, number)
-                else:
-                    self._fired(self.book.event(said[0], self.clock(), said[1], said[2], place=number))
+                self._row(kind, number, payload)
+                await asyncio.sleep(0)              # whoever waits for an answer, or says that it is there, gets a turn
             if len(rows) < EVENTS_AT_ONCE:
-                self.read_to[kind] = began
+                if complete is not None:
+                    self.read_to[kind] = min(began, complete)
+                if kind == SIGNAL and began - (complete or 0.0) > 30:
+                    raise ConnectionError(f'strategy_service has said nothing since {dt.datetime.fromtimestamp(complete or 0.0):%d %b %H:%M:%S}: signals are known up to then')
                 return
 
-    async def read_holdings(self) -> None:
+    def _row(self, kind: str, number: int, payload: str) -> None:
+        try:
+            if kind == SIGNAL and (said := json.loads(payload)).get('event_type') == LOST:
+                logging.warning('triggers: %s signal(s) could not be written down by strategy_service', said['count'])
+                self.book.lose(kind, int(said['count']), number)
+                return
+            event = recorded_event(payload)
+        except (ValueError, KeyError, TypeError, AttributeError) as ex:
+            event = None                        # one that cannot be read does not stand in the way of those after it
+            logging.warning('triggers: row %s of the log of %ss cannot be read (%s: %s)', number, kind, type(ex).__name__, ex)
+        if event is None:
+            self.book.set_place(kind, number)
+        else:
+            self._fired(self.book.event(event[0], self.clock(), event[1], event[2], place=number))
+
+    async def read_holdings(self) -> Dict[Tuple[int, str], float]:
+        """``{(conId, symbol): the day's result in percent}``."""
+        days: Dict[Tuple[int, str], float] = {}
         if not self._asked(POSITION):
-            return
-        began, frame, unknown = self.clock(), await self._on('sdk', self.mmr.portfolio), []
-        for row in ([] if frame is None or frame.empty else frame.to_dict('records')):
+            return days
+        def held() -> list:
+            # What trader_service remembers can be sold already, or another account's: what the positions read does not report is left out.
+            frame = self.mmr.portfolio()
+            return [] if frame is None or frame.empty else [
+                row for row, unconfirmed in zip(frame.to_dict('records'), self.mmr.unconfirmed_portfolio_rows(frame)) if not unconfirmed]
+        began, rows, unknown = self.clock(), await self._on('sdk', held), []
+        for row in rows:
             result = day_result_pct(row)
             if not row.get('position'):
                 continue
@@ -264,6 +316,7 @@ class TriggerService:
                 unknown.append(str(row['symbol']))
                 continue
             conid = int(row['conId'])
+            days[conid, str(row['symbol'])] = result
             self._fired(self.book.level(self.clock(), conid, POSITION, result, {
                 'kind': POSITION, 'conid': conid, 'symbol': row['symbol'], 'position': row['position'], 'day_pct': round(result, 2),
                 'day_result': row['dailyPNL'], 'market_price': row.get('mktPrice'), 'currency': row.get('currency'), 'instrument': {
@@ -273,6 +326,7 @@ class TriggerService:
         else:
             self.trouble.pop('the day of a holding', None)
             self.read_to[POSITION] = began
+        return days
 
     def _contracts(self) -> Dict[int, Contract]:
         return {listing['conId']: Contract(**listing['contract']) for each in self._asked(PRICE) for listing in each.spec['listings'].values()}
@@ -346,9 +400,12 @@ class TriggerService:
         return {'conId': contract.conId, 'contract': contract_record(contract), 'quoted_in': self._quoted_in(contract)}
 
     def _quoted_in(self, contract: Any) -> str:
-        """``USD``; ``1/100 GBP`` where IB quotes in pence."""
+        """``USD``; ``1/100 GBP`` where IB quotes in pence; ``not known`` where it may and nobody could say."""
         magnifier = self.mmr._price_magnifier_of(contract)
-        return contract.currency if magnifier == 1 else f'1/{magnifier:g} {contract.currency}'
+        if magnifier != 1:
+            return f'1/{magnifier:g} {contract.currency}'
+        asked = may_be_magnified(getattr(contract, 'secType', ''), getattr(contract, 'currency', ''))
+        return 'not known' if asked and contract.conId not in getattr(self.mmr, '_price_magnifiers', {}) else contract.currency
 
     def _strategies_named(self, patterns: List[str]) -> List[str]:
         try:
@@ -365,7 +422,7 @@ class TriggerService:
         until = self.loop.time() + 5.0
         while any(str(leaf.index) not in trigger.watched for leaf in prices) and self.loop.time() < until:
             await asyncio.sleep(0.1)
-        notes = []
+        notes = await self._which_are_there(trigger)
         for leaf in prices:
             listing = trigger.spec['listings'][str(leaf.index)]
             value, instrument = trigger.watched.get(str(leaf.index)), instrument_of(listing)
@@ -381,24 +438,51 @@ class TriggerService:
                 notes.append(f'{what}: IB sends {data} data, the account has no live data for it')
         return list(dict.fromkeys(notes))
 
+    async def _which_are_there(self, trigger: Trigger) -> List[str]:
+        """The holdings that a trigger asks for and that have come to its level already: they are not told of."""
+        leaves = [leaf for leaf in trigger.leaves if leaf.kind == POSITION]
+        if not leaves:
+            return []
+        try:
+            days = await self.read_holdings()
+        except Exception as ex:
+            return [f'the holdings cannot be read ({type(ex).__name__}: {ex}): they are asked for again every 15 s']
+        notes = []
+        for leaf in leaves:
+            asked = {symbol: day for (_conid, symbol), day in days.items() if leaf.subject == 'any' or symbol.upper() == leaf.subject.upper()}
+            if not asked:
+                notes.append(f'there is no holding of {leaf.subject}' if leaf.subject != 'any' else 'there is no holding with a result of the day')
+            there = [f'{symbol} {day:+.1f}%' for symbol, day in asked.items() if conditions.is_there(leaf, day)]
+            if there:
+                notes.append(f'{", ".join(there)}: {"loses" if leaf.test == "loses_pct" else "gains"} {leaf.level:g}% already: fires when it comes back there')
+        return notes
+
     async def unregister(self, agent: str, name: str) -> dict:
         trigger, untold = self.book.remove(agent, name)
         return {'trigger': trigger.name, 'agent': trigger.agent, 'fired': trigger.fired, 'signals_not_told': untold}
 
     # ── the inbox ────────────────────────────────────────────────────────────
 
-    def _reads(self, agent: str, reader: str) -> str:
+    def _reads(self, agent: str, reader: str, comes: bool = False) -> str:
         """The agent, of whom ``reader`` is the one that takes the calls; ``ValueError`` when that is another."""
         agent, now = named(agent, 'an agent'), self.clock()
-        self.book.reads(agent, reader, now + (RUNNER_HOLDS_S if reader.startswith('run:') else 0.0), now)
+        self.book.reads(agent, reader, now + (RUNNER_HOLDS_S if reader.startswith('run:') else 0.0), now, comes)
         return agent
 
-    async def hold(self, agent: str, reader: str, there: bool = True) -> bool:
-        """A runner is there; ``there`` False: it has ended, and nothing of it is left."""
-        agent = self._reads(agent, reader)
-        if not there:
-            self.book.reads(agent, reader, self.clock(), self.clock())
+    async def hold(self, agent: str, reader: str, comes: bool = False) -> bool:
+        """A runner comes, or is still there."""
+        self._reads(agent, reader, comes)
         return True
+
+    async def leave(self, agent: str, reader: str) -> bool:
+        """It has ended, and nothing of it is left."""
+        agent = self._reads(agent, reader)
+        self.book.reads(agent, reader, self.clock(), self.clock(), comes=False)
+        return True
+
+    async def reads(self, agent: str, reader: str) -> bool:
+        """Is it still this one that takes the calls? Asked before a call is handed on that took a while to prepare."""
+        return self.book.reader(named(agent, 'an agent')) == reader
 
     async def begin(self, agent: str, call: int, reader: str) -> bool:
         """The runner that takes the calls will act on this one. False: that was done twice already."""
@@ -412,7 +496,7 @@ class TriggerService:
     async def wait(self, agent: str, reader: str, done: Optional[int] = None, outcome: str = '', timeout_s: float = 0.0, new: bool = True) -> dict:
         """The next call of the agent, waited for at most ``timeout_s`` (25). ``done``: the call it is done with.
         ``new`` False: only one that was given before and is not done."""
-        agent = self._reads(agent, reader)
+        agent = self._reads(agent, reader, comes=not reader.startswith('run:'))
         if done is not None:
             self.book.done(agent, int(done), str(outcome or ''), self.clock())
         until = self.loop.time() + min(max(0.0, float(timeout_s)), MAX_WAIT_S)

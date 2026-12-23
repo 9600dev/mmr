@@ -625,12 +625,12 @@ def test_the_gap_is_between_two_beginnings(book):
 def test_who_takes_the_calls_outlives_a_restart(tmp_path):
     path = str(tmp_path / 'triggers.sqlite')
     book = TriggerBook(path)
-    book.reads('default', 'run:a', T0 + 180, T0)
+    book.reads('default', 'run:a', T0 + 180, T0, comes=True)
     book.close()
     book = TriggerBook(path)
     with pytest.raises(ValueError, match='may go on for 80 s'):
-        book.reads('default', 'run:b', T0 + 280, T0 + 100)
-    book.reads('default', 'run:b', T0 + 400, T0 + 180)
+        book.reads('default', 'run:b', T0 + 280, T0 + 100, comes=True)
+    book.reads('default', 'run:b', T0 + 400, T0 + 180, comes=True)
     assert book.reader('default') == 'run:b'
     book.close()
 
@@ -657,3 +657,129 @@ def test_one_input_is_dealt_with_in_a_few_milliseconds(book):
     for number in range(20):
         _signal(book, T0 + 5000 + number)
     assert (time.perf_counter() - began) / 20 < 0.05
+
+
+# ── the third review (2026-12-23) ────────────────────────────────────────────
+
+def test_a_runner_that_was_replaced_never_comes_back(book):
+    """Its hold had run out, another one took the call, finished it and left: then the first said that it was still there, and was believed."""
+    _add(book, when_busy='latest')
+    _signal(book, T0)
+    book.reads('default', 'run:a', T0 + 180, T0, comes=True)
+    book.take('default', T0, by='run:a'), book.begin('default', 1, 'run:a', T0)
+    book.reads('default', 'run:a', T0 + 400, T0 + 200, comes=False)                       # late, and nobody had come: it is still the one
+    book.reads('default', 'run:b', T0 + 600, T0 + 500, comes=True)
+    book.done('default', 1, 'closed by b', T0 + 510)
+    book.reads('default', 'run:b', T0 + 510, T0 + 510, comes=False)
+    with pytest.raises(ValueError, match='another reader has taken'):
+        book.reads('default', 'run:a', T0 + 700, T0 + 520, comes=False)
+    book.done('default', 1, 'bought 10', T0 + 530)
+    assert book.calls('default')[0]['outcome'] == 'closed by b'                            # what came of it was said, and stands
+
+
+def test_nothing_is_known_of_a_price_that_never_came(book):
+    """after a signal unless the price goes above 10 within 5 s: no price at all, and it fired at 6."""
+    _add(book, when={'after': SIGNAL, 'unless': {'price': 'F', 'above': 10}, 'within': 5}, listings={'1': {'conId': 1}}, repeat=True)
+    _signal(book, T0)
+    assert book.tick(T0 + 50, T0 + 50) == []
+    book.level(T0 + 51, 1, 'price', 9.0, {'kind': 'price', 'symbol': 'AAPL'})
+    _signal(book, T0 + 52)
+    assert book.tick(T0 + 99, T0 + 99) == ['t']
+
+
+def test_an_absence_due_just_before_the_end_is_waited_for_and_not_for_ever(book):
+    absent = {'after': {'price': 'F', 'above': 10}, 'unless': {'price': 'F', 'below': 5}, 'within': 5}
+    for name in ('told', 'blind'):
+        _add(book, name, when=absent, listings={'0': {'conId': 5}, '1': {'conId': 5}}, expires_s=7)
+    _price(book, T0, 9.0), _price(book, T0 + 1, 11.0)
+    assert book.tick(T0 + 7, {'price': T0 + 7}) == [] and len(book.active()) == 2           # known up to 5, due at 6
+    assert book.tick(T0 + 9, {'price': T0 + 9}) == ['told', 'blind']
+    _add(book, 'later', when=absent, listings={'0': {'conId': 5}, '1': {'conId': 5}}, expires_s=7, now=T0 + 10)
+    _price(book, T0 + 11, 9.0), _price(book, T0 + 12, 11.0)
+    book.tick(T0 + 100)
+    assert len(book.active()) == 1
+    book.tick(T0 + 17 + books.LATE_S)
+    assert book.listed(None, True)[0]['state'] == 'expired'
+
+
+def test_what_was_decided_stands_after_a_restart_too(tmp_path):
+    """A row from long ago that turned up late counted as from the moment all had been read, or as from long ago: it depended on a restart in between."""
+    fired = []
+    for restarts in (False, True):
+        path = str(tmp_path / f'{restarts}.sqlite')
+        book = TriggerBook(path)
+        _add(book, when={'then': [SIGNAL, FILLED], 'within': 30})
+        book.tick(T0 + 100, T0 + 100)
+        _fill(book, T0 + 110)
+        if restarts:
+            book.close()
+            book = TriggerBook(path)
+        fired.append(_signal(book, T0 + 1, now=T0 + 200))
+        book.close()
+    assert fired[0] == fired[1]
+
+
+def test_latest_goes_by_when_it_happened_and_not_by_when_it_was_read(book):
+    _add(book, repeat=True, when_busy='latest')
+    book.tick(T0 + 100, T0 + 100)
+    _signal(book, T0 + 30, 'NEW', now=T0 + 101), _signal(book, T0 + 1, 'OLD', now=T0 + 101)
+    assert _symbols(book.take('default', T0 + 102)[0]) == ['NEW']
+
+
+def test_a_move_while_a_trigger_rests_stands_in_the_way(book):
+    """any(a BUY unless the price moves 10% within 10 s, a SELL) resting for 5 s: the move came while it rested."""
+    _add(book, when={'any': [{'after': {'signal': 'any', 'action': 'BUY'}, 'unless': {'price': 'F', 'moves_pct': 10}, 'within': 10}, {'signal': 'any', 'action': 'SELL'}]},
+         listings={'1': {'conId': 1}}, repeat=True, cooldown_s=5)
+    book.level(T0, 1, 'price', 100.0, {'kind': 'price', 'symbol': 'AAPL'})
+    _signal(book, T0 + 1), _signal(book, T0 + 2, action='SELL')
+    book.level(T0 + 3, 1, 'price', 120.0, {'kind': 'price', 'symbol': 'AAPL'}), book.level(T0 + 5, 1, 'price', 100.0, {'kind': 'price', 'symbol': 'AAPL'})
+    assert book.tick(T0 + 50, T0 + 50) == [] and book.active()[0].fired == 1
+
+
+def test_a_call_counts_when_it_was_begun(book):
+    """Given at 3 and begun a day later: the day and the gap counted from the 3."""
+    book.limits('default', 1, 30)
+    _add(book, repeat=True, when_busy='queue')
+    _signal(book, T0), _signal(book, T0 + 1)
+    book.take('default', T0 + 3, by='run:a'), book.begin('default', 1, 'run:a', T0 + 86_404)
+    book.done('default', 1, now=T0 + 86_404)
+    assert '29 s away' in book.take('default', T0 + 86_405, by='run:a')[1] and '1 calls in 24 hours' in book.take('default', T0 + 86_500, by='run:a')[1]
+
+
+def test_a_loss_that_nobody_was_told_of_is_never_forgotten(book):
+    _add(book)
+    _signal(book, T0)
+    for day in (91, 182, 400):
+        book.tick(T0 + day * 86_400, T0 + day * 86_400)
+    assert book.take('default', T0 + 401 * 86_400)[0]['dropped'] == [{'trigger': 't', 'signals': 1}]
+
+
+def test_a_file_whose_making_was_cut_off_is_made_again(tmp_path, monkeypatch):
+    """After the first table it was "of another version", and had to be moved away by hand."""
+    path = str(tmp_path / 'triggers.sqlite')
+    with monkeypatch.context() as broken:
+        broken.setattr(books, '_SCHEMA', books._SCHEMA.replace('CREATE TABLE IF NOT EXISTS agents', 'CREATE NONSENSE'))
+        with pytest.raises(sqlite3.OperationalError):
+            TriggerBook(path)
+    book = TriggerBook(path)
+    _add(book)
+    book.close()
+
+
+def test_rows_that_the_log_says_are_missing_are_losses(book):
+    _add(book, 'signals', when_busy='drop'), _add(book, 'orders', when=FILLED), _add(book, 'later', since={'signal': 9})
+    book.lose('signal', 4, 8)
+    assert [(each.name, each.dropped) for each in book.active()] == [('signals', 4), ('orders', 0), ('later', 0)] and book.place('signal') == 8
+
+
+def test_ten_dense_triggers_are_dealt_with_at_once(book):
+    """Ten triggers of many leaves, each with all it keeps unspent and one part missing: 581 ms for a signal."""
+    import time
+    for number in range(10):
+        _add(book, f't{number}', when={'all': [*[{'signal': 'orb'}] * (len('0123456789') + 1), FILLED], 'within': '1d'}, repeat=True)
+    for trigger in book.active():
+        trigger.happened = [books.Occurrence(10_000 + number, T0 + number, tuple(range(11)), 1, 'AAPL') for number in range(books.MAX_KEPT)]
+    began = time.perf_counter()
+    for number in range(5):
+        _signal(book, T0 + 5000 + number)
+    assert (time.perf_counter() - began) / 5 < 0.08

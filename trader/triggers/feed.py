@@ -74,10 +74,12 @@ class PriceFeed:
         consume(self.mmr._rpc.rpc(return_type=float, timeout=5.0).view_contract(contract, False, self.viewer))
 
     def want(self, contract: Contract) -> None:
-        """Ask for the stream; raises what the service says of the contract."""
+        """Ask for the stream; raises what the service says of the contract. Until it has answered the stream may be there."""
+        conid = int(contract.conId)
+        self.ending = {**self.ending, conid: time.monotonic() + ENDS_WITHIN_S}
         self._view(contract)
-        self.wanted = {**self.wanted, int(contract.conId): contract}
-        self.ending.pop(int(contract.conId), None)
+        self.wanted = {**self.wanted, conid: contract}
+        self.ending = {number: until for number, until in self.ending.items() if number != conid}
         self._listens()
 
     def open(self) -> Set[int]:

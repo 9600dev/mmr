@@ -33,9 +33,9 @@ import itertools
 import math
 import re
 from dataclasses import dataclass, field
-from typing import Any, Callable, Dict, Iterable, List, Optional, Sequence, Tuple
+from typing import Any, Dict, Iterable, List, Optional, Sequence, Set, Tuple
 
-MAX_LEAVES = 20
+MAX_LEAVES = 12
 MAX_TIMES = 50
 MAX_WINDOW_S = 7 * 86400.0
 _UNITS = {'s': 1, 'm': 60, 'h': 3600, 'd': 86400}
@@ -160,11 +160,11 @@ def _leaf(document: dict, kind: str, index: int) -> Leaf:
                         if _text(document, name))
         kind_of, month = dict(listing).get('sec_type', '').upper(), dict(listing).get('expiration')
         if kind_of not in ('', *PRICED):
-            raise ValueError(f'the price of a {kind_of} cannot be watched; "sec_type" is one of {", ".join(PRICED)}')
+            raise ValueError(f'the price of {kind_of} cannot be watched; the type (--sectype, "sec_type") is one of {", ".join(PRICED)}')
         if month and kind_of not in ('', 'FUT'):
             raise ValueError(f'an "expiration" is a future\'s, and this says {kind_of}')
         if kind_of == 'FUT' and not month:
-            raise ValueError('a future is named by its month: "expiration": "2027-03"')
+            raise ValueError('a future is named by its month too: --expiration 2027-03, or "expiration": "2027-03"')
         return Leaf(index, kind, subject, test, _number(document, test), listing=listing)
     if kind == POSITION:
         _only(document, POSITION, 'loses_pct', 'gains_pct')
@@ -235,13 +235,13 @@ def parse(document: Any) -> Any:
         if same and any(isinstance(part, Join) and not _of_one_instrument(part) for part in parts):
             raise ValueError(f'"{how}" joins things about one instrument, and a join inside it says "same_symbol": false: '
                                'say it here too')
-        if same and _instruments(join, _symbol_of) == set():
+        if not _alternatives(join, {}):
             named = sorted({leaf.names_an_instrument for leaf in leaves(join)} - {''})
             raise ValueError(f'{" and ".join(named)} are different instruments, and "{how}" joins things about one: '
                                'state "same_symbol": false')
-        least = max(map(_shortest, parts))
+        least = _shortest(join)
         if how != 'after' and least > within:
-            raise ValueError(f'"{how}" is within {within:g} s, and a part of it takes {least:g} s by itself')
+            raise ValueError(f'"{how}" is within {within:g} s, and what it joins takes {least:g} s at least')
         return join
 
     return read(document)
@@ -253,12 +253,24 @@ def check_instruments(node: Any, conids: Dict[int, int]) -> None:
     if isinstance(node, Join):
         for part in node.parts:
             check_instruments(part, conids)
-        if node.how != 'any' and node.same_symbol and _instruments(node, lambda leaf: str(conids.get(leaf.index, ''))) == set():
+        if not _alternatives(node, conids):
             raise ValueError(f'"{node.how}" joins things about one instrument, and these prices are of two: state "same_symbol": false')
 
 
-def _symbol_of(leaf: Leaf) -> str:
-    return leaf.names_an_instrument.upper()
+def _alternatives(node: Any, conids: Dict[int, int]) -> Set[Tuple[str, int]]:
+    """The instruments a match of it can be about, as (symbol, conId); '' and 0: any. Empty: none."""
+    if isinstance(node, Leaf):
+        return {(node.names_an_instrument.upper(), conids.get(node.index, 0))}
+    parts = [_alternatives(part, conids) for part in node.parts]
+    if node.how == 'any':
+        return set().union(*parts)
+    if not node.same_symbol:
+        return {('', 0)} if all(parts) else set()
+    together = parts[0]
+    for part in parts[1:]:
+        together = {(one or other, first or second) for one, first in together for other, second in part
+                    if (not one or not other or one == other) and (not first or not second or first == second)}
+    return together
 
 
 def _shortest(node: Any) -> float:
@@ -271,17 +283,6 @@ def _shortest(node: Any) -> float:
 
 def _of_one_instrument(node: Any) -> bool:
     return isinstance(node, Leaf) or ((node.how == 'any' or node.same_symbol) and all(map(_of_one_instrument, node.parts)))
-
-
-def _instruments(node: Any, name: Callable[[Leaf], str]) -> Optional[set]:
-    """The instruments a match of it can be about; None: any."""
-    if isinstance(node, Leaf):
-        return {name(node)} if name(node) else None
-    parts = [_instruments(part, name) for part in node.parts]
-    if node.how == 'any':
-        return None if None in parts else set().union(*parts)
-    named = [part for part in parts if part is not None]
-    return None if not named or not node.same_symbol else set.intersection(*named)
 
 
 def _is_an_event(node: Any) -> bool:
@@ -340,7 +341,11 @@ def _newest_start(matches: Sequence[Match]) -> List[Match]:
 
 def _all_of(node: Join, happened: Sequence[Occurrence], now: float) -> Iterable[Match]:
     """For every moment at which one part is complete: that part, and of each other the newest up to there."""
-    parts = [_matches(part, happened, now) for part in node.parts]
+    parts = []
+    for part in sorted(node.parts, key=lambda each: isinstance(each, Join)):         # the cheap ones first: while one is missing there is nothing to put together
+        parts.append(_matches(part, happened, now))
+        if not parts[-1]:
+            return
     ends = [[match.last for match in part] for part in parts]
     newest = [_newest_start(part) for part in parts]
     for index, part in enumerate(parts):
@@ -351,6 +356,8 @@ def _all_of(node: Join, happened: Sequence[Occurrence], now: float) -> Iterable[
 
 
 def _one_after_the_other(node: Join, happened: Sequence[Occurrence], now: float) -> Iterable[Match]:
+    if any(isinstance(part, Leaf) and not _matches(part, happened, now) for part in reversed(node.parts)):
+        return []
     chains = _matches(node.parts[0], happened, now)
     for part in node.parts[1:]:
         ends, newest, longer = [chain.last for chain in chains], _newest_start(chains), []

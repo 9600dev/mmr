@@ -30,8 +30,16 @@ class TriggerServiceApi(RPCHandler):
         return await self.service.finish(agent, call, reader, outcome)
 
     @rpcmethod
-    async def hold(self, agent: str, reader: str, there: bool = True) -> bool:
-        return await self.service.hold(agent, reader, there)
+    async def hold(self, agent: str, reader: str, comes: bool = False) -> bool:
+        return await self.service.hold(agent, reader, comes)
+
+    @rpcmethod
+    async def leave(self, agent: str, reader: str) -> bool:
+        return await self.service.leave(agent, reader)
+
+    @rpcmethod
+    async def reads(self, agent: str, reader: str) -> bool:
+        return await self.service.reads(agent, reader)
 
     @rpcmethod
     async def listed(self, agent: Optional[str] = None, everything: bool = False) -> dict:

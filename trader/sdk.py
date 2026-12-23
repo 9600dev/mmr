@@ -1290,6 +1290,15 @@ class MMR:
         return [(str(account), str(con_id)) not in reported
                 for account, con_id in zip(portfolio['account'], portfolio['conId'])]
 
+    def link_to_ib(self) -> str:
+        """'' while trader_service hears from IB; else why it does not. Raises when trader_service itself does not answer."""
+        stated = consume(self._rpc.rpc(return_type=dict, timeout=5.0).get_status())
+        for name, words in (('ib_connected', 'trader_service is not connected to the gateway'), ('ib_upstream_connected', 'the gateway is not connected to IBKR'),
+                            ('ib_setup_complete', 'trader_service is still starting'), ('ib_answering', 'IB does not answer')):
+            if stated.get(name) is False:
+                return words
+        return ''
+
     def _approval_required(self) -> bool:
         """Whether the running trader_service gates opens behind an approved
         proposal. Asked of the service (its effective value, env overrides

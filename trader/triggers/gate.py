@@ -6,6 +6,8 @@ tool needs). The harness gets no shell, so what is refused here cannot be done:
 * only the commands of ``READS`` and ``ACTS`` are run, as the parser of ``mmr`` itself reads the
   line, and each still passes ``mmr``'s own checks: the role (``MMR_ROLE``), the risk gate, approvals;
 * triggers are set and removed for the agent that is called, and for no other;
+* where a call may have traded before (or nobody's rights cover it) only ``READS`` and ``REDUCES`` are run: whatever
+  the LLM understood, nothing is bought twice;
 * every command is written down BEFORE it is started, and what came of it after, by a process of its
   own (``keep``) that no end of the harness or of this server reaches: a call that was cut off can be
   told from one that did nothing (``actions.jsonl`` of the call's directory);
@@ -60,12 +62,16 @@ ACTS = _each(propose='', approve='', reject='', buy='', sell='', options='buy se
              to_market='', resize_positions='', triggers='add remove', universe='add create', group='create add remove set')
 
 
+# Of these, what cannot open or enlarge a position.
+REDUCES = _each(reject='', cancel='', cancel_all='', close='', close_all_positions='', protect='', triggers='add remove')
+
+
 class Read(NamedTuple):
     """A command line as the parser of ``mmr`` reads it; ``text``: it ends there, with its help or a refusal."""
     command: str
     action: Optional[str]
     capability: str
-    agent: str
+    args: Any
     text: str
 
 
@@ -76,10 +82,10 @@ def read(words: List[str]) -> Read:
         with contextlib.redirect_stderr(said), contextlib.redirect_stdout(said):
             args = cli.build_parser().parse_args(words)
     except SystemExit:
-        return Read('', None, '', '', said.getvalue().strip() or 'mmr cannot read this command')
+        return Read('', None, '', None, said.getvalue().strip() or 'mmr cannot read this command')
     command = cli._role_surface()[args.command]
     action = getattr(args, command.dest, None) if command.dest else None
-    return Read(command.canonical, command.actions.get(action, action), cli._capability_of(args.command, args), getattr(args, 'agent', ''), '')
+    return Read(command.canonical, command.actions.get(action, action), cli._capability_of(args.command, args), args, '')
 
 
 class Actions:
@@ -112,7 +118,8 @@ def keep(directory: Path, number: int, words: List[str]) -> None:
     with the harness, and it has its limit whoever is left to wait for it."""
     with open(directory / f'{number}.out', 'w') as out, open(directory / f'{number}.err', 'w') as err:
         process = subprocess.Popen([sys.executable, '-m', 'trader.cli_front', '--json', *words], stdin=subprocess.DEVNULL, stdout=out, stderr=err, process_group=0)
-        Actions(directory).write(number, child=process.pid)
+        with contextlib.suppress(OSError):                          # it runs: whatever can be written, it is seen to its end
+            Actions(directory).write(number, child=process.pid)
         try:
             status: Optional[int] = process.wait(SECONDS)
         except subprocess.TimeoutExpired:
@@ -133,7 +140,7 @@ def answer_of(directory: Path, number: int, most: int) -> str:
     return ''
 
 
-def run(directory: Path, agent: str, command: Any) -> Tuple[str, bool]:
+def run(directory: Path, agent: str, command: Any, only_reduces: bool = False) -> Tuple[str, bool]:
     """``(answer, was it refused?)`` of one command line."""
     actions = Actions(directory)
     number = actions.number + 1
@@ -154,9 +161,11 @@ def run(directory: Path, agent: str, command: Any) -> Tuple[str, bool]:
     said = (line.command, line.action)
     if not (said in ACTS or (said in READS and line.capability == 'READ')):
         return refused(f'`{" ".join(part for part in said if part)}` is not for a called LLM: it reads, trades and sets its own triggers, no more')
-    if line.command == 'triggers' and line.agent != agent:
+    if only_reduces and said not in REDUCES and said not in READS:
+        return refused(f'`{" ".join(part for part in said if part)}` can open or enlarge a position, and this call may not: see `only_reduces`. You can cancel, close and protect')
+    if line.command == 'triggers' and getattr(line.args, 'agent', None) != agent:
         words = [*words[:2], '--as', agent, *words[2:]] if line.action else ['triggers', 'list', '--as', agent]
-        if (theirs := read(words).agent) != agent:           # it states one itself
+        if (theirs := read(words).args.agent) != agent:      # it states one itself
             return refused(f'these are the triggers of {theirs}, and you are {agent}')
     with starting(directory, shuts=False):
         if not is_open(directory):
@@ -164,7 +173,8 @@ def run(directory: Path, agent: str, command: Any) -> Tuple[str, bool]:
         actions.write(number, command=shlex.join(words), acts=said in ACTS)
         keeper = subprocess.Popen([sys.executable, '-m', 'trader.triggers.gate', 'keep', str(directory), str(number), *words], stdin=subprocess.DEVNULL,
                                   stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL, start_new_session=True)
-        actions.write(number, pid=keeper.pid)
+        with contextlib.suppress(OSError):                   # from here on it was run, whatever else fails
+            actions.write(number, pid=keeper.pid)
     keeper.wait()
     end = next((line for line in reversed(actions.lines()) if line['number'] == number and 'status' in line), None)
     if end is None or end['status'] is None:
@@ -172,7 +182,7 @@ def run(directory: Path, agent: str, command: Any) -> Tuple[str, bool]:
     return answer_of(directory, number, CHARS), False
 
 
-def serve(directory: Path, agent: str) -> None:
+def serve(directory: Path, agent: str, only_reduces: bool) -> None:
     def answer(number: Any, **content: Any) -> None:
         print(json.dumps({'jsonrpc': '2.0', 'id': number, **content}), flush=True)
 
@@ -191,7 +201,7 @@ def serve(directory: Path, agent: str) -> None:
             answer(number, result={'tools': [TOOL]})
         elif method == 'tools/call' and given.get('name') == 'mmr':
             try:
-                text, failed = run(directory, agent, (given.get('arguments') or {}).get('command'))
+                text, failed = run(directory, agent, (given.get('arguments') or {}).get('command'), only_reduces)
             except Exception as ex:                          # it could not be written down, or not be started: then it was not run
                 text, failed = f'it was not run ({type(ex).__name__}: {ex})', True
             answer(number, result={'content': [{'type': 'text', 'text': text}], 'isError': failed})
@@ -243,40 +253,50 @@ def is_open(directory: Path) -> bool:
         return False
 
 
-def done_in(directory: Path, wait_s: float = SECONDS + 15.0) -> List[Dict[str, Any]]:
+def done_in(directory: Path) -> List[Dict[str, Any]]:
     """What was asked of the gate in this call: ``{command, acts, status, answer}`` or ``{command, refused}``. After the
-    gate was shut: a command that still runs is waited for, and what is left of it after its time is killed. One whose
-    end nobody wrote down has the status 'unknown'."""
-    until, actions = time.monotonic() + wait_s, Actions(directory)
+    gate was shut: a command without an end is waited for until it has one, or its processes are certainly gone, or
+    its time is over; what is left then is killed. One whose end nobody wrote down has the status 'unknown'."""
+    actions = Actions(directory)
     while True:
         commands: Dict[int, Dict[str, Any]] = {}
         for line in actions.lines():
-            commands.setdefault(line['number'], {}).update({key: value for key, value in line.items() if key not in ('number', 'epoch')})
+            commands.setdefault(line['number'], {'epoch': line['epoch']}).update({key: value for key, value in line.items() if key not in ('number', 'epoch')})
         known = [each for each in commands.values() if 'command' in each]
         open_ones = [each for each in known if 'refused' not in each and 'status' not in each]
-        left = [each[name] for each in open_ones for name in ('pid', 'child') if name in each and _runs(each[name])]
-        if not left or time.monotonic() >= until:
-            for pid in left:
-                with contextlib.suppress(ProcessLookupError, PermissionError):
-                    os.killpg(pid, signal.SIGKILL)
+        # Without a number of its process (it could not be written) nothing says that it is gone but its time.
+        left = [each for each in open_ones if time.time() < each['epoch'] + SECONDS + 15.0
+                and ('pid' not in each or any(_runs(each[name]) for name in ('pid', 'child') if name in each))]
+        if not left:
             for each in open_ones:
+                for name in ('pid', 'child'):
+                    if name in each and _runs(each[name], certainly=True):
+                        with contextlib.suppress(ProcessLookupError, PermissionError):
+                            os.killpg(each[name], signal.SIGKILL)
                 each['status'] = 'unknown'
-            return [{key: value for key, value in each.items() if key not in ('pid', 'child')} for each in known]
+            return [{key: value for key, value in each.items() if key not in ('pid', 'child', 'epoch')} for each in known]
         time.sleep(0.2)
 
 
-def _runs(pid: int) -> bool:
-    """Is it there, and one of ours? A number is given to another process some day."""
+def _runs(pid: int, certainly: bool = False) -> bool:
+    """Is it there, and one of ours? A number is given to another process some day. What cannot be found out is
+    ``certainly`` False, and otherwise True: then it is waited for."""
+    try:
+        os.kill(pid, 0)
+    except ProcessLookupError:
+        return False
+    except PermissionError:
+        return not certainly
     try:
         said = Path(f'/proc/{pid}/cmdline').read_text() if os.path.isdir('/proc/self') else subprocess.run(
             ['ps', '-o', 'command=', '-p', str(pid)], capture_output=True, text=True).stdout
     except OSError:
-        return False
-    return 'trader.triggers.gate' in said or 'trader.cli_front' in said
+        said = ''
+    return any(name in said for name in ('trader.triggers.gate', 'trader.cli_front')) if said.strip() else not certainly
 
 
 if __name__ == '__main__':
     if sys.argv[1] == 'keep':
         keep(Path(sys.argv[2]), int(sys.argv[3]), sys.argv[4:])
     else:
-        serve(Path(sys.argv[1]), sys.argv[2])
+        serve(Path(sys.argv[1]), sys.argv[2], sys.argv[3:] == ['only-reduces'])

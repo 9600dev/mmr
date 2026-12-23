@@ -54,17 +54,18 @@ JSON or `@FILE`, and joins may stand inside joins:
   ```
 - What a match used is spent: it takes no part in a second one. It still stands in
   the way of an `unless`.
-- **What did not happen is judged on what was read.** While one of the sources that a
-  trigger asks cannot be read, or is behind, no `unless` of it fires. A row that turns
-  up late counts as from the moment it was read, and says when it happened (`at`).
+- **"It did not happen" is said only of what could have been seen.** No `unless` fires
+  while trader_service does not hear from IB, the strategy service is down, a price has
+  never come, or a source is behind. A row that turns up late counts as from the moment
+  up to which all was known, and says when it happened (`at`).
 - A price fires when it GETS there. One that is above the level already has to
   come back first; `add` says where it stands. Right after `add` nothing is
   known of the past: `moves` counts from the first price seen.
 - A price is of a stock, a currency pair, an index or a future (`--sectype FUT
   --expiration 2027-03`), not of an option. All triggers together watch at most 30:
   the account has about a hundred market-data lines, and strategies and holdings
-  come first. When MMR is behind, the lowest, the highest and the last price since it
-  looked are looked at: a level that was reached is not missed.
+  come first. When MMR is behind, the turns of a price are kept: a level that was
+  crossed is not missed.
 - The price is the last trade, for a currency pair the middle of bid and ask. Where
   the account has no live data for an instrument it is IB's delayed one (unless
   `ib_market_data_type` says otherwise), and the event says "delayed data".
@@ -86,8 +87,9 @@ when `watching` is empty AND `still_waiting` is 0.
   trigger fired: the decision is made on what is true then. They come from a list of
   `mmr` commands that ask a service or a vendor, end by themselves and change nothing
   (another one is refused with the list), with `{symbol}`, `{conid}`, `{currency}`,
-  `{exchange}` and `{sectype}` of the event; at most ten a call, side by side. A symbol
-  alone that could be another listing, or the share of an option, is not asked for.
+  `{exchange}`, `{sectype}` and `{expiration}` of the event; at most ten a call, side by
+  side. A command that would mean another listing than the one that fired, or the share
+  of an option, is not run.
 - **Every event names its instrument**: `F` is a share and its options. `quoted_in` is
   the unit of its price (`1/100 GBP` is a penny), `multiplier` how many units one
   contract is, `at` when it happened (not when it was read or told). What is not known
@@ -115,20 +117,27 @@ mmr triggers run --as night --with claude --model sonnet          # until nothin
 
 - It runs where the LLM is installed and logged in: on this machine, in a
   terminal of yours, not in the container.
-- **The LLM has one tool, `mmr`, and no shell.** The runner starts `claude -p` and
-  `codex exec` without their own tools and without your settings, and gives them a
+- **The LLM acts through one tool, `mmr`, and has no shell.** The runner starts
+  `claude -p` and `codex exec` without your settings and without their own tools, as
+  far as they let themselves be told (Codex keeps a script engine that has no files and
+  no network, and a patch tool that its read-only sandbox refuses), and gives them a
   tool server of its own (`trader/triggers/gate.py`). It runs one command at a time
   from a list: reading, trading, the agent's own triggers. A limit, a filter, the
   roster of strategies, a reservation, a file to run, another LLM and the triggers of
   another agent are not on it. Each command is written down before it is started.
   When the call is over, or the runner is gone, the gate is shut: nothing that is
-  left of the session can begin anything more. Tried with both on 2026-12-23.
+  left of the session can begin anything more. What each is given was read from its
+  request to the model (Claude Code and Codex 0.180, 2026-12-23), not asked of it.
 - `--with "COMMAND ..." --unconfined` starts anything that reads a prompt on standard
   input and prints its answer. MMR has no hold on what it does, and does not know it.
 - **It can trade, on whatever account the stack is logged in to**, live
   included. What bounds it is what bounds a person at this shell: the risk gate,
   `MMR_ROLE` (`MMR_ROLE=proposer mmr triggers run ...` can propose and not
   approve), `require_proposal_approval`.
+- **A trigger is a request of the shell that set it**, and is carried out with its
+  rights or the runner's, whichever are less: a shell that may only propose cannot
+  have a runner approve. Two restricted roles in one call can cancel, close and
+  protect, and open nothing.
 - While it runs nobody else takes the calls of that name: a second runner and
   `mmr triggers wait` are refused, after a restart of the service as well. When it
   was killed another one can start three minutes later: the last command of its LLM
@@ -137,12 +146,13 @@ mmr triggers run --as night --with claude --model sonnet          # until nothin
   document: what fired, its own `--ask` and `--note`, the attached data, and the
   outcomes of the last five calls with the commands they ran. It ends with a line
   `OUTCOME: ...`, which is what the next one is shown.
-- **A call is never blindly repeated.** It is written down as begun before the LLM
-  starts. One that failed or ran out of `--time` is closed with what it ran, and the
-  next session is told. One that was cut off (the machine stopped) may have bought and
-  not placed its stop: it is given once more, to a session that is told so and what ran
-  (`again`, `it_ran`), to put right what is half done. Cut off twice, it is closed as
-  UNKNOWN. After three failures in a row the runner ends.
+- **A call is made once.** It is written down as begun before the LLM starts. One that
+  failed or ran out of `--time` is closed with what it ran, and the next session is
+  told. One that was cut off (the machine stopped) may have bought and not placed its
+  stop: a session is called once to look after it. It is told what ran (`it_ran`), and
+  its tool cancels, closes and protects but **cannot open anything** (`only_reduces`).
+  If that is cut off too, the call is closed as UNKNOWN. After three failures in a row
+  the runner ends.
 - **Money.** `--max-usd` (2) is what a call may cost and `--max-usd-per-day` (20) what
   24 hours may: a call is taken while `--max-usd` is left of the day, and what fires
   meanwhile waits. Claude stops at the first. Codex does not say what it costs: each of
@@ -183,7 +193,7 @@ waits, and `wait` says why it says nothing.
   a viewer. Holdings are read every 15 seconds. Signals are read from a small file
   that the strategy service writes (`trader/data/signal_log.py`), and what became of
   orders from the order journal, twice a second: both are SQLite files that a reader
-  does not lock. **It never opens the trading database**, where an exit has to write
+  does not lock. Each says, or trader_service does, up to when it is complete. **It never opens the trading database**, where an exit has to write
   before it is sent. What was written while the service was down is read when it is
   back. Each source has a thread and a connection of its own.
 - **An event and all that it did are one transaction**: what fired, what it used, what

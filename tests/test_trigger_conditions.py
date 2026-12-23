@@ -53,9 +53,9 @@ def test_joins_nest_and_number_their_leaves():
     ({'count': {'then': [A, B], 'within': 5}, 'times': 2, 'within': 9}, 'of one thing that happens'),
     ({'all': [{'price': 'AAPL', 'above': 1}, {'price': 'MSFT', 'above': 1}], 'within': 5}, 'AAPL and MSFT are different instruments'),
     ({'then': [{'signal': 'a', 'symbol': 'F'}, A, {'order': 'filled', 'symbol': 'GM'}], 'within': 5}, 'F and GM are different instruments'),
-    ({'all': [{'all': [A, B], 'within': 5, 'same_symbol': False}, C], 'within': 5}, 'say it here too'), ({'price': 'F', 'above': 1, 'sec_type': 'OPT'}, 'the price of a OPT cannot be watched'),
+    ({'all': [{'all': [A, B], 'within': 5, 'same_symbol': False}, C], 'within': 5}, 'say it here too'), ({'price': 'F', 'above': 1, 'sec_type': 'OPT'}, 'the price of OPT cannot be watched'),
     ({'price': 'F', 'above': 1, 'sec_type': 'CASH', 'expiration': '2027-03'}, "an \"expiration\" is a future's"), ({'price': 'ES', 'above': 1, 'sec_type': 'FUT'}, 'named by its month'),
-    ({'any': [A] * 21}, 'at most 20'), ({'all': [A, B], 'within': 5, 'same_symbol': 'no'}, 'true or false')])
+    ({'any': [A] * 21}, 'at most 12'), ({'all': [A, B], 'within': 5, 'same_symbol': 'no'}, 'true or false')])
 def test_a_document_that_is_no_condition_is_told_why(document, says):
     with pytest.raises(ValueError) as refused:
         parse(document)
@@ -169,7 +169,7 @@ def _cannot_happen(document):
     def crosses(part):
         return part.get('same_symbol') is False or any(map(crosses, next((part[name] for name in ('any', 'all', 'then') if name in part), [])))
     return any(map(_cannot_happen, parts)) or (document.get('same_symbol') is True and any(map(crosses, parts))) or (
-        how in ('all', 'then') and max(map(least, parts)) > document['within'])
+        (how == 'all' and max(map(least, parts)) > document['within']) or (how == 'then' and sum(map(least, parts)) > document['within']))
 
 
 _LEAF = st.sampled_from([A, B, C])
@@ -235,8 +235,9 @@ def test_a_level_is_reached_by_going_there(document, values, reached):
 
 
 @pytest.mark.parametrize('document, says', [
-    ({'all': [{'after': A, 'unless': B, 'within': '10m'}, C], 'within': '1s'}, 'takes 600 s by itself'),
-    ({'then': [{'after': A, 'unless': B, 'within': 60, 'same_symbol': False}, C], 'within': '1h'}, 'say it here too')])
+    ({'all': [{'after': A, 'unless': B, 'within': '10m'}, C], 'within': '1s'}, 'takes 600 s at least'),
+    ({'then': [{'after': A, 'unless': B, 'within': 60, 'same_symbol': False}, C], 'within': '1h'}, 'say it here too'),
+    ({'then': [{'after': A, 'unless': B, 'within': 5}, {'after': C, 'unless': B, 'within': 5}], 'within': 7}, 'takes 10 s at least')])
 def test_a_join_that_nothing_can_complete_is_refused(document, says):
     with pytest.raises(ValueError, match=says):
         parse(document)
@@ -252,6 +253,9 @@ def test_two_months_of_one_future_are_two_instruments():
     check_instruments(tree, {0: 11, 1: 11})
     check_instruments(parse({'then': [march, june], 'within': 60, 'same_symbol': False}), {0: 11, 1: 12})
     check_instruments(parse({'then': [{'any': [march, june]}, june], 'within': 60}), {0: 11, 1: 12, 2: 12})
+    neither = parse({'then': [{'any': [march, {'signal': 'a', 'symbol': 'GM'}]}, {'any': [june, {'signal': 'a', 'symbol': 'F'}]}], 'within': 60})
+    with pytest.raises(ValueError, match='these prices are of two'):                  # ES and GM, ES and F, GM and ES, GM and F: none is one instrument
+        check_instruments(neither, {0: 11, 2: 12})
 
 
 @pytest.mark.parametrize('text', ['9' * 350 + 's', '0', '-1s', '1w', 'nan'])

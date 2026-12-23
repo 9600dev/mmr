@@ -124,7 +124,8 @@ def add_parser(sub: Any, formatter: Any) -> None:
 
     def action(name: str, words: str) -> Any:
         made = actions.add_parser(name, help=words, epilog=EXAMPLES if name in ('add', 'wait') else None, formatter_class=formatter)
-        made.add_argument('--as', dest='agent', default='default', help='Whose triggers: a name of your own (default: default)')
+        made.add_argument('--as', dest='agent', default=None if name == 'list' else 'default',
+                          help='Whose triggers: a name of your own' + (' (everybody\'s if none is stated)' if name == 'list' else ' (default: default)'))
         return made
 
     listed = action('list', 'The active triggers and how each one stands')
@@ -143,7 +144,7 @@ def add_parser(sub: Any, formatter: Any) -> None:
     add.add_argument('--expires', type=_duration, required=True, help=f'How long it watches: {NO_TIME}')
     add.add_argument('--ask', default='', help='The question to be asked when it fires')
     add.add_argument('--note', default='', help='What you want to be reminded of: why you set it')
-    add.add_argument('--attach', action='append', default=[], help='A reading mmr command to run then, like "snapshot {symbol} --currency {currency}"; also {conid}, {exchange}, {sectype} of what fired. Repeatable')
+    add.add_argument('--attach', action='append', default=[], help='A reading mmr command to run then, like "snapshot {symbol} --currency {currency}"; also {conid}, {exchange}, {sectype}, {expiration} of what fired. Repeatable')
     add.add_argument('--repeat', action='store_true', help='Keep watching after it fired (it fires once otherwise)')
     add.add_argument('--cooldown', type=_duration, default=None, help=f'With --repeat: how long it stays silent after it fired, {NO_TIME}')
     add.add_argument('--priority', type=int, default=0, help='Higher ones come first when several are ready')
@@ -222,7 +223,8 @@ def in_words(event: Dict[str, Any]) -> str:
         symbol = f'{symbol} (conId {event["conid"]})' if event.get('conid') else symbol
     elif what['type'] not in ('STK', 'CASH'):
         symbol = ' '.join(str(part) for part in (symbol, what.get('last_trade'), f'{what["strike"]:g}' if what.get('strike') else None, what.get('right'), what['type']) if part)
-    unit = f' {what["quoted_in"]}' if what.get('quoted_in', 'not known') != 'not known' and what.get('type') != 'CASH' else ''
+    quoted = what.get('quoted_in', 'not known')
+    unit = '' if quoted == 'not known' or what.get('type') == 'CASH' else f' (in {quoted})' if '/' in quoted else f' {quoted}'
     if kind == 'price':
         was = f' (was {event["was"]:g})' if event.get('was') is not None else ''
         return f'{symbol} is at {price:g}{unit}{was}' + (f', {event["data"]} data' if event.get('data') else '')
@@ -259,27 +261,41 @@ MAX_ATTACHED, ATTACHED_CHARS, ATTACHED_SECONDS = 10, 20_000, 40
 # Each asks a service or a vendor, ends by itself and changes nothing, not even that a proposal has expired (which
 # `proposals` writes down) or a table that is not there yet (which every command on the trading database makes).
 ATTACHABLE = frozenset([(name, None) for name in ('snapshot', 'portfolio-snapshot', 'portfolio', 'positions', 'orders', 'trades', 'account', 'market-hours',
-                                                  'resolve', 'news', 'scan', 'movers', 'reservations')] + [(name, action) for name, actions in {
+                                                  'resolve', 'news', 'scan', 'movers')] + [(name, action) for name, actions in {
     'options': ('expirations', 'chain', 'snapshot', 'implied'), 'forex': ('snapshot', 'quote', 'convert', 'movers'),
-    'financials': ('balance', 'income', 'cashflow', 'ratios', 'filing'), 'reservations': ('list',)}.items() for action in actions])
+    'financials': ('balance', 'income', 'cashflow', 'ratios', 'filing')}.items() for action in actions])
 
 
 def attached_words(command: str, event: Dict[str, Any]) -> List[str]:
-    """The command for what fired. ``ValueError`` where its symbol alone could be another instrument."""
-    what = event.get('instrument') or {}
-    kind, currency = what.get('type', 'not known'), what.get('currency')
-    if '{symbol}' in command and '{sectype}' not in command and '--sectype' not in command and kind != 'STK':
-        raise ValueError(f'what {event.get("symbol")} is here: {kind} (conId {event.get("conid")}). Its symbol alone means a stock: '
-                         'state {sectype} in the command, and for a future its month')
-    if '{symbol}' in command and currency != 'USD' and not any(word in command for word in ('{currency}', '--currency', '{exchange}', '--exchange')):
-        raise ValueError(f'{event.get("symbol")} is in {currency or "a currency that is not known"} here, and its symbol alone may be another listing: state {{currency}} in the command')
-    values = {'symbol': event.get('symbol'), 'conid': event.get('conid'), 'currency': what.get('currency'), 'exchange': what.get('exchange'), 'sectype': what.get('type')}
+    """The command for what fired. ``ValueError`` where a value it needs is not known."""
+    what, month = event.get('instrument') or {}, str((event.get('instrument') or {}).get('last_trade') or '')
+    values = {'symbol': event.get('symbol'), 'conid': event.get('conid'), 'currency': what.get('currency'), 'exchange': what.get('exchange'), 'sectype': what.get('type'),
+              'expiration': f'{month[:4]}-{month[4:6]}-{month[6:]}' if len(month) == 8 else month}
     words = shlex.split(command)
     for name, value in values.items():
-        if value is None and any(f'{{{name}}}' in word for word in words):
+        if value in (None, '', 'not known') and any(f'{{{name}}}' in word for word in words):
             raise ValueError(f'the {name} of what fired is not known')
         words = [word.replace(f'{{{name}}}', str(value)) for word in words]
     return words
+
+
+def names_what_fired(words: List[str], event: Dict[str, Any]) -> None:
+    """``ValueError`` where a command that names the symbol of what fired could mean another instrument: the share of an
+    option, New York's BHP for Sydney's. What the command states is compared, not whether it states something."""
+    from trader.triggers import gate
+    args, what, symbol = gate.read(words).args, event.get('instrument') or {}, str(event.get('symbol') or '')
+    if not any(symbol == value or isinstance(value, list) and symbol in value for value in vars(args).values()):
+        return
+    kind, stated = what.get('type', 'not known'), {name: str(getattr(args, name, None) or '').upper() for name in ('sectype', 'currency', 'exchange', 'expiration')}
+    here = f'{symbol} is {kind} in {what.get("currency", "a currency that is not known")} here (conId {event.get("conid")})'
+    if kind in ('not known', 'OPT', 'FOP', 'WAR', 'BAG'):
+        raise ValueError(f'{here}, and no command finds it by its symbol')
+    if args.command != 'forex' and (stated['sectype'] or 'STK') != kind:
+        raise ValueError(f'{here}, and the command means {"a stock" if stated["sectype"] in ("", "STK") else stated["sectype"]}: state --sectype {{sectype}}' + (' and --expiration {expiration}' if kind == 'FUT' else ''))
+    if kind == 'FUT' and stated['expiration'].replace('-', '') != str(what.get('last_trade')):
+        raise ValueError(f'{here}, of {what.get("last_trade")}: state --expiration {{expiration}}')
+    if stated['exchange'] not in ('', 'SMART', str(what.get('exchange')).upper()) or (kind != 'CASH' and (stated['currency'] or ('USD' if not stated['exchange'] else what.get('currency'))) != what.get('currency')):
+        raise ValueError(f'{here}, and the command may mean another listing: state --currency {{currency}}')
 
 
 def only_reads(words: List[str]) -> None:
@@ -306,6 +322,7 @@ def attached(signals: List[Dict[str, Any]]) -> Dict[str, Any]:
                     words = attached_words(command, event)
                     if shlex.join(words) not in lines:
                         only_reads(words)
+                    names_what_fired(words, event)
                     lines.setdefault(shlex.join(words), words)
                 except ValueError as ex:
                     answers[command] = {'error': str(ex)}
@@ -358,7 +375,7 @@ def wait_for_call(client: TriggerClient, agent: str, timeout: float, done: Optio
 
 def handle(args: argparse.Namespace, config: Dict[str, Any], say: Callable[..., None]) -> int:
     """The exit status. ``say(document, title, lines)`` prints: the document for a program, the lines for a person."""
-    action, agent = args.trigger_action or 'list', getattr(args, 'agent', 'default')
+    action, agent = args.trigger_action or 'list', getattr(args, 'agent', None)
     client = TriggerClient(config)
     try:
         if action in ('wait', 'run', 'limit') and os.environ.get('MMR_TRIGGER_CALL'):
@@ -371,10 +388,11 @@ def handle(args: argparse.Namespace, config: Dict[str, Any], say: Callable[..., 
                 if isinstance(document, dict) and 'price' in document:
                     document.update({name: value for name, value in hints.items() if value and name not in document})
             for command in args.attach:
-                only_reads(attached_words(command, {'symbol': 'AAPL', 'conid': 1, 'instrument': {'type': 'STK', 'currency': 'USD', 'exchange': 'NASDAQ'}}))
+                only_reads(attached_words(command, {'symbol': 'AAPL', 'conid': 1, 'instrument': {'type': 'STK', 'currency': 'USD', 'exchange': 'NASDAQ', 'last_trade': '20270319'}}))
             answer = client.ask('register', agent, args.name, {
                 'when': args.when[0] if len(args.when) == 1 else {'any': args.when}, 'expires_s': args.expires, 'ask': args.ask, 'note': args.note,
-                'attach': args.attach, 'repeat': args.repeat, 'cooldown_s': args.cooldown, 'priority': args.priority, 'when_busy': args.when_busy})
+                'attach': args.attach, 'repeat': args.repeat, 'cooldown_s': args.cooldown, 'priority': args.priority, 'when_busy': args.when_busy,
+                'role': (os.environ.get('MMR_ROLE') or 'operator').strip().lower()})
             asked = f' --as {agent}' if agent != 'default' else ''
             answer['next'] = f'mmr triggers wait{asked} --timeout 10m'
             say(dated(answer), f'Trigger {args.name}', [f'{args.name} watches until {_when(answer["expires_at"])}', *map('  {}'.format, answer['notes']),
@@ -406,6 +424,8 @@ def _in_full(answer: Dict[str, Any], agent: str) -> Dict[str, Any]:
     """A call as it is handed over: in words, with what is attached read now."""
     for each in answer['signals']:
         each['what'] = [in_words(event) for found in each['found'] for event in found['events']]
+        if any(join in each['when'] for join in ('all', 'then', 'count', 'after')):         # what was found is not all that was asked: something did not happen, or it was the third time
+            each['condition'] = document_in_words(each['when'])
     asked = f' --as {agent}' if agent != 'default' else ''
     data = {**answer, 'attached': attached(answer['signals']), 'next': f'mmr triggers wait{asked} --done {answer["call"]}'}
     return dated(data) | {'now': _when(time.time())}
@@ -426,7 +446,7 @@ class _Desk:
         self.beating = threading.Thread(target=self._beat, name='trigger-runner', daemon=True)
 
     def __enter__(self) -> '_Desk':
-        self.client.ask('hold', self.agent, self.client.reader)
+        self.client.ask('hold', self.agent, self.client.reader, True)
         self.beating.start()
         return self
 
@@ -434,7 +454,7 @@ class _Desk:
         self.ended.set()
         self.beating.join(timeout=5)
         try:
-            self.client.ask('hold', self.agent, self.client.reader, False, timeout=2.0)
+            self.client.ask('leave', self.agent, self.client.reader, timeout=2.0)
         except (ConnectionError, TimeoutError, ValueError):
             pass                                             # it runs out by itself
 
@@ -448,7 +468,8 @@ class _Desk:
             except (ConnectionError, TimeoutError):
                 self.beats.close()                           # asked again on a new connection
             except ValueError as ex:
-                self.lost = str(ex)
+                self.lost = str(ex)                          # for good: another one has been there
+                break
         self.beats.close()
 
     def next_call(self, new: bool) -> Dict[str, Any]:
@@ -500,12 +521,16 @@ def _wait(args: argparse.Namespace, agent: str, client: TriggerClient, say: Call
         say(dated({**answer, 'why': why}), 'No call', [why, *more])
         return
     data = _in_full(answer, agent)
+    if not client.ask('reads', agent, client.reader):        # what is attached took a while, and a newer `wait` has the call now
+        why = f'another reader took the calls of {agent} while this one was reading what is attached: this one ends'
+        say({'call': None, 'replaced': True, 'why': why}, 'No call', [why])
+        return
     signals = data['signals']
     lines = [f'Call {answer["call"]}' + (' (given before, and not done: whoever had it may have acted)' if answer['again'] else '')]
     for signal in signals:
         lines += [f'  {signal["trigger"]}: {"; ".join(signal["what"])}' + (f'  [{signal["merged"]} signals since {signal["first_at"]}'
                                                                               + (f', {signal["not_shown"]} not shown' if signal['not_shown'] else '') + ']' if signal['merged'] > 1 else '')]
-        lines += [f'    {name}: {signal[name]}' for name in ('ask', 'note') if signal[name]]
+        lines += [f'    {name}: {signal[name]}' for name in ('condition', 'ask', 'note') if signal.get(name)]
     lines += [f'  dropped while you were busy: {each["signals"]} of {each["trigger"]}' for each in answer.get('dropped', [])]
     lines += [f'  $ mmr {command}\n{json.dumps(result, indent=2)[:4000]}' for command, result in data['attached'].items()]
     lines += [f'  {answer["still_waiting"]} more wait' if answer['still_waiting'] else '', f'  when you are done: {data["next"]}']
@@ -514,6 +539,7 @@ def _wait(args: argparse.Namespace, agent: str, client: TriggerClient, say: Call
 
 def _stands(price: Dict[str, Any]) -> str:
     symbol, unit = price['instrument'].get('symbol'), price['instrument'].get('quoted_in', '')
+    unit = f'(in {unit})' if '/' in unit else unit
     if price['price'] is None:
         return f'{symbol}: no price yet'
     seconds_ago = price['seconds_ago']
@@ -521,8 +547,8 @@ def _stands(price: Dict[str, Any]) -> str:
         f', {seconds_ago / 60:.0f} min ago' if seconds_ago >= 60 else '') + (f', moves from {price["moves_from"]:g}' if price.get('moves_from') is not None else '')
 
 
-def _list(args: argparse.Namespace, agent: str, client: TriggerClient, say: Callable[..., None]) -> None:
-    answer = client.ask('listed', None if agent == 'default' else agent, getattr(args, 'all', False))
+def _list(args: argparse.Namespace, agent: Optional[str], client: TriggerClient, say: Callable[..., None]) -> None:
+    answer = client.ask('listed', agent, getattr(args, 'all', False))
     lines = []
     for each in answer['triggers']:
         stands = ', '.join(_stands(price) for price in each.get('prices', []))

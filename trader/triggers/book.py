@@ -43,10 +43,11 @@ LATEST, BATCH, QUEUE, DROP = 'latest', 'batch', 'queue', 'drop'
 MAX_TRIGGERS = 100                    # active ones, of all agents
 MAX_LIFE_S = 90 * 86400.0
 PRICE_COOLDOWN_S = 60.0               # of a price or a holding that repeats, when none is stated
-MAX_KEPT = 1000                       # events of one trigger that wait for the rest of its condition
+MAX_KEPT = 300                        # events of one trigger that wait for the rest of its condition
 MAX_BATCHES = 20                      # of one trigger that wait: after that the newest takes in what comes
 MAX_WAITING = 500                     # signals of an agent that nobody collects: until it does, it registers nothing more
 SETTLES_S = 2.0                       # a row can be written this long after its moment
+LATE_S = 600.0                        # after its end a trigger waits this long for a price or a holding that cannot be read
 MAX_CHOSEN = 50                       # signals in one call; the rest is the next one's
 KEPT_S = 90 * 86400.0                 # how long what is over can be looked up, and what nobody collects is kept
 SHOWN = 20                            # single events named in one signal
@@ -73,12 +74,13 @@ CREATE INDEX IF NOT EXISTS of_a_trigger ON inbox (trigger_id, call_id);
 CREATE INDEX IF NOT EXISTS of_a_call ON inbox (call_id) WHERE call_id IS NOT NULL;
 CREATE TABLE IF NOT EXISTS calls (
     id INTEGER PRIMARY KEY AUTOINCREMENT, agent TEXT NOT NULL, given_at REAL NOT NULL, times INTEGER NOT NULL DEFAULT 1,
-    begun INTEGER NOT NULL DEFAULT 0, begun_by TEXT, begun_at REAL, done_at REAL, outcome TEXT NOT NULL DEFAULT '', content TEXT NOT NULL);
-CREATE INDEX IF NOT EXISTS of_an_agent ON calls (agent, given_at);
+    counted_at REAL NOT NULL, begun INTEGER NOT NULL DEFAULT 0, begun_by TEXT, begun_at REAL, done_at REAL, outcome TEXT NOT NULL DEFAULT '', content TEXT NOT NULL);
+CREATE INDEX IF NOT EXISTS of_an_agent ON calls (agent, counted_at);
 CREATE INDEX IF NOT EXISTS not_done ON calls (agent, id) WHERE done_at IS NULL;
 CREATE TABLE IF NOT EXISTS agents (agent TEXT PRIMARY KEY, max_per_day INTEGER NOT NULL, min_gap_s REAL NOT NULL);
 CREATE TABLE IF NOT EXISTS readers (agent TEXT PRIMARY KEY, reader TEXT NOT NULL, until REAL NOT NULL);
 CREATE TABLE IF NOT EXISTS place (name TEXT PRIMARY KEY, value INTEGER NOT NULL);
+CREATE TABLE IF NOT EXISTS known (kind TEXT PRIMARY KEY, up_to REAL NOT NULL);
 '''
 
 
@@ -153,10 +155,13 @@ class TriggerBook:
             raise ValueError(f'{path} was written by another version of the triggers ({version}, this is {_VERSION}): move it away to start with an empty inbox')
         self.db.execute('PRAGMA journal_mode=WAL')
         self.db.execute('PRAGMA synchronous=NORMAL')
-        self.db.executescript(_SCHEMA)
-        self.db.execute(f'PRAGMA user_version = {_VERSION}')
-        self.known: Dict[str, float] = {}                    # kind -> up to when what happened of it is known
-        self._tidied_at = -math.inf
+        try:
+            self.db.executescript(f'BEGIN IMMEDIATE; {_SCHEMA} PRAGMA user_version = {_VERSION}; COMMIT;')    # all of it, or a file that is still empty
+        except sqlite3.Error:
+            self.db.close()
+            raise
+        self.known: Dict[str, float] = {row['kind']: row['up_to'] for row in self.db.execute('SELECT * FROM known')}      # kind -> up to when what happened of it is known
+        self._tidied_at = self._noted_at = -math.inf
         self._load()
 
     def _load(self) -> None:
@@ -205,8 +210,8 @@ class TriggerBook:
             raise ValueError(f'{agent} has an active trigger called {name!r}: remove it first, or take another name')
         if len(self._active) >= MAX_TRIGGERS:
             raise ValueError(f'{MAX_TRIGGERS} triggers are active, which is the most there can be')
-        if self.waiting(agent) >= MAX_WAITING:
-            raise ValueError(f'{self.waiting(agent)} signals of {agent} wait and nobody collects them: `mmr triggers wait` first')
+        if (waiting := self.waiting(agent) + len(self._losses(agent))) >= MAX_WAITING:
+            raise ValueError(f'{waiting} signals of {agent} wait and nobody collects them: `mmr triggers wait` first')
         tree = conditions.parse(spec['when'])
         leaves = conditions.leaves(tree)
         life, cooldown, priority = spec.get('expires_s'), spec.get('cooldown_s'), spec.get('priority') or 0
@@ -223,7 +228,7 @@ class TriggerBook:
         kept = {'when': spec['when'], 'ask': str(spec.get('ask') or '')[:2000], 'note': str(spec.get('note') or '')[:2000],
                 'attach': [str(each)[:300] for each in spec.get('attach') or []][:10], 'repeat': bool(spec.get('repeat')),
                 'cooldown_s': float(cooldown or 0.0), 'priority': priority, 'when_busy': when_busy(spec.get('when_busy'), leaves),
-                'listings': dict(spec.get('listings') or {})}
+                'listings': dict(spec.get('listings') or {}), 'role': str(spec.get('role') or 'operator')[:40]}
         with self._whole():
             number = self.db.execute('INSERT INTO triggers (agent, name, spec, state, created_at, expires_at, since) VALUES (?, ?, ?, ?, ?, ?, ?)',
                                      [agent, name, json.dumps(kept), _ACTIVE, now, now + life, json.dumps(since or {})]).lastrowid
@@ -261,7 +266,7 @@ class TriggerBook:
         """A row of a log - a signal, what became of an order - for every trigger that asks for it. The names of
         the triggers that fired. ``place``: its number there, kept with what it did, so that a restart in between
         neither misses it nor takes it twice."""
-        kind = SIGNAL if event['kind'] == SIGNAL else ORDER
+        kind, event = SIGNAL if event['kind'] == SIGNAL else ORDER, {'at': min(at, now), **event}
         at = max(min(at, now), math.nextafter(self.known.get(kind, -math.inf), math.inf))
         fired: List[str] = []
         with self._whole():
@@ -286,7 +291,7 @@ class TriggerBook:
                 key = f'{leaf.index}:{conid}' if kind == POSITION else str(leaf.index)
                 before = trigger.watched.get(key)
                 after, there = conditions.level_reached(leaf, before, number)
-                if there and leaf.test == 'moves_pct' and self._cooling(trigger, at):
+                if there and leaf.test == 'moves_pct' and self._cooling(trigger, at) and not trigger.waits:
                     continue                    # where it counts from stays: what is left of the move is told after the rest
                 if there or (before is None) != (after is None) or conditions.is_there(leaf, before) != conditions.is_there(leaf, after):
                     seen.append((trigger, leaf, key, before, after, there))
@@ -315,7 +320,10 @@ class TriggerBook:
             for kind in (SIGNAL, ORDER, PRICE, POSITION):
                 stated = read_to.get(kind) if isinstance(read_to, dict) else read_to
                 if stated is not None:
-                    self.known[kind] = max(self.known.get(kind, -math.inf), stated - SETTLES_S)
+                    self.known[kind] = max(self.known.get(kind, -math.inf), min(stated, now) - SETTLES_S)
+            if now - self._noted_at >= 10.0:             # what was decided up to there stands after a restart as well
+                self._noted_at = now
+                self.db.executemany('INSERT OR REPLACE INTO known VALUES (?, ?)', list(self.known.items()))
         due = [trigger for trigger in self.active() if (trigger.waits and trigger.happened) or self._over(trigger, now)]
         fired: List[str] = []
         if due or now - self._tidied_at > 86400:
@@ -329,12 +337,19 @@ class TriggerBook:
         return fired
 
     def _known(self, trigger: Trigger, now: float) -> float:
-        """Up to when it is known what happened, and what did not, of all that this trigger asks for."""
+        """Up to when it is known what happened, and what did not, of all that this trigger asks for. Of a price that has
+        never come nothing is known."""
+        if any(leaf.kind == PRICE and trigger.watched.get(str(leaf.index)) is None for leaf in trigger.leaves):
+            return -math.inf
         return min([now, *(self.known.get(kind, -math.inf) for kind in trigger.kinds)])
 
     def _over(self, trigger: Trigger, now: float) -> bool:
-        """Its time is up, and no row from before that can turn up any more."""
-        return min([now, *(self.known.get(kind, -math.inf) for kind in trigger.kinds & {SIGNAL, ORDER})]) >= trigger.expires_at
+        """Its time is up, and nothing from before that can turn up any more. A row of a log can, however long the log
+        cannot be read; a price or a holding is waited for only where its absence would mean something, and not for ever."""
+        if now < trigger.expires_at:
+            return False
+        logs = min([now, *(self.known.get(kind, -math.inf) for kind in trigger.kinds & {SIGNAL, ORDER})])
+        return logs >= trigger.expires_at and (not trigger.waits or now >= trigger.expires_at + LATE_S or self._known(trigger, now) >= trigger.expires_at)
 
     @staticmethod
     def _cooling(trigger: Trigger, at: float) -> bool:
@@ -403,10 +418,21 @@ class TriggerBook:
         """What a match used is kept only where it can still stand in the way of another."""
         return [replace(each, spent=True) if each.number in used else each for each in happened if trigger.waits or each.number not in used]
 
+    def lose(self, kind: str, count: int, place: int) -> None:
+        """The log itself says that so many rows are not in it. Whoever asks for that kind is told that some were lost."""
+        with self._whole():
+            for trigger in self.active():
+                if kind in trigger.kinds and place > trigger.since.get(kind, 0):
+                    trigger.dropped += count
+                    self._save(trigger)
+            self.set_place(kind, place)
+
     # ── the inbox ────────────────────────────────────────────────────────────
 
     def _found(self, trigger: Trigger, events: List[Dict[str, Any]], at: float, now: float) -> None:
-        policy, signal = trigger.spec['when_busy'], {'at': at, 'events': events[-SHOWN:], 'of': len(events)}
+        # When it happened by its own account: a row that was read late counts as from then, and is old all the same.
+        newest = max((float(event['at']) for event in events), default=at)
+        policy, signal = trigger.spec['when_busy'], {'at': at, 'newest': newest, 'events': events[-SHOWN:], 'of': len(events)}
         waiting = self.db.execute('SELECT id, merged, ready_at, first_at, last_at FROM inbox WHERE trigger_id = ? AND call_id IS NULL ORDER BY id', [trigger.id]).fetchall()
         how, most = policy['how'], policy.get('max', 1)
         if how == DROP and (waiting or self._outstanding(trigger.agent) is not None):
@@ -419,15 +445,15 @@ class TriggerBook:
         full = last is not None and len(waiting) >= MAX_BATCHES
         if last is not None and (how == LATEST or how == BATCH and (full or (last['merged'] < most and now < last['ready_at']))):
             kept = json.loads(self.db.execute('SELECT events FROM inbox WHERE id = ?', [last['id']]).fetchone()['events'])
-            kept = sorted([*kept, signal], key=lambda each: each['at'])[-(1 if how == LATEST else most):]
+            kept = sorted([*kept, signal], key=lambda each: each['newest'])[-(1 if how == LATEST else most):]
             merged = last['merged'] + 1
             ready = now if how == BATCH and merged >= most else last['ready_at']
             self.db.execute('UPDATE inbox SET events = ?, merged = ?, first_at = ?, last_at = ?, ready_at = MIN(ready_at, ?) WHERE id = ?',
-                            [json.dumps(kept), merged, min(last['first_at'], at), max(last['last_at'], at), ready, last['id']])
+                            [json.dumps(kept), merged, min(last['first_at'], newest), max(last['last_at'], newest), ready, last['id']])
             return
         held = policy['seconds'] if how == BATCH and most > 1 else 0.0
         self.db.execute('INSERT INTO inbox (trigger_id, agent, priority, how, first_at, last_at, ready_at, events) VALUES (?, ?, ?, ?, ?, ?, ?, ?)',
-                        [trigger.id, trigger.agent, trigger.spec['priority'], how, at, at, now + held, json.dumps([signal])])
+                        [trigger.id, trigger.agent, trigger.spec['priority'], how, newest, newest, now + held, json.dumps([signal])])
 
     def _outstanding(self, agent: str):
         return self.db.execute('SELECT * FROM calls WHERE agent = ? AND done_at IS NULL ORDER BY id LIMIT 1', [agent]).fetchone()
@@ -445,14 +471,17 @@ class TriggerBook:
             self.db.execute('INSERT OR REPLACE INTO agents VALUES (?, ?, ?)', [agent, now['max_per_day'], now['min_gap_s']])
         return now
 
-    def reads(self, agent: str, reader: str, until: float, now: float) -> None:
-        """One reader takes the calls of an agent, or two would act on the same one: from now until then it is this one.
-        A newer ``wait`` takes the place of an older one; a runner that says it is there is displaced by nobody.
-        Written down: a restart of the service does not let a second one in."""
+    def reads(self, agent: str, reader: str, until: float, now: float, comes: bool) -> None:
+        """One reader takes the calls of an agent, or two would act on the same one: until then it is this one. ``comes``:
+        it takes the place, which a newer ``wait`` may do to an older one, and nobody to a runner that says it is
+        there. Without it, it was there: once another has been, it is not again. Written down, for a restart of the
+        service does not let a second one in."""
         row = self.db.execute('SELECT reader, until FROM readers WHERE agent = ?', [agent]).fetchone()
         if row is not None and row['reader'].startswith('run:') and row['reader'] != reader and now < row['until']:
             raise ValueError(f'`mmr triggers run` takes the calls of {agent}: end it first, or use a name of your own (--as). '
                              f'If it was killed: what it had begun may go on for {row["until"] - now:.0f} s, and then you can')
+        if not comes and (row is None or row['reader'] != reader):
+            raise ValueError(f'another reader has taken the calls of {agent}: this one ends')
         self.db.execute('INSERT OR REPLACE INTO readers VALUES (?, ?, ?)', [agent, reader, until])
 
     def reader(self, agent: str) -> Optional[str]:
@@ -473,14 +502,14 @@ class TriggerBook:
         if row['done_at'] is not None or (row['begun'] >= 2 and row['begun_by'] != by):
             return False
         if row['begun_by'] != by:
-            self.db.execute('UPDATE calls SET begun = begun + 1, begun_at = ?, begun_by = ? WHERE id = ?', [now, by, call])
+            self.db.execute('UPDATE calls SET begun = begun + 1, begun_at = ?, counted_at = ?, begun_by = ? WHERE id = ?', [now, now, by, call])
         return True
 
     def done(self, agent: str, call: int, outcome: str = '', now: float = 0.0) -> None:
+        """What came of a call is said once: a later word does not change it."""
         self._its_call(agent, call)
-        outcome = str(outcome or '')[:2000]
-        self.db.execute("UPDATE calls SET done_at = COALESCE(done_at, ?), outcome = CASE WHEN ? = '' THEN outcome ELSE ? END WHERE id = ?",
-                        [now, outcome, outcome, call])
+        self.db.execute("UPDATE calls SET outcome = CASE WHEN outcome = '' THEN ? ELSE outcome END, done_at = COALESCE(done_at, ?) WHERE id = ?",
+                        [str(outcome or '')[:2000], now, call])
 
     def take(self, agent: str, now: float, by: str = 'wait:', new: bool = True) -> Tuple[Optional[Dict[str, Any]], Optional[str]]:
         """``(call, None)``, or ``(None, why nothing is given)``; the reason is None when there is nothing. ``by``: a
@@ -501,7 +530,7 @@ class TriggerBook:
         if not ready and not lost:
             return None, None
         limit = self.limits(agent)
-        last = self.db.execute('SELECT MAX(MAX(given_at, COALESCE(begun_at, 0))) AS at, COUNT(*) AS day FROM calls WHERE agent = ? AND given_at > ?', [agent, now - 86400]).fetchone()
+        last = self.db.execute('SELECT MAX(counted_at) AS at, COUNT(*) AS day FROM calls WHERE agent = ? AND counted_at > ?', [agent, now - 86400]).fetchone()
         waits = f'{self.waiting(agent)} signal(s) wait'
         if last['at'] is not None and now - last['at'] < limit['min_gap_s']:
             return None, f'{waits}: the next call is {limit["min_gap_s"] - (now - last["at"]):.0f} s away (the gap between two)'
@@ -515,8 +544,8 @@ class TriggerBook:
         if lost:
             content['dropped'] = [{'trigger': each['name'], 'signals': each['signals']} for each in lost]
         with self._whole():
-            call = self.db.execute('INSERT INTO calls (agent, given_at, begun, begun_at, begun_by, content) VALUES (?, ?, ?, ?, ?, ?)',
-                                   [agent, now, int(at_once), now if at_once else None, by if at_once else None, json.dumps(content)]).lastrowid
+            call = self.db.execute('INSERT INTO calls (agent, given_at, counted_at, begun, begun_at, begun_by, content) VALUES (?, ?, ?, ?, ?, ?, ?)',
+                                   [agent, now, now, int(at_once), now if at_once else None, by if at_once else None, json.dumps(content)]).lastrowid
             self.db.executemany('UPDATE inbox SET call_id = ? WHERE id = ?', [(call, entry['id']) for entry in chosen])
             self.db.executemany('UPDATE triggers SET dropped_said = dropped_said + ? WHERE id = ?', [(each['signals'], each['id']) for each in lost])
         return {**content, 'call': call, 'again': False, 'begun': 0, 'given_at': now}, None
@@ -526,7 +555,7 @@ class TriggerBook:
         spec, found = json.loads(row['spec']), json.loads(entry['events'])
         return {'trigger': row['name'], 'ask': spec['ask'], 'note': spec['note'], 'priority': spec['priority'], 'when': spec['when'],
                 'attach': spec['attach'], 'merged': entry['merged'], 'first_at': entry['first_at'], 'last_at': entry['last_at'],
-                'found': found, 'not_shown': entry['merged'] - len(found), 'active': row['state'] == _ACTIVE}
+                'asked_as': spec.get('role', 'operator'), 'found': found, 'not_shown': entry['merged'] - len(found), 'active': row['state'] == _ACTIVE}
 
     def _losses(self, agent: str) -> list:
         return self.db.execute('SELECT id, name, dropped - dropped_said AS signals FROM triggers WHERE agent = ? AND dropped > dropped_said', [agent]).fetchall()
@@ -588,5 +617,5 @@ class TriggerBook:
         self.db.execute('DELETE FROM inbox WHERE (call_id IS NULL AND last_at < ?) OR call_id IN (SELECT id FROM calls WHERE done_at < ?)', [now - KEPT_S, now - KEPT_S])
         self.db.execute('DELETE FROM calls WHERE done_at < ?', [now - KEPT_S])
         self.db.execute('DELETE FROM readers WHERE until < ?', [now - KEPT_S])
-        self.db.execute('DELETE FROM triggers WHERE state != ? AND expires_at < ? AND (dropped = dropped_said OR expires_at < ?) AND id NOT IN (SELECT trigger_id FROM inbox)',
-                        [_ACTIVE, now - KEPT_S, now - 2 * KEPT_S])
+        # One whose losses nobody was told of stays, however long: `add` refuses more before there are many.
+        self.db.execute('DELETE FROM triggers WHERE state != ? AND expires_at < ? AND dropped = dropped_said AND id NOT IN (SELECT trigger_id FROM inbox)', [_ACTIVE, now - KEPT_S])

@@ -288,7 +288,7 @@ DATA_ENDPOINTS: Dict[str, Row] = {
 # service reads (prices as a viewer, the event log, the portfolio), and its answer is what an LLM acts on
 # through `mmr`, where the role, the risk gate and the approvals are.
 TRIGGER_ENDPOINTS: Dict[str, Row] = {name: _row(INBOX, name) for name in (
-    'register', 'unregister', 'wait', 'begin', 'finish', 'hold', 'listed', 'calls', 'limit')}
+    'register', 'unregister', 'wait', 'begin', 'finish', 'hold', 'leave', 'reads', 'listed', 'calls', 'limit')}
 
 # api class -> (its table, the attribute holding the service object, that object's doors)
 SURFACE = {
@@ -323,7 +323,7 @@ def test_every_endpoint_is_classified(api_class):
 
 def test_the_surface_is_the_size_it_was_counted_at():
     assert {api.__name__: len(_walked(api)) for api in APIS} == {
-        'DataServiceApi': 4, 'StrategyServiceApi': 10, 'TraderServiceApi': 64, 'TriggerServiceApi': 9}
+        'DataServiceApi': 4, 'StrategyServiceApi': 10, 'TraderServiceApi': 64, 'TriggerServiceApi': 11}
 
 
 def test_exactly_two_endpoints_may_open_exposure():

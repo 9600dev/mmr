@@ -810,7 +810,7 @@ class StrategyRuntime():
             self.storage = TickStorage(self.history_duckdb_path)
             self.universe_accessor = UniverseAccessor(self.duckdb_path, self.universe_library)
             self.event_store = EventStore(self.duckdb_path)
-            self._log_signal(None)
+            self._signal_log = SignalLog(self.duckdb_path)
             self.auto_executor = self._build_auto_executor()
             self.trader_client = RPCClient[TraderServiceApi](
                 zmq_server_address=self.zmq_rpc_server_address,
@@ -2041,7 +2041,8 @@ class StrategyRuntime():
         the best-effort signal audit stream, including nonexecuted signals.
         Overflow is visible in health and logs, never an unbounded memory queue.
         """
-        self._log_signal(event)
+        if self._signal_log is not None:
+            self._signal_log.put(event)
         if not hasattr(self, '_signal_audit_tasks'):
             self._signal_audit_tasks = set()
         if len(self._signal_audit_tasks) >= 256:
@@ -2057,23 +2058,7 @@ class StrategyRuntime():
         self._signal_audit_tasks.add(task)
         task.add_done_callback(self._signal_audit_tasks.discard)
 
-    _signal_log: Optional[SignalLog] = None
-    _signal_log_worker: Optional[ThreadPoolExecutor] = None
-
-    def _log_signal(self, event):
-        """For `mmr triggers` (``trader/data/signal_log.py``). On a thread of its own: neither a slow disk nor a
-        busy analytics store holds it up, and it holds up nothing. ``None`` only opens the file."""
-        def write():
-            try:
-                if self._signal_log is None:
-                    self._signal_log = SignalLog(self.duckdb_path)
-                if event is not None:
-                    self._signal_log.append(event)
-            except Exception:
-                logging.exception('a signal is not in the signal log, and no trigger on it fires: %s', event)
-        if self._signal_log_worker is None:
-            self._signal_log_worker = ThreadPoolExecutor(1, 'signal-log')
-        self._signal_log_worker.submit(write)
+    _signal_log: Optional[SignalLog] = None          # for `mmr triggers`: a file and a thread of its own
 
     def _start_callback_worker(self, strategy, deployment_config=None):
         from trader.strategy.callback_worker import StrategyCallbackWorker
@@ -3899,9 +3884,9 @@ class StrategyRuntime():
             pool = getattr(self, '_history_pool', None)
             if pool is not None:
                 pool.shutdown(wait=False, cancel_futures=True)
-            if self._signal_log_worker is not None:
-                self._signal_log_worker.shutdown(wait=False)
-                self._signal_log_worker = None
+            if self._signal_log is not None:
+                await asyncio.to_thread(self._signal_log.close)
+                self._signal_log = None
             subscription = getattr(self, 'subscription', None)
             if subscription is not None:
                 subscription.dispose()
