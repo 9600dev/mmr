@@ -1390,14 +1390,14 @@ def build_parser() -> argparse.ArgumentParser:
                              help='List what would be closed; place nothing')
 
     # resize-positions
-    resize_p = sub.add_parser('resize-positions', aliases=['resize'], help='Proportionally resize all positions',
+    resize_p = sub.add_parser('resize-positions', aliases=['resize'], help='Trim all positions in proportion',
                               epilog='Examples:\n'
                                      '  resize-positions --max-bound 500000   # trim to $500k\n'
-                                     '  resize-positions --min-bound 300000   # grow to $300k\n'
                                      '  resize --max-bound 500000 --dry-run   # preview only',
                               formatter_class=fmt)
     resize_p.add_argument('--max-bound', type=float, default=None, help='Maximum portfolio value (trim positions)')
-    resize_p.add_argument('--min-bound', type=float, default=None, help='Minimum portfolio value (grow positions)')
+    resize_p.add_argument('--min-bound', type=float, default=None, help='Minimum portfolio value: shows what would have to grow and sends nothing '
+                                                                       '(a grow is an opening: use `propose`)')
     resize_p.add_argument('--dry-run', action='store_true', help='Show plan without executing')
     resize_p.add_argument('--yes', '-y', action='store_true',
                           help='Do not ask for confirmation (required with --json or when stdin is not a terminal)')

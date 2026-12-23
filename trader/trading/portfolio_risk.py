@@ -92,6 +92,10 @@ class _PosRecord(TypedDict):
     sec_type: Optional[str]
 
 
+# A check that reading again would not make: there is nothing stored to read.
+NO_STORED_PRICES = 'holdings have no stored daily prices'
+
+
 @dataclass
 class RiskReport:
     total_positions: int = 0
@@ -396,6 +400,13 @@ class PortfolioRiskAnalyzer:
             # Clustering is advisory: the report is made without it, and says so.
             correlation_clusters, data_coverage = [], 0
             report.unavailable.append(f'correlated clusters: {type(ex).__name__}: {ex}')
+        else:
+            # A holding without prices is in no cluster, and no cluster read as
+            # "no risk issues" with none of the holdings looked at (2026-12-23).
+            if self._duckdb_path and len(held) > 1 and data_coverage < len(held):
+                report.unavailable.append(
+                    f'correlated clusters: {len(held) - data_coverage} of {len(held)} {NO_STORED_PRICES} '
+                    f'(`mmr data download SYMBOL ... --bar-size "1 day" --days 90` stores them)')
         report.correlation_clusters = correlation_clusters
         report.data_coverage = data_coverage
 

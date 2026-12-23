@@ -3880,7 +3880,8 @@ class MMRHelpers:
         Requires trader_service.
 
         :param max_bound: Maximum portfolio value (trim positions if above)
-        :param min_bound: Minimum portfolio value (grow positions if below)
+        :param min_bound: Minimum portfolio value. Shows what would have to grow and
+            sends nothing: a grow is an opening, use propose.
         :param dry_run: Preview without executing (default False)
 
         Example:
