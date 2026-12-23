@@ -970,3 +970,15 @@ def test_switching_a_strategy_off_says_what_it_still_holds(screen, rows, said):
     out = ' '.join(screen.getvalue().split())
     assert 'Disabled: g6' in out and ('It still holds 137 of conId 193494541: ' in out) is bool(said) and 'conId 1:' not in out
     assert not said or said in out
+
+
+def test_a_strategy_service_that_is_down_is_not_one_without_strategies(screen, monkeypatch):
+    from test_sdk import _make_mmr_with_mock, _make_mock_rpc
+    rpc = _make_mock_rpc()
+    monkeypatch.setattr(cli, '_handle_strategies_from_config', lambda: None)
+    for reply, said in ((SuccessFail.fail(error='no answer on 42005'), 'strategy_service unreachable (no answer on 42005)'),
+                        (SuccessFail.success(obj=[]), 'strategy_service returned no strategies')):
+        rpc.rpc.return_value.get_strategies.return_value = reply
+        cli._handle_strategies_list(_make_mmr_with_mock(rpc))
+        assert said in ' '.join(screen.getvalue().split())
+        screen.seek(0), screen.truncate()

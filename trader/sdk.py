@@ -5591,6 +5591,9 @@ class MMR:
                     row['params'] = params
                 rows.append(row)
             return pd.DataFrame(rows)
+        if not result.is_success() and result.error:
+            # It read as "no strategies are loaded" while the service was down.
+            raise ConnectionError(str(result.error))
         return pd.DataFrame()
 
     def enable_strategy(self, name: str, *, timeout: float = 125.0) -> SuccessFail:
