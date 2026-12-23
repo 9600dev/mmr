@@ -68,11 +68,13 @@ JSON or `@FILE`, and joins may stand inside joins:
   SPY below 730]}` waits until both have GOT there within the time stated; when SPY has
   been under 730 since yesterday it does not fire. `{"on": EURUSD above 1.08, "while": SPY
   below 730}` does. It is judged at the moment when A happened, not when it was read. Where
-  nobody knows whether it was so then, it fires and says that.
+  nobody knows whether it was so then, it fires and says that (`not_known`): so it is after
+  a restart, or a time without IB, until the next price has come.
 - "Tell me if order 1934 is not filled ten minutes from now" is
   `{"no": {"order": "filled", "order_id": 1934}, "for": "10m"}`. With `--repeat` a silence is
   told again for as long as it lasts, each time after the same time. What ends the silence
   of ONE order comes once: when 1934 is filled, the trigger is over and nothing is told.
+  An order that is over already is refused, with what became of it.
 - **A time of an exchange is one of its trading days**: `close-10m NYSE` is 12:50 on a day
   that ends at 13:00, and does not come on a holiday, where `15:50 NYSE` is after the close
   of the short day (the event says the hours of the day). `every 30m NYSE` is during the
@@ -83,7 +85,8 @@ JSON or `@FILE`, and joins may stand inside joins:
   a fill of anything.
 - There is no trigger on volume or on news. `--at "every 30m NYSE" --attach "news AAPL"`
   has an LLM look at them every half hour.
-- What a match used is spent: it takes no part in a second one. It still stands in
+- What a match used is spent: it takes no part in a second one. The signals and the orders
+  of a time when the service was away are read in the order in which they happened. It still stands in
   the way of an `unless`.
 - **"It did not happen" is said only of what could have been seen.** No `unless` fires
   while trader_service does not hear from IB or has not written down all that it heard
@@ -103,8 +106,8 @@ JSON or `@FILE`, and joins may stand inside joins:
   the account has about a hundred market-data lines, and strategies and holdings
   come first: from 80 streams on nothing that is only watched is opened, and from 95 on
   one that is needed takes the place of one that is only watched, which `triggers list`
-  then says. When MMR is behind, up to 4,000 prices of an instrument wait with their
-  times (a quarter of an hour of them); if more came, that is said and what may have been
+  then says. When MMR is behind, up to 20,000 prices wait in the order in which they came,
+  with their times (minutes of them); if more came, that is said and what may have been
   missed is `not_known`. From 9 to 11 at one stroke is above 10 and then above 11.
 - The price is the last trade, for a currency pair the middle of bid and ask. Where
   the account has no live data for an instrument it is IB's delayed one (unless
@@ -222,7 +225,7 @@ becomes of them until the call at hand is done:
 
 | | |
 |---|---|
-| `latest` | only the newest is kept. What a price does if nothing is stated |
+| `latest` | only the newest is kept. What a price or a time does if nothing is stated |
 | `batch[:SECONDS[:MAX]]` | held that long from the first, or until there are MAX, and given as one. `batch:2:20` is what everything else does, so that two strategies at the same bar are one call |
 | `queue[:MAX]` | each a call of its own, in order; beyond MAX the oldest is dropped. What has a lower `--priority` waits until the queue is empty |
 | `drop` | not kept |
