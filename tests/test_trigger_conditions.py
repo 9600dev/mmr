@@ -8,7 +8,7 @@ from dataclasses import replace
 import pytest
 from hypothesis import assume, given, settings, strategies as st
 
-from trader.triggers.conditions import (Join, Leaf, Occurrence, find, is_asked_for, leaves, level_reached, longest_window, parse,
+from trader.triggers.conditions import (Join, Leaf, Occurrence, extreme_of, find, is_asked_for, leaves, level_reached, longest_window, parse,
                                         seconds)
 
 A, B, C = {'signal': 'a'}, {'signal': 'b'}, {'order': 'filled'}
@@ -59,7 +59,10 @@ def test_joins_nest_and_number_their_leaves():
     ({'no': {'all': [A, B], 'within': 5}, 'for': 9}, '"no" is of one thing'), ({'no': A, 'for': '8d'}, '"for" is at most 7d'), ({'all': [{'no': A, 'for': 5}, B], 'within': 9}, 'say it here too'),
     ({'on': A}, 'needs a "while"'), ({'on': A, 'while': B}, 'something that is so or not'), ({'on': A, 'while': {'price': 'F', 'moves_pct': 1}}, 'something that is so or not'),
     ({'on': {'all': [A, B], 'within': 5}, 'while': {'price': 'F', 'above': 1}}, '"on" is one thing'), ({'on': A, 'while': {'all': [{'price': 'F', 'above': 1}], 'within': 5}}, "'within' is not understood"),
-    ({'order': 'filled', 'order_id': '7'}, 'the number that `orders` shows'), ({'price': 'F', 'above': 1, 'multiplier': '100'}, 'name the month too'), ({'any': [A] * 21}, 'at most 12'), ({'all': [A, B], 'within': 5, 'same_symbol': 'no'}, 'true or false')])
+    ({'price': 'F', 'moves_pct': 1, 'within': 5}, 'an "any" of the two'), ({'price': 'F', 'above': 1, 'within': 5}, 'has no "within"'), ({'price': 'F', 'falls_pct': 100}, 'no move of a price'),
+    ({'then': [C, A], 'within': 5, 'same_order': True}, 'true only where all that is joined are orders'), ({'then': [C, C], 'within': 5, 'same_order': True, 'same_symbol': False}, 'orders (of one symbol'),
+    ({'count': A, 'times': 2, 'within': 5, 'distinct': 'symbol'}, '"distinct" is "strategy"'), ({'count': {'price': 'F', 'above': 1}, 'times': 2, 'within': 5, 'distinct': 'strategy'}, 'of signals and orders'),
+    ({'on': A, 'while': {'price': 'F', 'falls_pct': 1}}, 'something that is so or not'), ({'order': 'filled', 'order_id': '7'}, 'the number that `orders` shows'), ({'price': 'F', 'above': 1, 'multiplier': '100'}, 'name the month too'), ({'any': [A] * 21}, 'at most 12'), ({'all': [A, B], 'within': 5, 'same_symbol': 'no'}, 'true or false')])
 def test_a_document_that_is_no_condition_is_told_why(document, says):
     with pytest.raises(ValueError) as refused:
         parse(document)
@@ -176,6 +179,9 @@ def _every(node, happened, now):
         return [match for part in node.parts for match in _every(part, happened, now)]
     if node.how == 'on':
         return [match for match in _every(node.parts[0], happened, now) if _so(node.parts[1], next(each.leaves for each in happened if each.number == match[0][0]))]
+    if node.same_order:
+        orders = {(each.conid, each.data.get('order_id')) for each in happened}
+        return [match for order in orders for match in _every(replace(node, same_order=False), [each for each in happened if (each.conid, each.data.get('order_id')) == order], now)]
     if node.same_symbol and len(named := {each.conid for each in happened if each.conid}) > 1:
         return [match for conid in named for match in _every(node, [each for each in happened if each.conid in (conid, 0)], now)]            # 0: a time
     if node.how == 'no':
@@ -191,7 +197,8 @@ def _every(node, happened, now):
     for chosen in itertools.product(*parts):
         in_order = all(one[2] < other[1] for one, other in zip(chosen, chosen[1:]))
         first, last = min(each[1] for each in chosen), max(each[2] for each in chosen)
-        if (in_order or node.how == 'all') and last[0] - first[0] <= node.within:
+        strategies = [next(each.data.get('strategy') for each in happened if each.number == one[0][0]) for one in chosen] if node.distinct else []
+        if (in_order or node.how == 'all') and last[0] - first[0] <= node.within and len(set(strategies)) == len(strategies):
             found.append((tuple(sorted({number for each in chosen for number in each[0]})), first, last))
     return found
 
@@ -223,14 +230,17 @@ def _cannot_happen(document):
 _LEAF = st.sampled_from([A, B, C])
 _EVENT = st.one_of(_LEAF, st.builds(lambda one, two: {'any': [one, two]}, _LEAF, _LEAF))
 _WITHIN, _SAME = st.integers(1, 12), st.booleans()
+_ORDERS = st.sampled_from([C, {'order': 'cancelled'}, {'order': 'partly_filled'}])
 _IS_SO = st.sampled_from([{'price': 'F', 'above': 1}, {'price': 'F', 'below': 9}, {'position': 'any', 'loses_pct': 2}])
 _STATE = st.one_of(_IS_SO, st.builds(lambda how, one, two, three: {how: [one, {'any': [two, three]}]}, st.sampled_from(['any', 'all']), _IS_SO, _IS_SO, _IS_SO))
 _THING = st.one_of(_EVENT, st.builds(lambda what, window: {'no': what, 'for': window}, _EVENT, _WITHIN), st.builds(lambda what, state: {'on': what, 'while': state}, _EVENT, _STATE))
 _DOCUMENT = st.recursive(_THING, lambda inner: st.one_of(
     st.builds(lambda how, parts, within, same: {how: parts, 'within': within, 'same_symbol': same},
               st.sampled_from(['all', 'then']), st.lists(inner, min_size=2, max_size=3), _WITHIN, _SAME),
-    st.builds(lambda part, times, within, same: {'count': part, 'times': times, 'within': within, 'same_symbol': same},
-              _EVENT, st.integers(2, 3), _WITHIN, _SAME),
+    st.builds(lambda part, times, within, same, distinct: {'count': part, 'times': times, 'within': within, 'same_symbol': same, **distinct},
+              _EVENT, st.integers(2, 3), _WITHIN, _SAME, st.sampled_from([{}, {'distinct': 'strategy'}])),
+    st.builds(lambda how, parts, within: {how: parts, 'within': within, 'same_order': True}, st.sampled_from(['all', 'then']), st.lists(_ORDERS, min_size=2, max_size=3), _WITHIN),
+    st.builds(lambda one, veto, within: {'after': one, 'unless': veto, 'within': within, 'same_order': True}, _ORDERS, _ORDERS, _WITHIN),
     st.builds(lambda one, veto, within, same: {'after': one, 'unless': veto, 'within': within, 'same_symbol': same}, _EVENT, _EVENT, _WITHIN, _SAME)),
     max_leaves=5)
 
@@ -246,7 +256,7 @@ def test_a_match_is_found_exactly_when_there_is_one_and_it_is_the_newest(documen
         assert _cannot_happen(document), f'{refused}: {document}'
         assume(False)
     assert not _cannot_happen(document)
-    happened = sorted((Occurrence(number, float(at), tuple(sorted(asked)), conid, spent=spent, data={'kind': 'time'} if conid == 0 else {})
+    happened = sorted((Occurrence(number, float(at), tuple(sorted(asked)), conid, spent=spent, data={'kind': 'time'} if conid == 0 else {'order_id': at % 2, 'strategy': 'xyz'[number % 3]})
                        for number, (asked, at, conid, spent) in enumerate(events, 1)), key=lambda each: each.moment)
     now = float(now)
     found, every = find(tree, happened, now), _every(tree, happened, now)
@@ -315,3 +325,20 @@ def test_a_duration_that_is_none(text):
     from trader.triggers.conditions import seconds
     with pytest.raises(ValueError):
         seconds(text)
+
+
+@pytest.mark.parametrize('document, values, reached', [
+    ({'price': 'F', 'falls_pct': 2}, [100, 105, 103, 102.9, 102, 100.8], [False, False, False, True, False, True]),                 # from its highest, and then from where it was told
+    ({'price': 'F', 'rises_pct': 1}, [100, 98, 97, 97.5, 97.97, 98.9, 98.95], [False, False, False, False, True, False, True]), ({'price': 'F', 'falls_pct': 1}, [100, 101, 102], [False] * 3)])
+def test_a_fall_counts_from_the_highest_and_a_rise_from_the_lowest(document, values, reached):
+    assert _reached(document, *values) == reached
+
+
+@settings(max_examples=300, deadline=None)
+@given(st.sampled_from(['falls_pct', 'rises_pct']), st.integers(1, 20), st.lists(st.tuples(st.integers(0, 6), st.integers(1, 12)), min_size=1, max_size=25))
+def test_the_extreme_of_a_time_is_that_of_all_its_prices(test, within, steps):
+    leaf, window, seen, now = parse({'price': 'F', test: 1, 'within': within}), [], [], 0.0
+    for pause, price in steps:
+        now += pause
+        seen.append((now, float(price)))
+        assert extreme_of(leaf, window, now, float(price)) == (max if test == 'falls_pct' else min)(value for at, value in seen if at >= now - within)

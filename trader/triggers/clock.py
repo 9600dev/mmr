@@ -116,6 +116,17 @@ def _next_period(clock: Clock, now: float, since: float) -> Optional[float]:
     return None
 
 
+def outside(clock: Clock, at: float, until: float) -> List[str]:
+    """The days up to ``until`` on which a time of day of an exchange is not in its session: 15:50 of a day that ends at 13:00."""
+    said, moment = [], at
+    while clock.kind == 'time' and clock.exchange and moment is not None and moment < until and len(said) < 3:
+        hours = _session(clock.exchange, dt.datetime.fromtimestamp(moment, _zone_of(clock.exchange)).date())
+        if hours and not hours[0][0] <= moment <= hours[-1][1]:
+            said.append(f'{in_words(clock, moment)}: it is {"after the close" if moment > hours[-1][1] else "before the open"} then. "close-10m {clock.exchange}" and "open+5m {clock.exchange}" go with the day')
+        moment = next_after(clock, moment, at)
+    return said
+
+
 def in_words(clock: Clock, at: float) -> str:
     """What the exchange's day is like, for whoever is woken at ``at``: 15:50 is after the close of a short day."""
     if not clock.exchange:

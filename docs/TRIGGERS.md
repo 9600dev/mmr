@@ -25,6 +25,7 @@ wait for a trigger**, and must not: an LLM that is slow or gone protects nothing
 | Condition | In words | In JSON |
 |---|---|---|
 | a price gets somewhere | `--price "AAPL above 200"`, `"AAPL below 180"`, `"AAPL moves 3%"` | `{"price": "AAPL", "above": 200, "currency": "USD"}` |
+| a price turns | `--price "SPY falls 0.5% within 10m"`, `"TSLA rises 1%"` | `{"price": "SPY", "falls_pct": 0.5, "within": "10m"}` |
 | a strategy's signal | `--signal "orb_*"`, `--signal any` | `{"signal": "orb_*", "action": "BUY", "symbol": "GLD"}` |
 | an order ends | `--order filled`, `--order "any F"` (filled, cancelled or rejected) | `{"order": "filled", "symbol": "F", "strategy": "orb_*"}` |
 | a part of it is filled | `--order "partly_filled F"` | `{"order": "partly_filled", "symbol": "F"}` |
@@ -40,13 +41,20 @@ JSON or `@FILE`, and joins may stand inside joins:
 | `{"any": [A, B]}` | either happens |
 | `{"all": [A, B], "within": "10m"}` | both, in any order, no further apart than that |
 | `{"then": [A, B], "within": "30m"}` | A, and B after it |
-| `{"count": A, "times": 3, "within": "10m"}` | three of them |
+| `{"count": A, "times": 3, "within": "10m"}` | three of them; with `"distinct": "strategy"` each of another strategy |
 | `{"after": A, "unless": B, "within": "5m"}` | A, and five minutes without B |
 | `{"no": A, "for": "2h"}` | two hours without A, from when it was set or from the last A |
 | `{"on": A, "while": S}` | A happens, and S is so at that moment: a price `above` or `below` a level, a holding that `loses_pct` or `gains_pct`, or an `all` / `any` of them |
 
+- `add` says back what it understood (`fires_when`). Read it.
 - All but `any` join things about ONE instrument, unless the join says
-  `"same_symbol": false`.
+  `"same_symbol": false`: three rejected orders are three of one symbol. `"same_order":
+  true` is narrower: partly filled, and then not filled within five minutes, of one order.
+- **A fall counts from the highest price, a rise from the lowest**: of the last `within`, or
+  without one since the trigger was set or last fired. `falls 2%` is a stop that trails,
+  and `{"then": [TSLA falls 2%, TSLA rises 1%], "within": "1d"}` a rebound of one percent
+  from the low. `moves 3%` is either way from where it was. (After a restart of the service
+  a `within` begins anew.)
 - The parts of `after`, `unless` and `count` are each one of the four conditions, or
   an `any` of them. `any`, `all` and `then` hold any join, with two exceptions that
   are refused: a join that says `"same_symbol": false` inside one that does not, and

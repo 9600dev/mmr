@@ -4,6 +4,8 @@ A condition is a JSON document. Its LEAVES are things that happen:
 
     {"price": "AAPL", "above": 200}            the price goes to 200 or higher ("below" as well)
     {"price": "AAPL", "moves_pct": 3}          3% either way from where it was
+    {"price": "AAPL", "falls_pct": 1, "within": "10m"}     1% below the highest price of the last ten minutes, or, without a
+                                               "within", since it was set or last fired; "rises_pct": above the lowest
     {"signal": "orb_*", "action": "BUY"}       a strategy emits a signal ("any": every strategy)
     {"order": "filled", "symbol": "AAPL"}      filled | cancelled | rejected | any (an end), or partly_filled;
                                                {"order": "filled", "order_id": 1934} is about that one
@@ -15,14 +17,14 @@ and its JOINS say how they belong together:
     {"any": [A, B]}                            either
     {"all": [A, B], "within": "10m"}           both, in any order, no further apart than 10 minutes
     {"then": [A, B], "within": "30m"}          A, and B after it
-    {"count": A, "times": 3, "within": "10m"}  three of them
+    {"count": A, "times": 3, "within": "10m"}  three of them; with "distinct": "strategy" each of another strategy
     {"after": A, "unless": B, "within": "5m"}  A, and 5 minutes without B
     {"no": A, "for": "2h"}                     two hours without A, from when it was set or from the last A
     {"on": A, "while": S}                      A happens, and S is so at that moment: a price "above" or "below" a level,
                                                a holding that "loses_pct" or "gains_pct", or an "all" / "any" of them
 
 ``all``, ``then``, ``count`` and ``unless`` join things about ONE instrument, unless the join
-says ``"same_symbol": false``; a time is about every instrument. What a match used is spent: it
+says ``"same_symbol": false``, or about one order, with ``"same_order": true``; a time is about every instrument. What a match used is spent: it
 takes no part in a second one, but it did happen, and still stands against an ``unless``.
 
 ``parse`` turns the document into a tree or says what is wrong with it; ``find`` looks for a
@@ -48,6 +50,7 @@ MAX_WINDOW_S = 7 * 86400.0
 _UNITS = {'s': 1, 'm': 60, 'h': 3600, 'd': 86400}
 
 PRICE, SIGNAL, ORDER, POSITION, TIME = 'price', 'signal', 'order', 'position', 'time'
+MOVES = ('moves_pct', 'falls_pct', 'rises_pct')
 JOINS = ('any', 'all', 'then', 'count', 'after', 'no', 'on')
 START = 'start'                 # the leaf of a "no": the moment from which it counts, which nobody asks for by name
 ORDER_ENDS = ('filled', 'cancelled', 'rejected')
@@ -61,12 +64,13 @@ class Leaf:
     index: int
     kind: str
     subject: str                 # a symbol, a strategy pattern, an order event, a holding
-    test: str = ''               # above | below | moves_pct | loses_pct | gains_pct
+    test: str = ''               # above | below | moves_pct | falls_pct | rises_pct | loses_pct | gains_pct
     level: float = 0.0
     symbol: str = ''             # '' = every instrument (a signal, an order)
     action: str = ''
     strategy: str = ''
     order_id: int = 0            # 0 = every order
+    within: float = 0.0          # of a fall or a rise: from the extreme of so many seconds; 0 = since it began to count
     listing: Tuple[Tuple[str, str], ...] = ()        # exchange / currency / sectype / expiration / multiplier of a price
 
     @property
@@ -81,6 +85,8 @@ class Join:
     within: float = 0.0
     times: int = 0
     same_symbol: bool = True
+    same_order: bool = False
+    distinct: bool = False       # each of a count is of another strategy
 
 
 @dataclass(frozen=True)
@@ -169,8 +175,10 @@ def _leaf(document: dict, kind: str, index: int) -> Leaf:
         raise ValueError(f'"{kind}" names nothing')
     if kind == PRICE:
         hints = ('exchange', 'currency', 'sectype', 'expiration', 'multiplier')
-        _only(document, PRICE, 'above', 'below', 'moves_pct', *hints)
-        test = _one_of(document, 'above', 'below', 'moves_pct')
+        _only(document, PRICE, 'above', 'below', *MOVES, 'within', *hints)
+        test = _one_of(document, 'above', 'below', *MOVES)
+        if 'within' in document and test not in MOVES[1:]:
+            raise ValueError(f'a price that is "{test}" has no "within": "falls_pct" and "rises_pct" have one' + (' (an "any" of the two is a move either way)' if test == 'moves_pct' else ''))
         listing = tuple((name, _text(document, name)) for name in hints if _text(document, name))
         kind_of, month = dict(listing).get('sectype', '').upper(), dict(listing).get('expiration')
         if kind_of not in ('', *PRICED):
@@ -181,7 +189,10 @@ def _leaf(document: dict, kind: str, index: int) -> Leaf:
             raise ValueError('a "multiplier" tells two futures of one month apart: name the month too')
         if kind_of == 'FUT' and not month:
             raise ValueError('a future is named by its month too: --expiration 2027-03, or "expiration": "2027-03"')
-        return Leaf(index, kind, subject, test, _number(document, test), listing=listing)
+        level = _number(document, test)
+        if test in MOVES and level >= (100 if test == 'falls_pct' else 10_000):
+            raise ValueError(f'"{test}" is in percent, and {level:g}% is no move of a price')
+        return Leaf(index, kind, subject, test, level, listing=listing, within=_window(document, 'within') if 'within' in document else 0.0)
     if kind == POSITION:
         _only(document, POSITION, 'loses_pct', 'gains_pct')
         test = _one_of(document, 'loses_pct', 'gains_pct')
@@ -229,7 +240,7 @@ def parse(document: Any) -> Any:
                 raise ValueError(f'"{how}" is a list of two conditions or more')
             return Join(how, tuple(map(state, node[how])))
         kind = next((name for name in (PRICE, POSITION) if isinstance(node, dict) and name in node), None)
-        if kind is None or 'moves_pct' in node:
+        if kind is None or not node.keys().isdisjoint(MOVES):
             raise ValueError(f'"while" is something that is so or not: a price "above" or "below" a level, a holding that "loses_pct" or "gains_pct", '
                                f'or an "all" or "any" of them; not {node!r}')
         return _leaf(node, kind, another())
@@ -261,11 +272,11 @@ def parse(document: Any) -> Any:
         if how == 'any':
             _only(node, 'any')
         elif how in ('all', 'then'):
-            _only(node, how, 'within', 'same_symbol')
+            _only(node, how, 'within', 'same_symbol', 'same_order')
         elif how == 'count':
-            _only(node, 'count', 'times', 'within', 'same_symbol')
+            _only(node, 'count', 'times', 'within', 'same_symbol', 'same_order', 'distinct')
         else:
-            _only(node, 'after', 'unless', 'within', 'same_symbol')
+            _only(node, 'after', 'unless', 'within', 'same_symbol', 'same_order')
         parts = node[how]
         if how in ('any', 'all', 'then'):
             if not isinstance(parts, list) or len(parts) < 2:
@@ -294,7 +305,14 @@ def parse(document: Any) -> Any:
             times = node.get('times')
             if isinstance(times, bool) or not isinstance(times, int) or not 2 <= times <= MAX_TIMES:
                 raise ValueError(f'"times" is a whole number from 2 to {MAX_TIMES}, not {times!r}')
-        join = Join(how, parts, within, times, same)
+        one_order = node.get('same_order', False)
+        if not isinstance(one_order, bool) or one_order and (not same or any(leaf.kind != ORDER for part in parts for leaf in leaves(part))):
+            raise ValueError('"same_order" is true or false, and true only where all that is joined are orders (of one symbol, then)')
+        if node.get('distinct', 'strategy') != 'strategy':
+            raise ValueError(f'"distinct" is "strategy": each of another one; not {node["distinct"]!r}')
+        if 'distinct' in node and any(leaf.kind not in (SIGNAL, ORDER) for part in parts for leaf in leaves(part)):
+            raise ValueError('"distinct": "strategy" is of signals and orders')
+        join = Join(how, parts, within, times, same, one_order, 'distinct' in node)
         if same and any(isinstance(part, Join) and not _of_one_instrument(part) for part in parts):
             raise ValueError(f'"{how}" joins things about one instrument, and a join inside it does not ("same_symbol": false, or a "no"): '
                                'say it here too')
@@ -415,7 +433,7 @@ def _matches(node: Any, happened: Sequence[Occurrence], now: float) -> List[Matc
     by_instrument: Dict[Any, List[Occurrence]] = {}
     for each in happened:
         if not (node.same_symbol and each.is_of_every_instrument):
-            by_instrument.setdefault(each.instrument if node.same_symbol else None, []).append(each)
+            by_instrument.setdefault((each.instrument, each.data.get('order_id') if node.same_order else None) if node.same_symbol else None, []).append(each)
     everywhere = [each for each in happened if node.same_symbol and each.is_of_every_instrument]
     if everywhere:
         by_instrument = {name: sorted([*group, *everywhere], key=lambda each: each.moment) for name, group in by_instrument.items()} or {None: everywhere}
@@ -461,7 +479,21 @@ def _one_after_the_other(node: Join, happened: Sequence[Occurrence], now: float)
 
 def _so_many(node: Join, happened: Sequence[Occurrence], now: float) -> Iterable[Match]:
     events = _matches(node.parts[0], happened, now)
+    if node.distinct:
+        return _of_different_strategies(node, events, {each.number: str(each.data.get('strategy') or '') for each in happened})
     return (_together(events[end - node.times:end]) for end in range(node.times, len(events) + 1))
+
+
+def _of_different_strategies(node: Join, events: Sequence[Match], strategy: Dict[int, str]) -> Iterable[Match]:
+    """For every event: with it the newest of each other strategy up to there, as many as are asked for."""
+    for end, last in enumerate(events):
+        chosen = {strategy[last.used[0]]: last}
+        for match in reversed(events[:end]):
+            if len(chosen) == node.times or last.last[0] - match.first[0] > node.within:
+                break
+            chosen.setdefault(strategy[match.used[0]], match)
+        if len(chosen) == node.times:
+            yield _together(list(chosen.values()))
 
 
 def _while_it_is_so(node: Join, happened: Sequence[Occurrence], now: float) -> List[Match]:
@@ -528,6 +560,17 @@ def silences(node: Any) -> List[Tuple[int, frozenset]]:
     return here + [each for part in node.parts for each in silences(part)]
 
 
+def extreme_of(leaf: Leaf, window: List[Tuple[float, float]], at: float, value: float) -> float:
+    """The highest price (for a fall; the lowest for a rise) of the last ``leaf.within`` seconds, this one included. ``window``
+    is kept: the prices that can still be the extreme, in the order of their times and each less extreme than the one before."""
+    while window and window[0][0] < at - leaf.within:
+        window.pop(0)
+    while window and (window[-1][1] <= value if leaf.test == 'falls_pct' else window[-1][1] >= value):
+        window.pop()
+    window.append((at, value))
+    return window[0][1]
+
+
 def leaf_in_words(leaf: Leaf) -> str:
     return f'{"the holding " if leaf.kind == POSITION else ""}{leaf.subject} {leaf.test.replace("_pct", "")} {leaf.level:g}{"%" if leaf.test.endswith("_pct") else ""}'
 
@@ -549,7 +592,8 @@ def is_asked_for(leaf: Leaf, event: Dict[str, Any]) -> bool:
 
 
 def level_reached(leaf: Leaf, before: Optional[float], value: Optional[float]) -> Tuple[Optional[float], bool]:
-    """``(what to remember, did it happen)`` for a leaf that watches a number. The first value is where it
+    """``(what to remember, did it happen)`` for a leaf that watches a number: ``before`` is the last one, or the one that a
+    move counts from. The first value is where it
     starts from and is no event: a price that is above the level already has not gone there."""
     if value is None or not math.isfinite(value):
         return before, False
@@ -560,12 +604,16 @@ def level_reached(leaf: Leaf, before: Optional[float], value: Optional[float]) -
     if leaf.test == 'moves_pct':
         moved = abs(value - before) / before * 100 >= leaf.level * (1 - 1e-9)      # 100 to 90 is 10%, whatever a float says
         return (value, True) if moved else (before, False)
+    if leaf.test in ('falls_pct', 'rises_pct'):
+        extreme = max(before, value) if leaf.test == 'falls_pct' else min(before, value)
+        moved = abs(value - extreme) / extreme * 100 >= leaf.level * (1 - 1e-9)
+        return (value, True) if moved else (extreme, False)
     return value, is_there(leaf, value) and not is_there(leaf, before)
 
 
 def way_to(leaf: Leaf, before: float, last: float, value: float) -> float:
     """How far along the way from ``last`` to ``value`` the number got to what this leaf watches (it counted from ``before``)."""
-    level = leaf.level if leaf.test in ('above', 'below') else before * (1 + math.copysign(leaf.level, value - before) / 100) if leaf.test == 'moves_pct' else last
+    level = leaf.level if leaf.test in ('above', 'below') else before * (1 + math.copysign(leaf.level, value - before) / 100) if leaf.test in MOVES else last
     return abs(level - last)
 
 

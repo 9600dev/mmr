@@ -114,6 +114,7 @@ class Trigger:
     kinds: frozenset = frozenset()
     states: Set[int] = field(default_factory=set)                       # leaves that are so or not
     silences: List[Tuple[int, frozenset]] = field(default_factory=list)       # of every "no": its start, and the leaves that end it
+    windows: Dict[str, List[Tuple[float, float]]] = field(default_factory=dict)       # of a fall or a rise "within": see ``conditions.extreme_of``
     seen: Dict[str, Tuple[float, float, str]] = field(default_factory=dict)      # like ``watched``: the last number, when, and of what; since this process began
     looked: float = -math.inf                    # up to when what was due has been looked at
 
@@ -339,12 +340,17 @@ class TriggerBook:
                 before = trigger.watched.get(key)
                 if key in trigger.seen:
                     stood[trigger.id] = trigger.seen[key][0]
-                elif before is not None and leaf.test != 'moves_pct':
+                elif before is not None and leaf.test not in conditions.MOVES:
                     stood.setdefault(trigger.id, before)
                 trigger.seen[key] = (number, at, str(said.get('symbol') or ''))
+                if leaf.within and number > 0:
+                    extreme = conditions.extreme_of(leaf, trigger.windows.setdefault(key, []), at, number)
+                    before = extreme if before is not None else None
                 after, there = conditions.level_reached(leaf, before, number)
+                if there and leaf.within and not (self._cooling(trigger, at) and not trigger.waits):
+                    trigger.windows[key] = [(at, number)]    # the next fall is one from here
                 there = there and leaf.index not in trigger.states       # it is so from now on, and nothing that happened
-                if there and leaf.test == 'moves_pct' and self._cooling(trigger, at) and not trigger.waits:
+                if there and leaf.test in conditions.MOVES and self._cooling(trigger, at) and not trigger.waits:
                     continue                    # where it counts from stays: what is left of the move is told after the rest
                 if there or (before is None) != (after is None) or conditions.is_there(leaf, before) != conditions.is_there(leaf, after):
                     seen.append((trigger, leaf, key, before, after, there))
@@ -381,6 +387,9 @@ class TriggerBook:
             if now - self._noted_at >= 10.0:             # what was decided up to there stands after a restart as well
                 self._noted_at = now
                 self._note_known()
+                for trigger in self.active():            # and so does the highest price that a fall counts from
+                    if any(leaf.test in conditions.MOVES[1:] for leaf in trigger.leaves):
+                        self.db.execute('UPDATE triggers SET watched = ? WHERE id = ?', [json.dumps(trigger.watched), trigger.id])
         due = [trigger for trigger in self.active() if (trigger.waits and trigger.happened) or self._over(trigger, now)]
         times = [(trigger, leaf) for trigger in self.active() if TIME in trigger.kinds for leaf in trigger.leaves
                  if leaf.kind == TIME and (trigger.watched.get(f'next:{leaf.index}') or math.inf) <= now]

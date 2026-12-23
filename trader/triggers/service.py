@@ -515,6 +515,8 @@ class TriggerService:
                 notes.append(f'{what} is at {value:g}, {leaf.test} {leaf.level:g} already: it fires when it comes back there')
             else:
                 notes.append(f'{what} is at {value:g}')
+            if leaf.test in conditions.MOVES and leaf.level < 0.05:
+                notes.append(f'{leaf.level:g} is {leaf.level:g} percent, less than many a tick: half a percent is 0.5')
             if data:
                 notes.append(f'{what}: IB sends {data} data, the account has no live data for it')
         for leaf in trigger.leaves:
@@ -523,6 +525,7 @@ class TriggerService:
                 hours = clock.in_words(clock.read(leaf.subject), comes or 0)
                 notes.append(f'{leaf.subject} is next {dt.datetime.fromtimestamp(comes or 0).astimezone().isoformat(timespec="minutes")}' + (f' ({hours})' if hours else '')
                              + (': after it expires' if (comes or 0) >= trigger.expires_at else ''))
+                notes += clock.outside(clock.read(leaf.subject), comes or 0, min(trigger.expires_at, self.clock() + 14 * 86400))
         return list(dict.fromkeys(notes))
 
     async def _which_are_there(self, trigger: Trigger) -> List[str]:
@@ -656,7 +659,7 @@ class TriggerService:
                 quote = self.feed.quotes.get(listing['conId'], {})
                 row['prices'].append({'instrument': instrument_of(listing), 'price': quote.get('price'), 'data': quote.get('data', 'live') if quote else None,
                                       'seconds_ago': round(now - quote['at'], 1) if quote else None,
-                                      **({'moves_from': trigger.watched.get(str(leaf.index))} if leaf.test == 'moves_pct' else {})})
+                                      **({'moves_from': trigger.watched.get(str(leaf.index))} if leaf.test in conditions.MOVES else {})})
         agents = sorted({row['agent'] for row in rows} | ({agent} if agent else set()))
         return {'triggers': rows, 'trouble': dict(self.trouble),
                 'agents': {each: {**self.book.limits(each), 'waiting': self.book.waiting(each)} for each in agents}}

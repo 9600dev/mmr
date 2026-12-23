@@ -1129,3 +1129,25 @@ def test_silver_of_two_sizes(served, mmr, monkeypatch):
     served.feed.first = {'SI': 55.0}
     mmr('add', 'x', '--price', 'SI above 60', '--sectype', 'FUT', '-e', '2027-03', '--multiplier', '1000', '--expires', '1h')
     assert asked == [('SI', '2027-03', {'exchange': '', 'currency': '', 'multiplier': '1000'})]
+
+
+@pytest.mark.parametrize('words, document, said', [
+    (['--price', 'SPY falls 0.5% within 10m'], {'price': 'SPY', 'falls_pct': 0.5, 'within': '10m'}, 'SPY falls 0.5% within 10m'), (['--price', 'SPY rises 2%'], {'price': 'SPY', 'rises_pct': 2}, 'SPY rises 2%'),
+    (['--when', '{"count": {"signal": "any"}, "times": 2, "within": "5m", "distinct": "strategy"}'], None, '2 times signal any within 5m, each of another strategy, of one instrument'),
+    (['--when', '{"then": [{"order": "partly_filled"}, {"order": "cancelled"}], "within": 90, "same_order": true}'], None, 'order partly_filled, then order cancelled within 90s, of one order'),
+    (['--when', '{"count": {"order": "rejected"}, "times": 3, "within": "10m", "same_symbol": false}'], None, '3 times order rejected within 10m')])
+def test_what_was_understood_is_read_back(served, mmr, words, document, said):
+    """`three orders were rejected, whatever they were for` was registered as three of one symbol, and nothing said so."""
+    assert document is None or cli.build_parser().parse_args(['triggers', 'add', 'x', *words, '--expires', '1h']).when == [document]
+    assert mmr('add', 'x', *words, '--expires', '1h')['fires_when'] == said
+
+
+def test_a_thousandth_of_a_percent_and_a_time_after_the_close_are_pointed_out(served, mmr):
+    """An LLM wrote 0.005 for half a percent, and four of five 15:50 for the end of a session that ends at 13:00 the day after."""
+    served.feed.first = {'SPY': 734.0}
+    assert 'half a percent is 0.5' in ' '.join(mmr('add', 'x', '--price', 'SPY moves 0.005%', '--expires', '1h')['notes'])
+    noon = dt.datetime(2026, 12, 23, 17, 0, tzinfo=dt.timezone.utc).timestamp()
+    served.service.clock = lambda: noon
+    said = mmr('add', 'y', '--at', '15:50 NYSE', '--expires', '5d', '--repeat')['notes']
+    assert len(said) == 2 and 'to 13:00 on Thu 24 Dec (America/New_York): it is after the close then. "close-10m NYSE"' in said[1]
+    assert len(mmr('add', 'z', '--at', 'close-10m NYSE', '--expires', '5d', '--repeat')['notes']) == 1

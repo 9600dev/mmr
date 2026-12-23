@@ -1021,3 +1021,42 @@ def test_a_loss_has_the_rights_of_who_asked(book):
     book.done('default', call['call'], now=T0 + 3), book.tick(T0 + 200, T0 + 200)
     last = book.take('default', T0 + 201)[0]
     assert last['signals'] == [] and last['dropped'] == [{'trigger': 't', 'signals': 1, 'asked_as': 'proposer', 'only_reduces': True}]
+
+
+def test_a_fall_within_ten_minutes(book):
+    """`SPY drops half a percent within any ten minutes`: from the start alone a slow slide of a day was one."""
+    _add(book, when={'price': 'F', 'falls_pct': 1, 'within': '10m'}, listings={'0': {'conId': 5}}, repeat=True, cooldown_s=0)
+    slide = [_price(book, T0 + 600 * step, 100.0 - 0.4 * step) for step in range(1, 5)]
+    assert slide == [[], [], [], []]                                              # 0.4 in ten minutes, and 1.6 in all
+    assert _price(book, T0 + 2500, 98.0) == [] and _price(book, T0 + 2600, 97.3) == ['t']                      # 98.4 was within the last ten
+    assert _price(book, T0 + 2700, 96.8) == [] and _price(book, T0 + 2800, 96.3) == ['t']                      # the next one counts from where it was told
+
+
+def test_a_fall_that_comes_while_it_rests_is_told_after_the_rest(book):
+    _add(book, when={'price': 'F', 'falls_pct': 1}, listings={'0': {'conId': 5}}, repeat=True, cooldown_s=60)
+    assert [_price(book, T0 + second, price) for second, price in ((1, 100.0), (2, 98.9), (3, 98.95), (30, 97.0), (61, 97.1), (63, 97.05))] == [[], ['t'], [], [], [], ['t']]
+
+
+def test_the_highest_that_a_fall_counts_from_outlives_a_restart(tmp_path):
+    path = str(tmp_path / 'triggers.sqlite')
+    book = TriggerBook(path)
+    _add(book, when={'price': 'F', 'falls_pct': 1}, listings={'0': {'conId': 5}})
+    _price(book, T0 + 1, 100.0), _price(book, T0 + 2, 110.0), book.tick(T0 + 11, T0 + 11)
+    book.close()
+    book = TriggerBook(path)
+    assert _price(book, T0 + 20, 108.95) == [] and _price(book, T0 + 21, 108.9) == ['t']
+    book.close()
+
+
+def test_two_strategies_that_agree(book):
+    _add(book, when={'count': {'signal': 'any', 'action': 'BUY'}, 'times': 2, 'within': '5m', 'distinct': 'strategy'})
+    assert [_signal(book, T0 + second, strategy=strategy, symbol=symbol, conid=conid) for second, strategy, symbol, conid in (
+        (1, 'orb', 'AAPL', 1), (2, 'orb', 'AAPL', 1), (3, 'rsi', 'F', 2), (4, 'rsi', 'AAPL', 1))] == [[], [], [], ['t']]
+
+
+def test_one_order_is_not_another_of_the_same_symbol(book):
+    """An order was filled in part, another of the symbol whole: the first was taken for done."""
+    _add(book, when={'after': {'order': 'partly_filled'}, 'unless': {'order': 'filled'}, 'within': '5m', 'same_order': True})
+    for second, kind, number in ((1, 'partly_filled', 7), (20, 'filled', 8)):
+        book.event(T0 + second, T0 + second, 5, {'kind': kind, 'symbol': 'F', 'order_id': number})
+    assert book.tick(T0 + 304, T0 + 304) == ['t']

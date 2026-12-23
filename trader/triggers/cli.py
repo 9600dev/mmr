@@ -33,6 +33,7 @@ from trader.triggers.conditions import seconds
 EXAMPLES = '''Examples:
   triggers add breakout --price "AAPL above 200" --currency USD --expires 6h --ask "Does the breakout hold? Buy or leave it."
   triggers add band --price "AAPL above 200" --price "AAPL below 180" --currency USD --expires 1d      # either
+  triggers add drop --price "SPY falls 0.5% within 10m" --currency USD --expires 5d --repeat   # from its highest in ten minutes
   triggers add ends --order any --expires 5d --repeat                    # an order ended: filled, cancelled, rejected
   triggers add pain --position "any loses 5%" --expires 5d --repeat --cooldown 1h
   triggers add orb --signal "orb_*" --attach "snapshot {symbol}" --attach portfolio-snapshot --expires 1d --repeat
@@ -45,7 +46,8 @@ EXAMPLES = '''Examples:
   triggers list                             # what is being watched, and how each one stands
 
 Joins of --when: any, all, then (in order), count (times), after ... unless (something that does NOT follow);
-all of these but any need a "within", and join things about one instrument unless "same_symbol" is false.
+all of these but any need a "within", and join things about one instrument unless "same_symbol" is false
+("same_order": true: about one order). A count with "distinct": "strategy" is of different strategies.
 "all" is of things that HAPPEN: "GLD goes below 330 and SPY goes above 700, within an hour". What only has to
 be so at that moment is "on" ... "while". "no" ... "for" is a time in which something did not happen.
 There is no trigger on volume or on news: use --at "every 30m NYSE" and --attach "news AAPL".
@@ -90,8 +92,9 @@ def _three(text: str, what: str, tests: Dict[str, str], subject: str) -> Dict[st
 
 
 def _price(text: str) -> Dict[str, Any]:
-    read = _three(text, 'a price', {'above': 'above', 'below': 'below', 'moves': 'moves_pct'}, 'AAPL')
-    return {'price': read['subject'], read['test']: read['number']}
+    what, joined, within = str(text).partition(' within ')
+    read = _three(what, 'a price', {'above': 'above', 'below': 'below', 'moves': 'moves_pct', 'falls': 'falls_pct', 'rises': 'rises_pct'}, 'AAPL')
+    return {'price': read['subject'], read['test']: read['number'], **({'within': within.strip()} if joined else {})}
 
 
 def _position(text: str) -> Dict[str, Any]:
@@ -151,7 +154,7 @@ def add_parser(sub: Any, formatter: Any) -> None:
     add = action('add', 'Register a trigger')
     add.add_argument('name', help='A name to find it by')
     add.add_argument('--when', type=_document, action='append', help='The condition in JSON, or @FILE')
-    add.add_argument('--price', dest='when', type=_price, action='append', help='"AAPL above 200", "AAPL below 180", "AAPL moves 3%%"')
+    add.add_argument('--price', dest='when', type=_price, action='append', help='"AAPL above 200", "AAPL below 180", "AAPL moves 3%%", "AAPL falls 1%% within 10m" (from its highest in that time), "AAPL rises 2%%" (from its lowest since then)')
     add.add_argument('--signal', dest='when', type=lambda text: {'signal': text}, action='append', help='A strategy, a pattern like orb_*, or any')
     add.add_argument('--order', dest='when', type=_order, action='append', help='filled, cancelled, rejected, any of the three, or partly_filled; with a symbol: "filled AAPL"; or of one order: "filled #1934"')
     add.add_argument('--at', dest='when', type=_at, action='append', help='"close-10m NYSE", "open+5m ASX", "15:50 NYSE", "08:00 Europe/London", "every 30m NYSE", or a date and time with its zone')
@@ -269,15 +272,19 @@ def _while(event: Dict[str, Any]) -> str:
     return f' while {" and ".join(said)}' if said else ''
 
 
-def document_in_words(node: Any) -> str:
-    """A condition, short: ``AAPL above 200``, ``signal orb_*, then (order filled or order cancelled) within 10m``."""
+def document_in_words(node: Any, whose: bool = False) -> str:
+    """A condition, short: ``AAPL above 200``, ``signal orb_*, then (order filled or order cancelled) within 10m``. ``whose``:
+    also that a join is about one instrument, which nobody had to say."""
     if not isinstance(node, dict):
         return str(node)
 
     def inner(part: Any) -> str:
-        words = document_in_words(part)
+        words = document_in_words(part, whose)
         return f'({words})' if isinstance(part, dict) and not part.keys().isdisjoint(('any', 'all', 'then', 'count', 'after', 'no', 'on')) else words
     within = f' within {node["within"]}{"s" if isinstance(node.get("within"), (int, float)) else ""}' if 'within' in node else ''
+    if within and not node.keys().isdisjoint(('all', 'then', 'count', 'after')):
+        within += ', each of another strategy' if 'distinct' in node else ''
+        within += ', of one order' if node.get('same_order') else ', of one instrument' if whose and node.get('same_symbol', True) else ''
     for how, word in (('any', ' or '), ('all', ' and '), ('then', ', then ')):
         if how in node:
             return word.join(map(inner, node[how])) + within
@@ -291,7 +298,7 @@ def document_in_words(node: Any) -> str:
         return f'{inner(node["after"])} and no {inner(node["unless"])}{within}'
     kind = next(iter(node))
     rest = ' '.join(f'{key.replace("_pct", "")} {value:g}{"%" if key.endswith("_pct") else ""}' if isinstance(value, (int, float)) else str(value)
-                    for key, value in node.items() if key != kind)
+                    for key, value in node.items() if key not in (kind, 'within')) + within
     return ' '.join(part for part in ({'price': '', 'position': 'holding', 'time': 'it is'}.get(kind, kind), str(node[kind]), rest) if part)
 
 
@@ -449,7 +456,8 @@ def handle(args: argparse.Namespace, config: Dict[str, Any], say: Callable[..., 
                 'role': (os.environ.get('MMR_ROLE') or 'operator').strip().lower(), 'only_reduces': bool(os.environ.get('MMR_TRIGGER_ONLY_REDUCES'))})
             asked = f' --as {agent}' if agent != 'default' else ''
             answer['next'] = f'mmr triggers wait{asked} --timeout 10m'
-            say(dated(answer), f'Trigger {args.name}', [f'{args.name} watches until {_when(answer["expires_at"])}', *map('  {}'.format, answer['notes']),
+            answer['fires_when'] = document_in_words(args.when[0] if len(args.when) == 1 else {'any': args.when}, whose=True)       # so that whoever set it can see what was understood
+            say(dated(answer), f'Trigger {args.name}', [f'{args.name} watches until {_when(answer["expires_at"])}', f'  fires when: {answer["fires_when"]}', *map('  {}'.format, answer['notes']),
                                                         f'  to be told: {answer["next"]}'])
         elif action == 'remove':
             answer = client.ask('unregister', agent, args.name)
