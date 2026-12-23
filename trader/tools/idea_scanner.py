@@ -1430,6 +1430,55 @@ def parse_report_snapshot(xml_str: str) -> Dict[str, Any]:
     return data
 
 
+def _bar_of_the_day_before(bars: List[Dict[str, Any]], ib_close: Any, exchange: str,
+                           now: Optional[pd.Timestamp] = None) -> Dict[str, Any]:
+    """The daily bar that a quote's change is measured from: the last or the one before.
+
+    The last bar is today's only once today has one. Before the open it is
+    yesterday's, and the bar before it was two days old: at 02:18 in New York AMD
+    read -6.46% where the quote said -0.70%. On a day without a session the
+    quote is still the last session's, and so is the last bar.
+    """
+    from trader.data.market_session import _calendar, listing_calendar, session_window
+    last, before = bars[-1], bars[-2]
+    calendar = listing_calendar(exchange)
+    if calendar is not None:
+        try:
+            today = (now or pd.Timestamp.now('UTC')).tz_convert(getattr(_calendar(calendar), 'tz')).date()
+            session = session_window(calendar, today)
+            if session.evaluable:
+                return last if session.window and str(last.get('date'))[:10] < today.isoformat() else before
+        except Exception as ex:
+            logger.warning('ideas: today on %s could not be told (%s); IB\'s own close decides', exchange, ex)
+    try:   # no calendar: the bar whose close is nearer to the previous close IB states
+        stated = float(ib_close)
+        if stated > 0 and abs(float(last['close']) - stated) < abs(float(before['close']) - stated):
+            return last
+    except (KeyError, TypeError, ValueError):
+        pass
+    return before
+
+
+def _close_of(bar: Dict[str, Any], ib_close: Any, beside: Dict[str, Any]) -> float:
+    """The close of that day: IB's own previous close when it is that day's.
+
+    A daily bar ends with the regular session, before the closing auction of the
+    ASX or of Xetra: BHP's ended at 57.74 and the day closed at 57.55, which is
+    what the quote's change is measured from. A close nearer to the bar ``beside``
+    it is that day's (IB's on a Saturday is Friday's), one more than 5% away is on
+    another side of a split: the bar's own stands.
+    """
+    close = float(bar.get('close', 0.0) or 0.0)
+    try:
+        stated = float(ib_close)
+    except (TypeError, ValueError):
+        return close
+    apart = abs(stated - close)
+    if not (stated > 0 and apart <= 0.05 * close and apart <= abs(stated - float(beside.get('close') or 0.0))):
+        return close
+    return stated
+
+
 class IBIdeaScanner:
     """IB-backed idea scanner for international markets.
 
@@ -1894,8 +1943,8 @@ class IBIdeaScanner:
             prev_close = snap.get('close') or 0.0
             prev_volume = 0
             if len(bars) >= 2:
-                prev_bar = bars[-2]
-                prev_close = prev_bar.get('close', 0.0) or 0.0
+                prev_bar = _bar_of_the_day_before(bars, snap.get('close'), snap.get('exchange', ''))
+                prev_close = _close_of(prev_bar, snap.get('close'), beside=bars[-1 if prev_bar is bars[-2] else -2])
                 prev_volume = prev_bar.get('volume', 0) or 0
 
             # Unavailable inputs are None (null), not 0.0: a name that did not

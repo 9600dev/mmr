@@ -1010,9 +1010,11 @@ def ib_scanner(mock_rpc):
 
 class TestIBIdeaScannerBuildCandidates:
     def test_builds_from_snapshot_and_history(self, ib_scanner):
-        snapshots = [_make_ib_snapshot('BHP', last=45.0, open_=44.0,
-                                       high=46.0, low=43.5, volume=1_000_000)]
         history = _make_history_bars(base_price=42.0, num_bars=5)
+        # The last bar is today's: IB's own close is the one of the bar before
+        # it. (No venue, so no calendar and no clock decides it.)
+        snapshots = [_make_ib_snapshot('BHP', last=45.0, open_=44.0, high=46.0, low=43.5,
+                                       volume=1_000_000, close=history[-2]['close'], exchange='')]
         history_map = {'BHP': history}
 
         candidates = ib_scanner._build_candidates(snapshots, history_map)
@@ -1025,6 +1027,40 @@ class TestIBIdeaScannerBuildCandidates:
         prev_close = history[-2]['close']
         expected_change = ((45.0 - prev_close) / prev_close) * 100.0
         assert c['change_pct'] == pytest.approx(expected_change, abs=0.1)
+
+    @pytest.mark.parametrize('now, last_day, exchange, ib_close, used', [
+        # Before New York opens there is no bar of the day: the last one is yesterday's.
+        ('2026-12-23 07:18', '2026-12-22', 'NASDAQ', 475.64, 'last'),
+        # In the session, and after it on the same day, the last one is today's.
+        ('2026-12-23 15:00', '2026-12-23', 'NASDAQ', 475.64, 'before'),
+        ('2026-12-24 02:00', '2026-12-23', 'NASDAQ', 475.64, 'before'),
+        # Sydney has traded the 23rd while New York still has the 22nd.
+        ('2026-12-23 07:18', '2026-12-23', 'ASX', 57.74, 'before'),
+        ('2026-12-22 22:30', '2026-12-22', 'ASX', 57.74, 'last'),
+        # No session: a Saturday, Christmas. The quote is the last session's.
+        ('2026-12-26 15:00', '2026-12-24', 'NASDAQ', None, 'before'),
+        ('2026-12-25 15:00', '2026-12-24', 'NASDAQ', None, 'before'),
+        # A venue without a calendar: the bar IB's own close belongs to.
+        ('2026-12-23 07:18', '2026-12-22', 'NOWHERE', 100.0, 'last'),
+        ('2026-12-23 07:18', '2026-12-22', 'NOWHERE', 90.0, 'before'),
+        ('2026-12-23 07:18', '2026-12-22', 'SMART', float('nan'), 'before'),
+        ('2026-12-23 07:18', '2026-12-22', '', None, 'before')])
+    def test_the_change_is_measured_from_the_day_before_the_quote(self, now, last_day, exchange, ib_close, used):
+        """AMD read -6.46% before the open of 2026-12-23 where the quote said -0.70%."""
+        import pandas as pd
+        from trader.tools.idea_scanner import _bar_of_the_day_before
+        bars = [{'date': '2026-12-01', 'close': 90.0, 'volume': 1}, {'date': last_day, 'close': 100.0, 'volume': 2}]
+        found = _bar_of_the_day_before(bars, ib_close, exchange, now=pd.Timestamp(now, tz='UTC'))
+        assert found is bars[-1 if used == 'last' else -2]
+
+    @pytest.mark.parametrize('bar, beside, stated, used', [
+        (57.74, 58.06, 57.55, 57.55), (57.74, 58.06, None, 57.74), (57.74, 58.06, float('nan'), 57.74),
+        (57.74, 58.06, 0.0, 57.74), (100.0, 101.0, 1000.0, 100.0), (504.94, 475.64, 475.64, 504.94),
+        (98.0, 100.0, 100.0, 98.0),                      # a Saturday: IB's close is Friday's
+        (None, 58.06, 57.55, 0.0)])
+    def test_the_close_of_a_day_is_the_official_one_when_ib_states_it(self, bar, beside, stated, used):
+        from trader.tools.idea_scanner import _close_of
+        assert _close_of({'close': bar}, stated, {'close': beside}) == used
 
     def test_skips_duplicate_symbols(self, ib_scanner):
         snapshots = [
