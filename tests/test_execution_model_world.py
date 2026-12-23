@@ -1684,14 +1684,17 @@ def test_a_trespass_that_was_swallowed_still_fails_the_world():
     assert str(fault.value).count('operator-files') == 2
 
 
-def test_a_world_may_not_use_the_network_or_start_a_process(tmp_path):
+def test_a_world_may_not_use_the_network_or_start_a_process(tmp_path, monkeypatch):
     """The loop's ``create_connection`` is the one way out that is replaced; anything else
     that dials, listens, resolves a name or starts a process is refused by the sentry. (A
     Unix socket to nowhere stands in for the network here: a refusal that failed would
-    reach nothing.)"""
+    reach nothing. Its path is relative: macOS takes 104 characters, and pytest's directory
+    under /private/var/folders with this test's name is longer.)"""
+    monkeypatch.chdir(tmp_path)
+
     def with_a_socket(action, name):
         with socket.socket(socket.AF_UNIX) as endpoint:
-            getattr(endpoint, action)(str(tmp_path / name))
+            getattr(endpoint, action)(name)
 
     instance = World()
     attempts = {
