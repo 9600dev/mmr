@@ -1729,6 +1729,7 @@ WORLD_MODULES = (
     'trader.trading.order_reference', 'trader.trading.order_split', 'trader.trading.order_status',
     'trader.trading.order_structure', 'trader.trading.order_validator',
     'trader.trading.portfolio', 'trader.trading.position_picture', 'trader.trading.position_sizing',
+    'trader.trading.price_unit_registry', 'trader.trading.price_units',
     'trader.trading.proposal',
     'trader.trading.proposal_authorization', 'trader.trading.proposal_outcome',
     'trader.trading.protective_stop', 'trader.trading.quote_usability', 'trader.trading.reconciliation',
