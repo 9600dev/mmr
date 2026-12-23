@@ -27,7 +27,7 @@ from zoneinfo import ZoneInfo
 
 import pandas as pd
 import pytest
-from hypothesis import given, settings, strategies as st
+from hypothesis import example, given, settings, strategies as st
 
 from rebalance_fakes import (
     TODAY, FakeGateway, evidence, executed, filled_order, history_database, journaled, make_doc, split, write_targets,
@@ -255,12 +255,22 @@ _split_rows = st.lists(st.tuples(st.sampled_from(['AAA', 'BBB', 'ZZZ']), st.samp
 
 @settings(max_examples=300, deadline=None)
 @given(fills=_fills, records=_split_rows, through=st.sampled_from(_DAYS))
+@example(fills=[('AAA', 0, _DAYS[0])], through=_DAYS[1],
+         records=[('AAA', _DAYS[1], 1, 98), ('AAA', _DAYS[1], 1, 103), ('AAA', _DAYS[1], 1, 103)])
 def test_the_counted_quantity_is_the_exact_rational_sum_and_untouched_tickers_sum_bit_for_bit(fills, records, through):
     rows = _rows(*fills)
     splits: dict = {}
     for ticker, day, to, frm in records:
         splits.setdefault(ticker, []).append(split(ticker, day, to, frm))
-    assert unusable_split(rows, splits, through) is None
+    # A run of splits can multiply to less than the bound the module applies: 1-for-98 and twice 1-for-103
+    # is 9.6e-07. Such a journal is refused, whatever the quantity, and no other is.
+    factors = [math.prod((Fraction(to, frm) for name, day, to, frm in records if name == ticker and traded < day <= through),
+                         start=Fraction(1)) for ticker, _, traded in fills]
+    refused = unusable_split(rows, splits, through)
+    if any(not Fraction(1, 10**6) <= factor <= 10**6 for factor in factors):
+        assert refused is not None and 'cannot be applied' in refused
+        return
+    assert refused is None
     quantities, warnings = split_adjusted_holdings(rows, splits, through)
     assert set(quantities) == {ticker for ticker, _, _ in fills}
     for ticker in quantities:
