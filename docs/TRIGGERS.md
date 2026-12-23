@@ -43,11 +43,11 @@ JSON or `@FILE`, and joins may stand inside joins:
 | `{"then": [A, B], "within": "30m"}` | A, and B after it |
 | `{"count": A, "times": 3, "within": "10m"}` | three of them; with `"distinct": "strategy"` each of another strategy |
 | `{"after": A, "unless": B, "within": "5m"}` | A, and five minutes without B |
-| `{"no": A, "for": "2h"}` | two hours without A, from when it was set or from the last A |
+| `{"no": A, "for": "2h"}` | two hours without A, from when it was set or from the last A (alone, or in an `any`) |
 | `{"on": A, "while": S}` | A happens, and S is so at that moment: a price `above` or `below` a level, a holding that `loses_pct` or `gains_pct`, or an `all` / `any` of them |
 
 - `add` says back what it understood (`fires_when`). Read it.
-- All but `any` join things about ONE instrument, unless the join says
+- `all`, `then`, `count` and `after` join things about ONE instrument, unless the join says
   `"same_symbol": false`: three rejected orders are three of one symbol. `"same_order":
   true` is narrower: partly filled, and then not filled within five minutes, of one order.
 - **A fall counts from the highest price, a rise from the lowest**: of the last `within`, or
@@ -67,15 +67,20 @@ JSON or `@FILE`, and joins may stand inside joins:
 - **`all` is of things that happen, `while` of what is so.** `{"all": [EURUSD above 1.08,
   SPY below 730]}` waits until both have GOT there within the time stated; when SPY has
   been under 730 since yesterday it does not fire. `{"on": EURUSD above 1.08, "while": SPY
-  below 730}` does. Where nobody knows yet whether it is so, it fires and says that.
+  below 730}` does. It is judged at the moment when A happened, not when it was read. Where
+  nobody knows whether it was so then, it fires and says that.
 - "Tell me if order 1934 is not filled ten minutes from now" is
   `{"no": {"order": "filled", "order_id": 1934}, "for": "10m"}`. With `--repeat` a silence is
-  told again for as long as it lasts, each time after the same time.
+  told again for as long as it lasts, each time after the same time. What ends the silence
+  of ONE order comes once: when 1934 is filled, the trigger is over and nothing is told.
 - **A time of an exchange is one of its trading days**: `close-10m NYSE` is 12:50 on a day
   that ends at 13:00, and does not come on a holiday, where `15:50 NYSE` is after the close
   of the short day (the event says the hours of the day). `every 30m NYSE` is during the
-  regular session only. A time that came while the service was away is told once, when it is
-  back, with how often it was `missed`. A time is about every instrument.
+  regular session only. Every moment that came while the service was away takes its part
+  when it is back; what is told is the newest and how many they were (`merged`). A time is
+  about every instrument, and what does not follow a time follows it for none: `{"after":
+  {"time": "close-10m NYSE"}, "unless": {"order": "filled"}, "within": "5m"}` is ended by
+  a fill of anything.
 - There is no trigger on volume or on news. `--at "every 30m NYSE" --attach "news AAPL"`
   has an LLM look at them every half hour.
 - What a match used is spent: it takes no part in a second one. It still stands in

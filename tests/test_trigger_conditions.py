@@ -56,7 +56,7 @@ def test_joins_nest_and_number_their_leaves():
     ({'all': [{'all': [A, B], 'within': 5, 'same_symbol': False}, C], 'within': 5}, 'say it here too'), ({'price': 'F', 'above': 1, 'sectype': 'OPT'}, 'the price of OPT cannot be watched'),
     ({'price': 'F', 'above': 1, 'sectype': 'CASH', 'expiration': '2027-03'}, "an \"expiration\" is a future's"), ({'price': 'ES', 'above': 1, 'sectype': 'FUT'}, 'named by its month'),
     ({'time': 'tea time'}, 'a time is "close-10m NYSE"'), ({'time': '15:50'}, 'says not where'), ({'no': A}, 'needs a "for"'), ({'no': {'time': 'every 1h'}, 'for': '2h'}, 'a time always comes'),
-    ({'no': {'all': [A, B], 'within': 5}, 'for': 9}, '"no" is of one thing'), ({'no': A, 'for': '8d'}, '"for" is at most 7d'), ({'all': [{'no': A, 'for': 5}, B], 'within': 9}, 'say it here too'),
+    ({'no': {'all': [A, B], 'within': 5}, 'for': 9}, '"no" is of one thing'), ({'no': A, 'for': '8d'}, '"for" is at most 7d'), ({'all': [{'no': A, 'for': 5}, B], 'within': 9}, '"no" stands alone'), ({'order': 'filled', 'order_id': 0}, 'the number that `orders` shows'),
     ({'on': A}, 'needs a "while"'), ({'on': A, 'while': B}, 'something that is so or not'), ({'on': A, 'while': {'price': 'F', 'moves_pct': 1}}, 'something that is so or not'),
     ({'on': {'all': [A, B], 'within': 5}, 'while': {'price': 'F', 'above': 1}}, '"on" is one thing'), ({'on': A, 'while': {'all': [{'price': 'F', 'above': 1}], 'within': 5}}, "'within' is not understood"),
     ({'price': 'F', 'moves_pct': 1, 'within': 5}, 'an "any" of the two'), ({'price': 'F', 'above': 1, 'within': 5}, 'has no "within"'), ({'price': 'F', 'falls_pct': 100}, 'no move of a price'),
@@ -116,11 +116,11 @@ def test_what_does_not_happen_is_noticed_when_its_time_is_over():
 
 @pytest.mark.parametrize('document, events, now, used', [
     ({'no': A, 'for': 60}, [(0, 100)], 159, None), ({'no': A, 'for': 60}, [(0, 100)], 160, (1,)),                                      # 0 is its start
-    ({'no': A, 'for': 60}, [(0, 100), (1, 150)], 200, None), ({'no': A, 'for': 60}, [(0, 100), (1, 150)], 210, (2,)),                 # from the last one on
-    ({'no': {'any': [A, B]}, 'for': 60}, [(0, 100), (2, 150)], 209, None),
+    ({'no': A, 'for': 60}, [(0, 100), (1, 150)], 900, None), ({'no': A, 'for': 60}, [(0, 100), (1, 150), (0, 150)], 210, (3,)),        # the book sets a start anew when it came
+    ({'no': {'any': [A, B]}, 'for': 60}, [(0, 100), (2, 150)], 900, None),
     ({'on': A, 'while': {'price': 'F', 'above': 9}}, [((0, 1), 5)], 9, (1,)), ({'on': A, 'while': {'price': 'F', 'above': 9}}, [((0,), 5)], 9, None),
     ({'on': A, 'while': {'all': [{'price': 'F', 'above': 9}, {'price': 'GM', 'below': 3}]}}, [((0, 1), 5), ((0, 1, 2), 6), ((0, 2), 7)], 9, (2,)),
-    ({'then': [{'no': A, 'for': 5}, B], 'within': 10, 'same_symbol': False}, [(0, 1), (2, 8)], 9, (1, 2))])
+    ({'any': [{'no': A, 'for': 5}, B]}, [(0, 1), (2, 8)], 9, (2,))])
 def test_a_silence_and_what_has_to_be_so(document, events, now, used):
     assert _used(document, *events, now=float(now)) == used
 
@@ -179,19 +179,21 @@ def _every(node, happened, now):
         return [match for part in node.parts for match in _every(part, happened, now)]
     if node.how == 'on':
         return [match for match in _every(node.parts[0], happened, now) if _so(node.parts[1], next(each.leaves for each in happened if each.number == match[0][0]))]
-    if node.same_order:
-        orders = {(each.conid, each.data.get('order_id')) for each in happened}
-        return [match for order in orders for match in _every(replace(node, same_order=False), [each for each in happened if (each.conid, each.data.get('order_id')) == order], now)]
-    if node.same_symbol and len(named := {each.conid for each in happened if each.conid}) > 1:
-        return [match for conid in named for match in _every(node, [each for each in happened if each.conid in (conid, 0)], now)]            # 0: a time
-    if node.how == 'no':
-        start, what = node.parts
-        return _every(Join('after', (Join('any', (start, what)), what), node.within, same_symbol=False), happened, now)
-    if node.how == 'after':
+    if node.how in ('after', 'no'):                             # what begins with a time (of no instrument) is ended by any, and a time ends all
+        where = {each.number: each for each in happened}
+
+        def ends(one, other):
+            same = one.conid == other.conid and (not node.same_order or one.data.get('order_id') == other.data.get('order_id'))
+            return node.how == 'no' or not node.same_symbol or not one.conid or not other.conid or same
         return [(used, first, (first[0] + node.within, math.inf)) for used, first, _ in _every(node.parts[0], happened, now)
                 if first[0] + node.within <= now and not any(
-                    first < veto <= (first[0] + node.within, math.inf)
-                    for _, veto, _ in _every(node.parts[1], [replace(each, spent=False) for each in happened], now))]
+                    first < veto <= (first[0] + node.within, math.inf) and ends(where[used[0]], where[by[0]])
+                    for by, veto, _ in _every(node.parts[1], [replace(each, spent=False) for each in happened], now))]
+    if node.same_order:
+        orders = {(each.conid, each.data.get('order_id')) for each in happened if each.conid} or {(0, None)}
+        return [match for order in orders for match in _every(replace(node, same_order=False), [each for each in happened if not each.conid or (each.conid, each.data.get('order_id')) == order], now)]
+    if node.same_symbol and len(named := {each.conid for each in happened if each.conid}) > 1:
+        return [match for conid in named for match in _every(node, [each for each in happened if each.conid in (conid, 0)], now)]            # 0: a time
     parts = [_every(node.parts[0], happened, now)] * node.times if node.how == 'count' else [_every(part, happened, now) for part in node.parts]
     found = []
     for chosen in itertools.product(*parts):
@@ -203,27 +205,35 @@ def _every(node, happened, now):
     return found
 
 
-def _cannot_happen(document):
+def _size(document):
+    """Of leaves, the start of a "no" included."""
+    parts = [each for name in ('any', 'all', 'then') for each in document.get(name, [])] + [document[name] for name in ('count', 'after', 'unless', 'no', 'on', 'while') if name in document]
+    return sum(map(_size, parts)) + ('no' in document) if parts else 1
+
+
+def _cannot_happen(document, alone=True, top=True):
     """Said again and apart from the parser: what it may refuse of the documents below."""
+    if top and _size(document) > 12:
+        return True
     how = next((name for name in ('any', 'all', 'then', 'count', 'after') if name in document), None)
     if how is None:                                  # one thing, a "no" or an "on"
-        return False
+        return 'no' in document and not alone
     parts = document[how] if isinstance(document[how], list) else [document[how], *([document['unless']] if how == 'after' else [])]
 
     def silent(part):
         inner = {name: list(map(silent, part[name])) for name in ('any', 'all', 'then') if name in part}
-        return 'after' in part or 'no' in part or ('any' in inner and all(inner['any'])) or ('all' in inner and any(inner['all'])) or ('then' in inner and inner['then'][-1])
+        return 'after' in part or ('any' in inner and all(inner['any'])) or ('all' in inner and any(inner['all'])) or ('then' in inner and inner['then'][-1])
 
     def least(part):
         """What follows a silence is a moment later than its end: a thousandth of a second here, where all else is whole ones."""
         if 'then' in part:
             return sum(map(least, part['then'])) + 0.001 * sum(map(silent, part['then'][:-1]))
         inner = {name: list(map(least, part[name])) for name in ('any', 'all') if name in part}
-        return part['for'] if 'no' in part else part['within'] if 'after' in part else min(inner['any']) if 'any' in inner else max(inner['all']) if 'all' in inner else 0
+        return part['within'] if 'after' in part else min(inner['any']) if 'any' in inner else max(inner['all']) if 'all' in inner else 0
 
     def crosses(part):
-        return 'no' in part or part.get('same_symbol') is False or any(map(crosses, next((part[name] for name in ('any', 'all', 'then') if name in part), [])))
-    return any(map(_cannot_happen, parts)) or (document.get('same_symbol') is True and any(map(crosses, parts))) or (
+        return part.get('same_symbol') is False or any(map(crosses, next((part[name] for name in ('any', 'all', 'then') if name in part), [])))
+    return any(_cannot_happen(part, alone and how == 'any', top=False) for part in parts) or (document.get('same_symbol') is True and any(map(crosses, parts))) or (
         (how == 'all' and max(map(least, parts)) > document['within']) or (how == 'then' and least(document) > document['within']))
 
 
@@ -342,3 +352,22 @@ def test_the_extreme_of_a_time_is_that_of_all_its_prices(test, within, steps):
         now += pause
         seen.append((now, float(price)))
         assert extreme_of(leaf, window, now, float(price)) == (max if test == 'falls_pct' else min)(value for at, value in seen if at >= now - within)
+
+
+def test_what_has_to_be_so_may_be_of_several_instruments():
+    """`while SPY is above 700 and VIX below 25` was refused as a join of two, and what the refusal asked for was refused as well."""
+    from trader.triggers.conditions import check_instruments
+    tree = parse({'on': A, 'while': {'all': [{'price': 'SPY', 'above': 700}, {'price': 'VIX', 'below': 25, 'sectype': 'IND'}]}})
+    check_instruments(tree, {1: 10, 2: 11})
+
+
+def test_a_pair_with_a_slash_is_the_pair():
+    price, order = parse({'price': 'EUR/GBP', 'above': 1, 'sectype': 'CASH'}), parse({'order': 'filled', 'symbol': 'eur/gbp'})
+    assert price.subject == 'EURGBP' and order.symbol == 'eurgbp' and is_asked_for(order, {'kind': 'filled', 'symbol': 'EURGBP'})
+
+
+def test_the_most_that_a_condition_can_have():
+    three = {'on': {'any': [A, B]}, 'while': {'any': [{'price': 'F', 'above': 1}, {'price': 'F', 'below': 9}]}}
+    assert len(leaves(parse({'any': [three] * 3}))) == 12
+    with pytest.raises(ValueError, match='at most 12'):
+        parse({'any': [three, three, three, A]})

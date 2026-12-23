@@ -861,7 +861,7 @@ def test_prices_that_waited_are_looked_at_with_their_times_and_none_is_made_up(s
     """Of 201 that waited the turns were kept: 101 and 109 were crossed forty seconds apart, and it was said that they were within five."""
     served.feed.first = {'AAPL': 100.0}
     mmr('add', 'x', '--expires', '1h', '--when', '{"then": [{"price": "AAPL", "above": 101}, {"price": "AAPL", "above": 109}], "within": "5s"}')
-    held, now, contract = threading.Event(), time.time() - 60, served.feed.wanted[AAPL]
+    held, now = threading.Event(), time.time()
     served.service.loop.call_soon_threadsafe(held.wait, 10)
     for number in range(201):
         served.service._price(AAPL, {'price': 100 + number / 20, 'bid': 1.0, 'ask': 1.0, 'symbol': 'AAPL', 'at': now + number / 4})
@@ -904,7 +904,7 @@ def test_a_fill_that_is_heard_of_after_an_outage_counts_as_from_when_it_was(serv
     assert _soon(lambda: not served.service.book.active())
     clock[0] += 5
     found = {signal['trigger']: signal['found'][0]['events'][0] for signal in mmr('wait', '--timeout', '1')['signals']}
-    assert found.keys() == {'fill', 'none'} and found['none']['kind'] == 'filled'                              # ten seconds without one, from the fill and not from the start
+    assert found.keys() == {'fill', 'none'} and (found['none']['since'], found['none']['at']) == ('it came', found['fill']['at'])                              # ten seconds without one, from the fill and not from the start
 
 
 def test_a_short_time_without_ib_is_a_time_without_ib(served, mmr):
@@ -1151,3 +1151,63 @@ def test_a_thousandth_of_a_percent_and_a_time_after_the_close_are_pointed_out(se
     said = mmr('add', 'y', '--at', '15:50 NYSE', '--expires', '5d', '--repeat')['notes']
     assert len(said) == 2 and 'to 13:00 on Thu 24 Dec (America/New_York): it is after the close then. "close-10m NYSE"' in said[1]
     assert len(mmr('add', 'z', '--at', 'close-10m NYSE', '--expires', '5d', '--repeat')['notes']) == 1
+
+
+# ── the sixth review ─────────────────────────────────────────────────────────
+
+def test_prices_that_wait_come_before_the_end_of_their_trigger(served, mmr, monkeypatch):
+    """A hundred of 110 were looked at, the trigger expired, and what the last ten did was never told; and `it did not get there` was."""
+    served.feed.first = {'AAPL': 100.0}
+    clock = [time.time()]
+    served.service.clock = lambda: clock[0]
+    mmr('add', 'there', '--price', 'AAPL above 101', '--expires', '28s')
+    mmr('add', 'not', '--expires', '1h', '--when', '{"after": {"price": "AAPL", "above": 100.5}, "unless": {"price": "AAPL", "above": 101}, "within": "26s"}')
+    held, began = threading.Event(), clock[0]
+    served.service.loop.call_soon_threadsafe(held.wait, 10)
+    for number in range(110):
+        served.service._price(AAPL, {'price': 100.6 if 5 <= number < 107 else 101.5 if number >= 107 else 100.0, 'bid': 1.0, 'ask': 1.0, 'symbol': 'AAPL', 'at': began + number / 4})
+    clock[0] += 30
+    held.set()
+    assert _soon(lambda: not any(each.name == 'there' for each in served.service.book.active()))
+    time.sleep(0.3)
+    rows = {each['name']: each for each in served.service.book.listed(None, True)}
+    assert (rows['there']['state'], rows['there']['fired'], rows['not']['fired']) == ('fired', 1, 0)
+
+
+def test_a_state_is_told_as_a_number_of_what_it_is(served, mmr):
+    """`is_at: 729.0` came out as a day of 1969, and `any at -5%` named no holding."""
+    served.feed.first = {'AAPL': 729.0}
+    served.holdings = pd.DataFrame([{'conId': 5, 'symbol': 'GM', 'position': 10, 'marketValue': 95.0, 'dailyPNL': -5.0, 'mktPrice': 10, 'currency': 'USD', 'secType': 'STK'}])
+    mmr('add', 'x', '--expires', '1h', '--when', '{"on": {"signal": "any"}, "while": {"all": [{"price": "AAPL", "below": 730}, {"position": "any", "loses_pct": 3}]}}')
+    assert _soon(lambda: any(key.startswith('2:') for key in served.service.book.active()[0].watched))
+    _record(served, EventType.SIGNAL)
+    signal = mmr('wait', '--timeout', '10')['signals'][0]
+    price, holding = signal['found'][0]['events'][0]['while']
+    assert (price['price'], price['quoted_in'], holding['of'], holding['day_pct']) == (729.0, 'USD', 'GM', -5.0) and price['at'].startswith('20') and 'GM at -5%' in signal['what'][0]
+
+
+def test_a_command_about_another_size_of_a_future_is_not_run(ran):
+    """1,000 ounces of silver fired, and what was attached asked for the 5,000."""
+    event = {'symbol': 'SI', 'conid': 8, 'instrument': {'type': 'FUT', 'currency': 'USD', 'exchange': 'COMEX', 'last_trade': '20270329', 'multiplier': '1000'}}
+    line = 'snapshot {symbol} --sectype {sectype} --expiration {expiration} --multiplier '
+    answers = command.attached([{'attach': [line + '5000', line + '{multiplier}'], 'found': [{'events': [event]}]}])
+    assert 'of the size 1000: state --multiplier {multiplier}' in answers[line + '5000']['error'] and len(ran) == 1 and ran[0][-1] == '1000'
+
+
+def test_a_result_of_the_day_that_ib_does_not_state_is_a_time_that_nobody_saw(served, mmr):
+    def holdings(result):
+        return pd.DataFrame([{'conId': 5, 'symbol': 'F', 'position': 10, 'marketValue': 100.0, 'dailyPNL': result, 'mktPrice': 10, 'currency': 'USD', 'secType': 'STK'}])
+    served.holdings = holdings(1.0)
+    mmr('add', 'x', '--expires', '1h', '--when-busy', 'batch:0.1', '--when', '{"after": {"signal": "any"}, "unless": {"position": "F", "loses_pct": 5}, "within": "1s", "same_symbol": false}')
+    assert _soon(lambda: served.service.read_to.get('position'))
+    served.holdings = holdings(None)
+    assert _soon(lambda: 'position' in served.service.away)
+    _record(served, EventType.SIGNAL)
+    time.sleep(1.5)
+    served.holdings = holdings(1.0)
+    assert 'the holding F got there between' in mmr('wait', '--timeout', '10')['signals'][0]['not_known'][0]
+
+
+def test_order_nought_is_no_order():
+    with pytest.raises(SystemExit):
+        cli.build_parser().parse_args(['triggers', 'add', 'x', '--order', 'filled #0', '--expires', '1h'])

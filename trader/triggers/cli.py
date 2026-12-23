@@ -105,8 +105,10 @@ def _position(text: str) -> Dict[str, Any]:
 def _order(text: str) -> Dict[str, Any]:
     event, _, which = str(text).strip().partition(' ')
     which = which.strip()
-    if re.fullmatch(r'#\d+', which):
+    if re.fullmatch(r'#[1-9]\d*', which):
         return {'order': event, 'order_id': int(which[1:])}
+    if which.startswith('#'):
+        raise argparse.ArgumentTypeError(f'{which} is no order: `orders` shows their numbers, like #1934')
     return {'order': event, **({'symbol': which} if which else {})}
 
 
@@ -167,7 +169,7 @@ def add_parser(sub: Any, formatter: Any) -> None:
     add.add_argument('--expires', type=_duration, required=True, help=f'How long it watches: {NO_TIME}')
     add.add_argument('--ask', default='', help='The question to be asked when it fires')
     add.add_argument('--note', default='', help='What you want to be reminded of: why you set it')
-    add.add_argument('--attach', action='append', default=[], help='A reading mmr command to run then, like "snapshot {symbol} --currency {currency}"; also {exchange}, {sectype}, {expiration} of what fired. Repeatable')
+    add.add_argument('--attach', action='append', default=[], help='A reading mmr command to run then, like "snapshot {symbol} --currency {currency}"; also {exchange}, {sectype}, {expiration}, {multiplier} of what fired. Repeatable')
     add.add_argument('--repeat', action='store_true', help='Keep watching after it fired (it fires once otherwise)')
     add.add_argument('--cooldown', type=_duration, default=None, help=f'With --repeat: how long it stays silent after it fired, {NO_TIME}')
     add.add_argument('--priority', type=int, default=0, help='Higher ones come first when several are ready')
@@ -257,7 +259,7 @@ def in_words(event: Dict[str, Any]) -> str:
     if kind == 'time':
         return f'it is time, {event["time"]}' + (f' ({event["says"]})' if event.get('says') else '') + (f' (it came {event["missed"]} times more while nobody was here)' if event.get('missed') else '')
     if kind == 'start':
-        return 'nothing came since'
+        return f'nothing since {_when(event["at"])} ({event["since"]})'
     if kind == 'position':
         return f'{symbol} is {"down" if event["day_pct"] < 0 else "up"} {abs(event["day_pct"]):g}% on the day'
     at = f' at {price:g}{unit}' if price else ''
@@ -268,7 +270,7 @@ def in_words(event: Dict[str, Any]) -> str:
 
 
 def _while(event: Dict[str, Any]) -> str:
-    said = [f'{each["of"]} at {each["is_at"]:g}{"" if each["kind"] == "price" else "%"}' + (f' ({_when(each["at"])})' if each.get('at') else '') for each in event.get('while', [])]
+    said = [f'{each["of"]} at ' + (f'{each["day_pct"]:g}%' if 'day_pct' in each else f'{each["price"]:g}') + (f' ({_when(each["at"])})' if each['at'] != 'not known' else '') for each in event.get('while', [])]
     return f' while {" and ".join(said)}' if said else ''
 
 
@@ -325,7 +327,7 @@ def attached_words(command: str, event: Dict[str, Any]) -> List[str]:
     """The command for what fired. ``ValueError`` where a value it needs is not known."""
     what, month = event.get('instrument') or {}, str((event.get('instrument') or {}).get('last_trade') or '')
     values = {'symbol': _named_by(event), 'currency': what.get('currency'), 'exchange': what.get('exchange'), 'sectype': what.get('type'),
-              'expiration': f'{month[:4]}-{month[4:6]}-{month[6:]}' if len(month) == 8 else month}
+              'expiration': f'{month[:4]}-{month[4:6]}-{month[6:]}' if len(month) == 8 else month, 'multiplier': what.get('multiplier')}
     words = shlex.split(command)
     for name, value in values.items():
         if value in (None, '', 'not known') and any(f'{{{name}}}' in word for word in words):
@@ -352,6 +354,8 @@ def names_what_fired(args: Any, event: Dict[str, Any]) -> None:
         raise ValueError(f'{here}, and the command means {"a stock" if stated["sectype"] in ("", "STK") else stated["sectype"]}: state --sectype {{sectype}}' + (' and --expiration {expiration}' if kind == 'FUT' else ''))
     if kind == 'FUT' and stated['expiration'].replace('-', '') != str(what.get('last_trade')):
         raise ValueError(f'{here}, of {what.get("last_trade")}: state --expiration {{expiration}}')
+    if (size := str(getattr(args, 'multiplier', '') or '')) and size != str(what.get('multiplier')):
+        raise ValueError(f'{here}, of the size {what.get("multiplier")}: state --multiplier {{multiplier}}')
     if stated['exchange'] not in ('', 'SMART', str(what.get('exchange')).upper()) or (kind != 'CASH' and (stated['currency'] or ('USD' if not stated['exchange'] else what.get('currency'))) != what.get('currency')):
         raise ValueError(f'{here}, and the command may mean another listing: state --currency {{currency}}')
 
@@ -449,7 +453,7 @@ def handle(args: argparse.Namespace, config: Dict[str, Any], say: Callable[..., 
                 if isinstance(document, dict) and 'price' in document:
                     document.update({name: value for name, value in hints.items() if value and name not in document})
             for command in args.attach:
-                only_reads(attached_words(command, {'symbol': 'AAPL', 'instrument': {'type': 'STK', 'currency': 'USD', 'exchange': 'NASDAQ', 'last_trade': '20270319'}}))
+                only_reads(attached_words(command, {'symbol': 'AAPL', 'instrument': {'type': 'STK', 'currency': 'USD', 'exchange': 'NASDAQ', 'last_trade': '20270319', 'multiplier': '1'}}))
             answer = client.ask('register', agent, args.name, {
                 'when': args.when[0] if len(args.when) == 1 else {'any': args.when}, 'expires_s': args.expires, 'ask': args.ask, 'note': args.note,
                 'attach': args.attach, 'repeat': args.repeat, 'cooldown_s': args.cooldown, 'priority': args.priority, 'when_busy': args.when_busy,

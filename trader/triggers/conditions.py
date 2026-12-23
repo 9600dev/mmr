@@ -19,12 +19,13 @@ and its JOINS say how they belong together:
     {"then": [A, B], "within": "30m"}          A, and B after it
     {"count": A, "times": 3, "within": "10m"}  three of them; with "distinct": "strategy" each of another strategy
     {"after": A, "unless": B, "within": "5m"}  A, and 5 minutes without B
-    {"no": A, "for": "2h"}                     two hours without A, from when it was set or from the last A
+    {"no": A, "for": "2h"}                     two hours without A, from when it was set or from the last A (stands alone or in an "any")
     {"on": A, "while": S}                      A happens, and S is so at that moment: a price "above" or "below" a level,
                                                a holding that "loses_pct" or "gains_pct", or an "all" / "any" of them
 
 ``all``, ``then``, ``count`` and ``unless`` join things about ONE instrument, unless the join
-says ``"same_symbol": false``, or about one order, with ``"same_order": true``; a time is about every instrument. What a match used is spent: it
+says ``"same_symbol": false``, or about one order, with ``"same_order": true``. A time is about every
+instrument: with one it is of that, and what does not follow a time follows it for none. What a match used is spent: it
 takes no part in a second one, but it did happen, and still stands against an ``unless``.
 
 ``parse`` turns the document into a tree or says what is wrong with it; ``find`` looks for a
@@ -69,7 +70,7 @@ class Leaf:
     symbol: str = ''             # '' = every instrument (a signal, an order)
     action: str = ''
     strategy: str = ''
-    order_id: int = 0            # 0 = every order
+    order_id: Optional[int] = None       # None: every order
     within: float = 0.0          # of a fall or a rise: from the extreme of so many seconds; 0 = since it began to count
     listing: Tuple[Tuple[str, str], ...] = ()        # exchange / currency / sectype / expiration / multiplier of a price
 
@@ -170,7 +171,7 @@ def _action(document: dict) -> str:
 
 
 def _leaf(document: dict, kind: str, index: int) -> Leaf:
-    subject = _text(document, kind)
+    subject = _whole_pair(_text(document, kind)) if kind in (PRICE, POSITION) else _text(document, kind)
     if not subject:
         raise ValueError(f'"{kind}" names nothing')
     if kind == PRICE:
@@ -199,19 +200,24 @@ def _leaf(document: dict, kind: str, index: int) -> Leaf:
         return Leaf(index, kind, 'any' if subject.lower() == 'any' else subject, test, _number(document, test))
     if kind == SIGNAL:
         _only(document, SIGNAL, 'symbol', 'action')
-        return Leaf(index, kind, '*' if subject.lower() == 'any' else subject, symbol=_text(document, 'symbol'), action=_action(document))
+        return Leaf(index, kind, '*' if subject.lower() == 'any' else subject, symbol=_whole_pair(_text(document, 'symbol')), action=_action(document))
     if kind == TIME:
         _only(document, TIME)
         clock.read(subject)
         return Leaf(index, kind, subject)
     _only(document, ORDER, 'symbol', 'action', 'strategy', 'order_id')
-    number = document.get('order_id', 0)
-    if isinstance(number, bool) or not isinstance(number, int) or number < 0:
+    number = document.get('order_id')
+    if 'order_id' in document and (isinstance(number, bool) or not isinstance(number, int) or number < 1):
         raise ValueError(f'"order_id" is the number that `orders` shows, not {number!r}')
     if subject.lower() not in (*ORDER_EVENTS, 'any'):
         raise ValueError(f'"order" is {", ".join(ORDER_EVENTS)}, or any (it ended, however); not {subject!r}')
-    return Leaf(index, kind, subject.lower(), symbol=_text(document, 'symbol'), action=_action(document),
+    return Leaf(index, kind, subject.lower(), symbol=_whole_pair(_text(document, 'symbol')), action=_action(document),
                 strategy=_text(document, 'strategy'), order_id=number)
+
+
+def _whole_pair(symbol: str) -> str:
+    """``EUR/GBP`` is written ``EURGBP`` here."""
+    return symbol.replace('/', '') if re.fullmatch(r'[A-Za-z]{3}/[A-Za-z]{3}', symbol) else symbol
 
 
 def _window(node: dict, name: str) -> float:
@@ -245,7 +251,8 @@ def parse(document: Any) -> Any:
                                f'or an "all" or "any" of them; not {node!r}')
         return _leaf(node, kind, another())
 
-    def read(node: Any) -> Any:
+    def read(node: Any, alone: bool = False) -> Any:
+        """``alone``: it is the condition, or one of the "any" that is the condition."""
         if not isinstance(node, dict):
             raise ValueError(f'a condition is an object like {{"price": "AAPL", "above": 200}}, not {node!r}')
         how = _one_of(node, *JOINS, PRICE, SIGNAL, ORDER, POSITION, TIME)
@@ -261,6 +268,8 @@ def parse(document: Any) -> Any:
             return Join('on', (event, state(node['while'])))
         if how == 'no':
             _only(node, 'no', 'for')
+            if not alone:
+                raise ValueError('"no" stands alone, or in an "any". For A and then a time without B there is "after" ... "unless"')
             begins, what = Leaf(another(), START, START), read(node['no'])
             if not _is_an_event(what):
                 raise ValueError('"no" is of one thing that happens, or of an "any" of them')
@@ -281,7 +290,7 @@ def parse(document: Any) -> Any:
         if how in ('any', 'all', 'then'):
             if not isinstance(parts, list) or len(parts) < 2:
                 raise ValueError(f'"{how}" is a list of two conditions or more')
-            parts = tuple(map(read, parts))
+            parts = tuple(read(part, alone and how == 'any') for part in parts)
         elif how == 'count':
             parts = (read(parts),)
             if not _is_an_event(parts[0]):
@@ -326,14 +335,14 @@ def parse(document: Any) -> Any:
                              + (', and what follows a silence comes after its end' if longer else ''))
         return join
 
-    return read(document)
+    return read(document, alone=True)
 
 
 def check_instruments(node: Any, conids: Dict[int, int]) -> None:
     """``ValueError`` where a join about one instrument watches the prices of two: ES in March and ES in June have one
     name. ``conids``: the contract that each price leaf was resolved to."""
     if isinstance(node, Join):
-        for part in node.parts:
+        for part in node.parts[:1] if node.how == 'on' else node.parts:              # what has to be so may be of any instrument
             check_instruments(part, conids)
         if not _alternatives(node, conids):
             raise ValueError(f'"{node.how}" joins things about one instrument, and these prices are of two: state "same_symbol": false')
@@ -364,7 +373,7 @@ def _shortest(node: Any) -> Tuple[float, int]:
     parts = list(map(_shortest, node.parts))
     if node.how == 'then':
         return sum(part[0] for part in parts), sum(part[1] for part in parts) + sum(map(_ends_with_a_silence, node.parts[:-1]))
-    return (node.within, 0) if node.how in ('after', 'no') else min(parts) if node.how == 'any' else max(parts)
+    return (node.within, 0) if node.how == 'after' else min(parts) if node.how == 'any' else max(parts)
 
 
 def _ends_with_a_silence(node: Any) -> bool:
@@ -372,7 +381,7 @@ def _ends_with_a_silence(node: Any) -> bool:
     if isinstance(node, Leaf) or node.how in ('count', 'on'):
         return False
     parts = list(map(_ends_with_a_silence, node.parts))
-    return node.how in ('after', 'no') or (all(parts) if node.how == 'any' else parts[-1] if node.how == 'then' else any(parts))
+    return node.how == 'after' or (all(parts) if node.how == 'any' else parts[-1] if node.how == 'then' else any(parts))
 
 
 def _of_one_instrument(node: Any) -> bool:
@@ -430,6 +439,10 @@ def _matches(node: Any, happened: Sequence[Occurrence], now: float) -> List[Matc
         return _tightest(match for part in node.parts for match in _matches(part, happened, now))
     if node.how == 'on':
         return _while_it_is_so(node, happened, now)
+    if node.how == 'after':
+        return _tightest(_nothing_followed(node, happened, now))
+    if node.how == 'no':                                     # after its start, unless it comes: the book sets a start anew whenever it came or was told
+        return _tightest(_nothing_followed(Join('after', node.parts, node.within, same_symbol=False), happened, now))
     by_instrument: Dict[Any, List[Occurrence]] = {}
     for each in happened:
         if not (node.same_symbol and each.is_of_every_instrument):
@@ -437,9 +450,8 @@ def _matches(node: Any, happened: Sequence[Occurrence], now: float) -> List[Matc
     everywhere = [each for each in happened if node.same_symbol and each.is_of_every_instrument]
     if everywhere:
         by_instrument = {name: sorted([*group, *everywhere], key=lambda each: each.moment) for name, group in by_instrument.items()} or {None: everywhere}
-    join = {'all': _all_of, 'then': _one_after_the_other, 'count': _so_many, 'after': _nothing_followed, 'no': _nothing_came}[node.how]
-    return _tightest(match for group in by_instrument.values() for match in join(node, group, now)
-                     if node.how in ('after', 'no') or match.last[0] - match.first[0] <= node.within)
+    join = {'all': _all_of, 'then': _one_after_the_other, 'count': _so_many}[node.how]
+    return _tightest(match for group in by_instrument.values() for match in join(node, group, now) if match.last[0] - match.first[0] <= node.within)
 
 
 def _newest_start(matches: Sequence[Match]) -> List[Match]:
@@ -517,19 +529,26 @@ def is_so(node: Any, so: Sequence[int]) -> Optional[bool]:
     return decides if decides in parts else None if None in parts else not decides
 
 
-def _nothing_came(node: Join, happened: Sequence[Occurrence], now: float) -> Iterable[Match]:
-    """From the start, and from every one that came, as long as none came after it."""
-    return _nothing_followed(Join('after', (Join('any', node.parts), node.parts[1]), node.within), happened, now)
-
-
 def _nothing_followed(node: Join, happened: Sequence[Occurrence], now: float) -> Iterable[Match]:
+    """What begins with something of one instrument is ended by that instrument alone, or by a time; what begins with a time by any."""
     first, veto = ({leaf.index for leaf in leaves(part)} for part in node.parts)
-    vetoes = [each.moment for each in happened if veto.intersection(each.leaves)]        # spent or not: it happened
+    vetoes: Dict[Any, List[Tuple[float, float]]] = {'any': [], 'time': []}
+
+    def whose(each: Occurrence) -> Any:
+        return each.instrument, each.data.get('order_id') if node.same_order else None
+    for each in happened:
+        if veto.intersection(each.leaves):                   # spent or not: it happened
+            for scope in ('any', 'time' if each.is_of_every_instrument else whose(each)):
+                vetoes.setdefault(scope, []).append(each.moment)
     for each in happened:
         due = (each.at + node.within, math.inf)
         if first.intersection(each.leaves) and not each.spent and due[0] <= now:
-            place = bisect.bisect_right(vetoes, each.moment)
-            if place == len(vetoes) or vetoes[place] > due:
+            for scope in ('any',) if not node.same_symbol or each.is_of_every_instrument else ('time', whose(each)):
+                came = vetoes.get(scope, [])
+                place = bisect.bisect_right(came, each.moment)
+                if place < len(came) and came[place] <= due:
+                    break
+            else:
                 yield Match((each.number,), each.moment, due, ((each.at, due[0], tuple(sorted(veto))),))
 
 
@@ -547,17 +566,26 @@ def waits(node: Any) -> List[Tuple[Tuple[int, ...], float]]:
     """Of every ``after`` and ``no``: the leaves that begin it, and how long after one of them it is complete."""
     if isinstance(node, Leaf):
         return []
-    begins = {'after': node.parts[:1], 'no': node.parts}.get(node.how, ())
-    here = [(tuple(leaf.index for part in begins for leaf in leaves(part)), node.within)] if begins else []
+    here = [(tuple(leaf.index for leaf in leaves(node.parts[0])), node.within)] if node.how in ('after', 'no') else []
     return here + [each for part in node.parts for each in waits(part)]
 
 
-def silences(node: Any) -> List[Tuple[int, frozenset]]:
-    """Of every ``no``: the leaf of its start, and the leaves that end it."""
+@dataclass(frozen=True)
+class Silence:
+    start: int                   # its leaf
+    ends: frozenset              # the leaves of what must not come
+    within: float
+    for_good: bool               # what ends it comes once: an order that is filled is not filled again
+
+
+def silences(node: Any) -> List[Silence]:
+    """Every ``no``."""
     if isinstance(node, Leaf):
         return []
-    here = [(node.parts[0].index, frozenset(leaf.index for leaf in leaves(node.parts[1])))] if node.how == 'no' else []
-    return here + [each for part in node.parts for each in silences(part)]
+    if node.how == 'no':
+        what = leaves(node.parts[1])
+        return [Silence(node.parts[0].index, frozenset(leaf.index for leaf in what), node.within, all(leaf.order_id is not None and leaf.subject in ORDER_ENDS for leaf in what))]
+    return [each for part in node.parts for each in silences(part)]
 
 
 def extreme_of(leaf: Leaf, window: List[Tuple[float, float]], at: float, value: float) -> float:
@@ -588,7 +616,7 @@ def is_asked_for(leaf: Leaf, event: Dict[str, Any]) -> bool:
         return event.get('kind') == SIGNAL and fnmatch.fnmatchcase(strategy, leaf.subject)
     return (leaf.kind == ORDER and event.get('kind') in ORDER_EVENTS
             and (event['kind'] in ORDER_ENDS if leaf.subject == 'any' else leaf.subject == event['kind'])
-            and (not leaf.strategy or fnmatch.fnmatchcase(strategy, leaf.strategy)) and leaf.order_id in (0, event.get('order_id')))
+            and (not leaf.strategy or fnmatch.fnmatchcase(strategy, leaf.strategy)) and leaf.order_id in (None, event.get('order_id')))
 
 
 def level_reached(leaf: Leaf, before: Optional[float], value: Optional[float]) -> Tuple[Optional[float], bool]:

@@ -151,6 +151,7 @@ class TriggerService:
             sdk.numeric_symbol_guard = sdk.chain_lookup_guard = True
             return sdk
         self.mmr = mmr or await self._on('sdk', connected)           # it need not answer yet: each question asks again
+        self.book.away = self.away
         for each in self.book.active():
             self.pairs.update({conid: pair for pair, conid in each.spec.get('pairs', {}).items()})
             self.pairs.update({listing['conId']: name for listing in each.spec['listings'].values() for name in [instrument_of(listing)['symbol']] if listing['contract'].get('secType') == 'CASH'})
@@ -263,15 +264,26 @@ class TriggerService:
             self.away |= {PRICE, POSITION}
             raise
         self.trader_at = began
-        for kind in [each for each in self.away if {PRICE: 'prices', POSITION: 'holdings'}[each] not in self.trouble]:
+        for kind in [each for each in self.away if not self._in_trouble(each)]:
             self.book.missed(kind, began)
             self.away.discard(kind)
         if all_written:                     # what it had heard of its orders by then is in the log
             self.orders_at = began
 
+    def _in_trouble(self, kind: str) -> bool:
+        return any(what in self.trouble for what in (('prices',) if kind == PRICE else ('holdings', 'the day of a holding')))
+
     async def pass_time(self) -> None:
+        for _ in range(50):                 # what came before this moment comes before it
+            if not self.prices or 'what is found' in self.trouble:
+                break
+            for conid in list(self.prices):
+                self._look_at_prices(conid)
+            await asyncio.sleep(0)
+        if self.prices:
+            return
         now = self.clock()
-        self.away |= {kind for kind, what in ((PRICE, 'prices'), (POSITION, 'holdings')) if what in self.trouble}
+        self.away |= {kind for kind in (PRICE, POSITION) if self._in_trouble(kind)}
         if self.trader_at is not None and PRICE not in self.away:
             self.read_to[PRICE] = min(now, self.trader_at)
         self._fired(self.book.tick(now, self.read_to))
@@ -378,7 +390,7 @@ class TriggerService:
             self.trouble['the day of a holding'] = f'IB states no result of the day for {", ".join(unknown[:20])}'
         else:
             self.trouble.pop('the day of a holding', None)
-            self.book.held({conid for conid, _symbol in days})
+            self.book.held({conid for conid, _symbol in days}, began)
             if self.trader_at is not None and POSITION not in self.away:      # without IB no holding is where it was, and an empty answer says nothing
                 self.read_to[POSITION] = min(began, self.trader_at)
         return days

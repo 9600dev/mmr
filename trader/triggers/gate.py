@@ -306,7 +306,9 @@ def bounded(directory: Path, seconds: float, line: List[str]) -> int:
         return process.returncode if process.returncode >= 0 else 128 - process.returncode
     signal.signal(signal.SIGTERM, signal.SIG_IGN)
     for number, wait in ((signal.SIGTERM, 5.0), (signal.SIGKILL, 0.0)):              # this process as well, at last
-        os.killpg(0, number)
+        process.send_signal(number)                          # where a sandbox refuses the group
+        with contextlib.suppress(OSError):
+            os.killpg(0, number)
         with contextlib.suppress(subprocess.TimeoutExpired):
             process.wait(wait)
     return 1
