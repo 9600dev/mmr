@@ -129,7 +129,11 @@ mmr triggers run --as night --with claude --model sonnet          # until nothin
   left of the session can begin anything more. What each is given was read from its
   request to the model (Claude Code and Codex 0.180, 2026-12-23), not asked of it.
 - `--with "COMMAND ..." --unconfined` starts anything that reads a prompt on standard
-  input and prints its answer. MMR has no hold on what it does, and does not know it.
+  input and prints its answer, for instance `--with "llmvm -p -m gpt-6.3-astra"`. It is
+  told to use the program `mmr`, and the `mmr` that it finds first on its PATH is the
+  gate: the same list, the same rights, every command written down, its whole answer in
+  JSON for a program to read. What it does without that `mmr`, MMR cannot prevent and
+  does not know: a harness that runs code can do whatever you can on this machine.
 - **It can trade, on whatever account the stack is logged in to**, live
   included. What bounds it is what bounds a person at this shell: the risk gate,
   `MMR_ROLE` (`MMR_ROLE=proposer mmr triggers run ...` can propose and not

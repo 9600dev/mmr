@@ -159,7 +159,7 @@ def add_parser(sub: Any, formatter: Any) -> None:
     calls.add_argument('--limit', type=int, default=20, help='How many (default 20)')
     run = action('run', 'Call an LLM for every signal, when no session is waiting')
     run.add_argument('--with', dest='harness', default='claude', help='claude or codex, each with mmr as its only tool; or a command that reads the prompt on standard input')
-    run.add_argument('--unconfined', action='store_true', help='With such a command: MMR cannot keep it from anything it can do on this machine')
+    run.add_argument('--unconfined', action='store_true', help='With such a command: its `mmr` is held to the same list, but MMR cannot keep it from anything else it can do on this machine')
     run.add_argument('--model', default='', help='The model of claude or codex; theirs if nothing is stated')
     run.add_argument('--time', type=_minutes, default=600.0, help=f'How long one call may take: {NO_TIME} (default 10m)')
     run.add_argument('--max-usd', type=_usd, default=2.0, help='What one call may cost (default 2). claude keeps to it. Codex does not say what it cost: each call counts as this much, whatever it was')
@@ -493,6 +493,8 @@ def _run(args: argparse.Namespace, agent: str, client: TriggerClient, beats: Tri
     # One place for an agent, whoever starts the runner and with what: what a day has cost is written there.
     directory = Path('~/.local/share/mmr/agents').expanduser() / agent
     harness = runner.harness_of(args.harness, args.unconfined)
+    if args.model and not harness.confined:
+        raise ValueError('--model is for claude and codex: state the model of your own command in the command')
 
     def say(text: str) -> None:
         print(f'{dt.datetime.now():%H:%M:%S} {text}', flush=True)

@@ -1,7 +1,9 @@
 """The one tool of an LLM that ``mmr triggers run`` calls: ``mmr``, through a gate.
 
 A tool server on standard input and output (the Model Context Protocol, as much of it as one
-tool needs). The harness gets no shell, so what is refused here cannot be done:
+tool needs). The harness gets no shell, so what is refused here cannot be done. One that does
+have a shell (``--unconfined``) finds this gate under the name ``mmr`` (``as_command``): the same
+rules, for what is done with it.
 
 * only the commands of ``READS`` and ``ACTS`` are run, as the parser of ``mmr`` itself reads the
   line, and each still passes ``mmr``'s own checks: the role (``MMR_ROLE``), the risk gate, approvals;
@@ -24,6 +26,7 @@ import io
 import json
 import os
 import shlex
+import shutil
 import signal
 import subprocess
 import sys
@@ -73,6 +76,7 @@ class Read(NamedTuple):
     capability: str
     args: Any
     text: str
+    status: int = 0                      # of the parser: 2 for what it cannot read
 
 
 def read(words: List[str]) -> Read:
@@ -81,19 +85,18 @@ def read(words: List[str]) -> Read:
     try:
         with contextlib.redirect_stderr(said), contextlib.redirect_stdout(said):
             args = cli.build_parser().parse_args(words)
-    except SystemExit:
-        return Read('', None, '', None, said.getvalue().strip() or 'mmr cannot read this command')
+    except SystemExit as end:
+        return Read('', None, '', None, said.getvalue().strip() or 'mmr cannot read this command', int(end.code or 0))
     command = cli._role_surface()[args.command]
     action = getattr(args, command.dest, None) if command.dest else None
     return Read(command.canonical, command.actions.get(action, action), cli._capability_of(args.command, args), args, '')
 
 
 class Actions:
-    """``actions.jsonl`` of a call. The numbers go on where another server of the same call ended."""
+    """``actions.jsonl`` of a call."""
 
     def __init__(self, directory: Path):
         self.path = directory / 'actions.jsonl'
-        self.number = max((line['number'] for line in self.lines()), default=0)
 
     def lines(self) -> List[Dict[str, Any]]:
         lines = []
@@ -104,6 +107,14 @@ class Actions:
                     if isinstance(said, dict) and isinstance(said.get('number'), int):
                         lines.append(said)
         return lines
+
+    def begin(self, **line: Any) -> int:
+        """The first line of a command, which gives it its number: a harness with a shell can start two at once."""
+        with open(self.path, 'a') as file:
+            fcntl.flock(file, fcntl.LOCK_EX)
+            number = max((line['number'] for line in self.lines()), default=0) + 1
+            self.write(number, **line)
+        return number
 
     def write(self, number: int, **line: Any) -> None:
         # Begins on a line of its own, whatever a crash left there.
@@ -140,16 +151,22 @@ def answer_of(directory: Path, number: int, most: int) -> str:
     return ''
 
 
-def run(directory: Path, agent: str, command: Any, only_reduces: bool = False) -> Tuple[str, bool]:
-    """``(answer, was it refused?)`` of one command line."""
-    actions = Actions(directory)
-    number = actions.number + 1
+class Ran(NamedTuple):
+    text: str                            # the answer, or why it was not run
+    failed: bool
+    number: int = 0                      # 0: it was not run
+    status: Optional[int] = None
 
-    def refused(why: str) -> Tuple[str, bool]:
-        actions.write(number, command=str(command)[:300], refused=why[:300])
-        return why, True
+
+def run(directory: Path, agent: str, command: Any, only_reduces: bool = False) -> Ran:
+    """One command line of ``mmr``, as a text or in words."""
+    actions = Actions(directory)
+
+    def refused(why: str) -> Ran:
+        actions.begin(command=(command if isinstance(command, str) else shlex.join(command or ()))[:300], refused=why[:300])
+        return Ran(why, True)
     try:
-        words = shlex.split(str(command or ''))
+        words = shlex.split(command) if isinstance(command, str) else list(command or ())
     except ValueError as ex:
         return refused(f'the command cannot be read: {ex}')
     words = [word for word in (words[1:] if words[:1] == ['mmr'] else words) if word != '--json']
@@ -157,7 +174,7 @@ def run(directory: Path, agent: str, command: Any, only_reduces: bool = False) -
         return refused('state a command first, e.g. "orders"; the answer is in JSON without being asked')
     line = read(words)
     if line.text:
-        return line.text[:CHARS], False                      # its help, or what is wrong with it: nothing is run
+        return Ran(line.text[:CHARS], False, 0, line.status)     # its help, or what is wrong with it: nothing is run
     said = (line.command, line.action)
     if not (said in ACTS or (said in READS and line.capability == 'READ')):
         return refused(f'`{" ".join(part for part in said if part)}` is not for a called LLM: it reads, trades and sets its own triggers, no more')
@@ -170,7 +187,7 @@ def run(directory: Path, agent: str, command: Any, only_reduces: bool = False) -
     with starting(directory, shuts=False):
         if not is_open(directory):
             return refused('this call is over: nothing more is done for it')
-        actions.write(number, command=shlex.join(words), acts=said in ACTS)
+        number = actions.begin(command=shlex.join(words), acts=said in ACTS)
         keeper = subprocess.Popen([sys.executable, '-m', 'trader.triggers.gate', 'keep', str(directory), str(number), *words], stdin=subprocess.DEVNULL,
                                   stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL, start_new_session=True)
         with contextlib.suppress(OSError):                   # from here on it was run, whatever else fails
@@ -178,8 +195,34 @@ def run(directory: Path, agent: str, command: Any, only_reduces: bool = False) -
     keeper.wait()
     end = next((line for line in reversed(actions.lines()) if line['number'] == number and 'status' in line), None)
     if end is None or end['status'] is None:
-        return f'no answer within {SECONDS} s: what it did is not known; read `orders` before anything else', True
-    return answer_of(directory, number, CHARS), False
+        return Ran(f'no answer within {SECONDS} s: what it did is not known; read `orders` before anything else', True, number)
+    return Ran(answer_of(directory, number, CHARS), False, number, end['status'])
+
+
+def as_command(directory: Path, agent: str, words: List[str], only_reduces: bool) -> int:
+    """``mmr`` as a harness with a shell of its own finds it: the whole answer, and the status of the command."""
+    try:
+        ran = run(directory, agent, words, only_reduces)
+    except Exception as ex:                                  # as in `serve`: then it was not run
+        ran = Ran(f'it was not run ({type(ex).__name__}: {ex})', True)
+    if ran.failed or not ran.number:
+        status = 1 if ran.failed else ran.status or 0
+        print(json.dumps({'success': False, 'message': ran.text}) if status else ran.text)
+        return status
+    for name, stream in (('out', sys.stdout), ('err', sys.stderr)):
+        with contextlib.suppress(OSError), open(directory / f'{ran.number}.{name}', errors='replace') as file:
+            shutil.copyfileobj(file, stream)
+    return ran.status or 0
+
+
+def put_as_command(directory: Path, agent: str, only_reduces: bool, role: str) -> Path:
+    """The directory with that ``mmr``, to be first on the PATH. The role stands in it: not every harness hands on its environment."""
+    place = directory / 'bin'
+    place.mkdir(exist_ok=True)
+    words = [sys.executable, '-m', 'trader.triggers.gate', 'command', str(directory), agent, 'only-reduces' if only_reduces else 'all']
+    (place / 'mmr').write_text(f'#!/bin/sh\n{f"export MMR_ROLE={shlex.quote(role)}" if role else ":"}\nexec {shlex.join(words)} "$@"\n')
+    (place / 'mmr').chmod(0o700)
+    return place
 
 
 def serve(directory: Path, agent: str, only_reduces: bool) -> None:
@@ -201,7 +244,7 @@ def serve(directory: Path, agent: str, only_reduces: bool) -> None:
             answer(number, result={'tools': [TOOL]})
         elif method == 'tools/call' and given.get('name') == 'mmr':
             try:
-                text, failed = run(directory, agent, (given.get('arguments') or {}).get('command'), only_reduces)
+                text, failed = run(directory, agent, str((given.get('arguments') or {}).get('command') or ''), only_reduces)[:2]
             except Exception as ex:                          # it could not be written down, or not be started: then it was not run
                 text, failed = f'it was not run ({type(ex).__name__}: {ex})', True
             answer(number, result={'content': [{'type': 'text', 'text': text}], 'isError': failed})
@@ -298,5 +341,7 @@ def _runs(pid: int, certainly: bool = False) -> bool:
 if __name__ == '__main__':
     if sys.argv[1] == 'keep':
         keep(Path(sys.argv[2]), int(sys.argv[3]), sys.argv[4:])
+    elif sys.argv[1] == 'command':
+        sys.exit(as_command(Path(sys.argv[2]), sys.argv[3], sys.argv[5:], sys.argv[4] == 'only-reduces'))
     else:
         serve(Path(sys.argv[1]), sys.argv[2], sys.argv[3:] == ['only-reduces'])

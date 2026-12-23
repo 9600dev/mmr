@@ -43,10 +43,10 @@ REMEMBERED = 5
 ENDS_WITHIN_S = 20.0                     # a harness that is told to end, before it is killed
 KEPT_S, READ_AT_MOST = 90 * 86400.0, 1_000_000
 
-BRIEFING = '''You are the decision maker of an automated trading desk, called because a trigger fired that was registered earlier, by a session like this one or by the person whose account this is. Nobody is watching: decide, act with the `mmr` tool, and end.
+BRIEFING = '''You are the decision maker of an automated trading desk, called because a trigger fired that was registered earlier, by a session like this one or by the person whose account this is. Nobody is watching: decide, act with `mmr`, and end.
 
 How to work:
-- Everything is done with the tool `mmr`: one command of the `mmr` command line (Interactive Brokers) a call, answered in JSON. `status` says whether this is the paper or a live account; `--help` after a command explains it.
+- {how} `status` says whether this is the paper or a live account; `--help` after a command explains it.
 - Look before you act: `portfolio-snapshot`, `orders`, `snapshot SYMBOL --source ib --currency USD`. An event may be some seconds old, and one signal may stand for several (`merged`).
 - To trade: `propose SYMBOL BUY --limit PRICE --quantity N --currency USD --bracket TARGET STOP --reasoning "..."`, then `approve ID`. `close SYMBOL` closes, `protect SYMBOL --stop PRICE` places a stop, `cancel ID` cancels. A position that you open has a stop.
 - An answer that says UNKNOWN or "did not confirm" is not a failure: read `orders`, do not send it again. A refusal by the risk gate is final: do not try to get around it.
@@ -60,6 +60,12 @@ The document below says what happened. `ask`, of each signal, is what this call 
 
 If the document says `only_reduces`, this call cannot open or enlarge a position, and says why. When that is because an earlier session was given this same call and did not come to its end, do NOT carry out `ask`: it may have been done. `it_ran` is what is known to have run. Read `orders` and `portfolio`, and put right what was left half done: protect a position that has no stop, close or cancel what should not be there.
 '''
+
+
+# How `mmr` is reached: by the harnesses that have nothing else, and by one that MMR does not confine.
+_AS_A_TOOL = 'Everything is done with the tool `mmr`: one command of the `mmr` command line (Interactive Brokers) a call, answered in JSON.'
+_AS_A_COMMAND = ('Everything is done with the program `mmr` (Interactive Brokers), which is on your PATH: start it from your shell or your code, one command at a time '
+                 '(`orders` below means `mmr orders`). It answers in JSON on standard output. Reach the broker, the services and the databases in no other way.')
 
 
 @dataclass
@@ -129,14 +135,14 @@ def harness_of(name: str, unconfined: bool = False) -> Harness:
     if not words or not shutil.which(words[0]):
         raise ValueError(f'--with is {", ".join(HARNESSES)}, or a command that reads the prompt on standard input; not {name!r}')
     if not unconfined:
-        raise ValueError(f'{words[0]} runs with everything it can do on this machine: MMR cannot hold it to the one tool that '
-                         f'{" and ".join(HARNESSES)} are held to. Say --unconfined if that is what you want')
+        raise ValueError(f'{words[0]} runs with everything it can do on this machine: its `mmr` is the one that {" and ".join(HARNESSES)} are held to, '
+                         f'but MMR cannot keep it from anything else. Say --unconfined if that is what you want')
     return Harness(lambda _options, _tool, _directory: words, _read_text, confined=False)
 
 
-def prompt_of(agent: str, call: Dict[str, Any], before: List[Dict[str, Any]]) -> str:
+def prompt_of(agent: str, call: Dict[str, Any], before: List[Dict[str, Any]], confined: bool = True) -> str:
     """Words of ours, and one document: JSON, in which no text can begin a line of its own."""
-    return BRIEFING.replace('{agent}', agent) + '\n' + json.dumps({
+    return BRIEFING.replace('{agent}', agent).replace('{how}', _AS_A_TOOL if confined else _AS_A_COMMAND) + '\n' + json.dumps({
         'now': call['now'], **{key: call[key] for key in ('call', 'only_reduces', 'it_ran', 'signals', 'dropped', 'attached', 'still_waiting', 'watching', 'trouble') if call.get(key)},
         'last_calls': [{key: each[key] for key in ('call', 'at', 'outcome', 'commands') if each.get(key)} for each in before]}, indent=1) + '\n'
 
@@ -182,8 +188,9 @@ def rights(call: Dict[str, Any]) -> tuple:
 def call_harness(harness: Harness, options: Dict[str, Any], prompt: str, directory: Path, agent: str, desk: 'Desk', role: str = '', only_reduces: bool = False) -> Answer:
     """Everything the harness started has ended, or can do nothing more, when this returns or raises."""
     tool = [sys.executable, '-m', 'trader.triggers.gate', str(directory), agent, *(['only-reduces'] if only_reduces else [])]
-    # `mmr` is this installation's, wherever the harness looks for it first.
-    environment = {**os.environ, 'MMR_TRIGGER_CALL': '1', 'PATH': os.pathsep.join([str(Path(sys.executable).parent), os.environ.get('PATH', '')]), **({'MMR_ROLE': role} if role else {})}
+    # `mmr` is this installation's, wherever the harness looks for it first; for one with a shell it is the gate.
+    first = Path(sys.executable).parent if harness.confined else gate.put_as_command(directory, agent, only_reduces, role)
+    environment = {**os.environ, 'MMR_TRIGGER_CALL': '1', 'PATH': os.pathsep.join([str(first), os.environ.get('PATH', '')]), **({'MMR_ROLE': role} if role else {})}
     (directory / 'prompt.txt').write_text(prompt)
     until, stopped = time.time() + options['time_s'], ''
     desk.gate = gate.Gate(directory)
@@ -376,7 +383,7 @@ def run(agent: str, harness: Harness, options: Dict[str, Any], directory: Path, 
             once(f'call {call["call"]}{"" if fresh else " was cut off, and is looked after"}: ' + '; '.join(what for signal in call['signals'] for what in signal['what']))
             started, answer, place = clock(), Answer(False, 'stopped by hand'), journal.place_of(name)
             try:
-                answer = call_harness(harness, options, prompt_of(agent, call, journal.last()), place, agent, desk, role, bool(call.get('only_reduces')))
+                answer = call_harness(harness, options, prompt_of(agent, call, journal.last(), harness.confined), place, agent, desk, role, bool(call.get('only_reduces')))
             except OSError as ex:
                 answer = Answer(False, f'{type(ex).__name__}: {ex}')
             finally:                                    # Ctrl-C as well: what was done is written down
