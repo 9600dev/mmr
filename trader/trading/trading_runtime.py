@@ -10946,8 +10946,8 @@ class Trader():
         or your account/paper mode lacks the subscription."""
         return await self.client.scanner_locations()
 
-    async def get_snapshots_batch(self, contracts, delayed: bool = False) -> list[dict]:
-        return await self.client.get_snapshots_batch(contracts, delayed)
+    async def get_snapshots_batch(self, contracts, delayed: bool = False, quote_only: bool = False) -> list[dict]:
+        return await self.client.get_snapshots_batch(contracts, delayed, *((True,) if quote_only else ()))
 
     async def get_history_bars(self, contract, duration: str = '60 D', bar_size: str = '1 day') -> list[dict]:
         return await self.client.get_history_bars(contract, duration, bar_size)

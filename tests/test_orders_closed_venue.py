@@ -54,7 +54,7 @@ def _mmr(trades, quotes=None):
     rpc.get_trades.return_value = trades
     rpc.get_account_values.return_value = {}
 
-    def batch(contracts, delayed):
+    def batch(contracts, delayed, quote_only=False):
         return [dict(symbol=c.symbol, conId=c.conId, **(quotes or {}).get(c.symbol, {}))
                 for c in contracts]
 
@@ -90,7 +90,7 @@ class _OffHoursTraderService:
     def __init__(self):
         self.requested = []
 
-    def get_snapshots_batch(self, contracts, delayed):
+    def get_snapshots_batch(self, contracts, delayed, quote_only=False):
         self.requested.extend(c.symbol for c in contracts)
 
         async def serve():
@@ -104,7 +104,7 @@ class _OffHoursTraderService:
                 return subject
 
             rx._IBAIORx__subscribe_contract = subscribe
-            return await rx.get_snapshots_batch(contracts, delayed)
+            return await rx.get_snapshots_batch(contracts, delayed, quote_only)
 
         return asyncio.run(serve())
 

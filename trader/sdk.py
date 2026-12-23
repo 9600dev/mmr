@@ -318,13 +318,41 @@ def _contract_units(contract) -> Optional[float]:
     return None if derivative else 1.0
 
 
+def _dashed(day: Any) -> str:
+    """IB's ``20270319`` and ``202703`` as ``2027-03-19`` and ``2027-03``; anything else as it is."""
+    text = str(day or '').strip()
+    if text.isdigit() and len(text) in (6, 8):
+        return '-'.join(filter(None, (text[:4], text[4:6], text[6:])))
+    return text
+
+
+def _terms_of(stated: Callable[..., Any]) -> Dict[str, Any]:
+    """The terms of an option (expiration, strike, right) or of a future (its last trade date), as IB
+    states them of a conId, to be put on the order's own contract. All of them or none: an order
+    whose contract states half of its terms names nothing more than its conId does. ``stated`` is
+    asked by the name of a contract's field."""
+    kind = str(stated('secType', '') or '').upper()
+    expiry, strike, right = (stated(name, default) for name, default in (
+        ('lastTradeDateOrContractMonth', ''), ('strike', 0.0), ('right', '')))
+    if not isinstance(expiry, str) or not expiry:
+        return {}
+    if kind == 'FUT':
+        return {'lastTradeDateOrContractMonth': expiry}
+    if kind in _CHAIN_SEC_TYPES and isinstance(right, str) and right and isinstance(strike, (int, float)) \
+            and not isinstance(strike, bool) and strike > 0:
+        return {'lastTradeDateOrContractMonth': expiry, 'strike': float(strike), 'right': right}
+    return {}
+
+
 def _option_contract_words(contract) -> Optional[str]:
-    """``F 2026-12-31 12.5 C`` for an option contract as IB reports it, else None."""
-    if str(getattr(contract, 'secType', '') or '').upper() not in _CHAIN_SEC_TYPES:
+    """``F 2026-12-31 12.5 C`` for an option contract as IB reports it, ``MES 2027-03-19``
+    for a future, else None."""
+    kind = str(getattr(contract, 'secType', '') or '').upper()
+    if kind not in (*_CHAIN_SEC_TYPES, 'FUT'):
         return None
-    expiry = str(getattr(contract, 'lastTradeDateOrContractMonth', '') or '').strip()
-    if len(expiry) == 8 and expiry.isdigit():
-        expiry = f'{expiry[:4]}-{expiry[4:6]}-{expiry[6:]}'
+    expiry = _dashed(getattr(contract, 'lastTradeDateOrContractMonth', ''))
+    if kind == 'FUT':
+        return f'{getattr(contract, "symbol", "")} {expiry}' if expiry else None
     strike = num_or_none(getattr(contract, 'strike', None))
     strike_text = f'{strike:g}' if strike and math.isfinite(strike) and strike > 0 else '?'
     right = str(getattr(contract, 'right', '') or '').strip().upper()[:1] or '?'
@@ -796,6 +824,11 @@ class MMR:
                 f'`mmr options expirations {symbol}` lists the expirations and '
                 f'`mmr propose {symbol} BUY --expiration YYYY-MM-DD --strike STRIKE --right C '
                 f'--quantity CONTRACTS --limit PRICE` proposes one contract (SELL and P for the other two)')
+        if (getattr(self, 'chain_lookup_guard', False)
+                and str(sec_type or '').strip().upper() in ('WAR', 'IOPT')):
+            # AAPL as WAR: 10,483 rows, the 30 s timeout, and the loop held (2026-12-23).
+            raise ValueError(f'{symbol!r} as {str(sec_type).strip().upper()} names every warrant on it, thousands '
+                             f'for a large stock: a warrant is named by its conId')
 
         if sec_type == 'CASH':
             # Forex is always IDEALPRO; parse EURUSD-style into base + quote.
@@ -899,8 +932,16 @@ class MMR:
         Preference within a duplicate group: keep the row whose
         ``exchange`` matches its own ``primaryExchange`` (i.e. the "home"
         listing rather than a venue-routed copy). Falls back to first-seen
-        order when no row has that match (rare).
+        order when no row has that match (rare). A future states no primary
+        exchange: its home is the first venue of its ``validExchanges``. IB
+        lists ES on CME and on QBALGO, its route for algorithms, in either
+        order (2026-12-23).
         """
+        def at_home(row) -> bool:
+            if row.secType in ('FUT', 'CONTFUT') and not row.primaryExchange:
+                return row.exchange == str(getattr(row, 'validExchanges', '') or '').split(',')[0].strip()
+            return row.exchange == row.primaryExchange
+
         if not candidates:
             return candidates
         SecurityDefinition.validate_multiplier_consistency(candidates)
@@ -911,8 +952,7 @@ class MMR:
             if existing is None:
                 by_key[key] = c
                 continue
-            # Prefer the one where exchange == primaryExchange
-            if c.exchange == c.primaryExchange and existing.exchange != existing.primaryExchange:
+            if at_home(c) and not at_home(existing):
                 by_key[key] = c
         return list(by_key.values())
 
@@ -931,8 +971,43 @@ class MMR:
                 if value:
                     return value
             return '?'
-        return (f"{stated('symbol')} on {stated('primaryExchange', 'exchange')} in {stated('currency')} "
+        name = stated('symbol')
+        if stated('secType').upper() == 'FUT':
+            # Five MES were five identical lines, and nothing said which was which.
+            # DAX has three with one last trade date, for 25, 5 and 1 euro a point.
+            name = (f"{name} {_dashed(stated('contractMonth'))} (last trade {_dashed(stated('lastTradeDateOrContractMonth'))}, "
+                    f"multiplier {stated('multiplier')})")
+        return (f"{name} on {stated('primaryExchange', 'exchange')} in {stated('currency')} "
                 f"({stated('secType')}) [conId {definition.conId}]")
+
+    def future_contract(self, symbol: str, expiration: str, exchange: str = '',
+                        currency: str = '', multiplier: str = '') -> SecurityDefinition:
+        """The ONE future of ``symbol`` with this expiration, or ValueError.
+
+        ``2027-03`` is the contract month, as the exchange names it; ``2027-03-19``
+        the last trade date. They are not the same thing: February crude stops
+        trading in January. Asked of IB, never of a universe: a month nobody
+        stored is not another month.
+        """
+        text = str(expiration or '').strip()
+        digits = text.replace('-', '')
+        if not digits.isdigit() or len(digits) not in (6, 8) or text not in (digits, _dashed(digits)):
+            raise ValueError(f'a future is named by its month, YYYY-MM, or its last trade date, YYYY-MM-DD; got {expiration!r}')
+        field = 'contractMonth' if len(digits) == 6 else 'lastTradeDateOrContractMonth'
+        found = self._dedupe_venue_duplicates(consume(
+            self._rpc.rpc(return_type=list[SecurityDefinition]).resolve_contract(
+                Contract(symbol=str(symbol).upper(), secType='FUT', exchange=exchange, currency=currency))) or [])
+        futures = [row for row in found if str(row.secType).upper() == 'FUT' and type(row.conId) is int and row.conId > 0]
+        matching = [row for row in futures if str(getattr(row, field, '') or '') == digits
+                    and (not multiplier or str(row.multiplier or '') == str(multiplier))]
+        if len(matching) == 1:
+            return matching[0]
+        rows = matching or futures
+        listed = '; '.join(self._listing_text(row) for row in rows[:12]) + (f'; and {len(rows) - 12} more' if len(rows) > 12 else '')
+        if matching:
+            raise ValueError(f'{symbol} {text} names {len(matching)} futures: {listed}. '
+                             'Add the last trade date, --multiplier or --exchange')
+        raise ValueError(f'IB lists no future {symbol} {text}{f" with multiplier {multiplier}" if multiplier else ""}' + (f'. It lists: {listed}' if rows else ' and none of that name at all'))
 
     def _resolve_contract(self, symbol: Union[str, int], sec_type: str = 'STK',
                           exchange: str = '', currency: str = '') -> Contract:
@@ -991,7 +1066,9 @@ class MMR:
                              + f'. Ambiguous contract {symbol!r}: conIds '
                              f'{[definition.conId for definition in matching]}; '
                              'name one listing with --exchange / --currency, or by its conId '
-                             '(for a position: `mmr close --conid N`)')
+                             '(for a position: `mmr close --conid N`)'
+                             + ('; a future is named by its month: --expiration YYYY-MM'
+                                if str(sec_type).upper() == 'FUT' else ''))
         sec = matching[0]
         self.last_resolved = sec    # for what the screen says of it; no order reads it
 
@@ -1040,15 +1117,8 @@ class MMR:
         # `F ? ? ?` for an order placed by conId alone, 2026-12-22). They are
         # IB's definition of the pinned conId, never a caller's text; other
         # instruments are built as they always were.
-        if str(getattr(sec, 'secType', '') or '').upper() in _CHAIN_SEC_TYPES:
-            expiry = getattr(sec, 'lastTradeDateOrContractMonth', '')
-            strike = getattr(sec, 'strike', 0.0)
-            right = getattr(sec, 'right', '')
-            if isinstance(expiry, str) and expiry and isinstance(right, str) and right \
-                    and isinstance(strike, (int, float)) and not isinstance(strike, bool) and strike > 0:
-                resolved.lastTradeDateOrContractMonth = expiry
-                resolved.strike = float(strike)
-                resolved.right = right
+        for name, value in _terms_of(lambda name, default='': getattr(sec, name, default)).items():
+            setattr(resolved, name, value)
         return resolved
 
     # ------------------------------------------------------------------
@@ -1074,6 +1144,7 @@ class MMR:
                 primaryExchange=primary,
                 currency=contract.get('currency', ''),
                 multiplier=str(contract.get('multiplier', '') or ''),
+                **_terms_of(contract.get),
             )
         # Contract object (or any object with matching attributes)
         exchange = getattr(contract, 'exchange', '') or ''
@@ -1090,6 +1161,7 @@ class MMR:
             primaryExchange=primary,
             currency=getattr(contract, 'currency', ''),
             multiplier=str(getattr(contract, 'multiplier', '') or ''),
+            **_terms_of(lambda name, default='': getattr(contract, name, default)),
         )
 
     _extract_contract = staticmethod(extract_contract)
@@ -1545,7 +1617,7 @@ class MMR:
                 # bid/ask beside a working order).
                 batch_snaps = consume(
                     self._rpc.rpc(return_type=list[dict]).get_snapshots_batch(
-                        order_contracts, False
+                        order_contracts, False, True    # the bid, the ask and the last are shown, no more
                     )
                 )
                 requested = set(contract_cache) - venue_closed
@@ -7964,6 +8036,7 @@ class MMR:
         source : str
             "polygon" (default) or "benzinga".
         """
+        ticker = vendor_ticker(ticker) if ticker else ticker          # IB's `BRK B` is `BRK.B` here
         rows = []
         if source == 'benzinga':
             articles = self._massive_client.list_benzinga_news(

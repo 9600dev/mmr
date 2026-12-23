@@ -631,6 +631,7 @@ session                      # Sizing config, remaining capacity
 buy AMD --market --amount 100.0                   # An amount is in the ACCOUNT's base currency
 buy AMD --limit 150 --quantity 10
 buy EUR --sectype CASH --market --quantity 20000  # Forex
+buy MET --expiration 2027-01 --market --quantity 1   # A future, by its contract month (or last trade date YYYY-MM-DD); also sell, propose, snapshot, universe add
 sell AMD --market --quantity 10
 cancel 123                   # Cancel an order by ID; says whether it had already filled or ended
 cancel-all                   # Cancel every working order this trader placed; names the ones it did not place
@@ -661,6 +662,7 @@ Without `--yes` a non-interactive `close` answers `confirmation required` and ex
 propose AMD BUY --market --quantity 100 --bracket 180 150
 propose AAPL BUY --limit 165 --amount 5000 --trailing-stop-pct 2.0
 propose BHP BUY --market --confidence 0.7 --group mining --exchange ASX --currency AUD
+propose F BUY --limit 11 --quantity 10 --currency USD --tif GTD --good-till 2027-01-15   # Works until the end of that day
 proposals                    # List pending
 proposals --all              # All statuses
 proposals show 3             # Full detail: the TRUSTED and UNTRUSTED blocks
@@ -728,7 +730,9 @@ movers --market crypto --losers
 ```bash
 resolve AMD                  # Symbol → conId
 resolve EURUSD --sectype CASH
+resolve MES --sectype FUT     # Every listed month of a future, with last trade date and multiplier
 snapshot AMD                 # Price snapshot (TwelveData: no bid / ask; --source ib has them)
+snapshot VIX --sectype IND    # Anything but a stock is asked of IB
 depth AAPL                   # Level 2 + PNG chart
 depth BHP --exchange ASX --currency AUD
 depth AAPL --rows 10 --smart

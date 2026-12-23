@@ -1,20 +1,19 @@
 """`mmr protect` on a position that is not a stock.
 
 ``mmr protect`` is the operator's command for putting a stop under a position.
-For an option, a future or a currency pair it places nothing (BUG-98): the
-handler passes no security type, ``MMR.place_protective_order`` assumes
-``STK``, rejects the contract ``portfolio()`` cached for that very position
-because its type is not ``STK``, tries to resolve the conId as a stock, and
-gives up. It fails closed, and nothing says so until a stop is needed.
+For an option, a future or a currency pair it placed nothing until 2026-12-23
+(BUG-98): the handler passed no security type, ``MMR.place_protective_order``
+assumed ``STK``, rejected the contract ``portfolio()`` cached for that very
+position because its type is not ``STK``, tried to resolve the conId as a
+stock, and gave up. It failed closed, and nothing said so until a stop was
+needed. The command now says what the position is.
 
 Before this file ``_handle_protect`` had no executed statement, and the suite
 was green with the defect, with its fix, and with the position's conId
 ignored. Here:
 
-  * today's refusal is pinned by name (it is what an operator sees);
-  * "the stop reaches place_standalone_order on the position's own contract"
-    is a strict xfail naming BUG-98;
-  * the parts of the path that do work for a non-stock are pinned: the
+  * the stop reaches place_standalone_order on the position's own contract;
+  * the other parts of the path are pinned: the
     wrong-side check, the conId handed over by the CLI, and the SDK itself
     when it IS told the type (which is how the strategy executor calls it).
 
@@ -189,25 +188,6 @@ def test_a_stop_under_a_stock_position_reaches_the_server_on_that_position_s_con
 # --------------------------------------------------------------------------
 
 @pytest.mark.parametrize('which', NON_STOCK)
-def test_today_protect_refuses_a_position_that_is_not_a_stock_and_places_nothing(which, capsys):
-    """Pin of what the operator sees today (BUG-98). The position's own
-    contract was in the cache with the right conId; only its type disqualified
-    it, and the conId is then looked for as a stock."""
-    name, contract, _position, _mark, stop, side = POSITIONS[which]
-    service = _Service()
-    _protect(service, name, '--stop', str(stop), '--action', side)
-
-    assert service.stops == []
-    said = _printed(capsys)
-    assert said['success'] is False and said['order_id'] is None
-    assert f'Could not resolve symbol {name}' in said['message']
-    assert f"No exact contract for {contract.conId} with sec_type='STK'" in said['message']
-    assert mmr_cli._exit_code == 1
-
-
-@pytest.mark.xfail(strict=True, reason='BUG-98: `mmr protect` cannot place a stop on an option, future or forex '
-                                       'position - the cached contract is rejected for not being a stock')
-@pytest.mark.parametrize('which', NON_STOCK)
 def test_a_stop_for_a_non_stock_position_reaches_the_server_on_that_position_s_contract(which, capsys):
     name, contract, position, _mark, stop, side = POSITIONS[which]
     service = _Service()
@@ -264,8 +244,7 @@ def _judged(which, flag, trigger):
     """What the handler made of `protect <position> <flag> <trigger>` on the
     side that protects the position: REFUSED as a trigger that would fire at
     once, before anything is asked of the service - or PASSED_ON to the SDK,
-    which then places the order (the stock) or looks the contract up (for
-    everything else that ends in today's refusal, BUG-98, pinned above)."""
+    which then places the order."""
     name, _contract, _position, _mark, _stop, side = POSITIONS[which]
     service = _Service()
     said = _protect_and_read(service, name, flag, repr(float(trigger)), '--action', side)

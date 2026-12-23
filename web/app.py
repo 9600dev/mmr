@@ -618,6 +618,19 @@ def _with_replaced(pid: int, message: str, result: Any) -> str:
     return f"{message}{'' if message.endswith('.') else '.'} Replaced: {'; '.join(replaced)}"
 
 
+def _refused_at_once(result) -> list[str]:
+    """What IB refused of the orders of an approval in the moment after they were
+    sent (``trader.common.first_word``). A report: whatever goes wrong here leaves
+    the approval's own answer, for the order IS at the broker."""
+    from trader.common.first_word import as_ib_has_them, refusals_among
+    try:
+        ids = result.obj if isinstance(getattr(result, 'obj', None), (list, tuple)) else []
+        return refusals_among(_call(lambda m: as_ib_has_them(m, ids), retry=False), ids) if ids else []
+    except Exception as exc:  # noqa: BLE001
+        logger.debug('what IB says of the approved orders could not be read: %s', exc)
+        return []
+
+
 @app.post('/proposals/{pid}/approve')
 def approve(pid: int, request: Request, csrf_token: str = Form(''), token: str = Form('')):
     """Approve a proposal — this PLACES A LIVE ORDER via trader_service."""
@@ -631,7 +644,7 @@ def approve(pid: int, request: Request, csrf_token: str = Form(''), token: str =
         if not result.is_success():
             msg = f'#{pid} approve failed: {getattr(result, "error", "unknown error")}'
         else:
-            msg = f'#{pid} approved & submitted'
+            msg = '. '.join([f'#{pid} approved & submitted', *_refused_at_once(result)])
         msg = _with_replaced(pid, msg, result)
     except Exception as exc:  # noqa: BLE001
         logger.warning('approve #%s failed: %s', pid, exc)

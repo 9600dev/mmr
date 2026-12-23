@@ -331,13 +331,17 @@ def test_nothing_on_an_order_path_reads_the_status_a_reply_shows():
     """The exit-safety statement of the repair: the status reporter, and the
     question whether an order drew the hold notice, are read by the command
     line's replies and by nothing that places, sizes, cancels or judges an
-    order."""
+    order. `first_word` is the second look a reply takes at an order just sent:
+    the command line and the dashboard ask it, and nothing else does."""
     import pathlib
     import re
     root = pathlib.Path(cli.__file__).resolve().parent
     readers = sorted(str(path.relative_to(root)) for path in root.rglob('*.py')
                      if re.search(r'\b(order_status_and_warnings|order_drew_the_hold_notice)\b', path.read_text()))
     assert readers == ['listeners/ib_informational.py', 'mmr_cli.py']
+    asked_by = sorted(str(path.relative_to(root.parent)) for folder in (root, root.parent / 'web') for path in folder.rglob('*.py')
+                      if 'trader.common.first_word' in path.read_text())
+    assert asked_by == ['trader/mmr_cli.py', 'web/app.py']
 
 
 # ---- the replies

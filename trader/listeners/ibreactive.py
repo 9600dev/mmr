@@ -1318,6 +1318,7 @@ class IBAIORx():
         snapshot: bool = False,
         delayed: bool = False,
         wait_timeout: float = HARD_WAIT,
+        quote_only: bool = False,
     ) -> Ticker:
         # A spot FX snapshot can have a two-sided market and previous close
         # but no last trade or volume. Waiting for those costs 4 + 2 seconds
@@ -1497,7 +1498,7 @@ class IBAIORx():
             # extra wait for close + volume. Under a concurrent batch (a 19-row
             # `mmr scan`) IB delivers them ~3.5s+ after the request — right at
             # the PARTIAL_WAIT edge — so the partial path needs it most.
-            if not _extras_event.is_set():
+            if not _extras_event.is_set() and not (quote_only and _complete_event.is_set()):
                 try:
                     await asyncio.wait_for(_extras_event.wait(), timeout=EXTRAS_GRACE)
                 except asyncio.TimeoutError:
@@ -1563,11 +1564,15 @@ class IBAIORx():
         self,
         contract: Contract,
         delayed: bool = False,
+        quote_only: bool = False,
     ) -> Ticker:
+        """``quote_only``: a complete bid, ask and last is the answer. The close and the
+        volume come up to three seconds later, and not every caller shows them."""
         return await self.__get_single_mrkt_data(
             contract=contract,
             snapshot=True,
             delayed=delayed,
+            quote_only=quote_only,
         )
 
     # A depth request, once its first rows are in: how long without an update
@@ -1823,7 +1828,8 @@ class IBAIORx():
             filter_between_dates=True
         )
 
-    async def get_snapshots_batch(self, contracts: list[Contract], delayed: bool = False) -> list[dict]:
+    async def get_snapshots_batch(self, contracts: list[Contract], delayed: bool = False,
+                                  quote_only: bool = False) -> list[dict]:
         """Get snapshots for many contracts in parallel.
 
         Previously this was sequential — at ``get_snapshot``'s ~4s
@@ -1838,7 +1844,7 @@ class IBAIORx():
         """
         async def _one(contract: Contract):
             try:
-                ticker = await self.get_snapshot(contract, delayed=delayed)
+                ticker = await self.get_snapshot(contract, delayed=delayed, **({'quote_only': True} if quote_only else {}))
                 return {
                     'symbol': contract.symbol, 'conId': contract.conId,
                     'exchange': contract.primaryExchange or contract.exchange,

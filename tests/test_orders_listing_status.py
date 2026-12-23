@@ -89,7 +89,7 @@ def _mmr(trades, *, as_the_command_line: bool = True, quotes=None) -> MMR:
     rpc = MagicMock()
     rpc.get_trades.return_value = trades
     rpc.get_account_values.return_value = {}
-    rpc.get_snapshots_batch.side_effect = lambda contracts, delayed: [
+    rpc.get_snapshots_batch.side_effect = lambda contracts, delayed, quote_only=False: [
         dict(symbol=c.symbol, conId=c.conId, **(quotes or {})) for c in contracts]
     client = MagicMock()
     client.is_setup = True

@@ -915,9 +915,9 @@ class TraderServiceApi(RPCHandler):
         return await self.trader.scanner_locations()
 
     @rpcmethod
-    async def get_snapshots_batch(self, contracts: list, delayed: bool = False) -> list[dict]:
+    async def get_snapshots_batch(self, contracts: list, delayed: bool = False, quote_only: bool = False) -> list[dict]:
         contracts = [_routed(self.trader, c) for c in (contracts or [])]
-        return await self.trader.get_snapshots_batch(contracts, delayed)
+        return await self.trader.get_snapshots_batch(contracts, delayed, *((True,) if quote_only else ()))
 
     @rpcmethod
     async def get_history_bars(self, contract: Contract, duration: str = '60 D', bar_size: str = '1 day') -> list[dict]:

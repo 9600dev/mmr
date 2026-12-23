@@ -6,16 +6,19 @@ CorrelationHistoryCache across requests, reasoning markdown is memoised,
 responses are gzip-compressed (losslessly), and per-section Server-Timing is
 reported — without dropping any information from the page.
 """
+import datetime as dt
 import gzip
 import html as html_lib
 import logging
 import re
 import time
+from types import SimpleNamespace
 from urllib.parse import parse_qs, urlsplit
 
 import pandas as pd
 import pytest
 from fastapi.testclient import TestClient
+from ib_async.objects import TradeLogEntry
 
 import web.app as webapp
 from trader.common.reactivex import SuccessFail
@@ -481,3 +484,31 @@ def test_a_proposal_cannot_make_the_operator_s_browser_fetch_an_image(client, mo
         assert '<img' not in shown.lower() and 'before' in shown and '<strong>after</strong>' in shown
     finally:
         web._render_md_cached.cache_clear()
+
+
+# ---------------------------------------------------------------------------
+# IB's refusal comes a tenth of a second after the order: an order for the open,
+# sent during the session, was flashed "approved & submitted" (2026-12-23).
+# ---------------------------------------------------------------------------
+def _at_ib(number, status, said=''):
+    log = [TradeLogEntry(dt.datetime(2026, 12, 23, tzinfo=dt.timezone.utc), status, said)] if said else []
+    return SimpleNamespace(order=SimpleNamespace(orderId=number, orderRef='global|mmr:x'), log=log,
+                           orderStatus=SimpleNamespace(status=status, filled=0.0))
+
+
+def test_an_approved_order_ib_refuses_at_once_is_flashed_with_its_reason(client):
+    client[1]._latest_trades = lambda: [_at_ib(7, 'Cancelled', 'Order Canceled - reason:At the open order can not be executed.')]
+    _, location, page = _approval(client, _replied(True, obj=[7]))
+    assert _flash_sent(location) == ('#12 approved & submitted. IB refused order 7 (Cancelled, nothing filled): '
+                                     'At the open order can not be executed.')
+    assert _flash_shown(page) == html_lib.escape(_flash_sent(location))
+
+
+@pytest.mark.parametrize('book', [
+    lambda: [_at_ib(7, 'Submitted')],
+    lambda: [_at_ib(8, 'Cancelled', 'another order')],
+    lambda: (_ for _ in ()).throw(TimeoutError('no answer'))])
+def test_an_order_that_stands_or_cannot_be_read_again_is_flashed_as_before(client, book):
+    client[1]._latest_trades = book
+    _, location, _ = _approval(client, _replied(True, obj=[7]))
+    assert _flash_sent(location) == '#12 approved & submitted'

@@ -128,7 +128,7 @@ def _floor_shares_for_notional(amount: float, price: float, multiplier: float = 
         shares = affordable
     if shares < 1:
         raise ValueError(
-            f'amount {amount} does not cover one whole share at price {price}'
+            f'amount {round(amount, 2)} (in the currency of the price) does not cover one whole share at price {price}'
             f'{f" (multiplier {multiplier})" if multiplier != 1.0 else ""}'
             f' — fractional shares are not enabled on this path'
         )

@@ -100,18 +100,18 @@ async def test_a_stream_that_has_run_for_longer_than_the_wait_is_not_waited_for(
     (4.1 s each time, 2026-12-22). Of a stream made a moment ago, or one
     whose start is not known, the rest may still be on its way."""
     from trader.listeners import ibreactive
-    monkeypatch.setattr(ibreactive, 'PARTIAL_WAIT', 0.6)
-    monkeypatch.setattr(ibreactive, 'EXTRAS_GRACE', 0.2)
+    monkeypatch.setattr(ibreactive, 'PARTIAL_WAIT', 2.4)
+    monkeypatch.setattr(ibreactive, 'EXTRAS_GRACE', 0.8)
     rx, sent = _rx()
     live = _stream(rx)
     if age is not None:
         rx._note_stream(hash(AAPL), AAPL, delayed=False, made=True)
-        rx._stream_made_at[hash(AAPL)] -= age * 0.8 / 6.0
+        rx._stream_made_at[hash(AAPL)] -= age * 3.2 / 6.0
     live.bid, live.ask, live.close = 64.49, 87.25, 75.87
     started = asyncio.get_running_loop().time()
     ticker = await _snapshot(rx)
     took = asyncio.get_running_loop().time() - started
-    assert ticker is live and math.isnan(ticker.last) and (took < 0.4) is at_once, took
+    assert ticker is live and math.isnan(ticker.last) and (took < 1.6) is at_once, took
     assert [kind for kind, *_ in sent] == ['reqMktData'] and rx._has_market_data_stream(AAPL)
 
 

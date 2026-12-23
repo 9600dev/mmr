@@ -343,8 +343,12 @@ def _one_line(text):
 
 def _failure_text(action, option, *said_by_the_server):
     """ALL the text `options buy|sell` prints without --json for an order the server did not place: the
-    line that says which order failed, then what the server said. Nothing before, between or after."""
-    return _one_line(' '.join([f'{action} {option}: failed', *said_by_the_server]))
+    line that says which order failed, then what the server said. Nothing before, between or after.
+    Since 2026-12-23 without the state of the service that the server prints under a refusal (from
+    `startup_time:` to the end of the call stack): the reason was the first of ten lines. The
+    `--json` document has it, as every test of a document here says."""
+    reasons = [said.partition('\nstartup_time: ')[0] for said in said_by_the_server]
+    return _one_line(' '.join([f'{action} {option}: failed', *reasons]))
 
 
 def _everything_printed(capsys):

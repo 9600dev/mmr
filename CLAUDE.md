@@ -455,10 +455,12 @@ strategies exclude-fill 32 34 --reason "UTC bug"  # Annotate fills out of the Pn
 strategies include-fill 32 34                     # Undo an exclusion
 resolve AMD                  # Resolve symbol to conId/universe
 resolve EURUSD --sectype CASH # Resolve forex pair via IB (IDEALPRO)
+resolve MES --sectype FUT     # Every listed month of a future, with last trade date and multiplier
 portfolio                    # Current portfolio; marks rows the positions read does not report (`unconfirmed`), Return % is n/a for options and futures
 orders                       # Open orders
 buy AMD --market --amount 100.0
 buy EUR --sectype CASH --market --quantity 20000  # Forex buy
+buy MET --expiration 2027-01 --market --quantity 1   # A future, by its contract month (or last trade date YYYY-MM-DD); also sell, propose, snapshot, universe add
 sell AMD --market --quantity 10
 sell EUR --sectype CASH --market --quantity 20000  # Forex sell
 cancel 123                   # Cancel order by ID
@@ -507,6 +509,7 @@ backtests unarchive 42                      # restore
 backtests delete 42                         # permanent
 backtests help                              # metric reference
 snapshot AMD                 # Price snapshot (TwelveData by default: no bid/ask; --source ib has them)
+snapshot VIX --sectype IND    # Anything but a stock is asked of IB
 depth AAPL                   # Level 2 order book (bids/asks + PNG chart)
 depth AAPL --rows 10         # More price levels (max depends on subscription)
 depth BHP --exchange ASX --currency AUD  # International depth
@@ -589,6 +592,7 @@ propose AMD BUY --market --quantity 100 --bracket 180 150 --reasoning "Breakout 
 propose AMD BUY --limit 165 --amount 5000 --trailing-stop-pct 2.0 --tif GTC   # whole shares only: a fraction that opens is refused
 propose AAPL SELL --market --quantity 50 --stop-loss 140
 propose BHP BUY --market --confidence 0.7 --group mining --exchange ASX --currency AUD
+propose F BUY --limit 11 --quantity 10 --currency USD --tif GTD --good-till 2027-01-15   # Works until the end of that day
 proposals                                    # List pending proposals
 proposals --all                              # All statuses
 proposals --status EXECUTED                  # Filter by status

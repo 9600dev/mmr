@@ -1855,6 +1855,12 @@ is an open line of the remediation record):
   ONE ERROR line in `errors.log`, not one per subscription, so a single
   10197 ERROR is the whole alert. The fix is closing the other session (mobile
   sessions linger after the app closes); the retry loop self-heals within 60s.
+  **Not when it is one line about an instrument that was just asked for**: IB
+  answers a quote of something it has no data for with 10197 too (an option
+  right after a gateway start, the continuous ES future: 2026-12-23), while
+  every stream goes on ticking. `RECOVERED ... N of N streams` follows within a
+  minute and nobody has logged in. Until an instrument's next tick an opening
+  that needs its quote is refused, as after any loss.
 - **Tracebacks right after a 1100/1102 reconnect** (`ib_async` decoder
   `KeyError` in `contractDetails` on reqIds 1024+) are stale replies for
   requests issued before the drop. Harmless and not yet suppressed (16 on

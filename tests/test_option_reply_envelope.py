@@ -259,7 +259,9 @@ def test_an_option_order_the_server_refuses_reads_in_the_server_s_words_and_no_o
     line, and a command that adds a line of its own under such a block - "Nothing was sent to the
     broker." - passed them. The text is the line that says which order failed and then the server's
     words, every line of them: once, or twice when the answer carries them as its exception too (on
-    this path a gate's refusal does). Compared on one line - the console wraps."""
+    this path a gate's refusal does). Compared on one line - the console wraps. Since 2026-12-23
+    without the state of the service (`startup_time:` to the end of the call stack), which stands
+    under the reason in the `--json` document and no longer on the screen."""
     service = _refusing(tmp_path, state)
     args = mmr_cli.build_parser().parse_args(
         ['options', side, 'AUDIT', '-e', '2026-12-18', '-s', '210', '-r', 'P', '-q', '3', '--limit', '0.4'])
@@ -272,8 +274,8 @@ def test_an_option_order_the_server_refuses_reads_in_the_server_s_words_and_no_o
     assert not said['success'] and said['words'] and placed_orders(service.trader) == []      # the case: refused
     failed = f'{action} AUDIT 2026-12-18 210.0P: failed'
     text = ' '.join(out.getvalue().split())
-    assert text in (' '.join(f'{failed} {said["words"]}'.split()),
-                    ' '.join(f'{failed} {said["words"]} {said["words"]}'.split())), (
+    reason = said['words'].partition('\nstartup_time: ')[0]
+    assert text in (' '.join(f'{failed} {reason}'.split()), ' '.join(f'{failed} {reason} {reason}'.split())), (
         f'{state}: the server said {said["words"]!r} and the operator reads {text!r}')
     assert err.getvalue() == '', f'{state}: the command adds, on the other stream: {err.getvalue()!r}'
 

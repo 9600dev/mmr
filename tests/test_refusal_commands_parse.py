@@ -60,7 +60,7 @@ KNOWN_BUG_107: set = set()
 _PARSER = cli.build_parser()
 _COMMAND = re.compile(r'`(mmr [^`]*)`')
 _PLACEHOLDER = re.compile(r'^(<[^>]*>|\{[^}]*\}|%[sdr]|\.\.\.|[A-Z][A-Z0-9_]*(=[A-Z0-9_]+)?)$')
-_WRITTEN_AS_TYPED = {'BUY', 'SELL', 'C', 'P'}              # a side and a right, not placeholders
+_WRITTEN_AS_TYPED = {'BUY', 'SELL', 'C', 'P', 'CASH', 'FUT'}  # a side, a right, a security type: not placeholders
 
 
 def commands_in(text: str) -> list:

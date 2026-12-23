@@ -29,6 +29,7 @@ from rich.panel import Panel
 from rich.table import Table
 from rich.text import Text
 from rich.markup import escape
+from trader.common.first_word import as_ib_has_them, refusals_among
 from trader.sdk import MMR, figure_in_full, resize_bound_refusal
 from typing import Any, Dict, List, NamedTuple, Optional, Set, Tuple
 
@@ -1013,6 +1014,31 @@ def _src_default(choices, fallback):
     return _DEFAULT_DATA_SOURCE if _DEFAULT_DATA_SOURCE in choices else fallback
 
 
+def _named_future(mmr, args) -> tuple:
+    """``(what to ask for, security type)`` of a command that takes ``--expiration``: with one, the
+    conId of exactly that future; without, the symbol and the type as they were typed."""
+    kind = str(getattr(args, 'sectype', '') or 'STK')
+    expiration = getattr(args, 'expiration', None)
+    if not expiration:
+        return args.symbol, kind
+    if kind.upper() not in ('STK', 'FUT'):
+        raise ValueError(f'--expiration names a future here, not {kind}: an option is bought with `mmr options buy`')
+    future = mmr.future_contract(args.symbol, expiration, exchange=args.exchange, currency=args.currency, multiplier=args.multiplier)
+    if not _json_mode:
+        _print_words(MMR._listing_text(future), 'dim')
+    return future.conId, 'FUT'
+
+
+def _as_ib_spells_it(symbol: str) -> str:
+    """A hint for a ticker nobody knows: IB writes a share class and a preferred share with a
+    space (``BRK B``, ``BAC PRL``), most of the world with a dot or a dash."""
+    import re
+    read = re.fullmatch(r'([A-Z]{1,5})[.\-/](?:P?R?)?([A-Z])', str(symbol).upper())
+    if not read:
+        return ''
+    return f'IB writes a share class with a space, "{read.group(1)} {read.group(2)}", and a preferred share as "{read.group(1)} PR{read.group(2)}"'
+
+
 def _effective_snapshot_source(args) -> str:
     """Snapshot source: explicit --source wins; an exchange/currency hint
     means IB (twelvedata picks its own listing — `snap BHP --exchange ASX`
@@ -1022,6 +1048,8 @@ def _effective_snapshot_source(args) -> str:
         return src
     if getattr(args, 'exchange', '') or getattr(args, 'currency', ''):
         return 'ib'
+    if str(getattr(args, 'sectype', '') or 'STK').upper() != 'STK' or getattr(args, 'expiration', None):
+        return 'ib'                 # `snapshot SPX` of the vendor is a share of 5 cents
     return _src_default(['ib', 'twelvedata'], 'ib')
 
 
@@ -1140,6 +1168,28 @@ def _ticker_arg(text: str) -> str:
     if not text.strip():
         raise argparse.ArgumentTypeError('the ticker is empty')
     return text
+
+
+_MULTIPLIER_HELP = 'FUTURE: its multiplier, where one month has several (DAX: 25, 5 or 1 euro a point)'
+#: The security types of IB's API.
+_SECURITY_TYPES = ('STK', 'OPT', 'FUT', 'FOP', 'IND', 'CASH', 'CRYPTO', 'CMDTY', 'CFD', 'BOND', 'FUND', 'WAR', 'IOPT',
+                   'CONTFUT', 'BAG', 'NEWS', 'EC')
+
+
+def _sectype_arg(text: str) -> str:
+    """`resolve AAPL --sectype STOCK` was answered "IB has no listing for this symbol"."""
+    if text and text.upper() not in _SECURITY_TYPES:
+        raise argparse.ArgumentTypeError(f'{text!r} is no security type of IB: one of {", ".join(_SECURITY_TYPES)}')
+    return text
+
+
+def _refuse_what_is_only_quoted(symbol: str, sectype: str) -> None:
+    """An order for an index or for the continuous series of a future: there is no such contract."""
+    kind = str(sectype or '').upper()
+    if kind == 'CONTFUT':
+        raise ValueError(f'{symbol} as CONTFUT is a series of prices, not a contract: name one with --sectype FUT --expiration YYYY-MM')
+    if kind == 'IND':
+        raise ValueError(f'{symbol} as IND is an index: it is quoted and not traded. Its options, futures or funds are')
 
 
 _AMOUNT_HELP = ("Amount in the ACCOUNT's base currency (the one `mmr session` reports as base_currency), "
@@ -1265,6 +1315,10 @@ def build_parser() -> argparse.ArgumentParser:
                             formatter_class=fmt)
     snap_p.add_argument('symbol', type=_ticker_arg, help='Symbol to snapshot')
     snap_p.add_argument('--delayed', action='store_true', default=False, help='Use delayed market data')
+    snap_p.add_argument('--sectype', type=_sectype_arg, default='STK', help='Security type (STK, IND, FUT, CASH, CRYPTO, ...); anything but STK is asked of IB')
+    snap_p.add_argument('--multiplier', default='', help=_MULTIPLIER_HELP)
+    snap_p.add_argument('--expiration', '-e', default=None,
+                        help='FUTURE: its month, YYYY-MM, or its last trade date, YYYY-MM-DD (with --sectype FUT)')
     snap_p.add_argument('--exchange', default='', help='Exchange hint (e.g. ASX, TSE, SEHK)')
     snap_p.add_argument('--currency', default='', help='Currency hint (e.g. AUD, JPY, HKD)')
     snap_p.add_argument('--source', choices=['ib', 'twelvedata'], default=None,
@@ -1312,7 +1366,10 @@ def build_parser() -> argparse.ArgumentParser:
                                   '  resolve 4391',
                            formatter_class=fmt)
     res_p.add_argument('symbol', type=_ticker_arg, help='Symbol or conId')
-    res_p.add_argument('--sectype', default='STK', help='Security type (STK, CASH, OPT, FUT, etc.)')
+    res_p.add_argument('--sectype', type=_sectype_arg, default='STK', help='Security type (STK, CASH, OPT, FUT, etc.)')
+    res_p.add_argument('--multiplier', default='', help=_MULTIPLIER_HELP)
+    res_p.add_argument('--expiration', '-e', default=None,
+                       help='FUTURE: its month, YYYY-MM, or its last trade date, YYYY-MM-DD')
     res_p.add_argument('--exchange', default='', help='Exchange hint (e.g. ASX, TSE, SEHK)')
     res_p.add_argument('--currency', default='', help='Currency hint (e.g. AUD, JPY, HKD)')
 
@@ -1328,7 +1385,10 @@ def build_parser() -> argparse.ArgumentParser:
     buy_p.add_argument('--limit', type=float, default=None, help='Limit price')
     buy_p.add_argument('--quantity', type=float, default=None, help='Number of shares')
     buy_p.add_argument('--amount', type=float, default=None, help=_AMOUNT_HELP)
-    buy_p.add_argument('--sectype', default='STK', help='Security type (STK, CASH, OPT, FUT, etc.)')
+    buy_p.add_argument('--sectype', type=_sectype_arg, default='STK', help='Security type (STK, CASH, OPT, FUT, etc.)')
+    buy_p.add_argument('--multiplier', default='', help=_MULTIPLIER_HELP)
+    buy_p.add_argument('--expiration', '-e', default=None,
+                       help='FUTURE: its month, YYYY-MM, or its last trade date, YYYY-MM-DD (with --sectype FUT)')
     buy_p.add_argument('--exchange', default='', help='Exchange hint (e.g. ASX, TSE, SEHK)')
     buy_p.add_argument('--currency', default='', help='Currency hint (e.g. AUD, JPY, HKD)')
     buy_p.add_argument('--overnight', action='store_true', default=False,
@@ -1347,7 +1407,10 @@ def build_parser() -> argparse.ArgumentParser:
     sell_p.add_argument('--limit', type=float, default=None, help='Limit price')
     sell_p.add_argument('--quantity', type=float, default=None, help='Number of shares')
     sell_p.add_argument('--amount', type=float, default=None, help=_AMOUNT_HELP)
-    sell_p.add_argument('--sectype', default='STK', help='Security type (STK, CASH, OPT, FUT, etc.)')
+    sell_p.add_argument('--sectype', type=_sectype_arg, default='STK', help='Security type (STK, CASH, OPT, FUT, etc.)')
+    sell_p.add_argument('--multiplier', default='', help=_MULTIPLIER_HELP)
+    sell_p.add_argument('--expiration', '-e', default=None,
+                       help='FUTURE: its month, YYYY-MM, or its last trade date, YYYY-MM-DD (with --sectype FUT)')
     sell_p.add_argument('--exchange', default='', help='Exchange hint (e.g. ASX, TSE, SEHK)')
     sell_p.add_argument('--currency', default='', help='Currency hint (e.g. AUD, JPY, HKD)')
     sell_p.add_argument('--overnight', action='store_true', default=False,
@@ -1405,9 +1468,13 @@ def build_parser() -> argparse.ArgumentParser:
                '  protect PLS --stop 4.75 --quantity 2000     # protect part of it\n'
                '  protect PLS --trail 8                        # 8% trailing stop\n'
                '  protect AAPL --take-profit 260               # take-profit LMT\n'
-               '  protect XYZ --stop 10 --exchange ASX --currency AUD --action SELL',
+               '  protect XYZ --stop 10 --exchange ASX --currency AUD --action SELL\n'
+               '  protect --conid 887857160 --stop 0.12 --action BUY   # an option or a future, by its conId',
         formatter_class=fmt)
-    protect_p.add_argument('symbol', type=_ticker_arg, help='Symbol to protect (must be an existing position)')
+    protect_p.add_argument('symbol', type=_ticker_arg, nargs='?', default=None,
+                           help='Symbol to protect (must be an existing position)')
+    protect_p.add_argument('--conid', type=int, default=None,
+                           help='Exact conId of the position: an option, a future, or one of two listings of a ticker')
     protect_p.add_argument('--stop', type=float, default=None, help='Stop (STP) trigger price')
     protect_p.add_argument('--trail', type=float, default=None, help='Trailing stop percent (TRAIL)')
     protect_p.add_argument('--take-profit', type=float, default=None, dest='take_profit',
@@ -2261,6 +2328,7 @@ def build_parser() -> argparse.ArgumentParser:
     propose_p.add_argument('--trailing-stop-amt', type=float, default=None,
                             help='Trailing stop by fixed dollar amount')
     propose_p.add_argument('--stop-loss', type=float, default=None, help='Stop-loss price only')
+    propose_p.add_argument('--good-till', default=None, metavar='YYYY-MM-DD', help='The last day of an order with --tif GTD')
     propose_p.add_argument('--tif', default='DAY', choices=['DAY', 'GTC', 'GTD', 'IOC', 'OPG'],
                             help='Time in force (default: DAY)')
     propose_p.add_argument('--no-outside-rth', action='store_true', default=False,
@@ -2280,10 +2348,11 @@ def build_parser() -> argparse.ArgumentParser:
                                 'gives them the why behind the move. Requires news service running.')
     propose_p.add_argument('--enrich-news-limit', type=int, default=3,
                            help='Number of articles to attach when --enrich-news is set (default: 3)')
-    propose_p.add_argument('--sectype', default='STK', help='Security type (STK, CASH, OPT, etc.)')
+    propose_p.add_argument('--sectype', type=_sectype_arg, default='STK', help='Security type (STK, CASH, OPT, etc.)')
     propose_p.add_argument('--exchange', default='', help='Exchange hint (e.g. ASX, TSE, SEHK)')
     propose_p.add_argument('--currency', default='', help='Currency hint (e.g. AUD, JPY, HKD)')
     propose_p.add_argument('--group', default='', help='Position group name (e.g. mining, tech)')
+    propose_p.add_argument('--multiplier', default='', help=_MULTIPLIER_HELP)
     propose_p.add_argument('--expiration', '-e', default=None,
                            help='OPTION: the expiration, YYYY-MM-DD (with --strike and --right this proposes ONE '
                                 'option contract of the symbol; --quantity is then a number of contracts)')
@@ -2481,8 +2550,11 @@ def build_parser() -> argparse.ArgumentParser:
                              help='Exchange hint for non-US listings (e.g. ASX, SEHK, TSE)')
     uni_add_p.add_argument('--currency', default='',
                              help='Currency hint (e.g. AUD, HKD, JPY)')
-    uni_add_p.add_argument('--sectype', default='STK',
+    uni_add_p.add_argument('--sectype', type=_sectype_arg, default='STK',
                              help='Security type (default: STK)')
+    uni_add_p.add_argument('--multiplier', default='', help=_MULTIPLIER_HELP)
+    uni_add_p.add_argument('--expiration', '-e', default=None,
+                             help='FUTURE: its month, YYYY-MM, or its last trade date, YYYY-MM-DD')
     uni_remove_p = uni_sub.add_parser('remove', help='Remove a symbol from a universe')
     uni_remove_p.add_argument('name', help='Universe name')
     uni_remove_p.add_argument('symbol', help='Symbol to remove')
@@ -3628,11 +3700,16 @@ def _dispatch(mmr: MMR, args: argparse.Namespace) -> bool:
 
         elif cmd in ('snapshot', 'snap'):
             source = _effective_snapshot_source(args)
-            result = mmr.snapshot(args.symbol, delayed=args.delayed,
+            asked, kind = _named_future(mmr, args)
+            result = mmr.snapshot(asked, delayed=args.delayed,
                                   exchange=args.exchange, currency=args.currency,
-                                  source=source)
+                                  source=source, **({'sec_type': kind} if kind != 'STK' else {}))
             title = f'Snapshot: {args.symbol}' + (f' ({source})' if source != 'ib' else '')
             print_dict(result, title=title)
+            if not _json_mode and source == 'ib' and all(
+                    not isinstance(result.get(name), (int, float)) or result[name] != result[name] for name in ('bid', 'ask', 'last', 'close')):
+                console.print('[yellow]IB sent no price for it: the account may have no data subscription for this '
+                              'instrument, or its market is closed (`mmr logs` has what IB said).[/yellow]')
             if not _json_mode and result.get('price_magnifier'):
                 _print_words(f'note: {_price_unit_note(mmr, args.symbol)}', 'yellow')
 
@@ -3655,8 +3732,12 @@ def _dispatch(mmr: MMR, args: argparse.Namespace) -> bool:
             _handle_depth(mmr, args)
 
         elif cmd == 'resolve':
-            defs = _distinct_listings(mmr.resolve(args.symbol, sec_type=args.sectype,
-                                                  exchange=args.exchange, currency=args.currency))
+            if args.expiration:
+                defs = [mmr.future_contract(args.symbol, args.expiration, args.exchange, args.currency, args.multiplier)]
+            else:
+                defs = _distinct_listings(mmr.resolve(args.symbol, sec_type=args.sectype,
+                                                      exchange=args.exchange, currency=args.currency))
+            terms = _contract_terms(defs)
             if not defs:
                 # No match at all — empty local DB, empty IB discovery.
                 if _json_mode:
@@ -3665,7 +3746,9 @@ def _dispatch(mmr: MMR, args: argparse.Namespace) -> bool:
                 else:
                     _set_exit_code(1)  # as under --json
                     console.print(f'[yellow]Could not resolve: {escape(str(args.symbol))}[/yellow]')
-                    if not args.exchange and not args.currency:
+                    if _as_ib_spells_it(args.symbol):
+                        _print_words(_as_ib_spells_it(args.symbol), 'dim')
+                    elif not args.exchange and not args.currency:
                         console.print(
                             '[dim]IB has no listing for this symbol across any exchange. '
                             'If you know the specific listing, try '
@@ -3683,6 +3766,7 @@ def _dispatch(mmr: MMR, args: argparse.Namespace) -> bool:
                     'exchange': d.exchange,
                     'primaryExchange': d.primaryExchange,
                     'currency': d.currency,
+                    **terms[0],
                     'longName': d.longName,
                 }]
                 print_df(pd.DataFrame(rows), title=f'Resolve: {args.symbol}')
@@ -3697,11 +3781,15 @@ def _dispatch(mmr: MMR, args: argparse.Namespace) -> bool:
                     'exchange': d.exchange,
                     'primaryExchange': d.primaryExchange,
                     'currency': d.currency,
+                    **term,
                     'longName': d.longName,
-                } for d in defs]
+                } for d, term in zip(defs, terms)]
                 print_df(pd.DataFrame(rows),
                          title=f'Resolve: {args.symbol} — {len(defs)} listings (ambiguous)')
-                if not _json_mode and not args.exchange:
+                months = [term['month'] for term in terms if term.get('month')]
+                if not _json_mode and months:
+                    console.print(f'[dim]Each is another contract month. Pick one: --expiration {escape(str(months[0]))}[/dim]')
+                elif not _json_mode and not args.exchange:
                     # Suggest the obvious disambiguators — most common cases are
                     # picking the primary exchange or adding the currency.
                     hints = sorted({(d.primaryExchange or d.exchange, d.currency) for d in defs})
@@ -3712,13 +3800,15 @@ def _dispatch(mmr: MMR, args: argparse.Namespace) -> bool:
                     )
 
         elif cmd == 'buy':
+            _refuse_what_is_only_quoted(args.symbol, args.sectype)
+            asked, kind = _named_future(mmr, args)
             result = mmr.buy(
-                args.symbol,
+                asked,
                 amount=args.amount,
                 quantity=args.quantity,
                 limit_price=args.limit,
                 market=args.market,
-                sec_type=args.sectype,
+                sec_type=kind,
                 exchange=args.exchange,
                 currency=args.currency,
                 allow_overnight=bool(getattr(args, 'overnight', False)),
@@ -3726,13 +3816,15 @@ def _dispatch(mmr: MMR, args: argparse.Namespace) -> bool:
             _print_direct_order(mmr, result, 'BUY', args.symbol)
 
         elif cmd == 'sell':
+            _refuse_what_is_only_quoted(args.symbol, args.sectype)
+            asked, kind = _named_future(mmr, args)
             result = mmr.sell(
-                args.symbol,
+                asked,
                 amount=args.amount,
                 quantity=args.quantity,
                 limit_price=args.limit,
                 market=args.market,
-                sec_type=args.sectype,
+                sec_type=kind,
                 exchange=args.exchange,
                 currency=args.currency,
                 allow_overnight=bool(getattr(args, 'overnight', False)),
@@ -4138,6 +4230,18 @@ def _order_status(trade) -> tuple:
     return order_status_and_warnings(trade)
 
 
+def _first_word_of_ib(mmr, result, *more_ids) -> List[str]:
+    """Put the order of a reply as IB has it now into the reply; what IB refused, one line each."""
+    if not result.is_success():
+        return []
+    order_id = getattr(getattr(result.obj, 'order', None), 'orderId', None)
+    ids = [number for number in (order_id, *more_ids) if number]
+    trades = as_ib_has_them(mmr, ids)
+    if order_id in trades:
+        result.obj = trades[order_id]
+    return refusals_among(trades, ids)
+
+
 def _listed_order_status(trade) -> tuple:
     """``(status, notes or None)`` for a row of `mmr orders`.
 
@@ -4401,7 +4505,7 @@ def _no_rate_note(mmr, error) -> Optional[str]:
 def _print_direct_order(mmr, result, action: str, symbol: str):
     """The answer to `buy` / `sell`, and on the screen what its price unit or a
     missing exchange rate has to do with it."""
-    _print_trade_result(result, action, symbol)
+    _print_trade_result(result, action, symbol, mmr)
     if _json_mode:
         return
     for note in (_price_unit_note(mmr, symbol), None if result.is_success() else _no_rate_note(mmr, result.error)):
@@ -4428,7 +4532,27 @@ def _crossed_zero(result, action: str) -> Optional[Dict[str, Any]]:
                     f"position (order {', '.join(map(str, opening_ids))})"}
 
 
-def _print_trade_result(result, action: str, symbol: str):
+def _the_reason(text) -> str:
+    """A refusal as a person needs it. Under every refusal of the gate the server prints its own state -
+    when it started, that it is connected, a call stack - and the reason was the first of ten lines. It is
+    whole in the ``--json`` document and in the log."""
+    import re
+    said, state, rest = str(text).partition('\nstartup_time: ')
+    # An opening is shown to IB before it is sent, and what IB would not take
+    # was told inside a sentence about the margin that could not be computed.
+    preview = re.search(r'whatIfOrder was refused by the broker: (\d+) (.+?)\) — refusing to open new', said, re.S)
+    if preview:
+        words = ' '.join(preview.group(2).replace('<br>', ' ').split()).removeprefix('Order rejected - reason:').rstrip('. ')
+        return f'IB would not take this order, and it was not sent: {words} (IB error {preview.group(1)})'
+    if not state:
+        return said
+    inner = rest.partition('\ninner_exception:\n')[2].strip()
+    return f'{said}: {inner}' if inner else said
+
+
+def _print_trade_result(result, action: str, symbol: str, mmr=None):
+    crossed = _crossed_zero(result, action)
+    refused = [] if mmr is None else _first_word_of_ib(mmr, result, *(crossed or {}).get('opening_order_ids', []))
     status, ib_messages = _order_status(result.obj) if result.is_success() and result.obj else ('', [])
     # Working exits this order CANCELLED to stay within the position: a sell
     # limit placed beside a protective stop replaces the stop. `close` and
@@ -4450,7 +4574,6 @@ def _print_trade_result(result, action: str, symbol: str):
             notes.append(_bare_shares_note(symbol, left_bare))
         if not _json_mode and getattr(getattr(result.obj, 'contract', None), 'secType', '') == 'CASH':
             notes.append(CURRENCY_DAY_NOTE)
-    crossed = _crossed_zero(result, action)
     if crossed:
         notes.append(crossed['note'])
     outcome = result.obj if (not result.is_success() and isinstance(result.obj, dict)
@@ -4494,6 +4617,9 @@ def _print_trade_result(result, action: str, symbol: str):
             if notes:
                 data['notes'] = notes
             with_cut(data)
+            if refused:
+                data.update(success=False, error='; '.join(refused))
+                _set_exit_code(1)
         else:
             data = {
                 'success': False,
@@ -4515,7 +4641,12 @@ def _print_trade_result(result, action: str, symbol: str):
         return
 
     if result.is_success():
-        console.print(f'[green]{escape(str(action))} {escape(str(symbol))}: success[/green]')
+        if refused:
+            console.print(f'[red]{escape(str(action))} {escape(str(symbol))}: failed[/red]')
+            for line in refused:
+                _print_words(f'  {line}', 'red')
+        else:
+            console.print(f'[green]{escape(str(action))} {escape(str(symbol))}: success[/green]')
         if result.obj:
             shown = {
                 'orderId': getattr(result.obj, 'orderId', getattr(getattr(result.obj, 'order', None), 'orderId', '')),
@@ -4540,10 +4671,11 @@ def _print_trade_result(result, action: str, symbol: str):
             _print_words(f'  note: {line}', 'yellow')
     else:
         console.print(f'[red]{escape(str(action))} {escape(str(symbol))}: failed[/red]')
-        if result.error:
-            _print_words(f'  {result.error}', 'red')
-        if result.exception and str(result.exception).strip() != str(result.error or '').strip():
-            _print_words(f'  {result.exception}', 'red')
+        reason = _the_reason(result.error or '')
+        if reason:
+            _print_words(f'  {reason}', 'red')
+        if result.exception and _the_reason(result.exception).strip() != reason.strip():
+            _print_words(f'  {_the_reason(result.exception)}', 'red')
         if outcome is not None:
             console.print(f'[yellow]  reduction order(s) working: {escape(str(reduction_ids))}[/yellow]')
             for line in replaced:
@@ -4659,6 +4791,21 @@ def _pending_duplicates(mmr: MMR, proposal_id) -> Optional[list]:
         return None
 
 
+def _good_till(args: argparse.Namespace) -> Optional[str]:
+    """``--good-till`` as IB takes it (``20270115 23:59:59 US/Eastern``); GTD was offered and could not be dated."""
+    import datetime as dt
+    stated = getattr(args, 'good_till', None)
+    if stated is None:
+        return None
+    try:
+        day = dt.datetime.strptime(stated, '%Y-%m-%d').date()
+    except ValueError:
+        raise ValueError(f'--good-till is a date written YYYY-MM-DD, got {stated!r}') from None
+    if f'{day}' < _new_york_day():
+        raise ValueError(f'--good-till {stated} has passed')
+    return f'{day:%Y%m%d} 23:59:59 US/Eastern'
+
+
 def _proposed_option(args: argparse.Namespace):
     """What `propose` was told about ONE option contract.
 
@@ -4673,6 +4820,8 @@ def _proposed_option(args: argparse.Namespace):
         if getattr(args, 'trading_class', ''):
             return '--trading-class names an option contract: state --expiration, --strike and --right with it'
         return None
+    if str(getattr(args, 'sectype', '') or '').strip().upper() == 'FUT' and args.strike is None and args.right is None:
+        return None                     # a future is named by its expiration alone
     missing = [name for name, value in stated.items() if value is None]
     if missing:
         return (f'an option is named by its expiration, strike and right: {", ".join(missing)} '
@@ -4723,6 +4872,7 @@ def _stated_and_not_used(args: argparse.Namespace) -> List[str]:
 
 def _handle_propose(mmr: MMR, args: argparse.Namespace):
     from trader.trading.proposal import ExecutionSpec
+    _refuse_what_is_only_quoted(args.symbol, args.sectype)
 
     # Determine order type
     order_type = 'LIMIT' if args.limit is not None else 'MARKET'
@@ -4759,9 +4909,14 @@ def _handle_propose(mmr: MMR, args: argparse.Namespace):
         tif=args.tif,
         outside_rth=not args.no_outside_rth,
         allow_overnight=bool(getattr(args, 'overnight', False)),
+        good_till_date=_good_till(args),
     )
 
     errors = spec.validate()
+    if args.tif == 'GTD' and not spec.good_till_date:
+        errors = ['--tif GTD needs --good-till YYYY-MM-DD (to the end of that day in New York)']
+    elif args.tif != 'GTD' and spec.good_till_date:
+        errors = ['--good-till belongs to --tif GTD']
     if errors:
         # One status, not one per error: under --json each print_status is a
         # separate JSON document, and two of them on stdout is not parseable.
@@ -4853,7 +5008,17 @@ def _handle_propose(mmr: MMR, args: argparse.Namespace):
             group=getattr(args, 'group', ''),
         )
     else:
+        pinned = {}
+        if getattr(args, 'expiration', None):
+            future = mmr.future_contract(args.symbol, args.expiration, args.exchange, args.currency, args.multiplier)
+            # The month that was typed is the one that is reviewed and sent.
+            pinned = {'metadata': {'con_id': future.conId, 'future': {
+                'month': future.contractMonth, 'last_trade': future.lastTradeDateOrContractMonth, 'multiplier': future.multiplier}},
+                'own_quote': True}
+            if not _json_mode:
+                _print_words(MMR._listing_text(future), 'dim')
         proposal_id, leverage_info, snapshot_info = mmr.propose(
+            **pinned,
             symbol=args.symbol,
             action=args.action,
             quantity=args.quantity,
@@ -5307,7 +5472,7 @@ def _handle_approve(mmr: MMR, args: argparse.Namespace):
         return
 
     result = mmr.approve(args.proposal_id, approver_key=approver_key)
-    succeeded, message = _approval_message(args.proposal_id, result)
+    succeeded, message = _approval_message(args.proposal_id, result, mmr)
     no_rate = None if succeeded else _no_rate_note(mmr, message)
     if no_rate:
         message = f'{message}. {no_rate[0].upper()}{no_rate[1:]}'
@@ -5323,7 +5488,7 @@ def _handle_approve(mmr: MMR, args: argparse.Namespace):
     print_status(message, success=succeeded)
 
 
-def _approval_message(proposal_id: int, result) -> tuple[bool, str]:
+def _approval_message(proposal_id: int, result, mmr=None) -> tuple[bool, str]:
     # Working exits the placement CANCELLED to stay within the position: an
     # approved close beside a protective stop replaces the stop. `close`,
     # `protect`, `buy` and `sell` say so; approve dropped it. The reply
@@ -5347,9 +5512,16 @@ def _approval_message(proposal_id: int, result) -> tuple[bool, str]:
     if succeeded:
         order_ids = result.obj if result.obj else []
         message = said(f'Proposal #{proposal_id} approved and submitted. Order IDs: {order_ids}')
+        sent = as_ib_has_them(mmr, order_ids) if mmr is not None and isinstance(order_ids, (list, tuple)) else {}
+        refused = refusals_among(sent, order_ids) if sent else []
+        if refused:
+            succeeded, message = False, f"{message.rstrip('.')}. {'; '.join(refused)}"
     else:
         error = str(result.error or result.exception or 'Unknown error')
-        if 'leverage' in error.lower() or 'margin' in error.lower() or 'risk gate' in error.lower():
+        reason = _the_reason(error)
+        if reason.startswith('IB would not take'):
+            message = said(f'Approve #{proposal_id} failed: {reason}')
+        elif 'leverage' in error.lower() or 'margin' in error.lower() or 'risk gate' in error.lower():
             message = said(f'Proposal #{proposal_id} rejected by risk gate: {error}')
         else:
             message = said(f'Approve #{proposal_id} failed: {error}')
@@ -5870,9 +6042,7 @@ def _handle_close(mmr: MMR, args: argparse.Namespace):
         if frame.empty or 'symbol' not in frame.columns:
             continue
         if con_id is None and {'secType', 'conId', 'position'} <= set(frame.columns):
-            derivatives.update({int(row['conId']): ' '.join(str(row['symbol']).split()) for _, row in frame.iterrows()
-                                if str(row['secType']) in ('OPT', 'FOP', 'FUT') and finite_size(row['position'])
-                                and str(row['symbol']).split()[:1] == [symbol]})
+            derivatives.update(_derivatives_on(symbol, frame))
         if con_id is not None and 'conId' in frame.columns:
             match = frame[frame['conId'].astype('int64') == int(con_id)]
         else:
@@ -5965,6 +6135,7 @@ def _handle_close(mmr: MMR, args: argparse.Namespace):
     from_report = ({'_from_positions_report': True}
                    if unreadable is not None and may_close_from_positions_report(pos_size, requested) else {})
     result = mmr.close_position(symbol, quantity=close_qty, con_id=con_id, _pos_size=pos_size, **from_report)
+    refused = _first_word_of_ib(mmr, result)
     info = _trade_summary(result)
     # Holdings a strategy's executor owns are closed BY that executor (its
     # stop cancelled first, the order attributed to it): one report each.
@@ -6000,8 +6171,13 @@ def _handle_close(mmr: MMR, args: argparse.Namespace):
                 data['cut'] = cut_lines
             if cut_sent is not None and sent is not None:
                 data['quantity_sent'] = sent
+            if refused:
+                data.update(success=False, error='; '.join(refused), message=f'close {symbol}: {"; ".join(refused)}')
+                _set_exit_code(1)
             print(_json_dumps(data))
         else:
+            for line in refused:
+                print_status(f'Close {symbol}: NOT closed - {line}', success=False)
             if not only_strategies:
                 console.print(f'[green]Close {escape(str(symbol))} {escape(size)}: submitted — order '
                               f'{escape(str(info["order_id"]))}, {escape(str(info["broker_status"]))}[/green]')
@@ -6786,8 +6962,23 @@ def _far_from_the_market(value: float, mark: Optional[float], order_type: str) -
             f'it protects nothing until the price has gone that far')
 
 
+def _derivatives_on(symbol: str, frame) -> Dict[int, str]:
+    """The options and futures held ON a name, conId -> IB's name of it: IB lists them under a name
+    of their own (`F     270115C00014000`), which nobody types. For words only."""
+    from trader.trading.close_order import finite_size
+    if frame is None or frame.empty or not {'symbol', 'secType', 'conId', 'position'} <= set(frame.columns):
+        return {}
+    return {int(row['conId']): ' '.join(str(row['symbol']).split()) for _, row in frame.iterrows()
+            if str(row['secType']) in ('OPT', 'FOP', 'FUT') and finite_size(row['position'])
+            and str(row['symbol']).split()[:1] == [symbol]}
+
+
 def _handle_protect(mmr: MMR, args: argparse.Namespace):
-    symbol = args.symbol
+    symbol = args.symbol or ''
+    wanted = getattr(args, 'conid', None)
+    if not symbol and wanted is None:
+        print_status('protect: name the position by its symbol, or by --conid N', success=False)
+        return
     # Exactly one protection type.
     chosen = [(args.stop, 'STP'), (args.trail, 'TRAIL'), (args.take_profit, 'LMT')]
     active = [(v, ot) for v, ot in chosen if v is not None]
@@ -6804,12 +6995,23 @@ def _handle_protect(mmr: MMR, args: argparse.Namespace):
     pos_size = None
     con_id = None
     mark = None
+    held_as = 'STK'
     currency = args.currency
     df = mmr.portfolio()
+    if wanted is not None:
+        named = df[df['conId'] == wanted] if not df.empty and 'conId' in df.columns else df[:0]
+        if named.empty or symbol not in ('', str(named.iloc[0]['symbol']), str(named.iloc[0]['symbol']).split()[0]):
+            print_status(f'{symbol or "protect"}: the portfolio has no such position with conId {wanted}. Nothing was placed.',
+                         success=False)
+            return
+        symbol = str(named.iloc[0]['symbol'])
     if not df.empty and 'symbol' in df.columns:
         match = df[df['symbol'] == symbol]
+        if wanted is not None:
+            match = match[match['conId'] == wanted]
         if not match.empty:
             pos_size = float(match.iloc[0]['position'])
+            held_as = str(match.iloc[0].get('secType') or 'STK')
             if 'conId' in df.columns and match.iloc[0].get('conId'):
                 con_id = int(match.iloc[0]['conId'])
             if not currency and 'currency' in df.columns:
@@ -6828,6 +7030,9 @@ def _handle_protect(mmr: MMR, args: argparse.Namespace):
         # read lists (BUG-288), and the command did not succeed: status 1 in
         # both output modes, as for `close`.
         msg = _protect_placed_nothing(mmr, args, order_type, value, pos_size, con_id, mark, df)
+        if pos_size is None:
+            msg += ''.join(f'. Held on {symbol}: {name} - name it with `--conid {number}`'
+                           for number, name in _derivatives_on(symbol, df).items())
         if _json_mode:
             print(_json_dumps({'success': False, 'message': msg}))
         else:
@@ -6892,9 +7097,12 @@ def _handle_protect(mmr: MMR, args: argparse.Namespace):
     result = mmr.place_protective_order(
         symbol=symbol, action=args.action, quantity=qty, order_type=order_type,
         aux_price=aux_price, limit_price=limit_price, trailing_percent=trailing_percent,
-        tif=args.tif, exchange=args.exchange, currency=currency, con_id=con_id)
+        tif=args.tif, exchange=args.exchange, currency=currency, con_id=con_id,
+        # Asked for as a stock, a holding of options or futures could not be protected at all.
+        **({'sec_type': held_as} if held_as != 'STK' else {}))
 
     ok = result.is_success() if hasattr(result, 'is_success') else bool(result)
+    refused = _first_word_of_ib(mmr, result) if ok else []
     desc = {'STP': f'stop @ {figure_in_full(value)}', 'TRAIL': f'{figure_in_full(value)}% trailing stop',
             'LMT': f'take-profit @ {figure_in_full(value)}'}[order_type]
     trade = getattr(result, 'obj', None) if ok else None
@@ -6929,8 +7137,13 @@ def _handle_protect(mmr: MMR, args: argparse.Namespace):
             document['quantity_sent'] = cut_sent
         if held_notes:
             document['notes'] = held_notes
+        if refused:
+            document.update(success=False, message=f'{symbol} is NOT protected: {"; ".join(refused)}')
+            ok = False
         print(_json_dumps(document))
     elif ok:
+        for line in refused:
+            print_status(f'{symbol} is NOT protected: {line}', success=False)
         console.print(f'[green]Protective {escape(str(args.action))} {escape(str(order_type))} placed: {escape(str(desc))} '
                       f'for {escape(placed_for)} {escape(str(symbol))} ({escape(str(args.tif))}) — order {escape(str(order_id))}, {escape(str(broker_status))}[/green]')
         for line in replaced:
@@ -15425,6 +15638,23 @@ def _listing_source_mismatch(security, source: str) -> str:
 _US_TICKER_SOURCES = frozenset({'twelvedata', 'massive'})
 
 
+def _contract_terms(definitions) -> List[Dict[str, Any]]:
+    """What tells contracts of one name apart: the month, the last trade date and the size of a
+    future, the strike and the right of an option. Nothing for a share."""
+    from trader.sdk import _dashed
+    terms = []
+    for definition in definitions:
+        row: Dict[str, Any] = {}
+        if str(definition.secType).upper() in ('FUT', 'OPT', 'FOP', 'WAR', 'CONTFUT'):
+            row = {'month': _dashed(getattr(definition, 'contractMonth', '')),
+                   'last_trade': _dashed(getattr(definition, 'lastTradeDateOrContractMonth', '')),
+                   'multiplier': str(getattr(definition, 'multiplier', '') or '')}
+            if getattr(definition, 'right', ''):
+                row.update(strike=definition.strike, right=definition.right)
+        terms.append(row)
+    return terms
+
+
 def _distinct_listings(definitions):
     """One entry per conId, first occurrence kept, order preserved.
 
@@ -18525,7 +18755,7 @@ def _handle_options(mmr: MMR, args: argparse.Namespace):
             symbol, expiration, args.strike, args.right,
             args.quantity, limit_price=args.limit, market=args.market,
         )
-        _print_trade_result(result, 'BUY', f'{symbol} {expiration} {args.strike}{args.right}')
+        _print_trade_result(result, 'BUY', f'{symbol} {expiration} {args.strike}{args.right}', mmr)
 
     elif action == 'sell':
         symbol = args.symbol.upper()
@@ -18542,7 +18772,7 @@ def _handle_options(mmr: MMR, args: argparse.Namespace):
             symbol, expiration, args.strike, args.right,
             args.quantity, limit_price=args.limit, market=args.market,
         )
-        _print_trade_result(result, 'SELL', f'{symbol} {expiration} {args.strike}{args.right}')
+        _print_trade_result(result, 'SELL', f'{symbol} {expiration} {args.strike}{args.right}', mmr)
 
     else:
         console.print(f'[yellow]Unknown options action: {escape(str(action))}[/yellow]')
@@ -19440,10 +19670,16 @@ def _handle_universe(mmr: MMR, args: argparse.Namespace):
             )
         for symbol in args.symbols:
             try:
-                defs = mmr.resolve(
-                    symbol, sec_type=sec_type,
-                    exchange=exchange, currency=currency,
-                )
+                if getattr(args, 'expiration', None):
+                    defs = [mmr.future_contract(symbol, args.expiration, exchange, currency, args.multiplier)]
+                else:
+                    defs = mmr.resolve(
+                        symbol, sec_type=sec_type,
+                        exchange=exchange, currency=currency,
+                    )
+                if not defs and _as_ib_spells_it(symbol):
+                    print_status(f'Could not resolve: {symbol}. {_as_ib_spells_it(symbol)}', success=False)
+                    continue
                 if not defs:
                     hint = ''
                     if not exchange:
@@ -19457,6 +19693,16 @@ def _handle_universe(mmr: MMR, args: argparse.Namespace):
                     f'(conId={escape(str(defs[0].conId))}, exchange={escape(str(defs[0].primaryExchange or defs[0].exchange))}) '
                     f'to {escape(str(args.name))}[/green]'
                 )
+                others = [row for row in _distinct_listings(defs) if row.conId != defs[0].conId]
+                if others:
+                    # It was taken without a word: March for any MES, New York for the BHP of
+                    # Sydney. Still taken: a bare `sell` of a holding is sent by what is stored here.
+                    _print_words(
+                        f'{symbol} is more than one listing, and the FIRST was added: {MMR._listing_text(defs[0])}. Not added: '
+                        + '; '.join(MMR._listing_text(row) for row in others[:6])
+                        + (f'; and {len(others) - 6} more' if len(others) > 6 else '')
+                        + f'. For another one: `universe remove {args.name} {defs[0].symbol}`, then add it with '
+                        + ('--expiration YYYY-MM' if sec_type.upper() == 'FUT' else '--exchange / --currency'), 'yellow')
             except ConnectionError:
                 console.print('[red]Cannot resolve symbols: trader_service not connected[/red]')
                 return
