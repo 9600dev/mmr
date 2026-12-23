@@ -185,6 +185,23 @@ def test_prices_of_two_instruments_are_looked_at_in_the_order_in_which_they_came
     assert _on_a_desk(play) == [5.0]
 
 
+def test_a_full_disk_is_asked_again_in_a_second_and_not_at_once():
+    async def play(desk, now):
+        service, tried = desk.service, []
+        def price(conid, quote):
+            tried.append(quote)
+            raise OSError('no space left')
+        service.price = price
+        for number in range(3 * services.PRICES_IN_A_ROW):
+            service._price(5, {'price': float(number)})
+        await asyncio.sleep(0.2)
+        assert len(tried) == 1 and len(service.prices) == 3 * services.PRICES_IN_A_ROW and service.prices[0][1] == {'price': 0.0}
+        service.price = lambda conid, quote: tried.append(quote)
+        await asyncio.sleep(1.1)
+        assert [each['price'] for each in tried[1:]] == [float(number) for number in range(3 * services.PRICES_IN_A_ROW)] and not service.prices and not service.trouble
+    _on_a_desk(play)
+
+
 # ── an order that is over ────────────────────────────────────────────────────
 
 def test_an_order_that_is_over_is_not_waited_for():

@@ -237,8 +237,6 @@ class TriggerService:
     def _look_at_prices(self) -> None:
         with self.prices_lock:
             turns = [self.prices.popleft() for _ in range(min(PRICES_IN_A_ROW, len(self.prices)))]
-            if self.prices:                                  # the others of this loop get their turn in between
-                self.loop.call_soon(self._look_at_prices)
         for number, (conid, quote) in enumerate(turns):
             try:
                 self.price(conid, quote)
@@ -252,6 +250,8 @@ class TriggerService:
                     self._bounded()
                 self.loop.call_later(1.0, self._look_at_prices)
                 return
+        if self.prices:                                      # the others of this loop get their turn in between
+            self.loop.call_soon(self._look_at_prices)
 
     def price(self, conid: int, quote: Dict[str, Any]) -> None:
         listing = next((each for trigger in self._asked(PRICE) for each in trigger.spec['listings'].values() if each['conId'] == conid), None)
