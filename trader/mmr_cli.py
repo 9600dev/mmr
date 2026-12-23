@@ -1650,7 +1650,7 @@ def build_parser() -> argparse.ArgumentParser:
                              help='Live portfolio monitor, or refreshing dashboard for tickers (Ctrl+C to stop)',
                              epilog='Examples:\n'
                                     '  watch                                       # held positions only\n'
-                                    '  watch MSFT AMZN META GOOG                   # refreshing table (Massive default)\n'
+                                    '  watch MSFT AMZN META GOOG                   # refreshing table (default source)\n'
                                     '  watch --universe sp500                      # universe dashboard\n'
                                     '  watch BTCUSD ETHUSD --feed crypto           # crypto via Massive\n'
                                     '  watch EURUSD GBPUSD --feed forex --quotes   # forex bid/ask via Massive\n'
