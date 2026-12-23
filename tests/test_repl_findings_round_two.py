@@ -1254,14 +1254,15 @@ def test_the_trades_are_one_line_an_order_with_the_trigger_of_a_stop(screen):
                 'orderRef': 'global|mmr:direct:9c68a49c3f9547b6a703a5aa31abf963', 'action': 'SELL', 'status': 'Submitted',
                 'filled': 0.0, 'orderType': kind, 'lmtPrice': None, 'totalQuantity': 3.0, 'auxPrice': None, 'avgFillPrice': 0.0, **fields}
     frame = pd.DataFrame([row(1, 'MKT', lmtPrice=126.55, filled=3.0, avgFillPrice=126.45), row(2, 'STP', auxPrice=115.0, lmtPrice=0.0),
-                          row(3, 'LMT', lmtPrice=0.00012), row(4, 'STP LMT', lmtPrice=114.0, auxPrice=115.0)])
+                          row(3, 'LMT', lmtPrice=0.00012), row(4, 'STP LMT', lmtPrice=114.0, auxPrice=115.0), row(5, 'TRAIL', trailingPercent=3.0),
+                          row(6, 'TRAIL', auxPrice=1.5)])
     shown = cli._trades_on_the_screen(frame)
     assert list(shown['order']) == ['SELL 3 MKT', 'SELL 3 STP stop 115', 'SELL 3 LMT limit 0.00012',
-                                    'SELL 3 STP LMT limit 114 stop 115']
-    assert list(shown['status']) == ['Submitted 3 at 126.45', 'Submitted', 'Submitted', 'Submitted']
+                                    'SELL 3 STP LMT limit 114 stop 115', 'SELL 3 TRAIL 3%', 'SELL 3 TRAIL trail 1.5']
+    assert list(shown['status']) == ['Submitted 3 at 126.45'] + ['Submitted'] * 5
     cli._dispatch(SimpleNamespace(trades=lambda with_prices: frame, check_ib_upstream=lambda: None), cli.build_parser().parse_args(['trades']))
     lines = [line for line in screen.getvalue().splitlines() if 'SAP' in line]
-    assert len(lines) == 4 and '9c68a49c' not in screen.getvalue()
+    assert len(lines) == 6 and '9c68a49c' not in screen.getvalue()
 
 
 # ── a terminal of 80 columns ─────────────────────────────────────────────────

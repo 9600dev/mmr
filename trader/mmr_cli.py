@@ -3238,9 +3238,12 @@ def _trades_on_the_screen(df):
         figures = (('limit', row.get('lmtPrice'), 'LMT' in kind.upper()),
                    ('trail' if kind.upper().startswith('TRAIL') else 'stop', row.get('auxPrice'),
                     kind.upper().startswith(('STP', 'TRAIL'))))
+        percent = row.get('trailingPercent')
+        trails = kind.upper().startswith('TRAIL') and percent is not None and percent == percent and percent > 0
         return ' '.join([str(row['action']), figure_in_full(row['totalQuantity']), kind,
                          *(f'{word} {figure_in_full(value)}' for word, value, shown in figures
-                           if shown and value is not None and value == value and value > 0)])
+                           if shown and value is not None and value == value and value > 0 and not (trails and word == 'trail')),
+                         *([f'{figure_in_full(percent)}%'] if trails else [])])
 
     def became(row) -> str:
         filled = row['filled']

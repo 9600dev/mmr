@@ -1689,8 +1689,8 @@ class MMR:
     def trades(self, with_prices: bool = False) -> pd.DataFrame:
         """Current and ended trades, one row per broker order identity.
 
-        ``with_prices``: also a stop's trigger (``auxPrice``) and the average fill
-        price, for `mmr trades`. Never by default: the strategy executor reads this
+        ``with_prices``: also a stop's trigger (``auxPrice``), a trail in percent and
+        the average fill price, for `mmr trades`. Never by default: the strategy executor reads this
         frame, and a price in it becomes the cost of a holding.
         """
         rows = []
@@ -1715,6 +1715,7 @@ class MMR:
             })
             if with_prices:
                 rows[-1]['auxPrice'] = num_or_none(getattr(t.order, 'auxPrice', None))
+                rows[-1]['trailingPercent'] = num_or_none(getattr(t.order, 'trailingPercent', None))
                 rows[-1]['avgFillPrice'] = num_or_none(getattr(t.orderStatus, 'avgFillPrice', None))
 
         df = pd.DataFrame(rows)
