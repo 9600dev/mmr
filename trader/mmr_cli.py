@@ -3310,7 +3310,11 @@ def _trades_on_the_screen(df):
         return (f"{row['status']} {figure_in_full(filled)}"
                 + (f' at {figure_in_full(average)}' if average is not None and average == average and average > 0 else ''))
 
-    return pd.DataFrame([{'orderId': row['orderId'], 'symbol': row['symbol'], 'order': asked(row),
+    def named(row) -> str:
+        contract = row.get('contract')          # an option is its contract, not its underlying
+        return contract if isinstance(contract, str) and contract.strip() else row['symbol']
+
+    return pd.DataFrame([{'orderId': row['orderId'], 'symbol': named(row), 'order': asked(row),
                           'status': became(row), 'placed by': _placed_by(row['orderRef'])} for _, row in df.iterrows()])
 
 
@@ -5155,8 +5159,14 @@ def _handle_proposals(mmr: MMR, args: argparse.Namespace):
     outcomes = mmr._proposal_fill_outcomes(props)
     for p in props:
         # Size
+        # An option by its contract, in contracts: `BUY F  1 shares` was what
+        # stood here for a call on 100 of them.
+        sec_type = str(p.sec_type or 'STK').strip().upper()
+        is_option = sec_type in ('OPT', 'FOP')
+        named = (MMR.stated_option(p) or f'{p.symbol} option (contract not stated)') if is_option else p.symbol
         if p.quantity is not None and p.quantity == p.quantity:
-            size = f'{figure_in_full(p.quantity)} shares'
+            unit = {'STK': 'share', 'OPT': 'contract', 'FOP': 'contract', 'FUT': 'contract'}.get(sec_type, 'unit')
+            size = f'{figure_in_full(p.quantity)} {unit}{"" if p.quantity == 1 else "s"}'
         elif p.amount is not None and p.amount == p.amount:
             size = _amount_text(p.amount)
         else:
@@ -5174,7 +5184,7 @@ def _handle_proposals(mmr: MMR, args: argparse.Namespace):
         sc = status_colors.get(p.status, 'white')
 
         # Header line (emoji=False: a proposal's stored text, see `proposals show`)
-        console.print(f'  [bold]#{escape(str(p.id))}[/bold]  [bold]{escape(str(p.action))} {escape(str(p.symbol))}[/bold]'
+        console.print(f'  [bold]#{escape(str(p.id))}[/bold]  [bold]{escape(str(p.action))} {escape(str(named))}[/bold]'
                       f'  {size}  {order_desc}', end='', emoji=False)
         if exit_desc:
             console.print(f'  +{exit_desc}', end='', emoji=False)
@@ -5848,6 +5858,7 @@ def _handle_close(mmr: MMR, args: argparse.Namespace):
     portfolio_row = None    # the size the portfolio row states, when the summary lists one
     positions_row = None    # the size the positions read states, when it was asked and lists one
     positions_said = ''     # what the positions read answered, when that was no number either
+    derivatives: Dict[int, str] = {}        # options and futures ON the name asked for: conId -> IB's name of it
     df = mmr.portfolio()
     for reader, frame in (('portfolio', df), ('positions', None)):
         if frame is None:
@@ -5858,6 +5869,10 @@ def _handle_close(mmr: MMR, args: argparse.Namespace):
                 continue
         if frame.empty or 'symbol' not in frame.columns:
             continue
+        if con_id is None and {'secType', 'conId', 'position'} <= set(frame.columns):
+            derivatives.update({int(row['conId']): ' '.join(str(row['symbol']).split()) for _, row in frame.iterrows()
+                                if str(row['secType']) in ('OPT', 'FOP', 'FUT') and finite_size(row['position'])
+                                and str(row['symbol']).split()[:1] == [symbol]})
         if con_id is not None and 'conId' in frame.columns:
             match = frame[frame['conId'].astype('int64') == int(con_id)]
         else:
@@ -5901,7 +5916,9 @@ def _handle_close(mmr: MMR, args: argparse.Namespace):
                  else 'the portfolio row reads zero')
         second = positions_said or ('the positions report lists no such position' if positions_row is None
                                     else 'the positions report reads zero')
-        print_status(f'{symbol or con_id}: no open position — nothing to close ({first}; {second})', success=False)
+        held = ''.join(f'. Held on {symbol}: {name} - `close --conid {number}` closes it'
+                       for number, name in derivatives.items())
+        print_status(f'{symbol or con_id}: no open position — nothing to close ({first}; {second}){held}', success=False)
         return
     # The summary has a row for the instrument and the size is the positions
     # read's: said before anything is asked or sent.
@@ -6853,6 +6870,11 @@ def _handle_protect(mmr: MMR, args: argparse.Namespace):
     if not getattr(args, 'force', False):
         from trader.trading.proposal import protective_trigger_error
         reason = protective_trigger_error(args.action, order_type, value, mark)
+        if reason and pos_size and pos_size < 0 and args.action == 'SELL':
+            # The default side. What was wrong with the price of a SELL told
+            # the holder of a short nothing.
+            reason = (f'{symbol} is held SHORT and a SELL does not protect a short: add --action BUY '
+                      f'(as asked, a {reason})')
         if reason:
             msg = (f'{symbol}: refused — {reason}. Nothing was placed or cancelled. '
                    f'To exit now use `mmr close {symbol}`; --force places this order as given.')

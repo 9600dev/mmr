@@ -1535,3 +1535,60 @@ def test_one_strategy_is_inspected_by_its_name_or_its_file(words, capsys, monkey
     cli._handle_strategies_inspect(cli.build_parser().parse_args(['strategies', 'inspect', *shlex.split(words)]))
     (row,) = json.loads(capsys.readouterr().out)['data']
     assert row['file'] == 'strategies/smi_crossover.py'
+
+
+# ── an option is not its underlying ──────────────────────────────────────────
+
+def _option_proposal(**fields):
+    from trader.trading.proposal import ExecutionSpec, TradeProposal
+    return TradeProposal(**{'symbol': 'F', 'action': 'BUY', 'quantity': 1.0, 'sec_type': 'OPT', 'reasoning': 'x',
+                            'execution': ExecutionSpec(order_type='LIMIT', limit_price=0.1),
+                            'metadata': {'option': {'expiration': '2027-01-15', 'strike': 12.5, 'right': 'C'}}, **fields})
+
+
+@pytest.mark.parametrize('fields, line', [
+    ({}, 'BUY F 2027-01-15 12.5 C 1 contract LIMIT @0.1'), ({'quantity': 3.0}, 'BUY F 2027-01-15 12.5 C 3 contracts'),
+    ({'metadata': {}}, 'BUY F option (contract not stated) 1 contract'), ({'sec_type': 'STK'}, 'BUY F 1 share LIMIT'),
+    ({'sec_type': 'STK', 'quantity': 5.0}, 'BUY F 5 shares'), ({'sec_type': 'CASH', 'symbol': 'EUR', 'quantity': 100.0}, 'BUY EUR 100 units')])
+def test_a_proposal_for_an_option_is_listed_as_its_contract(tmp_path, screen, fields, line):
+    """`BUY F  1 shares  LIMIT @0.1` was a call on 100 of them."""
+    from trader.data.proposal_store import ProposalStore
+    store = ProposalStore(str(tmp_path / 'p.duckdb'))
+    store.add(_option_proposal(**fields))
+    sdk = SimpleNamespace(_proposal_store=lambda: store, _proposal_ttl=lambda: None, _proposal_fill_outcomes=lambda props: {})
+    cli._handle_proposals(sdk, cli.build_parser().parse_args(['proposals']))
+    assert line in ' '.join(screen.getvalue().split())
+
+
+def test_an_order_for_an_option_is_in_the_trades_as_its_contract():
+    import pandas as pd
+    row = {'orderId': 784, 'symbol': 'F', 'action': 'BUY', 'totalQuantity': 1.0, 'orderType': 'LMT', 'lmtPrice': 0.56, 'filled': 1.0,
+           'avgFillPrice': 0.53, 'status': 'Filled', 'orderRef': 'global|x', 'contract': 'F 2027-01-15 12.5 C'}
+    shown = cli._trades_on_the_screen(pd.DataFrame([row, {**row, 'contract': None}, {**row, 'contract': float('nan')}]))
+    assert list(shown['symbol']) == ['F 2027-01-15 12.5 C', 'F', 'F']
+
+
+@pytest.mark.parametrize('listed, said', [
+    ([('F     270115C00012500', 'OPT', 957261160, 1.0)], '. Held on F: F 270115C00012500 - `close --conid 957261160` closes it'),
+    ([('F     270115C00012500', 'OPT', 957261160, 0.0)], ''), ([('FCX   270115C00040000', 'OPT', 7, 1.0)], '')])
+def test_close_names_what_is_held_on_the_name_instead(screen, monkeypatch, listed, said):
+    import pandas as pd
+    monkeypatch.setattr(cli, '_exit_code', 0)
+    frame = pd.DataFrame([{'symbol': name, 'secType': kind, 'conId': number, 'position': size} for name, kind, number, size in listed])
+    cli._dispatch(SimpleNamespace(portfolio=lambda: frame, positions=lambda: frame, check_ib_upstream=lambda: None),
+                  cli.build_parser().parse_args(['close', 'F', '--yes']))
+    text = ' '.join(screen.getvalue().split())
+    assert 'F: no open position — nothing to close' in text and text.endswith(said or ')') and cli._exit_code == 1
+
+
+@pytest.mark.parametrize('size, hint', [(-10.0, True), (10.0, False)])
+def test_a_sell_that_is_to_protect_a_short_is_told_which_side_does(screen, monkeypatch, size, hint):
+    import pandas as pd
+    monkeypatch.setattr(cli, '_exit_code', 0)
+    row = {'symbol': 'F', 'secType': 'STK', 'conId': 9599491, 'position': size, 'mktPrice': 12.66, 'currency': 'USD', 'account': 'x'}
+    sdk = SimpleNamespace(portfolio=lambda: pd.DataFrame([row]), positions=lambda: pd.DataFrame([row]), check_ib_upstream=lambda: None)
+    monkeypatch.setattr(cli, '_quote_units_per_currency', lambda *a: 1.0)
+    cli._dispatch(sdk, cli.build_parser().parse_args(['protect', 'F', '--stop', '13.2']))
+    text = ' '.join(screen.getvalue().split())
+    assert 'refused' in text and 'Nothing was placed or cancelled' in text and cli._exit_code == 1
+    assert ('F is held SHORT and a SELL does not protect a short: add --action BUY' in text) is hint

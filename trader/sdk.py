@@ -1689,7 +1689,7 @@ class MMR:
     def trades(self, with_prices: bool = False) -> pd.DataFrame:
         """Current and ended trades, one row per broker order identity.
 
-        ``with_prices``: also a stop's trigger (``auxPrice``), a trail in percent and
+        ``with_prices``: also which contract an option is, a stop's trigger (``auxPrice``), a trail in percent and
         the average fill price, for `mmr trades`. Never by default: the strategy executor reads this
         frame, and a price in it becomes the cost of a holding.
         """
@@ -1714,6 +1714,7 @@ class MMR:
                 'totalQuantity': num(t.order.totalQuantity, 0.0),
             })
             if with_prices:
+                rows[-1]['contract'] = _option_contract_words(t.contract)
                 rows[-1]['auxPrice'] = num_or_none(getattr(t.order, 'auxPrice', None))
                 rows[-1]['trailingPercent'] = num_or_none(getattr(t.order, 'trailingPercent', None))
                 rows[-1]['avgFillPrice'] = num_or_none(getattr(t.orderStatus, 'avgFillPrice', None))
@@ -3345,14 +3346,7 @@ class MMR:
             if is_option:
                 # Which contract of the chain, as the proposal STATES it (the
                 # listing checks nothing: `proposals show N` asks IB).
-                terms = (p.metadata or {}).get('option') if isinstance(p.metadata, dict) else None
-                try:
-                    if not isinstance(terms, dict):
-                        raise ValueError('Option terms missing')
-                    row['contract'] = self.option_words(p.symbol, *self.option_terms(
-                        terms.get('expiration'), terms.get('strike'), terms.get('right')))
-                except Exception:
-                    row['contract'] = 'not stated'
+                row['contract'] = self.stated_option(p) or 'not stated'
             # Always present so the JSON schema doesn't depend on the filter.
             row['status'] = p.status
             # EXECUTED = submitted. `outcome` says whether it actually filled
@@ -3610,6 +3604,19 @@ class MMR:
     def option_words(symbol: str, expiration: str, strike: float, right: str) -> str:
         """``F 2026-12-24 12.5 C`` - the terms as every message here writes them."""
         return f'{symbol} {expiration} {strike:g} {right}'
+
+    @classmethod
+    def stated_option(cls, proposal) -> Optional[str]:
+        """The contract of the chain a proposal STATES, in words. None for a proposal that
+        is no option, or whose terms are missing or unusable: nothing is checked here."""
+        if str(proposal.sec_type or '').strip().upper() not in _CHAIN_SEC_TYPES:
+            return None
+        try:
+            terms = proposal.metadata['option']
+            return cls.option_words(proposal.symbol, *cls.option_terms(
+                terms.get('expiration'), terms.get('strike'), terms.get('right')))
+        except Exception:
+            return None
 
     def _option_definitions(self, symbol: str, expiration: str, strike: float, right: str,
                             currency: str = 'USD', trading_class: str = '',
