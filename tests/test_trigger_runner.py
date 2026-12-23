@@ -23,44 +23,52 @@ OPTIONS = {'model': '', 'time_s': 20.0, 'max_usd': 1.0, 'max_usd_per_day': 5.0}
 SAYS = "sh -c 'cat >/dev/null; echo thinking; echo \"**OUTCOME:** left it\"'"
 
 
-def _call(number, again=False, started=False, **signal):
-    return {'call': number, 'again': again, 'started': started, 'given_at': NOW + number, 'watching': ['t'], 'still_waiting': 0,
+def _call(number, again=False, begun=0, **signal):
+    return {'call': number, 'again': again, 'begun': begun, 'given_at': NOW + number, 'watching': ['t'], 'still_waiting': 0,
             'signals': [{'trigger': 't', 'what': ['F is at 12.6'], 'merged': 1, 'ask': 'Buy?', 'note': 'my note', **signal}]}
 
 
 class _Desk:
-    """The service, as the runner sees it. An exception among the answers is raised."""
+    """The service, as the runner sees it: what is not done is given again, and nobody begins a call for the third time.
+    An exception among the calls is raised; ``lost`` answers do not arrive."""
 
     def __init__(self, calls, clock=lambda: NOW):
         self.calls, self.clock, self.begun, self.finished, self.asked_at = list(calls), clock, [], [], []
-        self.lost = {'begin': 0, 'finish': 0}                                # so many answers do not arrive
+        self.lost, self.gate, self.lost_answers = '', None, {'begin': 0, 'finish': 0}
+        self.open = None
 
-    def next_call(self):
-        self.asked_at.append(self.clock())
-        answer = self.calls.pop(0) if self.calls else {'call': None, 'watching': [], 'still_waiting': 0}
-        if isinstance(answer, Exception):
-            raise answer
-        if answer['call'] in self.begun:
-            answer = {**answer, 'started': True}
-        return answer
+    def next_call(self, new):
+        self.asked_at.append((self.clock(), new))
+        if self.open is not None:
+            return {**self.open, 'again': True}
+        if self.calls and isinstance(self.calls[0], Exception):
+            raise self.calls.pop(0)
+        if self.calls and (new or self.calls[0]['again']):
+            self.open = self.calls.pop(0)
+            return self.open
+        return {'call': None, 'watching': [], 'still_waiting': len(self.calls)}
 
     def in_full(self, call):
         return {**call, 'now': f'it is {self.clock():.0f}', 'attached': {'orders': {'data': []}}}
 
     def begin(self, call):
+        assert call == self.open['call']
         self.begun.append(call)
-        if self.lost['begin']:
-            self.lost['begin'] -= 1
-            self.calls.insert(0, _call(call, again=True))
+        if self.open['begun'] >= 2 and not self.open.get('mine'):
+            return False
+        if not self.open.get('mine'):
+            self.open = {**self.open, 'begun': self.open['begun'] + 1, 'mine': True}
+        if self.lost_answers['begin']:
+            self.lost_answers['begin'] -= 1
             raise TimeoutError('no answer')
         return True
 
     def finish(self, call, outcome):
-        if self.lost['finish']:
-            self.lost['finish'] -= 1
-            self.calls.insert(0, _call(call, again=True))
+        if self.lost_answers['finish']:
+            self.lost_answers['finish'] -= 1
             raise ConnectionError('away')
         self.finished.append((call, outcome))
+        self.open = None
 
 
 @pytest.fixture
@@ -108,59 +116,69 @@ def test_a_call_that_failed_is_not_made_again_and_three_in_a_row_end_it(run, har
 def test_a_call_whose_answer_was_lost_is_simply_made(run):
     """It came as `again`, and was closed as UNKNOWN: nobody had acted on it and nobody ever did."""
     ran = run([_call(1, again=True)])
-    assert ran.finished == [(1, 'left it')] and len(ran.prompts) == 1
+    assert ran.finished == [(1, 'left it')] and len(ran.prompts) == 1 and 'again' not in _said(ran.prompts[0])
 
 
-def test_one_that_somebody_began_is_never_made_again(run):
-    ran = run([], desk=_Begun({1}, [_call(1, again=True, started=True), _call(2)]))
-    assert [number for number, _ in ran.finished] == [1, 2] and ran.finished[0][1].startswith('UNKNOWN') and len(ran.prompts) == 1
-    assert json.loads('{' + ran.prompts[0].partition('\n{')[2])['last_calls'][0]['outcome'].startswith('UNKNOWN')
+def _said(prompt):
+    return json.loads('{' + prompt.partition('\n{')[2])
 
 
-class _Begun(_Desk):
-    """Somebody else began these."""
+def _cut_off(tmp_path, number=1, name=None, may_cost=1.0):
+    """A runner began this call, its LLM bought, and then the machine stopped: in the middle of a line, too."""
+    name = name or runner.run_of(_call(number))
+    place = tmp_path / 'me' / 'calls' / name
+    place.mkdir(parents=True)
+    (place / 'prompt.txt').write_text('x')
+    with open(tmp_path / 'me' / 'runs.jsonl', 'a') as file:
+        file.write(json.dumps({'run': name, 'call': number, 'epoch': NOW, 'at': 'x', 'may_cost': may_cost}) + '\n{"run": "cut o')
+    actions = gate.Actions(place)
+    actions.write(1, command='orders', acts=False), actions.write(1, pid=1), actions.write(1, status=0, answer='[]')
+    actions.write(2, command='approve 12', acts=True), actions.write(2, pid=999_999)
+    with open(place / 'actions.jsonl', 'a') as file:
+        file.write('\n{"number": 2, "stat')
 
-    def __init__(self, others, calls):
-        super().__init__(calls)
-        self.others = others
 
-    def begin(self, call):
-        return call not in self.others and super().begin(call)
+def test_one_that_was_cut_off_is_given_once_more_to_one_that_is_told(run, tmp_path):
+    """It bought, and its stop was never placed. Closed as UNKNOWN, that would have been left so."""
+    _cut_off(tmp_path)
+    ran = run([_call(1, again=True, begun=1), _call(2)])
+    recovery, next_one = _said(ran.prompts[1]), _said(ran.prompts[2])
+    assert recovery['again'] is True and recovery['it_ran'] == ['approve 12 [what it did is not known]'] and 'do not repeat what it did' in ran.prompts[1]
+    assert ran.finished == [(1, 'left it'), (2, 'left it')]
+    assert [each['outcome'][:7] for each in next_one['last_calls']] == ['UNKNOWN', 'left it'] and 'again' not in next_one
+
+
+def test_one_that_was_cut_off_twice_is_closed_and_told(run, tmp_path):
+    _cut_off(tmp_path)
+    _cut_off(tmp_path, name=runner.run_of(_call(1)) + '-again')
+    ran = run([_call(1, again=True, begun=2), _call(2)])
+    assert ran.finished[0] == (1, 'UNKNOWN: it was begun twice and has no end. It ran: approve 12 [what it did is not known]') and ran.finished[1] == (2, 'left it')
+    assert 'begun twice' in _said(ran.prompts[-1])['last_calls'][-1]['outcome']
+
+
+def test_one_that_a_session_had_and_never_ended_is_not_lost(run):
+    """Its answer was lost on the way to a `wait`, and then a runner came: closed as UNKNOWN, it was told to nobody."""
+    ran = run([_call(1, again=True, begun=1)])
+    assert ran.finished == [(1, 'left it')] and _said(ran.prompts[0])['it_ran'] == 'nothing that is known of'
 
 
 def test_calls_that_nobody_knows_the_end_of_count_as_failures(run):
-    ran = run([], desk=_Begun({1, 2, 3, 4}, [_call(number, again=True, started=True) for number in range(1, 5)]))
+    ran = run([_call(number, again=True, begun=2) for number in range(1, 5)])
     assert ran.status == 1 and [number for number, _ in ran.finished] == [1, 2, 3]
 
 
 def test_the_answer_to_begin_was_lost_and_the_call_is_made_once(run):
     desk = _Desk([_call(1)])
-    desk.lost['begin'] = 1
-    ran = run([], desk=desk)
-    assert ran.finished == [(1, 'left it')] and len(ran.prompts) == 1 and ran.begun == [1, 1]
+    desk.lost_answers['begin'] = 1
+    ran = run([], desk=desk, max_usd=5.0)                      # what was set aside for it does not stand in its own way
+    assert ran.finished == [(1, 'left it')] and len(ran.prompts) == 1 and ran.begun == [1, 1] and 'again' not in _said(ran.prompts[0])
 
 
 def test_a_service_that_goes_away_is_asked_again_and_told_the_outcome_later(run):
     desk = _Desk([ConnectionError('away'), ConnectionError('away'), _call(1)])
-    desk.lost['finish'] = 1
-    ran = run([], "sh -c 'cat >/dev/null; echo OUTCOME: bought'", desk=desk)
-    assert ran.finished == [(1, 'bought')] and len(ran.ended) == 1 and sum('asked again every 10 s' in line for line in ran.said) == 1
-
-
-def test_a_runner_that_was_killed_leaves_the_commands_it_ran(run, tmp_path):
-    """The call was begun, the LLM bought, and then the machine stopped. The next session is told of the order."""
-    first = _call(1)
-    place = tmp_path / 'me' / 'calls' / runner.run_of(first)
-    place.mkdir(parents=True)
-    (place / 'prompt.txt').write_text('x')
-    (tmp_path / 'me' / 'runs.jsonl').write_text(json.dumps({'run': runner.run_of(first), 'call': 1, 'epoch': NOW, 'at': 'x', 'may_cost': 1.0}) + '\n{"run": "cut o')
-    actions = gate.Actions(place)
-    actions.write(command='orders', acts=False, pid=1), actions.write(status=0, answer='[]')
-    actions.number = 1
-    actions.write(command='approve 12', acts=True, pid=999_999)
-    ran = run([], desk=_Begun({1}, [_call(1, again=True, started=True), _call(2)]))
-    assert ran.finished[0] == (1, 'UNKNOWN: begun by a session or a runner that did not say how it ended. It ran: approve 12 [what it did is not known]')
-    assert json.loads('{' + ran.prompts[-1].partition('\n{')[2])['last_calls'][0]['commands'] == ['approve 12 [what it did is not known]']
+    desk.lost_answers['finish'] = 1
+    ran = run([], "sh -c 'cat >/dev/null; echo OUTCOME: bought'", desk=desk, max_usd=5.0)
+    assert ran.finished == [(1, 'bought')] and len(ran.ended) == 1 and len(ran.prompts) == 1 and sum('asked again every 10 s' in line for line in ran.said) == 1
 
 
 def test_calls_of_another_database_are_other_calls(run):
@@ -190,14 +208,23 @@ def test_the_money_is_waited_for_before_the_call_is_taken(run):
     now = [NOW]
     desk = _Desk([_call(1), _call(2)], clock=lambda: now[0])
     ran = run([], _costs(5.0), clock=lambda: now[0], sleep=lambda seconds: now.__setitem__(0, now[0] + seconds), desk=desk, max_usd=5.0)
-    assert desk.asked_at[1] >= NOW + 86400 and f'it is {desk.asked_at[1]:.0f}' in ran.prompts[1] and any('does not fit' in line for line in ran.said)
+    taken = [at for at, new in desk.asked_at if new]
+    assert taken[1] >= NOW + 86400 and f'it is {taken[1]:.0f}' in ran.prompts[1] and any('does not fit' in line for line in ran.said)
 
 
 def test_what_was_spent_is_known_to_the_next_runner(run):
     now = [NOW]
     run([_call(1)], _costs(4.5), clock=lambda: now[0], max_usd_per_day=10.0)
     ran = run([_call(2)], _costs(0.1), clock=lambda: now[0], sleep=lambda seconds: now.__setitem__(0, now[0] + seconds))
-    assert ran.desk.asked_at[0] >= NOW + 86400
+    assert min(at for at, new in ran.desk.asked_at if new) >= NOW + 86400
+
+
+def test_a_harness_that_could_not_be_read_has_cost_what_it_may(run):
+    """An OSError after the start was booked as nothing, and the next call was made on the same dollar."""
+    now = [NOW]
+    harness = runner.Harness(lambda *_: ['sh', '-c', 'cat >/dev/null; exit 0'], lambda _text: (_ for _ in ()).throw(OSError('disk')))
+    ran = run([_call(1), _call(2)], harness, clock=lambda: now[0], sleep=lambda seconds: now.__setitem__(0, now[0] + seconds), max_usd=1.0, max_usd_per_day=1.0)
+    assert [at for at, new in ran.desk.asked_at if new][1] >= NOW + 86400 and ran.finished[0] == (1, 'FAILED: OSError: disk')
 
 
 def test_a_call_that_was_cut_off_has_cost_what_it_may(tmp_path):
@@ -242,7 +269,7 @@ def test_nothing_that_the_harness_started_goes_on_after_the_call(tmp_path, monke
     monkeypatch.setattr(runner, 'ENDS_WITHIN_S', 0.3)
     script = f'''(trap "" TERM; while true; do date >> {tmp_path}/beats; sleep 0.05; done) & echo OUTCOME: x; {ends}'''
     harness = runner.Harness(lambda *_: ['sh', '-c', script], runner._read_text)
-    answer = runner.call_harness(harness, {**OPTIONS, 'time_s': 0.5}, 'prompt', tmp_path)
+    answer = runner.call_harness(harness, {**OPTIONS, 'time_s': 0.5}, 'prompt', tmp_path, 'me', _Desk([]))
     size = (tmp_path / 'beats').stat().st_size
     time.sleep(0.4)
     assert answer.ok == (ends == 'exit 0') and size > 0 and (tmp_path / 'beats').stat().st_size == size
@@ -303,45 +330,135 @@ def test_what_claude_answers(said, ok):
     assert (answer.ok, answer.cost) == (ok, said.get('total_cost_usd')) and answer.text and (not ok or runner.outcome_of(answer) == 'nothing to do')
 
 
-def test_what_is_no_harness_and_what_is_one_without_a_hold_on_it():
+def test_what_is_no_harness_and_what_is_one_without_a_hold_on_it(monkeypatch):
     with pytest.raises(ValueError, match='claude, codex, or a command'):
         runner.harness_of('no-such-llm')
     with pytest.raises(ValueError, match='Say --unconfined'):
         runner.harness_of('sh -c true')
-    assert runner.harness_of('sh -c true', True).confined is False and runner.harness_of('codex').confined
+    assert runner.harness_of('sh -c true', True).confined is False
+    monkeypatch.setattr(runner.shutil, 'which', lambda name: name == 'codex')
+    assert runner.harness_of('codex').confined
+    with pytest.raises(ValueError, match='claude is not installed'):
+        runner.harness_of('claude')
 
 
 # ── the gate ─────────────────────────────────────────────────────────────────
 
-@pytest.mark.parametrize('line', [
-    'orders', 'portfolio-snapshot', 'snapshot F --source ib', 'propose F BUY --limit 5 --quantity 1', 'approve 3', 'reject 3', 'cancel 3', 'close F', 'protect F --stop 4',
-    'buy F --market --quantity 1', 'sell F --market --quantity 1', 'triggers add x --signal any --expires 1h', 'triggers list', 'triggers remove x', 'risk', 'triggers add --help',
-    'options buy F -e 2027-01-15 -s 14 -r C -q 1 --limit 0.3', 'nonsense', 'orders --no-such-option'])
-def test_what_an_llm_may_type(line):
-    assert gate.refusal(line.split()) is None                    # the last two: mmr says what is wrong with them
+def _refused(line, directory, agent='me'):
+    text, refused = gate.run(directory, agent, line)
+    return text if refused else None
+
+
+@pytest.fixture
+def opened(tmp_path, monkeypatch):
+    """An open gate; ``opened.ran`` are the commands that were started."""
+    real, ran = subprocess.Popen, []
+
+    def start(line, **more):
+        ran.append(line[6:])
+        return real([sys.executable, '-c', 'pass'], **more)
+    monkeypatch.setattr(gate.subprocess, 'Popen', start)
+    held = gate.Gate(tmp_path)
+    yield SimpleNamespace(path=tmp_path, ran=ran, gate=held)
+    held.shut()
 
 
 @pytest.mark.parametrize('line', [
-    'risk --max-open-orders 99', 'filter reset', 'session set risk aggressive', 'strategies deploy x --conids 1', 'strategies enable x', 'reservations settle a 1 2 --reason x --attest',
-    'restore-ack --reason x --attest', 'triggers run --with claude', 'triggers wait', 'triggers limit --max-per-day 999', 'listen F', 'watch', 'stream F', 'logs', 'data compact --apply',
-    'backtest -s x.py --class X --conids 1', 'strategies backtest x', 'universe delete x', 'data download F', '--json orders', '', 'exit'])
-def test_what_an_llm_may_not_type(line):
-    assert gate.refusal(line.split())
+    'orders', 'portfolio-snapshot', 'psnap', 'snapshot F --source ib', 'propose F BUY --limit 5 --quantity 1', 'approve 3', 'reject 3', 'cancel 3', 'close F', 'protect F --stop 4',
+    'buy F --market --quantity 1', 'sell F --market --quantity 1', 'triggers add x --signal any --expires 1h', 'triggers remove x', 'risk', 'strategies', 'session', 'mmr --json orders',
+    'options buy F -e 2027-01-15 -s 14 -r C -q 1 --limit 0.3'])
+def test_what_an_llm_may_type(opened, line):
+    gate.run(opened.path, 'me', line)
+    assert len(opened.ran) == 1
 
 
-def test_every_command_that_changes_a_limit_or_runs_a_file_is_refused():
-    """From the role table itself: what is new there is refused until somebody enters it in the gate."""
-    allowed = {each for each, capability in cli._ROLE_TABLE.items() if capability in gate._CAPABILITIES or each in gate._AND}
-    assert not {each for each in allowed if each[0] in ('filter', 'strategies', 'session', 'backtest', 'bt-sweep', 'walk-forward', 'history', 'reservations', 'restore-ack')
-                and cli._ROLE_TABLE[each] != 'READ'}
-    assert gate._AND <= set(cli._ROLE_TABLE)
+@pytest.mark.parametrize('line', [
+    'risk --max-open-orders 99', 'filter reset', 'filter deny X -- --help', 'session set risk aggressive', 'strategies deploy x --conids 1', 'strategies enable x',
+    'reservations settle a 1 2 --reason x --attest', 'restore-ack --reason x --attest', 'triggers run --with claude', 'triggers wait', 'triggers limit --max-per-day 999', 'listen F', 'depth F',
+    'watch', 'stream F', 'logs', 'data compact --apply', 'data audit --update-baseline', 'sweep watch 3', 'backtest -s x.py --class X --conids 1', 'strategies backtest x', 'universe delete x',
+    'data download F', '--json=1 orders', '-h', '', '"', 'exit', 'triggers add x --signal any --expires 1h --as other', 'triggers remove x --as other', 'triggers remove x --a other',
+    'triggers list --as other'])
+def test_what_an_llm_may_not_type(opened, line):
+    """`filter deny X -- --help` denied X: the word `--help` alone was enough to be let through."""
+    assert _refused(line, opened.path) and opened.ran == []
+
+
+@pytest.mark.parametrize('line, says', [('triggers add --help', 'triggers add breakout'), ('nonsense', 'invalid choice'), ('orders --no-such-option', 'unrecognized'), ('triggers add', 'required')])
+def test_help_and_what_is_wrong_come_from_the_parser_and_nothing_is_run(opened, line, says):
+    text, refused = gate.run(opened.path, 'me', line)
+    assert says in text and not refused and opened.ran == []
+
+
+def test_the_triggers_are_the_agents_own(opened):
+    for line in ('triggers', 'triggers list', 'triggers add x --signal any --expires 1h', 'triggers list --as me'):
+        gate.run(opened.path, 'me', line)
+    assert [words[:4] for words in opened.ran] == [['triggers', 'list', '--as', 'me'], ['triggers', 'list', '--as', 'me'], ['triggers', 'add', '--as', 'me'], ['triggers', 'list', '--as', 'me']]
+
+
+def test_the_lists_of_the_gate_are_commands_that_there_are():
+    """What is new in the role table is refused until somebody enters it here."""
+    assert gate.READS | gate.ACTS <= set(cli._ROLE_TABLE) and not gate.READS & gate.ACTS
+    assert {each for each in gate.READS if cli._ROLE_TABLE[each] != 'READ'} == {('risk', None)}             # a read without its options, which is asked
+
+
+def test_a_command_that_cannot_be_written_down_is_not_run(opened, monkeypatch):
+    """It was started first: an order without a trace."""
+    monkeypatch.setattr(gate.Actions, 'write', lambda *_, **__: (_ for _ in ()).throw(OSError('disk full')))
+    with pytest.raises(OSError):
+        gate.run(opened.path, 'me', 'approve 3')
+    assert opened.ran == []
+
+
+def test_what_was_cut_off_in_its_writing_is_not_known_and_the_numbers_go_on(tmp_path):
+    actions = gate.Actions(tmp_path)
+    actions.write(1, command='approve 3', acts=True)
+    with open(tmp_path / 'actions.jsonl', 'a') as file:
+        file.write('\n{"number": 1, "status": 0, "answ')
+    again = gate.Actions(tmp_path)
+    assert again.number == 1
+    again.write(2, command='orders', acts=False)
+    again.write(2, status=0, answer='[]')
+    assert [(each['command'], each['status']) for each in gate.done_in(tmp_path)] == [('approve 3', 'unknown'), ('orders', 0)]
+
+
+def test_once_it_is_shut_nothing_begins(opened, monkeypatch):
+    """A command that had been let in and was not started yet was started after the end of the call."""
+    import threading
+    inside, go, order = threading.Event(), threading.Event(), []
+    real = gate.Actions.write
+
+    def slow(self, number, **line):
+        if 'command' in line and 'refused' not in line:
+            inside.set(), go.wait(10)
+            order.append('started')
+        real(self, number, **line)
+    monkeypatch.setattr(gate.Actions, 'write', slow)
+    starting = threading.Thread(target=gate.run, args=(opened.path, 'me', 'approve 3'))
+    starting.start()
+    assert inside.wait(5)
+    shutting = threading.Thread(target=lambda: (opened.gate.shut(), order.append('shut')))
+    shutting.start()
+    time.sleep(0.3)
+    assert shutting.is_alive()                                       # it waits for the one that is being started
+    go.set()
+    starting.join(10), shutting.join(10)
+    assert order == ['started', 'shut'] and 'this call is over' in _refused('approve 4', opened.path) and len(opened.ran) == 1
+
+
+def test_a_gate_without_a_sign_of_its_runner_shuts(opened, monkeypatch):
+    """The runner lost its hold, or the machine slept for an hour: somebody else may take the calls by now."""
+    assert gate.is_open(opened.path)
+    os.utime(opened.path / 'open', (time.time() - gate.SHUTS_AFTER_S - 1,) * 2)
+    assert not gate.is_open(opened.path)
+    opened.gate.still()
+    assert gate.is_open(opened.path)
 
 
 class _Gate:
     """The tool server in a process of its own, spoken to as a harness does."""
 
     def __init__(self, directory):
-        self.process = subprocess.Popen([sys.executable, '-m', 'trader.triggers.gate', str(directory)], stdin=subprocess.PIPE, stdout=subprocess.PIPE, text=True)
+        self.process = subprocess.Popen([sys.executable, '-m', 'trader.triggers.gate', str(directory), 'me'], stdin=subprocess.PIPE, stdout=subprocess.PIPE, text=True, cwd=directory)
         self.number = 0
 
     def ask(self, method, **params):
@@ -357,41 +474,84 @@ class _Gate:
         return answer['content'][0]['text'], answer['isError']
 
 
-def test_the_gate_from_the_first_word_to_the_last(tmp_path):
-    with gate.opened(tmp_path):
-        server = _Gate(tmp_path)
-        assert server.ask('initialize', protocolVersion='2025-06-18')['serverInfo']['name'] == 'mmr' and [tool['name'] for tool in server.ask('tools/list')['tools']] == ['mmr']
-        text, refused = server.mmr('mmr --json triggers add --help')
-        assert not refused and 'triggers add breakout' in text
-        assert server.mmr('risk --max-open-orders 99')[1] and server.mmr('orders "')[1]
-        assert server.ask('resources/list')['code'] == -32601
-    text, refused = server.mmr('triggers add --help')                             # the call is over
+def test_the_gate_from_the_first_word_to_the_last(tmp_path, monkeypatch):
+    monkeypatch.setenv('ZMQ_TRIGGER_RPC_SERVER_PORT', '1')
+    monkeypatch.setenv('MMR_NO_CONTAINER_PROXY', '1')
+    held = gate.Gate(tmp_path)
+    server = _Gate(tmp_path)
+    assert server.ask('initialize', protocolVersion='2025-06-18')['serverInfo']['name'] == 'mmr' and [tool['name'] for tool in server.ask('tools/list')['tools']] == ['mmr']
+    text, refused = server.mmr('mmr --json triggers add --help')
+    assert not refused and 'triggers add breakout' in text
+    assert server.mmr('risk --max-open-orders 99')[1] and server.mmr('orders "')[1]
+    text, refused = server.mmr('triggers list')                                  # a real one, to a service that is not there
+    assert not refused and 'does not answer' in text
+    assert server.ask('resources/list')['code'] == -32601
+    held.shut()
+    text, refused = server.mmr('triggers list')
     assert refused and 'this call is over' in text
     server.process.stdin.close()
     assert server.process.wait(10) == 0
     done = gate.done_in(tmp_path)
-    assert [('refused' in each, each['command'].replace('mmr --json ', '')) for each in done] == [
-        (False, 'triggers add --help'), (True, 'risk --max-open-orders 99'), (True, 'orders "'), (True, 'triggers add --help')] and done[0]['status'] == 0 and not done[0]['acts']
+    assert [('refused' in each, each['command']) for each in done] == [(True, 'risk --max-open-orders 99'), (True, 'orders "'), (False, 'triggers list --as me'), (True, 'triggers list')]
+    assert done[2]['status'] == 1 and not done[2]['acts'] and 'does not answer' in done[2]['answer']
 
 
 def test_the_gate_is_shut_when_the_runner_was_killed(tmp_path):
     """The lock is the runner's: a harness that outlived it can do nothing more."""
     holder = subprocess.Popen([sys.executable, '-c', 'import sys, time\nfrom pathlib import Path\nfrom trader.triggers import gate\n'
-                               'with gate.opened(Path(sys.argv[1])):\n    print("open", flush=True)\n    time.sleep(60)', str(tmp_path)], stdout=subprocess.PIPE, text=True)
+                               'held = gate.Gate(Path(sys.argv[1]))\nprint("open", flush=True)\ntime.sleep(60)', str(tmp_path)], stdout=subprocess.PIPE, text=True)
     assert holder.stdout.readline() == 'open\n' and gate.is_open(tmp_path)
     holder.kill(), holder.wait()
     assert not gate.is_open(tmp_path) and (tmp_path / 'open').exists()
 
 
-def test_a_command_under_way_comes_to_its_end_and_is_written_down(tmp_path):
-    """An order is on its way when the harness is told to end. What came of it is known afterwards."""
-    script = tmp_path / 'gate.py'
-    script.write_text('import sys\nfrom pathlib import Path\nfrom trader.triggers import gate\nreal = gate.subprocess.Popen\n'
-                      'gate.subprocess.Popen = lambda line, **more: real([sys.executable, "-c", "import time; time.sleep(1.5); print(\'order 7 placed\')"], **more)\n'
-                      'gate.serve(Path(sys.argv[1]))\n')
+def _with_a_slow_mmr(tmp_path, monkeypatch, seconds, limit=120):
+    """`trader.cli_front`, for the keeper, is one that takes its time and then says that order 7 was placed."""
+    fake = tmp_path / 'fake' / 'trader'
+    (fake / 'triggers').mkdir(parents=True)
+    (fake / '__init__.py').write_text(''), (fake / 'triggers' / '__init__.py').write_text('')
+    (fake / 'cli_front.py').write_text(f'import time\ntime.sleep({seconds})\nprint("order 7 placed")\n')
+    source = open(gate.__file__).read().replace('SECONDS, CHARS = 120,', f'SECONDS, CHARS = {limit},')
+    (fake / 'triggers' / 'gate.py').write_text(source.replace("line = read(words)\n", "line = Read('approve', None, 'APPROVE', '', '')\n"))
+    monkeypatch.setenv('PYTHONPATH', str(tmp_path / 'fake'))
+
+
+def test_a_command_under_way_comes_to_its_end_and_is_written_down(tmp_path, monkeypatch):
+    """An order is on its way when the harness is killed, and its tool server with it. What came of it is known afterwards."""
+    _with_a_slow_mmr(tmp_path, monkeypatch, 1.5)
+    monkeypatch.setattr(runner, 'ENDS_WITHIN_S', 0.1)
     ask = json.dumps({'jsonrpc': '2.0', 'id': 1, 'method': 'tools/call', 'params': {'name': 'mmr', 'arguments': {'command': 'approve 7'}}})
-    harness = runner.Harness(lambda *_: ['sh', '-c', f"(echo '{ask}'; sleep 60) | {sys.executable} {script} {tmp_path}"], runner._read_text)
-    answer = runner.call_harness(harness, {**OPTIONS, 'time_s': 1.8}, 'x', tmp_path)
+    harness = runner.Harness(lambda *_: ['sh', '-c', f"(echo '{ask}'; sleep 60) | {sys.executable} -m trader.triggers.gate {tmp_path} me"], runner._read_text)
+    began = time.time()
+    answer = runner.call_harness(harness, {**OPTIONS, 'time_s': 1.2}, 'x', tmp_path, 'me', _Desk([]))
+    assert time.time() - began < 1.6
     done = gate.done_in(tmp_path)
     assert not answer.ok and [(each['command'], each['acts'], each['status'], each['answer']) for each in done] == [('approve 7', True, 0, 'order 7 placed')]
     assert runner.acted(done) == ['approve 7']
+
+
+def test_a_command_that_does_not_end_is_ended_whoever_waits_for_it(tmp_path, monkeypatch):
+    _with_a_slow_mmr(tmp_path, monkeypatch, 30, limit=1)
+    held = gate.Gate(tmp_path)
+    server = _Gate(tmp_path)
+    server.process.stdin.write(json.dumps({'jsonrpc': '2.0', 'id': 1, 'method': 'tools/call', 'params': {'name': 'mmr', 'arguments': {'command': 'approve 7'}}}) + '\n')
+    server.process.stdin.flush()
+    until = time.time() + 10
+    while not any('child' in line for line in gate.Actions(tmp_path).lines()) and time.time() < until:
+        time.sleep(0.02)
+    server.process.kill(), server.process.wait()
+    held.shut()
+    assert [each['status'] for each in gate.done_in(tmp_path)] == [None]
+    child = next(line['child'] for line in gate.Actions(tmp_path).lines() if 'child' in line)
+    with pytest.raises(ProcessLookupError):
+        os.kill(child, 0)
+
+
+def test_a_runner_that_lost_its_hold_stops_its_llm(tmp_path):
+    desk = _Desk([])
+    harness = runner.Harness(lambda *_: ['sh', '-c', 'sleep 60'], runner._read_text)
+    import threading
+    threading.Timer(0.3, lambda: setattr(desk, 'lost', 'another one takes the calls')).start()
+    began = time.time()
+    answer = runner.call_harness(harness, OPTIONS, 'x', tmp_path, 'me', desk)
+    assert (answer.ok, answer.text) == (False, 'another one takes the calls') and time.time() - began < 5 and not gate.is_open(tmp_path)

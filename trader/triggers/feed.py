@@ -13,7 +13,7 @@ import math
 import threading
 import time
 import uuid
-from typing import Any, Callable, Dict, Optional
+from typing import Any, Callable, Dict, Optional, Set
 
 import zmq
 from ib_async.contract import Contract
@@ -23,6 +23,9 @@ from trader.messaging.clientserver import consume, unpack
 #: What names a contract, and is kept with a trigger for the next start of the service.
 CONTRACT_FIELDS = ('conId', 'symbol', 'secType', 'exchange', 'primaryExchange', 'currency', 'multiplier',
                    'lastTradeDateOrContractMonth')
+
+
+ENDS_WITHIN_S = 120.0                # trader_service ends a stream 90 to 120 s after its viewer was last heard of
 
 
 def contract_record(contract: Any) -> Dict[str, Any]:
@@ -63,6 +66,7 @@ class PriceFeed:
         self.viewer = uuid.uuid4().hex
         self.wanted: Dict[int, Contract] = {}
         self.quotes: Dict[int, Dict[str, Any]] = {}          # conId -> its last price, with ``at``
+        self.ending: Dict[int, float] = {}                   # conId -> until when a stream may go on whose end nobody confirmed
         self._stop = threading.Event()
         self._thread: Optional[threading.Thread] = None
 
@@ -73,7 +77,12 @@ class PriceFeed:
         """Ask for the stream; raises what the service says of the contract."""
         self._view(contract)
         self.wanted = {**self.wanted, int(contract.conId): contract}
+        self.ending.pop(int(contract.conId), None)
         self._listens()
+
+    def open(self) -> Set[int]:
+        """The streams there are of ours, those that are ending included."""
+        return set(self.wanted) | {conid for conid, until in self.ending.items() if time.monotonic() < until}
 
     def _listens(self) -> None:
         if self._thread is None or not self._thread.is_alive():
@@ -81,10 +90,12 @@ class PriceFeed:
             self._thread.start()
 
     def release(self, conid: int) -> None:
+        self.ending = {number: until for number, until in self.ending.items() if time.monotonic() < until} | {conid: time.monotonic() + ENDS_WITHIN_S}
         self.wanted = {number: contract for number, contract in self.wanted.items() if number != conid}
         self.quotes.pop(conid, None)
         try:
             consume(self.mmr._rpc.rpc(return_type=bool, timeout=5.0).release_view(conid, self.viewer))
+            self.ending.pop(conid, None)
         except Exception as ex:
             logging.debug('the stream of %s was not released, it ends by itself: %s', conid, ex)
 
@@ -126,7 +137,7 @@ class PriceFeed:
                     conid = int(getattr(getattr(ticker, 'contract', None), 'conId', 0) or 0)
                     quote = price_of(ticker) if conid in self.wanted else None
                     if quote is not None:
-                        self.quotes[conid] = {**quote, 'at': time.time()}
+                        self.quotes[conid] = quote = {**quote, 'at': time.time()}
                         self.on_price(conid, quote)
                 except Exception as ex:
                     if time.monotonic() - said > 60:

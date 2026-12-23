@@ -16,13 +16,16 @@ import pytest
 from ib_async.contract import Contract
 
 from trader import mmr_cli as cli
-from trader.data.event_store import EventStore, EventType, TradingEvent
-from trader.data.duckdb_store import DuckDBConnection
+from trader.data import duckdb_store
+from trader.data.event_store import EventType, TradingEvent
+from trader.data.execution_journal import ExecutionJournal
+from trader.data.signal_log import SignalLog
 from trader.messaging.clientserver import RPCServer
 from trader.messaging.trigger_service_api import TriggerServiceApi
 from trader.triggers import cli as command
 from trader.triggers.feed import contract_record, price_of
-from trader.triggers import service as services
+from trader.trading.order_lifecycle import OrderLifecycleTracker
+from trader.triggers import gate, service as services
 from trader.triggers.service import TriggerService, day_result_pct, recorded_event
 
 
@@ -53,7 +56,10 @@ class _Feed:
     """Prices when the test says so; `slow` never answers."""
 
     def __init__(self, service):
-        self.service, self.wanted, self.quotes, self.first, self.released = service, {}, {}, {}, []
+        self.service, self.wanted, self.quotes, self.first, self.released, self.ending = service, {}, {}, {}, [], set()
+
+    def open(self):
+        return set(self.wanted) | self.ending
 
     def want(self, contract):
         if contract.symbol == 'DARK':
@@ -64,7 +70,7 @@ class _Feed:
 
     def price(self, contract, price):
         quote = {'price': price, 'bid': price, 'ask': price, 'symbol': contract.symbol}
-        self.quotes[contract.conId] = {**quote, 'at': time.time()}
+        self.quotes[contract.conId] = quote = {**quote, 'at': time.time()}
         self.service._price(contract.conId, quote)
 
     def renew(self):
@@ -88,7 +94,7 @@ def served(tmp_path):
     path = str(tmp_path / 'mmr.duckdb')
     service = TriggerService(path, zmq_trigger_rpc_server_port=port)
     service.TROUBLE_AFTER_S = 0.1
-    desk = SimpleNamespace(service=service, events=EventStore(path), holdings=pd.DataFrame(), running=['orb_gld'], asked=[], catalogue={},
+    desk = SimpleNamespace(service=service, signals=SignalLog(path), journal=ExecutionJournal(path), holdings=pd.DataFrame(), running=['orb_gld'], asked=[], catalogue={},
                            config={'zmq_strategy_rpc_server_address': 'tcp://127.0.0.1', 'zmq_trigger_rpc_server_port': port})
 
     def resolve(symbol, sec_type='STK', exchange='', currency=''):
@@ -96,7 +102,7 @@ def served(tmp_path):
             raise ValueError("'BHP' is more than one listing")
         desk.asked.append((symbol, sec_type, exchange, currency))
         return Contract(conId=1000 + sum(map(ord, symbol)), symbol=symbol, secType=sec_type, exchange='SMART', primaryExchange='NYSE', currency=currency or 'USD')
-    mmr = SimpleNamespace(_resolve_contract=resolve, portfolio=lambda: desk.holdings, resolve=lambda conid: desk.catalogue.get(conid, []),
+    mmr = SimpleNamespace(_resolve_contract=resolve, portfolio=lambda: desk.holdings, resolve=lambda conid, sec_type='STK': [row for row in desk.catalogue.get(conid, []) if sec_type in ('', row.secType)],
                           _price_magnifier_of=lambda contract: 100 if contract.currency == 'GBP' else 1,
                           strategies=lambda: pd.DataFrame([{'name': name, 'state': 'RUNNING'} for name in desk.running]))
     desk.feed = _Feed(service)
@@ -105,11 +111,11 @@ def served(tmp_path):
     async def main():
         nonlocal stop
         stop = asyncio.Event()
-        await service.open(mmr, desk.feed, DuckDBConnection.get_instance(path))
+        await service.open(mmr, desk.feed)
         server = RPCServer(TriggerServiceApi(service), 'tcp://127.0.0.1', port)
         await server.serve()
         loops = [asyncio.ensure_future(service._every(0.05, name, step)) for name, step in (
-            ('the event log', service.read_events), ('time', service.pass_time), ('holdings', service.read_holdings), ('prices', service.keep_streams))]
+            ('signals', lambda: service.read_log('signal')), ('orders', lambda: service.read_log('order')), ('time', service.pass_time), ('holdings', service.read_holdings), ('prices', service.keep_streams))]
         ready.set()
         await stop.wait()
         for each in loops:
@@ -142,8 +148,14 @@ def mmr(served, monkeypatch):
 AAPL = 1000 + sum(map(ord, 'AAPL'))
 
 
-def _record(served, kind, symbol='GLD', strategy='orb_gld', action='BUY', order_id=0, conid=77, **more):
-    served.events.append(TradingEvent(kind, dt.datetime.now(), strategy, conid=conid, symbol=symbol, action=action, quantity=3, price=12.5, order_id=order_id, metadata=more or None))
+def _record(served, kind, symbol='GLD', strategy='orb_gld', action='BUY', order_id=0, conid=77, at=None, **more):
+    """Written as the strategy service writes a signal, and trader_service what became of an order."""
+    event = TradingEvent(kind, at or dt.datetime.now(), strategy, conid=conid, symbol=symbol, action=action, quantity=3, price=12.5, order_id=order_id, metadata=more)
+    if kind == EventType.SIGNAL:
+        served.signals.append(event)
+    else:
+        with served.journal.transaction() as conn:
+            OrderLifecycleTracker._outbox(conn, f'{order_id}:{time.time_ns()}', event)
 
 
 def _soon(what, seconds=5.0):
@@ -176,7 +188,7 @@ def test_a_signal_and_a_fill_come_from_the_event_log(served, mmr):
     _record(served, EventType.SIGNAL)
     _record(served, EventType.ORDER_FILLED, strategy='orb_gld|mmr:auto-1', order_id=9, status='Filled', remaining=0, currency='USD')
     call = mmr('wait', '--timeout', '15')
-    assert call['signals'][0]['what'] == ['orb_gld: BUY signal on GLD at 12.5', 'order 9 filled: BUY 3 GLD at 12.5 (orb_gld)']
+    assert call['signals'][0]['what'] == ['orb_gld: BUY signal on GLD (conId 77) at 12.5', 'order 9 filled: BUY 3 GLD (conId 77) at 12.5 (orb_gld)']
 
 
 def test_a_holding_that_loses(served, mmr):
@@ -186,13 +198,13 @@ def test_a_holding_that_loses(served, mmr):
     mmr('add', 'pain', '--position', 'any loses 5%', '--expires', '1h')
     time.sleep(0.3)
     served.holdings = holdings(-6.0)
-    assert mmr('wait', '--timeout', '15')['signals'][0]['what'] == ['F is down 6% on the day']
+    assert mmr('wait', '--timeout', '15')['signals'][0]['what'] == ['F (conId 5) is down 6% on the day']
 
 
 @pytest.mark.parametrize('words, says', [
-    (['--price', 'BHP above 50'], 'more than one listing'), ([], 'state what to wait for'), (['--signal', 'a', '--attach', 'buy {symbol} --market --quantity 1'], 'only reads'),
-    (['--signal', 'a', '--attach', 'listen {symbol}'], 'only reads'), (['--signal', 'a', '--attach', 'nonsense'], 'only reads'), (['--order', 'gone'], 'filled, cancelled, rejected'), (['--signal', 'a', '--attach', 'portfolio-diff'], 'only reads'),
-    (['--signal', 'a', '--attach', '--json listen F'], 'only reads'), (['--signal', 'a', '--attach', 'depth {symbol}'], 'only reads'),
+    (['--price', 'BHP above 50'], 'more than one listing'), ([], 'state what to wait for'), (['--signal', 'a', '--attach', 'buy {symbol} --market --quantity 1'], 'only asks'),
+    (['--signal', 'a', '--attach', 'listen {symbol}'], 'only asks'), (['--signal', 'a', '--attach', 'nonsense'], 'only asks'), (['--order', 'gone'], 'filled, cancelled, rejected'), (['--signal', 'a', '--attach', 'portfolio-diff'], 'only asks'),
+    (['--signal', 'a', '--attach', '--json listen F'], 'only asks'), (['--signal', 'a', '--attach', 'depth {symbol}'], 'only asks'),
     (['--when', '{"all": [{"signal": "a"}, {"signal": "b"}]}'], 'needs a "within"')])
 def test_what_the_command_refuses(served, mmr, words, says):
     with pytest.raises(Exception, match=says):
@@ -221,6 +233,13 @@ def test_two_agents_have_their_own_triggers(served, mmr):
     assert mmr('wait', '--timeout', '1')['watching'] == [] and mmr('list', '--as', 'claude')['triggers'][0]['agent'] == 'claude'
     _record(served, EventType.SIGNAL)
     assert mmr('wait', '--as', 'claude', '--timeout', '10')['next'] == 'mmr triggers wait --as claude --done 1'
+
+
+def test_an_agent_has_one_name_whatever_stands_around_it(served, mmr):
+    mmr('add', 'mine', '--signal', 'any', '--expires', '1h', '--as', ' night ')
+    _record(served, EventType.SIGNAL)
+    assert mmr('wait', '--as', 'night ', '--timeout', '10')['call'] == 1 and [each['agent'] for each in mmr('calls', '--as', ' night')] == ['night']
+    assert mmr('list', '--as', ' night ', '--all')['triggers'][0]['name'] == 'mine'
 
 
 def test_nothing_in_the_time_is_an_answer(served, mmr):
@@ -258,6 +277,13 @@ def ran(monkeypatch):
     return ran
 
 
+def test_what_is_attached_changes_nothing():
+    """`proposals` writes down which have expired, `strategies fills` makes its table: neither may be run by a trigger."""
+    from trader import cli_front
+    assert not {name for name, _ in command.ATTACHABLE} & cli_front.DB_BACKED_COMMANDS
+    assert {cli._ROLE_TABLE[each] for each in command.ATTACHABLE} == {'READ'}
+
+
 def test_the_attached_commands_are_run_once_each_for_the_symbols_that_fired(ran):
     answers = command.attached(_found('F', 'GM', 'F', attach=['snapshot {symbol} --currency {currency}', 'portfolio-snapshot']) * 2)
     assert sorted(ran) == [['portfolio-snapshot'], ['snapshot', 'F', '--currency', 'USD'], ['snapshot', 'GM', '--currency', 'USD']] and answers['portfolio-snapshot'] == {'data': 1}
@@ -274,14 +300,16 @@ def test_the_screen_is_the_commands_again_afterwards(ran):
 
 
 def test_a_command_that_acts_is_not_run_whoever_registered_it(ran):
-    assert 'only reads' in command.attached(_found('F', attach=['close {symbol}']))['close {symbol}']['error'] and ran == []
+    assert 'only asks' in command.attached(_found('F', attach=['close {symbol}']))['close {symbol}']['error'] and ran == []
 
 
 def test_a_symbol_that_means_another_instrument_alone_is_not_asked_for(ran):
     """An option on F and the share are both `F`: its snapshot would have been the share's."""
     answers = command.attached(_found('F', attach=['snapshot {symbol}', 'snapshot {conid} --exchange {exchange}'], kind='OPT'))
-    assert 'its symbol alone means a stock' in answers['snapshot {symbol}']['error'] and 'exchange of what fired is not known' in answers['snapshot {conid} --exchange {exchange}']['error']
-    assert ran == []
+    assert 'Its symbol alone means a stock' in answers['snapshot {symbol}']['error'] and 'exchange of what fired is not known' in answers['snapshot {conid} --exchange {exchange}']['error']
+    unknown = [{'attach': ['snapshot {symbol}'], 'found': [{'events': [{'symbol': 'F', 'conid': 1, 'instrument': {'conId': 1, 'type': 'not known'}}]}]}]
+    sydney = [{'attach': ['snapshot {symbol}'], 'found': [{'events': [{'symbol': 'BHP', 'conid': 1, 'instrument': {'type': 'STK', 'currency': 'AUD'}}]}]}]
+    assert 'not known' in command.attached(unknown)['snapshot {symbol}']['error'] and 'may be another listing' in command.attached(sydney)['snapshot {symbol}']['error'] and ran == []
 
 
 @pytest.mark.parametrize('symbol', ['F --help', "F'; buy F", 'BRK B'])
@@ -294,18 +322,18 @@ def test_what_a_command_answers_is_bounded(ran):
     ran.says = 'x' * 30_000
     answers = command.attached(_found('SLOW', *(f'S{n}' for n in range(12)), attach=['snapshot {symbol}']))
     assert answers['snapshot SLOW'] == {'error': 'no answer within 40 s'} and len(answers['snapshot S1']['text']) == 20_000
-    assert answers['not run'] == {'error': '3 more commands: at most 10 are run for a call'}
+    assert answers['not run'] == {'error': 'there are more commands: at most 10 are run for a call'}
 
 
 @pytest.mark.parametrize('words, document', [
-    (['--price', 'BRK B below 480.5'], {'price': 'BRK B', 'below': 480.5}), (['--price', 'AAPL moves 3%'], {'price': 'AAPL', 'moves_pct': 3.0}),
+    (['--price', 'BRK B below 480.5'], {'price': 'BRK B', 'below': 480.5}), (['--price', 'BRK A above 1,250,000.5'], {'price': 'BRK A', 'above': 1250000.5}), (['--price', 'AAPL moves 3%'], {'price': 'AAPL', 'moves_pct': 3.0}),
     (['--order', 'filled AAPL'], {'order': 'filled', 'symbol': 'AAPL'}), (['--position', 'any gains 10%'], {'position': 'any', 'gains_pct': 10.0})])
 def test_a_condition_in_words(words, document):
     args = cli.build_parser().parse_args(['triggers', 'add', 'x', '--expires', '1h', *words])
     assert args.when == [document] and command.document_in_words(document)
 
 
-@pytest.mark.parametrize('words', [['--price', 'AAPL 200'], ['--price', 'AAPL over 200'], ['--position', 'any above 5'], ['--price', 'AAPL above 10%'], ['--price', 'AAPL moves 3'], ['--position', 'F loses 5'], ['--price', 'AAPL above nan'], ['--when', '{'], ['--when', '@/no/such/file'], ['--expires', 'soon']])
+@pytest.mark.parametrize('words', [['--price', 'AAPL 200'], ['--price', 'AAPL over 200'], ['--position', 'any above 5'], ['--price', 'AAPL above 10%'], ['--price', 'AAPL moves 3'], ['--position', 'F loses 5'], ['--price', 'AAPL above nan'], ['--price', 'AAPL above 1,5'], ['--price', 'AAPL above 1,50,0'], ['--when', '{'], ['--when', '@/no/such/file'], ['--expires', 'soon']])
 def test_a_condition_that_cannot_be_read_ends_with_the_usage(words, capsys):
     with pytest.raises(SystemExit):
         cli.build_parser().parse_args(['triggers', 'add', 'x', *words])
@@ -319,23 +347,25 @@ def test_a_condition_is_said_in_words():
 
 
 def _row(kind='ORDER_FILLED', order_id=9, metadata=None):
-    return (1, kind, dt.datetime(2026, 12, 23, 11, 0), 'global|mmr:x', 5, 'F', 'Action.SELL', 2.0, 0.0, order_id, 0.0, metadata and json.dumps(metadata))
+    return json.dumps({'event_type': kind, 'timestamp': '2026-12-23T11:00:00', 'strategy_name': 'global|mmr:x', 'conid': 5, 'symbol': 'F', 'action': 'Action.SELL', 'quantity': 2.0,
+                       'price': 0.0, 'order_id': order_id, 'signal_probability': 0.0, 'metadata': metadata})
 
 
 def test_a_row_of_the_event_log():
-    assert recorded_event(_row('ORDER_REJECTED')) == (dt.datetime(2026, 12, 23, 11, 0).timestamp(), 5, {
-        'kind': 'rejected', 'strategy': 'global', 'symbol': 'F', 'conid': 5, 'action': 'SELL', 'price': None, 'currency': None, 'quantity': 2.0, 'order_id': 9,
+    at = dt.datetime(2026, 12, 23, 11, 0).timestamp()
+    assert recorded_event(_row('ORDER_SUBMITTED')) is None and recorded_event(_row('ORDER_REJECTED')) == (at, 5, {
+        'kind': 'rejected', 'at': at, 'strategy': 'global', 'symbol': 'F', 'conid': 5, 'action': 'SELL', 'price': None, 'currency': None, 'quantity': 2.0, 'order_id': 9,
         'filled_in_all': None, 'left': None, 'status': None})
 
 
 @pytest.mark.parametrize('metadata, kind', [({'status': 'Submitted', 'remaining': 8, 'cumulative_filled': 2}, 'partly_filled'), ({'status': 'Filled', 'remaining': 0}, 'filled'),
-                                            ({'status': 'Submitted', 'remaining': 0}, 'filled'), ({'status': 'Filled'}, 'filled'), ({'status': 'PreSubmitted'}, 'partly_filled'), (None, 'partly_filled'), ('no mapping', 'partly_filled')])
+                                            ({'status': 'Submitted', 'remaining': 0}, 'filled'), ({'status': 'Filled'}, 'filled'), ({'status': 'PreSubmitted'}, 'partly_filled'), (None, 'partly_filled')])
 def test_an_execution_is_not_a_filled_order(metadata, kind):
     """The log has a row ORDER_FILLED for every execution. Two of ten were told as "order 77 filled"."""
     event = recorded_event(_row(metadata=metadata))[2]
     assert event['kind'] == kind
     if metadata == {'status': 'Submitted', 'remaining': 8, 'cumulative_filled': 2}:
-        assert command.in_words(event) == 'order 9 partly filled: SELL 2 F, 8 left (global)'
+        assert command.in_words(event) == 'order 9 partly filled: SELL 2 F (conId 5), 8 left (global)'
 
 
 # ── one reader an agent ──────────────────────────────────────────────────────
@@ -356,28 +386,76 @@ def test_a_newer_wait_takes_the_place_of_an_older_one(served, mmr):
     assert not thread.is_alive() and older['replaced'] and 'another reader took the calls' in older['why']
 
 
+def _runner(served, agent='default'):
+    return command._Desk(agent, command.TriggerClient(served.config), command.TriggerClient(served.config))
+
+
 def test_a_wait_does_not_take_a_call_from_a_runner(served, mmr):
     mmr('add', 'x', '--signal', 'any', '--expires', '1h')
-    first, second = (command._Desk('default', command.TriggerClient(served.config), command.TriggerClient(served.config)) for _ in range(2))
+    first, second = _runner(served), _runner(served)
     with first:
-        for asks in (lambda: mmr('wait', '--timeout', '1'), second.__enter__, lambda: second.client.ask('begin', 'default', 1, second.client.reader)):
+        for asks in (lambda: mmr('wait', '--timeout', '1'), second.__enter__, lambda: second.begin(1), lambda: second.finish(1, 'x'), lambda: second.next_call(True)):
             with pytest.raises(ValueError, match='takes the calls of default: end it first'):
                 asks()
     first.client.close(), second.client.close()
     assert mmr('wait', '--timeout', '1')['why'] == 'nothing fired'
 
 
-def test_a_runner_that_is_gone_holds_nothing_for_long_and_one_that_is_there_does(served, mmr, monkeypatch):
-    monkeypatch.setattr(command._Desk, 'HOLDS_S', 0.6)
-    there = command._Desk('default', command.TriggerClient(served.config), command.TriggerClient(served.config))
+def test_a_runner_that_was_killed_is_waited_for_and_then_replaced(served, mmr, monkeypatch):
+    """What it had begun can go on for a while: nobody takes over before that is certainly at its end."""
+    monkeypatch.setattr(services, 'RUNNER_HOLDS_S', 1.0)
+    monkeypatch.setattr(command._Desk, 'BEAT_S', 0.3)
+    there = _runner(served)
     with there:
         time.sleep(1.5)
         with pytest.raises(ValueError, match='end it first'):                   # it said so again meanwhile
             mmr('wait', '--timeout', '1')
         there.ended.set()                                                       # ... and now it does not: killed
-        time.sleep(1.0)
+        time.sleep(1.4)
         assert mmr('wait', '--timeout', '1')['why'].startswith('nothing is watched')
+        with pytest.raises(ValueError):
+            there.finish(1, 'late')
     there.client.close()
+
+
+def test_the_times_of_the_hold_fit_together():
+    """A gate without a sign shuts, what was under way ends, and only then does the service let another runner in."""
+    assert gate.SHUTS_AFTER_S + gate.SECONDS < 180.0 <= services.RUNNER_HOLDS_S and command._Desk.BEAT_S * 3 < gate.SHUTS_AFTER_S
+
+
+def test_a_runner_that_lost_its_hold_knows(served, monkeypatch):
+    monkeypatch.setattr(command._Desk, 'BEAT_S', 0.1)
+    there = _runner(served)
+    with there:
+        served.service.loop.call_soon_threadsafe(served.service.book.db.execute, "UPDATE readers SET reader = 'run:other', until = 9e12")
+        assert _soon(lambda: 'takes the calls of default' in there.lost)
+        served.service.loop.call_soon_threadsafe(served.service.book.db.execute, 'DELETE FROM readers')
+    there.client.close()
+
+
+def test_two_waits_at_once_are_not_both_given_the_call(served, mmr, monkeypatch):
+    """The older one was still finding out what the instrument is when the newer one came: both returned call 1."""
+    held, real = threading.Event(), served.service._name_instruments
+    holding = []
+
+    async def slowly(call):
+        if not holding:
+            holding.append(True)
+            while not held.is_set():
+                await asyncio.sleep(0.01)
+        await real(call)
+    monkeypatch.setattr(served.service, '_name_instruments', slowly)
+    mmr('add', 'x', '--signal', 'any', '--expires', '1h', '--when-busy', 'latest')
+    older, client = {}, command.TriggerClient(served.config)
+    thread = threading.Thread(target=lambda: older.update(command.wait_for_call(client, 'default', 20, None, '')))
+    thread.start()
+    _record(served, EventType.SIGNAL)
+    assert _soon(lambda: holding)
+    newer = mmr('wait', '--timeout', '5')
+    held.set()
+    thread.join(10)
+    client.close()
+    assert (newer['call'], newer['again'], older['call'], older['replaced']) == (1, True, None, True)
 
 
 def test_an_llm_that_is_being_called_does_not_wait_or_call(served, mmr, monkeypatch):
@@ -394,31 +472,12 @@ def test_a_price_that_is_not_live_says_so(kind, said):
     assert command.in_words({'kind': 'price', 'was': 9.0, **quote}) == f'F is at 10 (was 9){said}'
 
 
-def test_the_event_log_is_read_when_it_changed_and_only_then(served, mmr):
-    """A read locks the trading database for a writer: a quiet log is not read."""
-    mmr('add', 'x', '--signal', 'any', '--expires', '1h', '--repeat', '--when-busy', 'batch:0.1')
-    time.sleep(0.5)
-    reads, real = [], served.service._events_after
-    served.service._events_after = lambda number: reads.append(number) or real(number)
-    time.sleep(0.6)
-    assert reads == []
-    for symbol in ('F', 'GM'):
-        _record(served, EventType.SIGNAL, symbol=symbol)
-        until = time.time() + 5
-        while served.service.book.active()[0].fired < (1 if symbol == 'F' else 2) and time.time() < until:
-            time.sleep(0.02)
-    assert served.service.book.active()[0].fired == 2 and 1 <= len(reads) <= 4
-
-
 def test_a_long_backlog_is_read_to_its_end(served, mmr, monkeypatch):
-    monkeypatch.setattr('trader.triggers.service.EVENTS_AT_ONCE', 2)
-    mmr('add', 'x', '--signal', 'any', '--expires', '1h', '--repeat')
-    for symbol in 'ABCDE':
-        _record(served, EventType.SIGNAL, symbol=symbol)
-    until = time.time() + 5
-    while served.service.book.active()[0].fired < 5 and time.time() < until:
-        time.sleep(0.05)
-    assert served.service.book.active()[0].fired == 5
+    monkeypatch.setattr(services, 'EVENTS_AT_ONCE', 2)
+    mmr('add', 'x', '--signal', 'any', '--expires', '1h', '--repeat', '--when-busy', 'queue:50')
+    for number in range(7):
+        _record(served, EventType.SIGNAL, symbol=f'S{number}')
+    assert _soon(lambda: served.service.book.active()[0].fired == 7)
 
 
 # ── what the sources can do to it ────────────────────────────────────────────
@@ -443,29 +502,75 @@ def test_the_first_event_after_registering_is_the_first_that_counts(served, mmr)
 def test_a_log_of_many_pages_is_read_to_its_end_before_anything_did_not_happen(served, mmr, monkeypatch):
     monkeypatch.setattr(services, 'EVENTS_AT_ONCE', 2)
     mmr('add', 'x', '--expires', '1h', '--repeat', '--when-busy', 'queue', '--when', '{"after": {"signal": "any"}, "unless": {"order": "filled"}, "within": "1s"}')
-    blocked, real = threading.Event(), served.service._events_after
-    monkeypatch.setattr(served.service, '_events_after', lambda number: blocked.wait(10) and real(number))
+    free, real = threading.Event(), served.service._rows_after
+    monkeypatch.setattr(served.service, '_rows_after', lambda kind, number: free.wait(10) and real(kind, number))
     _record(served, EventType.SIGNAL)
     for _ in range(4):
         _record(served, EventType.SIGNAL, symbol='KO', conid=5)
     _record(served, EventType.ORDER_FILLED, status='Filled', remaining=0)
     _record(served, EventType.ORDER_FILLED, symbol='KO', conid=5, status='Filled', remaining=0)
-    time.sleep(2.0)                                                             # the second is long over, and nobody could read
-    blocked.set()
-    time.sleep(3.0)
+    time.sleep(1.5)                                                             # the second is long over, and nobody could read
+    free.set()
+    time.sleep(2.7)
     assert served.service.book.active()[0].fired == 0
 
 
-def test_a_locked_trading_database_does_not_stand_in_the_way(tmp_path, monkeypatch):
-    """The first version made its event log ready to be WRITTEN before it opened: a locked file kept the service down."""
-    monkeypatch.setattr(EventStore, '__init__', lambda *_: pytest.fail('it is not a writer'))
-    service = TriggerService(str(tmp_path / 'mmr.duckdb'))
+def test_the_trading_database_is_never_opened(served, mmr, monkeypatch):
+    """An exit writes its audit row there before it is sent, and waits for whoever reads: 294 ms for 11 (the second review)."""
+    monkeypatch.setattr(duckdb_store.duckdb, 'connect', lambda *_, **__: pytest.fail('it was opened'))
+    mmr('add', 'x', '--signal', 'any', '--order', 'any', '--expires', '1h', '--repeat')
+    _record(served, EventType.SIGNAL), _record(served, EventType.ORDER_FILLED, status='Filled', remaining=0)
+    call = mmr('wait', '--timeout', '10')
+    assert sum(signal['merged'] for signal in call['signals']) == 2 and served.service.trouble == {}
 
-    async def opened():
-        await service.open(SimpleNamespace(), _Feed(service))
-        return service.log
-    assert isinstance(asyncio.run(opened()), DuckDBConnection)
-    service.book.close()
+
+def test_a_reader_holds_up_no_writer(served):
+    """The journal of the orders is written by an exit too: 200 rows while every row is read again and again."""
+    stop = threading.Event()
+
+    def usual():
+        times = []
+        for number in range(200):
+            began = time.perf_counter()
+            _record(served, EventType.ORDER_FILLED, order_id=number)
+            times.append(time.perf_counter() - began)
+        return sorted(times)[100]
+    alone = usual()
+
+    def read():
+        while not stop.is_set():
+            served.service._rows_after('order', 0)
+    reading = threading.Thread(target=read)
+    reading.start()
+    beside_it = usual()
+    stop.set(), reading.join()
+    assert beside_it < 5 * alone + 0.005
+
+
+def test_a_log_that_was_replaced_is_read_from_its_end(served, mmr):
+    """After a restore it is shorter than it was read: nothing would have fired until it had grown past that."""
+    mmr('add', 'x', '--signal', 'any', '--expires', '1h', '--repeat')
+    _record(served, EventType.SIGNAL)
+    assert _soon(lambda: served.service.book.active()[0].fired == 1)
+    served.service.loop.call_soon_threadsafe(served.service.book.set_place, 'signal', 900)
+    time.sleep(0.5)
+    assert _soon(lambda: served.service.book.place('signal') == 1)
+    _record(served, EventType.SIGNAL)
+    assert _soon(lambda: served.service.book.active()[0].fired == 2)
+
+
+def test_a_log_that_is_not_there_is_said(tmp_path):
+    service = TriggerService(str(tmp_path / 'mmr.duckdb'))
+    with pytest.raises(FileNotFoundError, match='has strategy_service started'):
+        service._rows_after('signal', 0)
+    assert service._newest('order') == 0
+
+
+def test_a_row_that_cannot_be_read_does_not_stand_in_the_way(served, mmr):
+    mmr('add', 'x', '--signal', 'any', '--expires', '1h')
+    served.signals.db.execute("INSERT INTO signals (at, payload) VALUES ('2026', '{\"event_type\": \"SIGNAL\"}'), ('2026', 'null')")
+    _record(served, EventType.SIGNAL, symbol='F')
+    assert mmr('wait', '--timeout', '10')['signals'][0]['what'] == ['orb_gld: BUY signal on F (conId 77) at 12.5']
 
 
 def test_a_source_that_hangs_holds_up_no_other(served, mmr, monkeypatch):
@@ -485,10 +590,17 @@ def test_the_triggers_take_only_so_many_market_data_lines(served, mmr, monkeypat
     monkeypatch.setattr(services, 'MAX_STREAMS', 3)
     served.feed.first = {'AB': 1.0, 'AC': 1.0, 'AD': 1.0, 'AE': 1.0}
     mmr('add', 'two', '--price', 'AB above 2', '--price', 'AC above 2', '--expires', '1h')
-    with pytest.raises(ValueError, match='would watch 4 prices, and 3 is the most'):
+    with pytest.raises(ValueError, match='4 prices would be watched, and 3 is the most'):
         mmr('add', 'more', '--price', 'AD above 2', '--price', 'AE above 2', '--expires', '1h')
     mmr('add', 'same', '--price', 'AB below 0.5', '--price', 'AD above 2', '--expires', '1h')                # one it watches already is not another
     assert len(served.feed.wanted) == 3
+    mmr('remove', 'two')
+    mmr('add', 'after', '--price', 'AE above 2', '--expires', '1h')                                          # what nobody needs is ended first
+    assert len(served.feed.wanted) <= 3
+    mmr('remove', 'after')
+    served.feed.ending = {1, 2}
+    with pytest.raises(ValueError, match='Some of them are ending'):
+        mmr('add', 'again', '--price', 'AC above 2', '--expires', '1h')
 
 
 def test_a_market_that_storms_is_not_kept_waiting_in_memory(served, mmr):
@@ -498,10 +610,26 @@ def test_a_market_that_storms_is_not_kept_waiting_in_memory(served, mmr):
     served.service.loop.call_soon_threadsafe(held.wait, 10)
     for number in range(5000):
         served.feed.price(contract, 1.0 + number / 100_000)
-    waiting = len(served.service.prices[AAPL])
     served.feed.price(contract, 201.0)
+    for number in range(500):
+        served.feed.price(contract, 2.0)                    # it was there, and is gone again
+    waiting = len(served.service.prices[AAPL])
     held.set()
-    assert waiting == services.PRICES_AT_ONCE and mmr('wait', '--timeout', '10')['signals'][0]['what'][0].startswith('AAPL is at 201 USD')
+    assert waiting == 3 and mmr('wait', '--timeout', '10')['signals'][0]['what'][0].startswith('AAPL is at 201 USD')
+
+
+def test_a_price_that_could_not_be_written_down_does_not_stop_the_next(served, mmr, monkeypatch):
+    """One fault of the disk, and the instrument was never looked at again."""
+    served.feed.first = {'AAPL': 199.0}
+    mmr('add', 'x', '--price', 'AAPL above 200', '--expires', '1h')
+    contract, real = served.feed.wanted[AAPL], served.service.book._happens
+    monkeypatch.setattr(served.service.book, '_happens', lambda *_: (_ for _ in ()).throw(OSError('disk')))
+    served.feed.price(contract, 201.0)
+    assert _soon(lambda: 'OSError: disk' in served.service.trouble.get('what is found', ''))
+    monkeypatch.setattr(served.service.book, '_happens', real)
+    served.feed.price(contract, 202.0)
+    call = mmr('wait', '--timeout', '10')
+    assert call['signals'][0]['what'] == ['AAPL is at 202 USD (was 199)'] and 'what is found' not in call['trouble']
 
 
 def test_an_instrument_is_named_with_what_a_price_of_it_means(served, mmr):

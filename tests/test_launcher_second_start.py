@@ -216,7 +216,7 @@ class TestALauncherThatStartsServicesSaysSo:
         names = {path.name for path in box.launcher_lock.parent.iterdir()}
         services = {'data_service.pid', 'trader_service.pid', 'strategy_service.pid', 'web_dashboard.pid'}
         # The side services may or may not have written theirs by now.
-        assert services | {'start_mmr.lock'} <= names <= services | {'start_mmr.lock', 'pycron.pid', 'report_worker.pid'}
+        assert services | {'start_mmr.lock'} <= names <= services | {'start_mmr.lock', 'pycron.pid', 'report_worker.pid', 'trigger_service.pid'}
 
     def test_it_is_written_before_the_wait_for_the_gateway(self, box):
         box.close_ports('7496')

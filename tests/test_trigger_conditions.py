@@ -155,6 +155,23 @@ def _every(node, happened, now):
     return found
 
 
+def _cannot_happen(document):
+    """Said again and apart from the parser: what it may refuse of the documents below."""
+    how = next((name for name in ('any', 'all', 'then', 'count', 'after') if name in document), None)
+    if how is None:
+        return False
+    parts = document[how] if isinstance(document[how], list) else [document[how], *([document['unless']] if how == 'after' else [])]
+
+    def least(part):
+        inner = {name: list(map(least, part[name])) for name in ('any', 'all', 'then') if name in part}
+        return part['within'] if 'after' in part else min(inner['any']) if 'any' in inner else max(inner['all']) if 'all' in inner else sum(inner.get('then', [0]))
+
+    def crosses(part):
+        return part.get('same_symbol') is False or any(map(crosses, next((part[name] for name in ('any', 'all', 'then') if name in part), [])))
+    return any(map(_cannot_happen, parts)) or (document.get('same_symbol') is True and any(map(crosses, parts))) or (
+        how in ('all', 'then') and max(map(least, parts)) > document['within'])
+
+
 _LEAF = st.sampled_from([A, B, C])
 _EVENT = st.one_of(_LEAF, st.builds(lambda one, two: {'any': [one, two]}, _LEAF, _LEAF))
 _WITHIN, _SAME = st.integers(1, 12), st.booleans()
@@ -174,8 +191,10 @@ def test_a_match_is_found_exactly_when_there_is_one_and_it_is_the_newest(documen
     """Any order of arrival, events that several leaves ask for, events that are spent."""
     try:
         tree = parse(document)
-    except ValueError:                    # a join across instruments inside one that is not
+    except ValueError as refused:
+        assert _cannot_happen(document), f'{refused}: {document}'
         assume(False)
+    assert not _cannot_happen(document)
     happened = sorted((Occurrence(number, float(at), tuple(sorted(asked)), conid, spent=spent)
                        for number, (asked, at, conid, spent) in enumerate(events, 1)), key=lambda each: each.moment)
     now = float(now)
@@ -213,3 +232,30 @@ def _reached(document, *values):
     ({'price': 'F', 'above': 10}, [9, None, math.nan, -1, 0, 10], [False, False, False, False, False, True])])
 def test_a_level_is_reached_by_going_there(document, values, reached):
     assert _reached(document, *values) == reached
+
+
+@pytest.mark.parametrize('document, says', [
+    ({'all': [{'after': A, 'unless': B, 'within': '10m'}, C], 'within': '1s'}, 'takes 600 s by itself'),
+    ({'then': [{'after': A, 'unless': B, 'within': 60, 'same_symbol': False}, C], 'within': '1h'}, 'say it here too')])
+def test_a_join_that_nothing_can_complete_is_refused(document, says):
+    with pytest.raises(ValueError, match=says):
+        parse(document)
+
+
+def test_two_months_of_one_future_are_two_instruments():
+    """ES in March and ES in June have one name, and only the contracts tell them apart."""
+    from trader.triggers.conditions import check_instruments
+    march, june = ({'price': 'ES', 'above': 1, 'sec_type': 'FUT', 'expiration': month} for month in ('2027-03', '2027-06'))
+    tree = parse({'then': [march, june], 'within': 60})
+    with pytest.raises(ValueError, match='these prices are of two'):
+        check_instruments(tree, {0: 11, 1: 12})
+    check_instruments(tree, {0: 11, 1: 11})
+    check_instruments(parse({'then': [march, june], 'within': 60, 'same_symbol': False}), {0: 11, 1: 12})
+    check_instruments(parse({'then': [{'any': [march, june]}, june], 'within': 60}), {0: 11, 1: 12, 2: 12})
+
+
+@pytest.mark.parametrize('text', ['9' * 350 + 's', '0', '-1s', '1w', 'nan'])
+def test_a_duration_that_is_none(text):
+    from trader.triggers.conditions import seconds
+    with pytest.raises(ValueError):
+        seconds(text)

@@ -18,20 +18,20 @@ class TriggerServiceApi(RPCHandler):
         return await self.service.unregister(agent, name)
 
     @rpcmethod
-    async def wait(self, agent: str, done: Optional[int] = None, outcome: str = '', timeout_s: float = 0.0, reader: str = '') -> dict:
-        return await self.service.wait(agent, done, outcome, timeout_s, reader)
+    async def wait(self, agent: str, reader: str, done: Optional[int] = None, outcome: str = '', timeout_s: float = 0.0, new: bool = True) -> dict:
+        return await self.service.wait(agent, reader, done, outcome, timeout_s, new)
 
     @rpcmethod
     async def begin(self, agent: str, call: int, reader: str) -> bool:
         return await self.service.begin(agent, call, reader)
 
     @rpcmethod
-    async def finish(self, agent: str, call: int, outcome: str = '') -> bool:
-        return await self.service.finish(agent, call, outcome)
+    async def finish(self, agent: str, call: int, reader: str, outcome: str = '') -> bool:
+        return await self.service.finish(agent, call, reader, outcome)
 
     @rpcmethod
-    async def hold(self, agent: str, reader: str, seconds: float) -> bool:
-        return await self.service.hold(agent, reader, seconds)
+    async def hold(self, agent: str, reader: str, there: bool = True) -> bool:
+        return await self.service.hold(agent, reader, there)
 
     @rpcmethod
     async def listed(self, agent: Optional[str] = None, everything: bool = False) -> dict:

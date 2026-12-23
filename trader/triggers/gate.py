@@ -3,12 +3,15 @@
 A tool server on standard input and output (the Model Context Protocol, as much of it as one
 tool needs). The harness gets no shell, so what is refused here cannot be done:
 
-* only the commands of ``refusal`` are run - reading, trading, the agent's own triggers - and
-  each still passes ``mmr``'s own checks: the role (``MMR_ROLE``), the risk gate, approvals;
-* every command is written down BEFORE it is run and again with what came of it, so that a call
-  that was cut off can be told from one that did nothing (``actions.jsonl`` of the call's directory);
-* when the call is over, or its runner is gone, the gate is shut: a process that outlived it can
-  do nothing more.
+* only the commands of ``READS`` and ``ACTS`` are run, as the parser of ``mmr`` itself reads the
+  line, and each still passes ``mmr``'s own checks: the role (``MMR_ROLE``), the risk gate, approvals;
+* triggers are set and removed for the agent that is called, and for no other;
+* every command is written down BEFORE it is started, and what came of it after, by a process of its
+  own (``keep``) that no end of the harness or of this server reaches: a call that was cut off can be
+  told from one that did nothing (``actions.jsonl`` of the call's directory);
+* when the call is over, or its runner is gone or has lost its hold, the gate is shut. A start and the
+  shutting exclude each other (``starting``): once it is shut nothing can begin any more, and what had
+  begun ends within ``SECONDS``.
 """
 
 from __future__ import annotations
@@ -24,9 +27,10 @@ import subprocess
 import sys
 import time
 from pathlib import Path
-from typing import Any, Dict, Iterator, List, Optional
+from typing import Any, Dict, Iterator, List, NamedTuple, Optional, Tuple
 
 SECONDS, CHARS = 120, 30_000
+SHUTS_AFTER_S = 45.0                     # without a sign that the runner still takes the agent's calls
 
 TOOL = {
     'name': 'mmr',
@@ -36,95 +40,139 @@ TOOL = {
         'type': 'string', 'description': 'What follows `mmr`, e.g. "orders" or "snapshot F --source ib --currency USD"'}}},
 }
 
-# What the role table calls reading and trading ...
-_CAPABILITIES = frozenset({'READ', 'PROPOSE', 'APPROVE', 'RETIRE', 'REDUCE'})
-# ... and of the rest what an LLM that trades needs. Not here, and so refused: what changes a limit, a filter or the
-# roster of strategies, settles a reservation, repairs data, or runs a file (a backtest runs the strategy it is given).
-_AND = frozenset({('buy', None), ('sell', None), ('options', 'buy'), ('options', 'sell'), ('to-market', None), ('resize-positions', None),
-                  ('triggers', 'add'), ('triggers', 'remove'), ('universe', 'add'), ('universe', 'create'), ('group', 'create'), ('group', 'add'),
-                  ('group', 'remove'), ('group', 'set')})
-# Reads that do not end by themselves, or answer nobody here.
-_NOT = frozenset({'watch', 'listen', 'stream', 'help', 'exit', 'logs', 'news-fetch', 'news-enrich', 'news-universe'})
+
+def _each(**commands: str) -> frozenset:
+    """``orders=''``: the command alone; ``data='query status'``: these of its actions; ``.``: alone as well."""
+    return frozenset((name.replace('_', '-'), None if action in ('', '.') else action) for name, actions in commands.items() for action in (actions.split() or ['']))
 
 
-def command_of(words: List[str]) -> Optional[tuple]:
-    """``(command, sub-action, capability)`` as the parser reads the line; None when it refuses it."""
+# Each of these only reads and ends by itself. What the role table calls a read is more: `depth` draws a picture and
+# opens it, `listen` does not end, `data audit` can be told to write.
+READS = _each(account='', orders='', portfolio='', portfolio_diff='', portfolio_risk='', portfolio_snapshot='', positions='', trades='', status='', verify='',
+              market_hours='', resolve='', snapshot='', snapshot_batch='', scan='', ideas='', movers='', news='', news_search='', reconcile='', risk='',
+              session='. limits', filter='show', history='list', financials='balance income cashflow ratios filing', proposals='. show',
+              reservations='. list', universe='list show', group='list show', data='query status summary', options='expirations chain snapshot implied',
+              forex='snapshot snapshot-all quote convert movers', strategies='. intents available inspect signals pnl fills', sweep='list show overfit',
+              backtests='. list show confidence compare', triggers='. list calls')
+# And these trade, or keep what trading needs in order. Not here: what changes a limit, a filter or the roster of
+# strategies, settles a reservation, repairs data, or runs a file (a backtest runs the strategy that it is given).
+ACTS = _each(propose='', approve='', reject='', buy='', sell='', options='buy sell', cancel='', cancel_all='', close='', close_all_positions='', protect='',
+             to_market='', resize_positions='', triggers='add remove', universe='add create', group='create add remove set')
+
+
+class Read(NamedTuple):
+    """A command line as the parser of ``mmr`` reads it; ``text``: it ends there, with its help or a refusal."""
+    command: str
+    action: Optional[str]
+    capability: str
+    agent: str
+    text: str
+
+
+def read(words: List[str]) -> Read:
     from trader import mmr_cli as cli
+    said = io.StringIO()
     try:
-        with contextlib.redirect_stderr(io.StringIO()), contextlib.redirect_stdout(io.StringIO()):
+        with contextlib.redirect_stderr(said), contextlib.redirect_stdout(said):
             args = cli.build_parser().parse_args(words)
     except SystemExit:
-        return None
-    command = cli._role_surface().get(args.command)
-    if command is None:
-        return None
+        return Read('', None, '', '', said.getvalue().strip() or 'mmr cannot read this command')
+    command = cli._role_surface()[args.command]
     action = getattr(args, command.dest, None) if command.dest else None
-    return command.canonical, command.actions.get(action, action), cli._capability_of(args.command, args)
-
-
-def refusal(words: List[str]) -> Optional[str]:
-    """Why this command line is not run; None when it is."""
-    if not words or words[0].startswith('-'):
-        return 'state a command first, e.g. "orders"; the answer is in JSON without being asked'
-    if any(word in ('-h', '--help') for word in words):
-        return None
-    read = command_of(words)
-    if read is None:
-        return None                 # mmr refuses it and says why, which is what the LLM needs to know
-    command, action, capability = read
-    if command in _NOT or (command, action) == ('sweep', 'watch') or not (capability in _CAPABILITIES or (command, action) in _AND):
-        return f'`{" ".join(part for part in (command, action) if part)}` is not for a called LLM: it reads, trades and sets its own triggers, no more'
-    return None
+    return Read(command.canonical, command.actions.get(action, action), cli._capability_of(args.command, args), getattr(args, 'agent', ''), '')
 
 
 class Actions:
-    """``actions.jsonl`` of a call: a line before a command is run and one after."""
+    """``actions.jsonl`` of a call. The numbers go on where another server of the same call ended."""
 
     def __init__(self, directory: Path):
-        self.path, self.number = directory / 'actions.jsonl', 0
+        self.path = directory / 'actions.jsonl'
+        self.number = max((line['number'] for line in self.lines()), default=0)
 
-    def write(self, **line: Any) -> None:
+    def lines(self) -> List[Dict[str, Any]]:
+        lines = []
+        with contextlib.suppress(OSError):
+            for line in self.path.read_text(errors='replace').splitlines():
+                with contextlib.suppress(ValueError):               # one that was cut off in its writing: what is missing is not known
+                    said = json.loads(line)
+                    if isinstance(said, dict) and isinstance(said.get('number'), int):
+                        lines.append(said)
+        return lines
+
+    def write(self, number: int, **line: Any) -> None:
+        # Begins on a line of its own, whatever a crash left there.
         with open(self.path, 'a') as file:
-            file.write(json.dumps({'number': self.number, 'epoch': round(time.time(), 1), **line}) + '\n')
+            file.write('\n' * bool(file.tell()) + json.dumps({'number': number, 'epoch': round(time.time(), 1), **line}))
             file.flush()
             os.fsync(file.fileno())
 
 
-def run(words: List[str], actions: Actions, acts: bool) -> str:
-    # In a session of its own: an order on its way is not cut off with the harness, and its answer is written down.
-    process = subprocess.Popen([sys.executable, '-m', 'trader.cli_front', *([] if '--help' in words or '-h' in words else ['--json']), *words],
-                               stdin=subprocess.DEVNULL, stdout=subprocess.PIPE, stderr=subprocess.PIPE, text=True, start_new_session=True)
-    actions.write(command=shlex.join(words), acts=acts, pid=process.pid)
-    try:
-        out, err = process.communicate(timeout=SECONDS)
-        text, status = out.strip() or err.strip(), process.returncode
-    except subprocess.TimeoutExpired:
-        process.kill()
-        text, status = f'no answer within {SECONDS} s: what it did is not known; read `orders` before anything else', None
-    actions.write(status=status, answer=text[:500])
-    return text if len(text) <= CHARS else f'{text[:CHARS]}\n... cut: {len(text)} characters in all'
+def keep(directory: Path, number: int, words: List[str]) -> None:
+    """Run one command to its end and write that down. In a session of its own: an order on its way is not cut off
+    with the harness, and it has its limit whoever is left to wait for it."""
+    with open(directory / f'{number}.out', 'w') as out, open(directory / f'{number}.err', 'w') as err:
+        process = subprocess.Popen([sys.executable, '-m', 'trader.cli_front', '--json', *words], stdin=subprocess.DEVNULL, stdout=out, stderr=err, process_group=0)
+        Actions(directory).write(number, child=process.pid)
+        try:
+            status: Optional[int] = process.wait(SECONDS)
+        except subprocess.TimeoutExpired:
+            with contextlib.suppress(ProcessLookupError, PermissionError):
+                os.killpg(process.pid, signal.SIGKILL)
+            process.wait()
+            status = None
+    Actions(directory).write(number, status=status, answer=answer_of(directory, number, 500))
 
 
-def answered(command: Any, directory: Path, actions: Actions) -> tuple:
-    """``(text, was it refused?)`` of one command line."""
-    actions.number += 1
+def answer_of(directory: Path, number: int, most: int) -> str:
+    for name in ('out', 'err'):
+        with contextlib.suppress(OSError), open(directory / f'{number}.{name}', errors='replace') as file:
+            text = file.read(most + 1).strip()
+            if text:
+                size = os.fstat(file.fileno()).st_size
+                return text if len(text) <= most else f'{text[:most]}\n... cut: {size} bytes in all'
+    return ''
+
+
+def run(directory: Path, agent: str, command: Any) -> Tuple[str, bool]:
+    """``(answer, was it refused?)`` of one command line."""
+    actions = Actions(directory)
+    number = actions.number + 1
+
+    def refused(why: str) -> Tuple[str, bool]:
+        actions.write(number, command=str(command)[:300], refused=why[:300])
+        return why, True
     try:
         words = shlex.split(str(command or ''))
-        words = [word for word in (words[1:] if words[:1] == ['mmr'] else words) if word != '--json']
-        why = refusal(words) if is_open(directory) else 'this call is over: nothing more is done for it'
     except ValueError as ex:
-        words, why = [], f'the command cannot be read: {ex}'
-    if why is not None:
-        actions.write(command=str(command)[:300], refused=why)
-        return why, True
-    read = None if '--help' in words or '-h' in words else command_of(words)
-    return run(words, actions, acts=read is not None and read[2] != 'READ'), False
+        return refused(f'the command cannot be read: {ex}')
+    words = [word for word in (words[1:] if words[:1] == ['mmr'] else words) if word != '--json']
+    if not words or words[0].startswith('-'):
+        return refused('state a command first, e.g. "orders"; the answer is in JSON without being asked')
+    line = read(words)
+    if line.text:
+        return line.text[:CHARS], False                      # its help, or what is wrong with it: nothing is run
+    said = (line.command, line.action)
+    if not (said in ACTS or (said in READS and line.capability == 'READ')):
+        return refused(f'`{" ".join(part for part in said if part)}` is not for a called LLM: it reads, trades and sets its own triggers, no more')
+    if line.command == 'triggers' and line.agent != agent:
+        words = [*words[:2], '--as', agent, *words[2:]] if line.action else ['triggers', 'list', '--as', agent]
+        if (theirs := read(words).agent) != agent:           # it states one itself
+            return refused(f'these are the triggers of {theirs}, and you are {agent}')
+    with starting(directory, shuts=False):
+        if not is_open(directory):
+            return refused('this call is over: nothing more is done for it')
+        actions.write(number, command=shlex.join(words), acts=said in ACTS)
+        keeper = subprocess.Popen([sys.executable, '-m', 'trader.triggers.gate', 'keep', str(directory), str(number), *words], stdin=subprocess.DEVNULL,
+                                  stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL, start_new_session=True)
+        actions.write(number, pid=keeper.pid)
+    keeper.wait()
+    end = next((line for line in reversed(actions.lines()) if line['number'] == number and 'status' in line), None)
+    if end is None or end['status'] is None:
+        return f'no answer within {SECONDS} s: what it did is not known; read `orders` before anything else', True
+    return answer_of(directory, number, CHARS), False
 
 
-def serve(directory: Path) -> None:
-    actions, busy, ending = Actions(directory), [False], []
-    signal.signal(signal.SIGTERM, lambda *_: ending.append(True) if busy[0] else os._exit(0))
-
+def serve(directory: Path, agent: str) -> None:
     def answer(number: Any, **content: Any) -> None:
         print(json.dumps({'jsonrpc': '2.0', 'id': number, **content}), flush=True)
 
@@ -142,29 +190,51 @@ def serve(directory: Path) -> None:
         elif method == 'tools/list':
             answer(number, result={'tools': [TOOL]})
         elif method == 'tools/call' and given.get('name') == 'mmr':
-            busy[0] = True
-            text, refused = answered((given.get('arguments') or {}).get('command'), directory, actions)
-            busy[0] = False
-            answer(number, result={'content': [{'type': 'text', 'text': text}], 'isError': refused})
-            if ending:
-                return
+            try:
+                text, failed = run(directory, agent, (given.get('arguments') or {}).get('command'))
+            except Exception as ex:                          # it could not be written down, or not be started: then it was not run
+                text, failed = f'it was not run ({type(ex).__name__}: {ex})', True
+            answer(number, result={'content': [{'type': 'text', 'text': text}], 'isError': failed})
         elif number is not None:
             answer(number, error={'code': -32601, 'message': f'{method} is not known here'})
 
 
 # ── open and shut ────────────────────────────────────────────────────────────
-# The runner holds a lock on `open` for as long as the call lasts. The lock is gone with the runner, however it ended.
+
+class Gate:
+    """The runner's side. It holds a lock on ``open`` for as long as the call lasts - the lock is gone with the runner,
+    however it ended - and the file is as old as the last sign (``still``) that the agent's calls are its own."""
+
+    def __init__(self, directory: Path):
+        self.directory = directory
+        self.file = open(directory / 'open', 'w')
+        fcntl.flock(self.file, fcntl.LOCK_EX)
+
+    def still(self) -> None:
+        with contextlib.suppress(OSError):
+            os.utime(self.directory / 'open')
+
+    def shut(self) -> None:
+        """Nothing can begin after this."""
+        with contextlib.suppress(OSError):
+            os.unlink(self.directory / 'open')
+        with starting(self.directory, shuts=True):
+            self.file.close()
+
 
 @contextlib.contextmanager
-def opened(directory: Path) -> Iterator[None]:
-    with open(directory / 'open', 'w') as file:
-        fcntl.flock(file, fcntl.LOCK_EX)
+def starting(directory: Path, shuts: bool) -> Iterator[None]:
+    """A command is being started, or none can be: never both."""
+    with open(directory / 'starting', 'w') as file:
+        fcntl.flock(file, fcntl.LOCK_EX if shuts else fcntl.LOCK_SH)
         yield
 
 
 def is_open(directory: Path) -> bool:
     try:
         with open(directory / 'open') as file:
+            if not -5.0 < time.time() - os.fstat(file.fileno()).st_mtime < SHUTS_AFTER_S:
+                return False                 # this machine may have slept for an hour as well
             fcntl.flock(file, fcntl.LOCK_SH | fcntl.LOCK_NB)
             return False
     except BlockingIOError:
@@ -173,33 +243,40 @@ def is_open(directory: Path) -> bool:
         return False
 
 
-def done_in(directory: Path, wait_s: float = SECONDS + 10) -> List[Dict[str, Any]]:
-    """What was asked of the gate in this call: ``{command, acts, status, answer}`` or ``{command, refused}``. A command
-    that still runs is waited for; one whose end nobody wrote down has the status 'unknown'."""
-    until = time.monotonic() + wait_s
+def done_in(directory: Path, wait_s: float = SECONDS + 15.0) -> List[Dict[str, Any]]:
+    """What was asked of the gate in this call: ``{command, acts, status, answer}`` or ``{command, refused}``. After the
+    gate was shut: a command that still runs is waited for, and what is left of it after its time is killed. One whose
+    end nobody wrote down has the status 'unknown'."""
+    until, actions = time.monotonic() + wait_s, Actions(directory)
     while True:
         commands: Dict[int, Dict[str, Any]] = {}
-        try:
-            for line in (directory / 'actions.jsonl').read_text().splitlines():
-                read = json.loads(line)
-                commands.setdefault(read['number'], {}).update({key: value for key, value in read.items() if key not in ('number', 'epoch')})
-        except OSError:
-            pass
-        open_ones = [each for each in commands.values() if 'refused' not in each and 'status' not in each]
-        if not any(_runs(each['pid']) for each in open_ones) or time.monotonic() >= until:
+        for line in actions.lines():
+            commands.setdefault(line['number'], {}).update({key: value for key, value in line.items() if key not in ('number', 'epoch')})
+        known = [each for each in commands.values() if 'command' in each]
+        open_ones = [each for each in known if 'refused' not in each and 'status' not in each]
+        left = [each[name] for each in open_ones for name in ('pid', 'child') if name in each and _runs(each[name])]
+        if not left or time.monotonic() >= until:
+            for pid in left:
+                with contextlib.suppress(ProcessLookupError, PermissionError):
+                    os.killpg(pid, signal.SIGKILL)
             for each in open_ones:
                 each['status'] = 'unknown'
-            return [{key: value for key, value in each.items() if key != 'pid'} for each in commands.values()]
+            return [{key: value for key, value in each.items() if key not in ('pid', 'child')} for each in known]
         time.sleep(0.2)
 
 
 def _runs(pid: int) -> bool:
+    """Is it there, and one of ours? A number is given to another process some day."""
     try:
-        os.kill(pid, 0)
-        return True
+        said = Path(f'/proc/{pid}/cmdline').read_text() if os.path.isdir('/proc/self') else subprocess.run(
+            ['ps', '-o', 'command=', '-p', str(pid)], capture_output=True, text=True).stdout
     except OSError:
         return False
+    return 'trader.triggers.gate' in said or 'trader.cli_front' in said
 
 
 if __name__ == '__main__':
-    serve(Path(sys.argv[1]))
+    if sys.argv[1] == 'keep':
+        keep(Path(sys.argv[2]), int(sys.argv[3]), sys.argv[4:])
+    else:
+        serve(Path(sys.argv[1]), sys.argv[2])

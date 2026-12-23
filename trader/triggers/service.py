@@ -1,28 +1,31 @@
 """trigger_service: watches what the registered triggers ask for and answers those who wait for them.
 
-A side service. It places no order and no trading service waits for it: prices come from
-trader_service's broadcast, signals and orders from the event log (read within a second of its
-changing, and only while a trigger asks for them), holdings from the portfolio every 15 seconds.
-When it is down no trigger fires and nothing else changes; what the event log gained meanwhile is
-read when it is back. Each source has a thread and a connection of its own: one that hangs does
-not hold up another.
+A side service. It places no order, no trading service waits for it, and it never opens the trading
+database, which one process at a time can hold: prices come from trader_service's broadcast,
+holdings from the portfolio every 15 seconds, signals and orders from two files that a reader does
+not lock (``trader/data/signal_log.py`` and the order journal). When it is down no trigger fires
+and nothing else changes; what the two files gained meanwhile is read when it is back. Each source
+has a thread and a connection of its own: one that hangs does not hold up another.
 """
 
 from __future__ import annotations
 
 import asyncio
-import collections
+import datetime as dt
 import fnmatch
 import functools
 import json
 import logging
 import os
+import sqlite3
+import threading
 import time
 from concurrent.futures import ThreadPoolExecutor
-from typing import Any, Awaitable, Callable, Deque, Dict, List, Optional, Tuple
+from typing import Any, Awaitable, Callable, Dict, List, Optional, Set, Tuple
 
 from ib_async.contract import Contract
 
+from trader.data.signal_log import path_of
 from trader.messaging.clientserver import RPCServer
 from trader.messaging.trigger_service_api import TriggerServiceApi
 from trader.triggers import conditions
@@ -33,31 +36,33 @@ from trader.triggers.feed import PriceFeed, contract_record, name_of
 DEFAULT_PORT = 42007
 MAX_STREAMS = 30                     # IB gives about 100 market-data lines, and strategies and holdings need theirs
 EVENTS_AT_ONCE = 500
-PRICES_AT_ONCE = 200                 # of one instrument that wait for this loop; beyond, the oldest are not looked at
 MAX_WAIT_S = 25.0                    # of one request; the command asks again
-RUNNER_HOLDS_S = 60.0                # the most a runner can say it is still there without saying it again
+# A runner says that it is there every ten seconds. Its LLM can do nothing more when it could not say so for 45, and
+# a command that was under way then ends within 120: after 180 nothing of it is left, and another may take over.
+RUNNER_HOLDS_S = 180.0
 _EVENTS = {'SIGNAL': SIGNAL, 'ORDER_FILLED': 'filled', 'ORDER_CANCELLED': 'cancelled', 'ORDER_REJECTED': 'rejected'}
+_LOGS = {SIGNAL: ('SELECT id, payload FROM signals WHERE id > ? ORDER BY id LIMIT ?', 'SELECT MAX(id) FROM signals'),
+         ORDER: ('SELECT rowid, payload FROM broker_event_outbox WHERE rowid > ? ORDER BY rowid LIMIT ?', 'SELECT MAX(rowid) FROM broker_event_outbox')}
 
 
-def recorded_event(row: Tuple) -> Tuple[float, int, Dict[str, Any]]:
-    """``(when, conId, event)`` of a row of the event log. Its time is the wall clock of this machine. A row
-    ORDER_FILLED is one EXECUTION: the order is filled when nothing of it is left."""
-    _number, kind, at, owner, conid, symbol, action, quantity, price, order_id, probability, metadata = row
-    try:
-        said = json.loads(metadata) if metadata else None
-    except ValueError:
-        said = None
-    more = said if isinstance(said, dict) else {}
-    event = {'kind': _EVENTS[kind], 'strategy': str(owner or '').split('|')[0], 'symbol': symbol or '', 'conid': conid,
-             'action': str(action or '').replace('Action.', ''), 'price': price or None, 'currency': more.get('currency')}
-    if event['kind'] == SIGNAL:
-        event['probability'] = probability
+def recorded_event(payload: str) -> Optional[Tuple[float, int, Dict[str, Any]]]:
+    """``(when, conId, event)`` of a row of a log; None for one that no trigger is about. Its time is the wall clock
+    of this machine. A row ORDER_FILLED is one EXECUTION: the order is filled when nothing of it is left."""
+    row = json.loads(payload)
+    kind = _EVENTS.get(row['event_type'])
+    if kind is None:
+        return None
+    at, conid, more = dt.datetime.fromisoformat(row['timestamp']).timestamp(), int(row.get('conid') or 0), row.get('metadata') or {}
+    event = {'kind': kind, 'at': at, 'strategy': str(row.get('strategy_name') or '').split('|')[0], 'symbol': row.get('symbol') or '', 'conid': conid,
+             'action': str(row.get('action') or '').replace('Action.', ''), 'price': row.get('price') or None, 'currency': more.get('currency')}
+    if kind == SIGNAL:
+        event['probability'] = row.get('signal_probability')
     else:
         left = more.get('remaining')
-        event.update(order_id=order_id, quantity=quantity, filled_in_all=more.get('cumulative_filled'), left=left, status=more.get('status'))
-        if event['kind'] == 'filled' and not (left == 0 or (left is None and more.get('status') == 'Filled')):
+        event.update(order_id=row.get('order_id'), quantity=row.get('quantity'), filled_in_all=more.get('cumulative_filled'), left=left, status=more.get('status'))
+        if kind == 'filled' and not (left == 0 or (left is None and more.get('status') == 'Filled')):
             event['kind'] = 'partly_filled'
-    return at.timestamp(), int(conid or 0), event
+    return at, conid, event
 
 
 def day_result_pct(row: Dict[str, Any]) -> Optional[float]:
@@ -93,26 +98,25 @@ class TriggerService:
         # On the address of the strategy service: the two are reached from the same places.
         self.address, self.port = zmq_strategy_rpc_server_address, zmq_trigger_rpc_server_port
         self.clock: Callable[[], float] = time.time
-        self.workers = {source: ThreadPoolExecutor(1, f'trigger-{source}') for source in ('log', 'prices', 'sdk')}
+        self.workers = {source: ThreadPoolExecutor(1, f'trigger-{source}') for source in ('logs', 'prices', 'sdk')}
         self.book: TriggerBook
         self.feed: Any = None
         self.mmr: Any = None
-        self.log: Any = None                                         # reads the trading database, and never writes it
+        self.logs = {SIGNAL: path_of(duckdb_path), ORDER: os.path.realpath(os.path.expanduser(duckdb_path)) + '.execution.sqlite3'}
+        self.opened: Dict[str, sqlite3.Connection] = {}
         self.trouble: Dict[str, str] = {}                            # what cannot be watched just now, by source
-        self.log_state: Any = None                                   # of the event log's file, when it was last read to its end
-        self.log_read_at: Optional[float] = None                     # ... and when that was
-        self.readers: Dict[str, Tuple[str, float]] = {}              # agent -> who takes its calls, and until when nobody else may
-        self.prices: Dict[int, Deque[Dict[str, Any]]] = {}           # that wait for the loop
+        self.read_to: Dict[str, float] = {}                          # kind -> when all there was of it had been read
+        self.prices: Dict[int, List[Dict[str, Any]]] = {}            # conId -> lowest, highest and last since the loop looked
+        self.prices_lock = threading.Lock()
         self.instruments: Dict[int, Dict[str, Any]] = {}             # as the catalogue has them
 
     # ── start and loop ───────────────────────────────────────────────────────
 
-    async def open(self, mmr: Any = None, feed: Any = None, log: Any = None) -> None:
-        from trader.data.duckdb_store import DuckDBConnection
+    async def open(self, mmr: Any = None, feed: Any = None) -> None:
         from trader.sdk import MMR
         self.loop = asyncio.get_running_loop()
         self.something, self.registering = asyncio.Event(), asyncio.Lock()
-        self.book = TriggerBook(os.path.join(os.path.dirname(self.duckdb_path), 'triggers.sqlite'))
+        self.book = TriggerBook(os.path.join(os.path.dirname(os.path.expanduser(self.duckdb_path)), 'triggers.sqlite'))
 
         def connected() -> Any:
             sdk = MMR(timeout=10).connect()                          # it runs a loop of its own: not on this thread
@@ -120,7 +124,6 @@ class TriggerService:
             sdk.numeric_symbol_guard = sdk.chain_lookup_guard = True
             return sdk
         self.mmr = mmr or await self._on('sdk', connected)           # it need not answer yet: each question asks again
-        self.log = log or DuckDBConnection.get_instance(self.duckdb_path)
         self.feed = feed or PriceFeed(await self._on('prices', connected), self.pubsub, self._price)
 
     async def run(self) -> None:
@@ -129,16 +132,15 @@ class TriggerService:
         await server.serve()
         logging.info('trigger_service answers on %s:%s; %s trigger(s) are active', self.address, self.port, len(self.book.active()))
         try:
-            await asyncio.gather(self._every(1.0, 'the event log', self.read_events), self._every(1.0, 'time', self.pass_time),
-                                 self._every(15.0, 'holdings', self.read_holdings), self._every(30.0, 'prices', self.keep_streams))
+            await asyncio.gather(self._every(0.5, 'signals', functools.partial(self.read_log, SIGNAL)), self._every(0.5, 'orders', functools.partial(self.read_log, ORDER)),
+                                 self._every(1.0, 'time', self.pass_time), self._every(15.0, 'holdings', self.read_holdings), self._every(30.0, 'prices', self.keep_streams))
         finally:
             server.close()
             self.feed.stop()
             self.book.close()
 
     async def _every(self, seconds: float, what: str, step: Callable[[], Awaitable[None]]) -> None:
-        """Again and again. A source that fails is trouble once it has failed for ten seconds: a database
-        that is busy for one is read a second later, and nothing is lost."""
+        """Again and again. A source that fails is trouble once it has failed for ten seconds."""
         failing_since: Optional[float] = None
         while True:
             try:
@@ -158,7 +160,7 @@ class TriggerService:
         return await self.loop.run_in_executor(self.workers[source], functools.partial(call, *args, **kwargs))
 
     def _asked(self, *kinds: str) -> List[Trigger]:
-        return [each for each in self.book.active() if any(leaf.kind in kinds for leaf in each.leaves)]
+        return [each for each in self.book.active() if not each.kinds.isdisjoint(kinds)]
 
     def _fired(self, names: List[str]) -> None:
         if names:
@@ -168,129 +170,168 @@ class TriggerService:
     # ── the sources ──────────────────────────────────────────────────────────
 
     def _price(self, conid: int, quote: Dict[str, Any]) -> None:
-        """From the listener's thread. At most ``PRICES_AT_ONCE`` of an instrument wait, whatever the market does."""
-        waiting = self.prices.setdefault(conid, collections.deque(maxlen=PRICES_AT_ONCE))
-        waiting.append(quote)
-        if len(waiting) == 1:
+        """From the listener's thread. While this loop is busy the lowest, the highest and the last price of an instrument
+        are kept: no level that was reached is missed, whatever the market does, and no more than three wait."""
+        with self.prices_lock:
+            seen = self.prices.get(conid)
+            self.prices[conid] = [quote] * 3 if seen is None else [min(seen[0], quote, key=lambda each: each['price']),
+                                                                   max(seen[1], quote, key=lambda each: each['price']), quote]
+        if seen is None:
             self.loop.call_soon_threadsafe(self._look_at_prices, conid)
 
     def _look_at_prices(self, conid: int) -> None:
-        waiting = self.prices[conid]
-        while waiting:
-            quote = waiting[0]
-            self.price(conid, quote)
-            waiting.popleft()
+        with self.prices_lock:
+            seen = self.prices.pop(conid, [])
+        for quote in sorted({id(each): each for each in seen}.values(), key=lambda each: each['at']):
+            try:
+                self.price(conid, quote)
+                self.trouble.pop('what is found', None)
+            except Exception as ex:                 # where it stood before is kept, and the next price is compared with that
+                if 'what is found' not in self.trouble:
+                    logging.warning('triggers: what a price means cannot be written down (%s: %s)', type(ex).__name__, ex)
+                self.trouble['what is found'] = f'{type(ex).__name__}: {ex}'
 
     def price(self, conid: int, quote: Dict[str, Any]) -> None:
         listing = next((each for trigger in self._asked(PRICE) for each in trigger.spec['listings'].values() if each['conId'] == conid), None)
         if listing is not None:
-            self._fired(self.book.level(self.clock(), conid, PRICE, quote['price'], {
-                'kind': PRICE, 'conid': conid, **quote, 'instrument': instrument_of(listing)}))
+            self._fired(self.book.level(quote['at'], conid, PRICE, quote['price'], {
+                'kind': PRICE, 'conid': conid, **quote, 'instrument': instrument_of(listing)}, now=self.clock()))
 
     async def pass_time(self) -> None:
-        self._fired(self.book.tick(self.clock(), self.log_read_at))
+        now = self.clock()
+        if 'prices' not in self.trouble:
+            self.read_to[PRICE] = now
+        self._fired(self.book.tick(now, self.read_to))
         self.something.set()                # a batch may have become ready
 
-    async def read_events(self) -> None:
-        """Only when the file has changed: while it is read, a writer - an exit's audit row, before the exit is
-        sent - finds it locked and comes back 50 to 100 ms later. A read takes 20 ms."""
-        asking = self._asked(SIGNAL, ORDER)
+    def _log(self, kind: str) -> sqlite3.Connection:
+        if kind not in self.opened:
+            if not os.path.exists(self.logs[kind]):
+                raise FileNotFoundError(f'{self.logs[kind]} is not there: has {"strategy_service" if kind == SIGNAL else "trader_service"} started?')
+            self.opened[kind] = sqlite3.connect(self.logs[kind], timeout=0.5, check_same_thread=False, isolation_level=None)
+            self.opened[kind].execute('PRAGMA query_only = ON')
+        return self.opened[kind]
+
+    def _rows_after(self, kind: str, number: int) -> List[Tuple[int, str]]:
+        try:
+            return [tuple(row) for row in self._log(kind).execute(_LOGS[kind][0], [number, EVENTS_AT_ONCE])]
+        except sqlite3.Error:
+            self.opened.pop(kind).close()
+            raise
+
+    def _newest(self, kind: str) -> int:
+        try:
+            return int(self._log(kind).execute(_LOGS[kind][1]).fetchone()[0] or 0)
+        except FileNotFoundError:
+            return 0                        # nothing was ever written; what is written later counts
+
+    async def read_log(self, kind: str) -> None:
+        """All that is new in a log. Only when that is all is it known what did not happen."""
+        asking = self._asked(kind)
         if not asking:
             return
-        began, state = self.clock(), self._log_state()
-        if state is None or state != self.log_state:
-            after = max(self.book.place('event log') or 0, min(trigger.since for trigger in asking))
-            rows = await self._on('log', self._events_after, after)
-            for row in rows:
-                at, conid, event = recorded_event(row)
-                self._fired(self.book.event(min(at, self.clock()), self.clock(), conid, event, place=row[0]))
-            if len(rows) >= EVENTS_AT_ONCE:
-                return                      # there is more, and until it is read nobody knows what did not happen
-            self.log_state = state          # what was written since is another state of the file
-        self.log_read_at = began
-
-    def _log_state(self) -> Optional[Tuple]:
-        """What the file system says of the event log; None when it says nothing."""
-        states = []
-        for path in (self.duckdb_path, f'{self.duckdb_path}.wal'):
-            try:
-                state = os.stat(path)
-                states.append((state.st_mtime_ns, state.st_size, state.st_ino))
-            except OSError:
-                states.append(None)
-        return tuple(states) if any(states) else None
-
-    def _events_after(self, number: int) -> list:
-        return self.log.read_report(
-            'SELECT id, event_type, timestamp, strategy_name, conid, symbol, action, quantity, price, order_id, signal_probability, metadata '
-            f'FROM trading_events WHERE id > ? AND event_type IN ({",".join("?" * len(_EVENTS))}) ORDER BY id LIMIT {EVENTS_AT_ONCE}',
-            [number, *_EVENTS], max_wait_s=0.5)
-
-    def _newest_event(self) -> int:
-        return int(self.log.read_report('SELECT COALESCE(MAX(id), 0) FROM trading_events', max_wait_s=3.0)[0][0])
+        while True:
+            began, after = self.clock(), max(self.book.place(kind) or 0, min(trigger.since.get(kind, 0) for trigger in asking))
+            rows = await self._on('logs', self._rows_after, kind, after)
+            if not rows and after > (newest := await self._on('logs', self._newest, kind)):
+                logging.warning('triggers: the log of %ss ends at %s and was read to %s: another one was put in its place, and is read from its end', kind, newest, after)
+                self.book.set_place(kind, newest)
+                for trigger in asking:
+                    trigger.since[kind] = min(trigger.since.get(kind, 0), newest)
+            for number, payload in rows:
+                try:
+                    said = recorded_event(payload)
+                except (ValueError, KeyError, TypeError, AttributeError) as ex:
+                    said = None             # one that cannot be read does not stand in the way of those after it
+                    logging.warning('triggers: row %s of the log of %ss cannot be read (%s: %s)', number, kind, type(ex).__name__, ex)
+                if said is None:
+                    self.book.set_place(kind, number)
+                else:
+                    self._fired(self.book.event(said[0], self.clock(), said[1], said[2], place=number))
+            if len(rows) < EVENTS_AT_ONCE:
+                self.read_to[kind] = began
+                return
 
     async def read_holdings(self) -> None:
         if not self._asked(POSITION):
             return
-        frame = await self._on('sdk', self.mmr.portfolio)
+        began, frame, unknown = self.clock(), await self._on('sdk', self.mmr.portfolio), []
         for row in ([] if frame is None or frame.empty else frame.to_dict('records')):
             result = day_result_pct(row)
-            if result is None or result != result or not row.get('position'):
+            if not row.get('position'):
                 continue
-            conid, said = int(row['conId']), {
-                'kind': POSITION, 'conid': int(row['conId']), 'symbol': row['symbol'], 'position': row['position'], 'day_pct': round(result, 2),
+            if result is None or result != result:
+                unknown.append(str(row['symbol']))
+                continue
+            conid = int(row['conId'])
+            self._fired(self.book.level(self.clock(), conid, POSITION, result, {
+                'kind': POSITION, 'conid': conid, 'symbol': row['symbol'], 'position': row['position'], 'day_pct': round(result, 2),
                 'day_result': row['dailyPNL'], 'market_price': row.get('mktPrice'), 'currency': row.get('currency'), 'instrument': {
-                    name: value for name, value in {'symbol': row['symbol'], 'conId': int(row['conId']), 'type': row.get('secType'),
-                                                    'currency': row.get('currency'), 'multiplier': row.get('multiplier')}.items() if value}}
-            self._fired(self.book.level(self.clock(), conid, POSITION, result, said))
+                    'symbol': row['symbol'], 'conId': conid, 'type': row.get('secType') or 'not known', 'currency': row.get('currency'), 'quoted_in': 'not known'}}))
+        if unknown:
+            self.trouble['the day of a holding'] = f'IB states no result of the day for {", ".join(unknown[:20])}'
+        else:
+            self.trouble.pop('the day of a holding', None)
+            self.read_to[POSITION] = began
 
     def _contracts(self) -> Dict[int, Contract]:
         return {listing['conId']: Contract(**listing['contract']) for each in self._asked(PRICE) for listing in each.spec['listings'].values()}
 
     async def keep_streams(self) -> None:
         """The streams that the triggers need are open, and no others."""
-        needed = self._contracts()
-        for conid in set(self.feed.wanted) - set(needed):
-            await self._on('prices', self.feed.release, conid)
-        failed = await self._on('prices', self.feed.renew)
-        for conid in set(needed) - set(self.feed.wanted):
-            try:
-                await self._on('prices', self.feed.want, needed[conid])
-            except Exception as ex:
-                failed[conid] = f'{type(ex).__name__}: {ex}'
+        async with self.registering:
+            await self._release_the_rest()
+            needed = self._contracts()
+            failed = await self._on('prices', self.feed.renew)
+            for conid in set(needed) - set(self.feed.wanted):
+                try:
+                    await self._on('prices', self.feed.want, needed[conid])
+                except Exception as ex:
+                    failed[conid] = f'{type(ex).__name__}: {ex}'
         if failed:
             raise ConnectionError('; '.join(f'{needed[conid].symbol if conid in needed else conid}: {why}' for conid, why in failed.items()))
+
+    async def _release_the_rest(self) -> None:
+        for conid in set(self.feed.wanted) - set(self._contracts()):
+            await self._on('prices', self.feed.release, conid)
 
     # ── registering ──────────────────────────────────────────────────────────
 
     async def register(self, agent: str, name: str, spec: dict) -> dict:
         """Register a trigger. What it watches is resolved and looked at first: a ticker that means two
         listings is refused here, and the answer says where each price stands now."""
-        named(agent, 'an agent'), named(name, "a trigger's name")
-        leaves = conditions.leaves(conditions.parse(spec.get('when')))
+        agent, name = named(agent, 'an agent'), named(name, "a trigger's name")
+        tree = conditions.parse(spec.get('when'))
+        leaves, notes = conditions.leaves(tree), []
         async with self.registering:
             listings = {str(leaf.index): await self._on('sdk', self._listing, leaf) for leaf in leaves if leaf.kind == PRICE}
-            streams = {listing['conId'] for listing in listings.values()} | set(self._contracts())
-            if len(streams) > MAX_STREAMS:
-                raise ValueError(f'the active triggers would watch {len(streams)} prices, and {MAX_STREAMS} is the most: IB\'s market-data '
-                                 'lines are for strategies and holdings first. Remove a trigger, or watch signals or holdings')
-            since = await self._on('log', self._newest_event) if any(leaf.kind in (SIGNAL, ORDER) for leaf in leaves) else 0
+            conditions.check_instruments(tree, {int(index): listing['conId'] for index, listing in listings.items()})
+            watched = {listing['conId']: Contract(**listing['contract']) for listing in listings.values()}
+            if watched:
+                await self._release_the_rest()
+                self._has_room_for(set(watched) | set(self._contracts()))
+            since = {kind: await self._on('logs', self._newest, kind) for kind in (SIGNAL, ORDER) if any(leaf.kind == kind for leaf in leaves)}
             trigger = self.book.add(agent, name, {**spec, 'listings': listings}, self.clock(), since)
-            self.log_state = None               # the next look at the log is a read
-        notes = []
-        for listing in {listing['conId']: listing for listing in listings.values()}.values():
-            contract = Contract(**listing['contract'])
-            if contract.conId not in self.feed.wanted:
-                try:
-                    await self._on('prices', self.feed.want, contract)
-                except Exception as ex:
-                    notes.append(f'the price of {name_of(contract)} cannot be streamed ({ex}): it is asked for again every 30 s')
+            for conid, contract in watched.items():
+                if conid not in self.feed.wanted:
+                    try:
+                        await self._on('prices', self.feed.want, contract)
+                    except Exception as ex:
+                        notes.append(f'the price of {name_of(contract)} cannot be streamed ({ex}): it is asked for again every 30 s')
         notes += await self._where_it_stands(trigger)
         patterns = [leaf.subject for leaf in leaves if leaf.kind == SIGNAL]
         if patterns:
             notes += await self._on('sdk', self._strategies_named, patterns)
         return {'trigger': trigger.name, 'agent': trigger.agent, 'expires_at': trigger.expires_at, 'when_busy': trigger.spec['when_busy'],
                 'cooldown_s': trigger.spec['cooldown_s'], 'notes': notes}
+
+    def _has_room_for(self, needed: Set[int]) -> None:
+        """What is open counts until it has ended: a stream whose release was not confirmed runs for up to two minutes more."""
+        streams = needed | self.feed.open()
+        if len(streams) > MAX_STREAMS:
+            raise ValueError(f'{len(streams)} prices would be watched, and {MAX_STREAMS} is the most: IB\'s market-data lines are for strategies and '
+                             'holdings first. Remove a trigger, or watch signals or holdings'
+                             + ('. Some of them are ending: try again in two minutes' if len(needed) <= MAX_STREAMS else ''))
 
     def _listing(self, leaf: conditions.Leaf) -> Dict[str, Any]:
         hints = dict(leaf.listing)
@@ -346,76 +387,83 @@ class TriggerService:
 
     # ── the inbox ────────────────────────────────────────────────────────────
 
-    def _reads(self, agent: str, reader: str, holds_s: float) -> None:
-        """One reader takes the calls of an agent, or two would act on the same one. A newer ``wait`` takes the
-        place of an older one; a runner that says it is there is displaced by nobody."""
-        holder, until = self.readers.get(agent, ('', 0.0))
-        if holder.startswith('run:') and holder != reader and self.clock() < until:
-            raise ValueError(f'`mmr triggers run` takes the calls of {agent}: end it first, or use a name of your own (--as)')
-        self.readers[agent] = (reader, self.clock() + holds_s)
+    def _reads(self, agent: str, reader: str) -> str:
+        """The agent, of whom ``reader`` is the one that takes the calls; ``ValueError`` when that is another."""
+        agent, now = named(agent, 'an agent'), self.clock()
+        self.book.reads(agent, reader, now + (RUNNER_HOLDS_S if reader.startswith('run:') else 0.0), now)
+        return agent
 
-    async def hold(self, agent: str, reader: str, seconds: float) -> bool:
-        """A runner is there for so much longer; 0: it ends."""
-        agent = named(agent, 'an agent')
-        self._reads(agent, reader, min(max(float(seconds), 0.0), RUNNER_HOLDS_S))
+    async def hold(self, agent: str, reader: str, there: bool = True) -> bool:
+        """A runner is there; ``there`` False: it has ended, and nothing of it is left."""
+        agent = self._reads(agent, reader)
+        if not there:
+            self.book.reads(agent, reader, self.clock(), self.clock())
         return True
 
     async def begin(self, agent: str, call: int, reader: str) -> bool:
-        """The runner that holds the agent will act on this call. False: somebody may have acted on it before."""
-        agent = named(agent, 'an agent')
-        self._reads(agent, reader, RUNNER_HOLDS_S)
-        return self.book.begin(agent, int(call), reader, self.clock())
+        """The runner that takes the calls will act on this one. False: that was done twice already."""
+        return self.book.begin(self._reads(agent, reader), int(call), reader, self.clock())
 
-    async def finish(self, agent: str, call: int, outcome: str = '') -> bool:
+    async def finish(self, agent: str, call: int, reader: str, outcome: str = '') -> bool:
         """The agent is done with this call."""
-        self.book.done(agent, int(call), str(outcome or ''), self.clock())
+        self.book.done(self._reads(agent, reader), int(call), str(outcome or ''), self.clock())
         return True
 
-    async def wait(self, agent: str, done: Optional[int] = None, outcome: str = '', timeout_s: float = 0.0, reader: str = '') -> dict:
-        """The next call of the agent, waited for at most ``timeout_s`` (25). ``done``: the call it is done with."""
-        agent, runs = named(agent, 'an agent'), reader.startswith('run:')
-        self._reads(agent, reader, RUNNER_HOLDS_S)
+    async def wait(self, agent: str, reader: str, done: Optional[int] = None, outcome: str = '', timeout_s: float = 0.0, new: bool = True) -> dict:
+        """The next call of the agent, waited for at most ``timeout_s`` (25). ``done``: the call it is done with.
+        ``new`` False: only one that was given before and is not done."""
+        agent = self._reads(agent, reader)
         if done is not None:
             self.book.done(agent, int(done), str(outcome or ''), self.clock())
         until = self.loop.time() + min(max(0.0, float(timeout_s)), MAX_WAIT_S)
         while True:
             self.something.clear()
-            nothing = {'call': None, 'watching': [], 'still_waiting': 0, 'trouble': dict(self.trouble), 'expired': []}
-            if self.readers.get(agent, (reader, 0.0))[0] != reader:
-                return {**nothing, 'why': f'another reader took the calls of {agent}: this one ends', 'replaced': True}
-            call, why = self.book.take(agent, self.clock(), starts=not runs)
-            watching, waiting = [each.name for each in self.book.active(agent)], self.book.waiting(agent)
+            call, why = self.book.take(agent, self.clock(), reader, new) if self.book.reader(agent) == reader else (None, None)
             if call is not None:
-                await self._name_instruments(call)
-                return {**call, 'still_waiting': waiting, 'watching': watching, 'trouble': dict(self.trouble)}
+                await self._name_instruments(call)              # meanwhile another reader may have come, and has been given it as well
+            watching, waiting = [each.name for each in self.book.active(agent)], self.book.waiting(agent)
+            answer = {'call': None, 'watching': watching, 'still_waiting': waiting, 'trouble': dict(self.trouble)}
+            if self.book.reader(agent) != reader:
+                return {**answer, 'why': f'another reader took the calls of {agent}: this one ends', 'replaced': True}
+            if call is not None:
+                return {**answer, **call}
             left = until - self.loop.time()
-            if left <= 0 or (not watching and not waiting):
-                return {**nothing, 'why': why, 'still_waiting': waiting, 'watching': watching, 'expired': self.book.expired_lately(agent, self.clock())}
+            if left <= 0 or not (watching or waiting):
+                return {**answer, 'why': why, 'expired': self.book.expired_lately(agent, self.clock()), 'last_prices': self._last_prices(agent)}
             try:
                 await asyncio.wait_for(self.something.wait(), min(left, 0.5))
             except asyncio.TimeoutError:
                 pass
 
+    def _last_prices(self, agent: str) -> List[Dict[str, Any]]:
+        """Whether the prices of an agent's triggers are still coming, for one that is told of nothing."""
+        now, conids = self.clock(), {listing['conId']: listing for each in self.book.active(agent) for listing in each.spec['listings'].values()}
+        return [{'symbol': instrument_of(listing)['symbol'], 'price': quote.get('price'), 'seconds_ago': round(now - quote['at'], 1) if quote else None}
+                for conid, listing in conids.items() for quote in (self.feed.quotes.get(conid, {}),)]
+
     async def _name_instruments(self, call: Dict[str, Any]) -> None:
-        """The event log has a symbol and a conId, and `F` is a share and its options. What each is comes from the
+        """The logs have a symbol and a conId, and `F` is a share and its options. What each is comes from the
         catalogue, now that somebody reads it; what it does not answer within a few seconds stays a conId."""
         def known(conid: int) -> Dict[str, Any]:
-            rows = self.mmr.resolve(conid)
+            rows = [row for row in self.mmr.resolve(conid, sec_type='') if row.conId == conid]
             return described(rows[0], self._quoted_in(rows[0])) if rows else {}
         events = [event for signal in call['signals'] for found in signal['found'] for event in found['events'] if event.get('conid')]
         until = self.loop.time() + 5.0
         for event in events:
             conid = event['conid']
-            if 'instrument' not in event and conid not in self.instruments and self.loop.time() < until:
+            if event.get('instrument', {}).get('quoted_in', 'not known') != 'not known':
+                continue
+            if conid not in self.instruments and self.loop.time() < until:
                 try:
                     found = await asyncio.wait_for(self._on('sdk', known, conid), until - self.loop.time())
                     if found:
                         self.instruments[conid] = found
                 except Exception as ex:
                     logging.info('triggers: what conId %s is could not be asked (%s: %s)', conid, type(ex).__name__, ex)
-            event.setdefault('instrument', self.instruments.get(conid, {'conId': conid}))
+            event['instrument'] = self.instruments.get(conid) or event.get('instrument') or {'conId': conid, 'type': 'not known', 'quoted_in': 'not known'}
 
     async def listed(self, agent: Optional[str] = None, everything: bool = False) -> dict:
+        agent = None if agent is None else named(agent, 'an agent')
         now, rows = self.clock(), self.book.listed(agent, everything)
         active = {(each.agent, each.name): each for each in self.book.active(agent)}
         for row in rows:
@@ -436,7 +484,7 @@ class TriggerService:
                 'agents': {each: {**self.book.limits(each), 'waiting': self.book.waiting(each)} for each in agents}}
 
     async def calls(self, agent: Optional[str] = None, limit: int = 20) -> list:
-        return self.book.calls(agent, max(1, min(int(limit), 500)))
+        return self.book.calls(None if agent is None else named(agent, 'an agent'), max(1, min(int(limit), 500)))
 
     async def limit(self, agent: str, max_per_day: Optional[int] = None, min_gap_s: Optional[float] = None) -> dict:
         return self.book.limits(agent, max_per_day, min_gap_s)

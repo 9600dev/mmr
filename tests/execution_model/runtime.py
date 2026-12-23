@@ -1713,7 +1713,7 @@ WORLD_MODULES = (
     'trader.data.execution_journal', 'trader.data.fill_pairing', 'trader.data.lock_retry',
     'trader.data.market_data', 'trader.data.market_session', 'trader.data.position_groups',
     'trader.data.proposal_expiry', 'trader.data.proposal_store', 'trader.data.proposal_transitions',
-    'trader.data.server_order_journal', 'trader.data.store', 'trader.data.universe', 'trader.listeners',
+    'trader.data.server_order_journal', 'trader.data.signal_log', 'trader.data.store', 'trader.data.universe', 'trader.listeners',
     'trader.listeners.ib_history_worker', 'trader.listeners.ib_informational', 'trader.listeners.ibreactive',
     'trader.messaging', 'trader.messaging.clientserver', 'trader.messaging.strategy_service_api',
     'trader.messaging.trader_service_api', 'trader.objects', 'trader.strategy', 'trader.strategy.auto_executor',
@@ -1750,6 +1750,8 @@ DEFERRED = (
     # the strategy callback worker's as well, and that is the strategy service's side too).
     'trader.trading.emergency_quantity', 'trader.trading.executor_account', 'trader.trading.order_status',
     'trader.trading.signal_codec', 'trader.trading.signal_decision',
+    # Written by the strategy service alone, for `mmr triggers`; no order and no exit reads it.
+    'trader.data.signal_log',
 )
 
 # A clock read on ANY object (but ``asyncio``, whose sleep is the loop's): ``datetime.now``,

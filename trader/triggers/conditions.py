@@ -33,10 +33,10 @@ import itertools
 import math
 import re
 from dataclasses import dataclass, field
-from typing import Any, Dict, Iterable, List, Optional, Sequence, Tuple
+from typing import Any, Callable, Dict, Iterable, List, Optional, Sequence, Tuple
 
 MAX_LEAVES = 20
-MAX_TIMES = 500
+MAX_TIMES = 50
 MAX_WINDOW_S = 7 * 86400.0
 _UNITS = {'s': 1, 'm': 60, 'h': 3600, 'd': 86400}
 
@@ -108,7 +108,7 @@ def seconds(value: Any, what: str = 'a duration') -> float:
     """``90``, ``"90s"``, ``"10m"``, ``"2h"``, ``"1d"``."""
     found = None if isinstance(value, bool) else re.fullmatch(r'\s*(\d+(?:\.\d+)?)\s*([smhd]?)\s*', str(value))
     result = float(found[1]) * _UNITS.get(found[2] or 's', 1) if found else 0.0
-    if not result > 0:
+    if not 0 < result < math.inf:
         raise ValueError(f'{what} is a number of seconds or like "90s", "10m", "2h", "1d"; not {value!r}')
     return result
 
@@ -235,24 +235,49 @@ def parse(document: Any) -> Any:
         if same and any(isinstance(part, Join) and not _of_one_instrument(part) for part in parts):
             raise ValueError(f'"{how}" joins things about one instrument, and a join inside it says "same_symbol": false: '
                                'say it here too')
-        if same and _instruments(join) == set():
+        if same and _instruments(join, _symbol_of) == set():
             named = sorted({leaf.names_an_instrument for leaf in leaves(join)} - {''})
             raise ValueError(f'{" and ".join(named)} are different instruments, and "{how}" joins things about one: '
                                'state "same_symbol": false')
+        least = max(map(_shortest, parts))
+        if how != 'after' and least > within:
+            raise ValueError(f'"{how}" is within {within:g} s, and a part of it takes {least:g} s by itself')
         return join
 
     return read(document)
+
+
+def check_instruments(node: Any, conids: Dict[int, int]) -> None:
+    """``ValueError`` where a join about one instrument watches the prices of two: ES in March and ES in June have one
+    name. ``conids``: the contract that each price leaf was resolved to."""
+    if isinstance(node, Join):
+        for part in node.parts:
+            check_instruments(part, conids)
+        if node.how != 'any' and node.same_symbol and _instruments(node, lambda leaf: str(conids.get(leaf.index, ''))) == set():
+            raise ValueError(f'"{node.how}" joins things about one instrument, and these prices are of two: state "same_symbol": false')
+
+
+def _symbol_of(leaf: Leaf) -> str:
+    return leaf.names_an_instrument.upper()
+
+
+def _shortest(node: Any) -> float:
+    """The least time a match of it takes."""
+    if isinstance(node, Leaf):
+        return 0.0
+    parts = list(map(_shortest, node.parts))
+    return node.within if node.how == 'after' else min(parts) if node.how == 'any' else sum(parts) if node.how == 'then' else max(parts)
 
 
 def _of_one_instrument(node: Any) -> bool:
     return isinstance(node, Leaf) or ((node.how == 'any' or node.same_symbol) and all(map(_of_one_instrument, node.parts)))
 
 
-def _instruments(node: Any) -> Optional[set]:
-    """The symbols a match of it can be about; None: any."""
+def _instruments(node: Any, name: Callable[[Leaf], str]) -> Optional[set]:
+    """The instruments a match of it can be about; None: any."""
     if isinstance(node, Leaf):
-        return {node.names_an_instrument.upper()} if node.names_an_instrument else None
-    parts = [_instruments(part) for part in node.parts]
+        return {name(node)} if name(node) else None
+    parts = [_instruments(part, name) for part in node.parts]
     if node.how == 'any':
         return None if None in parts else set().union(*parts)
     named = [part for part in parts if part is not None]
@@ -360,7 +385,15 @@ def _together(matches: Sequence[Match]) -> Match:
 
 def waits_for_nothing(node: Any) -> bool:
     """Can the passing of time alone complete it (an ``after`` ... ``unless``)?"""
-    return isinstance(node, Join) and (node.how == 'after' or any(map(waits_for_nothing, node.parts)))
+    return bool(waits(node))
+
+
+def waits(node: Any) -> List[Tuple[Tuple[int, ...], float]]:
+    """Of every ``after``: the leaves that begin it, and how long after one of them it is complete."""
+    if isinstance(node, Leaf):
+        return []
+    here = [(tuple(leaf.index for leaf in leaves(node.parts[0])), node.within)] if node.how == 'after' else []
+    return here + [each for part in node.parts for each in waits(part)]
 
 
 # ── what an event is to a leaf ───────────────────────────────────────────────

@@ -13,6 +13,7 @@ import datetime as dt
 import json
 import math
 import os
+import re
 import shlex
 import signal
 import subprocess
@@ -59,12 +60,20 @@ def _duration(text: str) -> float:
         raise argparse.ArgumentTypeError(str(ex))
 
 
+def _minutes(text: str) -> float:
+    if not 10 <= (time_s := _duration(text)) <= 3600:
+        raise argparse.ArgumentTypeError(f'from 10s to 1h, not {text!r}')
+    return time_s
+
+
 def _three(text: str, what: str, tests: Dict[str, str], subject: str) -> Dict[str, Any]:
     parts = str(text).rsplit(None, 2)
     test = tests.get(parts[1].lower()) if len(parts) == 3 else None
     in_percent = test is not None and test.endswith('_pct')
     try:
-        number = float(parts[2].removesuffix('%').replace(',', '')) if test and parts[2].endswith('%') == in_percent else math.nan
+        figure = parts[2].removesuffix('%') if test and parts[2].endswith('%') == in_percent else ''
+        # 1,250.5 is a number; what 1,5 is depends on who writes it.
+        number = float(figure.replace(',', '')) if re.fullmatch(r'\d+(\.\d+)?|\.\d+|\d{1,3}(,\d{3})+(\.\d+)?', figure) else math.nan
     except ValueError:
         number = math.nan
     if not math.isfinite(number):
@@ -151,8 +160,8 @@ def add_parser(sub: Any, formatter: Any) -> None:
     run.add_argument('--with', dest='harness', default='claude', help='claude or codex, each with mmr as its only tool; or a command that reads the prompt on standard input')
     run.add_argument('--unconfined', action='store_true', help='With such a command: MMR cannot keep it from anything it can do on this machine')
     run.add_argument('--model', default='', help='The model of claude or codex; theirs if nothing is stated')
-    run.add_argument('--time', type=_duration, default=600.0, help=f'How long one call may take: {NO_TIME} (default 10m)')
-    run.add_argument('--max-usd', type=_usd, default=2.0, help='What one call may cost (default 2). Claude keeps to it; one that does not say what it cost counts as this much')
+    run.add_argument('--time', type=_minutes, default=600.0, help=f'How long one call may take: {NO_TIME} (default 10m)')
+    run.add_argument('--max-usd', type=_usd, default=2.0, help='What one call may cost (default 2). claude keeps to it. Codex does not say what it cost: each call counts as this much, whatever it was')
     run.add_argument('--max-usd-per-day', type=_usd, default=20.0, help='And all calls in 24 hours (default 20): a call that may not fit waits')
     limit = action('limit', 'How often you are called at most')
     limit.add_argument('--max-per-day', type=int, default=None, help='Calls in 24 hours (200 if nothing is stated)')
@@ -209,9 +218,11 @@ def dated(value: Any) -> Any:
 
 def in_words(event: Dict[str, Any]) -> str:
     kind, symbol, price, what = event.get('kind'), event.get('symbol') or event.get('conid'), event.get('price'), event.get('instrument') or {}
-    if what.get('type') not in (None, 'STK', 'CASH'):
+    if what.get('type', 'not known') == 'not known':
+        symbol = f'{symbol} (conId {event["conid"]})' if event.get('conid') else symbol
+    elif what['type'] not in ('STK', 'CASH'):
         symbol = ' '.join(str(part) for part in (symbol, what.get('last_trade'), f'{what["strike"]:g}' if what.get('strike') else None, what.get('right'), what['type']) if part)
-    unit = f' {what["quoted_in"]}' if what.get('quoted_in') and what.get('type') != 'CASH' else ''
+    unit = f' {what["quoted_in"]}' if what.get('quoted_in', 'not known') != 'not known' and what.get('type') != 'CASH' else ''
     if kind == 'price':
         was = f' (was {event["was"]:g})' if event.get('was') is not None else ''
         return f'{symbol} is at {price:g}{unit}{was}' + (f', {event["data"]} data' if event.get('data') else '')
@@ -245,22 +256,23 @@ def document_in_words(node: Any) -> str:
 # ── what is attached ─────────────────────────────────────────────────────────
 
 MAX_ATTACHED, ATTACHED_CHARS, ATTACHED_SECONDS = 10, 20_000, 40
-# Each reads, ends by itself and leaves nothing behind. The role table's READ is wider: `portfolio-diff` moves the
-# baseline that everybody compares with, `depth` draws a picture, `listen` does not end.
-ATTACHABLE = frozenset([(name, None) for name in (
-    'snapshot', 'portfolio-snapshot', 'portfolio', 'positions', 'orders', 'trades', 'status', 'portfolio-risk', 'session', 'resolve', 'news', 'ideas', 'scan',
-    'movers', 'proposals', 'strategies', 'market-hours', 'reservations')] + [(name, action) for name, actions in {
-        'proposals': ('show',), 'strategies': ('signals', 'pnl', 'fills', 'intents'), 'data': ('query', 'status', 'summary'), 'universe': ('list', 'show'),
-        'group': ('list', 'show'), 'options': ('expirations', 'chain', 'snapshot', 'implied'), 'forex': ('snapshot', 'quote', 'convert', 'movers'),
-        'financials': ('balance', 'income', 'cashflow', 'ratios', 'filing'), 'reservations': ('list',)}.items() for action in actions])
+# Each asks a service or a vendor, ends by itself and changes nothing, not even that a proposal has expired (which
+# `proposals` writes down) or a table that is not there yet (which every command on the trading database makes).
+ATTACHABLE = frozenset([(name, None) for name in ('snapshot', 'portfolio-snapshot', 'portfolio', 'positions', 'orders', 'trades', 'account', 'market-hours',
+                                                  'resolve', 'news', 'scan', 'movers', 'reservations')] + [(name, action) for name, actions in {
+    'options': ('expirations', 'chain', 'snapshot', 'implied'), 'forex': ('snapshot', 'quote', 'convert', 'movers'),
+    'financials': ('balance', 'income', 'cashflow', 'ratios', 'filing'), 'reservations': ('list',)}.items() for action in actions])
 
 
 def attached_words(command: str, event: Dict[str, Any]) -> List[str]:
-    """The command for what fired. ``ValueError`` where its symbol alone would be another instrument."""
+    """The command for what fired. ``ValueError`` where its symbol alone could be another instrument."""
     what = event.get('instrument') or {}
-    if '{symbol}' in command and '{sectype}' not in command and '--sectype' not in command and what.get('type') not in (None, 'STK'):
-        raise ValueError(f'{event.get("symbol")} is {what["type"]} here (conId {event.get("conid")}), and its symbol alone means a stock: '
+    kind, currency = what.get('type', 'not known'), what.get('currency')
+    if '{symbol}' in command and '{sectype}' not in command and '--sectype' not in command and kind != 'STK':
+        raise ValueError(f'what {event.get("symbol")} is here: {kind} (conId {event.get("conid")}). Its symbol alone means a stock: '
                          'state {sectype} in the command, and for a future its month')
+    if '{symbol}' in command and currency != 'USD' and not any(word in command for word in ('{currency}', '--currency', '{exchange}', '--exchange')):
+        raise ValueError(f'{event.get("symbol")} is in {currency or "a currency that is not known"} here, and its symbol alone may be another listing: state {{currency}} in the command')
     values = {'symbol': event.get('symbol'), 'conid': event.get('conid'), 'currency': what.get('currency'), 'exchange': what.get('exchange'), 'sectype': what.get('type')}
     words = shlex.split(command)
     for name, value in values.items():
@@ -272,11 +284,11 @@ def attached_words(command: str, event: Dict[str, Any]) -> List[str]:
 
 def only_reads(words: List[str]) -> None:
     """``ValueError`` unless this is a command of ``mmr`` that may be attached."""
-    from trader.triggers.gate import command_of
-    read = command_of(words) if words and not words[0].startswith('-') else None
-    if read is None or (read[0], read[1]) not in ATTACHABLE or read[2] != 'READ':
-        raise ValueError(f'--attach runs a command that only reads and ends, like "snapshot {{symbol}}" or "portfolio-snapshot"; '
-                         f'not {shlex.join(words)!r}. There are: ' + ', '.join(sorted(' '.join(filter(None, each)) for each in ATTACHABLE if each[1] or (each[0], 'show') not in ATTACHABLE)))
+    from trader.triggers import gate
+    line = gate.read(words) if words and not words[0].startswith('-') else None
+    if line is None or (line.command, line.action) not in ATTACHABLE or line.capability != 'READ':
+        raise ValueError(f'--attach runs a command that only asks and ends, like "snapshot {{symbol}}" or "portfolio-snapshot"; '
+                         f'not {shlex.join(words)[:200]!r}. There are: ' + ', '.join(sorted(' '.join(filter(None, each)) for each in ATTACHABLE)))
 
 
 def attached(signals: List[Dict[str, Any]]) -> Dict[str, Any]:
@@ -287,6 +299,8 @@ def attached(signals: List[Dict[str, Any]]) -> Dict[str, Any]:
         events = [event for found in signal_['found'] for event in found['events']]
         for command in signal_['attach']:
             for event in (events if '{' in command else events[-1:]):
+                if len(lines) > MAX_ATTACHED:
+                    break
                 # Judged here and not in the workers: the parser is asked with the screen turned away, which is the whole process's.
                 try:
                     words = attached_words(command, event)
@@ -317,19 +331,19 @@ def attached(signals: List[Dict[str, Any]]) -> Dict[str, Any]:
     with ThreadPoolExecutor(MAX_ATTACHED) as workers:
         answers.update(zip(chosen, workers.map(run, chosen.values())))
     if len(lines) > len(chosen):
-        answers['not run'] = {'error': f'{len(lines) - len(chosen)} more commands: at most {MAX_ATTACHED} are run for a call'}
+        answers['not run'] = {'error': f'there are more commands: at most {MAX_ATTACHED} are run for a call'}
     return answers
 
 
 # ── the command ──────────────────────────────────────────────────────────────
 
-def wait_for_call(client: TriggerClient, agent: str, timeout: float, done: Optional[int], outcome: str) -> Dict[str, Any]:
+def wait_for_call(client: TriggerClient, agent: str, timeout: float, done: Optional[int], outcome: str, new: bool = True) -> Dict[str, Any]:
     """The next call, or the last answer that there is none. A service that stops answering while it is waited
     for (a restart of the stack) is asked again for a minute; one that never answered is an error at once."""
     until, lost_since = time.monotonic() + timeout, None
     while True:
         try:
-            answer = client.ask('wait', agent, done, outcome, max(0.0, min(20.0, until - time.monotonic())), client.reader)
+            answer = client.ask('wait', agent, client.reader, done, outcome, max(0.0, min(20.0, until - time.monotonic())), new)
         except (ConnectionError, TimeoutError):
             lost_since = lost_since or time.monotonic()
             if not client.answered or time.monotonic() - lost_since > 60:
@@ -399,18 +413,20 @@ def _in_full(answer: Dict[str, Any], agent: str) -> Dict[str, Any]:
 
 class _Desk:
     """The service, for the runner. While it is there it says so every ten seconds, on a connection of its own:
-    nobody else is given the agent's calls then, and 30 s after it is gone somebody can be."""
+    nobody else is given the agent's calls then. A gate that is open is told as well, and shuts itself when it
+    was not for ``gate.SHUTS_AFTER_S``: long before the service lets another runner in."""
 
-    HOLDS_S = 30.0
+    BEAT_S = 10.0
 
     def __init__(self, agent: str, client: TriggerClient, beats: TriggerClient):
         self.agent, self.client, self.beats = agent, client, beats
         client.reader = client.reader.replace('wait:', 'run:')
+        self.lost, self.gate = '', None
         self.ended = threading.Event()
         self.beating = threading.Thread(target=self._beat, name='trigger-runner', daemon=True)
 
     def __enter__(self) -> '_Desk':
-        self.client.ask('hold', self.agent, self.client.reader, self.HOLDS_S)
+        self.client.ask('hold', self.agent, self.client.reader)
         self.beating.start()
         return self
 
@@ -418,20 +434,25 @@ class _Desk:
         self.ended.set()
         self.beating.join(timeout=5)
         try:
-            self.client.ask('hold', self.agent, self.client.reader, 0.0, timeout=2.0)
+            self.client.ask('hold', self.agent, self.client.reader, False, timeout=2.0)
         except (ConnectionError, TimeoutError, ValueError):
             pass                                             # it runs out by itself
 
     def _beat(self) -> None:
-        while not self.ended.wait(self.HOLDS_S / 3):
+        while not self.ended.wait(self.BEAT_S):
             try:
-                self.beats.ask('hold', self.agent, self.client.reader, self.HOLDS_S, timeout=5.0)
-            except (ConnectionError, TimeoutError, ValueError):
-                self.beats.close()                           # a service that restarts has forgotten who holds what: it is told again
+                self.beats.ask('hold', self.agent, self.client.reader, timeout=5.0)
+                open_now = self.gate
+                if open_now is not None:
+                    open_now.still()
+            except (ConnectionError, TimeoutError):
+                self.beats.close()                           # asked again on a new connection
+            except ValueError as ex:
+                self.lost = str(ex)
         self.beats.close()
 
-    def next_call(self) -> Dict[str, Any]:
-        return wait_for_call(self.client, self.agent, 60.0, None, '')
+    def next_call(self, new: bool) -> Dict[str, Any]:
+        return wait_for_call(self.client, self.agent, 60.0 if new else 0.0, None, '', new)
 
     def in_full(self, call: Dict[str, Any]) -> Dict[str, Any]:
         return _in_full(call, self.agent)
@@ -440,7 +461,7 @@ class _Desk:
         return self.client.ask('begin', self.agent, call, self.client.reader)
 
     def finish(self, call: int, outcome: str) -> None:
-        self.client.ask('finish', self.agent, call, outcome)
+        self.client.ask('finish', self.agent, call, self.client.reader, outcome)
 
 
 def _run(args: argparse.Namespace, agent: str, client: TriggerClient, beats: TriggerClient) -> int:
@@ -474,13 +495,16 @@ def _wait(args: argparse.Namespace, agent: str, client: TriggerClient, say: Call
         why = answer.get('why') or ('nothing fired' if answer['watching'] or answer['still_waiting'] else 'nothing is watched: every trigger has fired, expired or been removed')
         more = [f'  {each["trigger"]} expired {_when(each["expired_at"])} and had never fired' for each in answer.get('expired', [])]
         more += [f'  {what} cannot be read just now: {said}' for what, said in answer.get('trouble', {}).items()]
+        more += [f'  the last price of {each["symbol"]} came {each["seconds_ago"] / 60:.0f} min ago' if each['seconds_ago'] is not None else f'  no price of {each["symbol"]} has come'
+                 for each in answer.get('last_prices', []) if each['seconds_ago'] is None or each['seconds_ago'] > 120]
         say(dated({**answer, 'why': why}), 'No call', [why, *more])
         return
     data = _in_full(answer, agent)
     signals = data['signals']
-    lines = [f'Call {answer["call"]}' + (' (given before, and not done)' if answer['again'] else '')]
+    lines = [f'Call {answer["call"]}' + (' (given before, and not done: whoever had it may have acted)' if answer['again'] else '')]
     for signal in signals:
-        lines += [f'  {signal["trigger"]}: {"; ".join(signal["what"])}' + (f'  [{signal["merged"]} signals since {signal["first_at"]}]' if signal['merged'] > 1 else '')]
+        lines += [f'  {signal["trigger"]}: {"; ".join(signal["what"])}' + (f'  [{signal["merged"]} signals since {signal["first_at"]}'
+                                                                              + (f', {signal["not_shown"]} not shown' if signal['not_shown'] else '') + ']' if signal['merged'] > 1 else '')]
         lines += [f'    {name}: {signal[name]}' for name in ('ask', 'note') if signal[name]]
     lines += [f'  dropped while you were busy: {each["signals"]} of {each["trigger"]}' for each in answer.get('dropped', [])]
     lines += [f'  $ mmr {command}\n{json.dumps(result, indent=2)[:4000]}' for command, result in data['attached'].items()]

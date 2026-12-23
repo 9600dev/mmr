@@ -2,8 +2,8 @@
 
 An AGENT (a name; ``default`` unless one is stated) registers triggers and takes CALLS. A call
 is one answer to "is there something for me": every signal that is ready, together. It is given
-again until the agent says that it is done with it. A call is STARTED once somebody may have acted
-on it; one that was handed over and never started can be made as if for the first time.
+again until the agent says that it is done with it. A call is BEGUN once somebody may have acted
+on it; one that was handed over and never begun can be made as if for the first time.
 
 WHILE THE AGENT IS BUSY signals keep coming, and each trigger says what becomes of its own:
 
@@ -12,15 +12,17 @@ WHILE THE AGENT IS BUSY signals keep coming, and each trigger says what becomes 
     queue[:N]           each is a call of its own, in order; beyond N the oldest is dropped
     drop                nothing is kept while the agent is busy with a call
 
-Nothing disappears in silence: a signal says how many it stands for (``merged``) and since when,
-and the next call names what was dropped. A trigger on orders or holdings may not drop.
+Nothing disappears in silence: a signal says how many it stands for (``merged``), since when, and
+how many of them it does not show; the next call names what was dropped. A trigger on orders or
+holdings may not drop.
 
 TWO TIMES. ``at`` is when a thing happened; ``now`` is when it is dealt with. Conditions are about
-the first, waiting and limits about the second. What did NOT happen is judged only up to the
-moment the event log is known to have been read to (``read_until``), never on an unread stretch.
+the first, waiting and limits about the second. What did NOT happen is judged only up to the moment
+to which every source of the trigger is ``known`` to have been read to its end. A row that turns up
+after that counts as from that moment: what was decided stands.
 
 One process owns the file (trader.trigger_service) and calls every method on one thread. Each
-input is one transaction: all of what it did is written, with the place in the log, or none.
+input is one transaction: all of what it did is written, with its place in the log, or none.
 """
 
 from __future__ import annotations
@@ -32,7 +34,7 @@ import math
 import re
 import sqlite3
 from dataclasses import dataclass, field, replace
-from typing import Any, Dict, Iterator, List, Optional, Tuple
+from typing import Any, Dict, Iterator, List, Optional, Tuple, Union
 
 from trader.triggers import conditions
 from trader.triggers.conditions import ORDER, POSITION, PRICE, SIGNAL, Leaf, Occurrence
@@ -41,37 +43,41 @@ LATEST, BATCH, QUEUE, DROP = 'latest', 'batch', 'queue', 'drop'
 MAX_TRIGGERS = 100                    # active ones, of all agents
 MAX_LIFE_S = 90 * 86400.0
 PRICE_COOLDOWN_S = 60.0               # of a price or a holding that repeats, when none is stated
-MAX_KEPT = 2000                       # events of one trigger that wait for the rest of its condition
+MAX_KEPT = 1000                       # events of one trigger that wait for the rest of its condition
 MAX_BATCHES = 20                      # of one trigger that wait: after that the newest takes in what comes
-SETTLES_S = 2.0                       # a row of the event log can be written this long after its moment
+MAX_WAITING = 500                     # signals of an agent that nobody collects: until it does, it registers nothing more
+SETTLES_S = 2.0                       # a row can be written this long after its moment
 MAX_CHOSEN = 50                       # signals in one call; the rest is the next one's
-KEPT_S = 90 * 86400.0                 # how long what is over can be looked up
+KEPT_S = 90 * 86400.0                 # how long what is over can be looked up, and what nobody collects is kept
 SHOWN = 20                            # single events named in one signal
 _ACTIVE, _DONE, _REMOVED, _EXPIRED = 'active', 'fired', 'removed', 'expired'
+_VERSION = 1
 
 _SCHEMA = '''
 CREATE TABLE IF NOT EXISTS triggers (
-    id INTEGER PRIMARY KEY, agent TEXT NOT NULL, name TEXT NOT NULL, spec TEXT NOT NULL, state TEXT NOT NULL,
-    created_at REAL NOT NULL, expires_at REAL NOT NULL, since INTEGER NOT NULL, fired INTEGER NOT NULL DEFAULT 0, last_fired_at REAL,
+    id INTEGER PRIMARY KEY AUTOINCREMENT, agent TEXT NOT NULL, name TEXT NOT NULL, spec TEXT NOT NULL, state TEXT NOT NULL,
+    created_at REAL NOT NULL, expires_at REAL NOT NULL, since TEXT NOT NULL, fired INTEGER NOT NULL DEFAULT 0, last_fired_at REAL,
     dropped INTEGER NOT NULL DEFAULT 0, dropped_said INTEGER NOT NULL DEFAULT 0, watched TEXT NOT NULL DEFAULT '{}');
 CREATE UNIQUE INDEX IF NOT EXISTS one_active_name ON triggers (agent, name) WHERE state = 'active';
 CREATE INDEX IF NOT EXISTS by_state ON triggers (state);
+CREATE INDEX IF NOT EXISTS with_losses ON triggers (agent) WHERE dropped > dropped_said;
 CREATE TABLE IF NOT EXISTS happened (
     trigger_id INTEGER NOT NULL, number INTEGER NOT NULL, at REAL NOT NULL, leaves TEXT NOT NULL, conid INTEGER NOT NULL,
     symbol TEXT NOT NULL, spent INTEGER NOT NULL, data TEXT NOT NULL, PRIMARY KEY (trigger_id, number)) WITHOUT ROWID;
 CREATE TABLE IF NOT EXISTS inbox (
-    id INTEGER PRIMARY KEY, trigger_id INTEGER NOT NULL, agent TEXT NOT NULL, priority INTEGER NOT NULL, how TEXT NOT NULL,
+    id INTEGER PRIMARY KEY AUTOINCREMENT, trigger_id INTEGER NOT NULL, agent TEXT NOT NULL, priority INTEGER NOT NULL, how TEXT NOT NULL,
     first_at REAL NOT NULL, last_at REAL NOT NULL, ready_at REAL NOT NULL, merged INTEGER NOT NULL DEFAULT 1, events TEXT NOT NULL,
     call_id INTEGER);
 CREATE INDEX IF NOT EXISTS waiting ON inbox (agent, priority DESC, id) WHERE call_id IS NULL;
 CREATE INDEX IF NOT EXISTS of_a_trigger ON inbox (trigger_id, call_id);
 CREATE INDEX IF NOT EXISTS of_a_call ON inbox (call_id) WHERE call_id IS NOT NULL;
 CREATE TABLE IF NOT EXISTS calls (
-    id INTEGER PRIMARY KEY, agent TEXT NOT NULL, given_at REAL NOT NULL, times INTEGER NOT NULL DEFAULT 1, started_at REAL, started_by TEXT,
-    done_at REAL, outcome TEXT NOT NULL DEFAULT '', content TEXT NOT NULL);
+    id INTEGER PRIMARY KEY AUTOINCREMENT, agent TEXT NOT NULL, given_at REAL NOT NULL, times INTEGER NOT NULL DEFAULT 1,
+    begun INTEGER NOT NULL DEFAULT 0, begun_by TEXT, begun_at REAL, done_at REAL, outcome TEXT NOT NULL DEFAULT '', content TEXT NOT NULL);
 CREATE INDEX IF NOT EXISTS of_an_agent ON calls (agent, given_at);
 CREATE INDEX IF NOT EXISTS not_done ON calls (agent, id) WHERE done_at IS NULL;
 CREATE TABLE IF NOT EXISTS agents (agent TEXT PRIMARY KEY, max_per_day INTEGER NOT NULL, min_gap_s REAL NOT NULL);
+CREATE TABLE IF NOT EXISTS readers (agent TEXT PRIMARY KEY, reader TEXT NOT NULL, until REAL NOT NULL);
 CREATE TABLE IF NOT EXISTS place (name TEXT PRIMARY KEY, value INTEGER NOT NULL);
 '''
 
@@ -85,7 +91,7 @@ class Trigger:
     state: str
     created_at: float
     expires_at: float
-    since: int                                   # the newest event of the log when it was registered: older ones are not its
+    since: Dict[str, int]                        # kind -> the newest row of its log when this was registered: older ones are not its
     fired: int
     last_fired_at: Optional[float]
     dropped: int
@@ -94,15 +100,16 @@ class Trigger:
     happened: List[Occurrence] = field(default_factory=list)            # in order of their moment
     leaves: List[Leaf] = field(default_factory=list)
     window: float = 0.0
-    waits: bool = False                          # can it be complete by something NOT happening?
-    reads_the_log: bool = False
+    waits: List[Tuple[Tuple[int, ...], float]] = field(default_factory=list)      # what can be complete by something NOT happening
+    kinds: frozenset = frozenset()
+    looked: float = -math.inf                    # up to when what was due has been looked at
 
 
 def named(text: Any, what: str) -> str:
     """The one spelling of a name; ``ValueError`` for what is none."""
     name = str(text or '').strip()
     if not re.fullmatch(r'[A-Za-z0-9][A-Za-z0-9._-]{0,39}', name):
-        raise ValueError(f'{what} is 1 to 40 letters, digits, dots, dashes or underscores, not {str(text)!r}')
+        raise ValueError(f'{what} is 1 to 40 letters, digits, dots, dashes or underscores, not {str(text)[:60]!r}')
     return name
 
 
@@ -128,7 +135,7 @@ def when_busy(stated: Any, leaves: List[Leaf]) -> Dict[str, Any]:
             raise ValueError
     except ValueError:
         raise ValueError(f'when busy: latest, batch[:SECONDS[:MAX]] (at most 1h and 100), queue[:MAX] (at most 500) or drop; '
-                      f'not {stated!r}') from None
+                         f'not {stated!r}') from None
     if not may_drop and how in (DROP, LATEST):
         raise ValueError(f'"{how}" loses signals, and this trigger is about orders or holdings: use batch or queue')
     return answer
@@ -140,10 +147,15 @@ class TriggerBook:
     def __init__(self, path: str):
         self.db = sqlite3.connect(path, isolation_level=None, check_same_thread=False)
         self.db.row_factory = sqlite3.Row
+        version = self.db.execute('PRAGMA user_version').fetchone()[0]
+        if version not in (0, _VERSION) or (version == 0 and self.db.execute("SELECT 1 FROM sqlite_master WHERE type = 'table'").fetchone()):
+            self.db.close()
+            raise ValueError(f'{path} was written by another version of the triggers ({version}, this is {_VERSION}): move it away to start with an empty inbox')
         self.db.execute('PRAGMA journal_mode=WAL')
         self.db.execute('PRAGMA synchronous=NORMAL')
         self.db.executescript(_SCHEMA)
-        self.read_until = -math.inf              # up to when the event log has been read, by the clock
+        self.db.execute(f'PRAGMA user_version = {_VERSION}')
+        self.known: Dict[str, float] = {}                    # kind -> up to when what happened of it is known
         self._tidied_at = -math.inf
         self._load()
 
@@ -162,17 +174,18 @@ class TriggerBook:
             yield
             self.db.execute('COMMIT')
         except BaseException:
-            self.db.execute('ROLLBACK')
+            if self.db.in_transaction:                       # a full disk has rolled it back by itself
+                self.db.execute('ROLLBACK')
             self._load()
             raise
 
     def _read(self, row) -> Trigger:
         fields = {name: row[name] for name in row.keys() if name != 'dropped_said'}
-        trigger = Trigger(**{**fields, 'spec': json.loads(row['spec']), 'watched': json.loads(row['watched'])})
+        trigger = Trigger(**{**fields, **{name: json.loads(row[name]) for name in ('spec', 'watched', 'since')}})
         trigger.tree = conditions.parse(trigger.spec['when'])
         trigger.leaves = conditions.leaves(trigger.tree)
-        trigger.window, trigger.waits = conditions.longest_window(trigger.tree), conditions.waits_for_nothing(trigger.tree)
-        trigger.reads_the_log = any(leaf.kind in (SIGNAL, ORDER) for leaf in trigger.leaves)
+        trigger.kinds = frozenset(leaf.kind for leaf in trigger.leaves)
+        trigger.window, trigger.waits = conditions.longest_window(trigger.tree), conditions.waits(trigger.tree)
         trigger.happened = [Occurrence(each['number'], each['at'], tuple(json.loads(each['leaves'])), each['conid'], each['symbol'],
                                        bool(each['spent']), json.loads(each['data'])) for each in self.db.execute(
             'SELECT * FROM happened WHERE trigger_id = ? ORDER BY at, number', [trigger.id])]
@@ -183,15 +196,17 @@ class TriggerBook:
     def active(self, agent: Optional[str] = None) -> List[Trigger]:
         return [each for each in self._active.values() if agent is None or each.agent == agent]
 
-    def add(self, agent: str, name: str, spec: Dict[str, Any], now: float, since: int = 0) -> Trigger:
+    def add(self, agent: str, name: str, spec: Dict[str, Any], now: float, since: Optional[Dict[str, int]] = None) -> Trigger:
         """``spec``: ``when`` (a condition), ``expires_s``, and optionally ``ask``, ``note``, ``attach``, ``repeat``,
         ``cooldown_s``, ``priority``, ``when_busy``; and ``listings``, what a price leaf was resolved to. ``since``:
-        the newest event of the log; what is older is not this trigger's."""
+        the newest row of each log; what is older is not this trigger's."""
         agent, name = named(agent, 'an agent'), named(name, "a trigger's name")
         if any(each.name == name for each in self.active(agent)):
             raise ValueError(f'{agent} has an active trigger called {name!r}: remove it first, or take another name')
         if len(self._active) >= MAX_TRIGGERS:
             raise ValueError(f'{MAX_TRIGGERS} triggers are active, which is the most there can be')
+        if self.waiting(agent) >= MAX_WAITING:
+            raise ValueError(f'{self.waiting(agent)} signals of {agent} wait and nobody collects them: `mmr triggers wait` first')
         tree = conditions.parse(spec['when'])
         leaves = conditions.leaves(tree)
         life, cooldown, priority = spec.get('expires_s'), spec.get('cooldown_s'), spec.get('priority') or 0
@@ -211,7 +226,7 @@ class TriggerBook:
                 'listings': dict(spec.get('listings') or {})}
         with self._whole():
             number = self.db.execute('INSERT INTO triggers (agent, name, spec, state, created_at, expires_at, since) VALUES (?, ?, ?, ?, ?, ?, ?)',
-                                     [agent, name, json.dumps(kept), _ACTIVE, now, now + life, since]).lastrowid
+                                     [agent, name, json.dumps(kept), _ACTIVE, now, now + life, json.dumps(since or {})]).lastrowid
             self._active[number] = self._read(self.db.execute('SELECT * FROM triggers WHERE id = ?', [number]).fetchone())
         return self._active[number]
 
@@ -225,7 +240,9 @@ class TriggerBook:
         with self._whole():
             untold = self.db.execute('SELECT COALESCE(SUM(merged), 0) FROM inbox WHERE trigger_id = ? AND call_id IS NULL', [trigger.id]).fetchone()[0]
             self.db.execute('DELETE FROM inbox WHERE trigger_id = ? AND call_id IS NULL', [trigger.id])
-            self._end(trigger, _REMOVED)
+            trigger.dropped += untold
+            self._end(trigger, _REMOVED)                     # its answer says so, and `list --all` keeps it: no call is made of it
+            self.db.execute('UPDATE triggers SET dropped_said = dropped_said + ? WHERE id = ?', [untold, trigger.id])
         return trigger, untold
 
     def _end(self, trigger: Trigger, state: str) -> None:
@@ -241,22 +258,24 @@ class TriggerBook:
     # ── what happened ────────────────────────────────────────────────────────
 
     def event(self, at: float, now: float, conid: int, event: Dict[str, Any], place: Optional[int] = None) -> List[str]:
-        """A row of the event log - a signal, what became of an order - for every trigger that asks for it. The names of
+        """A row of a log - a signal, what became of an order - for every trigger that asks for it. The names of
         the triggers that fired. ``place``: its number there, kept with what it did, so that a restart in between
         neither misses it nor takes it twice."""
+        kind = SIGNAL if event['kind'] == SIGNAL else ORDER
+        at = max(min(at, now), math.nextafter(self.known.get(kind, -math.inf), math.inf))
         fired: List[str] = []
         with self._whole():
-            self.read_until = max(self.read_until, min(at, now) - SETTLES_S)
             for trigger in self.active():
                 asked = [leaf.index for leaf in trigger.leaves if conditions.is_asked_for(leaf, event)]
-                if asked and (place is None or place > trigger.since) and self._happens(trigger, asked, at, now, conid, event):
+                if asked and (place is None or place > trigger.since.get(kind, 0)) and self._happens(trigger, asked, at, now, conid, event):
                     fired.append(trigger.name)
             if place is not None:
-                self.set_place('event log', place)
+                self.set_place(kind, place)
         return fired
 
-    def level(self, at: float, conid: int, kind: str, number: float, said: Dict[str, Any]) -> List[str]:
+    def level(self, at: float, conid: int, kind: str, number: float, said: Dict[str, Any], now: Optional[float] = None) -> List[str]:
         """A new price of an instrument, or the day's result of a holding in percent."""
+        at = max(at, math.nextafter(self.known.get(kind, -math.inf), math.inf))
         seen = []
         for trigger in self.active():
             for leaf in trigger.leaves:
@@ -285,16 +304,19 @@ class TriggerBook:
                 else:
                     self._save(trigger)
             for trigger, leaves, before in asked.values():
-                if self._happens(trigger, leaves, at, at, conid, {**said, 'was': before}):
+                if self._happens(trigger, leaves, at, at if now is None else now, conid, {**said, 'was': before}):
                     fired.append(trigger.name)
         return fired
 
-    def tick(self, now: float, read_until: Optional[float] = None) -> List[str]:
-        """What the passing of time alone does: conditions that something did NOT happen, and expiry. ``read_until``:
-        the event log has been read to its end at this moment."""
-        if read_until is not None:
-            self.read_until = max(self.read_until, read_until - SETTLES_S)
-        due = [trigger for trigger in self.active() if (trigger.waits and trigger.happened) or self._known(trigger, now) >= trigger.expires_at]
+    def tick(self, now: float, read_to: Union[float, Dict[str, float], None] = None) -> List[str]:
+        """What the passing of time alone does: conditions that something did NOT happen, and expiry. ``read_to``: at
+        this moment every source, or these kinds of it, had been read to its end."""
+        if read_to is not None:
+            for kind in (SIGNAL, ORDER, PRICE, POSITION):
+                stated = read_to.get(kind) if isinstance(read_to, dict) else read_to
+                if stated is not None:
+                    self.known[kind] = max(self.known.get(kind, -math.inf), stated - SETTLES_S)
+        due = [trigger for trigger in self.active() if (trigger.waits and trigger.happened) or self._over(trigger, now)]
         fired: List[str] = []
         if due or now - self._tidied_at > 86400:
             with self._whole():
@@ -302,13 +324,17 @@ class TriggerBook:
                 for trigger in due:
                     if self._look(trigger, self._known(trigger, now), now):
                         fired.append(trigger.name)
-                    if trigger.state == _ACTIVE and self._known(trigger, now) >= trigger.expires_at:
+                    if trigger.state == _ACTIVE and self._over(trigger, now):
                         self._end(trigger, _EXPIRED)
         return fired
 
     def _known(self, trigger: Trigger, now: float) -> float:
-        """Up to when it is known what happened of what this trigger asks for."""
-        return min(now, self.read_until) if trigger.reads_the_log else now
+        """Up to when it is known what happened, and what did not, of all that this trigger asks for."""
+        return min([now, *(self.known.get(kind, -math.inf) for kind in trigger.kinds)])
+
+    def _over(self, trigger: Trigger, now: float) -> bool:
+        """Its time is up, and no row from before that can turn up any more."""
+        return min([now, *(self.known.get(kind, -math.inf) for kind in trigger.kinds & {SIGNAL, ORDER})]) >= trigger.expires_at
 
     @staticmethod
     def _cooling(trigger: Trigger, at: float) -> bool:
@@ -317,11 +343,13 @@ class TriggerBook:
 
     def _happens(self, trigger: Trigger, leaves: List[int], at: float, now: float, conid: int, event: Dict[str, Any]) -> bool:
         """``event`` is what these leaves asked for. Did the trigger fire?"""
-        fired = trigger.waits and self._look(trigger, min(at, self._known(trigger, now)), now)       # what was due before it comes first
-        if trigger.state != _ACTIVE or at >= trigger.expires_at or self._cooling(trigger, at):
+        known = self._known(trigger, now)
+        fired = bool(trigger.waits) and self._look(trigger, min(math.nextafter(at, -math.inf), known), now)     # what was due before it comes first
+        resting = self._cooling(trigger, at)
+        if trigger.state != _ACTIVE or at >= trigger.expires_at or (resting and not trigger.waits):
             self._save(trigger)
             return fired
-        old = min(at, self._known(trigger, now)) - trigger.window            # what is older was looked at just now, and has its answer
+        old = min(at, known) - trigger.window            # what is older was looked at just now, and has its answer
         if trigger.happened and trigger.happened[0].at < old:
             trigger.happened = [each for each in trigger.happened if each.at >= old]
             self.db.execute('DELETE FROM happened WHERE trigger_id = ? AND at < ?', [trigger.id, old])
@@ -329,22 +357,38 @@ class TriggerBook:
             forgotten = trigger.happened.pop(0)
             trigger.dropped += not forgotten.spent
             self.db.execute('DELETE FROM happened WHERE trigger_id = ? AND number = ?', [trigger.id, forgotten.number])
-        one = Occurrence(self.advance('events', 1), at, tuple(leaves), conid, str(event.get('symbol') or ''), False, {**event, 'at': at})
+        # While it rests nothing begins, but what happens still stands in the way of what had begun.
+        one = Occurrence(self.advance('events', 1), at, tuple(leaves), conid, str(event.get('symbol') or ''), resting, {**event, 'at': event.get('at', at)})
         bisect.insort(trigger.happened, one, key=lambda each: each.moment)
-        self.db.execute('INSERT INTO happened VALUES (?, ?, ?, ?, ?, ?, 0, ?)',
-                        [trigger.id, one.number, at, json.dumps(one.leaves), conid, one.symbol, json.dumps(one.data)])
-        return self._look(trigger, self._known(trigger, now), now) or fired
+        self.db.execute('INSERT INTO happened VALUES (?, ?, ?, ?, ?, ?, ?, ?)',
+                        [trigger.id, one.number, at, json.dumps(one.leaves), conid, one.symbol, one.spent, json.dumps(one.data)])
+        return self._look(trigger, known, now) or fired
 
     def _look(self, trigger: Trigger, known: float, now: float) -> bool:
-        """Fire for every match there is among what is known up to ``known``."""
+        """Fire for every match there is: first, one after the other, for what was due up to ``known`` because
+        something did not happen; then for what is complete by what did."""
+        known = min(known, trigger.expires_at)
+        due = {each.at + within for begins, within in trigger.waits for each in trigger.happened
+               if not each.spent and trigger.looked < each.at + within <= known and not set(begins).isdisjoint(each.leaves)}
+        fired = False
+        for moment in sorted(due):
+            fired = self._fire(trigger, moment, now, [each for each in trigger.happened if each.at <= moment]) or fired
+        trigger.looked = max(trigger.looked, known)
+        fired = self._fire(trigger, known, now, trigger.happened) or fired
+        if trigger.state == _ACTIVE:
+            self._save(trigger)
+        return fired
+
+    def _fire(self, trigger: Trigger, known: float, now: float, happened: List[Occurrence]) -> bool:
         fired = False
         while trigger.state == _ACTIVE:
-            match = conditions.find(trigger.tree, trigger.happened, min(known, trigger.expires_at))
+            match = conditions.find(trigger.tree, happened, known)
             if match is None:
                 break
-            used = [each for each in trigger.happened if each.number in match.used]
-            trigger.happened = [replace(each, spent=True) if each.number in match.used else each for each in trigger.happened]
-            self.db.executemany('UPDATE happened SET spent = 1 WHERE trigger_id = ? AND number = ?', [(trigger.id, number) for number in match.used])
+            used = [each for each in happened if each.number in match.used]
+            happened, trigger.happened = (self._spend(trigger, each, match.used) for each in (happened, trigger.happened))
+            self.db.executemany('UPDATE happened SET spent = 1 WHERE trigger_id = ? AND number = ?' if trigger.waits else
+                                'DELETE FROM happened WHERE trigger_id = ? AND number = ?', [(trigger.id, number) for number in match.used])
             complete = match.last[0]
             if self._cooling(trigger, complete):
                 continue
@@ -352,15 +396,18 @@ class TriggerBook:
             self._found(trigger, [each.data for each in used], complete, now)
             if not trigger.spec['repeat']:
                 self._end(trigger, _DONE)
-        if trigger.state == _ACTIVE:
-            self._save(trigger)
         return fired
+
+    @staticmethod
+    def _spend(trigger: Trigger, happened: List[Occurrence], used: Tuple[int, ...]) -> List[Occurrence]:
+        """What a match used is kept only where it can still stand in the way of another."""
+        return [replace(each, spent=True) if each.number in used else each for each in happened if trigger.waits or each.number not in used]
 
     # ── the inbox ────────────────────────────────────────────────────────────
 
     def _found(self, trigger: Trigger, events: List[Dict[str, Any]], at: float, now: float) -> None:
         policy, signal = trigger.spec['when_busy'], {'at': at, 'events': events[-SHOWN:], 'of': len(events)}
-        waiting = self.db.execute('SELECT id, merged, ready_at, first_at FROM inbox WHERE trigger_id = ? AND call_id IS NULL ORDER BY id', [trigger.id]).fetchall()
+        waiting = self.db.execute('SELECT id, merged, ready_at, first_at, last_at FROM inbox WHERE trigger_id = ? AND call_id IS NULL ORDER BY id', [trigger.id]).fetchall()
         how, most = policy['how'], policy.get('max', 1)
         if how == DROP and (waiting or self._outstanding(trigger.agent) is not None):
             trigger.dropped += 1
@@ -371,13 +418,12 @@ class TriggerBook:
         last = waiting[-1] if waiting else None
         full = last is not None and len(waiting) >= MAX_BATCHES
         if last is not None and (how == LATEST or how == BATCH and (full or (last['merged'] < most and now < last['ready_at']))):
-            kept = [signal]
-            if how == BATCH:
-                kept = json.loads(self.db.execute('SELECT events FROM inbox WHERE id = ?', [last['id']]).fetchone()['events']) + kept
+            kept = json.loads(self.db.execute('SELECT events FROM inbox WHERE id = ?', [last['id']]).fetchone()['events'])
+            kept = sorted([*kept, signal], key=lambda each: each['at'])[-(1 if how == LATEST else most):]
             merged = last['merged'] + 1
             ready = now if how == BATCH and merged >= most else last['ready_at']
-            self.db.execute('UPDATE inbox SET events = ?, merged = ?, last_at = ?, ready_at = MIN(ready_at, ?) WHERE id = ?',
-                            [json.dumps(kept[-most:] if how == BATCH else kept), merged, at, ready, last['id']])
+            self.db.execute('UPDATE inbox SET events = ?, merged = ?, first_at = ?, last_at = ?, ready_at = MIN(ready_at, ?) WHERE id = ?',
+                            [json.dumps(kept), merged, min(last['first_at'], at), max(last['last_at'], at), ready, last['id']])
             return
         held = policy['seconds'] if how == BATCH and most > 1 else 0.0
         self.db.execute('INSERT INTO inbox (trigger_id, agent, priority, how, first_at, last_at, ready_at, events) VALUES (?, ?, ?, ?, ?, ?, ?, ?)',
@@ -399,6 +445,20 @@ class TriggerBook:
             self.db.execute('INSERT OR REPLACE INTO agents VALUES (?, ?, ?)', [agent, now['max_per_day'], now['min_gap_s']])
         return now
 
+    def reads(self, agent: str, reader: str, until: float, now: float) -> None:
+        """One reader takes the calls of an agent, or two would act on the same one: from now until then it is this one.
+        A newer ``wait`` takes the place of an older one; a runner that says it is there is displaced by nobody.
+        Written down: a restart of the service does not let a second one in."""
+        row = self.db.execute('SELECT reader, until FROM readers WHERE agent = ?', [agent]).fetchone()
+        if row is not None and row['reader'].startswith('run:') and row['reader'] != reader and now < row['until']:
+            raise ValueError(f'`mmr triggers run` takes the calls of {agent}: end it first, or use a name of your own (--as). '
+                             f'If it was killed: what it had begun may go on for {row["until"] - now:.0f} s, and then you can')
+        self.db.execute('INSERT OR REPLACE INTO readers VALUES (?, ?, ?)', [agent, reader, until])
+
+    def reader(self, agent: str) -> Optional[str]:
+        row = self.db.execute('SELECT reader FROM readers WHERE agent = ?', [agent]).fetchone()
+        return None if row is None else row['reader']
+
     def _its_call(self, agent: str, call: int):
         row = self.db.execute('SELECT * FROM calls WHERE id = ? AND agent = ?', [call, named(agent, 'an agent')]).fetchone()
         if row is None:
@@ -406,12 +466,14 @@ class TriggerBook:
         return row
 
     def begin(self, agent: str, call: int, by: str, now: float) -> bool:
-        """From here on ``by`` may act on this call. False: somebody else could before, or it is done. Asked again
-        by the same (the answer was lost), it is the same."""
+        """From here on ``by`` may act on this call. Somebody else could before: then it is the second time, to put
+        right what was left half done, and there is no third. Asked again by the same (the answer was lost), it
+        is the same time."""
         row = self._its_call(agent, call)
-        if row['done_at'] is not None or row['started_at'] is not None:
-            return row['done_at'] is None and row['started_by'] == by
-        self.db.execute('UPDATE calls SET started_at = ?, started_by = ? WHERE id = ?', [now, by, call])
+        if row['done_at'] is not None or (row['begun'] >= 2 and row['begun_by'] != by):
+            return False
+        if row['begun_by'] != by:
+            self.db.execute('UPDATE calls SET begun = begun + 1, begun_at = ?, begun_by = ? WHERE id = ?', [now, by, call])
         return True
 
     def done(self, agent: str, call: int, outcome: str = '', now: float = 0.0) -> None:
@@ -420,23 +482,26 @@ class TriggerBook:
         self.db.execute("UPDATE calls SET done_at = COALESCE(done_at, ?), outcome = CASE WHEN ? = '' THEN outcome ELSE ? END WHERE id = ?",
                         [now, outcome, outcome, call])
 
-    def take(self, agent: str, now: float, starts: bool = True) -> Tuple[Optional[Dict[str, Any]], Optional[str]]:
-        """``(call, None)``, or ``(None, why nothing is given)``; the reason is None when there is nothing. ``starts``:
-        whoever takes it may act on it at once (a session that waits); a runner begins it in a step of its own."""
-        agent = named(agent, 'an agent')
+    def take(self, agent: str, now: float, by: str = 'wait:', new: bool = True) -> Tuple[Optional[Dict[str, Any]], Optional[str]]:
+        """``(call, None)``, or ``(None, why nothing is given)``; the reason is None when there is nothing. ``by``: a
+        session that waits may act on what it is given at once; a runner (``run:``) begins it in a step of its
+        own. ``begun`` of the answer: 0 when nobody can have acted on it before. ``new``: also what was given to nobody yet."""
+        agent, at_once = named(agent, 'an agent'), not by.startswith('run:')
         given = self._outstanding(agent)
         if given is not None:
-            self.db.execute('UPDATE calls SET times = times + 1, started_at = COALESCE(started_at, ?) WHERE id = ?', [now if starts else None, given['id']])
-            return {**json.loads(given['content']), 'call': given['id'], 'again': True, 'started': given['started_at'] is not None,
-                    'given_at': given['given_at']}, None
+            self.db.execute('UPDATE calls SET times = times + 1 WHERE id = ?', [given['id']])
+            if at_once:
+                self.db.execute('UPDATE calls SET begun = MAX(begun, 1), begun_at = COALESCE(begun_at, ?), begun_by = ? WHERE id = ?', [now, by, given['id']])
+            return {**json.loads(given['content']), 'call': given['id'], 'again': True, 'begun': given['begun'], 'given_at': given['given_at']}, None
+        if not new:
+            return None, None
         ready = self.db.execute(
             'SELECT * FROM inbox WHERE agent = ? AND call_id IS NULL AND ready_at <= ? ORDER BY priority DESC, id LIMIT ?', [agent, now, MAX_CHOSEN]).fetchall()
-        lost = [] if not ready and (self.waiting(agent) or self.active(agent)) else self.db.execute(
-            'SELECT id, name, dropped - dropped_said AS signals FROM triggers WHERE agent = ? AND dropped > dropped_said', [agent]).fetchall()
+        lost = self._losses(agent) if ready or not self._more_comes(agent) else []
         if not ready and not lost:
             return None, None
         limit = self.limits(agent)
-        last = self.db.execute('SELECT MAX(given_at) AS at, COUNT(*) AS day FROM calls WHERE agent = ? AND given_at > ?', [agent, now - 86400]).fetchone()
+        last = self.db.execute('SELECT MAX(MAX(given_at, COALESCE(begun_at, 0))) AS at, COUNT(*) AS day FROM calls WHERE agent = ? AND given_at > ?', [agent, now - 86400]).fetchone()
         waits = f'{self.waiting(agent)} signal(s) wait'
         if last['at'] is not None and now - last['at'] < limit['min_gap_s']:
             return None, f'{waits}: the next call is {limit["min_gap_s"] - (now - last["at"]):.0f} s away (the gap between two)'
@@ -450,23 +515,31 @@ class TriggerBook:
         if lost:
             content['dropped'] = [{'trigger': each['name'], 'signals': each['signals']} for each in lost]
         with self._whole():
-            call = self.db.execute('INSERT INTO calls (agent, given_at, started_at, content) VALUES (?, ?, ?, ?)',
-                                   [agent, now, now if starts else None, json.dumps(content)]).lastrowid
+            call = self.db.execute('INSERT INTO calls (agent, given_at, begun, begun_at, begun_by, content) VALUES (?, ?, ?, ?, ?, ?)',
+                                   [agent, now, int(at_once), now if at_once else None, by if at_once else None, json.dumps(content)]).lastrowid
             self.db.executemany('UPDATE inbox SET call_id = ? WHERE id = ?', [(call, entry['id']) for entry in chosen])
             self.db.executemany('UPDATE triggers SET dropped_said = dropped_said + ? WHERE id = ?', [(each['signals'], each['id']) for each in lost])
-        return {**content, 'call': call, 'again': False, 'started': False, 'given_at': now}, None
+        return {**content, 'call': call, 'again': False, 'begun': 0, 'given_at': now}, None
 
     def _signal(self, entry) -> Dict[str, Any]:
         row = self.db.execute('SELECT name, spec, state FROM triggers WHERE id = ?', [entry['trigger_id']]).fetchone()
-        spec = json.loads(row['spec'])
+        spec, found = json.loads(row['spec']), json.loads(entry['events'])
         return {'trigger': row['name'], 'ask': spec['ask'], 'note': spec['note'], 'priority': spec['priority'], 'when': spec['when'],
                 'attach': spec['attach'], 'merged': entry['merged'], 'first_at': entry['first_at'], 'last_at': entry['last_at'],
-                'found': json.loads(entry['events']), 'active': row['state'] == _ACTIVE}
+                'found': found, 'not_shown': entry['merged'] - len(found), 'active': row['state'] == _ACTIVE}
+
+    def _losses(self, agent: str) -> list:
+        return self.db.execute('SELECT id, name, dropped - dropped_said AS signals FROM triggers WHERE agent = ? AND dropped > dropped_said', [agent]).fetchall()
+
+    def _more_comes(self, agent: str) -> bool:
+        return bool(self.active(agent)) or self.db.execute('SELECT 1 FROM inbox WHERE agent = ? AND call_id IS NULL LIMIT 1', [agent]).fetchone() is not None
 
     def waiting(self, agent: str) -> int:
-        return self.db.execute('SELECT COUNT(*) FROM inbox WHERE agent = ? AND call_id IS NULL', [agent]).fetchone()[0]
+        """What this agent will still be told: signals, and, when nothing else comes, that some were dropped."""
+        return self.db.execute('SELECT COUNT(*) FROM inbox WHERE agent = ? AND call_id IS NULL', [agent]).fetchone()[0] or (
+            0 if self._more_comes(agent) else len(self._losses(agent)))
 
-    # ── for the listing, and where the reader of the event log is ─────────────
+    # ── for the listing, and where the readers of the logs are ───────────────
 
     def listed(self, agent: Optional[str], everything: bool, limit: int = 200) -> List[Dict[str, Any]]:
         """Every active trigger; with ``everything`` also the newest ``limit`` of those that ended."""
@@ -485,7 +558,7 @@ class TriggerBook:
             [_EXPIRED, agent, now - 7 * 86400])]
 
     def calls(self, agent: Optional[str], limit: int = 20) -> List[Dict[str, Any]]:
-        return [{'call': row['id'], 'agent': row['agent'], 'given_at': row['given_at'], 'times': row['times'], 'started_at': row['started_at'],
+        return [{'call': row['id'], 'agent': row['agent'], 'given_at': row['given_at'], 'times': row['times'], 'begun': row['begun'], 'begun_at': row['begun_at'],
                  'done_at': row['done_at'], 'outcome': row['outcome'], **json.loads(row['content'])} for row in self.db.execute(
                      'SELECT * FROM calls WHERE ? IS NULL OR agent = ? ORDER BY id DESC LIMIT ?', [agent, agent, limit])]
 
@@ -503,11 +576,17 @@ class TriggerBook:
         return value
 
     def _tidy(self, now: float) -> None:
-        """Once a day: what is over, and was told, is forgotten after ``KEPT_S``."""
+        """Once a day. What is over, and was told, is forgotten after ``KEPT_S``; a signal that nobody collected for as long is dropped, and counted."""
         if now - self._tidied_at <= 86400:
             return
         self._tidied_at = now
-        self.db.execute('DELETE FROM inbox WHERE call_id IN (SELECT id FROM calls WHERE done_at < ?)', [now - KEPT_S])
+        for row in self.db.execute('SELECT trigger_id, SUM(merged) AS signals FROM inbox WHERE call_id IS NULL AND last_at < ? GROUP BY trigger_id', [now - KEPT_S]).fetchall():
+            active = self._active.get(row['trigger_id'])
+            if active is not None:
+                active.dropped += row['signals']
+            self.db.execute('UPDATE triggers SET dropped = dropped + ? WHERE id = ?', [row['signals'], row['trigger_id']])
+        self.db.execute('DELETE FROM inbox WHERE (call_id IS NULL AND last_at < ?) OR call_id IN (SELECT id FROM calls WHERE done_at < ?)', [now - KEPT_S, now - KEPT_S])
         self.db.execute('DELETE FROM calls WHERE done_at < ?', [now - KEPT_S])
-        self.db.execute('DELETE FROM triggers WHERE state != ? AND expires_at < ? AND dropped = dropped_said AND id NOT IN (SELECT trigger_id FROM inbox)',
-                        [_ACTIVE, now - KEPT_S])
+        self.db.execute('DELETE FROM readers WHERE until < ?', [now - KEPT_S])
+        self.db.execute('DELETE FROM triggers WHERE state != ? AND expires_at < ? AND (dropped = dropped_said OR expires_at < ?) AND id NOT IN (SELECT trigger_id FROM inbox)',
+                        [_ACTIVE, now - KEPT_S, now - 2 * KEPT_S])
