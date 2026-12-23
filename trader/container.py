@@ -106,6 +106,11 @@ def _bundled_configs_dir() -> Path:
     return mmr_root() / 'config_defaults'
 
 
+def shipped_config(name: str) -> Path:
+    """The file of ``config_defaults/`` a first run installs as ``name``."""
+    return _bundled_configs_dir() / name
+
+
 def ensure_config_dir() -> Path:
     """Ensure ~/.config/mmr exists, copying bundled defaults if needed.
 

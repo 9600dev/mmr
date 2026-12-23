@@ -1705,9 +1705,9 @@ def build_parser() -> argparse.ArgumentParser:
     filter_sub = filter_p.add_subparsers(dest='filter_action')
     filter_sub.add_parser('show', help='Show current filters')
     filter_deny_p = filter_sub.add_parser('deny', help='Add symbols to denylist')
-    filter_deny_p.add_argument('symbols', nargs='+', help='Symbols to deny')
+    filter_deny_p.add_argument('symbols', nargs='+', type=_ticker_arg, help='Symbols to deny')
     filter_allow_p = filter_sub.add_parser('allow', help='Add symbols to allowlist (exclusive)')
-    filter_allow_p.add_argument('symbols', nargs='+', help='Symbols to allow')
+    filter_allow_p.add_argument('symbols', nargs='+', type=_ticker_arg, help='Symbols to allow')
     filter_remove_p = filter_sub.add_parser('remove', help='Remove symbols from denylist/allowlist')
     filter_remove_p.add_argument('symbols', nargs='+', help='Symbols to remove')
     filter_sub.add_parser('reset', help='Clear all filters')
@@ -7054,9 +7054,16 @@ def _handle_filter(mmr: MMR, args: argparse.Namespace):
         changed = f'Added to allowlist: {", ".join(s.upper() for s in args.symbols)}'
     elif action == 'remove':
         # Remove from both denylist and allowlist
+        before = mmr.get_filters()
+        listed = {str(s).upper() for name in ('denylist', 'allowlist') for s in (before.get(name) or [])}
+        absent = [s.upper() for s in args.symbols if s.upper() not in listed]
+        if len(absent) == len(args.symbols):
+            print_status(f'{", ".join(absent)}: on neither list; nothing was changed', success=False)
+            return
         mmr.remove_from_filter_list('denylist', args.symbols)
         result = mmr.remove_from_filter_list('allowlist', args.symbols)
-        changed = f'Removed from filters: {", ".join(s.upper() for s in args.symbols)}'
+        changed = (f'Removed from filters: {", ".join(s.upper() for s in args.symbols if s.upper() not in absent)}'
+                   + (f' (on neither list: {", ".join(absent)})' if absent else ''))
     elif action == 'reset':
         result = mmr.reset_filters()
         changed = 'All filters reset to defaults'
@@ -7098,7 +7105,9 @@ def _handle_filter(mmr: MMR, args: argparse.Namespace):
     }
     rows = []
     for k, v in result.items():
-        display = ', '.join(v) if isinstance(v, list) else str(v)
+        # An empty name is a name: a list that held one read "(none)" and, as
+        # an allowlist, refused every opening.
+        display = ', '.join(str(item) or '"" (an empty name)' for item in v) if isinstance(v, list) else str(v)
         rows.append({'filter': k, 'value': display or '(none)',
                      'description': _filter_descriptions.get(k, '')})
     _print_table_after_a_change(changed, pd.DataFrame(rows), 'Trading Filters')
@@ -7146,9 +7155,16 @@ def _handle_session(mmr: MMR, args: argparse.Namespace):
         return
 
     if action == 'reset':
-        cfg = PositionSizingConfig()
-        cfg.save()
-        print_status('Session config reset to defaults')
+        # What MMR ships and a first run installs, not the class's own values:
+        # those are a fixed base of 5,000, on an account of 90,000 almost three
+        # times the 2% it was sized with.
+        from trader.container import ensure_config_dir, shipped_config
+        live = ensure_config_dir() / 'position_sizing.yaml'
+        live.write_text(shipped_config('position_sizing.yaml').read_text())
+        cfg = PositionSizingConfig.load(str(live))
+        base = (f'{cfg.base_position_pct:.1%} of net liquidation' if cfg.base_position_pct > 0
+                else figure_in_full(cfg.base_position_usd))
+        print_status(f'Session config reset to the shipped defaults (base {base}, risk {cfg.risk_level})')
         return
 
     if action == 'limits':

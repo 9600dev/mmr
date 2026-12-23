@@ -992,3 +992,49 @@ def test_a_failed_load_names_the_kind_of_its_error_once(raised, kept):
     runtime = StrategyRuntime.__new__(StrategyRuntime)
     runtime._note_load_failure('x', 'X', None, raised)
     assert runtime._load_failures['x']['error'] == kept
+
+
+# ── session and filter ───────────────────────────────────────────────────────
+
+@pytest.fixture
+def own_config(tmp_path, monkeypatch):
+    from trader import container
+    monkeypatch.setattr(container, 'MMR_CONFIG_DIR', tmp_path)
+    return tmp_path
+
+
+def test_session_reset_installs_what_a_first_run_installs(own_config, screen):
+    """It wrote the class's own values: a fixed base of 5,000 where 2% of the account was in force."""
+    from trader.container import shipped_config
+    parse = cli.build_parser().parse_args
+    cli._handle_session(None, parse(['session', 'set', 'base_pct', '0.05']))
+    cli._handle_session(None, parse(['session', 'set', 'risk', 'aggressive']))
+    live = own_config / 'position_sizing.yaml'
+    assert 'aggressive' in live.read_text()
+    cli._handle_session(None, parse(['session', 'reset']))
+    assert live.read_text() == shipped_config('position_sizing.yaml').read_text()
+    assert 'base 2.0% of net liquidation, risk moderate' in ' '.join(screen.getvalue().split())
+
+
+def test_a_filter_takes_no_empty_name_and_shows_one_that_is_there(own_config, screen, capsys):
+    """`filter allow ""` was "(none)" on the screen and refused every opening from then on."""
+    from trader.trading.trading_filter import TradingFilter
+    for action in ('allow', 'deny'):
+        with pytest.raises(SystemExit):
+            cli.build_parser().parse_args(['filter', action, ''])
+        assert 'the ticker is empty' in capsys.readouterr().err
+    TradingFilter(allowlist=['']).save()
+    cli._handle_filter(MMR.__new__(MMR), cli.build_parser().parse_args(['filter']))
+    assert '"" (an empty name)' in screen.getvalue()
+
+
+@pytest.mark.parametrize('names, status, said', [
+    (['TSLA'], 0, 'Removed from filters: TSLA'), (['tsla', 'NOPE'], 0, 'Removed from filters: TSLA (on neither list: NOPE)'),
+    (['NOPE', 'NIX'], 1, 'NOPE, NIX: on neither list; nothing was changed')])
+def test_a_name_on_neither_list_is_not_removed(own_config, screen, monkeypatch, names, status, said):
+    from trader.trading.trading_filter import TradingFilter
+    monkeypatch.setattr(cli, '_exit_code', 0)
+    TradingFilter(denylist=['TSLA', 'F']).save()
+    cli._handle_filter(MMR.__new__(MMR), cli.build_parser().parse_args(['filter', 'remove', *names]))
+    assert said in ' '.join(screen.getvalue().split()) and cli._exit_code == status
+    assert TradingFilter.load().denylist == (['F'] if status == 0 else ['TSLA', 'F'])
