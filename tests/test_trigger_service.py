@@ -470,7 +470,7 @@ def test_an_llm_that_is_being_called_does_not_wait_or_call(served, mmr, monkeypa
     mmr('add', 'next', '--signal', 'any', '--expires', '1h')                    # but it may ask to be called again
 
 
-@pytest.mark.parametrize('kind, said', [(1, ''), (None, ''), (3, ', delayed data'), (2, ', frozen data')])
+@pytest.mark.parametrize('kind, said', [(1, ''), (None, ''), (3, ', delayed data, how old is not known'), (2, ', frozen data, how old is not known')])
 def test_a_price_that_is_not_live_says_so(kind, said):
     quote = price_of(SimpleNamespace(contract=Contract(conId=1, secType='STK', symbol='F'), last=10, bid=9, ask=11, marketDataType=kind))
     assert command.in_words({'kind': 'price', 'was': 9.0, **quote}) == f'F is at 10 (was 9){said}'
@@ -629,11 +629,11 @@ def test_a_price_that_could_not_be_written_down_is_looked_at_again(served, mmr, 
     assert call['signals'][0]['what'] == ['AAPL is at 201 USD (was 199)'] and 'what is found' not in call['trouble']
 
 
-@pytest.mark.parametrize('kept', [200, 6])
+@pytest.mark.parametrize('in_a_row', [100, 2])
 @pytest.mark.parametrize('prices, fires', [((13, 9, 11, 8), 1), ((9, 11, 9, 11, 9, 11), 3), ((9, 9.5, 9.9, 9.95, 10.5, 12, 11, 10.5, 11, 10.9), 1), ((13, 12.5, 14), 0)])
-def test_every_level_that_was_crossed_is_seen_however_busy_it_is(served, mmr, monkeypatch, prices, fires, kept):
+def test_every_level_that_was_crossed_is_seen_however_busy_it_is(served, mmr, monkeypatch, prices, fires, in_a_row):
     """Above 10, from 12: 13, 9, 11, 8 while nobody looked. The lowest, the highest and the last of them never went above 10."""
-    monkeypatch.setattr(services, 'PRICES_AT_ONCE', kept)
+    monkeypatch.setattr(services, 'PRICES_IN_A_ROW', in_a_row)
     served.feed.first = {'AAPL': 12.0}
     mmr('add', 'x', '--price', 'AAPL above 10', '--expires', '1h', '--repeat', '--cooldown', '1s', '--when-busy', 'queue')
     served.service.book.active()[0].spec['cooldown_s'] = 0.0
@@ -855,6 +855,104 @@ def test_moves_of_one_moment_are_counted_one_by_one(served, mmr):
         served.feed.price(contract, price)
     held.set()
     assert _soon(lambda: served.service.book.active()[0].fired == 3)
+
+
+def test_prices_that_waited_are_looked_at_with_their_times_and_none_is_made_up(served, mmr):
+    """Of 201 that waited the turns were kept: 101 and 109 were crossed forty seconds apart, and it was said that they were within five."""
+    served.feed.first = {'AAPL': 100.0}
+    mmr('add', 'x', '--expires', '1h', '--when', '{"then": [{"price": "AAPL", "above": 101}, {"price": "AAPL", "above": 109}], "within": "5s"}')
+    held, now, contract = threading.Event(), time.time() - 60, served.feed.wanted[AAPL]
+    served.service.loop.call_soon_threadsafe(held.wait, 10)
+    for number in range(201):
+        served.service._price(AAPL, {'price': 100 + number / 20, 'bid': 1.0, 'ask': 1.0, 'symbol': 'AAPL', 'at': now + number / 4})
+    assert len(served.service.prices[AAPL]) == 201
+    held.set()
+    assert _soon(lambda: AAPL not in served.service.prices) and served.service.book.active()[0].fired == 0 and served.service.book.active()[0].watched['0'] == 110.0
+
+
+def test_what_is_given_up_of_a_backlog_is_said(served, mmr, monkeypatch):
+    monkeypatch.setattr(services, 'PRICES_AT_ONCE', 5)
+    served.feed.first = {'AAPL': 100.0}
+    mmr('add', 'x', '--expires', '1h', '--when-busy', 'batch:0.1', '--when', '{"after": {"signal": "any"}, "unless": {"price": "AAPL", "above": 200}, "within": "1s", "same_symbol": false}')
+    held, contract = threading.Event(), served.feed.wanted[AAPL]
+    _record(served, EventType.SIGNAL)
+    assert _soon(lambda: served.service.book.active()[0].happened)
+    served.service.loop.call_soon_threadsafe(held.wait, 10)
+    time.sleep(0.1)
+    for price in (201.0, *[100.0] * 9):
+        served.feed.price(contract, price)
+    held.set()
+    call = mmr('wait', '--timeout', '10')
+    assert 'came faster than they could be' in call['trouble']['prices that were not looked at'] and 'the price of AAPL got there between' in call['signals'][0]['not_known'][0]
+
+
+def test_a_fill_that_is_heard_of_after_an_outage_counts_as_from_when_it_was(served, mmr):
+    """It was executed 3 s before the end of its trigger and heard of a minute later: the trigger expired, and another said `not filled`."""
+    clock = [time.time()]
+    served.service.clock = lambda: clock[0]
+    mmr('add', 'fill', '--order', 'filled', '--expires', '10s')
+    mmr('add', 'none', '--expires', '1h', '--when', '{"no": {"order": "filled"}, "for": "10s"}')
+    assert _soon(lambda: served.service.orders_at == clock[0])
+    served.written, begun = False, clock[0]
+    clock[0] += 60
+    with served.journal.transaction() as conn:
+        when = dt.datetime.fromtimestamp(begun + 7, dt.timezone.utc)
+        conn.execute('INSERT INTO broker_execution_receipts VALUES (?, ?)', ['ACCOUNT:01', json.dumps({'execId': '01', 'time': when.isoformat()})])
+    _record(served, EventType.ORDER_FILLED, at=dt.datetime.fromtimestamp(clock[0]), status='Filled', remaining=0, broker_identity='ACCOUNT:perm:9', execId='01')
+    assert _soon(lambda: [each.name for each in served.service.book.active()] == ['none'])
+    served.written = True
+    assert _soon(lambda: not served.service.book.active())
+    clock[0] += 5
+    found = {signal['trigger']: signal['found'][0]['events'][0] for signal in mmr('wait', '--timeout', '1')['signals']}
+    assert found.keys() == {'fill', 'none'} and found['none']['kind'] == 'filled'                              # ten seconds without one, from the fill and not from the start
+
+
+def test_a_short_time_without_ib_is_a_time_without_ib(served, mmr):
+    """Seven seconds were `not long`: a five-second window that lay in them was said to have been empty."""
+    served.feed.first = {'AAPL': 150.0}
+    mmr('add', 'x', '--expires', '1h', '--when-busy', 'batch:0.1', '--when', '{"after": {"signal": "any"}, "unless": {"price": "AAPL", "above": 200}, "within": "1s", "same_symbol": false}')
+    assert _soon(lambda: served.service.trader_at)
+    served.link = 'the gateway is not connected to IBKR'
+    assert _soon(lambda: served.service.away)
+    _record(served, EventType.SIGNAL)
+    time.sleep(1.5)
+    served.link = ''
+    assert 'nobody could see it then' in mmr('wait', '--timeout', '10')['signals'][0]['not_known'][0]
+
+
+def test_a_pair_has_one_name_in_a_condition_and_two_in_the_logs(served, mmr, monkeypatch):
+    """`unless an order of EURGBP is filled`: the log says EUR, and `not filled` was said of an order that was."""
+    monkeypatch.setattr(served.service.mmr, '_resolve_contract', lambda symbol, **_: Contract(conId=9, symbol=symbol[:3], secType='CASH', exchange='IDEALPRO', currency=symbol[3:]))
+    for name, symbol in (('whole', 'EURGBP'), ('slash', 'EUR'), ('other', 'EURUSD')):
+        mmr('add', name, '--order', f'filled {symbol}', '--expires', '1h') if name != 'other' else None
+    _record(served, EventType.ORDER_FILLED, symbol='EUR', conid=9, status='Filled', remaining=0, currency='GBP')
+    assert _soon(lambda: not served.service.book.active()) and served.service.pairs == {9: 'EURGBP'}
+
+
+def test_a_vendor_of_shares_is_not_asked_for_an_index(ran):
+    """`snapshot SPX --sectype IND --source twelvedata`: the vendor's SPX is a share."""
+    event = {'symbol': 'SPX', 'conid': 1, 'instrument': {'type': 'IND', 'currency': 'USD', 'exchange': 'CBOE'}}
+    line = 'snapshot {symbol} --sectype {sectype} --source twelvedata'
+    assert 'twelvedata quotes shares' in command.attached([{'attach': [line], 'found': [{'events': [event]}]}])[line]['error'] and ran == []
+
+
+def test_a_price_that_is_not_live_says_how_old_it_is():
+    from trader.triggers.feed import price_of
+    contract = Contract(conId=1, symbol='BHP', secType='STK', exchange='ASX', currency='AUD')
+    ticker = SimpleNamespace(contract=contract, bid=1.0, ask=1.1, last=1.05, marketDataType=3, delayedLastTimestamp=None)
+    assert price_of(ticker)['traded_at'] == 'not known' and 'traded_at' not in price_of(SimpleNamespace(**{**vars(ticker), 'marketDataType': 1}))
+    ticker.delayedLastTimestamp = dt.datetime(2026, 12, 23, 20, 0, tzinfo=dt.timezone.utc)
+    event = {'kind': 'price', **price_of(ticker), 'instrument': {'type': 'STK', 'quoted_in': 'AUD'}}
+    assert event['traded_at'] == ticker.delayedLastTimestamp.timestamp() and 'delayed data of 2026-12-23T' in command.in_words(event)
+    assert 'how old is not known' in command.in_words({**event, 'traded_at': 'not known'})
+
+
+def test_a_row_that_is_no_json_does_not_stop_the_rows_after_it(served, mmr):
+    mmr('add', 'x', '--order', 'filled', '--expires', '1h')
+    with served.journal.transaction() as conn:
+        conn.execute("INSERT INTO broker_event_outbox (identity, payload) VALUES ('broken', '{')")
+    _record(served, EventType.ORDER_FILLED, status='Filled', remaining=0)
+    assert _soon(lambda: not served.service.book.active())
 
 
 def test_an_order_event_that_is_not_written_down_yet_is_waited_for(served, mmr):

@@ -5439,6 +5439,8 @@ class MMR:
             keyword existed). The vendor path quotes stocks and ignores it.
         """
         if source == 'twelvedata':
+            if str(sec_type or 'STK').upper() != 'STK':      # `SPX` of the vendor is a share of 5 cents
+                raise ValueError(f'twelvedata snapshots are of shares, not of {sec_type}: use --source ib')
             if exchange or currency:
                 # TD's /quote resolves a bare ticker to its own choice of
                 # listing: `snapshot BHP --exchange ASX` silently returned the

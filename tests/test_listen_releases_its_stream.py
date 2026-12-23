@@ -315,3 +315,17 @@ def test_the_status_says_whether_all_that_was_heard_of_the_orders_is_written_dow
     with monkeypatch.context() as patch:
         patch.setattr(world.trader, 'order_tracker', SimpleNamespace(health={'healthy': True, 'error': '', 'pending_submissions': 0, **health}))
         assert world.trader.status()['order_log_complete'] is complete              # at once: not the answer of a second ago
+
+
+def test_whoever_needs_a_stream_takes_the_place_of_who_only_looks(world, monkeypatch):
+    """Thirty triggers first and then seventy-one strategies: the last of them got no bars, and all thirty went on."""
+    monkeypatch.setattr(type(world.trader), 'STREAMS_IN_ALL', 2)
+    view(world, BHP), view(world, AAPL)
+    needed = stock(272093, 'MSFT')
+    world.trader.publish_contract(needed, False)
+    assert streaming(world) == {AAPL.conId, needed.conId}                         # the one that was opened first has ended
+    world.trader.publish_contract(needed, False)
+    assert streaming(world) == {AAPL.conId, needed.conId}
+    another = stock(4815747, 'NVDA')
+    world.trader.publish_contract(another, False), world.trader.publish_contract(stock(756733, 'SPY'), False)
+    assert streaming(world) == {needed.conId, another.conId, 756733}              # nobody who needs one is refused

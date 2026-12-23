@@ -47,7 +47,7 @@ def _positive(value: Any) -> Optional[float]:
 
 
 def price_of(ticker: Any) -> Optional[Dict[str, Any]]:
-    """``{'price', 'bid', 'ask', 'symbol'}`` of a published tick, and ``data`` when it is not live: the last trade; for a
+    """``{'price', 'bid', 'ask', 'symbol'}`` of a published tick, and ``data`` and ``traded_at`` when it is not live: the last trade; for a
     currency pair, which has none, the middle of bid and ask. None without it: a lone bid is no price."""
     contract = getattr(ticker, 'contract', None)
     bid, ask, last = (_positive(getattr(ticker, name, None)) for name in ('bid', 'ask', 'last'))
@@ -55,7 +55,20 @@ def price_of(ticker: Any) -> Optional[Dict[str, Any]]:
     if price is None:
         return None
     kind = {2: 'frozen', 3: 'delayed', 4: 'delayed frozen'}.get(getattr(ticker, 'marketDataType', None))
-    return {'price': price, 'bid': bid, 'ask': ask, 'symbol': name_of(contract), **({'data': kind} if kind else {})}
+    return {'price': price, 'bid': bid, 'ask': ask, 'symbol': name_of(contract), **({'data': kind, 'traded_at': _traded(ticker)} if kind else {})}
+
+
+def _traded(ticker: Any) -> Any:
+    """When a price that is not live was one: epoch seconds, or that nobody says."""
+    for name in ('delayedLastTimestamp', 'lastTimestamp'):
+        moment = getattr(ticker, name, None)
+        try:
+            seconds = moment.timestamp() if hasattr(moment, 'timestamp') else float(moment or 0)
+        except (TypeError, ValueError):
+            continue
+        if seconds > 0:
+            return seconds
+    return 'not known'
 
 
 class PriceFeed:

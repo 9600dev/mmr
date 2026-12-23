@@ -88,9 +88,11 @@ JSON or `@FILE`, and joins may stand inside joins:
 - A price is of a stock, a currency pair, an index or a future (`--sectype FUT
   --expiration 2027-03`), not of an option. All triggers together watch at most 30:
   the account has about a hundred market-data lines, and strategies and holdings
-  come first (from 80 streams on nothing that is only watched is opened). When MMR is
-  far behind, the turns of a price are kept: a level that was crossed is not missed.
-  From 9 to 11 at one stroke is above 10 and then above 11.
+  come first: from 80 streams on nothing that is only watched is opened, and from 95 on
+  one that is needed takes the place of one that is only watched, which `triggers list`
+  then says. When MMR is behind, up to 4,000 prices of an instrument wait with their
+  times (a quarter of an hour of them); if more came, that is said and what may have been
+  missed is `not_known`. From 9 to 11 at one stroke is above 10 and then above 11.
 - The price is the last trade, for a currency pair the middle of bid and ask. Where
   the account has no live data for an instrument it is IB's delayed one (unless
   `ib_market_data_type` says otherwise), and the event says "delayed data".
@@ -103,7 +105,8 @@ JSON or `@FILE`, and joins may stand inside joins:
 
 `mmr triggers wait` is a command that takes long. It ends as soon as there is a
 CALL: everything that is ready at that moment, together, highest `--priority`
-first; more than 50 signals, or 60 single events, are more than one call. It ends at once
+first; more than 50 signals, or 60 single events, are more than one call (of one batch
+that is larger the newest 60 are shown, and `not_shown` counts the others). It ends at once
 when nothing is watched any more, and says so. You are done when `watching` is empty AND
 `still_waiting` is 0, once you have named the last call with `--done`: the two are about
 what else will come.
@@ -119,7 +122,9 @@ what else will come.
   of an option, is not run.
 - **Every event names its instrument**: `F` is a share and its options. `quoted_in` is
   the unit of its price (`1/100 GBP` is a penny), `multiplier` how many units one
-  contract is, `at` when it happened (not when it was read or told). The `market_price`
+  contract is, `at` when it happened (not when it was read or told): of a price when it
+  was received, and of one that is not live `traded_at` says how old it is, or that nobody
+  knows; of a fill the broker's time (`at_is` says so where that is not known). The `market_price`
   of a holding is in the same unit. What is not known says `not known`.
 - `--ask` and `--note` have at most 4,000 characters each. A longer one is refused, not
   shortened.

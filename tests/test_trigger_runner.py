@@ -657,6 +657,7 @@ def test_what_a_session_that_could_only_reduce_asks_for_can_only_reduce(tmp_path
     held.shut()
     assert seen == ['1', None]
     role, why = runner.rights({'signals': [{'only_reduces': True}, {'only_reduces': False}]})
+    assert runner.rights({'signals': [], 'dropped': [{'asked_as': 'proposer', 'only_reduces': True}]})[0] == 'proposer'
     assert role == '' and 'could only reduce' in why and runner.rights({'signals': [{'only_reduces': False}]}) == ('', '')
 
 

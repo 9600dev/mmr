@@ -1002,3 +1002,22 @@ def test_a_holding_that_is_gone_loses_nothing_any_more(book):
     assert _signal(book, T0 + 8) == ['t']
     book.held({6})
     assert _signal(book, T0 + 9) == [] and book.active()[0].watched.keys() & {'1:5', '1:6'} == {'1:6'}
+
+
+def test_a_move_is_put_in_order_by_where_the_price_stood_and_not_by_where_it_counts_from(book):
+    """3% counts from 103 and 5% still from 100: from 103 to 110 the price passed 105 before 106.09."""
+    both = {'0': {'conId': 5}, '1': {'conId': 5}}
+    for name, first, then in (('right', 5, 3), ('wrong', 3, 5)):
+        _add(book, name, when={'then': [{'price': 'F', 'moves_pct': first}, {'price': 'F', 'moves_pct': then}], 'within': 5}, listings=both)
+    assert [_price(book, T0 + second, price) for second, price in ((1, 100.0), (2, 103.0), (20, 110.0))] == [[], [], ['right']]
+
+
+def test_a_loss_has_the_rights_of_who_asked(book):
+    """The last call of an agent said only that a signal had been dropped, and was made with every right there is."""
+    _add(book, when_busy='drop', role='proposer', only_reduces=True, repeat=True, expires_s=100)
+    _signal(book, T0 + 1)
+    call = book.take('default', T0 + 1)[0]
+    _signal(book, T0 + 2)
+    book.done('default', call['call'], now=T0 + 3), book.tick(T0 + 200, T0 + 200)
+    last = book.take('default', T0 + 201)[0]
+    assert last['signals'] == [] and last['dropped'] == [{'trigger': 't', 'signals': 1, 'asked_as': 'proposer', 'only_reduces': True}]

@@ -248,7 +248,9 @@ def in_words(event: Dict[str, Any]) -> str:
     unit = '' if quoted == 'not known' or what.get('type') == 'CASH' else f' (in {quoted})' if '/' in quoted else f' {quoted}'
     if kind == 'price':
         was = f' (was {event["was"]:g})' if event.get('was') is not None else ''
-        return f'{symbol} is at {price:g}{unit}{was}' + (f', {event["data"]} data' if event.get('data') else '')
+        traded = event.get('traded_at', 'not known')
+        return f'{symbol} is at {price:g}{unit}{was}' + (f', {event["data"]} data' + (f' of {traded if isinstance(traded, str) else _when(traded)}' if traded != 'not known' else ', how old is not known')
+                                                         if event.get('data') else '')
     if kind == 'time':
         return f'it is {event["time"]}' + (f': {event["says"]}' if event.get('says') else '') + (f' (it came {event["missed"]} times more while nobody was here)' if event.get('missed') else '')
     if kind == 'start':
@@ -333,6 +335,8 @@ def names_what_fired(args: Any, event: Dict[str, Any]) -> None:
     what, symbol = event.get('instrument') or {}, str(_named_by(event) or '')
     if not any(symbol == value or isinstance(value, list) and symbol in value for value in vars(args).values()):
         return
+    if getattr(args, 'source', None) in ('twelvedata', 'massive') and args.command != 'forex' and what.get('type') != 'STK':
+        raise ValueError(f'{symbol} is {what.get("type", "not known")} here, and {args.source} quotes shares: leave --source out, or state --source ib')
     kind, stated = what.get('type', 'not known'), {name: str(getattr(args, name, None) or '').upper() for name in ('sectype', 'currency', 'exchange', 'expiration')}
     here = f'{symbol} is {kind} in {what.get("currency", "a currency that is not known")} here (conId {event.get("conid")})'
     if kind in ('not known', 'OPT', 'FOP', 'WAR', 'BAG'):

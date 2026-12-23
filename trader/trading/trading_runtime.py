@@ -2751,6 +2751,8 @@ class Trader():
     #: Streams there may be when one that is only looked at is opened. IB gives
     #: about 100 at once, and a strategy's bars and a holding's exits ride them.
     STREAMS_VIEWED_UP_TO = 80
+    #: ... and when one that is needed takes the place of one that is only looked at.
+    STREAMS_IN_ALL = 95
 
     def view_contract(self, contract: Contract, delayed: bool, viewer: str) -> float:
         """Publish the instrument's ticks for somebody who is only LOOKING
@@ -2796,6 +2798,23 @@ class Trader():
         viewed[con_id] = leases
         return self.STREAM_VIEW_LEASE_S
 
+    def _make_room_for_a_stream(self) -> None:
+        """When nearly all of IB's lines are taken, the stream that was opened first for somebody who only looks ends.
+        Its viewer is refused when it asks again (``STREAMS_VIEWED_UP_TO``), and says so."""
+        viewed = self.__dict__.setdefault('_stream_viewers', {})
+        for con_id in list(viewed):
+            if len(self.zmq_pubsub_published_contracts) < self.STREAMS_IN_ALL:
+                return
+            leases, viewed[con_id] = viewed[con_id], {}
+            try:
+                self._end_unviewed_stream(con_id)
+            except Exception as ex:                          # whoever needs a stream is not refused for it
+                logging.warning('conId %s is only looked at and could not be ended: %s', con_id, ex)
+            if con_id in viewed:                             # a quote request waits for it: it stays, and so do its viewers
+                viewed[con_id] = leases
+            else:
+                logging.warning('conId %s is no longer streamed for `mmr listen` or a trigger: its place is needed', con_id)
+
     def release_view(self, con_id: int, viewer: str) -> None:
         """``viewer`` has stopped looking. The last one ends the stream, unless
         somebody else needs it by now."""
@@ -2837,6 +2856,8 @@ class Trader():
         # Needed from here on, whoever else is looking (view_contract).
         self.__dict__.setdefault('_stream_viewers', {}).pop(contract.conId, None)
         contract = whole_market_route(contract)  # below: remembered to be replayed after a reconnect
+        if contract.conId not in self.zmq_pubsub_published_contracts:
+            self._make_room_for_a_stream()
         self.zmq_pubsub_published_contracts[contract.conId] = (contract, delayed)
         if contract.conId in self.zmq_pubsub_contract_filters:
             return self.zmq_pubsub_contracts[contract.conId]

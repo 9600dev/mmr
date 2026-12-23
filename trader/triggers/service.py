@@ -38,7 +38,8 @@ from trader.triggers.feed import PriceFeed, contract_record, name_of
 DEFAULT_PORT = 42007
 MAX_STREAMS = 30                     # IB gives about 100 market-data lines, and strategies and holdings need theirs
 EVENTS_AT_ONCE = 500
-PRICES_AT_ONCE = 200                 # of one instrument that wait for this loop
+PRICES_AT_ONCE, PRICES_IN_A_ROW = 4000, 100        # of one instrument that wait for this loop: IB sends four a second at most; and that it looks at before others get a turn
+CURRENCIES = frozenset('USD EUR GBP JPY AUD CAD CHF NZD SEK NOK DKK HKD SGD CNH MXN ZAR PLN HUF CZK ILS TRY KRW INR AED SAR'.split())
 NOT_THERE_S = 600.0                  # what the catalogue does not know is not asked of it again for so long
 MAX_WAIT_S = 25.0                    # of one request; the command asks again
 # A runner says that it is there every ten seconds. Its LLM can do nothing more when it could not say so for 45, and
@@ -46,7 +47,7 @@ MAX_WAIT_S = 25.0                    # of one request; the command asks again
 RUNNER_HOLDS_S = 180.0
 _EVENTS = {'SIGNAL': SIGNAL, 'ORDER_FILLED': 'filled', 'ORDER_CANCELLED': 'cancelled', 'ORDER_REJECTED': 'rejected'}
 _LOGS = {SIGNAL: ('SELECT id, payload FROM signals WHERE id > ? ORDER BY id LIMIT ?', 'SELECT MAX(id) FROM signals'),
-         ORDER: ("""SELECT rowid, payload, (SELECT json_extract(receipt.payload, '$.time') FROM broker_execution_receipts AS receipt WHERE receipt.identity =
+         ORDER: ("""SELECT rowid, payload, (SELECT json_extract(receipt.payload, '$.time') FROM broker_execution_receipts AS receipt WHERE json_valid(event.payload) AND json_valid(receipt.payload) AND receipt.identity =
                         substr(json_extract(event.payload, '$.metadata.broker_identity'), 1, instr(json_extract(event.payload, '$.metadata.broker_identity'), ':'))
                         || json_extract(event.payload, '$.metadata.execId')) FROM broker_event_outbox AS event WHERE rowid > ? ORDER BY rowid LIMIT ?""",
                  'SELECT MAX(rowid) FROM broker_event_outbox')}
@@ -71,6 +72,8 @@ def recorded_event(payload: str, executed: Optional[str] = None) -> Optional[Tup
         event.update(order_id=row.get('order_id'), quantity=row.get('quantity'), filled_in_all=more.get('cumulative_filled'), left=left, status=more.get('status'))
         if executed:
             event['at'] = min(at, dt.datetime.fromisoformat(executed).timestamp())
+        elif kind == 'filled':
+            event['at_is'] = 'when it was heard of: the broker\'s time is not known'
         if kind == 'filled' and not (left == 0 or (left is None and more.get('status') == 'Filled')):
             event['kind'] = 'partly_filled'
     return at, conid, event
@@ -131,6 +134,8 @@ class TriggerService:
         self.prices_lock = threading.Lock()
         self.instruments: Dict[int, Dict[str, Any]] = {}             # as the catalogue has them
         self.not_there: Dict[int, float] = {}                        # conId -> not asked of the catalogue again before
+        self.pairs: Dict[int, str] = {}                              # conId -> the whole name of a currency pair, of which the logs have one half
+        self.away: Set[str] = set()                                  # kinds that nobody can look at just now
 
     # ── start and loop ───────────────────────────────────────────────────────
 
@@ -146,6 +151,9 @@ class TriggerService:
             sdk.numeric_symbol_guard = sdk.chain_lookup_guard = True
             return sdk
         self.mmr = mmr or await self._on('sdk', connected)           # it need not answer yet: each question asks again
+        for each in self.book.active():
+            self.pairs.update({conid: pair for pair, conid in each.spec.get('pairs', {}).items()})
+            self.pairs.update({listing['conId']: name for listing in each.spec['listings'].values() for name in [instrument_of(listing)['symbol']] if listing['contract'].get('secType') == 'CASH'})
         self.feed = feed or PriceFeed(await self._on('prices', connected), self.pubsub, self._price)
 
     async def run(self) -> None:
@@ -196,29 +204,28 @@ class TriggerService:
         """From the listener's thread."""
         with self.prices_lock:
             seen = self.prices.get(conid)
-            self.prices[conid] = self._bounded([*(seen or []), quote])
+            self.prices[conid] = [quote] if seen is None else seen
+            if seen is not None:
+                seen.append(quote)
+                self._bounded(seen)
         if seen is None:
             self.loop.call_soon_threadsafe(self._look_at_prices, conid)
 
-    def _bounded(self, quotes: List[Dict[str, Any]]) -> List[Dict[str, Any]]:
-        """Prices that wait for this loop. Of more than ``PRICES_AT_ONCE`` their turns are kept: between two of them a price went one
-        way only, so that every level it crossed, however often, lies between them (how often it MOVED so many percent does not)."""
-        if len(quotes) <= PRICES_AT_ONCE:
-            return quotes
-        turns: List[Dict[str, Any]] = []
-        for quote in quotes:
-            if len(turns) > 1 and (turns[-1]['price'] - turns[-2]['price']) * (quote['price'] - turns[-1]['price']) >= 0:
-                turns[-1] = quote
-            else:
-                turns.append(quote)
-        if len(turns) > PRICES_AT_ONCE:
-            turns = [turns[0], *turns[1 - PRICES_AT_ONCE:]]
+    def _bounded(self, quotes: List[Dict[str, Any]]) -> None:
+        """All of them wait for this loop, in their order and with their times: a selection would make up a move or a
+        sequence that there was not. Of a quarter of an hour of prices the oldest is given up, and that is said."""
+        if len(quotes) > PRICES_AT_ONCE:
+            del quotes[:len(quotes) - PRICES_AT_ONCE]
+            self.away.add(PRICE)
             self.trouble['prices that were not looked at'] = 'they came faster than they could be: a level that was reached for a moment may have been missed'
-        return turns
 
     def _look_at_prices(self, conid: int) -> None:
         with self.prices_lock:
             turns = self.prices.pop(conid, [])
+            if len(turns) > PRICES_IN_A_ROW:                 # the others of this loop get their turn in between
+                self.prices[conid] = turns[PRICES_IN_A_ROW:]
+                del turns[PRICES_IN_A_ROW:]
+                self.loop.call_soon(self._look_at_prices, conid)
         for number, quote in enumerate(turns):
             try:
                 self.price(conid, quote)
@@ -228,7 +235,11 @@ class TriggerService:
                     logging.warning('triggers: what a price means cannot be written down (%s: %s)', type(ex).__name__, ex)
                 self.trouble['what is found'] = f'{type(ex).__name__}: {ex}'
                 with self.prices_lock:
-                    self.prices[conid] = self._bounded([*turns[number:], *self.prices.get(conid, [])])
+                    waiting = conid in self.prices
+                    self.prices[conid] = [*turns[number:], *self.prices.get(conid, [])]
+                    self._bounded(self.prices[conid])
+                if waiting:
+                    return                          # it is looked at again already
                 self.loop.call_later(1.0, self._look_at_prices, conid)
                 return
 
@@ -244,16 +255,24 @@ class TriggerService:
         if not self._asked(ORDER, PRICE, POSITION):
             return
         began = self.clock()
-        stated, all_written = await self._on('sdk', self.mmr.link_to_ib)
-        if stated:
-            raise ConnectionError(stated)
+        try:
+            stated, all_written = await self._on('sdk', self.mmr.link_to_ib)
+            if stated:
+                raise ConnectionError(stated)
+        except Exception:
+            self.away |= {PRICE, POSITION}
+            raise
         self.trader_at = began
+        for kind in [each for each in self.away if {PRICE: 'prices', POSITION: 'holdings'}[each] not in self.trouble]:
+            self.book.missed(kind, began)
+            self.away.discard(kind)
         if all_written:                     # what it had heard of its orders by then is in the log
             self.orders_at = began
 
     async def pass_time(self) -> None:
         now = self.clock()
-        if 'prices' not in self.trouble and self.trader_at is not None:
+        self.away |= {kind for kind, what in ((PRICE, 'prices'), (POSITION, 'holdings')) if what in self.trouble}
+        if self.trader_at is not None and PRICE not in self.away:
             self.read_to[PRICE] = min(now, self.trader_at)
         self._fired(self.book.tick(now, self.read_to))
         self.something.set()                # a batch may have become ready
@@ -328,7 +347,8 @@ class TriggerService:
         if event is None:
             self.book.set_place(kind, number)
         else:
-            self._fired(self.book.event(event[0], self.clock(), event[1], event[2], place=number))
+            # When it was, and not when it was heard of; what is late counts as from the moment up to which all was known.
+            self._fired(self.book.event(event[2]['at'], self.clock(), event[1], event[2], place=number, also=self.pairs.get(event[1], '')))
 
     async def read_holdings(self) -> Dict[Tuple[int, str], float]:
         """``{(conId, symbol): the day's result in percent}``."""
@@ -348,18 +368,18 @@ class TriggerService:
             if result is None or result != result:
                 unknown.append(str(row['symbol']))
                 continue
-            conid = int(row['conId'])
-            days[conid, str(row['symbol'])] = result
+            conid, symbol = int(row['conId']), str(row['symbol']) + (str(row.get('currency') or '') if row.get('secType') == 'CASH' else '')
+            days[conid, symbol] = result
             self._fired(self.book.level(self.clock(), conid, POSITION, result, {
-                'kind': POSITION, 'conid': conid, 'symbol': row['symbol'], 'position': row['position'], 'day_pct': round(result, 2),
+                'kind': POSITION, 'conid': conid, 'symbol': symbol, 'position': row['position'], 'day_pct': round(result, 2),
                 'day_result': row['dailyPNL'], 'market_price': row.get('mktPrice'), 'currency': row.get('currency'), 'instrument': {
-                    'symbol': row['symbol'], 'conId': conid, 'type': row.get('secType') or 'not known', 'currency': row.get('currency'), 'quoted_in': 'not known'}}))
+                    'symbol': symbol, 'conId': conid, 'type': row.get('secType') or 'not known', 'currency': row.get('currency'), 'quoted_in': 'not known'}}))
         if unknown:
             self.trouble['the day of a holding'] = f'IB states no result of the day for {", ".join(unknown[:20])}'
         else:
             self.trouble.pop('the day of a holding', None)
             self.book.held({conid for conid, _symbol in days})
-            if self.trader_at is not None:      # without IB no holding is where it was, and an empty answer says nothing
+            if self.trader_at is not None and POSITION not in self.away:      # without IB no holding is where it was, and an empty answer says nothing
                 self.read_to[POSITION] = min(began, self.trader_at)
         return days
 
@@ -400,7 +420,8 @@ class TriggerService:
                 await self._release_the_rest()
                 self._has_room_for(set(watched) | set(self._contracts()))
             since = {kind: await self._on('logs', self._newest, kind) for kind in (SIGNAL, ORDER) if any(leaf.kind == kind for leaf in leaves)}
-            trigger = self.book.add(agent, name, {**spec, 'listings': listings}, self.clock(), since)
+            pairs = await self._on('sdk', self._pairs_named, leaves)
+            trigger = self.book.add(agent, name, {**spec, 'listings': listings, 'pairs': pairs}, self.clock(), since)
             for conid, contract in watched.items():
                 if conid not in self.feed.wanted:
                     try:
@@ -445,7 +466,17 @@ class TriggerService:
             raise ValueError(f'{ex}. IB lists a pair one way round: is it {pair[3:]}{pair[:3]}?') from ex
         if name_of(contract) != pair:
             raise ValueError(f'{pair} was asked for, and {name_of(contract)} answered')
+        self.pairs[int(contract.conId)] = pair
         return {'conId': contract.conId, 'contract': contract_record(contract), 'quoted_in': self._quoted_in(contract)}
+
+    def _pairs_named(self, leaves: List[conditions.Leaf]) -> Dict[str, int]:
+        """The logs have `EUR` for EURGBP, and its conId. What is named like a pair and IB lists as one is told apart by that."""
+        named_: Dict[str, int] = {}
+        for leaf in leaves:
+            pair = leaf.names_an_instrument.upper().replace('/', '')
+            if leaf.kind != PRICE and len(pair) == 6 and {pair[:3], pair[3:]} <= CURRENCIES:
+                named_[pair] = self._pair(pair, '')['conId']
+        return named_
 
     def _quoted_in(self, contract: Any) -> str:
         """``USD``; ``1/100 GBP`` where IB quotes in pence; ``not known`` where it may and nobody could say."""
@@ -601,6 +632,8 @@ class TriggerService:
                 except Exception as ex:
                     self.not_there[conid] = self.loop.time() + 30.0
                     logging.info('triggers: what conId %s is could not be asked (%s: %s)', conid, type(ex).__name__, ex)
+            if len(self.not_there) > 2000:                   # months of options
+                self.not_there.clear(), self.instruments.clear()
             event['instrument'] = what = self.instruments.get(conid) or event.get('instrument') or {'conId': conid, 'type': 'not known', 'quoted_in': 'not known'}
             if event['kind'] == POSITION and event.get('market_price') is not None:
                 event.update(in_the_unit_of_its_quotes(event['market_price'], what))

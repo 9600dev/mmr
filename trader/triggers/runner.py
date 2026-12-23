@@ -181,11 +181,11 @@ def stop(process: subprocess.Popen) -> None:
 def rights(call: Dict[str, Any]) -> tuple:
     """``(role, why it may only reduce)``: those of this shell and of every shell that set one of the triggers, together.
     What a session that could only reduce has asked for can only reduce."""
-    own = (os.environ.get('MMR_ROLE') or 'operator').strip().lower()
-    roles = sorted({own, *(signal.get('asked_as', 'operator') for signal in call['signals'])} - {'operator'})
+    own, asked = (os.environ.get('MMR_ROLE') or 'operator').strip().lower(), [*call['signals'], *call.get('dropped', [])]
+    roles = sorted({own, *(each.get('asked_as', 'operator') for each in asked)} - {'operator'})
     return (roles[0] if roles else ''), (
         f'it was asked for by {" and ".join(roles)}, who may not do the same things' if len(roles) > 1 else
-        'a session that could only reduce positions set this trigger; a person can set it anew' if any(signal.get('only_reduces') for signal in call['signals']) else '')
+        'a session that could only reduce positions set this trigger; a person can set it anew' if any(each.get('only_reduces') for each in asked) else '')
 
 
 def call_harness(harness: Harness, options: Dict[str, Any], prompt: str, directory: Path, agent: str, desk: 'Desk', role: str = '', only_reduces: bool = False) -> Answer:
