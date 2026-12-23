@@ -1125,6 +1125,9 @@ class Trader():
         # die with the previous session). Survives reconnects; reset on a fresh
         # connect(). Without this the strategy tick feed silently dies on reconnect.
         self.zmq_pubsub_published_contracts: Dict[int, Tuple[Contract, bool]] = {}
+        # conId -> viewer -> when its lease ends: the streams above that only
+        # viewers asked for (view_contract). Not here = somebody needs it.
+        self._stream_viewers: Dict[int, Dict[str, float]] = {}
         # Ticks the bounded publisher queue refused. Counted, never raised into
         # the shared Rx ticker stream: an exception there is terminal for every
         # subscriber and silenced the whole broadcast until restart.
@@ -2346,12 +2349,15 @@ class Trader():
         self.zmq_pubsub_contract_subscription = Disposable()
         self.zmq_pubsub_contracts = {}
         self.zmq_pubsub_contract_filters = {}
+        viewed = dict(self.__dict__.get('_stream_viewers', {}))
         for con_id, (contract, delayed) in remembered.items():
             try:
                 self.publish_contract(contract, delayed=delayed)
             except Exception as ex:
                 logging.error('failed to re-publish ticker subscription for conId %s: %s',
                               con_id, ex)
+        # A replay is nobody's new request: what was only viewed still is.
+        self._stream_viewers = viewed
 
     @log_method
     async def disconnected_event(self):
@@ -2640,6 +2646,9 @@ class Trader():
             return [SecurityDefinition.from_contract_details(cd) for cd in contract_details]
         return []
 
+    #: a symbol the catalogue does not hold is a WARNING at most this often
+    _MISSING_SYMBOL_LOG_INTERVAL_S = 3600.0
+
     async def resolve_symbol(
         self,
         symbol: Union[str, int],
@@ -2681,8 +2690,23 @@ class Trader():
             first_only,
         )
 
+        # What was asked for and is not there, and when that was last a WARNING.
+        # strategy_service asks for each declared conId every 30 s: four sample
+        # strategies on a fresh install wrote the same four lines at every pass,
+        # 70% of the service's log.
+        missing: Dict[tuple, float] = self.__dict__.setdefault('_symbols_said_missing', {})
+        asked = (type(symbol), symbol, exchange, universe, sec_type)
         if len(result) > 0:
+            missing.pop(asked, None)        # gone again later is a new finding
             return result
+        now = time.monotonic()
+        said_at = missing.get(asked)
+        if said_at is not None and now - said_at < self._MISSING_SYMBOL_LOG_INTERVAL_S:
+            logging.log(TRACE, 'still not in the local universe DB: %r', symbol)
+            return []
+        if len(missing) >= 1024:
+            missing.clear()
+        missing[asked] = now
 
         # No IB fallback. resolve_symbol is a local DB lookup only.
         # Guessing with a partially-specified Contract can resolve to the
@@ -2720,8 +2744,91 @@ class Trader():
         # this could take a while
         return await asyncio.to_thread(__blocking_resolve_universe, symbol, exchange, universe, sec_type)
 
+    #: How long a viewer's stream outlives its last sign of life. The SDK renews
+    #: at a third of it; a viewer that was killed is noticed at the pulse after.
+    STREAM_VIEW_LEASE_S = 90.0
+
+    def view_contract(self, contract: Contract, delayed: bool, viewer: str) -> float:
+        """Publish the instrument's ticks for somebody who is only LOOKING
+        (`mmr listen`), for as long as ``viewer`` keeps asking. Returns the
+        seconds within which to ask again.
+
+        ``publish_contract`` is for whoever needs the stream: it is never
+        ended, because a strategy's bars and a holding's time exits ride it.
+        `mmr listen` used it too, so every symbol ever listened to held one of
+        IB's hundred or so market-data lines until the service restarted.
+
+        A stream somebody needs is never a viewer's to end: one that was
+        already asked for by ``publish_contract`` is only watched here, and
+        ``publish_contract`` for an instrument that is being viewed takes it
+        over for good (it drops the viewers). Only what viewers alone asked
+        for is on ``_stream_viewers``, and only that is ended."""
+        contract = whole_market_route(contract)
+        con_id = contract.conId
+        viewed: Dict[int, Dict[str, float]] = self.__dict__.setdefault('_stream_viewers', {})
+        leases = viewed.get(con_id)
+        if leases is None and con_id in self.zmq_pubsub_published_contracts:
+            if con_id not in self.zmq_pubsub_contract_filters:
+                needed, needed_delayed = self.zmq_pubsub_published_contracts[con_id]
+                self.publish_contract(needed, needed_delayed)       # asked for, and not streaming: try again
+            return self.STREAM_VIEW_LEASE_S
+        if leases is None or con_id not in self.zmq_pubsub_contract_filters:
+            try:
+                self.publish_contract(contract, delayed)
+            except Exception:
+                # publish_contract remembers what it is asked for before it
+                # asks, for the next connection. A first look is not worth
+                # that; one that was streaming is asked for again.
+                if leases is None:
+                    self.zmq_pubsub_published_contracts.pop(con_id, None)
+                else:
+                    viewed[con_id] = leases
+                raise
+            leases = {} if leases is None else leases
+        leases[viewer] = time.monotonic() + self.STREAM_VIEW_LEASE_S
+        viewed[con_id] = leases
+        return self.STREAM_VIEW_LEASE_S
+
+    def release_view(self, con_id: int, viewer: str) -> None:
+        """``viewer`` has stopped looking. The last one ends the stream, unless
+        somebody else needs it by now."""
+        leases = self.__dict__.setdefault('_stream_viewers', {}).get(con_id)
+        if leases is not None:
+            leases.pop(viewer, None)
+            self._end_unviewed_stream(con_id)
+
+    def _end_unviewed_stream(self, con_id: int) -> None:
+        """End a stream that viewers alone asked for and none looks at. One a
+        quote request is waiting on stays until the next pulse."""
+        viewed = self.__dict__.setdefault('_stream_viewers', {})
+        if viewed.get(con_id) != {}:
+            return
+        published = self.zmq_pubsub_published_contracts.get(con_id)
+        if published is not None and not self.client.end_stream(published[0]):
+            return
+        del viewed[con_id]
+        self.zmq_pubsub_published_contracts.pop(con_id, None)
+        self.zmq_pubsub_contracts.pop(con_id, None)
+        self.zmq_pubsub_contract_filters.pop(con_id, None)
+        logging.info('conId %s is no longer streamed: nobody listens to it and nothing else asked for it', con_id)
+
+    def _expire_stream_views(self) -> None:
+        """At every pulse: viewers that went away without saying so (a closed
+        terminal, a killed process), and streams that could not be ended yet.
+        Never raises: an exception escaping the pulse ends the pulse for good."""
+        try:
+            now = time.monotonic()
+            for con_id, leases in list(self.__dict__.get('_stream_viewers', {}).items()):
+                for viewer in [viewer for viewer, until in leases.items() if until < now]:
+                    del leases[viewer]
+                self._end_unviewed_stream(con_id)
+        except Exception as ex:
+            logging.warning('streams nobody listens to could not be ended: %s: %s', type(ex).__name__, ex)
+
     @log_method
     def publish_contract(self, contract: Contract, delayed: bool) -> Observable[IBAIORxError]:
+        # Needed from here on, whoever else is looking (view_contract).
+        self.__dict__.setdefault('_stream_viewers', {}).pop(contract.conId, None)
         contract = whole_market_route(contract)  # below: remembered to be replayed after a reconnect
         self.zmq_pubsub_published_contracts[contract.conId] = (contract, delayed)
         if contract.conId in self.zmq_pubsub_contract_filters:
@@ -10848,6 +10955,7 @@ class Trader():
         # A login whose account list was not there (or lacked the account) at
         # the instant of its connection is judged here (_note_login).
         self._note_login(getattr(getattr(self, 'client', None), 'ib', None), at_pulse=True)
+        self._expire_stream_views()
         try:
             book = getattr(self, 'book', None)
             ib_connected = self.client.ib.isConnected()

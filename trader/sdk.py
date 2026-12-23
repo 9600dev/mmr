@@ -5455,11 +5455,22 @@ class MMR:
         """Subscribe to live tick data for *symbol*.
 
         *callback* fires on a background thread each time a tick arrives.
-        Call ``subscription.stop()`` to unsubscribe.
+        Call ``subscription.stop()`` to unsubscribe: the service then ends the
+        instrument's stream unless something else needs it. A process that is
+        killed instead is noticed by the service within two minutes.
         """
         contract = self._resolve_contract(symbol, exchange=exchange, currency=currency)
-        # Tell trader_service to publish ticks for this contract
-        self._rpc.rpc().publish_contract(contract, delayed)
+        # Tell trader_service to publish ticks for this contract, for as long
+        # as this subscription renews its request.
+        viewer = uuid.uuid4().hex
+        renew_every: Optional[float] = None
+        try:
+            renew_every = float(consume(self._rpc.rpc(return_type=float).view_contract(contract, delayed, viewer))) / 3
+        except AttributeError as ex:
+            if 'view_contract' not in str(ex):
+                raise
+            # A trader_service from before 2026-12-23: its streams stay open.
+            self._rpc.rpc().publish_contract(contract, delayed)
 
         sub = Subscription()
         wanted = int(getattr(contract, 'conId', 0) or 0)
@@ -5497,6 +5508,19 @@ class MMR:
     # ------------------------------------------------------------------
 
     def strategies(self) -> pd.DataFrame:
+        def _renew() -> None:
+            # Also what opens the stream again after a restart of the service.
+            try:
+                consume(self._rpc.rpc(return_type=float, timeout=2.0).view_contract(contract, delayed, viewer))
+            except Exception as ex:
+                logging.debug('the stream of %s could not be renewed: %s', wanted, ex)
+
+        def _release() -> None:
+            try:
+                consume(self._rpc.rpc(return_type=bool, timeout=2.0).release_view(wanted, viewer))
+            except Exception as ex:
+                logging.debug('the stream of %s could not be released, it ends by itself: %s', wanted, ex)
+
         """List configured strategies."""
         from trader.trading.strategy import StrategyConfig
         result: SuccessFail = consume(
@@ -5504,8 +5528,12 @@ class MMR:
         )
         if result.is_success() and result.obj:
             from trader.trading.strategy import StrategyState
+            renewed_at = time.monotonic()
             rows = []
             for s in result.obj:
+                    if renew_every is not None and time.monotonic() - renewed_at >= renew_every:
+                        renewed_at = time.monotonic()
+                        _renew()
                 # str() of an IntEnum is its number on py3.11+ ('3'); consumers
                 # (dashboard, LLM loop) need the name — the dashboard marked
                 # every strategy disabled because '3' != 'RUNNING'.
@@ -5519,6 +5547,8 @@ class MMR:
                     'state': state_name,
                     'state_code': state_code,
                     'bar_size': str(s.bar_size),
+                if renew_every is not None:
+                    _release()
                     'conids': s.conids or [],
                     'hist_days_prior': s.historical_days_prior,
                     'auto_execute': getattr(s, 'auto_execute', False),

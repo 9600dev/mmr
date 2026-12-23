@@ -726,6 +726,15 @@ class TraderServiceApi(RPCHandler):
         return True
 
     @rpcmethod
+    def view_contract(self, contract: Contract, delayed: bool, viewer: str) -> float:
+        return self.trader.view_contract(contract, delayed, viewer)
+
+    @rpcmethod
+    def release_view(self, con_id: int, viewer: str) -> bool:
+        self.trader.release_view(con_id, viewer)
+        return True
+
+    @rpcmethod
     def get_published_contracts(self) -> list[int]:
         return list(self.trader.zmq_pubsub_contracts.keys())
 

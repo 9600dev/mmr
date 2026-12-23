@@ -393,6 +393,10 @@ class IBAIORx():
         # Number of transient readers sharing a stream they opened. A
         # persistent subscription takes ownership by removing this entry.
         self._shortable_readers: Dict[int, int] = {}
+        # Number of quote requests waiting for a tick of an instrument. A quote
+        # for an instrument that is streaming is answered from the stream and
+        # asks IB for nothing: end_stream leaves such a stream alone.
+        self._quote_waits: Dict[int, int] = {}
         # The keys of the streams above that were MADE as delayed (a request
         # that went out inside the delayed bracket: type 3, the request, type
         # 1). Written and discarded where the record above is. A recovery pass
@@ -603,6 +607,21 @@ class IBAIORx():
         except Exception as ex:
             logging.warning('could not cancel the previous stream for %s: %s',
                             getattr(contract, 'symbol', contract), ex)
+
+    def end_stream(self, contract: Contract) -> bool:
+        """End the instrument's stream, which nobody needs any more, and take
+        it off the list the 10197 recovery asks IB for again.
+
+        False, with nothing done, while somebody inside this process reads it:
+        a quote request waiting for its next tick, or a short-lived reader that
+        ends the stream itself. Ask again later."""
+        key = hash(contract)
+        if self._quote_waits.get(key) or key in self._shortable_readers:
+            return False
+        self._streaming_contracts.pop(key, None)
+        self._streaming_delayed.discard(key)
+        self._cancel_stream_quietly(contract)
+        return True
 
     def _live_ticker(self, contract: Contract):
         """``(ticker, has_stream)``: the instrument's live Ticker, and whether
@@ -1379,6 +1398,13 @@ class IBAIORx():
         releases: List[Callable[[], None]] = []
         subscription: Optional[DisposableBase] = None
         try:
+            waited_on: Optional[int] = hash(contract)
+        except (TypeError, ValueError):
+            waited_on = None                # an unqualified contract has no stream to share
+        waits: Dict[int, int] = self.__dict__.setdefault('_quote_waits', {})
+        if waited_on is not None:
+            waits[waited_on] = waits.get(waited_on, 0) + 1
+        try:
             # Subscribe to the raw stream — no ``take(1)``. Ticker fires
             # multiple events as price/quote/volume ticks arrive; we want
             # to see all of them until we have a complete picture or
@@ -1463,6 +1489,10 @@ class IBAIORx():
                     logging.debug('quote subscription release failed: %s', dispose_ex)
             for release in releases:
                 release()
+            if waited_on is not None:
+                waits[waited_on] -= 1
+                if not waits[waited_on]:
+                    del waits[waited_on]
 
     async def get_shortable_shares(
         self,

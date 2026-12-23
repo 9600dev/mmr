@@ -130,6 +130,8 @@ TRADER_DOORS: Dict[str, str] = {
     'settle_order_reservation': OPERATOR_ACT,
     'acknowledge_restore_marker': OPERATOR_ACT,
     'publish_contract': HOUSEKEEPING,
+    'view_contract': HOUSEKEEPING,
+    'release_view': HOUSEKEEPING,
     'get_unique_client_id': HOUSEKEEPING,
     'release_client_id': HOUSEKEEPING,
 }
@@ -200,6 +202,8 @@ TRADER_ENDPOINTS: Dict[str, Row] = {
     'resolve_execution_intent': _row(OPERATOR_ACT, 'resolve_execution_intent'),
     # -- the service's own bookkeeping
     'publish_contract': _row(HOUSEKEEPING, 'publish_contract'),
+    'view_contract': _row(HOUSEKEEPING, 'view_contract'),
+    'release_view': _row(HOUSEKEEPING, 'release_view'),
     'get_unique_client_id': _row(HOUSEKEEPING, 'get_unique_client_id'),
     'release_client_id': _row(HOUSEKEEPING, 'release_client_id'),
     # -- reads
@@ -306,7 +310,7 @@ def test_every_endpoint_is_classified(api_class):
 
 def test_the_surface_is_the_size_it_was_counted_at():
     assert {api.__name__: len(_walked(api)) for api in APIS} == {
-        'DataServiceApi': 4, 'StrategyServiceApi': 10, 'TraderServiceApi': 62}
+        'DataServiceApi': 4, 'StrategyServiceApi': 10, 'TraderServiceApi': 64}
 
 
 def test_exactly_two_endpoints_may_open_exposure():
@@ -3005,6 +3009,7 @@ _ARGUMENTS: Dict[str, Any] = {
     'intent_id': lambda: 'intent-1',
     'client_intent_id': lambda: 'intent-1',
     'reason': lambda: 'reconciled by hand',
+    'viewer': lambda: 'viewer-1',
 }
 
 
