@@ -3,12 +3,13 @@ and that it finds a match exactly when a search of every combination does."""
 
 import itertools
 import math
+from dataclasses import replace
 
 import pytest
-from hypothesis import given, settings, strategies as st
+from hypothesis import assume, given, settings, strategies as st
 
-from trader.triggers.conditions import (BadCondition, Join, Leaf, Occurrence, find, is_asked_for, leaves, level_reached, longest_window,
-                                        next_due, parse, seconds)
+from trader.triggers.conditions import (Leaf, Occurrence, find, is_asked_for, leaves, level_reached, longest_window, parse,
+                                        seconds)
 
 A, B, C = {'signal': 'a'}, {'signal': 'b'}, {'order': 'filled'}
 
@@ -22,7 +23,7 @@ def test_a_duration(stated, value):
 
 @pytest.mark.parametrize('stated', [0, '0m', -5, 'soon', '', None, True, '10 minutes', math.inf])
 def test_what_is_no_duration(stated):
-    with pytest.raises(BadCondition, match='90s'):
+    with pytest.raises(ValueError, match='90s'):
         seconds(stated)
 
 
@@ -45,24 +46,35 @@ def test_joins_nest_and_number_their_leaves():
     ({'price': 'AAPL', 'above': 200, 'below': 100}, 'not above and below'), ({'price': 'AAPL', 'above': '200'}, 'a number above 0'),
     ({'price': 'AAPL', 'above': math.nan}, 'a number above 0'), ({'price': 'AAPL', 'above': True}, 'a number above 0'), ({'price': '', 'above': 1}, 'names nothing'),
     ({'price': 'AAPL', 'above': 200, 'for': '5m'}, "'for' is not understood beside \"price\""), ({'signal': 'a', 'action': 'HOLD'}, 'BUY or SELL'),
-    ({'order': 'gone'}, 'filled, cancelled, rejected or any'), ({'all': [A, B]}, 'needs a "within"'), ({'all': [A], 'within': 5}, 'two conditions or more'),
+    ({'order': 'gone'}, 'filled, cancelled, rejected, partly_filled, or any'), ({'all': [A, B]}, 'needs a "within"'), ({'all': [A], 'within': 5}, 'two conditions or more'),
     ({'any': [A, B], 'within': 5}, "'within' is not understood beside \"any\""), ({'count': A, 'within': 5}, 'whole number from 2'),
     ({'count': A, 'times': 1, 'within': 5}, 'whole number from 2'), ({'after': A, 'within': 5}, 'needs an "unless"'),
     ({'after': {'all': [A, B], 'within': 5}, 'unless': C, 'within': 5}, 'one thing that happens'), ({'all': [A, B], 'within': '8d'}, 'at most 7d'),
     ({'count': {'then': [A, B], 'within': 5}, 'times': 2, 'within': 9}, 'of one thing that happens'),
     ({'all': [{'price': 'AAPL', 'above': 1}, {'price': 'MSFT', 'above': 1}], 'within': 5}, 'AAPL and MSFT are different instruments'),
+    ({'then': [{'signal': 'a', 'symbol': 'F'}, A, {'order': 'filled', 'symbol': 'GM'}], 'within': 5}, 'F and GM are different instruments'),
+    ({'all': [{'all': [A, B], 'within': 5, 'same_symbol': False}, C], 'within': 5}, 'say it here too'), ({'price': 'F', 'above': 1, 'sec_type': 'OPT'}, 'the price of a OPT cannot be watched'),
+    ({'price': 'F', 'above': 1, 'sec_type': 'CASH', 'expiration': '2027-03'}, "an \"expiration\" is a future's"), ({'price': 'ES', 'above': 1, 'sec_type': 'FUT'}, 'named by its month'),
     ({'any': [A] * 21}, 'at most 20'), ({'all': [A, B], 'within': 5, 'same_symbol': 'no'}, 'true or false')])
 def test_a_document_that_is_no_condition_is_told_why(document, says):
-    with pytest.raises(BadCondition) as refused:
+    with pytest.raises(ValueError) as refused:
         parse(document)
     assert says in str(refused.value)
+
+
+def test_alternatives_that_can_be_about_one_instrument_are_accepted():
+    either = {'any': [{'signal': 'a', 'symbol': 'F'}, {'signal': 'a', 'symbol': 'GM'}]}
+    parse({'then': [either, {'order': 'filled', 'symbol': 'F'}], 'within': '5m'})
+    with pytest.raises(ValueError, match='different instruments'):
+        parse({'then': [either, {'order': 'filled', 'symbol': 'T'}], 'within': '5m'})
 
 
 # ── a match ──────────────────────────────────────────────────────────────────
 
 def _happened(*events):
-    """``(leaf, at[, conid])`` each, numbered in order."""
-    return [Occurrence(number, event[0], event[1], *event[2:]) for number, event in enumerate(events, 1)]
+    """``(leaf, at[, conid])`` each, numbered as they are written, in order of their time as the book keeps them."""
+    return sorted((Occurrence(number, event[1], (event[0],) if isinstance(event[0], int) else event[0], *(event[2:] or (1,)))
+                   for number, event in enumerate(events, 1)), key=lambda each: each.moment)
 
 
 def _used(document, *events, now=10_000.0):
@@ -77,6 +89,10 @@ def _used(document, *events, now=10_000.0):
     ({'then': [A, B], 'within': 10}, [(0, 1), (0, 20), (1, 25)], (2, 3)),
     ({'count': A, 'times': 3, 'within': 10}, [(0, 1), (0, 5), (0, 12), (0, 14)], (2, 3, 4)),
     ({'all': [A, B], 'within': 10}, [(0, 1, 7), (1, 2, 8)], None), ({'all': [A, B], 'within': 10, 'same_symbol': False}, [(0, 1, 7), (1, 2, 8)], (1, 2)),
+    # They arrive late: what counts is when they happened.
+    ({'then': [A, B], 'within': 10}, [(0, 30), (0, 5), (1, 10)], (2, 3)), ({'count': A, 'times': 2, 'within': 5}, [(0, 9), (0, 30), (0, 10)], (1, 3)),
+    # ... and what completed last is found, although something older is closer together.
+    ({'all': [{'any': [{'then': [A, B], 'within': 9}, C]}, {'order': 'rejected'}], 'within': 9}, [(0, 1), (2, 2), (3, 3), (1, 4)], (1, 3, 4)),
     # The newest b belongs to a pair that is too far apart, an older one does not.
     ({'then': [{'all': [A, B], 'within': 100}, C], 'within': 20}, [(0, 0), (0, 50), (1, 51), (2, 60)], (2, 3, 4))])
 def test_what_a_join_takes(document, events, used):
@@ -86,17 +102,30 @@ def test_what_a_join_takes(document, events, used):
 def test_what_does_not_happen_is_noticed_when_its_time_is_over():
     document = {'after': A, 'unless': B, 'within': 60}
     tree, happened = parse(document), _happened((0, 100))
-    assert find(tree, happened, 159.9) is None and next_due(tree, happened, 120) == 160
-    assert find(tree, happened, 160).used == (1,) and next_due(tree, happened, 160) is None
+    assert find(tree, happened, 159.9) is None and find(tree, happened, 160).used == (1,)
     assert _used(document, (0, 100), (1, 160)) is None and _used(document, (0, 100), (1, 161)) == (1,)
     assert _used(document, (1, 99), (0, 100)) == (1 + 1,)
 
 
+def test_what_was_used_is_not_used_again_and_still_happened():
+    tree = parse({'any': [{'after': A, 'unless': B, 'within': 5}, B]})
+    a, b = _happened((0, 1), ((1, 2), 3))
+    spent = Occurrence(b.number, b.at, b.leaves, b.conid, spent=True)
+    assert find(tree, [a, b], 3).used == (2,) and find(tree, [a, spent], 99) is None
+
+
 def test_one_event_is_not_its_own_successor():
-    """A fill of `any` order and a `filled` one are asked for by two leaves: one event, one number."""
+    """A fill is an order's end and a fill: one event for two leaves."""
     tree = parse({'then': [{'order': 'any'}, {'order': 'filled'}], 'within': 60})
-    one = [Occurrence(1, 0, 5.0), Occurrence(1, 1, 5.0)]
-    assert find(tree, one, 9) is None and find(tree, one + [Occurrence(2, 0, 5.0), Occurrence(2, 1, 5.0)], 9).used == (1, 2)
+    one = _happened(((0, 1), 5.0))
+    assert find(tree, one, 9) is None and find(tree, _happened(((0, 1), 5.0), ((0, 1), 5.0)), 9).used == (1, 2)
+
+
+def test_two_instruments_of_which_nothing_is_known_are_not_the_same():
+    tree = parse({'all': [A, B], 'within': 60})
+    def found(*instruments):
+        return find(tree, [Occurrence(n, float(n), (n - 1,), *instrument) for n, instrument in enumerate(instruments, 1)], 99)
+    assert found((0, ''), (0, '')) is None and found((0, 'F'), (0, 'GM')) is None and found((0, 'F'), (0, 'f')).used == (1, 2)
 
 
 # ── ... held to a search of every combination ────────────────────────────────
@@ -104,7 +133,8 @@ def test_one_event_is_not_its_own_successor():
 def _every(node, happened, now):
     """Each match there is, straight from what the words mean: ``(numbers, first moment, last moment)``."""
     if isinstance(node, Leaf):
-        return [((each.number,), (each.at, each.number), (each.at, each.number)) for each in happened if each.leaf == node.index]
+        return [((each.number,), (each.at, each.number), (each.at, each.number)) for each in happened
+                if node.index in each.leaves and not each.spent]
     if node.how == 'any':
         return [match for part in node.parts for match in _every(part, happened, now)]
     if node.same_symbol and len({each.conid for each in happened}) > 1:
@@ -113,7 +143,8 @@ def _every(node, happened, now):
     if node.how == 'after':
         return [(used, first, (first[0] + node.within, math.inf)) for used, first, _ in _every(node.parts[0], happened, now)
                 if first[0] + node.within <= now and not any(
-                    first < veto <= (first[0] + node.within, math.inf) for _, veto, _ in _every(node.parts[1], happened, now))]
+                    first < veto <= (first[0] + node.within, math.inf)
+                    for _, veto, _ in _every(node.parts[1], [replace(each, spent=False) for each in happened], now))]
     parts = [_every(node.parts[0], happened, now)] * node.times if node.how == 'count' else [_every(part, happened, now) for part in node.parts]
     found = []
     for chosen in itertools.product(*parts):
@@ -133,19 +164,21 @@ _DOCUMENT = st.recursive(_EVENT, lambda inner: st.one_of(
     st.builds(lambda part, times, within, same: {'count': part, 'times': times, 'within': within, 'same_symbol': same},
               _EVENT, st.integers(2, 3), _WITHIN, _SAME),
     st.builds(lambda one, veto, within, same: {'after': one, 'unless': veto, 'within': within, 'same_symbol': same}, _EVENT, _EVENT, _WITHIN, _SAME)),
-    max_leaves=4)
+    max_leaves=5)
 
 
 @settings(max_examples=400, deadline=None)
-@given(_DOCUMENT, st.lists(st.tuples(st.integers(0, 5), st.integers(0, 4), st.integers(1, 2)), max_size=7), st.integers(0, 40))
-def test_a_match_is_found_exactly_when_there_is_one_and_it_is_the_newest(document, events, later):
-    tree = parse(document)
-    at, happened = 0, []
-    for number, (leaf, after, conid) in enumerate(events, 1):
-        at += after
-        if leaf < len(leaves(tree)):
-            happened.append(Occurrence(number, leaf, float(at), conid))
-    now = float(at + later)
+@given(_DOCUMENT, st.lists(st.tuples(st.sets(st.integers(0, 6), min_size=1, max_size=3), st.integers(0, 15), st.integers(1, 2), st.sampled_from([False, False, False, True])),
+                           max_size=7), st.integers(0, 40))
+def test_a_match_is_found_exactly_when_there_is_one_and_it_is_the_newest(document, events, now):
+    """Any order of arrival, events that several leaves ask for, events that are spent."""
+    try:
+        tree = parse(document)
+    except ValueError:                    # a join across instruments inside one that is not
+        assume(False)
+    happened = sorted((Occurrence(number, float(at), tuple(sorted(asked)), conid, spent=spent)
+                       for number, (asked, at, conid, spent) in enumerate(events, 1)), key=lambda each: each.moment)
+    now = float(now)
     found, every = find(tree, happened, now), _every(tree, happened, now)
     assert (found is None) == (not every)
     if found is not None:
@@ -158,7 +191,7 @@ def test_a_match_is_found_exactly_when_there_is_one_and_it_is_the_newest(documen
 @pytest.mark.parametrize('document, event, asked', [
     ({'signal': 'orb_*'}, {'kind': 'signal', 'strategy': 'orb_gld', 'symbol': 'GLD', 'action': 'BUY'}, True), ({'signal': 'orb_*'}, {'kind': 'signal', 'strategy': 'ORB_gld'}, False),
     ({'signal': 'any', 'action': 'SELL'}, {'kind': 'signal', 'strategy': 'x', 'action': 'BUY'}, False), ({'signal': 'any'}, {'kind': 'filled', 'strategy': 'x'}, False),
-    ({'order': 'any'}, {'kind': 'rejected'}, True), ({'order': 'filled'}, {'kind': 'cancelled'}, False), ({'order': 'any'}, {'kind': 'signal'}, False),
+    ({'order': 'any'}, {'kind': 'rejected'}, True), ({'order': 'any'}, {'kind': 'partly_filled'}, False), ({'order': 'filled'}, {'kind': 'partly_filled'}, False), ({'order': 'partly_filled'}, {'kind': 'partly_filled'}, True), ({'order': 'filled'}, {'kind': 'cancelled'}, False), ({'order': 'any'}, {'kind': 'signal'}, False),
     ({'order': 'filled', 'symbol': 'f'}, {'kind': 'filled', 'symbol': 'F'}, True), ({'order': 'filled', 'strategy': 'orb_*'}, {'kind': 'filled', 'strategy': 'global'}, False),
     ({'price': 'F', 'above': 1}, {'kind': 'signal', 'symbol': 'F'}, False)])
 def test_which_event_a_leaf_asks_for(document, event, asked):
@@ -175,7 +208,7 @@ def _reached(document, *values):
 
 @pytest.mark.parametrize('document, values, reached', [
     ({'price': 'F', 'above': 10}, [9, 10, 11, 9.9, 10.1], [False, True, False, False, True]), ({'price': 'F', 'above': 10}, [12, 13], [False, False]),
-    ({'price': 'F', 'below': 10}, [11, 10, 9, 11, 8], [False, True, False, False, True]), ({'price': 'F', 'moves_pct': 10}, [100, 109, 91, 111, 121, 100], [False, False, False, True, False, False]),
+    ({'price': 'F', 'moves_pct': 10}, [100, 90], [False, True]), ({'price': 'F', 'below': 10}, [11, 10, 9, 11, 8], [False, True, False, False, True]), ({'price': 'F', 'moves_pct': 10}, [100, 109, 91, 111, 121, 100], [False, False, False, True, False, False]),
     ({'position': 'any', 'loses_pct': 5}, [0, -4, -5.1, -6, -4, -5], [False, False, True, False, False, True]), ({'position': 'any', 'gains_pct': 5}, [0, -9, 5], [False, False, True]),
     ({'price': 'F', 'above': 10}, [9, None, math.nan, -1, 0, 10], [False, False, False, False, False, True])])
 def test_a_level_is_reached_by_going_there(document, values, reached):

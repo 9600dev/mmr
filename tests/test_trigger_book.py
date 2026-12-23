@@ -1,0 +1,470 @@
+"""The triggers and the inbox (trader/triggers/book.py): what fires, what is kept and what is given.
+
+Time is handed in. The conditions themselves are tests/test_trigger_conditions.py. Many of these cases
+were found by a review of the first version that ran it (2026-12-23) and are named after what it saw.
+"""
+
+import itertools
+import json
+import sqlite3
+
+import pytest
+
+from trader.triggers import book as books
+from trader.triggers.book import TriggerBook, when_busy
+from trader.triggers.conditions import leaves, parse
+
+T0 = 1_000_000.0
+SIGNAL, FILLED = {'signal': 'any'}, {'order': 'filled'}
+
+
+@pytest.fixture
+def book(tmp_path):
+    book = TriggerBook(str(tmp_path / 'triggers.sqlite'))
+    yield book
+    book.close()
+
+
+def _add(book, name='t', when=SIGNAL, agent='default', now=T0, since=0, **more):
+    return book.add(agent, name, {'when': when, 'expires_s': 3600, **more}, now, since)
+
+
+def _signal(book, at, symbol='AAPL', conid=1, strategy='orb', action='BUY', now=None, place=None):
+    return book.event(at, at if now is None else now, conid, {'kind': 'signal', 'strategy': strategy, 'symbol': symbol, 'action': action, 'price': 10.0}, place)
+
+
+def _fill(book, at, symbol='AAPL', conid=1, now=None, place=None):
+    return book.event(at, at if now is None else now, conid, {'kind': 'filled', 'strategy': 'global', 'symbol': symbol, 'action': 'BUY', 'price': 10.0, 'quantity': 1, 'order_id': 7}, place)
+
+
+def _price(book, at, price, conid=5, symbol='F'):
+    return book.level(at, conid, 'price', price, {'kind': 'price', 'symbol': symbol, 'price': price})
+
+
+def _taken(book, now, agent='default'):
+    call, _why = book.take(agent, now)
+    return None if call is None else [(signal['trigger'], signal['merged']) for signal in call['signals']]
+
+
+def _symbols(call):
+    return [event['symbol'] for signal in call['signals'] for found in signal['found'] for event in found['events']]
+
+
+# ── registering ──────────────────────────────────────────────────────────────
+
+@pytest.mark.parametrize('more, says', [
+    ({'name': ''}, 'letters, digits'), ({'name': 'a b'}, 'letters, digits'), ({'agent': '../x'}, 'letters, digits'), ({'expires_s': None}, 'when it expires'),
+    ({'expires_s': 91 * 86400}, 'at most 90d'), ({'expires_s': float('nan')}, 'when it expires'), ({'cooldown_s': 60}, 'trigger that repeats'), ({'priority': 1.5}, 'whole number'),
+    ({'when_busy': 'keep'}, 'latest, batch'), ({'when_busy': 'queue:0'}, 'latest, batch'), ({'when_busy': 'batch:2:x'}, 'latest, batch'), ({'when_busy': 'batch:2h'}, 'latest, batch'),
+    ({'when': FILLED, 'when_busy': 'drop'}, 'loses signals'), ({'when': {'any': [SIGNAL, {'position': 'any', 'loses_pct': 1}]}, 'when_busy': 'latest'}, 'loses signals')])
+def test_what_is_not_registered(book, more, says):
+    with pytest.raises(ValueError, match=says):
+        _add(book, **more)
+    assert book.active() == [] and book.listed(None, True) == []
+
+
+@pytest.mark.parametrize('when, stated, answer', [
+    ({'price': 'F', 'above': 1}, '', {'how': 'latest'}), (SIGNAL, '', {'how': 'batch', 'seconds': 2.0, 'max': 20}), (SIGNAL, 'batch:30:5', {'how': 'batch', 'seconds': 30.0, 'max': 5}),
+    (SIGNAL, 'batch:1m', {'how': 'batch', 'seconds': 60.0, 'max': 20}), (SIGNAL, 'queue:3', {'how': 'queue', 'max': 3}), (FILLED, 'queue', {'how': 'queue', 'max': 500}), (SIGNAL, 'DROP', {'how': 'drop'})])
+def test_what_becomes_of_a_signal_while_the_agent_is_busy(when, stated, answer):
+    assert when_busy(stated, leaves(parse(when))) == answer
+
+
+def test_a_name_is_one_active_trigger_of_one_agent(book):
+    _add(book)
+    _add(book, agent='other')
+    with pytest.raises(ValueError, match='has an active trigger called'):
+        _add(book, name=' t ', agent=' default ')            # one spelling: spaces around a name are nobody else's
+    book.remove(' default', 't ')
+    _add(book)
+    with pytest.raises(ValueError, match='there are: t'):
+        book.remove('default', 'x')
+
+
+def test_there_are_only_so_many_and_all_are_listed(book, monkeypatch):
+    monkeypatch.setattr(books, 'MAX_TRIGGERS', 70)
+    for number in range(70):
+        _add(book, f't{number}')
+    with pytest.raises(ValueError, match='the most there can be'):
+        _add(book, 'one-more')
+    assert len(book.listed(None, False)) == 70
+
+
+# ── firing ───────────────────────────────────────────────────────────────────
+
+def test_a_trigger_fires_once_and_one_that_repeats_rests(book):
+    _add(book, 'once')
+    _add(book, 'again', repeat=True, cooldown_s=60)
+    assert _signal(book, T0 + 1) == ['once', 'again'] and _signal(book, T0 + 2) == [] and _signal(book, T0 + 62) == ['again']
+    assert [(each['name'], each['state'], each['fired']) for each in book.listed(None, True)] == [('again', 'active', 2), ('once', 'fired', 1)]
+
+
+def test_a_price_that_trembles_around_its_level_fires_once_a_minute(book):
+    price = _add(book, when={'price': 'F', 'above': 10}, repeat=True)
+    both = _add(book, 'both', when={'any': [SIGNAL, {'price': 'F', 'above': 10}]}, repeat=True)
+    assert (price.spec['cooldown_s'], both.spec['cooldown_s']) == (60.0, 0.0)            # a signal is not to be missed
+    assert _add(book, 'stated', when={'price': 'F', 'above': 10}, repeat=True, cooldown_s=5).spec['cooldown_s'] == 5.0
+
+
+def test_a_price_fires_when_it_gets_there(book):
+    _add(book, when={'price': 'F', 'above': 10}, listings={'0': {'conId': 5}}, repeat=True, cooldown_s=0)
+    prices = [(5, 9.0), (6, 11.0), (5, 10.0), (5, 12.0), (5, 9.5), (5, 10.5)]
+    assert [_price(book, T0 + n, price, conid) for n, (conid, price) in enumerate(prices)] == [[], [], ['t'], [], [], ['t']]
+    call, _ = book.take('default', T0 + 9)
+    assert call['signals'][0]['found'][-1]['events'] == [{'kind': 'price', 'symbol': 'F', 'price': 10.5, 'was': 9.5, 'at': T0 + 5}] and call['signals'][0]['merged'] == 2
+
+
+def test_any_holding_is_each_holding(book):
+    _add(book, when={'position': 'any', 'loses_pct': 5}, repeat=True, cooldown_s=0)
+    _add(book, 'one', when={'position': 'F', 'loses_pct': 5}, repeat=True, cooldown_s=0)
+
+    def day(conid, symbol, pct):
+        return book.level(T0, conid, 'position', pct, {'symbol': symbol, 'day_pct': pct})
+    assert [day(1, 'F', -1), day(2, 'GM', -1), day(1, 'F', -6), day(2, 'GM', -6), day(1, 'F', -7)] == [[], [], ['t', 'one'], ['t'], []]
+
+
+def test_what_a_move_counts_from_is_the_same_in_the_file_and_in_memory(tmp_path):
+    """100 -> 115 -> 130 while it rested left 130 in memory and 115 in the file: only a restart told of the rest."""
+    path = str(tmp_path / 'triggers.sqlite')
+    book = TriggerBook(path)
+    _add(book, when={'price': 'F', 'moves_pct': 10}, listings={'0': {'conId': 5}}, repeat=True, cooldown_s=60)
+    assert [_price(book, T0 + n, price) for n, price in enumerate((100.0, 115.0, 130.0, 130.0))] == [[], ['t'], [], []]
+    kept = json.loads(book.db.execute('SELECT watched FROM triggers').fetchone()[0])
+    assert kept == book.active()[0].watched == {'0': 115.0}
+    assert _price(book, T0 + 62, 130.0) == ['t']                    # and what is left of the move is told after the rest
+    book.close()
+
+
+# ── restarts and faults ──────────────────────────────────────────────────────
+
+def test_a_restart_forgets_nothing_that_matters(tmp_path):
+    """The first half of a join, on which side of a level a price was, what waits, and what is not done."""
+    path = str(tmp_path / 'triggers.sqlite')
+    book = TriggerBook(path)
+    _add(book, 'join', when={'then': [SIGNAL, FILLED], 'within': '10m'})
+    _add(book, 'level', when={'price': 'F', 'above': 10}, listings={'0': {'conId': 5}}, repeat=True, cooldown_s=0)
+    _signal(book, T0)
+    for price in (11.0, 9.0, 9.1):
+        _price(book, T0, price)
+    book.close()
+    book = TriggerBook(path)
+    assert _fill(book, T0 + 5) == ['join'] and _price(book, T0 + 6, 10.0) == ['level']
+    given, _ = book.take('default', T0 + 9)
+    book.close()
+    book = TriggerBook(path)
+    again, _ = book.take('default', T0 + 10)
+    assert again == {**given, 'again': True, 'started': True} and [each['name'] for each in book.listed(None, False)] == ['level']
+    book.close()
+
+
+class _Broken:
+    """The database, until its nth write."""
+
+    def __init__(self, real, writes):
+        self.real, self.left = real, writes
+
+    def __getattr__(self, name):
+        return getattr(self.real, name)
+
+    def execute(self, sql, *args):
+        if not sql.startswith(('SELECT', 'BEGIN', 'COMMIT', 'ROLLBACK')):
+            self.left -= 1
+            if self.left < 0:
+                raise sqlite3.OperationalError('disk I/O error')
+        return self.real.execute(sql, *args)
+
+
+@pytest.mark.parametrize('policy', ['queue:1', 'batch:0.5:2', 'latest'])
+def test_a_fault_at_any_write_leaves_the_event_undone_and_it_is_read_again(tmp_path, policy):
+    """The first version wrote the firing, the queue and the place in the log one by one: broken in between, the same
+    row made two calls, or the queue lost one of its own without a word."""
+    def state(book):
+        trigger = book.active()[0]
+        return (book.place('event log'), [tuple(row) for row in book.db.execute('SELECT first_at, merged, events FROM inbox ORDER BY id')], trigger.fired, trigger.dropped,
+                [(each.at, each.spent) for each in trigger.happened])
+    reached = set()
+    for writes in itertools.count():
+        path = str(tmp_path / f'{writes}.sqlite')
+        book = TriggerBook(path)
+        _add(book, repeat=True, when_busy=policy)
+        _signal(book, T0, place=7)
+        before = state(book)
+        book.db = _Broken(real := book.db, writes)
+        try:
+            _signal(book, T0 + 1, 'GM', 2, place=8)
+            broke = False
+        except sqlite3.OperationalError:
+            broke = True
+        book.db = real
+        if broke:
+            assert state(book) == before
+            book.close()
+            book = TriggerBook(path)
+            assert state(book) == before
+            _signal(book, T0 + 1, 'GM', 2, place=8)
+        reached.add(json.dumps(state(book)))
+        book.close()
+        if not broke:
+            break
+    assert writes > 4 and len(reached) == 1
+
+
+def test_a_trigger_is_told_nothing_that_was_there_before_it(book):
+    """The place in the log is everybody's, the beginning each trigger's own: a second one neither hears of old rows
+    nor moves the first one past rows that were not read yet."""
+    _add(book, 'first', repeat=True, when_busy='queue', since=10)
+    _add(book, 'second', repeat=True, when_busy='queue', since=11)
+    assert _signal(book, T0, place=10) == [] and _signal(book, T0, place=11) == ['first'] and _signal(book, T0, place=12) == ['first', 'second']
+
+
+# ── something that does NOT happen ───────────────────────────────────────────
+
+NO_FILL = {'after': SIGNAL, 'unless': FILLED, 'within': 60}
+
+
+def test_something_that_does_not_follow_fires_by_itself(book):
+    _add(book, when=NO_FILL, repeat=True)
+    _signal(book, T0)
+    _signal(book, T0 + 1, 'GM', 2)
+    _fill(book, T0 + 30)
+    assert book.tick(T0 + 63, T0 + 62) == [] and book.tick(T0 + 64, T0 + 64) == ['t'] and book.tick(T0 + 65, T0 + 65) == []
+    call, _ = book.take('default', T0 + 99)
+    assert _symbols(call) == ['GM'] and call['signals'][0]['found'][0]['at'] == T0 + 61
+
+
+def test_what_was_not_read_yet_is_not_taken_for_nothing(book):
+    """A log that is locked or behind by a page says nothing about what did not happen."""
+    _add(book, when=NO_FILL, repeat=True)
+    _signal(book, T0, place=1)
+    assert book.tick(T0 + 1000) == []                                        # the log was not read since
+    assert _fill(book, T0 + 5, now=T0 + 1000, place=2) == []
+    assert book.tick(T0 + 1000, T0 + 1000) == [] and book.active()[0].fired == 0
+
+
+def test_a_row_from_before_the_end_that_is_read_after_it_still_fires(book):
+    _add(book)
+    assert book.tick(T0 + 5000) == [] and len(book.active()) == 1            # it cannot be over before the log was read that far
+    assert _signal(book, T0 + 3599, now=T0 + 5000) == ['t']
+    call, _ = book.take('default', T0 + 5003)
+    assert call['signals'][0]['found'][0]['events'][0]['at'] == T0 + 3599    # when it happened, not when it was read
+
+
+def test_a_trigger_that_expired_does_not_fire_and_is_said_to_have_expired(book):
+    _add(book)
+    assert _signal(book, T0 + 3600) == [] and book.tick(T0 + 3603, T0 + 3603) == [] and book.active() == []
+    assert book.listed(None, True)[0]['state'] == 'expired' and book.listed(None, False) == []
+    assert book.expired_lately('default', T0 + 3700) == [{'trigger': 't', 'expired_at': T0 + 3600}]
+
+
+def test_what_was_due_before_the_next_event_is_told_before_it(book):
+    """An A at 0, its 60 s over, and the next A at 61.1 came before the clock was looked at: the first one vanished."""
+    _add(book, when=NO_FILL, repeat=True)
+    _signal(book, T0)
+    assert _signal(book, T0 + 61.1, 'GM', 2, now=T0 + 63.5) == []                       # known only up to 59.1
+    assert _signal(book, T0 + 63.2, 'KO', 3, now=T0 + 63.6) == ['t']
+
+
+def test_what_would_be_due_after_the_end_does_not_fire(book):
+    _add(book, when=NO_FILL, expires_s=30)
+    _signal(book, T0)
+    assert book.tick(T0 + 200, T0 + 200) == [] and book.listed(None, True)[0]['state'] == 'expired'
+
+
+def test_what_a_match_used_still_stands_in_the_way_of_another(book):
+    """any(a signal that nothing follows, a fill): the fill that was told of is still the fill that followed."""
+    _add(book, when={'any': [NO_FILL, FILLED]}, repeat=True)
+    _signal(book, T0)
+    assert _fill(book, T0 + 5) == ['t'] and book.tick(T0 + 100, T0 + 100) == [] and book.active()[0].fired == 1
+
+
+# ── the inbox ────────────────────────────────────────────────────────────────
+
+def test_signals_of_one_moment_are_one_call_and_priority_orders_them(book):
+    _add(book, 'low', when_busy='latest')
+    _add(book, 'high', priority=5, when_busy='latest')
+    _signal(book, T0)
+    assert _taken(book, T0) == [('high', 1), ('low', 1)]
+
+
+def test_what_is_a_call_of_its_own_is_not_overtaken_by_less(book):
+    """10 (latest), 5 (queue), 1 (latest): the first version gave 10 and 1 together, and 5 after them."""
+    for name, priority, policy in (('ten', 10, 'latest'), ('five', 5, 'queue'), ('one', 1, 'latest')):
+        _add(book, name, priority=priority, when_busy=policy)
+    _signal(book, T0)
+    given = []
+    for number in (1, 2, 3):
+        given.append(_taken(book, T0))
+        book.done('default', number, now=T0)
+    assert given == [[('ten', 1)], [('five', 1)], [('one', 1)]]
+
+
+def test_a_batch_is_held_from_its_first_signal_until_it_is_full(book):
+    _add(book, repeat=True, when_busy='batch:10:3')
+    _signal(book, T0)
+    _signal(book, T0 + 9)
+    assert _taken(book, T0 + 9.9) is None and _taken(book, T0 + 10) == [('t', 2)]
+    book.done('default', 1)
+    for _ in range(3):
+        _signal(book, T0 + 20)
+    assert _taken(book, T0 + 20) == [('t', 3)]
+
+
+def test_a_batch_of_one_waits_for_nothing(book):
+    _add(book, when_busy='batch:60:1')
+    _signal(book, T0)
+    assert _taken(book, T0) == [('t', 1)]
+
+
+def test_a_batch_that_nobody_collects_is_followed_by_another(book):
+    """batch:2:2 with signals at 1, 2, 6 and 7: one entry of four, of which two were in it."""
+    _add(book, repeat=True, when_busy='batch:2:2')
+    for second, symbol in ((1, 'A'), (2, 'B'), (6, 'C'), (7, 'D')):
+        _signal(book, T0 + second, symbol)
+    call, _ = book.take('default', T0 + 9)
+    assert [(each['merged'], [event['symbol'] for found in each['found'] for event in found['events']]) for each in call['signals']] == [(2, ['A', 'B']), (2, ['C', 'D'])]
+
+
+@pytest.mark.parametrize('policy, calls, dropped', [('latest', [[('t', 1)], [('t', 3)]], 0), ('batch:1', [[('t', 1)], [('t', 1), ('t', 1), ('t', 1)]], 0), ('batch:5', [[('t', 1)], [('t', 3)]], 0),
+                                                    ('drop', [[('t', 1)]], 3), ('queue', [[('t', 1)]] * 4, 0), ('queue:2', [[('t', 1)]] * 3, 1)])
+def test_what_comes_while_a_call_is_not_done(book, policy, calls, dropped):
+    _add(book, repeat=True, when_busy=policy)
+    _signal(book, T0)
+    given, told = [_taken(book, T0 + 5)], 0
+    for number in (6, 7, 8):
+        _signal(book, T0 + number, symbol=f'S{number}')
+    for number in range(1, 9):
+        book.done('default', number)
+        call, _ = book.take('default', T0 + 20 + number)
+        if call is None:
+            break
+        given.append([(signal['trigger'], signal['merged']) for signal in call['signals']])
+        told += sum(each['signals'] for each in call.get('dropped', []))
+    assert given == calls and book.active()[0].dropped == dropped
+    if policy == 'latest':
+        assert _symbols(book.calls(None)[0]) == ['S8']
+    if dropped and policy != 'drop':
+        assert told == dropped
+
+
+def test_what_was_dropped_is_said_with_the_next_call(book):
+    _add(book, repeat=True, when_busy='drop')
+    _signal(book, T0)
+    _taken(book, T0)
+    _signal(book, T0 + 1)
+    book.done('default', 1, 'nothing to do', T0 + 2)
+    _signal(book, T0 + 3)
+    call, _ = book.take('default', T0 + 3)
+    assert call['dropped'] == [{'trigger': 't', 'signals': 1}]
+    book.done('default', call['call'])
+    _signal(book, T0 + 4)
+    assert 'dropped' not in book.take('default', T0 + 4)[0]
+    assert [(each['call'], each['outcome']) for each in book.calls('default')] == [(3, ''), (2, ''), (1, 'nothing to do')]
+
+
+def test_what_was_dropped_last_is_said_when_nothing_else_will_come(book):
+    _add(book, repeat=True, when_busy='drop')
+    _signal(book, T0)
+    _taken(book, T0)
+    _signal(book, T0 + 1)
+    book.done('default', 1, now=T0 + 2)
+    assert book.take('default', T0 + 2) == (None, None)                    # more may come
+    book.tick(T0 + 4000, T0 + 4000)
+    call, _ = book.take('default', T0 + 4000)
+    assert (call['signals'], call['dropped']) == ([], [{'trigger': 't', 'signals': 1}])
+
+
+@pytest.mark.parametrize('policy', ['latest', 'queue'])
+def test_removed_before_it_was_told_it_says_how_much(book, policy):
+    _add(book, repeat=True, when_busy=policy)
+    _signal(book, T0)
+    _signal(book, T0 + 1)
+    trigger, untold = book.remove('default', 't')
+    assert (trigger.fired, untold) == (2, 2) and book.take('default', T0) == (None, None)
+
+
+def test_a_call_is_given_until_it_is_done(book):
+    _add(book, when_busy='latest')
+    _signal(book, T0)
+    first, _ = book.take('default', T0)
+    again, _ = book.take('default', T0 + 1)
+    assert (first['again'], again['again'], again['call'], again['signals']) == (False, True, first['call'], first['signals'])
+    with pytest.raises(ValueError, match='was given no call 9'):
+        book.done('default', 9)
+    with pytest.raises(ValueError, match='other was given no call'):
+        book.done('other', first['call'])
+    book.done('default', first['call'])
+    assert book.take('default', T0 + 2) == (None, None)
+
+
+def test_handed_over_is_not_begun(book):
+    """A call whose answer was lost, and one that somebody may have traded on, are two things."""
+    _add(book, when_busy='latest')
+    _signal(book, T0)
+    first, _ = book.take('default', T0, starts=False)
+    lost, _ = book.take('default', T0 + 1, starts=False)
+    assert (first['started'], lost['started'], lost['again']) == (False, False, True)
+    assert book.begin('default', 1, 'run:a', T0 + 2) and book.begin('default', 1, 'run:a', T0 + 3)            # the answer was lost: asked again
+    assert not book.begin('default', 1, 'run:b', T0 + 4) and book.take('default', T0 + 5, starts=False)[0]['started']
+    book.done('default', 1, 'x', T0 + 6)
+    assert not book.begin('default', 1, 'run:a', T0 + 7)
+
+
+def test_a_session_that_waits_begins_what_it_is_given(book):
+    _add(book, when_busy='latest')
+    _signal(book, T0)
+    assert book.take('default', T0)[0]['started'] is False and not book.begin('default', 1, 'run:a', T0 + 1)
+
+
+def test_an_agent_is_called_so_often_and_is_told_what_waits(book):
+    _add(book, repeat=True, when_busy='latest')
+    assert book.limits('default') == {'max_per_day': 200, 'min_gap_s': 0.0} and book.limits('default', 2, 10) == {'max_per_day': 2, 'min_gap_s': 10.0}
+
+    def called(at):
+        _signal(book, at)
+        call, why = book.take('default', at)
+        if call:
+            book.done('default', call['call'])
+        return why
+    assert [called(T0), called(T0 + 9), called(T0 + 10)] == [None, '1 signal(s) wait: the next call is 1 s away (the gap between two)', None]
+    assert '2 calls in 24 hours' in called(T0 + 30)
+    with pytest.raises(ValueError, match='1 to 10000'):
+        book.limits('default', 0)
+
+
+def test_a_full_inbox_is_still_given(book):
+    """66 queues of 500 made a question with 33,000 parts, which SQLite refuses: nothing was ever given again."""
+    _add(book, repeat=True, when_busy='queue:500')
+    with book._whole():
+        book.db.executemany('INSERT INTO inbox (trigger_id, agent, priority, how, first_at, last_at, ready_at, events) VALUES (1, \'default\', 0, ?, 0, 0, 0, ?)', [
+            (how, json.dumps([{'at': T0, 'events': [], 'of': 0}])) for how in ['batch'] * 40_000])
+    call, _ = book.take('default', T0)
+    assert len(call['signals']) == books.MAX_CHOSEN and book.waiting('default') == 40_000 - books.MAX_CHOSEN
+
+
+def test_what_is_over_is_forgotten_after_ninety_days(book):
+    _add(book, when_busy='latest')
+    _signal(book, T0)
+    _taken(book, T0)
+    _add(book, 'open', when_busy='latest')
+    _signal(book, T0 + 1)
+    book.done('default', 1, 'x', T0 + 1)
+    later = T0 + books.KEPT_S + 90_000
+    book.tick(later)
+    assert book.calls(None) == [] and [each['name'] for each in book.listed(None, True)] == ['open'] and _taken(book, later) == [('open', 1)]       # never told: kept
+
+
+def test_a_storm_is_bounded_and_counted(book, monkeypatch):
+    monkeypatch.setattr(books, 'MAX_KEPT', 5)
+    _add(book, when={'then': [SIGNAL, FILLED], 'within': '10m'}, repeat=True)
+    for number in range(9):
+        _signal(book, T0 + number, conid=number + 1)
+    trigger = book.active()[0]
+    assert len(trigger.happened) == 5 == book.db.execute('SELECT COUNT(*) FROM happened').fetchone()[0] and trigger.dropped == 4
+
+
+@pytest.mark.parametrize('question', ['SELECT * FROM inbox WHERE agent = ? AND call_id IS NULL AND ready_at <= 1 ORDER BY priority DESC, id LIMIT 50',
+                                      'SELECT * FROM calls WHERE agent = ? AND done_at IS NULL ORDER BY id LIMIT 1', 'SELECT COUNT(*) FROM calls WHERE agent = ? AND given_at > 1',
+                                      'SELECT id FROM inbox WHERE trigger_id = ? AND call_id IS NULL ORDER BY id'])
+def test_no_question_of_every_second_reads_a_whole_table(book, question):
+    plan = [row[3] for row in book.db.execute(f'EXPLAIN QUERY PLAN {question}', ['x'])]
+    assert all('USING' in step and 'INDEX' in step and 'SCAN' not in step for step in plan if 'TEMP B-TREE' not in step), plan

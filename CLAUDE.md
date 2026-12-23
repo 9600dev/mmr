@@ -120,7 +120,7 @@ pycron/pycron.py ──► Cron scheduler (db_backup, data_refresh_*, data_audit
 - Attribution and intents survive restarts and belong to ONE account. On another account the executor acts on nothing and says so. An UNKNOWN intent blocks new entries until the trader's journal or the operator resolves it.
 - Orders MMR did not place are never cancelled. They hold their shares; an exit is cut around them or deferred, and says which.
 
-**Proposer/approver split** (off by default): `approver_required_above_usd` makes an opening above that value need a key (exits never do; give the executor none). `mmr proposals show` separates trusted fields from untrusted text: decide on the trusted ones, and read `con_id_check`. `MMR_ROLE` is an allow-list, and **a new CLI command needs a row in `mmr_cli._ROLE_TABLE`**.
+**Proposer/approver split** (off by default): `approver_required_above_usd` makes an opening above that value need a key (exits never do; give the executor none). `mmr proposals show` separates trusted fields from untrusted text: decide on the trusted ones, and read `con_id_check`. `MMR_ROLE` is an allow-list, and **a new CLI command needs a row in `mmr_cli._ROLE_TABLE`**. An LLM that `mmr triggers run` calls gets the reading and trading rows of that table and what `trader/triggers/gate.py` adds, nothing else.
 
 **Strategy reconciliation**: every 30 s the strategy service re-reads `strategy_runtime.yaml` when it changed, retires and loads deployments, re-subscribes, and publishes a feed for every holding a strategy owns. One bad entry is refused by name and the rest applies; a file with no `strategies` list is refused whole. A changed source or entry is a new generation, and the old one may not open any more. Strategy code runs in a child process per strategy (`trader/strategy/callback_worker.py`). **Write conIds as integers.** Saving the file is not a deployment: check that the service acknowledged it (`mmr strategies reload`).
 
@@ -625,7 +625,8 @@ resize-positions --max-bound 500000 --dry-run  # Preview without executing (a ne
 triggers add up --price "AAPL above 200" --currency USD --expires 6h --ask "Buy?"   # be told when it happens (docs/TRIGGERS.md)
 triggers add fills --order any --expires 5d --repeat      # also --signal "orb_*", --position "any loses 5%", or --when with a condition in JSON
 triggers wait --timeout 10m                  # blocks until something fires, prints it and ends; next time with --done N
-triggers                                     # what is watched and how each one stands
+triggers list                                # what is watched and how each one stands
+triggers run --with claude --model sonnet    # with no session open: calls an LLM for every signal; its only tool is `mmr`, through trader/triggers/gate.py
 forex snapshot EURUSD                        # Forex snapshot (TwelveData by default; --source ib for bid/ask)
 forex snapshot EURUSD --source massive       # Forex snapshot via Massive
 forex quote EUR USD                          # Last price (TwelveData by default; --source ib for bid/ask)

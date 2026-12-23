@@ -1565,13 +1565,13 @@ class RPCServer(Generic[T]):
 # ---------------------------------------------------------------------------
 
 
-# The well-known live service ports (trader/data/strategy RPC). A test that
+# The well-known live service ports (trader/data/strategy/trigger RPC). A test that
 # dials one of these with the stack up lands on the REAL services — observed
 # 2026-07-16 (AUDIT_ROADMAP G7): a full pytest run produced a burst of IB
 # error-200 contract lookups for the fixture conId 12345 in the LIVE
 # trader_service log. Harmless that day (read-only resolves, fail-loudly), but
 # a test that PLACED anything would go through the same door.
-_LIVE_RPC_PORTS = frozenset({42001, 42003, 42005})
+_LIVE_RPC_PORTS = frozenset({42001, 42003, 42005, 42007})
 # The live MessageBus port carries STRATEGY SIGNALS — a test publishing to it
 # could hand the live auto-executor a signal, which is worse than a stray
 # resolve. Guarded in MessageBusClient.connect, which is what dials it.
@@ -1584,7 +1584,7 @@ def _refuse_live_ports_under_pytest(address: str, port: int) -> None:
     Armed by ``MMR_PYTEST=1`` (set in tests/conftest.py before any trader
     import), so production behaviour is byte-identical — the check reads one
     env var and returns. In-process test servers are unaffected: they bind
-    ephemeral ports from ``_free_port()``, never the live 42001/3/5.
+    ephemeral ports from ``_free_port()``, never the live 42001/3/5/7.
 
     ``MMR_ALLOW_LIVE_PORTS=1`` is the deliberate escape hatch for an
     integration run that KNOWS it wants the live stack.

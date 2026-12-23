@@ -97,6 +97,7 @@ from trader.data.proposal_expiry import proposal_ttl
 from trader.messaging.data_service_api import DataServiceApi
 from trader.messaging.strategy_service_api import StrategyServiceApi
 from trader.messaging.trader_service_api import TraderServiceApi
+from trader.messaging.trigger_service_api import TriggerServiceApi
 from trader.strategy.strategy_runtime import StrategyRuntime
 from trader.trading.risk_gate import RiskGate, RiskLimits
 
@@ -111,6 +112,7 @@ REDUCE_ONLY = 'reduce-only'    # may cancel working orders or reduce a held posi
 GATED_OPEN = 'gated-open'      # may open exposure; every opening share faces the gates
 OPERATOR_ACT = 'operator-act'  # changes what the system will do next: limits, roster, reconciliation state
 DATA = 'data'                  # history downloads; the data service holds no broker order session
+INBOX = 'inbox'                # an agent's own triggers and what they found; the trigger service places no order
 
 # Operations on the Trader that are not reads, and the least class that may perform each.
 TRADER_DOORS: Dict[str, str] = {
@@ -282,11 +284,18 @@ DATA_ENDPOINTS: Dict[str, Row] = {
     'status': _row(DATA, 'status'),
 }
 
+# Whoever reaches the port may register and remove triggers and take calls. That is all it may cause: the
+# service reads (prices as a viewer, the event log, the portfolio), and its answer is what an LLM acts on
+# through `mmr`, where the role, the risk gate and the approvals are.
+TRIGGER_ENDPOINTS: Dict[str, Row] = {name: _row(INBOX, name) for name in (
+    'register', 'unregister', 'wait', 'begin', 'finish', 'hold', 'listed', 'calls', 'limit')}
+
 # api class -> (its table, the attribute holding the service object, that object's doors)
 SURFACE = {
     TraderServiceApi: (TRADER_ENDPOINTS, 'trader', TRADER_DOORS),
     StrategyServiceApi: (STRATEGY_ENDPOINTS, 'strategy', STRATEGY_DOORS),
     DataServiceApi: (DATA_ENDPOINTS, 'service', {}),
+    TriggerServiceApi: (TRIGGER_ENDPOINTS, 'service', {}),
 }
 APIS = sorted(SURFACE, key=lambda api: api.__name__)
 ROWS = [(api, name) for api in APIS for name in sorted(SURFACE[api][0])]
@@ -314,7 +323,7 @@ def test_every_endpoint_is_classified(api_class):
 
 def test_the_surface_is_the_size_it_was_counted_at():
     assert {api.__name__: len(_walked(api)) for api in APIS} == {
-        'DataServiceApi': 4, 'StrategyServiceApi': 10, 'TraderServiceApi': 64}
+        'DataServiceApi': 4, 'StrategyServiceApi': 10, 'TraderServiceApi': 64, 'TriggerServiceApi': 9}
 
 
 def test_exactly_two_endpoints_may_open_exposure():
@@ -338,12 +347,14 @@ _HANDLER_CLASSES = {
     'trader/messaging/data_service_api.py': 'DataServiceApi',
     'trader/messaging/strategy_service_api.py': 'StrategyServiceApi',
     'trader/messaging/trader_service_api.py': 'TraderServiceApi',
+    'trader/messaging/trigger_service_api.py': 'TriggerServiceApi',
 }
 # every place an RPC server is built -> (what it is handed to serve, as written; where that name comes from)
 _SERVERS: Dict[str, Tuple[str, str]] = {
     'trader/trading/trading_runtime.py': ('bus.TraderServiceApi(self)', 'trader.messaging.trader_service_api'),
     'trader/strategy/strategy_runtime.py': ('bus.StrategyServiceApi(self)', 'trader.messaging.strategy_service_api'),
     'trader/data_service.py': ('DataServiceApi(self)', 'trader.messaging.data_service_api.DataServiceApi'),
+    'trader/triggers/service.py': ('TriggerServiceApi(self)', 'trader.messaging.trigger_service_api.TriggerServiceApi'),
 }
 
 
@@ -508,6 +519,10 @@ _HANDLER_USES: Dict[str, Dict[str, List[str]]] = {
         '<module>': ['imports DataServiceApi'],
         'DataService.start_server': ["the handler a server is built with: DataServiceApi(self), through the name 'api'"],
     },
+    'trader/triggers/service.py': {
+        '<module>': ['imports TriggerServiceApi'],
+        'TriggerService.run': ['the handler a server is built with: TriggerServiceApi(self)'],
+    },
     'trader/trading/trading_runtime.py': {
         '<module>': ['imports the module of StrategyServiceApi as strategy_bus',
                      'imports the module of TraderServiceApi as bus'],
@@ -649,7 +664,7 @@ def test_every_use_of_a_handler_class_outside_its_own_module_is_a_listed_one():
         f'{ {key: found.get(key) for key in sorted(set(found) | set(_HANDLER_USES)) if found.get(key) != _HANDLER_USES.get(key)} }')
     # the table itself lists no OTHER use; there are 21 uses today
     listed = [use for scopes in _HANDLER_USES.values() for uses in scopes.values() for use in uses]
-    assert not any(use.startswith('OTHER') for use in listed) and len(listed) == 21
+    assert not any(use.startswith('OTHER') for use in listed) and len(listed) == 23
 
 
 def test_the_base_class_and_the_marker_are_named_only_where_handlers_are_written():
@@ -873,6 +888,7 @@ _PLAIN_VALUES: Dict[type, FrozenSet[str]] = {
         'strategy_config_file',     # a path, a string: handed to the config loader
     }),
     DataServiceApi: frozenset(),
+    TriggerServiceApi: frozenset(),
 }
 
 
@@ -2144,6 +2160,7 @@ _OTHER_METHODS: Dict[type, FrozenSet[str]] = {
     TraderServiceApi: frozenset({'_placement_deadline_s'}),     # a static read of a constant
     StrategyServiceApi: frozenset({'_no_such_strategy'}),
     DataServiceApi: frozenset(),
+    TriggerServiceApi: frozenset(),
 }
 # How an endpoint is marked: by the marker itself, or through the base class (the older spelling).
 # `<anything else>.rpcmethod` is a decorator of that name from somewhere this file has not read.
@@ -2156,6 +2173,7 @@ _MODULE_FUNCTIONS: Dict[type, FrozenSet[str]] = {
     TraderServiceApi: frozenset({'_routed'}),
     StrategyServiceApi: frozenset(),
     DataServiceApi: frozenset(),
+    TriggerServiceApi: frozenset(),
 }
 
 
@@ -2794,6 +2812,7 @@ _NAMES_FROM_THE_MODULE: Dict[type, FrozenSet[str]] = {
     }),
     StrategyServiceApi: frozenset({'SuccessFail', 'StrategyConfig', 'StrategyState', 'asyncio'}),
     DataServiceApi: frozenset(),
+    TriggerServiceApi: frozenset(),
 }
 # What they import inside a function body.
 _IMPORTED_INSIDE: Dict[type, FrozenSet[str]] = {
@@ -2821,6 +2840,7 @@ _IMPORTED_INSIDE: Dict[type, FrozenSet[str]] = {
     }),
     StrategyServiceApi: frozenset(),
     DataServiceApi: frozenset(),
+    TriggerServiceApi: frozenset(),
 }
 
 
@@ -2988,6 +3008,7 @@ class _Recorder:
 # One value per parameter NAME an endpoint requires. A contract with a blank
 # exchange is what a position record looks like, and makes the routing helper run.
 _ARGUMENTS: Dict[str, Any] = {
+    'agent': lambda: 'default', 'spec': dict, 'call': lambda: 1, 'reader': lambda: 'wait:1', 'seconds': lambda: 1.0,      # a trigger's
     'contract': lambda: Stock('AUDIT', '', 'USD', conId=100),
     'contracts': lambda: [Stock('AUDIT', '', 'USD', conId=100)],
     'order': lambda: Order(action='BUY', totalQuantity=100, orderType='MKT'),
@@ -3981,6 +4002,7 @@ _CALLED_ON_A_VALUE: Dict[type, Dict[str, FrozenSet[str]]] = {
         'list_strategy_holdings': frozenset({'get'}),       # a row of managed_positions(): a dict
     },
     DataServiceApi: {},
+    TriggerServiceApi: {},
 }
 # All a READ or DATA endpoint may call on a value: the lookups of a mapping.
 _LOOKS_UP_IN_A_MAPPING = frozenset({'get', 'keys', 'values', 'items'})

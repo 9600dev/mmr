@@ -1014,18 +1014,6 @@ def _src_default(choices, fallback):
     return _DEFAULT_DATA_SOURCE if _DEFAULT_DATA_SOURCE in choices else fallback
 
 
-def _command_capability(words: List[str]) -> Optional[str]:
-    """What the role table says of a command line, or None for one the parser refuses."""
-    import contextlib
-    import io
-    try:
-        with contextlib.redirect_stderr(io.StringIO()), contextlib.redirect_stdout(io.StringIO()):
-            args = build_parser().parse_args(words)
-    except SystemExit:
-        return None
-    return _capability_of(args.command, args)
-
-
 def _handle_triggers(args) -> None:
     from trader.container import Container
     from trader.triggers.cli import handle
@@ -1036,7 +1024,7 @@ def _handle_triggers(args) -> None:
             return
         for line in lines:
             _print_words(line, '')
-    if handle(args, Container.instance().config(), say, _command_capability):
+    if handle(args, Container.instance().config(), say):
         _set_exit_code(1)
 
 

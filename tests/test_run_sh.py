@@ -221,8 +221,8 @@ WITH_THE_REAL_ENGINE = [
     (('cli',), False, set()),                            # the engine says the services are not up
     (('cli',), True, {'trader.mmr_cli'}),
     (('cli', '--live'), True, {'trader.mmr_cli'}),
-    (('restart',), False, set(SERVICES) | {'web.app'}),
-    (('restart', '--live'), False, set(SERVICES) | {'web.app'}),
+    (('restart',), False, set(SERVICES) | {'web.app', 'trader.trigger_service'}),
+    (('restart', '--live'), False, set(SERVICES) | {'web.app', 'trader.trigger_service'}),
 ]
 
 

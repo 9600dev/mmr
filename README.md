@@ -577,7 +577,7 @@ MONITOR → ANALYZE → PROPOSE → DIGEST → (sleep) → repeat
 
 **DIGEST** - save observations, sleep until the next cycle.
 
-Between cycles the agent need not sleep: [triggers](docs/TRIGGERS.md) wake it when something happens. Claude Code starts `mmr --json triggers wait --timeout 8h` as a background command and is woken, in the same session, when it ends.
+Between cycles the agent need not sleep: [triggers](docs/TRIGGERS.md) wake it when something happens. Claude Code starts `mmr --json triggers wait --timeout 8h` as a background command and is woken, in the same session, when it ends. With no session open, `mmr triggers run --with claude` (or `codex`) calls one for every signal, with `mmr` as its only tool and a budget for each call and day.
 
 The loop can be run with Claude Code's `/loop` command or by asking the agent to monitor on an interval; it can be interrupted at any time for a person to approve or reject. Run the proposing agent with `MMR_ROLE=proposer` and `require_proposal_approval: true`, and approve from your own shell or the dashboard: text that reaches an LLM through news and scans is a prompt-injection channel, and the same context should not both read it and approve trades. The staged design is in [docs/SAFETY_ROADMAP.md](docs/SAFETY_ROADMAP.md).
 

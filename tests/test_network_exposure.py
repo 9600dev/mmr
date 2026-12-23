@@ -45,6 +45,7 @@ ORDER_PATH_PORTS = {
     42003: 'data_service RPC',
     42005: 'strategy_service RPC (enable / disable / close)',
     42006: 'strategy MessageBus (signals)',
+    42007: 'trigger_service RPC (what an LLM is told, and trades on)',
     7424: 'web dashboard (approve / reject)',
 }
 
@@ -182,7 +183,7 @@ def test_every_zmq_address_default_in_the_config_template_is_loopback():
 def test_the_template_ports_are_the_ports_compose_guards():
     """The two files talk about the same sockets."""
     _, ports = _zmq_settings()
-    assert set(ports.values()) == {42001, 42002, 42003, 42005, 42006}
+    assert set(ports.values()) == {42001, 42002, 42003, 42005, 42006, 42007}
     assert set(ports.values()) <= set(ORDER_PATH_PORTS)
 
 

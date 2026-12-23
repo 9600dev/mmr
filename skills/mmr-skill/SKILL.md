@@ -673,7 +673,7 @@ Say once what should wake you, then wait for it. The full guide is `docs/TRIGGER
 mmr triggers add breakout --price "AAPL above 200" --currency USD --expires 6h \
     --ask "Does the breakout hold? Buy or leave it." --note "why I set this" \
     --attach "snapshot {symbol} --currency USD" --attach portfolio-snapshot
-mmr triggers add exits --order any --expires 5d --repeat          # fills, cancels, rejections
+mmr triggers add ends --order any --expires 5d --repeat           # an order ended: filled, cancelled, rejected
 mmr --json triggers wait --timeout 8h      # in the background: its end wakes you, with the event and the data
 mmr --json triggers wait --done 1 --outcome "bought 10" --timeout 8h
 ```
@@ -681,7 +681,7 @@ mmr --json triggers wait --done 1 --outcome "bought 10" --timeout 8h
 - `--done N` says that you are finished with call N. Without it the same call is given again.
 - Read `merged`, `first_at` and `dropped`: one signal may stand for many. `attached` is what is true NOW; the event is what was true then.
 - A trigger protects nothing. A stop is an order: `mmr protect`, or a bracket.
-- When `watching` is empty you will not be woken again: set new triggers, or end.
+- You are done when `watching` is empty AND `still_waiting` is 0: set new triggers, or end. A trigger that fired is gone unless it was added with `--repeat`.
 
 ### Pattern 3: Manage Position Groups
 

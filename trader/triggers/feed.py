@@ -3,7 +3,7 @@
 ``MMR.subscribe_ticks`` opens a thread and a socket per instrument, and each reads every tick of
 all of them. Here one thread reads the broadcast once and hands on the instruments that are wanted.
 The streams are asked for as a VIEWER (``view_contract``): trader_service ends them by itself
-90 s after this process is gone.
+90 s after this process is gone, and never ends one that a strategy or a holding needs.
 """
 
 from __future__ import annotations
@@ -22,7 +22,7 @@ from trader.messaging.clientserver import consume, unpack
 
 #: What names a contract, and is kept with a trigger for the next start of the service.
 CONTRACT_FIELDS = ('conId', 'symbol', 'secType', 'exchange', 'primaryExchange', 'currency', 'multiplier',
-                   'lastTradeDateOrContractMonth', 'strike', 'right')
+                   'lastTradeDateOrContractMonth')
 
 
 def contract_record(contract: Any) -> Dict[str, Any]:
@@ -44,49 +44,61 @@ def _positive(value: Any) -> Optional[float]:
 
 
 def price_of(ticker: Any) -> Optional[Dict[str, Any]]:
-    """``{'price', 'bid', 'ask', 'symbol'}`` of a published tick: the last trade; for a currency pair,
-    which has none, the middle of bid and ask. None without either: an index value or a lone bid is no price."""
+    """``{'price', 'bid', 'ask', 'symbol'}`` of a published tick, and ``data`` when it is not live: the last trade; for a
+    currency pair, which has none, the middle of bid and ask. None without it: a lone bid is no price."""
     contract = getattr(ticker, 'contract', None)
     bid, ask, last = (_positive(getattr(ticker, name, None)) for name in ('bid', 'ask', 'last'))
-    price = (bid + ask) / 2 if getattr(contract, 'secType', '') == 'CASH' and bid and ask else last
-    return None if price is None else {'price': price, 'bid': bid, 'ask': ask, 'symbol': name_of(contract)}
+    price = ((bid + ask) / 2 if bid and ask else None) if getattr(contract, 'secType', '') == 'CASH' else last
+    if price is None:
+        return None
+    kind = {2: 'frozen', 3: 'delayed', 4: 'delayed frozen'}.get(getattr(ticker, 'marketDataType', None))
+    return {'price': price, 'bid': bid, 'ask': ask, 'symbol': name_of(contract), **({'data': kind} if kind else {})}
 
 
 class PriceFeed:
-    """``on_price(conid, quote)`` is called on the listener's thread."""
+    """``on_price(conid, quote)`` is called on the listener's thread. The other methods block; one thread calls them."""
 
     def __init__(self, mmr: Any, address: str, on_price: Callable[[int, Dict[str, Any]], None]):
         self.mmr, self.address, self.on_price = mmr, address, on_price
-        self.viewer, self.renew_every = uuid.uuid4().hex, 30.0
+        self.viewer = uuid.uuid4().hex
         self.wanted: Dict[int, Contract] = {}
-        self.last_seen: Dict[int, float] = {}            # conId -> when its last price came (epoch)
+        self.quotes: Dict[int, Dict[str, Any]] = {}          # conId -> its last price, with ``at``
         self._stop = threading.Event()
         self._thread: Optional[threading.Thread] = None
 
+    def _view(self, contract: Contract) -> None:
+        consume(self.mmr._rpc.rpc(return_type=float, timeout=5.0).view_contract(contract, False, self.viewer))
+
     def want(self, contract: Contract) -> None:
-        """Ask for the stream; raises what the service says of the contract. Blocking."""
-        lease = consume(self.mmr._rpc.rpc(return_type=float).view_contract(contract, False, self.viewer))
-        self.renew_every = max(5.0, float(lease) / 3)
+        """Ask for the stream; raises what the service says of the contract."""
+        self._view(contract)
         self.wanted = {**self.wanted, int(contract.conId): contract}
-        if self._thread is None:
+        self._listens()
+
+    def _listens(self) -> None:
+        if self._thread is None or not self._thread.is_alive():
             self._thread = threading.Thread(target=self._listen, name='trigger-prices', daemon=True)
             self._thread.start()
 
     def release(self, conid: int) -> None:
         self.wanted = {number: contract for number, contract in self.wanted.items() if number != conid}
-        self.last_seen.pop(conid, None)
+        self.quotes.pop(conid, None)
         try:
             consume(self.mmr._rpc.rpc(return_type=bool, timeout=5.0).release_view(conid, self.viewer))
         except Exception as ex:
             logging.debug('the stream of %s was not released, it ends by itself: %s', conid, ex)
 
     def renew(self) -> Dict[int, str]:
-        """Say that every stream is still wanted (which also opens it again after a restart of
-        trader_service). ``{conId: what went wrong}``. Blocking."""
-        failed = {}
+        """Say that every stream is still wanted, which also opens it again after a restart of trader_service.
+        ``{conId: what went wrong}``. A service that does not answer is not asked for the next one."""
+        failed: Dict[int, str] = {}
+        if self.wanted:
+            self._listens()
         for conid, contract in self.wanted.items():
             try:
-                consume(self.mmr._rpc.rpc(return_type=float, timeout=5.0).view_contract(contract, False, self.viewer))
+                self._view(contract)
+            except (ConnectionError, TimeoutError) as ex:
+                return {**failed, conid: f'{type(ex).__name__}: {ex}'}
             except Exception as ex:
                 failed[conid] = f'{type(ex).__name__}: {ex}'
         return failed
@@ -102,7 +114,7 @@ class PriceFeed:
         socket.connect(self.address)
         socket.setsockopt_string(zmq.SUBSCRIBE, 'ticker')
         socket.setsockopt(zmq.RCVTIMEO, 500)
-        said = 0.0
+        said = -math.inf
         try:
             while not self._stop.is_set():
                 try:
@@ -112,11 +124,9 @@ class PriceFeed:
                 try:
                     ticker = unpack(frames[1]) if len(frames) > 1 else None
                     conid = int(getattr(getattr(ticker, 'contract', None), 'conId', 0) or 0)
-                    if conid not in self.wanted:
-                        continue
-                    quote = price_of(ticker)
+                    quote = price_of(ticker) if conid in self.wanted else None
                     if quote is not None:
-                        self.last_seen[conid] = time.time()
+                        self.quotes[conid] = {**quote, 'at': time.time()}
                         self.on_price(conid, quote)
                 except Exception as ex:
                     if time.monotonic() - said > 60:
