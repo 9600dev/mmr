@@ -212,7 +212,7 @@ def test_a_market_order_sent_outside_the_regular_session_says_it_is_held(monkeyp
     result = mmr.sell('AMD', market=True, quantity=5)
     (note,) = result.notes
     assert 'regular session closed at 16:00' in note and 'held until the next session' in note
-    assert '`mmr sell SYMBOL --limit PRICE`' in note
+    assert 'state `--limit PRICE` in place of `--market`' in note        # it names no side: said after a buy too
 
 
 def test_in_the_regular_session_there_is_nothing_to_say(monkeypatch):
