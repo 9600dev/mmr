@@ -2748,6 +2748,9 @@ class Trader():
     #: How long a viewer's stream outlives its last sign of life. The SDK renews
     #: at a third of it; a viewer that was killed is noticed at the pulse after.
     STREAM_VIEW_LEASE_S = 90.0
+    #: Streams there may be when one that is only looked at is opened. IB gives
+    #: about 100 at once, and a strategy's bars and a holding's exits ride them.
+    STREAMS_VIEWED_UP_TO = 80
 
     def view_contract(self, contract: Contract, delayed: bool, viewer: str) -> float:
         """Publish the instrument's ticks for somebody who is only LOOKING
@@ -2773,6 +2776,9 @@ class Trader():
                 needed, needed_delayed = self.zmq_pubsub_published_contracts[con_id]
                 self.publish_contract(needed, needed_delayed)       # asked for, and not streaming: try again
             return self.STREAM_VIEW_LEASE_S
+        if leases is None and len(self.zmq_pubsub_published_contracts) >= self.STREAMS_VIEWED_UP_TO:
+            raise ValueError(f'{len(self.zmq_pubsub_published_contracts)} instruments are streamed already. IB gives about 100 at once, '
+                             f'and the last ones are for strategies and holdings: end a `mmr listen` or remove a trigger first')
         if leases is None or con_id not in self.zmq_pubsub_contract_filters:
             try:
                 self.publish_contract(contract, delayed)
@@ -11659,6 +11665,12 @@ class Trader():
         # accounts it does manage: every opening is refused meanwhile. Read
         # on every call - it is True again the moment the socket is down.
         other_login = self._login_not_managing()
+        # All that was heard of the orders is in the journal, and what was
+        # missed while IB was away has been replayed: whoever says that
+        # something did NOT become of an order (trader/triggers) needs it.
+        tracker = getattr(self, 'order_tracker', None)
+        order_log = tracker.health if tracker is not None else None
+        order_log_complete = order_log is not None and order_log['pending'] == 0 and not order_log['replay_required']
         now = time.monotonic()
         cached_ts = getattr(self, '_status_cache_ts', 0.0)
         if now - cached_ts < 1.0:
@@ -11668,6 +11680,7 @@ class Trader():
                     and cached.get('ib_upstream_connected') == upstream_connected
                     and cached.get('ib_upstream_error') == upstream_error
                     and cached.get('ib_setup_complete') == setup_complete
+                    and cached.get('order_log_complete') == order_log_complete
                     and cached.get('ib_account_managed') is (other_login is None)
                     and cached.get('ib_managed_accounts') == other_login
                     and all(cached.get(key) == gate_stated.get(key) for key in GATE_STATUS_KEYS)
@@ -11677,6 +11690,7 @@ class Trader():
             'ib_connected': ib_connected,
             'ib_upstream_connected': upstream_connected,
             'ib_setup_complete': setup_complete,
+            'order_log_complete': order_log_complete,
             'ib_account_managed': other_login is None,
             'storage_connected': self.data is not None,
             # Identifies THIS trader_service process. Market-data

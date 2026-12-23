@@ -130,7 +130,7 @@ def test_what_a_move_counts_from_is_the_same_in_the_file_and_in_memory(tmp_path)
     _add(book, when={'price': 'F', 'moves_pct': 10}, listings={'0': {'conId': 5}}, repeat=True, cooldown_s=60)
     assert [_price(book, T0 + n, price) for n, price in enumerate((100.0, 115.0, 130.0, 130.0))] == [[], ['t'], [], []]
     kept = json.loads(book.db.execute('SELECT watched FROM triggers').fetchone()[0])
-    assert kept == book.active()[0].watched == {'0': 115.0}
+    assert kept == book.active()[0].watched == {'0': 115.0, 'since:0': T0}
     assert _price(book, T0 + 62, 130.0) == ['t']                    # and what is left of the move is told after the rest
     book.close()
 
@@ -768,7 +768,7 @@ def test_a_file_whose_making_was_cut_off_is_made_again(tmp_path, monkeypatch):
 
 def test_rows_that_the_log_says_are_missing_are_losses(book):
     _add(book, 'signals', when_busy='drop'), _add(book, 'orders', when=FILLED), _add(book, 'later', since={'signal': 9})
-    book.lose('signal', 4, 8)
+    book.lose('signal', 4, 8, T0)
     assert [(each.name, each.dropped) for each in book.active()] == [('signals', 4), ('orders', 0), ('later', 0)] and book.place('signal') == 8
 
 
@@ -783,3 +783,101 @@ def test_ten_dense_triggers_are_dealt_with_at_once(book):
     for number in range(5):
         _signal(book, T0 + 5000 + number)
     assert (time.perf_counter() - began) / 5 < 0.08
+
+
+# ── what nobody could see (the fourth review) ────────────────────────────────
+
+ABSENT = {'after': SIGNAL, 'unless': {'price': 'F', 'above': 10}, 'within': 5, 'same_symbol': False}
+
+
+def _said(book, now):
+    """What the signals of the next call say is not known: ``(of, from, to)`` in seconds after ``T0``."""
+    call, _why = book.take('default', now)
+    book.done('default', call['call'])
+    return [(each['of'], each['from_at'] - T0, each['to_at'] - T0) for signal in call['signals'] for found in signal['found'] for each in found.get('not_known', [])]
+
+
+def test_that_a_price_did_not_get_there_is_not_claimed_for_the_time_before_its_first(book):
+    """The first price ever came 45 s after the five seconds were over, and it was said that it had not gone above 10."""
+    _add(book, when=ABSENT, listings={'1': {'conId': 5}}, repeat=True)
+    _signal(book, T0 + 1)
+    assert book.tick(T0 + 50, T0 + 50) == []
+    _price(book, T0 + 51, 9.0)
+    assert book.tick(T0 + 60, T0 + 60) == ['t'] and _said(book, T0 + 70) == [('F', 1, 6)]
+    _signal(book, T0 + 80)
+    assert book.tick(T0 + 90, T0 + 90) == ['t'] and _said(book, T0 + 95) == []
+
+
+@pytest.mark.parametrize('heard, says', [((105, 112), []), ((140,), [('F', 101, 106)]), ((105, 140), [('F', 103, 106)])])
+def test_nor_for_the_time_that_ib_was_away(book, heard, says):
+    """trader_service heard nothing for half a minute, and what a price did meanwhile was said not to have happened."""
+    _add(book, when=ABSENT, listings={'1': {'conId': 5}}, repeat=True)
+    _price(book, T0, 9.0)
+    for second in range(0, 101, 5):
+        book.tick(T0 + second, T0 + second)
+    _signal(book, T0 + 101)
+    fired = [book.tick(T0 + second, {'signal': T0 + second, 'price': T0 + second}) for second in heard]
+    assert fired[-1] == ['t'] and _said(book, T0 + 150) == says
+
+
+def test_nor_for_signals_that_the_log_lost(tmp_path):
+    """And a restart in between does not forget it."""
+    book = TriggerBook(str(tmp_path / 'triggers.sqlite'))
+    _add(book, when={'after': {'order': 'cancelled'}, 'unless': {'signal': 'orb_*'}, 'within': 10}, repeat=True)
+    book.tick(T0 + 5, T0 + 5)
+    book.event(T0 + 6, T0 + 6, 1, {'kind': 'cancelled', 'symbol': 'AAPL'})
+    book.lose('signal', 3, 1, T0 + 12)
+    book.close()
+    book = TriggerBook(str(tmp_path / 'triggers.sqlite'))
+    assert book.tick(T0 + 30, T0 + 30) == ['t'] and _said(book, T0 + 40) == [('orb_*', 6, 12)]
+    book.close()
+
+
+def test_two_levels_of_one_step_are_two_things_in_their_order(book):
+    """9 to 11 at once is above 10 and THEN above 11: as one event it was neither, and nothing said so."""
+    def levels(*prices):
+        return {'then': [{'price': 'F', how: level} for how, level in prices], 'within': 30}
+    both = {'0': {'conId': 5}, '1': {'conId': 5}}
+    for name, *prices in (('up', ('above', 10), ('above', 11)), ('wrong', ('above', 11), ('above', 10)), ('down', ('below', 10), ('below', 9.5))):
+        _add(book, name, when=levels(*prices), listings=both)
+    _add(book, 'move', when={'then': [{'price': 'F', 'moves_pct': 10}, {'price': 'F', 'above': 11}], 'within': 30}, listings=both)
+    assert _price(book, T0, 9.0) == [] and _price(book, T0 + 1, 11.0) == ['up', 'move']                # 9.9, 10, 11
+    assert _price(book, T0 + 2, 9.0) == ['down'] and [each.name for each in book.active()] == ['wrong']
+
+
+@pytest.mark.parametrize('more, says', [({'ask': 'x' * 4001}, '4001 characters'), ({'note': 'x' * 4001}, 'say it shorter'), ({'attach': ['orders'] * 11}, 'at most 10'), ({'attach': ['x' * 301]}, '300')])
+def test_an_instruction_is_kept_whole_or_not_at_all(book, more, says):
+    """`Only BUY if the second close confirms` was kept as `Only BUY`."""
+    with pytest.raises(ValueError, match=says):
+        _add(book, **more)
+    assert _add(book, ask='x' * 4000).spec['ask'] == 'x' * 4000
+
+
+def test_a_call_holds_what_a_model_can_read_and_the_rest_is_the_next_one(book):
+    """2,000 signals of one minute were one prompt of a megabyte."""
+    _add(book, repeat=True, when_busy='batch:60:100'), _add(book, 'urgent', repeat=True, when_busy='batch:60:100', priority=5, when={'signal': 'x'})
+    for number in range(400):
+        _signal(book, T0 + number / 10, symbol=f'S{number}')
+    for number in range(3):
+        _signal(book, T0 + 41, strategy='x', symbol=f'X{number}')
+    calls, now = [], T0 + 200
+    while (call := book.take('default', now)[0]) is not None:
+        book.done('default', call['call'])
+        calls.append(call)
+    shown = [[len(signal['found']) for signal in call['signals']] for call in calls]
+    assert all(sum(each) <= books.MAX_EVENTS for each in shown) and calls[0]['signals'][0]['trigger'] == 'urgent' and calls[0]['signals'][0]['not_shown'] == 0
+    assert sum(signal['merged'] for call in calls for signal in call['signals'] if signal['trigger'] == 't') == 403
+    assert all(signal['not_shown'] == signal['merged'] - len(signal['found']) for call in calls for signal in call['signals'])
+
+
+def test_a_row_that_came_late_counts_as_from_one_moment_whatever_the_restarts(tmp_path):
+    """What was known was written down every ten seconds: a restart just after a late row judged it by an older moment."""
+    path = str(tmp_path / 'triggers.sqlite')
+    book = TriggerBook(path)
+    _add(book, repeat=True)
+    book.tick(T0 + 100, T0 + 100), book.tick(T0 + 108, T0 + 108)
+    _signal(book, T0 + 50, now=T0 + 109)
+    book.close()
+    again = TriggerBook(path)
+    assert again.known['signal'] == T0 + 106
+    again.close()

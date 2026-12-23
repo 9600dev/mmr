@@ -183,6 +183,8 @@ def catalogue(listings=LISTINGS) -> UniverseAccessor:
     accessor.sorted_types = ['STK', 'OPT', 'FUT', 'EFT']
     accessor._resolver_cache = {}
     accessor._resolver_lock = threading.RLock()
+    accessor._resolver_changes = 0
+    accessor._writer_lock = threading.RLock()
     return accessor
 
 

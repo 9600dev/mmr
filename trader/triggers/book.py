@@ -19,7 +19,9 @@ holdings may not drop.
 TWO TIMES. ``at`` is when a thing happened; ``now`` is when it is dealt with. Conditions are about
 the first, waiting and limits about the second. What did NOT happen is judged only up to the moment
 to which every source of the trigger is ``known`` to have been read to its end. A row that turns up
-after that counts as from that moment: what was decided stands.
+after that counts as from that moment: what was decided stands. Where nobody could look (``blind``: IB
+was away, a price had not come yet, a log lost rows) an absence is not claimed: the trigger fires and
+says what is not known, for whoever is asked can look.
 
 One process owns the file (trader.trigger_service) and calls every method on one thread. Each
 input is one transaction: all of what it did is written, with its place in the log, or none.
@@ -34,7 +36,7 @@ import math
 import re
 import sqlite3
 from dataclasses import dataclass, field, replace
-from typing import Any, Dict, Iterator, List, Optional, Tuple, Union
+from typing import Any, Dict, Iterator, List, Optional, Sequence, Tuple, Union
 
 from trader.triggers import conditions
 from trader.triggers.conditions import ORDER, POSITION, PRICE, SIGNAL, Leaf, Occurrence
@@ -49,6 +51,9 @@ MAX_WAITING = 500                     # signals of an agent that nobody collects
 SETTLES_S = 2.0                       # a row can be written this long after its moment
 LATE_S = 600.0                        # after its end a trigger waits this long for a price or a holding that cannot be read
 MAX_CHOSEN = 50                       # signals in one call; the rest is the next one's
+MAX_EVENTS = 60                       # single events in one call, likewise
+MAX_WORDS, MAX_COMMAND = 4000, 300    # of what is to be asked, of a note; of a command that is attached
+BLIND_S = {PRICE: 30.0, POSITION: 60.0}     # a source that said nothing for longer was not looked at meanwhile
 KEPT_S = 90 * 86400.0                 # how long what is over can be looked up, and what nobody collects is kept
 SHOWN = 20                            # single events named in one signal
 _ACTIVE, _DONE, _REMOVED, _EXPIRED = 'active', 'fired', 'removed', 'expired'
@@ -81,6 +86,7 @@ CREATE TABLE IF NOT EXISTS agents (agent TEXT PRIMARY KEY, max_per_day INTEGER N
 CREATE TABLE IF NOT EXISTS readers (agent TEXT PRIMARY KEY, reader TEXT NOT NULL, until REAL NOT NULL);
 CREATE TABLE IF NOT EXISTS place (name TEXT PRIMARY KEY, value INTEGER NOT NULL);
 CREATE TABLE IF NOT EXISTS known (kind TEXT PRIMARY KEY, up_to REAL NOT NULL);
+CREATE TABLE IF NOT EXISTS blind (kind TEXT NOT NULL, from_at REAL NOT NULL, to_at REAL NOT NULL);
 '''
 
 
@@ -161,6 +167,7 @@ class TriggerBook:
             self.db.close()
             raise
         self.known: Dict[str, float] = {row['kind']: row['up_to'] for row in self.db.execute('SELECT * FROM known')}      # kind -> up to when what happened of it is known
+        self.blind: List[Tuple[str, float, float]] = [tuple(row) for row in self.db.execute('SELECT kind, from_at, to_at FROM blind')]       # (kind, from, to): nobody could look
         self._tidied_at = self._noted_at = -math.inf
         self._load()
 
@@ -225,10 +232,17 @@ class TriggerBook:
             raise ValueError(f'a priority is a whole number up to 1000, not {priority!r}')
         if spec.get('repeat') and cooldown is None and all(leaf.kind in (PRICE, POSITION) for leaf in leaves):
             cooldown = PRICE_COOLDOWN_S         # a price that trembles around its level gets there again and again
-        kept = {'when': spec['when'], 'ask': str(spec.get('ask') or '')[:2000], 'note': str(spec.get('note') or '')[:2000],
-                'attach': [str(each)[:300] for each in spec.get('attach') or []][:10], 'repeat': bool(spec.get('repeat')),
+        words = {name: str(spec.get(name) or '') for name in ('ask', 'note')}
+        attach = [str(each) for each in spec.get('attach') or []]
+        for which, text in words.items():
+            if len(text) > MAX_WORDS:                        # half an instruction can be the opposite of the whole one
+                raise ValueError(f'--{which} has {len(text)} characters, and {MAX_WORDS} is the most: nothing of it is left out, say it shorter')
+        if len(attach) > 10 or any(len(each) > MAX_COMMAND for each in attach):
+            raise ValueError(f'at most 10 commands are attached, of at most {MAX_COMMAND} characters each')
+        kept = {'when': spec['when'], **words, 'attach': attach, 'repeat': bool(spec.get('repeat')),
                 'cooldown_s': float(cooldown or 0.0), 'priority': priority, 'when_busy': when_busy(spec.get('when_busy'), leaves),
-                'listings': dict(spec.get('listings') or {}), 'role': str(spec.get('role') or 'operator')[:40]}
+                'listings': dict(spec.get('listings') or {}), 'role': str(spec.get('role') or 'operator')[:40],
+                'only_reduces': bool(spec.get('only_reduces'))}
         with self._whole():
             number = self.db.execute('INSERT INTO triggers (agent, name, spec, state, created_at, expires_at, since) VALUES (?, ?, ?, ?, ?, ?, ?)',
                                      [agent, name, json.dumps(kept), _ACTIVE, now, now + life, json.dumps(since or {})]).lastrowid
@@ -267,9 +281,11 @@ class TriggerBook:
         the triggers that fired. ``place``: its number there, kept with what it did, so that a restart in between
         neither misses it nor takes it twice."""
         kind, event = SIGNAL if event['kind'] == SIGNAL else ORDER, {'at': min(at, now), **event}
-        at = max(min(at, now), math.nextafter(self.known.get(kind, -math.inf), math.inf))
+        stated, at = at, max(min(at, now), math.nextafter(self.known.get(kind, -math.inf), math.inf))
         fired: List[str] = []
         with self._whole():
+            if at > stated:                                  # and after a restart it counts as from the same moment
+                self._note_known()
             for trigger in self.active():
                 asked = [leaf.index for leaf in trigger.leaves if conditions.is_asked_for(leaf, event)]
                 if asked and (place is None or place > trigger.since.get(kind, 0)) and self._happens(trigger, asked, at, now, conid, event):
@@ -281,7 +297,8 @@ class TriggerBook:
     def level(self, at: float, conid: int, kind: str, number: float, said: Dict[str, Any], now: Optional[float] = None) -> List[str]:
         """A new price of an instrument, or the day's result of a holding in percent."""
         at = max(at, math.nextafter(self.known.get(kind, -math.inf), math.inf))
-        seen = []
+        seen: List[tuple] = []
+        stood: Dict[int, float] = {}                         # trigger -> where the number was before this
         for trigger in self.active():
             for leaf in trigger.leaves:
                 if leaf.kind != kind or trigger.spec['listings'].get(str(leaf.index), {}).get('conId', conid) != conid:
@@ -290,6 +307,8 @@ class TriggerBook:
                     continue
                 key = f'{leaf.index}:{conid}' if kind == POSITION else str(leaf.index)
                 before = trigger.watched.get(key)
+                if before is not None and leaf.test != 'moves_pct':
+                    stood[trigger.id] = before
                 after, there = conditions.level_reached(leaf, before, number)
                 if there and leaf.test == 'moves_pct' and self._cooling(trigger, at) and not trigger.waits:
                     continue                    # where it counts from stays: what is left of the move is told after the rest
@@ -301,15 +320,19 @@ class TriggerBook:
             return []
         fired: List[str] = []
         with self._whole():
-            asked: Dict[int, Tuple[Trigger, List[int], Optional[float]]] = {}
+            # From 9 to 11 it passed 10 before it got to 11: two things that happened, in that order.
+            asked: Dict[Tuple[int, float], Tuple[Trigger, List[int], Optional[float]]] = {}
             for trigger, leaf, key, before, after, there in seen:
                 trigger.watched[key] = after
+                if before is None:
+                    trigger.watched[f'since:{key}'] = at
                 if there:
-                    asked.setdefault(trigger.id, (trigger, [], before))[1].append(leaf.index)
+                    way = conditions.way_to(leaf, before, stood.get(trigger.id, before), number)
+                    asked.setdefault((trigger.id, way), (trigger, [], before))[1].append(leaf.index)
                 else:
                     self._save(trigger)
-            for trigger, leaves, before in asked.values():
-                if self._happens(trigger, leaves, at, at if now is None else now, conid, {**said, 'was': before}):
+            for (_id, _way), (trigger, leaves, before) in sorted(asked.items(), key=lambda each: each[0]):
+                if trigger.state == _ACTIVE and self._happens(trigger, leaves, at, at if now is None else now, conid, {**said, 'was': before}) and trigger.name not in fired:
                     fired.append(trigger.name)
         return fired
 
@@ -320,10 +343,10 @@ class TriggerBook:
             for kind in (SIGNAL, ORDER, PRICE, POSITION):
                 stated = read_to.get(kind) if isinstance(read_to, dict) else read_to
                 if stated is not None:
-                    self.known[kind] = max(self.known.get(kind, -math.inf), min(stated, now) - SETTLES_S)
+                    self._looked_up_to(kind, min(stated, now))
             if now - self._noted_at >= 10.0:             # what was decided up to there stands after a restart as well
                 self._noted_at = now
-                self.db.executemany('INSERT OR REPLACE INTO known VALUES (?, ?)', list(self.known.items()))
+                self._note_known()
         due = [trigger for trigger in self.active() if (trigger.waits and trigger.happened) or self._over(trigger, now)]
         fired: List[str] = []
         if due or now - self._tidied_at > 86400:
@@ -335,6 +358,36 @@ class TriggerBook:
                     if trigger.state == _ACTIVE and self._over(trigger, now):
                         self._end(trigger, _EXPIRED)
         return fired
+
+    def _looked_up_to(self, kind: str, stated: float) -> None:
+        """All there was of this kind up to ``stated`` is known: but for the time that nobody looked."""
+        asking = [trigger.created_at for trigger in self.active() if kind in trigger.kinds]
+        since = max(self.known.get(kind, -math.inf), min(asking, default=stated))
+        if stated - since > BLIND_S.get(kind, math.inf) + SETTLES_S:
+            self._is_blind(kind, since, stated)
+        self.known[kind] = max(self.known.get(kind, -math.inf), stated - SETTLES_S)
+
+    def _is_blind(self, kind: str, since: float, until: float) -> None:
+        self.blind = [each for each in self.blind if each[2] > until - conditions.MAX_WINDOW_S - KEPT_S] + [(kind, since, until)]
+        self.db.execute('INSERT INTO blind VALUES (?, ?, ?)', self.blind[-1])
+
+    def _note_known(self) -> None:
+        self.db.executemany('INSERT OR REPLACE INTO known VALUES (?, ?)', list(self.known.items()))
+
+    def _not_known(self, trigger: Trigger, match: conditions.Match) -> List[Dict[str, Any]]:
+        """Of what the match says did not happen: where nobody could have seen it."""
+        said = []
+        for begins, ends, indices in match.absent:
+            for leaf in trigger.leaves:
+                if leaf.index not in indices:
+                    continue
+                gaps = [(since, until) for kind, since, until in self.blind if kind == leaf.kind and since < ends and until > begins]
+                first = trigger.watched.get(f'since:{leaf.index}') if leaf.kind == PRICE else None
+                if first is not None and first > begins:
+                    gaps.append((trigger.created_at, first))
+                if gaps:
+                    said.append({'leaf': leaf.kind, 'of': leaf.subject, 'from_at': max(begins, min(gap[0] for gap in gaps)), 'to_at': min(ends, max(gap[1] for gap in gaps))})
+        return said
 
     def _known(self, trigger: Trigger, now: float) -> float:
         """Up to when it is known what happened, and what did not, of all that this trigger asks for. Of a price that has
@@ -408,7 +461,7 @@ class TriggerBook:
             if self._cooling(trigger, complete):
                 continue
             trigger.fired, trigger.last_fired_at, fired = trigger.fired + 1, complete, True
-            self._found(trigger, [each.data for each in used], complete, now)
+            self._found(trigger, [each.data for each in used], complete, now, self._not_known(trigger, match))
             if not trigger.spec['repeat']:
                 self._end(trigger, _DONE)
         return fired
@@ -418,9 +471,10 @@ class TriggerBook:
         """What a match used is kept only where it can still stand in the way of another."""
         return [replace(each, spent=True) if each.number in used else each for each in happened if trigger.waits or each.number not in used]
 
-    def lose(self, kind: str, count: int, place: int) -> None:
+    def lose(self, kind: str, count: int, place: int, now: float) -> None:
         """The log itself says that so many rows are not in it. Whoever asks for that kind is told that some were lost."""
         with self._whole():
+            self._is_blind(kind, self.known.get(kind, -math.inf), now)
             for trigger in self.active():
                 if kind in trigger.kinds and place > trigger.since.get(kind, 0):
                     trigger.dropped += count
@@ -429,10 +483,10 @@ class TriggerBook:
 
     # ── the inbox ────────────────────────────────────────────────────────────
 
-    def _found(self, trigger: Trigger, events: List[Dict[str, Any]], at: float, now: float) -> None:
+    def _found(self, trigger: Trigger, events: List[Dict[str, Any]], at: float, now: float, not_known: Sequence[Dict[str, Any]] = ()) -> None:
         # When it happened by its own account: a row that was read late counts as from then, and is old all the same.
         newest = max((float(event['at']) for event in events), default=at)
-        policy, signal = trigger.spec['when_busy'], {'at': at, 'newest': newest, 'events': events[-SHOWN:], 'of': len(events)}
+        policy, signal = trigger.spec['when_busy'], {'at': at, 'newest': newest, 'events': events[-SHOWN:], 'of': len(events), **({'not_known': list(not_known)} if not_known else {})}
         waiting = self.db.execute('SELECT id, merged, ready_at, first_at, last_at FROM inbox WHERE trigger_id = ? AND call_id IS NULL ORDER BY id', [trigger.id]).fetchall()
         how, most = policy['how'], policy.get('max', 1)
         if how == DROP and (waiting or self._outstanding(trigger.agent) is not None):
@@ -540,7 +594,15 @@ class TriggerBook:
         queued = [entry['priority'] for entry in ready if entry['how'] == QUEUE]
         chosen = ready[:1] if ready and ready[0]['how'] == QUEUE else [
             entry for entry in ready if entry['how'] != QUEUE and (not queued or entry['priority'] >= queued[0])]
-        content: Dict[str, Any] = {'signals': [self._signal(entry) for entry in chosen]}
+        signals, events = [], 0
+        for entry in chosen:                                 # what a model can read, and what is asked for each event, is bounded: the rest is the next call's
+            signal = self._signal(entry)
+            events += sum(len(found['events']) for found in signal['found'])
+            if signals and events > MAX_EVENTS:
+                break
+            signals.append(signal)
+        chosen = chosen[:len(signals)]
+        content: Dict[str, Any] = {'signals': signals}
         if lost:
             content['dropped'] = [{'trigger': each['name'], 'signals': each['signals']} for each in lost]
         with self._whole():
@@ -552,10 +614,15 @@ class TriggerBook:
 
     def _signal(self, entry) -> Dict[str, Any]:
         row = self.db.execute('SELECT name, spec, state FROM triggers WHERE id = ?', [entry['trigger_id']]).fetchone()
-        spec, found = json.loads(row['spec']), json.loads(entry['events'])
+        spec, found, room = json.loads(row['spec']), json.loads(entry['events']), MAX_EVENTS
+        for index in range(len(found) - 1, -1, -1):          # the newest of them
+            room -= len(found[index]['events'])
+            if room < 0:
+                found = found[index + 1:]
+                break
         return {'trigger': row['name'], 'ask': spec['ask'], 'note': spec['note'], 'priority': spec['priority'], 'when': spec['when'],
                 'attach': spec['attach'], 'merged': entry['merged'], 'first_at': entry['first_at'], 'last_at': entry['last_at'],
-                'asked_as': spec.get('role', 'operator'), 'found': found, 'not_shown': entry['merged'] - len(found), 'active': row['state'] == _ACTIVE}
+                'asked_as': spec.get('role', 'operator'), 'only_reduces': spec.get('only_reduces', False), 'found': found, 'not_shown': entry['merged'] - len(found), 'active': row['state'] == _ACTIVE}
 
     def _losses(self, agent: str) -> list:
         return self.db.execute('SELECT id, name, dropped - dropped_said AS signals FROM triggers WHERE agent = ? AND dropped > dropped_said', [agent]).fetchall()
@@ -617,5 +684,6 @@ class TriggerBook:
         self.db.execute('DELETE FROM inbox WHERE (call_id IS NULL AND last_at < ?) OR call_id IN (SELECT id FROM calls WHERE done_at < ?)', [now - KEPT_S, now - KEPT_S])
         self.db.execute('DELETE FROM calls WHERE done_at < ?', [now - KEPT_S])
         self.db.execute('DELETE FROM readers WHERE until < ?', [now - KEPT_S])
+        self.db.execute('DELETE FROM blind WHERE to_at < ?', [now - KEPT_S])
         # One whose losses nobody was told of stays, however long: `add` refuses more before there are many.
         self.db.execute('DELETE FROM triggers WHERE state != ? AND expires_at < ? AND dropped = dropped_said AND id NOT IN (SELECT trigger_id FROM inbox)', [_ACTIVE, now - KEPT_S])

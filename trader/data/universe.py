@@ -64,6 +64,8 @@ class UniverseAccessor():
         # symbol lookup may hide a conflicting definition of the same conId.
         self._resolver_cache: Dict[tuple, Tuple[Tuple[Universe, SecurityDefinition], ...]] = {}
         self._resolver_lock = threading.RLock()
+        self._resolver_changes = 0
+        self._writer_lock = threading.RLock()        # held over a write, which can wait for the file; no lookup waits for it
 
     def list_universes(self) -> List[str]:
         return self._ordered_names(self.library.list_symbols())
@@ -139,37 +141,42 @@ class UniverseAccessor():
                     f"that contains a dot, state the exchange separately (--exchange)")
             symbol, exchange = parts
         key = (type(symbol), symbol, exchange, universe, sec_type)
-        # A concurrent update cannot invalidate then be overwritten by the
-        # result of a query that began against the old local catalogue.
+        # The catalogue is read OUTSIDE the lock: a read waits while another
+        # process has the file (seconds, during a bulk write), and an exit
+        # whose instrument is remembered must not wait for somebody else's
+        # question about one that is not. A result that began before a change
+        # made here is not remembered: ``_resolver_changes`` says that there
+        # was one.
         with self._resolver_lock:
-            cached = self._resolver_cache.get(key)
-            if cached is None:
-                results = []
-                universes = [self.get(universe)] if universe else self.get_all()
-                for u in universes:
-                    for definition in u.security_definitions:
-                        matches = ((type(symbol) is int and symbol == definition.conId)
-                                   or (type(symbol) is str and symbol == definition.symbol))
-                        if (matches
-                                and (not exchange or exchange in (definition.exchange, definition.primaryExchange))
-                                and (not sec_type or sec_type == definition.secType)):
-                            results.append((u, definition))
-                results.sort(key=lambda row: self.sorted_types.index(row[1].secType)
-                             if row[1].secType in self.sorted_types else len(self.sorted_types))
-                cached = tuple(results)
-                SecurityDefinition.validate_multiplier_consistency([d for _, d in cached])
-                # Cache HITS only. An empty result is "not in the catalogue
-                # RIGHT NOW", and this accessor cannot see writes made through
-                # another accessor or the object store directly (it only
-                # invalidates on its own mutations). Caching the miss made a
-                # symbol added by another process unresolvable here for the
-                # life of the process; re-querying a miss costs one catalogue
-                # read and is always correct.
-                if cached:
-                    self._resolver_cache[key] = cached
-            # Validate before truncation, on a cache hit as well as a miss.
+            cached, changes = self._resolver_cache.get(key), self._resolver_changes
+        if cached is None:
+            results = []
+            universes = [self.get(universe)] if universe else self.get_all()
+            for u in universes:
+                for definition in u.security_definitions:
+                    matches = ((type(symbol) is int and symbol == definition.conId)
+                               or (type(symbol) is str and symbol == definition.symbol))
+                    if (matches
+                            and (not exchange or exchange in (definition.exchange, definition.primaryExchange))
+                            and (not sec_type or sec_type == definition.secType)):
+                        results.append((u, definition))
+            results.sort(key=lambda row: self.sorted_types.index(row[1].secType)
+                         if row[1].secType in self.sorted_types else len(self.sorted_types))
+            cached = tuple(results)
             SecurityDefinition.validate_multiplier_consistency([d for _, d in cached])
-            return list(cached[:1] if first_only else cached)
+            # Cache HITS only. An empty result is "not in the catalogue
+            # RIGHT NOW", and this accessor cannot see writes made through
+            # another accessor or the object store directly (it only
+            # invalidates on its own mutations). Caching the miss made a
+            # symbol added by another process unresolvable here for the
+            # life of the process; re-querying a miss costs one catalogue
+            # read and is always correct.
+            with self._resolver_lock:
+                if cached and changes == self._resolver_changes:
+                    self._resolver_cache[key] = cached
+        # Validate before truncation, on a cache hit as well as a miss.
+        SecurityDefinition.validate_multiplier_consistency([d for _, d in cached])
+        return list(cached[:1] if first_only else cached)
 
     def resolve_universe_name(
         self,
@@ -201,20 +208,21 @@ class UniverseAccessor():
         """
         with self._resolver_lock:
             self._resolver_cache.clear()
+            self._resolver_changes += 1
 
     def update(self, universe: Universe) -> None:
-        with self._resolver_lock:
+        with self._writer_lock:
             self.library.write(universe.name, universe)
             self.invalidate_resolver_cache()
 
     def insert(self, universe_name: str, security_definition: SecurityDefinition):
-        with self._resolver_lock:
+        with self._writer_lock:
             universe = self.get(universe_name)
             universe.security_definitions.append(security_definition)
             self.update(universe)
 
     def delete(self, name: str) -> None:
-        with self._resolver_lock:
+        with self._writer_lock:
             self.library.delete(name)
             self.invalidate_resolver_cache()
 

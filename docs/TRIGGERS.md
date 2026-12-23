@@ -55,17 +55,24 @@ JSON or `@FILE`, and joins may stand inside joins:
 - What a match used is spent: it takes no part in a second one. It still stands in
   the way of an `unless`.
 - **"It did not happen" is said only of what could have been seen.** No `unless` fires
-  while trader_service does not hear from IB, the strategy service is down, a price has
-  never come, or a source is behind. A row that turns up late counts as from the moment
-  up to which all was known, and says when it happened (`at`).
+  while trader_service does not hear from IB or has not written down all that it heard
+  of the orders, the strategy service is down, a price has never come, or a source is
+  behind. When all is known again and part of the time was seen by nobody, the trigger
+  fires all the same and says so: `not_known` names what may have come, and when. The
+  LLM has to look for itself. A row that turns up late counts as from the moment up to
+  which all was known, and says when it happened (`at`; of a fill, the broker's time).
+- A strategy's signal that MMR itself refused never became an order: `--order rejected`
+  is about orders that the broker or the way to it refused. `mmr strategies signals NAME`
+  has the others.
 - A price fires when it GETS there. One that is above the level already has to
   come back first; `add` says where it stands. Right after `add` nothing is
   known of the past: `moves` counts from the first price seen.
 - A price is of a stock, a currency pair, an index or a future (`--sectype FUT
   --expiration 2027-03`), not of an option. All triggers together watch at most 30:
   the account has about a hundred market-data lines, and strategies and holdings
-  come first. When MMR is behind, the turns of a price are kept: a level that was
-  crossed is not missed.
+  come first (from 80 streams on nothing that is only watched is opened). When MMR is
+  far behind, the turns of a price are kept: a level that was crossed is not missed.
+  From 9 to 11 at one stroke is above 10 and then above 11.
 - The price is the last trade, for a currency pair the middle of bid and ask. Where
   the account has no live data for an instrument it is IB's delayed one (unless
   `ib_market_data_type` says otherwise), and the event says "delayed data".
@@ -78,22 +85,26 @@ JSON or `@FILE`, and joins may stand inside joins:
 
 `mmr triggers wait` is a command that takes long. It ends as soon as there is a
 CALL: everything that is ready at that moment, together, highest `--priority`
-first; more than 50 signals are more than one call. It ends at once when nothing is watched any more, and says so. You are done
-when `watching` is empty AND `still_waiting` is 0.
+first; more than 50 signals, or 60 single events, are more than one call. It ends at once
+when nothing is watched any more, and says so. You are done when `watching` is empty AND
+`still_waiting` is 0, once you have named the last call with `--done`: the two are about
+what else will come.
 
 - **A call is given again until it is named with `--done`.** A reader that died
   loses nothing. `"again": true` marks one that was given before.
 - **The attached commands run when the call is handed over**, not when the
   trigger fired: the decision is made on what is true then. They come from a list of
   `mmr` commands that ask a service or a vendor, end by themselves and change nothing
-  (another one is refused with the list), with `{symbol}`, `{conid}`, `{currency}`,
-  `{exchange}`, `{sectype}` and `{expiration}` of the event; at most ten a call, side by
+  (another one is refused with the list), with `{symbol}`, `{currency}`, `{exchange}`,
+  `{sectype}` and `{expiration}` of the event; at most ten a call, side by
   side. A command that would mean another listing than the one that fired, or the share
   of an option, is not run.
 - **Every event names its instrument**: `F` is a share and its options. `quoted_in` is
   the unit of its price (`1/100 GBP` is a penny), `multiplier` how many units one
-  contract is, `at` when it happened (not when it was read or told). What is not known
-  says `not known`.
+  contract is, `at` when it happened (not when it was read or told). The `market_price`
+  of a holding is in the same unit. What is not known says `not known`.
+- `--ask` and `--note` have at most 4,000 characters each. A longer one is refused, not
+  shortened.
 - `--as NAME` keeps the triggers of several agents apart. One name has one reader:
   a second `wait` takes the place of the first, which ends and says so, because
   two sessions would otherwise act on the same call.
@@ -126,7 +137,7 @@ mmr triggers run --as night --with claude --model sonnet          # until nothin
   roster of strategies, a reservation, a file to run, another LLM and the triggers of
   another agent are not on it. Each command is written down before it is started.
   When the call is over, or the runner is gone, the gate is shut: nothing that is
-  left of the session can begin anything more. What each is given was read from its
+  left of the session can begin anything more, and it is ended. What each is given was read from its
   request to the model (Claude Code and Codex 0.180, 2026-12-23), not asked of it.
 - `--with "COMMAND ..." --unconfined` starts anything that reads a prompt on standard
   input and prints its answer, for instance `--with "llmvm -p -m gpt-6.3-astra"`. It is
@@ -154,7 +165,8 @@ mmr triggers run --as night --with claude --model sonnet          # until nothin
   failed or ran out of `--time` is closed with what it ran, and the next session is
   told. One that was cut off (the machine stopped) may have bought and not placed its
   stop: a session is called once to look after it. It is told what ran (`it_ran`), and
-  its tool cancels, closes and protects but **cannot open anything** (`only_reduces`).
+  its tool cancels, closes and protects but **cannot open anything** (`only_reduces`),
+  and neither can a session that is called for a trigger which it set.
   If that is cut off too, the call is closed as UNKNOWN. After three failures in a row
   the runner ends.
 - **Money.** `--max-usd` (2) is what a call may cost and `--max-usd-per-day` (20) what
@@ -163,7 +175,8 @@ mmr triggers run --as night --with claude --model sonnet          # until nothin
   its calls counts as `--max-usd`, whatever it was, so there the two are a number of
   calls and not a limit on money; `--time` (10m, at most 1h) is what bounds one.
 - `~/.local/share/mmr/agents/NAME` has all of it for 90 days: `runs.jsonl` with a line
-  when a call was begun and one when it was over, and `calls/TIME-NUMBER/` with the
+  for every call (one when it is begun and one when it is over, of which the last is kept
+  once a day has passed), and `calls/TIME-NUMBER/` with the
   prompt, every command and its answer (`actions.jsonl`), and what the LLM said.
 
 ## While you are busy

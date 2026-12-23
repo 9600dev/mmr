@@ -100,6 +100,7 @@ class Match:
     used: Tuple[int, ...]        # the numbers of the events, in order
     first: Tuple[float, float]   # the moment it began and the moment it was complete: (time, number)
     last: Tuple[float, float]
+    absent: Tuple[Tuple[float, float, Tuple[int, ...]], ...] = ()       # from when to when nothing came that these leaves ask for
 
 
 # ── reading the document ─────────────────────────────────────────────────────
@@ -239,9 +240,10 @@ def parse(document: Any) -> Any:
             named = sorted({leaf.names_an_instrument for leaf in leaves(join)} - {''})
             raise ValueError(f'{" and ".join(named)} are different instruments, and "{how}" joins things about one: '
                                'state "same_symbol": false')
-        least = _shortest(join)
-        if how != 'after' and least > within:
-            raise ValueError(f'"{how}" is within {within:g} s, and what it joins takes {least:g} s at least')
+        least, longer = _shortest(join)
+        if how != 'after' and (least, longer) > (within, 0):
+            raise ValueError(f'"{how}" is within {within:g} s, and what it joins takes {least:g} s at least'
+                             + (', and what follows a silence comes after its end' if longer else ''))
         return join
 
     return read(document)
@@ -273,12 +275,22 @@ def _alternatives(node: Any, conids: Dict[int, int]) -> Set[Tuple[str, int]]:
     return together
 
 
-def _shortest(node: Any) -> float:
-    """The least time a match of it takes."""
+def _shortest(node: Any) -> Tuple[float, int]:
+    """The least time a match of it takes, and whether it takes longer than that: what follows a silence comes after its end."""
     if isinstance(node, Leaf):
-        return 0.0
+        return 0.0, 0
     parts = list(map(_shortest, node.parts))
-    return node.within if node.how == 'after' else min(parts) if node.how == 'any' else sum(parts) if node.how == 'then' else max(parts)
+    if node.how == 'then':
+        return sum(part[0] for part in parts), sum(part[1] for part in parts) + sum(map(_ends_with_a_silence, node.parts[:-1]))
+    return (node.within, 0) if node.how == 'after' else min(parts) if node.how == 'any' else max(parts)
+
+
+def _ends_with_a_silence(node: Any) -> bool:
+    """Is it always the passing of time that completes it?"""
+    if isinstance(node, Leaf) or node.how == 'count':
+        return False
+    parts = list(map(_ends_with_a_silence, node.parts))
+    return node.how == 'after' or (all(parts) if node.how == 'any' else parts[-1] if node.how == 'then' else any(parts))
 
 
 def _of_one_instrument(node: Any) -> bool:
@@ -382,12 +394,12 @@ def _nothing_followed(node: Join, happened: Sequence[Occurrence], now: float) ->
         if first.intersection(each.leaves) and not each.spent and due[0] <= now:
             place = bisect.bisect_right(vetoes, each.moment)
             if place == len(vetoes) or vetoes[place] > due:
-                yield Match((each.number,), each.moment, due)
+                yield Match((each.number,), each.moment, due, ((each.at, due[0], tuple(sorted(veto))),))
 
 
 def _together(matches: Sequence[Match]) -> Match:
     return Match(tuple(sorted({number for match in matches for number in match.used})),
-                 min(match.first for match in matches), max(match.last for match in matches))
+                 min(match.first for match in matches), max(match.last for match in matches), tuple(each for match in matches for each in match.absent))
 
 
 def waits_for_nothing(node: Any) -> bool:
@@ -432,6 +444,12 @@ def level_reached(leaf: Leaf, before: Optional[float], value: Optional[float]) -
         moved = abs(value - before) / before * 100 >= leaf.level * (1 - 1e-9)      # 100 to 90 is 10%, whatever a float says
         return (value, True) if moved else (before, False)
     return value, is_there(leaf, value) and not is_there(leaf, before)
+
+
+def way_to(leaf: Leaf, before: float, last: float, value: float) -> float:
+    """How far along the way from ``last`` to ``value`` the number got to what this leaf watches (it counted from ``before``)."""
+    level = leaf.level if leaf.test in ('above', 'below') else before * (1 + math.copysign(leaf.level, value - before) / 100) if leaf.test == 'moves_pct' else last
+    return abs(level - last)
 
 
 def is_there(leaf: Leaf, value: Optional[float]) -> Optional[bool]:

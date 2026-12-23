@@ -96,7 +96,7 @@ def served(tmp_path, monkeypatch):
     monkeypatch.setattr(signal_log, 'BEAT_S', 0.05)
     service = TriggerService(path, zmq_trigger_rpc_server_port=port)
     service.TROUBLE_AFTER_S = 0.1
-    desk = SimpleNamespace(service=service, signals=SignalLog(path), journal=ExecutionJournal(path), holdings=pd.DataFrame(), running=['orb_gld'], asked=[], catalogue={}, link='', sold=set(),
+    desk = SimpleNamespace(service=service, signals=SignalLog(path), journal=ExecutionJournal(path), holdings=pd.DataFrame(), running=['orb_gld'], asked=[], catalogue={}, link='', written=True, sold=set(),
                            config={'zmq_strategy_rpc_server_address': 'tcp://127.0.0.1', 'zmq_trigger_rpc_server_port': port})
 
     def resolve(symbol, sec_type='STK', exchange='', currency=''):
@@ -105,7 +105,7 @@ def served(tmp_path, monkeypatch):
         desk.asked.append((symbol, sec_type, exchange, currency))
         return Contract(conId=1000 + sum(map(ord, symbol)), symbol=symbol, secType=sec_type, exchange='SMART', primaryExchange='NYSE', currency=currency or 'USD')
     mmr = SimpleNamespace(_resolve_contract=resolve, portfolio=lambda: desk.holdings, resolve=lambda conid, sec_type='STK': [row for row in desk.catalogue.get(conid, []) if sec_type in ('', row.secType)],
-                          _price_magnifier_of=lambda contract: 100 if contract.currency == 'GBP' else 1, _price_magnifiers={}, link_to_ib=lambda: desk.link,
+                          _price_magnifier_of=lambda contract: 100 if contract.currency == 'GBP' and contract.secType != 'CASH' else 1, _price_magnifiers={}, link_to_ib=lambda: (desk.link, desk.written),
                           unconfirmed_portfolio_rows=lambda frame: [conid in desk.sold for conid in frame['conId']],
                           strategies=lambda: pd.DataFrame([{'name': name, 'state': 'RUNNING'} for name in desk.running]))
     desk.feed = _Feed(service)
@@ -612,7 +612,7 @@ def test_a_market_that_storms_is_not_kept_waiting_in_memory(served, mmr):
         served.feed.price(contract, 2.0)                    # it was there, and is gone again
     waiting = len(served.service.prices[AAPL])
     held.set()
-    assert waiting <= 4 and mmr('wait', '--timeout', '10')['signals'][0]['what'][0].startswith('AAPL is at 201 USD')
+    assert waiting <= services.PRICES_AT_ONCE and mmr('wait', '--timeout', '10')['signals'][0]['what'][0].startswith('AAPL is at 201 USD')
 
 
 def test_a_price_that_could_not_be_written_down_is_looked_at_again(served, mmr, monkeypatch):
@@ -629,9 +629,11 @@ def test_a_price_that_could_not_be_written_down_is_looked_at_again(served, mmr, 
     assert call['signals'][0]['what'] == ['AAPL is at 201 USD (was 199)'] and 'what is found' not in call['trouble']
 
 
-@pytest.mark.parametrize('prices, fires', [((13, 9, 11, 8), 1), ((9, 11, 9, 11, 9, 11), 3), ((9, 9.5, 9.9, 10.5, 12, 11), 1), ((13, 12.5, 14), 0)])
-def test_every_level_that_was_crossed_is_seen_however_busy_it_is(served, mmr, prices, fires):
+@pytest.mark.parametrize('kept', [200, 6])
+@pytest.mark.parametrize('prices, fires', [((13, 9, 11, 8), 1), ((9, 11, 9, 11, 9, 11), 3), ((9, 9.5, 9.9, 9.95, 10.5, 12, 11, 10.5, 11, 10.9), 1), ((13, 12.5, 14), 0)])
+def test_every_level_that_was_crossed_is_seen_however_busy_it_is(served, mmr, monkeypatch, prices, fires, kept):
     """Above 10, from 12: 13, 9, 11, 8 while nobody looked. The lowest, the highest and the last of them never went above 10."""
+    monkeypatch.setattr(services, 'PRICES_AT_ONCE', kept)
     served.feed.first = {'AAPL': 12.0}
     mmr('add', 'x', '--price', 'AAPL above 10', '--expires', '1h', '--repeat', '--cooldown', '1s', '--when-busy', 'queue')
     served.service.book.active()[0].spec['cooldown_s'] = 0.0
@@ -641,7 +643,7 @@ def test_every_level_that_was_crossed_is_seen_however_busy_it_is(served, mmr, pr
         served.feed.price(contract, price)
     held.set()
     time.sleep(0.4)
-    assert served.service.book.active()[0].fired == fires
+    assert served.service.book.active()[0].fired == fires and 'prices that were not looked at' not in served.service.trouble
 
 
 def test_an_instrument_is_named_with_what_a_price_of_it_means(served, mmr):
@@ -800,6 +802,10 @@ def test_a_request_carries_the_rights_of_who_made_it(served, mmr, monkeypatch):
     monkeypatch.delenv('MMR_ROLE')
     _record(served, EventType.SIGNAL)
     assert mmr('wait', '--as', 'night', '--timeout', '10')['signals'][0]['asked_as'] == 'proposer'
+    monkeypatch.setenv('MMR_TRIGGER_ONLY_REDUCES', '1')                      # set by the gate of a session that looks after another
+    mmr('add', 'y', '--signal', 'any', '--expires', '1h', '--as', 'night')
+    _record(served, EventType.SIGNAL)
+    assert mmr('wait', '--as', 'night', '--done', '1', '--timeout', '10')['signals'][0]['only_reduces'] is True
 
 
 def test_default_is_an_agent_like_another(served, mmr):
@@ -823,9 +829,167 @@ def test_a_unit_that_nobody_could_tell_is_not_guessed(served, mmr, monkeypatch):
     ('FUT', 'USD', 'snapshot {symbol} --sectype {sectype} --expiration {expiration}', None), ('CASH', 'USD', 'forex snapshot {symbol}', None), ('CASH', 'USD', 'snapshot {symbol}', 'means a stock'),
     ('STK', 'AUD', 'news {symbol}', 'may mean another listing'), ('OPT', 'USD', 'portfolio-snapshot', None)])
 def test_a_command_that_names_what_fired_means_that_and_nothing_else(ran, kind, currency, command_, says):
-    event = {'symbol': 'XYZ', 'conid': 1, 'instrument': {'type': kind, 'currency': currency, 'exchange': 'NYSE', 'last_trade': '20270319'}}
+    event = {'symbol': 'XYZ' if kind != 'CASH' else 'XYZUSD', 'conid': 1, 'instrument': {'type': kind, 'currency': currency, 'exchange': 'NYSE', 'last_trade': '20270319'}}
     answers = command.attached([{'attach': [command_], 'found': [{'events': [event]}]}])
     if says is None:
         assert len(ran) == 1, answers
     else:
         assert says in answers[command_]['error'] and ran == []
+
+
+# ── the fourth review ────────────────────────────────────────────────────────
+
+def _row_of_a_catalogue(conid, symbol, kind='STK', currency='USD', **more):
+    return SimpleNamespace(**{'conId': conid, 'symbol': symbol, 'secType': kind, 'exchange': 'SMART', 'primaryExchange': '', 'currency': currency, 'multiplier': '', 'strike': 0.0, 'right': '',
+                              'lastTradeDateOrContractMonth': '', **more})
+
+
+def test_moves_of_one_moment_are_counted_one_by_one(served, mmr):
+    """100, 103, 107, 100 while nobody looked are three moves of 3%; between the turns alone there were two."""
+    served.feed.first = {'AAPL': 100.0}
+    mmr('add', 'x', '--price', 'AAPL moves 3%', '--expires', '1h', '--repeat', '--cooldown', '1s', '--when-busy', 'queue')
+    served.service.book.active()[0].spec['cooldown_s'] = 0.0
+    held, contract = threading.Event(), served.feed.wanted[AAPL]
+    served.service.loop.call_soon_threadsafe(held.wait, 10)
+    for price in (103.0, 107.0, 100.0):
+        served.feed.price(contract, price)
+    held.set()
+    assert _soon(lambda: served.service.book.active()[0].fired == 3)
+
+
+def test_an_order_event_that_is_not_written_down_yet_is_waited_for(served, mmr):
+    """The fill had been heard of and waited for the disk; IB was there, so `not filled` was said, and it was filled."""
+    served.written = False
+    mmr('add', 'x', '--expires', '1h', '--when-busy', 'batch:0.1', '--when', ABSENT)
+    _record(served, EventType.SIGNAL)
+    time.sleep(3.5)
+    assert served.service.book.active()[0].fired == 0
+    _record(served, EventType.ORDER_FILLED, at=dt.datetime.now() - dt.timedelta(seconds=3.2), status='Filled', remaining=0)
+    served.written = True
+    time.sleep(3.5)
+    assert served.service.book.active()[0].fired == 0
+
+
+def test_an_empty_answer_about_the_holdings_says_nothing_without_ib(served, mmr):
+    served.link = 'IB does not answer'
+    mmr('add', 'x', '--expires', '1h', '--when', '{"after": {"signal": "any"}, "unless": {"position": "any", "loses_pct": 5}, "within": "1s"}')
+    _record(served, EventType.SIGNAL)
+    time.sleep(3.5)
+    assert served.service.book.active()[0].fired == 0
+    served.link = ''
+    assert _soon(lambda: not served.service.book.active(), 6)
+
+
+def test_a_fill_that_is_heard_of_late_is_as_old_as_it_is(served, mmr):
+    """IB repeats what was executed while it was away: 55 minutes ago was told as just now."""
+    mmr('add', 'x', '--order', 'filled', '--expires', '1h')
+    long_ago = (dt.datetime.now(dt.timezone.utc) - dt.timedelta(minutes=55)).replace(microsecond=0)
+    with served.journal.transaction() as conn:
+        conn.execute('INSERT INTO broker_execution_receipts VALUES (?, ?)', ['ACCOUNT:0000e22a.01', json.dumps({'execId': '0000e22a.01', 'time': long_ago.isoformat()})])
+    _record(served, EventType.ORDER_FILLED, status='Filled', remaining=0, broker_identity='ACCOUNT:perm:9', execId='0000e22a.01')
+    event = mmr('wait', '--timeout', '10')['signals'][0]['found'][0]['events'][0]
+    assert dt.datetime.fromisoformat(event['at']).timestamp() == long_ago.timestamp()
+
+
+def test_a_holding_quoted_in_pence_is_told_in_pence(served, mmr):
+    """1.2644 beside `1/100 GBP`: a stop made of it would have been wrong by a hundred."""
+    def holdings(result):
+        return pd.DataFrame([{'conId': 5, 'symbol': 'VOD', 'position': 10, 'marketValue': 100 + result, 'dailyPNL': result, 'mktPrice': 1.2644, 'currency': 'GBP', 'secType': 'STK'}])
+    served.catalogue, served.holdings = {5: [_row_of_a_catalogue(5, 'VOD', currency='GBP')]}, holdings(-1.0)
+    mmr('add', 'pain', '--position', 'any loses 5%', '--expires', '1h')
+    time.sleep(0.3)
+    served.holdings = holdings(-6.0)
+    event = mmr('wait', '--timeout', '15')['signals'][0]['found'][0]['events'][0]
+    assert (event['market_price'], event['instrument']['quoted_in']) == (126.44, '1/100 GBP')
+    assert mmr('wait', '--timeout', '1')['signals'][0]['found'][0]['events'][0]['market_price'] == 126.44           # given again it is not multiplied again
+
+
+def test_an_instrument_that_nobody_knows_is_asked_for_once(served, mmr, monkeypatch):
+    """Twenty events of one unknown conId were twenty readings of the catalogue."""
+    asked, real = [], served.service.mmr.resolve
+    monkeypatch.setattr(served.service.mmr, 'resolve', lambda conid, sec_type='STK': asked.append(conid) or real(conid, sec_type))
+    mmr('add', 'x', '--signal', 'any', '--expires', '1h', '--repeat')
+    for _ in range(8):
+        _record(served, EventType.SIGNAL)
+    call = mmr('wait', '--timeout', '10')
+    assert call['signals'][0]['merged'] == 8 and asked == [77] and mmr('wait', '--timeout', '1')['again'] and asked == [77]
+
+
+@pytest.mark.parametrize('stated, currency, pair', [('USDJPY', '', 'USDJPY'), ('EUR/USD', '', 'EURUSD'), ('EUR', 'GBP', 'EURGBP'), ('AUD', '', 'AUDUSD')])
+def test_a_currency_pair_is_asked_for_by_its_whole_name(served, mmr, monkeypatch, stated, currency, pair):
+    """`USDJPY` was asked for as the dollar, of which nothing is known."""
+    def resolve(symbol, sec_type='STK', exchange='', currency=''):
+        if len(symbol) != 6:
+            raise ValueError(f'Could not resolve symbol: {symbol}')
+        return Contract(conId=9, symbol=symbol[:3], secType='CASH', exchange='IDEALPRO', currency=symbol[3:])
+    monkeypatch.setattr(served.service.mmr, '_resolve_contract', resolve)
+    served.feed.first = {pair[:3]: 1.5}
+    notes = mmr('add', 'x', '--price', f'{stated} above 200', '--sectype', 'CASH', *(['--currency', currency] if currency else []), '--expires', '1h')['notes']
+    assert notes == [f'{pair} (IDEALPRO, {pair[3:]}) is at 1.5']
+
+
+def test_a_pair_that_is_listed_the_other_way_round_is_said(served, mmr, monkeypatch):
+    monkeypatch.setattr(served.service.mmr, '_resolve_contract', lambda *_, **__: (_ for _ in ()).throw(ValueError('No exact contract')))
+    with pytest.raises(ValueError, match='is it EURGBP'):
+        mmr('add', 'x', '--price', 'GBPEUR above 1', '--sectype', 'CASH', '--expires', '1h')
+
+
+def test_a_command_about_a_pair_names_all_of_it(ran):
+    """An order of EURGBP is one of `EUR` in the log, and `forex snapshot EUR` is EUR/USD."""
+    event = {'kind': 'filled', 'symbol': 'EUR', 'conid': 9, 'instrument': {'type': 'CASH', 'symbol': 'EURGBP', 'currency': 'GBP', 'quoted_in': 'GBP'}}
+    command.attached([{'attach': ['forex snapshot {symbol}'], 'found': [{'events': [event]}]}])
+    assert ran == [['forex', 'snapshot', 'EURGBP']] and 'BUY 5 EURGBP' in command.in_words({**event, 'action': 'BUY', 'quantity': 5})
+    event['instrument'] = {'type': 'CASH', 'currency': 'GBP'}
+    assert 'the symbol of what fired is not known' in command.attached([{'attach': ['forex snapshot {symbol}'], 'found': [{'events': [event]}]}])['forex snapshot {symbol}']['error']
+
+
+def test_a_number_that_a_command_reads_as_a_ticker_is_not_put_into_it(served, mmr):
+    """`snapshot {conid}` asked for the ticker 4391."""
+    with pytest.raises(ValueError, match='conid} is nothing that an event has; there are {symbol}'):
+        mmr('add', 'x', '--signal', 'any', '--expires', '1h', '--attach', 'snapshot {conid}')
+
+
+def test_what_is_not_known_is_said_in_words(served, mmr):
+    served.feed.first = {}
+    mmr('add', 'x', '--expires', '1h', '--when-busy', 'batch:0.1', '--when', '{"after": {"signal": "any"}, "unless": {"price": "AAPL", "above": 200}, "within": "1s", "same_symbol": false}')
+    _record(served, EventType.SIGNAL)
+    time.sleep(1.5)
+    served.feed.price(served.feed.wanted[AAPL], 150.0)
+    signal = mmr('wait', '--timeout', '10')['signals'][0]
+    assert signal['condition'] == 'signal any and no AAPL above 200 within 1s' and 'whether the price of AAPL got there between' in signal['not_known'][0] and 'not_known' not in signal['found'][0]
+
+
+def test_a_command_is_read_once_however_often_it_is_asked_for(ran, monkeypatch):
+    """2,000 events of one instrument built the parser 2,001 times: 21 s."""
+    from trader.triggers import gate
+    reads, real = [], gate.read
+    monkeypatch.setattr(gate, 'read', lambda words: reads.append(words) or real(words))
+    event = {'symbol': 'XYZ', 'conid': 1, 'instrument': {'type': 'STK', 'currency': 'USD', 'exchange': 'NYSE'}}
+    command.attached([{'attach': ['snapshot {symbol}'], 'found': [{'events': [event] * 60}]}])
+    assert len(reads) == 1 and len(ran) == 1
+
+
+def test_readers_that_never_stop_hold_up_no_writer(served):
+    """The journal of the orders is written by an exit too: with two readers that ask without a pause, as many of its rows are late as without them."""
+    def late(rows=60):
+        slow = 0
+        for number in range(rows):
+            began = time.perf_counter()
+            _record(served, EventType.ORDER_FILLED, order_id=number)
+            slow += time.perf_counter() - began > 0.1
+        return slow
+    alone, ended = late(), threading.Event()
+
+    def reads():
+        reader = TriggerService(served.service.duckdb_path)
+        while not ended.is_set():
+            reader._rows_after('order', 0)
+        reader.opened['order'].close()
+    readers = [threading.Thread(target=reads) for _ in range(2)]
+    for each in readers:
+        each.start()
+    beside = late()
+    ended.set()
+    for each in readers:
+        each.join(10)
+    assert beside <= alone + 6                             # one in ten: what a loaded machine does by itself

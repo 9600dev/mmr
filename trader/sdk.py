@@ -25,7 +25,7 @@ from trader.trading.base_currency import to_base
 from trader.trading.close_order import (close_order, close_source, finite_size, may_close_from_positions_report,
                                         unreadable_size_refusal)
 from trader.trading.price_units import may_be_magnified, money_multiplier, usable_magnifier
-from typing import TYPE_CHECKING, Any, Callable, Dict, List, Optional, Union
+from typing import TYPE_CHECKING, Any, Callable, Dict, List, Optional, Tuple, Union
 
 if TYPE_CHECKING:
     from trader.messaging.data_service_api import DataServiceApi
@@ -1290,14 +1290,15 @@ class MMR:
         return [(str(account), str(con_id)) not in reported
                 for account, con_id in zip(portfolio['account'], portfolio['conId'])]
 
-    def link_to_ib(self) -> str:
-        """'' while trader_service hears from IB; else why it does not. Raises when trader_service itself does not answer."""
+    def link_to_ib(self) -> Tuple[str, bool]:
+        """``(why trader_service does not hear from IB, is all that it heard of its orders written down?)``: the first is ''
+        while it does. Raises when trader_service itself does not answer."""
         stated = consume(self._rpc.rpc(return_type=dict, timeout=5.0).get_status())
         for name, words in (('ib_connected', 'trader_service is not connected to the gateway'), ('ib_upstream_connected', 'the gateway is not connected to IBKR'),
                             ('ib_setup_complete', 'trader_service is still starting'), ('ib_answering', 'IB does not answer')):
             if stated.get(name) is False:
-                return words
-        return ''
+                return words, False
+        return '', stated.get('order_log_complete') is True
 
     def _approval_required(self) -> bool:
         """Whether the running trader_service gates opens behind an approved

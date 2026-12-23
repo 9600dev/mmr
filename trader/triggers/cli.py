@@ -144,7 +144,7 @@ def add_parser(sub: Any, formatter: Any) -> None:
     add.add_argument('--expires', type=_duration, required=True, help=f'How long it watches: {NO_TIME}')
     add.add_argument('--ask', default='', help='The question to be asked when it fires')
     add.add_argument('--note', default='', help='What you want to be reminded of: why you set it')
-    add.add_argument('--attach', action='append', default=[], help='A reading mmr command to run then, like "snapshot {symbol} --currency {currency}"; also {conid}, {exchange}, {sectype}, {expiration} of what fired. Repeatable')
+    add.add_argument('--attach', action='append', default=[], help='A reading mmr command to run then, like "snapshot {symbol} --currency {currency}"; also {exchange}, {sectype}, {expiration} of what fired. Repeatable')
     add.add_argument('--repeat', action='store_true', help='Keep watching after it fired (it fires once otherwise)')
     add.add_argument('--cooldown', type=_duration, default=None, help=f'With --repeat: how long it stays silent after it fired, {NO_TIME}')
     add.add_argument('--priority', type=int, default=0, help='Higher ones come first when several are ready')
@@ -219,6 +219,7 @@ def dated(value: Any) -> Any:
 
 def in_words(event: Dict[str, Any]) -> str:
     kind, symbol, price, what = event.get('kind'), event.get('symbol') or event.get('conid'), event.get('price'), event.get('instrument') or {}
+    symbol = _named_by(event) or symbol
     if what.get('type', 'not known') == 'not known':
         symbol = f'{symbol} (conId {event["conid"]})' if event.get('conid') else symbol
     elif what['type'] not in ('STK', 'CASH'):
@@ -270,24 +271,33 @@ ATTACHABLE = frozenset([(name, None) for name in ('snapshot', 'portfolio-snapsho
     'financials': ('balance', 'income', 'cashflow', 'ratios', 'filing')}.items() for action in actions])
 
 
+def _named_by(event: Dict[str, Any]) -> Optional[str]:
+    """Its symbol as it is typed. A pair is named whole or not at all: `forex snapshot EUR` is EUR/USD, whatever fired."""
+    what = event.get('instrument') or {}
+    if what.get('type') != 'CASH':
+        return event.get('symbol')
+    return next((name for name in (what.get('symbol'), event.get('symbol')) if name and len(name) == 6), None)
+
+
 def attached_words(command: str, event: Dict[str, Any]) -> List[str]:
     """The command for what fired. ``ValueError`` where a value it needs is not known."""
     what, month = event.get('instrument') or {}, str((event.get('instrument') or {}).get('last_trade') or '')
-    values = {'symbol': event.get('symbol'), 'conid': event.get('conid'), 'currency': what.get('currency'), 'exchange': what.get('exchange'), 'sectype': what.get('type'),
+    values = {'symbol': _named_by(event), 'currency': what.get('currency'), 'exchange': what.get('exchange'), 'sectype': what.get('type'),
               'expiration': f'{month[:4]}-{month[4:6]}-{month[6:]}' if len(month) == 8 else month}
     words = shlex.split(command)
     for name, value in values.items():
         if value in (None, '', 'not known') and any(f'{{{name}}}' in word for word in words):
             raise ValueError(f'the {name} of what fired is not known')
         words = [word.replace(f'{{{name}}}', str(value)) for word in words]
+    if left := sorted({each for word in words for each in re.findall(r'\{\w*\}', word)}):
+        raise ValueError(f'{", ".join(left)} is nothing that an event has; there are ' + ', '.join(f'{{{name}}}' for name in values))
     return words
 
 
-def names_what_fired(words: List[str], event: Dict[str, Any]) -> None:
-    """``ValueError`` where a command that names the symbol of what fired could mean another instrument: the share of an
+def names_what_fired(args: Any, event: Dict[str, Any]) -> None:
+    """``args``: the command as the parser read it. ``ValueError`` where a command that names the symbol of what fired could mean another instrument: the share of an
     option, New York's BHP for Sydney's. What the command states is compared, not whether it states something."""
-    from trader.triggers import gate
-    args, what, symbol = gate.read(words).args, event.get('instrument') or {}, str(event.get('symbol') or '')
+    what, symbol = event.get('instrument') or {}, str(_named_by(event) or '')
     if not any(symbol == value or isinstance(value, list) and symbol in value for value in vars(args).values()):
         return
     kind, stated = what.get('type', 'not known'), {name: str(getattr(args, name, None) or '').upper() for name in ('sectype', 'currency', 'exchange', 'expiration')}
@@ -302,18 +312,20 @@ def names_what_fired(words: List[str], event: Dict[str, Any]) -> None:
         raise ValueError(f'{here}, and the command may mean another listing: state --currency {{currency}}')
 
 
-def only_reads(words: List[str]) -> None:
-    """``ValueError`` unless this is a command of ``mmr`` that may be attached."""
+def only_reads(words: List[str]) -> Any:
+    """What the parser makes of it; ``ValueError`` unless this is a command of ``mmr`` that may be attached."""
     from trader.triggers import gate
     line = gate.read(words) if words and not words[0].startswith('-') else None
     if line is None or (line.command, line.action) not in ATTACHABLE or line.capability != 'READ':
         raise ValueError(f'--attach runs a command that only asks and ends, like "snapshot {{symbol}}" or "portfolio-snapshot"; '
                          f'not {shlex.join(words)[:200]!r}. There are: ' + ', '.join(sorted(' '.join(filter(None, each)) for each in ATTACHABLE)))
+    return line.args
 
 
 def attached(signals: List[Dict[str, Any]]) -> Dict[str, Any]:
     """``{command: what it answered}``, all run at once."""
     lines: Dict[str, List[str]] = {}
+    read: Dict[str, Any] = {}
     answers: Dict[str, Any] = {}
     for signal_ in signals:
         events = [event for found in signal_['found'] for event in found['events']]
@@ -324,10 +336,11 @@ def attached(signals: List[Dict[str, Any]]) -> Dict[str, Any]:
                 # Judged here and not in the workers: the parser is asked with the screen turned away, which is the whole process's.
                 try:
                     words = attached_words(command, event)
-                    if shlex.join(words) not in lines:
-                        only_reads(words)
-                    names_what_fired(words, event)
-                    lines.setdefault(shlex.join(words), words)
+                    line = shlex.join(words)
+                    if line not in read:
+                        read[line] = only_reads(words)
+                    names_what_fired(read[line], event)
+                    lines.setdefault(line, words)
                 except ValueError as ex:
                     answers[command] = {'error': str(ex)}
 
@@ -392,11 +405,11 @@ def handle(args: argparse.Namespace, config: Dict[str, Any], say: Callable[..., 
                 if isinstance(document, dict) and 'price' in document:
                     document.update({name: value for name, value in hints.items() if value and name not in document})
             for command in args.attach:
-                only_reads(attached_words(command, {'symbol': 'AAPL', 'conid': 1, 'instrument': {'type': 'STK', 'currency': 'USD', 'exchange': 'NASDAQ', 'last_trade': '20270319'}}))
+                only_reads(attached_words(command, {'symbol': 'AAPL', 'instrument': {'type': 'STK', 'currency': 'USD', 'exchange': 'NASDAQ', 'last_trade': '20270319'}}))
             answer = client.ask('register', agent, args.name, {
                 'when': args.when[0] if len(args.when) == 1 else {'any': args.when}, 'expires_s': args.expires, 'ask': args.ask, 'note': args.note,
                 'attach': args.attach, 'repeat': args.repeat, 'cooldown_s': args.cooldown, 'priority': args.priority, 'when_busy': args.when_busy,
-                'role': (os.environ.get('MMR_ROLE') or 'operator').strip().lower()})
+                'role': (os.environ.get('MMR_ROLE') or 'operator').strip().lower(), 'only_reduces': bool(os.environ.get('MMR_TRIGGER_ONLY_REDUCES'))})
             asked = f' --as {agent}' if agent != 'default' else ''
             answer['next'] = f'mmr triggers wait{asked} --timeout 10m'
             say(dated(answer), f'Trigger {args.name}', [f'{args.name} watches until {_when(answer["expires_at"])}', *map('  {}'.format, answer['notes']),
@@ -430,6 +443,10 @@ def _in_full(answer: Dict[str, Any], agent: str) -> Dict[str, Any]:
         each['what'] = [in_words(event) for found in each['found'] for event in found['events']]
         if any(join in each['when'] for join in ('all', 'then', 'count', 'after')):         # what was found is not all that was asked: something did not happen, or it was the third time
             each['condition'] = document_in_words(each['when'])
+        gaps = [gap for found in each['found'] for gap in found.pop('not_known', [])]
+        if gaps:
+            what = {'price': 'the price of {} got there', 'position': 'the holding {} got there', 'signal': 'a signal of {} came', 'order': 'an order was {}'}
+            each['not_known'] = [f'whether {what[gap["leaf"]].format(gap["of"])} between {_when(gap["from_at"])} and {_when(gap["to_at"])}: nobody could see it then' for gap in gaps]
     asked = f' --as {agent}' if agent != 'default' else ''
     data = {**answer, 'attached': attached(answer['signals']), 'next': f'mmr triggers wait{asked} --done {answer["call"]}'}
     return dated(data) | {'now': _when(time.time())}
@@ -536,7 +553,7 @@ def _wait(args: argparse.Namespace, agent: str, client: TriggerClient, say: Call
     for signal in signals:
         lines += [f'  {signal["trigger"]}: {"; ".join(signal["what"])}' + (f'  [{signal["merged"]} signals since {signal["first_at"]}'
                                                                               + (f', {signal["not_shown"]} not shown' if signal['not_shown'] else '') + ']' if signal['merged'] > 1 else '')]
-        lines += [f'    {name}: {signal[name]}' for name in ('condition', 'ask', 'note') if signal.get(name)]
+        lines += [f'    {name}: {signal[name]}' for name in ('condition', 'not_known', 'ask', 'note') if signal.get(name)]
     lines += [f'  dropped while you were busy: {each["signals"]} of {each["trigger"]}' for each in answer.get('dropped', [])]
     lines += [f'  $ mmr {command}\n{json.dumps(result, indent=2)[:4000]}' for command, result in data['attached'].items()]
     lines += [f'  {answer["still_waiting"]} more wait' if answer['still_waiting'] else '', f'  when you are done: {data["next"]}']

@@ -3,7 +3,11 @@
 Regression for the precedence bug where a cache hit skipped the exchange check
 when a universe was given and skipped sec_type entirely.
 """
-from trader.data.universe import UniverseAccessor
+import pytest
+from ib_async import Contract, ContractDetails
+
+from trader.data.data_access import SecurityDefinition
+from trader.data.universe import Universe, UniverseAccessor
 
 
 def _accessor_with_cached_asx_stk():
@@ -68,3 +72,71 @@ def test_csv_option_strike_is_numeric_and_missing_strike_keeps_the_default(tmp_p
     with pytest.raises(ValueError, match='strike'):
         acc.update_from_csv_str('imported', 'symbol,secType,strike\nF,OPT,nan\n')
     assert len(acc.get('imported').security_definitions) == 2
+
+
+# ── somebody else's question (2026-12-23) ────────────────────────────────────
+
+def _definition(symbol, conid):
+    return SecurityDefinition.from_contract_details(ContractDetails(contract=Contract(
+        conId=conid, exchange='SMART', primaryExchange='NYSE', secType='STK', symbol=symbol, currency='USD')))
+
+
+def _held(library, name):
+    """``library.<name>`` waits, as for a file that another process has: ``(it has begun, let it go)``."""
+    import threading
+    begun, go, real = threading.Event(), threading.Event(), getattr(library, name)
+
+    def waits(*args, **kwargs):
+        begun.set()
+        assert go.wait(10)
+        return real(*args, **kwargs)
+    setattr(library, name, waits)
+    return begun, go
+
+
+@pytest.mark.parametrize('of', ['another lookup', 'a write'])
+def test_what_is_remembered_is_found_while_the_catalogue_waits_for_its_file(tmp_path, of):
+    """An exit's instrument was remembered, and took 2.17 s instead of 0.4 ms: the lookup of an unknown conId
+    held the lock for as long as a bulk writer had the file."""
+    import threading
+    import time
+    acc = UniverseAccessor(str(tmp_path / 'catalogue.duckdb'), 'Universes')
+    held = Universe('held', [_definition('KEEP', 1)])
+    acc.update(held)
+    assert [each.conId for each in acc.resolve_symbol(1)] == [1]
+    begun, go = _held(acc.library, 'write' if of == 'a write' else 'read')
+    if hasattr(type(acc.library), 'public_items'):
+        _begun, _go = _held(acc.library, 'public_items') if of != 'a write' else (begun, go)
+        begun, go = (_begun, _go)
+    other = threading.Thread(target=lambda: acc.update(Universe('new', [_definition('NEW', 2)])) if of == 'a write' else acc.resolve_symbol(99))
+    other.start()
+    assert begun.wait(5)
+    began = time.monotonic()
+    assert [each.conId for each in acc.resolve_symbol(1)] == [1] and time.monotonic() - began < 1.0 and other.is_alive()
+    go.set()
+    other.join(10)
+
+
+def test_what_was_read_before_a_change_is_not_remembered_after_it(tmp_path):
+    """The read is outside the lock: one that began against the old catalogue must not outlive the change."""
+    import threading
+    acc = UniverseAccessor(str(tmp_path / 'catalogue.duckdb'), 'Universes')
+    acc.update(Universe('held', [_definition('F', 1)]))
+    name = 'public_items' if hasattr(type(acc.library), 'public_items') else 'read'
+    real, begun, go = getattr(acc.library, name), threading.Event(), threading.Event()
+
+    def reads_and_waits(*args, **kwargs):
+        rows = real(*args, **kwargs)
+        rows = list(rows) if not isinstance(rows, (list, dict, tuple)) else rows
+        begun.set()
+        assert go.wait(10)
+        return rows
+    setattr(acc.library, name, reads_and_waits)
+    reader = threading.Thread(target=lambda: acc.resolve_symbol('F'))
+    reader.start()
+    assert begun.wait(5)
+    setattr(acc.library, name, real)
+    acc.update(Universe('held', [_definition('F', 2)]))
+    go.set()
+    reader.join(10)
+    assert [each.conId for each in acc.resolve_symbol('F')] == [2]

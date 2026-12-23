@@ -616,6 +616,50 @@ def test_the_gate_is_shut_when_the_runner_was_killed(tmp_path):
     assert not gate.is_open(tmp_path) and (tmp_path / 'open').exists()
 
 
+def test_a_harness_does_not_outlive_its_runner(tmp_path):
+    """SIGKILL of the runner: its gate was shut, and the LLM went on for as long as it liked, paid for."""
+    script = tmp_path / 'go.py'
+    script.write_text(textwrap.dedent(f'''
+        import sys
+        from pathlib import Path
+        sys.path.insert(0, {os.path.dirname(__file__)!r})
+        from test_trigger_runner import _Desk, OPTIONS, runner
+        beats = Path({str(tmp_path)!r}) / 'beats'
+        harness = runner.Harness(lambda *_: ['sh', '-c', f'trap "" TERM; while true; do date >> {{beats}}; sleep 0.05; done'], runner._read_text)
+        runner.call_harness(harness, {{**OPTIONS, 'time_s': 60.0}}, 'prompt', Path({str(tmp_path)!r}), 'me', _Desk([]))
+    '''))
+    process, beats = subprocess.Popen([sys.executable, str(script)]), tmp_path / 'beats'
+    until = time.time() + 20
+    while not beats.exists() and time.time() < until:
+        time.sleep(0.05)
+    process.kill(), process.wait()
+    seen, until = -1, time.time() + 20
+    while beats.stat().st_size != seen and time.time() < until:                  # it is told to end, and killed five seconds later
+        seen = beats.stat().st_size
+        time.sleep(0.6)
+    assert beats.stat().st_size == seen and time.time() < until
+
+
+@pytest.mark.parametrize('ends, status', [('exit 0', 0), ('exit 3', 3), ('kill -9 $$', 137)])
+def test_the_status_of_a_harness_is_handed_on(tmp_path, ends, status):
+    held = gate.Gate(tmp_path)
+    assert gate.bounded(tmp_path, 10.0, ['sh', '-c', ends]) == status
+    held.shut()
+
+
+def test_what_a_session_that_could_only_reduce_asks_for_can_only_reduce(tmp_path, monkeypatch):
+    """It cancelled the order that was left, and its own trigger on that woke a session that bought again."""
+    seen, real = [], subprocess.Popen
+    monkeypatch.setattr(gate.subprocess, 'Popen', lambda line, **more: seen.append(more['env'].get('MMR_TRIGGER_ONLY_REDUCES')) or real([sys.executable, '-c', 'pass'], **more))
+    held = gate.Gate(tmp_path)
+    for only_reduces in (True, False):
+        gate.run(tmp_path, 'me', 'triggers add retry --order cancelled --expires 1h --ask "buy it again"', only_reduces)
+    held.shut()
+    assert seen == ['1', None]
+    role, why = runner.rights({'signals': [{'only_reduces': True}, {'only_reduces': False}]})
+    assert role == '' and 'could only reduce' in why and runner.rights({'signals': [{'only_reduces': False}]}) == ('', '')
+
+
 def _with_a_slow_mmr(tmp_path, monkeypatch, seconds, limit=120):
     """`trader.cli_front`, for the keeper, is one that takes its time and then says that order 7 was placed."""
     fake = tmp_path / 'fake' / 'trader'

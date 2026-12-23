@@ -291,3 +291,27 @@ def test_a_service_from_before_views_is_asked_as_it_always_was(monkeypatch):
     subscription = _listen(monkeypatch, service)
     subscription.stop()
     assert [name for name, _ in service.calls] == ['view', 'publish']
+
+
+# ── who comes first (2026-12-23) ─────────────────────────────────────────────
+
+def test_the_last_streams_are_not_a_viewers(world, monkeypatch):
+    """Seventy strategies and thirty triggers had all of IB's lines, and the next strategy got no bars."""
+    monkeypatch.setattr(type(world.trader), 'STREAMS_VIEWED_UP_TO', 1)
+    view(world, BHP)
+    with pytest.raises(ValueError, match='the last ones are for strategies and holdings'):
+        view(world, AAPL)
+    assert streaming(world) == {BHP.conId} and AAPL.conId not in world.trader.zmq_pubsub_published_contracts
+    view(world, BHP), view(world, BHP, 'another')                                  # one that is there is seen by whoever asks
+    world.trader.publish_contract(AAPL, False)
+    assert streaming(world) == {BHP.conId, AAPL.conId}
+
+
+@pytest.mark.parametrize('health, complete', [({'pending': 1, 'replay_required': False}, False), ({'pending': 0, 'replay_required': True}, False), ({'pending': 0, 'replay_required': False}, True)])
+def test_the_status_says_whether_all_that_was_heard_of_the_orders_is_written_down(world, monkeypatch, health, complete):
+    from types import SimpleNamespace
+    world.settle()
+    assert isinstance(world.trader.status()['order_log_complete'], bool)
+    with monkeypatch.context() as patch:
+        patch.setattr(world.trader, 'order_tracker', SimpleNamespace(health={'healthy': True, 'error': '', 'pending_submissions': 0, **health}))
+        assert world.trader.status()['order_log_complete'] is complete              # at once: not the answer of a second ago

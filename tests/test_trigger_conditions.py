@@ -162,14 +162,21 @@ def _cannot_happen(document):
         return False
     parts = document[how] if isinstance(document[how], list) else [document[how], *([document['unless']] if how == 'after' else [])]
 
+    def silent(part):
+        inner = {name: list(map(silent, part[name])) for name in ('any', 'all', 'then') if name in part}
+        return 'after' in part or ('any' in inner and all(inner['any'])) or ('all' in inner and any(inner['all'])) or ('then' in inner and inner['then'][-1])
+
     def least(part):
-        inner = {name: list(map(least, part[name])) for name in ('any', 'all', 'then') if name in part}
-        return part['within'] if 'after' in part else min(inner['any']) if 'any' in inner else max(inner['all']) if 'all' in inner else sum(inner.get('then', [0]))
+        """What follows a silence is a moment later than its end: a thousandth of a second here, where all else is whole ones."""
+        if 'then' in part:
+            return sum(map(least, part['then'])) + 0.001 * sum(map(silent, part['then'][:-1]))
+        inner = {name: list(map(least, part[name])) for name in ('any', 'all') if name in part}
+        return part['within'] if 'after' in part else min(inner['any']) if 'any' in inner else max(inner['all']) if 'all' in inner else 0
 
     def crosses(part):
         return part.get('same_symbol') is False or any(map(crosses, next((part[name] for name in ('any', 'all', 'then') if name in part), [])))
     return any(map(_cannot_happen, parts)) or (document.get('same_symbol') is True and any(map(crosses, parts))) or (
-        (how == 'all' and max(map(least, parts)) > document['within']) or (how == 'then' and sum(map(least, parts)) > document['within']))
+        (how == 'all' and max(map(least, parts)) > document['within']) or (how == 'then' and least(document) > document['within']))
 
 
 _LEAF = st.sampled_from([A, B, C])

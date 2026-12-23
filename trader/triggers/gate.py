@@ -65,7 +65,7 @@ ACTS = _each(propose='', approve='', reject='', buy='', sell='', options='buy se
              to_market='', resize_positions='', triggers='add remove', universe='add create', group='create add remove set')
 
 
-# Of these, what cannot open or enlarge a position.
+# Of these, what cannot open or enlarge a position. (A trigger that is added then wakes a session that cannot either.)
 REDUCES = _each(reject='', cancel='', cancel_all='', close='', close_all_positions='', protect='', triggers='add remove')
 
 
@@ -188,8 +188,10 @@ def run(directory: Path, agent: str, command: Any, only_reduces: bool = False) -
         if not is_open(directory):
             return refused('this call is over: nothing more is done for it')
         number = actions.begin(command=shlex.join(words), acts=said in ACTS)
+        # A trigger that this call sets asks for no more than this call may do: or it could wake one that repeats the purchase.
         keeper = subprocess.Popen([sys.executable, '-m', 'trader.triggers.gate', 'keep', str(directory), str(number), *words], stdin=subprocess.DEVNULL,
-                                  stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL, start_new_session=True)
+                                  stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL, start_new_session=True,
+                                  env={**os.environ, **({'MMR_TRIGGER_ONLY_REDUCES': '1'} if only_reduces else {})})
         with contextlib.suppress(OSError):                   # from here on it was run, whatever else fails
             actions.write(number, pid=keeper.pid)
     keeper.wait()
@@ -288,6 +290,32 @@ def is_open(directory: Path) -> bool:
         with open(directory / 'open') as file:
             if not -5.0 < time.time() - os.fstat(file.fileno()).st_mtime < SHUTS_AFTER_S:
                 return False                 # this machine may have slept for an hour as well
+    except OSError:
+        return False
+    return is_held(directory)
+
+
+def bounded(directory: Path, seconds: float, line: List[str]) -> int:
+    """The harness, for as long as its runner is there and for ``seconds`` at most: a runner that was killed stops nobody,
+    and what it had called would go on, paid for and with nothing left to do."""
+    process, until = subprocess.Popen(line), time.monotonic() + seconds
+    while process.returncode is None and time.monotonic() < until and is_held(directory):
+        with contextlib.suppress(subprocess.TimeoutExpired):
+            process.wait(0.5)
+    if process.returncode is not None:
+        return process.returncode if process.returncode >= 0 else 128 - process.returncode
+    signal.signal(signal.SIGTERM, signal.SIG_IGN)
+    for number, wait in ((signal.SIGTERM, 5.0), (signal.SIGKILL, 0.0)):              # this process as well, at last
+        os.killpg(0, number)
+        with contextlib.suppress(subprocess.TimeoutExpired):
+            process.wait(wait)
+    return 1
+
+
+def is_held(directory: Path) -> bool:
+    """Is the runner of this call there?"""
+    try:
+        with open(directory / 'open') as file:
             fcntl.flock(file, fcntl.LOCK_SH | fcntl.LOCK_NB)
             return False
     except BlockingIOError:
@@ -341,6 +369,8 @@ def _runs(pid: int, certainly: bool = False) -> bool:
 if __name__ == '__main__':
     if sys.argv[1] == 'keep':
         keep(Path(sys.argv[2]), int(sys.argv[3]), sys.argv[4:])
+    elif sys.argv[1] == 'bounded':
+        sys.exit(bounded(Path(sys.argv[2]), float(sys.argv[3]), sys.argv[4:]))
     elif sys.argv[1] == 'command':
         sys.exit(as_command(Path(sys.argv[2]), sys.argv[3], sys.argv[5:], sys.argv[4] == 'only-reduces'))
     else:
