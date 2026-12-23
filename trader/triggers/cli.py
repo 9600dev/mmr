@@ -252,7 +252,7 @@ def in_words(event: Dict[str, Any]) -> str:
         return f'{symbol} is at {price:g}{unit}{was}' + (f', {event["data"]} data' + (f' of {traded if isinstance(traded, str) else _when(traded)}' if traded != 'not known' else ', how old is not known')
                                                          if event.get('data') else '')
     if kind == 'time':
-        return f'it is {event["time"]}' + (f': {event["says"]}' if event.get('says') else '') + (f' (it came {event["missed"]} times more while nobody was here)' if event.get('missed') else '')
+        return f'it is time, {event["time"]}' + (f' ({event["says"]})' if event.get('says') else '') + (f' (it came {event["missed"]} times more while nobody was here)' if event.get('missed') else '')
     if kind == 'start':
         return 'nothing came since'
     if kind == 'position':
@@ -615,7 +615,7 @@ def _list(args: argparse.Namespace, agent: Optional[str], client: TriggerClient,
         stands = ', '.join(_stands(price) for price in each.get('prices', []))
         lines.append(f'{each["name"]}' + (f' ({each["agent"]})' if each['agent'] != 'default' else '') + f': {document_in_words(each["when"])}')
         lines.append('    ' + '; '.join(part for part in (
-            each['state'] if each['state'] != 'active' else stands, f'fired {each["fired"]} times' if each['fired'] else '',
+            each['state'] if each['state'] != 'active' else stands, *(f'{time_["time"]} is next {_when(time_["next_at"])}' for time_ in each.get('times', [])), f'fired {each["fired"]} times' if each['fired'] else '',
             f'{each["dropped"]} dropped' if each['dropped'] else '', f'until {_when(each["expires_at"])}' if each['state'] == 'active' else '') if part))
     lines += [f'{name}: {limits["waiting"]} signal(s) wait for `mmr triggers wait`' for name, limits in answer['agents'].items() if limits['waiting']]
     lines += [f'{what} cannot be read just now: {said}' for what, said in answer['trouble'].items()]

@@ -914,7 +914,7 @@ def test_a_time_comes_on_every_trading_day(book):
     _add(book, when={'time': 'close-10m NYSE'}, now=NOON, repeat=True, expires_s=10 * 86400)
     assert book.tick(NOON + 1799, NOON + 1799) == [] and book.tick(NOON + 1800.5, NOON + 1800) == ['t']
     event = _events(book, NOON + 1810)[0]
-    assert (event['kind'], event['at'], event['says'], 'missed' in event) == ('time', NOON + 1800, 'NYSE is open from 09:30 to 13:00 today (America/New_York)', False)
+    assert (event['kind'], event['at'], event['says'], 'missed' in event) == ('time', NOON + 1800, 'NYSE is open from 09:30 to 13:00 on Thu 24 Dec (America/New_York)', False)
     monday = NOON + 4 * 86400 + 3 * 3600 + 1800
     assert book.tick(monday - 1, monday - 1) == [] and book.tick(monday, monday) == ['t']
 
@@ -972,7 +972,7 @@ def test_what_has_to_be_so_when_it_happens(book):
     _add(book, when=WHILE, listings={'1': {'conId': 9}}, repeat=True)
     assert _price(book, T0 + 1, 734.0, 9) == [] and _signal(book, T0 + 2) == []
     assert _price(book, T0 + 3, 729.0, 9) == [] and _price(book, T0 + 4, 728.0, 9) == [] and _signal(book, T0 + 5) == ['t']           # to get there is not what is asked
-    assert _events(book, T0 + 20)[0]['while'] == [{'kind': 'price', 'of': 'SPY', 'is_at': 728.0, 'at': T0 + 4}]
+    assert _events(book, T0 + 20)[0]['while'] == [{'kind': 'price', 'of': 'F', 'is_at': 728.0, 'at': T0 + 4}]
     assert _price(book, T0 + 30, 731.0, 9) == [] and _signal(book, T0 + 31) == []
 
 
@@ -999,7 +999,7 @@ def test_a_holding_that_is_gone_loses_nothing_any_more(book):
     book.tick(T0 + 5, T0 + 5)
     assert _signal(book, T0 + 6) == []                                                                           # the holdings were read, and there are none
     book.level(T0 + 7, 5, 'position', -4.0, {'kind': 'position', 'symbol': 'F'}), book.level(T0 + 7, 6, 'position', 1.0, {'kind': 'position', 'symbol': 'GM'})
-    assert _signal(book, T0 + 8) == ['t']
+    assert _signal(book, T0 + 8) == ['t'] and _events(book, T0 + 20)[0]['while'] == [{'kind': 'position', 'of': 'F', 'is_at': -4.0, 'at': T0 + 7}]                 # which one, and not `any`
     book.held({6})
     assert _signal(book, T0 + 9) == [] and book.active()[0].watched.keys() & {'1:5', '1:6'} == {'1:6'}
 

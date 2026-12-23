@@ -121,11 +121,12 @@ def in_words(clock: Clock, at: float) -> str:
     if not clock.exchange:
         return ''
     zone = _zone_of(clock.exchange)
-    hours = _session(clock.exchange, dt.datetime.fromtimestamp(at, zone).date())
+    day = dt.datetime.fromtimestamp(at, zone)
+    hours = _session(clock.exchange, day.date())
     if not hours:
-        return f'{clock.exchange} has no session today'
+        return f'{clock.exchange} has no session on {day:%a %d %b}'
     opens, closes = (dt.datetime.fromtimestamp(moment, zone) for moment in (hours[0][0], hours[-1][1]))
-    return f'{clock.exchange} is open from {opens:%H:%M} to {closes:%H:%M} today ({zone.key})'
+    return f'{clock.exchange} is open from {opens:%H:%M} to {closes:%H:%M} on {day:%a %d %b} ({zone.key})'
 
 
 def _at(day: dt.date, seconds: float, zone: ZoneInfo) -> float:

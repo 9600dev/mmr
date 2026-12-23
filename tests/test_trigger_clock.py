@@ -60,8 +60,8 @@ def test_what_is_no_time(text, says):
 def test_a_day_is_said_with_its_hours():
     """15:50 of a day that ends at 13:00 is after the close: whoever is woken is told."""
     said = clock.in_words(clock.read('15:50 NYSE'), _at('2026-12-24T15:50'))
-    assert said == 'NYSE is open from 09:30 to 13:00 today (America/New_York)' and clock.in_words(clock.read('08:00 Europe/London'), 0.0) == ''
-    assert clock.in_words(clock.read('close+10h NYSE'), _at('2026-12-26T03:00')) == 'NYSE has no session today'
+    assert said == 'NYSE is open from 09:30 to 13:00 on Thu 24 Dec (America/New_York)' and clock.in_words(clock.read('08:00 Europe/London'), 0.0) == ''
+    assert clock.in_words(clock.read('close+10h NYSE'), _at('2026-12-26T03:00')) == 'NYSE has no session on Sat 26 Dec'
 
 
 def test_hours_that_cannot_be_read_are_not_guessed(monkeypatch):

@@ -1111,6 +1111,8 @@ def test_a_time_and_what_is_so_from_the_command_to_the_call(served, mmr):
     served.feed.first = {'AAPL': 199.0}
     added = mmr('add', 'x', '--expires', '2d', '--when', '{"on": {"any": [{"signal": "any"}, {"time": "every 1h"}]}, "while": {"price": "AAPL", "below": 200}}')
     assert added['notes'][0] == 'AAPL (NYSE, USD) is at 199: AAPL below 200 is so now' and added['notes'][1].startswith('every 1h is next 20')
+    times = mmr('list')['triggers'][0]['times']
+    assert times[0]['time'] == 'every 1h' and dt.datetime.fromisoformat(times[0]['next_at']).timestamp() > time.time() + 3500
     _record(served, EventType.SIGNAL)
     signal = mmr('wait', '--timeout', '10')['signals'][0]
     assert signal['what'][0].startswith('orb_gld: BUY signal on GLD (conId 77) at 12.5 while AAPL at 199 (20') and signal['condition'] == '(signal any or it is every 1h) while AAPL below 200'

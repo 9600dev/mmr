@@ -520,7 +520,8 @@ class TriggerService:
         for leaf in trigger.leaves:
             if leaf.kind == TIME:
                 comes = trigger.watched.get(f'next:{leaf.index}')
-                notes.append(f'{leaf.subject} is next {dt.datetime.fromtimestamp(comes or 0).astimezone().isoformat(timespec="minutes")} {clock.in_words(clock.read(leaf.subject), comes or 0)}'.strip()
+                hours = clock.in_words(clock.read(leaf.subject), comes or 0)
+                notes.append(f'{leaf.subject} is next {dt.datetime.fromtimestamp(comes or 0).astimezone().isoformat(timespec="minutes")}' + (f' ({hours})' if hours else '')
                              + (': after it expires' if (comes or 0) >= trigger.expires_at else ''))
         return list(dict.fromkeys(notes))
 
@@ -647,6 +648,7 @@ class TriggerService:
             if trigger is None:
                 continue
             row['prices'] = []
+            row['times'] = [{'time': leaf.subject, 'next_at': trigger.watched.get(f'next:{leaf.index}')} for leaf in trigger.leaves if leaf.kind == TIME]
             for leaf in trigger.leaves:
                 if leaf.kind != PRICE:
                     continue

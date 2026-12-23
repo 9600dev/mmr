@@ -114,7 +114,7 @@ class Trigger:
     kinds: frozenset = frozenset()
     states: Set[int] = field(default_factory=set)                       # leaves that are so or not
     silences: List[Tuple[int, frozenset]] = field(default_factory=list)       # of every "no": its start, and the leaves that end it
-    seen: Dict[str, Tuple[float, float]] = field(default_factory=dict)  # like ``watched``: the last number and when; since this process began
+    seen: Dict[str, Tuple[float, float, str]] = field(default_factory=dict)      # like ``watched``: the last number, when, and of what; since this process began
     looked: float = -math.inf                    # up to when what was due has been looked at
 
 
@@ -341,7 +341,7 @@ class TriggerBook:
                     stood[trigger.id] = trigger.seen[key][0]
                 elif before is not None and leaf.test != 'moves_pct':
                     stood.setdefault(trigger.id, before)
-                trigger.seen[key] = (number, at)
+                trigger.seen[key] = (number, at, str(said.get('symbol') or ''))
                 after, there = conditions.level_reached(leaf, before, number)
                 there = there and leaf.index not in trigger.states       # it is so from now on, and nothing that happened
                 if there and leaf.test == 'moves_pct' and self._cooling(trigger, at) and not trigger.waits:
@@ -435,7 +435,9 @@ class TriggerBook:
                 so.append(leaf.index)
             elif not keys and (leaf.kind == PRICE or self.known.get(POSITION, -math.inf) < trigger.created_at):
                 so.append(~leaf.index)
-            said += [{'kind': leaf.kind, 'of': leaf.subject, 'is_at': trigger.watched[key], **({'at': trigger.seen[key][1]} if key in trigger.seen else {})} for key in (there or keys)[:3]]
+            for key in (there or keys)[:3]:
+                number, at, name = trigger.seen.get(key, (trigger.watched[key], None, ''))
+                said.append({'kind': leaf.kind, 'of': name or leaf.subject, 'is_at': round(number, 2) if leaf.kind == POSITION else number, **({'at': at} if at else {})})
         return so, said
 
     def missed(self, kind: str, until: float) -> None:
