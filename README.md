@@ -67,11 +67,11 @@ cd mmr
 
 `./run.sh` does everything, in this order:
 
-1. on the first run asks for your IB username, password, account number, trading mode (paper is the default), timezone and a VNC password, and writes them to `.env` (gitignored, mode 600);
+1. on the first run asks for the trading mode (paper is the default), your IB username, password, the account number of that mode (`DU...` for paper, `U...` for live: a number that does not fit the mode is not taken), timezone and a VNC password, and writes them to `.env` (gitignored, mode 600). An `.env` that is already there is checked the same way before anything is built or stopped;
 2. pulls the IB Gateway image, and builds the MMR image if there is none;
 3. starts two containers: IB Gateway, and MMR with its services already running inside it, in the mode `.env` names;
 4. waits until the MMR container reports healthy;
-5. runs `mmr verify` - from the host when `uv` is installed there, otherwise inside the container - and prints the result. It exits non-zero if the stack did not come up trade-ready.
+5. runs `mmr verify` - from the host when `uv` is installed there, otherwise inside the container - and prints the result. It exits non-zero if the stack did not come up trade-ready. When trader_service refuses the account it was given, the wait ends at once and its reason is printed: correct `IB_ACCOUNT` in `.env`, then `./run.sh stop && ./run.sh start` (`.env` is read when the containers are created).
 
 It does not drop you into a shell, and there is nothing to start by hand: the container's entrypoint launches the services. A stack that is already running is left exactly as it is and verified; `./run.sh restart` rebuilds the image and recreates both containers. In Docker the trading mode is `TRADING_MODE` in `.env`, read when the containers are created: `./run.sh --live` here is refused with the way to change it, not ignored. Use the CLI from the host - the service ports are mapped to 127.0.0.1 - or from a shell in the container:
 

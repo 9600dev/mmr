@@ -228,6 +228,24 @@ env_trading_mode() {
 # for the Docker stack, the mode its .env states (a live stack's gateway is
 # on 7496); otherwise paper, the default of a start on this machine.
 # `gateway_target host` leaves .env out: where a start on this machine looks.
+# Why the Docker stack cannot start on the mode and account number .env states;
+# nothing when it can. The rule is trader_service's (a paper account's number
+# starts with "D", a live one's does not) and ./docker.sh asks it before a start
+# (account_mode_problem there).
+env_account_problem() {
+    local mode="" account=""
+    mode="$(env_trading_mode)"
+    account="$(grep -E '^IB_ACCOUNT=' "$MMR_DIR/.env" 2>/dev/null | tail -n 1 || true)"
+    account="$(printf '%s' "${account#IB_ACCOUNT=}" | tr -d "[:space:]\"'")"
+    case "${mode:-paper}:$account" in
+        paper:|paper:D*|live:) ;;
+        paper:*) printf '%s' "TRADING_MODE is paper and IB_ACCOUNT is a live account's number (a paper one starts with D: DU...)" ;;
+        live:D*) printf '%s' "TRADING_MODE is live and IB_ACCOUNT is a paper account's number (it starts with D)" ;;
+        live:*)  ;;
+        *)       printf '%s' "TRADING_MODE has to be paper or live" ;;
+    esac
+}
+
 gateway_target() {
     local stated=""
     GW_MODE="${ASKED_MODE:-paper}"
@@ -862,7 +880,7 @@ row() {         # row <mark> <what> <finding>
 
 cmd_doctor() {
     local have_uv=false uv_version="" pin="" found="" running="" gateway_open=false
-    local usable_runtime="" installed_runtime="" name compose="" env_file="$MMR_DIR/.env" stated=""
+    local usable_runtime="" installed_runtime="" name compose="" env_file="$MMR_DIR/.env" stated="" problem=""
     local marker="" here_pid=""
 
     say "MMR doctor - what each way of running needs. Nothing is changed."
@@ -1012,7 +1030,13 @@ cmd_doctor() {
         fi
         if [ -f "$env_file" ]; then
             stated="$(grep -E '^TRADING_MODE=' "$env_file" 2>/dev/null | tail -n 1)"
-            row "ok" ".env" "present (${stated:-no TRADING_MODE line: paper}) - the gateway container's IB login and mode"
+            problem="$(env_account_problem)"
+            if [ -n "$problem" ]; then
+                row "WRONG" ".env" "$problem"
+                block docker ".env: $problem"
+            else
+                row "ok" ".env" "present (${stated:-no TRADING_MODE line: paper}) - the gateway container's IB login and mode"
+            fi
         else
             row "note" ".env" "not there yet: the first start asks for the IB login and writes it (template: .env.example)"
         fi

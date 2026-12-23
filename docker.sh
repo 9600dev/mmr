@@ -465,6 +465,64 @@ if [[ $b == "n" && $c == "n" && $f == "n" && $u == "n" && $d == "n" && $s == "n"
     exit 0
 fi
 
+# What is wrong with this trading mode and account number together; nothing
+# when they fit. It is trader_service's own rule (Trader._assert_account_pinned:
+# a paper account's number starts with "D", a live one's does not), asked here
+# because there it is found only after the image is built and the gateway has
+# logged in, and it stops the whole stack. An EMPTY number is no finding:
+# trader.yaml may state it.
+account_mode_problem() {        # account_mode_problem <mode> <account>
+    case "$1" in
+        paper)
+            case "$2" in
+                D*|"") ;;
+                *) echo "the trading mode is paper, but the account number is a live account's (a paper number starts with D: DU...)" ;;
+            esac
+            ;;
+        live)
+            case "$2" in
+                D*) echo "the trading mode is live, but the account number is a paper account's (it starts with D)" ;;
+            esac
+            ;;
+        *) echo "TRADING_MODE has to be paper or live" ;;
+    esac
+}
+
+# Account numbers are cut to their letters in everything this script prints:
+# its output gets pasted into issues and chats.
+mask_accounts() {
+    LC_ALL=C sed -E 's/([A-Z]{1,3})[0-9]{4,}/\1.../g'
+}
+
+# Asked before anything is built, stopped or started: an .env that names a pair
+# trader_service will refuse costs nothing here, and a running stack otherwise.
+check_account() {
+    local values mode account problem
+    if [ ! -f "$BUILDDIR/.env" ]; then
+        return 0                # the first start asks for it, and checks the answer
+    fi
+    values="$(set +o nounset; source "$BUILDDIR/.env" > /dev/null 2>&1; printf '%s|%s' "${TRADING_MODE:-paper}" "${IB_ACCOUNT:-}")"
+    # The mode as the container's entrypoint reads it: any case, no blanks.
+    mode="$(printf '%s' "${values%%|*}" | tr '[:upper:]' '[:lower:]' | tr -d '[:space:]')"
+    account="${values#*|}"
+    problem="$(account_mode_problem "$mode" "$account")"
+    if [ -z "$problem" ]; then
+        return 0
+    fi
+    {
+        echo ""
+        echo "MMR cannot start with this .env: $problem."
+        echo "  $BUILDDIR/.env says TRADING_MODE=$mode and IB_ACCOUNT=$(printf '%s' "$account" | mask_accounts)"
+        echo ""
+        echo "  To trade on paper: TRADING_MODE=paper, and IB_ACCOUNT=<your paper account number, DU...>"
+        echo "  To trade live:     TRADING_MODE=live, IB_ACCOUNT=<your live account number>, and that account's login"
+        echo ""
+        echo "trader_service refuses to run on such a pair, so that no order reaches the wrong account."
+        echo "Nothing was built, started or stopped. Correct .env and run the same command again."
+    } >&2
+    exit 1
+}
+
 # Prompt for IB credentials and write .env file
 setup_credentials() {
     echo ""
@@ -473,22 +531,46 @@ setup_credentials() {
     echo "============================================================"
     echo ""
 
-    local userid password account trading_mode vnc_password timezone
+    local userid password account trading_mode vnc_password timezone mode_choice problem
 
-    read -p "Interactive Brokers username: " userid
-    read -s -p "Interactive Brokers password: " password
-    echo ""
-    read -p "IB account number (U... for live, DU... for paper): " account
-
-    echo ""
+    # The mode comes first: it decides which account number is the right one.
     echo "Trading mode:"
-    echo "  1) paper (default)"
-    echo "  2) live"
+    echo "  1) paper - simulated money (default)"
+    echo "  2) live  - real money"
     read -p "Select [1]: " mode_choice
     case "${mode_choice:-1}" in
         2|live) trading_mode="live" ;;
         *) trading_mode="paper" ;;
     esac
+
+    echo ""
+    read -p "Interactive Brokers username: " userid
+    read -s -p "Interactive Brokers password: " password
+    echo ""
+
+    echo ""
+    if [ "$trading_mode" = "paper" ]; then
+        echo "Your PAPER account number starts with DU. It is not your live number (U...):"
+        echo "IBKR shows it when you are logged in to paper trading."
+    else
+        echo "Your LIVE account number starts with U."
+    fi
+    while :; do
+        # `|| exit`: at the end of the input this would otherwise ask for ever.
+        read -p "IB $trading_mode account number: " account || exit 1
+        account="$(printf '%s' "$account" | tr '[:lower:]' '[:upper:]' | tr -d '[:space:]')"
+        if [ -z "$account" ]; then
+            echo "  An account number is needed: MMR does not start without one."
+            continue
+        fi
+        problem="$(account_mode_problem "$trading_mode" "$account")"
+        if [ -z "$problem" ]; then
+            break
+        fi
+        echo "  Not saved: $problem."
+        echo "  Type the $trading_mode account's number, or press Ctrl-C and start again to choose the other mode."
+    done
+    echo ""
 
     read -p "Timezone [America/New_York]: " timezone
     timezone="${timezone:-America/New_York}"
@@ -527,7 +609,8 @@ TWS_PASSWORD=${password}
 # Trading mode: paper or live
 TRADING_MODE=${trading_mode}
 
-# IB account number
+# IB account number. It has to be an account of the mode above: DU... for paper,
+# U... for live. MMR does not start on any other pair.
 IB_ACCOUNT=${account}
 
 # Timezone
@@ -578,7 +661,10 @@ check_env() {
         read -p "Set up credentials now? [Y/n]: " answer
         case "${answer:-y}" in
             n|N|no) echo "Skipping — IB Gateway will not be able to log in." ;;
-            *) setup_credentials ;;
+            *)
+                setup_credentials
+                source "$BUILDDIR/.env"     # compose prefers what this shell exports
+                ;;
         esac
     fi
 }
@@ -1071,6 +1157,22 @@ exec_in() {
     exec $RUNTIME exec -it -u trader -w /home/trader/mmr "$CONTID" bash -l
 }
 
+# The error trader_service last stopped with, account numbers cut short; nothing
+# when it has not stopped, or has come up since. The container log keeps every
+# start of the container, so only the last minutes are read.
+trader_startup_error() {
+    { $RUNTIME logs --since 5m mmr-mmr-1 2>&1 || true; } | LC_ALL=C awk '
+        /trading mode verified/                             { said = ""; last = "" }
+        /^[A-Za-z_][A-Za-z0-9_.]*(Error|Exception): /       { said = $0 }
+        /^\[supervise\] trader_service exited/              { last = said; said = "" }
+        END                                                 { if (last != "") print substr(last, 1, 600) }
+    ' | mask_accounts
+}
+
+# Set by wait_for_healthy when trader_service refuses the account it was given:
+# no waiting and no check of the stack changes that, only .env does.
+TRADER_REFUSED=""
+
 wait_for_healthy() {
     # `up -d` returns as soon as the containers are STARTED, which is not the
     # same as usable: start_services.sh staggers the three service launches and the
@@ -1078,7 +1180,7 @@ wait_for_healthy() {
     # The old `-g` slept 3s and handed over a prompt where RPC wasn't answering
     # yet, so `mmr verify` / `status` failed for reasons that looked like bugs.
     local timeout="${MMR_GO_HEALTH_TIMEOUT:-300}"
-    local waited=0 status=""
+    local waited=0 status="" why=""
     echo "Waiting for MMR services to report healthy (timeout ${timeout}s)..."
     while [ "$waited" -lt "$timeout" ]; do
         status="$($RUNTIME inspect --format '{{if .State.Health}}{{.State.Health.Status}}{{else}}none{{end}}' \
@@ -1087,6 +1189,15 @@ wait_for_healthy() {
             healthy) echo "  healthy after ${waited}s"; return 0 ;;
             none)    echo "  container has no healthcheck — skipping wait"; return 0 ;;
             missing) echo "  container not found yet..." ;;
+        esac
+        why="$(trader_startup_error)"
+        case "$why" in
+            *"IB returned no managed accounts"*) ;;         # the gateway's login may still be on its way
+            *"AccountNotPinnedError: SAFETY"*)
+                TRADER_REFUSED="$why"
+                echo "  trader_service refuses to start (after ${waited}s) - not waiting any longer" >&2
+                return 1
+                ;;
         esac
         sleep 5
         waited=$((waited + 5))
@@ -1104,6 +1215,9 @@ verify_stack() {
     # use actually depends on (ports are mapped to 127.0.0.1), so a mapping problem
     # shows up here instead of days later. Falls back to the in-container CLI when
     # the host toolchain isn't available. Override wholesale with $MMR_VERIFY_CMD.
+    if [ -n "${TRADER_REFUSED:-}" ]; then
+        return 1                # nothing to verify: print_go_next_steps says why
+    fi
     echo ""
     if [ -n "${MMR_VERIFY_CMD:-}" ]; then
         echo "Verifying via \$MMR_VERIFY_CMD..."
@@ -1151,12 +1265,31 @@ verify_stack() {
 }
 
 print_go_next_steps() {
-    local ok="$1"
+    local ok="$1" why=""
     echo ""
     if [ "$ok" = "0" ]; then
         echo "Stack is up and trade-ready. You're on the HOST — run mmr from here:"
         echo "  mmr status | mmr portfolio | mmr strategies"
+    elif [ -n "${TRADER_REFUSED:-}" ]; then
+        echo "MMR did NOT start: trader_service refuses the account it was given. It says:"
+        echo ""
+        echo "  ${TRADER_REFUSED#*AccountNotPinnedError: }"
+        echo ""
+        echo "\"IB managed accounts\" are the ones the gateway's login has. To fix it:"
+        echo "  1. In $BUILDDIR/.env set IB_ACCOUNT to one of those"
+        echo "     (paper: DU..., with TRADING_MODE=paper; live: U..., with TRADING_MODE=live)."
+        echo "     The numbers are cut short here. In full:"
+        echo "       $RUNTIME logs mmr-mmr-1 2>&1 | grep SAFETY | tail -1"
+        echo "  2. ./run.sh stop && ./run.sh start"
+        echo "     (.env is read when the containers are created: `start` alone leaves these running)"
+        return 0
     else
+        why="$(trader_startup_error)"
+        if [ -n "$why" ]; then
+            echo "trader_service last stopped with:"
+            echo "  $why"
+            echo ""
+        fi
         echo "Stack did NOT verify. Triage, in order:"
         echo "  ./docker.sh -l                      # container logs (both containers)"
         echo "  scripts/last_pulse.sh               # is either service still pulsing?"
@@ -1238,6 +1371,11 @@ sync_all() {
 }
 
 echo "action: build=$b clean=$c force=$f up=$u down=$d sync=$s sync_all=$a go=$g start=$S logs=$l exec=$e ib-only=$i restart-ib=$r news=$n backup=$B${BACKUP_NAME:+($BACKUP_NAME)} | runtime: $RUNTIME"
+
+# First of all, for every action that starts MMR on what .env says.
+if [[ $u == "y" || $g == "y" || $S == "y" || $r == "y" ]]; then
+    check_account
+fi
 
 if [[ $b == "y" ]]; then
     build
