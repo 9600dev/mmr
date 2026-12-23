@@ -3388,11 +3388,13 @@ class MMR:
         rows = []
         for p in props:
             # Build concise size column: "100 sh" or "$5,000"
-            is_option = str(p.sec_type or '').strip().upper() in _CHAIN_SEC_TYPES
+            kind = str(p.sec_type or '').strip().upper()
+            is_option = kind in _CHAIN_SEC_TYPES
             if p.quantity is not None and p.quantity == p.quantity:  # not NaN
-                size = figure_in_full(p.quantity) + (' ct' if is_option else ' sh')
+                size = figure_in_full(p.quantity) + (
+                    ' ct' if is_option or kind == 'FUT' else '' if kind in ('CASH', 'CRYPTO') else ' sh')
             elif p.amount is not None and p.amount == p.amount:
-                size = f'${figure_in_full(p.amount)} base'
+                size = f'{figure_in_full(p.amount)} (base ccy)'      # never a '$': the account may be in any currency
             else:
                 size = '-'
 
@@ -3421,6 +3423,8 @@ class MMR:
                 # Which contract of the chain, as the proposal STATES it (the
                 # listing checks nothing: `proposals show N` asks IB).
                 row['contract'] = self.stated_option(p) or 'not stated'
+            elif kind == 'FUT':
+                row['contract'] = self.stated_future(p) or 'month not stated'
             # Always present so the JSON schema doesn't depend on the filter.
             row['status'] = p.status
             # EXECUTED = submitted. `outcome` says whether it actually filled
@@ -3487,6 +3491,9 @@ class MMR:
         option_review = self._option_pin_review(p)
         if option_review is not None:
             review['con_id_check'], review['contract'] = option_review
+        future_review = self._future_pin_review(p)
+        if future_review is not None:
+            review['con_id_check'], review['contract'] = future_review
         return review
 
     def _detail_of(self, p, review: dict) -> dict:
@@ -3692,6 +3699,13 @@ class MMR:
         except Exception:
             return None
 
+    @staticmethod
+    def stated_future(proposal) -> Optional[str]:
+        """``MET 2027-01`` for a proposal of a future that STATES its month, else None: nothing is checked here."""
+        stated = proposal.metadata.get('future') if isinstance(proposal.metadata, dict) else None
+        month = _dashed(stated.get('month')) if isinstance(stated, dict) else ''
+        return f'{proposal.symbol} {month}' if month and str(proposal.sec_type or '').strip().upper() == 'FUT' else None
+
     def _option_definitions(self, symbol: str, expiration: str, strike: float, right: str,
                             currency: str = 'USD', trading_class: str = '',
                             sec_type: str = 'OPT') -> List[SecurityDefinition]:
@@ -3801,6 +3815,31 @@ class MMR:
             metadata=stated, sec_type='OPT', exchange='',
             currency=str(getattr(definition, 'currency', '') or currency or 'USD'), group=group,
             own_quote=True)
+
+    def _future_pin_review(self, proposal) -> Optional[tuple]:
+        """``(con_id_check, contract)`` for the proposal of a FUTURE whose pinned conId IB could be
+        asked for, else None. A name is not a contract: MES has five, and a reviewer was shown
+        `MES · conId N`. The words are IB's of the conId approval trades, never the proposal's."""
+        metadata = proposal.metadata if isinstance(proposal.metadata, dict) else {}
+        pin = metadata.get('con_id', metadata.get('conId'))
+        if str(getattr(proposal, 'sec_type', '') or '').strip().upper() != 'FUT' or type(pin) is not int or pin <= 0:
+            return None
+        try:
+            found = consume(self._rpc.rpc(return_type=list[SecurityDefinition]).resolve_contract(Contract(conId=pin))) or []
+        except Exception as ex:
+            logger.warning('proposal #%s: IB could not be asked what conId %s is: %s', proposal.id, pin, ex)
+            return None
+        row = next((row for row in found if row.conId == pin), None)
+        if row is None:
+            return f'DIFFERS: IB knows no contract with conId {pin}', None
+        if str(row.secType).upper() != 'FUT' or str(row.symbol).upper() != str(proposal.symbol).upper():
+            return f'DIFFERS: conId {pin} is {self._listing_text(row)}', None
+        month, stated = _dashed(row.contractMonth), self.stated_future(proposal)
+        if stated is not None and stated != f'{proposal.symbol} {month}':
+            return f'DIFFERS: the proposal states {stated} and conId {pin} is {self._listing_text(row)}', None
+        return (f'names {proposal.symbol} {month}',
+                f'{proposal.symbol} {month} (last trade {_dashed(row.lastTradeDateOrContractMonth)}), '
+                f'{row.multiplier or "?"} per contract, {row.currency}')
 
     def _option_pin_review(self, proposal) -> Optional[tuple]:
         """``(con_id_check, contract)`` for an OPTION proposal, else None.

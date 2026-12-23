@@ -412,3 +412,58 @@ def test_a_universe_says_that_it_stored_another_currency(idealpro, monkeypatch, 
     said = ' '.join((out.out + out.err).split())
     assert added == [12087792] and cli._exit_code == 1            # what is stored waits for the owner's word (BUG-70)
     assert 'was added, NOT one in GBP' in said and '`universe add fx EURGBP --sectype CASH`' in said
+
+
+@pytest.mark.parametrize('amount, shown', [(0.5, '0.50'), (12.25, '12.25'), (99.0, '99'), (1848.4, '1,848'), (5000, '5,000'), (0, '0')])
+def test_a_small_amount_is_not_shown_as_nothing(amount, shown):
+    assert cli._amount_text(amount) == f'{shown} (base ccy)'
+
+
+# ── a proposal of a future ───────────────────────────────────────────────────
+
+def _proposal(symbol='MES', kind='FUT', **metadata):
+    return SimpleNamespace(id=7, symbol=symbol, sec_type=kind, metadata={'con_id': 11, **metadata})
+
+
+MARCH = {'future': {'month': '202703'}}
+
+
+@pytest.mark.parametrize('proposal, check, contract', [
+    (_proposal(**MARCH), 'names MES 2027-03', 'MES 2027-03 (last trade 2027-03-19), 5 per contract, USD'),
+    (_proposal(), 'names MES 2027-03', 'MES 2027-03 (last trade 2027-03-19), 5 per contract, USD'),        # the month was not typed
+    (_proposal(future={'month': '202706'}), 'DIFFERS: the proposal states MES 2027-06 and conId 11 is MES 2027-03', None),
+    (_proposal(symbol='ES'), 'DIFFERS: conId 11 is MES 2027-03', None), (_proposal(con_id=99), 'DIFFERS: IB knows no contract', None)])
+def test_the_reviewer_reads_which_future_approval_trades(sdk, proposal, check, contract):
+    """The dashboard said `MES · conId N`, one share."""
+    said, words = sdk._future_pin_review(proposal)
+    assert said.startswith(check) and words == contract
+
+
+def test_what_ib_cannot_be_asked_leaves_the_catalogues_check(sdk, monkeypatch):
+    assert sdk._future_pin_review(_proposal(kind='STK')) is None and sdk._future_pin_review(_proposal(con_id='11')) is None
+    monkeypatch.setattr('trader.sdk.consume', lambda answer: (_ for _ in ()).throw(TimeoutError('no answer')))
+    assert sdk._future_pin_review(_proposal()) is None
+
+
+def test_a_listing_of_proposals_counts_contracts_and_names_the_month(sdk, monkeypatch):
+    from trader.trading.proposal import ExecutionSpec, TradeProposal
+    rows = [TradeProposal(id=n, symbol=symbol, action='BUY', quantity=quantity, amount=amount, sec_type=kind, metadata=metadata,
+                          execution=ExecutionSpec())
+            for n, (symbol, kind, quantity, amount, metadata) in enumerate([
+                ('MES', 'FUT', 1.0, None, MARCH), ('MES', 'FUT', 2.0, None, {}), ('EUR', 'CASH', 50.0, None, {}),
+                ('F', 'STK', 5.0, None, {}), ('F', 'STK', None, 5000.0, {})])]
+    store = SimpleNamespace(expire_stale=lambda ttl: None, query=lambda **_: rows)
+    monkeypatch.setattr(MMR, '_proposal_store', lambda self: store)
+    monkeypatch.setattr(MMR, '_proposal_ttl', lambda self: 1)
+    monkeypatch.setattr(MMR, '_proposal_fill_outcomes', lambda self, props: {})
+    listed = sdk.proposals()
+    assert list(listed['size']) == ['1 ct', '2 ct', '50', '5 sh', '5000 (base ccy)']
+    assert list(listed.contract) == ['MES 2027-03', 'month not stated', '', '', '']
+
+
+@pytest.mark.parametrize('typed, stated, kind, said', [
+    ('mes', None, 'FUT', True), ('MES', '2027-03', 'FUT', False), ('NQ', None, 'FUT', False), ('MES', None, 'STK', False)])
+def test_the_month_a_bare_name_was_taken_for_is_said(typed, stated, kind, said):
+    listing = SimpleNamespace(**{**vars(MES[0]), 'secType': kind})
+    note = cli._which_future_note(SimpleNamespace(last_resolved=listing), typed, stated)
+    assert bool(note) is said and (not said or 'MES 2027-03' in note and '--expiration YYYY-MM' in note)

@@ -26,10 +26,9 @@ its button approves:
 and the order that approval then sends is the one the row described.
 
 How a cell is WORDED is display and is not specified here ("40 sh",
-"LMT @41.5", "BKT"). One thing about the wording is a documented rule, and it
-is false today - NEW-WP-09-2, pinned ``xfail(strict=True)`` at the end: an
-amount says whose currency it is in. The size cell shows it behind a bare
-dollar sign.
+"LMT @41.5", "BKT"). One thing about the wording is a documented rule: an
+amount says whose currency it is in (NEW-WP-09-2: until 2026-12-23 the size
+cell showed it behind a bare dollar sign).
 """
 from __future__ import annotations
 
@@ -281,12 +280,6 @@ def test_a_listing_shows_every_proposal_once_under_its_own_number(tmp_duckdb_pat
         assert (row['symbol'], row['action']) == (symbol, side) and reads(row['size'], quantity), row
 
 
-@pytest.mark.xfail(strict=True, reason=(
-    "NEW-WP-09-2: the size cell of MMR.proposals shows an amount behind a bare dollar sign ('$5,000'), although "
-    "an amount is in the ACCOUNT's base currency, whatever the instrument is quoted in (audit B5.13: a listing "
-    "never prints a bare '$'; the CLI's own listing says '5,000 (base ccy)', mmr_cli.py::_amount_text). The cell is "
-    'what `mmr --json proposals` prints and what the dashboard shows beside its Approve button and quotes in its '
-    'LIVE ORDER confirmation (sdk.py::MMR.proposals, web/app.py::fetch_proposals)'))
 def test_an_amount_in_a_listing_row_does_not_stand_behind_a_bare_dollar_sign(tmp_duckdb_path):
     """BUY BHP on the Sydney line for 5,000 of the account's currency - euros
     in these tests - is listed as "$5,000". It is not 5,000 Australian dollars

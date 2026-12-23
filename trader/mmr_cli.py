@@ -1203,7 +1203,8 @@ _AMOUNT_HELP = ("Amount in the ACCOUNT's base currency (the one `mmr session` re
 def _amount_text(amount) -> str:
     """An amount as shown to a person: never a bare '$', which reads as US dollars or as the
     instrument's currency and is neither."""
-    return f'{amount:,.0f} (base ccy)'
+    small = 0 < abs(amount) < 100 and amount != int(amount)         # `--amount 0.5` was shown as 0
+    return f'{amount:,.{2 if small else 0}f} (base ccy)'
 
 
 def _add_commission_argument(parser: argparse.ArgumentParser) -> None:
@@ -3820,7 +3821,7 @@ def _dispatch(mmr: MMR, args: argparse.Namespace) -> bool:
                 currency=args.currency,
                 allow_overnight=bool(getattr(args, 'overnight', False)),
             )
-            _print_direct_order(mmr, result, 'BUY', args.symbol)
+            _print_direct_order(mmr, result, 'BUY', args.symbol, args.expiration)
 
         elif cmd == 'sell':
             _refuse_what_is_only_quoted(args.symbol, args.sectype)
@@ -3836,7 +3837,7 @@ def _dispatch(mmr: MMR, args: argparse.Namespace) -> bool:
                 currency=args.currency,
                 allow_overnight=bool(getattr(args, 'overnight', False)),
             )
-            _print_direct_order(mmr, result, 'SELL', args.symbol)
+            _print_direct_order(mmr, result, 'SELL', args.symbol, args.expiration)
 
         elif cmd == 'cancel':
             result = mmr.cancel(args.order_id)
@@ -4493,6 +4494,15 @@ def _price_unit_note(mmr, typed: str) -> Optional[str]:
             f'State a --quantity, and limits and stops in the unit of the quote')
 
 
+def _which_future_note(mmr, typed: str, stated=None) -> Optional[str]:
+    """The month a bare name of a future was taken for: a universe holds one of them (whatever was
+    traded last is in `portfolio`), and `MET` then means that one."""
+    listing = getattr(mmr, 'last_resolved', None)
+    if stated or getattr(listing, 'secType', '') != 'FUT' or str(getattr(listing, 'symbol', '')).upper() != str(typed).upper():
+        return None
+    return f'{typed} was taken for {MMR._listing_text(listing)}, the one a universe holds: --expiration YYYY-MM names another'
+
+
 def _no_rate_note(mmr, error) -> Optional[str]:
     """`no price available` was said of a share with a live quote: what was missing
     is the exchange rate, which IB states only for a currency the account holds."""
@@ -4509,13 +4519,14 @@ def _no_rate_note(mmr, error) -> Optional[str]:
             f'buy a little of it first, e.g. `mmr buy {currency} --sectype CASH --market --quantity 30`')
 
 
-def _print_direct_order(mmr, result, action: str, symbol: str):
+def _print_direct_order(mmr, result, action: str, symbol: str, stated_month=None):
     """The answer to `buy` / `sell`, and on the screen what its price unit or a
     missing exchange rate has to do with it."""
     _print_trade_result(result, action, symbol, mmr)
     if _json_mode:
         return
-    for note in (_price_unit_note(mmr, symbol), None if result.is_success() else _no_rate_note(mmr, result.error)):
+    for note in (_price_unit_note(mmr, symbol), _which_future_note(mmr, symbol, stated_month),
+                 None if result.is_success() else _no_rate_note(mmr, result.error)):
         if note:
             _print_words(f'  note: {note}', 'yellow')
 
@@ -5110,7 +5121,8 @@ def _handle_propose(mmr: MMR, args: argparse.Namespace):
         summary += f' [{exit_type}]'
 
     print_status(f'Proposal #{proposal_id} created (PENDING): {summary}')
-    for note in _stated_and_not_used(args) + [_price_unit_note(mmr, args.symbol)]:
+    for note in _stated_and_not_used(args) + [_price_unit_note(mmr, args.symbol),
+                                              _which_future_note(mmr, args.symbol, getattr(args, 'expiration', None))]:
         if note:
             _print_words(f'note: {note}', 'yellow')
     if option is not None:
@@ -5335,7 +5347,7 @@ def _handle_proposals(mmr: MMR, args: argparse.Namespace):
         # stood here for a call on 100 of them.
         sec_type = str(p.sec_type or 'STK').strip().upper()
         is_option = sec_type in ('OPT', 'FOP')
-        named = (MMR.stated_option(p) or f'{p.symbol} option (contract not stated)') if is_option else p.symbol
+        named = (MMR.stated_option(p) or f'{p.symbol} option (contract not stated)') if is_option else (MMR.stated_future(p) or p.symbol)
         if p.quantity is not None and p.quantity == p.quantity:
             unit = {'STK': 'share', 'OPT': 'contract', 'FOP': 'contract', 'FUT': 'contract'}.get(sec_type, 'unit')
             size = f'{figure_in_full(p.quantity)} {unit}{"" if p.quantity == 1 else "s"}'
