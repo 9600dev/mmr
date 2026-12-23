@@ -279,6 +279,13 @@ def _gate_daily_loss_limit() -> Optional[float]:
 # IB for a whole chain of contracts (MMR.resolve).
 _CHAIN_SEC_TYPES = frozenset({'OPT', 'FOP'})
 
+# An order that lacks one of its two halves, said for whoever typed the command
+# and for whoever called the method.
+NO_PRICE_STATED = ('Specify market=True or provide a limit_price '
+                   '(on the command line: --market, or --limit PRICE)')
+NO_SIZE_STATED = ("Specify amount (a value in the account's base currency) or quantity "
+                  '(on the command line: --quantity N, or --amount N)')
+
 
 def _vendor_does_not_know_the_symbol(error: BaseException) -> bool:
     """Is this TwelveData's answer for a symbol it has no instrument for?
@@ -1750,9 +1757,9 @@ class MMR:
         allow_overnight: bool = False,
     ) -> SuccessFail:
         if not market and limit_price is None:
-            raise ValueError("Specify market=True or provide a limit_price")
+            raise ValueError(NO_PRICE_STATED)
         if amount is None and quantity is None:
-            raise ValueError("Specify amount (dollar value) or quantity")
+            raise ValueError(NO_SIZE_STATED)
 
         # `debug` is retired (the owner's decision 57 of 2026-12-13). On the
         # server it used to move a limit order's price away from the market;
@@ -3238,6 +3245,32 @@ class MMR:
                  'amount': p.amount, 'created_at': str(p.created_at or ''), 'source': p.source}
                 for p in reversed(pending)
                 if p.id not in expired and p.id != this.id and p.action == this.action and same_instrument(p)]
+
+    def opens_beyond_holding(self, proposal_id: int) -> Optional[dict]:
+        """What of a proposal is no exit: ``{'held', 'opens'}`` for a SELL of
+        more than is held (or of something not held at all), and for a BUY of
+        more than the short it covers. ``opens`` is the part beyond the
+        position, None when the proposal states no quantity.
+
+        None: every part of it reduces, it is an ordinary purchase, or the
+        position is not known. A report for the one who reviews it: approval
+        judges the opening part by itself, and nothing is refused here.
+        """
+        proposal = self._proposal_store().get(proposal_id)
+        if proposal is None:
+            return None
+        pinned = proposal.metadata or {}
+        held = self._held_quantity(pinned.get('con_id') or pinned.get('conId'))
+        if held is None:
+            return None
+        selling = str(proposal.action or '').upper() == 'SELL'
+        quantity = proposal.quantity
+        if held == 0 or (held < 0) == selling:
+            # Nothing on the other side to reduce: a purchase is the ordinary
+            # case, a sale is a short.
+            return {'held': held, 'opens': quantity} if selling else None
+        beyond = (quantity or 0) - abs(held)
+        return {'held': held, 'opens': beyond} if beyond > 0 else None
 
     def proposals(self, status: Optional[str] = None, limit: int = 50) -> pd.DataFrame:
         """List proposals. No trader_service needed.
@@ -5475,39 +5508,6 @@ class MMR:
         sub = Subscription()
         wanted = int(getattr(contract, 'conId', 0) or 0)
 
-        def _listener():
-            ctx = zmq.Context()
-            socket = ctx.socket(zmq.SUB)
-            socket.connect(f'{self._pubsub_address}:{self._pubsub_port}')
-            socket.setsockopt_string(zmq.SUBSCRIBE, topic)
-            socket.setsockopt(zmq.RCVTIMEO, 1000)  # 1s poll
-
-            try:
-                while not sub._stop_event.is_set():
-                    try:
-                        frames = socket.recv_multipart()
-                        if len(frames) >= 2:
-                            obj = unpack(frames[1])
-                            if tick_is_for(obj, wanted):
-                                callback(obj)
-                    except zmq.Again:
-                        continue
-                    except zmq.ZMQError:
-                        break
-            finally:
-                socket.close()
-                ctx.term()
-
-        sub._thread = threading.Thread(target=_listener, daemon=True)
-        sub._thread.start()
-        self._subscriptions.append(sub)
-        return sub
-
-    # ------------------------------------------------------------------
-    # Strategies
-    # ------------------------------------------------------------------
-
-    def strategies(self) -> pd.DataFrame:
         def _renew() -> None:
             # Also what opens the stream again after a restart of the service.
             try:
@@ -5521,6 +5521,45 @@ class MMR:
             except Exception as ex:
                 logging.debug('the stream of %s could not be released, it ends by itself: %s', wanted, ex)
 
+        def _listener():
+            ctx = zmq.Context()
+            socket = ctx.socket(zmq.SUB)
+            socket.connect(f'{self._pubsub_address}:{self._pubsub_port}')
+            socket.setsockopt_string(zmq.SUBSCRIBE, topic)
+            socket.setsockopt(zmq.RCVTIMEO, 1000)  # 1s poll
+
+            renewed_at = time.monotonic()
+            try:
+                while not sub._stop_event.is_set():
+                    if renew_every is not None and time.monotonic() - renewed_at >= renew_every:
+                        renewed_at = time.monotonic()
+                        _renew()
+                    try:
+                        frames = socket.recv_multipart()
+                        if len(frames) >= 2:
+                            obj = unpack(frames[1])
+                            if tick_is_for(obj, wanted):
+                                callback(obj)
+                    except zmq.Again:
+                        continue
+                    except zmq.ZMQError:
+                        break
+            finally:
+                socket.close()
+                ctx.term()
+                if renew_every is not None:
+                    _release()
+
+        sub._thread = threading.Thread(target=_listener, daemon=True)
+        sub._thread.start()
+        self._subscriptions.append(sub)
+        return sub
+
+    # ------------------------------------------------------------------
+    # Strategies
+    # ------------------------------------------------------------------
+
+    def strategies(self) -> pd.DataFrame:
         """List configured strategies."""
         from trader.trading.strategy import StrategyConfig
         result: SuccessFail = consume(
@@ -5528,12 +5567,8 @@ class MMR:
         )
         if result.is_success() and result.obj:
             from trader.trading.strategy import StrategyState
-            renewed_at = time.monotonic()
             rows = []
             for s in result.obj:
-                    if renew_every is not None and time.monotonic() - renewed_at >= renew_every:
-                        renewed_at = time.monotonic()
-                        _renew()
                 # str() of an IntEnum is its number on py3.11+ ('3'); consumers
                 # (dashboard, LLM loop) need the name — the dashboard marked
                 # every strategy disabled because '3' != 'RUNNING'.
@@ -5547,8 +5582,6 @@ class MMR:
                     'state': state_name,
                     'state_code': state_code,
                     'bar_size': str(s.bar_size),
-                if renew_every is not None:
-                    _release()
                     'conids': s.conids or [],
                     'hist_days_prior': s.historical_days_prior,
                     'auto_execute': getattr(s, 'auto_execute', False),
@@ -6942,7 +6975,7 @@ class MMR:
             ``error`` starts with ``UNKNOWN:`` - the order may be working.
         """
         if not market and limit_price is None:
-            raise ValueError("Specify market=True or provide a limit_price")
+            raise ValueError(NO_PRICE_STATED)
 
         contract = self._resolve_option_contract(symbol, expiration, strike, right)
 
@@ -6988,7 +7021,7 @@ class MMR:
             starts with ``UNKNOWN:`` - the order may be working.
         """
         if not market and limit_price is None:
-            raise ValueError("Specify market=True or provide a limit_price")
+            raise ValueError(NO_PRICE_STATED)
 
         contract = self._resolve_option_contract(symbol, expiration, strike, right)
 
@@ -7259,7 +7292,7 @@ class MMR:
         Parameters
         ----------
         market : str
-            'stocks', 'crypto', 'indices', 'options', 'futures'. Forex has
+            'stocks' or 'crypto': neither vendor has movers of anything else. Forex has
             its own command (see ``forex_movers``).
         direction : str
             'gainers' or 'losers'.
@@ -7659,6 +7692,9 @@ class MMR:
                                  'removed': dict(getattr(scanner, 'removed', {}))}
         return df
 
+    #: rows asked for beyond the number wanted, to replace the ones a scan leaves out
+    _SCAN_SPARE_ROWS = 10
+
     def scan(
         self,
         scan_code: str = 'TOP_PERC_GAIN',
@@ -7694,7 +7730,10 @@ class MMR:
                 scan_code=scan_code,
                 instrument=instrument,
                 location_code=location_code,
-                num_rows=num_rows,
+                # Rights, warrants and units are taken out below: `--num 5`
+                # answered with 2 rows on a day when three led the list. IB
+                # gives 50 rows at most.
+                num_rows=num_rows if include_all else max(num_rows, min(50, num_rows + self._SCAN_SPARE_ROWS)),
                 above_price=above_price,
                 above_volume=above_volume,
                 market_cap_above=market_cap_above,
@@ -7702,21 +7741,28 @@ class MMR:
         )
         if not results:
             return pd.DataFrame()
-        return self._enrich_scan_rows(list(results), include_all=include_all)
+        return self._enrich_scan_rows(list(results), include_all=include_all, limit=num_rows)
 
-    def _enrich_scan_rows(self, results: list, include_all: bool = False) -> pd.DataFrame:
+    def _enrich_scan_rows(self, results: list, include_all: bool = False,
+                          limit: Optional[int] = None) -> pd.DataFrame:
         """Classify, filter and price-enrich raw ``scanner_data`` rows (see
-        :meth:`scan`). Split out so it is testable without the RPC layer."""
+        :meth:`scan`). Split out so it is testable without the RPC layer.
+
+        ``limit``: stop at that many kept rows; what stands below is neither
+        priced nor reported as excluded."""
         import math as _m
 
         from ib_async import Contract as _Contract
 
+        from trader.tools.idea_scanner import data_route, why_no_quote
         from trader.tools.instrument_filters import (is_unclassified,
                                                      scan_exclusion_reason)
 
         kept: list = []
         excluded: list = []
         for row in results:
+            if limit is not None and len(kept) >= limit:
+                break
             row = dict(row)
             reason = None if include_all else scan_exclusion_reason(row)
             if reason:
@@ -7731,10 +7777,12 @@ class MMR:
             contracts = []
             for row in kept:
                 exch = row.get('exchange') or ''
+                listing = '' if exch == 'SMART' else exch
                 contracts.append(_Contract(
                     conId=int(row['conId']), symbol=row.get('symbol', ''),
-                    secType=row.get('secType') or 'STK', exchange='SMART',
-                    primaryExchange='' if exch == 'SMART' else exch,
+                    secType=row.get('secType') or 'STK',
+                    exchange=data_route(row.get('validExchanges'), listing),
+                    primaryExchange=listing,
                     currency=row.get('currency', '')))
             try:
                 snaps = consume(
@@ -7749,10 +7797,12 @@ class MMR:
                     quotes[int(s.get('conId'))] = normalize_ib_quote(dict(s))
                 except (TypeError, ValueError):
                     continue
-            missing = [r.get('symbol') for r in kept if int(r['conId']) not in quotes]
-            if snaps and missing:
+            missing = [c for c in contracts if c.conId not in quotes]
+            if missing and not warnings:
+                why = why_no_quote(self._rpc, missing[0], False)
                 warnings.append(f'no snapshot for {len(missing)} row(s): '
-                                f'{", ".join(str(m) for m in missing)}')
+                                f'{", ".join(str(c.symbol) for c in missing)}'
+                                + (f' - of {missing[0].symbol}: {why}' if why else ''))
 
         def _val(q, key):
             if not q:

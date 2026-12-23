@@ -74,7 +74,10 @@ class BarSize(IntEnum):
 
     @staticmethod
     def parse_str(bar_size_str: str):
-        return BarSize(BarSize.bar_sizes().index(bar_size_str))  # type: ignore
+        try:
+            return BarSize(BarSize.bar_sizes().index(bar_size_str))  # type: ignore
+        except ValueError:
+            raise ValueError(f'unknown bar size {bar_size_str!r}: one of {", ".join(BarSize.bar_sizes())}') from None
 
     def __str__(self):
         return BarSize.bar_sizes()[int(self.value)]

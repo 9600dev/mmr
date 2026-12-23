@@ -431,7 +431,13 @@ class Backtester:
             sys.modules.pop(module_name, None)
             raise
 
-        class_object = getattr(module, class_name)
+        class_object = getattr(module, class_name, None)
+        if class_object is None:
+            defined = sorted(name for name, item in vars(module).items()
+                             if inspect.isclass(item) and issubclass(item, Strategy)
+                             and item.__module__ == module_name)
+            raise ValueError(f'{module_path} defines no class {class_name!r}. '
+                             + (f'Its strategies: {", ".join(defined)}' if defined else 'It defines no strategy'))
         if not (inspect.isclass(class_object) and issubclass(class_object, Strategy)):
             raise TypeError(f'{class_name} is not a subclass of Strategy')
         return class_object

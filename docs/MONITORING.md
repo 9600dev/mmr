@@ -487,7 +487,7 @@ the state of 2026-12-10.
 **"What the watchdog will do"** is read from what the watchdog left beside the
 statement - its policy, the hold file, and what it CONCLUDED at its last check
 (`watchdog_state`, at most one check old). The same text is `prospect` in
-`mmr status --json`, the tail of the `mmr verify` row while a loss stands, and
+`mmr --json status`, the tail of the `mmr verify` row while a loss stands, and
 what follows `For a statement that has reached them:` in the "not yet for long
 enough" ERROR - every line that says what the watchdog will do says it from
 the watchdog's last word, never from the trader's own assessment (until

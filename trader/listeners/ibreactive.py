@@ -1980,6 +1980,8 @@ class IBAIORx():
                 'tradingClass': c.tradingClass,
                 'stockType': (det.stockType or None) if det is not None else None,
                 'longName': (det.longName or None) if det is not None else None,
+                # The routes this listing accepts: a Hong Kong one has no SMART.
+                'validExchanges': (det.validExchanges or None) if det is not None else None,
             })
         return rows
 

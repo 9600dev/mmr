@@ -17,7 +17,7 @@ Two kinds of test, on purpose:
   methods and a scripted IB (``catalogue_harness``).
 
 Tests marked ``xfail(strict)`` assert the CORRECT behaviour and name the
-registered defect that makes them fail today (BUG-91, BUG-97) or the decision
+registered defect that makes them fail today (BUG-91) or the decision
 they wait for. The four about `universe add` storing the first of several
 listings (BUG-70) wait for decision 19: fix unit U23 repaired the handler and
 took the repair out again (2026-12-13), because the row it stores by accident
@@ -191,16 +191,25 @@ def test_create_makes_an_empty_universe_and_leaves_the_others_alone(db, capsys):
     assert stored(db, 'asx_watch') == [] and stored(db, 'watch') == [definition(**BHP_ASX)]
 
 
-@pytest.mark.xfail(strict=True, reason='BUG-97: `universe create` over an existing name writes an empty '
-                                       'universe over it and says "Created" (owner decision 23)')
 @pytest.mark.parametrize('name', ['portfolio', 'watch'])
 def test_create_over_an_existing_universe_does_not_empty_it(db, capsys, name):
     """`mmr universe create portfolio` on a live catalogue: every row that universe held is
-    still there afterwards (whether the command refuses or does nothing is the owner's)."""
+    still there afterwards. The command refuses (BUG-97; owner decision 9, answered 2026-12-22)."""
     rows = [definition(**BHP_ASX), definition(**AMD)]
     seed(db, **{name: rows})
-    run_cli(RecordingMMR(), capsys, 'universe', 'create', name)
+    out = run_cli(RecordingMMR(), capsys, 'universe', 'create', name)
     assert stored(db, name) == rows
+    assert f'Universe "{name}" already exists (2 symbol(s)); nothing was changed' in ' '.join(out.split())
+
+
+def test_create_over_an_empty_universe_is_refused_too_and_the_way_round_is_delete(db, capsys, monkeypatch):
+    seed(db, watch=[], other=[definition(**AMD)])
+    out = run_cli(RecordingMMR(), capsys, 'universe', 'create', 'watch')
+    assert 'already exists (0 symbol(s))' in ' '.join(out.split()) and names(db) == ['other', 'watch']
+    monkeypatch.setattr('builtins.input', lambda prompt='': 'y')
+    run_cli(RecordingMMR(), capsys, 'universe', 'delete', 'watch')
+    assert run_cli(RecordingMMR(), capsys, 'universe', 'create', 'watch') == 'Created universe: watch'
+    assert stored(db, 'other') == [definition(**AMD)]
 
 
 @pytest.mark.parametrize('answer', ['n', '', 'N', 'no', 'yes', ' y'])

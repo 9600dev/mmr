@@ -22,7 +22,7 @@ MMR is a Python trading platform built to be operated by both humans and LLMs. I
 
 ```bash
 mmr --json portfolio-snapshot      # where the book stands
-mmr --json propose AAPL BUY --market --confidence 0.7 --reasoning "Strong momentum, RSI 65"
+mmr --json propose AAPL BUY --currency USD --market --confidence 0.7 --reasoning "Strong momentum, RSI 65"
 mmr proposals show 42              # what approval would send, kept apart from what the proposer wrote
 mmr approve 42                     # send it: trading filter, risk gate, one placement chokepoint
 ```
@@ -80,6 +80,7 @@ uv sync                      # once, on the host: the CLI's own environment
 uv run mmr status            # service health, IB link, configuration findings
 uv run mmr verify            # trade-readiness, with a live round trip to IB; exits non-zero on FAIL
 uv run mmr portfolio         # positions with P&L
+uv run mmr universe add mine AAPL NVDA --currency USD   # a fresh install knows no instruments: this says which listing AAPL is
 uv run mmr                   # the interactive REPL; its prompt says which kind of account it is on: [paper] mmr>
 ./run.sh shell               # or: a shell inside the MMR container, where `mmr` is on the PATH
 ```
@@ -592,6 +593,12 @@ Compare with `portfolio`, which returns the full position detail. The token figu
 
 `mmr` is an interactive REPL (via prompt_toolkit) or takes one-shot commands: 63 top-level commands, 139 counting their sub-commands (counted on the parser at `32b84941`). Every command supports `--json`, placed before the command (`mmr --json portfolio`). The examples below are written as you would type them at the REPL prompt; from a shell, put `mmr` in front. The complete list, with each command's service requirements, is in [CLAUDE.md](CLAUDE.md), "CLI Commands".
 
+The examples name bare tickers. A ticker that is listed in several countries is refused until you say which listing you mean (`'AAPL' is more than one listing - ...`), and a fresh install knows none yet. For US stocks either add `--currency USD` to the command, or say it once and the bare ticker means that listing from then on:
+
+```bash
+universe add mine AAPL AMD NVDA --currency USD
+```
+
 ### Health
 
 ```bash
@@ -695,20 +702,21 @@ ideas breakout               # Breakout preset
 ideas volatile               # Volatile/scalping
 ideas --presets              # List all presets
 ideas momentum --tickers AAPL MSFT AMD NVDA
-ideas momentum --universe sp500
-ideas momentum --fundamentals --news --detail
+ideas momentum --universe my_universe    # a universe you have made
+ideas momentum --fundamentals
+ideas momentum --news --source massive    # TwelveData has no news
 ideas momentum --include-etp # Keep leveraged / inverse ETPs, which are dropped by default
 
 # International via IB (30-90 s; no fundamentals on this path)
 ideas momentum --location STK.AU.ASX --tickers BHP CBA CSL
-ideas gap-up --location STK.HK.SEHK --tickers 0700 0005
+ideas gap-up --location STK.HK.SEHK --tickers 700 5      # IB writes Hong Kong tickers without leading zeros
 
 # IB scanner
 scan                         # Top gainers (default)
 scan losers
 scan active
 scan hot-volume
-scan --instrument ETF --location STK.US
+scan --instrument ETF.EQ.US --location ETF.EQ.US.MAJOR
 
 # Market movers
 movers                       # Stock gainers
@@ -720,7 +728,7 @@ movers --market crypto --losers
 ```bash
 resolve AMD                  # Symbol → conId
 resolve EURUSD --sectype CASH
-snapshot AMD                 # Price snapshot
+snapshot AMD                 # Price snapshot (TwelveData: no bid / ask; --source ib has them)
 depth AAPL                   # Level 2 + PNG chart
 depth BHP --exchange ASX --currency AUD
 depth AAPL --rows 10 --smart
@@ -776,21 +784,21 @@ movers                       # Market movers
 ### Forex
 
 ```bash
-forex snapshot EURUSD
+forex snapshot EURUSD        # TwelveData by default; --source ib for IB's bid and ask
 forex quote EUR USD
-forex snapshot-all
+forex convert EUR USD 1000
+forex snapshot-all           # Massive only, and only on a plan with forex
 forex movers
 forex movers --losers
-forex convert EUR USD 1000
 ```
 
 ### Universes
 
 ```bash
 universe list                # All universes with counts
-universe show sp500
+universe show my_universe
 universe create my_universe
-universe add my_universe AAPL MSFT AMD
+universe add my_universe AAPL MSFT AMD --currency USD
 universe import my_universe symbols.csv
 universe remove my_universe MSFT
 universe remove my_universe BHP --conid 4036812   # The listing's conId, when the ticker has two listings there
@@ -907,7 +915,8 @@ For anything with real indicators implement the fast path as well - `precompute(
 Deploy it with the CLI, which writes the live configuration (`~/.config/mmr/strategy_runtime.yaml`) and waits for the strategy service to acknowledge it:
 
 ```bash
-mmr strategies create my_strategy                 # strategies/my_strategy.py, from a template
+mmr strategies create my_strategy                 # strategies/my_strategy.py in this checkout, from a template
+./run.sh sync                                     # Docker only: copies your edits into the running container
 mmr backtest -s strategies/my_strategy.py --class MyStrategy --conids 265598 --days 365 --live-semantics
 mmr strategies gauntlet strategies/my_strategy.py --class MyStrategy
 mmr strategies deploy my_strategy --conids 265598 --paper-only

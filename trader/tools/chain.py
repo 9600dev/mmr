@@ -71,6 +71,8 @@ def get_option_dates(symbol: str, api_key: str = '') -> List[str]:
     for contract in client.list_options_contracts(
         underlying_ticker=symbol,
         expired=False,
+        # Every expiration lists calls and puts: the calls name them all, in half the pages.
+        contract_type='call',
         limit=1000,
         sort='expiration_date',
         order='asc',

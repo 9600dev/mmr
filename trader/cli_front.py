@@ -43,6 +43,126 @@ DB_BACKED_COMMANDS = frozenset({
     'approve',
 })
 
+# Commands that read the database only for the members of a universe named on
+# their line: `mmr ideas --universe X` typed on the host of a Docker install was
+# refused with a ShadowedDatabaseError. ``news-universe`` always names one.
+UNIVERSE_READERS = frozenset({'ideas', 'scan-ideas', 'watch', 'w', 'stream'})
+
+
+def reads_a_universe(command: Optional[str], argv: List[str]) -> bool:
+    """Does this line name a universe, in any spelling argparse takes (``-u X``,
+    ``-uX``, ``--universe=X``, ``--univ X``)?"""
+    if command == 'news-universe':
+        return True
+    return command in UNIVERSE_READERS and any(
+        (token.startswith('-u') if not token.startswith('--')
+         else len(token) > 3 and '--universe'.startswith(token.split('=', 1)[0])) for token in argv)
+
+
+def _words(argv: List[str]) -> Tuple[str, ...]:
+    """The command and its action: the first two tokens that are no option."""
+    return tuple([token for token in argv if not token.startswith('-')][:2])
+
+
+def writes_in_the_checkout(argv: List[str]) -> bool:
+    """`strategies create` writes a source file and reads no database. Handed
+    over, it wrote the file inside the container: not in the checkout, where it
+    would be edited, and gone at the next sync or rebuild (found 2026-12-22)."""
+    return _words(argv) in (('strategies', 'create'), ('strat', 'create'))
+
+
+CHECKOUT = os.path.dirname(os.path.dirname(os.path.realpath(__file__)))
+
+# What the in-container command is told of the strategy file its line names:
+# ``<sha256>:<path>`` of the copy on this machine (``note_on_the_typed_source``).
+TYPED_SOURCE = 'MMR_TYPED_SOURCE'
+
+
+def _named_source(argv: List[str]) -> Optional[Tuple[Optional[int], str, str]]:
+    """``(index, what stands before the path in that token, the file)`` for the
+    strategy source of this machine a line names. The container has a copy of
+    the checkout; a file typed from elsewhere is looked for here first."""
+    words = _words(argv)
+    if words[:1] not in (('backtest',), ('bt',), ('bt-sweep',), ('walk-forward',)) and words not in (
+            ('strategies', 'gauntlet'), ('strat', 'gauntlet'), ('strategies', 'deploy'), ('strat', 'deploy')):
+        return None
+    for index, token in enumerate(argv):
+        before, _, path = token.rpartition('=') if token.startswith('--') else ('', '', token)
+        if not path.endswith('.py'):
+            continue
+        path = os.path.expanduser(path)
+        for found in (path, os.path.join(CHECKOUT, path)):
+            if os.path.isfile(found):
+                return index, f'{before}=' if before else '', os.path.realpath(found)
+    if words[1:] == ('deploy',):                # by name: strategies/NAME.py
+        for token in argv:
+            found = os.path.join(CHECKOUT, 'strategies', f'{token}.py')
+            if not token.startswith('-') and os.path.isfile(found):
+                return None, '', os.path.realpath(found)
+    return None
+
+
+def prepared_for(runtime: str, name: str, argv: List[str]) -> Tuple[List[str], List[str]]:
+    """``(docker exec options, argv)`` for a line that names a file of THIS machine.
+
+    The CSV of `universe import` and the manifest of `sweep run` are written
+    into the container and named there: they were 'not found'. A strategy
+    source is not - the services run the container's copy, and so must what
+    tests it - but its fingerprint goes along, so that the command can say when
+    the two differ. Any other line is returned as it is, with no option."""
+    argv = list(argv)
+    if _words(argv) in (('universe', 'import'), ('u', 'import'), ('sweep', 'run')):
+        import subprocess
+        import uuid
+        for index, token in enumerate(argv):
+            path = os.path.expanduser(token)
+            if token.startswith('-') or not os.path.isfile(path):
+                continue
+            directory, file = f'/tmp/mmr-from-host-{uuid.uuid4().hex[:12]}', os.path.basename(path)
+            with open(path, 'rb') as content:
+                sent = subprocess.run(
+                    [runtime, 'exec', '-i', '-u', 'trader', name, 'sh', '-c',
+                     'mkdir -p "$1" && cat > "$1/$2"', 'sh', directory, file],
+                    stdin=content, capture_output=True, text=True, timeout=60)
+            if sent.returncode != 0:
+                print(f'{token} could not be handed to the container {name}: {sent.stderr.strip()}', file=sys.stderr)
+                raise SystemExit(1)
+            argv[index] = f'{directory}/{file}'
+        return [], argv
+    named = _named_source(argv)
+    if named is None:
+        return [], argv
+    import hashlib
+    index, before, path = named
+    inside = os.path.relpath(path, CHECKOUT)
+    if not inside.startswith('..'):
+        path = inside
+        if index is not None and os.path.normpath(argv[index][len(before):]) != inside:
+            argv[index] = before + inside           # typed from another directory, or in full
+    with open(named[2], 'rb') as content:
+        digest = hashlib.sha256(content.read()).hexdigest()
+    return ['-e', f'{TYPED_SOURCE}={digest}:{path}'], argv
+
+
+def note_on_the_typed_source(environ: Mapping[str, str]) -> Optional[str]:
+    """In the container: the sentence for a strategy file whose copy here is not
+    the one on the machine the command was typed on, or None."""
+    digest, _, path = environ.get(TYPED_SOURCE, '').partition(':')
+    if not digest or not path:
+        return None
+    import hashlib
+    try:
+        with open(path, 'rb') as content:
+            here = hashlib.sha256(content.read()).hexdigest()
+    except OSError:
+        return (f'{path} is on your machine and not in the container. A strategy belongs in strategies/ of the '
+                f'checkout; `./run.sh sync` copies the checkout in.')
+    if here == digest:
+        return None
+    return (f'{path} on your machine is not the copy in the container, and the container\'s is the one used here. '
+            f'`./run.sh sync` copies yours in.')
+
+
 # The parser's global options (``mmr_cli.build_parser``): they may stand before
 # the command. Anything else there is left to the parser.
 _GLOBAL_OPTIONS = frozenset({'--json', '--debug', '-d'})
@@ -101,7 +221,10 @@ def hand_over_to(argv: List[str], environ: Mapping[str, str]) -> Optional[Tuple[
     Every clause is one the whole CLI's own proxy has, read the same way; the
     extra ones (``_STAY_VARIABLES``, the default file) only ever answer None.
     """
-    if command_of(argv) not in DB_BACKED_COMMANDS:
+    command = command_of(argv)
+    if command not in DB_BACKED_COMMANDS and not reads_a_universe(command, argv):
+        return None
+    if writes_in_the_checkout(argv):
         return None
     if any(name in environ for name in _STAY_VARIABLES):
         return None
@@ -157,13 +280,14 @@ def _run_proxied(docker: str, name: str, argv: List[str], *, forward_stdin: bool
     import signal
     import subprocess
     import uuid
+    named, argv = prepared_for(docker, name, argv)
     pidfile = f'/tmp/mmr-proxy-{uuid.uuid4().hex[:12]}.pid'
     base = [docker, 'exec', '-u', 'trader', '-w', CONTAINER_WORKDIR, name]
     inner = ['sh', '-c', f'echo $$ > {pidfile}; exec mmr "$@"', 'mmr', *argv]
     # Only the command itself carries the role (see _forwarded_role_args); the
     # signal relay and the pidfile cleanup below run no mmr.
     interactive = ['-i'] if forward_stdin else []
-    proc = subprocess.Popen([docker, 'exec', *interactive, *base[2:-1], *_forwarded_role_args(), name, *inner])
+    proc = subprocess.Popen([docker, 'exec', *interactive, *base[2:-1], *_forwarded_role_args(), *named, name, *inner])
 
     def _relay(sig: int) -> None:
         try:
@@ -330,8 +454,9 @@ def hand_over_if_plain(argv: Optional[List[str]] = None) -> None:
     runtime, name = handed
     if sys.stdin.isatty() and sys.stdout.isatty():
         # With a pty, Ctrl-C / hangup reach the in-container process directly.
+        named, argv = prepared_for(runtime, name, argv)
         os.execvp(runtime, [runtime, 'exec', '-i', '-t', '-u', 'trader', '-w', CONTAINER_WORKDIR,
-                            *_forwarded_role_args(), name, 'mmr', *argv])
+                            *_forwarded_role_args(), *named, name, 'mmr', *argv])
         return                          # unreachable unless execvp is stubbed
     sys.exit(_run_proxied(runtime, name, argv))
 

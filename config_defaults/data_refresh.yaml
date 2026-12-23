@@ -25,6 +25,10 @@
 #   bar_size   — "1 day", "1 min", etc. Same vocab as `mmr data download`.
 #   days       — lookback window. Keep 1-min windows small (90d for US,
 #                30d for ASX) — IB historical pacing is the bottleneck.
+#   optional   — bool, default false. When true, a job whose universe does not
+#                exist yet (or is empty) is skipped and says so, instead of
+#                failing every night. Take it out once the universe is there
+#                if you want to be told when it goes missing.
 #   force      — bool, default false. When true, refetches the full
 #                window every time (otherwise incremental: only missing
 #                date ranges are fetched, so a daily cron is cheap).
@@ -36,12 +40,14 @@ jobs:
   # for 1/5/15/30-min US intraday bars (see twelvedata_history.py).
   us_top20_daily:
     universe: downloads          # the auto-registered universe from `mmr data download`
+    optional: true
     source: twelvedata
     bar_size: "1 day"
     days: 365
 
   us_top20_1min:
     universe: downloads
+    optional: true
     source: twelvedata
     bar_size: "1 min"
     days: 90
@@ -51,12 +57,14 @@ jobs:
   # settles, the day's bars are final. Run 30 min after to be safe.
   asx_daily:
     universe: asx
+    optional: true
     source: ib
     bar_size: "1 day"
     days: 365
 
   asx_1min:
     universe: asx
+    optional: true
     source: ib
     bar_size: "1 min"
     days: 30                     # IB historical pacing makes longer windows expensive

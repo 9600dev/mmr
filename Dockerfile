@@ -15,7 +15,7 @@ RUN apt-get update && apt-get install -y --no-install-recommends \
     dialog apt-utils ca-certificates \
     git wget vim dpkg build-essential \
     curl locales-all sudo unzip tmux \
-    iproute2 net-tools rsync iputils-ping lnav jq \
+    iproute2 net-tools rsync iputils-ping lnav jq less \
     # required for native Python packages that compile C extensions
     libssl-dev libffi-dev \
     && rm -rf /var/lib/apt/lists/*

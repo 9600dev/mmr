@@ -152,11 +152,11 @@ Most data-fetching helpers accept `source="massive"|"twelvedata"`. Quick rules:
 
 ## International Stocks (ASX, TSE, SEHK, etc.)
 
-Many commands accept `exchange` and `currency` hints for international stocks. Without these hints, resolution defaults to US markets (USD/SMART). For example:
+Many commands accept `exchange` and `currency` hints for international stocks. A ticker is never guessed: one that is listed in several places and is in no local universe is refused with every candidate named (`'AMD' is more than one listing - ...`). Pass `currency="USD"` for a US stock, or register it once with `universe_add`, after which the bare ticker means that listing. For example:
 
 ```python
-# US stock (default)
-result = await MMRHelpers.resolve("AMD")
+# US stock: say so, unless a local universe already holds it
+result = await MMRHelpers.resolve("AMD", currency="USD")
 
 # Australian stock — must specify exchange/currency
 result = await MMRHelpers.resolve("BHP", exchange="ASX", currency="AUD")
@@ -388,7 +388,7 @@ Shapes deliberately differ between sources — we pass through what each provide
 
 | Method | Description |
 |--------|-------------|
-| `MMRHelpers.strategy_create(name)` | Create template strategy file in `strategies/` (container mode). In host mode every helper command is started in `<repo>/skills`, so the file is `<repo>/skills/strategies/<name>.py` unless an absolute `directory=` is passed; a relative `TRADER_CONFIG` is read against that directory too - set it absolute |
+| `MMRHelpers.strategy_create(name)` | Create template strategy file in `strategies/`. In container mode that is the CONTAINER's copy of the repo, which the next `./docker.sh -s` or rebuild deletes: to keep it, run `mmr strategies create NAME` in a host shell instead (it writes into the checkout), then sync. In host mode every helper command is started in `<repo>/skills`, so the file is `<repo>/skills/strategies/<name>.py` unless an absolute `directory=` is passed; a relative `TRADER_CONFIG` is read against that directory too - set it absolute |
 | `MMRHelpers.strategies_inspect()` | **Call first.** AST scan returning each class's dispatch mode + tunable params. |
 | `MMRHelpers.backtest(path, class, conids, params={...}, summary_only=True, ...)` | Single backtest. Pass an **absolute** `path`; `params` overrides class attrs (e.g. `{"EMA_PERIOD":15}`). |
 | `MMRHelpers.backtest_sweep(path, class, param_grid={...}, conids, concurrency=N)` | Cartesian sweep. Use `concurrency≥4` for > ~10 combos or it will time out; fans out via `backtest_batch`. |
@@ -443,11 +443,11 @@ Universes are named collections of stock definitions stored in DuckDB.
 | `MMRHelpers.universe_show(name)` | No | Show symbols in a universe (`No universe named "NAME"` for a name no universe has) |
 | `MMRHelpers.universe_create(name)` | No | Create empty universe |
 | `MMRHelpers.universe_delete(name)` | No | Delete universe (auto-confirms; `No universe named "NAME"; nothing deleted` for a name no universe has). Runs off the event loop |
-| `MMRHelpers.universe_add(name, symbols, exchange="", currency="")` | **Yes** | Resolve via IB and add symbols. **Pass `exchange` + `currency` for non-US** — `exchange="ASX", currency="AUD"` for ASX, `SEHK`/`HKD`, `TSE`/`JPY`, etc. Without them resolve() defaults to SMART/USD and silently picks the US-listed ADR or fails. |
+| `MMRHelpers.universe_add(name, symbols, exchange="", currency="")` | **Yes** | Resolve via IB and add symbols. **Say which listing**: `currency="USD"` for US stocks, `exchange="ASX", currency="AUD"` for ASX, `SEHK`/`HKD` (tickers without leading zeros: `"700"`), `TSEJ`/`JPY`, etc. Without them a ticker with several listings is refused, never guessed. |
 | `MMRHelpers.universe_remove(name, symbol, conid=None)` | No | Remove a symbol; `conid` is required when the ticker has two listings in that universe (without it nothing is removed and both are listed) |
 | `MMRHelpers.universe_import(name, csv_file)` | No | Bulk import from CSV |
 
-`universe_add` takes a list of ticker strings: `["AAPL", "MSFT", "AMD"]`.
+`universe_add` takes a list of ticker strings: `universe_add("tech", ["AAPL", "MSFT", "AMD"], currency="USD")`.
 
 ### Historical Data
 

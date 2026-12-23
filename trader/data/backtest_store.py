@@ -538,11 +538,13 @@ class BacktestStore:
 
     def delete(self, id: int) -> bool:
         def _delete(conn):
-            conn.execute("DELETE FROM backtest_runs WHERE id = ?", [id])
-            row = conn.execute(
+            # Asked before: "is it gone afterwards" is also true of a run that
+            # never was, and `backtests delete 9999` answered "Deleted".
+            there = conn.execute(
                 "SELECT COUNT(*) FROM backtest_runs WHERE id = ?", [id]
             ).fetchone()
-            return row[0] == 0
+            conn.execute("DELETE FROM backtest_runs WHERE id = ?", [id])
+            return there[0] > 0
         return self.db.execute_atomic(_delete)
 
     def _rows_to_records(self, rows: list) -> List[BacktestRecord]:

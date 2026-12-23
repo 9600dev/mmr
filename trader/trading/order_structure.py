@@ -146,7 +146,7 @@ def structural_rejection(
         return f'invalid action {act!r}'
 
     if not _finite_positive(quantity):
-        return f'non-positive or non-finite quantity {quantity!r}'
+        return f'the quantity has to be a positive number (got {quantity})'
 
     otype = _normalize(order_type)
     if otype in _NEEDS_LIMIT and not _finite_positive(limit_price):

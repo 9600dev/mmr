@@ -32,6 +32,35 @@ class IdeaScannerError(RuntimeError):
 # ETP filter plumbing (see trader.tools.instrument_filters for the rules)
 # ------------------------------------------------------------------
 
+def data_route(valid_exchanges: Any, listing: str) -> str:
+    """The exchange to ask a stock's quote and history on: SMART, or the
+    listing's own exchange when IB's definition of the listing names its
+    routes and SMART is not one of them. Hong Kong's do not take SMART: every
+    name of a scan there was answered with error 200 and no price (2026-12-22).
+
+    ``valid_exchanges`` is IB's comma-separated list. Not stated (an older
+    trader_service's scanner rows, a failed details lookup): SMART, as before.
+    """
+    stated = valid_exchanges if isinstance(valid_exchanges, str) else ''
+    routes = {route.strip().upper() for route in stated.split(',') if route.strip()}
+    if not routes or 'SMART' in routes or not listing:
+        return 'SMART'
+    return listing
+
+
+def why_no_quote(rpc: Any, contract: Any, delayed: bool) -> str:
+    """IB's reason for giving no quote for ``contract``, or '' when it has none
+    to give. The batch of quotes leaves a refused name out and says nothing
+    about it, so one name is asked for again by itself."""
+    from trader.listeners.ib_informational import refusal_in_words
+    from trader.messaging.clientserver import consume
+    try:
+        consume(rpc.rpc(return_type=Any).get_snapshot(contract, delayed))
+    except Exception as ex:
+        return refusal_in_words(ex) or ''
+    return ''
+
+
 def _with_etp_summary(df: pd.DataFrame, summary: Optional[Dict[str, Any]]) -> pd.DataFrame:
     """Attach the ETP-filter summary to a result frame (``df.attrs``) so the
     CLI can say how many ETPs were excluded and why."""
@@ -1565,7 +1594,7 @@ class IBIdeaScanner:
                     conId=r['conId'],
                     symbol=r['symbol'],
                     secType=r.get('secType', 'STK'),
-                    exchange='SMART',
+                    exchange=data_route(r.get('validExchanges'), primary),
                     primaryExchange=primary,
                     currency=r.get('currency', ''),
                 )
@@ -1585,8 +1614,11 @@ class IBIdeaScanner:
         tf = TradingFilter.load()
         ranked = self._build_candidates(snapshots, {})
         priced = {c['ticker'] for c in ranked}
-        self.incomplete += [{'ticker': c.symbol, 'reason': 'not scored: IB gave no price for it'}
-                            for c in contracts if c.symbol not in priced]
+        unpriced = [c for c in contracts if c.symbol not in priced]
+        why = why_no_quote(self._rpc, unpriced[0], True) if unpriced else ''
+        self.incomplete += [{'ticker': c.symbol, 'reason': 'not scored: IB gave no price for it'
+                             + (f' - of {unpriced[0].symbol} it says: {why}' if why else '')}
+                            for c in unpriced]
         _names_not_answered([c.symbol for c in contracts], ranked, self.incomplete, 'IB')
         self.looked_at, self.removed = len(ranked), {}
         ranked = apply_filters(
@@ -1786,6 +1818,7 @@ class IBIdeaScanner:
                 # validation — not blindly defs[0], which can be a US ADR when a
                 # foreign local listing was requested.
                 chosen = None
+                routes = None
                 for d in defs:
                     if hasattr(d, 'conId'):
                         cur, pri, conid, dsym = d.currency, d.primaryExchange, d.conId, d.symbol
@@ -1797,8 +1830,10 @@ class IBIdeaScanner:
                         chosen = (conid, dsym, pri or resolution_exchange, cur or expected_currency)
                         if hasattr(d, 'conId'):
                             st, ln = getattr(d, 'stockType', None), getattr(d, 'longName', None)
+                            routes = getattr(d, 'validExchanges', None)
                         else:
                             st, ln = d.get('stockType'), d.get('longName')
+                            routes = d.get('validExchanges')
                         self._record_ib_meta(dsym, st, ln)
                         break
                 if chosen is None:
@@ -1816,7 +1851,7 @@ class IBIdeaScanner:
                 conid, dsym, primary, currency = chosen
                 contracts.append(Contract(
                     conId=conid, symbol=dsym, secType='STK',
-                    exchange='SMART', primaryExchange=primary, currency=currency,
+                    exchange=data_route(routes, primary), primaryExchange=primary, currency=currency,
                 ))
                 conid_map[dsym] = conid
             except Exception as ex:

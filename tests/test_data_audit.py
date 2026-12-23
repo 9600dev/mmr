@@ -558,3 +558,20 @@ class TestIntradaySeriesOnTwoBases:
         document, _ = _audit(tmp_path, monkeypatch, capsys, {'7': between}, baseline={},
                              catalogue=_asx_listing, splits=[('S7', '7', datetime.date(2026, 11, 6), 2.0, 1.0)])
         assert document['data']['counts'] == {'1 min|split_explained_jump': 1}
+
+
+@pytest.mark.parametrize('jump, code', [(False, 0), (True, 1)])
+def test_a_store_without_the_split_table_fails_only_when_a_jump_wants_it(tmp_path, monkeypatch, capsys, jump, code):
+    """A new install has no `corporate_splits` and, at first, no jump either: its nightly audit
+    failed all the same, for a table nothing needed. A jump nobody can classify is still said and
+    still fails, also when the count is an accepted one."""
+    days = ['2026-11-02', '2026-11-03', '2026-11-04', '2026-11-05']
+    frame = _daily(days)
+    if jump:
+        frame.loc[frame.index[2]:, ['open', 'high', 'low', 'close']] *= 20
+    monkeypatch.setattr(cli, '_exit_code', 0)
+    document, _ = _audit(tmp_path, monkeypatch, capsys, {'101': frame}, {'1 day|large_jump': 5})
+    data = document['data']
+    assert cli._exit_code == code           # what the process ends with; the jump itself is an accepted one
+    assert any('corporate_splits' in note for note in data['notes']) is jump
+    assert any('corporate_splits' in advisory for advisory in data['advisories']) is not jump

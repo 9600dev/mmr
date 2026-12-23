@@ -3696,7 +3696,7 @@ class StrategyRuntime():
                     self._say_declared_conid(strategy, conId, security_definitions)
                     if not security_definitions:
                         logging.error('could not find security definition for conId {} for strategy {}'
-                                      .format(conId, strategy))
+                                      .format(conId, getattr(strategy, 'name', None) or strategy))
                         pending.discard(key)
                         failures.pop(key, None)
                         continue
@@ -3883,10 +3883,10 @@ class StrategyRuntime():
                         pass
                     else:
                         logging.error('could not find security definition for conId {} for strategy {}. Disabling strategy.'
-                                      .format(conId, strategy))
+                                      .format(conId, getattr(strategy, 'name', None) or strategy))
                         strategy.on_error(
                             Exception('could not find security definition for conId {} for strategy {}. Disabling strategy.'
-                                      .format(conId, strategy))
+                                      .format(conId, getattr(strategy, 'name', None) or strategy))
                         )
 
             if strategy.universe and strategy in self.strategy_implementations:

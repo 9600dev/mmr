@@ -76,7 +76,7 @@ pycron/pycron.py ──► Cron scheduler (db_backup, data_refresh_*, data_audit
 
 **Messaging (pyzmq)**: everything between processes is ZeroMQ, in `trader/messaging/clientserver.py`.
 - **RPC** (42001 trader, 42003 data, 42005 strategy): DEALER/ROUTER, msgpack, blocking request and reply. Methods carry `@rpcmethod` on the `*_service_api.py` classes. Server exceptions are rebuilt on the client; unknown types arrive as `RPCError`. A direct order (`buy`, `sell`, `close`) is answered `UNKNOWN: ... did not confirm within 27s` when its placement has not ended by then and the placement runs on: **do not resend; read `mmr orders` and `mmr reservations`.** `approve`, the emergency close and `protect` have no server deadline; the caller's 30 s is their bound.
-- **PubSub** (42002): one-way ticker broadcast from a bounded queue of 1,024. A full queue rejects and counts; it never stalls the trading loop.
+- **PubSub** (42002): one-way ticker broadcast from a bounded queue of 1,024. A full queue rejects and counts; it never stalls the trading loop. A stream asked for with `publish_contract` (strategies, holdings) is never ended; one that only a viewer asked for (`view_contract`: `mmr listen`, `MMR.subscribe_ticks`) ends when the viewer stops, or 90 to 120 s after it was killed.
 - **MessageBus** (42006): routed strategy signals, with subscriptions the server knows.
 
 **Serialization**: msgpack with extension types; anything else is a dill payload that goes through a restricted unpickler which is always on. It resolves names from one exact table, calls only what that table grants, and never runs `__init__`. **To put a new type on the wire: one line in `_DILL_GLOBALS` and one instance in `tests/wire_corpus.py`.** pandas objects cross as Arrow at the top level and are refused inside a pickled object. A refused payload is an error reply, not a timeout.
@@ -179,7 +179,7 @@ pycron/pycron.py ──► Cron scheduler (db_backup, data_refresh_*, data_audit
 
 **Downloads**: `TickData.missing()` returns inclusive session dates of the exchange: widen them with `session_fetch_window` before asking a vendor. A ticker with several listings has to be named (`BHP.ASX`). A download path must go through `adjustment_seams.fetch_consistent`, or a split leaves two price bases side by side. TwelveData's pre-market of a split day is put back by its worker (`trader/data/split_morning.py`), and so is the volume of a 1-minute bar that carries the day's running total (`trader/data/running_total.py`; bars stored before 2026-12-23: `scripts/repair_running_totals.py`).
 
-**Data refresh loop** (`trader/mmr_cli.py:_handle_data_refresh` + `config_defaults/data_refresh.yaml`): Declarative jobs `{universe, source?, bar_size, days, force?}` keep universes' OHLCV current in the local DuckDB. Pycron owns the schedule (`data_refresh_us` and `data_refresh_asx` cron entries in `pycron.yaml`); the YAML owns *what* to fetch. Source auto-detects from the universe's dominant exchange when omitted (US → twelvedata; else IB). Incremental by default — only missing date ranges are fetched — so a daily cron run costs ~seconds for fresh windows. `mmr data status` shows per-(job, bar_size) coverage and staleness computed PER MEMBER — the stalest member's last bar, the newest, and the count of members more than `_staleness_threshold_sessions(bar_size)` sessions behind on their exchange calendar (JSON also lists `stale_members`/`uncovered_members`); it used to report max(last bar) across the universe, so one fresh member made a universe with 469/514 series stuck two weeks back read "stale 0d". `mmr data summary` is one grouped query (`TickStorage.series_summary`), not per-series round-trips, and a catalogue row whose conId is not a number (a universe imported from a CSV with no conId column) is left out of its name map and named in one yellow note (stderr under `--json`) instead of ending the command; `mmr data refresh JOB [JOB ...]` runs jobs ad-hoc. Failures in one job are isolated (per-job result, batch keeps going) and don't take down the cron entry, but the batch now **exits non-zero** when any job fails — it previously printed failures and exited 0, so pycron logged `ret: [0]` for a run that refreshed nothing. A job that wrote nothing, found nothing already current, AND saw at least one empty response is a FAILURE: that is the postcondition, not the absence of exceptions. A partially-empty result is still success (one symbol with no session in the window is ordinary). "Source has nothing for this window" is classified as EMPTY, not failed, even when the vendor delivers it as an HTTP 400 — the incremental range always includes the current edge, whose daily bar doesn't exist until after the close, so counting it as a failure made a healthy run report 46 of 58 symbols failed. Auth, rate-limit, timeout, malformed-response and unknown-symbol errors all stay failures.
+**Data refresh loop** (`trader/mmr_cli.py:_handle_data_refresh` + `config_defaults/data_refresh.yaml`): Declarative jobs `{universe, source?, bar_size, days, force?, optional?}` keep universes' OHLCV current in the local DuckDB. Pycron owns the schedule (`data_refresh_us` and `data_refresh_asx` cron entries in `pycron.yaml`); the YAML owns *what* to fetch. Source auto-detects from the universe's dominant exchange when omitted (US → twelvedata; else IB). Incremental by default — only missing date ranges are fetched — so a daily cron run costs ~seconds for fresh windows. `mmr data status` shows per-(job, bar_size) coverage and staleness computed PER MEMBER — the stalest member's last bar, the newest, and the count of members more than `_staleness_threshold_sessions(bar_size)` sessions behind on their exchange calendar (JSON also lists `stale_members`/`uncovered_members`); it used to report max(last bar) across the universe, so one fresh member made a universe with 469/514 series stuck two weeks back read "stale 0d". `mmr data summary` is one grouped query (`TickStorage.series_summary`), not per-series round-trips, and a catalogue row whose conId is not a number (a universe imported from a CSV with no conId column) is left out of its name map and named in one yellow note (stderr under `--json`) instead of ending the command; `mmr data refresh JOB [JOB ...]` runs jobs ad-hoc. Failures in one job are isolated (per-job result, batch keeps going) and don't take down the cron entry, but the batch now **exits non-zero** when any job fails — it previously printed failures and exited 0, so pycron logged `ret: [0]` for a run that refreshed nothing. A job that wrote nothing, found nothing already current, AND saw at least one empty response is a FAILURE: that is the postcondition, not the absence of exceptions. A partially-empty result is still success (one symbol with no session in the window is ordinary). "Source has nothing for this window" is classified as EMPTY, not failed, even when the vendor delivers it as an HTTP 400 — the incremental range always includes the current edge, whose daily bar doesn't exist until after the close, so counting it as a failure made a healthy run report 46 of 58 symbols failed. Auth, rate-limit, timeout, malformed-response and unknown-symbol errors all stay failures.
 
 ## Project Structure
 
@@ -437,6 +437,8 @@ mmr                          # trader.cli_front:main (hands a database command t
 
 **The prompt names the account its commands act on**: `[paper] mmr> `, `[live] mmr> `, or `[offline] mmr> `. It is the mode of the trader service the prompt is connected to, asked again at most every 10 s, with a warning beside it only when that service's link to IB is not healthy (`[IB DOWN 12m]`, `[IB SILENT 95s]`, `[farms down: N]`). **Text MMR did not write is printed as text**: use `escape(str(value))`, or `_cell(value)` in a row (`tests/test_cli_markup_scan.py`). Show order figures with `figure_in_full`, never `:g` or `int()`.
 
+**A bare ticker has to mean one listing.** In the examples below a US ticker that is also listed elsewhere (AAPL, AMD) is refused as ambiguous on a fresh install: add `--currency USD`, or register it once with `universe add NAME AAPL AMD --currency USD`.
+
 ```
 status                       # Service connectivity check; under its table, when the service states them: trader.yaml findings,
                              #   limits changed on the running service, the policy files in force, a gate with no trading filter,
@@ -503,7 +505,7 @@ backtests archive 42 43                     # hide from default list (reversible
 backtests unarchive 42                      # restore
 backtests delete 42                         # permanent
 backtests help                              # metric reference
-snapshot AMD                 # Price snapshot
+snapshot AMD                 # Price snapshot (TwelveData by default: no bid/ask; --source ib has them)
 depth AAPL                   # Level 2 order book (bids/asks + PNG chart)
 depth AAPL --rows 10         # More price levels (max depends on subscription)
 depth BHP --exchange ASX --currency AUD  # International depth
@@ -532,19 +534,19 @@ universe list                # List all universes with symbol counts
 universe show sp500          # Show symbols in a universe (a name no universe has is a failure: 'No universe named ...', exit 1)
 universe create my_universe  # Create an empty universe
 universe delete my_universe  # Delete a universe (with confirmation; a name no universe has is not asked about: 'No universe named ...; nothing deleted', exit 1)
-universe add my_universe AAPL MSFT AMD  # Resolve via IB and add symbols
+universe add my_universe AAPL MSFT AMD --currency USD  # Resolve via IB and add symbols
 universe remove my_universe MSFT        # Remove a symbol from a universe
 universe remove my_universe BHP --conid N  # N = the listing's conId; needed when the ticker has two listings in that universe (without it nothing is removed and both are listed)
 universe import my_universe symbols.csv # Bulk import from CSV file
 options expirations AAPL                              # List expiry dates + DTE
 options chain AAPL                                    # Full chain snapshot (nearest exp)
-options chain AAPL --expiration 2026-03-20            # Specific expiration
-options chain AAPL -e 2026-03-20 --type call          # Calls only
-options chain AAPL -e 2026-03-20 --strike-min 200 --strike-max 250
-options snapshot O:AAPL260320C00250000                # Single contract detail
-options implied AAPL -e 2026-03-20                    # Probability distribution
-options buy AAPL -e 2026-03-20 -s 250 -r C -q 5 --market
-options sell AAPL -e 2026-03-20 -s 250 -r C -q 5 --limit 3.50
+options chain AAPL --expiration 2027-03-19            # Specific expiration
+options chain AAPL -e 2027-03-19 --type call          # Calls only
+options chain AAPL -e 2027-03-19 --strike-min 200 --strike-max 250
+options snapshot O:AAPL270319C00250000                # Single contract detail
+options implied AAPL -e 2027-03-19                    # Probability distribution
+options buy AAPL -e 2027-03-19 -s 250 -r C -q 5 --market
+options sell AAPL -e 2027-03-19 -s 250 -r C -q 5 --limit 3.50
 news                                         # General market news
 news AAPL                                    # News for a ticker (one the vendor does not list: exit 1)
 news AAPL --limit 20                         # More articles
@@ -552,18 +554,17 @@ news AAPL --source benzinga                  # Benzinga source
 news AAPL --detail                           # Full details + sentiment
 movers                           # Top stock gainers (default)
 movers --market crypto           # Crypto gainers
-movers --market indices          # Index gainers
 movers --losers                  # Stock losers
 movers --market crypto --losers  # Crypto losers
 scan                             # Top gainers (default preset)
 scan losers                      # Top losers
 scan active                      # Most active by volume
 scan hot-volume                  # Hot by volume change
-scan --scan-code HIGH_OPT_VOLUME # Raw IB scanner code
+scan --scan-code HOT_BY_OPT_VOLUME # Raw IB scanner code
 scan gainers --above-price 10 --num 30  # Filtered
-scan --instrument ETF --location STK.US  # ETFs
+scan --instrument ETF.EQ.US --location ETF.EQ.US.MAJOR  # ETFs
 scan --include-all                # Keep rights/warrants/units (IB stockType RIGHT/WARRANT/UNIT, e.g. 'NMZ RT'); excluded by default. Rows carry last/change_pct/volume from ONE snapshot batch (null when IB has no value)
-ideas                                        # Momentum scan (default, US/Massive)
+ideas                                        # Momentum scan (default; US, TwelveData)
 ideas gap-up                                 # Gap-up preset
 ideas mean-reversion                         # Mean-reversion preset
 ideas breakout                               # Breakout preset
@@ -577,12 +578,12 @@ ideas --presets                              # List all presets
 ideas momentum --include-etp                 # Keep leveraged/inverse ETPs (UVXY, SQQQ...), excluded by default; --exclude-all-etp drops every ETF/ETN/ETP. Exclusions + reasons are in JSON `etp_filter` / a yellow Rich line
 ideas momentum --detail                      # Show all columns incl. indicators
 ideas momentum --fundamentals                # Enrich with financial ratios (PE, D/E, ROE, etc.)
-ideas momentum --news                        # Enrich with latest news headline + sentiment
-ideas mean-reversion --news --fundamentals   # Full picture: technicals + fundamentals + news
+ideas momentum --news --source massive       # Enrich with latest news headline + sentiment (TwelveData has no news)
+ideas mean-reversion --news --fundamentals --source massive   # Full picture: technicals + fundamentals + news
 ideas gap-up -t AAPL MSFT --fundamentals     # Specific tickers with fundamentals
 ideas momentum --location STK.AU.ASX --tickers BHP CBA CSL  # ASX via IB
-ideas mean-reversion --location STK.AU.ASX --tickers BHP CBA --detail  # ASX with enrichment
-ideas gap-up --location STK.HK.SEHK --tickers 0700 0005     # Hong Kong via IB
+ideas mean-reversion --location STK.AU.ASX --tickers BHP CBA --detail  # ASX with names and news (IB has no fundamentals)
+ideas gap-up --location STK.HK.SEHK --tickers 700 5     # Hong Kong via IB (no leading zeros)
 propose AMD BUY --market --quantity 100 --bracket 180 150 --reasoning "Breakout above resistance"
 propose AMD BUY --limit 165 --amount 5000 --trailing-stop-pct 2.0 --tif GTC   # whole shares only: a fraction that opens is refused
 propose AAPL SELL --market --quantity 50 --stop-loss 140
@@ -601,33 +602,34 @@ group add mining BHP RIO FMG                 # Add symbols to group
 group remove mining BHP                      # Remove symbol from group
 group set mining --budget 25                 # Update group budget
 portfolio-risk                               # Full risk analysis report
-portfolio-risk --json                        # JSON for LLM consumption (alias: prisk)
+--json portfolio-risk                        # JSON for LLM consumption (alias: prisk; --json stands before the command)
 portfolio-snapshot                           # Compact JSON: value, P&L, movers (alias: psnap)
 portfolio-diff                               # Delta since last snapshot (alias: pdiff)
 resize-positions --max-bound 500000          # Trim portfolio to $500k
 resize-positions --min-bound 300000          # A grow: every row is shown DEFERRED and nothing is sent (a grow is an opening: use a reviewed proposal)
 resize-positions --max-bound 500000 --min-bound 300000  # Both bounds
 resize-positions --max-bound 500000 --dry-run  # Preview without executing (a negative or non-number bound is refused before anything is read)
-forex snapshot EURUSD                        # Forex snapshot via IB (default)
+forex snapshot EURUSD                        # Forex snapshot (TwelveData by default; --source ib for bid/ask)
 forex snapshot EURUSD --source massive       # Forex snapshot via Massive
-forex quote EUR USD                          # Last bid/ask via IB (default)
+forex quote EUR USD                          # Last price (TwelveData by default; --source ib for bid/ask)
 forex quote EUR USD --source massive         # Last bid/ask via Massive
 forex snapshot-all                           # All forex snapshots (Massive only)
 forex movers                                 # Top forex gainers (Massive only)
 forex movers --losers                        # Top forex losers (Massive only)
-forex convert EUR USD 1000                   # Currency conversion (Massive only)
+forex convert EUR USD 1000                   # Currency conversion (TwelveData by default)
 ```
 
 ## Ideas Scanner Architecture
 
-The ideas scanner has two backends that share scoring/filtering logic:
+The ideas scanner has three backends that share scoring/filtering logic:
 
 ```
-ideas momentum                                  → IdeaScanner (Massive.com, US only, ~4s)
+ideas momentum                                  → TwelveDataIdeaScanner (the default source, US only, ~6s)
+ideas momentum --source massive                 → IdeaScanner (Massive.com, US only, ~4s)
 ideas momentum --location STK.AU.ASX --tickers   → IBIdeaScanner (IB API, international, ~30-90s)
 ```
 
-### IdeaScanner (Massive path — default)
+### IdeaScanner (Massive path — `--source massive`)
 
 ```
 Massive movers API  →  snapshots  →  filter  →  Massive indicator API (parallel)  →  score  →  rank
@@ -694,7 +696,7 @@ Strategy callback-worker budgets (strategy_service, Container-resolved like ever
 
 **`~/.config/mmr/pycron.yaml`**: Service definitions with cron scheduling, auto-restart, dependency ordering. Also hosts `data_refresh_us` / `data_refresh_asx` cron entries that drive the data-refresh loop (see below). Two optional per-job keys, both default 0 = off (the behaviour of a config that does not set them): `catch_up_minutes` — a scheduled instant that passed with the job not run (stack down, host asleep) is run once when the scheduler is back if it is at most that old (`CATCH-UP` in the log), otherwise logged `MISSED` at WARNING and recorded; `timeout_minutes` — a run still going after that long has its process group terminated (SIGTERM, SIGKILL 10 s later) and counts as a failure (without it a hung run is "running" for ever and the job never fires again). Catch-up runs go one at a time, oldest instant first, and not until the scheduler has been polling for `catch_up_settle_seconds` (top-level, default 300) after a start or a wake. No instant is run twice, including the hour repeated at the end of daylight saving. The template opts the refresh, audit and backup jobs in and deliberately not the preflights (a late preflight says nothing about the open); an existing live config has to be edited by hand. **Job results:** a non-zero exit is logged at ERROR, and every job's last start/end, return code, last success, failure streak, output tail (credentials blanked), missed instants and a scheduler heartbeat are in `~/.local/share/mmr/logs/pycron_status.json` (atomic rewrite on every poll, `MMR_LOG_DIR` honoured) and, without the output tail, on the port-7425 status page. `scripts/monitor_health.sh` reports failed / missed jobs and a scheduler that stopped polling; `scripts/pycron_status.py [--all]` is the on-demand read (exit 1 on any problem). Before 2026-11-14 a failing job was an INFO line in `pycron_cron.log`, which nothing reads: `data_audit` failed 46 nights unnoticed.
 
-**`~/.config/mmr/data_refresh.yaml`**: Declarative refresh jobs that keep universes' OHLCV current in the local DuckDB. Each job is `{universe, source, bar_size, days, force?}`. Pycron owns the *when* (`data_refresh_*` entries in `pycron.yaml`), this file owns the *what*. Source auto-detects from the universe's dominant exchange (US → twelvedata, else IB) when omitted. Commands: `mmr data refresh <job> [<job> ...]` runs jobs ad-hoc, `mmr data refresh --all` runs everything, `mmr data status` shows per-(job, bar_size) freshness with stale-day coloring. Refresh is incremental by default (only missing date ranges fetched, so daily crons are cheap); set `force: true` to refetch the full window.
+**`~/.config/mmr/data_refresh.yaml`**: Declarative refresh jobs that keep universes' OHLCV current in the local DuckDB. Each job is `{universe, source, bar_size, days, force?, optional?}`; a job marked `optional: true` whose universe nobody has made yet is skipped and says so, any other fails. Pycron owns the *when* (`data_refresh_*` entries in `pycron.yaml`), this file owns the *what*. Source auto-detects from the universe's dominant exchange (US → twelvedata, else IB) when omitted. Commands: `mmr data refresh <job> [<job> ...]` runs jobs ad-hoc, `mmr data refresh --all` runs everything, `mmr data status` shows per-(job, bar_size) freshness with stale-day coloring. Refresh is incremental by default (only missing date ranges fetched, so daily crons are cheap); set `force: true` to refetch the full window.
 
 **`~/.config/mmr/strategy_runtime.yaml`**: Strategy name, Python module path, class name, bar_size, conids/universe, historical_days_prior. An `auto_execute` strategy may not be named `global`, `proposal`, `manual` or `operator` (`strategy_runtime.OPERATOR_OWNER_NAMES`, exact names only): those are the operator's order-owner labels, and a strategy so named would have its orders grouped with the operator's, so each could cancel the other's stops. `mmr strategies deploy NAME --auto-execute` refuses such a name and writes nothing; the loader (`StrategyRuntime.load_strategy`, the authoritative check) loads the entry DISARMED with an ERROR - it opens nothing and still closes and protects what it holds. Without `auto_execute` the name is allowed, which is how the template's no-op `global` strategy loads. `params:` carries the strategy's upper-case class tunables (validated against the class — a typo is refused) plus the **runtime-owned** `SESSION_TZ` (an IANA zone, e.g. `Australia/Sydney`; default `America/New_York`), which is accepted for EVERY strategy class whether or not it declares the attribute: the runtime reads it from `ctx.params` to convert live UTC bars into session wall time for `close_by_time` exits and records it with each managed holding. Optional per-strategy knobs: `pyramid_max_adds` (bounded pyramiding), `trade_amount` (fixed per-open notional in the ACCOUNT's base currency for the auto-executor, matching the backtester's live-semantics `trade_notional`; 0/absent = auto-size via the position sizer — needed when auto-sizing lands below one share on a high-priced instrument, e.g. CAT at ~$1,250).
 
@@ -906,8 +908,9 @@ mmr data refresh --all                                     # All jobs (what pycr
 
 **Step 3: Create a strategy**
 ```bash
-mmr strategies create my_strategy                          # Creates strategies/my_strategy.py
+mmr strategies create my_strategy                          # Creates strategies/my_strategy.py in this checkout
 # Edit strategies/my_strategy.py with your logic
+./run.sh sync                                              # Docker: the container runs its own copy; after every edit
 ```
 
 **Step 4: Backtest** (no service needed)
@@ -1043,7 +1046,7 @@ mmr reject 42 --reason "Group over budget"  # Reject with reason
 **Requires massive_api_key only** (no service):
 - `data download`
 - `financials`, `options`, `news`, `movers`
-- `ideas` (without `--location` — default Massive path)
+- `ideas --source massive` (without a source: TwelveData and its key)
 
 ### ConId Lookup
 

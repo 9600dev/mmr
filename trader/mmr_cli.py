@@ -23,6 +23,7 @@ from pathlib import Path
 from rich.console import Console
 from rich.columns import Columns
 from rich.live import Live
+from rich.pager import Pager as _RichPager
 from rich.panel import Panel
 from rich.table import Table
 from rich.text import Text
@@ -34,6 +35,8 @@ import argparse
 import asyncio
 import json
 import logging
+import math
+import numbers
 import os
 import pathlib
 import collections
@@ -260,6 +263,37 @@ def _cell(value, emoji=None):
     return console.render_str(str(value), markup=False, highlight=False, emoji=emoji)
 
 
+def _decimal_text(val: float) -> str:
+    """A number of a table: two decimals, and more where two would hide it - a price of
+    0.0034 read 0.00, and its change of 0.0011 as +0.00."""
+    if not 0 < abs(val) < 0.1:
+        return f'{val:,.2f}'
+    text = f'{val:.{min(12, 2 - math.floor(math.log10(abs(val))))}f}'.rstrip('0')
+    return text if len(text.partition('.')[2]) >= 2 else f'{val:.2f}'
+
+
+class _LessPager(_RichPager):
+    """Long output through ``less``, or straight to the terminal when there is none.
+
+    Rich asks ``pydoc`` for a pager. In the container, which had no ``less``, pydoc tries
+    ``more`` on an empty file to see whether it works, and that ``more`` waits for a key:
+    every long table began with a bare ``--More--(END)``. ``-F`` prints what fits on one
+    screen and returns, ``-R`` keeps the colours, ``-X`` leaves the text on the screen."""
+
+    def show(self, content: str) -> None:
+        import shutil
+        import subprocess
+        less = shutil.which('less')
+        if less is None or not (sys.stdin.isatty() and sys.stdout.isatty()):
+            sys.stdout.write(content)
+            sys.stdout.flush()
+            return
+        try:
+            subprocess.run([less, '-FRX'], input=content.encode('utf-8', 'replace'))
+        except KeyboardInterrupt:
+            pass
+
+
 def _helper_cell(value):
     """A cell of ``print_df`` / ``print_dict`` / ``print_list``: ``str(value)``
     drawn as text, unless the caller marked it as markup (``_Markup``)."""
@@ -318,7 +352,7 @@ def print_df(df, title=None, notes=None):
                 elif col in _signed_cols:
                     color = 'green' if val >= 0 else 'red'
                     sign = '+' if val > 0 else ''
-                    cells.append(f'[{color}]{sign}{val:,.2f}[/{color}]')
+                    cells.append(f'[{color}]{sign}{escape(_decimal_text(val))}[/{color}]')
                 elif col in _pct_cols:
                     color = 'green' if val >= 0 else 'red'
                     sign = '+' if val > 0 else ''
@@ -326,16 +360,18 @@ def print_df(df, title=None, notes=None):
                 elif col == 'volume':
                     cells.append(f'{val:,.0f}')
                 else:
-                    cells.append(f'{val:,.2f}')
+                    cells.append(_decimal_text(val))
+            elif col == 'volume' and isinstance(val, numbers.Integral):
+                cells.append(f'{int(val):,}')
             else:
-                cells.append(_helper_cell(val))
+                cells.append('[dim]-[/dim]' if val is None or type(val).__name__ == 'NaTType' else _helper_cell(val))
         table.add_row(*cells)
 
     # Use pager for tall output (more rows than terminal height)
     import shutil
     term_height = shutil.get_terminal_size().lines
     if len(df) > term_height - 6:
-        with console.pager(styles=True):
+        with console.pager(pager=_LessPager(), styles=True):
             console.print(table)
     else:
         console.print(table)
@@ -357,8 +393,44 @@ def print_dict(d, title=None):
     table.add_column("Key", style="bold")
     table.add_column("Value")
     for k, v in d.items():
-        table.add_row(_helper_cell(k), _helper_cell(v))
+        table.add_row(_helper_cell(k), '[dim]-[/dim]' if isinstance(v, float) and v != v else _helper_cell(v))
     console.print(table)
+
+
+def _print_portfolio_snapshot(snapshot: dict) -> None:
+    """`portfolio-snapshot`: the document under --json; for people its figures, then the
+    movers as a table (they were one cell holding the text of a Python list)."""
+    import pandas as pd
+    if _json_mode or not snapshot:
+        print_dict(snapshot, title='Portfolio Snapshot')
+        return
+    figures = {k: v for k, v in snapshot.items() if k not in ('movers', 'warnings')}
+    if figures.get('exposure_pct') is not None:
+        figures['exposure_pct'] = f'{figures["exposure_pct"]:.2%}'
+    print_dict(figures, title='Portfolio Snapshot')
+    movers = pd.DataFrame(snapshot.get('movers') or [])
+    if not movers.empty:
+        movers['change_pct'] = pd.to_numeric(movers['change_pct'], errors='coerce') * 100      # a fraction in the document
+        print_df(movers, title='Biggest moves today (in each position\'s own currency)')
+    for warning in snapshot.get('warnings') or ():
+        _print_words(f'Warning: {warning}', 'yellow')
+
+
+def _print_portfolio_diff(diff: dict) -> None:
+    """`portfolio-diff`: the document under --json; for people one table for each kind of change."""
+    import pandas as pd
+    if _json_mode or not diff:
+        print_dict(diff, title='Portfolio Diff')
+        return
+    kinds = [kind for kind in ('changed', 'new', 'removed') if kind in diff]
+    figures = {kind: len(diff[kind] or []) for kind in kinds}
+    figures.update({k: v for k, v in diff.items() if k not in kinds})
+    print_dict(figures, title='Portfolio Diff')
+    if diff.get('new') and not diff.get('prev_timestamp'):
+        console.print('[dim]No earlier snapshot to compare with: every position is new.[/dim]')
+    for kind in kinds:
+        if diff[kind]:
+            print_df(pd.DataFrame(diff[kind]), title=kind.capitalize())
 
 
 def _position_return_pct(df):
@@ -926,6 +998,22 @@ def _decimate_equity_curve_json(ec) -> str:
 # 5,000 CAD of it, sized through the account's FX rate - not A$5,000 and not
 # US$5,000.
 AMOUNT_CURRENCY = 'account base currency'
+
+
+def _days_arg(text: str) -> int:
+    """A number of days back: `data download X --days -3` answered "already up to date"."""
+    days = int(text)
+    if days < 1:
+        raise argparse.ArgumentTypeError(f'{text} is not a number of days (1 or more)')
+    return days
+
+
+def _bar_size_arg(text: str) -> str:
+    """A bar size as it is typed: one the system knows, or the list of them."""
+    from trader.objects import BarSize
+    if text not in BarSize.bar_sizes():
+        raise argparse.ArgumentTypeError(f'unknown bar size {text!r}: one of {", ".join(BarSize.bar_sizes())}')
+    return text
 _AMOUNT_HELP = ("Amount in the ACCOUNT's base currency (the one `mmr session` reports as base_currency), "
                 "not the instrument's; converted at the account's FX rate. Auto-calculates quantity")
 
@@ -950,8 +1038,31 @@ class _CommandParser(argparse.ArgumentParser):
     refused_for = ''
 
     def error(self, message):
+        near = self._nearest_choice(message)
+        if near is not None:
+            message = near
         _CommandParser.refused_for = f'{self.prog}: {message}'
+        if near is not None:
+            self.exit(2, f'{self.prog}: error: {message}\n')      # no usage: it is the list again
         super().error(message)
+
+    def _nearest_choice(self, message: str) -> Optional[str]:
+        """The refusal of a word that is none of MANY choices, without the list: what was
+        probably meant, and where the list is. ``None`` for every other refusal - a short
+        list is the best answer there is. A mistyped command printed all sixty-odd twice."""
+        import difflib
+        import re
+        read = re.match(r"(argument .+?: invalid choice: '(.*)') \(choose from (.+)\)$", message, re.S)
+        if read is None:
+            return None
+        choices = [choice.strip().strip("'") for choice in read.group(3).split(',')]
+        if len(choices) <= 8:
+            return None
+        word = read.group(2).lower()
+        meant = [word] if word in choices else difflib.get_close_matches(word, choices, n=3)
+        listing = '`help`' if self.prog == 'mmr' else f'`{self.prog} --help`'
+        return (f'{read.group(1)}' + (f' - did you mean {" or ".join(f"`{m}`" for m in meant)}?' if meant else ' -')
+                + f' {listing} lists them')
 
 
 def _number_between(low: float, high: float):
@@ -1019,7 +1130,7 @@ def build_parser() -> argparse.ArgumentParser:
                              f'IB connection required.')
 
     # snapshot-batch
-    snap_batch_p = sub.add_parser('snapshot-batch', help='Batch price snapshots (JSON)',
+    snap_batch_p = sub.add_parser('snapshot-batch', help='Price snapshots of several symbols',
                                    epilog='Examples:\n'
                                           '  snapshot-batch AAPL MSFT AMD\n'
                                           '  snapshot-batch BHP CBA --exchange ASX --currency AUD',
@@ -1293,7 +1404,7 @@ def build_parser() -> argparse.ArgumentParser:
     strat_gauntlet_p.add_argument('--name', default=None,
                                   help='Deployment name to record (default: class name)')
     strat_gauntlet_p.add_argument(
-        '--bar-size', dest='bar_size', default=None,
+        '--bar-size', dest='bar_size', type=_bar_size_arg, default=None,
         help='Bar size the strategy runs on (e.g. "1 min", "1 day"). Selects the '
              'frames the lookahead check and the battery use: 1-minute sessions '
              'stamped with the strategy\'s SESSION_TZ / RTH_OPEN_MIN / RTH_CLOSE_MIN '
@@ -1324,8 +1435,8 @@ def build_parser() -> argparse.ArgumentParser:
     strat_deploy_p.add_argument('name', help='Deployed strategy name (unique per config)')
     strat_deploy_p.add_argument('--conids', type=int, nargs='+', default=None, help='Contract IDs')
     strat_deploy_p.add_argument('--universe', default=None, help='Universe name')
-    strat_deploy_p.add_argument('--bar-size', default='1 min', help='Bar size (default: "1 min")')
-    strat_deploy_p.add_argument('--days', type=int, default=90, help='Historical days prior (default: 90)')
+    strat_deploy_p.add_argument('--bar-size', type=_bar_size_arg, default='1 min', help='Bar size (default: "1 min")')
+    strat_deploy_p.add_argument('--days', type=_days_arg, default=90, help='Historical days prior (default: 90)')
     strat_deploy_p.add_argument('--paper-only', action='store_true', default=False,
                                   help='Gate: refuse to load this strategy on a live trader_service. '
                                        'Use for untested/first-deploy strategies.')
@@ -1388,9 +1499,9 @@ def build_parser() -> argparse.ArgumentParser:
     # strategies backtest
     strat_bt_p = strat_sub.add_parser('backtest', help='Backtest a deployed strategy')
     strat_bt_p.add_argument('name', help='Strategy name')
-    strat_bt_p.add_argument('--days', type=int, default=365, help='Days of history (default: 365)')
+    strat_bt_p.add_argument('--days', type=_days_arg, default=365, help='Days of history (default: 365)')
     strat_bt_p.add_argument('--capital', type=float, default=100000, help='Initial capital (default: 100000)')
-    strat_bt_p.add_argument('--bar-size', default=None, help='Override bar size from config')
+    strat_bt_p.add_argument('--bar-size', type=_bar_size_arg, default=None, help='Override bar size from config')
 
     # listen
     listen_p = sub.add_parser('listen', help='Stream live ticks via ZMQ PubSub',
@@ -1601,27 +1712,27 @@ def build_parser() -> argparse.ArgumentParser:
 
     hist_list_p = hist_sub.add_parser('list', aliases=['ls'], help='List downloaded history in local store')
     hist_list_p.add_argument('--symbol', '-s', default=None, help='Filter by symbol or conId')
-    hist_list_p.add_argument('--bar_size', '-b', default=None, help='Filter by bar size (e.g. "1 day")')
+    hist_list_p.add_argument('--bar_size', '-b', type=_bar_size_arg, default=None, help='Filter by bar size (e.g. "1 day")')
 
     hist_massive_p = hist_sub.add_parser('massive', help='Download history from Massive.com')
     hist_massive_p.add_argument('--symbol', default=None, help='Single symbol to download')
     hist_massive_p.add_argument('--universe', default=None, help='Universe name to download')
-    hist_massive_p.add_argument('--bar_size', default='1 day', help='Bar size (default: "1 day")')
-    hist_massive_p.add_argument('--prev_days', type=int, default=30, help='Days of history (default: 30)')
+    hist_massive_p.add_argument('--bar_size', type=_bar_size_arg, default='1 day', help='Bar size (default: "1 day")')
+    hist_massive_p.add_argument('--prev_days', type=_days_arg, default=30, help='Days of history (default: 30)')
     hist_massive_p.add_argument('--force', action='store_true', help='Re-download the whole window even where bars exist (overwrites them) — repairs a bad stored bar, e.g. a partial session')
 
     hist_td_p = hist_sub.add_parser('twelvedata', aliases=['td'], help='Download history from TwelveData')
     hist_td_p.add_argument('--symbol', default=None, help='Single symbol to download')
     hist_td_p.add_argument('--universe', default=None, help='Universe name to download')
-    hist_td_p.add_argument('--bar_size', default='1 day', help='Bar size (default: "1 day")')
-    hist_td_p.add_argument('--prev_days', type=int, default=30, help='Days of history (default: 30)')
+    hist_td_p.add_argument('--bar_size', type=_bar_size_arg, default='1 day', help='Bar size (default: "1 day")')
+    hist_td_p.add_argument('--prev_days', type=_days_arg, default=30, help='Days of history (default: 30)')
     hist_td_p.add_argument('--force', action='store_true', help='Re-download the whole window even where bars exist (overwrites them) — repairs a bad stored bar, e.g. a partial session')
 
     hist_ib_p = hist_sub.add_parser('ib', help='Download history from Interactive Brokers')
     hist_ib_p.add_argument('--symbol', default=None, help='Single symbol to download')
     hist_ib_p.add_argument('--universe', default=None, help='Universe name to download')
-    hist_ib_p.add_argument('--bar_size', default='1 min', help='Bar size (default: "1 min")')
-    hist_ib_p.add_argument('--prev_days', type=int, default=5, help='Days of history (default: 5)')
+    hist_ib_p.add_argument('--bar_size', type=_bar_size_arg, default='1 min', help='Bar size (default: "1 min")')
+    hist_ib_p.add_argument('--prev_days', type=_days_arg, default=5, help='Days of history (default: 5)')
     hist_ib_p.add_argument('--force', action='store_true', help='Re-download the whole window even where bars exist (overwrites them) — repairs a bad stored bar, e.g. a partial session')
     hist_ib_p.add_argument('--ib_client_id', type=int, default=10, help='IB client ID (default: 10)')
 
@@ -1772,13 +1883,13 @@ def build_parser() -> argparse.ArgumentParser:
                                   '  options expirations AAPL\n'
                                   '  options chain AAPL\n'
                                   '  options chain AAPL -e 3m --type call\n'
-                                  '  options chain AAPL -e 2026-03-20 --strike-min 200 --strike-max 250\n'
-                                  '  options snapshot O:AAPL260320C00250000\n'
+                                  '  options chain AAPL -e 2027-03-19 --strike-min 200 --strike-max 250\n'
+                                  '  options snapshot O:AAPL270319C00250000\n'
                                   '  options implied AAPL                    # defaults to ~3 months\n'
                                   '  options implied AAPL -e 90d\n'
                                   '  options implied AAPL -e 6m\n'
                                   '  options buy AAPL -e 3m -s 250 -r C -q 5 --market\n'
-                                  '  options sell AAPL -e 2026-03-20 -s 250 -r C -q 5 --limit 3.50',
+                                  '  options sell AAPL -e 2027-03-19 -s 250 -r C -q 5 --limit 3.50',
                            formatter_class=fmt)
     opt_sub = opt_p.add_subparsers(dest='opt_action')
 
@@ -1795,7 +1906,7 @@ def build_parser() -> argparse.ArgumentParser:
     opt_chain_p.add_argument('--strike-max', type=float, default=None, help='Maximum strike price')
 
     opt_snap_p = opt_sub.add_parser('snapshot', aliases=['snap'], help='Single option contract detail')
-    opt_snap_p.add_argument('ticker', help='Option ticker (e.g. O:AAPL260320C00250000)')
+    opt_snap_p.add_argument('ticker', help='Option ticker (e.g. O:AAPL270319C00250000)')
 
     opt_impl_p = opt_sub.add_parser('implied', help='Implied probability distribution')
     opt_impl_p.add_argument('symbol', help='Underlying symbol')
@@ -1833,7 +1944,7 @@ def build_parser() -> argparse.ArgumentParser:
                                   '  forex snapshot-all                 # Massive only\n'
                                   '  forex movers                       # Massive only\n'
                                   '  forex movers --losers\n'
-                                  '  forex convert EUR USD 1000         # Massive only',
+                                  '  forex convert EUR USD 1000',
                            formatter_class=fmt)
     fx_sub = fx_p.add_subparsers(dest='fx_action')
 
@@ -1867,7 +1978,7 @@ def build_parser() -> argparse.ArgumentParser:
     # movers
     movers_p = sub.add_parser('movers', help='Top market movers (Massive.com or TwelveData)')
     movers_p.add_argument('--market', '-m', default='stocks',
-                           choices=['stocks', 'crypto', 'indices', 'options', 'futures'],
+                           choices=['stocks', 'crypto'],      # neither vendor has any other (404, 2026-12-22)
                            help='Market type (default: stocks)')
     movers_p.add_argument('--losers', action='store_true', default=False,
                            help='Show losers instead of gainers')
@@ -1886,9 +1997,9 @@ def build_parser() -> argparse.ArgumentParser:
                                     '  scan losers                     # Top losers\n'
                                     '  scan active                     # Most active by volume\n'
                                     '  scan hot-volume                 # Hot by volume change\n'
-                                    '  scan --scan-code HIGH_OPT_VOLUME\n'
+                                    '  scan --scan-code HOT_BY_OPT_VOLUME\n'
                                     '  scan gainers --above-price 10 --num 30\n'
-                                    '  scan --instrument ETF --location STK.US',
+                                    '  scan --instrument ETF.EQ.US --location ETF.EQ.US.MAJOR',
                              formatter_class=fmt)
     scan_p.add_argument('preset', nargs='?', default=None,
                          help='Preset: gainers, losers, active, hot-volume, hot-price')
@@ -2118,7 +2229,7 @@ def build_parser() -> argparse.ArgumentParser:
     prisk_p = sub.add_parser('portfolio-risk', aliases=['prisk'], help='Portfolio risk analysis',
                               epilog='Examples:\n'
                                      '  portfolio-risk                  # full risk report\n'
-                                     '  portfolio-risk --json           # JSON for LLM consumption',
+                                     '  --json portfolio-risk           # JSON for LLM consumption',
                               formatter_class=fmt)
 
     sub.add_parser('reconcile', help='Reconcile proposals + positions against live IB (report-only)',
@@ -2211,9 +2322,9 @@ def build_parser() -> argparse.ArgumentParser:
     uni_delete_p.add_argument('name', help='Universe name')
     uni_add_p = uni_sub.add_parser('add', help='Resolve via IB and add symbols',
                                      epilog='Examples:\n'
-                                            '  universe add tech AAPL MSFT AMD\n'
+                                            '  universe add tech AAPL MSFT AMD --currency USD\n'
                                             '  universe add asx_watch BHP RIO STO WDS --exchange ASX --currency AUD\n'
-                                            '  universe add hk_watch 0700 0005 --exchange SEHK --currency HKD')
+                                            '  universe add hk_watch 700 5 --exchange SEHK --currency HKD')
     uni_add_p.add_argument('name', help='Universe name')
     uni_add_p.add_argument('symbols', nargs='+', help='Symbols to add')
     uni_add_p.add_argument('--exchange', default='',
@@ -2243,9 +2354,9 @@ def build_parser() -> argparse.ArgumentParser:
     bt_p.add_argument('--class', dest='class_name', required=True, help='Strategy class name')
     bt_p.add_argument('--conids', type=int, nargs='+', default=None, help='Contract IDs to backtest')
     bt_p.add_argument('--universe', default=None, help='Universe name (resolve conids from universe)')
-    bt_p.add_argument('--days', type=int, default=365, help='Days of history (default: 365)')
+    bt_p.add_argument('--days', type=_days_arg, default=365, help='Days of history (default: 365)')
     bt_p.add_argument('--capital', type=float, default=100000, help='Initial capital (default: 100000)')
-    bt_p.add_argument('--bar-size', default='1 min', help='Bar size (default: "1 min")')
+    bt_p.add_argument('--bar-size', type=_bar_size_arg, default='1 min', help='Bar size (default: "1 min")')
     bt_p.add_argument('--slippage-model', default='fixed',
                       choices=['zero', 'fixed', 'sqrt', 'volatility'],
                       help='Slippage model (default: fixed)')
@@ -2379,7 +2490,7 @@ def build_parser() -> argparse.ArgumentParser:
     wf_p.add_argument('--conids', type=int, nargs='+', required=True)
     wf_p.add_argument('--grid', required=True, metavar='JSON',
                       help='JSON object mapping param name -> list of values')
-    wf_p.add_argument('--days', type=int, default=365)
+    wf_p.add_argument('--days', type=_days_arg, default=365)
     wf_p.add_argument('--train-days', type=int, default=90,
                       help='Length of each fitting window (default 90)')
     wf_p.add_argument('--test-days', type=int, default=30,
@@ -2394,7 +2505,7 @@ def build_parser() -> argparse.ArgumentParser:
                                'sortino', 'expectancy_bps'],
                       help='What the fit optimises (default sharpe)')
     wf_p.add_argument('--capital', type=float, default=100000)
-    wf_p.add_argument('--bar-size', default='1 min')
+    wf_p.add_argument('--bar-size', type=_bar_size_arg, default='1 min')
     wf_p.add_argument('--panel', action='store_true',
                       help='Cross-sectional book: the strategy sees every '
                            'instrument at once and returns target weights. '
@@ -2423,9 +2534,9 @@ def build_parser() -> argparse.ArgumentParser:
     sw_p.add_argument('--class', dest='class_name', required=True, help='Strategy class name')
     sw_p.add_argument('--conids', type=int, nargs='+', default=None, help='Contract IDs')
     sw_p.add_argument('--universe', default=None, help='Universe name (alternative to --conids)')
-    sw_p.add_argument('--days', type=int, default=365, help='Days of history (default: 365)')
+    sw_p.add_argument('--days', type=_days_arg, default=365, help='Days of history (default: 365)')
     sw_p.add_argument('--capital', type=float, default=100000, help='Initial capital')
-    sw_p.add_argument('--bar-size', default='1 min', help='Bar size (default: "1 min")')
+    sw_p.add_argument('--bar-size', type=_bar_size_arg, default='1 min', help='Bar size (default: "1 min")')
     sw_p.add_argument('--grid', required=True, metavar='JSON',
                        help='JSON object mapping param name → list of values. '
                             'Cartesian product is swept.')
@@ -2540,8 +2651,8 @@ def build_parser() -> argparse.ArgumentParser:
         help='Ticker, TICKER.EXCHANGE, or a conId. A digits-only argument is read as a conId by '
              'this command (every other command reads it as a ticker); the answer names the '
              'instrument the bars belong to')
-    data_query_p.add_argument('--bar-size', default='1 day', help='Bar size (default: "1 day")')
-    data_query_p.add_argument('--days', type=int, default=30, help='Days of history (default: 30)')
+    data_query_p.add_argument('--bar-size', type=_bar_size_arg, default='1 day', help='Bar size (default: "1 day")')
+    data_query_p.add_argument('--days', type=_days_arg, default=30, help='Days of history (default: 30)')
     data_query_p.add_argument('--tail', type=int, default=None, help='Show only last N rows')
     data_query_p.add_argument('--include-placeholders', action='store_true', default=False,
                               help='Keep all-NULL placeholder rows (weekends / empty sessions)')
@@ -2551,8 +2662,8 @@ def build_parser() -> argparse.ArgumentParser:
         help='Download data from Massive.com or TwelveData to local DuckDB'
     )
     data_dl_p.add_argument('symbols', nargs='+', help='Symbols to download')
-    data_dl_p.add_argument('--bar-size', default='1 day', help='Bar size (default: "1 day")')
-    data_dl_p.add_argument('--days', type=int, default=365, help='Days of history (default: 365)')
+    data_dl_p.add_argument('--bar-size', type=_bar_size_arg, default='1 day', help='Bar size (default: "1 day")')
+    data_dl_p.add_argument('--days', type=_days_arg, default=365, help='Days of history (default: 365)')
     data_dl_p.add_argument(
         '--source',
         choices=['massive', 'twelvedata', 'ib'],
@@ -2588,7 +2699,7 @@ def build_parser() -> argparse.ArgumentParser:
         help='Quality-check stored OHLCV against a recorded baseline; '
              'non-zero exit on NEW violations (cron-able)',
     )
-    _audit.add_argument('--bar-size', default=None,
+    _audit.add_argument('--bar-size', type=_bar_size_arg, default=None,
                         help='only this bar size (default: every size present)')
     _audit.add_argument('--limit-symbols', type=int, default=0,
                         help='cap symbols per bar size (0 = all); the 1-min '
@@ -2661,12 +2772,28 @@ def build_parser() -> argparse.ArgumentParser:
     )
 
     # help
-    sub.add_parser('help', aliases=['h', '?'], help='Show help')
+    help_p = sub.add_parser('help', aliases=['h', '?'], help='Show help, or the help of one command (help propose)')
+    help_p.add_argument('topic', nargs='*', help='A command, and its action (help strategies deploy)')
 
     # exit (REPL only)
     sub.add_parser('exit', aliases=['quit', 'q'], help='Exit REPL')
 
+    _name_the_actions(parser)
     return parser
+
+
+def _name_the_actions(parser: argparse.ArgumentParser, name: str = 'COMMAND') -> None:
+    """A usage line says ``COMMAND`` or ``ACTION`` where argparse writes every choice out;
+    the help lists them one to a line below it. Examples written on lines of their own
+    are shown on them (argparse ran them together unless each parser said otherwise)."""
+    if '\n' in (parser.epilog or ''):
+        parser.formatter_class = argparse.RawDescriptionHelpFormatter
+    for action in parser._actions:
+        if isinstance(action, argparse._SubParsersAction):
+            if action.metavar is None and len(action.choices) > 8:
+                action.metavar = name
+            for child in {id(p): p for p in action.choices.values()}.values():
+                _name_the_actions(child, 'ACTION')
 
 
 # ------------------------------------------------------------------
@@ -3027,7 +3154,12 @@ def _dispatch(mmr: MMR, args: argparse.Namespace) -> bool:
         return False
 
     if cmd in ('help', 'h', '?') or cmd is None:
-        build_parser().print_help()
+        topic = list(getattr(args, 'topic', None) or [])
+        try:
+            build_parser().parse_args([*topic, '--help'])
+        except SystemExit as shown:         # argparse exits after a help (0), and on a topic it does not know
+            if shown.code:
+                _set_exit_code(1)
         return True
 
     # MMR_ROLE capability gate (defense-in-depth). This insertion covers the
@@ -3299,7 +3431,14 @@ def _dispatch(mmr: MMR, args: argparse.Namespace) -> bool:
                                           currency=args.currency, source=source,
                                           delayed=getattr(args, 'delayed', False))
             title = 'Snapshots' + (f' ({source})' if source != 'ib' else '')
-            print(_json_dumps({"data": results, "title": title}))
+            if _json_mode:
+                print(_json_dumps({"data": results, "title": title}))
+            else:
+                import pandas as pd
+                shown = ['symbol', 'last', 'change_pct', 'bid', 'ask', 'open', 'high', 'low', 'previous_close',
+                         'volume', 'exchange', 'currency']
+                frame = pd.DataFrame(results)
+                print_df(frame[[c for c in shown if c in frame.columns]], title=title)
 
         elif cmd == 'depth':
             _handle_depth(mmr, args)
@@ -3687,10 +3826,10 @@ def _dispatch(mmr: MMR, args: argparse.Namespace) -> bool:
             _handle_restore_ack(mmr, args)
 
         elif cmd in ('portfolio-snapshot', 'psnap'):
-            print_dict(mmr.portfolio_snapshot(), title='Portfolio Snapshot')
+            _print_portfolio_snapshot(mmr.portfolio_snapshot())
 
         elif cmd in ('portfolio-diff', 'pdiff'):
-            print_dict(mmr.portfolio_diff(), title='Portfolio Diff')
+            _print_portfolio_diff(mmr.portfolio_diff())
 
         elif cmd == 'stream':
             _handle_stream(args)
@@ -3723,6 +3862,9 @@ def _dispatch(mmr: MMR, args: argparse.Namespace) -> bool:
         print_status(f'Connection error: {e}', success=False)
     except ValueError as e:
         print_status(f'Error: {e}', success=False)
+        if 'is more than one listing' in str(e) and not _json_mode:
+            console.print('[dim]Name the listing (--currency USD is enough for most US stocks), or make a bare ticker '
+                          'mean it from now on: `universe add NAME TICKER --currency USD`[/dim]')
     except Exception as e:
         msg = str(e)
         # IB error 10197: another session (TWS, another API client) holds
@@ -3735,10 +3877,39 @@ def _dispatch(mmr: MMR, args: argparse.Namespace) -> bool:
                 'or pass --delayed to use 15-min delayed data.',
                 success=False,
             )
+        elif type(e).__name__ == 'BadResponse' and 'NOT_AUTHORIZED' in msg:
+            # (the word stays: skills/mmr-skill reads it to tell the plan)
+            print_status('Massive.com: your plan does not include this data (NOT_AUTHORIZED). '
+                         'Plans: https://massive.com/pricing', success=False)
         else:
-            print_status(f'{type(e).__name__}: {e}', success=False)
+            print_status(_twelvedata_words(e) or _ib_words(e) or f'{type(e).__name__}: {e}', success=False)
 
     return True
+
+
+def _ib_words(error: BaseException) -> Optional[str]:
+    from trader.listeners.ib_informational import refusal_in_words
+    return refusal_in_words(error)
+
+
+def _twelvedata_words(error: BaseException) -> Optional[str]:
+    """What a TwelveData refusal means, in a sentence; None for any other error.
+
+    Its client raises the reply's JSON as the error's text for some failures
+    and the bare message for others."""
+    if not type(error).__module__.startswith('twelvedata'):
+        return None
+    code, message = None, str(error)
+    try:
+        reply = json.loads(message)
+        code, message = reply['code'], str(reply['message'])
+    except (ValueError, KeyError, TypeError):
+        pass
+    if 'symbol' in message and ('missing or invalid' in message or 'not found' in message):
+        return 'TwelveData does not know this symbol (for a currency pair: EURUSD, or EUR USD)'
+    if code == 429 or 'api credits' in message.lower():
+        return f'TwelveData: over the requests-per-minute limit; wait a minute and ask again. Its answer: {message}'
+    return f'TwelveData: {message}' + (f' (code {code})' if code else '')
 
 
 def _order_status(trade) -> tuple:
@@ -4048,7 +4219,7 @@ def _print_trade_result(result, action: str, symbol: str):
         console.print(f'[red]{escape(str(action))} {escape(str(symbol))}: failed[/red]')
         if result.error:
             _print_words(f'  {result.error}', 'red')
-        if result.exception:
+        if result.exception and str(result.exception) not in str(result.error or ''):
             _print_words(f'  {result.exception}', 'red')
         if outcome is not None:
             console.print(f'[yellow]  reduction order(s) working: {escape(str(reduction_ids))}[/yellow]')
@@ -4128,6 +4299,29 @@ def _proposal_group_warning(mmr: MMR, proposal_id, group) -> Optional[str]:
     except Exception:
         return None
     return str(warning) if warning else None
+
+
+def _opens_beyond_holding(mmr: MMR, proposal_id) -> Optional[dict]:
+    """What of the proposal just made is no exit (``MMR.opens_beyond_holding``).
+    A report about a stored proposal: a read that fails is no error of the command."""
+    try:
+        beyond = mmr.opens_beyond_holding(proposal_id)
+    except Exception as ex:
+        logging.debug('propose: the holding could not be compared with proposal %s: %s', proposal_id, ex)
+        return None
+    return beyond if isinstance(beyond, dict) else None
+
+
+def _beyond_holding_words(action: str, symbol: str, beyond: dict) -> str:
+    held, opens = beyond['held'], beyond['opens']
+    side = 'short' if str(action).upper() == 'SELL' else 'long'
+    size = f' of {figure_in_full(opens)}' if opens else ''
+    if held == 0:
+        return f'warning: no {symbol} is held: this sale would OPEN a short position{size}'
+    if (held < 0) == (side == 'short'):
+        return f'warning: {symbol} is already short {figure_in_full(abs(held))}: this sale would add to the short'
+    return (f'warning: {figure_in_full(abs(held))} {symbol} {"held" if held > 0 else "held short"}: '
+            f'the rest of this order would OPEN a {side} position{size}')
 
 
 def _pending_duplicates(mmr: MMR, proposal_id) -> Optional[list]:
@@ -4262,6 +4456,8 @@ def _handle_propose(mmr: MMR, args: argparse.Namespace):
                 'engine': 'google_news',
                 'max_results': int(args.enrich_news_limit),
             }, timeout=30.0)
+            if _search_not_answered(search_body):
+                raise RuntimeError(_search_not_answered(search_body))
             results = search_body.get('results') or []
             blocks = []
             for r in results[:int(args.enrich_news_limit)]:
@@ -4338,6 +4534,7 @@ def _handle_propose(mmr: MMR, args: argparse.Namespace):
     # such group).
     group_warning = _proposal_group_warning(mmr, proposal_id, getattr(args, 'group', ''))
     duplicates = _pending_duplicates(mmr, proposal_id)
+    beyond = _opens_beyond_holding(mmr, proposal_id)
 
     if _json_mode:
         # Fetch the stored proposal to get sizing_result from metadata
@@ -4363,6 +4560,10 @@ def _handle_propose(mmr: MMR, args: argparse.Namespace):
             # Other proposals still PENDING for this instrument and side: each
             # one approved is one more order. null: they could not be read.
             'pending_duplicates': duplicates,
+            # {held, opens}: the part of a sale beyond what is held opens a
+            # short (of a purchase, beyond the short it covers). null: there is
+            # none, or the position could not be read.
+            'opens_beyond_holding': beyond,
         }
         if option is not None and detail:
             # The contract as IB has just confirmed it for the review block
@@ -4381,7 +4582,7 @@ def _handle_propose(mmr: MMR, args: argparse.Namespace):
     if option is not None:
         summary = f'{args.action} {args.quantity:g} contract(s) of {MMR.option_words(args.symbol.upper(), *option)}'
     elif args.quantity:
-        summary += f' x{args.quantity}'
+        summary += f' x{figure_in_full(args.quantity)}'
     elif args.amount:
         summary += f' {_amount_text(args.amount)}'
     summary += f' ({order_type}'
@@ -4407,6 +4608,8 @@ def _handle_propose(mmr: MMR, args: argparse.Namespace):
             logging.debug('propose: the stored option proposal could not be read back: %s', ex)
     if group_warning:
         console.print(f'[yellow]warning: {escape(group_warning)}[/yellow]')
+    if beyond:
+        _print_words(_beyond_holding_words(args.action, args.symbol, beyond), 'yellow')
     if duplicates:
         _print_words(f'warning: already pending for {args.action} {args.symbol}: '
                      + ', '.join(f'#{other["proposal_id"]}' for other in duplicates)
@@ -4630,7 +4833,9 @@ def _handle_proposals(mmr: MMR, args: argparse.Namespace):
         if exit_desc:
             console.print(f'  +{exit_desc}', end='', emoji=False)
         if status_filter is None:
-            console.print(f'  [{sc}]{escape(str(p.status))}[/{sc}]', end='', emoji=False)
+            # A Text, not a line that begins in red: that is how this console
+            # knows a failure, and a listing with a rejected proposal exited 1.
+            console.print(Text(f'  {p.status}', style=sc), end='')
         if p.status == 'EXECUTED':
             console.print(f'  {_outcome_markup(outcomes.get(p.id, {}).get("outcome", "unknown"))}', end='')
         console.print()
@@ -6568,10 +6773,27 @@ def _handle_logs(args: argparse.Namespace):
     files_to_read = all_files[:20]
 
     # Parse log lines: "2026-03-12 14:43:46,123::module::LEVEL::message"
-    log_line_re = re.compile(r'^(\d{4}-\d{2}-\d{2}\s+\d{2}:\d{2}:\d{2}),?\d*::(.+?)::(\w+)::(.*)$')
+    log_line_re = re.compile(r'^(\d{4}-\d{2}-\d{2}\s+\d{2}:\d{2}:\d{2}),?(\d*)::(.+?)::(\w+)::(.*)$')
     entries = []
+    # One record is written to several files (the service's own, trader_<ts>.log,
+    # errors_<ts>.log, debug.log), and each copy was listed: three identical
+    # lines for one event, a third of the --tail asked for. The n-th occurrence
+    # in one file and the n-th in another are the same record; a line that was
+    # really logged twice is twice in one file, and is kept twice.
+    listed = set()
 
     for filepath in files_to_read:
+        occurrence: collections.Counter = collections.Counter()
+
+        def keep(entry):
+            if level_priority.get(entry['level'], 0) < min_level:
+                return
+            record = (entry['timestamp'], entry.pop('ms'), entry['module'], entry['level'], entry['message'])
+            occurrence[record] += 1
+            if record + (occurrence[record],) not in listed:
+                listed.add(record + (occurrence[record],))
+                entries.append(entry)
+
         try:
             with open(filepath, 'r', encoding='utf-8', errors='replace') as f:
                 current_entry = None
@@ -6579,21 +6801,22 @@ def _handle_logs(args: argparse.Namespace):
                     m = log_line_re.match(line)
                     if m:
                         # Flush previous multiline entry
-                        if current_entry and level_priority.get(current_entry['level'], 0) >= min_level:
-                            entries.append(current_entry)
+                        if current_entry:
+                            keep(current_entry)
                         current_entry = {
                             'timestamp': m.group(1),
-                            'module': m.group(2),
-                            'level': m.group(3),
-                            'message': m.group(4).strip(),
+                            'ms': m.group(2),
+                            'module': m.group(3),
+                            'level': m.group(4),
+                            'message': m.group(5).strip(),
                             'source': os.path.basename(filepath),
                         }
                     elif current_entry:
                         # Continuation of multiline message
                         current_entry['message'] += '\n' + line.rstrip()
                 # Flush last entry
-                if current_entry and level_priority.get(current_entry['level'], 0) >= min_level:
-                    entries.append(current_entry)
+                if current_entry:
+                    keep(current_entry)
         except Exception:
             continue
 
@@ -6652,11 +6875,14 @@ def _handle_risk(mmr: MMR, args: argparse.Namespace):
 
     _risk_descriptions = {
         'max_position_size_pct': 'Max single position as % of portfolio (0.1 = 10%)',
-        'max_daily_loss': 'Max allowed daily loss in $ before blocking new orders',
+        'max_daily_loss': 'Max daily loss before new openings are blocked (account base currency)',
         'max_open_orders': 'Max number of simultaneous open orders',
         'max_signals_per_hour': 'Max strategy signals allowed per hour (rate limit)',
         'max_leverage': 'Max leverage ratio (1.0 = cash only, 2.0 = 2x margin)',
         'min_margin_cushion': 'Min margin cushion (excess liquidity / net liquidity)',
+        'max_daily_open_notional': 'Max value opened per day, all owners (0 = off)',
+        'max_daily_open_notional_per_strategy': 'Max value opened per day by one strategy (0 = off)',
+        'max_opening_orders_per_hour': 'Max opening orders per hour for the account (0 = off)',
     }
 
     changed: Optional[str] = None
@@ -6771,14 +6997,31 @@ def _handle_session(mmr: MMR, args: argparse.Namespace):
                 print_status(f'Invalid risk level: {value} (choose conservative/moderate/aggressive)', success=False)
                 return
             cfg.risk_level = value
-        elif key == 'base':
-            cfg.base_position_usd = float(value)
-        elif key == 'base_pct':
-            cfg.base_position_pct = float(value)
-        elif key == 'daily_loss_limit':
-            cfg.daily_loss_limit_usd = float(value)
+        else:
+            # Every figure was saved as typed: -5, nan (which no comparison
+            # stops) and `base_pct 3`, three times the account.
+            try:
+                number = float(value)
+            except ValueError:
+                number = math.nan
+            wanted = {'base': 'an amount above zero, in the account base currency',
+                      'base_pct': 'a fraction of net liquidation from 0 to 1 (0.03 = 3%; 0 uses the fixed base)',
+                      'daily_loss_limit': 'an amount of zero or more, in the account base currency'}[key]
+            if not (math.isfinite(number) and number >= 0) or (key == 'base' and number == 0) or (
+                    key == 'base_pct' and number > 1):
+                print_status(f'session set {key}: {value!r} is not {wanted}; nothing was changed', success=False)
+                return
+            if key == 'base':
+                cfg.base_position_usd = number
+            elif key == 'base_pct':
+                cfg.base_position_pct = number
+            else:
+                cfg.daily_loss_limit_usd = number
         cfg.save()
         print_status(f'Set {key} = {value}')
+        if key == 'base' and cfg.base_position_pct > 0 and not _json_mode:
+            console.print(f'[yellow]base_pct is {cfg.base_position_pct:.1%} of net liquidation and is used instead of '
+                          f'this amount. `session set base_pct 0` puts the amount in force.[/yellow]')
         return
 
     if action == 'reset':
@@ -6815,7 +7058,8 @@ def _handle_session(mmr: MMR, args: argparse.Namespace):
     base_ccy = summary.get('base_currency') or ''
 
     def _money(value) -> str:
-        return f'${value:,.0f} {base_ccy}' if base_ccy else f'${value:,.0f}'
+        figure = f'{"-" if value < 0 else ""}${abs(value):,.0f}'
+        return f'{figure} {base_ccy}' if base_ccy else figure
 
     # Config section
     cfg = summary['config']
@@ -6851,7 +7095,7 @@ def _handle_session(mmr: MMR, args: argparse.Namespace):
         port_table.add_row('Position Value', _cell(_money(port["gross_position_value"])))
         port_table.add_row('Available Funds', _cell(_money(port["available_funds"])))
         pnl_color = 'green' if port['daily_pnl'] >= 0 else 'red'
-        pnl_sign = '+' if port['daily_pnl'] > 0 else ''
+        pnl_sign = '+' if port['daily_pnl'] > 0 else '-' if port['daily_pnl'] < 0 else ''
         # The account's currency, or - when a rate is missing - each position's
         # PnL in its instrument's currency, added up. Say which.
         pnl_ccy = port.get('daily_pnl_currency')
@@ -6859,7 +7103,7 @@ def _handle_session(mmr: MMR, args: argparse.Namespace):
             pnl_unit = f' ({"+".join(port.get("daily_pnl_currencies") or [])} added, not converted)'
         else:
             pnl_unit = f' {pnl_ccy}' if pnl_ccy else ''
-        port_table.add_row('Daily P&L', f'[{pnl_color}]{pnl_sign}${port["daily_pnl"]:,.0f}[/{pnl_color}]{escape(str(pnl_unit))}')
+        port_table.add_row('Daily P&L', f'[{pnl_color}]{pnl_sign}${abs(port["daily_pnl"]):,.0f}[/{pnl_color}]{escape(str(pnl_unit))}')
         port_table.add_row('Exposure', f'{port["exposure_pct"]:.0%}')
         port_table.add_row('Positions', _cell(str(port['position_count'])))
         if port['pending_proposal_value'] > 0:
@@ -7065,6 +7309,7 @@ def _handle_strategies_list(mmr: MMR):
     # Try to map conIds back to symbols using local universes for a friendlier
     # display. Falls back to raw ids on any error.
     sym_lookup = {}
+    catalogue_read = False
     try:
         from trader.container import Container as _Container
         from trader.data.universe import UniverseAccessor as _UA
@@ -7073,6 +7318,7 @@ def _handle_strategies_list(mmr: MMR):
         for uname in accessor.list_universes_count().keys():
             for d in accessor.get(uname).security_definitions:
                 sym_lookup[d.conId] = d.symbol
+        catalogue_read = True
     except Exception:
         pass
 
@@ -7127,6 +7373,14 @@ def _handle_strategies_list(mmr: MMR):
         )
 
     console.print(table)
+    in_error = [row for _, row in df.iterrows() if str(row.get('state', '')) == 'ERROR']
+    unknown = [str(row.get('name', '?')) for row in in_error
+               if catalogue_read and any(c not in sym_lookup for c in (row.get('conids') or []))]
+    if unknown:
+        _print_words(f'In no local universe, so without bars: the instruments of {", ".join(unknown)}. Add them '
+                     f'(`universe add NAME TICKER ... --currency USD`), then restart the services.', 'yellow')
+    if len(in_error) > len(unknown):
+        _print_words('Why a strategy is in ERROR: `logs --service strategy --level ERROR`.', 'yellow')
     flagged = [(n, e) for n, e in edges.items()
                if e is not None and e.get('edge_credible') is False]
     for n, e in flagged:
@@ -7521,13 +7775,22 @@ def _handle_strategies_from_config():
 
 def _handle_strategy_create(args: argparse.Namespace):
     """Create a strategy template file."""
+    import keyword
     name = args.name
     directory = getattr(args, 'directory', 'strategies')
 
     # Convert snake_case name to CamelCase class name
     class_name = ''.join(word.capitalize() for word in name.split('_'))
+    # Both have to be names Python takes: "bad name" wrote `class Bad name`.
+    if any(not text.isidentifier() or keyword.iskeyword(text) for text in (name, class_name)):
+        print_status(f'{name!r} cannot name a strategy: use letters, digits and underscores '
+                     f'(my_strategy makes strategies/my_strategy.py with class MyStrategy)', success=False)
+        return
 
-    dir_path = Path(directory)
+    # With the stack in Docker this is the only command of the family that
+    # runs on the host: the file goes into this checkout, wherever it is typed.
+    in_docker = _container_for_command('strategies') is not None
+    dir_path = Path(CHECKOUT, directory) if in_docker else Path(directory)
     dir_path.mkdir(parents=True, exist_ok=True)
     file_path = dir_path / f'{name}.py'
 
@@ -7591,6 +7854,9 @@ class {class_name}(Strategy):
 
     file_path.write_text(template)
     print_status(f'Created strategy: {file_path} (class: {class_name})')
+    if in_docker and not _json_mode:
+        console.print('[dim]The container runs its own copy of the checkout: after editing the file run '
+                      '`./run.sh sync`, then backtest, gauntlet and deploy it.[/dim]')
 
 
 # ------------------------------------------------------------------
@@ -12144,9 +12410,10 @@ def _handle_sweep_run(args: argparse.Namespace):
         est_per_job_seconds = 90
         total_cpu_seconds = total_jobs * est_per_job_seconds
         # Effective wall time if you ran each sweep at its own concurrency.
+        # In whole rounds: one job takes a job's time however many could run
+        # beside it.
         wall_seconds = sum(
-            max(1, len(p['jobs'])) * est_per_job_seconds
-            / _auto_concurrency(p['spec']['concurrency'])
+            math.ceil(len(p['jobs']) / _auto_concurrency(p['spec']['concurrency'])) * est_per_job_seconds
             for p in per_sweep_plans
         )
         plan: Dict[str, Any] = {
@@ -14106,6 +14373,17 @@ def _handle_data(args: argparse.Namespace):
 
 
 _SUMMARY_DISPLAY_TZ = 'America/New_York'
+_SUMMARY_CLOCK = '(times in New York)'
+
+
+def _summary_time(stamp) -> str:
+    """A stored bar's time on the one clock both inventories show. `history list` showed the
+    machine's, beside `data summary`'s New York time, and neither said which it was."""
+    import pandas as pd
+    if pd.isna(stamp):
+        return ''
+    stamp = pd.Timestamp(stamp)
+    return str(stamp.tz_convert(_SUMMARY_DISPLAY_TZ) if stamp.tzinfo else stamp)[:19]
 
 
 def _conid_symbol_map(accessor) -> Dict[int, str]:
@@ -14229,7 +14507,7 @@ def _handle_data_summary():
     if df is None:
         print_status('duckdb_path not configured', success=False)
         return
-    print_df(df, title='Data Summary')
+    print_df(df, title='Data Summary' if _json_mode else f'Data Summary {_SUMMARY_CLOCK}')
 
 
 def _handle_data_query(args: argparse.Namespace):
@@ -14618,8 +14896,10 @@ def _handle_data_download(args: argparse.Namespace):
     # in the local universe so rows end up conId-keyed (instead of strings
     # like "JPM"). Without this, tickers the user hasn't explicitly added to
     # a universe get persisted under their symbol string and show up with
-    # a blank conId in `data summary`. Timeout is kept tight (1s) so a
-    # misconfigured or down trader_service doesn't make the CLI look hung.
+    # a blank conId in `data summary`. The PROBE is kept tight (1s) so a
+    # misconfigured or down trader_service doesn't make the CLI look hung; the
+    # question itself is IB's to answer, which took 2.6 s for BHP - with the
+    # probe's second it was always refused.
     rpc_mmr = None
     candidate = None
     try:
@@ -14627,11 +14907,11 @@ def _handle_data_download(args: argparse.Namespace):
         candidate = MMR(
             rpc_address=cfg.get('zmq_rpc_server_address'),
             rpc_port=cfg.get('zmq_rpc_server_port'),
-            timeout=1,
+            timeout=30,
         )
         candidate.connect()
         # Soft probe — if trader_service isn't up, skip silently
-        candidate._rpc.rpc().get_status()  # type: ignore[attr-defined]
+        candidate._rpc.rpc(timeout=1).get_status()  # type: ignore[attr-defined]
         rpc_mmr = candidate
     except Exception:
         # connect() may have opened a socket before the probe failed — close the
@@ -15681,9 +15961,18 @@ def _handle_data_refresh(args: argparse.Namespace):
             continue
 
         uni = accessor.get(universe_name)
+        if (uni is None or not uni.security_definitions) and spec.get('optional') is True:
+            # A job of the template, on an install where nobody has made its
+            # universe yet: every night was a failed job until then.
+            results.append({'job': job_name, 'success': True, 'skipped': True,
+                            'reason': f'universe {universe_name!r} is not set up (the job is optional). To use it: '
+                                      f'`mmr universe add {universe_name} SYMBOL ... --exchange X --currency C`'})
+            continue
         if uni is None or not uni.security_definitions:
             results.append({'job': job_name, 'success': False,
-                            'error': f'universe {universe_name!r} is empty or missing'})
+                            'error': f'universe {universe_name!r} is empty or missing: fill it with '
+                                     f'`mmr universe add {universe_name} SYMBOL ... --exchange X --currency C`, '
+                                     f'or take the job out of data_refresh.yaml'})
             continue
 
         if not source:
@@ -15758,22 +16047,26 @@ def _handle_data_refresh(args: argparse.Namespace):
             results.append({'job': job_name, 'success': False,
                             'error': f'{type(ex).__name__}: {ex}'})
 
-    ok = sum(1 for r in results if r['success'])
-    fail = len(results) - ok
+    skipped = sum(1 for r in results if r.get('skipped'))
+    ok = sum(1 for r in results if r['success']) - skipped
+    fail = len(results) - ok - skipped
     if _json_mode:
         print(_json_dumps({
             'success': fail == 0,
-            'ok': ok, 'failed': fail,
+            'ok': ok, 'failed': fail, 'skipped': skipped,
             'results': results,
         }))
     else:
         for r in results:
+            if r.get('skipped'):
+                console.print(f'  [yellow]–[/] {escape(str(r["job"]))}: skipped, {escape(str(r["reason"]))}')
+                continue
             mark = '[green]✓[/]' if r['success'] else '[red]✗[/]'
             detail = (f"{r.get('symbols','?')} syms via {r.get('source','?')}"
                       if r['success'] else r.get('error', '?'))
             console.print(f'  {mark} {escape(str(r["job"]))}: {escape(str(detail))}')
         console.print(f'[bold]{ok}/{len(results)} jobs ok[/]'
-                      + (f', {fail} failed' if fail else ''))
+                      + (f', {fail} failed' if fail else '') + (f', {skipped} skipped' if skipped else ''))
 
     # One-shot mode (cron, or a shell): non-zero exit on failure, matching
     # `verify`. Without this the batch printed its failures and still exited 0,
@@ -16060,8 +16353,6 @@ def _handle_data_audit(args: argparse.Namespace):
         have_splits = True
     except Exception:
         have_splits = False
-        _note('corporate_splits table not found — large jumps reported '
-              'unclassified (run scripts/fetch_splits.py)')
 
     # A series keyed by its TICKER rather than its conId. Not a bar defect, so
     # no per-bar rule can find it - but it is a store defect with the same
@@ -16163,6 +16454,19 @@ def _handle_data_audit(args: argparse.Namespace):
             print_status(f'unreadable baseline {DATA_QUALITY_BASELINE}: {ex}', success=False)
             return
 
+    if not have_splits:
+        # A failing note only when there IS a jump nobody could classify. With
+        # none there is nothing unclassified, and a new install failed its
+        # nightly audit for a table it had no use for yet.
+        words = ('corporate_splits table not found — large jumps reported '
+                 'unclassified (run scripts/fetch_splits.py)')
+        if any(k.endswith('|large_jump') and v for k, v in current.items()):
+            _note(words)
+        else:
+            advisories.append('corporate_splits table not found (scripts/fetch_splits.py): no large jump is '
+                              'stored, so nothing needed it (not a finding)')
+            if not _json_mode:
+                console.print(f'[dim]{escape(advisories[-1])}[/dim]')
     if getattr(args, 'update_baseline', False):
         DATA_QUALITY_BASELINE.write_text(_json.dumps({
             'note': ('Accepted data-quality violation counts, per '
@@ -16272,6 +16576,7 @@ def _handle_data_status(now=None):
     store = DuckDBDataStore(history_path)
     now = now or dt.datetime.now(dt.timezone.utc)
     calendars: Dict[tuple, Any] = {}
+    venues: Dict[str, str] = {}
 
     rows = []
     for job_name, spec in cfg['jobs'].items():
@@ -16283,6 +16588,7 @@ def _handle_data_status(now=None):
         row = _job_freshness(sec_defs, last_bars, bar_size, now,
                              calendar_for=lambda sd: _cached_calendar_for(sd, calendars))
         rows.append({'job': job_name, 'universe': universe_name or '—', **row})
+        venues[job_name] = str(getattr(sec_defs[0], 'timeZoneId', '') or '') if sec_defs else ''
 
     if _json_mode:
         print(_json_dumps({'data': rows, 'title': 'Data Refresh Status'}))
@@ -16299,8 +16605,8 @@ def _handle_data_status(now=None):
     table.add_column('stale', justify='right')
     for r in rows:
         cov = f"{r['covered']}/{r['total']}"
-        newest = r['last_bar_newest'][:10] if r['last_bar_newest'] else '—'
-        oldest = r['last_bar_oldest'][:10] if r['last_bar_oldest'] else '—'
+        newest = _session_date(r['last_bar_newest'], venues[r['job']])
+        oldest = _session_date(r['last_bar_oldest'], venues[r['job']])
         behind = '—' if r['stale_days_max'] is None else str(r['stale_days_max'])
         stale = f"{r['stale_count']} (>{r['stale_threshold_sessions']})"
         style = ('red' if r['stale_count'] > 0 or r['covered'] == 0
@@ -16310,6 +16616,18 @@ def _handle_data_status(now=None):
                       _cell(newest), f'[{style}]{escape(str(oldest))}[/{style}]',
                       f'[{style}]{escape(str(behind))}[/{style}]', f'[{style}]{escape(str(stale))}[/{style}]')
     console.print(table)
+
+
+def _session_date(iso: Optional[str], timezone: str) -> str:
+    """The day of a bar at its venue. In UTC the evening bars of New York
+    carry tomorrow's date and a Sydney daily bar yesterday's."""
+    import pandas as pd
+    if not iso:
+        return '—'
+    stamp = pd.Timestamp(iso)
+    if stamp.tzinfo is not None:
+        stamp = stamp.tz_convert(timezone or 'America/New_York')
+    return str(stamp.date())
 
 
 def _staleness_threshold_sessions(bar_size: str) -> int:
@@ -16505,13 +16823,13 @@ def _handle_listen(mmr: MMR, args: argparse.Namespace):
             return
         if hasattr(tick, 'last') and hasattr(tick, 'bid') and hasattr(tick, 'ask'):
             symbol_name = tick.contract.symbol if hasattr(tick, 'contract') and tick.contract else args.symbol
-            console.print(
-                f'  {escape(str(symbol_name))}  '
-                f'bid={escape(str(getattr(tick, "bid", "")))}'
-                f'  ask={escape(str(getattr(tick, "ask", "")))}'
-                f'  last={escape(str(getattr(tick, "last", "")))}'
-                f'  vol={escape(str(getattr(tick, "volume", "")))}'
-            )
+
+            def shown(name):            # a field no tick has filled yet is "-", not "nan"
+                value = getattr(tick, name, '')
+                return '-' if value is None or value != value else str(value)
+
+            console.print(f'  {escape(str(symbol_name))}  bid={escape(shown("bid"))}  ask={escape(shown("ask"))}'
+                          f'  last={escape(shown("last"))}  vol={escape(shown("volume"))}')
         else:
             console.print(f'  {escape(str(tick))}')
 
@@ -16548,7 +16866,7 @@ def _handle_history(mmr: MMR, args: argparse.Namespace):
             return
 
         from rich.table import Table as RichTable
-        table = RichTable(title='Downloaded History')
+        table = RichTable(title=f'Downloaded History {_SUMMARY_CLOCK}')
         table.add_column('conId', style='dim')
         table.add_column('Symbol', style='cyan bold')
         table.add_column('Bar Size', style='green')
@@ -16557,8 +16875,8 @@ def _handle_history(mmr: MMR, args: argparse.Namespace):
         table.add_column('Rows', justify='right', style='yellow')
 
         for _, row in df.iterrows():
-            start_str = str(row['start'])[:19] if pd.notna(row['start']) else ''
-            end_str = str(row['end'])[:19] if pd.notna(row['end']) else ''
+            start_str = _summary_time(row['start'])
+            end_str = _summary_time(row['end'])
             table.add_row(
                 _cell(str(row['symbol'])),
                 _cell(row['name'] or '-'),
@@ -16630,6 +16948,10 @@ def _handle_history(mmr: MMR, args: argparse.Namespace):
             console.print(f"[dim]  {escape(str(task.get('symbol')))} {escape(str(task.get('start')))} → {escape(str(task.get('end')))}: "
                           f"{escape(str(task.get('rows', 0)))} rows written ({state})[/dim]")
 
+    if result['enqueued'] == 0 and not result.get('errors'):
+        console.print('[green]Nothing to download: every session of the window up to yesterday is stored '
+                      '(--force fetches it again).[/green]')
+        return
     console.print(
         f'[green]Done: {escape(str(result["enqueued"]))} enqueued, '
         f'{escape(str(result["completed"]))} completed, '
@@ -16713,6 +17035,14 @@ def _fmt_financial_value(val) -> str:
     return str(val)
 
 
+def _whole(value) -> Optional[int]:
+    """A year or a quarter as an integer; None when the vendor left it out."""
+    try:
+        return int(value)
+    except (TypeError, ValueError, OverflowError):
+        return None
+
+
 def _print_financial_df(df, title=None):
     """Render a financial DataFrame transposed: line items as rows, periods as columns."""
     if df is None or df.empty:
@@ -16728,9 +17058,11 @@ def _print_financial_df(df, title=None):
     # Build period labels from period_end (+ fiscal quarter if available)
     period_labels = []
     for _, row in df.iterrows():
-        label = str(row.get('period_end', ''))[:10]
-        fq = row.get('fiscal_quarter')
-        fy = row.get('fiscal_year')
+        # (Massive names the period period_end / fiscal_*, TwelveData fiscal_date
+        # / quarter / year: its columns had no heading, and a year read 2,026.)
+        label = str(row.get('period_end') or row.get('fiscal_date') or '')[:10]
+        fq = _whole(row.get('fiscal_quarter', row.get('quarter')))
+        fy = _whole(row.get('fiscal_year', row.get('year')))
         if fq is not None and fy is not None:
             label = f"Q{int(fq)} {int(fy)}"
         elif fy is not None:
@@ -16738,7 +17070,8 @@ def _print_financial_df(df, title=None):
         period_labels.append(label)
 
     # Columns to skip in the transposed view (metadata, not line items)
-    skip = {'cik', 'tickers', 'timeframe', 'filing_date', 'period_end', 'fiscal_year', 'fiscal_quarter'}
+    skip = {'cik', 'tickers', 'timeframe', 'filing_date', 'period_end', 'fiscal_year', 'fiscal_quarter',
+            'quarter', 'year'}
     line_items = [c for c in df.columns if c not in skip]
 
     table = Table(title=title, show_lines=False)
@@ -16830,12 +17163,8 @@ def _handle_financials(mmr: MMR, args: argparse.Namespace):
         # traceback. Preserve the underlying message which usually points
         # to the exact remediation ("wait for the next minute", "invalid
         # api key", etc.).
-        msg = str(e)
-        if 'api credits' in msg.lower() or 'rate limit' in msg.lower():
-            console.print(f'[red]TwelveData rate limit hit: {escape(str(msg))}[/red]')
-            console.print('[dim]Tip: wait ~60s, reduce --limit, or upgrade plan credits/min.[/dim]')
-        else:
-            console.print(f'[red]{escape(str(type(e).__name__))}: {escape(str(msg))}[/red]')
+        said = _twelvedata_words(e) or f'{type(e).__name__}: {e}'
+        console.print(f'[red]{escape(said)}[/red]')
 
 
 def _parse_relative_expiration(expr: str) -> int:
@@ -16873,7 +17202,7 @@ def _resolve_expiration(mmr: MMR, symbol: str, expiration_arg: str | None, defau
 
     Handles:
     - None → default (~default_days out, find closest available)
-    - '2026-03-20' → exact date (returned as-is)
+    - '2027-03-19' → exact date (returned as-is)
     - '90d', '3m', '6 months' → relative, find closest available expiration
 
     Returns the resolved expiration string, or None if no expirations found.
@@ -16962,6 +17291,23 @@ def _news_service_post(path: str, payload: dict, timeout: float = 120.0) -> dict
     return r.json()
 
 
+def _search_not_answered(body: dict) -> Optional[str]:
+    """Why a search that came back empty is no answer, or None when it is one:
+    the service reports an engine that refused beside an empty list."""
+    failures = body.get('engine_failures') or {}
+    if body.get('results') or not (failures or body.get('rate_limited')):
+        return None
+    said = ', '.join(f'{engine}: {why}' for engine, why in failures.items()) or 'rate limited'
+    return (f'the search was not answered ({said}). '
+            + ('The search provider is over its request limit; try later' if body.get('rate_limited')
+               else 'This does not say that there is no news'))
+
+
+def _fetched_by(body: dict) -> str:
+    """Which fetcher read the page. The service states it on the article."""
+    return str((body.get('article') or {}).get('fetcher_source') or body.get('fetcher_source') or '')
+
+
 def _handle_news_fetch(args: argparse.Namespace):
     """`mmr news fetch URL` — scrape one article via the news service."""
     _news_service_health_or_die()
@@ -16989,7 +17335,7 @@ def _handle_news_fetch(args: argparse.Namespace):
         return
     title = article.get('title') or '(no title)'
     md = article.get('markdown', '')
-    src = body.get('fetcher_source') or '?'
+    src = _fetched_by(body) or '?'
     # rich's markup parser will try to interpret []s in the source if we
     # don't disable it — Wikipedia's IPA pronunciation like
     # ``[/ˈpælənˌtɪər/]`` crashes with MarkupError. Title also goes
@@ -17018,6 +17364,11 @@ def _handle_news_search(args: argparse.Namespace):
         print_status(f'search failed: {type(ex).__name__}: {ex}', success=False)
         return
     results = body.get('results') or []
+    unanswered = _search_not_answered(body)
+    if unanswered:
+        hint = '' if args.engine == 'ddg' else ', or --engine ddg'
+        print_status(unanswered + (hint if body.get('rate_limited') else ''), success=False)
+        return
     if _json_mode:
         print(_json_dumps({'data': results, 'title': f'Search: {query!r}'}))
         return
@@ -17054,7 +17405,7 @@ def _handle_news_enrich(args: argparse.Namespace):
         return
     results = body.get('results') or []
     if not results:
-        print_status(f'no search results for {ticker}', success=False)
+        print_status(_search_not_answered(body) or f'no search results for {ticker}', success=False)
         return
     # Scrape each URL serially via the cached path — keeps it simple. The
     # service itself is parallel-aware (cache-replay is fast).
@@ -17071,12 +17422,12 @@ def _handle_news_enrich(args: argparse.Namespace):
             enriched.append({
                 'title': article.get('title') or r.get('title') or '',
                 'url': url,
-                'source': r.get('source') or s.get('fetcher_source') or '',
+                'source': r.get('source') or _fetched_by(s),
                 'published_at': r.get('published_at') or '',
                 'markdown_chars': len(article.get('markdown', '')),
                 'markdown_preview': (article.get('markdown', '') or '')[:500],
                 'ok': bool(s.get('ok')),
-                'fetcher': s.get('fetcher_source') or '',
+                'fetcher': _fetched_by(s),
             })
         except Exception as ex:
             enriched.append({'title': r.get('title', ''), 'url': url, 'ok': False, 'error': str(ex)})
@@ -17163,6 +17514,9 @@ def _handle_news_universe(args: argparse.Namespace):
         except Exception as ex:
             return {'symbol': symbol, 'error': str(ex), 'articles': []}
 
+        unanswered = _search_not_answered(sb)
+        if unanswered:
+            return {'symbol': symbol, 'error': unanswered, 'articles': []}
         results = sb.get('results') or []
         fresh = [r for r in results if _is_fresh(r.get('published_at'))][:args.limit]
         articles = []
@@ -17195,14 +17549,22 @@ def _handle_news_universe(args: argparse.Namespace):
         futs = {pool.submit(_scan_one, s): s for s in symbols}
         for fut in as_completed(futs):
             row = fut.result()
-            if row.get('count', 0) > 0 or args.show_empty:
+            if row.get('count', 0) > 0 or args.show_empty or row.get('error'):
                 rows.append(row)
 
     rows.sort(key=lambda r: (-(r.get('count') or 0), r['symbol']))
+    failed = [r for r in rows if r.get('error')]
+    if failed and len(failed) == len(symbols):
+        print_status(f'none of the {len(symbols)} symbols could be searched: {failed[0]["error"]}', success=False)
+        return
 
     if _json_mode:
         print(_json_dumps({'data': rows, 'title': f'News-universe: {args.universe}'}))
         return
+    if failed:
+        _print_words(f'{len(failed)} of {len(symbols)} symbols could not be searched '
+                     f'({", ".join(r["symbol"] for r in failed)}): {failed[0]["error"]}', 'yellow')
+        rows = [r for r in rows if not r.get('error')]
 
     if not rows:
         console.print(
@@ -17276,10 +17638,10 @@ def _handle_news(mmr: MMR, args: argparse.Namespace):
                     sentiment = ins.get('sentiment', '')
                     color = 'green' if sentiment == 'positive' else 'red' if sentiment == 'negative' else 'yellow'
                     reasoning = ins.get('reasoning', '')
-                    console.print(
-                        f'  [{color}]{escape(str(ins.get("ticker", "")))}: {escape(str(sentiment))}[/{color}]'
-                        f'{escape(str("  — " + reasoning if reasoning else ""))}'
-                    )
+                    # (a Text: a line that begins in red is a failed command here,
+                    # and an article with a negative view is not one)
+                    console.print(Text(f'  {ins.get("ticker", "")}: {sentiment}', style=color)
+                                  + Text(f'  — {reasoning}' if reasoning else ''))
                 url = a.get('url', '')
                 if url:
                     console.print(f'[dim]{escape(str(url))}[/dim]')
@@ -17448,6 +17810,16 @@ def _handle_options(mmr: MMR, args: argparse.Namespace):
         console.print(f'[yellow]Unknown options action: {escape(str(action))}[/yellow]')
 
 
+def _with_a_readable_time(quote):
+    """The quote with its ``timestamp`` as a time, for people: TwelveData states seconds
+    since 1970. The --json document keeps the vendor's number."""
+    stamp = quote.get('timestamp') if isinstance(quote, dict) else None
+    if _json_mode or type(stamp) is not int:
+        return quote
+    import datetime as dt
+    return {**quote, 'timestamp': dt.datetime.fromtimestamp(stamp, dt.timezone.utc).strftime('%Y-%m-%d %H:%M:%S UTC')}
+
+
 def _handle_forex(mmr: MMR, args: argparse.Namespace):
     """Forex data commands."""
     import logging as _logging
@@ -17462,7 +17834,7 @@ def _handle_forex(mmr: MMR, args: argparse.Namespace):
         if action in ('snapshot', 'snap'):
             source = getattr(args, 'source', 'ib')
             result = mmr.forex_snapshot(args.pair.upper(), source=source)
-            print_dict(result, title=f'Forex Snapshot: {args.pair.upper()} ({source})')
+            print_dict(_with_a_readable_time(result), title=f'Forex Snapshot: {args.pair.upper()} ({source})')
 
         elif action == 'snapshot-all':
             df = mmr.forex_snapshot_all()
@@ -17476,13 +17848,14 @@ def _handle_forex(mmr: MMR, args: argparse.Namespace):
         elif action == 'quote':
             source = getattr(args, 'source', 'ib')
             result = mmr.forex_quote(args.from_currency.upper(), args.to_currency.upper(), source=source)
-            print_dict(result, title=f'Forex Quote: {args.from_currency.upper()}/{args.to_currency.upper()} ({source})')
+            print_dict(_with_a_readable_time(result),
+                       title=f'Forex Quote: {args.from_currency.upper()}/{args.to_currency.upper()} ({source})')
 
         elif action == 'convert':
             source = getattr(args, 'source', 'massive')
             result = mmr.forex_convert(args.from_currency.upper(), args.to_currency.upper(), args.amount, source=source)
             title_src = f' ({source})' if source != 'massive' else ''
-            print_dict(result, title=f'Convert: {args.amount} {args.from_currency.upper()} → {args.to_currency.upper()}{title_src}')
+            print_dict(_with_a_readable_time(result), title=f'Convert: {args.amount} {args.from_currency.upper()} → {args.to_currency.upper()}{title_src}')
 
         else:
             console.print(f'[yellow]Unknown forex action: {escape(str(action))}[/yellow]')
@@ -17788,7 +18161,9 @@ def _handle_ideas(mmr: MMR, args: argparse.Namespace):
         source = 'movers'
 
     # --detail is shortcut for --fundamentals --news + company names
-    use_fundamentals = args.fundamentals or args.detail
+    # (IB has no fundamentals: there --detail means the rest, and only
+    # --fundamentals by name is refused.)
+    use_fundamentals = args.fundamentals or (args.detail and not args.location)
     use_news = args.news or args.detail
     use_names = args.detail
 
@@ -17950,6 +18325,13 @@ def _handle_ideas(mmr: MMR, args: argparse.Namespace):
 
     console.print(f'[bold]{escape(title)}[/bold]  ({len(df)} results)')
     _print_etp_summary()
+    shown = {str(ticker).upper() for ticker in df['ticker']} if 'ticker' in df.columns else set()
+    absent = [name for name in (args.tickers or []) if name.upper() not in shown
+              and name.upper() not in {str(row['ticker']).upper() for row in incomplete}]
+    if absent:
+        # Named on the line and gone without a word, when others were found.
+        console.print(f'[dim]Not in the list: {escape(", ".join(absent))}.[/dim]')
+        _print_looked_at()
     console.print()
 
     for _, row in df.iterrows():
@@ -18238,6 +18620,14 @@ def _handle_universe(mmr: MMR, args: argparse.Namespace):
         print_df(pd.DataFrame(rows), title=f'Universe: {args.name}')
 
     elif action == 'create':
+        # A name that is taken is refused (the owner's decision 9; BUG-97). It
+        # was written over with an empty universe and "Created": every row it
+        # held was gone. Asked of the stored names, as `delete` asks.
+        if args.name in accessor.library.list_symbols():
+            held = len(accessor.get(args.name).security_definitions)
+            print_status(f'Universe "{args.name}" already exists ({held} symbol(s)); nothing was changed. '
+                         f'To start it afresh: `mmr universe delete {args.name}`, then create it', success=False)
+            return
         accessor.update(Universe(args.name, []))
         console.print(f'[green]Created universe: {escape(str(args.name))}[/green]')
 
@@ -18348,6 +18738,16 @@ def _handle_universe(mmr: MMR, args: argparse.Namespace):
         csv_content = csv_path.read_text()
         count = accessor.update_from_csv_str(args.name, csv_content)
         console.print(f'[green]Imported {escape(str(count))} symbols into {escape(str(args.name))}[/green]')
+        # Stored all the same (what an import may store is not decided yet),
+        # and said: such a row names no instrument, and nothing can use it.
+        import csv
+        unnamed = [str(row.get('symbol') or '?') for row in csv.DictReader(csv_content.splitlines())
+                   if not str(row.get('conId') or '').strip().isdecimal()]
+        if unnamed:
+            _print_words(f'{len(unnamed)} of them state no conId (column `conId`, written like that) and name no '
+                         f'instrument: {", ".join(unnamed[:10])}{", ..." if len(unnamed) > 10 else ""}. Take each out '
+                         f'with `mmr universe remove {args.name} SYMBOL` and let IB resolve it: '
+                         f'`mmr universe add {args.name} SYMBOL --currency USD`', 'yellow')
 
     else:
         console.print(f'[yellow]Unknown universe action: {escape(str(action))}[/yellow]')
@@ -19141,8 +19541,10 @@ def repl(mmr: MMR):
         try:
             tokens = shlex.split(text)
         except ValueError:
-            console.print('[red]Invalid input[/red]')
+            console.print('[red]Invalid input: a quote is not closed[/red]')
             continue
+        if len(tokens) > 1 and tokens[0] == 'mmr':
+            tokens = tokens[1:]             # typed as in a shell, and as the documents write it
 
         try:
             args = parser.parse_args(tokens)
@@ -19185,7 +19587,18 @@ _LOCAL_ONLY_STRAT_ACTIONS = {'create', 'signals', 'backtest', 'pnl'}
 # this one (trader/cli_front.py): every local-only command but market-hours,
 # and the commands that go through the trader as well as the database.
 from trader.cli_front import DB_BACKED_COMMANDS as _DB_BACKED_COMMANDS  # noqa: E402
-from trader.cli_front import _forwarded_role_args, _run_proxied  # noqa: E402,F401
+from trader.cli_front import _forwarded_role_args, _run_proxied, reads_a_universe  # noqa: E402,F401
+from trader.cli_front import (CHECKOUT, note_on_the_typed_source, prepared_for, TYPED_SOURCE,  # noqa: E402
+                              writes_in_the_checkout)
+
+
+def _database_command(cmd: Optional[str], argv: List[str]) -> Optional[str]:
+    """The command the container is asked for as: ``cmd`` itself, ``universe``
+    for one that reads the database only for the universe its line names, or None
+    for one that writes a file of the checkout."""
+    if writes_in_the_checkout(argv):
+        return None
+    return 'universe' if cmd not in _DB_BACKED_COMMANDS and reads_a_universe(cmd, argv) else cmd
 
 
 def _container_for_command(cmd: Optional[str]) -> Optional[Tuple[str, str]]:
@@ -19223,19 +19636,20 @@ def _container_for_command(cmd: Optional[str]) -> Optional[Tuple[str, str]]:
 
 
 def _terminal_command(docker: str, name: str, tokens: List[str]) -> List[str]:
+    named, tokens = prepared_for(docker, name, tokens)
     return [docker, 'exec', '-i', '-t', '-u', 'trader', '-w', '/home/trader/mmr',
-            *_forwarded_role_args(), name, 'mmr', *tokens]
+            *_forwarded_role_args(), *named, name, 'mmr', *tokens]
 
 
 def _dispatch_repl(mmr: MMR, args: argparse.Namespace, tokens: List[str]) -> bool:
     """Run one command without replacing the prompt or replaying a failed request."""
     cmd = args.command
-    if cmd in _DB_BACKED_COMMANDS:
+    if _database_command(cmd, tokens) in _DB_BACKED_COMMANDS:
         refusal = _role_allows(cmd, args)
         if refusal:
             _print_role_refusal(refusal, bool(getattr(args, 'json', False)))
             return True
-        target = _container_for_command(cmd)
+        target = _container_for_command(_database_command(cmd, tokens))
         if target is not None:
             docker, name = target
             if sys.stdin.isatty() and sys.stdout.isatty():
@@ -19253,7 +19667,7 @@ def _dispatch_repl(mmr: MMR, args: argparse.Namespace, tokens: List[str]) -> boo
 
 def _maybe_proxy_to_container(cmd: Optional[str]) -> None:
     """Replace a one-shot command when the live DB is in the container."""
-    target = _container_for_command(cmd)
+    target = _container_for_command(_database_command(cmd, sys.argv[1:]))
     if target is None:
         return
     docker, name = target
@@ -19291,6 +19705,10 @@ def main():
                 _print_role_refusal(refusal, bool(getattr(args, 'json', False)))
                 sys.exit(_exit_code or 1)
         _maybe_proxy_to_container(cmd)
+        note = note_on_the_typed_source(os.environ)
+        os.environ.pop(TYPED_SOURCE, None)              # said once: a sweep's children inherit the rest
+        if note:
+            print(note, file=sys.stderr)
         is_local = cmd in _LOCAL_ONLY_COMMANDS
         if cmd in ('strategies', 'strat'):
             strat_action = getattr(args, 'strat_action', None)

@@ -12,9 +12,12 @@ from trader.data.fill_pairing import (  # noqa: F401
 )
 from typing import Any, Dict, List, Optional
 
+import contextlib
 import datetime as dt
 import json
 import logging
+import os
+import sqlite3
 
 
 class EventType(str, Enum):
@@ -235,6 +238,41 @@ class EventStore:
     # used to appear in `strategies pnl` as a strategy called "global".
     NON_STRATEGY_TAGS = ('', 'order', 'proposal', 'to_market', 'global', 'manual')
 
+    def _execution_times(self) -> Dict[str, dt.datetime]:
+        """When IB executed each fill, by ``ACCOUNT:execId``, on the clock of
+        the ``timestamp`` column (local, without a zone).
+
+        A fill's row is stamped when the trader heard of it. For one replayed
+        after a fresh install or an outage that is the moment of the
+        connection: every fill of a day carried the same second, and a trade of
+        yesterday counted as realized today (2026-12-22). IB's own time is on
+        the receipt in the order journal beside this database. For reports
+        only: no journal, or one that cannot be read, answers nothing and the
+        row's own time stands."""
+        path = os.path.realpath(os.path.expanduser(self.duckdb_path)) + '.execution.sqlite3'
+        if not os.path.exists(path):
+            return {}
+        times: Dict[str, dt.datetime] = {}
+        try:
+            with contextlib.closing(sqlite3.connect(path, timeout=2.0)) as conn:
+                conn.execute('PRAGMA query_only=ON')
+                receipts = conn.execute('SELECT identity, payload FROM broker_execution_receipts').fetchall()
+            for identity, payload in receipts:
+                stated = json.loads(payload).get('time')
+                at = dt.datetime.fromisoformat(stated) if stated else None
+                if at is not None and at.tzinfo is not None:
+                    times[identity] = at.astimezone().replace(tzinfo=None)
+        except (sqlite3.Error, ValueError, TypeError, AttributeError) as exc:
+            logging.debug('execution times not read from the order journal: %s', exc)
+        return times
+
+    @staticmethod
+    def _traded_at(recorded: dt.datetime, metadata: Any, times: Dict[str, dt.datetime]) -> dt.datetime:
+        if not times or not isinstance(metadata, dict) or not metadata.get('execId'):
+            return recorded
+        account = str(metadata.get('broker_identity') or '').partition(':')[0]
+        return times.get(f'{account}:{metadata["execId"]}', recorded)
+
     def realized_pnl_by_strategy(self, currency_of=None) -> dict:
         """Aggregate ORDER_FILLED events into per-strategy realized PnL.
 
@@ -279,6 +317,7 @@ class EventStore:
         # all-or-nothing per fill; annotate BOTH sides of a round trip or the
         # survivor shows up as an open lot / unmatched sell.
         kept, excluded = [], 0
+        times = self._execution_times() if rows else {}
         recorded: Dict[Any, set] = {}
         for r in (rows or []):
             try:
@@ -294,7 +333,7 @@ class EventStore:
                 # inventory movement in pairing, but never use a placeholder
                 # or explicitly unproven price as its cost basis.
                 kept.append((*r[:4], fill_price_or_none(
-                    r[4], price_evaluable=meta.get('price_evaluable', True)), r[5],
+                    r[4], price_evaluable=meta.get('price_evaluable', True)), self._traded_at(r[5], meta, times),
                     fill_order_key(meta, r[7])))
                 recorded.setdefault(r[1], set()).add(str(meta.get('currency') or ''))
         closed, open_lots, unmatched = pair_fills_long_only(kept)
@@ -333,7 +372,8 @@ class EventStore:
     def list_fills(self, strategy: Optional[str] = None,
                    limit: int = 100) -> List[TradingEvent]:
         """ORDER_FILLED events, newest first, with ids — the handles needed
-        to annotate/exclude specific fills from the PnL ledger."""
+        to annotate/exclude specific fills from the PnL ledger. ``timestamp``
+        is IB's time of the execution where the journal has it."""
         query = ("SELECT id, event_type, timestamp, strategy_name, conid, symbol, "
                  "action, quantity, price, order_id, signal_probability, "
                  "signal_risk, metadata FROM trading_events WHERE event_type = ?")
@@ -343,7 +383,11 @@ class EventStore:
             params.append(strategy)
         query += " ORDER BY timestamp DESC, id DESC LIMIT ?"
         params.append(limit)
-        return self._rows_to_events(self.db.execute(query, params, fetch='all') or [])
+        events = self._rows_to_events(self.db.execute(query, params, fetch='all') or [])
+        times = self._execution_times() if events else {}
+        for event in events:
+            event.timestamp = self._traded_at(event.timestamp, event.metadata, times)
+        return sorted(events, key=lambda event: (event.timestamp, event.id or 0), reverse=True)
 
     def set_fill_exclusion(self, event_ids: List[int], excluded: bool,
                            reason: str = '') -> int:

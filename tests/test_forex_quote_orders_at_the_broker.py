@@ -71,7 +71,7 @@ from catalogue_harness import (
 )
 from catalogue_order_world import World
 from command_harness import run_cli
-from trader.data.universe import UniverseAccessor
+from trader.data.universe import Universe, UniverseAccessor
 
 REPO = pathlib.Path(__file__).resolve().parent.parent
 
@@ -709,9 +709,13 @@ def the_row_is_removed_then_the_base_is_proposed_and_approved(t: Typing):
     t.cmd('approve', proposed['document']['data']['proposal_id'])
 
 
-def the_universe_is_created_over_then_the_base_is_sold(t: Typing):
+def the_universe_is_emptied_then_the_base_is_sold(t: Typing):
     t.quotes()
-    t.cmd('universe', 'create', 'portfolio', by_another_process=True)        # the real command: it empties it (BUG-97)
+    # `universe create portfolio` was the step that emptied it (BUG-97). The real command
+    # refuses a name that is taken (decision 9), so another process writes the empty one.
+    t.cmd('universe', 'create', 'portfolio', by_another_process=True)
+    assert t.world.catalogue() == {'portfolio': [EUR_GBP]}
+    another_process(t.world).update(Universe('portfolio', []))
     assert t.world.catalogue() == {'portfolio': []}
     t.cmd(*SELL_BASE, '--quantity', 20000)
 
@@ -791,8 +795,8 @@ SEQUENCES = {
     '[R04] the row is removed; the base is proposed and approved (proposal gate on)': dict(
         world=fx(gate=True), act=the_row_is_removed_then_the_base_is_proposed_and_approved,
         sent=[(*EUR_GBP, 'SELL', 20000.0, *APPROVED)], without=dict(sent=[(*EUR_USD, 'SELL', 20000.0, *APPROVED)])),
-    '[R05] `mmr universe create portfolio`; the base is sold (proposal gate on)': dict(
-        world=fx(gate=True), act=the_universe_is_created_over_then_the_base_is_sold, sent=[SELL_20000],
+    '[R05] the universe is written over empty; the base is sold (proposal gate on)': dict(
+        world=fx(gate=True), act=the_universe_is_emptied_then_the_base_is_sold, sent=[SELL_20000],
         without=dict(sent=[], says=GATE)),
     '[R06] the row is replaced by the USD pair; the base is sold (proposal gate on)': dict(
         world=fx(gate=True), act=the_row_is_replaced_by_the_usd_pair_then_the_base_is_sold, sent=[SELL_20000],
@@ -824,7 +828,7 @@ def test_today_the_order_after_a_quote_and_another_processs_catalogue_edit_is_th
         tmp_path, monkeypatch, name, how):
     """TODAY's sequences, pinned by name - every one in which the first version of the fix
     changed what reached the broker. An IB-source quote is typed; ANOTHER process edits the
-    catalogue (`mmr universe add / remove / create`, or a row removed or replaced); an order
+    catalogue (`mmr universe add / remove`, or rows removed or replaced); an order
     is typed by the bare base currency, or - beside a row filed under the six letters -
     spelled whole.
 
@@ -840,9 +844,8 @@ def test_today_the_order_after_a_quote_and_another_processs_catalogue_edit_is_th
     pair and its resting exit stayed.
 
     Nothing here says a bare base SHOULD mean the stored pair (BUG-71: decision 21b refuses
-    the spelling, and these sequences then end in that refusal with or without a quote), or
-    that `universe create` should empty a universe (BUG-97, decision 9). What this unit owes
-    is that a quote does to the order exactly what it did before the fix."""
+    the spelling, and these sequences then end in that refusal with or without a quote).
+    What this unit owes is that a quote does to the order exactly what it did before the fix."""
     sequence = SEQUENCES[name]
     world = a_world(tmp_path, monkeypatch, **sequence['world'])
     try:

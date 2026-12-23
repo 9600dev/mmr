@@ -1990,7 +1990,7 @@ carry tests only (D109, D129, D133).
 **Exits and protective orders:** none on this path. A refused removal leaves the catalogue as it was, so every later exit is answered as before with both listings stored ("remove with two listings lists conIds and requires --conid").
 
 **Not built / handed back:**
-- The `universe create` half: `universe create NAME` over a stored name still writes an empty universe over it and says `Created`. Building the refusal needs a landed test sequence in `tests/test_forex_quote_orders_at_the_broker.py` (R05, which types `universe create portfolio` over a stored universe as a fixture step) revised. May it be?
+- The `universe create` half: built on 2026-12-22, after the owner's answer. A name that is taken is refused, exit 1, nothing written; R05 of `tests/test_forex_quote_orders_at_the_broker.py` empties the universe by another process instead of by the command.
 - With `--conid` on a universe that has no rows the answer is the old `is empty`, exit 0.
 - Without `--conid`, a row of the same conId stored under another ticker goes too; with `--conid` it stays.
 
@@ -4716,7 +4716,7 @@ A readable row, a neighbour of a marker (`2147483646`, `2147483647.00`) and an a
 **Exits and protective orders:** not an order path: the two branches wrote nothing before and write nothing now. The existing real-stack file in which a universe is deleted before operator and strategy orders passes unchanged.
 
 **Not built / handed back:**
-- `universe create` still writes an empty universe over an existing name (BUG-97, a strict expected failure).
+- `universe create` over an existing name: refused since 2026-12-22 (BUG-97, the owner's answer).
 - `universe remove` from an unknown universe still answers `Universe "NAME" is empty`.
 - `universe show` of a stored universe with no rows prints a plain line under `--json`, not a document.
 
@@ -8183,7 +8183,7 @@ The reviewers' other notes for the owner, one line each:
 - `MMRHelpers.ib_data_farms` still calls `_py_prefix()` on the event loop, which can run a blocking container probe; a caller's cancellation releases its launch slot while the command is still running. `MMRHelpers.close_all_positions()` and `resize_positions()` still send nothing: they pass no `--yes` and the CLI refuses to ask a pipe. Acting only on an explicit `confirm=True` (decision 5a, BUG-65) is not built - landed tests require today's no-argument call; until it is, an agent liquidates through `cli('close-all-positions --yes')`. [C65, D78 batch 19]
 - When the cancel-all step RAISED, `mmr --json close-all-positions` prints the whole document since batch 26 (M2), with `cancel_all` = `{success: null, error}`: what that key should say for a call that raised is still not decided (it is among the reviewers' notes above). An executor report that names no status is printed `strategy None: None, NOT sent yet` and counted as not sent: is that the wanted reading? [C71 batch 14, M2 batch 26]
 - The command `protect` names for a position the summary does not list is a bare-ticker command: if the catalogue resolves the ticker to another listing than the held one, the server's exit-only endpoint refuses it. A `--conid` for `protect` (decision 38) would let the reply name the conId. Should `protect` match a ticker whatever its case? A summary row whose size is NaN still goes on to the SDK with a NaN quantity. [C72, batch 14]
-- `universe create NAME` over a stored name still writes an empty universe over it (the other half of decision 9): the refusal needs a landed fixture step revised. May it be? `universe remove` from an unknown universe still answers `is empty`; with `--conid`, a universe that has no rows answers `is empty`, exit 0; `universe show` of a stored universe with no rows prints a plain line under `--json`. [D99, C78]
+- `universe create NAME` over a stored name is refused since 2026-12-22 (the other half of decision 9; the owner's answer). `universe remove` from an unknown universe still answers `is empty`; with `--conid`, a universe that has no rows answers `is empty`, exit 0; `universe show` of a stored universe with no rows prints a plain line under `--json`. [D99, C78]
 - The end-of-batch summary of `approve --all` (executed / refused / UNKNOWN / not attempted) is decision 116, not asked. A word between colons that names an emoji is still replaced on lines outside the two proposals screens (the one-line repair is held back by a strict xfail); table titles, and two configured paths that `data backup` prints inside markup, are outside the scan. [C69, C1]
 - Should a command that wrote an ERROR to `cli.log` say so on standard error? Records logged at the prompt are labelled `(interactive)`, not with the command typed; `cli.log` is built in code, shared by every command-line process, and its rotating handler is not multi-process safe. [C75]
 - `resize-positions`: rows the positions read does not report for the trading account still count toward the total (decision 166, not asked); the mark filters on side and account and not on client, so for another client's order the screen and the server can differ; `--min-bound inf` ends in an OverflowError. [C73]

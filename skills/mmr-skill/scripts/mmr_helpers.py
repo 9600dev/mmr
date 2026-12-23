@@ -4350,13 +4350,13 @@ class MMRHelpers:
         """
         Get top market movers. Does NOT require trader_service.
 
-        :param market: stocks, crypto, indices, options, futures
+        :param market: stocks or crypto
         :param losers: Show losers instead of gainers
         :param num: Number of results (default 20)
         :param source: "massive" (default) or "twelvedata". TwelveData's
             list includes a name column that Massive doesn't; coverage
-            overlaps heavily on the top entries. Non-stocks markets
-            (crypto/indices/options/futures) are Massive-only in practice.
+            overlaps heavily on the top entries. No other
+            market has movers at either vendor.
 
         Example:
         result = await MMRHelpers.movers()
