@@ -466,3 +466,18 @@ def test_the_page_says_that_the_daily_loss_refuses_every_opening(client, monkeyp
     monkeypatch.setattr(webapp, 'fetch_status', lambda: status)
     page = client[0].get('/').text
     assert ('Every new position is refused' in page) is said and ('-2,345.67' in page) is said
+
+
+@pytest.mark.parametrize('sanitizer', [True, False], ids=['nh3', 'without nh3'])
+@pytest.mark.parametrize('text', ['<img src="http://203.0.113.9/p.png">', '![chart](http://203.0.113.9/p.png)', '<IMG SRC=//203.0.113.9/p.png>'])
+def test_a_proposal_cannot_make_the_operator_s_browser_fetch_an_image(client, monkeypatch, sanitizer, text):
+    """The address is the proposer's, and the page fetched it as it opened (2026-12-23)."""
+    from web import app as web
+    if not sanitizer:
+        monkeypatch.setattr(web, '_nh3', None)
+    web._render_md_cached.cache_clear()
+    try:
+        shown = web._render_md(f'before {text} **after**')
+        assert '<img' not in shown.lower() and 'before' in shown and '<strong>after</strong>' in shown
+    finally:
+        web._render_md_cached.cache_clear()

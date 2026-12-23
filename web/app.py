@@ -110,6 +110,9 @@ def _render_md_cached(text: str) -> str:
             raw = _MD.convert(text)
             html = _nh3.clean(
                 raw,
+                # No image: its address is the proposer's, and it is fetched by
+                # the operator's browser when the page opens, unasked.
+                tags=_nh3.ALLOWED_TAGS - {'img'},
                 link_rel='noopener noreferrer nofollow',
             )
         else:
@@ -117,7 +120,7 @@ def _render_md_cached(text: str) -> str:
             # (*, _, [](), `) survives escaping untouched.
             _MD.reset()
             html = _MD.convert(_html.escape(text, quote=False))
-            html = _neutralize_bad_hrefs(html)
+            html = re.sub(r'<img\b[^>]*>', '', _neutralize_bad_hrefs(html), flags=re.IGNORECASE)
     # Reasoning links point at external references — open them in a new tab.
     return html.replace('<a href=', '<a target="_blank" rel="noopener noreferrer" href=')
 
