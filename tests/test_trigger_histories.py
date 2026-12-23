@@ -5,12 +5,14 @@ decided must not depend on that (trader/triggers/book.py). Prices are not here: 
 nobody listens is lost, and said (`not_known`).
 """
 
+import json
 import tempfile
 from pathlib import Path
 
 from hypothesis import assume, given, settings, strategies as st
 
 from trader.triggers.book import TriggerBook
+from trader.triggers.conditions import leaves, parse
 
 T0, LASTS = 1_000_000.0, 260
 A, B = {'signal': 'a'}, {'signal': 'b'}
@@ -66,3 +68,76 @@ def test_a_trigger_fires_at_the_same_moments_whether_somebody_looked_all_the_tim
     live = _fires(when, happened, range(1, LASTS + 1), cooldown, lives)
     assert sorted(_fires(when, happened, sorted({*wakes, LASTS}), cooldown, lives)) == sorted(live)
     assert all(0 <= at <= lives for at in live)
+
+
+# ── a disk that fails now and then ───────────────────────────────────────────
+
+_NUMBER = st.sampled_from([90.0, 95.0, 97.0, 99.0, 100.0, 101.0, 103.0, 105.0, 110.0])
+_TEST = st.sampled_from([{'above': 100}, {'below': 100}, {'falls_pct': 3}, {'rises_pct': 3}, {'falls_pct': 3, 'within': 20}, {'rises_pct': 5, 'within': 20}, {'moves_pct': 4}])
+_PRICE = st.builds(lambda symbol, test: {'price': symbol, **test}, st.sampled_from(['F', 'G']), _TEST)
+_STATE = st.builds(lambda symbol, test: {'price': symbol, **test}, st.sampled_from(['F', 'G']), st.sampled_from([{'above': 100}, {'below': 100}]))
+_THING = st.one_of(_PRICE, st.just(A), st.just(FILLED))
+_OF_PRICES = st.one_of(
+    _PRICE, st.builds(lambda one, other: {'any': [one, other]}, _THING, _THING), st.builds(lambda one, state: {'on': one, 'while': state}, st.one_of(_THING, st.just(MINUTE)), _STATE),
+    st.builds(lambda how, one, other, within: {how: [one, other], 'within': within, 'same_symbol': False}, st.sampled_from(['all', 'then']), _THING, st.one_of(_THING, st.just(MINUTE)), st.integers(5, 90)),
+    st.builds(lambda one, other, within: {'after': one, 'unless': other, 'within': within, 'same_symbol': False}, _THING, _THING, st.integers(3, 60)), st.builds(lambda what: {'no': what, 'for': 25}, _THING))
+_STEPS = st.lists(st.tuples(st.integers(0, 20), st.sampled_from(['F', 'G', 'a', 'filled', 'time']), _NUMBER, st.integers(0, 12)), max_size=25)
+
+
+class _Full(Exception):
+    pass
+
+
+def _tells(when, steps, cooldown, fails):
+    """What it tells: when, and what happened. With ``fails`` the write of that number of each step fails, and the step is tried again."""
+    told = []
+    with tempfile.TemporaryDirectory() as directory:
+        book = TriggerBook(str(Path(directory) / 'triggers.sqlite'))
+        try:
+            names = [leaf.subject for leaf in leaves(parse(when))]
+            book.add('default', 't', {'when': when, 'expires_s': 5000, 'repeat': True, 'cooldown_s': cooldown or 0, 'when_busy': 'queue:500',
+                                      'listings': {str(index): {'conId': 5 if name == 'F' else 6} for index, name in enumerate(names) if name in 'FG'}}, T0)
+            now = T0
+            for number, (later, what, price, fault) in enumerate(steps):
+                now += later
+
+                def step():
+                    if what in 'FG':
+                        return book.level(now, 5 if what == 'F' else 6, 'price', price, {'kind': 'price', 'symbol': what, 'price': price})
+                    if what == 'time':
+                        return book.tick(now, now)
+                    return book.event(now, now, 5, {'kind': 'signal', 'strategy': 'a', 'symbol': 'F'} if what == 'a' else {'kind': what, 'order_id': 1, 'strategy': 'x', 'symbol': 'F'}, number + 1)
+                if fails:
+                    left, write = [fault], book.db
+
+                    class Failing:
+                        def __getattr__(self, name):
+                            return getattr(write, name)
+
+                        def execute(self, line, *more):
+                            if line.split()[0] in ('INSERT', 'UPDATE', 'DELETE', 'COMMIT'):
+                                left[0] -= 1
+                                if left[0] == 0:
+                                    raise _Full(line)
+                            return write.execute(line, *more)
+                    book.db = Failing()
+                    try:
+                        step()
+                        continue
+                    except _Full:
+                        pass
+                    finally:
+                        book.db = write
+                step()
+            book.tick(now + 200, now + 200)
+            for (content,) in book.db.execute('SELECT events FROM inbox ORDER BY id').fetchall():
+                told += [(found['at'], [(event.get('kind'), event['at'], event.get('price'), event.get('was')) for event in found['events']]) for found in json.loads(content)]
+        finally:
+            book.close()
+    return told
+
+
+@settings(max_examples=150, deadline=None)
+@given(_OF_PRICES, _STEPS, st.sampled_from([0, 15]))
+def test_a_disk_that_fails_now_and_then_changes_nothing(when, steps, cooldown):
+    assert _tells(when, steps, cooldown, True) == _tells(when, steps, cooldown, False)
