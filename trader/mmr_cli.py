@@ -31,7 +31,7 @@ from rich.text import Text
 from rich.markup import escape
 from trader.common.first_word import as_ib_has_them, refusals_among
 from trader.sdk import MMR, figure_in_full, pair_in_words, resize_bound_refusal
-from typing import Any, Dict, List, NamedTuple, Optional, Set, Tuple
+from typing import Any, Dict, List, NamedTuple, Optional, Sequence, Set, Tuple
 
 import argparse
 import asyncio
@@ -4695,6 +4695,34 @@ def _price_step_note(mmr, typed: str, error) -> Optional[str]:
     return f'the smallest price step of {typed} is {figure_in_full(step)}'
 
 
+def _refused_by_its_lot_or_step(mmr, args) -> List[str]:
+    """What IB will refuse at the approval, said when it is proposed: a size that is no whole lot (100 shares in Tokyo), a price between two steps.
+    By the listing that the command resolved; nothing is asked for it, and nothing is stopped."""
+    from decimal import Decimal
+    listing = getattr(mmr, 'last_resolved', None)
+    if str(getattr(listing, 'symbol', '')).upper() != str(args.symbol).upper():
+        return []
+
+    def stated(name: str) -> Decimal:
+        value = getattr(listing, name, None)
+        return Decimal(str(value)) if isinstance(value, (int, float)) and math.isfinite(value) and value > 0 else Decimal(0)
+    lot, step, said = stated('sizeIncrement'), stated('minTick'), []
+    if lot > 1 and args.quantity and Decimal(str(args.quantity)) % lot:
+        said.append(f'{args.symbol} trades in lots of {figure_in_full(lot)}: IB refuses {figure_in_full(args.quantity)}')
+    elif lot > 1 and not args.quantity:
+        said.append(f'{args.symbol} trades in lots of {figure_in_full(lot)}, and an amount is turned into shares whatever the lot is: state a --quantity')
+    if step and _price_unit_note(mmr, args.symbol) is None:
+        between = [figure_in_full(price) for price in (args.limit, args.stop_loss, *(args.bracket or ()))
+                   if isinstance(price, (int, float)) and math.isfinite(price) and Decimal(str(price)) % step]
+        if between:
+            said.append(f'the smallest price step of {args.symbol} is {figure_in_full(step)}: IB refuses {", ".join(between)}')
+    return said
+
+
+#: the currencies that IDEALPRO lists before the dollar; the others stand behind it, as USDJPY
+_BEFORE_THE_DOLLAR = ('EUR', 'GBP', 'AUD', 'NZD', 'CHF')
+
+
 def _no_rate_note(mmr, error) -> Optional[str]:
     """`no price available` was said of a share with a live quote: what was missing
     is the exchange rate, which IB states only for a currency the account holds."""
@@ -4707,21 +4735,20 @@ def _no_rate_note(mmr, error) -> Optional[str]:
     except Exception as ex:
         logging.debug('the exchange rates could not be read for the note: %s', ex)
         return None
+    how = f'buy {currency}' if currency in (*_BEFORE_THE_DOLLAR, 'USD') else f'sell USD{currency}'
     return (f'the account holds no {currency}, and IB states an exchange rate only for a currency that is held: '
-            f'buy a little of it first, e.g. `mmr buy {currency} --sectype CASH --market --quantity 30`')
+            f'buy a little of it first, e.g. `mmr {how} --sectype CASH --market --quantity 30`')
 
 
 def _print_direct_order(mmr, result, action: str, symbol: str, stated_month=None):
     """The answer to `buy` / `sell`, and on the screen what its price unit or a
     missing exchange rate has to do with it."""
-    _print_trade_result(result, action, symbol, mmr)
-    if _json_mode:
-        return
-    for note in (_price_unit_note(mmr, symbol), _which_future_note(mmr, symbol, stated_month),
-                 None if result.is_success() else _no_rate_note(mmr, result.error),
-                 None if result.is_success() else _price_step_note(mmr, symbol, result.error)):
-        if note:
-            _print_words(f'  note: {note}', 'yellow')
+    more = [note for note in (_price_unit_note(mmr, symbol), _which_future_note(mmr, symbol, stated_month),
+                              None if result.is_success() else _no_rate_note(mmr, result.error),
+                              None if result.is_success() else _price_step_note(mmr, symbol, result.error)) if note]
+    _print_trade_result(result, action, symbol, mmr, more)
+    for note in more if not _json_mode else ():
+        _print_words(f'  note: {note}', 'yellow')
 
 
 def _crossed_zero(result, action: str) -> Optional[Dict[str, Any]]:
@@ -4761,7 +4788,8 @@ def _the_reason(text) -> str:
     return f'{said}: {inner}' if inner else said
 
 
-def _print_trade_result(result, action: str, symbol: str, mmr=None):
+def _print_trade_result(result, action: str, symbol: str, mmr=None, more: Sequence[str] = ()):
+    """``more``: notes that the caller prints itself on the screen, and that the document of ``--json`` has too."""
     crossed = _crossed_zero(result, action)
     refused = [] if mmr is None else _first_word_of_ib(mmr, result, *(crossed or {}).get('opening_order_ids', []))
     status, ib_messages = _order_status(result.obj) if result.is_success() and result.obj else ('', [])
@@ -4825,8 +4853,8 @@ def _print_trade_result(result, action: str, symbol: str, mmr=None):
                 data['quantity'] = placed
             if crossed:
                 data.update({key: value for key, value in crossed.items() if key != 'note'})
-            if notes:
-                data['notes'] = notes
+            if notes or more:
+                data['notes'] = [*notes, *more]
             with_cut(data)
             if refused:
                 data.update(success=False, error='; '.join(refused))
@@ -4848,6 +4876,8 @@ def _print_trade_result(result, action: str, symbol: str, mmr=None):
                 if notes:
                     data['notes'] = notes
                 with_cut(data)
+            if more:
+                data['notes'] = [*data.get('notes', []), *more]
         print(_json_dumps(data))
         return
 
@@ -5294,7 +5324,7 @@ def _handle_propose(mmr: MMR, args: argparse.Namespace):
             result['quantity_unit'] = 'contracts'
         if group_warning:
             result['group_warning'] = group_warning
-        notes = _stated_and_not_used(args) + [note for note in (_price_unit_note(mmr, args.symbol),) if note]
+        notes = _stated_and_not_used(args) + [note for note in (_price_unit_note(mmr, args.symbol),) if note] + _refused_by_its_lot_or_step(mmr, args)
         print(_json_dumps({"data": result, "title": f"Proposal #{proposal_id}",
                            **({'notes': notes} if notes else {})}))
         return
@@ -5315,7 +5345,8 @@ def _handle_propose(mmr: MMR, args: argparse.Namespace):
 
     print_status(f'Proposal #{proposal_id} created (PENDING): {summary}')
     for note in _stated_and_not_used(args) + [_price_unit_note(mmr, args.symbol),
-                                              _which_future_note(mmr, args.symbol, getattr(args, 'expiration', None))]:
+                                              _which_future_note(mmr, args.symbol, getattr(args, 'expiration', None)),
+                                              *_refused_by_its_lot_or_step(mmr, args)]:
         if note:
             _print_words(f'note: {note}', 'yellow')
     if option is not None:

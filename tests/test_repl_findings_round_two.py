@@ -1228,6 +1228,41 @@ def test_an_order_in_pence_says_what_its_unit_does(screen, typed, magnifier, sai
     assert ('IB quotes and trades VOD in 1/100 of a GBP' in ' '.join(screen.getvalue().split())) is said
 
 
+@pytest.mark.parametrize('said, notes', [
+    ('--limit 3540 --quantity 100 --bracket 3640 3480', []), ('--market --quantity 300', []), ('--limit 3540.5 --quantity 100', []),
+    ('--limit 3540 --quantity 50', ['7203 trades in lots of 100: IB refuses 50']), ('--market --quantity 150.5', ['7203 trades in lots of 100: IB refuses 150.5']),
+    ('--limit 3540 --amount 2500', ['7203 trades in lots of 100, and an amount is turned into shares whatever the lot is: state a --quantity']),
+    ('--limit 3333.33 --quantity 100 --bracket 3500 3200.05', ['the smallest price step of 7203 is 0.1: IB refuses 3333.33, 3200.05']),
+    ('--limit 3540 --quantity 100 --stop-loss 3480.07', ['the smallest price step of 7203 is 0.1: IB refuses 3480.07'])])
+def test_a_proposal_says_what_ib_will_refuse_for_its_lot_or_its_step(said, notes):
+    """Fifty shares in Tokyo and a limit between two steps were proposed without a word, and refused at the approval (388 and 110, paper, 2026-12-24)."""
+    args = cli.build_parser().parse_args(['propose', '7203', 'BUY', *said.split()])
+    toyota = SimpleNamespace(symbol='7203', currency='JPY', secType='STK', priceMagnifier=1, minSize=100.0, sizeIncrement=100.0, minTick=0.1)
+    assert cli._refused_by_its_lot_or_step(SimpleNamespace(last_resolved=toyota), args) == notes
+    for listing in (None, SimpleNamespace(symbol='7203'), SimpleNamespace(symbol='7203', sizeIncrement=1.0, minTick=0.0), SimpleNamespace(symbol='7203', sizeIncrement=float('nan'), minTick=None),
+                    SimpleNamespace(symbol='OTHER', sizeIncrement=100.0, minTick=0.1)):
+        assert cli._refused_by_its_lot_or_step(SimpleNamespace(last_resolved=listing), args) == []
+
+
+def test_a_price_in_pence_is_not_judged_by_a_step_in_pounds():
+    args = cli.build_parser().parse_args(['propose', 'VOD', 'BUY', '--limit', '90.123', '--quantity', '1'])
+    listing = SimpleNamespace(symbol='VOD', currency='GBP', secType='STK', priceMagnifier=100, sizeIncrement=1.0, minTick=0.01)
+    assert cli._refused_by_its_lot_or_step(SimpleNamespace(last_resolved=listing), args) == []
+
+
+@pytest.mark.parametrize('currency, how', [('GBP', 'mmr buy GBP'), ('CHF', 'mmr buy CHF'), ('JPY', 'mmr sell USDJPY'), ('HKD', 'mmr sell USDHKD')])
+def test_the_advice_for_a_missing_rate_can_be_followed(monkeypatch, capsys, currency, how):
+    """`buy JPY --sectype CASH` could not be resolved: IDEALPRO lists the yen behind the dollar. And the notes are in the document as well: it is what an LLM reads."""
+    mmr, error = _in_london(magnifier=1, currency=currency), 'risk gate rejected: no price available to value the position'
+    assert f'`{how} --sectype CASH --market --quantity 30`' in str(cli._no_rate_note(mmr, error))
+    monkeypatch.setattr(cli, '_json_mode', True)
+    cli._print_direct_order(mmr, SuccessFail.fail(error=error), 'BUY', 'VOD')
+    document = json.loads(capsys.readouterr().out)
+    assert document['success'] is False and [how in note for note in document['notes']] == [True]
+    cli._print_direct_order(mmr, SuccessFail.success(obj=None), 'BUY', 'VOD')
+    assert 'notes' not in json.loads(capsys.readouterr().out)
+
+
 @pytest.mark.parametrize('error, currency, said', [
     ('risk gate rejected: no price available to value the position — refusing', 'GBP', True),
     ('risk gate rejected: no price available to value the position — refusing', 'USD', False),
