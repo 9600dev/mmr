@@ -458,8 +458,9 @@ def a_running_launcher(box: 'Sandbox', scratch: Path, place: str = 'host', stops
 
 
 def services_are_up(run: Run) -> bool:
-    """Every trading service and the dashboard have been launched (host mode)."""
-    return set(SERVICES + ('web.app',)) <= set(run.launches())
+    """Every trading service, the dashboard and the triggers have been launched (host mode). The last one belongs to it: a run that is ended a moment
+    before it had one launch less than another of the same, on a loaded machine (2026-12-24)."""
+    return set(SERVICES + ('web.app', 'trader.trigger_service')) <= set(run.launches())
 
 
 def container_services_are_up(run: Run) -> bool:
