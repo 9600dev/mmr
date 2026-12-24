@@ -9,6 +9,8 @@ import datetime as dt
 import math
 from typing import Any, Callable, Dict, Iterable, List, NamedTuple, Sequence, Tuple
 
+from trader.objects import WhatToShow
+
 ROWS = 120                               # bars that an answer is made of, if nobody says how long one is
 SHOWN = 200                              # ticks that are listed: the newest
 LONGEST_S = 30 * 86_400
@@ -31,7 +33,7 @@ def asked(seconds: float, sec_type: str = 'STK', bar_size: str = '', ticks: bool
     """``ValueError`` for what IB does not have."""
     if not 1 <= seconds <= LONGEST_S:
         raise ValueError('--last is from 1s to 30d: older bars are in `mmr data query`')
-    trades = {'CASH': MIDPOINT, 'CMDTY': MIDPOINT, 'CRYPTO': AGGTRADES}.get(sec_type.upper(), TRADES)       # of a currency pair and of metal there are quotes and no trades
+    trades = str(WhatToShow.of(sec_type))                    # of a currency pair and of metal there are quotes and no trades
     if ticks or quotes:
         if bar_size:
             raise ValueError('--ticks and --quotes are every one of them, and --bar-size is a sum of them: state one')

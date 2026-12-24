@@ -58,7 +58,7 @@ START = 'start'                 # the leaf of a "no": the moment from which it c
 ORDER_ENDS = ('filled', 'cancelled', 'rejected')
 ORDER_EVENTS = (*ORDER_ENDS, 'partly_filled')
 # What a price can be watched of: a contract that a symbol names, with a month for a future.
-PRICED = ('STK', 'FUT', 'CASH', 'IND', 'CMDTY')
+PRICED = ('STK', 'FUT', 'CASH', 'IND', 'CMDTY', 'CRYPTO')
 
 
 @dataclass(frozen=True)

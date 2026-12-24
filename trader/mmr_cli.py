@@ -16261,7 +16261,7 @@ def _handle_data_download(args: argparse.Namespace):
                         from trader.objects import WhatToShow
                         return _ib_loop.run_until_complete(worker.get_contract_history(
                             security=sec_def,
-                            what_to_show=WhatToShow.TRADES,
+                            what_to_show=WhatToShow.of(sec_def.secType),
                             bar_size=bar_size,
                             start_date=window_start,
                             end_date=window_end,

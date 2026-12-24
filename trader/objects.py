@@ -24,11 +24,18 @@ class WhatToShow(IntEnum):
         if self.value == 2: return 'MIDPOINT'
         if self.value == 3: return 'BID'
         if self.value == 4: return 'ASK'
+        if self.value == 5: return 'AGGTRADES'
 
     TRADES = 1
     MIDPOINT = 2
     BID = 3
     ASK = 4
+    AGGTRADES = 5       # the trades of a cryptocurrency: IB refuses TRADES of one (10299)
+
+    @classmethod
+    def of(cls, sec_type: str) -> 'WhatToShow':
+        """What the bars of an instrument are made of. Of a currency pair and of spot metal there is no trade to be had, only the middle of bid and ask."""
+        return {'CASH': cls.MIDPOINT, 'CMDTY': cls.MIDPOINT, 'CRYPTO': cls.AGGTRADES}.get(str(sec_type or '').upper(), cls.TRADES)
 
 class ReportType(IntEnum):
     def __str__(self):

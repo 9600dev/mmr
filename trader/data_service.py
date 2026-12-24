@@ -310,7 +310,7 @@ class DataService:
                                 # non-US DAILY bar at New York midnight: every
                                 # ASX session then existed under two keys.
                                 tz_info=security.timeZoneId or 'US/Eastern',
-                                what_to_show=WhatToShow.TRADES,
+                                what_to_show=WhatToShow.of(security.secType),
                                 start_date=start,
                                 end_date=end,
                                 bar_size=bar_size,

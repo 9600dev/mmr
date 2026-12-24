@@ -109,7 +109,7 @@ JSON or `@FILE`, and joins may stand inside joins:
 - A price fires when it GETS there. One that is above the level already has to
   come back first; `add` says where it stands. Right after `add` nothing is
   known of the past: `moves` counts from the first price seen.
-- A price is of a stock, a currency pair, an index or a future (`--sectype FUT
+- A price is of a stock, a currency pair, an index, a cryptocurrency (`--sectype CRYPTO --exchange PAXOS`) or a future (`--sectype FUT
   --expiration 2027-03`), not of an option. All triggers together watch at most 30:
   the account has about a hundred market-data lines, and strategies and holdings
   come first: from 80 streams on nothing that is only watched is opened, and from 95 on

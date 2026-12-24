@@ -15,6 +15,7 @@ convention — now says so before the frame leaves it.
 import asyncio
 import datetime as dt
 import math
+from types import SimpleNamespace
 
 import pandas as pd
 import pytest
@@ -30,6 +31,7 @@ from trader.objects import BarSize, WhatToShow
 UTC = dt.timezone.utc
 EURUSD = Contract(conId=12087792, symbol='EUR', secType='CASH', exchange='IDEALPRO', currency='USD')
 AAPL = Contract(conId=265598, symbol='AAPL', secType='STK', exchange='SMART', currency='USD')
+BITCOIN = Contract(conId=479624278, symbol='BTC', secType='CRYPTO', exchange='PAXOS', currency='USD')
 FIRST = dt.datetime(2026, 11, 10, 14, 0, tzinfo=UTC)
 
 
@@ -187,3 +189,28 @@ def test_no_data_markers_for_a_quote_series_are_unchanged():
     assert markers[['open', 'high', 'low', 'close', 'volume', 'average', 'bar_count']].isna().all().all()
     assert not impossible_mask(frame).any()
     assert isinstance(frame.index, pd.DatetimeIndex)
+
+
+# ── which kind is asked for ──────────────────────────────────────────────────
+
+@pytest.mark.parametrize('sec_type, kind', [('STK', 'TRADES'), ('FUT', 'TRADES'), ('IND', 'TRADES'), ('', 'TRADES'), (None, 'TRADES'), ('CASH', 'MIDPOINT'), ('cash', 'MIDPOINT'),
+                                            ('CMDTY', 'MIDPOINT'), ('CRYPTO', 'AGGTRADES')])
+def test_every_way_to_a_bar_asks_for_what_the_instrument_has(sec_type, kind):
+    from trader.data import recent
+    from trader.strategy.strategy_runtime import _whattoshow_for_contract
+    assert str(WhatToShow.of(sec_type)) == kind == str(_whattoshow_for_contract(SimpleNamespace(secType=sec_type)))
+    assert recent.asked(600, sec_type or '').what == kind
+
+
+def test_a_download_names_no_kind_of_its_own():
+    """`mmr history ib --symbol EUR` and every refresh job of a pair failed: both downloads asked for TRADES, whatever it was (paper, 2026-12-23)."""
+    from pathlib import Path
+    root = Path(__file__).resolve().parents[1] / 'trader'
+    for name in ('data_service.py', 'mmr_cli.py'):
+        text = (root / name).read_text()
+        assert 'what_to_show=WhatToShow.of(' in text and 'what_to_show=WhatToShow.TRADES' not in text
+
+
+def test_the_trades_of_a_cryptocurrency_are_trades():
+    frame = _history(BITCOIN, WhatToShow.AGGTRADES, _ib_bars(volume=0.131, average=1.0802, bar_count=18))
+    assert set(zip(frame['volume'], frame['average'], frame['bar_count'], frame['what_to_show'])) == {(0.131, 1.0802, 18, 5)}

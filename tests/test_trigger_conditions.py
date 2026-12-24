@@ -36,6 +36,12 @@ def test_a_leaf(document, kind, subject, test, level):
     assert (leaf.kind, leaf.subject, leaf.test, leaf.level) == (kind, subject, test, level)
 
 
+
+def test_the_price_of_a_cryptocurrency_can_be_watched():
+    """The only market that is open over Christmas."""
+    (leaf,) = leaves(parse({'price': 'BTC', 'sectype': 'CRYPTO', 'exchange': 'PAXOS', 'above': 48_000}))
+    assert dict(leaf.listing) == {'sectype': 'CRYPTO', 'exchange': 'PAXOS'} and leaf.level == 48_000.0
+
 def test_joins_nest_and_number_their_leaves():
     tree = parse({'then': [{'any': [A, B]}, {'count': C, 'times': 3, 'within': '5m'}], 'within': '1h', 'same_symbol': False})
     assert [leaf.index for leaf in leaves(tree)] == [0, 1, 2] and longest_window(tree) == 3900 and tree.same_symbol is False

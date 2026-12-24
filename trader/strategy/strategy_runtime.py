@@ -310,18 +310,17 @@ def _whattoshow_for_contract(contract: Contract) -> WhatToShow:
       * STK / FUT / IND / OPT  -> TRADES (real prints, larger IB chunk caps,
         not throttled the way MIDPOINT is, and matches what humans see on
         a chart).
-      * CASH (FX spot)         -> MIDPOINT (FX has no consolidated tape,
-        so trade prints don't exist; MIDPOINT is the only sensible bar).
+      * CASH (FX spot), CMDTY (spot metal) -> MIDPOINT (they have no
+        consolidated tape, so trade prints don't exist; MIDPOINT is the only
+        sensible bar).
+      * CRYPTO                 -> AGGTRADES (IB refuses TRADES, 10299).
       * anything else / unset  -> TRADES (safe default; IB will surface a
         162 "no data" if it's the wrong choice and the caller can retry).
 
     Override at the call site only if the strategy genuinely needs
     quote-mid history (e.g. spread modeling).
     """
-    sec_type = (contract.secType or '').upper()
-    if sec_type == 'CASH':
-        return WhatToShow.MIDPOINT
-    return WhatToShow.TRADES
+    return WhatToShow.of(contract.secType)
 
 
 def _session_bar_ts(last_bar, params: Optional[dict],

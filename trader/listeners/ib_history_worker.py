@@ -170,7 +170,7 @@ def state_quote_bar_trade_fields(frame: pd.DataFrame, what_to_show: WhatToShow) 
     a quote bar, is not IB saying "not applicable" and is left for the
     bar-quality check to refuse.
     """
-    if what_to_show == WhatToShow.TRADES or len(frame) == 0:
+    if what_to_show in (WhatToShow.TRADES, WhatToShow.AGGTRADES) or len(frame) == 0:
         return frame
     out = frame.copy()
     for column, stated in _QUOTE_BAR_TRADE_FIELDS:
