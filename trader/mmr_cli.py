@@ -18810,7 +18810,7 @@ def _handle_news_universe(args: argparse.Namespace):
 def _no_news(mmr: MMR, ticker: Optional[str]) -> None:
     """No articles: of a company nobody wrote about, or of a ticker that is none."""
     if ticker and not mmr.is_vendor_ticker(ticker):
-        print_status(f'{ticker} is not a ticker the news source knows', success=False)
+        print_status(f'{ticker} is not a ticker the news source knows. `mmr news-search "some words"` searches the press for anything', success=False)
     elif _json_mode:
         print(_json_dumps({'data': [], 'title': f'News: {ticker}' if ticker else 'Market News'}))
     else:

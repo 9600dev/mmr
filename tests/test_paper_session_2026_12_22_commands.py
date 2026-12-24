@@ -147,7 +147,7 @@ class TestNews:
     def test_of_a_ticker_that_is_none(self, monkeypatch, capsys, detail):
         args = cli.build_parser().parse_args(['news', 'NOTATICKER', *detail])
         document, code = _answer(monkeypatch, capsys, lambda: cli._handle_news(self.Vendor(False), args))
-        assert document == {'success': False, 'message': 'NOTATICKER is not a ticker the news source knows'} and code == 1
+        assert document == {'success': False, 'message': 'NOTATICKER is not a ticker the news source knows. `mmr news-search "some words"` searches the press for anything'} and code == 1
 
     @pytest.mark.parametrize('ticker', [['AMLX'], []])
     def test_nobody_wrote_is_an_empty_answer(self, monkeypatch, capsys, ticker):
