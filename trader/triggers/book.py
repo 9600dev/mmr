@@ -63,7 +63,8 @@ LAST_ONES = 100                       # numbers of what has to be so: a signal i
 SHOWN = MAX_EVENTS                    # single events named in one signal, the newest
 _ACTIVE, _DONE, _REMOVED, _EXPIRED, _UNREAD, _OVER = 'active', 'fired', 'removed', 'expired', 'not understood', 'over: it came'
 AT_ONCE = 500                         # moments of a clock, or silences, that one step deals with
-_VERSION = 1
+_VERSION = 2
+TURN_S = 2.0                           # and no longer than this for one call: whoever waits for an answer waits for it
 
 _SCHEMA = '''
 CREATE TABLE IF NOT EXISTS triggers (
@@ -125,7 +126,7 @@ class Trigger:
     pending: Set[int] = field(default_factory=set)                      # of what happened, by number: not looked at yet
     looked: Tuple[float, float] = (-math.inf, 0.0)                      # the moment up to which what happened has been looked at
     judged: float = -math.inf                    # and up to when what did not
-    sources: frozenset = frozenset()             # of a condition that puts things together: where they come from, if from more than one place
+    sources: frozenset = frozenset()             # of a condition where it matters what came first: where the things come from
 
 
 def named(text: Any, what: str) -> str:
@@ -234,8 +235,8 @@ class TriggerBook:
             return
         before = self._memory() if before is None else before
         known, blind = dict(self.known), self.blind
-        self.db.execute('BEGIN IMMEDIATE')
         try:
+            self.db.execute('BEGIN IMMEDIATE')
             yield
             self.db.execute('COMMIT')
         except BaseException:
@@ -263,7 +264,7 @@ class TriggerBook:
         trigger.pending = {number for (number,) in self.db.execute('SELECT number FROM happened WHERE trigger_id = ? AND pending = 1', [trigger.id])}
         trigger.looked = max((each.moment for each in trigger.happened if each.number not in trigger.pending), default=trigger.looked)
         sources = frozenset(leaf.kind for leaf in trigger.leaves if leaf.index not in trigger.states)
-        trigger.sources = sources - {TIME, START} if trigger.waits or len(sources) > 1 and (trigger.spec['cooldown_s'] or not conditions.stands_alone(trigger.tree)) else frozenset()
+        trigger.sources = sources - {TIME, START} if trigger.waits or trigger.spec['cooldown_s'] or not conditions.stands_alone(trigger.tree) else frozenset()
         return trigger
 
     # ── triggers ─────────────────────────────────────────────────────────────
@@ -401,8 +402,8 @@ class TriggerBook:
         """What was read of the logs, ``(when, kind, its number there, the event, another name of its instrument)``, and up to where each is
         read: all of it or nothing. ``unread``: the logs that have more, or that could not be read; who puts together what comes from
         there and from elsewhere looks at nothing before it has all."""
-        self.unread = unread
         self._goes_on(now)
+        self.unread = unread | {row[1] for row in rows}      # until it is written down it was not read
         with self._whole():
             for at, kind, number, event, also in sorted(rows, key=lambda row: row[0]):
                 if event is not None and 'lost' in event:
@@ -411,7 +412,9 @@ class TriggerBook:
                     self._write_down(event['at'], now, event['conid'], event, number, also)
             for kind, place in places.items():
                 self.set_place(kind, place)
-            # All of it is there before any of it is looked at.
+        self.unread = unread
+        # All of it is there before any of it is looked at.
+        with self._whole():
             return [trigger.name for trigger in self.active() if trigger.pending and self._look(trigger, now)]
 
     def level(self, at: float, conid: int, kind: str, number: float, said: Dict[str, Any], now: Optional[float] = None) -> List[str]:
@@ -687,7 +690,7 @@ class TriggerBook:
         if len(trigger.pending) > MAX_PENDING:
             trigger.dropped += 1
             self._forget(trigger, [next(each.number for each in trigger.happened if each.number in trigger.pending)])
-        before = (at, -1.0)                                  # heard of late: what was looked at after its moment is looked at again
+        before = (at, -math.inf)                             # heard of late: what was looked at after its moment is looked at again
         trigger.looked, trigger.judged = min(trigger.looked, before), min(trigger.judged, at) if trigger.looked > before else trigger.judged
 
     def _goes_on(self, now: float) -> None:
@@ -698,10 +701,13 @@ class TriggerBook:
 
     def _certain(self, trigger: Trigger, now: float) -> float:
         """Up to when it is certain what came before what: who puts together what several sources say, or waits for what does not come, looks at
-        it in the order in which it happened and not in which it was heard of. A source that says nothing for long is not waited for."""
-        waited_for = trigger.sources if trigger.waits else trigger.sources & self.unread
-        first = next((each.at for each in trigger.happened if each.number in trigger.pending), math.inf)
-        slow = {kind for kind in waited_for if self.known.get(kind, -math.inf) < first < math.inf and now - self._lagging.setdefault(kind, now) > PATIENCE_S}
+        it in the order in which it happened and not in which it was heard of. A log that is not read to its end is waited for. A source that is
+        behind with what it knows (a service is down) for long is not, or a level would not be told because no strategy runs."""
+        waited_for, slow = trigger.sources & self.unread, set()
+        if trigger.waits:
+            waited_for = trigger.sources
+            first = next((each.at for each in trigger.happened if each.number in trigger.pending), math.inf)
+            slow = {kind for kind in waited_for - self.unread if self.known.get(kind, -math.inf) < first < math.inf and now - self._lagging.setdefault(kind, now) > PATIENCE_S}
         clocks = [math.nextafter(self._next_time(trigger, now)[0], -math.inf)] if TIME in trigger.kinds else []
         return min([now, *clocks, *(self.known.get(kind, -math.inf) for kind in waited_for - slow)])
 
@@ -709,8 +715,8 @@ class TriggerBook:
         """Look at what happened and at what did not, one after the other in the order of their moments, as far as that is certain, and fire
         for every match there is. Did it?"""
         all_times = TIME not in trigger.kinds or self._times_came(trigger, now)
-        certain, known, fired = self._certain(trigger, now), min(self._known(trigger, now), trigger.expires_at), False
-        for _ in range(AT_ONCE):
+        certain, known, fired, ends = self._certain(trigger, now), min(self._known(trigger, now), trigger.expires_at), False, time.monotonic() + TURN_S
+        for step in range(AT_ONCE):
             if trigger.state != _ACTIVE:
                 return fired
             turn = next((each for each in trigger.happened if each.at <= certain and (
@@ -725,16 +731,16 @@ class TriggerBook:
                 trigger.looked = turn.moment
                 if turn.number in trigger.pending:
                     self._its_turn(trigger, turn)
-                fired = trigger.state == _ACTIVE and self._fire(trigger, turn.moment, min(turn.at, known), now) or fired
+                # What was due at this very moment is judged when all that came at it has been looked at.
+                fired = trigger.state == _ACTIVE and self._fire(trigger, turn.moment, min(math.nextafter(turn.at, -math.inf), known), now) or fired
             else:
+                trigger.judged = max(trigger.judged, known)
                 break
-        else:
-            trigger.behind = True
-            self._save(trigger)
-            return fired
-        trigger.behind = not all_times
+            if step and time.monotonic() > ends:
+                step = AT_ONCE
+                break
+        trigger.behind = not all_times or step >= AT_ONCE - 1
         if trigger.state == _ACTIVE:
-            trigger.judged = max(trigger.judged, known)
             self._leave_behind(trigger)
             self._save(trigger)
         return fired

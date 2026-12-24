@@ -1213,6 +1213,7 @@ def test_a_month_names_a_future_whatever_else_has_this_symbol(ran):
 @pytest.mark.parametrize('line, says', [
     (['--when', '{"then": [{"price": "GC", "falls_pct": 1}, {"price": "GC", "rises_pct": 1}], "within": "2h30m"}', '--sectype', 'FUT', '--expiration', '2027-02'],
      '--sectype, --expiration: that says what a --price means, and there is none. Inside --when each price states its own, like {"price": "NQ", "sectype": "FUT"'),
+    (['--when', '{"price": "BHP", "above": 40, "currency": "AUD"}', '--currency', 'USD'], '--currency is USD, and the price of BHP says AUD: which is it?'),
     (['--at', 'close-10m ASX', '--exchange', 'ASX'], '--exchange: that says what a --price means, and there is none'),
     (['--when', '{"then": [{"at": "16:00 NYSE"}, {"signal": "a"}], "within": "1h"}'], 'a time is {"time": "16:00 NYSE"} here'),
     (['--when', '{"count": [{"signal": "a"}, {"signal": "b"}], "times": 2, "within": "1h"}'], 'one of several is {"any": [...]}'),

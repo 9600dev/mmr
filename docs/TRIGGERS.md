@@ -121,7 +121,9 @@ JSON or `@FILE`, and joins may stand inside joins:
 - A trigger fires once and is gone, unless it was added with `--repeat`;
   `--cooldown 1h` then keeps it silent for an hour after it fired (a minute for
   prices and holdings if nothing is stated, none for signals and orders). It has to
-  expire (`--expires`, at most 90 days).
+  expire (`--expires`, at most 90 days). Of two things inside one cooldown the one MMR
+  heard of first is told: a price is told at once, though a signal of half a second
+  before it, which is read from its log a second later, then stays silent.
 
 ## Being told
 

@@ -115,7 +115,7 @@ def _tells(when, steps, cooldown, fails):
                             return getattr(write, name)
 
                         def execute(self, line, *more):
-                            if line.split()[0] in ('INSERT', 'UPDATE', 'DELETE', 'COMMIT'):
+                            if line.split()[0] in ('BEGIN', 'INSERT', 'UPDATE', 'DELETE', 'COMMIT'):
                                 left[0] -= 1
                                 if left[0] == 0:
                                     raise _Full(line)

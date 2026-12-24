@@ -91,6 +91,9 @@ class Join:
     distinct: bool = False       # each of a count is of another strategy
 
 
+_AT_ONE_INSTANT = {TIME: -1, SIGNAL: 0, START: 2}
+
+
 @dataclass(frozen=True)
 class Occurrence:
     """Something that happened, and the leaves that asked for it."""
@@ -104,8 +107,9 @@ class Occurrence:
 
     @property
     def moment(self) -> Tuple[float, float]:
-        """Of two things at one instant the one that was heard of first is the first, but a time comes before everything else."""
-        return self.at, self.number - 1e12 if self.is_of_every_instrument else self.number
+        """Of two things at one instant (a broker's times are whole seconds): a time, then a signal, then the others in the order in which
+        they were heard of, and what begins with one of them after it. Which log was read first makes no difference."""
+        return self.at, self.number + 1e12 * _AT_ONE_INSTANT.get(self.data.get('kind'), 1)
 
     @property
     def instrument(self) -> Any:
@@ -515,14 +519,12 @@ def _so_many(node: Join, happened: Sequence[Occurrence], now: float, everything:
 
 def _of_different_strategies(node: Join, events: Sequence[Match], strategy: Dict[int, str]) -> Iterable[Match]:
     """For every event: with it the newest of each other strategy up to there, as many as are asked for."""
-    for end, last in enumerate(events):
-        chosen = {strategy[last.used[0]]: last}
-        for match in reversed(events[:end]):
-            if len(chosen) == node.times or last.last[0] - match.first[0] > node.within:
-                break
-            chosen.setdefault(strategy[match.used[0]], match)
-        if len(chosen) == node.times:
-            yield _together(list(chosen.values()))
+    newest: Dict[str, Match] = {}                            # of each strategy, the one that was heard last at the end
+    for last in events:
+        newest.pop(strategy[last.used[0]], None)
+        newest[strategy[last.used[0]]] = last
+        if len(newest) >= node.times:
+            yield _together(list(itertools.islice(reversed(newest.values()), node.times)))
 
 
 def _while_it_is_so(node: Join, happened: Sequence[Occurrence], now: float, everything: Sequence[Occurrence]) -> List[Match]:

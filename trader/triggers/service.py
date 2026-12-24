@@ -283,15 +283,17 @@ class TriggerService:
     def _in_trouble(self, kind: str) -> bool:
         return any(what in self.trouble for what in (('prices',) if kind == PRICE else ('holdings', 'the day of a holding')))
 
-    async def pass_time(self) -> None:
-        if not self.has_read_logs:
-            return
-        for _ in range(PRICES_AT_ONCE // PRICES_IN_A_ROW):                       # what came before this moment comes before it
+    async def _prices_first(self) -> bool:
+        """What waits is looked at before anything that is judged by it: a time that passes, a signal "while" a price is under a level."""
+        for _ in range(PRICES_AT_ONCE // PRICES_IN_A_ROW):
             if not self.prices or 'what is found' in self.trouble:
                 break
             self._look_at_prices()
             await asyncio.sleep(0)
-        if self.prices:
+        return not self.prices
+
+    async def pass_time(self) -> None:
+        if not self.has_read_logs or not await self._prices_first():
             return
         now = self.clock()
         self.away |= {kind for kind in (PRICE, POSITION) if self._in_trouble(kind)}
@@ -330,7 +332,7 @@ class TriggerService:
         """``ValueError`` where all that the log has under the number of an order has ended: it does not come again, and "not filled yet" would
         be untrue. IB gives a number again to another client and in another year: where one goes on, which has ended is only said."""
         numbers, rows = sorted({leaf.order_id for leaf in leaves if leaf.order_id is not None}), []
-        with contextlib.suppress(FileNotFoundError, sqlite3.Error):
+        with contextlib.suppress(FileNotFoundError):         # no order was ever written down
             rows = self._log(ORDER).execute(f"""SELECT payload FROM broker_event_outbox WHERE rowid <= ? AND json_valid(payload)
                 AND json_extract(payload, '$.order_id') IN ({", ".join("?" * len(numbers))}) ORDER BY rowid""", [newest, *numbers]).fetchall() if numbers else []
         notes = []
@@ -372,6 +374,8 @@ class TriggerService:
                     await self._try(what, 0.5, functools.partial(self._read_log, kind, logs))
                 unread = {kind for kind, log in logs.items() if log.has_more}
                 failed = {kind for kind in _SOURCES if kind not in logs and self._asked(kind)}
+                if any(log.rows for log in logs.values()) and not await self._prices_first():
+                    return                          # what cannot be written down now is read again
                 if any(log.rows for log in logs.values()) or self.book.unread != unread | failed:
                     self._fired(self.book.rows([row for log in logs.values() for row in log.rows], {kind: log.rows[-1][2] for kind, log in logs.items() if log.rows}, unread | failed, self.clock()))
                 await asyncio.sleep(0)              # whoever waits for an answer, or says that it is there, gets a turn
@@ -482,10 +486,13 @@ class TriggerService:
             if watched:
                 await self._release_the_rest()
                 self._has_room_for(set(watched) | set(self._contracts()))
-            since = {kind: await self._on('logs', self._newest, kind) for kind in (SIGNAL, ORDER) if any(leaf.kind == kind for leaf in leaves)}
             pairs = await self._on('sdk', self._pairs_named, leaves)
-            if ORDER in since:
-                notes += await self._on('logs', self._not_over, leaves, {conid: pair for pair, conid in pairs.items()}, since[ORDER])
+            while True:
+                since = {kind: await self._on('logs', self._newest, kind) for kind in (SIGNAL, ORDER) if any(leaf.kind == kind for leaf in leaves)}
+                ended = await self._on('logs', self._not_over, leaves, {conid: pair for pair, conid in pairs.items()}, since[ORDER]) if ORDER in since else []
+                if all((self.book.place(kind) or 0) <= newest for kind, newest in since.items()):
+                    break                           # and nobody read on for another trigger meanwhile: this one would never see those rows
+            notes += ended
             trigger = self.book.add(agent, name, {**spec, 'listings': listings, 'pairs': pairs}, self.clock(), since)
             for conid, contract in watched.items():
                 if conid not in self.feed.wanted:

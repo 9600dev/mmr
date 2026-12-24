@@ -479,6 +479,8 @@ def handle(args: argparse.Namespace, config: Dict[str, Any], say: Callable[..., 
                     '. Inside --when each price states its own, like {"price": "NQ", "sectype": "FUT", "expiration": "2027-03", "currency": "USD", "above": 28000}'
                     if '"price"' in json.dumps(args.when) else ''))
             for document in prices:
+                if differs := [name for name, value in hints.items() if value and str(document.get(name, value)).upper() != str(value).upper()]:
+                    raise ValueError(f'--{differs[0]} is {hints[differs[0]]}, and the price of {document["price"]} says {document[differs[0]]}: which is it?')
                 document.update({name: value for name, value in hints.items() if value and name not in document})
             for command in args.attach:
                 only_reads(attached_words(command, {'symbol': 'AAPL', 'instrument': {'type': 'STK', 'currency': 'USD', 'exchange': 'NASDAQ', 'last_trade': '20270319', 'multiplier': '1'}}))

@@ -1354,11 +1354,17 @@ def test_the_newest_of_a_silence_and_a_signal_is_the_one_that_came_last(book):
 
 
 def test_no_more_is_kept_of_a_silence_than_of_anything_else(book):
-    """Every signal began one, and none of them could be forgotten."""
-    _add(book, when={'any': [{'no': {'signal': 'a'}, 'for': 3}, {'price': 'F', 'above': 1}]}, repeat=True, expires_s=80_000)     # no price ever came: nothing is known
-    for number in range(books.MAX_KEPT + 100):
-        _signal(book, T0 + 5 * number, strategy='a')
-    assert len(book.active()[0].happened) <= books.MAX_KEPT + 1 and book.active()[0].happened[-1].data['kind'] == 'start'
+    """No price ever came, so nothing is known, and every signal waits; then one comes. What was looked at is bounded, what waits by a larger number, and no silence is invented."""
+    _add(book, when={'any': [{'no': {'signal': 'a'}, 'for': 20}, {'price': 'F', 'above': 1000}]}, repeat=True, expires_s=80_000, when_busy='queue:500')
+    trigger = book.active()[0]
+    for number in range(1, books.MAX_KEPT + 100):
+        _signal(book, T0 + 30 * number, strategy='a')
+    assert len(trigger.happened) - len(trigger.pending) <= books.MAX_KEPT + 1 and len(trigger.pending) <= books.MAX_PENDING
+    end = T0 + 30 * (books.MAX_KEPT + 100)
+    _price(book, end - 25, 5.0)
+    while book.tick(end, end) or trigger.behind:
+        pass
+    assert trigger.fired == books.MAX_KEPT + 100 and not trigger.pending and len(trigger.happened) <= books.MAX_KEPT + 1
 
 
 def test_two_that_have_one_name_are_told_apart(book):
@@ -1374,3 +1380,47 @@ def test_two_that_have_one_name_are_told_apart(book):
     _price(book, T0 + 11, 100.0, 7), _price(book, T0 + 11, 100.0, 8), _price(book, T0 + 30, 102.0, 7)
     book.tick(T0 + 45, T0 + 45)
     assert _events(book, T0 + 50)[0]['of'] == 'ES FUT 2027-06 moves 1%'
+
+
+# ── and the tenth ────────────────────────────────────────────────────────────
+
+@pytest.mark.parametrize('order', [(12, 10), (10, 12)])
+def test_all_that_comes_at_the_last_moment_is_heard_before_it_is_over(book, order):
+    """Order 10 was filled in the second in which the ten were over, and so was order 12, which was read first."""
+    _add(book, when={'after': {'order': 'partly_filled'}, 'unless': FILLED, 'within': 10, 'same_order': True})
+    def happens(at, kind, number):
+        return book.event(at, at, 1, {'kind': kind, 'strategy': 'x', 'symbol': 'F', 'order_id': number})
+    happens(T0 + 1, 'partly_filled', 10)
+    for number in order:
+        happens(T0 + 11, 'filled', number)
+    assert book.tick(T0 + 30, T0 + 30) == []
+
+
+def test_a_file_that_somebody_else_writes_loses_no_price(tmp_path):
+    path = str(tmp_path / 'triggers.sqlite')
+    book = TriggerBook(path)
+    book.db.execute('PRAGMA busy_timeout = 10')
+    _add(book, when={'price': 'F', 'rises_pct': 3, 'within': 20})
+    _price(book, T0 + 1, 100.0)
+    other = sqlite3.connect(path, isolation_level=None)
+    other.execute('BEGIN IMMEDIATE')
+    with pytest.raises(sqlite3.OperationalError, match='locked'):
+        _price(book, T0 + 2, 105.0)
+    other.execute('ROLLBACK'), other.close()
+    assert _price(book, T0 + 2, 105.0) == ['t']
+    book.close()
+
+
+def test_a_thousand_signals_of_one_strategy_do_not_hold_up_the_others(book):
+    import time
+    _add(book, when={'count': {'any': [SIGNAL, FILLED]}, 'times': 2, 'within': '1d', 'distinct': 'strategy', 'same_symbol': False}, repeat=True)
+    book.unread = {'order'}
+    for number in range(1100):
+        _signal(book, T0 + number)
+    book.unread, trigger = set(), book.active()[0]
+    began = time.monotonic()
+    for turn in range(5):
+        before = time.monotonic()
+        book.tick(T0 + 1200, T0 + 1200)
+        assert time.monotonic() - before < books.TURN_S + 3
+    assert not trigger.pending and len(trigger.happened) <= books.MAX_KEPT and time.monotonic() - began < 15
