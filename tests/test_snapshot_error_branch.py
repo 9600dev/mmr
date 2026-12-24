@@ -298,3 +298,22 @@ def test_a_stream_that_begins_meanwhile_answers_a_quote_as_well():
         wire.quote(wire.request_id(AAPL.conId, mark), bid=9.9, ask=10.1, last=10.0, close=9.8, volume=5.0)
         return (await asyncio.wait_for(pending, 1.0)).last
     assert run_virtual(main) == 10.0
+
+
+def test_a_quote_beside_a_stream_that_has_no_price_yet_waits_for_the_stream():
+    """The delayed quote of a moment before answered it, without a word: `mmr orders` showed a price of fifteen minutes ago (the twenty-third review)."""
+    async def main():
+        wire = Wire()
+        delayed = asyncio.ensure_future(wire.rx.get_snapshot(BHP, delayed=True))
+        await asyncio.sleep(0.02)
+        first, mark = wire.request_id(BHP.conId), wire.mark()
+        wire.rx.subscribe_contract_direct(BHP)
+        stream = wire.request_id(BHP.conId, mark)
+        live = asyncio.ensure_future(wire.rx.get_snapshots_batch([BHP], False, True))
+        await asyncio.sleep(0.02)
+        wire.receive(wire.error_frame(first, 10167, 'Displaying delayed market data.'), *wire.quote_frames(first, bid=99.9, ask=100.1, last=100.0, close=99.0, volume=5.0))
+        await asyncio.sleep(0.3)
+        assert not live.done()
+        wire.quote(stream, bid=139.9, ask=140.1, last=140.0, close=138.0, volume=7.0)
+        return [(row['last'], row.get('market_data')) for row in await live], (await delayed).last
+    assert run_virtual(main) == ([(140.0, None)], 100.0)

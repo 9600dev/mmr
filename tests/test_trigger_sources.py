@@ -539,13 +539,61 @@ def test_one_that_was_filled_after_all_was_not_cancelled():
 
 @pytest.mark.parametrize('rows', [
     [(5, 'filled', 1, _of(17, 2, **PART)), (6, 'filled', 1, _of(17, 3, **PART)), (20, 'cancelled', 1, _of(17, 2))],                  # of two clients
+    [(3, 'submitted', 1, {'order_id': 17}), (4, 'submitted', 1, {'order_id': 17}), (20, 'cancelled', 1, _of(17, 2))],
     [(3, 'submitted', 1, {'order_id': 17}), (20, 'cancelled', 2, _of(17, 2))],                                                       # ours works, another one's ended
-    [(3, 'submitted', 1, {'order_id': 17}), (20, 'cancelled', 1, _of(17, 2)), (30, 'cancelled', 2, _of(17, 3))],
-    [(20, 'cancelled', 1, _of(17, 2)), (30, 'submitted', 2, {'order_id': 17})]])                                                      # and the number was given again
-def test_of_two_orders_with_one_number_nothing_is_said_and_the_watch_goes_on(rows):
+    [(20, 'cancelled', 1, _of(17, 2)), (30, 'submitted', 1, {'order_id': 17})],                                                      # and the number was given again
+    [(20, 'cancelled', 1, _of(17, 2)), (30, 'submitted', 2, {'order_id': 17})]])
+def test_while_one_of_two_orders_with_a_number_goes_on_nothing_is_said_and_so_does_the_watch(rows):
     when = {'no': {'order': 'filled', 'order_id': 17}, 'for': '1m'}
-    fired, told, over = _told_of_an_order(when, rows, range(25, 200))
-    assert fired[-2:] == [120, 180] and told == [] and not over
+    for looks in (range(25, 200), [200]):
+        fired, told, over = _told_of_an_order(when, rows, looks)
+        assert fired[-2:] == [120, 180] and told == [] and not over
+
+
+@pytest.mark.parametrize('looks, restarts', [(range(1, 400), ()), ([300], ()), ([30, 300], (300,))])
+def test_when_all_with_the_number_have_ended_each_is_told_as_far_as_it_was_known(looks, restarts):
+    """And one that is sent with the same number later is another one: hours without the service made it one of those that were asked about (the twenty-third review)."""
+    when, ends = {'no': {'order': 'filled', 'order_id': 17}, 'for': '1m'}, [(20, 'cancelled', 1, _of(17, 2)), (70, 'rejected', 2, _of(17, 3))]
+    begun = [(3, 'submitted', 1, {'order_id': 17}), (4, 'submitted', 2, {'order_id': 17})]
+    assert _told_of_an_order(when, [*begun, *ends], looks, restarts) == ([60, 120], [[(17, 'S1', 'cancelled', 20), (17, 'S2', 'rejected', 70)]], True)
+    assert _told_of_an_order({**when, 'no': {**when['no'], 'symbol': 'S1'}}, [*begun, *ends], looks, restarts) == ([60], [[(17, 'S1', 'cancelled', 20)]], True)
+    assert _told_of_an_order(when, [ends[0], (90, 'submitted', 2, {'order_id': 17})], looks, restarts) == ([60], [[(17, 'S1', 'cancelled', 20)]], True)
+
+
+def test_which_of_two_orders_with_a_number_is_meant_is_said_by_its_symbol_its_side_and_its_strategy():
+    """Asked for the sale of one that works, `mmr triggers add` said that it had been cancelled: a purchase with the same number had (the twenty-third review)."""
+    async def play(desk, now):
+        def asked(**more):
+            return desk.service._not_over(leaves(parse({'order': 'filled', 'order_id': 17, **more})), {}, 99)
+        desk.write((3, 'submitted', 1, {'order_id': 17}), (20, 'cancelled', 2, _of(17, 2)), complete=30)
+        assert 'another order 17 was cancelled' in asked()[0] and asked(symbol='S1') == [] == asked(action='SELL') == asked(strategy='y')
+        with pytest.raises(ValueError, match='order 17 is over: it was cancelled'):
+            asked(symbol='S2', action='BUY', strategy='x')
+        with sqlite3.connect(desk.path + '.execution.sqlite3') as orders:
+            orders.execute('INSERT INTO broker_event_outbox (identity, payload) VALUES (?, ?)', ['z', json.dumps(json.loads(_payload(3, 'cancelled', 1, order_id=17)) | {'timestamp': 'not a time'})])
+        assert 'cannot be read' in asked()[0]
+    _on_a_desk(play)
+
+
+@pytest.mark.parametrize('end', ['filled', 'cancelled'])
+def test_what_had_ended_before_the_watch_is_not_what_became_of_it(end):
+    """A new order had the number of an old one: its first silence was told with the end of the old one, and was the last (the twenty-third review)."""
+    async def play(desk, now):
+        now[0] = T0 + 100
+        desk.write((10, end, 1, _of(17, 1)), (99, 'submitted', 1, {'order_id': 17}), complete=100)
+        spec = {'when': {'no': {'order': 'filled', 'order_id': 17, 'symbol': 'S1'}, 'for': '1m'}, 'expires_s': 7200, 'repeat': True}
+        desk.service.book.add('default', 't', spec, T0 + 100, {'order': 2})
+        for look, more in ((165, []), (225, [(200, 'cancelled', 1, _of(17, 2))])):
+            now[0] = T0 + look
+            desk.write(*more, complete=look)
+            await desk.service.ask_trader()
+            await desk.service.read_logs()
+            await desk.service.pass_time()
+            events = json.loads(desk.service.book.db.execute('SELECT * FROM inbox ORDER BY id DESC').fetchone()['events'])
+            told = [(each['was'], round(each['at'] - T0)) for each in events[-1]['events'][0].get('fate', [])]
+            assert told == ([] if look == 165 else [('cancelled', 200)]) and bool(desk.service.book.active()) == (look == 165)
+        assert desk.fired == [160, 220]
+    _on_a_desk(play)
 
 
 def test_a_row_that_nobody_can_read_ends_no_watch_and_stops_no_other_order():

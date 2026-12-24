@@ -251,3 +251,33 @@ def test_the_publisher_receives_every_tick_once_around_a_quote_of_the_same_instr
     assert wire.stream_is_live(AAPL) and stream_id not in wire.cancels()
     assert len(wire.rx._contracts_source.observers) == 1, 'the publisher\'s subscription, and no quote\'s'
     assert len(wire.rx.error_subject.observers) == 0 and wire.rx.error_disposables == {}
+
+
+@pytest.mark.parametrize('door', ['get_snapshot', 'subscribe_contract_direct'])
+def test_what_is_asked_for_once_is_no_part_of_the_published_stream(trader, door):
+    """A quote that was asked for before its instrument was streamed is filled for eleven seconds more, and strategies and triggers were given its prices for those
+    of the stream: `BHP is at 100 (was 140)` from a quote of fifteen minutes ago (the twenty-third review)."""
+    async def main():
+        wire = Wire(account=ACCOUNT, rx=IBAIORx('127.0.0.1', 1, 7, ib_account=ACCOUNT))
+        trader.client = wire.rx
+        pending = asyncio.ensure_future(wire.rx.get_snapshot(AAPL, delayed=True)) if door == 'get_snapshot' else wire.rx.subscribe_contract_direct(AAPL, one_time_snapshot=True)
+        await asyncio.sleep(0.05)
+        once, mark = wire.request_id(AAPL.conId), wire.mark()
+        trader.publish_contract(AAPL, delayed=False)
+        stream_id = wire.request_id(AAPL.conId, mark)
+        _tick(wire, trader, stream_id, 'its first', bid=140.0, ask=140.2, last=140.1)
+        published = len(trader.zmq_pubsub_server.published)
+        wire.quote(once, bid=99.9, ask=100.1, last=100.0, close=99.0, volume=5.0)
+        assert trader.zmq_pubsub_server.published[published:] == []
+        _tick(wire, trader, stream_id, 'and the stream goes on', last=140.3)
+        if door == 'get_snapshot':
+            await pending
+    run_virtual(main)
+
+
+def test_only_the_last_thousand_are_remembered(trader):
+    wire = Wire(account=ACCOUNT, rx=IBAIORx('127.0.0.1', 1, 7, ib_account=ACCOUNT))
+    tickers = [object() for _ in range(1500)]
+    for ticker in tickers:
+        wire.rx._note_own(ticker)
+    assert [wire.rx.of_one_quote(ticker) for ticker in tickers] == [False] * 500 + [True] * 1000 and not wire.rx.of_one_quote(object())

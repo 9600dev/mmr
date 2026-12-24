@@ -86,22 +86,30 @@ def recorded_event(payload: str, executed: Optional[str] = None) -> Optional[Dic
     return event
 
 
-def _how_it_ended(rows: List[Tuple[Any, ...]], leaf: conditions.Leaf, pairs: Dict[int, str], at: float) -> Optional[Dict[str, Any]]:
-    """What the journal knew at that moment of the end of THE order with the number that a leaf states. None where it had not ended, and wherever that is not certain: a
-    number is given again to another client and in another year, and of two orders with one number nothing is said."""
-    orders, end, heard = set(), None, math.inf
-    for _row, payload, executed in rows:
-        row, event = json.loads(payload), recorded_event(payload, executed)
-        more = row.get('metadata') if isinstance(row.get('metadata'), dict) else {}
-        orders.update(filter(None, [(int(row.get('conid') or 0), str(row.get('action') or '').replace('Action.', '')), more.get('broker_identity')]))
-        if event is not None and event['kind'] in ORDER_ENDS and (end is None or end['kind'] != 'filled'):          # one that was filled after all was not cancelled: a later row says it
-            end, heard = event, dt.datetime.fromisoformat(row['timestamp']).timestamp()
-    if end is None or heard > at or len(orders) != 2:        # one instrument and side, and one name
-        return None
-    symbols = {end['symbol'].upper(), pairs.get(end['conid'], '').upper()}
-    if leaf.symbol and leaf.symbol.upper() not in symbols or leaf.action and leaf.action != end['action'].upper() or leaf.strategy and not fnmatch.fnmatchcase(end['strategy'], leaf.strategy):
-        return None
-    return {'order_id': leaf.order_id, 'action': end['action'], 'symbol': end['symbol'], 'was': end['kind'], 'at': end['at']}
+def _ended(rows: List[Tuple[Any, ...]], leaf: conditions.Leaf, pairs: Dict[int, str], up_to: float = math.inf) -> Tuple[List[Tuple[int, Dict[str, Any]]], bool]:
+    """How the orders ended that a leaf with a number is about, as the journal knew it at that moment: the row and what it says of each; and whether that is all of them. A number is
+    given again to another client and in another year. The row that says that one was sent has not the broker's name of it, which its later rows have: one goes on while more were
+    sent of an instrument and side than are named, or one was sent after the last had ended."""
+    ends: Dict[Tuple[Any, Any], Optional[Tuple[int, Dict[str, Any]]]] = {}
+    sent: Dict[Any, List[int]] = {}
+    for number, payload, executed in rows:
+        row = json.loads(payload)
+        if dt.datetime.fromisoformat(row['timestamp']).timestamp() > up_to:
+            continue
+        conid, action, strategy = int(row.get('conid') or 0), str(row.get('action') or '').replace('Action.', '').upper(), str(row.get('strategy_name') or '').split('|')[0]
+        if (leaf.symbol and leaf.symbol.upper() not in (str(row.get('symbol') or '').upper(), pairs.get(conid, '').upper()) or leaf.action and leaf.action != action
+                or leaf.strategy and not fnmatch.fnmatchcase(strategy, leaf.strategy)):
+            continue
+        what, event = (conid, action), recorded_event(payload, executed)
+        if event is None:
+            sent.setdefault(what, []).append(number)
+            continue
+        end = ends.setdefault((what, event.get('_order')), None)
+        if event['kind'] in ORDER_ENDS and (end is None or end[1]['kind'] != 'filled'):         # one that was filled after all was not cancelled: a later row says it
+            ends[what, event.get('_order')] = number, event
+    over = [end for end in ends.values() if end]
+    return over, len(over) == len(ends) > 0 and all(
+        len(numbers) <= len(named := [end for (of, _name), end in ends.items() if of == what and end]) and numbers[-1] < max(end[0] for end in named) for what, numbers in sent.items())
 
 
 def day_result_pct(row: Dict[str, Any]) -> Optional[float]:
@@ -349,54 +357,45 @@ class TriggerService:
 
     def _not_over(self, leaves: List[conditions.Leaf], pairs: Dict[int, str], newest: int) -> List[str]:
         """``ValueError`` where all that the log has under the number of an order has ended: it does not come again, and "not filled yet" would
-        be untrue. IB gives a number again to another client and in another year: where one goes on, which has ended is only said."""
+        be untrue. Where one goes on, which has ended is only said."""
         notes = []
         for leaf in leaves:
-            rows: List[Tuple[Any, ...]] = []
-            if leaf.order_id is not None:
-                with contextlib.suppress(FileNotFoundError):         # no order was ever written down
-                    rows = self._log(ORDER).execute(_OF_A_NUMBER, [leaf.order_id]).fetchall()
-            orders: Dict[Any, Optional[Dict[str, Any]]] = {}         # by the journal's name of each: how it ended, or None
-            for number, payload, executed in rows:
-                try:
-                    row, event = json.loads(payload), recorded_event(payload, executed)
-                    names = {str(row.get('symbol') or '').upper(), pairs.get(int(row.get('conid') or 0), '').upper()}
-                except (ValueError, KeyError, TypeError, AttributeError):
-                    orders['cannot be read'] = None
-                    continue
-                if number > newest or leaf.symbol and leaf.symbol.upper() not in names:
-                    continue
-                if event is None:                            # it was sent; what comes of it is said under another name
-                    orders['sent'] = None
-                    continue
-                orders.pop('sent', None)
-                if orders.get(name := event.get('_order')) is None or event['kind'] == 'filled':       # after "cancelled" as well: then it was not
-                    orders[name] = event if event['kind'] in ORDER_ENDS else None
-            over = [f'was {event["kind"]} at {dt.datetime.fromtimestamp(event["at"]):%H:%M:%S on %d %b %Y} ({event["action"]} {event["symbol"]})' for event in orders.values() if event]
-            if over and None not in orders.values():
-                raise ValueError(f'order {leaf.order_id} is over: it {over[-1]}. Nothing more comes of it. If you mean another one: state its symbol, or leave the number out')
+            if leaf.order_id is None:
+                continue
+            try:
+                over, all_of_them = _ended([row for row in self._log(ORDER).execute(_OF_A_NUMBER, [leaf.order_id]) if row[0] <= newest], leaf, pairs)
+            except FileNotFoundError:                        # no order was ever written down
+                continue
+            except (ValueError, KeyError, TypeError, AttributeError) as ex:
+                notes.append(f'what the journal says of order {leaf.order_id} cannot be read ({ex})')
+                continue
             if over:
-                notes.append(f'another order {leaf.order_id} {over[-1]}: if you mean that one, nothing more comes of it')
+                event = max(over)[1]
+                says = f'was {event["kind"]} at {dt.datetime.fromtimestamp(event["at"]):%H:%M:%S on %d %b %Y} ({event["action"]} {event["symbol"]})'
+                if all_of_them:
+                    raise ValueError(f'order {leaf.order_id} is over: it {says}. Nothing more comes of it. If you mean another one: state its symbol, or leave the number out')
+                notes.append(f'another order {leaf.order_id} {says}: if you mean that one, nothing more comes of it')
         return notes
 
     def _fate(self, trigger: Trigger, leaves: List[conditions.Leaf], at: float) -> List[Dict[str, Any]]:
-        """What had become by then of the orders that a silence is about, by their numbers, where each of them had ended: a cancelled order is not filled any more. The
+        """What had become by then of the orders that a silence is about, by their numbers, where all of them had ended: a cancelled order is not filled any more. The
         journal is asked when it is to be told, as it is when a trigger is set: nothing is kept of it, and what is not certain has not ended."""
         if not leaves or any(leaf.kind != ORDER or leaf.order_id is None for leaf in leaves):
             return []
-        fates = {}
+        fates: Dict[int, Dict[str, Any]] = {}
         try:
             with contextlib.closing(sqlite3.connect(self.logs[ORDER], timeout=0.5)) as log:
                 log.execute('PRAGMA query_only = ON')
                 for leaf in leaves:
-                    fate = _how_it_ended(log.execute(_OF_A_NUMBER, [leaf.order_id]).fetchall(), leaf, self.pairs, at)
-                    if fate is None:
+                    over, all_of_them = _ended(log.execute(_OF_A_NUMBER, [leaf.order_id]).fetchall(), leaf, self.pairs, at)
+                    since = {row: event for row, event in over if row > trigger.since.get(ORDER, 0)}         # what had ended when it was set was not what was meant
+                    if not all_of_them or not since:
                         return []
-                    fates[leaf.order_id] = fate
+                    fates.update({row: {'order_id': leaf.order_id, 'action': event['action'], 'symbol': event['symbol'], 'was': event['kind'], 'at': event['at']} for row, event in since.items()})
         except (sqlite3.Error, ValueError, KeyError, TypeError, AttributeError) as ex:         # a row that cannot be read may be of this order
             logging.warning('triggers: what became of the orders of %s is not known (%s): it goes on being watched', trigger.name, ex)
             return []
-        return sorted(fates.values(), key=lambda fate: fate['at'])
+        return [fates[row] for row in sorted(fates)]
 
     def _complete(self) -> float:
         """Up to when the strategy service says that the log of signals has all of them."""

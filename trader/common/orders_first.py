@@ -16,6 +16,7 @@ Nothing here decides whether an order is sent.
 
 from __future__ import annotations
 
+import dataclasses
 import logging
 import math
 import struct
@@ -99,6 +100,9 @@ class OrdersFirst(ib_client.Client):
         """The queue whose first message is to be sent now."""
         first, rest = self._room(now)
         return self._first if self._first and first else self._msgQ if self._msgQ and rest else None
+
+    def transportState(self) -> Any:
+        return dataclasses.replace(super().transportState(), queuedFrames=len(self._first) + len(self._msgQ))
 
     # ── for those who have to know when IB gets to hear it ───────────────────
 

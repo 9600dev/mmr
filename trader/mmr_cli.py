@@ -3731,7 +3731,7 @@ def _dispatch(mmr: MMR, args: argparse.Namespace) -> bool:
 
                         # Show why a limit order isn't filling (a market
                         # order has no price of its own to compare)
-                        waits_for_a_stop = str(otype).upper() in ('STP', 'STP LMT')
+                        waits_for_a_stop = str(otype).upper() in ('STP', 'STP LMT', 'STP PRT')
                         order_price = (aux or lmt) if waits_for_a_stop else (lmt or aux)       # the limit beside a stop is IB's own figure, or is nothing before it
                         if order_price and status in ('Submitted', 'PreSubmitted') and not is_market and not is_trail:
                             if action == 'BUY' and waits_for_a_stop:

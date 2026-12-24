@@ -24,6 +24,7 @@ position is whatever the broker says it is.
 import logging
 
 import pytest
+from ib_async import Contract
 
 from test_coordination_wire_identity import AAA, BBB, OTHER_CLIENT, TWS, desk  # noqa: F401
 from trader.trading import trading_runtime
@@ -190,15 +191,26 @@ async def test_the_two_legs_of_a_filled_bracket_are_one_exit(desk):  # noqa: F81
 
 
 @pytest.mark.asyncio
-@pytest.mark.parametrize('types, one', [(('LMT', 'STP'), True), (('TRAIL', 'LMT'), True), (('STP', 'STP PRT'), False), (('STP', 'MKT'), False), (('LMT', 'LMT'), False), (('STP LMT', 'MOC'), False)])
+@pytest.mark.parametrize('types, one', [(('LMT', 'STP'), True), (('TRAIL', 'LMT'), True), (('STP', 'STP PRT'), False), (('STP PRT', 'LMT'), True), (('STP', 'MKT'), False), (('LMT', 'LMT'), False), (('STP LMT', 'MOC'), False)])
 async def test_only_a_stop_and_a_limit_are_alternatives(desk, types, one):  # noqa: F811
     """Whatever was no stop of the four that were known was taken for a target: a stop beside a market order (the twenty-second review)."""
     d = _pulses(desk(aaa=65))
     for number, kind in enumerate(types):
         leg = d.gateway.other_order(AAA, 'SELL', 65, order_id=4932 + number, order_type=kind)
-        leg.parentId, leg.ocaGroup, leg.ocaType = 4931, '1156357420', 3
+        leg.orderType, leg.parentId, leg.ocaGroup, leg.ocaType = kind, 4931, '1156357420', 3       # the gateway of these tests makes four types itself
     await d.connect_time_read()
     assert (_suffix(d), _suffix(d)) == ('', '' if one else f' exits_over=[{AAA.conId}:130/65]')
+
+
+@pytest.mark.asyncio
+async def test_of_a_currency_pair_nothing_is_said(desk):  # noqa: F811
+    """20,000 AUD were bought with a target and a stop: `exits_over=[14433401:20000/0]` in every pulse, for IB reports no position of a pair (paper, 2026-12-24)."""
+    d = _pulses(desk(aaa=65))
+    pair = Contract(conId=14433401, symbol='AUD', secType='CASH', exchange='IDEALPRO', currency='USD')
+    for number, contract in ((4956, pair), (4957, AAA)):
+        d.gateway.other_order(contract, 'SELL', 20000, order_id=number, order_type='STP')
+    await d.connect_time_read()
+    assert (_suffix(d), _suffix(d)) == ('', f' exits_over=[{AAA.conId}:20000/65]')
 
 
 @pytest.mark.asyncio

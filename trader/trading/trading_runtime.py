@@ -2868,9 +2868,16 @@ class Trader():
         # into a terminal on_error on that chain, after which no ticker for
         # ANY contract is published again. So on_next must never raise, and
         # on_error must rebuild the whole chain rather than forget one conId.
+        #
+        # Strategies and triggers take what comes here for the price of the
+        # instrument. A quote that was asked for once has a Ticker of its own
+        # and ends eleven seconds later, delayed ones too: it is no part of it.
+        of_one_quote = getattr(self.client, 'of_one_quote', None)
+
         def on_next(ticker: Ticker):
             try:
-                self.zmq_pubsub_server.put(('ticker', ticker))
+                if of_one_quote is None or of_one_quote(ticker) is not True:
+                    self.zmq_pubsub_server.put(('ticker', ticker))
             except Exception as ex:
                 self._note_dropped_tick(ex)
 
@@ -12153,7 +12160,8 @@ class Trader():
             order = trade.order
             if (getattr(order, 'account', '') != self.ib_account
                     or trade.orderStatus.status in self._TERMINAL_STATUSES
-                    or self.ended_elsewhere(trade) is True):
+                    or self.ended_elsewhere(trade) is True
+                    or getattr(trade.contract, 'secType', '') == 'CASH'):      # a currency that is bought is cash: IB states no position of the pair, and 0 is no answer
                 continue
             fields = self._exit_report_fields(trade)
             working.append((trade, order, fields))

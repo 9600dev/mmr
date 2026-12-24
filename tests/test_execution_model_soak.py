@@ -3442,8 +3442,8 @@ def test_with_the_queue_of_orders_first_a_walk_goes_on_where_the_throttle_engage
         held.append(len(self._first) + len(self._msgQ))
     monkeypatch.setattr(OrdersFirst, 'sendMsg', seen)
     names = 'simple.sell-40-mkt protect.stp simple.buy-100-mkt simple.sell-40-mkt protect.stp'
-    walked = replay('link-and-process/nominal/long-100/prompt', names, pinned=PINNED)
-    assert max(held) >= 1 and walked.ended == '' and walked.names == tuple(names.split()) and walked.stands == ()
+    went_on = replay('link-and-process/nominal/long-100/prompt', names, pinned=PINNED)
+    assert max(held) >= 1 and went_on.ended == '' and went_on.names == tuple(names.split()) and went_on.stands == ()
 
 
 def test_with_the_throttle_on_and_not_engaging_a_walk_is_the_walk_it_is_with_it_off():
