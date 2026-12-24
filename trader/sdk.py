@@ -7008,10 +7008,11 @@ class MMR:
             if not self._plan_has_no_options(refused):
                 raise
             if not expiration:
+                from trader.tools.chain import nearest_open
                 dates = self.options_expirations(symbol)
                 if not dates:
                     raise
-                expiration = dates[0]
+                expiration = nearest_open(dates)
             try:
                 chain = self._options_chain_of_ib(symbol, expiration, contract_type, strike_min, strike_max)
             except ValueError:
@@ -7095,7 +7096,7 @@ class MMR:
         symbol : str
             Underlying symbol (e.g. "AAPL").
         expiration : str, optional
-            Filter to specific expiration (YYYY-MM-DD). If None, uses nearest.
+            Filter to specific expiration (YYYY-MM-DD). If None, uses the nearest that can still be traded.
         contract_type : str, optional
             Filter to "call" or "put".
         strike_min : float, optional
@@ -7117,11 +7118,11 @@ class MMR:
             raise ValueError("massive_api_key not configured in trader.yaml")
 
         if not expiration:
-            from trader.tools.chain import get_option_dates
+            from trader.tools.chain import get_option_dates, nearest_open
             dates = get_option_dates(symbol, api_key=api_key)
             if not dates:
                 return pd.DataFrame()
-            expiration = dates[0]
+            expiration = nearest_open(dates)
 
         from massive import RESTClient
         client = RESTClient(api_key=api_key)

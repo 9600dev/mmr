@@ -2243,7 +2243,7 @@ def build_parser() -> argparse.ArgumentParser:
     opt_chain_p = opt_sub.add_parser('chain', help='Options chain snapshot')
     opt_chain_p.add_argument('symbol', type=_ticker_arg, help='Underlying symbol')
     opt_chain_p.add_argument('-e', '--expiration', default=None,
-                             help='Expiration: YYYY-MM-DD, or relative like "90d", "3m" (default: nearest)')
+                             help='Expiration: YYYY-MM-DD, or relative like "90d", "3m" (default: the nearest that still trades)')
     opt_chain_p.add_argument('--type', dest='contract_type', default=None, choices=['call', 'put'],
                              help='Filter by call or put')
     opt_chain_p.add_argument('--strike-min', type=float, default=None, help='Minimum strike price')

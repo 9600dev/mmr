@@ -63,6 +63,17 @@ def _get_massive_client(api_key: str = ''):
     return RESTClient(api_key=api_key)
 
 
+def nearest_open(dates: List[str], now: Optional[dt.datetime] = None) -> str:
+    """The first of these expirations that can still be traded: the list has today's until midnight, and its options end with the session (on a short
+    day at 13:00). Where that cannot be told it is the first."""
+    from trader.data.market_session import regular_session
+    moment = pd.Timestamp(now or dt.datetime.now(dt.timezone.utc))
+    today = moment.tz_convert('America/New_York').date()
+    window = regular_session('NYSE', today).window
+    over = [day for day in dates if day < today.isoformat() or day == today.isoformat() and window is not None and window[1] <= moment]
+    return next((day for day in dates if day not in over), dates[0])
+
+
 def get_option_dates(symbol: str, api_key: str = '') -> List[str]:
     """Get unique expiration dates for a symbol via Massive API."""
     logging.info('getting option dates for symbol %s', symbol)

@@ -59,6 +59,16 @@ def sdk(monkeypatch):
     return mmr
 
 
+@pytest.mark.parametrize('now, day', [
+    ('2026-12-24T17:59', '2026-12-24'), ('2026-12-24T18:00', '2026-12-28'),                        # 13:00 in New York, the end of a short day
+    ('2026-12-28T20:59', '2026-12-28'), ('2026-12-28T21:00', '2026-12-30'), ('2026-12-26T12:00', '2026-12-28'), ('2026-12-29T03:00', '2026-12-30'), ('2027-06-01T12:00', '2026-12-24')])
+def test_the_nearest_expiration_is_one_that_still_trades(now, day):
+    """`options chain AAPL` in the evening of 2026-12-24 was of the options that had ended at 13:00 that day."""
+    import datetime as dt
+    from trader.tools.chain import nearest_open
+    assert nearest_open(['2026-12-24', '2026-12-28', '2026-12-30'], dt.datetime.fromisoformat(now + '+00:00')) == day
+
+
 def test_the_chain_is_ibs_when_the_plan_has_no_option_quotes(sdk):
     chain = sdk.options_chain('f')
     asked, = sdk.looked_up
