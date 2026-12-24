@@ -54,7 +54,9 @@ JSON or `@FILE`, and joins may stand inside joins:
   without one since the trigger was set or last fired. `falls 2%` is a stop that trails,
   and `{"then": [TSLA falls 2%, TSLA rises 1%], "within": "1d"}` a rebound of one percent
   from the low. `moves 3%` is either way from where it was. (After a restart of the service
-  a `within` begins anew.)
+  a `within` begins anew.) None of them counts from ANOTHER part of the condition: `16:00,
+  then AAPL moves 1%` is not one percent from the price of 16:00. What can be said is a fall
+  or a rise of 1% `within` the half hour after it, from the high or the low of that time.
 - The parts of `after`, `unless` and `count` are each one of the four conditions, or
   an `any` of them. `any`, `all` and `then` hold any join, with two exceptions that
   are refused: a join that says `"same_symbol": false` inside one that does not, and
@@ -95,6 +97,10 @@ JSON or `@FILE`, and joins may stand inside joins:
   fires all the same and says so: `not_known` names what may have come, and when. The
   LLM has to look for itself. A row that turns up late counts as from the moment up to
   which all was known, and says when it happened (`at`; of a fill, the broker's time).
+- **What is put together is looked at in the order in which it happened**, not in which it was
+  heard of. A price, a signal, a fill or a time by itself is told at once. A condition with an
+  `unless` or a `no` in it, and all the other parts of its `any`, is told two to eight seconds
+  after its moment: only then is it certain that nothing from before it is still to come.
 - A strategy's signal that MMR itself refused never became an order: `--order rejected`
   is about orders that the broker or the way to it refused. `mmr strategies signals NAME`
   has the others.

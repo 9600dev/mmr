@@ -276,7 +276,8 @@ def test_what_a_match_used_still_stands_in_the_way_of_another(book):
     """any(a signal that nothing follows, a fill): the fill that was told of is still the fill that followed."""
     _add(book, when={'any': [NO_FILL, FILLED]}, repeat=True)
     _signal(book, T0)
-    assert _fill(book, T0 + 5) == ['t'] and book.tick(T0 + 100, T0 + 100) == [] and book.active()[0].fired == 1
+    assert _fill(book, T0 + 5) == [] and book.tick(T0 + 100, T0 + 100) == ['t'] and book.active()[0].fired == 1       # told when it is known what came before it
+    assert [event['kind'] for event in _events(book, T0 + 103)] == ['filled']
 
 
 # ── the inbox ────────────────────────────────────────────────────────────────
@@ -507,8 +508,8 @@ def test_a_veto_at_the_very_end_of_the_time_is_a_veto(book):
 def test_what_happens_while_a_trigger_rests_still_stands_in_the_way(book):
     """any(a BUY that no fill follows within 10 s, a SELL), resting for 5 s: the fill came while it rested, and was not kept."""
     _add(book, when={'any': [{'after': {'signal': 'any', 'action': 'BUY'}, 'unless': FILLED, 'within': 10}, {'signal': 'any', 'action': 'SELL'}]}, repeat=True, cooldown_s=5)
-    assert (_signal(book, T0 + 1), _signal(book, T0 + 2, action='SELL'), _fill(book, T0 + 3)) == ([], ['t'], [])
-    assert book.tick(T0 + 50, T0 + 50) == []
+    assert (_signal(book, T0 + 1), _signal(book, T0 + 2, action='SELL'), _fill(book, T0 + 3)) == ([], [], [])
+    assert book.tick(T0 + 50, T0 + 50) == ['t'] and [event['action'] for event in _events(book, T0 + 53)] == ['SELL']
 
 
 @pytest.mark.parametrize('rests, told', [(0, ['A', 'B', 'C']), (1.5, ['A', 'C'])])
@@ -734,7 +735,7 @@ def test_a_move_while_a_trigger_rests_stands_in_the_way(book):
     book.level(T0, 1, 'price', 100.0, {'kind': 'price', 'symbol': 'AAPL'})
     _signal(book, T0 + 1), _signal(book, T0 + 2, action='SELL')
     book.level(T0 + 3, 1, 'price', 120.0, {'kind': 'price', 'symbol': 'AAPL'}), book.level(T0 + 5, 1, 'price', 100.0, {'kind': 'price', 'symbol': 'AAPL'})
-    assert book.tick(T0 + 50, T0 + 50) == [] and book.active()[0].fired == 1
+    assert book.tick(T0 + 50, T0 + 50) == ['t'] and book.active()[0].fired == 1
 
 
 def test_a_call_counts_when_it_was_begun(book):
@@ -780,6 +781,7 @@ def test_ten_dense_triggers_are_dealt_with_at_once(book):
         _add(book, f't{number}', when={'all': [*[{'signal': 'orb'}] * (len('0123456789') + 1), FILLED], 'within': '1d'}, repeat=True)
     for trigger in book.active():
         trigger.happened = [books.Occurrence(10_000 + number, T0 + number, tuple(range(11)), 1, 'AAPL') for number in range(books.MAX_KEPT)]
+        trigger.looked = trigger.happened[-1].moment
     began = time.perf_counter()
     for number in range(5):
         _signal(book, T0 + 5000 + number)
@@ -963,7 +965,7 @@ def test_one_order_that_is_not_filled(book):
         return book.event(at, at, 5, {'kind': 'filled', 'symbol': 'F', 'order_id': number})
     for name in ('this', 'filled'):
         _add(book, name, when={'no': {'order': 'filled', 'order_id': 1934 if name == 'this' else 7}, 'for': '10m'})
-    fill(T0 + 100, 7), fill(T0 + 101, 8)
+    fill(T0 + 100, 7), fill(T0 + 101, 8), book.tick(T0 + 110, T0 + 110)
     assert [each.name for each in book.active()] == ['this']                         # what was filled is not filled again: nothing is waited for, and nothing told 10 minutes after it
     assert book.listed(None, True)[-1]['state'] == 'over: it came' and book.tick(T0 + 602.5, T0 + 602.5) == ['this']
 
@@ -1298,7 +1300,7 @@ def test_one_order_is_the_journals_and_not_its_number(book):
 
 def test_an_order_that_ended_in_any_way_is_not_waited_for_again(book):
     _add(book, when={'no': {'order': 'any', 'order_id': 7}, 'for': 10}, repeat=True)
-    assert _fill(book, T0 + 5) == [] and book.active() == []
+    assert _fill(book, T0 + 5) == [] and book.tick(T0 + 8, T0 + 8) == [] and book.active() == []
 
 
 def test_leave_to_act_is_on_the_disk_before_it_is_given(book):
@@ -1353,9 +1355,9 @@ def test_the_newest_of_a_silence_and_a_signal_is_the_one_that_came_last(book):
 
 def test_no_more_is_kept_of_a_silence_than_of_anything_else(book):
     """Every signal began one, and none of them could be forgotten."""
-    _add(book, when={'any': [{'no': {'signal': 'a'}, 'for': 20}, {'price': 'F', 'above': 1}]}, repeat=True, expires_s=80_000)     # no price ever came: nothing is known
+    _add(book, when={'any': [{'no': {'signal': 'a'}, 'for': 3}, {'price': 'F', 'above': 1}]}, repeat=True, expires_s=80_000)     # no price ever came: nothing is known
     for number in range(books.MAX_KEPT + 100):
-        _signal(book, T0 + 30 * number, strategy='a')
+        _signal(book, T0 + 5 * number, strategy='a')
     assert len(book.active()[0].happened) <= books.MAX_KEPT + 1 and book.active()[0].happened[-1].data['kind'] == 'start'
 
 

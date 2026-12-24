@@ -173,7 +173,7 @@ def _so(node, leaves):
 def _every(node, happened, now):
     """Each match there is, straight from what the words mean: ``(numbers, first moment, last moment)``."""
     if isinstance(node, Leaf):
-        return [((each.number,), (each.at, each.number), (each.at, each.number)) for each in happened
+        return [((each.number,), each.moment, each.moment) for each in happened
                 if node.index in each.leaves and not each.spent]
     if node.how == 'any':
         return [match for part in node.parts for match in _every(part, happened, now)]

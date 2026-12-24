@@ -38,6 +38,7 @@ from __future__ import annotations
 import bisect
 import fnmatch
 import itertools
+import json
 import math
 import re
 from dataclasses import dataclass, field, replace
@@ -103,7 +104,8 @@ class Occurrence:
 
     @property
     def moment(self) -> Tuple[float, float]:
-        return self.at, self.number
+        """Of two things at one instant the one that was heard of first is the first, but a time comes before everything else."""
+        return self.at, self.number - 1e12 if self.is_of_every_instrument else self.number
 
     @property
     def instrument(self) -> Any:
@@ -131,11 +133,13 @@ class Match:
 # ── reading the document ─────────────────────────────────────────────────────
 
 def seconds(value: Any, what: str = 'a duration') -> float:
-    """``90``, ``"90s"``, ``"10m"``, ``"2h"``, ``"1d"``."""
-    found = None if isinstance(value, bool) else re.fullmatch(r'\s*(\d+(?:\.\d+)?)\s*([smhd]?)\s*', str(value))
-    result = float(found[1]) * _UNITS.get(found[2] or 's', 1) if found else 0.0
+    """``90``, ``"90s"``, ``"10m"``, ``"2h30m"``, ``"1d"``."""
+    text = '' if isinstance(value, bool) else str(value).strip()
+    plain = re.fullmatch(r'\d+(?:\.\d+)?', text)
+    parts = [(text, 's')] if plain else re.findall(r'(\d+(?:\.\d+)?)\s*([smhd])', text) if re.fullmatch(r'(?:\d+(?:\.\d+)?\s*[smhd]\s*)+', text) else []
+    result = sum(float(number) * _UNITS[unit] for number, unit in parts)
     if not 0 < result < math.inf:
-        raise ValueError(f'{what} is a number of seconds or like "90s", "10m", "2h", "1d"; not {value!r}')
+        raise ValueError(f'{what} is a number of seconds or like "90s", "10m", "2h30m", "1d"; not {value!r}')
     return result
 
 
@@ -259,7 +263,9 @@ def parse(document: Any) -> Any:
     def read(node: Any, alone: bool = False) -> Any:
         """``alone``: it is the condition, or one of the "any" that is the condition."""
         if not isinstance(node, dict):
-            raise ValueError(f'a condition is an object like {{"price": "AAPL", "above": 200}}, not {node!r}')
+            raise ValueError(f'a condition is an object like {{"price": "AAPL", "above": 200}}, not {node!r}' + (': one of several is {"any": [...]}' if isinstance(node, list) else ''))
+        if 'at' in node and 'time' not in node:
+            raise ValueError(f'a time is {{"time": {json.dumps(node["at"])}}} here')
         how = _one_of(node, *JOINS, PRICE, SIGNAL, ORDER, POSITION, TIME)
         if how not in JOINS:
             return _leaf(node, how, another())
@@ -395,6 +401,11 @@ def _of_one_instrument(node: Any) -> bool:
 
 def _is_an_event(node: Any) -> bool:
     return isinstance(node, Leaf) or (node.how == 'any' and all(map(_is_an_event, node.parts)))
+
+
+def stands_alone(node: Any) -> bool:
+    """Is each thing that happens a match by itself, whatever came before it?"""
+    return isinstance(node, Leaf) or node.how == 'on' or node.how == 'any' and all(map(stands_alone, node.parts))
 
 
 def states(node: Any) -> Set[int]:

@@ -17,7 +17,6 @@ import datetime as dt
 import fnmatch
 import functools
 import hashlib
-import itertools
 import json
 import logging
 import math
@@ -327,20 +326,34 @@ class TriggerService:
                 return 0
             raise
 
-    def _is_not_over(self, leaf: conditions.Leaf, newest: int) -> Optional[str]:
-        """``ValueError`` where all that the log has under this number has ended: it does not come again, and "not filled yet" would be untrue.
-        IB gives a number again to another client and in another year: of two where one goes on, which has ended is only said."""
-        orders: Dict[Any, Dict[str, Any]] = {}
+    def _not_over(self, leaves: List[conditions.Leaf], pairs: Dict[int, str], newest: int) -> List[str]:
+        """``ValueError`` where all that the log has under the number of an order has ended: it does not come again, and "not filled yet" would
+        be untrue. IB gives a number again to another client and in another year: where one goes on, which has ended is only said."""
+        numbers, rows = sorted({leaf.order_id for leaf in leaves if leaf.order_id is not None}), []
         with contextlib.suppress(FileNotFoundError, sqlite3.Error):
-            for (payload,) in self._log(ORDER).execute("""SELECT payload FROM broker_event_outbox WHERE rowid <= ? AND json_valid(payload)
-                    AND json_extract(payload, '$.order_id') = ? ORDER BY rowid""", [newest, leaf.order_id]):
+            rows = self._log(ORDER).execute(f"""SELECT payload FROM broker_event_outbox WHERE rowid <= ? AND json_valid(payload)
+                AND json_extract(payload, '$.order_id') IN ({", ".join("?" * len(numbers))}) ORDER BY rowid""", [newest, *numbers]).fetchall() if numbers else []
+        notes = []
+        for leaf in leaves:
+            orders: Dict[Any, Optional[Dict[str, Any]]] = {}                    # by the journal's name of each: how it ended, or None
+            for (payload,) in rows:
+                row = json.loads(payload)
+                names = {str(row.get('symbol') or '').upper(), pairs.get(int(row.get('conid') or 0), '').upper()}
+                if row.get('order_id') != leaf.order_id or leaf.symbol and leaf.symbol.upper() not in names:
+                    continue
                 event = recorded_event(payload)
-                if event is not None and (not leaf.symbol or leaf.symbol.upper() == event['symbol'].upper()) and orders.get(event.get('_order'), {}).get('kind') not in ORDER_ENDS:
-                    orders[event.get('_order')] = event
-        over = [f'was {event["kind"]} at {dt.datetime.fromtimestamp(event["at"]):%H:%M:%S on %d %b %Y} ({event["action"]} {event["symbol"]})' for event in orders.values() if event['kind'] in ORDER_ENDS]
-        if over and len(over) == len(orders):
-            raise ValueError(f'order {leaf.order_id} is over: it {over[-1]}. Nothing more comes of it. If you mean another one: state its symbol, or leave the number out')
-        return f'another order {leaf.order_id} {over[-1]}: if you mean that one, nothing more comes of it' if over else None
+                if event is None:                            # it was sent; what comes of it is said under another name
+                    orders['sent'] = None
+                    continue
+                orders.pop('sent', None)
+                if orders.get(name := event.get('_order')) is None:
+                    orders[name] = event if event['kind'] in ORDER_ENDS else None
+            over = [f'was {event["kind"]} at {dt.datetime.fromtimestamp(event["at"]):%H:%M:%S on %d %b %Y} ({event["action"]} {event["symbol"]})' for event in orders.values() if event]
+            if over and None not in orders.values():
+                raise ValueError(f'order {leaf.order_id} is over: it {over[-1]}. Nothing more comes of it. If you mean another one: state its symbol, or leave the number out')
+            if over:
+                notes.append(f'another order {leaf.order_id} {over[-1]}: if you mean that one, nothing more comes of it')
+        return notes
 
     def _complete(self) -> float:
         """Up to when the strategy service says that the log of signals has all of them."""
@@ -348,28 +361,21 @@ class TriggerService:
         return float(row[0]) if row else 0.0
 
     async def read_logs(self) -> None:
-        """All that is new in both logs, in the order in which it happened: after a restart there are hours of each, and which signal a
-        fill belongs to, or what a rest leaves out, depends on it. Only when that is all is it known what did not happen, and only up to
-        where a log is complete: the strategy service says it of the signals, trader_service of what becomes of orders."""
+        """All that is new in both logs. The book puts it in the order in which it happened once it has all: after a restart there are hours
+        of each. Only then is it known what did not happen, and only up to where a log is complete: the strategy service says it of the
+        signals, trader_service of what becomes of orders."""
         try:
-            has_more = True
-            while has_more:
+            unread = {''}
+            while unread:
                 logs: Dict[str, _Rows] = {}
                 for kind, what in _SOURCES.items():
                     await self._try(what, 0.5, functools.partial(self._read_log, kind, logs))
-                    # One that cannot be read for a moment is waited for by who asks for both. Later it does not hold up the other.
-                    if (kind not in logs and self.loop.time() - self.failing_since.get(what, -math.inf) < self.TROUBLE_AFTER_S
-                            and any(_SOURCES.keys() <= each.kinds for each in self.book.active())):
-                        return
-                # Of one that has more than this, the next row can be from just after its last here.
-                certain = min((max(row[0] for row in log.rows) for log in logs.values() if log.has_more), default=math.inf)
-                now = [list(itertools.takewhile(lambda row: row[0] <= certain, log.rows)) for log in logs.values()]
-                read_to = {kind: log.read_to for kind, log in logs.items() if log.read_to is not None}
-                if any(now):
-                    self._fired(self.book.rows([row for rows in now for row in rows], {rows[-1][1]: rows[-1][2] for rows in now if rows}, read_to, self.clock()))
-                    await asyncio.sleep(0)          # whoever waits for an answer, or says that it is there, gets a turn
-                has_more = certain < math.inf
-            self.read_to.update(read_to)
+                unread = {kind for kind, log in logs.items() if log.has_more}
+                failed = {kind for kind in _SOURCES if kind not in logs and self._asked(kind)}
+                if any(log.rows for log in logs.values()) or self.book.unread != unread | failed:
+                    self._fired(self.book.rows([row for log in logs.values() for row in log.rows], {kind: log.rows[-1][2] for kind, log in logs.items() if log.rows}, unread | failed, self.clock()))
+                await asyncio.sleep(0)              # whoever waits for an answer, or says that it is there, gets a turn
+            self.read_to.update({kind: log.read_to for kind, log in logs.items() if log.read_to is not None})
         finally:
             self.has_read_logs = True
 
@@ -477,10 +483,9 @@ class TriggerService:
                 await self._release_the_rest()
                 self._has_room_for(set(watched) | set(self._contracts()))
             since = {kind: await self._on('logs', self._newest, kind) for kind in (SIGNAL, ORDER) if any(leaf.kind == kind for leaf in leaves)}
-            for leaf in leaves:
-                if leaf.order_id is not None and (note := await self._on('logs', self._is_not_over, leaf, since[ORDER])):
-                    notes.append(note)
             pairs = await self._on('sdk', self._pairs_named, leaves)
+            if ORDER in since:
+                notes += await self._on('logs', self._not_over, leaves, {conid: pair for pair, conid in pairs.items()}, since[ORDER])
             trigger = self.book.add(agent, name, {**spec, 'listings': listings, 'pairs': pairs}, self.clock(), since)
             for conid, contract in watched.items():
                 if conid not in self.feed.wanted:
@@ -516,13 +521,21 @@ class TriggerService:
         asked: Any = symbol
         if month:
             asked, kind = self.mmr.future_contract(symbol, month, exchange=exchange, currency=currency, multiplier=multiplier).conId, 'FUT'
-        contract = self.mmr._resolve_contract(asked, sec_type=kind or 'STK', exchange=exchange, currency=currency)
+        try:
+            contract = self.mmr._resolve_contract(asked, sec_type=kind or 'STK', exchange=exchange, currency=currency)
+        except ValueError as ex:
+            if kind or 'not resolve' not in str(ex):
+                raise
+            raise ValueError(f'{ex}. It was looked for as a share: a pair says "sectype": "CASH", an index "IND", a future "FUT" and its "expiration", like "2027-03"'
+                             ' (--sectype and --expiration for a --price)') from ex
         return {'conId': contract.conId, 'contract': contract_record(contract), 'quoted_in': self._quoted_in(contract)}
 
     def _pair(self, pair: str, currency: str) -> Dict[str, Any]:
         """Asked by its whole name: of its first half alone the dollar knows nothing (USDJPY)."""
-        if len(pair) != 6 or currency not in ('', pair[3:]):
-            raise ValueError(f'a currency pair is six letters, like EURUSD, and not {pair!r}' + (f' in {currency}' if currency else ''))
+        if len(pair) != 6:
+            raise ValueError(f'a currency pair is six letters, like EURUSD, and not {pair!r}')
+        if currency not in ('', pair[3:]):
+            raise ValueError(f'the currency of {pair} is {pair[3:]}, its second half, and not {currency}: leave it out')
         try:
             contract = self.mmr._resolve_contract(pair, sec_type='CASH', currency=pair[3:])
         except ValueError as ex:

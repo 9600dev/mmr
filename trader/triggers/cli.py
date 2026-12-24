@@ -369,6 +369,8 @@ def names_what_fired(args: Any, event: Dict[str, Any]) -> None:
     here = f'{symbol} is {kind} in {what.get("currency", "a currency that is not known")} here (conId {event.get("conid")})'
     if kind in ('not known', 'OPT', 'FOP', 'WAR', 'BAG'):
         raise ValueError(f'{here}, and no command finds it by its symbol')
+    if stated['expiration'] and stated['sectype'] in ('', 'STK') and args.command != 'options':
+        stated['sectype'] = 'FUT'                            # a month names a future, whatever else has this symbol
     if args.command != 'forex' and (stated['sectype'] or 'STK') != kind:
         raise ValueError(f'{here}, and the command means {"a stock" if stated["sectype"] in ("", "STK") else stated["sectype"]}: state --sectype {{sectype}}' + (' and --expiration {expiration}' if kind == 'FUT' else ''))
     if kind == 'FUT' and stated['expiration'].replace('-', '') != str(what.get('last_trade')):
@@ -471,9 +473,13 @@ def handle(args: argparse.Namespace, config: Dict[str, Any], say: Callable[..., 
             if not args.when:
                 raise ValueError('state what to wait for: --price, --signal, --order, --position, --at, or --when with a condition in JSON')
             hints = {'currency': args.currency, 'exchange': args.exchange, 'sectype': args.sectype, 'expiration': args.expiration, 'multiplier': args.multiplier}
-            for document in args.when:
-                if isinstance(document, dict) and 'price' in document:
-                    document.update({name: value for name, value in hints.items() if value and name not in document})
+            prices = [document for document in args.when if isinstance(document, dict) and 'price' in document]
+            if (stated := [f'--{name}' for name, value in hints.items() if value]) and not prices:
+                raise ValueError(f'{", ".join(stated)}: that says what a --price means, and there is none' + (
+                    '. Inside --when each price states its own, like {"price": "NQ", "sectype": "FUT", "expiration": "2027-03", "currency": "USD", "above": 28000}'
+                    if '"price"' in json.dumps(args.when) else ''))
+            for document in prices:
+                document.update({name: value for name, value in hints.items() if value and name not in document})
             for command in args.attach:
                 only_reads(attached_words(command, {'symbol': 'AAPL', 'instrument': {'type': 'STK', 'currency': 'USD', 'exchange': 'NASDAQ', 'last_trade': '20270319', 'multiplier': '1'}}))
             answer = client.ask('register', agent, args.name, {

@@ -9,7 +9,7 @@ behind or fewer; the most seen at once in one process, beside that one, was some
 import collections
 import os
 import threading
-import time
+from time import sleep              # the real one: tests put their own in the module, and count its calls
 
 LIMIT = 500
 STATUS = 70
@@ -35,6 +35,6 @@ def install(limit: int = LIMIT) -> None:
             if said:
                 os.write(out, said.encode())
                 os._exit(STATUS)
-            time.sleep(0.2)
+            sleep(0.2)
 
     threading.Thread(target=watch, name='thread-guard', daemon=True).start()

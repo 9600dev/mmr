@@ -1204,6 +1204,26 @@ def test_what_is_attached_is_about_all_that_fired_however_it_is_spelled(ran):
     assert 'another listing' in command.attached([{'attach': ['news bhp'], 'found': [{'events': [event('BHP', currency='AUD', exchange='ASX')]}]}])['news bhp']['error']
 
 
+def test_a_month_names_a_future_whatever_else_has_this_symbol(ran):
+    share = {'symbol': 'ES', 'conid': 8, 'instrument': {'type': 'STK', 'currency': 'USD', 'exchange': 'NYSE'}}
+    answers = command.attached([{'attach': ['snapshot {symbol} --expiration 2027-03 --source ib'], 'found': [{'events': [share]}]}])
+    assert 'the command means FUT' in next(iter(answers.values()))['error'] and not ran
+
+
+@pytest.mark.parametrize('line, says', [
+    (['--when', '{"then": [{"price": "GC", "falls_pct": 1}, {"price": "GC", "rises_pct": 1}], "within": "2h30m"}', '--sectype', 'FUT', '--expiration', '2027-02'],
+     '--sectype, --expiration: that says what a --price means, and there is none. Inside --when each price states its own, like {"price": "NQ", "sectype": "FUT"'),
+    (['--at', 'close-10m ASX', '--exchange', 'ASX'], '--exchange: that says what a --price means, and there is none'),
+    (['--when', '{"then": [{"at": "16:00 NYSE"}, {"signal": "a"}], "within": "1h"}'], 'a time is {"time": "16:00 NYSE"} here'),
+    (['--when', '{"count": [{"signal": "a"}, {"signal": "b"}], "times": 2, "within": "1h"}'], 'one of several is {"any": [...]}'),
+    (['--price', 'USDJPY above 162', '--sectype', 'CASH', '--currency', 'USD'], 'the currency of USDJPY is JPY, its second half, and not USD: leave it out')])
+def test_what_an_llm_got_wrong_is_answered_with_what_is_right(mmr, line, says):
+    """Haiku put --sectype FUT beside --when: it was passed over in silence, and gold was a share in Canada."""
+    with pytest.raises(Exception) as refused:
+        mmr('add', 'x', '--expires', '1h', *line)
+    assert says in str(refused.value)
+
+
 def test_a_condition_in_words_has_the_numbers_that_were_stated():
     assert command.document_in_words({'order_id': 1234567, 'order': 'filled'}) == 'order filled order_id 1234567'
     assert command.document_in_words({'above': 28212.25, 'price': 'NQ'}) == 'NQ above 28212.25'
