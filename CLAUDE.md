@@ -517,6 +517,8 @@ backtests delete 42                         # permanent
 backtests help                              # metric reference
 snapshot AMD                 # Price snapshot (TwelveData by default: no bid/ask; --source ib has them)
 snapshot VIX --sectype IND    # Anything but a stock is asked of IB
+recent AAPL --currency USD   # The last ten minutes straight from IB: bars of a fitting size and a summary, nothing stored
+recent BHP --exchange ASX --last 2h --bar-size "5 mins"   # up to 30d; --ticks: every trade (5,000 at most), --quotes: every bid and ask
 depth AAPL                   # Level 2 order book (bids/asks + PNG chart)
 depth AAPL --rows 10         # More price levels (max depends on subscription)
 depth BHP --exchange ASX --currency AUD  # International depth
@@ -1051,7 +1053,7 @@ mmr reject 42 --reason "Group over budget"  # Reject with reason
 - `portfolio`, `positions`, `orders`, `trades`, `account`, `status`
 - `buy`, `sell`, `cancel`, `cancel-all`, `close`
 - `resize-positions` (reads portfolio + orders, places market orders + protective orders)
-- `resolve`, `snapshot`, `depth`
+- `resolve`, `snapshot`, `recent`, `depth`
 - `approve`
 - `portfolio-risk` / `prisk` (reads live portfolio for risk analysis)
 - `portfolio-snapshot` / `psnap` (compact portfolio JSON)

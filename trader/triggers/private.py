@@ -145,12 +145,14 @@ def stripped(document: Any) -> Any:
             seen[text] = without(text, known)
         return seen[text]
 
+    def field(name: Any) -> Any:                             # the name of a field stays, but one can be that of an agent, and an agent that of a person
+        return name if not isinstance(name, str) else known.names.sub('<a person>', name) if _FIELD.fullmatch(name) else clean(name)
+
     def of(value: Any) -> Any:
         if isinstance(value, str):
             return clean(value)
         if isinstance(value, dict):
-            return {(name if not isinstance(name, str) or _FIELD.fullmatch(name) else clean(name)):
-                    '<not shown>' if isinstance(name, str) and isinstance(each, str) and each and _NEVER.search(name) else of(each) for name, each in value.items()}
+            return {field(name): '<not shown>' if isinstance(name, str) and each and isinstance(each, (str, int, float)) and _NEVER.search(name) else of(each) for name, each in value.items()}
         if isinstance(value, (list, tuple)):
             return [of(each) for each in value]
         return value

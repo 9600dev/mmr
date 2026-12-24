@@ -6,7 +6,7 @@ from ib_async.ticker import Ticker
 from reactivex.abc import DisposableBase
 from reactivex.disposable import Disposable
 from reactivex.observer import Observer
-from trader.common.ib_compat import account_money, is_inventory_listing_route, num
+from trader.common.ib_compat import account_money, is_inventory_listing_route, num, whole_market_route
 from trader.common.logging_helper import setup_logging
 from trader.common.reactivex import SuccessFail, SuccessFailEnum
 from trader.data.data_access import PortfolioSummary, SecurityDefinition
@@ -925,6 +925,12 @@ class TraderServiceApi(RPCHandler):
     @rpcmethod
     async def get_history_bars(self, contract: Contract, duration: str = '60 D', bar_size: str = '1 day') -> list[dict]:
         return await self.trader.get_history_bars(contract, duration, bar_size)
+
+    @rpcmethod
+    async def get_recent(self, contract: Contract, seconds: float, what: str = 'TRADES', bar_size: str = '', duration: str = '') -> dict:
+        """The last ``seconds`` of an instrument as IB has them now, bars or ticks (``IBAIORx.get_recent``). A read: nothing is
+        stored. Of a US stock the whole market, not its listing exchange alone."""
+        return await self.trader.get_recent(whole_market_route(_routed(self.trader, contract)), seconds, what, bar_size, duration)
 
     @rpcmethod
     async def get_news_headlines(self, conId: int, provider_codes: str = '',

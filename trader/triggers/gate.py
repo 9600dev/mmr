@@ -56,7 +56,7 @@ def _each(**commands: str) -> frozenset:
 # Each of these only reads and ends by itself. What the role table calls a read is more: `depth` draws a picture and
 # opens it, `listen` does not end, `data audit` can be told to write.
 READS = _each(account='', orders='', portfolio='', portfolio_diff='', portfolio_risk='', portfolio_snapshot='', positions='', trades='', status='', verify='',
-              market_hours='', resolve='', snapshot='', snapshot_batch='', scan='', ideas='', movers='', news='', news_search='', reconcile='', risk='',
+              market_hours='', resolve='', snapshot='', snapshot_batch='', recent='', scan='', ideas='', movers='', news='', news_search='', reconcile='', risk='',
               session='. limits', filter='show', history='list', financials='balance income cashflow ratios filing', proposals='. show',
               reservations='. list', universe='list show', group='list show', data='query status summary', options='expirations chain snapshot implied',
               forex='snapshot snapshot-all quote convert movers', strategies='. intents available inspect signals pnl fills', sweep='list show overfit',
@@ -148,14 +148,10 @@ def keep(directory: Path, number: int, words: List[str]) -> None:
             process.wait()
             status = None
     said = ''
-    with contextlib.suppress(Exception):                     # how it ended is written down, whatever its words are; and only the beginning of them is looked through
-        said = next((private.without(text)[:500] for name in ('out', 'err') if (text := _beginning(directory / f'{number}.{name}', 4000))), '')
+    with contextlib.suppress(Exception):                     # how it ended is written down, whatever its words are; and not of an answer that takes long to look through
+        if all((directory / f'{number}.{name}').stat().st_size < 1_000_000 for name in ('out', 'err')):
+            said = next((text[:500] for name in ('out', 'err') if (text := answer_of(directory, number, name=name))), '')
     Actions(directory).write(number, status=status, answer=said)
-
-
-def _beginning(path: Path, most: int) -> str:
-    with open(path, errors='replace') as file:
-        return file.read(most).strip()
 
 
 def answer_of(directory: Path, number: int, most: int = 0, name: str = '') -> str:

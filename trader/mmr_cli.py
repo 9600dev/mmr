@@ -1043,6 +1043,25 @@ def _named_future(mmr, args) -> tuple:
     return future.conId, 'FUT'
 
 
+def _time_back(text: str) -> float:
+    from trader.triggers.conditions import seconds
+    try:
+        return float(seconds(text, '--last'))
+    except ValueError as ex:
+        raise argparse.ArgumentTypeError(str(ex)) from None
+
+
+def _print_recent(said: dict) -> None:
+    """For a person: what it comes to, and the newest thirty rows."""
+    import pandas as pd
+    summary = {name: ' '.join(str(part) for part in value) if isinstance(value, (list, tuple)) else value for name, value in said['summary'].items()}
+    print_dict({'of': said['of'], 'from': said['from'], 'to': said['to'], **summary}, title=f'{said["symbol"]} ({said["exchange"]}, {said["currency"]})')
+    rows = said['rows'][-30:]
+    print_df(pd.DataFrame(rows, columns=said['columns']), title=f'the newest {len(rows)} of {len(said["rows"])}' if len(rows) < len(said['rows']) else '')
+    for note in said.get('notes', []):
+        _print_words(f'note: {note}', 'yellow')
+
+
 def _as_ib_spells_it(symbol: str) -> str:
     """A hint for a ticker nobody knows: IB writes a share class and a preferred share with a
     space (``BRK B``, ``BAC PRL``), most of the world with a dot or a dash."""
@@ -1330,6 +1349,25 @@ def build_parser() -> argparse.ArgumentParser:
                    formatter_class=fmt)
 
     # snapshot
+    recent_p = sub.add_parser('recent', help='The last minutes of an instrument, straight from IB: bars, or every tick',
+                              epilog='Examples:\n'
+                                     '  recent AAPL --currency USD                     # the last ten minutes, in bars of five seconds\n'
+                                     '  recent BHP --exchange ASX --last 2h            # in bars of a minute\n'
+                                     '  recent AAPL --currency USD --last 2m --ticks   # every trade; --quotes: every bid and ask\n'
+                                     '  recent MES --expiration 2027-03 --last 1d --bar-size "5 mins"\n'
+                                     '  recent EURUSD --sectype CASH --last 30m',
+                              formatter_class=fmt)
+    recent_p.add_argument('symbol', type=_ticker_arg, help='Symbol')
+    recent_p.add_argument('--last', type=_time_back, default=600.0, help='How far back: 90s, 10m, 2h, 5d (default 10m, at most 30d). Of a market that is closed: its last ones')
+    recent_p.add_argument('--ticks', action='store_true', default=False, help='Every trade (of a currency pair every middle of bid and ask) instead of bars; five thousand at most')
+    recent_p.add_argument('--quotes', action='store_true', default=False, help='Every change of bid and ask')
+    recent_p.add_argument('--bar-size', dest='bar_size', default='', help='How long a bar is, like "1 min" (default: so that there are about a hundred)')
+    recent_p.add_argument('--sectype', type=_sectype_arg, default='STK', help='Security type (STK, IND, FUT, CASH, ...)')
+    recent_p.add_argument('--multiplier', default='', help=_MULTIPLIER_HELP)
+    recent_p.add_argument('--expiration', '-e', default=None, help='Of a future: its contract month (2027-03), or its last trade date')
+    recent_p.add_argument('--exchange', default='', help='Exchange hint (e.g. ASX, SEHK)')
+    recent_p.add_argument('--currency', default='', help='Currency hint (e.g. AUD, HKD)')
+
     snap_p = sub.add_parser('snapshot', aliases=['snap'], help='Price snapshot',
                             epilog='Examples:\n'
                                    '  snapshot AAPL\n'
@@ -3127,7 +3165,7 @@ def _role_rows(capability: str, *rows) -> Dict[Tuple[str, Optional[str]], str]:
 _ROLE_TABLE: Dict[Tuple[str, Optional[str]], str] = {
     **_role_rows(
         _CAP_READ,
-        'portfolio', 'positions', 'orders', 'trades', 'snapshot', 'snapshot-batch', 'depth',
+        'portfolio', 'positions', 'orders', 'trades', 'snapshot', 'snapshot-batch', 'recent', 'depth',
         'resolve', 'listen', 'watch', 'account', 'status', 'verify', 'preflight',
         ('diagnose', None, 'portfolio'), 'market-hours', 'logs',
         ('filter', None, 'show'),
@@ -3486,7 +3524,7 @@ def _dispatch(mmr: MMR, args: argparse.Namespace) -> bool:
     _ib_commands = {
         'portfolio', 'p', 'positions', 'pos', 'orders', 'trades', 'account',
         'buy', 'sell', 'cancel', 'cancel-all', 'close', 'protect',
-        'snapshot', 'snap', 'snapshot-batch', 'depth', 'resolve',
+        'snapshot', 'snap', 'snapshot-batch', 'recent', 'depth', 'resolve',
         'listen', 'watch', 'scan',
         'approve',
         'resize-positions',
@@ -3746,6 +3784,14 @@ def _dispatch(mmr: MMR, args: argparse.Namespace) -> bool:
                 console.print(f'[yellow]note: these prices are {escape(result["market_data"])}, not live: 15 minutes or more behind. An order meets another one.[/yellow]')
             if not _json_mode and result.get('price_magnifier'):
                 _print_words(f'note: {_price_unit_note(mmr, args.symbol)}', 'yellow')
+
+        elif cmd == 'recent':
+            asked, kind = _named_future(mmr, args)
+            result = mmr.recent(asked, args.last, args.bar_size, args.ticks, args.quotes, exchange=args.exchange, currency=args.currency, sec_type=kind)
+            if _json_mode:
+                print(_json_dumps({'data': result, 'title': f'Recent: {args.symbol}'}))
+            else:
+                _print_recent(result)
 
         elif cmd == 'snapshot-batch':
             source = _effective_snapshot_source(args)

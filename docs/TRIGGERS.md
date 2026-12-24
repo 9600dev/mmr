@@ -150,6 +150,8 @@ what else will come.
   was received, and of one that is not live `traded_at` says how old it is, or that nobody
   knows; of a fill the broker's time (`at_is` says so where that is not known). The `market_price`
   of a holding is in the same unit. What is not known says `not known`.
+- `--attach "recent {symbol} --last 10m"` hands over what the price did before it came
+  there: bars of the last minutes and a summary, or every trade with `--ticks`.
 - `--ask` and `--note` have at most 4,000 characters each. A longer one is refused, not
   shortened.
 - `--as NAME` keeps the triggers of several agents apart. One name has one reader:

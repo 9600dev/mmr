@@ -102,6 +102,31 @@ def test_the_fields_of_an_answer_keep_their_names(person, monkeypatch):
     assert private.stripped({'filled': 3, 'status': 'it was filled', PAPER: 1}) == {'filled': 3, 'status': 'it was <not shown>', '<paper account>': 1}
 
 
+def test_an_agent_that_is_called_like_its_person_is_nobodys_name(monkeypatch):
+    """In `triggers list` the name of the agent is a field as well as a value."""
+    monkeypatch.setattr(private.getpass, 'getuser', lambda: 'quist')
+    private._known_of.cache_clear()
+    assert private.stripped({'triggers': [{'agent': 'quist'}], 'agents': {'quist': {'waiting': 0}}}) == {'triggers': [{'agent': '<a person>'}], 'agents': {'<a person>': {'waiting': 0}}}
+    assert private.stripped({'api_key': 123, 'pass_word': None, 'password': 4.5, 'approver_key': {'x': 1}}) == {'api_key': '<not shown>', 'pass_word': None, 'password': '<not shown>', 'approver_key': {'x': 1}}
+    private._known_of.cache_clear()
+
+
+def test_the_beginning_of_an_answer_in_the_journal_is_as_clean_as_the_answer(person, tmp_path, monkeypatch):
+    """A password with a quotation mark stood there as JSON writes it, and was given on where the answer itself could not be read."""
+    class Ran:
+        pid = 1
+
+        def __init__(self, line, stdout, **_):
+            stdout.write(json.dumps({'message': f'bad {PASSWORD}', 'api_key': 'x', 'rows': ['y' * 900]}))
+
+        def wait(self, _seconds):
+            return 0
+    monkeypatch.setattr(gate.subprocess, 'Popen', Ran)
+    gate.keep(tmp_path, 1, ['status'])
+    end = gate.Actions(tmp_path).lines()[-1]
+    assert end['status'] == 0 and end['answer'].startswith('{"message": "bad <not shown>", "api_key": "<not shown>", "rows": ["yyy') and len(end['answer']) == 500
+
+
 def test_what_was_no_secret_when_it_was_written_can_be_one_when_it_is_told(person, monkeypatch):
     """A token became 123456, and "never buy more than 123456 shares" lost its number between the asking and the telling."""
     call = {'now': 'x', 'signals': [{'trigger': 't', 'what': [], 'ask': f'Never buy more than {TOKEN} shares', 'note': ''}]}

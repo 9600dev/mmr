@@ -331,7 +331,7 @@ def document_in_words(node: Any, whose: bool = False) -> str:
 MAX_ATTACHED, ATTACHED_CHARS, ATTACHED_SECONDS = 10, 20_000, 40
 # Each asks a service or a vendor, ends by itself and changes nothing, not even that a proposal has expired (which
 # `proposals` writes down) or a table that is not there yet (which every command on the trading database makes).
-ATTACHABLE = frozenset([(name, None) for name in ('snapshot', 'portfolio-snapshot', 'portfolio', 'positions', 'orders', 'trades', 'account', 'market-hours',
+ATTACHABLE = frozenset([(name, None) for name in ('snapshot', 'recent', 'portfolio-snapshot', 'portfolio', 'positions', 'orders', 'trades', 'account', 'market-hours',
                                                   'resolve', 'news', 'scan', 'movers')] + [(name, action) for name, actions in {
     'options': ('expirations', 'chain', 'snapshot', 'implied'), 'forex': ('snapshot', 'quote', 'convert', 'movers'),
     'financials': ('balance', 'income', 'cashflow', 'ratios', 'filing')}.items() for action in actions])
@@ -649,9 +649,13 @@ def _wait(args: argparse.Namespace, agent: str, client: TriggerClient, say: Call
         say(dated({**answer, 'why': why}), 'No call', [why, *more])
         return
     data = _in_full(answer, agent)
-    for each in data['signals']:
-        for name in ('ask', 'note'):
-            private.written(f'the {name} of {each["trigger"]}', each.get(name) or '')
+    try:
+        for each in data['signals']:
+            for name in ('ask', 'note'):
+                private.written(f'the {name} of {each["trigger"]}', each.get(name) or '')
+    except ValueError as ex:
+        raise ValueError(f'call {answer["call"]} is not told: {ex}. It is given again until it is closed: `mmr triggers wait{f" --as {agent}" if agent != "default" else ""} --done {answer["call"]}`, '
+                         f'and set the trigger anew in other words') from None
     if not client.ask('reads', agent, client.reader):        # what is attached took a while, and a newer `wait` has the call now
         why = f'another reader took the calls of {agent} while this one was reading what is attached: this one ends'
         say({'call': None, 'replaced': True, 'why': why}, 'No call', [why])

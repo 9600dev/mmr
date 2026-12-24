@@ -5552,6 +5552,23 @@ class MMR:
             **not_live(ticker),              # nothing where it is live
         })])[0]
 
+    def recent(self, symbol: Union[str, int], seconds: float, bar_size: str = '', ticks: bool = False, quotes: bool = False,
+               exchange: str = '', currency: str = '', sec_type: str = 'STK') -> dict:
+        """The last ``seconds`` of an instrument from IB: bars of a size that fits, or with ``ticks`` every trade and with
+        ``quotes`` every bid and ask. A summary, and the rows as lists under ``columns`` (``trader.data.recent``)."""
+        from trader.data import recent
+        contract = self._resolve_contract(symbol, sec_type=sec_type, exchange=exchange, currency=currency)
+        magnifier = price_magnifier(getattr(self, 'last_resolved', None))
+        of = recent.asked(seconds, contract.secType or sec_type, bar_size, ticks, quotes)
+        answer = consume(self._rpc.rpc(return_type=dict).get_recent(contract, seconds, of.what, of.bar_size, of.duration))
+        if not answer['rows']:
+            raise ValueError(f'there is nothing of {contract.symbol} in that time: the market was closed, or nothing was traded. Ask for a longer time')
+        now = time.time()
+        said = recent.told(answer['rows'], of, now, now - seconds, answer['whole'])
+        notes = [*said.pop('notes', []), *answer['said']]
+        return {'symbol': contract.symbol, 'conId': contract.conId, 'secType': contract.secType, 'exchange': contract.primaryExchange or contract.exchange, 'currency': contract.currency,
+                **({'price_magnifier': magnifier} if magnifier != 1 else {}), **said, **({'notes': notes} if notes else {})}
+
     def snapshot_batch(self, symbols: list[str], exchange: str = '',
                        currency: str = '', source: str = 'ib',
                        delayed: bool = False) -> list[dict]:

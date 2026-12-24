@@ -1908,6 +1908,54 @@ class IBAIORx():
                  'low': num(b.low), 'close': num(b.close), 'volume': num(b.volume)}
                 for b in (bars or [])]
 
+    RECENT_TIMEOUT_S = 15.0
+    TICKS_AT_ONCE, TICK_PAGES = 1000, 5                      # IB gives a thousand at a time
+
+    async def get_recent(self, contract: Contract, seconds: float, what: str = 'TRADES', bar_size: str = '', duration: str = '') -> dict:
+        """The last ``seconds`` of an instrument, extended hours included: bars, or with no ``bar_size`` every tick.
+        ``{'rows', 'whole', 'said'}``: the rows as ``trader.data.recent.told`` takes them, whether they reach back that far
+        (five thousand ticks at most), and what IB said beside them. A refusal without a row is raised in IB's words."""
+        from trader.data.recent import BID_ASK
+        said, numbers = [], set()
+
+        def _note(reqId, errorCode, errorString, *_rest):
+            if reqId in numbers:
+                said.append((errorCode, ' '.join(str(errorString).split())))
+
+        async def _ask(request, name):
+            numbers.add(self.ib.client._reqIdSeq)            # the number that it is about to get
+            return await answered_within(request(), self.RECENT_TIMEOUT_S, f'{name} of {contract.symbol}')
+
+        now, whole = time.time(), True
+        rows: list = []
+        self.ib.errorEvent += _note
+        try:
+            if bar_size:
+                bars = await _ask(lambda: self.ib.reqHistoricalDataAsync(contract, endDateTime='', durationStr=duration, barSizeSetting=cast(typing.Any, bar_size),
+                                                                         whatToShow=what, useRTH=False, formatDate=2), 'recent bars')
+                for bar in bars or []:
+                    at = bar.date.timestamp() if hasattr(bar.date, 'timestamp') else dt.datetime.combine(bar.date, dt.time(), dt.timezone.utc).timestamp()
+                    rows.append([at, num(bar.open), num(bar.high), num(bar.low), num(bar.close), max(0.0, num(bar.volume, 0.0)), num(bar.average, 0.0) or None, int(num(bar.barCount, 0.0))])
+            else:
+                end, whole = now, False
+                for _page in range(self.TICK_PAGES):
+                    ticks = await _ask(lambda: self.ib.reqHistoricalTicksAsync(contract, '', dt.datetime.fromtimestamp(end, dt.timezone.utc), self.TICKS_AT_ONCE, what, False, True), 'recent ticks')
+                    page = [[tick.time.timestamp(), num(tick.priceBid), num(tick.priceAsk), num(tick.sizeBid), num(tick.sizeAsk)] if what == BID_ASK
+                            else [tick.time.timestamp(), num(tick.price), num(tick.size), getattr(tick, 'exchange', '')] for tick in ticks or []]
+                    # The first second of what was there may have begun before it: it is taken whole from this page.
+                    rows = page + [row for row in rows if not page or row[0] > page[-1][0]]
+                    whole = not page or page[0][0] < now - seconds
+                    if whole:
+                        break
+                    end = min(page[0][0], end - 1.0)         # a page can end where a session begins, with much before it
+                rows = [row for row in rows if row[0] >= now - seconds]
+        finally:
+            self.ib.errorEvent -= _note
+        if not rows and said:
+            code, text = said[0]
+            raise RuntimeError(f'IB has nothing of it (error {code}): {text}')
+        return {'rows': rows, 'whole': whole, 'said': [f'{text} (IB {code})' for code, text in said]}
+
     # get_fundamental_data is gone: IBKR no longer serves fundamental data
     # through the TWS API and ib_async 3 removed reqFundamentalData.
 
