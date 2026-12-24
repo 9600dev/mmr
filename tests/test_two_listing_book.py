@@ -23,6 +23,7 @@ them cached under the ticker and the order names another.
 The property over all books and all commands is in the spec,
 ``tests/invariants/test_command_to_order.py``.
 """
+import dataclasses
 import itertools
 import json
 from types import SimpleNamespace
@@ -30,7 +31,7 @@ from types import SimpleNamespace
 import pytest
 
 from command_harness import (AMD, AMD_CALL, AMD_CFD, BHP_ADR, BHP_ASX, LISTINGS, SHOP, Desk, Holding,
-                             no_role_and_no_key, run_cli, sdk_over)
+                             catalogue, no_role_and_no_key, run_cli, sdk_over)
 from command_harness import TOYOTA
 from command_harness import names_the_number
 from trader.sdk import MMR
@@ -42,12 +43,6 @@ BUG_33 = ('BUG-33: protect, buy and sell take the symbol-keyed contract cache (o
 NEW_WP_10_4_SDK = ('NEW-WP-10-4: (the same defect in the SDK) ``MMR.close_position("AMD", con_id=<the conId of a '
                    'flat row, or 0>)`` answers "Position for AMD is zero" / "No position for AMD" although AMD is '
                    'open: the refusal names the ticker passed beside the conId, not the conId')
-NEW_WP_10_5 = ('NEW-WP-10-5: `mmr protect BHP` takes the FIRST row of the portfolio table that carries the ticker '
-               '(the root of BUG-33) also when that row is FLAT - the other listing, closed earlier and still '
-               'reported: with --quantity the stop is sent for the flat listing, and the listing that is open '
-               'gets no stop (without --quantity nothing is placed either; the answer was "no open position '
-               'found" until fix unit C72 made it say what the positions read lists, BUG-288)')
-
 ASX, ADR = BHP_ASX.con_id, BHP_ADR.con_id
 
 
@@ -635,46 +630,45 @@ class TestProtect:
         return Desk(holdings=[Holding(BHP_ADR, -20, 60.0, daily_pnl=2.0), Holding(AMD, 11, 150.0, daily_pnl=5.0),
                               Holding(BHP_ASX, 0.0, 45.0, daily_pnl=its_day)])
 
-    @pytest.mark.xfail(strict=True, raises=AssertionError, reason=NEW_WP_10_5)
-    @pytest.mark.parametrize('argv', ['protect BHP --stop 70 --action BUY --quantity 20',
-                                      'protect BHP --stop 70 --action BUY --quantity 5',
-                                      'protect BHP --trail 4 --action BUY --quantity 20'])
-    def test_no_stop_is_sent_for_a_listing_that_is_flat(self, argv):
-        """The flat ASX row made the most today and is the first BHP row. With
-        a size typed, the stop goes out - BUY 20, stop 70 - on conId 4036812:
-        the ASX listing, in which there is no position, while the short it
-        was typed for gets no stop. (trader_service's standalone-order
-        endpoint is exit-class only and refuses an order that reduces no
-        position, so nothing should rest at the broker; the order that
-        crosses the RPC is still one nobody asked for.)"""
-        mmr, rpc = sdk_over(self._the_adr_is_short_and_the_asx_listing_was_closed_earlier(its_day=10.0))
+    _FIRST = pytest.mark.parametrize('its_day', [10.0, 1.0], ids=['the closed one first', 'the held one first'])
+    #: What is stored: both, the closed one alone, and each under a route that is not the one it was asked by (the 36th to 38th review).
+    _STORED = pytest.mark.parametrize('stored', [LISTINGS, (dataclasses.replace(BHP_ASX, exchange='SMART'),),
+                                                 (dataclasses.replace(BHP_ASX, exchange='SMART'), dataclasses.replace(BHP_ADR, exchange='NYSE'))],
+                                      ids=['both', 'the closed one alone', 'under other routes'])
 
-        run_cli(mmr, argv.split())
+    @_FIRST
+    @_STORED
+    @pytest.mark.parametrize('hint', ['', ' --currency USD', ' --currency usd', ' --exchange SMART', ' --exchange NYSE', ' --exchange smart --currency usd',
+                                      ' --exchange SMART --currency USD'])
+    @pytest.mark.parametrize(('argv', 'quantity'), [('protect BHP --stop 70 --action BUY', 20.0), ('protect BHP --stop 70 --action BUY --quantity 20', 20.0),
+                                                    ('protect BHP --stop 70 --action BUY --quantity 5', 5.0), ('protect BHP --trail 4 --action BUY --quantity 20', 20.0),
+                                                    ('protect BHP --stop 70 --action BUY --force', 20.0)])
+    def test_the_listing_that_is_held_is_protected_and_not_the_one_that_was_closed(self, argv, quantity, hint, stored, its_day):
+        """The flat ASX row made the most today and is the first BHP row: with a size typed the stop went out for that listing, in which
+        there is no position, and without one nothing was placed (NEW-WP-10-5). The owner, 2026-12-24: the one that is held is meant."""
+        desk = self._the_adr_is_short_and_the_asx_listing_was_closed_earlier(its_day)
+        desk.catalogue = catalogue(stored)               # the broker knows both, by every route
+        mmr, rpc = sdk_over(desk)
 
-        sent = [(call.method, call.con_id, call.arguments.get('quantity')) for call in rpc.changes()]
-        assert ASX not in [con_id for _, con_id, _ in sent], f'a stop for the flat listing: {sent}'
+        run_cli(mmr, (argv + hint).split())
 
-    @pytest.mark.parametrize('argv', ['protect BHP --stop 70 --action BUY',
-                                      'protect BHP --stop 70 --action BUY --force',
-                                      'protect BHP --stop 70 --action BUY --currency USD'])
-    def test_a_flat_row_does_not_make_protect_say_that_there_is_no_position(self, argv, capsys):
-        """Without a size the same row answers for the ticker, and the answer
-        was "BHP: no open position found — protect only applies to existing
-        positions". The position is there - short 20 of the ADR - and gets no
-        stop. Whether the answer should be that stop (BHP names one open
-        position) or a refusal that names both listings, as `close` gives, is
-        the owner's; that BHP has no open position is neither.
+        order = rpc.only('place_standalone_order')
+        assert rpc.changes() == [order] and (order.con_id, order['action'], order['quantity']) == (ADR, 'BUY', quantity)
 
-        (A strict xfail of NEW-WP-10-5 until fix unit C72, BUG-288: with no
-        size from the summary `protect` now asks the positions once and says
-        what they list - here the short of 20 and the conId of the flat
-        listing. It still places nothing, and the owner's question stands.)"""
-        mmr, rpc = sdk_over(self._the_adr_is_short_and_the_asx_listing_was_closed_earlier(its_day=10.0))
+    @_FIRST
+    @_STORED
+    @pytest.mark.parametrize('size', ['', ' --quantity 20'])
+    @pytest.mark.parametrize('hint', ['--currency AUD', '--currency aud', '--exchange ASX', '--exchange ASX --currency AUD'])
+    def test_a_hint_that_names_the_closed_one_places_nothing(self, hint, stored, its_day, size, capsys):
+        """`--exchange ASX` says which one is meant, and nothing is held there: the other one is not taken for it, and it gets no stop itself."""
+        desk = self._the_adr_is_short_and_the_asx_listing_was_closed_earlier(its_day)
+        desk.catalogue = catalogue(stored)
+        mmr, rpc = sdk_over(desk)
 
-        run_cli(mmr, argv.split())
+        run_cli(mmr, f'protect BHP --stop 70 --action BUY {hint}{size}'.split())
 
-        assert 'no open position' not in json.loads(capsys.readouterr().out)['message']
-        assert rpc.changes() == []
+        said = json.loads(capsys.readouterr().out)
+        assert rpc.changes() == [] and said['success'] is False and f'No exact contract for {ADR}' in said['message']
 
     PROTECT_THE_SHORT = [('protect BHP --stop 70 --action BUY', 20.0),
                          ('protect BHP --stop 70 --action BUY --quantity 5', 5.0),
@@ -682,9 +676,7 @@ class TestProtect:
 
     @pytest.mark.parametrize(('argv', 'quantity'), PROTECT_THE_SHORT)
     def test_control_without_the_flat_row_the_same_command_places_the_adrs_stop(self, argv, quantity):
-        """The two xfails above fail for the flat row of the other listing,
-        not for the short, the stop or the command: with the ADR the only
-        BHP row, the stop is placed, for the ADR."""
+        """With the ADR the only BHP row, the same stop is placed."""
         desk = self._the_adr_is_short_and_the_asx_listing_was_closed_earlier(its_day=10.0)
         desk.holdings = [holding for holding in desk.holdings if holding.listing is not BHP_ASX]
         mmr, rpc = sdk_over(desk)
@@ -695,23 +687,17 @@ class TestProtect:
         assert rpc.changes() == [order]
         assert (order.con_id, order['action'], order['quantity'], order['aux_price']) == (ADR, 'BUY', quantity, 70.0)
 
-    @pytest.mark.parametrize(('argv', 'quantity'), PROTECT_THE_SHORT)
-    def test_today_the_same_command_places_the_adrs_stop_when_the_flat_row_is_below_it(self, argv, quantity):
-        """... and for WHERE the flat row is: with the worse day it sorts
-        below the ADR's row, the ADR's is the first that carries the ticker,
-        and the stop is placed for the ADR. That the first row decides is
-        the defect, so this is how it stands, not how it must be: a fix that
-        refuses a ticker two rows carry, as `close` does, changes this on
-        purpose. What must hold either way is asserted - no stop for the
-        flat listing."""
-        mmr, rpc = sdk_over(self._the_adr_is_short_and_the_asx_listing_was_closed_earlier(its_day=1.0))
+    @pytest.mark.parametrize('its_day', [10.0, 1.0])
+    def test_beside_a_closed_one_two_that_are_held_are_still_both_named(self, its_day, capsys):
+        desk = self._the_adr_is_short_and_the_asx_listing_was_closed_earlier(its_day)
+        third = dataclasses.replace(BHP_ASX, con_id=777001, currency='GBP')
+        desk.holdings.append(Holding(third, 30, 25.0))
+        mmr, rpc = sdk_over(desk)
 
-        run_cli(mmr, argv.split())
+        run_cli(mmr, 'protect BHP --stop 70 --action BUY'.split())
 
-        sent = [(call.method, call.con_id, call['action'], call['quantity'], call['aux_price'])
-                for call in rpc.changes()]
-        assert ASX not in [con_id for _, con_id, _, _, _ in sent]
-        assert sent == [('place_standalone_order', ADR, 'BUY', quantity, 70.0)]
+        said = json.loads(capsys.readouterr().out)
+        assert rpc.changes() == [] and said['success'] is False and str(ADR) in said['message'] and '777001' in said['message'] and str(ASX) not in said['message']
 
 
 # --------------------------------------------------------------------------- buy / sell

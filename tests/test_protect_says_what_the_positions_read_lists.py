@@ -269,10 +269,9 @@ class TestTwoListingsUnderTheTicker:
         assert said.command is None and 'no open position' not in said.message
 
     def test_why_no_command_is_named_there_it_would_be_sent_for_the_flat_listing(self, capsys, monkeypatch):
-        """The command the reply would otherwise name, typed in the book of
-        tests/test_two_listing_book.py (NEW-WP-10-5): the flat ASX row is the first BHP row of
-        the summary, and with a size typed the stop goes out on ITS contract."""
-        desk = Desk(holdings=[Holding(BHP_ADR, -20, 60.0, daily_pnl=2.0), Holding(AMD, 11, 150.0, daily_pnl=5.0),
+        """The command the reply would otherwise name, typed while the summary has the flat listing alone: with a size
+        typed the stop goes out on ITS contract. (Where the summary has the held one too, that is the one: tests/test_two_listing_book.py.)"""
+        desk = Desk(holdings=[Holding(BHP_ADR, -20, 60.0, daily_pnl=2.0, in_summary=False), Holding(AMD, 11, 150.0, daily_pnl=5.0),
                               Holding(BHP_ASX, 0.0, 45.0, daily_pnl=10.0)])
 
         said = protect(desk, 'protect BHP --stop 70 --action BUY', capsys, monkeypatch, json_mode=True)

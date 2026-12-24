@@ -7212,20 +7212,24 @@ def _handle_protect(mmr: MMR, args: argparse.Namespace):
         match = df[df['symbol'] == symbol]
         if wanted is not None:
             match = match[match['conId'] == wanted]
-        elif 'conId' in match.columns and (held := match[match['position'] != 0])['conId'].nunique() > 1:
-            # Of two listings of one name that are held the FIRST was protected, whichever stood first: a stop of 45 for BHP
-            # in Sydney went to BHP in New York (BUG-33). One that is held beside the last mark of one that was closed is as it was: the owner's.
-            if args.exchange:
-                try:
-                    named = {row.conId for row in mmr.resolve(symbol, sec_type='', exchange=args.exchange, currency=args.currency)}
-                except Exception:                        # noqa: BLE001 - it then names none of them, and the stop would find no listing either
-                    named = set()
-                match = held[held['conId'].isin(named)]
-            else:
-                match = held[held['currency'] == args.currency] if args.currency and 'currency' in held.columns else held
-            if match['conId'].nunique() != 1:            # SMART is the route of both; and a hint that fits none has named none
-                print_status(MMR._ambiguous_position_error(symbol, held if match.empty else match, 'protect'), success=False)
-                return
+        elif 'conId' in match.columns and match['conId'].nunique() > 1 and not (held := match[match['position'] != 0]).empty:
+            # Beside the last mark of a listing that was closed, the one that is held is meant (the owner, 2026-12-24): the stop
+            # went to the closed one, if that stood first (NEW-WP-10-5). Whether a hint fits it is judged where the stop is placed.
+            match = held
+            if held['conId'].nunique() > 1:
+                # Of two that are held the FIRST was protected, whichever stood first: a stop of 45 for BHP in Sydney went to BHP
+                # in New York (BUG-33).
+                if args.exchange:
+                    try:
+                        named = {row.conId for row in mmr.resolve(symbol, sec_type='', exchange=args.exchange, currency=args.currency)}
+                    except Exception:                    # noqa: BLE001 - it then names none of them, and the stop would find no listing either
+                        named = set()
+                    match = held[held['conId'].isin(named)]
+                elif args.currency and 'currency' in held.columns:
+                    match = held[held['currency'].astype(str).str.upper() == args.currency.upper()]
+                if match['conId'].nunique() != 1:        # SMART is the route of both; and a hint that fits none has named none
+                    print_status(MMR._ambiguous_position_error(symbol, held if match.empty else match, 'protect'), success=False)
+                    return
         if not match.empty:
             pos_size = float(match.iloc[0]['position'])
             held_as = str(match.iloc[0].get('secType') or 'STK')
