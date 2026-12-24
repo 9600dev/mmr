@@ -41,7 +41,7 @@ REFUSAL = 'IB Gateway is not connected to IBKR servers'
 REFUSED_IN_THE_CLIENT_TODAY = frozenset({
     'portfolio', 'p', 'positions', 'pos', 'orders', 'trades', 'account',
     'buy', 'sell', 'cancel', 'cancel-all', 'close', 'protect',
-    'snapshot', 'snap', 'snapshot-batch', 'depth', 'resolve',
+    'snapshot', 'snap', 'snapshot-batch', 'recent', 'glance', 'depth', 'resolve',
     'listen', 'watch', 'scan',
     'approve',
     'resize-positions',

@@ -1607,6 +1607,8 @@ CLOCK_READS = {
         'IBAIORx.subscribe_contract_history': (1, IDLE, _HISTORY),
         'IBAIORx.get_contract_history': (1, IDLE, _HISTORY + ' (a default argument, evaluated at import)'),
         'IBAIORx.get_news_headlines': (1, IDLE, 'news is not on the order path'),
+        'IBAIORx.get_recent': (1, IDLE, 'the last minutes of an instrument, for `mmr recent` and `mmr glance`: a read'),
+        'IBAIORx.get_glance.one': (1, IDLE, 'when nothing of a glance came: a read, as the one above'),
         'IBAIORx.sleep': (1, ON_THE_LOOP, 'ib_async\'s sleep, which runs the event loop'),
     },
     'trader.messaging.clientserver': {
@@ -1680,6 +1682,9 @@ CLOCK_READS = {
         'TickData.get_date_range': (2, IDLE, _HISTORY),
         'TickStorage.read': (1, IDLE, _HISTORY),
     },
+    'trader.listeners.history_requests': {
+        'HistoryRequests._begin.answered': (1, IDLE, 'when an answer to `mmr recent` or `mmr glance` came: no order reads it'),
+    },
     'trader.listeners.ib_history_worker': {
         'missing_session_days': (1, IDLE, _HISTORY),
         'IBHistoryWorker.get_contract_history': (1, IDLE, _HISTORY),
@@ -1714,7 +1719,7 @@ WORLD_MODULES = (
     'trader.data.market_data', 'trader.data.market_session', 'trader.data.position_groups',
     'trader.data.proposal_expiry', 'trader.data.proposal_store', 'trader.data.proposal_transitions',
     'trader.data.server_order_journal', 'trader.data.signal_log', 'trader.data.store', 'trader.data.universe', 'trader.listeners',
-    'trader.listeners.ib_history_worker', 'trader.listeners.ib_informational', 'trader.listeners.ibreactive',
+    'trader.listeners.history_requests', 'trader.listeners.ib_history_worker', 'trader.listeners.ib_informational', 'trader.listeners.ibreactive',
     'trader.messaging', 'trader.messaging.clientserver', 'trader.messaging.strategy_service_api',
     'trader.messaging.trader_service_api', 'trader.objects', 'trader.strategy', 'trader.strategy.auto_executor',
     'trader.strategy.execution_intents', 'trader.strategy.execution_queue', 'trader.strategy.parameters',

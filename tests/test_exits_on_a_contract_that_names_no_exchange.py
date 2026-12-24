@@ -439,7 +439,7 @@ def test_the_quote_the_depth_and_the_margin_preview_are_asked_of_the_venue_the_o
     assert (one_rule(shape) != 'SMART') is (_set == 'c')
 
 
-def test_the_ten_rpc_entries_that_route_are_the_ones_covered_here():
+def test_the_rpc_entries_that_route_are_the_ones_covered_here():
     import ast
     import inspect
     import textwrap
@@ -451,4 +451,5 @@ def test_the_ten_rpc_entries_that_route_are_the_ones_covered_here():
     assert sorted(routing) == sorted([
         'place_order_simple', 'place_expressive_order', 'resize_position', 'emergency_close_position',
         'place_standalone_order', 'get_snapshot', 'get_market_depth', 'get_snapshots_batch', 'check_order_margin',
-        'get_opening_quote'])               # the tenth (2026-12-15): the quote an opening is sized on, a read
+        'get_opening_quote',                # the tenth (2026-12-15): the quote an opening is sized on, a read
+        'get_recent', 'get_glance'])        # 2026-12-23: history for a person and a called LLM, reads

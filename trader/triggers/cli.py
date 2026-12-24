@@ -673,7 +673,7 @@ def _wait(args: argparse.Namespace, agent: str, client: TriggerClient, say: Call
             for name in ('ask', 'note'):
                 private.written(f'the {name} of {each["trigger"]}', each.get(name) or '')
     except ValueError as ex:
-        raise ValueError(f'call {answer["call"]} is not told: {ex}. It is given again until it is closed: `mmr triggers wait{f" --as {agent}" if agent != "default" else ""} --done {answer["call"]}`, '
+        raise ValueError(f'call {answer["call"]} is not told: {ex}. It is given again until it is closed: `mmr triggers wait --as {agent} --done {answer["call"]}`, '
                          f'and set the trigger anew in other words') from None
     if not client.ask('reads', agent, client.reader):        # what is attached took a while, and a newer `wait` has the call now
         why = f'another reader took the calls of {agent} while this one was reading what is attached: this one ends'

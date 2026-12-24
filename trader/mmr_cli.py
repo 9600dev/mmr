@@ -7203,14 +7203,20 @@ def _handle_protect(mmr: MMR, args: argparse.Namespace):
         match = df[df['symbol'] == symbol]
         if wanted is not None:
             match = match[match['conId'] == wanted]
-        elif len(match) > 1 and 'conId' in match.columns:
-            # A row of size zero is the last mark of a position that was closed. Of two that are held the FIRST was
-            # protected, whichever stood first: a stop of 45 for BHP in Sydney went to BHP in New York.
-            for held in (match[match['position'] != 0], match[match['currency'] == args.currency] if args.currency and 'currency' in match.columns else match):
-                match = match.loc[match.index.intersection(held.index)] if not held.empty else match
-            if match['conId'].nunique() > 1:
-                print_status(MMR._ambiguous_position_error(symbol, match, 'protect'), success=False)
-                return
+        elif 'conId' in match.columns and (held := match[match['position'] != 0])['conId'].nunique() > 1:
+            # Of two listings of one name that are held the FIRST was protected, whichever stood first: a stop of 45 for BHP
+            # in Sydney went to BHP in New York (BUG-33). One that is held beside the last mark of one that was closed is as it was: the owner's.
+            if args.exchange:
+                try:
+                    named = {row.conId for row in mmr.resolve(symbol, sec_type='', exchange=args.exchange, currency=args.currency)}
+                except Exception:                        # noqa: BLE001 - what it names is then judged where the stop is placed, as before
+                    named = set()
+                match = held[held['conId'].isin(named)] if held['conId'].isin(named).any() else match
+            else:
+                match = held[held['currency'] == args.currency] if args.currency and 'currency' in held.columns and (held['currency'] == args.currency).any() else held
+                if match['conId'].nunique() > 1:
+                    print_status(MMR._ambiguous_position_error(symbol, match, 'protect'), success=False)
+                    return
         if not match.empty:
             pos_size = float(match.iloc[0]['position'])
             held_as = str(match.iloc[0].get('secType') or 'STK')

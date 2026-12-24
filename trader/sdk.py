@@ -4572,7 +4572,7 @@ class MMR:
             f"conId {int(r['conId'])} ({r.get('currency', '') or '?'}, {figure_in_full(float(r['position']))})"
             for _, r in rows.iterrows())
         return (f'{symbol} names more than one open position: {listings}. '
-                f'Pass the conId (`mmr {verb} {symbol} --conid <id>`).')
+                + (f'Pass the conId (`mmr close {symbol} --conid <id>`).' if verb == 'close' else f'Pass the conId (`mmr protect {symbol} --conid <id>`).'))
 
     @staticmethod
     def _close_rows(frame, symbol, con_id):

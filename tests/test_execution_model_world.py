@@ -2785,7 +2785,9 @@ def test_every_clock_read_on_the_order_path_is_the_worlds_or_on_the_reviewed_lis
     # (92, 71, 26 until the unit's review stated the arithmetic of the rule as contracts: two reads more, in two
     # functions that were on the list - one more postcondition over ``now`` on each of the two transitions.)
     # (94, 71, 26 until 129e1bcc: the DuckDB phase timings, a diagnostic no World switches on.)
-    assert (sum(count for count, _kind, _why in entries), len(entries), len(CLOCK_READS)) == (96, 73, 27)
+    # (96, 73, 27 until 2026-12-23: when an answer to `mmr recent` and `mmr glance` came, three reads in three
+    # functions, one of them in a module of its own. Nothing of an order reads them.)
+    assert (sum(count for count, _kind, _why in entries), len(entries), len(CLOCK_READS)) == (99, 76, 28)
     # What is on the list as "no clock: a parameter" is spelt as a contract's argument (``_.now``,
     # ``_.today``) at least as often as it is counted. (A real ``datetime.now()`` in one of those
     # functions would be one read MORE than is reviewed, and fail above.)

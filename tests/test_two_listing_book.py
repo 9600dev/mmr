@@ -558,11 +558,11 @@ class TestProtect:
 
         assert rpc.changes() == [], f'protected conId {rpc.orders()[0].con_id} without being told which'
 
-    @pytest.mark.xfail(strict=True, raises=AssertionError, reason=BUG_33)
     @both_orders
     def test_the_command_line_refuses_the_bare_ticker(self, first):
-        """`mmr protect BHP --stop 40`: one stop is placed for one listing, sized
-        and judged against that row, and the reply says success."""
+        """`mmr protect BHP --stop 40`: one stop was placed for one listing, sized
+        and judged against that row, and the reply said success (a strict xfail
+        of BUG-33 until 2026-12-23; the SDK's own call above still is one)."""
         mmr, rpc = sdk_over(_book(first))
 
         run_cli(mmr, 'protect BHP --stop 40'.split())

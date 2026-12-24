@@ -409,15 +409,15 @@ def test_a_wait_does_not_take_a_call_from_a_runner(served, mmr):
 
 def test_a_runner_that_was_killed_is_waited_for_and_then_replaced(served, mmr, monkeypatch):
     """What it had begun can go on for a while: nobody takes over before that is certainly at its end."""
-    monkeypatch.setattr(services, 'RUNNER_HOLDS_S', 1.0)
+    monkeypatch.setattr(services, 'RUNNER_HOLDS_S', 3.0)
     monkeypatch.setattr(command._Desk, 'BEAT_S', 0.3)
     there = _runner(served)
     with there:
-        time.sleep(1.5)
+        time.sleep(3.5)
         with pytest.raises(ValueError, match='end it first'):                   # it said so again meanwhile
             mmr('wait', '--timeout', '1')
         there.ended.set()                                                       # ... and now it does not: killed
-        time.sleep(1.4)
+        time.sleep(3.6)
         assert mmr('wait', '--timeout', '1')['why'].startswith('nothing is watched')
         with pytest.raises(ValueError):
             there.finish(1, 'late')
