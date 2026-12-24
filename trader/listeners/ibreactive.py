@@ -1113,7 +1113,10 @@ class IBAIORx():
     def of_a_stream(self, ticker: Any) -> bool:
         """Whether this is the instrument's stream, and not one quote that was asked for once: such a one has a Ticker of its own, which IB fills
         for eleven seconds, with delayed prices too, and only who asked for it may take those for its price."""
-        return ticker is not None and self._live_ticker(getattr(ticker, 'contract', None))[0] is ticker
+        try:
+            return self.ib.ticker(ticker.contract) is ticker         # asked for every tick: `_live_ticker` goes through all subscriptions
+        except Exception:                                            # no contract, or one without a conId: ib_async has no stream for it
+            return False
 
     def _sent_req_id(self, peeked: int) -> int:
         """The request id a market-data call just used, or -2 when it sent

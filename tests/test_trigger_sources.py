@@ -576,6 +576,35 @@ def test_the_end_of_another_clients_order_is_not_that_of_ours():
     _on_a_desk(play)
 
 
+@pytest.mark.parametrize('end', ['cancelled', 'rejected', 'filled'])
+@pytest.mark.parametrize('client, over', [(7, True), (9, False), (None, False)])
+def test_whose_order_it_is_when_the_broker_names_it_by_its_own_number(end, client, over):
+    """The journal's name of an order that IB had numbered before we heard of it is ``account:perm:...``: the client is in what is known of the order
+    (the twenty-fifth review). Where it is not, that ours has ended is not certain."""
+    when, name = {'no': {'order': 'filled' if end != 'filled' else 'cancelled', 'order_id': 17}, 'for': '1m'}, 'X:perm:500100'
+    rows = [(10, 'submitted', 1, {'order_id': 17, 'submission_identity': 'submission:X:7:direct:ab:17'}), (20, end, 1, {'order_id': 17, 'broker_identity': name})]
+
+    async def play(desk, now):
+        with sqlite3.connect(desk.path + '.execution.sqlite3') as orders:
+            if client is not None:
+                orders.execute('INSERT INTO broker_order_progress (identity, cumulative, notional, terminal, snapshot) VALUES (?, 0, 0, NULL, ?)', [name, json.dumps({'clientId': client})])
+        desk.service.book.add('default', 't', {'when': when, 'expires_s': 7200, 'repeat': True}, T0)
+        desk.write(*rows, complete=30)
+        for look in range(31, 200, 10):
+            now[0] = T0 + look
+            desk.write(complete=look)
+            await desk.service.ask_trader()
+            await desk.service.read_logs()
+            await desk.service.pass_time()
+        assert desk.fired == ([60] if over else [60, 120, 180]) and bool(desk.service.book.active()) is not over
+        if over:
+            with pytest.raises(ValueError, match=f'order 17 is over: it was {end}'):
+                desk.service._not_over(leaves(parse(when['no'])), {}, 9)
+        else:
+            assert 'another order 17 was' in desk.service._not_over(leaves(parse(when['no'])), {}, 9)[0]
+    _on_a_desk(play)
+
+
 def test_which_of_two_orders_with_a_number_is_meant_is_said_by_its_symbol_its_side_and_its_strategy():
     """Asked for the sale of one that works, `mmr triggers add` said that it had been cancelled: a purchase with the same number had (the twenty-third review)."""
     async def play(desk, now):

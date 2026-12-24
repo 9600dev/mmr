@@ -121,9 +121,11 @@ class Reports:
             client.close()
         self.clients.clear()
 
-    def respond(self, peer):
+    def respond(self, peer, came=None):
         with peer:
             try:
+                if came is not None and time.monotonic() - came > wire.TIMEOUT / 2:
+                    return                  # it is about to give up: it does so now, and the next one is not kept waiting
                 peer.settimeout(wire.TIMEOUT)
                 if not wire.same_user(peer):
                     return
@@ -145,11 +147,14 @@ class Reports:
                 logging.warning('CLI report deferred to normal command (%s)', type(exc).__name__)
 
 
-def serve(listener, path, workers=6):
+def serve(listener, path, workers=6, waiting=60):
     """Answer until the code of this process has been replaced on disk."""
     # No unbounded work queue. Overload and a changed config simply defer
-    # to the original CLI while the previous generation drains.
-    slots = threading.BoundedSemaphore(workers)
+    # to the original CLI while the previous generation drains. A report takes
+    # 10 ms of this process and the CLI a second of the machine: the seventh
+    # of many at once was sent away at once, and 64 `proposals` at the same
+    # moment took 9.7 s instead of 1.6 (paper stack, 2026-12-24).
+    slots = threading.BoundedSemaphore(workers + waiting)
     while True:
         version = _version(path)
         Container.create(str(path))
@@ -161,7 +166,7 @@ def serve(listener, path, workers=6):
                     if not slots.acquire(blocking=False):
                         peer.close()
                         continue
-                    job = pool.submit(reports.respond, peer)
+                    job = pool.submit(reports.respond, peer, time.monotonic())
                     job.add_done_callback(lambda _: slots.release())
                     if _code_changed():
                         return
@@ -177,7 +182,7 @@ def main():
     try:
         with socket.socket(socket.AF_UNIX, socket.SOCK_STREAM) as listener:
             listener.bind(wire.ADDRESS)
-            listener.listen(16)
+            listener.listen(64)             # a caller that finds this full is sent away
             serve(listener, Path.home() / '.config/mmr/trader.yaml')
     finally:
         restore()

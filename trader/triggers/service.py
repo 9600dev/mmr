@@ -53,7 +53,10 @@ _EVENTS = {'SIGNAL': SIGNAL, 'ORDER_FILLED': 'filled', 'ORDER_CANCELLED': 'cance
 _ORDER_ROW = """SELECT rowid, payload, (SELECT json_extract(receipt.payload, '$.time') FROM broker_execution_receipts AS receipt WHERE json_valid(event.payload) AND json_valid(receipt.payload) AND receipt.identity =
                     substr(json_extract(event.payload, '$.metadata.broker_identity'), 1, instr(json_extract(event.payload, '$.metadata.broker_identity'), ':'))
                     || json_extract(event.payload, '$.metadata.execId')) FROM broker_event_outbox AS event WHERE"""
-_OF_A_NUMBER = f"{_ORDER_ROW} json_valid(payload) AND json_extract(payload, '$.order_id') = ? ORDER BY rowid"
+# The same for one number, and the client whose order it is: the broker's own number (`account:perm:...`) does not say it, what is known of the order does.
+_OF_A_NUMBER = _ORDER_ROW.replace(' FROM broker_event_outbox AS event WHERE', """, (SELECT json_extract(known.snapshot, '$.clientId') FROM broker_order_progress AS known
+                    WHERE json_valid(known.snapshot) AND known.identity = json_extract(event.payload, '$.metadata.broker_identity')) FROM broker_event_outbox AS event WHERE"""
+                                  ) + " json_valid(payload) AND json_extract(payload, '$.order_id') = ? ORDER BY rowid"
 _LOGS = {SIGNAL: ('SELECT id, payload FROM signals WHERE id > ? ORDER BY id LIMIT ?', 'SELECT MAX(id) FROM signals'),
          ORDER: (f'{_ORDER_ROW} rowid > ? ORDER BY rowid LIMIT ?', 'SELECT MAX(rowid) FROM broker_event_outbox')}
 
@@ -86,8 +89,10 @@ def recorded_event(payload: str, executed: Optional[str] = None) -> Optional[Dic
     return event
 
 
-def _client_of(row: Dict[str, Any]) -> str:
-    """Whose order a row is about: the client in the broker's name of it (``account:day:client:number``), or in the one under which it was sent."""
+def _client_of(row: Dict[str, Any], known: Any) -> str:
+    """Whose order a row is about: the client in the broker's name of it (``account:day:client:number``) or in the one under which it was sent, or what is ``known`` of it."""
+    if known is not None:
+        return str(known)
     more = row.get('metadata') if isinstance(row.get('metadata'), dict) else {}
     parts = str(more.get('broker_identity') or more.get('submission_identity') or '').split(':')
     return parts[2] if parts[0] == 'submission' and len(parts) > 2 or len(parts) == 4 else ''
@@ -99,7 +104,7 @@ def _ended(rows: List[Tuple[Any, ...]], leaf: conditions.Leaf, pairs: Dict[int, 
     sent more of an instrument and side than are named, or one after the last had ended."""
     ends: Dict[Tuple[Any, Any], Optional[Tuple[int, Dict[str, Any]]]] = {}
     sent: Dict[Any, List[int]] = {}
-    for number, payload, executed in rows:
+    for number, payload, executed, client in rows:
         row = json.loads(payload)
         if dt.datetime.fromisoformat(row['timestamp']).timestamp() > up_to:
             continue
@@ -107,7 +112,7 @@ def _ended(rows: List[Tuple[Any, ...]], leaf: conditions.Leaf, pairs: Dict[int, 
         if (leaf.symbol and leaf.symbol.upper() not in (str(row.get('symbol') or '').upper(), pairs.get(conid, '').upper()) or leaf.action and leaf.action != action
                 or leaf.strategy and not fnmatch.fnmatchcase(strategy, leaf.strategy)):
             continue
-        what, event = (conid, action, _client_of(row)), recorded_event(payload, executed)
+        what, event = (conid, action, _client_of(row, client)), recorded_event(payload, executed)
         if event is None:
             sent.setdefault(what, []).append(number)
             continue

@@ -1,9 +1,11 @@
 """Only fixed, successful, current reads can bypass the one-shot CLI."""
+import contextlib
 import json
 import os
 import socket
 import sys
 import threading
+import time
 from types import SimpleNamespace
 from unittest.mock import Mock
 
@@ -237,3 +239,39 @@ def test_unknown_request_and_wrong_peer_are_refused(tmp_path, monkeypatch):
             client.shutdown(socket.SHUT_WR)
             reports.respond(server)
     render.assert_not_called()
+
+
+def _crowd(listener, path, callers, **bounds):
+    """How many of so many callers at the same moment are answered, and when the last of them knew."""
+    listener.listen(64)
+    listener.settimeout(None)
+
+    def serving():
+        with contextlib.suppress(OSError):                   # the fixture closes the socket under it
+            worker.serve(listener, path, **bounds)
+    threading.Thread(target=serving, daemon=True).start()
+    answers, began = [], time.monotonic()
+    threads = [threading.Thread(target=lambda: answers.append(wire.request(['--json', 'session'], {}))) for _ in range(callers)]
+    for each in threads:
+        each.start()
+    for each in threads:
+        each.join(5)
+    return sum(answer is not None for answer in answers), len(answers), time.monotonic() - began
+
+
+def test_a_crowd_waits_a_moment_and_is_not_sent_to_start_a_process_each(local_wire, tmp_path, monkeypatch):
+    path = tmp_path / 'trader.yaml'
+    path.write_text('first')
+    monkeypatch.setattr(worker.Container, 'create', Mock())
+    monkeypatch.setattr(worker, 'render', lambda *_: time.sleep(0.01) or json.dumps({'title': 'Session Status', 'data': {}}))
+    answered, asked, _took = _crowd(local_wire, path, 48)
+    assert answered == asked == 48
+
+
+def test_who_waited_too_long_is_sent_away_and_costs_nothing(local_wire, tmp_path, monkeypatch):
+    path, rendered = tmp_path / 'trader.yaml', []
+    path.write_text('first')
+    monkeypatch.setattr(worker.Container, 'create', Mock())
+    monkeypatch.setattr(worker, 'render', lambda *_: rendered.append(1) or time.sleep(0.5) or json.dumps({'title': 'Session Status', 'data': {}}))
+    answered, asked, took = _crowd(local_wire, path, 24, workers=2, waiting=10)
+    assert asked == 24 and 2 <= answered <= len(rendered) <= 6 and took < wire.TIMEOUT + 1
