@@ -3638,6 +3638,7 @@ def _dispatch(mmr: MMR, args: argparse.Namespace) -> bool:
                 console.print('[dim]No open orders[/dim]')
             else:
                 import math
+                import re
 
                 def _safe_int(v, default=0):
                     try:
@@ -3721,30 +3722,33 @@ def _dispatch(mmr: MMR, args: argparse.Namespace) -> bool:
                     if bid or ask:
                         parts = []
                         if bid:
-                            parts.append(f'bid {unit}{bid:.2f}')
+                            parts.append(f'bid {unit}{_price_in_full(round(bid, 8))}')
                         if ask:
-                            parts.append(f'ask {unit}{ask:.2f}')
+                            parts.append(f'ask {unit}{_price_in_full(round(ask, 8))}')
                         market_str = f'  [dim]mkt: {" / ".join(parts)}[/dim]'
 
                         # Show why a limit order isn't filling (a market
                         # order has no price of its own to compare)
-                        order_price = lmt or aux
+                        order_price = (aux or lmt) if str(otype).upper() == 'STP' else (lmt or aux)       # the limit beside a stop is IB's own figure
                         if order_price and status in ('Submitted', 'PreSubmitted') and not is_market and not is_trail:
-                            if action == 'BUY' and ask:
+                            if action == 'BUY' and otype == 'STP':
+                                if ask and order_price > ask:       # it waits above the market: not a price that would fill
+                                    market_str += f'  [dim]stop {unit}{_price_in_full(round(order_price - ask, 8))} above ask[/dim]'
+                            elif action == 'BUY' and ask:
                                 gap = ask - order_price
                                 if gap > 0:
-                                    market_str += f'  [yellow]{unit}{gap:.2f} below ask[/yellow]'
+                                    market_str += f'  [yellow]{unit}{_price_in_full(round(gap, 8))} below ask[/yellow]'
                                 else:
                                     market_str += f'  [green]at/above ask[/green]'
                             elif action == 'SELL' and bid:
                                 if otype == 'STP':
                                     gap = bid - order_price
                                     if gap > 0:
-                                        market_str += f'  [dim]stop {unit}{gap:.2f} below bid[/dim]'
+                                        market_str += f'  [dim]stop {unit}{_price_in_full(round(gap, 8))} below bid[/dim]'
                                 elif lmt:
                                     gap = order_price - bid
                                     if gap > 0:
-                                        market_str += f'  [yellow]{unit}{gap:.2f} above bid[/yellow]'
+                                        market_str += f'  [yellow]{unit}{_price_in_full(round(gap, 8))} above bid[/yellow]'
                                     else:
                                         market_str += f'  [green]at/below bid[/green]'
 
@@ -3761,7 +3765,9 @@ def _dispatch(mmr: MMR, args: argparse.Namespace) -> bool:
                     status_str = ''
                     status_notes = row.get('status_notes')
                     if isinstance(status_notes, (list, tuple)) and status_notes:
-                        status_str = f'  [yellow]IB: {escape("; ".join(str(n) for n in status_notes))}[/yellow]'
+                        # In one line, and without the number of the request that the row states already.
+                        said = '; '.join(re.sub(r'^Warning \d+, reqId \d+: (Order Message: )?', '', ' '.join(str(n).split())) for n in status_notes)
+                        status_str = f'  [yellow]IB: {escape(said)}[/yellow]'
 
                     # Color the action
                     action_color = 'green' if action == 'BUY' else 'red'
@@ -3787,7 +3793,7 @@ def _dispatch(mmr: MMR, args: argparse.Namespace) -> bool:
                     filled = _safe_float(row.get('filled')) or 0
                     if filled > 0:
                         avg = _safe_float(row.get('avgFillPrice'))
-                        fill_str = f'  [dim]filled {_size_in_full(filled)}/{_size_in_full(qty)}' + (f' @ {unit}{avg:.2f}' if avg else '') + '[/dim]'
+                        fill_str = f'  [dim]filled {_size_in_full(filled)}/{_size_in_full(qty)}' + (f' @ {unit}{_price_in_full(round(avg, 6))}' if avg else '') + '[/dim]'
 
                     # Company name line
                     name_str = f'  [dim]{escape(str(name))}[/dim]' if name else ''
@@ -15490,7 +15496,7 @@ def _handle_backtest(args: argparse.Namespace):
                 'conid': t.conid,
                 'action': str(t.action),
                 'qty': t.quantity,
-                'price': f'{t.price:.2f}',
+                'price': _price_in_full(round(t.price, 6)),
                 'commission': f'{t.commission:.3f}',
                 'prob': f'{t.signal_probability:.2f}',
             })

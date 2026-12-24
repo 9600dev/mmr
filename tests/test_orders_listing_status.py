@@ -266,6 +266,13 @@ def test_mmr_orders_says_that_a_held_order_is_held():
     assert 'will not be placed at the exchange until 2026-12-21 10:00:00 Australia/Sydney' in result.flat
 
 
+def test_a_notice_of_ib_is_one_line_without_the_number_of_its_request(monkeypatch):
+    said = 'Warning 399, reqId 4956: Order Message:\nSELL 20K AUD.USD Forex\nWarning: Your order size is below the AUD 25000 IdealPro minimum and will be routed as an odd lot order.'
+    monkeypatch.setattr(mmr_cli, '_listed_order_status', lambda *_: ('Submitted', [said]))
+    trades = _listed('Submitted', _entry('PendingSubmit'), _entry('Submitted'))
+    assert 'IB: SELL 20K AUD.USD Forex Warning: Your order size is below the AUD 25000 IdealPro minimum' in run_mmr(['orders'], _mmr(trades)).flat
+
+
 def test_an_ordinary_working_order_is_printed_with_no_note():
     trades = _listed('Submitted', _entry('PendingSubmit'), _entry('Submitted'))
 
@@ -309,6 +316,23 @@ def test_a_limit_order_keeps_its_line_and_its_fill_hint():
     result = run_mmr(['orders'], _mmr(trades, as_the_command_line=False, quotes={'bid': 57.60, 'ask': 57.61}))
 
     assert 'LMT (limit AUD 58' in result.flat and 'above bid' in result.flat
+
+
+def test_a_quote_beside_an_order_is_shown_in_full():
+    """AUD/USD read `bid $0.65 / ask $0.65  stop $0.00 below bid` (paper, 2026-12-23), and a buy stop above the market `at/above ask`, as if it were about to fill."""
+    from decimal import Decimal
+    from ib_async import LimitOrder
+    states = [_entry('PendingSubmit'), _entry('Submitted')]
+    quotes = {'bid': 0.65195, 'ask': 0.652}
+
+    def said(order):
+        return run_mmr(['orders'], _mmr(_listed('Submitted', *states, order=order), as_the_command_line=False, quotes=quotes)).flat
+    assert 'mkt: bid AUD 0.65195 / ask AUD 0.652' in said(LimitOrder('BUY', 20000, 0.6517)) and 'AUD 0.0003 below ask' in said(LimitOrder('BUY', 20000, 0.6517))
+    stop = StopOrder('SELL', 20000, 0.6506)
+    stop.lmtPrice = Decimal('0.6519')                                           # a figure of IB's own
+    assert 'stop AUD 0.00135 below bid' in said(stop)
+    above = said(StopOrder('BUY', 20000, 0.6542))
+    assert 'stop AUD 0.0022 above ask' in above and 'at/above ask' not in above
 
 
 # --------------------------------------------------------------------------- a trailing stop
