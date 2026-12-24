@@ -20,6 +20,7 @@ from trader.common.ib_compat import (
     set_order_number, whole_market_route,
 )
 from trader.common.logging_helper import get_callstack, log_method, setup_logging, TRACE
+from trader.common.orders_first import asked_for, ORDER
 from trader.common.reactivex import AnonymousObserver, REFUSAL_CLASSES, REFUSAL_PLAIN, SuccessFail
 
 from trader.data.data_access import PortfolioSummary, SecurityDefinition, TickStorage
@@ -4464,7 +4465,8 @@ class Trader():
         """
         handed = _handed_on_for(contract)
         if handed is None:
-            return await self.client.get_snapshot(contract)
+            with asked_for(ORDER):
+                return await self.client.get_snapshot(contract)
         if handed.tick is None:
             raise NoQuoteHandedOn(str(handed.error) if handed.error is not None else 'no quote was read')
         if handed.too_old():
@@ -4491,7 +4493,8 @@ class Trader():
         if not price_unit_registry.not_known(contract):
             return
         try:
-            await contract_details_within(self.client.ib, Contract(conId=contract.conId), self.PRICE_UNIT_WAIT_S)
+            with asked_for(ORDER):
+                await contract_details_within(self.client.ib, Contract(conId=contract.conId), self.PRICE_UNIT_WAIT_S)
             if not price_unit_registry.not_known(contract):
                 return
             why = 'its answer does not say it'
@@ -4544,7 +4547,8 @@ class Trader():
         unit = (asyncio.ensure_future(self._learn_the_price_unit(contract))
                 if price_unit_registry.not_known(contract) else None)
         try:
-            tick = await self.client.get_snapshot(contract)
+            with asked_for(ORDER):              # it does not stand behind the quotes of a scan
+                tick = await self.client.get_snapshot(contract)
         except Exception as ex:
             error = ex
         if unit is not None:

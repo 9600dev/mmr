@@ -66,9 +66,12 @@ REFERENCES: Dict[str, Dict[Tuple[str, str], int]] = {
     'exerciseOptions': {},
     # ib_async's raw wire: an order could be encoded by hand. The queue between ib_async and the socket is ours since 2026-12-24: it hands on,
     # as they are, the messages that ib_async has encoded, builds none and is given none by MMR's own code. That each goes out once and
-    # unchanged is held by tests/test_orders_before_market_data.py. The two: the frame to the socket, and itself again when there is room.
+    # unchanged is held by tests/test_orders_before_market_data.py. The three: the frame to the socket, and itself again when there is room, or
+    # when one could not be written.
     'sendMsg': {
-        (QUEUE, 'OrdersFirst.sendMsg'): 2,
+        (QUEUE, 'OrdersFirst._send'): 1,
+        (QUEUE, 'OrdersFirst._wake_for_the_rest'): 1,
+        (QUEUE, 'OrdersFirst.sendMsg'): 1,
     },
     'sendProto': {},
     # MMR's own two steps to ib.placeOrder.

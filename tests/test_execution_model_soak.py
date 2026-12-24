@@ -3439,7 +3439,7 @@ def test_with_the_queue_of_orders_first_a_walk_goes_on_where_the_throttle_engage
 
     def seen(self, message):
         given(self, message)
-        held.append(len(self._first) + len(self._msgQ))
+        held.append(self.transportState().queuedFrames)
     monkeypatch.setattr(OrdersFirst, 'sendMsg', seen)
     names = 'simple.sell-40-mkt protect.stp simple.buy-100-mkt simple.sell-40-mkt protect.stp'
     went_on = replay('link-and-process/nominal/long-100/prompt', names, pinned=PINNED)

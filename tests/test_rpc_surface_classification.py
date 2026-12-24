@@ -2807,6 +2807,7 @@ _NAMES_FROM_THE_MODULE: Dict[type, FrozenSet[str]] = {
         'whole_market_route',       # a contract in, a copy of it that is routed through SMART or the same one out
         'price_unit_registry',      # what IB has said of an instrument's unit: a dictionary that is read
         'account_money',                                            # the account-row number reader: text in, a float or None out
+        'asked_for', 'ORDER',       # in which queue to the socket the quote stands that sizes the order (trader/common/orders_first.py)
         # D42, place_order_simple: the id generator (the intent id the Trader would have generated,
         # made where the deadline's answer can name it) and the RPC module's holder of a task the
         # handler has stopped waiting for - it is handed the placement's TASK, keeps it in a set of

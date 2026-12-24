@@ -259,22 +259,72 @@ def test_the_service_asks_for_all_of_it_at_once_and_waits_for_no_quote(monkeypat
             await asyncio.sleep(.2)                          # the days come later than the minutes, and those are of when they came
         return {'rows': [size], 'at': 7.0 if size == '1 min' else 9.0, 'said': ['IB said so'] if contract.symbol == 'FFF' else []}
 
-    async def quotes(contracts, delayed):
-        await asyncio.sleep(3 if contracts[0].symbol == 'AAA' else .05)
-        return [{'bid': 1.0}]
+    async def quote(contract, delayed, one_of_many):
+        assert not delayed and one_of_many
+        await asyncio.sleep(3 if contract.symbol == 'AAA' else .05)
+        return 1.0
 
     async def details(_ib, contract, timeout):
         return [SimpleNamespace(contract=contract, liquidHours='regular', tradingHours='all', timeZoneId='zone')]
     monkeypatch.setattr(glance, 'QUOTE_WITHIN_S', .2)
     monkeypatch.setattr(ibreactive, 'contract_details_within', details)
-    rx.ib, rx.get_recent, rx.get_snapshots_batch = None, recent_, quotes
+    rx.ib, rx.get_recent, rx.get_snapshot, rx._quote_row, rx._no_live_prices = None, recent_, quote, lambda _contract, bid: {'bid': bid}, set()
     began = time.monotonic()
     first, second, future = asyncio.run(rx.get_glance([SHARES['AAA'], Contract(conId=9, symbol='LLL', secType='STK', currency='USD'), SHARES['FFF']]))
     assert time.monotonic() - began < 1 and (first['quote'], second['quote'], first['minutes'], second['minutes'], second['days'], second['wrong']) == ({}, {'bid': 1.0}, ['1 min'], [], ['1 day'], ['no minutes'])
     assert [each['hours'] for each in (first, second, future)] == [('all', 'zone', 'regular'), ('regular', 'zone', 'regular'), ('all', 'zone', 'regular')] and len(asked) == 6 and future['wrong'] == ['IB said so'] * 2 and [each['at'] for each in (first, second, future)] == [7.0, 9.0, 7.0]          # Sydney's close is in its auction, a future's day is a trading day
 
 
+def test_it_asks_for_live_prices_and_for_delayed_ones_only_where_ib_has_no_others():
+    """While delayed prices are asked for everybody's requests stand in one queue, an order's price behind a scan (trader/common/orders_first.py)."""
+    from snapshot_path_harness import Wire, at, run_virtual, stock
+
+    async def main():
+        wire, one, two = Wire(), stock(1, 'AAA'), stock(2, 'BBB')
+        rows, asked = [], []
+        for _ in range(2):
+            mark, pending = wire.mark(), asyncio.ensure_future(wire.rx.get_glance([one, two]))
+            await asyncio.sleep(0.05)
+            wire.quote(wire.request_id(1, mark), bid=10.0, ask=10.2, last=10.1, close=9.9, volume=5.0)
+            if not wire.rx._no_live_prices:
+                wire.error(wire.request_id(2, mark), 354, 'Requested market data is not subscribed.')
+                await asyncio.sleep(0.05)
+            delayed = wire.request_id(2, mark)
+            wire.receive(*wire.quote_frames(delayed, delayed=True, bid=20.0, ask=20.2, last=20.1, close=19.9, volume=5.0))
+            at(2.5, lambda pending=pending: pending.cancel())
+            await asyncio.sleep(2.0)
+            asked.append([row for row in wire.sent(mark) if row[0] in ('type', 'request')])
+            rows.append(pending)
+            await asyncio.gather(pending, return_exceptions=True)
+            await asyncio.sleep(4.0)
+        return asked
+    first, second = run_virtual(main)
+    assert first[:5] == [('type', 1), ('request', first[1][1], 1, True, ''), ('request', first[2][1], 2, True, ''), ('type', 3), ('request', first[4][1], 2, True, '')]
+    assert len([row for row in second if row[0] == 'request' and row[2] == 2]) == 1 and ('type', 3) in second      # it is not asked for live ones of that again
+
+
 # ── the command ──────────────────────────────────────────────────────────────
+
+def test_several_kinds_in_one_glance_are_asked_for_one_kind_after_the_other():
+    """Named by turns, each of them changed the kind for the one before it, which IB had not served yet: four of eight quotes came (the 46th review)."""
+    from snapshot_path_harness import Wire, run_virtual, stock
+
+    async def main():
+        wire, names = Wire(), [stock(number, 'ABCDE'[number - 1] * 3) for number in range(1, 6)]
+        wire.rx._no_live_prices = {1, 3, 5}
+        pending = asyncio.ensure_future(wire.rx.get_glance(names))
+        await asyncio.sleep(0.05)
+        asked = [row for row in wire.sent() if row[0] in ('type', 'request')]
+        for number in range(1, 6):
+            price = dict(bid=10.0 * number, ask=10.0 * number + 0.2, last=10.0 * number + 0.1, close=9.9, volume=5.0)
+            wire.receive(*wire.quote_frames(wire.request_id(number), delayed=number in (1, 3, 5), **price))
+        await asyncio.sleep(1.0)
+        said = [row['quote'].get('symbol') for row in await pending]
+        return asked, said
+    asked, said = run_virtual(main)
+    assert [row[1] if row[0] == 'type' else f'request {row[2]}' for row in asked] == [1, 'request 2', 'request 4', 3, 'request 1', 'request 3', 'request 5']
+    assert said == ['AAA', 'BBB', 'CCC', 'DDD', 'EEE']
+
 
 @pytest.mark.parametrize('json_mode', [False, True])
 def test_the_command(monkeypatch, capsys, json_mode):

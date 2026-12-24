@@ -10,13 +10,14 @@ The client is ib_async's own; replaced are the clock of its throttle and the soc
 import contextlib
 import struct
 from collections import Counter
-from typing import Any, List, Tuple
+from typing import Any, Dict, List, Tuple
 
 import pytest
-from hypothesis import given, settings, strategies as st
+from hypothesis import example, given, settings, strategies as st
 from ib_async import Contract, LimitOrder, MarketOrder, _pb_msgids as ids, client as ib_client
 
 from trader.common.ib_compat import new_ib
+from trader.common.orders_first import _begins_with, ALONE, asked_for, goes_first, MANY, MORE_FOR_THE_FIRST, ORDER
 
 
 class Clock:
@@ -151,10 +152,9 @@ def _played(plays: Any, steps: List[Tuple[str, int, float]], own: bool) -> Wire:
 @settings(max_examples=300, deadline=None)
 @given(STEPS)
 def test_every_message_is_sent_once_as_it_was_and_no_order_later_than_before(steps):
-    from trader.common.orders_first import goes_first
     with pytest.MonkeyPatch.context() as plays:
         ours, before = _played(plays, steps, True), _played(plays, steps, False)
-    assert type(ours.client).__name__ == 'OrdersFirst' and type(before.client) is ib_client.Client and not ours.client._msgQ and not ours.client._first
+    assert type(ours.client).__name__ == 'OrdersFirst' and type(before.client) is ib_client.Client and not ours.client.transportState().queuedFrames
     assert Counter(frame for *_, frame in ours.sent) == Counter(frame for *_, frame in before.sent)
     kinds = {frame: goes_first(frame[4:]) for *_, frame in ours.sent}
     for kind in set(kinds.values()):                          # in each queue the sequence is the one in which they were given
@@ -187,7 +187,7 @@ def test_without_a_limit_nothing_waits(clock):
     wire = _wire(clock)
     wire.client.MaxRequests = 0
     _market_data(wire.client, 300)
-    assert len(wire.sent) == 300 and not wire.client._msgQ
+    assert len(wire.sent) == 300 and not wire.client.transportState().queuedFrames
 
 
 def test_the_connection_of_the_trader_has_it():
@@ -201,6 +201,450 @@ def test_what_goes_first_is_what_an_exit_waits_for():
     names = {name for name in dir(ids) if name.isupper() and name != 'PROTOBUF_MSG_ID' and getattr(ids, name) in FIRST}
     assert {'PLACE_ORDER', 'CANCEL_ORDER', 'REQ_GLOBAL_CANCEL', 'REQ_ALL_OPEN_ORDERS', 'REQ_OPEN_ORDERS', 'REQ_POSITIONS', 'REQ_EXECUTIONS', 'REQ_COMPLETED_ORDERS'} <= names
     assert not {name for name in names if 'MKT' in name or 'HISTORICAL' in name or 'MARKET_DATA' in name or 'CONTRACT' in name}
+
+
+# ── what an order reads, one that is asked for alone, and many ───────────────
+#
+# On the paper account, 2026-12-24: a contract lookup took 0.4 seconds alone and 4.7 beside three scans and two glances, and an order in an instrument
+# without a stream waits for its price as long.
+
+WHOSE = {'an order': ORDER, 'alone': ALONE, 'many': MANY}
+MIXED = st.lists(st.tuples(st.sampled_from(sorted(WHOSE)), st.sampled_from(sorted(ASK)), st.integers(1, 60), st.sampled_from([0.0, 0.0, 0.0, 0.01, 0.05, 0.4, 1.0, 3.0])), max_size=14)
+
+
+def _mixed(plays: Any, steps: List[Tuple[str, str, int, float]], own: bool) -> Tuple[Wire, Dict[bytes, str]]:
+    """As ``_played``, for one after another of them. A `no quote` is of a quote that somebody has asked for, whoever that was."""
+    clock = Clock()
+    plays.setattr(ib_client, 'getLoop', lambda: clock)
+    ib = new_ib()
+    if not own:
+        ib.client.__class__ = ib_client.Client
+    wire, number, whose_is, quotes = Wire(ib.client, clock), 0, {}, []
+    given, moments, real = [], [], ib.client.sendProto
+
+    def told(what: int, body: bytes) -> None:
+        given.append(ib.client._prefix(struct.pack('>I', what + ids.PROTOBUF_MSG_ID) + body))
+        moments.append((clock.now, given[-1]))
+        real(what, body)
+    ib.client.sendProto = told
+    for whose, what, times, pause in steps:
+        for _ in range(times):
+            number += 1
+            of = number
+            if what == 'no quote':
+                if not quotes:
+                    continue
+                of = quotes.pop(0)
+            if what == 'quote':
+                quotes.append(number)
+            with asked_for(WHOSE[whose]):
+                ASK[what](wire.client, of)
+            whose_is[given[-1]] = whose
+        clock.until(clock.now + pause)
+    clock.until(clock.now + 300)
+    wire.given, wire.moments = given, moments
+    return wire, whose_is
+
+
+def _kinds(frames: List[bytes]) -> Dict[int, int]:
+    """Of each quote, by its number: what kind of quotes the connection had been asked for when it went out."""
+    kind, of = 1, {}
+    for frame in frames:
+        what, number = struct.unpack('>I', frame[4:8])[0] - ids.PROTOBUF_MSG_ID, _begins_with(frame[4:])
+        if what == ids.REQ_MARKET_DATA_TYPE:
+            kind = number
+        elif what == ids.REQ_MKT_DATA:
+            of[number] = kind
+    return of
+
+
+@settings(max_examples=400, deadline=None)
+@given(MIXED)
+def test_whoever_asks_each_message_goes_out_once_and_each_quote_is_of_the_kind_it_was_asked_as(steps):
+    with pytest.MonkeyPatch.context() as plays:
+        (ours, whose), (before, _) = _mixed(plays, steps, True), _mixed(plays, steps, False)
+    sent, told = [frame for *_, frame in ours.sent], ids.REQ_MARKET_DATA_TYPE
+    assert ours.given == before.given == [frame for *_, frame in before.sent] and not ours.client.transportState().queuedFrames
+    differ = (Counter(sent) - Counter(ours.given)) + (Counter(ours.given) - Counter(sent))
+    assert {struct.unpack('>I', frame[4:8])[0] - ids.PROTOBUF_MSG_ID for frame in differ} <= {told}          # said again where it is needed, and not said where it is not
+    assert _kinds(sent) == _kinds(ours.given)                                  # what one queue would have made of them
+    place = {frame: at for at, frame in enumerate(sent) if struct.unpack('>I', frame[4:8])[0] - ids.PROTOBUF_MSG_ID != told}
+    asked = {_begins_with(frame[4:]): place[frame] for frame in place if struct.unpack('>I', frame[4:8])[0] - ids.PROTOBUF_MSG_ID == ids.REQ_MKT_DATA}
+    assert all(asked[_begins_with(frame[4:])] < at for frame, at in place.items() if struct.unpack('>I', frame[4:8])[0] - ids.PROTOBUF_MSG_ID == ids.CANCEL_MKT_DATA)
+    delayed = {number for number, kind in _kinds(ours.given).items() if kind in (3, 4)}
+    for each in WHOSE:                                                         # of one and the same the sequence stays; a `no quote` goes with its quote, and one of delayed prices with many
+        mine = [frame for frame in ours.given if whose[frame] == each and frame in place and not goes_first(frame[4:]) and struct.unpack('>I', frame[4:8])[0] - ids.PROTOBUF_MSG_ID != ids.CANCEL_MKT_DATA
+                and not (struct.unpack('>I', frame[4:8])[0] - ids.PROTOBUF_MSG_ID == ids.REQ_MKT_DATA and _begins_with(frame[4:]) in delayed)]
+        assert mine == sorted(mine, key=place.__getitem__)
+    times = [at for at, *_ in ours.sent]
+    assert all(later - first >= 1.0 for first, later in zip(times, times[49:]))
+    rest = [at for at, _kind, frame in ours.sent if not goes_first(frame[4:])]
+    assert all(later - first >= 1.0 for first, later in zip(rest, rest[45:]))
+
+
+@settings(max_examples=200, deadline=None)
+@given(MIXED)
+def test_four_orders_a_second_go_at_once_whatever_is_asked_and_more_of_them_no_later_than_in_one_queue(steps):
+    """An exit is one message, one with its question and two legs four."""
+    with pytest.MonkeyPatch.context() as plays:
+        (ours, _), (before, _) = _mixed(plays, steps, True), _mixed(plays, steps, False)
+    orders = [[at for at, _kind, frame in wire.sent if goes_first(frame[4:])] for wire in (ours, before)]
+    assert len(orders[0]) == len(orders[1]) and all(now <= then + 1e-3 for now, then in zip(*orders))
+    given = [at for at, frame in ours.moments if goes_first(frame[4:])]
+    assert all(at - asked <= 1e-3 for number, (asked, at) in enumerate(zip(given, orders[0]))
+               if number < MORE_FOR_THE_FIRST or asked - orders[0][number - MORE_FOR_THE_FIRST] >= 1.0)
+
+
+@settings(max_examples=100, deadline=None)
+@given(STEPS, st.sampled_from(['an order', 'alone']))
+def test_with_nothing_of_many_the_rest_goes_as_in_one_queue(steps, whose):
+    """To the message and to the moment, but for what goes first: as it was."""
+    steps = [(whose, *step) for step in steps if step[0] not in ('order', 'cancel', 'positions')]
+    with pytest.MonkeyPatch.context() as plays:
+        (ours, _), (before, _) = _mixed(plays, steps, True), _mixed(plays, steps, False)
+    assert [frame for *_, frame in ours.sent] == [frame for *_, frame in before.sent]
+    assert all(abs(now[0] - then[0]) < 1e-3 for now, then in zip(ours.sent, before.sent))
+
+
+def _scans(client: Any, count: int, first: int = 1000) -> None:
+    with asked_for(MANY):
+        for number in range(count):
+            client.reqMktData(first + number, SHARE, '', True, False, [])
+
+
+@pytest.mark.parametrize('whose', ['an order', 'alone'])
+@pytest.mark.parametrize('after', [0.0, 0.3, 0.99, 1.9])
+def test_a_price_does_not_wait_for_the_prices_of_a_scan(clock, whose, after):
+    wire = _wire(clock)
+    wire.client.reqMarketDataType(1)
+    _scans(wire.client, 400)
+    clock.until(clock.now + after)
+    asked = clock.now
+    with asked_for(WHOSE[whose]):
+        wire.client.reqMarketDataType(1)
+        wire.client.reqContractDetails(1, SHARE)
+        wire.client.reqMktData(2, SHARE, '', True, False, [])
+    clock.until(clock.now + 60)
+    went = next(at for at, _kind, frame in wire.sent if _begins_with(frame[4:]) == 2 and _kind == ids.REQ_MKT_DATA)
+    assert went - asked <= 1.01, went - asked                                  # when the second of the 45 before it is over; in one queue after up to eight more
+
+
+def test_whatever_else_is_asked_for_many_go_on(clock):
+    """Somebody who asks for one thing after another, as fast as they go, does not keep a scan from its prices."""
+    wire = _wire(clock)
+    begun = clock.now
+    _scans(wire.client, 40)
+    for number in range(200):
+        for more in range(5):
+            wire.client.reqContractDetails(10_000 + 10 * number + more, SHARE)
+        clock.until(clock.now + 0.05)
+    assert wire.when(ids.REQ_MKT_DATA)[-1] - begun <= 40 / 20 + 0.3
+
+
+@pytest.mark.parametrize('whose', ['alone', 'an order'])
+def test_five_scans_have_their_prices_in_time_whatever_else_is_asked_for(clock, whose):
+    """Forty lookups a second beside them: with five of the 45 for many, half of the two hundred prices came after the fifteen seconds that a quote waits (the 33rd review)."""
+    wire = _wire(clock)
+    begun = clock.now
+    _scans(wire.client, 200)
+    for number in range(600):
+        with asked_for(WHOSE[whose]):
+            for more in range(2):
+                wire.client.reqContractDetails(10_000 + 10 * number + more, SHARE)
+        clock.until(clock.now + 0.05)
+    assert wire.when(ids.REQ_MKT_DATA)[-1] - begun <= 10.1
+
+
+@settings(max_examples=600, deadline=None)
+@example([('alone', 'details', 2, 0.93), ('alone', 'details', 43, 0.0), ('an order', 'quote', 1, 0.02), ('many', 'quote', 40, 3.0)])        # the 41st review: 0.93 s later
+@example([('many', 'quote', 40, 1.27), ('alone', 'quote', 13, 0.005), ('many', 'quote', 17, 0.005), ('an order', 'quote', 1, 3.0)])           # the 42nd: 0.45 s
+@example([('alone', 'quote', 1, 0.8), ('many', 'quote', 43, 0.01), ('alone', 'details', 1, 0.01), ('an order', 'quote', 1, 3.0)])              # the 43rd: a sale's lookup 0.8 s
+@example([('many', 'quote', 178, 2.1), ('alone', 'quote', 1, 0.1), ('an order', 'details', 1, 5.0)])                                          # the 45th: the stream that an order's price comes from
+@example([('many', 'quote', 40, 1.01), ('alone', 'quote', 7, 0.01), ('alone', 'cancel', 25, 0.01), ('alone', 'order', 1, 3.0)])               # and an exit 0.5 s
+@given(MIXED)
+def test_only_the_sequence_is_another_and_nothing_goes_later_but_what_is_asked_for_by_the_dozen(steps):
+    """Something goes at each moment at which something went in one queue, of what goes first and of the rest; so an exit goes when it went, and
+    everything but what is asked for by the dozen when it did or before: what an order waits for may be somebody else's. In one queue: with everything asked for by nobody in particular."""
+    with pytest.MonkeyPatch.context() as plays:
+        ours, whose = _mixed(plays, steps, True)
+        plays.setitem(WHOSE, 'many', ALONE)
+        plays.setitem(WHOSE, 'an order', ALONE)
+        before, _ = _mixed(plays, steps, True)
+    assert ours.given == before.given
+    assert [(at, goes_first(frame[4:])) for at, _kind, frame in ours.sent] == [(at, goes_first(frame[4:])) for at, _kind, frame in before.sent]
+    assert [each for each in ours.sent if goes_first(each[2][4:])] == [each for each in before.sent if goes_first(each[2][4:])]
+    then = {frame: at for at, _kind, frame in before.sent}                     # each has a number of its own, but for the word for the kind of quotes;
+    no_reads = (ids.REQ_MARKET_DATA_TYPE, ids.CANCEL_MKT_DATA)                 # and that a quote is not wanted stays with the quote, which somebody else may have asked for
+    assert all(at <= then[frame] for at, kind, frame in ours.sent if whose[frame] != 'many' and kind not in no_reads)
+
+
+@pytest.mark.parametrize('most', [5, 20, 45])
+def test_what_an_order_reads_comes_whatever_the_limit_is(clock, most):
+    """Twenty of the second for many were all of it, with a limit of twenty (the 41st review)."""
+    wire = _wire(clock)
+    wire.client.MaxRequests = most
+    _scans(wire.client, 8 * most)
+    clock.until(clock.now + 0.5)
+    asked = clock.now
+    with asked_for(ORDER):
+        wire.client.reqContractDetails(1, SHARE)
+    wire.client.reqContractDetails(2, SHARE)
+    clock.until(clock.now + 60)
+    assert max(wire.when(ids.REQ_CONTRACT_DATA)) - asked <= 1.01
+
+
+@pytest.mark.parametrize('kind', ['cancels', 'quotes'])
+def test_one_that_cannot_be_written_does_not_keep_the_others(clock, kind):
+    """The fifth cancel of nine raised, and the four after it stayed for as long as nobody asked for anything else (the 41st review). It is not sent again: IB may have it."""
+    wire = _wire(clock)
+    wire.client.reqMarketDataType(1)
+    _market_data(wire.client, 44)
+    for number in range(9):
+        wire.client.cancelOrder(number) if kind == 'cancels' else wire.client.reqMktData(5000 + number, SHARE, '', True, False, [])
+    write, tried = wire.sendMsg, []
+
+    def broken(frame: bytes) -> None:
+        tried.append(frame)
+        if len(tried) == 2:
+            raise ConnectionError('it could not be written')
+        write(frame)
+    waiting, wire.sendMsg = wire.client.transportState().queuedFrames, broken
+    with pytest.raises(ConnectionError):                                       # the loop reports it, as it did
+        clock.until(clock.now + 20)
+    clock.until(clock.now + 20)
+    assert waiting and len(tried) == waiting == len(set(tried)) and not wire.client.transportState().queuedFrames
+
+
+def test_what_is_asked_for_alone_does_not_push_a_scan_back_for_an_order_that_waits_behind_it(clock):
+    """Ten scans, and in each second twelve single quotes and the lookup of an order after them: the last request of the scans went out after 17 seconds, and a quote
+    is waited for fifteen (the 44th review)."""
+    wire = _wire(clock)
+    begun = clock.now
+    _scans(wire.client, 400)
+    for second in range(15):
+        clock.until(begun + second + 0.25)
+        for number in range(12):
+            wire.client.reqMarketDataType(1)
+            wire.client.reqMktData(20_000 + 100 * second + number, SHARE, '', True, False, [])
+        clock.until(begun + second + 0.35)
+        with asked_for(ORDER):
+            wire.client.reqContractDetails(30_000 + second, SHARE)
+    clock.until(clock.now + 60)
+    out = [at for at, kind, frame in wire.sent if kind == ids.REQ_MKT_DATA and _begins_with(frame[4:]) < 20_000]
+    assert len(out) == 400 and out[-1] - begun <= 13.1
+
+
+@pytest.mark.parametrize('scans, after', [(400, 3.5), (400, 5.5), (800, 0.5), (800, 9.5)])
+def test_what_an_order_reads_does_not_wait_behind_scans_that_have_waited_for_long(clock, scans, after):
+    """In one queue it went out with the last of them, after up to fourteen seconds more."""
+    wire = _wire(clock)
+    _scans(wire.client, scans)
+    clock.until(clock.now + after)
+    wire.client.reqContractDetails(2, SHARE)                                   # somebody else's
+    asked = clock.now
+    with asked_for(ORDER):
+        wire.client.reqContractDetails(1, SHARE)
+    clock.until(clock.now + 60)
+    assert wire.when(ids.REQ_CONTRACT_DATA)[1] - asked <= 0.51
+
+
+@pytest.mark.parametrize('scans, a_second, delayed, within', [(5, 24, True, 4.4), (5, 24, False, 6.1), (16, 26, False, 14.4)])
+def test_nor_does_a_crowd_of_scans_beside_many_questions_wait_much_longer_than_in_one_queue(clock, scans, a_second, delayed, within):
+    """Of forty names each. In one queue they were out after 4.35 and 14.35 s (the 34th review)."""
+    wire = _wire(clock)
+    begun = clock.now
+    with asked_for(MANY):
+        wire.client.reqMarketDataType(3 if delayed else 1)
+    _scans(wire.client, 40 * scans)
+    for number in range(30 * a_second):
+        if delayed:                                            # one live quote after the other
+            wire.client.reqMarketDataType(1)
+            wire.client.reqMktData(20_000 + number, SHARE, '', True, False, [])
+        else:
+            wire.client.reqContractDetails(20_000 + number, SHARE)
+        clock.until(clock.now + 1 / a_second)
+    clock.until(clock.now + 60)
+    out = [at for at, kind, frame in wire.sent if kind == ids.REQ_MKT_DATA and 1000 <= _begins_with(frame[4:]) < 1000 + 40 * scans]
+    assert len(out) == 40 * scans and out[-1] - begun <= within, out[-1] - begun
+    kinds = _kinds([frame for *_, frame in wire.sent])
+    assert all(kind == (3 if delayed and number < 20_000 else 1) for number, kind in kinds.items())
+
+
+def _served(wire: Wire, after: float = 0.3) -> Dict[int, int]:
+    """Of each quote the kind that IB gives it: it looks at the word when it serves the quote, and not when it gets it (paper, 2026-12-23)."""
+    words = [(at, _begins_with(frame[4:])) for at, kind, frame in wire.sent if kind == ids.REQ_MARKET_DATA_TYPE]
+    return {_begins_with(frame[4:]): next((word for said, word in reversed(words) if said <= at + after), 1) for at, kind, frame in wire.sent if kind == ids.REQ_MKT_DATA}
+
+
+@settings(max_examples=200, deadline=None)
+@example([('many', 'details', 81, 0.0), ('alone', 'details', 60, 0.0), ('alone', 'details', 40, 0.0)])
+@given(MIXED)
+def test_no_request_of_a_scan_goes_out_more_than_three_seconds_later_for_what_is_asked_alone(steps):
+    steps = [step for step in steps if step[0] != 'an order' and step[1] not in ('order', 'cancel', 'positions', 'kind', 'no quote')]
+    with pytest.MonkeyPatch.context() as plays:
+        (ours, whose), (before, _) = _mixed(plays, steps, True), _mixed(plays, steps, False)
+    then = {frame: at for at, _kind, frame in before.sent}
+    assert all(at <= then[frame] + 3.0 for at, _kind, frame in ours.sent if whose[frame] == 'many')
+
+
+OF_ANOTHER_KIND = st.lists(st.tuples(st.sampled_from(sorted(WHOSE)), st.sampled_from(sorted(set(ASK) - {'order', 'cancel', 'positions'})), st.integers(1, 60),
+                                     st.sampled_from([0.0, 0.0, 0.01, 0.05, 0.4, 1.0, 3.0])), max_size=14)
+
+
+@settings(max_examples=400, deadline=None)
+@given(OF_ANOTHER_KIND)
+def test_while_quotes_of_another_kind_are_asked_for_there_is_one_queue(steps):
+    """To the message and to the moment. IB looks at the word when it serves a quote: whatever went before another took the word from it, or gave it its own - to
+    a stream for as long as that lasted (four rounds of the review)."""
+    steps = [('alone', 'delayed', 1, 0.0), *steps]
+    with pytest.MonkeyPatch.context() as plays:
+        plays.setitem(ASK, 'delayed', lambda client, _n: client.reqMarketDataType(3))
+        plays.setitem(ASK, 'kind', lambda client, n: client.reqMarketDataType(2 + n % 3))        # and never live again
+        (ours, _), (before, _) = _mixed(plays, steps, True), _mixed(plays, steps, False)
+    assert [frame for *_, frame in ours.sent] == [frame for *_, frame in before.sent]
+    assert all(abs(now[0] - then[0]) < 1e-3 for now, then in zip(ours.sent, before.sent))
+
+
+@pytest.mark.parametrize('in_front', [0, 45, 200])
+def test_nothing_goes_between_a_stream_of_delayed_prices_and_its_two_words(clock, in_front):
+    """3, the request, 1: the owner's specification of a stream. In the midst of a scan the last word of it was left out once, and the stream was one of delayed
+    prices where it is refused as not subscribed (the 35th review)."""
+    wire = _wire(clock)
+    for number in range(in_front):
+        wire.client.reqContractDetails(5000 + number, SHARE)
+    _scans(wire.client, 15)
+    clock.until(clock.now + 0.01)
+    wire.client.reqMarketDataType(3)
+    wire.client.reqMktData(2, SHARE, '', False, False, [])
+    wire.client.reqMarketDataType(1)
+    with asked_for(ORDER):
+        wire.client.reqMktData(3, SHARE, '', True, False, [])
+    clock.until(clock.now + 60)
+    told = [(kind, _begins_with(frame[4:])) for _at, kind, frame in wire.sent if kind != ids.REQ_CONTRACT_DATA]
+    assert told[-4:] == [(ids.REQ_MARKET_DATA_TYPE, 3), (ids.REQ_MKT_DATA, 2), (ids.REQ_MARKET_DATA_TYPE, 1), (ids.REQ_MKT_DATA, 3)]
+    assert len(told) == 19 and _served(wire)[3] == 1
+
+
+@pytest.mark.parametrize('in_front', [0, 45])
+def test_a_live_stream_in_the_midst_of_a_scan_of_delayed_prices_is_a_live_one(clock, in_front):
+    """The word of the scan came 22 ms after it and IB looks at it 300 ms later: an exit was sized on what that stream said (the 34th and 35th review)."""
+    wire = _wire(clock)
+    for number in range(in_front):
+        wire.client.reqContractDetails(5000 + number, SHARE)
+    with asked_for(MANY):
+        wire.client.reqMarketDataType(3)
+    _scans(wire.client, 15)
+    clock.until(clock.now + 0.01)
+    wire.client.reqMarketDataType(1)
+    wire.client.reqMktData(2, SHARE, '', False, False, [])
+    clock.until(clock.now + 60)
+    assert _served(wire)[2] == 1 and wire.sent[-1][1] == ids.REQ_MKT_DATA
+
+
+def test_after_that_an_order_goes_before_a_scan_again(clock):
+    wire = _wire(clock)
+    wire.client.reqMarketDataType(3)
+    wire.client.reqMktData(2, SHARE, '', True, False, [])
+    clock.until(clock.now + 3.0)
+    wire.client.reqMarketDataType(1)
+    _scans(wire.client, 200)
+    clock.until(clock.now + 0.5)
+    asked = clock.now
+    with asked_for(ORDER):
+        wire.client.reqMarketDataType(1)
+        wire.client.reqMktData(3, SHARE, '', True, False, [])
+    clock.until(clock.now + 60)
+    assert next(at for at, kind, frame in wire.sent if kind == ids.REQ_MKT_DATA and _begins_with(frame[4:]) == 3) - asked <= 0.51           # in one queue: four seconds
+
+
+def test_what_is_not_wanted_any_more_is_said_after_it_was_asked_for(clock):
+    wire = _wire(clock)
+    _scans(wire.client, 100)
+    wire.client.cancelMktData(1099)                                            # by whoever cleans up, and that waits for nothing
+    wire.client.cancelMktData(1000)                                            # this one is out already
+    assert len(wire.sent) == 45
+    clock.until(clock.now + 60)
+    numbers = [(kind, _begins_with(frame[4:])) for _at, kind, frame in wire.sent]
+    assert numbers.index((ids.REQ_MKT_DATA, 1099)) < numbers.index((ids.CANCEL_MKT_DATA, 1099)) and numbers[45] == (ids.CANCEL_MKT_DATA, 1000)
+
+
+def test_who_asks_when_a_scans_request_was_sent_is_told_that(clock):
+    wire = _wire(clock)
+    _scans(wire.client, 90)
+    scan = wire.client.mark()
+    wire.client.reqContractDetails(1, SHARE)
+    alone = wire.client.mark()
+    assert wire.client.sent_ago(scan) is None and wire.client.sent_ago(alone) is None
+    clock.until(clock.now + 3.0)
+    assert 0.9 <= wire.client.sent_ago(scan) <= 1.1 and 1.9 <= wire.client.sent_ago(alone) <= 2.1       # the later one went before it
+    wire.client.reset()
+    assert wire.client.sent_ago(scan) == float('inf')
+
+
+@pytest.mark.parametrize('ask, whose', [
+    (lambda rx, some: rx.get_snapshots_batch(some, False), 'many'), (lambda rx, some: rx.get_snapshots_batch(some[:1], False), 'alone'),
+    (lambda rx, some: rx.get_glance(some), 'many'), (lambda rx, some: rx.get_glance(some[:1]), 'alone'),
+    (lambda rx, some: rx.get_history_bars(some[0]), 'many'), (lambda rx, some: rx.get_snapshot(some[0]), 'alone')])
+def test_what_is_asked_for_by_the_dozen_is_of_many(ask, whose):
+    assert _stood_in(lambda wire, some: ask(wire.rx, some)) == {WHOSE[whose]}
+
+
+def _stood_in(ask: Any) -> set:
+    """In which queues what is asked of IB in ``ask`` stands."""
+    import asyncio
+    from snapshot_path_harness import Wire as RealWire, run_virtual, stock
+    from trader.common import orders_first
+
+    async def main() -> set:
+        wire, stood = RealWire(), set()
+        real = wire.ib.client.sendMsg
+
+        def seen(message: Any) -> None:
+            if message and not goes_first(message):
+                stood.add(orders_first._WHOSE.get())
+            real(message)
+        wire.ib.client.sendMsg = seen
+        pending = asyncio.ensure_future(ask(wire, [stock(1, 'AAPL'), stock(2, 'MSFT')]))
+        await asyncio.sleep(2.0)
+        pending.cancel()
+        return stood
+    return run_virtual(main)
+
+
+@pytest.mark.parametrize('ask', [
+    lambda trader, one: trader._quote_for_order(one), lambda trader, one: trader.opening_quote(one), lambda trader, one: trader._learn_the_price_unit(one)])
+def test_what_an_order_reads_stands_before_that(ask):
+    from trader.trading.trading_runtime import Trader
+
+    async def through_the_trader(wire: Any, some: list) -> None:
+        trader = Trader.__new__(Trader)
+        trader.client = wire.rx
+        some[0].currency = 'GBP'                             # whose unit is asked for
+        await ask(trader, some[0])
+    assert _stood_in(through_the_trader) == {ORDER}
+
+
+def test_and_so_does_its_quote_before_it_has_the_lock():
+    from trader.trading.trading_runtime import Trader
+
+    async def through_the_trader(wire: Any, some: list) -> None:
+        trader = Trader.__new__(Trader)
+        trader.client = wire.rx
+        async with trader._quote_read_before_the_lock(some[0], True):
+            pass
+    assert _stood_in(through_the_trader) == {ORDER}
+
+
+def test_the_word_for_it_ends_where_it_is_said_to_end():
+    from trader.common import orders_first
+    assert orders_first._WHOSE.get() == ALONE
+    with asked_for(MANY):
+        with asked_for(ORDER):
+            assert orders_first._WHOSE.get() == ORDER
+        assert orders_first._WHOSE.get() == MANY
+    with contextlib.suppress(KeyError), asked_for(MANY):
+        raise KeyError
+    assert orders_first._WHOSE.get() == ALONE
 
 
 # ── the twentieth review ─────────────────────────────────────────────────────

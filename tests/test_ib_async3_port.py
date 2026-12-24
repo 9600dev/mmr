@@ -632,7 +632,7 @@ class TestAnOrderRefusedByAClosedSocket:
         assert type(refused.value.__cause__) is ConnectionError, 'the library raises the plain type'
         assert str(refused.value) == 'Not connected'
         assert ib.frames[before:] == [], 'a frame was written to the socket'
-        assert list(ib.client._msgQ) == [], 'a frame was queued for a later write'
+        assert ib.client.transportState().queuedFrames == 0, 'a frame was queued for a later write'
         assert ib.trades() == [] and ib.openTrades() == [] and ib.wrapper.trades == {}
         assert ib.client.isConnected() is False
 

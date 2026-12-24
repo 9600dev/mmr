@@ -19,7 +19,7 @@ from trader.common.ib_compat import (
 )
 from trader.common.listener_helpers import Helpers
 from trader.common.logging_helper import setup_logging
-from trader.common.orders_first import OrdersFirst
+from trader.common.orders_first import asked_for, MANY, OrdersFirst
 from trader.common.reactivex import EventSubject
 from trader.listeners.history_requests import HistoryRequests
 from trader.listeners.ib_history_worker import IBHistoryWorker
@@ -32,6 +32,7 @@ from decimal import Decimal
 
 import asyncio
 import backoff
+import re
 import typing
 import types
 import datetime
@@ -413,6 +414,8 @@ class IBAIORx():
         # for an instrument that is streaming is answered from the stream and
         # asks IB for nothing: end_stream leaves such a stream alone.
         self._quote_waits: Dict[int, int] = {}
+        # What IB has said it has no live prices of for this login, by conId: a `glance` asks for delayed ones at once.
+        self._no_live_prices: typing.Set[int] = set()
         # The keys of the streams above that were MADE as delayed (a request
         # that went out inside the delayed bracket: type 3, the request, type
         # 1). Written and discarded where the record above is. A recovery pass
@@ -891,6 +894,7 @@ class IBAIORx():
         # fire on the new instance with no listeners).
         self.pnl_cache.clear()
         self._shortable_readers.clear()
+        self._no_live_prices.clear()
         preserved = _snapshot_event_handlers(self.ib)
 
         # Create a fresh IB instance to avoid stale socket state
@@ -966,6 +970,7 @@ class IBAIORx():
             pass
         self.pnl_cache.clear()
         self._shortable_readers.clear()
+        self._no_live_prices.clear()
         preserved = _snapshot_event_handlers(self.ib)
         self.ib = new_ib()
         ib_informational.install(self.ib)
@@ -1715,7 +1720,7 @@ class IBAIORx():
     ) -> Ticker:
         """``quote_only``: a complete bid, ask and last is the answer. The close and the
         volume come up to three seconds later, and not every caller shows them.
-        ``one_of_many``: that it is to be live need not be said again for it."""
+        ``one_of_many``: that it is to be live need not be said again for it (``_live_for_many``)."""
         return await self.__get_single_mrkt_data(
             contract=contract,
             snapshot=True,
@@ -1977,6 +1982,17 @@ class IBAIORx():
             filter_between_dates=True
         )
 
+    @staticmethod
+    def _quote_row(contract: Contract, ticker: Ticker) -> dict:
+        return {
+            'symbol': contract.symbol, 'conId': contract.conId,
+            'exchange': contract.primaryExchange or contract.exchange,
+            'currency': contract.currency,
+            'bid': ticker.bid, 'ask': ticker.ask, 'last': ticker.last,
+            'open': ticker.open, 'high': ticker.high, 'low': ticker.low,
+            'close': ticker.close, 'volume': ticker.volume, **not_live(ticker),
+        }
+
     async def get_snapshots_batch(self, contracts: list[Contract], delayed: bool = False,
                                   quote_only: bool = False) -> list[dict]:
         """Get snapshots for many contracts in parallel.
@@ -1995,15 +2011,7 @@ class IBAIORx():
 
         async def _one(contract: Contract):
             try:
-                ticker = await self.get_snapshot(contract, delayed=delayed, **more)
-                return {
-                    'symbol': contract.symbol, 'conId': contract.conId,
-                    'exchange': contract.primaryExchange or contract.exchange,
-                    'currency': contract.currency,
-                    'bid': ticker.bid, 'ask': ticker.ask, 'last': ticker.last,
-                    'open': ticker.open, 'high': ticker.high, 'low': ticker.low,
-                    'close': ticker.close, 'volume': ticker.volume, **not_live(ticker),
-                }
+                return self._quote_row(contract, await self.get_snapshot(contract, delayed=delayed, **more))
             except Exception as ex:
                 # 10197 = competing live session (TWS open). Surface once,
                 # don't dump the full Contract repr on every failure.
@@ -2018,7 +2026,8 @@ class IBAIORx():
                     logging.warning(f'Snapshot failed for {contract.symbol}: {ex}')
                 return None
 
-        gathered = await asyncio.gather(*(_one(c) for c in contracts), return_exceptions=False)
+        with asked_for(MANY if len(contracts) > 1 else None):
+            gathered = await asyncio.gather(*(_one(c) for c in contracts), return_exceptions=False)
         return [r for r in gathered if r is not None]
 
     def _history(self) -> HistoryRequests:
@@ -2029,8 +2038,9 @@ class IBAIORx():
         return requests
 
     async def get_history_bars(self, contract: Contract, duration: str = '60 D', bar_size: str = '1 day') -> list[dict]:
-        """Get recent history bars for indicator computation."""
-        bars = (await self._history().bars(contract, duration, bar_size, 'TRADES', True, LOOKUP_TIMEOUT_S, dates=1)).rows
+        """Get recent history bars for indicator computation: of one name after the other of a scan."""
+        with asked_for(MANY):
+            bars = (await self._history().bars(contract, duration, bar_size, 'TRADES', True, LOOKUP_TIMEOUT_S, dates=1)).rows
         # ib_async 3 reads bar prices and volume as Decimal | None. These rows
         # cross RPC and feed pandas indicator maths: floats, NaN when absent.
         return [{'date': str(b.date), 'open': num(b.open), 'high': num(b.high),
@@ -2102,11 +2112,24 @@ class IBAIORx():
                     came[:] = [answer['at']]                 # of the minutes, whatever is waited for beside them: whether the newest of them was over
                 return answer['rows']
 
+            async def asked() -> dict:
+                # Live prices, and delayed ones where those are not subscribed to: while delayed ones are asked for everybody's requests stand in one queue.
+                for delayed in (True,) if contract.conId in self._no_live_prices else (False, True):
+                    try:
+                        return self._quote_row(contract, await self.get_snapshot(contract, delayed=delayed, one_of_many=True))       # glances come one after the other
+                    except Exception as ex:                  # noqa: BLE001 - there is no quote then, and the bars are told
+                        if not delayed and re.search(r'errorCode: (354|10089|10090|10186)\b', str(ex)):
+                            self._no_live_prices.add(contract.conId)
+                            continue
+                        logging.debug('glance: no quote of %s: %s', contract.symbol, ex)
+                        return {}
+                return {}
+
             async def quote() -> dict:                       # where nothing is quoted IB is waited for six seconds: that goes on without us
-                asking = asyncio.ensure_future(self.get_snapshots_batch([contract], delayed=True))
+                asking = asyncio.ensure_future(asked())
                 await asyncio.wait({asking}, timeout=glance.QUOTE_WITHIN_S)
                 if asking.done():
-                    return next(iter(asking.result()), {})
+                    return asking.result()
                 asking.add_done_callback(lambda ended: ended.cancelled() or ended.exception())
                 return {}
 
@@ -2116,7 +2139,11 @@ class IBAIORx():
                 return None if stated is None else (stated.liquidHours if recent.regular_days(contract.secType, contract.currency) else stated.tradingHours, stated.timeZoneId, stated.liquidHours)
             minutes, days, quoted, stated = await asyncio.gather(or_none(bars(glance.MINUTES), []), or_none(bars(glance.DAYS), []), or_none(quote(), {}), or_none(hours(), None))
             return {'minutes': minutes, 'days': days, 'quote': quoted, 'hours': stated, 'at': came[0] if came else time.time(), 'wrong': wrong}
-        return list(await asyncio.gather(*(one(contract) for contract in contracts)))
+        with asked_for(MANY if len(contracts) > 1 else None):
+            # Those of live prices first: one word for each kind, and none of them is asked for in the midst of the others.
+            in_turn = sorted(range(len(contracts)), key=lambda number: contracts[number].conId in self._no_live_prices)
+            told = dict(zip(in_turn, await asyncio.gather(*(one(contracts[number]) for number in in_turn))))
+        return [told[number] for number in range(len(contracts))]
 
     # get_fundamental_data is gone: IBKR no longer serves fundamental data
     # through the TWS API and ib_async 3 removed reqFundamentalData.
@@ -2232,8 +2259,9 @@ class IBAIORx():
                 return None
             return cds[0] if cds else None
 
-        details = await asyncio.gather(
-            *(_details(s.contractDetails.contract) for s in scans))
+        with asked_for(MANY):
+            details = await asyncio.gather(
+                *(_details(s.contractDetails.contract) for s in scans))
 
         rows = []
         for scan, det in zip(scans, details):

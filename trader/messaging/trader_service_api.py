@@ -8,6 +8,7 @@ from reactivex.disposable import Disposable
 from reactivex.observer import Observer
 from trader.common.ib_compat import account_money, is_inventory_listing_route, num, whole_market_route
 from trader.common.logging_helper import setup_logging
+from trader.common.orders_first import asked_for, ORDER
 from trader.common.reactivex import SuccessFail, SuccessFailEnum
 from trader.data.data_access import PortfolioSummary, SecurityDefinition
 from trader.data.universe import Universe
@@ -256,7 +257,8 @@ class TraderServiceApi(RPCHandler):
                 try:
                     if price_unit_registry.not_known(contract):
                         await self.trader._learn_the_price_unit(contract)
-                    tick = await self.trader.client.get_snapshot(contract)
+                    with asked_for(ORDER):
+                        tick = await self.trader.client.get_snapshot(contract)
                     rate = self.trader.convert_notional(1.0, contract.currency)
                     if rate is None or rate <= 0 or equity_amount is None:
                         return SuccessFail.never_sent(error='Cannot size base-currency amount: FX rate unavailable')
@@ -747,7 +749,8 @@ class TraderServiceApi(RPCHandler):
 
     @rpcmethod
     async def resolve_contract(self, contract: Contract) -> list[SecurityDefinition]:
-        return await self.trader.resolve_contract(contract)
+        with asked_for(ORDER):                               # it may be the first thing that a sale waits for
+            return await self.trader.resolve_contract(contract)
 
     @rpcmethod
     async def resolve_symbol(

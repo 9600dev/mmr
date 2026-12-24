@@ -428,7 +428,7 @@ async def test_an_exit_goes_out_whole_while_the_lookups_of_a_scan_wait_for_ib(de
         await asyncio.sleep(0.01)
         d.ib.client.placeOrder(60_000 + number, AAA, new_limit_order('BUY', 1, 7.5, tif='DAY', whatIf=True))
     await asyncio.wait_for(reading, 1.0)
-    assert len(d.ib.client._msgQ) > 100 and d.trader._no_request_given_up(d.ib) is True
+    assert d.ib.client.transportState().queuedFrames > 100 and d.trader._no_request_given_up(d.ib) is True
     result = await asyncio.wait_for(d.exit(AAA, 100, 'global'), 3.0)
     d.gateway.placed = [request for request in d.gateway.placed if request.orderId < 60_000]        # without the previews
     assert _outcome(d, result, 0)[:2] == ('placed', [('SELL', Decimal(100), 'MKT')])
