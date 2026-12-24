@@ -284,8 +284,13 @@ def in_words(event: Dict[str, Any]) -> str:
 def _found_in_words(found: Dict[str, Any]) -> List[str]:
     """What happened, and what did not: with two silences asked for, which one it was."""
     begun = [event['at'] for event in found['events'] if event.get('kind') == 'start']
-    left = found.get('of', 0) - len(found['events'])
-    return ([f'{left} earlier ones that are not shown'] if left > 0 else []) + [in_words(event) + _while(event) for event in found['events']] + [
+    left, last = found.get('of', 0) - len(found['events']), max((event['at'] for event in found['events'] if isinstance(event.get('at'), (int, float))), default=0.0)
+
+    def before(event: Dict[str, Any]) -> str:
+        """Of one that is a minute older than the newest: a signal of half an hour ago is worth less than the one that came now."""
+        age = last - event['at'] if isinstance(event.get('at'), (int, float)) and event.get('kind') not in ('time', 'start') else 0.0
+        return '' if age < 60 else f', {age / 60:.0f} min before the last of these' if age < 7200 else f', {age / 3600:.1f} hours before the last of these'
+    return ([f'{left} earlier ones that are not shown'] if left > 0 else []) + [in_words(event) + _while(event) + before(event) for event in found['events']] + [
         f'no {each["of"]} from then to {_when(each["to_at"])}' for each in found.get('absent', []) if each['from_at'] not in begun]
 
 
@@ -346,12 +351,16 @@ def _named_by(event: Dict[str, Any]) -> Optional[str]:
 
 
 def attached_words(command: str, event: Dict[str, Any]) -> List[str]:
-    """The command for what fired. ``ValueError`` where a value it needs is not known."""
+    """The command for what fired. ``ValueError`` where a value it needs is not known. An option that asks for the month or the size of an instrument that has
+    none is left out: one trigger can wait for a future and for a pair ("tour_*"), and has one command for both."""
     what, month = event.get('instrument') or {}, str((event.get('instrument') or {}).get('last_trade') or '')
     values = {'symbol': _named_by(event), 'currency': what.get('currency'), 'exchange': what.get('exchange'), 'sectype': what.get('type'),
               'expiration': f'{month[:4]}-{month[4:6]}-{month[6:]}' if len(month) == 8 else month, 'multiplier': what.get('multiplier')}
-    words = shlex.split(command)
+    words = shlex.split(command) or ['']
     for name, value in values.items():
+        if value in (None, '', 'not known') and name in ('expiration', 'multiplier') and words[0] != 'options' and what.get('type') in ('STK', 'CASH', 'IND', 'CMDTY', 'CRYPTO'):
+            of_none = [i for i, word in enumerate(words) if word == f'{{{name}}}' and i and words[i - 1].startswith('-')]
+            words = [word for i, word in enumerate(words) if i not in of_none and i + 1 not in of_none and not re.fullmatch(rf'--\w+=\{{{name}\}}', word)]
         if value in (None, '', 'not known') and any(f'{{{name}}}' in word for word in words):
             raise ValueError(f'the {name} of what fired is not known')
         words = [word.replace(f'{{{name}}}', str(value)) for word in words]

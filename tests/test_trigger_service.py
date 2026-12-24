@@ -942,6 +942,31 @@ def test_a_vendor_of_shares_is_not_asked_for_an_index(ran):
     assert 'twelvedata quotes shares' in command.attached([{'attach': [line], 'found': [{'events': [event]}]}])[line]['error'] and ran == []
 
 
+def test_one_command_serves_a_future_and_a_pair():
+    """A pattern of strategies is fired by both, and a pair has no month (2026-12-23: the command was not run at all)."""
+    from trader.triggers.cli import attached_words
+    line = 'glance {symbol} --sectype {sectype} --expiration {expiration} --currency {currency}'
+    pair = {'symbol': 'EUR', 'instrument': {'type': 'CASH', 'symbol': 'EURUSD', 'currency': 'USD'}}
+    assert attached_words(line, pair) == ['glance', 'EURUSD', '--sectype', 'CASH', '--currency', 'USD']
+    assert attached_words('glance {symbol} --expiration={expiration} -e {expiration} --multiplier {multiplier}', pair) == ['glance', 'EURUSD']
+    month = {'symbol': '1OZ', 'instrument': {'type': 'FUT', 'symbol': '1OZ', 'currency': 'USD', 'last_trade': '20270127'}}
+    assert attached_words(line, month) == ['glance', '1OZ', '--sectype', 'FUT', '--expiration', '2027-01-27', '--currency', 'USD']
+    del month['instrument']['last_trade']                                       # a future has one, and it is not known here
+    for command_line, event in ((line, month), ('options chain {symbol} -e {expiration}', {'symbol': 'F', 'instrument': {'type': 'STK', 'currency': 'USD'}}), ('news {expiration}', pair)):
+        with pytest.raises(ValueError, match='the expiration of what fired is not known'):
+            attached_words(command_line, event)
+
+
+def test_of_what_was_put_together_the_older_one_says_how_old_it_is():
+    """Two signals within a quarter of an hour: the SELL of twelve minutes ago stood beside the BUY of now as if both had just come (2026-12-23)."""
+    from trader.triggers.cli import _found_in_words
+    sell, buy = ({'kind': 'signal', 'strategy': name, 'symbol': 'F', 'action': side, 'at': at, 'instrument': {'type': 'STK', 'currency': 'USD'}} for name, side, at in (('a', 'SELL', 1000.0), ('b', 'BUY', 1720.0)))
+    assert _found_in_words({'events': [sell, buy], 'of': 2}) == ['a: SELL signal on F, 12 min before the last of these', 'b: BUY signal on F']
+    assert _found_in_words({'events': [{**sell, 'at': 1700.0}, buy], 'of': 2}) == ['a: SELL signal on F', 'b: BUY signal on F']
+    assert _found_in_words({'events': [{**sell, 'at': 1720.0 - 3 * 3600}, buy], 'of': 2})[0].endswith(', 3.0 hours before the last of these')
+    assert 'before the last' not in ' '.join(_found_in_words({'events': [{'kind': 'time', 'time': '16:00', 'at': 0.0}, buy], 'of': 2}))
+
+
 def test_a_price_that_is_not_live_says_how_old_it_is():
     from trader.triggers.feed import price_of
     contract = Contract(conId=1, symbol='BHP', secType='STK', exchange='ASX', currency='AUD')

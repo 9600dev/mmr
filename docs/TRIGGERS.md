@@ -142,8 +142,10 @@ what else will come.
   `mmr` commands that ask a service or a vendor, end by themselves and change nothing
   (another one is refused with the list), with `{symbol}`, `{currency}`, `{exchange}`,
   `{sectype}` and `{expiration}` of the event; at most ten a call, side by
-  side. A command that would mean another listing than the one that fired, or the share
-  of an option, is not run.
+  side. `--expiration {expiration}` is left out for what has no month, so that one
+  command serves a trigger that futures and pairs can fire (`tour_*`). A command that
+  would mean another listing than the one that fired, or the share of an option, is not
+  run.
 - **Every event names its instrument**: `F` is a share and its options. `quoted_in` is
   the unit of its price (`1/100 GBP` is a penny), `multiplier` how many units one
   contract is, `at` when it happened (not when it was read or told): of a price when it

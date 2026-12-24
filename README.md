@@ -916,7 +916,7 @@ class MyStrategy(Strategy):
     def on_prices(self, prices):
         # prices: DataFrame with open, high, low, close, volume, vwap (DatetimeIndex)
         if some_buy_condition(prices):
-            return Signal(source_name=self.name, action=Action.BUY, probability=0.8)
+            return Signal(source_name=self.name, action=Action.BUY, probability=0.8, risk=0.5)
         return None
 ```
 

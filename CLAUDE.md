@@ -879,7 +879,7 @@ class MyStrategy(Strategy):
     def on_prices(self, prices):
         # prices is a DataFrame of accumulated OHLCV data
         if some_buy_condition(prices):
-            return Signal(source_name=self.name, action=Action.BUY, probability=0.8)
+            return Signal(source_name=self.name, action=Action.BUY, probability=0.8, risk=0.5)
         return None
 ```
 
