@@ -23,12 +23,12 @@ class Market(NamedTuple):
     zone: str
     auction: Tuple[int, int] = (0, 0)                        # minutes of the closing auction: at the end of the calendar's hours, and after them
     about: int = 0                                           # minutes by which some of its products close later than others on a short day
-    after: int = 0                                           # minutes after the calendar's close in which orders still match, at the closing price
+    after: float = 0                                         # minutes after the calendar's close in which orders still match, at the closing price
 
 
 MARKETS: Tuple[Market, ...] = (
     Market('New York (NYSE, NASDAQ, ARCA)', 'NYSE', 'America/New_York'), Market('Toronto (TSE)', 'TSX', 'America/Toronto'),
-    Market('Sydney (ASX)', 'ASX', 'Australia/Sydney', (10, 1), after=11),
+    Market('Sydney (ASX)', 'ASX', 'Australia/Sydney', (10, 1), after=11.5),
     Market('Tokyo (TSEJ)', 'XTKS', 'Asia/Tokyo', (5, 0)), Market('Hong Kong (SEHK)', 'HKEX', 'Asia/Hong_Kong', (0, 10)), Market('London (LSE)', 'LSE', 'Europe/London', (0, 5)),
     Market('Frankfurt (IBIS)', 'XFRA', 'Europe/Berlin', (0, 5)), Market('Paris (SBF)', 'XPAR', 'Europe/Paris', (0, 5)),
     Market('futures on US indices (ES, MES, NQ)', 'CME_Equity', 'America/Chicago', about=30), Market('gold and silver futures (GC, SI)', 'CMEGlobex_GC', 'America/Chicago', about=30),
@@ -133,7 +133,7 @@ def in_words(told: Dict[str, Any]) -> str:
         return f'{told["market"]}: {told["error"]}'
 
     def session(each: Dict[str, Any]) -> str:
-        more = [f'{words} {each[name]}' for name, words in (('pause', 'break'), ('closing_auction_until', 'then an auction until'), ('closing_price_until', 'at the closing price until'), ('some_close_until', 'some products until'), ('before_and_after', 'extended hours')) if name in each]
+        more = [f'{words} {each[name]}' for name, words in (('pause', 'break'), ('closing_auction_until', 'then an auction until'), ('closing_price_until', 'at the closing price until'), ('some_close_until', 'by product, the last of them at the latest'), ('before_and_after', 'extended hours')) if name in each]
         more = ['a SHORT day'] * ('short' in each) + more
         return f'{each["day"]} {each["hours"]}' + (f' ({", ".join(more)})' if more else '') + f' = {each["here"]} here'
     left = told.get('minutes_left', 0)
@@ -176,6 +176,17 @@ def zone_of(name: Any) -> dt.tzinfo:
         raise ValueError(f'IBKR states its hours in a time zone that is not known here ({name!r})') from None
 
 
+def _merged(times: List[Tuple[dt.datetime, dt.datetime]]) -> List[Tuple[dt.datetime, dt.datetime]]:
+    """What follows without a pause is one."""
+    one: List[Tuple[dt.datetime, dt.datetime]] = []
+    for begins, ends in sorted(times):
+        if one and begins <= one[-1][1]:
+            one[-1] = (one[-1][0], max(ends, one[-1][1]))
+        else:
+            one.append((begins, ends))
+    return one
+
+
 def of_instrument(trading: str, regular: str, zone: str, now: dt.datetime, here: Optional[dt.tzinfo] = None, number: int = 4) -> Dict[str, Any]:
     """``tradingHours`` and ``liquidHours`` of IBKR's contract details, from ``now`` on. ``ValueError`` if they cannot be read."""
     there = zone_of(zone)
@@ -187,11 +198,11 @@ def of_instrument(trading: str, regular: str, zone: str, now: dt.datetime, here:
         begins, ends, from_here, to_here = (moment.astimezone(where) for where in (there, here) for moment in each)
         return f'{begins:%a %m-%d %H:%M}-{ends:%H:%M}' * (begins.date() == ends.date()) + f'{begins:%a %m-%d %H:%M}-{ends:%a %H:%M}' * (begins.date() != ends.date()) + f' = {from_here:%a %H:%M}-{to_here:%a %H:%M} here'
     (all_of_it, closed), (liquid, _closed) = _stretches(trading, there), _stretches(regular, there)
+    all_of_it, liquid = _merged(all_of_it), _merged(liquid)
     current = next((each for each in all_of_it if each[0] <= now < each[1]), None)
     within = any(each[0] <= now < each[1] for each in liquid)
     # Until its state changes: from trading into its regular hours is a change, and out of them.
-    changes = [moment for each in [*all_of_it, *(liquid if current else [])] for moment in each if moment > now and not any(moment == end and moment == begin for _b, end in all_of_it for begin, _e in all_of_it)]
-    until = min(changes, default=None)
+    until = min((moment for each in [*all_of_it, *(liquid if current else [])] for moment in each if moment > now), default=None)
     return {'now': ('regular hours' if within else 'trading outside its regular hours') if current else 'closed', 'there': f'{now.astimezone(there):%a %H:%M} ({zone})',
             **({'until': f'{until.astimezone(there):%a %H:%M}', 'minutes_left': math.ceil((until - now).total_seconds() / 60)} if until else {}),
             **({'all_trading_until': f'{current[1].astimezone(there):%a %H:%M}'} if current and until != current[1] else {}),

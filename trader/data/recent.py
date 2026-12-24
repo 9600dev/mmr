@@ -125,8 +125,8 @@ def told(rows: Sequence[Sequence[Any]], of: Asked, now: float, seconds: float, w
             notes.append(f'the newest is {_long(now - newest)} old: nothing came since, the market is closed, or this account has no live data for it')
         if step and rows[0][0] < start - 1:
             notes.append(f'the first bar began {_long(start - rows[0][0])} before that time')
-        if step and newest > now + 0.5:
-            notes.append(f'the last bar is not over: it has {_long(newest - now)} to go')
+        if step and newest > now:
+            notes.append(f'the last bar is not over: it has {_long(max(1.0, newest - now))} to go')
     days = _day(rows[0][0]) != _day(rows[-1][0])
 
     def at(epoch: float) -> str:
@@ -141,6 +141,8 @@ def told(rows: Sequence[Sequence[Any]], of: Asked, now: float, seconds: float, w
     elif of.what == BID_ASK:
         columns, listed, summary = ['at', 'bid', 'ask', 'bid_size', 'ask_size'], [[at(row[0]), *map(_figure, row[1:3]), *map(_whole, row[3:5])] for row in rows], _of_quotes(rows, at)
         kind = 'bid and ask, each time the price of one of them changed (a change of size alone is not listed)'
+        if rows[-1][1] > rows[-1][2] > 0:
+            notes.append('the bid is above the ask now: the book is crossed, as it is while orders are collected for an auction, and neither is a price')
         if missing := [name for name, value in zip(('bid', 'ask'), rows[-1][1:3]) if not value > 0]:
             notes.append(f'there is no {" and no ".join(missing)} now: first, last, high and low are of the times when there were both')
     else:
@@ -201,8 +203,8 @@ def _of_ticks(rows: Sequence[Sequence[Any]], traded: bool, at: Callable[[float],
 
 
 def _of_quotes(rows: Sequence[Sequence[Any]], at: Callable[[float], str]) -> Dict[str, Any]:
-    good, (bid, ask) = [row for row in rows if row[1] > 0 and row[2] > 0], (value if value > 0 else None for value in rows[-1][1:3])
-    now = {'changes': len(rows), 'bid_now': bid and _figure(bid), 'ask_now': ask and _figure(ask), 'spread_now': _figure(round(ask - bid, 10)) if bid and ask else None}
+    good, (bid, ask) = [row for row in rows if 0 < row[1] <= row[2]], (value if value > 0 else None for value in rows[-1][1:3])
+    now = {'changes': len(rows), 'bid_now': bid and _figure(bid), 'ask_now': ask and _figure(ask), 'spread_now': _figure(round(ask - bid, 10)) if bid and ask and bid <= ask else None}
     if not good:
         return now
     middles, spreads = [(row[0], (row[1] + row[2]) / 2) for row in good], sorted(row[2] - row[1] for row in good)

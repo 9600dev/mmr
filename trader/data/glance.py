@@ -97,7 +97,7 @@ def told(minutes: Sequence[Sequence[Any]], days: Sequence[Sequence[Any]], quote:
     bid, ask, last = (_good(quote.get(name)) for name in ('bid', 'ask', 'last'))
     middle = (bid + ask) / 2 if bid and ask else None
     if bid and ask and bid > ask:
-        notes.append(f'the bid of {_price(bid)} is above the ask of {_price(ask)}: orders are collected for an auction and not matched, and neither is a price')
+        notes.append(f'the bid of {_price(bid)} is above the ask of {_price(ask)}: the book is crossed, as it is while orders are collected for an auction, and neither is a price')
         bid = ask = middle = None
     if minutes and now - minutes[-1][0] < STALE_S:           # a quote that is asked for once can be hours old and say nothing of it: the minutes know better
         low, high = min(row[3] for row in minutes[-5:]), max(row[2] for row in minutes[-5:])
@@ -106,8 +106,8 @@ def told(minutes: Sequence[Sequence[Any]], days: Sequence[Sequence[Any]], quote:
             notes.append(f'the quote says {_price(bid)} to {_price(ask)}, and the last five minutes were from {_price(low)} to {_price(high)}: it is old and not used')
             bid = ask = middle = None
     over, began, ended = session_of(days[-1][0], hours, now) if days else (None, None, None)
-    if minutes and days and minutes[-1][0] + 60 <= (began if began is not None else days[-1][0] - 86_400):
-        notes.append(f'the newest minute is of {_at(minutes[-1][0])}, before the session of the newest daily bar: the minutes are not used')
+    if minutes and days and (minutes[-1][0] + 60 <= began if began is not None else over is None and now - minutes[-1][0] >= STALE_S):
+        notes.append(f'the newest minute is of {_at(minutes[-1][0])}, {"before the session of the newest daily bar" if began is not None else "and whether the newest daily bar is newer is not known"}: the minutes are not used')
         minutes = []
     # The newest of what traded; a quote only where there is no bar at all: nobody knows how old it is.
     price, of = (minutes[-1][4], f'the newest minute, {_at(minutes[-1][0])}') if minutes else (days[-1][4], f'the daily bar of {_date(days[-1][0])}') if days else (last or middle, 'a quote, of which nobody knows how old it is')
@@ -121,16 +121,16 @@ def told(minutes: Sequence[Sequence[Any]], days: Sequence[Sequence[Any]], quote:
             notes.append(f'the newest minute is {_long(now - ends)} old: the market is closed, nothing is traded, or this account has no live data for it')
         # The minute that is not over belongs to the prices and to no volume: a second of it is no quiet minute.
         whole, begun = (minutes[:-1], minutes[-1:]) if ends > now else (minutes, [])
-        ends = whole[-1][0] + 60 if whole else ends
+        ends = begun[0][0] if begun else ends                # and it follows the ones before it, or a night
         usual, day = sum(row[5] or 0 for row in whole) / len(whole) if whole else 0.0, minutes_a_day(whole, hours)
         for name, length in SHORT:
-            first = next((number for number, row in enumerate(whole) if row[0] >= ends - 60 * length), 0)
+            first = next((number for number, row in enumerate(whole) if row[0] >= ends - 60 * length), len(whole))
             if first == 0:                                   # there is no price from before it
                 continue
             inside = whole[first:]
             spread = _spread([each for before, after in zip(whole[first - 1:], inside) if after[0] - before[0] <= 120 for each in _log(before[4], after[4])])         # not over a night
             volume = sum(row[5] or 0 for row in inside)
-            rows.append(_row(name, whole[first - 1][4], price, [row[3] for row in [*inside, *begun]], [row[2] for row in [*inside, *begun]], volume, volume / len(inside) / usual if usual else None, spread * math.sqrt(day) if spread is not None and day else None))
+            rows.append(_row(name, whole[first - 1][4], price, [row[3] for row in [*inside, *begun]], [row[2] for row in [*inside, *begun]], volume, volume / len(inside) / usual if usual and inside else None, spread * math.sqrt(day) if spread is not None and day else None))
             if len(inside) < 0.8 * length:
                 notes.append(f'{name}: it was open, or traded, for {len(inside)} minutes of that')
     said: Dict[str, Any] = {'price': _price(price), 'price_is_of': of, 'asked_at': _at(now), 'bid': _price(bid), 'ask': _price(ask), 'spread_pct': _short((ask - bid) / middle * 100, 3) if bid and ask and middle and ask >= bid else None}

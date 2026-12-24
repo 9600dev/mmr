@@ -75,6 +75,11 @@ def test_a_side_that_is_gone_is_not_quoted():
     assert 'first' not in recent.told([[NOW - 1, 0.0, 100.0, 0.0, 6.0]], recent.asked(10, quotes=True), NOW, 10)['summary']
 
 
+def test_a_crossed_book_is_no_spread():
+    said = recent.told([[NOW - 3, 1.49, 1.5, 5.0, 6.0], [NOW - 1, 1.585, 1.395, 5.0, 6.0]], recent.asked(10, quotes=True), NOW, 10)
+    assert {name: said['summary'][name] for name in ('bid_now', 'ask_now', 'spread_now', 'last')} == {'bid_now': 1.585, 'ask_now': 1.395, 'spread_now': None, 'last': 1.495} and 'the book is crossed' in said['notes'][0]
+
+
 def test_what_is_missing_is_said():
     rows = [[NOW - 900 + number / 10, 10.0, 1.0, '', ''] for number in range(5_000)]
     notes = recent.told(rows, recent.asked(3600, ticks=True), NOW, 3600, whole=False)['notes']

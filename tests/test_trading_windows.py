@@ -40,7 +40,7 @@ def test_the_evening_before_christmas_eve():
 
 
 @pytest.mark.parametrize('market, zone, day, hour, minute, now, until', [
-    ('Sydney', 'Australia/Sydney', 23, 15, 59, 'open', '16:00'), ('Sydney', 'Australia/Sydney', 23, 16, 0, 'closing auction', '16:11'), ('Sydney', 'Australia/Sydney', 23, 16, 15, 'closing price', '16:21'), ('Sydney', 'Australia/Sydney', 24, 14, 15, 'closing price', '14:21'), ('Sydney', 'Australia/Sydney', 23, 16, 21, 'closed', 'Thu 10:00'),
+    ('Sydney', 'Australia/Sydney', 23, 15, 59, 'open', '16:00'), ('Sydney', 'Australia/Sydney', 23, 16, 0, 'closing auction', '16:11'), ('Sydney', 'Australia/Sydney', 23, 16, 15, 'closing price', '16:21'), ('Sydney', 'Australia/Sydney', 24, 14, 15, 'closing price', '14:21'), ('Sydney', 'Australia/Sydney', 23, 16, 21, 'closing price', '16:21'), ('Sydney', 'Australia/Sydney', 23, 16, 22, 'closed', 'Thu 10:00'),
     ('Tokyo', 'Asia/Tokyo', 23, 15, 24, 'open', '15:25'), ('Tokyo', 'Asia/Tokyo', 23, 15, 28, 'closing auction', '15:30'), ('Hong Kong', 'Asia/Hong_Kong', 24, 12, 4, 'closing auction', '12:10'),
     ('Hong Kong', 'Asia/Hong_Kong', 23, 12, 4, 'paused', '13:00'), ('London', 'Europe/London', 24, 12, 32, 'closing auction', '12:35')])
 def test_a_closing_auction_is_neither_open_nor_closed(market, zone, day, hour, minute, now, until):
@@ -148,6 +148,8 @@ def test_what_ibkr_states_for_one_instrument():
                        (16, ('trading outside its regular hours', 'Wed 20:00', 240, None)), (20, ('closed', 'Thu 04:00', 480, None))):
         said = trading_windows.of_instrument(*new_york, dt.datetime(2026, 12, 23, hour, tzinfo=NEW_YORK), DENVER)
         assert (said['now'], said['until'], said['minutes_left'], said.get('all_trading_until')) == says
+    beside = trading_windows.of_instrument('20261223:0400-20261223:0930;20261223:0930-20261223:2000', '20261223:0930-20261223:1200;20261223:1200-20261223:1600', 'US/Eastern', dt.datetime(2026, 12, 23, 9, tzinfo=NEW_YORK), DENVER)
+    assert (beside['until'], beside['all_trading_until'], len(beside['all_hours']), len(beside['regular_hours'])) == ('Wed 09:30', 'Wed 20:00', 1, 1)
     for wrong, says in ((('', '', 'US/Central'), 'states no hours'), ((MES[0], MES[1], 'Nowhere/Else'), 'time zone that is not known'), (('20261223:1700', '', 'US/Central'), 'not enough values'), (('20261223:1700-20261223:1600', '', 'US/Central'), 'is no time')):
         with pytest.raises(ValueError, match=says):
             trading_windows.of_instrument(*wrong, EVE, DENVER)

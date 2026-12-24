@@ -1968,6 +1968,7 @@ class IBAIORx():
 
         async def one(contract: Contract) -> dict:
             wrong: List[str] = []
+            came: List[float] = []
 
             async def or_none(request, nothing):
                 try:
@@ -1979,6 +1980,8 @@ class IBAIORx():
             async def bars(of: tuple) -> list:
                 answer = await self.get_recent(contract, 60.0, recent.asked(60, contract.secType).what, *of)
                 wrong.extend(answer['said'])
+                if of == glance.MINUTES or not came:
+                    came[:] = [answer['at']]                 # of the minutes, whatever is waited for beside them: whether the newest of them was over
                 return answer['rows']
 
             async def quote() -> dict:                       # where nothing is quoted IB is waited for six seconds: that goes on without us
@@ -1994,7 +1997,7 @@ class IBAIORx():
                 stated = next((each for each in details or [] if each.contract is not None and each.contract.conId == contract.conId), None)
                 return None if stated is None else (stated.liquidHours if recent.regular_days(contract.secType, contract.currency) else stated.tradingHours, stated.timeZoneId, stated.liquidHours)
             minutes, days, quoted, stated = await asyncio.gather(or_none(bars(glance.MINUTES), []), or_none(bars(glance.DAYS), []), or_none(quote(), {}), or_none(hours(), None))
-            return {'minutes': minutes, 'days': days, 'quote': quoted, 'hours': stated, 'at': time.time(), 'wrong': wrong}
+            return {'minutes': minutes, 'days': days, 'quote': quoted, 'hours': stated, 'at': came[0] if came else time.time(), 'wrong': wrong}
         return list(await asyncio.gather(*(one(contract) for contract in contracts)))
 
     # get_fundamental_data is gone: IBKR no longer serves fundamental data

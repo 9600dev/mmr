@@ -135,7 +135,7 @@ def test_a_young_instrument_has_the_windows_that_there_are(number, longest):
 def test_an_auction_is_no_quote():
     """OBM in the closing auction of Sydney, 23 December 2026: 1.585 bid and 1.395 asked, and 1.495 traded."""
     said = _told(quote={'bid': 1.585, 'ask': 1.395})
-    assert (said['bid'], said['ask'], said['spread_pct']) == (None, None, None) and said['notes'] == ['the bid of 1.585 is above the ask of 1.395: orders are collected for an auction and not matched, and neither is a price']
+    assert (said['bid'], said['ask'], said['spread_pct']) == (None, None, None) and said['notes'] == ['the bid of 1.585 is above the ask of 1.395: the book is crossed, as it is while orders are collected for an auction, and neither is a price']
 
 
 def test_a_minute_that_has_just_begun_is_no_quiet_one():
@@ -147,6 +147,19 @@ def test_a_minute_that_has_just_begun_is_no_quiet_one():
     assert (_rows(said)['1m']['change_pct'], _rows(said)['1m']['high'], said['price']) == (4.0, 105.0, 104.0)           # and what it was traded at counts
 
 
+def test_the_first_minute_after_a_night_is_not_the_last_one_before_it():
+    """At 09:30:01, with one share traded, "1m" was the closing auction of the day before: 6,000, and 80 times the usual."""
+    opens = dt.datetime(2026, 12, 23, 14, 30, tzinfo=dt.timezone.utc).timestamp()
+    yesterday = [[row[0], *row[1:5], 100.0, *row[6:]] for row in _minutes(390, end=opens - 17.5 * 3600)]
+    yesterday[-1][4], yesterday[-1][5] = 100.0, 6_000.0
+    said = _told([*yesterday, [opens, 101.0, 102.0, 101.0, 102.0, 1.0, 101.0, 1]], _days(), now=opens + 1)
+    for name, minutes in (('1m', 0), ('10m', 0), ('2h', 0)):
+        row = _rows(said)[name]
+        assert (row['change_pct'], row['low'], row['high'], row['volume'], row['volume_x_usual']) == (2.0, 101.0, 102.0, None, None) and f'{name}: it was open, or traded, for 0 minutes of that' in said['notes']
+    later = _told([*yesterday, *([opens + 60 * at, 101.0, 102.0, 101.0, 102.0, 50.0, 101.0, 1] for at in range(3))], _days(), now=opens + 121)
+    assert (_rows(later)['1m']['volume'], _rows(later)['10m']['volume'], _rows(later)['1m']['change_pct'], _rows(later)['10m']['change_pct']) == (50, 100, 0.0, 2.0)
+
+
 def test_the_price_is_of_the_newest_that_was_traded_and_says_which():
     """A `last` of 220 beside a bid of 110 made a day of +120%, and a minute of yesterday stood before today's bar."""
     days = _days(price=110.0)
@@ -155,6 +168,9 @@ def test_the_price_is_of_the_newest_that_was_traded_and_says_which():
     said = _told(_minutes(end=NOW - 20 * 3600), days)
     assert said['price'] == 110.0 and said['rows'][0][0] == 'session' and 'before the session of the newest daily bar: the minutes are not used' in said['notes'][0]
     assert _told()['price_is_of'].startswith('the newest minute, 2026-12-2')
+    unknown = _told(_minutes(end=NOW - 20 * 3600), days, hours=None)
+    assert (unknown['price'], _rows(unknown)['session']['change_pct'], unknown['rows'][0][0]) == (110.0, .09, 'session') and 'whether the newest daily bar is newer is not known' in unknown['notes'][0]
+    assert _told(days=days, hours=None)['price'] == 100.1                             # a minute of just now is newer than anything
     assert _told([], [], {'last': 5.0})['price_is_of'] == 'a quote, of which nobody knows how old it is'
 
 
@@ -239,7 +255,9 @@ def test_the_service_asks_for_all_of_it_at_once_and_waits_for_no_quote(monkeypat
         await asyncio.sleep(.1)
         if (contract.symbol, size) == ('LLL', '1 min'):
             raise RuntimeError('no minutes')
-        return {'rows': [size], 'said': ['IB said so'] if contract.symbol == 'FFF' else []}
+        if size == '1 day' and contract.symbol == 'AAA':
+            await asyncio.sleep(.2)                          # the days come later than the minutes, and those are of when they came
+        return {'rows': [size], 'at': 7.0 if size == '1 min' else 9.0, 'said': ['IB said so'] if contract.symbol == 'FFF' else []}
 
     async def quotes(contracts, delayed):
         await asyncio.sleep(3 if contracts[0].symbol == 'AAA' else .05)
@@ -253,7 +271,7 @@ def test_the_service_asks_for_all_of_it_at_once_and_waits_for_no_quote(monkeypat
     began = time.monotonic()
     first, second, future = asyncio.run(rx.get_glance([SHARES['AAA'], Contract(conId=9, symbol='LLL', secType='STK', currency='USD'), SHARES['FFF']]))
     assert time.monotonic() - began < 1 and (first['quote'], second['quote'], first['minutes'], second['minutes'], second['days'], second['wrong']) == ({}, {'bid': 1.0}, ['1 min'], [], ['1 day'], ['no minutes'])
-    assert [each['hours'] for each in (first, second, future)] == [('all', 'zone', 'regular'), ('regular', 'zone', 'regular'), ('all', 'zone', 'regular')] and len(asked) == 6 and future['wrong'] == ['IB said so'] * 2          # Sydney's close is in its auction, a future's day is a trading day
+    assert [each['hours'] for each in (first, second, future)] == [('all', 'zone', 'regular'), ('regular', 'zone', 'regular'), ('all', 'zone', 'regular')] and len(asked) == 6 and future['wrong'] == ['IB said so'] * 2 and [each['at'] for each in (first, second, future)] == [7.0, 9.0, 7.0]          # Sydney's close is in its auction, a future's day is a trading day
 
 
 # ── the command ──────────────────────────────────────────────────────────────
