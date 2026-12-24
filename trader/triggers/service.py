@@ -525,6 +525,14 @@ class TriggerService:
 
     # ── registering ──────────────────────────────────────────────────────────
 
+    @staticmethod
+    def _counts_from(trigger: Any, leaf: conditions.Leaf, now: float) -> Optional[float]:
+        """The price that a move counts from now; None if it will count from the next one. Of the last ten minutes the highest may be over: it is dropped when
+        the next price comes, and that may be later."""
+        if not leaf.within:
+            return trigger.watched.get(str(leaf.index))
+        return next((price for at, price in trigger.windows.get(str(leaf.index), ()) if at >= now - leaf.within), None)
+
     async def register(self, agent: str, name: str, spec: dict) -> dict:
         """Register a trigger. What it watches is resolved and looked at first: a ticker that means two
         listings is refused here, and the answer says where each price stands now."""
@@ -532,7 +540,12 @@ class TriggerService:
         tree = conditions.parse(spec.get('when'))
         leaves, notes = conditions.leaves(tree), []
         async with self.registering:
-            listings = {str(leaf.index): await self._on('sdk', self._listing, leaf) for leaf in leaves if leaf.kind == PRICE}
+            listings, found = {}, {}
+            for leaf in leaves:
+                if leaf.kind == PRICE:                       # what is named alike is one instrument, and asked for once: both ways of a move
+                    if (alike := (leaf.subject, leaf.listing)) not in found:
+                        found[alike] = await self._on('sdk', self._listing, leaf)
+                    listings[str(leaf.index)] = found[alike]
             conditions.check_instruments(tree, {int(index): listing['conId'] for index, listing in listings.items()})
             watched = {listing['conId']: Contract(**listing['contract']) for listing in listings.values()}
             if watched:
@@ -794,7 +807,7 @@ class TriggerService:
                 quote = self.feed.quotes.get(listing['conId'], {})
                 row['prices'].append({'instrument': instrument_of(listing), 'price': quote.get('price'), 'data': quote.get('data', 'live') if quote else None,
                                       'seconds_ago': round(now - quote['at'], 1) if quote else None,
-                                      **({'moves_from': trigger.watched.get(str(leaf.index))} if leaf.test in conditions.MOVES else {})})
+                                      **({'moves_from': self._counts_from(trigger, leaf, now), 'counts': leaf.test.removesuffix('_pct')} if leaf.test in conditions.MOVES else {})})
         agents = sorted({row['agent'] for row in rows} | ({agent} if agent else set()))
         return {'triggers': rows, 'trouble': dict(self.trouble),
                 'agents': {each: {**self.book.limits(each), 'waiting': self.book.waiting(each)} for each in agents}}

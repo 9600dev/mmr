@@ -27,7 +27,7 @@ from trader.messaging.trigger_service_api import TriggerServiceApi
 from trader.triggers import cli as command
 from trader.triggers.feed import contract_record, price_of
 from trader.trading.order_lifecycle import OrderLifecycleTracker
-from trader.triggers import gate, service as services
+from trader.triggers import conditions, gate, service as services
 from trader.triggers.service import TriggerService, day_result_pct, recorded_event
 
 
@@ -674,6 +674,31 @@ def test_the_listing_says_the_last_price_and_its_age_beside_where_a_move_counts_
     price = _soon(lambda: mmr('list')['triggers'][0]['prices'][0])
     assert (price['price'], price['moves_from']) == (108.0, 100.0) and 89 < price['seconds_ago'] < 95
     assert command._stands(price) == 'AAPL at 108 USD, 2 min ago, moves from 100'
+
+
+def test_both_ways_of_a_move_are_of_one_instrument(served, mmr, monkeypatch):
+    """It is looked up once: a catalogue that changed between two lookups gave the fall of one listing and the rise of another (the 47th review)."""
+    real, asked = TriggerService._listing, []
+
+    def once(self, leaf):
+        asked.append(leaf.subject)
+        return real(self, leaf)
+    monkeypatch.setattr(TriggerService, '_listing', once)
+    served.feed.first = {'AAPL': 100.0}
+    mmr('add', 'x', '--price', 'AAPL moves 10% within 10m', '--price', 'GLD above 900', '--expires', '1h')
+    assert asked == ['AAPL', 'GLD']
+    prices = _soon(lambda: (now := mmr('list')['triggers'][0]['prices'])[0]['moves_from'] is not None and now)
+    assert [command._stands(price) for price in prices[:2]] == ['AAPL at 100 USD, falls from 100', 'AAPL at 100 USD, rises from 100']
+
+
+def test_what_a_move_within_a_time_counts_from_is_not_over():
+    """100 was the highest of the last ten minutes until ten minutes were over: `falls from 100` was said of a price that counted from 99.5 (the 48th review)."""
+    leaf = conditions.leaves(conditions.parse({'price': 'AAPL', 'falls_pct': 1, 'within': '10m'}))[0]
+    trigger = SimpleNamespace(windows={'0': [(0.0, 100.0), (599.0, 99.5)]}, watched={'0': 100.0})
+    assert [TriggerService._counts_from(trigger, leaf, now) for now in (599.0, 600.0, 601.0, 5_000.0)] == [100.0, 100.0, 99.5, None]
+    assert trigger.windows == {'0': [(0.0, 100.0), (599.0, 99.5)]}
+    since = conditions.leaves(conditions.parse({'price': 'AAPL', 'falls_pct': 1}))[0]
+    assert TriggerService._counts_from(trigger, since, 5_000.0) == 100.0
 
 
 def test_a_holding_that_is_there_already_is_said(served, mmr):

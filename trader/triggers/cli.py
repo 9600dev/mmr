@@ -712,7 +712,7 @@ def _stands(price: Dict[str, Any]) -> str:
         return f'{symbol}: no price yet'
     seconds_ago = price['seconds_ago']
     return f'{symbol} at {figure(price["price"])} {unit}' + (f' ({price["data"]})' if price['data'] != 'live' else '') + (
-        f', {seconds_ago / 60:.0f} min ago' if seconds_ago >= 60 else '') + (f', moves from {figure(price["moves_from"])}' if price.get('moves_from') is not None else '')
+        f', {seconds_ago / 60:.0f} min ago' if seconds_ago >= 60 else '') + (f', {price.get("counts", "moves")} from {figure(price["moves_from"])}' if price.get('moves_from') is not None else '')
 
 
 def _list(args: argparse.Namespace, agent: Optional[str], client: TriggerClient, say: Callable[..., None]) -> None:

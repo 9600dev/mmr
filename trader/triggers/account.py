@@ -120,8 +120,8 @@ def _limits(stated: Dict[Any, Any], session: Dict[str, Any], currency: Any) -> L
     for name, words in (
             ('max_daily_loss', f'while the account has lost more than {_money(known.get("max_daily_loss"), currency)} today nothing is opened'),
             ('max_open_orders', '{} working orders at most'), ('max_signals_per_hour', '{} opening orders an hour, those of a person and of every called LLM together'),
-            ('max_opening_orders_per_hour', '{} opening orders an hour in the whole account'), ('max_daily_open_notional', '{} ' + str(currency) + ' opened in a day at most, in the whole account'),
-            ('max_daily_open_notional_per_strategy', '{} ' + str(currency) + ' opened in a day at most by one strategy, or by all called LLM and persons together'),
+            ('max_opening_orders_per_hour', '{} opening orders an hour in the whole account'), ('max_daily_open_notional', '{} ' + str(currency) + ' opened in a day at most, in the whole account; a currency pair is not refused for it, and counts'),
+            ('max_daily_open_notional_per_strategy', '{} ' + str(currency) + ' opened in a day at most by one strategy, or by all called LLM and persons together; a currency pair is not refused for it, and counts'),
             ('max_leverage', 'all positions together at most {} times what the account is worth')):
         if known.get(name) or name in known and name in (*counts, 'max_daily_loss', 'max_leverage'):
             said.append(words.format(figure(known[name])))
