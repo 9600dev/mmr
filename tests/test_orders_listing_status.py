@@ -331,6 +331,9 @@ def test_a_quote_beside_an_order_is_shown_in_full():
     stop = StopOrder('SELL', 20000, 0.6506)
     stop.lmtPrice = Decimal('0.6519')                                           # a figure of IB's own
     assert 'stop AUD 0.00135 below bid' in said(stop)
+    from ib_async import StopLimitOrder
+    waiting = said(StopLimitOrder('BUY', 20000, 0.6550, 0.6542))                 # above the market with its limit as well, and nothing of it works before the stop
+    assert 'stop AUD 0.0022 above ask' in waiting and 'at/above ask' not in waiting
     above = said(StopOrder('BUY', 20000, 0.6542))
     assert 'stop AUD 0.0022 above ask' in above and 'at/above ask' not in above
 

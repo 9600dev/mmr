@@ -12146,7 +12146,8 @@ class Trader():
             if contract is None:
                 continue
             held.append((int(getattr(contract, 'conId', 0) or 0), float(num(position.position, float('nan')))))
-        orders = []
+        working = []
+        parents: Dict[str, set] = {}                         # of each OCA group: whose legs are in it
         for trade in trades:
             order = trade.order
             if (getattr(order, 'account', '') != self.ib_account
@@ -12154,15 +12155,20 @@ class Trader():
                     or self.ended_elsewhere(trade) is True):
                 continue
             fields = self._exit_report_fields(trade)
+            working.append((trade, order, fields))
+            parents.setdefault(fields['ocaGroup'], set()).add((getattr(order, 'clientId', 0), fields['parentId']))
+        orders = []
+        for trade, order, fields in working:
             orders.append(WorkingOrder(
                 con_id=int(getattr(trade.contract, 'conId', 0) or 0),
                 order_id=int(getattr(order, 'orderId', 0) or 0),
                 action=str(getattr(order, 'action', '') or '').upper(),
                 # The two legs of a filled bracket are one group of type 3 (measured on paper, 2026-12-23), and when one
                 # fills IB ends the other: here, where it is only said, they are alternatives. For the room that a new
-                # exit has they go on counting in full (``reserved_capacity``).
+                # exit has they go on counting in full (``reserved_capacity``). Of one parent, that is: type 3 itself reduces and does
+                # not keep both from filling.
                 quantity=fields['remaining'], oca_group=fields['ocaGroup'],
-                oca_type=1 if fields['ocaGroup'] and fields['parentId'] else fields['ocaType'],
+                oca_type=1 if fields['ocaGroup'] and fields['parentId'] and len(parents[fields['ocaGroup']]) == 1 else fields['ocaType'],
                 stop=str(getattr(order, 'orderType', '') or '').upper() in self._STOP_ORDER_TYPES,
                 parent_id=fields['parentId']))
         return {found.con_id: f'{found.working:g}/{found.position:g}'

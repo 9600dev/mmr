@@ -190,6 +190,17 @@ async def test_the_two_legs_of_a_filled_bracket_are_one_exit(desk):  # noqa: F81
 
 
 @pytest.mark.asyncio
+async def test_two_stops_of_one_group_and_of_two_parents_are_two_exits(desk):  # noqa: F811
+    """Type 3 reduces the others when one fills, and does not keep both from filling: only the two legs of ONE bracket are taken for one (the twentieth review)."""
+    d = _pulses(desk(aaa=65))
+    for number, parent in ((4932, 4931), (4942, 4941)):
+        stop = d.gateway.other_order(AAA, 'SELL', 65, order_id=number, order_type='STP')
+        stop.parentId, stop.ocaGroup, stop.ocaType = parent, 'one group', 3
+    await d.connect_time_read()
+    assert (_suffix(d), _suffix(d)) == ('', f' exits_over=[{AAA.conId}:130/65]')
+
+
+@pytest.mark.asyncio
 async def test_an_exception_in_the_comparison_costs_the_suffix_and_never_the_pulse(desk, caplog, monkeypatch):  # noqa: F811
     d = _pulses(desk(aaa=140))
     await d.protect(AAA, 140)

@@ -271,7 +271,7 @@ def in_words(event: Dict[str, Any]) -> str:
     if kind == 'time':
         return f'it is time, {event["time"]}' + (f' ({event["says"]})' if event.get('says') else '') + (f' (it came {event["missed"]} times more while nobody was here)' if event.get('missed') else '')
     if kind == 'start':
-        return f'no {event.get("of", "such thing")} since {_when(event["at"])} ({event["since"]})' + (f'; it was {event["became"]} at {_when(event["became_at"])}, and nothing more comes of it' if event.get('became') else '')
+        return f'no {event.get("of", "such thing")} since {_when(event["at"])} ({event["since"]})' + ('; ' + ', '.join(f'order {each["order_id"]} was {each["how"]} at {each["at"] if isinstance(each["at"], str) else _when(each["at"])}' for each in event['became']) + ': nothing more comes of it' if event.get('became') else '')
     if kind == 'position':
         return f'{symbol} is {"down" if event["day_pct"] < 0 else "up"} {figure(abs(event["day_pct"]))}% on the day'
     at = f' at {figure(price)}{unit}' if price else ''
@@ -359,8 +359,9 @@ def attached_words(command: str, event: Dict[str, Any]) -> List[str]:
     words = shlex.split(command) or ['']
     for name, value in values.items():
         if value in (None, '', 'not known') and name in ('expiration', 'multiplier') and words[0] != 'options' and what.get('type') in ('STK', 'CASH', 'IND', 'CMDTY', 'CRYPTO'):
-            of_none = [i for i, word in enumerate(words) if word == f'{{{name}}}' and i and words[i - 1].startswith('-')]
-            words = [word for i, word in enumerate(words) if i not in of_none and i + 1 not in of_none and not re.fullmatch(rf'--\w+=\{{{name}\}}', word)]
+            options = ('--expiration', '-e') if name == 'expiration' else ('--multiplier',)
+            of_none = [i for i, word in enumerate(words) if word == f'{{{name}}}' and i and words[i - 1] in options]
+            words = [word for i, word in enumerate(words) if i not in of_none and i + 1 not in of_none and word != f'--{name}={{{name}}}']
         if value in (None, '', 'not known') and any(f'{{{name}}}' in word for word in words):
             raise ValueError(f'the {name} of what fired is not known')
         words = [word.replace(f'{{{name}}}', str(value)) for word in words]

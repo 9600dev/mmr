@@ -25,6 +25,7 @@ The property over all books and all commands is in the spec,
 """
 import itertools
 import json
+from types import SimpleNamespace
 
 import pytest
 
@@ -601,6 +602,21 @@ class TestProtect:
             assert sent == named_listing_in_full
         else:
             assert sent in ([], named_listing_in_full), f'{hints} names conId {listing.con_id}; sent {sent}'
+
+    @both_orders
+    @pytest.mark.parametrize('top', [BHP_ASX, BHP_ADR], ids=['asx-row-first', 'adr-row-first'])
+    @pytest.mark.parametrize('hints', ['--exchange SMART', '--exchange LSE', '--currency GBP'])
+    def test_a_hint_that_names_both_or_neither_is_no_hint(self, first, top, hints, monkeypatch, capsys):
+        """SMART is the route of both listings: the stop went to whichever stood first, so that the day's P&L decided between 300 shares in
+        Sydney and 20 in New York (the twentieth review). One that is held nowhere named the first row as well."""
+        mmr, rpc = sdk_over(_book(first, top))
+        both = [SimpleNamespace(conId=listing.con_id) for listing in (BHP_ASX, BHP_ADR)]
+        monkeypatch.setattr(mmr, 'resolve', lambda *_, exchange='', **__: both if exchange == 'SMART' else [])
+
+        run_cli(mmr, f'protect BHP --stop 30 {hints}'.split())
+
+        said = json.loads(capsys.readouterr().out)
+        assert rpc.changes() == [] and said['success'] is False and '--conid' in said['message']
 
     # -- one BHP position, and a flat row of the other listing ---------------------
     #

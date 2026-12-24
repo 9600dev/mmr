@@ -34,7 +34,8 @@ from trader.triggers.service import TriggerService, day_result_pct, recorded_eve
 # ── what the sources say ─────────────────────────────────────────────────────
 
 @pytest.mark.parametrize('kind, last, bid, ask, price', [('STK', 10, 9, 11, 10), ('STK', None, 9, 11, None), ('STK', float('nan'), 9, 11, None), ('STK', -1, 9, 11, None),
-                                                         ('CASH', None, 1.0, 1.2, 1.1), ('CASH', None, -1, 1.2, None), ('CASH', 1.1, None, 1.2, None), ('FUT', '10.5', None, None, 10.5)])
+                                                         ('CASH', None, 1.0, 1.2, 1.1), ('CASH', None, -1, 1.2, None), ('CASH', 1.1, None, 1.2, None), ('FUT', '10.5', None, None, 10.5),
+                                                         ('CMDTY', None, 3646.5, 3647.5, 3647.0), ('CMDTY', None, 3647.5, 3646.5, None), ('CMDTY', None, 3646.5, None, None)])
 def test_the_price_of_a_tick(kind, last, bid, ask, price):
     quote = price_of(SimpleNamespace(contract=Contract(conId=1, secType=kind, symbol='X'), last=last, bid=bid, ask=ask))
     assert quote is None if price is None else quote['price'] == pytest.approx(price)
@@ -949,6 +950,8 @@ def test_one_command_serves_a_future_and_a_pair():
     pair = {'symbol': 'EUR', 'instrument': {'type': 'CASH', 'symbol': 'EURUSD', 'currency': 'USD'}}
     assert attached_words(line, pair) == ['glance', 'EURUSD', '--sectype', 'CASH', '--currency', 'USD']
     assert attached_words('glance {symbol} --expiration={expiration} -e {expiration} --multiplier {multiplier}', pair) == ['glance', 'EURUSD']
+    with pytest.raises(ValueError, match='the expiration of what fired is not known'):                    # of another option it is not left out in silence
+        attached_words('recent {symbol} --last {expiration}', pair)
     month = {'symbol': '1OZ', 'instrument': {'type': 'FUT', 'symbol': '1OZ', 'currency': 'USD', 'last_trade': '20270127'}}
     assert attached_words(line, month) == ['glance', '1OZ', '--sectype', 'FUT', '--expiration', '2027-01-27', '--currency', 'USD']
     del month['instrument']['last_trade']                                       # a future has one, and it is not known here

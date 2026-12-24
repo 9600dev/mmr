@@ -608,6 +608,11 @@ def silences(node: Any) -> List[Silence]:
     return [each for part in node.parts for each in silences(part)]
 
 
+def is_only_silences(node: Any) -> bool:
+    """A ``no``, or an ``any`` of nothing else: when none of them is waited for any more, nothing can fire it."""
+    return isinstance(node, Join) and (node.how == 'no' or node.how == 'any' and all(is_only_silences(part) for part in node.parts))
+
+
 def extreme_of(leaf: Leaf, window: List[Tuple[float, float]], at: float, value: float) -> float:
     """The highest price (for a fall; the lowest for a rise) of the last ``leaf.within`` seconds, this one included. ``window``
     is kept: the prices that can still be the extreme, in the order of their times and each less extreme than the one before."""

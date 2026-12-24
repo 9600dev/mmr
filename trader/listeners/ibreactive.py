@@ -18,6 +18,7 @@ from trader.common.ib_compat import (
 )
 from trader.common.listener_helpers import Helpers
 from trader.common.logging_helper import setup_logging
+from trader.common.orders_first import OrdersFirst
 from trader.common.reactivex import EventSubject
 from trader.listeners.history_requests import HistoryRequests
 from trader.listeners.ib_history_worker import IBHistoryWorker
@@ -616,19 +617,30 @@ class IBAIORx():
             logging.debug('reqMarketDataType(1)')
             return
         connection = getattr(self.ib.client, '_startTime', None)
+        client = self.ib.client
+        sent = client.mark() if isinstance(client, OrdersFirst) else None
+        try:
+            loop: Optional[asyncio.AbstractEventLoop] = asyncio.get_running_loop()
+        except RuntimeError:
+            loop = None
 
         def live() -> None:
             self._delayed_held = None
+            if loop is not None and isinstance(client, OrdersFirst) and sent is not None and getattr(client, '_startTime', None) == connection:
+                ago = client.sent_ago(sent)                 # it may have stood behind hundreds of others: IB has it only from then on
+                if ago is None or ago < self.DELAYED_HELD_S:
+                    self._delayed_held = loop.call_later(0.25 if ago is None else self.DELAYED_HELD_S - ago + 0.01, live)
+                    return
             try:
                 if getattr(self.ib.client, '_startTime', None) == connection:       # another one was given its type when it was made
                     self.ib.reqMarketDataType(1)
                     logging.debug('reqMarketDataType(1)')
             except Exception as ex:                         # noqa: BLE001 - no connection: the next one sets its own type
                 logging.debug('the market-data type was not put back: %s', ex)
-        try:
-            self._delayed_held = asyncio.get_running_loop().call_later(self.DELAYED_HELD_S, live)
-        except RuntimeError:                                # no loop, nothing to wait in
+        if loop is None:                                    # nothing to wait in
             live()
+        else:
+            self._delayed_held = loop.call_later(self.DELAYED_HELD_S, live)
 
     def _made_as_delayed(self, contract: Contract) -> bool:
         """Whether the recorded stream of ``contract`` was made as delayed.
@@ -1163,7 +1175,9 @@ class IBAIORx():
         # any errors through to the subscriber
         def handle_error(error: IBAIORxError):
             if delayed and error.errorCode == ib_informational.DELAYED_DATA_COMES:
-                return                      # delayed data were asked for, and this says that they come: the price is behind it
+                # Delayed data were asked for, and this says that they come: the price is behind it.
+                self.__dict__.setdefault('_delayed_comes', deque(maxlen=200)).append(contract.conId)
+                return
             logging.error('__subscribe_snapshot() had error: {}'.format(error))
             xs.on_error(Exception(error))
 
@@ -1445,6 +1459,9 @@ class IBAIORx():
         def on_next(ticker: Ticker):
             nonlocal populated_ticker
             populated_ticker = ticker
+            # IB's word on the type of a quote can be later than its prices; where it has said that delayed ones come, that much is known.
+            if delayed and ticker.marketDataType is None and contract.conId in self.__dict__.get('_delayed_comes', ()):
+                ticker.marketDataType = 3
             _first_event.set()
             if _complete(ticker):
                 _complete_event.set()

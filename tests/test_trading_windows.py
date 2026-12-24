@@ -144,10 +144,12 @@ def test_what_ibkr_states_for_one_instrument():
                     'regular_hours': ['Thu 12-24 08:30-12:15 = Thu 07:30-Thu 11:15 here', 'Mon 12-28 08:30-16:00 = Mon 07:30-Mon 15:00 here'],
                     'all_hours': ['Wed 12-23 17:00-Thu 12:15 = Wed 16:00-Thu 11:15 here', 'Sun 12-27 17:00-Mon 16:00 = Sun 16:00-Mon 15:00 here'], 'closed_on': ['Fri 2026-12-25']}
     assert trading_windows.of_instrument(*MES, EVE + dt.timedelta(hours=14), DENVER)['now'] == 'regular hours' and trading_windows.of_instrument(*MES, EVE - dt.timedelta(hours=4), DENVER)['until'] == 'Wed 17:00'
-    future = trading_windows.of_instrument(*MES, EVE, DENVER, alike=True)               # an LLM stayed out of gold all night: its stop would wait for the morning, it was told
-    assert future['now'] == 'trading: every order works, stops too' and future['until'] == 'Thu 12:15' and 'regular_hours' not in future and 'all_trading_until' not in future
+    # An LLM stayed out of gold all night: its stop would wait for the morning, it was told. What was measured is said, and not that it is so everywhere.
+    future = trading_windows.of_instrument(*MES, EVE, DENVER, sec_type='FUT')
+    assert 'a limit order works; a market order and a stop did for gold futures' in future['now'] and future['until'] == 'Thu 08:30' and future['regular_hours'] == said['regular_hours']
     bitcoin = '20261223:1601-20261224:1600;20261224:1601-20261225:1600;20261226:CLOSED;20261225:1601-20261226:1600;20261226:1601-20261227:1600'       # as IBKR states it
-    assert 'closed_on' not in trading_windows.of_instrument(bitcoin, bitcoin, 'US/Eastern', EVE, DENVER)
+    coin = trading_windows.of_instrument(bitcoin, bitcoin, 'US/Eastern', EVE, DENVER, sec_type='CRYPTO')
+    assert 'closed_on' not in coin and coin['now'] == 'regular hours' and 'no stop' in coin['orders']
     new_york = ('20261223:0400-20261223:2000;20261224:0400-20261224:1700', '20261223:0930-20261223:1600;20261224:0930-20261224:1300', 'US/Eastern')
     for hour, says in ((3, ('closed', 'Wed 04:00', 60, None)), (9, (OUTSIDE, 'Wed 09:30', 30, 'Wed 20:00')), (10, ('regular hours', 'Wed 16:00', 360, 'Wed 20:00')),
                        (16, (OUTSIDE, 'Wed 20:00', 240, None)), (20, ('closed', 'Thu 04:00', 480, None))):
@@ -172,4 +174,4 @@ def test_the_command_for_one_instrument_asks_ibkr_and_not_the_catalogue(monkeypa
     monkeypatch.setattr(cli, '_json_mode', True)
     cli._dispatch(mmr, cli.build_parser().parse_args(['--json', 'market-hours', 'MES', '--sectype', 'FUT']))
     said = json.loads(capsys.readouterr().out)['data']
-    assert asked == [8] and said['symbol'] == 'MES' and said['closed_on'] == ['Fri 2026-12-25'] and 'regular_hours' not in said
+    assert asked == [8] and said['symbol'] == 'MES' and said['closed_on'] == ['Fri 2026-12-25'] and said['regular_hours']

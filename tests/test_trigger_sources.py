@@ -471,3 +471,15 @@ def test_an_order_that_is_over_is_not_waited_for():
         desk.write((99, 'submitted', 1, {'order_id': 1934}), complete=100)                   # the number was given again
         assert 'another order 1934 was filled' in asked(1934, up_to=newest + 1)[0]
     _on_a_desk(play)
+
+
+def test_the_end_of_one_order_is_not_that_of_another_with_its_number():
+    """Two orders of S1 were filled in part and have one number: when one was cancelled, the watch on the other ended (the twentieth review)."""
+    when = {'no': {'order': 'filled', 'order_id': 17, 'symbol': 'S1'}, 'for': '1m'}
+    first, second = ({'order_id': 17, 'broker_identity': f'X:perm:{number}'} for number in (2, 3))
+    begun = [(5, 'filled', 1, {**first, 'remaining': 3, 'status': 'Submitted'}), (6, 'filled', 1, {**second, 'remaining': 3, 'status': 'Submitted'})]
+    for ended in ('cancelled', 'filled'):                     # filled: from then on it is counted anew, for the one that is not
+        rows = [*begun, (20, ended, 1, first), (210, 'cancelled', 1, second)]
+        begins = 0 if ended == 'cancelled' else 20
+        assert _after_an_outage(when, rows, range(1, 400)) == [begins + 60 * number for number in (1, 2, 3, 4)], ended
+    assert _after_an_outage(when, [*begun, (20, 'cancelled', 1, first), (21, 'cancelled', 1, second)], range(1, 400)) == [60]

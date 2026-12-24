@@ -333,18 +333,27 @@ class TriggerBook:
         """From here on it is counted how long nothing came. Each "no" has starts of its own; one that can never be complete is forgotten."""
         ended = [each.number for each in trigger.happened if silence.start in each.leaves and each.at <= at <= each.at + silence.within]
         self._forget(trigger, ended)
-        cannot = self._cannot_come(trigger, silence, at) is not None
+        cannot = bool(self._cannot_come(trigger, silence, at))
         if not cannot and (not silence.for_good or since != 'it came' and not any(at <= each.at <= at + silence.within and not silence.ends.isdisjoint(each.leaves) for each in trigger.happened)):
             what = ' or '.join(conditions.leaf_in_words(leaf) for leaf in trigger.leaves if leaf.index in silence.ends)
             self._remember(trigger, Occurrence(self.advance('events', 1), at, (silence.start,), data={'kind': START, 'at': at, 'since': since, 'of': what}))
-        elif trigger.tree.how == 'no' and not any(silence.start in each.leaves for each in trigger.happened):
+        elif conditions.is_only_silences(trigger.tree) and not any(each.start in one.leaves for each in trigger.silences for one in trigger.happened):
             self._end(trigger, _ENDED if cannot else _OVER)  # it came, and does not come twice: nothing is waited for any more, or still to be told
 
     @staticmethod
-    def _cannot_come(trigger: Trigger, silence: conditions.Silence, by: float) -> Optional[Tuple[float, str]]:
-        """When and how the order ended that this silence is about, if it was another way than the one that is waited for: a cancelled order is not filled any more."""
-        ends = [max(((at, kind) for kind in conditions.ORDER_ENDS if (at := trigger.watched.get(f'over:{index}:{kind}')) is not None and at <= by), default=None) for index in silence.ends]
-        return None if None in ends else max(each for each in ends if each is not None)
+    def _cannot_come(trigger: Trigger, silence: conditions.Silence, by: float) -> List[Dict[str, Any]]:
+        """How each of the orders ended that this silence is about, where all of them did in another way than the one that is waited for: a cancelled order is
+        not filled any more. Nothing while one of them goes on."""
+        fates: Dict[int, Dict[str, Any]] = {}
+        for leaf in trigger.leaves:
+            if leaf.index not in silence.ends:
+                continue
+            ends = [(at, kind) for kind in conditions.ORDER_ENDS if (at := trigger.watched.get(f'over:{leaf.index}:{kind}')) is not None and at <= by]
+            if not ends or leaf.order_id is None:
+                return []
+            at, kind = max(ends)
+            fates[leaf.order_id] = {'order_id': leaf.order_id, 'how': kind, 'at': trigger.watched.get(f'over_at:{leaf.index}:{kind}') or at}
+        return [fates[number] for number in sorted(fates)]
 
     def _forget(self, trigger: Trigger, numbers: List[int]) -> None:
         if numbers:
@@ -407,10 +416,11 @@ class TriggerBook:
             if asked and (place is None or place > trigger.since.get(kind, 0)):
                 self._happens(trigger, asked, at, conid, event)
                 asking.append(trigger)
-            if event['kind'] in conditions.ORDER_ENDS and trigger.silences and (place is None or place > trigger.since.get(kind, 0)):
+            if event['kind'] in conditions.ORDER_ENDS and trigger.silences and not event.get('_another_goes_on') and (place is None or place > trigger.since.get(kind, 0)):
                 over = [leaf.index for leaf in trigger.leaves if leaf.order_id is not None and leaf.index not in asked and any(leaf.index in silence.ends for silence in trigger.silences)
                         and any(conditions.is_asked_for(replace(leaf, subject='any'), {**event, 'symbol': name}) for name in {event.get('symbol'), also or event.get('symbol')})]
-                trigger.watched.update({f'over:{index}:{event["kind"]}': at for index in over})
+                # Matched as from ``at``, up to which all was known before, and told with the time that the row states.
+                trigger.watched.update({f'{name}:{index}:{event["kind"]}': when for index in over for name, when in (('over', at), ('over_at', event['at']))})
                 if over:
                     self._save(trigger)
         if place is not None:
@@ -790,7 +800,7 @@ class TriggerBook:
             self.db.execute('UPDATE happened SET pending = 0, spent = ? WHERE trigger_id = ? AND number = ?', [resting, trigger.id, one.number])
         for silence in trigger.silences:
             if trigger.state == _ACTIVE and not silence.ends.isdisjoint(one.leaves):
-                self._begins(trigger, one.at, silence, 'it came')
+                self._begins(trigger, one.at, replace(silence, for_good=silence.for_good and not one.data.get('_another_goes_on')), 'it came')
 
     def _leave_behind(self, trigger: Trigger) -> None:
         """What is too old for anything that can still come (nothing comes from before what is known) is forgotten; and the oldest where there is too much, but never where a silence
@@ -822,8 +832,7 @@ class TriggerBook:
             over = [silence for silence in trigger.silences if any(silence.start in each.leaves for each in used)]
             if over:                                         # its start is not among what did happen, and stands in the way of nothing
                 self._forget(trigger, list(match.used))
-            cannot = {silence.start: self._cannot_come(trigger, silence, complete) for silence in over}
-            became = {start: {'became': how[1], 'became_at': how[0]} for start, how in cannot.items() if how is not None}
+            became = {silence.start: {'became': fates} for silence in over if (fates := self._cannot_come(trigger, silence, complete))}
             if became or not self._cooling(trigger, complete):       # the last that is said of it is said, whether it rests or not
                 trigger.fired, trigger.last_fired_at, fired = trigger.fired + 1, max(complete, trigger.last_fired_at or complete), True
                 if trigger.spec['cooldown_s']:

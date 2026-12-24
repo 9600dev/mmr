@@ -77,7 +77,7 @@ JSON or `@FILE`, and joins may stand inside joins:
   told again for as long as it lasts, each time after the same time. What ends the silence
   of ONE order comes once: when 1934 is filled, the trigger is over and nothing is told.
   When it is cancelled or rejected it cannot be filled any more: that is told with the
-  silence, once, and then the trigger is over as well.
+  silence, once, and then the trigger is over as well (an `any` of several, when all are).
   An order that is over already is refused, with what became of it.
 - **A time of an exchange is one of its trading days**: `close-10m NYSE` is 12:50 on a day
   that ends at 13:00, and does not come on a holiday, where `15:50 NYSE` is after the close

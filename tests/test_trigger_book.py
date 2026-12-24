@@ -1088,8 +1088,8 @@ def test_an_order_that_was_cancelled_is_not_said_to_be_unfilled_for_ever(tmp_pat
     book = TriggerBook(str(tmp_path / 'triggers.sqlite'))                       # a restart does not forget it
     assert book.tick(T0 + 130, T0 + 130) == ['t'] and book.active() == [] and book.tick(T0 + 300, T0 + 300) == []
     (event,) = book.take('default', T0 + 301)[0]['signals'][0]['found'][0]['events']
-    assert (event['became'], event['became_at'], event['at']) == ('cancelled', T0 + 80, T0 + 60)
-    assert 'it was cancelled at ' in in_words(event) and in_words(event).endswith('and nothing more comes of it')
+    assert (event['became'], event['at']) == ([{'order_id': 5101, 'how': 'cancelled', 'at': T0 + 80}], T0 + 60)
+    assert '; order 5101 was cancelled at ' in in_words(event) and in_words(event).endswith(': nothing more comes of it')
     assert [each['state'] for each in book.listed(None, True)] == ['over: it cannot come any more']
     book.close()
 
@@ -1100,6 +1100,41 @@ def test_a_silence_about_two_orders_goes_on_while_one_of_them_works(book):
     assert book.tick(T0 + 70, T0 + 70) == ['t'] and len(book.active()) == 1
     _ended(book, T0 + 75, 'rejected', 2)
     assert book.tick(T0 + 130, T0 + 130) == ['t'] and book.active() == []
+
+
+def test_each_of_two_orders_is_told_with_its_own_end(book):
+    """Only the last of them was, for both."""
+    from trader.triggers.cli import in_words
+    _add(book, when={'no': {'any': [{'order': 'filled', 'order_id': 1}, {'order': 'filled', 'order_id': 2}]}, 'for': '1m'}, repeat=True)
+    _ended(book, T0 + 5, 'cancelled', 1), _ended(book, T0 + 9, 'rejected', 2)
+    assert book.tick(T0 + 70, T0 + 70) == ['t'] and book.active() == []
+    (event,) = book.take('default', T0 + 80)[0]['signals'][0]['found'][0]['events']
+    assert event['became'] == [{'order_id': 1, 'how': 'cancelled', 'at': T0 + 5}, {'order_id': 2, 'how': 'rejected', 'at': T0 + 9}]
+    assert 'order 1 was cancelled at' in in_words(event) and 'order 2 was rejected at' in in_words(event)
+
+
+@pytest.mark.parametrize('cooldown', [None, 3000])
+def test_two_silences_are_over_when_both_orders_are(tmp_path, cooldown):
+    """`any` of two of them went on being watched for ever, with nothing left that could fire it."""
+    book = TriggerBook(str(tmp_path / 'triggers.sqlite'))
+    _add(book, when={'any': [{'no': {'order': 'filled', 'order_id': number}, 'for': f'{number}m'} for number in (1, 2)]}, repeat=True, cooldown_s=cooldown)
+    _ended(book, T0 + 5, 'cancelled', 1)
+    assert book.tick(T0 + 70, T0 + 70) == ['t'] and len(book.active()) == 1
+    book.close()
+    book = TriggerBook(str(tmp_path / 'triggers.sqlite'))
+    _ended(book, T0 + 75, 'rejected', 2)
+    assert book.tick(T0 + 130, T0 + 130) == ['t'] and book.active() == []
+    book.close()
+
+
+def test_an_end_that_is_read_late_is_told_with_its_own_time(book):
+    """All was known up to 68, and the row of 45 came at 80: it was told as cancelled at 68."""
+    _add(book, when={'no': {'order': 'filled', 'order_id': 1}, 'for': '1m'}, repeat=True)
+    assert book.tick(T0 + 68, T0 + 68) == ['t']
+    book.event(T0 + 45, T0 + 80, 5, {'kind': 'cancelled', 'symbol': 'F', 'order_id': 1, 'action': 'BUY'})
+    assert book.tick(T0 + 130, T0 + 130) == ['t'] and book.active() == []
+    found = [found for signal in book.take('default', T0 + 140)[0]['signals'] for found in signal['found']]
+    assert found[-1]['events'][0]['became'] == [{'order_id': 1, 'how': 'cancelled', 'at': T0 + 45}]
 
 
 def test_a_silence_about_every_order_does_not_end_with_one(book):

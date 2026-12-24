@@ -245,3 +245,19 @@ def test_an_error_for_a_quote_beside_a_live_stream_cannot_exist_and_a_strangers_
     assert PARTIAL <= waited < HARD, (
         'the partly filled stream is returned when the partial wait is over: not failed, not cut short')
     assert wire.stream_is_live(AAPL) and wire.cancels() == []
+
+
+def test_delayed_data_are_named_so_before_ib_says_the_type_of_the_quote():
+    """Its word on the type can be later than the prices: a quote of fifteen minutes ago was handed on without a word of it (the twentieth review)."""
+    async def main():
+        wire = Wire()
+        pending = asyncio.ensure_future(wire.rx.get_snapshots_batch([BHP], delayed=True))
+        await asyncio.sleep(0.05)
+        request = wire.request_id(BHP.conId)
+        wire.error(request, 10167, 'Requested market data is not subscribed. Displaying delayed market data.')
+        await asyncio.sleep(0.05)
+        wire._typed.add((len(wire.connections), request))        # the harness sends the type first, and here it has not come
+        wire.quote(request, bid=40.1, ask=40.3, last=40.2, close=39.8, volume=5.0)
+        (row,) = await pending
+        return row
+    assert run_virtual(main)['market_data'] == 'delayed'

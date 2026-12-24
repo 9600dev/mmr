@@ -38,7 +38,7 @@ def asked(seconds: float, sec_type: str = 'STK', bar_size: str = '', ticks: bool
         if bar_size:
             raise ValueError('--ticks and --quotes are every one of them, and --bar-size is a sum of them: state one')
         if trades == AGGTRADES and not quotes:               # asked for them, IB never answers (measured 2026-12-23)
-            raise ValueError('IB does not give every trade of a cryptocurrency: take bars (`--last 2m` has those of 5 seconds), or --quotes')
+            raise ValueError('IB does not give every trade of a cryptocurrency: take bars (`--last 2m` has those of a second), or --quotes')
         return Asked(BID_ASK if quotes else trades, '', '')
     if bar_size:
         size = next((each for each in SIZES if each[0] == bar_size), None)

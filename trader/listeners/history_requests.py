@@ -21,6 +21,7 @@ import time
 from collections import deque
 from typing import Any, Awaitable, Callable, Deque, Dict, Hashable, List, NamedTuple, Optional, Set, Tuple
 
+BEHIND_OTHERS_S = 0.05
 AT_ONCE = 20                             # IB takes fifty, and the other services of this login ask too
 IN_TEN_MINUTES, OF_ONE_IN_TWO_SECONDS, SAME_AGAIN_S = 60, 5, 15.0
 SMALL = ('1 secs', '5 secs', '10 secs', '15 secs', '30 secs')
@@ -79,6 +80,11 @@ class HistoryRequests:
                 if len(self._open) >= AT_ONCE and loop.time() >= until:
                     raise asyncio.TimeoutError(f'IB has not answered {AT_ONCE} earlier requests for history: {name} was not asked for')
                 continue
+            if not self._goes_out_at_once():                 # IB's rules count from when it hears a request, and so does whoever waits
+                if loop.time() + BEHIND_OTHERS_S >= until:
+                    raise asyncio.TimeoutError(f'{name} was not asked for: other requests to IB stand before it')
+                await asyncio.sleep(BEHIND_OTHERS_S)
+                continue
             if counts_for is not None and (wait := self._pause(counts_for, cost, loop.time())):
                 if loop.time() + wait >= until:
                     raise asyncio.TimeoutError(f'{name} was not asked for: IB allows few of these requests at a time')
@@ -102,6 +108,10 @@ class HistoryRequests:
             raise ConnectionError(f'the connection to IB ended before the {name} came')
         rows, at = task.result()
         return Answer(rows, said, loop.time() - sent, at)
+
+    def _goes_out_at_once(self) -> bool:
+        has_room = getattr(self.ib.client, 'has_room', None)
+        return has_room is None or bool(has_room())
 
     def _begin(self, key: Hashable, ask: Callable[[], Awaitable[list]], loop: asyncio.AbstractEventLoop, counts: bool) -> None:
         number = self.ib.client._reqIdSeq                    # that it is about to get: it is sent before the next line, with nothing between them

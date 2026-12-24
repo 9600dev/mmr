@@ -47,10 +47,15 @@ def _log(before: float, after: float) -> List[float]:
     return [math.log(after / before)] if before > 0 and after > 0 else []
 
 
+def _volume(value: Optional[float]) -> Optional[float]:
+    """Whole shares and contracts, and a part of a coin as it is."""
+    return None if not value else int(value) if value >= 100 or float(value).is_integer() else float(f'{value:.4g}')
+
+
 def _row(name: str, base: float, price: float, lows: Sequence[float], highs: Sequence[float], volume: Optional[float], times_usual: Optional[float], a_day: Optional[float]) -> List[Any]:
     low, high = (min([*lows, price]), max([*highs, price])) if lows and highs else (None, None)
     return [name, _short((price / base - 1) * 100) if base > 0 else None, _price(low), _price(high), round((price - low) / (high - low) * 100) if low is not None and high is not None and high > low else None,
-            int(volume) if volume else None, _short(times_usual), _short(a_day * 100) if a_day is not None else None]
+            _volume(volume), _short(times_usual), _short(a_day * 100) if a_day is not None else None]
 
 
 def minutes_a_day(minutes: Sequence[Sequence[Any]], hours: Optional[Hours]) -> Optional[int]:
@@ -164,7 +169,7 @@ def told(minutes: Sequence[Sequence[Any]], days: Sequence[Sequence[Any]], quote:
         for name, _change, low, high, *_rest in rows:
             if name == YEAR and low and high:                # of that row, and so of nothing else
                 said['trend'].update(pct_from_high_of_the_year=_short((price / high - 1) * 100), pct_from_low_of_the_year=_short((price / low - 1) * 100))
-        said['usual_day'] = {'volume': int(usual_day) if usual_day else None, 'worth': int(money_a_day) if money_a_day else None}
+        said['usual_day'] = {'volume': _volume(usual_day), 'worth': int(money_a_day) if money_a_day else None}
         if now - (newest[0] + 86_400) > 5 * 86_400:
             notes.append(f'the newest session that IB has of it is of {_date(newest[0])}')
         if over is None:

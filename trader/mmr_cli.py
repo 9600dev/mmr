@@ -3731,9 +3731,10 @@ def _dispatch(mmr: MMR, args: argparse.Namespace) -> bool:
 
                         # Show why a limit order isn't filling (a market
                         # order has no price of its own to compare)
-                        order_price = (aux or lmt) if str(otype).upper() == 'STP' else (lmt or aux)       # the limit beside a stop is IB's own figure
+                        waits_for_a_stop = str(otype).upper() in ('STP', 'STP LMT')
+                        order_price = (aux or lmt) if waits_for_a_stop else (lmt or aux)       # the limit beside a stop is IB's own figure, or is nothing before it
                         if order_price and status in ('Submitted', 'PreSubmitted') and not is_market and not is_trail:
-                            if action == 'BUY' and otype == 'STP':
+                            if action == 'BUY' and waits_for_a_stop:
                                 if ask and order_price > ask:       # it waits above the market: not a price that would fill
                                     market_str += f'  [dim]stop {unit}{_price_in_full(round(order_price - ask, 8))} above ask[/dim]'
                             elif action == 'BUY' and ask:
@@ -3743,7 +3744,7 @@ def _dispatch(mmr: MMR, args: argparse.Namespace) -> bool:
                                 else:
                                     market_str += f'  [green]at/above ask[/green]'
                             elif action == 'SELL' and bid:
-                                if otype == 'STP':
+                                if waits_for_a_stop:
                                     gap = bid - order_price
                                     if gap > 0:
                                         market_str += f'  [dim]stop {unit}{_price_in_full(round(gap, 8))} below bid[/dim]'
@@ -7217,14 +7218,14 @@ def _handle_protect(mmr: MMR, args: argparse.Namespace):
             if args.exchange:
                 try:
                     named = {row.conId for row in mmr.resolve(symbol, sec_type='', exchange=args.exchange, currency=args.currency)}
-                except Exception:                        # noqa: BLE001 - what it names is then judged where the stop is placed, as before
+                except Exception:                        # noqa: BLE001 - it then names none of them, and the stop would find no listing either
                     named = set()
-                match = held[held['conId'].isin(named)] if held['conId'].isin(named).any() else match
+                match = held[held['conId'].isin(named)]
             else:
-                match = held[held['currency'] == args.currency] if args.currency and 'currency' in held.columns and (held['currency'] == args.currency).any() else held
-                if match['conId'].nunique() > 1:
-                    print_status(MMR._ambiguous_position_error(symbol, match, 'protect'), success=False)
-                    return
+                match = held[held['currency'] == args.currency] if args.currency and 'currency' in held.columns else held
+            if match['conId'].nunique() != 1:            # SMART is the route of both; and a hint that fits none has named none
+                print_status(MMR._ambiguous_position_error(symbol, held if match.empty else match, 'protect'), success=False)
+                return
         if not match.empty:
             pos_size = float(match.iloc[0]['position'])
             held_as = str(match.iloc[0].get('secType') or 'STK')
@@ -15717,7 +15718,7 @@ def _handle_data_query(args: argparse.Namespace):
     # instrument they belong to, so `data query 4391` cannot show AMD's bars
     # to someone who typed a Tokyo ticker without saying so.
     symbol = args.symbol
-    storage_key: Union[int, str]
+    storage_key: int | str
     listing = None
     others: list = []
     notes: List[str] = []

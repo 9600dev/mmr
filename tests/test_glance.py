@@ -300,3 +300,12 @@ def test_a_called_llm_may_ask_for_it_and_a_trigger_may_attach_it():
 def test_a_part_of_a_bitcoin_is_a_volume():
     from trader.data.glance import _short_number
     assert [_short_number(each) for each in (0.1312, 12.5, 7.0, 0.0, 397.6, 12_345.0)] == ['0.131', '12.5', '7', '0', '398', '12.35K']
+
+
+def test_a_minute_of_a_bitcoin_has_the_volume_it_had():
+    """0.1312 became 0 before it was formatted, and ten such minutes 1 (the twentieth review)."""
+    from trader.data import glance
+    minutes = [[NOW - 60 * back, 100.0, 101.0, 99.0, 100.0, 0.1312, 100.0, 5] for back in range(30, 0, -1)]
+    said = glance.told(minutes, _days(), {}, NOW)
+    rows = {row[0]: row[5] for row in said['rows']}
+    assert rows['1m'] == 0.1312 and rows['10m'] == pytest.approx(1.312) and any('0.131' in ' '.join(map(str, row)) for row in glance.in_words(said))

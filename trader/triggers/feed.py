@@ -49,10 +49,10 @@ def _positive(value: Any) -> Optional[float]:
 
 def price_of(ticker: Any) -> Optional[Dict[str, Any]]:
     """``{'price', 'bid', 'ask', 'symbol'}`` of a published tick, and ``data`` and ``traded_at`` when it is not live: the last trade; for a
-    currency pair, which has none, the middle of bid and ask. None without it: a lone bid is no price."""
+    currency pair and for spot metal, which have none, the middle of bid and ask. None without it: a lone bid is no price."""
     contract = getattr(ticker, 'contract', None)
     bid, ask, last = (_positive(getattr(ticker, name, None)) for name in ('bid', 'ask', 'last'))
-    price = ((bid + ask) / 2 if bid and ask else None) if getattr(contract, 'secType', '') == 'CASH' else last
+    price = ((bid + ask) / 2 if bid and ask and bid <= ask else None) if getattr(contract, 'secType', '') in ('CASH', 'CMDTY') else last
     if price is None:
         return None
     old = not_live(ticker)

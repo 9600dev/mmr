@@ -5603,7 +5603,7 @@ class MMR:
         stated = next((row for row in rows if row.conId == contract.conId), None)
         if stated is None:
             raise ValueError(f'IBKR did not answer for {contract.symbol} (conId {contract.conId})')
-        return {**self._names(contract), **trading_windows.of_instrument(stated.tradingHours, stated.liquidHours, stated.timeZoneId, dt.datetime.now().astimezone(), alike=contract.secType in ('FUT', 'CASH', 'CMDTY', 'CRYPTO'))}
+        return {**self._names(contract), **trading_windows.of_instrument(stated.tradingHours, stated.liquidHours, stated.timeZoneId, dt.datetime.now().astimezone(), sec_type=contract.secType)}
 
     def glance(self, symbols: List[Union[str, int]], exchange: str = '', currency: str = '', sec_type: str = 'STK') -> List[dict]:
         """Each instrument at a glance (``trader.data.glance``), all of them at once. One that cannot be told has an ``error``."""
