@@ -34,6 +34,7 @@ from trader.sdk import MMR, figure_in_full, market_in_words, pair_in_words, resi
 from typing import Any, Dict, List, NamedTuple, Optional, Sequence, Set, Tuple
 
 import argparse
+import contextlib
 import asyncio
 import json
 import logging
@@ -18504,6 +18505,17 @@ def _resolve_expiration(mmr: MMR, symbol: str, expiration_arg: str | None, defau
     return best
 
 
+@contextlib.contextmanager
+def _a_day_without_options_is_said(mmr: MMR, symbol: str, expiration: str):
+    """``Could not resolve option contract`` of a day on which nothing expires names the days that are listed. Nothing was sent by then."""
+    try:
+        yield
+    except ValueError as unknown:
+        if 'Could not resolve option contract' in str(unknown):
+            mmr.refuse_a_day_without_options(symbol, expiration)
+        raise
+
+
 # ---- news service (~/dev/scraper scraper) integration -----------------------
 
 
@@ -19044,10 +19056,11 @@ def _handle_options(mmr: MMR, args: argparse.Namespace):
             return
         if expiration != args.expiration:
             console.print(f'[dim]Using expiration: {escape(str(expiration))}[/dim]')
-        result = mmr.buy_option(
-            symbol, expiration, args.strike, args.right,
-            args.quantity, limit_price=args.limit, market=args.market,
-        )
+        with _a_day_without_options_is_said(mmr, symbol, expiration):
+            result = mmr.buy_option(
+                symbol, expiration, args.strike, args.right,
+                args.quantity, limit_price=args.limit, market=args.market,
+            )
         _print_trade_result(result, 'BUY', f'{symbol} {expiration} {args.strike}{args.right}', mmr)
 
     elif action == 'sell':
@@ -19061,10 +19074,11 @@ def _handle_options(mmr: MMR, args: argparse.Namespace):
             return
         if expiration != args.expiration:
             console.print(f'[dim]Using expiration: {escape(str(expiration))}[/dim]')
-        result = mmr.sell_option(
-            symbol, expiration, args.strike, args.right,
-            args.quantity, limit_price=args.limit, market=args.market,
-        )
+        with _a_day_without_options_is_said(mmr, symbol, expiration):
+            result = mmr.sell_option(
+                symbol, expiration, args.strike, args.right,
+                args.quantity, limit_price=args.limit, market=args.market,
+            )
         _print_trade_result(result, 'SELL', f'{symbol} {expiration} {args.strike}{args.right}', mmr)
 
     else:

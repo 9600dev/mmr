@@ -7031,6 +7031,7 @@ class MMR:
         except Exception as refused:
             if not self._plan_has_no_options(refused):
                 raise
+            asked = str(expiration or '')
             if not expiration:
                 from trader.tools.chain import nearest_open
                 dates = self.options_expirations(symbol)
@@ -7045,8 +7046,22 @@ class MMR:
                 logger.warning('options chain: IB could not be asked either: %s', ex)
                 raise refused
             if chain.empty:
+                if asked:
+                    self.refuse_a_day_without_options(symbol, asked)
                 raise
             return chain
+
+    def refuse_a_day_without_options(self, symbol: str, expiration: str) -> None:
+        """``-e 2027-01-14`` was answered with the refusal of the plan; nothing expires on that day. Says so, with the days nearest to it."""
+        try:
+            day = dt.date.fromisoformat(expiration)
+            listed = [dt.date.fromisoformat(each) for each in self.options_expirations(symbol)]
+        except Exception as ex:
+            logger.debug('the expirations of %s could not be read: %s', symbol, ex)
+            return
+        if listed and day not in listed:
+            near = sorted(sorted(listed, key=lambda each: abs((each - day).days))[:4])
+            raise ValueError(f'{symbol.upper()} has no options that expire on {day}: the nearest days are {", ".join(map(str, near))} (all of them: options expirations {symbol.upper()})')
 
     @staticmethod
     def _plan_has_no_options(refused: BaseException) -> bool:
@@ -7071,7 +7086,12 @@ class MMR:
         note = 'quotes of IB: no open interest, implied volatility or greeks'
         if len(wanted) > self.IB_CHAIN_MOST:
             try:
-                quote = self.snapshot(symbol, currency='USD', source='ib')
+                try:
+                    quote = self.snapshot(symbol, currency='USD', source='ib')
+                except ValueError as ex:
+                    if 'Could not resolve' not in str(ex):
+                        raise
+                    quote = self.snapshot(symbol, currency='USD', source='ib', sec_type='IND')     # SPX is an index
                 price = next(float(quote[name]) for name in ('last', 'close') if float(quote.get(name) or 0) > 0)
             except Exception as ex:
                 raise ValueError(f'{symbol} {expiration} has {len(wanted)} contracts and IB is asked for {self.IB_CHAIN_MOST} at '

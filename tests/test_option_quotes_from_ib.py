@@ -97,6 +97,46 @@ def test_the_refusal_of_the_plan_stands_where_ib_has_nothing(sdk):
     assert sdk.quoted == []
 
 
+@pytest.mark.parametrize('day, says', [('2027-01-16', 'F has no options that expire on 2027-01-16: the nearest days are 2027-01-15, 2027-01-22 (all of them: options expirations F)'),
+                                       ('20270116', 'F has no options that expire on 2027-01-16: '), (DAY, 'NOT_AUTHORIZED'), ('friday', 'NOT_AUTHORIZED')])
+def test_a_day_on_which_nothing_expires_is_no_matter_of_the_plan(sdk, day, says):
+    """`options chain AAPL -e 2027-01-14`, a Thursday, was answered 'your plan does not include this data' (2026-12-24)."""
+    sdk.listed = []
+    with pytest.raises((ValueError, BadResponse)) as refused:
+        sdk.options_chain('f', day)
+    assert says in str(refused.value) and sdk.quoted == []
+
+
+@pytest.mark.parametrize('side', ['buy', 'sell'])
+@pytest.mark.parametrize('day, says', [('2027-01-16', 'F has no options that expire on 2027-01-16'), (DAY, 'Could not resolve option contract')])
+def test_an_order_of_such_a_day_says_so_too(sdk, monkeypatch, side, day, says):
+    sent = []
+    monkeypatch.setattr(MMR, f'{side}_option', lambda self, *order, **how: sent.append(order) or (_ for _ in ()).throw(ValueError('Could not resolve option contract: F')))
+    args = cli.build_parser().parse_args(['options', side, 'F', '-e', day, '-s', '12.5', '-r', 'C', '-q', '1', '--limit', '0.4'])
+    with pytest.raises(ValueError, match=says):
+        cli._handle_options(sdk, args)
+    assert len(sent) == 1
+
+
+def test_the_expirations_that_cannot_be_read_leave_the_refusal(sdk, monkeypatch):
+    sdk.listed = []
+    monkeypatch.setattr(MMR, 'options_expirations', lambda self, symbol: (_ for _ in ()).throw(ConnectionError('no route')))
+    with pytest.raises(BadResponse, match='NOT_AUTHORIZED'):
+        sdk.options_chain('F', '2027-01-16')
+
+
+def test_the_strikes_of_an_index_are_chosen_by_the_price_of_the_index(sdk, monkeypatch):
+    sdk.listed, asked = [_listed(100 + n, 5.0 + n / 2, 'C') for n in range(100)], []
+
+    def snapshot(self, symbol, sec_type='STK', **words):
+        asked.append(sec_type)
+        if sec_type == 'STK':
+            raise ValueError(f'Could not resolve symbol: {symbol}')
+        return {'last': float('nan'), 'close': 30.0}
+    monkeypatch.setattr(MMR, 'snapshot', snapshot)
+    assert sdk.options_chain('F', DAY).attrs['note'].startswith('the 40 of 100 contracts nearest to 30; ') and asked == ['STK', 'IND']
+
+
 @pytest.mark.parametrize('refusal', [BadResponse('unknown ticker'), TimeoutError('NOT_AUTHORIZED')])
 def test_another_failure_of_the_vendor_is_its_own(sdk, refusal):
     sdk.refusal = refusal
