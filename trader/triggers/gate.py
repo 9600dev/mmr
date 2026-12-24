@@ -71,6 +71,13 @@ ACTS = _each(propose='', approve='', reject='', buy='', sell='', options='buy se
 REDUCES = _each(reject='', cancel='', cancel_all='', close='', close_all_positions='', protect='', triggers='add remove')
 
 
+def commands() -> str:
+    """What there is, for one that asks: `mmr --help` has fifty commands more that are not for it."""
+    def names(some: frozenset) -> str:
+        return ', '.join(sorted(' '.join(filter(None, each)) for each in some))
+    return f'These read: {names(READS)}.\nThese act: {names(ACTS)}.\n`--help` after one of them explains it.'
+
+
 class Read(NamedTuple):
     """A command line as the parser of ``mmr`` reads it; ``text``: it ends there, with its help or a refusal."""
     command: str
@@ -172,7 +179,9 @@ def run(directory: Path, agent: str, command: Any, only_reduces: bool = False) -
     except ValueError as ex:
         return refused(f'the command cannot be read: {ex}')
     words = [word for word in (words[1:] if words[:1] == ['mmr'] else words) if word != '--json']
-    if not words or words[0].startswith('-'):
+    if words in ([], ['--help'], ['-h'], ['help']):
+        return Ran(commands(), False)
+    if words[0].startswith('-'):
         return refused('state a command first, e.g. "orders"; the answer is in JSON without being asked')
     line = read(words)
     if line.text:

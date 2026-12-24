@@ -76,6 +76,7 @@ def test_a_delayed_quote_is_bracketed_by_the_delayed_type_and_then_the_live_type
         wire = Wire()
         pending = asyncio.ensure_future(wire.rx.get_snapshot(BHP, delayed=True))
         req_id, _ = await _answered(wire, pending, BHP.conId)
+        await asyncio.sleep(wire.rx.DELAYED_HELD_S)          # the gateway reads the type when it serves the request
         return wire, req_id
 
     wire, req_id = run_virtual(main)
@@ -198,6 +199,7 @@ def test_the_rpc_quote_reaches_ib_as_the_snapshot_the_caller_asked_for(delayed, 
         pending = asyncio.ensure_future(_api(wire).get_snapshot(MSFT, delayed))
         req_id, ticker = await _answered(wire, pending, MSFT.conId, last=77.0, bid=76.9, ask=77.1,
                                          close=76.0, volume=10.0)
+        await asyncio.sleep(wire.rx.DELAYED_HELD_S)
         return wire, req_id, ticker
 
     wire, req_id, ticker = run_virtual(main)
@@ -206,7 +208,7 @@ def test_the_rpc_quote_reaches_ib_as_the_snapshot_the_caller_asked_for(delayed, 
     assert ticker.last == 77.0
 
 
-@pytest.mark.parametrize('delayed, expected_types', [(False, [1, 1, 1]), (True, [3, 1, 3, 1, 3, 1])])
+@pytest.mark.parametrize('delayed, expected_types', [(False, [1, 1, 1]), (True, [3, 3, 3, 1])])
 def test_a_batch_asks_for_every_contract_as_a_snapshot_of_the_kind_the_caller_asked_for(delayed, expected_types):
     """``Trader.get_snapshots_batch`` hands the whole list and the caller's
     ``delayed`` to ``IBAIORx``; each member is its own one-time snapshot."""
@@ -220,7 +222,9 @@ def test_a_batch_asks_for_every_contract_as_a_snapshot_of_the_kind_the_caller_as
             price = float(contract.conId % 997)
             wire.quote(wire.request_id(contract.conId), bid=price - 0.1, ask=price + 0.1, last=price,
                        close=price - 1.0, volume=float(contract.conId % 89))
-        return wire, await pending
+        rows = await pending
+        await asyncio.sleep(wire.rx.DELAYED_HELD_S)
+        return wire, rows
 
     wire, rows = run_virtual(main)
     assert wire.types() == expected_types

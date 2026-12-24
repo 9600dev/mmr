@@ -575,6 +575,7 @@ scan hot-volume                  # Hot by volume change
 scan --scan-code HOT_BY_OPT_VOLUME # Raw IB scanner code
 scan gainers --above-price 10 --num 30  # Filtered
 scan --instrument ETF.EQ.US --location ETF.EQ.US.MAJOR  # ETFs
+scan active --location STK.AU.ASX    # A whole market outside the US: also STK.JP.TSE, STK.CA, STK.EU.LSE, STK.EU.IBIS
 scan --include-all                # Keep rights/warrants/units (IB stockType RIGHT/WARRANT/UNIT, e.g. 'NMZ RT'); excluded by default. Rows carry last/change_pct/volume from ONE snapshot batch (null when IB has no value)
 ideas                                        # Momentum scan (default; US, TwelveData)
 ideas gap-up                                 # Gap-up preset
@@ -593,7 +594,7 @@ ideas momentum --fundamentals                # Enrich with financial ratios (PE,
 ideas momentum --news --source massive       # Enrich with latest news headline + sentiment (TwelveData has no news)
 ideas mean-reversion --news --fundamentals --source massive   # Full picture: technicals + fundamentals + news
 ideas gap-up -t AAPL MSFT --fundamentals     # Specific tickers with fundamentals
-ideas momentum --location STK.AU.ASX --tickers BHP CBA CSL  # ASX via IB
+ideas momentum --location STK.AU.ASX         # The whole ASX via IB's scanner; or --tickers BHP CBA CSL
 ideas mean-reversion --location STK.AU.ASX --tickers BHP CBA --detail  # ASX with names and news (IB has no fundamentals)
 ideas gap-up --location STK.HK.SEHK --tickers 700 5     # Hong Kong via IB (no leading zeros)
 propose AMD BUY --market --quantity 100 --bracket 180 150 --reasoning "Breakout above resistance"
@@ -667,7 +668,7 @@ IB scanner / resolve_contract  →  get_snapshot (sequential)  →  rank every n
 - Slower (~30-90s) — sequential IB snapshot requests, IB pacing limits
 - Works for any IB-supported market: ASX, TSE, SEHK, EU exchanges, etc.
 - Discovery: IB scanner API (when available) or explicit `--tickers`/`--universe`
-- The IB scanner API may not support all location codes (error 162). When this happens, use `--tickers` to specify symbols explicitly
+- The IB scanner API does not know every location code (error 162) and wants an instrument that belongs to it: `scanned_as` translates. Where it refuses, use `--tickers`
 - Indicators computed locally from history bars (pure pandas) — `compute_rsi()`, `compute_ema()`, `compute_sma()`
 - News from `reqHistoricalNews` (no sentiment). No fundamentals on this path: IBKR removed fundamental data from the TWS API (ib_async 3 has no `reqFundamentalData`), and `--fundamentals` with `--location` is refused with that reason
 - IB news headlines include metadata prefixes like `{A:800015:L:en}...` which are stripped before display
@@ -685,9 +686,9 @@ IB scanner / resolve_contract  →  get_snapshot (sequential)  →  rank every n
 
 ### IB Scanner Location Codes
 
-Common codes: `STK.US.MAJOR` (US), `STK.AU.ASX` (Australia), `STK.CA` (Canada), `STK.HK.SEHK` (Hong Kong), `STK.JP.TSE` (Japan), `STK.EU` (Europe).
+Common codes: `STK.US.MAJOR` (US), `STK.AU.ASX` (Australia), `STK.CA` (Canada), `STK.HK.SEHK` (Hong Kong), `STK.JP.TSE` (Japan), `STK.EU.LSE` (London), `STK.EU.IBIS` (Xetra), `STK.EU` (Europe). Since 2026-12-23 `scan` and `ideas` look at a WHOLE market outside the US: `scan active --location STK.AU.ASX`, `ideas momentum --location STK.EU.LSE`, with no `--tickers`. IB has names of its own for some of these and wants another instrument beside them (`STK.HK.ASX` with `STOCK.HK`): `idea_scanner.scanned_as` says both, and IB's own names are accepted too. A trading filter that denies a market denies it under both names.
 
-The scanner API requires market data subscriptions for the target exchange. If the scanner returns error 162 ("Market Scanner is not configured for one of the chosen locations"), use `--tickers` to provide symbols explicitly — they'll be resolved via `resolve_contract` with the exchange extracted from the location code.
+Prices of a market without a subscription are delayed ones and say so (`market_data`, a warning, `looked_at.delayed`); Hong Kong answers nothing at all without one (error 492). Where IB refuses a scan (162, 492), `--tickers` names the symbols explicitly — they'll be resolved via `resolve_contract` with the exchange of the location code.
 
 When explicit tickers are provided with `--location`, the `min_change_pct`/`max_change_pct` preset defaults are relaxed (the user chose these symbols specifically and shouldn't have them filtered out).
 

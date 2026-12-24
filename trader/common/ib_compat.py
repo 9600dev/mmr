@@ -414,6 +414,23 @@ def _market_data_type(ticker: Any) -> Optional[int]:
         return None
 
 
+def not_live(ticker: Any) -> dict:
+    """``{'market_data': 'delayed', 'traded_at': epoch seconds or None}`` of a quote that is not live, else nothing.
+    A price of fifteen minutes ago moves like any other: only its type says what it is."""
+    kind = {2: 'frozen', 3: 'delayed', 4: 'delayed frozen'}.get(_market_data_type(ticker) or 0)
+    if kind is None:
+        return {}
+    for name in ('delayedLastTimestamp', 'lastTimestamp'):
+        moment = getattr(ticker, name, None)
+        try:
+            seconds = float(moment.timestamp() if hasattr(moment, 'timestamp') else moment or 0)
+        except (TypeError, ValueError):
+            continue
+        if seconds > 0:
+            return {'market_data': kind, 'traded_at': seconds}
+    return {'market_data': kind, 'traded_at': None}
+
+
 def _halt_status(ticker: Any, kind: Optional[int]) -> Optional[float]:
     """The halt status of the quote's OWN type: None when none is reported
     (unset, NaN), the number when there is one, +infinity for a value that is

@@ -2242,6 +2242,7 @@ def build_parser() -> argparse.ArgumentParser:
                                     '  scan hot-volume                 # Hot by volume change\n'
                                     '  scan --scan-code HOT_BY_OPT_VOLUME\n'
                                     '  scan gainers --above-price 10 --num 30\n'
+                                    '  scan active --location STK.AU.ASX   # Australia; also STK.JP.TSE, STK.CA, STK.EU.LSE, STK.EU.IBIS\n'
                                     '  scan --instrument ETF.EQ.US --location ETF.EQ.US.MAJOR',
                              formatter_class=fmt)
     scan_p.add_argument('preset', nargs='?', default=None,
@@ -2249,7 +2250,7 @@ def build_parser() -> argparse.ArgumentParser:
     scan_p.add_argument('--scan-code', default=None,
                          help='Raw IB scan code (overrides preset)')
     scan_p.add_argument('--instrument', default='STK',
-                         help='Instrument type (default: STK)')
+                         help='Instrument type (default: the one that belongs to the location)')
     scan_p.add_argument('--location', default='STK.US.MAJOR',
                          help='Location code (default: STK.US.MAJOR)')
     scan_p.add_argument('--num', '-n', type=_count_arg, default=20,
@@ -3741,6 +3742,8 @@ def _dispatch(mmr: MMR, args: argparse.Namespace) -> bool:
                     not isinstance(result.get(name), (int, float)) or result[name] != result[name] for name in ('bid', 'ask', 'last', 'close')):
                 console.print('[yellow]IB sent no price for it: the account may have no data subscription for this '
                               'instrument, or its market is closed (`mmr logs` has what IB said).[/yellow]')
+            if not _json_mode and result.get('market_data'):
+                console.print(f'[yellow]note: these prices are {escape(result["market_data"])}, not live: 15 minutes or more behind. An order meets another one.[/yellow]')
             if not _json_mode and result.get('price_magnifier'):
                 _print_words(f'note: {_price_unit_note(mmr, args.symbol)}', 'yellow')
 
@@ -19183,9 +19186,8 @@ def _handle_scan(mmr: MMR, args: argparse.Namespace):
     if (df is None or df.empty) and args.location and not args.location.startswith('STK.US'):
         console.print(
             '[yellow]No results.[/yellow] '
-            'IB\'s scanner is usually not configured for non-US exchanges '
-            f'([dim]{escape(str(args.location))}[/dim]) unless your account has explicit '
-            'market-data subscriptions for them.\n'
+            f'IB has nothing for this scan at [dim]{escape(str(args.location))}[/dim]: the market may not have opened, '
+            'or the account has no data for it (Hong Kong needs a subscription).\n'
             f'[dim]Try: [/dim][bold]ideas {escape(str(args.preset or "gainers"))} '
             f'--location {escape(str(args.location))} --tickers SYM1 SYM2 SYM3[/bold]'
         )
@@ -19372,6 +19374,11 @@ def _handle_ideas(mmr: MMR, args: argparse.Namespace):
         # Before the open a gap of yesterday read as one of this morning.
         console.print(f'[dim]Prices, changes and gaps are those of the session of {escape(str(session))}; '
                       f'`--source massive` has the pre-market from 04:00 New York.[/dim]')
+
+    delayed = (looked_at or {}).get('delayed')
+    if delayed:
+        console.print(f'[yellow]Prices of {len(delayed)} name(s) are delayed by 15 minutes or more: this account has no live data '
+                      f'for {escape(str(args.location or "them"))}.[/yellow]')
 
     by_reason: Dict[str, List[str]] = {}
     for row in incomplete:

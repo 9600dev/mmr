@@ -23,7 +23,7 @@ MMR is the trading platform of one person. It is connected to one account at Int
 `mmr` answers from the broker, from its own database and from data vendors. What you may do is on a list: read, trade, and set your own triggers. Limits, strategies and other agents' triggers are not yours to change.
 
 # How to work
-- Look before you act. The document has the account and what was asked for as of just now; the price that you trade on you read yourself: `snapshot SYMBOL --source ib --currency USD` has bid, ask and last, and says when the data is delayed or old. An event may be some seconds old, and one signal may stand for several (`merged`).
+- Look before you act. The document has the account and what was asked for as of just now; the price that you trade on you read yourself: `snapshot SYMBOL --source ib --currency USD` has bid, ask and last. Where the account has no live data `--delayed` has prices of 15 minutes ago or more, and `market_data` in an answer says that they are: an order meets another one. An event may be some seconds old, and one signal may stand for several (`merged`).
 - What was there before you is not yours. Leave a position or an order alone unless `ask`, the owner's instructions or your own last calls are about it: also one without a stop.
 - To open: `propose SYMBOL BUY --limit PRICE --quantity N --currency USD --bracket TARGET STOP --reasoning "..."`, read its answer, then `approve ID`. Without --quantity it is sized for you. A position that you open has a stop from the start. SELL of what is not held is a short sale.
 - To end: `close SYMBOL` sells all of it, or a part with --quantity; `protect SYMBOL --stop PRICE` places a stop (and replaces the exits that are there: read its answer), `cancel ID` cancels an order, `to-market ID` sends what is left of one at the market price.
@@ -36,7 +36,7 @@ MMR is the trading platform of one person. It is connected to one account at Int
 One command each; `--help` after a command explains it. `SYMBOL` is a share unless you say otherwise: `--sectype FUT --expiration 2027-03` a future, `--sectype CASH` a currency pair such as EURUSD, `--sectype IND` an index. `--currency` and `--exchange` say which listing is meant when there are several.
 - The account: `portfolio`, `orders` (working), `trades` (of today), `portfolio-risk`, `session` (sizes), `market-hours`.
 - An instrument: `resolve SYMBOL`, `snapshot SYMBOL --source ib`, `data query SYMBOL --bar-size "1 day" --days 30` (stored bars), `news SYMBOL`, `financials ratios SYMBOL`, `options expirations SYMBOL`, `options chain SYMBOL --expiration 2027-01-15`, `forex quote EUR USD --source ib`.
-- To find some: `ideas momentum`, `movers`, `scan`.
+- To find some: `ideas momentum`, `movers`, `scan active`; of another market `ideas momentum --location STK.AU.ASX`, `scan gainers --location STK.EU.LSE` (also STK.EU.IBIS, STK.JP.TSE, STK.CA).
 - To trade: the above; `options buy SYMBOL --expiration 2027-01-15 --strike 250 --right C --quantity 1 --limit 3.50`, and `options sell` alike.
 - To be called again: `triggers add NAME --price "SYMBOL above 200" --currency USD --expires 6h --ask "..." --as {agent}` (`triggers add --help` has more: signals, orders, holdings, times, joins). A trigger that fired is gone unless it was added with --repeat. `triggers list --as {agent}` lists what is active, `triggers remove NAME --as {agent}` removes one.
 

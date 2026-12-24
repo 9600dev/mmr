@@ -14,7 +14,7 @@ import re
 import time
 from concurrent.futures import ThreadPoolExecutor, as_completed
 from dataclasses import dataclass, field, replace
-from typing import Any, Callable, Dict, List, Optional
+from typing import Any, Callable, Dict, List, Optional, Tuple
 
 import pandas as pd
 
@@ -432,7 +432,34 @@ _LOCATION_EXCHANGE: Dict[str, tuple] = {
     'STK.CA.TSE': ('TSE', 'CAD', {'TSE'}),          # Toronto
     'STK.JP.TSE': ('TSEJ', 'JPY', {'TSEJ'}),         # Tokyo — IB code is TSEJ, not TSE
     'STK.HK.SEHK': ('SEHK', 'HKD', {'SEHK'}),
+    'STK.EU.LSE': ('LSE', 'GBP', {'LSE', 'LSEETF'}),
+    'STK.EU.IBIS': ('IBIS', 'EUR', {'IBIS', 'IBIS2'}),
 }
+
+# What the scanner of IB calls these markets, and what kind of instrument it wants beside them. Read from its own
+# document (reqScannerParameters) and tried, 2026-12-23: STK.AU.ASX is none of its codes (error 162, and it was
+# believed here that Australia cannot be scanned), STK.HK.ASX with STOCK.HK answers; with the STK of the US it
+# refuses every market outside.
+_AT_THE_SCANNER = {'STK.AU.ASX': 'STK.HK.ASX', 'STK.JP.TSE': 'STK.HK.TSE_JPN', 'STK.CA': 'STK.NA.CANADA', 'STK.CA.TSE': 'STK.NA.TSE'}
+_LOCATION_EXCHANGE.update({theirs: _LOCATION_EXCHANGE[ours] for ours, theirs in _AT_THE_SCANNER.items()})
+_SCANNED_AS = {'STK.HK': 'STOCK.HK', 'STK.EU': 'STOCK.EU', 'STK.NA': 'STOCK.NA', 'STK.ME': 'STOCK.ME', 'ETF.EQ': 'ETF.EQ.US', 'ETF.FI': 'ETF.FI.US'}
+
+
+def scanned_as(location: str, instrument: str = 'STK') -> Tuple[str, str]:
+    """``(location, instrument)`` in the words of IB's scanner. An instrument other than the default is the caller's own."""
+    code = (location or '').strip().upper()
+    code = _AT_THE_SCANNER.get(code, code)
+    return code, (_SCANNED_AS.get('.'.join(code.split('.')[:2]), instrument) if instrument in ('', 'STK') else instrument)
+
+
+def location_refused(trading_filter: Any, location: str) -> str:
+    """Why the trading filter does not let this market be scanned, '' if it does. A market is denied under each of its
+    two names, and allowed under each."""
+    code = (location or '').strip().upper()
+    names = [code, *(theirs if ours == code else ours for ours, theirs in _AT_THE_SCANNER.items() if code in (ours, theirs))]
+    refused = {name: why for name in names for allowed, why in [trading_filter.is_allowed('', location=name)] if not allowed}
+    denied = [why for name, why in refused.items() if name in {each.upper() for each in trading_filter.deny_locations}]
+    return denied[0] if denied else next(iter(refused.values())) if len(refused) == len(names) else ''
 
 
 def list_presets() -> pd.DataFrame:
@@ -1592,8 +1619,7 @@ class IBIdeaScanner:
         from trader.trading.trading_filter import TradingFilter
         tf = TradingFilter.load()
         if not tf.is_empty():
-            allowed, reason = tf.is_allowed('', location=location)
-            if not allowed:
+            if reason := location_refused(tf, location):
                 logger.warning('Trading filter blocked location %s: %s', location, reason)
                 return pd.DataFrame()
 
@@ -1634,11 +1660,16 @@ class IBIdeaScanner:
             # Use IB scanner for discovery
             scan_code = PRESET_SCAN_CODES.get(preset, 'TOP_PERC_GAIN')
             try:
+                at_the_scanner, instrument = scanned_as(location)
                 scanner_results = consume(
                     self._rpc.rpc(return_type=list[dict]).scanner_data(
                         scan_code=scan_code,
-                        location_code=location,
-                        num_rows=top_n * 3,
+                        instrument=instrument,
+                        location_code=at_the_scanner,
+                        num_rows=50,        # the most that IB gives, whatever is shown in the end: they are ranked
+                        # The gainers of Sydney are shares of two cents: what the preset leaves out anyway takes no place.
+                        above_price=filters.min_price or 0.0,
+                        above_volume=int(filters.min_volume or 0),
                     )
                 )
             except RuntimeError as ex:
@@ -1666,7 +1697,9 @@ class IBIdeaScanner:
             # IB scanner-discovery path raised NameError. Derive it here too.
             exchange_hint = ''
             _loc_parts = (location or '').split('.')
-            if len(_loc_parts) >= 3:
+            if (location or '').upper() in _LOCATION_EXCHANGE:
+                exchange_hint = _LOCATION_EXCHANGE[(location or '').upper()][0]      # Tokyo is TSEJ, TSE is Toronto
+            elif len(_loc_parts) >= 3:
                 exchange_hint = _loc_parts[2]
             contracts = []
             conid_map: Dict[str, int] = {}  # symbol → conId for news lookup
@@ -1704,6 +1737,7 @@ class IBIdeaScanner:
                             for c in unpriced]
         _names_not_answered([c.symbol for c in contracts], ranked, self.incomplete, 'IB')
         self.looked_at, self.removed = len(ranked), {}
+        self.delayed = sorted(str(snap.get('symbol')) for snap in snapshots if snap.get('market_data'))
         ranked = apply_filters(
             ranked, replace(filters, min_change_pct=None, max_change_pct=None, min_relative_volume=0.0),
             trading_filter=tf if not tf.is_empty() else None, removed=self.removed)

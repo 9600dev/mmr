@@ -15,7 +15,7 @@ from ib_async.contract import Contract
 from ib_async.objects import PortfolioItem, Position
 from ib_async.order import Order, Trade
 from ib_async.ticker import Ticker
-from trader.common.ib_compat import account_money, num, num_or_none, reported
+from trader.common.ib_compat import account_money, not_live, num, num_or_none, reported
 from trader.common.reactivex import SuccessFail
 from trader.data.data_access import PortfolioSummary, SecurityDefinition
 from trader.data.listing_guard import vendor_ticker
@@ -5541,6 +5541,7 @@ class MMR:
             'halted': getattr(ticker, 'halted', float('nan')),
             'exchange': getattr(contract, 'primaryExchange', '') or getattr(contract, 'exchange', ''),
             'currency': getattr(contract, 'currency', ''),
+            **not_live(ticker),              # nothing where it is live
         })])[0]
 
     def snapshot_batch(self, symbols: list[str], exchange: str = '',
@@ -8009,7 +8010,8 @@ class MMR:
             df.attrs['incomplete'] = rows
         # How many names were looked at and what took how many of them out.
         df.attrs['looked_at'] = {'names': getattr(scanner, 'looked_at', 0),
-                                 'removed': dict(getattr(scanner, 'removed', {}))}
+                                 'removed': dict(getattr(scanner, 'removed', {})),
+                                 **({'delayed': scanner.delayed} if getattr(scanner, 'delayed', None) else {})}
         if getattr(scanner, 'session', None):
             df.attrs['looked_at']['session'] = scanner.session
         return df
@@ -8041,17 +8043,18 @@ class MMR:
         stockType, kept) and ``warnings`` (e.g. enrichment failure).
         """
         # Check location against trading filters
+        from trader.tools.idea_scanner import location_refused, scanned_as
         from trader.trading.trading_filter import TradingFilter
         tf = TradingFilter.load()
         if not tf.is_empty():
-            allowed, reason = tf.is_allowed('', location=location_code)
-            if not allowed:
+            if reason := location_refused(tf, location_code):
                 raise ValueError(f'Trading filter blocked location {location_code}: {reason}')
+        at_the_scanner, kind = scanned_as(location_code, instrument)
         results = consume(
             self._rpc.rpc(return_type=list[dict]).scanner_data(
                 scan_code=scan_code,
-                instrument=instrument,
-                location_code=location_code,
+                instrument=kind,
+                location_code=at_the_scanner,
                 # Rights, warrants and units are taken out below: `--num 5`
                 # answered with 2 rows on a day when three led the list. IB
                 # gives 50 rows at most.
@@ -8108,7 +8111,8 @@ class MMR:
                     currency=row.get('currency', '')))
             try:
                 snaps = consume(
-                    self._rpc.rpc(return_type=list[dict]).get_snapshots_batch(contracts, False)
+                    # Live where the account has it, delayed elsewhere: this is looked at and nothing is bought with it.
+                    self._rpc.rpc(return_type=list[dict]).get_snapshots_batch(contracts, True)
                 ) or []
             except Exception as ex:
                 snaps = []
@@ -8119,9 +8123,12 @@ class MMR:
                     quotes[int(s.get('conId'))] = normalize_ib_quote(dict(s))
                 except (TypeError, ValueError):
                     continue
+            old = [str(c.symbol) for c in contracts if quotes.get(c.conId, {}).get('market_data')]
+            if old:
+                warnings.append(f'{"all" if len(old) == len(contracts) else len(old)} of these prices are delayed by 15 minutes or more: this account has no live data for them')
             missing = [c for c in contracts if c.conId not in quotes]
-            if missing and not warnings:
-                why = why_no_quote(self._rpc, missing[0], False)
+            if missing and not any('enrichment failed' in each for each in warnings):
+                why = why_no_quote(self._rpc, missing[0], True)
                 warnings.append(f'no snapshot for {len(missing)} row(s): '
                                 f'{", ".join(str(c.symbol) for c in missing)}'
                                 + (f' - of {missing[0].symbol}: {why}' if why else ''))

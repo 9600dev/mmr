@@ -266,7 +266,8 @@ def refusal_in_words(error: Any) -> Optional[str]:
     if code == NO_MARKET_DATA_SUBSCRIPTION:
         venue = re.search(r"primaryExchange='([^']+)'", contract) or re.search(r"exchange='([^']+)'", contract)
         return ('this IB account has no market data subscription for '
-                + (venue.group(1) if venue else 'this instrument') + ' (IB error 354)')
+                + (venue.group(1) if venue else 'this instrument') + ' (IB error 354)'
+                + ('; prices of 15 minutes ago it does have: --delayed' if 'Delayed market data is available' in said else ''))
     return f'IB refused the request (error {code}): {said}'
 
 

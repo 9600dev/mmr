@@ -125,7 +125,7 @@ class TestScanEnrichment:
         assert mmr._test_rpc.get_snapshots_batch.call_count == 1
         contracts, delayed = mmr._test_rpc.get_snapshots_batch.call_args[0]
         assert [c.conId for c in contracts] == [902535787, 859589334, 111]
-        assert delayed is False
+        assert delayed is True                          # live where the account has it, else delayed and said to be
         assert contracts[2].primaryExchange == 'NYSE' and contracts[0].primaryExchange == ''
         ciit = df.set_index('symbol').loc['CIIT']
         assert ciit['last'] == 2.74
@@ -263,3 +263,64 @@ class TestScannerDataStockType:
         assert rows[0]['localSymbol'] == 'NMZ RT' and rows[0]['tradingClass'] == 'NMZ RT'
         assert rows[1]['longName'] == 'name2'
         assert [r['rank'] for r in rows] == [1, 2, 3]
+
+
+# ── the markets outside the US ───────────────────────────────────────────────
+
+@pytest.mark.parametrize('location, instrument, asked', [
+    ('STK.US.MAJOR', 'STK', ('STK.US.MAJOR', 'STK')), ('STK.AU.ASX', 'STK', ('STK.HK.ASX', 'STOCK.HK')), ('stk.jp.tse', '', ('STK.HK.TSE_JPN', 'STOCK.HK')),
+    ('STK.CA', 'STK', ('STK.NA.CANADA', 'STOCK.NA')), ('STK.EU.LSE', 'STK', ('STK.EU.LSE', 'STOCK.EU')), ('STK.HK.SEHK', 'STK', ('STK.HK.SEHK', 'STOCK.HK')),
+    ('ETF.EQ.US.MAJOR', 'ETF.EQ.US', ('ETF.EQ.US.MAJOR', 'ETF.EQ.US')), ('ETF.EQ.US.MAJOR', 'STK', ('ETF.EQ.US.MAJOR', 'ETF.EQ.US')), ('STK.HK.ASX', 'FUT.HK', ('STK.HK.ASX', 'FUT.HK'))])
+def test_a_market_is_scanned_under_the_names_that_ib_knows(location, instrument, asked):
+    """STK.AU.ASX with STK was answered "not configured" (162), and it was believed that Australia cannot be scanned."""
+    from trader.tools.idea_scanner import scanned_as
+    assert scanned_as(location, instrument) == asked
+
+
+def test_the_scan_asks_for_it_and_says_which_prices_are_delayed(mmr):
+    rpc = mmr._test_rpc
+    rows = rpc.get_snapshots_batch.return_value
+    rpc.get_snapshots_batch.return_value = [{**row, 'market_data': 'delayed', 'traded_at': None} for row in rows]
+    df = mmr.scan(location_code='STK.AU.ASX')
+    assert {key: rpc.scanner_data.call_args[1][key] for key in ('location_code', 'instrument')} == {'location_code': 'STK.HK.ASX', 'instrument': 'STOCK.HK'}
+    assert any('delayed by 15 minutes or more' in each for each in df.attrs['warnings'])
+    rpc.get_snapshots_batch.return_value = rows
+    assert not any('delayed' in each for each in mmr.scan().attrs['warnings'])
+
+
+@pytest.mark.parametrize('stated, scanned, passes', [
+    ({'deny_locations': ['STK.CA']}, 'STK.NA.CANADA', False), ({'deny_locations': ['STK.NA.CANADA']}, 'STK.CA', False), ({'deny_locations': ['STK.CA']}, 'STK.AU.ASX', True),
+    ({'locations': ['STK.AU.ASX']}, 'STK.HK.ASX', True), ({'locations': ['STK.AU.ASX']}, 'STK.US.MAJOR', False)])
+def test_a_market_is_denied_and_allowed_under_each_of_its_names(mmr, monkeypatch, stated, scanned, passes):
+    from trader.trading.trading_filter import TradingFilter
+    monkeypatch.setattr(TradingFilter, 'load', classmethod(lambda cls, *_: cls(**stated)))
+    if passes:
+        mmr.scan(location_code=scanned)
+    else:
+        with pytest.raises(ValueError, match='Trading filter blocked location'):
+            mmr.scan(location_code=scanned)
+        assert not mmr._test_rpc.scanner_data.called
+
+
+def test_ideas_ask_the_scanner_of_ib_for_what_the_preset_would_keep(monkeypatch):
+    """The gainers of Sydney are shares of two cents: 18 of 18 fell to "price below 5", and no idea was left."""
+    from trader.tools.idea_scanner import IBIdeaScanner, IdeaScannerError
+    from trader.trading.trading_filter import TradingFilter
+    monkeypatch.setattr(TradingFilter, 'load', classmethod(lambda cls, *a, **k: TradingFilter()))
+    client = MagicMock()
+    client.rpc.return_value.scanner_data.return_value = []
+    with pytest.raises(IdeaScannerError, match='no results for location'):
+        IBIdeaScanner(client).scan(preset='momentum', location='STK.AU.ASX', top_n=5)
+    asked = client.rpc.return_value.scanner_data.call_args[1]
+    assert (asked['location_code'], asked['instrument'], asked['above_price'], asked['above_volume'], asked['num_rows']) == ('STK.HK.ASX', 'STOCK.HK', 5.0, 500_000, 50)
+
+
+@pytest.mark.parametrize('kind, words', [(1, None), (2, 'frozen'), (3, 'delayed'), (4, 'delayed frozen'), (None, None), (float('nan'), None)])
+def test_a_price_that_is_not_live_says_so(kind, words):
+    """An LLM read a price of Tokyo as the present one: a delayed quote moves like any other."""
+    from types import SimpleNamespace
+
+    from trader.common.ib_compat import not_live
+    ticker = SimpleNamespace(marketDataType=kind, delayedLastTimestamp=None, lastTimestamp=1_798_072_849.0)
+    assert not_live(ticker) == ({} if words is None else {'market_data': words, 'traded_at': 1_798_072_849.0})
+    assert words is None or not_live(SimpleNamespace(marketDataType=kind)) == {'market_data': words, 'traded_at': None}

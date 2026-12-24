@@ -18,6 +18,7 @@ from typing import Any, Callable, Dict, Optional, Set
 import zmq
 from ib_async.contract import Contract
 
+from trader.common.ib_compat import not_live
 from trader.messaging.clientserver import consume, unpack
 
 #: What names a contract, and is kept with a trigger for the next start of the service.
@@ -54,21 +55,8 @@ def price_of(ticker: Any) -> Optional[Dict[str, Any]]:
     price = ((bid + ask) / 2 if bid and ask else None) if getattr(contract, 'secType', '') == 'CASH' else last
     if price is None:
         return None
-    kind = {2: 'frozen', 3: 'delayed', 4: 'delayed frozen'}.get(getattr(ticker, 'marketDataType', None))
-    return {'price': price, 'bid': bid, 'ask': ask, 'symbol': name_of(contract), **({'data': kind, 'traded_at': _traded(ticker)} if kind else {})}
-
-
-def _traded(ticker: Any) -> Any:
-    """When a price that is not live was one: epoch seconds, or that nobody says."""
-    for name in ('delayedLastTimestamp', 'lastTimestamp'):
-        moment = getattr(ticker, name, None)
-        try:
-            seconds = moment.timestamp() if hasattr(moment, 'timestamp') else float(moment or 0)
-        except (TypeError, ValueError):
-            continue
-        if seconds > 0:
-            return seconds
-    return 'not known'
+    old = not_live(ticker)
+    return {'price': price, 'bid': bid, 'ask': ask, 'symbol': name_of(contract), **({'data': old['market_data'], 'traded_at': old['traded_at'] or 'not known'} if old else {})}
 
 
 class PriceFeed:

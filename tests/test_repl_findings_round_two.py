@@ -103,6 +103,8 @@ def test_other_words_of_ib_keep_their_text_and_other_errors_are_not_ibs():
         'IB refused the request (error 200): No security definition')
     assert refusal_in_words(Exception(IBAIORxError(3, 354, 'not subscribed', None))) == (
         'this IB account has no market data subscription for this instrument (IB error 354)')
+    assert refusal_in_words(Exception(IBAIORxError(3, 354, 'not subscribed.Delayed market data is available.8306 TSEJ', None))) == (
+        'this IB account has no market data subscription for this instrument (IB error 354); prices of 15 minutes ago it does have: --delayed')
     assert refusal_in_words(ValueError('errorCode: 354')) is None
 
 

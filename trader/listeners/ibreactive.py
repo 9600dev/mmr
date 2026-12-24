@@ -14,7 +14,7 @@ from reactivex.observable import Observable
 from reactivex.observer import AutoDetachObserver, Observer
 from reactivex.subject import Subject
 from trader.common.ib_compat import (
-    forget_unanswered, new_ib, num, place_order_checked, withdrawing_unanswered_startup_requests,
+    forget_unanswered, new_ib, not_live, num, place_order_checked, withdrawing_unanswered_startup_requests,
 )
 from trader.common.listener_helpers import Helpers
 from trader.common.logging_helper import setup_logging
@@ -558,8 +558,7 @@ class IBAIORx():
             # live, one this pass has no record of - is requested as before.
             delayed = self._made_as_delayed(c)
             try:
-                if delayed:
-                    self.ib.reqMarketDataType(3)
+                self._ask_for(delayed)
                 try:
                     self._contracts_source.call_event_subscriber_sync(
                         lambda c=c: self.ib.reqMktData(
@@ -569,11 +568,49 @@ class IBAIORx():
                     self._note_stream_made(hash(c))
                 finally:
                     if delayed:
-                        self.ib.reqMarketDataType(1)        # the bracket's close: back to live
+                        self._live_again()                  # the bracket's close: back to live
             except Exception as ex:
                 logging.warning('10197 resubscribe failed for %s: %s',
                                 getattr(c, 'symbol', c), ex)
         return len(contracts)
+
+    # IB looks at the market-data type when it SERVES a request, not when the request arrives: 0.3 s later for one,
+    # 0.8 s for the last of three (paper gateway, 2026-12-23). The type was put back to live in the same breath, so
+    # every request for delayed data was one for live data: 354, "not subscribed", for whatever it was asked for.
+    DELAYED_HELD_S = 3.0
+
+    def _ask_for(self, delayed: bool) -> None:
+        """Before a request: delayed data are accepted for it, or - while they still are, for one before it - live again.
+        A live request that finds the connection as it was left sends nothing, as always."""
+        was_held = self._delayed_no_longer_held()
+        if delayed:
+            logging.debug('reqMarketDataType(3)')
+            self.ib.reqMarketDataType(3)
+        elif was_held:
+            self.ib.reqMarketDataType(1)
+
+    def _delayed_no_longer_held(self) -> bool:
+        held, self._delayed_held = self.__dict__.get('_delayed_held'), None
+        if held is not None:
+            held.cancel()
+        return held is not None
+
+    def _live_again(self) -> None:
+        """After a request for delayed data: when IB has served it."""
+        connection = getattr(self.ib.client, '_startTime', None)
+
+        def live() -> None:
+            self._delayed_held = None
+            try:
+                if getattr(self.ib.client, '_startTime', None) == connection:       # another one was given its type when it was made
+                    self.ib.reqMarketDataType(1)
+                    logging.debug('reqMarketDataType(1)')
+            except Exception as ex:                         # noqa: BLE001 - no connection: the next one sets its own type
+                logging.debug('the market-data type was not put back: %s', ex)
+        try:
+            self._delayed_held = asyncio.get_running_loop().call_later(self.DELAYED_HELD_S, live)
+        except RuntimeError:                                # no loop, nothing to wait in
+            live()
 
     def _made_as_delayed(self, contract: Contract) -> bool:
         """Whether the recorded stream of ``contract`` was made as delayed.
@@ -983,13 +1020,7 @@ class IBAIORx():
     ) -> Observable[IBAIORxError]:
         generic_tick_list = ''.join(str(int(x)) for x in tick_list)
 
-        if delayed:
-            # 1 = Live
-            # 2 = Frozen
-            # 3 = Delayed
-            # 4 = Delayed frozen
-            logging.debug('reqMarketDataType(3)')
-            self.ib.reqMarketDataType(3)
+        self._ask_for(delayed)              # 1 = live, 2 = frozen, 3 = delayed, 4 = delayed frozen
 
         # reqMktData immediately returns with an empty ticker
         # and starts the subscription
@@ -1018,8 +1049,7 @@ class IBAIORx():
             self._shortable_readers.pop(stream_key, None)
 
         if delayed:
-            self.ib.reqMarketDataType(1)
-            logging.debug('reqMarketDataType(1)')
+            self._live_again()
 
         def filter_reqid(error: IBAIORxError):
             return error.reqId == reqId
@@ -1070,13 +1100,7 @@ class IBAIORx():
         """
         generic_tick_list = ''.join(str(int(x)) for x in tick_list)
 
-        if delayed:
-            # 1 = Live
-            # 2 = Frozen
-            # 3 = Delayed
-            # 4 = Delayed frozen
-            logging.debug('reqMarketDataType(3)')
-            self.ib.reqMarketDataType(3)
+        self._ask_for(delayed)              # 1 = live, 2 = frozen, 3 = delayed, 4 = delayed frozen
 
         # reqMktData immediately returns with an empty ticker
         # and starts the subscription
@@ -1101,8 +1125,7 @@ class IBAIORx():
                 self._shortable_readers.pop(stream_key, None)
 
         if delayed:
-            self.ib.reqMarketDataType(1)
-            logging.debug('reqMarketDataType(1)')
+            self._live_again()
 
         def filter_contract(ticker):
             return self._filter_contract(contract, ticker)
@@ -1364,10 +1387,10 @@ class IBAIORx():
         # reqMarketDataType(1) every time is cheap and idempotent.
         if not delayed:
             try:
+                self._delayed_no_longer_held()
                 self.ib.reqMarketDataType(1)
             except Exception:
                 pass
-
 
         # Two-phase completion semantics:
         #   - ``_first_event`` fires on the FIRST ticker update from IB
@@ -1854,7 +1877,7 @@ class IBAIORx():
                     'currency': contract.currency,
                     'bid': ticker.bid, 'ask': ticker.ask, 'last': ticker.last,
                     'open': ticker.open, 'high': ticker.high, 'low': ticker.low,
-                    'close': ticker.close, 'volume': ticker.volume,
+                    'close': ticker.close, 'volume': ticker.volume, **not_live(ticker),
                 }
             except Exception as ex:
                 # 10197 = competing live session (TWS open). Surface once,

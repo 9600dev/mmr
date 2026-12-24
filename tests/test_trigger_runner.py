@@ -426,7 +426,7 @@ def test_what_an_llm_may_type(opened, line):
     'risk --max-open-orders 99', 'filter reset', 'filter deny X -- --help', 'session set risk aggressive', 'strategies deploy x --conids 1', 'strategies enable x',
     'reservations settle a 1 2 --reason x --attest', 'restore-ack --reason x --attest', 'triggers run --with claude', 'triggers wait', 'triggers limit --max-per-day 999', 'listen F', 'depth F',
     'watch', 'stream F', 'logs', 'data compact --apply', 'data audit --update-baseline', 'sweep watch 3', 'backtest -s x.py --class X --conids 1', 'strategies backtest x', 'universe delete x',
-    'data download F', '--json=1 orders', '-h', '', '"', 'exit', 'triggers add x --signal any --expires 1h --as other', 'triggers remove x --as other', 'triggers remove x --a other',
+    'data download F', '--json=1 orders', '-v orders', '"', 'exit', 'triggers add x --signal any --expires 1h --as other', 'triggers remove x --as other', 'triggers remove x --a other',
     'triggers list --as other'])
 def test_what_an_llm_may_not_type(opened, line):
     """`filter deny X -- --help` denied X: the word `--help` alone was enough to be let through."""
@@ -528,6 +528,13 @@ def test_once_it_is_shut_nothing_begins(opened, monkeypatch):
     go.set()
     starting.join(10), shutting.join(10)
     assert order == ['started', 'shut'] and 'this call is over' in _refused('approve 4', opened.path) and len(opened.ran) == 1
+
+
+@pytest.mark.parametrize('asked', ['--help', 'mmr --help', '-h', 'help', ''])
+def test_who_asks_what_there_is_is_told(tmp_path, asked):
+    """Two of three LLMs began with it and were told to state a command first."""
+    said = gate.run(tmp_path, 'me', asked)
+    assert not said.failed and 'orders' in said.text and 'options buy' in said.text and 'strategies deploy' not in said.text and gate.Actions(tmp_path).lines() == []
 
 
 def test_two_commands_at_once_are_two_commands(tmp_path):
