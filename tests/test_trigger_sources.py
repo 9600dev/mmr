@@ -19,6 +19,7 @@ from trader.data.execution_journal import ExecutionJournal
 from trader.data.signal_log import path_of
 from trader.triggers import service as services
 from trader.triggers.book import TriggerBook
+from trader.triggers.conditions import leaves, parse
 from trader.triggers.service import TriggerService
 
 T0 = 1_000_000.0
@@ -60,6 +61,8 @@ class _Desk:
 
     def close(self):
         self.service.book.close()
+        for each in self.service.workers.values():
+            each.shutdown()
         for each in self.service.opened.values():
             each.close()
 
@@ -76,17 +79,27 @@ def _on_a_desk(play):
     return asyncio.run(main())
 
 
-def _after_an_outage(when, rows, looks, cooldown=0.0, at_once=500):
-    """When it fires if the service looks at these seconds only."""
+def _after_an_outage(when, rows, looks, cooldown=0.0, at_once=500, locked={}):
+    """When it fires if the service looks at these seconds only. ``rows``: in the order in which they were written."""
     async def play(desk, now):
         service, left = desk.service, list(rows)
         services.EVENTS_AT_ONCE = at_once
         service.book.add('default', 't', {'when': when, 'expires_s': 7200, 'repeat': True, 'cooldown_s': cooldown or None}, T0)
-        for look in looks:
+        for number, look in enumerate(looks):
             now[0] = T0 + look
             desk.write(*[row for row in left if row[0] <= look], complete=look)
             left = [row for row in left if row[0] > look]
             await service.ask_trader()
+            if number in locked:                             # one of the two cannot be read just now
+                read = service._rows_after
+
+                def rows_after(kind, *more):
+                    if kind == locked[number]:
+                        raise sqlite3.OperationalError('database is locked')
+                    return read(kind, *more)
+                service._rows_after = rows_after
+                await service.read_logs()
+                service._rows_after = read
             await service.read_logs()
             await service.pass_time()
         return desk.fired
@@ -101,6 +114,26 @@ def test_the_signal_and_the_fill_that_belong_together_after_an_outage():
     """Signals at 1 and 6, fills at 5 and 11: two pairs. The log of signals was read first, and 5 and 6 were the only one."""
     when, rows = {'all': [A, FILLED], 'within': '6s', 'same_symbol': False}, [(1, 'a', 1), (5, 'filled', 1), (6, 'a', 1), (11, 'filled', 1)]
     assert _after_an_outage(when, rows, range(1, 30)) == [5, 11] == _after_an_outage(when, rows, [60])
+    for source in ('order', 'signal'):
+        assert _after_an_outage(when, rows, [60], locked={0: source}) == [5, 11]
+
+
+def test_fills_that_were_written_in_another_order_than_they_were_made():
+    """Signals at 5 and 11, and fills of 6 and of 1 in this order: two pairs, and there was one."""
+    when = {'all': [A, FILLED], 'within': '6s', 'same_symbol': False}
+    assert _after_an_outage(when, [(5, 'a', 1), (11, 'a', 1), (6, 'filled', 1), (1, 'filled', 1)], [60]) == [5, 11]
+
+
+def test_what_did_not_come_is_told_before_what_came_after_it():
+    """Nothing followed the signal of 1 by 16, and at 20 an order was cancelled. With a rest of 40 s it is told of 16; after an outage it was 20, and 16 as well."""
+    when, rows = {'any': [{'after': A, 'unless': FILLED, 'within': 15}, {'order': 'cancelled'}]}, [(1, 'a', 1), (20, 'cancelled', 1)]
+    assert _after_an_outage(when, rows, range(1, 30), 40) == [16] == _after_an_outage(when, rows, [60], 40)
+
+
+def test_a_silence_after_hundreds_of_signals():
+    """200 signals half a minute apart, and nothing for 20 s after each: it was told 225 times, of 40 as well, though one came at 30."""
+    when, rows = {'no': A, 'for': 20}, [(30 * number, 'a', 1) for number in range(1, 201)]
+    assert _after_an_outage(when, rows, [6003]) == [20, *(30 * number + 20 for number in range(1, 200))]
 
 
 def test_a_rest_leaves_out_what_came_in_it_and_nothing_before_it():
@@ -110,24 +143,35 @@ def test_a_rest_leaves_out_what_came_in_it_and_nothing_before_it():
 
 _WHEN = st.sampled_from([
     {'any': [A, FILLED]}, {'all': [A, FILLED], 'within': 20, 'same_symbol': False}, {'then': [A, FILLED], 'within': 30}, {'then': [FILLED, A], 'within': 30, 'same_symbol': False},
-    {'after': A, 'unless': FILLED, 'within': 15}, {'any': [{'after': A, 'unless': FILLED, 'within': 15}, {'order': 'cancelled'}]}, {'count': {'any': [A, FILLED]}, 'times': 3, 'within': 60, 'same_symbol': False},
+    {'after': A, 'unless': FILLED, 'within': 17}, {'any': [{'after': A, 'unless': FILLED, 'within': 17}, {'order': 'cancelled'}]}, {'any': [{'no': A, 'for': 32}, FILLED]}, {'any': [{'no': A, 'for': 22}, {'no': FILLED, 'for': 42}]}, {'count': {'any': [A, FILLED]}, 'times': 3, 'within': 60, 'same_symbol': False},
     {'then': [A, {'order': 'cancelled'}, {'time': 'every 1m'}], 'within': '3m', 'same_symbol': False}, {'all': [A, {'time': 'every 1m'}], 'within': 50}])
 
 
+# Every five seconds something can happen, and what does not come is complete three seconds before the next: live it is known after two.
+_ROWS = st.lists(st.tuples(st.integers(1, 48).map(lambda n: 5 * n), st.sampled_from(['a', 'b', 'filled', 'cancelled']), st.integers(1, 2)), max_size=14, unique_by=lambda row: row[0])
+
+
 @settings(max_examples=40, deadline=None)
-@given(_WHEN, st.lists(st.tuples(st.integers(1, 240), st.sampled_from(['a', 'b', 'filled', 'cancelled']), st.integers(1, 2)), max_size=12, unique_by=lambda row: row[0]),
-       st.lists(st.integers(1, 250), max_size=3), st.sampled_from([0, 40]), st.sampled_from([2, 3, 500]))
-def test_two_logs_say_the_same_whenever_they_are_read(when, rows, looks, cooldown, at_once):
-    rows = sorted(rows)
-    assert sorted(_after_an_outage(when, rows, [*sorted(set(looks)), 260], cooldown, at_once)) == sorted(_after_an_outage(when, rows, [*range(1, 260, 2), 260], cooldown))
+@given(_WHEN, _ROWS, st.randoms(use_true_random=False), st.lists(st.integers(1, 250), max_size=3), st.sampled_from([0, 40]), st.sampled_from([3, 100]), st.sampled_from([{}, {0: 'order'}, {0: 'signal', 1: 'order'}]))
+def test_two_logs_say_the_same_whenever_they_are_read(when, rows, chance, looks, cooldown, at_once, locked):
+    looks, written = [*sorted(set(looks)), 260], sorted(rows)
+    if at_once == 100:                                       # what is heard of late is written late, all within one reading
+        chance.shuffle(written)
+    live = _after_an_outage(when, sorted(rows), [*range(1, 260), 260], cooldown)
+    assert sorted(_after_an_outage(when, written, looks, cooldown, at_once, locked)) == sorted(live)
 
 
 def test_a_log_that_cannot_be_read_does_not_hold_up_the_other():
+    """For ten seconds it does, of who asks for both: it is most often a moment."""
     async def play(desk, now):
+        desk.service.TROUBLE_AFTER_S = 0.2
         desk.service.book.add('default', 't', {'when': {'any': [A, FILLED]}, 'expires_s': 7200, 'repeat': True}, T0)
         now[0] = T0 + 50
         desk.write((10, 'a', 1), complete=50)
         Path(desk.path + '.execution.sqlite3').unlink()
+        await desk.service.read_logs()
+        assert desk.fired == []
+        await asyncio.sleep(0.3)
         await desk.service.read_logs()
         return desk.fired
     assert _on_a_desk(play) == [10]
@@ -208,12 +252,19 @@ def test_an_order_that_is_over_is_not_waited_for():
     """`no order filled #1934 for 10m` was set a second after it had been filled, and after ten minutes said that it was not."""
     async def play(desk, now):
         now[0] = T0 + 100
-        desk.write((10, 'filled', 1, {'order_id': 1934}), (20, 'filled', 1, {'order_id': 7, 'remaining': 3, 'status': 'Submitted'}), complete=100)
+        more = [(30, 'filled', 9, {'order_id': 100 + number}) for number in range(5001)]
+        desk.write((10, 'filled', 1, {'order_id': 1934, 'broker_identity': 'X:perm:1'}), (20, 'filled', 1, {'order_id': 7, 'remaining': 3, 'status': 'Submitted'}),
+                   (21, 'filled', 1, {'order_id': 17, 'broker_identity': 'X:perm:2'}), (22, 'filled', 2, {'order_id': 17, 'broker_identity': 'X:perm:3', 'remaining': 3, 'status': 'Submitted'}), *more, complete=100)
         service, newest = desk.service, desk.service._newest('order')
-        with pytest.raises(ValueError, match='order 1934 is over: it was filled at .* Nothing more comes of it'):
-            service._is_not_over(1934, newest)
-        service._is_not_over(7, newest), service._is_not_over(1, newest)
-        service._is_not_over(1934, newest - 2)               # it comes after the row up to which was looked: it is an event
-        now[0] = T0 + 10 + 86401
-        service._is_not_over(1934, newest)                   # the number of another day's order
+
+        def asked(number, symbol='', up_to=newest):
+            return service._is_not_over(leaves(parse({'order': 'filled', 'order_id': number, **({'symbol': symbol} if symbol else {})}))[0], up_to)
+        for later in (0, 40 * 86400):                        # however many rows ago, and however long
+            now[0] = T0 + 100 + later
+            with pytest.raises(ValueError, match='order 1934 is over: it was filled at .* Nothing more comes of it'):
+                asked(1934)
+        assert asked(7) is None and asked(1) is None and asked(1934, up_to=0) is None        # it comes after the row up to which was looked: it is an event
+        assert 'another order 17 was filled at' in asked(17) and asked(17, 'S2') is None     # one of the two goes on
+        with pytest.raises(ValueError, match='order 17 is over'):
+            asked(17, 'S1')
     _on_a_desk(play)

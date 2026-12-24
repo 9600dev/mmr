@@ -615,7 +615,8 @@ def leaf_in_words(leaf: Leaf) -> str:
     if leaf.kind not in (PRICE, POSITION):
         return ' '.join(part for part in ('' if leaf.kind == TIME else leaf.kind, leaf.subject, leaf.action, '' if leaf.order_id is None else f'#{leaf.order_id}',
                                           leaf.symbol and f'of {leaf.symbol}', leaf.strategy and f'by {leaf.strategy}') if part)
-    return f'{"the holding " if leaf.kind == POSITION else ""}{leaf.subject} {leaf.test.replace("_pct", "")} {figure(leaf.level)}{"%" if leaf.test.endswith("_pct") else ""}{f" within {leaf.within:g} s" if leaf.within else ""}'
+    which = ' '.join((leaf.subject, *(value for _name, value in leaf.listing)))              # ES of March is not ES of June
+    return f'{"the holding " if leaf.kind == POSITION else ""}{which} {leaf.test.replace("_pct", "")} {figure(leaf.level)}{"%" if leaf.test.endswith("_pct") else ""}{f" within {leaf.within:g} s" if leaf.within else ""}'
 
 
 # ── what an event is to a leaf ───────────────────────────────────────────────

@@ -7,6 +7,7 @@ tests/test_trigger_conditions.py, the inbox tests/test_trigger_book.py, the runn
 import asyncio
 import datetime as dt
 import json
+import re
 import threading
 import time
 from types import SimpleNamespace
@@ -871,6 +872,7 @@ def test_prices_that_waited_are_looked_at_with_their_times_and_none_is_made_up(s
 
 
 def test_what_is_given_up_of_a_backlog_is_said(served, mmr, monkeypatch):
+    before = time.time()
     monkeypatch.setattr(services, 'PRICES_AT_ONCE', 5)
     served.feed.first = {'AAPL': 100.0}
     mmr('add', 'x', '--expires', '1h', '--when-busy', 'batch:0.1', '--when', '{"after": {"signal": "any"}, "unless": {"price": "AAPL", "above": 200}, "within": "1s", "same_symbol": false}')
@@ -883,7 +885,10 @@ def test_what_is_given_up_of_a_backlog_is_said(served, mmr, monkeypatch):
         served.feed.price(contract, price)
     held.set()
     call = mmr('wait', '--timeout', '10')
-    assert 'came faster than they could be' in call['trouble']['prices that were not looked at'] and 'the price of AAPL got there' in call['signals'][0]['not_known'][0]
+    assert 'came faster than they could be' in call['trouble']['prices that were not looked at']
+    said = re.fullmatch('whether the price of AAPL got there (?:at (.*)|between (.*) and (.*)): nobody could see it then', call['signals'][0]['not_known'][0])
+    begins, ends = (dt.datetime.fromisoformat(each).timestamp() for each in ((said[1], said[1]) if said[1] else (said[2], said[3])))
+    assert before - 1 <= begins <= ends <= time.time() and ends - begins <= 1
 
 
 def test_a_fill_that_is_heard_of_after_an_outage_counts_as_from_when_it_was(served, mmr):
@@ -1193,6 +1198,9 @@ def test_what_is_attached_is_about_all_that_fired_however_it_is_spelled(ran):
     option, share = event('F', 'OPT', exchange='SMART'), event('GM')
     answers = command.attached([{'attach': ['snapshot F --currency USD', 'snapshot f --currency USD', 'orders'], 'found': [{'events': [option, share]}]}])
     assert all('no command finds it by its symbol' in answers[line]['error'] for line in ('snapshot F --currency USD', 'snapshot f --currency USD')) and len(ran) == 1
+    ran.clear()
+    answers = command.attached([{'attach': ['snapshot F --currency {currency}', 'snapshot {symbol} --currency {currency}'], 'found': [{'events': [option, share, event('F')]}]}])
+    assert all('no command finds it by its symbol' in each['error'] for each in answers.values() if 'error' in each) and sorted(line[-3] for line in ran) == ['F', 'GM']       # what is filled in is of the one it is filled in for
     assert 'another listing' in command.attached([{'attach': ['news bhp'], 'found': [{'events': [event('BHP', currency='AUD', exchange='ASX')]}]}])['news bhp']['error']
 
 

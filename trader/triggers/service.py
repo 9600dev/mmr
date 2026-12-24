@@ -17,7 +17,7 @@ import datetime as dt
 import fnmatch
 import functools
 import hashlib
-import heapq
+import itertools
 import json
 import logging
 import math
@@ -41,7 +41,7 @@ from trader.triggers.feed import PriceFeed, contract_record, name_of
 
 DEFAULT_PORT = 42007
 MAX_STREAMS = 30                     # IB gives about 100 market-data lines, and strategies and holdings need theirs
-EVENTS_AT_ONCE = 500
+EVENTS_AT_ONCE = 100                 # of each log, in one transaction: nobody else gets a turn meanwhile
 PRICES_AT_ONCE, PRICES_IN_A_ROW = 20_000, 100      # that wait for this loop: IB sends four a second of each instrument at most; and that it looks at before others get a turn
 CURRENCIES = frozenset('USD EUR GBP JPY AUD CAD CHF NZD SEK NOK DKK HKD SGD CNH MXN ZAR PLN HUF CZK ILS TRY KRW INR AED SAR'.split())
 NOT_THERE_S = 600.0                  # what the catalogue does not know is not asked of it again for so long
@@ -49,6 +49,7 @@ MAX_WAIT_S = 25.0                    # of one request; the command asks again
 # A runner says that it is there every ten seconds. Its LLM can do nothing more when it could not say so for 45, and
 # a command that was under way then ends within 120: after 180 nothing of it is left, and another may take over.
 RUNNER_HOLDS_S = 180.0
+_SOURCES = {SIGNAL: 'signals', ORDER: 'orders'}
 _EVENTS = {'SIGNAL': SIGNAL, 'ORDER_FILLED': 'filled', 'ORDER_CANCELLED': 'cancelled', 'ORDER_REJECTED': 'rejected'}
 _LOGS = {SIGNAL: ('SELECT id, payload FROM signals WHERE id > ? ORDER BY id LIMIT ?', 'SELECT MAX(id) FROM signals'),
          ORDER: ("""SELECT rowid, payload, (SELECT json_extract(receipt.payload, '$.time') FROM broker_execution_receipts AS receipt WHERE json_valid(event.payload) AND json_valid(receipt.payload) AND receipt.identity =
@@ -116,7 +117,7 @@ def instrument_of(listing: Dict[str, Any]) -> Dict[str, Any]:
 
 
 class _Rows(NamedTuple):
-    rows: List[Tuple[float, str, int, Optional[Dict[str, Any]]]]         # (when, kind, its number in the log, the event)
+    rows: List[Tuple[float, str, int, Optional[Dict[str, Any]], str]]    # as ``TriggerBook.rows`` takes them, in the order of the log
     has_more: bool
     read_to: Optional[float]                                             # up to when the log had all there was
 
@@ -176,6 +177,7 @@ class TriggerService:
         server = RPCServer(instance=TriggerServiceApi(self), zmq_rpc_server_address=self.address, zmq_rpc_server_port=self.port)
         await server.serve()
         logging.info('trigger_service answers on %s:%s; %s trigger(s) are active', self.address, self.port, len(self.book.active()))
+        await self._try('trader_service', 5.0, self.ask_trader)          # what a price did while this was not running is not known: that comes before what the logs have
         try:
             await asyncio.gather(self._every(0.5, 'logs', self.read_logs),
                                  self._every(5.0, 'trader_service', self.ask_trader),
@@ -325,16 +327,20 @@ class TriggerService:
                 return 0
             raise
 
-    def _is_not_over(self, order_id: int, newest: int) -> None:
-        """``ValueError`` where the log has the end of this order: it does not come again, and "not filled yet" would be untrue. Of the last
-        day only: IB gives a number again."""
+    def _is_not_over(self, leaf: conditions.Leaf, newest: int) -> Optional[str]:
+        """``ValueError`` where all that the log has under this number has ended: it does not come again, and "not filled yet" would be untrue.
+        IB gives a number again to another client and in another year: of two where one goes on, which has ended is only said."""
+        orders: Dict[Any, Dict[str, Any]] = {}
         with contextlib.suppress(FileNotFoundError, sqlite3.Error):
-            row = self._log(ORDER).execute("""SELECT payload FROM broker_event_outbox WHERE rowid BETWEEN ? AND ? AND json_valid(payload)
-                AND json_extract(payload, '$.order_id') = ? ORDER BY rowid DESC LIMIT 1""", [newest - 5000, newest, order_id]).fetchone()
-            event = recorded_event(row[0]) if row else None
-            if event is not None and event['kind'] in ORDER_ENDS and self.clock() - event['at'] < 86400:
-                raise ValueError(f'order {order_id} is over: it was {event["kind"]} at {dt.datetime.fromtimestamp(event["at"]):%H:%M:%S on %d %b}'
-                                 f' ({event["action"]} {event["symbol"]}). Nothing more comes of it')
+            for (payload,) in self._log(ORDER).execute("""SELECT payload FROM broker_event_outbox WHERE rowid <= ? AND json_valid(payload)
+                    AND json_extract(payload, '$.order_id') = ? ORDER BY rowid""", [newest, leaf.order_id]):
+                event = recorded_event(payload)
+                if event is not None and (not leaf.symbol or leaf.symbol.upper() == event['symbol'].upper()) and orders.get(event.get('_order'), {}).get('kind') not in ORDER_ENDS:
+                    orders[event.get('_order')] = event
+        over = [f'was {event["kind"]} at {dt.datetime.fromtimestamp(event["at"]):%H:%M:%S on %d %b %Y} ({event["action"]} {event["symbol"]})' for event in orders.values() if event['kind'] in ORDER_ENDS]
+        if over and len(over) == len(orders):
+            raise ValueError(f'order {leaf.order_id} is over: it {over[-1]}. Nothing more comes of it. If you mean another one: state its symbol, or leave the number out')
+        return f'another order {leaf.order_id} {over[-1]}: if you mean that one, nothing more comes of it' if over else None
 
     def _complete(self) -> float:
         """Up to when the strategy service says that the log of signals has all of them."""
@@ -344,23 +350,26 @@ class TriggerService:
     async def read_logs(self) -> None:
         """All that is new in both logs, in the order in which it happened: after a restart there are hours of each, and which signal a
         fill belongs to, or what a rest leaves out, depends on it. Only when that is all is it known what did not happen, and only up to
-        where a log is complete: the strategy service says it of the signals, trader_service of what becomes of orders. One that cannot be
-        read does not hold up the other."""
+        where a log is complete: the strategy service says it of the signals, trader_service of what becomes of orders."""
         try:
-            while True:
+            has_more = True
+            while has_more:
                 logs: Dict[str, _Rows] = {}
-                for kind, what in ((SIGNAL, 'signals'), (ORDER, 'orders')):
+                for kind, what in _SOURCES.items():
                     await self._try(what, 0.5, functools.partial(self._read_log, kind, logs))
+                    # One that cannot be read for a moment is waited for by who asks for both. Later it does not hold up the other.
+                    if (kind not in logs and self.loop.time() - self.failing_since.get(what, -math.inf) < self.TROUBLE_AFTER_S
+                            and any(_SOURCES.keys() <= each.kinds for each in self.book.active())):
+                        return
                 # Of one that has more than this, the next row can be from just after its last here.
-                certain = min((log.rows[-1][0] for log in logs.values() if log.has_more), default=math.inf)
-                for at, kind, number, what_it_says in heapq.merge(*(log.rows for log in logs.values()), key=lambda row: row[0]):
-                    if at > certain:
-                        break
-                    self._row(kind, number, what_it_says)
+                certain = min((max(row[0] for row in log.rows) for log in logs.values() if log.has_more), default=math.inf)
+                now = [list(itertools.takewhile(lambda row: row[0] <= certain, log.rows)) for log in logs.values()]
+                read_to = {kind: log.read_to for kind, log in logs.items() if log.read_to is not None}
+                if any(now):
+                    self._fired(self.book.rows([row for rows in now for row in rows], {rows[-1][1]: rows[-1][2] for rows in now if rows}, read_to, self.clock()))
                     await asyncio.sleep(0)          # whoever waits for an answer, or says that it is there, gets a turn
-                if certain == math.inf:
-                    self.read_to.update({kind: log.read_to for kind, log in logs.items() if log.read_to is not None})
-                    return
+                has_more = certain < math.inf
+            self.read_to.update(read_to)
         finally:
             self.has_read_logs = True
 
@@ -377,12 +386,11 @@ class TriggerService:
             self.book.set_place(kind, newest)
             for trigger in asking:
                 trigger.since[kind] = min(trigger.since.get(kind, 0), newest)
-        # Each log is read in its own order: a fill can be written after one that was later.
         read, at = [], -math.inf
         for number, *row in rows:
-            what_it_says = self._parsed(kind, number, *row)
-            at = max(at, what_it_says['at']) if what_it_says and 'at' in what_it_says else at
-            read.append((at, kind, number, what_it_says))
+            event = self._parsed(kind, number, *row)
+            at = event['at'] if event and 'at' in event else at           # when it was, and not when it was heard of
+            read.append((at, kind, number, event, self.pairs.get(event['conid'], '') if event and 'conid' in event else ''))
         logs[kind] = _Rows(read, len(rows) == EVENTS_AT_ONCE, None if complete is None else min(began, complete))
         if kind == SIGNAL and began - (complete or 0.0) > 30:
             raise ConnectionError(f'strategy_service has said nothing since {dt.datetime.fromtimestamp(complete or 0.0):%d %b %H:%M:%S}: signals are known up to then')
@@ -392,21 +400,12 @@ class TriggerService:
         """The event of a row, ``{'lost': how many}``, or None: one that no trigger is about, or that cannot be read, which does not stand in the way of those after it."""
         try:
             if kind == SIGNAL and (said := json.loads(payload)).get('event_type') == LOST:
+                logging.warning('triggers: %s signal(s) could not be written down by strategy_service', said['count'])
                 return {'lost': int(said['count'])}
             return recorded_event(payload, executed)
         except (ValueError, KeyError, TypeError, AttributeError) as ex:
             logging.warning('triggers: row %s of the log of %ss cannot be read (%s: %s)', number, kind, type(ex).__name__, ex)
             return None
-
-    def _row(self, kind: str, number: int, event: Optional[Dict[str, Any]]) -> None:
-        if event is None:
-            self.book.set_place(kind, number)
-        elif 'lost' in event:
-            logging.warning('triggers: %s signal(s) could not be written down by strategy_service', event['lost'])
-            self.book.lose(kind, event['lost'], number, self.clock())
-        else:
-            # When it was, and not when it was heard of; what is late counts as from the moment up to which all was known.
-            self._fired(self.book.event(event['at'], self.clock(), event['conid'], event, place=number, also=self.pairs.get(event['conid'], '')))
 
     async def read_holdings(self) -> Dict[Tuple[int, str], float]:
         """``{(conId, symbol): the day's result in percent}``."""
@@ -478,8 +477,9 @@ class TriggerService:
                 await self._release_the_rest()
                 self._has_room_for(set(watched) | set(self._contracts()))
             since = {kind: await self._on('logs', self._newest, kind) for kind in (SIGNAL, ORDER) if any(leaf.kind == kind for leaf in leaves)}
-            for number in {leaf.order_id for leaf in leaves if leaf.order_id is not None}:
-                await self._on('logs', self._is_not_over, number, since[ORDER])
+            for leaf in leaves:
+                if leaf.order_id is not None and (note := await self._on('logs', self._is_not_over, leaf, since[ORDER])):
+                    notes.append(note)
             pairs = await self._on('sdk', self._pairs_named, leaves)
             trigger = self.book.add(agent, name, {**spec, 'listings': listings, 'pairs': pairs}, self.clock(), since)
             for conid, contract in watched.items():

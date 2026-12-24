@@ -1317,3 +1317,58 @@ def test_leave_to_act_is_on_the_disk_before_it_is_given(book):
     _add(book, 'u', now=T0 + 12), _signal(book, T0 + 13), book.take('default', T0 + 20)
     assert any('synchronous=FULL' in each for each in said)
     book.db.set_trace_callback(None)
+
+
+# ── and the eighth ───────────────────────────────────────────────────────────
+
+def test_a_high_outlives_a_process_that_was_killed(tmp_path):
+    """It was written down every two seconds: killed in between, a stop that trails went by the one before."""
+    path = str(tmp_path / 'triggers.sqlite')
+    book = TriggerBook(path)
+    _add(book, when=TRAIL)
+    _price(book, T0 + 1, 100.0), book.tick(T0 + 1, T0 + 1), _price(book, T0 + 1.2, 110.0), _price(book, T0 + 1.4, 109.0)
+    again = TriggerBook(path)                                # and nobody closed the first
+    assert _price(again, T0 + 4, 107.0) == ['t']
+    again.close(), book.close()
+
+
+def test_a_number_from_before_a_short_time_without_ib_says_nothing_after_it(book):
+    """Seen at 9, IB away at 10 and there again at 15, a signal at 16: 760 suppressed it, and 700 was told as if it were known."""
+    _add(book, when=WHILE, listings={'1': {'conId': 9}}, repeat=True)
+    book.tick(T0 + 8, T0 + 8), _price(book, T0 + 9, 760.0, 9)
+    book.away.add('price')
+    book.missed('price', T0 + 15), book.away.clear()
+    assert _signal(book, T0 + 16) == ['t'] and _said(book, T0 + 20) == [('SPY below 730', 16, 16)]
+    assert _price(book, T0 + 21, 760.0, 9) == [] and _signal(book, T0 + 22) == []
+
+
+def test_the_newest_of_a_silence_and_a_signal_is_the_one_that_came_last(book):
+    """b at 30, and at 60 a had been silent for a minute: the silence began at 0, and b was kept as the newest."""
+    _add(book, when={'any': [{'no': {'signal': 'a'}, 'for': 60}, {'signal': 'b'}]}, repeat=True, when_busy='latest')
+    _signal(book, T0 + 30, strategy='b'), book.tick(T0 + 65, T0 + 65)
+    call, _why = book.take('default', T0 + 66)
+    signal = call['signals'][0]
+    assert (signal['merged'], signal['first_at'], signal['last_at'], signal['found'][0]['events'][0]['kind']) == (2, T0 + 30, T0 + 60, 'start')
+
+
+def test_no_more_is_kept_of_a_silence_than_of_anything_else(book):
+    """Every signal began one, and none of them could be forgotten."""
+    _add(book, when={'any': [{'no': {'signal': 'a'}, 'for': 20}, {'price': 'F', 'above': 1}]}, repeat=True, expires_s=80_000)     # no price ever came: nothing is known
+    for number in range(books.MAX_KEPT + 100):
+        _signal(book, T0 + 30 * number, strategy='a')
+    assert len(book.active()[0].happened) <= books.MAX_KEPT + 1 and book.active()[0].happened[-1].data['kind'] == 'start'
+
+
+def test_two_that_have_one_name_are_told_apart(book):
+    """A share of F down 8% and an option on it, and March and June of one future, made the same call."""
+    _add(book, when={'on': SIGNAL, 'while': {'position': 'any', 'loses_pct': 3}})
+    share, option = {'symbol': 'F', 'conId': 5, 'type': 'STK'}, {'symbol': 'F', 'conId': 6, 'type': 'OPT'}
+    for conid, instrument, pct in ((5, share, 5.0), (6, option, -8.0)):
+        book.level(T0 + 1, conid, 'position', pct, {'kind': 'position', 'symbol': 'F', 'day_pct': pct, 'instrument': instrument})
+    book.tick(T0 + 2, T0 + 2)
+    assert _signal(book, T0 + 3) == ['t'] and _events(book, T0 + 6)[0]['while'] == [{'kind': 'position', 'of': 'F', 'day_pct': -8.0, 'at': T0 + 1, 'instrument': option}]
+    month = lambda which: {'no': {'price': 'ES', 'sectype': 'FUT', 'expiration': which, 'moves_pct': 1}, 'for': 30}
+    _add(book, 'u', when={'any': [month('2027-03'), month('2027-06')]}, listings={'1': {'conId': 7}, '3': {'conId': 8}}, now=T0 + 10)
+    _price(book, T0 + 11, 100.0, 7), _price(book, T0 + 11, 100.0, 8), _price(book, T0 + 30, 102.0, 7)
+    book.tick(T0 + 45, T0 + 45)
+    assert _events(book, T0 + 50)[0]['of'] == 'ES FUT 2027-06 moves 1%'

@@ -248,13 +248,18 @@ def _old(event: Dict[str, Any]) -> str:
     return '' if not event.get('data') else f', {event["data"]} data' + (', how old is not known' if traded == 'not known' else f' of {traded if isinstance(traded, str) else _when(traded)}')
 
 
+def _which(symbol: Any, what: Dict[str, Any], conid: Any) -> str:
+    """A share and an option on it have one symbol, and so have two months of a future."""
+    kind = what.get('type', 'not known')
+    if kind in ('STK', 'CASH'):
+        return str(symbol)
+    more = [part for part in (what.get('last_trade'), figure(what['strike']) if what.get('strike') else None, what.get('right')) if part]
+    return ' '.join(str(part) for part in (symbol, *more, '' if kind == 'not known' else kind, '' if more or not conid or kind in ('IND', 'CMDTY') else f'(conId {conid})') if part)
+
+
 def in_words(event: Dict[str, Any]) -> str:
     kind, symbol, price, what = event.get('kind'), event.get('symbol') or event.get('conid'), event.get('price'), event.get('instrument') or {}
-    symbol = _named_by(event) or symbol
-    if what.get('type', 'not known') == 'not known':
-        symbol = f'{symbol} (conId {event["conid"]})' if event.get('conid') else symbol
-    elif what['type'] not in ('STK', 'CASH'):
-        symbol = ' '.join(str(part) for part in (symbol, what.get('last_trade'), figure(what['strike']) if what.get('strike') else None, what.get('right'), what['type']) if part)
+    symbol = _which(_named_by(event) or symbol, what, event.get('conid'))
     quoted = what.get('quoted_in', 'not known')
     unit = '' if quoted == 'not known' or what.get('type') == 'CASH' else f' (in {quoted})' if '/' in quoted else f' {quoted}'
     if kind == 'price':
@@ -283,7 +288,7 @@ def _found_in_words(found: Dict[str, Any]) -> List[str]:
 
 def _while(event: Dict[str, Any]) -> str:
     said = [f'{each["is"]} was {"so" if each["so"] else "not so"} (since {_when(each["since_at"])}; the number at that moment is not known)' if 'so' in each else
-            f'{each["of"]} at ' + (f'{figure(each["day_pct"])}%' if 'day_pct' in each else f'{figure(each["price"])}{_old(each)}') + f' ({_when(each["at"])})' for each in event.get('while', [])]
+            f'{_which(each["of"], each.get("instrument") or {"type": "STK"}, (each.get("instrument") or {}).get("conId"))} at ' + (f'{figure(each["day_pct"])}%' if 'day_pct' in each else f'{figure(each["price"])}{_old(each)}') + f' ({_when(each["at"])})' for each in event.get('while', [])]
     return f' while {" and ".join(said)}' if said else ''
 
 
@@ -401,8 +406,10 @@ def attached(signals: List[Dict[str, Any]]) -> Dict[str, Any]:
                     line = shlex.join(words)
                     if line not in read:
                         read[line] = only_reads(words)
-                    for each in [event] if '{' in command else events:       # one that is written out is run once, for all of them
-                        names_what_fired(read[line], each)
+                    written_out = {word.upper() for word in shlex.split(command)}
+                    for each in events:                      # a symbol that is written out means each that has it, whatever this one is about
+                        if each is event or str(_named_by(each)).upper() in written_out:
+                            names_what_fired(read[line], each)
                     lines.setdefault(line, words)
                 except ValueError as ex:
                     answers[command] = {'error': str(ex)}
