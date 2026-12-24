@@ -182,7 +182,7 @@ def _trend(days: Sequence[Sequence[Any]], done: Sequence[Sequence[Any]], close: 
             said[f'pct_from_average_of_{length}_days'] = _short((price / (sum(closes[-length:]) / length) - 1) * 100)
     ranges = [max(row[2] - row[3], abs(row[2] - before[4]), abs(row[3] - before[4])) for before, row in zip(done, done[1:])][-14:]
     if len(ranges) == 14:
-        said['usual_range_of_a_day'], said['usual_range_pct'] = _price(sum(ranges) / 14), _short(sum(ranges) / 14 / price * 100)
+        said['usual_range_of_a_day'], said['usual_range_pct'] = float(f'{sum(ranges) / 14:.4g}'), _short(sum(ranges) / 14 / price * 100)
     if len(closes) >= 30:
         said['rsi_14'] = _short(compute_rsi(closes), 1)
     if len(done) > 10:
@@ -207,7 +207,7 @@ def _short_number(value: float) -> str:
     for size, letter in ((1e9, 'B'), (1e6, 'M'), (1e4, 'K')):
         if value >= size:
             return f'{value / min(size, 1e3 if letter == "K" else size):.4g}{letter}'
-    return f'{value:.0f}'
+    return f'{value:.0f}' if value >= 100 or float(value).is_integer() else f'{value:.3g}'       # 0.13 of a bitcoin is not nothing
 
 
 def in_words(said: Dict[str, Any]) -> List[List[str]]:

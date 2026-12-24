@@ -295,3 +295,8 @@ def test_a_called_llm_may_ask_for_it_and_a_trigger_may_attach_it():
     line = gate.read(['glance', 'AAA', 'BBB'])
     assert (line.command, line.action) in gate.READS and line.capability == 'READ'
     triggers.only_reads(['glance', 'AAA', '--exchange', 'ASX'])
+
+
+def test_a_part_of_a_bitcoin_is_a_volume():
+    from trader.data.glance import _short_number
+    assert [_short_number(each) for each in (0.1312, 12.5, 7.0, 0.0, 397.6, 12_345.0)] == ['0.131', '12.5', '7', '0', '398', '12.35K']

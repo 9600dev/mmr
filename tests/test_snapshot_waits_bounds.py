@@ -302,6 +302,14 @@ def test_spot_fx_waits_for_both_sides_and_previous_close_without_trade_or_volume
     assert took == pytest.approx(0.5 + SETTLE, **EXACT)
 
 
+def test_spot_gold_has_no_last_trade_either():
+    """`glance XAUUSD` said that there is no quote: it waits three seconds for one, and this waited for a trade that never comes (2026-12-23)."""
+    from ib_async import Contract
+    gold = Contract(secType='CMDTY', conId=69067924, symbol='XAUUSD', exchange='SMART', currency='USD')
+    _, _, ticker, error, took = _ask(gold, [(0.1, dict(bid=3646.57)), (0.3, dict(ask=3646.98)), (0.5, dict(close=3625.6))])
+    assert error is None and (ticker.bid, ticker.ask) == (3646.57, 3646.98) and took == pytest.approx(0.5 + SETTLE, **EXACT)
+
+
 def test_spot_fx_does_not_complete_on_an_unavailable_ask():
     _, _, ticker, error, took = _ask(_forex(), [
         (0.1, dict(bid=1.05, ask=-1, close=1.04)), (0.4, dict(ask=1.06))])

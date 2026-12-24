@@ -1364,11 +1364,11 @@ class IBAIORx():
         wait_timeout: float = HARD_WAIT,
         quote_only: bool = False,
     ) -> Ticker:
-        # A spot FX snapshot can have a two-sided market and previous close
-        # but no last trade or volume. Waiting for those costs 4 + 2 seconds
+        # A spot FX snapshot, and one of spot metal, can have a two-sided market
+        # and previous close but no last trade or volume. Waiting for those costs 4 + 2 seconds
         # on every such read. Keep the ordinary waits for other instruments
         # and for requests with extra ticks.
-        cash = snapshot and not tick_list and getattr(contract, 'secType', '') == 'CASH'
+        cash = snapshot and not tick_list and getattr(contract, 'secType', '') in ('CASH', 'CMDTY')
         import math
         def _populated(x):
             if x is None:
@@ -1536,7 +1536,7 @@ class IBAIORx():
                         f'No market data received for {sym} (conId={cid}) within {wait_timeout}s. '
                         f'Check: (1) IB market-data subscription enabled for this exchange, '
                         f'(2) symbol qualifies on the chosen exchange, '
-                        f'(3) market is open or pass delayed=True for frozen data.'
+                        f'(3) the market is open; of one that is closed there may be delayed data (`--delayed`, delayed=True).'
                     )
             # Both paths (full quote, or partial after PARTIAL_WAIT): a bounded
             # extra wait for close + volume. Under a concurrent batch (a 19-row

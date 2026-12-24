@@ -146,6 +146,8 @@ def test_what_ibkr_states_for_one_instrument():
     assert trading_windows.of_instrument(*MES, EVE + dt.timedelta(hours=14), DENVER)['now'] == 'regular hours' and trading_windows.of_instrument(*MES, EVE - dt.timedelta(hours=4), DENVER)['until'] == 'Wed 17:00'
     future = trading_windows.of_instrument(*MES, EVE, DENVER, alike=True)               # an LLM stayed out of gold all night: its stop would wait for the morning, it was told
     assert future['now'] == 'trading: every order works, stops too' and future['until'] == 'Thu 12:15' and 'regular_hours' not in future and 'all_trading_until' not in future
+    bitcoin = '20261223:1601-20261224:1600;20261224:1601-20261225:1600;20261226:CLOSED;20261225:1601-20261226:1600;20261226:1601-20261227:1600'       # as IBKR states it
+    assert 'closed_on' not in trading_windows.of_instrument(bitcoin, bitcoin, 'US/Eastern', EVE, DENVER)
     new_york = ('20261223:0400-20261223:2000;20261224:0400-20261224:1700', '20261223:0930-20261223:1600;20261224:0930-20261224:1300', 'US/Eastern')
     for hour, says in ((3, ('closed', 'Wed 04:00', 60, None)), (9, (OUTSIDE, 'Wed 09:30', 30, 'Wed 20:00')), (10, ('regular hours', 'Wed 16:00', 360, 'Wed 20:00')),
                        (16, (OUTSIDE, 'Wed 20:00', 240, None)), (20, ('closed', 'Thu 04:00', 480, None))):

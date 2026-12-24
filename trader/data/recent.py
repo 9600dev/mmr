@@ -17,12 +17,12 @@ SIZES: Tuple[Tuple[str, int, int], ...] = (
     ('1 secs', 1, 1_800), ('5 secs', 5, 7_200), ('10 secs', 10, 14_400), ('15 secs', 15, 14_400), ('30 secs', 30, 28_800), ('1 min', 60, 86_400), ('2 mins', 120, 172_800),
     ('3 mins', 180, 604_800), ('5 mins', 300, 604_800), ('10 mins', 600, 604_800), ('15 mins', 900, 604_800), ('20 mins', 1_200, 604_800), ('30 mins', 1_800, LONGEST_S),
     ('1 hour', 3_600, LONGEST_S), ('2 hours', 7_200, LONGEST_S), ('4 hours', 14_400, LONGEST_S), ('1 day', 86_400, LONGEST_S))
-TRADES, BID_ASK, MIDPOINT = 'TRADES', 'BID_ASK', 'MIDPOINT'
+TRADES, BID_ASK, MIDPOINT, AGGTRADES = 'TRADES', 'BID_ASK', 'MIDPOINT', 'AGGTRADES'
 HALT, ODD = 'halt or resumption', 'unreported'      # kinds of a tick: no trade at all; and one that is in no official high, low or last (of US stocks: less than a hundred shares, at an average price, late)
 
 
 class Asked(NamedTuple):
-    what: str                            # of IB: TRADES, BID_ASK or MIDPOINT
+    what: str                            # of IB: TRADES, BID_ASK, MIDPOINT, or AGGTRADES (a cryptocurrency's trades: it refuses TRADES of one, 10299)
     bar_size: str                        # '': every tick
     duration: str                        # of the bars, as IB writes it
 
@@ -31,11 +31,13 @@ def asked(seconds: float, sec_type: str = 'STK', bar_size: str = '', ticks: bool
     """``ValueError`` for what IB does not have."""
     if not 1 <= seconds <= LONGEST_S:
         raise ValueError('--last is from 1s to 30d: older bars are in `mmr data query`')
-    traded = sec_type.upper() not in ('CASH', 'CMDTY')       # of a currency pair and of metal there are quotes and no trades
+    trades = {'CASH': MIDPOINT, 'CMDTY': MIDPOINT, 'CRYPTO': AGGTRADES}.get(sec_type.upper(), TRADES)       # of a currency pair and of metal there are quotes and no trades
     if ticks or quotes:
         if bar_size:
             raise ValueError('--ticks and --quotes are every one of them, and --bar-size is a sum of them: state one')
-        return Asked(BID_ASK if quotes else TRADES if traded else MIDPOINT, '', '')
+        if trades == AGGTRADES and not quotes:               # asked for them, IB never answers (measured 2026-12-23)
+            raise ValueError('IB does not give every trade of a cryptocurrency: take bars (`--last 2m` has those of 5 seconds), or --quotes')
+        return Asked(BID_ASK if quotes else trades, '', '')
     if bar_size:
         size = next((each for each in SIZES if each[0] == bar_size), None)
         if size is None:
@@ -44,7 +46,7 @@ def asked(seconds: float, sec_type: str = 'STK', bar_size: str = '', ticks: bool
             raise ValueError(f'IB has bars of {bar_size} for {_long(size[2])} at most: ask for longer ones, or for less')
     else:
         size = next((each for each in SIZES if seconds <= each[2] and seconds / each[1] <= ROWS), SIZES[-1])
-    return Asked(TRADES if traded else MIDPOINT, size[0], f'{max(30, math.ceil(seconds))} S' if seconds <= 86_400 else f'{math.ceil(seconds / 86_400)} D')
+    return Asked(trades, size[0], f'{max(30, math.ceil(seconds))} S' if seconds <= 86_400 else f'{math.ceil(seconds / 86_400)} D')
 
 
 def regular_days(sec_type: str, currency: str = '') -> bool:

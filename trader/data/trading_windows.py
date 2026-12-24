@@ -160,13 +160,15 @@ def _stretches(stated: str, there: dt.tzinfo) -> Tuple[List[Tuple[dt.datetime, d
     trades, closed = [], []
     for part in filter(None, str(stated or '').split(';')):
         if part.endswith(':CLOSED'):
-            closed.append(f'{dt.datetime.strptime(part[:8], "%Y%m%d"):%a %Y-%m-%d}')
+            closed.append(dt.datetime.strptime(part[:8], '%Y%m%d'))
             continue
         begins, ends = (dt.datetime.strptime(each, '%Y%m%d:%H%M').replace(tzinfo=there).astimezone(dt.timezone.utc) for each in part.split('-'))
         if not begins < ends:
             raise ValueError(f'{part!r} is no time')
         trades.append((begins, ends))
-    return sorted(trades), closed
+    # Of Bitcoin IBKR states Saturday as closed and, beside it, that it trades from Friday 16:01 to Saturday 16:00.
+    noons = [(day, day.replace(hour=12, tzinfo=there).astimezone(dt.timezone.utc)) for day in closed]
+    return sorted(trades), [f'{day:%a %Y-%m-%d}' for day, noon in noons if not any(begins <= noon < ends for begins, ends in trades)]
 
 
 def zone_of(name: Any) -> dt.tzinfo:

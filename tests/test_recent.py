@@ -25,14 +25,15 @@ NOW = dt.datetime(2026, 12, 23, 19, 0, 0).timestamp()
 @pytest.mark.parametrize('seconds, more, asks', [
     (600, {}, ('TRADES', '5 secs', '600 S')), (3600, {}, ('TRADES', '30 secs', '3600 S')), (7200, {}, ('TRADES', '1 min', '7200 S')), (86_400, {}, ('TRADES', '15 mins', '86400 S')), (3 * 86_400, {}, ('TRADES', '1 hour', '3 D')),
     (30 * 86_400, {}, ('TRADES', '1 day', '30 D')), (5, {}, ('TRADES', '1 secs', '30 S')), (600, {'sec_type': 'CASH'}, ('MIDPOINT', '5 secs', '600 S')), (3600, {'bar_size': '5 mins'}, ('TRADES', '5 mins', '3600 S')),
-    (600, {'ticks': True}, ('TRADES', '', '')), (600, {'quotes': True}, ('BID_ASK', '', '')), (600, {'ticks': True, 'sec_type': 'CASH'}, ('MIDPOINT', '', ''))])
+    (600, {'ticks': True}, ('TRADES', '', '')), (600, {'quotes': True}, ('BID_ASK', '', '')), (600, {'ticks': True, 'sec_type': 'CASH'}, ('MIDPOINT', '', '')),
+    (600, {'sec_type': 'CRYPTO'}, ('AGGTRADES', '5 secs', '600 S')), (10, {'quotes': True, 'sec_type': 'CRYPTO'}, ('BID_ASK', '', ''))])
 def test_what_is_asked_of_ib(seconds, more, asks):
     asked = recent.asked(seconds, **more)
     assert asked == asks and (not asked.bar_size or more.get('bar_size') or seconds / dict((name, size) for name, size, _ in recent.SIZES)[asked.bar_size] <= recent.ROWS)
 
 
 @pytest.mark.parametrize('seconds, more, says', [(0, {}, 'from 1s to 30d'), (31 * 86_400, {}, 'from 1s to 30d'), (600, {'bar_size': '7 mins'}, 'is no bar here; there are: 1 secs'), (86_400, {'bar_size': '1 secs'}, 'for 30 minutes at most'),
-                                                (600, {'bar_size': '1 min', 'ticks': True}, 'state one')])
+                                                (600, {'bar_size': '1 min', 'ticks': True}, 'state one'), (600, {'sec_type': 'CRYPTO', 'ticks': True}, 'does not give every trade of a cryptocurrency')])
 def test_what_ib_does_not_have_is_refused(seconds, more, says):
     with pytest.raises(ValueError, match=says):
         recent.asked(seconds, **more)
