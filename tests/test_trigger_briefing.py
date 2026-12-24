@@ -279,7 +279,7 @@ def test_many_rows_are_read_whole_and_the_first_of_them_shown(person, monkeypatc
 def test_every_command_that_is_named_is_one_and_may_be_run():
     """An LLM tries what it is told of: a command that is refused costs a turn, and one that does not exist its trust."""
     words = briefing.prompt('me', {'now': 'x'}, []).partition('\n{')[0]
-    named = [shlex.split(each.replace('...', '').replace('NAME', 'x').replace('SYMBOL', 'F').replace('ID', '3').replace('PRICE', '9').replace(' N', ' 1').replace('TARGET STOP', '12 8'))
+    named = [shlex.split(re.sub(r' N\b', ' 1', each.replace('...', '').replace('NAME', 'x').replace('SYMBOL', 'F').replace('ID', '3').replace('PRICE', '9')).replace('TARGET STOP', '12 8'))
              for each in re.findall(r'`([^`]+)`', words) if re.match(r'[a-z]', each) and each.split()[0] in _commands()]
     assert len(named) > 35
     for each in named:
@@ -287,6 +287,12 @@ def test_every_command_that_is_named_is_one_and_may_be_run():
         assert '--help' in each or (line.text == '' and (line.command, line.action) in gate.READS | gate.ACTS), (each, line.text)
         assert line.command != 'close' or line.args.yes, 'nobody is there to be asked'
     assert '{' not in words and set(re.findall(r'^- ([A-Z]{3}):', words, re.MULTILINE)) == {'USD', 'CAD', 'AUD', 'HKD', 'SGD'} and '- AUD: 0.08% of the value, at least 6\n' in words
+
+
+def test_what_ran_out_is_told_with_the_next_call():
+    words, _, document = briefing.prompt('me', {'now': 'x', 'signals': [], 'expired': [{'trigger': 'watch', 'condition': 'F below 9'}]}, []).partition('\n{')
+    assert json.loads('{' + document)['expired'] == [{'trigger': 'watch', 'condition': 'F below 9'}] and '`expired` names the triggers whose time ran out' in words
+    assert 'runs out calls nobody' in words
 
 
 def _commands():

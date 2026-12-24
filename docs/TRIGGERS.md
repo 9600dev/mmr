@@ -300,7 +300,9 @@ becomes of them until the call at hand is done:
 Nothing disappears in silence: a signal says how many it stands for (`merged`)
 and since when, and the next call counts what was `dropped` since the one before it; a trigger that expired
 without having fired is named by the `wait` that ends with nothing, and `remove` says
-how many of its signals were never told. A trigger on orders or holdings takes
+how many of its signals were never told. Running out calls nobody: the next call names
+what ran out since the one before it (`expired`), and `run` writes a line. Whoever holds
+something keeps a trigger that comes for certain as well, such as `--at "close-30m NYSE"`. A trigger on orders or holdings takes
 neither `latest` nor `drop`.
 
 `mmr triggers limit --max-per-day 50 --min-gap 5m` bounds how often an agent is

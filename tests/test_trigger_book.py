@@ -257,6 +257,68 @@ def test_a_trigger_that_expired_does_not_fire_and_is_said_to_have_expired(book):
     assert book.expired_lately('default', T0 + 3700) == [{'trigger': 't', 'expired_at': T0 + 3600}]
 
 
+def test_the_next_call_names_what_ran_out_since_the_last_one(book):
+    """A desk asked to be called at 09:40 if SMH stood below 452 then. It did not, nobody said so, and the next call, an hour later, did not say it either."""
+    _add(book, 'watch', when={'price': 'F', 'below': 9})
+    _add(book, 'other', agent='somebody')
+    _add(book, 'long', expires_s=9000)
+    book.tick(T0 + 3603, T0 + 3603)
+    assert book.take('default', T0 + 3604) == (None, None)                                # running out calls nobody
+    _signal(book, T0 + 4000)
+    call, _ = book.take('default', T0 + 4003)
+    assert call['expired'] == [{'trigger': 'watch', 'expired_at': T0 + 3600, 'fired': 0, 'when': {'price': 'F', 'below': 9}}]
+    assert book.take('default', T0 + 4004)[0]['expired'] == call['expired']               # given again, it is the same call
+    book.done('default', call['call'], '', T0 + 4005)
+    _add(book, 'more', now=T0 + 4006)
+    _signal(book, T0 + 4010)
+    assert 'expired' not in book.take('default', T0 + 4013)[0]                            # it is said once
+
+
+def test_one_that_repeats_and_ran_out_is_named_with_how_often_it_fired(book):
+    _add(book, 'often', repeat=True)
+    _signal(book, T0 + 5)
+    call, _ = book.take('default', T0 + 8)
+    book.done('default', call['call'], '', T0 + 9)
+    _add(book, 'once', now=T0 + 10, expires_s=9000)
+    book.tick(T0 + 3603, T0 + 3603)
+    _signal(book, T0 + 4000)
+    assert [(each['trigger'], each['fired']) for each in book.take('default', T0 + 4003)[0]['expired']] == [('often', 1)]
+
+
+def test_more_than_a_call_names_are_named_by_the_next(book):
+    for number in range(45):
+        _add(book, f'watch{number}', when={'price': 'F', 'below': 9}, expires_s=1000 + number)
+    book.tick(T0 + 3000, T0 + 3000)
+    named_, calls = [], []
+    for number in range(4):
+        _add(book, f'go{number}', now=T0 + 3000 + 100 * number, expires_s=9000)
+        _signal(book, T0 + 3010 + 100 * number)
+        call, _ = book.take('default', T0 + 3020 + 100 * number)
+        calls.append(len(call.get('expired', [])))
+        named_ += [each['trigger'] for each in call.get('expired', [])]
+        book.done('default', call['call'], '', T0 + 3021 + 100 * number)
+    assert calls == [20, 20, 5, 0] and sorted(named_) == sorted(f'watch{number}' for number in range(45)) and named_[0] == 'watch44'
+
+
+def test_one_that_was_set_anew_is_not_said_to_be_over(book):
+    _add(book, 'watch', when={'price': 'F', 'below': 9})
+    _add(book, 'long', expires_s=9000)
+    book.tick(T0 + 3603, T0 + 3603)
+    _add(book, 'watch', when={'price': 'F', 'below': 9}, now=T0 + 3700)
+    _signal(book, T0 + 4000)
+    assert 'expired' not in book.take('default', T0 + 4003)[0]
+
+
+def test_what_was_removed_or_fired_did_not_run_out(book):
+    _add(book, 'gone')
+    _add(book, 'fires')
+    _add(book, 'last', expires_s=9000, when={'price': 'F', 'below': 9})
+    book.remove('default', 'gone')
+    _signal(book, T0 + 5)
+    call, _ = book.take('default', T0 + 8)
+    assert [each['trigger'] for each in call['signals']] == ['fires'] and 'expired' not in call
+
+
 def test_what_was_due_before_the_next_event_is_told_before_it(book):
     """An A at 0, its 60 s over, and the next A at 61.1 came before the clock was looked at: the first one vanished."""
     _add(book, when=NO_FILL, repeat=True)

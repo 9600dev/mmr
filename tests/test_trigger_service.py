@@ -697,6 +697,16 @@ def test_what_expired_without_a_word_is_said_to_who_waits(served, mmr):
     assert answer['call'] is None and [each['trigger'] for each in answer['expired']] == ['x']
 
 
+def test_a_call_names_what_ran_out_before_it_in_words(served, mmr):
+    mmr('add', 'short', '--order', 'rejected', '--expires', '1s')
+    mmr('add', 'x', '--signal', 'any', '--expires', '1h')
+    assert _soon(lambda: [each.name for each in served.service.book.active()] == ['x'])
+    _record(served, EventType.SIGNAL)
+    answer = mmr('wait', '--timeout', '10')
+    assert [(each['trigger'], each['fired'], each['condition'], 'when' in each) for each in answer['expired']] == [('short', 0, 'order rejected', False)]
+    assert isinstance(answer['expired'][0]['expired_at'], str)
+
+
 def test_wide_and_contradictory_questions_are_not_put_to_the_broker():
     """A bare option chain stalls trader_service. What a person may not ask at the prompt, a trigger may not."""
     from trader.triggers.conditions import parse

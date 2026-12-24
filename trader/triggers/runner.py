@@ -287,6 +287,7 @@ def run(agent: str, harness: Harness, options: Dict[str, Any], directory: Path, 
     """Until nothing is watched any more, or three calls in a row failed (the answer is then 1)."""
     journal, failures, said = Journal(directory, clock()), 0, ''
     unstarted: Set[int] = set()              # begun by this runner, perhaps, and its harness never was
+    began, ran_out = clock(), set()
 
     def once(words: str) -> None:
         nonlocal said
@@ -313,6 +314,10 @@ def run(agent: str, harness: Harness, options: Dict[str, Any], directory: Path, 
             try:
                 call = desk.next_call(new=room)
                 if call['call'] is None:
+                    for each in call.get('expired', []):         # nobody is called for it: who reads this is told, and the LLM with its next call
+                        if each['expired_at'] >= began and (each['trigger'], each['expired_at']) not in ran_out:
+                            ran_out.add((each['trigger'], each['expired_at']))
+                            say(f'{each["trigger"]} ended: {each["why"]}' if each.get('why') else f'{each["trigger"]} ran out without having fired')
                     if not call['watching'] and not call['still_waiting']:
                         say(f'nothing is watched any more: {call.get("why") or "every trigger has fired, expired or been removed"}')
                         return 0

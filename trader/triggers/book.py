@@ -64,6 +64,7 @@ LAST_ONES = 100                       # numbers of what has to be so: a signal i
 SHOWN = MAX_EVENTS                    # single events named in one signal, the newest
 _ACTIVE, _DONE, _REMOVED, _EXPIRED, _UNREAD, _OVER = 'active', 'fired', 'removed', 'expired', 'not understood', 'over: it came'
 _ENDED = 'over: it cannot come any more'
+_UNTOLD = '"untold": true'            # in what is kept of a trigger that ran out: no call has named it yet
 AT_ONCE = 500                         # moments of a clock, or silences, that one step deals with
 _VERSION = 3
 TURN_S = 2.0                           # and no longer than this for one call: whoever waits for an answer waits for it
@@ -371,6 +372,8 @@ class TriggerBook:
 
     def _end(self, trigger: Trigger, state: str) -> None:
         trigger.state = state
+        if state == _EXPIRED:
+            trigger.watched['untold'] = True                  # until the next call of its agent has named it
         self._active.pop(trigger.id, None)
         self._save(trigger)
         self.db.execute('DELETE FROM happened WHERE trigger_id = ?', [trigger.id])
@@ -971,11 +974,20 @@ class TriggerBook:
             content['dropped'] = [{'trigger': each['name'], 'signals': each['signals'], **{name: spec[key] for name, key, usual in (('asked_as', 'role', 'operator'), ('only_reduces', 'only_reduces', False))
                                                                                                                   if spec.get(key, usual) != usual}}
                                   for each in lost for spec in (json.loads(each['spec']),)]
+        over = self.db.execute('SELECT id, name, spec, expires_at, fired FROM triggers WHERE state = ? AND agent = ? AND watched LIKE ? ORDER BY expires_at DESC, id DESC',
+                               [_EXPIRED, agent, f'%{_UNTOLD}%']).fetchall()
+        again = {each.name for each in self.active(agent)}   # set anew since: it is watched
+        gone = [each for each in over if each['name'] not in again]
+        if gone:                                             # nobody was called for it, and who set it may count on being called. Twenty a call: the rest is the next one's
+            content['expired'] = [{'trigger': each['name'], 'expired_at': each['expires_at'], 'fired': each['fired'], 'when': json.loads(each['spec'])['when']} for each in gone[:20]]
+            later = {each['id'] for each in gone[20:]}
+            over = [each for each in over if each['id'] not in later]
         with self._durably() if at_once else contextlib.nullcontext(), self._whole():
             call = self.db.execute('INSERT INTO calls (agent, given_at, counted_at, begun, begun_at, begun_by, content) VALUES (?, ?, ?, ?, ?, ?, ?)',
                                    [agent, now, now, int(at_once), now if at_once else None, by if at_once else None, json.dumps(content)]).lastrowid
             self.db.executemany('UPDATE inbox SET call_id = ? WHERE id = ?', [(call, entry['id']) for entry in chosen])
             self.db.executemany('UPDATE triggers SET dropped_said = dropped_said + ? WHERE id = ?', [(each['signals'], each['id']) for each in lost])
+            self.db.executemany('UPDATE triggers SET watched = ? WHERE id = ?', [('{}', each['id']) for each in over])
         return {**content, 'call': call, 'again': False, 'begun': 0, 'given_at': now}, None
 
     def _signal(self, entry) -> Dict[str, Any]:

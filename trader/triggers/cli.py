@@ -568,6 +568,8 @@ def _in_full(answer: Dict[str, Any], agent: str) -> Dict[str, Any]:
             what = {'state': '{} was so', 'price': 'the price of {} got there', 'position': 'the holding {} got there', 'signal': 'a signal of {} came', 'order': 'an order was {}'}
             each['not_known'] = [f'whether {what[gap["leaf"]].format(gap["of"])} ' + (f'between {_when(gap["from_at"])} and {_when(gap["to_at"])}' if gap['to_at'] - gap['from_at'] >= 1.0 else f'at {_when(gap["from_at"])}')
                                  + ': nobody could see it then' for gap in gaps]
+    if answer.get('expired'):
+        answer['expired'] = [{**{key: value for key, value in each.items() if key != 'when'}, 'condition': document_in_words(each['when'])} for each in answer['expired']]
     asked = f' --as {agent}' if agent != 'default' else ''
     data = {**answer, 'attached': attached(answer['signals']), 'next': f'mmr triggers wait{asked} --done {answer["call"]}'}
     return dated(data) | {'now': _when(time.time())}
@@ -697,6 +699,7 @@ def _wait(args: argparse.Namespace, agent: str, client: TriggerClient, say: Call
                                                                               + (f', {signal["not_shown"]} not shown' if signal['not_shown'] else '') + ']' if signal['merged'] > 1 else '')]
         lines += [f'    {name}: {signal[name]}' for name in ('condition', 'not_known', 'ask', 'note') if signal.get(name)]
     lines += [f'  dropped while you were busy: {each["signals"]} of {each["trigger"]}' for each in answer.get('dropped', [])]
+    lines += [f'  ran out {each["expired_at"]}, ' + (f'having fired {each["fired"]} times' if each['fired'] else 'without having fired') + f': {each["trigger"]} ({each["condition"]})' for each in data.get('expired', [])]
     lines += [f'  $ mmr {command}\n{json.dumps(result, indent=2)[:4000]}' for command, result in data['attached'].items()]
     lines += [f'  {answer["still_waiting"]} more wait' if answer['still_waiting'] else '', f'  when you are done: {data["next"]}']
     say(data, f'Call {answer["call"]}', [line for line in lines if line])
