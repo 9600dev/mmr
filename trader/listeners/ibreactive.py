@@ -43,6 +43,7 @@ import reactivex as rx
 
 logging = setup_logging(module_name="ibreactivex")
 _INFO, _WARNING = 20, 30  # stdlib logging.WARNING (`logging` here is this module's Logger)
+DELAYED_TICKS = frozenset((66, 67, 68, 75))      # IB's numbers of a delayed bid, ask, last and close, which ib_async writes where the live ones stand
 
 # The three waits of a quote request (``IBAIORx.__get_single_mrkt_data``), in
 # seconds. An order that uses a quote asks for it BEFORE it takes the account
@@ -421,6 +422,8 @@ class IBAIORx():
         # answered from an existing stream and sent nothing made no stream
         # and changes nothing here.
         self._streaming_delayed: Set[int] = set()
+        # Those that have told of prices that were not live, since they were made (``stream_of``).
+        self._streams_not_live: Set[int] = set()
         # Called with (code, message) for every "farm connection is OK"
         # message, which error_subject deliberately does not carry.
         self.farm_ok_listeners: List[Callable[[int, str], None]] = []
@@ -454,6 +457,9 @@ class IBAIORx():
         without having looked). That record is a report's input only: when
         the outage ends is still decided by the one timestamp above."""
         now = self._md_last_tick_at = time.time()
+        for ticker in tickers:                               # its word can be `live` again in the same packet: the ticks say what they are
+            if (getattr(ticker, 'marketDataType', None) in (2, 3, 4) or any(tick.tickType in DELAYED_TICKS for tick in getattr(ticker, 'ticks', ()))) and self.of_a_stream(ticker):
+                self._streams_not_live.add(hash(ticker.contract))           # its prices may be of then, whatever it says it is later
         if self._md_lost_at is None:
             return
         try:
@@ -687,6 +693,7 @@ class IBAIORx():
     def _note_stream_made(self, stream_key: int) -> None:
         """When a stream request went out, by the event loop's clock, which is
         also what a quote's wait is timed by. Off the loop nothing is known."""
+        self._streams_not_live.discard(stream_key)
         made_at = self.__dict__.setdefault('_stream_made_at', {})
         try:
             made_at[stream_key] = asyncio.get_running_loop().time()
@@ -748,6 +755,11 @@ class IBAIORx():
         except Exception as ex:
             logging.debug('no live ticker lookup for %s: %s', getattr(contract, 'symbol', contract), ex)
             return None, False
+
+    def stream_of(self, contract: Contract) -> Optional[Ticker]:
+        """The Ticker of the instrument's stream, if that has told of nothing but live prices; None when it has none. Nothing is asked of IB."""
+        ticker, streams = self._live_ticker(contract)
+        return ticker if streams and hash(contract) not in self._streams_not_live else None
 
     def _has_market_data_stream(self, contract: Contract) -> bool:
         """True when a streaming reqMktData for the instrument is live on

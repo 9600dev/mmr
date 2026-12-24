@@ -85,7 +85,7 @@ import hashlib
 import inspect
 import json
 from contextvars import ContextVar, copy_context
-from dataclasses import dataclass, field
+from dataclasses import dataclass, field, replace
 from functools import partial
 import math
 import os
@@ -148,6 +148,25 @@ class NoQuoteHandedOn(Exception):
     It is never read again under the lock."""
 
 
+def _what_ib_has_told(tick: Any) -> Tuple[Any, ...]:
+    """Another one, as soon as IB says anything more for this quote: a tick moves its time, and a type comes without one."""
+    return tuple(getattr(tick, name, None) for name in ('time', 'marketDataType', 'halted'))
+
+
+class _StreamedQuote:
+    """What a stream had told when an order's turn came, for the order to be sized and valued from in the place of its own
+    quote; and that one again for whoever looks at this, as soon as IB says anything more for it: a halt, a price. Which of
+    the two is newer is not known from then on, and an order that takes no stream sees what is said to its own."""
+
+    def __init__(self, own: Any, as_read: Any, stream: Any) -> None:
+        self._own, self._as_read, self._told = own, as_read, copy.copy(stream)     # as it is now: a side withdrawn later, or a delayed price, is not what was looked at
+
+    def __getattr__(self, name: str) -> Any:                 # not asked for the three above
+        if name.startswith('_'):
+            raise AttributeError(name)
+        return getattr(self._told if _what_ib_has_told(self._own) == self._as_read else self._own, name)
+
+
 @dataclass(frozen=True)
 class _QuoteHandedOn:
     """What the read made for one order before the account order lock gave.
@@ -160,6 +179,8 @@ class _QuoteHandedOn:
     tick: Any
     error: Optional[BaseException]
     read_at: float                 # time.monotonic() when the read returned
+    streamed: bool = False         # whether the instrument had a stream then that had told a price
+    as_read: Any = None            # ``_what_ib_has_told`` for ``tick`` then: of a part of a quote IB may tell the rest later
 
     def age(self) -> float:
         return time.monotonic() - self.read_at
@@ -4424,7 +4445,8 @@ class Trader():
 
         * A quote was read for this instrument before the order took the
           account order lock and is at most ``PRELOCK_QUOTE_MAX_AGE_S`` old:
-          that quote. Nothing is requested.
+          that quote, or the stream's where it has told a later one
+          (``_take_the_newer_streamed_price``). Nothing is requested.
         * That read failed, or its quote is older than the bound: there is no
           quote for this order - ``NoQuoteHandedOn``. It is NOT read again
           here: a wait for market data under the lock is what the read before
@@ -4529,11 +4551,62 @@ class Trader():
             await unit
         if tick is None and error is None:
             error = LookupError('market data answered with no quote')
-        token = _QUOTE_HANDED_ON.set(_QuoteHandedOn(conid, tick, error, time.monotonic()))
+        streamed = any(self._has_price(self._stream_of(contract), side) for side in ('bid', 'ask', 'last', 'close'))
+        token = _QUOTE_HANDED_ON.set(_QuoteHandedOn(conid, tick, error, time.monotonic(), streamed, _what_ib_has_told(tick)))
         try:
             yield
         finally:
             _QUOTE_HANDED_ON.reset(token)
+
+    def _stream_of(self, contract: Contract) -> Any:
+        """The Ticker of the instrument's stream; None when it has none, or when that cannot be told, or when the
+        connection was set to frozen prices: those come as live ones do."""
+        try:
+            return self.client.stream_of(contract) if self.market_data in (1, 3) else None
+        except Exception:                   # noqa: BLE001 - see the docstring
+            return None
+
+    @staticmethod
+    def _has_price(tick: Any, side: str) -> bool:
+        try:
+            return 0 < num(getattr(tick, side, None), 0.0) < math.inf
+        except Exception:                   # noqa: BLE001 - what is no number is no price
+            return False
+
+    def _take_the_newer_streamed_price(self, contract: Contract) -> None:
+        """The first thing an order does once it has the account order lock: where the instrument
+        has a stream that had told nothing when the quote before the lock was read, and has told every price
+        since which the quote has, and is a quote an opening may be valued on, the order is sized and
+        valued from the stream (the owner, 2026-12-24: the newer price). All that such a stream has
+        told is newer. Of one that was there before that cannot be said - the time of a Ticker is
+        that of its last packet, a volume alone - and it need not: a quote that is read beside a
+        stream IS the stream's Ticker, and is as new as that is.
+
+        Nothing is asked and nothing is waited for. How long the order's own quote may have been in
+        the queue is judged as before (``PRELOCK_QUOTE_MAX_AGE_S``, from the read that was made for
+        it): an opening that waited longer is refused, whatever the stream says. A read that failed
+        stays one. Whatever cannot be told leaves the order the quote that it has, and so does
+        anything that IB has said for that one since it was read, also after this (``_StreamedQuote``)."""
+        handed = _handed_on_for(contract)
+        if handed is None or handed.tick is None or _what_ib_has_told(handed.tick) != handed.as_read:
+            return
+        stream = None if handed.streamed else self._stream_of(contract)
+        if stream is None:
+            return
+        try:
+            if stream is handed.tick or self._opening_quote_gap(stream) is not None:
+                return
+            told, read = quote_facts(stream), quote_facts(handed.tick)
+            if told.received_at is None or read.received_at is None or told.received_at <= read.received_at:
+                return
+            if read.halted is not None and read.halted > 0:
+                return                          # it is not known which of the two is the later word of that
+            has = [side for side in ('bid', 'ask', 'last', 'close') if self._has_price(handed.tick, side)]
+            if has not in ([], ['close']) and all(self._has_price(stream, side) for side in has):       # an opening can be valued at the close alone
+                # The read before the lock takes it back when the order is over.
+                _QUOTE_HANDED_ON.set(replace(handed, tick=_StreamedQuote(handed.tick, handed.as_read, stream)))
+        except Exception as ex:             # noqa: BLE001 - see the docstring
+            logging.debug('no newer streamed price for %s: %s', getattr(contract, 'symbol', '?'), ex)
 
     def _direct_order_uses_a_quote(
         self, contract: Contract, action: Any, quantity: Any, allow_open: bool,
@@ -6043,6 +6116,8 @@ class Trader():
         with _quote_gap_taken_for_the_placement(not nested), \
                 _opening_withheld_for_the_placement(not nested, opening_withheld):
             async with self._quote_read_before_the_lock(contract, uses_a_quote), self.serialized_orders():
+                if not nested:
+                    self._take_the_newer_streamed_price(contract)
                 result = await self._run_order_intent('expressive', client_intent_id,
                                                      self._place_expressive_order, args, kwargs)
                 if not nested:
@@ -10348,6 +10423,7 @@ class Trader():
         request_notes: List[str] = []
         _REQUEST_NOTES.set(request_notes)
         async with self._quote_read_before_the_lock(contract, uses_a_quote), self.serialized_orders():
+            self._take_the_newer_streamed_price(contract)
             intent_id = client_intent_id
             if not intent_id and not isinstance(getattr(self, 'duckdb_path', None), str):
                 unjournalled = await self._place_order_simple(

@@ -37,6 +37,10 @@ that answers after a stated wait):
    and a reducing part is unaffected.
 4a. The read is made by the outermost call only: a direct order through zero
    makes one request in all.
+4b. Where the instrument has a stream by the order's turn, and that has told
+   every price of the order's own quote LATER, live and not halted, and IB has
+   told nothing for that quote since, the order is sized and valued from it
+   (the owner, 2026-12-24). Rule 4 stands beside it.
 5. A read that fails is remembered as "no quote", never raised where it was
    made; a quote read for one instrument is never another instrument's.
 
@@ -44,11 +48,13 @@ The tests that held the old waits and were revised with the decision are
 ``tests/test_exit_quote_wait.py`` and ``tests/test_placement_await_budget.py``.
 """
 import asyncio
+import datetime as dt
 
 import pytest
 
 from order_lock_harness import (CALLS, FOREIGN, LONG, SHORT, UNHELD, Quotes, book_trader, close_trader, full_quote,
-                                named, placements_over, run_on_virtual_clock, use_virtual_monotonic)
+                                named, placements_over, quote, run_on_virtual_clock, use_virtual_monotonic)
+from quote_support import live_now
 from trader.messaging.trader_service_api import TraderServiceApi
 from trader.trading import trading_runtime as runtime_module
 from trader.trading.trading_runtime import PRELOCK_QUOTE_MAX_AGE_S, _QUOTE_HANDED_ON, _QuoteHandedOn
@@ -482,16 +488,22 @@ def test_a_whole_order_that_opens_only_under_the_lock_is_valued_there_and_gated(
 
 # --------------------------------------------------------------------------- 4. the age of a quote that was handed on
 
-def _queued_for(monkeypatch, seconds, order, *, quotes=None):
+def _queued_for(monkeypatch, seconds, order, *, quotes=None, stream=None, from_the_start=None):
     """Run ``order(trader)`` behind another order that holds the lock until the quote read
-    for it is exactly ``seconds`` old. Returns (trader's sent, asked, reply)."""
+    for it is exactly ``seconds`` old. Returns (trader's sent, asked, reply).
+    ``stream``: what the instrument's stream says by then, where it has one, which began meanwhile or was there before, and said this ``from_the_start``."""
     seen = {}
 
     async def main(loop):
         use_virtual_monotonic(monkeypatch, loop, runtime_module)
         trader = book_trader(BOOK, quotes=quotes)
         try:
-            ahead = named('ahead', _another_order_holds_the_lock(trader, 0.1 + seconds))
+            trader.market_data = 3                   # what a service has that states nothing
+            trader.client.stream_of = lambda contract: from_the_start() if from_the_start is not None else None
+
+            def then():
+                trader.client.stream_of = lambda contract: stream() if stream is not None else None
+            ahead = named('ahead', _another_order_holds_the_lock(trader, 0.1 + seconds, then))
             await asyncio.sleep(0.1)                 # the order is asked for, and its quote read, at 0.1 s
             _held, reply = await asyncio.gather(ahead, named('order', order(trader)))
             # A reply is not the end of a placement: a DIRECT order that queued past the 23 s
@@ -563,6 +575,191 @@ def test_an_amount_whose_quote_aged_in_the_queue_is_still_sized_from_it_and_only
     seen = _queued_for(monkeypatch, 61.0, lambda trader: _amount(trader, contract, action, amount))
     assert seen['asked'] == [(contract.conId, 0.1)]
     assert seen['sent'] == sent
+
+
+# --------------------------------------------------------------------------- 4b. a newer price that a stream has told
+
+def _streamed(contract, *, bid, ask, last, live=True, halted=float('nan'), later=5.0):
+    """What the stream of ``contract`` says when the order's turn has come: received ``later`` seconds after the order's own quote."""
+    def stream():
+        tick = live_now(quote(contract, bid=bid, ask=ask, last=last, close=last))
+        tick.halted, tick.marketDataType, tick.time = halted, 1 if live else 3, tick.time + dt.timedelta(seconds=later)
+        return tick
+    return stream
+
+
+NAN = float('nan')
+
+
+@pytest.mark.parametrize('contract, action, amount, stream, sent', [
+    # read before the lock: 101.20 / 101.30, so 5,000 is 49 shares; by its turn the ask is 125.10: 39
+    pytest.param(UNHELD, 'BUY', 5_000.0, dict(bid=125.0, ask=125.1, last=125.05), 39.0, id='an opening'),
+    # 500 at the bid of 9.98 is 50 of the 100 held; at 12.40 it is 40
+    pytest.param(LONG, 'SELL', 500.0, dict(bid=12.4, ask=12.5, last=12.45), 40.0, id='a reduction'),
+    pytest.param(UNHELD, 'BUY', 5_000.0, dict(bid=125.0, ask=125.1, last=125.05, later=-1.0), 49.0, id='an earlier one'),
+    pytest.param(UNHELD, 'BUY', 5_000.0, dict(bid=125.0, ask=125.1, last=125.05, live=False), 49.0, id='delayed'),
+    pytest.param(UNHELD, 'BUY', 5_000.0, dict(bid=125.0, ask=125.1, last=125.05, halted=1.0), 49.0, id='halted'),
+    pytest.param(UNHELD, 'BUY', 5_000.0, dict(bid=NAN, ask=125.1, last=125.05), 49.0, id='without a bid, which the order has'),
+    pytest.param(UNHELD, 'BUY', 5_000.0, dict(bid=125.0, ask=-1.0, last=125.05), 49.0, id='no ask, as IB says it'),
+])
+def test_an_amount_is_sized_from_the_newer_price_that_a_stream_has_told(monkeypatch, contract, action, amount, stream, sent):
+    """The owner, 2026-12-24: an order that waited in line uses the newer streamed price. Its own quote is used where the stream
+    has none that is newer, whole, live and not halted. Nothing is asked again."""
+    if stream.get('later', 0) > 0 or 'later' not in stream:
+        stream = {**stream, 'later': 1.0}
+    seen = _queued_for(monkeypatch, 20.0, lambda trader: _amount(trader, contract, action, amount), stream=_streamed(contract, **stream))
+    assert seen['asked'] == [(contract.conId, 0.1)] and seen['sent'] == [(action, sent, contract.conId)]
+
+
+def test_a_stream_that_was_there_before_is_not_known_to_have_told_later(monkeypatch):
+    """Its bid of 6 had come before the quote's 5, and then a packet with nothing but a volume: the sale of 1,800 shares became one of 1,500 (the 33rd review)."""
+    said = _streamed(LONG, bid=12.4, ask=12.5, last=12.45, later=1.0)
+    seen = _queued_for(monkeypatch, 20.0, lambda trader: _amount(trader, LONG, 'SELL', 500.0), from_the_start=said, stream=said)
+    assert seen['sent'] == [('SELL', 50.0, LONG.conId)]
+
+
+def _halted(contract, status):
+    """A quote that says of trading: ``status``."""
+    quotes, tick = _quotes(), full_quote(contract)
+    tick.halted = status
+    quotes.answers(contract, 0.0, tick)
+    return quotes
+
+
+@_PATHS
+@pytest.mark.parametrize('own, stream, placed', [
+    (1.0, NAN, False), (1.0, -1.0, False), (1.0, 1.0, False), (1.0, 0.0, False), (0.0, NAN, True), (NAN, NAN, True), (0.0, 1.0, True)])
+def test_a_halt_that_the_quote_reported_stands_whatever_the_stream_says(monkeypatch, place, own, stream, placed):
+    """The stream had not been told yet, or had said `no halt` before that: the opening went out (the 35th and 36th review)."""
+    seen = _queued_for(monkeypatch, 5.0, lambda trader: place(trader, UNHELD, 'BUY', 40), quotes=_halted(UNHELD, own),
+                       stream=_streamed(UNHELD, bid=101.4, ask=101.5, last=101.45, later=1.0, halted=stream))
+    assert seen['sent'] == ([('BUY', 40.0, UNHELD.conId)] if placed else [])
+
+
+@pytest.mark.parametrize('next_', [dict(bid=NAN), dict(bid=-1.0), dict(bid=4.0, marketDataType=3)], ids=['withdrawn', 'withdrawn, as IB says it', 'a delayed one'])
+def test_what_the_stream_says_after_it_was_looked_at_is_not_what_the_order_is_sized_on(monkeypatch, next_):
+    """While the journal took the order's claim the stream lost its bid, and the exit was refused; or took a delayed one, and the sale had half as many shares again
+    (the 35th review)."""
+    tick = _streamed(LONG, bid=12.4, ask=12.5, last=12.45, later=1.0)()
+    real = runtime_module.Trader._take_the_newer_streamed_price
+
+    def looked_at(self, contract):
+        real(self, contract)
+        for name, value in next_.items():
+            setattr(tick, name, value)
+    monkeypatch.setattr(runtime_module.Trader, '_take_the_newer_streamed_price', looked_at)
+    seen = _queued_for(monkeypatch, 5.0, lambda trader: _amount(trader, LONG, 'SELL', 500.0), stream=lambda: tick)
+    assert seen['sent'] == [('SELL', 40.0, LONG.conId)]
+
+
+@pytest.mark.parametrize('when', ['before its turn', 'after the stream was looked at'])
+def test_what_ib_tells_for_the_quote_after_it_was_read_is_what_the_order_is_sized_on(monkeypatch, when):
+    """Its bid came late, after the stream's, and then the stream told a volume: a sale of the holding became one through zero (the 38th review)."""
+    quotes, own = _quotes(), full_quote(LONG)
+    quotes.answers(LONG, 0.0, own)
+    real = runtime_module.Trader._take_the_newer_streamed_price
+
+    def looked_at(self, contract):
+        if when != 'before its turn':
+            real(self, contract)
+        own.bid, own.time = 5.0, own.time + dt.timedelta(seconds=0.5)
+        if when == 'before its turn':
+            real(self, contract)
+    monkeypatch.setattr(runtime_module.Trader, '_take_the_newer_streamed_price', looked_at)
+    seen = _queued_for(monkeypatch, 5.0, lambda trader: _amount(trader, LONG, 'SELL', 300.0), quotes=quotes,
+                       stream=_streamed(LONG, bid=4.0, ask=4.1, last=4.05, later=1.0))
+    assert seen['sent'] == [('SELL', 60.0, LONG.conId)]
+
+
+@pytest.mark.parametrize('says, opens', [({}, True), ({'halted': 1.0}, False), ({'marketDataType': 3}, False), ({'halted': 0.0}, True)],
+                         ids=['nothing', 'a halt', 'that it is delayed', 'no halt'])
+@pytest.mark.parametrize('contract, action, quantity, reduces, rest', [(LONG, 'SELL', 130, 100.0, 30.0), (SHORT, 'BUY', 70, 40.0, 30.0)], ids=['a sale', 'a purchase'])
+@pytest.mark.parametrize('streams', [True, False])
+def test_what_ib_says_for_the_quote_between_the_two_parts_of_an_order_through_zero_decides_the_opening_one(
+        monkeypatch, streams, contract, action, quantity, reduces, rest, says, opens):
+    """The halt came when the reduction went out, and the opening part was judged on what the stream had said before (the 39th review)."""
+    quotes, own = _quotes(), full_quote(contract)
+    own.halted = NAN
+    quotes.answers(contract, 0.0, own)
+
+    def order(trader):
+        place = trader.client.subscribe_place_order.side_effect
+
+        async def placed(*args):
+            for name, value in says.items():
+                setattr(own, name, value)
+            if 'halted' in says:                         # that is a tick, and a type is none
+                own.time += dt.timedelta(seconds=0.5)
+            return await place(*args)
+        trader.client.subscribe_place_order.side_effect = placed
+        return _direct(trader, contract, action, quantity)
+
+    def stream():
+        tick = live_now(full_quote(contract))
+        tick.halted, tick.time = NAN, own.time + dt.timedelta(seconds=1)
+        return tick
+    seen = _queued_for(monkeypatch, 5.0, order, quotes=quotes, stream=stream if streams else None)
+    assert seen['sent'] == [(action, reduces, contract.conId)] + ([(action, rest, contract.conId)] if opens else [])
+
+
+@pytest.mark.parametrize('kind, sent', [(1, 40.0), (3, 40.0), (2, 50.0), (4, 50.0)])
+def test_no_stream_is_taken_on_a_connection_that_was_set_to_frozen_prices(monkeypatch, kind, sent):
+    """They have the numbers of live ones, and IB's word for them can be `live` again in the same packet (the 38th review)."""
+    def order(trader):
+        trader.market_data = kind
+        return _amount(trader, LONG, 'SELL', 500.0)
+    assert _queued_for(monkeypatch, 5.0, order, stream=_streamed(LONG, bid=12.4, ask=12.5, last=12.45, later=1.0))['sent'] == [('SELL', sent, LONG.conId)]
+
+
+def _with_close(contract, close, *, bid=NAN, ask=NAN, last=NAN, later=1.0):
+    def stream():
+        tick = _streamed(contract, bid=bid, ask=ask, last=last, later=later)()
+        tick.close = close
+        return tick
+    return stream
+
+
+@_PATHS
+@pytest.mark.parametrize('from_the_start, by_its_turn', [
+    (_with_close(UNHELD, 80_000.0), _with_close(UNHELD, 80_000.0)), (None, _with_close(UNHELD, 80_000.0)), (None, _with_close(UNHELD, NAN, bid=101.4, ask=101.5, last=101.45))])
+def test_the_close_that_an_opening_is_valued_at_is_not_taken_from_the_stream(monkeypatch, place, from_the_start, by_its_turn):
+    """The order's own quote had nothing but a close, and the stream an older one, or none: an opening that is too large by the first went out (the 37th review)."""
+    quotes = _quotes()
+    quotes.answers(UNHELD, 0.0, quote(UNHELD, close=100.8))
+    with_it = _queued_for(monkeypatch, 5.0, lambda trader: place(trader, UNHELD, 'BUY', 40), quotes=quotes, stream=by_its_turn, from_the_start=from_the_start)
+    alone = _queued_for(monkeypatch, 5.0, lambda trader: place(trader, UNHELD, 'BUY', 40), quotes=quotes)
+    assert with_it['sent'] == alone['sent']
+
+
+@pytest.mark.parametrize('had, sent', [(dict(bid=NAN, ask=NAN, last=NAN), 40.0), (dict(bid=-1.0, ask=-1.0, last=NAN), 40.0), (dict(bid=NAN, ask=NAN, last=9.9), 50.0)])
+def test_one_that_had_told_no_price_yet_has(monkeypatch, had, sent):
+    """It had been asked for before the quote was there, and its first price came after that (the 34th review)."""
+    seen = _queued_for(monkeypatch, 20.0, lambda trader: _amount(trader, LONG, 'SELL', 500.0), from_the_start=_streamed(LONG, **had),
+                       stream=_streamed(LONG, bid=12.4, ask=12.5, last=12.45, later=1.0))
+    assert seen['sent'] == [('SELL', sent, LONG.conId)]
+
+
+@_PATHS
+def test_an_opening_that_waited_too_long_is_refused_whatever_the_stream_says(monkeypatch, place):
+    """How long an order may have been in line is another decision, and stands."""
+    seen = _queued_for(monkeypatch, 61.0, lambda trader: place(trader, UNHELD, 'BUY', 40),
+                       stream=_streamed(UNHELD, bid=125.0, ask=125.1, last=125.05, later=1.0))
+    assert seen['asked'] == [(UNHELD.conId, 0.1)] and seen['sent'] == []
+
+
+@_PATHS
+def test_an_opening_is_valued_from_the_newer_price(monkeypatch, place):
+    """BUY 40 at 101.30 is worth 4,052, and at the stream's 2,000.10 more than a position may be."""
+    cheap, dear = ({'bid': price - 0.1, 'ask': price, 'last': price, 'later': 1.0} for price in (101.4, 90_000.0))
+    for stream, sent in ((cheap, [('BUY', 40.0, UNHELD.conId)]), (dear, [])):
+        assert _queued_for(monkeypatch, 5.0, lambda trader: place(trader, UNHELD, 'BUY', 40), stream=_streamed(UNHELD, **stream))['sent'] == sent
+
+
+@_PATHS
+def test_a_lookup_of_the_stream_that_fails_leaves_the_order_its_quote(monkeypatch, place):
+    def broken():
+        raise RuntimeError('no stream can be looked up')
+    assert _queued_for(monkeypatch, 5.0, lambda trader: place(trader, UNHELD, 'BUY', 40), stream=broken)['sent'] == [('BUY', 40.0, UNHELD.conId)]
 
 
 # --------------------------------------------------------------------------- 5. a failed read, another instrument
