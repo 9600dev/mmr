@@ -12158,7 +12158,11 @@ class Trader():
                 con_id=int(getattr(trade.contract, 'conId', 0) or 0),
                 order_id=int(getattr(order, 'orderId', 0) or 0),
                 action=str(getattr(order, 'action', '') or '').upper(),
-                quantity=fields['remaining'], oca_group=fields['ocaGroup'], oca_type=fields['ocaType'],
+                # The two legs of a filled bracket are one group of type 3 (measured on paper, 2026-12-23), and when one
+                # fills IB ends the other: here, where it is only said, they are alternatives. For the room that a new
+                # exit has they go on counting in full (``reserved_capacity``).
+                quantity=fields['remaining'], oca_group=fields['ocaGroup'],
+                oca_type=1 if fields['ocaGroup'] and fields['parentId'] else fields['ocaType'],
                 stop=str(getattr(order, 'orderType', '') or '').upper() in self._STOP_ORDER_TYPES,
                 parent_id=fields['parentId']))
         return {found.con_id: f'{found.working:g}/{found.position:g}'

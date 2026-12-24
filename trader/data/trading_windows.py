@@ -187,8 +187,11 @@ def _merged(times: List[Tuple[dt.datetime, dt.datetime]]) -> List[Tuple[dt.datet
     return one
 
 
-def of_instrument(trading: str, regular: str, zone: str, now: dt.datetime, here: Optional[dt.tzinfo] = None, number: int = 4) -> Dict[str, Any]:
-    """``tradingHours`` and ``liquidHours`` of IBKR's contract details, from ``now`` on. ``ValueError`` if they cannot be read."""
+def of_instrument(trading: str, regular: str, zone: str, now: dt.datetime, here: Optional[dt.tzinfo] = None, number: int = 4, alike: bool = False) -> Dict[str, Any]:
+    """``tradingHours`` and ``liquidHours`` of IBKR's contract details, from ``now`` on. ``ValueError`` if they cannot be read. ``alike``: every order works
+    in all of them (futures, currencies: a market order for gold was filled at 21:17 and its stop at 21:31, 2026-12-23), and what is regular is of no matter."""
+    if alike:
+        regular = trading
     there = zone_of(zone)
     if not trading:
         raise ValueError('IBKR states no hours for it')
@@ -203,7 +206,7 @@ def of_instrument(trading: str, regular: str, zone: str, now: dt.datetime, here:
     within = any(each[0] <= now < each[1] for each in liquid)
     # Until its state changes: from trading into its regular hours is a change, and out of them.
     until = min((moment for each in [*all_of_it, *(liquid if current else [])] for moment in each if moment > now), default=None)
-    return {'now': ('regular hours' if within else 'trading outside its regular hours') if current else 'closed', 'there': f'{now.astimezone(there):%a %H:%M} ({zone})',
+    return {'now': ('trading: every order works, stops too' if alike else 'regular hours' if within else 'trading outside its regular hours: a market order and a stop wait for them') if current else 'closed', 'there': f'{now.astimezone(there):%a %H:%M} ({zone})',
             **({'until': f'{until.astimezone(there):%a %H:%M}', 'minutes_left': math.ceil((until - now).total_seconds() / 60)} if until else {}),
             **({'all_trading_until': f'{current[1].astimezone(there):%a %H:%M}'} if current and until != current[1] else {}),
-            'regular_hours': [span(each) for each in liquid if each[1] > now][:number], 'all_hours': [span(each) for each in all_of_it if each[1] > now][:number], **({'closed_on': closed} if closed else {})}
+            **({} if alike else {'regular_hours': [span(each) for each in liquid if each[1] > now][:number]}), 'all_hours': [span(each) for each in all_of_it if each[1] > now][:number], **({'closed_on': closed} if closed else {})}

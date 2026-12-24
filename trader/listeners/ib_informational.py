@@ -115,6 +115,10 @@ WARNING_CODES = frozenset({
     310,    # Can't find the subscribed market depth
 })
 
+# "Requested market data is not subscribed. Displaying delayed market data." To a request that accepts delayed data it says that they come;
+# for any other it is what it always was (owner decision 23; tests/test_snapshot_error_branch.py). In no table: those also judge orders.
+DELAYED_DATA_COMES = 10167
+
 # Good news that IB sends through the error callback: the gateway's IBKR
 # connection is BACK and nothing was lost (1102 "Connectivity between IBKR and
 # Trader Workstation has been restored - data maintained"). It was logged at

@@ -170,6 +170,26 @@ async def test_the_attached_children_of_a_working_entry_are_not_counted(desk):  
 
 
 @pytest.mark.asyncio
+async def test_the_two_legs_of_a_filled_bracket_are_one_exit(desk):  # noqa: F811
+    """65 SLV with a target and a stop of 65 were ``130/65`` in every pulse, and so was every bracket: IB reports the legs
+    as one group of type 3, without the block (paper gateway, 2026-12-23), and ends the one when the other fills."""
+    d = _pulses(desk(aaa=65))
+    legs = [d.gateway.other_order(AAA, 'SELL', 65, order_id=4932, order_type='LMT'), d.gateway.other_order(AAA, 'SELL', 65, order_id=4933, order_type='STP')]
+    for leg in legs:
+        leg.parentId, leg.ocaGroup, leg.ocaType = 4931, '1156357420', 3
+    await d.connect_time_read()
+    assert _suffix(d) == '' and _suffix(d) == ''
+    d.positions[AAA.conId] = 40                         # and one that is too large for what is held is still said
+    assert (_suffix(d), _suffix(d)) == ('', f' exits_over=[{AAA.conId}:65/40]')
+    d.positions[AAA.conId] = 65
+    assert _suffix(d) == ''
+    third = d.gateway.other_order(AAA, 'SELL', 65, order_id=4940, order_type='STP')
+    third.ocaGroup, third.ocaType = '', 0
+    await d.connect_time_read()
+    assert (_suffix(d), _suffix(d)) == ('', f' exits_over=[{AAA.conId}:130/65]')
+
+
+@pytest.mark.asyncio
 async def test_an_exception_in_the_comparison_costs_the_suffix_and_never_the_pulse(desk, caplog, monkeypatch):  # noqa: F811
     d = _pulses(desk(aaa=140))
     await d.protect(AAA, 140)

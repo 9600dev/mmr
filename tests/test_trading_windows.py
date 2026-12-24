@@ -134,18 +134,21 @@ def test_the_command(monkeypatch, capsys, json_mode):
 
 # ── one instrument ───────────────────────────────────────────────────────────
 
+OUTSIDE = 'trading outside its regular hours: a market order and a stop wait for them'
 MES = ('20261222:1700-20261223:1600;20261223:1700-20261224:1215;20261225:CLOSED;20261227:1700-20261228:1600', '20261223:0830-20261223:1600;20261224:0830-20261224:1215;20261225:CLOSED;20261228:0830-20261228:1600', 'US/Central')
 
 
 def test_what_ibkr_states_for_one_instrument():
     said = trading_windows.of_instrument(*MES, EVE, DENVER)
-    assert said == {'now': 'trading outside its regular hours', 'there': 'Wed 20:29 (US/Central)', 'until': 'Thu 08:30', 'minutes_left': 721, 'all_trading_until': 'Thu 12:15',
+    assert said == {'now': OUTSIDE, 'there': 'Wed 20:29 (US/Central)', 'until': 'Thu 08:30', 'minutes_left': 721, 'all_trading_until': 'Thu 12:15',
                     'regular_hours': ['Thu 12-24 08:30-12:15 = Thu 07:30-Thu 11:15 here', 'Mon 12-28 08:30-16:00 = Mon 07:30-Mon 15:00 here'],
                     'all_hours': ['Wed 12-23 17:00-Thu 12:15 = Wed 16:00-Thu 11:15 here', 'Sun 12-27 17:00-Mon 16:00 = Sun 16:00-Mon 15:00 here'], 'closed_on': ['Fri 2026-12-25']}
     assert trading_windows.of_instrument(*MES, EVE + dt.timedelta(hours=14), DENVER)['now'] == 'regular hours' and trading_windows.of_instrument(*MES, EVE - dt.timedelta(hours=4), DENVER)['until'] == 'Wed 17:00'
+    future = trading_windows.of_instrument(*MES, EVE, DENVER, alike=True)               # an LLM stayed out of gold all night: its stop would wait for the morning, it was told
+    assert future['now'] == 'trading: every order works, stops too' and future['until'] == 'Thu 12:15' and 'regular_hours' not in future and 'all_trading_until' not in future
     new_york = ('20261223:0400-20261223:2000;20261224:0400-20261224:1700', '20261223:0930-20261223:1600;20261224:0930-20261224:1300', 'US/Eastern')
-    for hour, says in ((3, ('closed', 'Wed 04:00', 60, None)), (9, ('trading outside its regular hours', 'Wed 09:30', 30, 'Wed 20:00')), (10, ('regular hours', 'Wed 16:00', 360, 'Wed 20:00')),
-                       (16, ('trading outside its regular hours', 'Wed 20:00', 240, None)), (20, ('closed', 'Thu 04:00', 480, None))):
+    for hour, says in ((3, ('closed', 'Wed 04:00', 60, None)), (9, (OUTSIDE, 'Wed 09:30', 30, 'Wed 20:00')), (10, ('regular hours', 'Wed 16:00', 360, 'Wed 20:00')),
+                       (16, (OUTSIDE, 'Wed 20:00', 240, None)), (20, ('closed', 'Thu 04:00', 480, None))):
         said = trading_windows.of_instrument(*new_york, dt.datetime(2026, 12, 23, hour, tzinfo=NEW_YORK), DENVER)
         assert (said['now'], said['until'], said['minutes_left'], said.get('all_trading_until')) == says
     beside = trading_windows.of_instrument('20261223:0400-20261223:0930;20261223:0930-20261223:2000', '20261223:0930-20261223:1200;20261223:1200-20261223:1600', 'US/Eastern', dt.datetime(2026, 12, 23, 9, tzinfo=NEW_YORK), DENVER)
@@ -167,4 +170,4 @@ def test_the_command_for_one_instrument_asks_ibkr_and_not_the_catalogue(monkeypa
     monkeypatch.setattr(cli, '_json_mode', True)
     cli._dispatch(mmr, cli.build_parser().parse_args(['--json', 'market-hours', 'MES', '--sectype', 'FUT']))
     said = json.loads(capsys.readouterr().out)['data']
-    assert asked == [8] and said['symbol'] == 'MES' and said['closed_on'] == ['Fri 2026-12-25']
+    assert asked == [8] and said['symbol'] == 'MES' and said['closed_on'] == ['Fri 2026-12-25'] and 'regular_hours' not in said

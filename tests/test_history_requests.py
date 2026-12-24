@@ -136,7 +136,8 @@ def test_two_who_ask_the_same_share_a_request_until_nobody_waits():
         await asyncio.wait([impatient])
         assert isinstance(impatient.exception(), TimeoutError) and ib.cancelled == [] and len(ib.asked) == 1
         ib.answers[1].set_result(['bar'])
-        assert (await patient).rows == ['bar'] and not history._open
+        late = await patient
+        assert late.rows == ['bar'] and late.age > 4 and not late.again and not history._open           # slow, and not told a second time
         alone = bars(5)
         await asyncio.wait([alone])
         assert ib.cancelled == [2]

@@ -31,6 +31,7 @@ class Answer(NamedTuple):
     said: List[Tuple[int, str]]          # what IB said of it: code and words
     age: float                           # seconds since it was asked
     at: float                            # and the moment at which it came, by the clock
+    again: bool = False                  # it had come before, and was not asked for now
 
 
 class HistoryRequests:
@@ -68,7 +69,7 @@ class HistoryRequests:
             sent, came, words = self._last.get(key, (-math.inf, None, []))
             if counts_for is not None and loop.time() - sent < SAME_AGAIN_S:
                 if came is not None:
-                    return Answer(came[0], words, loop.time() - sent, came[1])
+                    return Answer(came[0], words, loop.time() - sent, came[1], True)
                 if sent + SAME_AGAIN_S >= until:             # it came to nothing, and asking the same again now is not allowed
                     raise asyncio.TimeoutError(f'{name} was asked for {loop.time() - sent:.0f} seconds ago without an answer, and IB allows the same request once in {SAME_AGAIN_S:.0f}')
                 await asyncio.sleep(sent + SAME_AGAIN_S - loop.time())

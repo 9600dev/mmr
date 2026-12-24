@@ -14,6 +14,7 @@ client, decoder and wrapper, and on through ``IBAIORx``'s own error handler
 (``tests/snapshot_path_harness.py``). Time is the harness's virtual clock.
 """
 import asyncio
+import logging
 import math
 
 import pytest
@@ -147,6 +148,31 @@ def test_today_a_notice_carrying_the_request_id_fails_the_quote_though_its_ticks
     assert result is None
     assert _error_of(ex).errorCode == code
     assert waited < 0.5
+
+
+@pytest.mark.parametrize('batch', [False, True])
+def test_delayed_data_that_were_asked_for_are_announced_and_then_come(batch, caplog):
+    """10167 to a request that accepts delayed data says that they come. It failed every delayed quote of a share that IB had
+    not announced before: a scan of Tokyo found names and no price (paper stack, 2026-12-23). What IB says of anything else still ends it."""
+    text = 'Requested market data is not subscribed. Displaying delayed market data.'
+
+    async def main(code):
+        wire = Wire()
+        pending = asyncio.ensure_future(wire.rx.get_snapshots_batch([BHP], delayed=True) if batch else wire.rx.get_snapshot(BHP, delayed=True))
+        await asyncio.sleep(0.05)
+        req_id = wire.request_id(BHP.conId)
+        wire.error(req_id, code, text)
+        await asyncio.sleep(0.02)
+        wire.quote(req_id, bid=40.10, ask=40.30, last=40.25, close=40.80, volume=5_400.0)
+        return await _outcome(pending)
+
+    with caplog.at_level(logging.INFO):
+        result, ex, _ = run_virtual(lambda: main(10167))
+    quote = result[0] if batch else {name: getattr(result, name) for name in ('bid', 'ask', 'last')}
+    assert ex is None and (quote['bid'], quote['ask'], quote['last']) == (40.10, 40.30, 40.25)
+    assert [record.levelname for record in caplog.records if '10167' in record.getMessage()] == ['INFO']
+    result, ex, _ = run_virtual(lambda: main(354))
+    assert result == [] if batch else _error_of(ex).errorCode == 354
 
 
 def test_today_a_message_is_heard_for_as_long_as_the_request_is_still_listening_and_no_longer():

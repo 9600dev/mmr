@@ -23,7 +23,8 @@ from trader.listeners.history_requests import HistoryRequests
 from trader.listeners.ib_history_worker import IBHistoryWorker
 from trader.objects import BarSize, TickList, WhatToShow
 from trader.trading import price_unit_registry
-from typing import Callable, cast, Dict, Iterator, List, Optional, Set, TypeVar, Union
+from collections import deque
+from typing import Callable, cast, Deque, Dict, Iterator, List, Optional, Set, TypeVar, Union
 
 from decimal import Decimal
 
@@ -39,7 +40,7 @@ import reactivex as rx
 
 
 logging = setup_logging(module_name="ibreactivex")
-_WARNING = 30  # stdlib logging.WARNING (`logging` here is this module's Logger)
+_INFO, _WARNING = 20, 30  # stdlib logging.WARNING (`logging` here is this module's Logger)
 
 # The three waits of a quote request (``IBAIORx.__get_single_mrkt_data``), in
 # seconds. A direct order asks for its quote under the account order lock, so
@@ -592,6 +593,10 @@ class IBAIORx():
         elif was_held:
             self.ib.reqMarketDataType(1)
 
+    def _asked_delayed(self) -> Deque[int]:
+        """The numbers of the last requests for delayed data."""
+        return self.__dict__.setdefault('_asked_for_delayed', deque(maxlen=200))
+
     def _delayed_no_longer_held(self) -> bool:
         held, self._delayed_held = self.__dict__.get('_delayed_held'), None
         if held is not None:
@@ -752,6 +757,8 @@ class IBAIORx():
         # handler is the single place an IB errorEvent message is logged by
         # MMR (ib_async's own raw line is muted via quiet_handled_errors).
         level = ib_informational.ib_log_level(errorCode, errorString)
+        if errorCode == ib_informational.DELAYED_DATA_COMES and reqId in self._asked_delayed():
+            level = _INFO                   # what was asked for, and no failure: a scan of Tokyo was fifty lines of ERROR
 
         if errorCode in ib_informational.FARM_OK_CODES:
             # "farm connection is OK" chatter: logged at DEBUG, never forwarded
@@ -1056,6 +1063,7 @@ class IBAIORx():
             self._shortable_readers.pop(stream_key, None)
 
         if delayed:
+            self._asked_delayed().append(reqId)
             self._live_again(at_once=not one_time_snapshot)
 
         def filter_reqid(error: IBAIORxError):
@@ -1132,6 +1140,7 @@ class IBAIORx():
                 self._shortable_readers.pop(stream_key, None)
 
         if delayed:
+            self._asked_delayed().append(reqId)
             self._live_again(at_once=not one_time_snapshot)
 
         def filter_contract(ticker):
@@ -1147,6 +1156,8 @@ class IBAIORx():
         # error handling, which will listen to the error source, and pipe
         # any errors through to the subscriber
         def handle_error(error: IBAIORxError):
+            if delayed and error.errorCode == ib_informational.DELAYED_DATA_COMES:
+                return                      # delayed data were asked for, and this says that they come: the price is behind it
             logging.error('__subscribe_snapshot() had error: {}'.format(error))
             xs.on_error(Exception(error))
 
@@ -1934,7 +1945,7 @@ class IBAIORx():
         if bar_size:
             answer = await self._history().bars(contract, duration, bar_size, what, bar_size == '1 day' and recent.regular_days(contract.secType, contract.currency), self.RECENT_WITHIN_S)
             rows, refused, now = [recent.bar_row(bar) for bar in answer.rows], answer.said, answer.at          # they are of when they came, also if that was for somebody before
-            if rows and answer.age > 1:
+            if rows and answer.again:
                 said.append(f'asked of IB {answer.age:.0f} seconds ago: it answers the same question once in fifteen seconds')
         else:
             end, whole, refused = int(now) + 1, False, []    # the second that a page is asked for up to is not in it
