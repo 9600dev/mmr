@@ -81,6 +81,17 @@ def test_a_small_number_is_not_shown_as_nothing(value, text):
     assert cli._decimal_text(value) == text
 
 
+@pytest.mark.parametrize('value, text', [
+    (1.07052, '1.07052'), (1.070425, '1.070425'), (1.07, '1.07'), (161.9345, '161.9345'), (12.74, '12.74'), (12.7399998, '12.74'), (5.0, '5.00'), (100_234.5, '100,234.50'),
+    (0.0034, '0.0034'), (0.0, '0.00'), (-37.63, '-37.63')])
+def test_a_price_in_a_table_has_the_decimals_that_it_has(monkeypatch, capsys, value, text):
+    """`recent EURUSD` said 1.07 for every price of every minute (2026-12-24)."""
+    monkeypatch.setattr(cli, '_json_mode', False)
+    cli.print_df(pd.DataFrame({'time': ['12:58:00'], 'close': [value], 'spread': [1.23456]}))
+    out = capsys.readouterr().out
+    assert f' {text} ' in out and ' 1.23 ' in out
+
+
 def test_a_value_nobody_stated_is_a_dash(screen):
     cli.print_df(pd.DataFrame({'a': [None, 'x'], 'b': [float('nan'), 1.0]}))
     cli.print_dict({'bid': float('nan')})

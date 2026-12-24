@@ -282,6 +282,18 @@ def _decimal_text(val: float) -> str:
     return text if len(text.partition('.')[2]) >= 2 else f'{val:.2f}'
 
 
+#: the columns of a table that are prices of an instrument: a pair of currencies moves in the fourth decimal, and 1.07052 read 1.07 in every row of `recent`
+_PRICES = frozenset(('open', 'high', 'low', 'close', 'bid', 'ask', 'last', 'price'))
+
+
+def _price_text(val: float) -> str:
+    """A price of a table: the decimals that it has, two at least and six at most."""
+    if abs(val) < 0.1:
+        return _decimal_text(val)
+    text = f'{val:,.6f}'.rstrip('0')
+    return text if len(text.partition('.')[2]) >= 2 else f'{val:,.2f}'
+
+
 class _LessPager(_RichPager):
     """Long output through ``less``, or straight to the terminal when there is none.
 
@@ -452,6 +464,8 @@ def print_df(df, title=None, notes=None):
                     cells.append(f'[{color}]{sign}{val:.2f}%[/{color}]')
                 elif col == 'volume':
                     cells.append(f'{val:,.0f}')
+                elif col in _PRICES:
+                    cells.append(_price_text(val))
                 else:
                     cells.append(_decimal_text(val))
             elif col == 'volume' and isinstance(val, numbers.Integral):
