@@ -271,7 +271,8 @@ def in_words(event: Dict[str, Any]) -> str:
     if kind == 'time':
         return f'it is time, {event["time"]}' + (f' ({event["says"]})' if event.get('says') else '') + (f' (it came {event["missed"]} times more while nobody was here)' if event.get('missed') else '')
     if kind == 'start':
-        return f'no {event.get("of", "such thing")} since {_when(event["at"])} ({event["since"]})' + ('; ' + ', '.join(f'order {each["order_id"]} was {each["how"]} at {each["at"] if isinstance(each["at"], str) else _when(each["at"])}' for each in event['became']) + ': nothing more comes of it' if event.get('became') else '')
+        return f'no {event.get("of", "such thing")} since {_when(event["at"])} ({event["since"]})' + ('; ' + ', '.join(f'order {each["order_id"]} ({each["action"]} {each["symbol"]}) was {each["was"]} at {each["at"] if isinstance(each["at"], str) else _when(each["at"])}' for each in event['fate'])
+                                                                                          + ': nothing more comes of it' if event.get('fate') else '')
     if kind == 'position':
         return f'{symbol} is {"down" if event["day_pct"] < 0 else "up"} {figure(abs(event["day_pct"]))}% on the day'
     at = f' at {figure(price)}{unit}' if price else ''

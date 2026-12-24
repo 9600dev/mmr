@@ -48,8 +48,8 @@ def _log(before: float, after: float) -> List[float]:
 
 
 def _volume(value: Optional[float]) -> Optional[float]:
-    """Whole shares and contracts, and a part of a coin as it is."""
-    return None if not value else int(value) if value >= 100 or float(value).is_integer() else float(f'{value:.4g}')
+    """As it is, a part of a coin as well: what a person is shown of it is ``_short_number``."""
+    return None if not value else int(value) if float(value).is_integer() else round(value, 8)
 
 
 def _row(name: str, base: float, price: float, lows: Sequence[float], highs: Sequence[float], volume: Optional[float], times_usual: Optional[float], a_day: Optional[float]) -> List[Any]:

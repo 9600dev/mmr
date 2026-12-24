@@ -190,7 +190,7 @@ def test_ibs_pacing_rules_are_kept():
             await history.ticks(_share(99, 'ONE'), 100, 1000, 'TRADES', 20)
         assert (await history.bars(_share(99, 'ONE'), '2 D', '1 min', 'TRADES', False, 20)).rows == ['row']
         await asyncio.sleep(600)
-        assert (await history.ticks(_share(99, 'ONE'), 100, 1000, 'BID_ASK', 20)).rows == ['row'] and sum(each[1] for each in history._sent) == 2     # a quote counts twice
+        assert (await history.ticks(_share(99, 'ONE'), 100, 1000, 'BID_ASK', 20)).rows == ['row'] and sum(each.cost for each in history._sent) == 2     # a quote counts twice
         answering.cancel()
     _run(test)
 

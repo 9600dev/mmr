@@ -38,7 +38,7 @@ import re
 import sqlite3
 import time
 from dataclasses import dataclass, field, replace
-from typing import Any, Dict, Iterator, List, Optional, Sequence, Set, Tuple, Union
+from typing import Any, Callable, Dict, Iterator, List, Optional, Sequence, Set, Tuple, Union
 
 from trader.triggers import clock, conditions
 from trader.triggers.conditions import ORDER, POSITION, PRICE, SIGNAL, START, TIME, Leaf, Occurrence
@@ -189,6 +189,7 @@ class TriggerBook:
         self.known: Dict[str, float] = {row['kind']: row['up_to'] for row in self.db.execute('SELECT * FROM known')}      # kind -> up to when what happened of it is known
         self.blind: List[Tuple[str, float, float]] = [tuple(row) for row in self.db.execute('SELECT kind, from_at, to_at FROM blind')]       # (kind, from, to): nobody could look
         self.away: Set[str] = set()                          # kinds that nobody can look at just now: the service keeps it
+        self.fate: Callable[[Trigger, List[Leaf]], List[Dict[str, Any]]] = lambda _trigger, _leaves: []          # what became of the orders that these are about, if all have ended: the service knows
         self._read_here: Set[str] = set()                    # kinds that this process has read to their end once
         self._lagging: Dict[str, float] = {}                 # kind -> since when something waits for it to say more
         self._last_at = -math.inf                            # when anything was last asked of this
@@ -329,31 +330,16 @@ class TriggerBook:
             self._save(trigger)
         return trigger
 
-    def _begins(self, trigger: Trigger, at: float, silence: conditions.Silence, since: str) -> None:
-        """From here on it is counted how long nothing came. Each "no" has starts of its own; one that can never be complete is forgotten."""
+    def _begins(self, trigger: Trigger, at: float, silence: conditions.Silence, since: str, over: bool = False) -> None:
+        """From here on it is counted how long nothing came. Each "no" has starts of its own; one that can never be complete is forgotten. ``over``: what it
+        waits for cannot come any more."""
         ended = [each.number for each in trigger.happened if silence.start in each.leaves and each.at <= at <= each.at + silence.within]
         self._forget(trigger, ended)
-        cannot = bool(self._cannot_come(trigger, silence, at))
-        if not cannot and (not silence.for_good or since != 'it came' and not any(at <= each.at <= at + silence.within and not silence.ends.isdisjoint(each.leaves) for each in trigger.happened)):
+        if not over and (not silence.for_good or since != 'it came' and not any(at <= each.at <= at + silence.within and not silence.ends.isdisjoint(each.leaves) for each in trigger.happened)):
             what = ' or '.join(conditions.leaf_in_words(leaf) for leaf in trigger.leaves if leaf.index in silence.ends)
             self._remember(trigger, Occurrence(self.advance('events', 1), at, (silence.start,), data={'kind': START, 'at': at, 'since': since, 'of': what}))
         elif conditions.is_only_silences(trigger.tree) and not any(each.start in one.leaves for each in trigger.silences for one in trigger.happened):
-            self._end(trigger, _ENDED if cannot else _OVER)  # it came, and does not come twice: nothing is waited for any more, or still to be told
-
-    @staticmethod
-    def _cannot_come(trigger: Trigger, silence: conditions.Silence, by: float) -> List[Dict[str, Any]]:
-        """How each of the orders ended that this silence is about, where all of them did in another way than the one that is waited for: a cancelled order is
-        not filled any more. Nothing while one of them goes on."""
-        fates: Dict[int, Dict[str, Any]] = {}
-        for leaf in trigger.leaves:
-            if leaf.index not in silence.ends:
-                continue
-            ends = [(at, kind) for kind in conditions.ORDER_ENDS if (at := trigger.watched.get(f'over:{leaf.index}:{kind}')) is not None and at <= by]
-            if not ends or leaf.order_id is None:
-                return []
-            at, kind = max(ends)
-            fates[leaf.order_id] = {'order_id': leaf.order_id, 'how': kind, 'at': trigger.watched.get(f'over_at:{leaf.index}:{kind}') or at}
-        return [fates[number] for number in sorted(fates)]
+            self._end(trigger, _ENDED if over else _OVER)  # it came, and does not come twice: nothing is waited for any more, or still to be told
 
     def _forget(self, trigger: Trigger, numbers: List[int]) -> None:
         if numbers:
@@ -416,13 +402,6 @@ class TriggerBook:
             if asked and (place is None or place > trigger.since.get(kind, 0)):
                 self._happens(trigger, asked, at, conid, event)
                 asking.append(trigger)
-            if event['kind'] in conditions.ORDER_ENDS and trigger.silences and not event.get('_another_goes_on') and (place is None or place > trigger.since.get(kind, 0)):
-                over = [leaf.index for leaf in trigger.leaves if leaf.order_id is not None and leaf.index not in asked and any(leaf.index in silence.ends for silence in trigger.silences)
-                        and any(conditions.is_asked_for(replace(leaf, subject='any'), {**event, 'symbol': name}) for name in {event.get('symbol'), also or event.get('symbol')})]
-                # Matched as from ``at``, up to which all was known before, and told with the time that the row states.
-                trigger.watched.update({f'{name}:{index}:{event["kind"]}': when for index in over for name, when in (('over', at), ('over_at', event['at']))})
-                if over:
-                    self._save(trigger)
         if place is not None:
             self.set_place(kind, place)
         return asking
@@ -800,7 +779,7 @@ class TriggerBook:
             self.db.execute('UPDATE happened SET pending = 0, spent = ? WHERE trigger_id = ? AND number = ?', [resting, trigger.id, one.number])
         for silence in trigger.silences:
             if trigger.state == _ACTIVE and not silence.ends.isdisjoint(one.leaves):
-                self._begins(trigger, one.at, replace(silence, for_good=silence.for_good and not one.data.get('_another_goes_on')), 'it came')
+                self._begins(trigger, one.at, silence, 'it came')
 
     def _leave_behind(self, trigger: Trigger) -> None:
         """What is too old for anything that can still come (nothing comes from before what is known) is forgotten; and the oldest where there is too much, but never where a silence
@@ -832,18 +811,18 @@ class TriggerBook:
             over = [silence for silence in trigger.silences if any(silence.start in each.leaves for each in used)]
             if over:                                         # its start is not among what did happen, and stands in the way of nothing
                 self._forget(trigger, list(match.used))
-            became = {silence.start: {'became': fates} for silence in over if (fates := self._cannot_come(trigger, silence, complete))}
-            if became or not self._cooling(trigger, complete):       # the last that is said of it is said, whether it rests or not
+            fates = {silence.start: fate for silence in over if (fate := self.fate(trigger, [leaf for leaf in trigger.leaves if leaf.index in silence.ends]))}
+            if fates or not self._cooling(trigger, complete):       # the last that is said of it is said, whether it rests or not
                 trigger.fired, trigger.last_fired_at, fired = trigger.fired + 1, max(complete, trigger.last_fired_at or complete), True
                 if trigger.spec['cooldown_s']:
                     self._rests(trigger, complete)
-                self._found(trigger, [{**each.data, **next((became[leaf] for leaf in each.leaves if leaf in became), {})} for each in used], complete, now,
+                self._found(trigger, [{**each.data, **next(({'fate': fates[leaf]} for leaf in each.leaves if leaf in fates), {})} for each in used], complete, now,
                             self._not_known(trigger, match), self._did_not_come(trigger, match))
                 if not trigger.spec['repeat']:
                     self._end(trigger, _DONE)
                     break
             for silence in over:
-                self._begins(trigger, complete, silence, 'it was told')
+                self._begins(trigger, complete, silence, 'it was told', silence.start in fates)
         return fired
 
     @staticmethod

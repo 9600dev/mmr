@@ -85,6 +85,41 @@ def recorded_event(payload: str, executed: Optional[str] = None) -> Optional[Dic
     return event
 
 
+def _numbered(log: sqlite3.Connection, leaves: List[conditions.Leaf], newest: Optional[int]) -> List[Tuple[int, str]]:
+    """The rows of the log of orders that have the number of one of these, up to the row ``newest``."""
+    numbers = sorted({leaf.order_id for leaf in leaves if leaf.order_id is not None})
+    return log.execute(f"""SELECT rowid, payload FROM broker_event_outbox WHERE rowid <= ? AND json_valid(payload)
+        AND json_extract(payload, '$.order_id') IN ({", ".join("?" * len(numbers))}) ORDER BY rowid""", [2 ** 62 if newest is None else newest, *numbers]).fetchall() if numbers else []
+
+
+def _orders(rows: List[Tuple[int, str]], leaf: conditions.Leaf, pairs: Dict[int, str]) -> List[Optional[Tuple[int, Dict[str, Any]]]]:
+    """The orders that a leaf with a number is about: how each ended, and in which row; None for one that goes on, and for a row that cannot be read. A number
+    is given again to another client and in another year: which order a row is of is told by the journal's name of it. The row that says that one was sent
+    has none yet; the next name that is new is taken for it."""
+    ends: Dict[Any, Optional[Tuple[int, Dict[str, Any]]]] = {}
+    sent, unreadable = 0, False
+    for number, payload in rows:
+        try:
+            row = json.loads(payload)
+            strategy, action = str(row.get('strategy_name') or '').split('|')[0], str(row.get('action') or '').replace('Action.', '').upper()
+            names = {str(row.get('symbol') or '').upper(), pairs.get(int(row.get('conid') or 0), '').upper()}
+            if (row.get('order_id') != leaf.order_id or leaf.symbol and leaf.symbol.upper() not in names or leaf.action and leaf.action != action
+                    or leaf.strategy and not fnmatch.fnmatchcase(strategy, leaf.strategy)):
+                continue
+            event = recorded_event(payload)
+        except (ValueError, KeyError, TypeError, AttributeError):
+            unreadable = True
+            continue
+        if event is None:
+            sent += row.get('event_type') == 'ORDER_SUBMITTED'
+            continue
+        if (name := event.get('_order')) not in ends:
+            sent, ends[name] = max(0, sent - 1), None
+        if ends[name] is None and event['kind'] in ORDER_ENDS:
+            ends[name] = (number, event)
+    return [*ends.values(), *([None] * (sent + unreadable))]
+
+
 def day_result_pct(row: Dict[str, Any]) -> Optional[float]:
     """A holding's result of the day in percent of what it was worth before it. None when IB states none."""
     try:
@@ -165,7 +200,7 @@ class TriggerService:
             sdk.numeric_symbol_guard = sdk.chain_lookup_guard = True
             return sdk
         self.mmr = mmr or await self._on('sdk', connected)           # it need not answer yet: each question asks again
-        self.book.away = self.away
+        self.book.away, self.book.fate = self.away, self._fate
         for each in self.book.active():
             self.pairs.update({conid: pair for pair, conid in each.spec.get('pairs', {}).items()})
             self.pairs.update({listing['conId']: name for listing in each.spec['listings'].values() for name in [instrument_of(listing)['symbol']] if listing['contract'].get('secType') == 'CASH'})
@@ -331,45 +366,38 @@ class TriggerService:
     def _not_over(self, leaves: List[conditions.Leaf], pairs: Dict[int, str], newest: int) -> List[str]:
         """``ValueError`` where all that the log has under the number of an order has ended: it does not come again, and "not filled yet" would
         be untrue. IB gives a number again to another client and in another year: where one goes on, which has ended is only said."""
-        rows = self._rows_numbered({leaf.order_id for leaf in leaves if leaf.order_id is not None}, newest)
-        notes = []
-        for leaf in leaves:
-            orders = self._orders_numbered(rows, leaf.order_id, leaf.symbol, pairs)
-            over = [f'was {event["kind"]} at {dt.datetime.fromtimestamp(event["at"]):%H:%M:%S on %d %b %Y} ({event["action"]} {event["symbol"]})' for event in orders.values() if event]
-            if over and None not in orders.values():
-                raise ValueError(f'order {leaf.order_id} is over: it {over[-1]}. Nothing more comes of it. If you mean another one: state its symbol, or leave the number out')
-            if over:
-                notes.append(f'another order {leaf.order_id} {over[-1]}: if you mean that one, nothing more comes of it')
-        return notes
-
-    def _rows_numbered(self, numbers: Set[int], newest: int) -> List[Tuple[str]]:
         with contextlib.suppress(FileNotFoundError):         # no order was ever written down
-            return self._log(ORDER).execute(f"""SELECT payload FROM broker_event_outbox WHERE rowid <= ? AND json_valid(payload)
-                AND json_extract(payload, '$.order_id') IN ({", ".join("?" * len(numbers))}) ORDER BY rowid""", [newest, *sorted(numbers)]).fetchall() if numbers else []
+            rows, notes = _numbered(self._log(ORDER), leaves, newest), []
+            for leaf in leaves:
+                orders = _orders(rows, leaf, pairs)
+                over = [f'was {event["kind"]} at {dt.datetime.fromtimestamp(event["at"]):%H:%M:%S on %d %b %Y} ({event["action"]} {event["symbol"]})' for _row, event in filter(None, orders)]
+                if over and None not in orders:
+                    raise ValueError(f'order {leaf.order_id} is over: it {over[-1]}. Nothing more comes of it. If you mean another one: state its symbol, or leave the number out')
+                if over:
+                    notes.append(f'another order {leaf.order_id} {over[-1]}: if you mean that one, nothing more comes of it')
+            return notes
         return []
 
-    @staticmethod
-    def _orders_numbered(rows: List[Tuple[str]], number: Optional[int], symbol: str, pairs: Dict[int, str]) -> Dict[Any, Optional[Dict[str, Any]]]:
-        """The orders that have this number, by the journal's name of each: how it ended, or None while it goes on."""
-        orders: Dict[Any, Optional[Dict[str, Any]]] = {}
-        for (payload,) in rows:
-            row = json.loads(payload)
-            names = {str(row.get('symbol') or '').upper(), pairs.get(int(row.get('conid') or 0), '').upper()}
-            if row.get('order_id') != number or symbol and symbol.upper() not in names:
-                continue
-            event = recorded_event(payload)
-            if event is None:                                # it was sent; what comes of it is said under another name
-                orders['sent'] = None
-                continue
-            orders.pop('sent', None)
-            if orders.get(name := event.get('_order')) is None:
-                orders[name] = event if event['kind'] in ORDER_ENDS else None
-        return orders
-
-    def _another_goes_on(self, event: Dict[str, Any], newest: int) -> bool:
-        """Whether an order that has the number and the symbol of this one, which has ended, is another and has not."""
-        orders = self._orders_numbered(self._rows_numbered({event['order_id']}, newest), event['order_id'], str(event['symbol']), self.pairs)
-        return any(fate is None for name, fate in orders.items() if name != event.get('_order'))
+    def _fate(self, trigger: Trigger, leaves: List[conditions.Leaf]) -> List[Dict[str, Any]]:
+        """What became of the orders that a silence is about, by their numbers, where all of them have ended: a cancelled order is not filled any more. The
+        journal is asked when it is to be told, as it is when a trigger is set: nothing is kept of it, and what is not certain has not ended."""
+        if not leaves or any(leaf.kind != ORDER or leaf.order_id is None for leaf in leaves):
+            return []
+        try:
+            with contextlib.closing(sqlite3.connect(self.logs[ORDER], timeout=0.5)) as log:
+                log.execute('PRAGMA query_only = ON')
+                rows = _numbered(log, leaves, None)
+        except sqlite3.Error as ex:
+            logging.warning('triggers: what became of the orders of %s is not known (%s): it goes on being watched', trigger.name, ex)
+            return []
+        fates: Dict[int, Dict[str, Any]] = {}
+        for leaf in leaves:
+            orders = _orders(rows, leaf, self.pairs)
+            if not orders or None in orders:
+                return []
+            fates.update({row: {'order_id': leaf.order_id, 'action': event['action'], 'symbol': event['symbol'], 'was': event['kind'], 'at': event['at']}
+                          for row, event in filter(None, orders) if row > trigger.since.get(ORDER, 0)})     # one that had ended before is not the one that was meant
+        return [fates[row] for row in sorted(fates)]
 
     def _complete(self) -> float:
         """Up to when the strategy service says that the log of signals has all of them."""
@@ -411,11 +439,8 @@ class TriggerService:
             for trigger in asking:
                 trigger.since[kind] = min(trigger.since.get(kind, 0), newest)
         read, at = [], -math.inf
-        watched = {leaf.order_id for trigger in asking if trigger.silences for leaf in trigger.leaves if leaf.order_id is not None}
         for number, *row in rows:
             event = self._parsed(kind, number, *row)
-            if kind == ORDER and event and event.get('kind') in ORDER_ENDS and event.get('order_id') in watched:
-                event['_another_goes_on'] = await self._on('logs', self._another_goes_on, event, number)
             at = event['at'] if event and 'at' in event else at           # when it was, and not when it was heard of
             read.append((at, kind, number, event, self.pairs.get(event['conid'], '') if event and 'conid' in event else ''))
         logs[kind] = _Rows(read, len(rows) == EVENTS_AT_ONCE, None if complete is None else min(began, complete))

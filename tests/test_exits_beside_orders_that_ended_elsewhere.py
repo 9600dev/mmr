@@ -407,3 +407,28 @@ def test_only_the_bool_true_says_an_order_ended_elsewhere(answer):
     asyncio.run(run())
     assert placed == [] and len(errors) == 1 and 'DEFERRED' in str(errors[0]), (placed, errors)
     trader.client.ib.cancelOrder.assert_not_called()
+
+
+# --------------------------------------------------------------------------- the queue to the socket (the twentieth review, 2026-12-23)
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize('quantity', [40, 100])
+async def test_an_exit_goes_out_whole_while_the_lookups_of_a_scan_wait_for_ib(desk, quantity):  # noqa: F811
+    """The read that says that the other client's order has ended stood behind 224 lookups and six previews of a margin, was given up on after five seconds,
+    and no later one was recorded on that connection: an exit of 100 went out as one of 60 beside an ended SELL 40, and not at all beside one of 100."""
+    from trader.common.ib_compat import new_limit_order
+    d = desk()
+    theirs = d.gateway.other_order(AAA, 'SELL', quantity, owner='orb_theirs', order_id=THEIRS)
+    await _all_clients_read(d)
+    d.gateway.ends_elsewhere(theirs)
+    for number in range(224):
+        d.ib.client.reqContractDetails(50_000 + number, AAA)
+    reading = asyncio.ensure_future(d.trader.reread_all_open_orders(5.0))
+    for number in range(6):
+        await asyncio.sleep(0.01)
+        d.ib.client.placeOrder(60_000 + number, AAA, new_limit_order('BUY', 1, 7.5, tif='DAY', whatIf=True))
+    await asyncio.wait_for(reading, 1.0)
+    assert len(d.ib.client._msgQ) > 100 and d.trader._no_request_given_up(d.ib) is True
+    result = await asyncio.wait_for(d.exit(AAA, 100, 'global'), 3.0)
+    d.gateway.placed = [request for request in d.gateway.placed if request.orderId < 60_000]        # without the previews
+    assert _outcome(d, result, 0)[:2] == ('placed', [('SELL', Decimal(100), 'MKT')])

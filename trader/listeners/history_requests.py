@@ -21,7 +21,6 @@ import time
 from collections import deque
 from typing import Any, Awaitable, Callable, Deque, Dict, Hashable, List, NamedTuple, Optional, Set, Tuple
 
-BEHIND_OTHERS_S = 0.05
 AT_ONCE = 20                             # IB takes fifty, and the other services of this login ask too
 IN_TEN_MINUTES, OF_ONE_IN_TWO_SECONDS, SAME_AGAIN_S = 60, 5, 15.0
 SMALL = ('1 secs', '5 secs', '10 secs', '15 secs', '30 secs')
@@ -35,6 +34,13 @@ class Answer(NamedTuple):
     again: bool = False                  # it had come before, and was not asked for now
 
 
+class _Counted(NamedTuple):
+    mark: Optional[int]                  # its number in the queue to the socket (``OrdersFirst.mark``)
+    given: float
+    cost: int
+    of: Hashable
+
+
 class HistoryRequests:
     """Of one ``ib_async.IB``; a new connection has a new one."""
 
@@ -43,7 +49,7 @@ class HistoryRequests:
         self._open: Dict[Hashable, Tuple[asyncio.Task, int, float, List[int]]] = {}         # what was asked: the task, its number, when it was sent, and how many wait for it
         self._said: Dict[int, List[Tuple[int, str]]] = {}
         self._given_up: Set[int] = set()                     # that IB was told nobody waits for
-        self._sent: Deque[Tuple[float, int, Hashable]] = deque()           # what counts for the pacing rules: when, how much, and of what
+        self._sent: Deque[_Counted] = deque()                # what counts for the pacing rules
         self._last: Dict[Hashable, Tuple[float, Optional[Tuple[list, float]], List[Tuple[int, str]]]] = {}          # of those that count: when it was sent last, and what came when
         ib.errorEvent += self._heard
 
@@ -80,17 +86,15 @@ class HistoryRequests:
                 if len(self._open) >= AT_ONCE and loop.time() >= until:
                     raise asyncio.TimeoutError(f'IB has not answered {AT_ONCE} earlier requests for history: {name} was not asked for')
                 continue
-            if not self._goes_out_at_once():                 # IB's rules count from when it hears a request, and so does whoever waits
-                if loop.time() + BEHIND_OTHERS_S >= until:
-                    raise asyncio.TimeoutError(f'{name} was not asked for: other requests to IB stand before it')
-                await asyncio.sleep(BEHIND_OTHERS_S)
-                continue
             if counts_for is not None and (wait := self._pause(counts_for, cost, loop.time())):
                 if loop.time() + wait >= until:
                     raise asyncio.TimeoutError(f'{name} was not asked for: IB allows few of these requests at a time')
                 await asyncio.sleep(wait)
                 continue
             self._begin(key, ask, loop, counts_for is not None)
+            if counts_for is not None:
+                mark = getattr(self.ib.client, 'mark', None)
+                self._sent.append(_Counted(None if mark is None else mark(), loop.time(), cost, counts_for))
         task, number, sent, waiting = self._open[key]
         said = self._said[number]
         waiting[0] += 1
@@ -108,10 +112,6 @@ class HistoryRequests:
             raise ConnectionError(f'the connection to IB ended before the {name} came')
         rows, at = task.result()
         return Answer(rows, said, loop.time() - sent, at)
-
-    def _goes_out_at_once(self) -> bool:
-        has_room = getattr(self.ib.client, 'has_room', None)
-        return has_room is None or bool(has_room())
 
     def _begin(self, key: Hashable, ask: Callable[[], Awaitable[list]], loop: asyncio.AbstractEventLoop, counts: bool) -> None:
         number = self.ib.client._reqIdSeq                    # that it is about to get: it is sent before the next line, with nothing between them
@@ -144,17 +144,22 @@ class HistoryRequests:
             pass
 
     def _pause(self, of: Hashable, cost: int, now: float) -> float:
-        """Seconds until IB's rules allow one more; 0 if they do, and then it is counted."""
-        while self._sent and now - self._sent[0][0] >= 600:
+        """Seconds until IB's rules allow one more; 0 if they do. They count from when IB hears a request: one that still stands behind others in the queue to the
+        socket is as new as can be. What is sent later than this one was given later, so that there are never more within the time when it is sent."""
+        while self._sent and self._age(self._sent[0], now) >= 600:
             self._sent.popleft()
-        if sum(each[1] for each in self._sent) + cost > IN_TEN_MINUTES:
+        if sum(each.cost for each in self._sent) + cost > IN_TEN_MINUTES:
             raise RuntimeError(f'IB allows {IN_TEN_MINUTES} requests for ticks and for bars of less than a minute in ten minutes, and they are used up: the next one in '
-                               f'{600 - (now - self._sent[0][0]):.0f} s. Bars of "1 min" and longer do not count')
-        close = [each for each in self._sent if each[2] == of and now - each[0] < 2.0]
-        if sum(each[1] for each in close) + cost > OF_ONE_IN_TWO_SECONDS:
-            return max(0.01, 2.0 - (now - close[0][0]))
-        self._sent.append((now, cost, of))
+                               f'{600 - self._age(self._sent[0], now):.0f} s. Bars of "1 min" and longer do not count')
+        close = [each for each in self._sent if each.of == of and self._age(each, now) < 2.0]
+        if sum(each.cost for each in close) + cost > OF_ONE_IN_TWO_SECONDS:
+            return max(0.01, 2.0 - self._age(close[0], now))
         return 0.0
+
+    def _age(self, one: _Counted, now: float) -> float:
+        if one.mark is None:                                 # another client than ours: it is taken to have been sent as it was given
+            return now - one.given
+        return self.ib.client.sent_ago(one.mark) or 0.0
 
 
 def _of(contract: Any) -> Tuple[Any, ...]:

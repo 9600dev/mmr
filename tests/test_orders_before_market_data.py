@@ -276,12 +276,16 @@ def test_who_asks_when_it_was_sent_is_told_that_and_not_when_it_was_given(clock)
     wire = _wire(clock)
     _market_data(wire.client, 100)
     number = wire.client.mark()
-    assert wire.client.sent_ago(number) is None and not wire.client.has_room()
+    assert wire.client.sent_ago(number) is None
     clock.until(clock.now + 2.5)
     ago = wire.client.sent_ago(number)
-    assert ago is not None and 0.4 <= ago <= 0.6 and wire.client.has_room() and wire.client.sent_ago(wire.client.mark()) is not None
+    assert ago is not None and 0.4 <= ago <= 0.6 and wire.client.sent_ago(wire.client.mark()) is not None
+    clock.until(clock.now + 1000)
+    _market_data(wire.client, 1)
+    wire.client.mark()
+    assert wire.client.sent_ago(number) == float('inf')         # nobody has to remember it for longer than IB's rules last
     wire.client.reset()
-    assert wire.client.sent_ago(number) is None
+    assert wire.client.sent_ago(number) == float('inf')
 
 
 def _recorded(wire: Any) -> List[Tuple[float, int]]:
@@ -316,8 +320,38 @@ def test_delayed_data_are_accepted_until_ib_has_served_the_request_however_long_
     assert asked >= written[0][0] + 3.9 and 0.0 <= back - asked - IBAIORx.DELAYED_HELD_S <= 0.5
 
 
-def test_history_is_counted_from_when_ib_hears_it():
-    """Five of one instrument in two seconds: they were counted as they were given, waited behind others, and reached IB together."""
+@pytest.mark.parametrize('what, cost', [('TRADES', 1), ('BID_ASK', 2)])
+@pytest.mark.parametrize('in_front, slow', [(200, 0.0), (0, 0.02)])
+def test_history_is_counted_from_when_ib_hears_it(what, cost, in_front, slow):
+    """Five of one instrument in two seconds: they were counted as they were given, waited behind others, and reached IB together; and one that takes a
+    moment to be written was counted from before it."""
+    import asyncio
+    from snapshot_path_harness import Wire as RealWire, run_virtual, stock
+    from trader.listeners.history_requests import HistoryRequests
+
+    async def main() -> List[Tuple[float, int]]:
+        wire = RealWire()
+        written, history, real, first = _recorded(wire), HistoryRequests(wire.ib), wire.ib.client.conn.sendMsg, [True]
+
+        def slowly(frame: bytes) -> None:
+            if slow and first and first.pop():
+                asyncio.get_running_loop()._virtual_now += slow          # type: ignore[attr-defined]
+            real(frame)
+        wire.ib.client.conn.sendMsg = slowly
+        for number in range(in_front):
+            wire.ib.client.reqContractDetails(5000 + number, SHARE)
+        asking = [asyncio.ensure_future(history.bars(stock(1, 'AAPL'), f'{60 + number} S', '1 secs', what, False, 20.0)) for number in range(7)]
+        await asyncio.sleep(15.0)
+        for each in asking:
+            each.cancel()
+        await asyncio.sleep(0)
+        return written
+    asked = [at for at, kind in run_virtual(main) if kind == ids.REQ_HISTORICAL_DATA]
+    assert len(asked) == 7 and all(later - first >= 2.0 for first, later in zip(asked, asked[5 // cost:]))
+
+
+def test_history_and_a_new_stream_come_whatever_comes_first():
+    """Lookups at 45 a second kept a request for history from being sent at all, and reads of the account at 49 a second a stream (the twenty-first review)."""
     import asyncio
     from snapshot_path_harness import Wire as RealWire, run_virtual, stock
     from trader.listeners.history_requests import HistoryRequests
@@ -325,13 +359,19 @@ def test_history_is_counted_from_when_ib_hears_it():
     async def main() -> List[Tuple[float, int]]:
         wire = RealWire()
         written, history = _recorded(wire), HistoryRequests(wire.ib)
-        for number in range(200):
+        for number in range(45):
             wire.ib.client.reqContractDetails(5000 + number, SHARE)
-        asking = [asyncio.ensure_future(history.bars(stock(1, 'AAPL'), f'{60 + number} S', '1 secs', 'TRADES', False, 20.0)) for number in range(7)]
-        await asyncio.sleep(15.0)
-        for each in asking:
-            each.cancel()
+        asking = asyncio.ensure_future(history.bars(stock(1, 'AAPL'), '60 S', '1 secs', 'TRADES', False, 25.0))
         await asyncio.sleep(0)
+        wire.ib.client.reqMktData(7777, SHARE, '', False, False, [])
+        for second in range(20):
+            for number in range(45):
+                wire.ib.client.reqContractDetails(10_000 + 100 * second + number, SHARE)
+            for _ in range(49):
+                wire.ib.client.reqPositions()
+            await asyncio.sleep(1.0)
+        asking.cancel()
         return written
-    asked = [at for at, kind in run_virtual(main) if kind == ids.REQ_HISTORICAL_DATA]
-    assert len(asked) == 7 and all(later - first >= 1.99 for first, later in zip(asked, asked[5:]))
+    written = run_virtual(main)
+    begun = written[0][0]
+    assert all(next(at for at, kind in written if kind == what) - begun <= 2.1 for what in (ids.REQ_HISTORICAL_DATA, ids.REQ_MKT_DATA))

@@ -45,7 +45,7 @@ class _Desk:
         self.service = service = TriggerService(self.path)
         service.clock, service.loop, service.something = clock, asyncio.get_running_loop(), asyncio.Event()
         service.book = TriggerBook(str(Path(directory) / 'triggers.sqlite'))
-        service.book.away = service.away
+        service.book.away, service.book.fate = service.away, service._fate
         service.mmr = SimpleNamespace(link_to_ib=lambda: ('', True))
         found = service.book._found
         service.book._found = lambda trigger, events, at, *more: self.fired.append(at - T0) or found(trigger, events, at, *more)
@@ -473,13 +473,67 @@ def test_an_order_that_is_over_is_not_waited_for():
     _on_a_desk(play)
 
 
+def _told_of_an_order(when, rows, looks, restart=None):
+    """``([when it fires], [what became of each order, of the last notice], is it over)``: the service over a real journal."""
+    async def play(desk, now):
+        service = desk.service
+        service.book.add('default', 't', {'when': when, 'expires_s': 7200, 'repeat': True}, T0)
+        left, fates = list(rows), []
+        found = service.book._found
+        service.book._found = lambda trigger, events, *more: fates.append([(each['order_id'], each['symbol'], each['was'], round(each['at'] - T0)) for each in events[0].get('fate', [])]) or found(trigger, events, *more)
+        for look in looks:
+            now[0] = T0 + look
+            desk.write(*[row for row in left if row[0] <= look], complete=look)
+            left = [row for row in left if row[0] > look]
+            await service.ask_trader()
+            await service.read_logs()
+            await service.pass_time()
+        return desk.fired, fates[-1] if fates else None, not service.book.active()
+    return _on_a_desk(play)
+
+
+def _of(number, name, **more):
+    return {'order_id': number, 'broker_identity': f'X:perm:{name}', **more}
+
+
+PART = {'remaining': 3, 'status': 'Submitted'}
+
+
+def test_an_order_that_was_cancelled_is_not_said_to_be_unfilled_for_ever():
+    when = {'no': {'order': 'filled', 'order_id': 5101}, 'for': '1m'}
+    assert _told_of_an_order(when, [(80, 'cancelled', 1, _of(5101, 1))], range(1, 400)) == ([60, 120], [(5101, 'S1', 'cancelled', 80)], True)
+    assert _told_of_an_order(when, [(80, 'cancelled', 1, _of(5102, 1))], range(1, 200)) == ([60, 120, 180], [], False)          # another order
+    assert _told_of_an_order({**when, 'no': {**when['no'], 'symbol': 'S2'}}, [(80, 'cancelled', 1, _of(5101, 1))], range(1, 200))[2] is False
+    assert _told_of_an_order({'no': {'order': 'filled'}, 'for': '1m'}, [(80, 'cancelled', 1, _of(5101, 1))], range(1, 200))[0] == [60, 120, 180]     # of every order
+
+
 def test_the_end_of_one_order_is_not_that_of_another_with_its_number():
-    """Two orders of S1 were filled in part and have one number: when one was cancelled, the watch on the other ended (the twentieth review)."""
-    when = {'no': {'order': 'filled', 'order_id': 17, 'symbol': 'S1'}, 'for': '1m'}
-    first, second = ({'order_id': 17, 'broker_identity': f'X:perm:{number}'} for number in (2, 3))
-    begun = [(5, 'filled', 1, {**first, 'remaining': 3, 'status': 'Submitted'}), (6, 'filled', 1, {**second, 'remaining': 3, 'status': 'Submitted'})]
-    for ended in ('cancelled', 'filled'):                     # filled: from then on it is counted anew, for the one that is not
-        rows = [*begun, (20, ended, 1, first), (210, 'cancelled', 1, second)]
-        begins = 0 if ended == 'cancelled' else 20
-        assert _after_an_outage(when, rows, range(1, 400)) == [begins + 60 * number for number in (1, 2, 3, 4)], ended
-    assert _after_an_outage(when, [*begun, (20, 'cancelled', 1, first), (21, 'cancelled', 1, second)], range(1, 400)) == [60]
+    """Two orders that work at once with one number: of two clients. The watch ends when both have (the twentieth and the twenty-first review)."""
+    when = {'no': {'order': 'filled', 'order_id': 17}, 'for': '1m'}
+    ends = [(20, 'cancelled', 1, _of(17, 2)), (210, 'cancelled', 1, _of(17, 3))]
+    for begun in ([(5, 'filled', 1, _of(17, 2, **PART)), (6, 'filled', 1, _of(17, 3, **PART))], [(5, 'submitted', 1, {'order_id': 17}), (6, 'submitted', 1, {'order_id': 17})]):
+        for looks in (range(1, 400), [90, 200, 260, 330, 400]):
+            fired, fates, over = _told_of_an_order(when, [*begun, *ends], looks)
+            assert over and fired[-1] >= 180 and fates == [(17, 'S1', 'cancelled', 20), (17, 'S1', 'cancelled', 210)], (begun, looks)
+    # Of two instruments each is told with its own; and one that names its instrument or its side is about that one alone.
+    two = [(5, 'submitted', 1, {'order_id': 17}), (6, 'submitted', 2, {'order_id': 17}), (20, 'cancelled', 1, _of(17, 2)), (70, 'rejected', 2, _of(17, 3))]
+    assert _told_of_an_order(when, two, range(1, 300)) == ([60, 120], [(17, 'S1', 'cancelled', 20), (17, 'S2', 'rejected', 70)], True)
+    assert _told_of_an_order({**when, 'no': {**when['no'], 'symbol': 'S1'}}, two, range(1, 300)) == ([60], [(17, 'S1', 'cancelled', 20)], True)
+    assert _told_of_an_order({**when, 'no': {**when['no'], 'action': 'SELL'}}, two, range(1, 200))[1:] == ([], False)
+
+
+def test_a_row_that_nobody_can_read_ends_no_watch_and_stops_no_other_order():
+    when = {'any': [{'no': {'order': 'filled', 'order_id': 17}, 'for': '1m'}, {'order': 'filled', 'order_id': 99}]}
+    async def play(desk, now):
+        service = desk.service
+        service.book.add('default', 't', {'when': when, 'expires_s': 7200, 'repeat': True}, T0)
+        with sqlite3.connect(desk.path + '.execution.sqlite3') as orders:
+            row = json.loads(_payload(3, 'cancelled', 1, order_id=17)) | {'timestamp': 'not a time'}
+            orders.execute('INSERT INTO broker_event_outbox (identity, payload) VALUES (?, ?)', ['x', json.dumps(row)])
+        desk.write((20, 'cancelled', 1, _of(17, 2)), (30, 'filled', 9, _of(99, 3)), complete=130)
+        now[0] = T0 + 130
+        await service.ask_trader()
+        await service.read_logs()
+        await service.pass_time()
+        return desk.fired, bool(service.book.active())
+    assert _on_a_desk(play) == ([30, 60, 120], True)

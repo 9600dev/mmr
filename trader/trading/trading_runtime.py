@@ -12147,7 +12147,8 @@ class Trader():
                 continue
             held.append((int(getattr(contract, 'conId', 0) or 0), float(num(position.position, float('nan')))))
         working = []
-        parents: Dict[str, set] = {}                         # of each OCA group: whose legs are in it
+        groups: Dict[tuple, list] = {}                       # OCA group, client and parent: of what type each leg is; and of the group alone, how many there are
+        members: Dict[str, int] = {}
         for trade in trades:
             order = trade.order
             if (getattr(order, 'account', '') != self.ib_account
@@ -12156,7 +12157,9 @@ class Trader():
                 continue
             fields = self._exit_report_fields(trade)
             working.append((trade, order, fields))
-            parents.setdefault(fields['ocaGroup'], set()).add((getattr(order, 'clientId', 0), fields['parentId']))
+            stop = str(getattr(order, 'orderType', '') or '').upper() in self._STOP_ORDER_TYPES
+            groups.setdefault((fields['ocaGroup'], getattr(order, 'clientId', 0), fields['parentId'], str(order.action).upper()), []).append(stop)
+            members[fields['ocaGroup']] = members.get(fields['ocaGroup'], 0) + 1
         orders = []
         for trade, order, fields in working:
             orders.append(WorkingOrder(
@@ -12165,10 +12168,11 @@ class Trader():
                 action=str(getattr(order, 'action', '') or '').upper(),
                 # The two legs of a filled bracket are one group of type 3 (measured on paper, 2026-12-23), and when one
                 # fills IB ends the other: here, where it is only said, they are alternatives. For the room that a new
-                # exit has they go on counting in full (``reserved_capacity``). Of one parent, that is: type 3 itself reduces and does
-                # not keep both from filling.
+                # exit has they go on counting in full (``reserved_capacity``). A stop and a target of one parent and no third order,
+                # that is: type 3 itself reduces the others and does not keep two from filling.
                 quantity=fields['remaining'], oca_group=fields['ocaGroup'],
-                oca_type=1 if fields['ocaGroup'] and fields['parentId'] and len(parents[fields['ocaGroup']]) == 1 else fields['ocaType'],
+                oca_type=1 if fields['ocaGroup'] and fields['parentId'] and members[fields['ocaGroup']] == 2 and sorted(
+                    groups[fields['ocaGroup'], getattr(order, 'clientId', 0), fields['parentId'], str(order.action).upper()]) == [False, True] else fields['ocaType'],
                 stop=str(getattr(order, 'orderType', '') or '').upper() in self._STOP_ORDER_TYPES,
                 parent_id=fields['parentId']))
         return {found.con_id: f'{found.working:g}/{found.position:g}'

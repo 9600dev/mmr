@@ -5,7 +5,8 @@ placed while scans run stood behind all that they had asked for (paper, 2026-12-
 it; an exit waits as long). ``OrdersFirst`` is ib_async's client with two queues:
 
 * what an exit depends on: orders, cancels, and the reads of the account that come before one (working orders, positions, executions). They are
-  sent first, in the sequence in which they were given, and have four messages more in a second that nothing else uses.
+  sent first, in the sequence in which they were given, and have four messages more in a second that nothing else uses. While something else waits they
+  leave it as many, so that they go at the 45 a second at which everything went, and a price that is waited for comes all the same.
 * the rest, in the sequence in which it was given. ``reqMarketDataType`` stands among it: it says of what kind the quotes are that are asked for
   AFTER it. Contract details do as well: before the quotes they could keep a price from coming for as long as a scan of a whole market lasts.
 
@@ -19,6 +20,7 @@ Nothing here decides whether an order is sent.
 from __future__ import annotations
 
 import logging
+import math
 import struct
 from collections import deque
 from typing import Any, Deque, Dict, Optional, Tuple
@@ -34,7 +36,7 @@ FIRST = frozenset((
 _KIND = struct.pack('>I', ids.REQ_MARKET_DATA_TYPE + ids.PROTOBUF_MSG_ID)
 _LIVE = _KIND + MarketDataTypeRequest_pb2.MarketDataTypeRequest(marketDataType=1).SerializeToString()
 MORE_FOR_THE_FIRST = 4                                       # of the five between ib_async's 45 a second and IBKR's 50: a bracket, and the question before it
-SAID_S = 2.0
+SAID_S, KEPT_S = 2.0, 900.0
 
 
 def goes_first(message: bytes) -> bool:
@@ -96,33 +98,34 @@ class OrdersFirst(ib_client.Client):
 
     def _room(self, now: float) -> Tuple[bool, bool]:
         """Whether one more may be sent now: of the first, and of the rest. ``MaxRequests`` = 0: there is no limit."""
+        def fewer_than(most: int, sent: int) -> bool:
+            return not self.MaxRequests or sent < most
         for sent in (self._timeQ, self._of_the_rest):
             while sent and now >= sent[0] + self.RequestsInterval:
                 sent.popleft()
-        most = self.MaxRequests
-        for_all = not most or len(self._timeQ) < most + MORE_FOR_THE_FIRST
-        return for_all, for_all and (not most or len(self._of_the_rest) < most)
+        most, rest = self.MaxRequests, len(self._of_the_rest)
+        for_all = fewer_than(most + MORE_FOR_THE_FIRST, len(self._timeQ))
+        return for_all and (not self._msgQ or fewer_than(most, len(self._timeQ) - rest)), for_all and fewer_than(most, rest)
 
     def _next(self, now: float) -> Optional[Deque[bytes]]:
         """The queue whose first message is to be sent now."""
         first, rest = self._room(now)
-        return (self._first if first else None) if self._first else self._msgQ if self._msgQ and rest else None
+        return self._first if self._first and first else self._msgQ if self._msgQ and rest else None
 
     # ── for those who have to know when IB gets to hear it ───────────────────
 
-    def has_room(self) -> bool:
-        """Whether one of the rest would be sent at once."""
-        return not self._first and not self._msgQ and self._room(ib_client.getLoop().time())[1]
-
     def mark(self) -> int:
-        """The number of the last of the rest that was given, for ``sent_ago``."""
-        self._marks = {number: at for number, at in self._marks.items() if at is None or self._gone - number < 1000}
-        self._marks.setdefault(self._given, ib_client.getLoop().time() if self._gone >= self._given else None)
+        """The number of the last of the rest that was given, for ``sent_ago``: for ``KEPT_S``, which is longer than any of IB's rules."""
+        now = ib_client.getLoop().time()
+        self._marks = {number: at for number, at in self._marks.items() if at is None or now - at < KEPT_S}
+        self._marks.setdefault(self._given, None if self._gone < self._given else self._of_the_rest[-1] if self._of_the_rest else now)
         return self._given
 
     def sent_ago(self, number: int) -> Optional[float]:
-        """Seconds since it was sent; None while it waits."""
-        at = self._marks.get(number)
+        """Seconds since it was sent; None while it waits; without end for one that is forgotten, or was of another connection."""
+        if number not in self._marks:
+            return math.inf
+        at = self._marks[number]
         return None if at is None else ib_client.getLoop().time() - at
 
 

@@ -247,17 +247,23 @@ def test_an_error_for_a_quote_beside_a_live_stream_cannot_exist_and_a_strangers_
     assert wire.stream_is_live(AAPL) and wire.cancels() == []
 
 
-def test_delayed_data_are_named_so_before_ib_says_the_type_of_the_quote():
-    """Its word on the type can be later than the prices: a quote of fifteen minutes ago was handed on without a word of it (the twentieth review)."""
+@pytest.mark.parametrize('together', [False, True])
+def test_delayed_data_are_named_so_before_ib_says_the_type_of_the_quote(together):
+    """Its word on the type can be later than the prices: a quote of fifteen minutes ago was handed on without a word of it. What is said of one request is not
+    said of the next one for the same share (the twentieth and the twenty-first review)."""
     async def main():
-        wire = Wire()
-        pending = asyncio.ensure_future(wire.rx.get_snapshots_batch([BHP], delayed=True))
-        await asyncio.sleep(0.05)
-        request = wire.request_id(BHP.conId)
-        wire.error(request, 10167, 'Requested market data is not subscribed. Displaying delayed market data.')
-        await asyncio.sleep(0.05)
-        wire._typed.add((len(wire.connections), request))        # the harness sends the type first, and here it has not come
-        wire.quote(request, bid=40.1, ask=40.3, last=40.2, close=39.8, volume=5.0)
-        (row,) = await pending
-        return row
-    assert run_virtual(main)['market_data'] == 'delayed'
+        wire, rows = Wire(), []
+        for announced in (True, False):
+            mark = wire.mark()
+            pending = asyncio.ensure_future(wire.rx.get_snapshots_batch([BHP], delayed=True))
+            await asyncio.sleep(0.05)
+            request = wire.request_id(BHP.conId, mark)
+            notice = [wire.error_frame(request, 10167, 'Requested market data is not subscribed. Displaying delayed market data.')] if announced else []
+            quote = wire.quote_frames(request, bid=40.1, ask=40.3, last=40.2, close=39.8, volume=5.0)               # without the type, which has not come
+            for packet in ([[*notice, *quote]] if together else [notice, quote]):
+                if packet:
+                    wire.receive(*packet)
+                await asyncio.sleep(0.02)
+            rows += await pending
+        return [row.get('market_data') for row in rows]
+    assert run_virtual(main) == ['delayed', None]

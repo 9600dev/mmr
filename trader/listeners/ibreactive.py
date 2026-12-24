@@ -324,6 +324,12 @@ def _restore_event_handlers(ib, snapshot):
             existing_funcs.add(fn)
 
 
+class _OfOneRequest(List[Callable[[], None]]):
+    """What ends the subscriptions of one request for a quote, and what IB said of that request."""
+
+    delayed_comes = False
+
+
 class IBAIORx():
     def __init__(
         self,
@@ -587,7 +593,8 @@ class IBAIORx():
     def _ask_for(self, delayed: bool, once: bool = False) -> None:
         """Before a request: delayed data are accepted for it, or - while they still are, for one before it - live again.
         A live request that finds the connection as it was left sends nothing, as always; nor does the next of a batch of quotes
-        (``once``) that are all asked for at the same moment: half of what a scan sent said that again."""
+        (``once``) that are all asked for at the same moment: half of what a scan sent said that again. A live request takes the type from delayed
+        quotes that IB has not served yet, on purpose - an order can wait for it - and those are then refused as not subscribed (354)."""
         was_held = self._delayed_no_longer_held()
         if delayed:
             if once:
@@ -1176,7 +1183,8 @@ class IBAIORx():
         def handle_error(error: IBAIORxError):
             if delayed and error.errorCode == ib_informational.DELAYED_DATA_COMES:
                 # Delayed data were asked for, and this says that they come: the price is behind it.
-                self.__dict__.setdefault('_delayed_comes', deque(maxlen=200)).append(contract.conId)
+                if isinstance(release_into, _OfOneRequest):
+                    release_into.delayed_comes = True
                 return
             logging.error('__subscribe_snapshot() had error: {}'.format(error))
             xs.on_error(Exception(error))
@@ -1459,9 +1467,6 @@ class IBAIORx():
         def on_next(ticker: Ticker):
             nonlocal populated_ticker
             populated_ticker = ticker
-            # IB's word on the type of a quote can be later than its prices; where it has said that delayed ones come, that much is known.
-            if delayed and ticker.marketDataType is None and contract.conId in self.__dict__.get('_delayed_comes', ()):
-                ticker.marketDataType = 3
             _first_event.set()
             if _complete(ticker):
                 _complete_event.set()
@@ -1488,7 +1493,7 @@ class IBAIORx():
         # later IB message for the life of the connection (BUG-106). Nothing
         # is written to IB here: which market-data request is cancelled, and
         # when, is decided below and in the callers exactly as before.
-        releases: List[Callable[[], None]] = []
+        releases = _OfOneRequest()
         subscription: Optional[DisposableBase] = None
         try:
             waited_on: Optional[int] = hash(contract)
@@ -1576,7 +1581,11 @@ class IBAIORx():
             if thrown_exception is not None:
                 ex = cast(Exception, thrown_exception)
                 raise ex
-            return cast(Ticker, populated_ticker)
+            answer = cast(Ticker, populated_ticker)
+            # IB's word on the type of a quote can be later than its prices; where it has said to THIS request that delayed ones come, that much is known.
+            if releases.delayed_comes and answer.marketDataType is None:
+                answer.marketDataType = 3
+            return answer
         finally:
             if subscription is not None:
                 try:
