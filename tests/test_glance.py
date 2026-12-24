@@ -19,7 +19,7 @@ NOW = dt.datetime(2026, 12, 23, 16, 0, tzinfo=dt.timezone.utc).timestamp()
 DAY = 86_400
 
 
-HOURS = ('20261222:0930-20261222:1600;20261223:0930-20261223:1600;20261224:0930-20261224:1300;20261225:CLOSED', 'US/Eastern')      # it is 11:00 there
+HOURS = ('20261222:0930-20261222:1600;20261223:0930-20261223:1600;20261224:0930-20261224:1300;20261225:CLOSED', 'US/Eastern', '20261223:0930-20261223:1600;20261224:0930-20261224:1300')      # it is 11:00 there
 
 
 def _minutes(number=1500, end=NOW, price=100.0, volume=10.0):
@@ -69,6 +69,8 @@ def test_a_session_is_over_when_its_hours_are_and_what_came_after_it_stands_besi
     assert morning['session']['day'] == 'Tue 2026-12-22' and morning['session']['is'] == 'over' and _rows(morning)['session']['change_pct'] == .1 and _rows(morning)['after it']['change_pct'] == 10.1
     running = _told(_minutes(price=110.0), _days())
     assert running['session']['is'] == 'running' and 'after it' not in _rows(running) and _rows(running)['session']['change_pct'] == round((110.1 / 99.9 - 1) * 100, 2)
+    long_ago = _told(_minutes(price=110.0), _days(last=1), hours=(HOURS[2], *HOURS[1:]))              # of the Friday IB says nothing on the Monday
+    assert long_ago['session']['is'] == 'over' and long_ago['rows'][5][:4] == ['after it', 10.1, None, None]
     unknown = _told(hours=None)
     assert unknown['session']['is'] == 'not known to be over' and 'IB does not say when this session ends' in unknown['notes'][0]
 
@@ -79,7 +81,7 @@ def test_a_session_is_over_when_its_hours_are_and_what_came_after_it_stands_besi
     (('20261223:1700-20261224:1215', 'US/Central'), (2026, 12, 23), (23, 30), True), (('20261223:CLOSED', 'Japan'), (2026, 12, 22), (3, 0), None), (('no hours', 'Japan'), (2026, 12, 23), (3, 0), None),
     (('20261223:0900-20261223:1130', 'Nowhere/Else'), (2026, 12, 23), (3, 0), None), (('', ''), (2026, 12, 23), (3, 0), None)])
 def test_whether_a_session_is_over(hours, day, now, says):
-    assert glance.session_of(dt.datetime(*day, tzinfo=dt.timezone.utc).timestamp(), hours, dt.datetime(2026, 12, 23, *now, tzinfo=dt.timezone.utc).timestamp())[0] is says
+    assert glance.session_of(dt.datetime(*day, tzinfo=dt.timezone.utc).timestamp(), (*hours, ''), dt.datetime(2026, 12, 23, *now, tzinfo=dt.timezone.utc).timestamp())[0] is says
 
 
 def test_what_the_columns_of_long_windows_are_of():
@@ -92,6 +94,11 @@ def test_what_the_columns_of_long_windows_are_of():
     over, running = _rows(_told(_minutes(end=evening), days, now=evening)), _told(days=days)
     assert over['1w']['volume'] == 104_000 and over['1w']['volume_x_usual'] == round(20_800 / (sum(row[5] for row in days) / len(days)), 2) and _rows(running)['1w']['volume'] == 4_000 and _rows(running)['1w']['volume_x_usual'] == 1.0
     assert running['trend']['pct_from_high_of_the_year'] == round((100.1 / 120 - 1) * 100, 2)
+    after_hours = _minutes(end=evening)
+    after_hours[-30][2] = 130.0
+    days[0][2], days[0][3] = 500.0, 1.0                      # the day that the year is measured from is not in it
+    said = _told(after_hours, days, now=evening)
+    assert _rows(said)['1y']['high'] == 130.0 and said['trend']['pct_from_high_of_the_year'] == round((100.1 / 130 - 1) * 100, 2) and said['trend']['pct_from_low_of_the_year'] == round((100.1 / _rows(said)['1y']['low'] - 1) * 100, 2)
 
 
 def test_volatility_can_be_compared_between_minutes_and_months():
@@ -102,10 +109,11 @@ def test_volatility_can_be_compared_between_minutes_and_months():
     today, yesterday = [minute(at) for at in range(120, 0, -1)], [minute(at) for at in range(1440 + 120, 1440 - 270, -1)]           # 390 a day, the second one from 9 o'clock on
     days = [[row[0], 100.0, 101.0, 99.0, 100 * math.exp(step * 20 * (number % 2)), 1.0, 100.0, 1] for number, row in enumerate(_days())]
     rows = _rows(_told([*yesterday, *today], days))
-    assert glance.minutes_a_day([*yesterday, *today]) == 390 and rows['30m']['moves_pct_a_day'] == pytest.approx(step * math.sqrt(390) * 100, rel=.05) and rows['6mo']['moves_pct_a_day'] == pytest.approx(step * 2000, rel=.02)
+    assert glance.minutes_a_day([*yesterday, *today], HOURS) == 390 and rows['30m']['moves_pct_a_day'] == pytest.approx(step * math.sqrt(390) * 100, rel=.05) and rows['6mo']['moves_pct_a_day'] == pytest.approx(step * 2000, rel=.02)
     monday = [[row[0] - 2 * DAY, *row[1:]] for row in yesterday]
-    assert glance.minutes_a_day([*monday, *today]) == 390 and glance.minutes_a_day(today) is None and glance.minutes_a_day([]) is None
-    assert {row['moves_pct_a_day'] for name, row in _rows(_told(today, days)).items() if name in ('10m', '30m')} == {None}           # of one morning alone nobody knows how long a day is
+    assert glance.minutes_a_day([*monday, *today], HOURS) == 390 and glance.minutes_a_day([*yesterday, *today], None) is None and glance.minutes_a_day([], HOURS) is None
+    for little in (today, [minute(3 * 1440), *today]):       # a morning is no day, and none with one minute of three days ago beside it either
+        assert glance.minutes_a_day(little, HOURS) is None and {row['moves_pct_a_day'] for name, row in _rows(_told(little, days)).items() if name in ('10m', '30m')} == {None}
     after_a_night = [*yesterday, *([row[0], *(each * 2 for each in row[1:5]), *row[5:]] for row in today[-5:])]
     assert _rows(_told(after_a_night, days))['10m']['moves_pct_a_day'] < 3                                                          # what it did over the night is no minute of it
 
@@ -122,6 +130,32 @@ def test_a_window_is_there_if_the_bars_reach_back_to_it():
 def test_a_young_instrument_has_the_windows_that_there_are(number, longest):
     """A share of 225 sessions ended in an IndexError, and one of 200 had a "year"."""
     assert _told(days=_days(number))['rows'][-1][0] == longest
+
+
+def test_an_auction_is_no_quote():
+    """OBM in the closing auction of Sydney, 23 December 2026: 1.585 bid and 1.395 asked, and 1.495 traded."""
+    said = _told(quote={'bid': 1.585, 'ask': 1.395})
+    assert (said['bid'], said['ask'], said['spread_pct']) == (None, None, None) and said['notes'] == ['the bid of 1.585 is above the ask of 1.395: orders are collected for an auction and not matched, and neither is a price']
+
+
+def test_a_minute_that_has_just_begun_is_no_quiet_one():
+    """Sixty in every minute, and one in the first second of this one: "0.02 times the usual"."""
+    minutes = [[NOW - 60 * (1500 - at) + 59, 100.0, 100.0, 100.0, 100.0, 60.0, 100.0, 5] for at in range(1500)]
+    minutes[-1][5], minutes[-1][2], minutes[-1][4] = 1.0, 105.0, 104.0
+    said = _told(minutes)
+    assert [(row['volume'], row['volume_x_usual']) for name, row in _rows(said).items() if name in ('1m', '10m')] == [(60, 1.0), (600, 1.0)]
+    assert (_rows(said)['1m']['change_pct'], _rows(said)['1m']['high'], said['price']) == (4.0, 105.0, 104.0)           # and what it was traded at counts
+
+
+def test_the_price_is_of_the_newest_that_was_traded_and_says_which():
+    """A `last` of 220 beside a bid of 110 made a day of +120%, and a minute of yesterday stood before today's bar."""
+    days = _days(price=110.0)
+    said = _told([], days, {'bid': 109.9, 'ask': 110.1, 'last': 220.0})
+    assert (said['price'], said['price_is_of'], _rows(said)['session']['change_pct'], _rows(said)['session']['high']) == (110.0, 'the daily bar of Wed 2026-12-23', .09, 110.0)
+    said = _told(_minutes(end=NOW - 20 * 3600), days)
+    assert said['price'] == 110.0 and said['rows'][0][0] == 'session' and 'before the session of the newest daily bar: the minutes are not used' in said['notes'][0]
+    assert _told()['price_is_of'].startswith('the newest minute, 2026-12-2')
+    assert _told([], [], {'last': 5.0})['price_is_of'] == 'a quote, of which nobody knows how old it is'
 
 
 def test_an_instrument_of_which_there_is_little():
@@ -205,7 +239,7 @@ def test_the_service_asks_for_all_of_it_at_once_and_waits_for_no_quote(monkeypat
         await asyncio.sleep(.1)
         if (contract.symbol, size) == ('LLL', '1 min'):
             raise RuntimeError('no minutes')
-        return {'rows': [size]}
+        return {'rows': [size], 'said': ['IB said so'] if contract.symbol == 'FFF' else []}
 
     async def quotes(contracts, delayed):
         await asyncio.sleep(3 if contracts[0].symbol == 'AAA' else .05)
@@ -219,7 +253,7 @@ def test_the_service_asks_for_all_of_it_at_once_and_waits_for_no_quote(monkeypat
     began = time.monotonic()
     first, second, future = asyncio.run(rx.get_glance([SHARES['AAA'], Contract(conId=9, symbol='LLL', secType='STK', currency='USD'), SHARES['FFF']]))
     assert time.monotonic() - began < 1 and (first['quote'], second['quote'], first['minutes'], second['minutes'], second['days'], second['wrong']) == ({}, {'bid': 1.0}, ['1 min'], [], ['1 day'], ['no minutes'])
-    assert [each['hours'] for each in (first, second, future)] == [('all', 'zone'), ('regular', 'zone'), ('all', 'zone')] and len(asked) == 6          # Sydney's close is in its auction, a future's day is a trading day
+    assert [each['hours'] for each in (first, second, future)] == [('all', 'zone', 'regular'), ('regular', 'zone', 'regular'), ('all', 'zone', 'regular')] and len(asked) == 6 and future['wrong'] == ['IB said so'] * 2          # Sydney's close is in its auction, a future's day is a trading day
 
 
 # ── the command ──────────────────────────────────────────────────────────────

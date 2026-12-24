@@ -79,6 +79,16 @@ def test_each_is_told_what_ib_said_of_its_own_request(world):
     assert [str(each) for each in said] == ['IB has nothing of it (error 200): no such AA', 'IB has nothing of it (error 162): no data for BB']
 
 
+def test_a_glance_at_twelve_that_nobody_answers_ends_and_leaves_no_trace(world):
+    shares = [_share(5000 + number, f'S{number}') for number in range(12)]
+    before = _counters(world)
+    outcome, took = _timed(world, TraderServiceApi(world.trader).get_glance(shares))
+    assert took == pytest.approx(IBAIORx.RECENT_WITHIN_S, abs=0.5) and len(outcome) == 12
+    assert all(each['minutes'] == each['days'] == [] and each['quote'] == {} and each['hours'] is None and len(each['wrong']) == 3 for each in outcome)
+    _timed(world, asyncio.sleep(200))
+    assert _counters(world) == before and world.trader._no_request_given_up(world.ib) is True
+
+
 # ── the rules, with an IB that a test answers ────────────────────────────────
 
 class _Ib:
@@ -239,5 +249,39 @@ def test_all_pages_of_ticks_have_one_deadline():
         said = await rx.get_recent(_share(), 3600.0, 'TRADES')
         assert asyncio.get_running_loop().time() - began == pytest.approx(IBAIORx.RECENT_WITHIN_S, abs=0.2)
         assert said['whole'] is False and len(said['rows']) == 20 and 'IB did not answer the request for ticks of AMD' in said['said'][0]
+        answering.cancel()
+    _run(test)
+
+
+def test_an_answer_is_of_the_moment_at_which_it_came(monkeypatch):
+    """Five seconds asked for behind two seconds of pacing had seven bars; and the same answer, given again four seconds later, "nothing came in the last 5 seconds"."""
+    from trader.data import recent
+    from trader.listeners import history_requests
+
+    async def test(ib):
+        loop = asyncio.get_running_loop()
+        monkeypatch.setattr(history_requests.time, 'time', lambda: 1_798_000_000.0 + loop.time())
+        import datetime as dt
+        rx = IBAIORx.__new__(IBAIORx)
+        rx.ib = ib
+
+        async def answered():
+            while True:
+                for each in ib.answers.values():
+                    if not each.done():
+                        now = int(history_requests.time.time())
+                        each.set_result([SimpleNamespace(date=dt.datetime.fromtimestamp(now - age, dt.timezone.utc), open=1.0, high=1.0, low=1.0, close=1.0, volume=1.0, average=1.0, barCount=1) for age in range(30, 0, -1)])
+                await asyncio.sleep(0.05)
+        answering = asyncio.ensure_future(answered())
+        for number in range(5):                              # what the rules allow in two seconds
+            await rx._history().ticks(_share(), 100 + number, 10, 'TRADES', 20)
+        asked_at = history_requests.time.time()
+        first = await rx.get_recent(_share(), 5.0, 'TRADES', '1 secs', '30 S')
+        assert first['at'] - asked_at == pytest.approx(2, abs=0.2)
+        await asyncio.sleep(4)
+        again = await rx.get_recent(_share(), 5.0, 'TRADES', '1 secs', '30 S')
+        told = [recent.told(each['rows'], recent.asked(5, bar_size='1 secs'), each['at'], 5) for each in (first, again)]
+        assert again['at'] == first['at'] and told[0] == told[1] and len(told[0]['rows']) in (5, 6) and 'notes' not in told[0]
+        assert first['said'] == [] and again['said'] == ['asked of IB 4 seconds ago: it answers the same question once in fifteen seconds']
         answering.cancel()
     _run(test)

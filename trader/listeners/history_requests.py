@@ -17,6 +17,7 @@ from __future__ import annotations
 import asyncio
 import datetime as dt
 import math
+import time
 from collections import deque
 from typing import Any, Awaitable, Callable, Deque, Dict, Hashable, List, NamedTuple, Optional, Set, Tuple
 
@@ -29,6 +30,7 @@ class Answer(NamedTuple):
     rows: list
     said: List[Tuple[int, str]]          # what IB said of it: code and words
     age: float                           # seconds since it was asked
+    at: float                            # and the moment at which it came, by the clock
 
 
 class HistoryRequests:
@@ -40,7 +42,7 @@ class HistoryRequests:
         self._said: Dict[int, List[Tuple[int, str]]] = {}
         self._given_up: Set[int] = set()                     # that IB was told nobody waits for
         self._sent: Deque[Tuple[float, int, Hashable]] = deque()           # what counts for the pacing rules: when, how much, and of what
-        self._last: Dict[Hashable, Tuple[float, Optional[list], List[Tuple[int, str]]]] = {}          # of those that count: when it was sent last, and what came
+        self._last: Dict[Hashable, Tuple[float, Optional[Tuple[list, float]], List[Tuple[int, str]]]] = {}          # of those that count: when it was sent last, and what came when
         ib.errorEvent += self._heard
 
     def _heard(self, number: Any, code: Any, words: Any, *_more: Any) -> None:
@@ -63,10 +65,10 @@ class HistoryRequests:
         loop = asyncio.get_running_loop()
         until = loop.time() + within
         while key not in self._open:
-            sent, rows, words = self._last.get(key, (-math.inf, None, []))
+            sent, came, words = self._last.get(key, (-math.inf, None, []))
             if counts_for is not None and loop.time() - sent < SAME_AGAIN_S:
-                if rows is not None:
-                    return Answer(rows, words, loop.time() - sent)
+                if came is not None:
+                    return Answer(came[0], words, loop.time() - sent, came[1])
                 if sent + SAME_AGAIN_S >= until:             # it came to nothing, and asking the same again now is not allowed
                     raise asyncio.TimeoutError(f'{name} was asked for {loop.time() - sent:.0f} seconds ago without an answer, and IB allows the same request once in {SAME_AGAIN_S:.0f}')
                 await asyncio.sleep(sent + SAME_AGAIN_S - loop.time())
@@ -97,12 +99,16 @@ class HistoryRequests:
             raise asyncio.TimeoutError(f'IB did not answer the request for {name} within {within:g}s')
         if task.cancelled():
             raise ConnectionError(f'the connection to IB ended before the {name} came')
-        return Answer(task.result(), said, loop.time() - sent)
+        rows, at = task.result()
+        return Answer(rows, said, loop.time() - sent, at)
 
     def _begin(self, key: Hashable, ask: Callable[[], Awaitable[list]], loop: asyncio.AbstractEventLoop, counts: bool) -> None:
         number = self.ib.client._reqIdSeq                    # that it is about to get: it is sent before the next line, with nothing between them
         said = self._said[number] = []
-        task: asyncio.Task = asyncio.Task(ask(), loop=loop, eager_start=True)          # type: ignore[arg-type]
+
+        async def answered() -> Tuple[list, float]:
+            return await ask(), time.time()
+        task: asyncio.Task = asyncio.Task(answered(), loop=loop, eager_start=True)
         sent = loop.time()
         self._open[key] = (task, number, sent, [0])
         if counts:

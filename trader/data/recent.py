@@ -125,7 +125,7 @@ def told(rows: Sequence[Sequence[Any]], of: Asked, now: float, seconds: float, w
             notes.append(f'the newest is {_long(now - newest)} old: nothing came since, the market is closed, or this account has no live data for it')
         if step and rows[0][0] < start - 1:
             notes.append(f'the first bar began {_long(start - rows[0][0])} before that time')
-        if step >= 60 and newest > now + 1:
+        if step and newest > now + 0.5:
             notes.append(f'the last bar is not over: it has {_long(newest - now)} to go')
     days = _day(rows[0][0]) != _day(rows[-1][0])
 

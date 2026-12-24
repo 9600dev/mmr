@@ -177,8 +177,8 @@ class _Ib:
         if self.error and len(self.asked) > self.after:
             return []
         times = [self.now - self.first + step / 2 for step in range(int(self.first * 2) + 1)]
-        newest = [at for at in times if int(at) <= int(end.timestamp())][-number:]
-        whole = [at for at in times if newest and int(newest[0]) <= int(at) <= int(end.timestamp())]                # the first second is whole
+        newest = [at for at in times if int(at) < int(end.timestamp())][-number:]                                   # measured: the second of the end is not in it,
+        whole = [at for at in times if newest and int(newest[0]) <= int(at) < int(end.timestamp())]                 # and the first one is whole
         return [SimpleNamespace(time=dt.datetime.fromtimestamp(int(at), dt.timezone.utc), price=at - self.now, size=1.0, exchange='X') for at in whole]
 
 

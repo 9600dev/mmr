@@ -35,13 +35,12 @@ def test_the_evening_before_christmas_eve():
     sydney = _of(EVE, 'Sydney')
     assert (sydney['now'], sydney['until'], sydney['minutes_left'], sydney['no_session']) == ('open', '14:00', 31, ['Fri 2026-12-25', 'Mon 2026-12-28']) and sydney['sessions'][0]['short'] and sydney['sessions'][1]['day'] == 'Tue 2026-12-29'
     assert trading_windows.in_words(sydney) == (
-        'Sydney (ASX): OPEN until 14:00 (31 minutes), it is Thu 13:29 there. Regular hours: Thu 2026-12-24 10:00-14:00 (a SHORT day, then an auction until 14:10) = Wed 16:00-20:00 here; '
-        'Tue 2026-12-29 10:00-16:00 (then an auction until 16:10) = Mon 16:00-22:00 here. No session on Fri 2026-12-25, Mon 2026-12-28. '
-        'It opens in stages in its first ten minutes; for about ten minutes after the auction orders can still match at the closing price')
+        'Sydney (ASX): OPEN until 14:00 (31 minutes), it is Thu 13:29 there. Regular hours: Thu 2026-12-24 10:00-14:00 (a SHORT day, then an auction until 14:11, at the closing price until 14:21) = Wed 16:00-20:00 here; '
+        'Tue 2026-12-29 10:00-16:00 (then an auction until 16:11, at the closing price until 16:21) = Mon 16:00-22:00 here. No session on Fri 2026-12-25, Mon 2026-12-28')
 
 
 @pytest.mark.parametrize('market, zone, day, hour, minute, now, until', [
-    ('Sydney', 'Australia/Sydney', 23, 15, 59, 'open', '16:00'), ('Sydney', 'Australia/Sydney', 23, 16, 0, 'closing auction', '16:10'), ('Sydney', 'Australia/Sydney', 23, 16, 10, 'closed', 'Thu 10:00'),
+    ('Sydney', 'Australia/Sydney', 23, 15, 59, 'open', '16:00'), ('Sydney', 'Australia/Sydney', 23, 16, 0, 'closing auction', '16:11'), ('Sydney', 'Australia/Sydney', 23, 16, 15, 'closing price', '16:21'), ('Sydney', 'Australia/Sydney', 24, 14, 15, 'closing price', '14:21'), ('Sydney', 'Australia/Sydney', 23, 16, 21, 'closed', 'Thu 10:00'),
     ('Tokyo', 'Asia/Tokyo', 23, 15, 24, 'open', '15:25'), ('Tokyo', 'Asia/Tokyo', 23, 15, 28, 'closing auction', '15:30'), ('Hong Kong', 'Asia/Hong_Kong', 24, 12, 4, 'closing auction', '12:10'),
     ('Hong Kong', 'Asia/Hong_Kong', 23, 12, 4, 'paused', '13:00'), ('London', 'Europe/London', 24, 12, 32, 'closing auction', '12:35')])
 def test_a_closing_auction_is_neither_open_nor_closed(market, zone, day, hour, minute, now, until):
@@ -50,11 +49,18 @@ def test_a_closing_auction_is_neither_open_nor_closed(market, zone, day, hour, m
 
 
 def test_the_futures_of_an_exchange_close_at_different_minutes_on_a_short_day():
-    """MES 12:15 and ZC 12:05, by IBKR; the calendar has 12:00 for both. The minute is not said as if it were known."""
-    said = _of(EVE, 'futures on US')
-    assert said['about'] and said['sessions'][0]['closes_about'] and 'closes_about' not in said['sessions'][1]
-    words = trading_windows.in_words(said)
-    assert 'OPEN until about Thu 12:00' in words and '(a SHORT day that ends about then)' in words and 'market-hours SYMBOL' in trading_windows.FUTURES
+    """MES 12:15 and ZC 12:05, by IBKR; the calendar has 12:00 for both. At 12:02 they were closed until Sunday."""
+    chicago = ZoneInfo('America/Chicago')
+    for market, first in (('futures on US', 'Wed 17:00-Thu 12:00'), ('grain', 'Wed 19:00-Thu 12:00')):
+        said = _of(EVE, market)
+        assert said['sessions'][0]['hours'] == first and said['sessions'][0]['some_close_until'] == '12:30' and 'some_close_until' not in said['sessions'][1]
+        assert ('until about Thu 12:00' in trading_windows.in_words(said)) is ('about' in said) is (market != 'grain')                # the grains have a break first, and that is at its time
+        for minute, now in ((2, 'closing'), (29, 'closing'), (30, 'closed')):
+            said = _of(dt.datetime(2026, 12, 24, 12, minute, tzinfo=chicago), market)
+            assert said['now'] == now and ('OPEN OR CLOSED, by product: the last of them close by 12:30, ask `market-hours SYMBOL`' in trading_windows.in_words(said)) is (now == 'closing')
+            assert (said['sessions'][0]['day'] == 'Thu 2026-12-24') is (now == 'closing')
+        assert _of(dt.datetime(2026, 12, 23, 16, 5, tzinfo=chicago), market)['now'] == 'closed'                                     # an ordinary day ends when it ends
+    assert 'market-hours SYMBOL' in trading_windows.FUTURES
 
 
 def test_a_break_is_no_end_of_the_day():
@@ -96,7 +102,7 @@ def test_they_say_what_the_bars_are_judged_by():
         now = dt.datetime(2026, 12, 14, tzinfo=dt.timezone.utc) + dt.timedelta(minutes=15 * number)
         for (_name, calendar, _zone, (_within, beyond), *_), said in zip(trading_windows.MARKETS[:8], trading_windows.windows(now, DENVER)):
             judged = market_session.in_regular_session(now, calendar)
-            assert (said['now'] == 'open') is judged or (said['now'] == 'closing auction' and (judged or beyond)), (now, calendar)
+            assert (said['now'] == 'open') is judged or (said['now'] in ('closing auction', 'closing price') and (judged or beyond)), (now, calendar)
 
 
 def test_a_calendar_that_cannot_be_read_takes_no_other_with_it(monkeypatch):
@@ -133,10 +139,15 @@ MES = ('20261222:1700-20261223:1600;20261223:1700-20261224:1215;20261225:CLOSED;
 
 def test_what_ibkr_states_for_one_instrument():
     said = trading_windows.of_instrument(*MES, EVE, DENVER)
-    assert said == {'now': 'trading outside its regular hours', 'there': 'Wed 20:29 (US/Central)', 'until': 'Thu 12:15', 'minutes_left': 946,
+    assert said == {'now': 'trading outside its regular hours', 'there': 'Wed 20:29 (US/Central)', 'until': 'Thu 08:30', 'minutes_left': 721, 'all_trading_until': 'Thu 12:15',
                     'regular_hours': ['Thu 12-24 08:30-12:15 = Thu 07:30-Thu 11:15 here', 'Mon 12-28 08:30-16:00 = Mon 07:30-Mon 15:00 here'],
                     'all_hours': ['Wed 12-23 17:00-Thu 12:15 = Wed 16:00-Thu 11:15 here', 'Sun 12-27 17:00-Mon 16:00 = Sun 16:00-Mon 15:00 here'], 'closed_on': ['Fri 2026-12-25']}
     assert trading_windows.of_instrument(*MES, EVE + dt.timedelta(hours=14), DENVER)['now'] == 'regular hours' and trading_windows.of_instrument(*MES, EVE - dt.timedelta(hours=4), DENVER)['until'] == 'Wed 17:00'
+    new_york = ('20261223:0400-20261223:2000;20261224:0400-20261224:1700', '20261223:0930-20261223:1600;20261224:0930-20261224:1300', 'US/Eastern')
+    for hour, says in ((3, ('closed', 'Wed 04:00', 60, None)), (9, ('trading outside its regular hours', 'Wed 09:30', 30, 'Wed 20:00')), (10, ('regular hours', 'Wed 16:00', 360, 'Wed 20:00')),
+                       (16, ('trading outside its regular hours', 'Wed 20:00', 240, None)), (20, ('closed', 'Thu 04:00', 480, None))):
+        said = trading_windows.of_instrument(*new_york, dt.datetime(2026, 12, 23, hour, tzinfo=NEW_YORK), DENVER)
+        assert (said['now'], said['until'], said['minutes_left'], said.get('all_trading_until')) == says
     for wrong, says in ((('', '', 'US/Central'), 'states no hours'), ((MES[0], MES[1], 'Nowhere/Else'), 'time zone that is not known'), (('20261223:1700', '', 'US/Central'), 'not enough values'), (('20261223:1700-20261223:1600', '', 'US/Central'), 'is no time')):
         with pytest.raises(ValueError, match=says):
             trading_windows.of_instrument(*wrong, EVE, DENVER)

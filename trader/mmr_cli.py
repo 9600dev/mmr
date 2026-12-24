@@ -1075,6 +1075,7 @@ def _print_glance(said: dict) -> None:
     quote = f'  bid {said["bid"]} ask {said["ask"]} (spread {said["spread_pct"]}%)' if said['bid'] and said['ask'] else ''
     print_df(pd.DataFrame(in_words(said), columns=['', 'change', 'low', 'high', 'in range', 'volume', 'vs usual', 'moves/day']),
              title=f'{said["symbol"]} ({said["exchange"]}, {_unit_in_words(said)})  {said["price"]}{quote}')
+    _print_words(f'the price is of {said["price_is_of"]}', 'dim')
     if session := said.get('session'):
         day = said['usual_day']
         _print_words(f'session: {session["day"]} ({session["is"]}), close before it {session["close_before_it"]}, opened {session["opened_pct"]:+.2f}%' + (f', closed {session["close"]}' if 'close' in session else '')

@@ -1933,7 +1933,7 @@ class IBAIORx():
         rows: list = []
         if bar_size:
             answer = await self._history().bars(contract, duration, bar_size, what, bar_size == '1 day' and recent.regular_days(contract.secType, contract.currency), self.RECENT_WITHIN_S)
-            rows, refused = [recent.bar_row(bar) for bar in answer.rows], answer.said
+            rows, refused, now = [recent.bar_row(bar) for bar in answer.rows], answer.said, answer.at          # they are of when they came, also if that was for somebody before
             if rows and answer.age > 1:
                 said.append(f'asked of IB {answer.age:.0f} seconds ago: it answers the same question once in fifteen seconds')
         else:
@@ -1977,7 +1977,9 @@ class IBAIORx():
                     return nothing
 
             async def bars(of: tuple) -> list:
-                return (await self.get_recent(contract, 60.0, recent.asked(60, contract.secType).what, *of))['rows']
+                answer = await self.get_recent(contract, 60.0, recent.asked(60, contract.secType).what, *of)
+                wrong.extend(answer['said'])
+                return answer['rows']
 
             async def quote() -> dict:                       # where nothing is quoted IB is waited for six seconds: that goes on without us
                 asking = asyncio.ensure_future(self.get_snapshots_batch([contract], delayed=True))
@@ -1990,7 +1992,7 @@ class IBAIORx():
             async def hours() -> Optional[tuple]:
                 details = await contract_details_within(self.ib, contract, 10.0)
                 stated = next((each for each in details or [] if each.contract is not None and each.contract.conId == contract.conId), None)
-                return None if stated is None else (stated.liquidHours if recent.regular_days(contract.secType, contract.currency) else stated.tradingHours, stated.timeZoneId)
+                return None if stated is None else (stated.liquidHours if recent.regular_days(contract.secType, contract.currency) else stated.tradingHours, stated.timeZoneId, stated.liquidHours)
             minutes, days, quoted, stated = await asyncio.gather(or_none(bars(glance.MINUTES), []), or_none(bars(glance.DAYS), []), or_none(quote(), {}), or_none(hours(), None))
             return {'minutes': minutes, 'days': days, 'quote': quoted, 'hours': stated, 'at': time.time(), 'wrong': wrong}
         return list(await asyncio.gather(*(one(contract) for contract in contracts)))
