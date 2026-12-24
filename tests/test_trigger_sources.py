@@ -165,12 +165,12 @@ def test_no_two_are_told_within_the_rest_whatever_was_heard_of_first():
 @given(st.sampled_from([{'count': {'any': [A, PRICES]}, 'times': 2, 'within': '6s', 'same_symbol': False}, {'then': [PRICES, A], 'within': '8s', 'same_symbol': False},
                         {'then': [A, PRICES], 'within': '8s', 'same_symbol': False}, {'all': [A, PRICES, FILLED], 'within': '20s', 'same_symbol': False},
                         {'count': {'any': [{'time': 'every 1m'}, A, FILLED]}, 'times': 2, 'within': '9s', 'same_symbol': False}]),
-       st.lists(st.tuples(st.integers(1, 60).map(lambda number: number / 2), st.sampled_from(['a', 'filled'])), max_size=8, unique=True),
-       st.lists(st.integers(1, 60).map(lambda number: number / 2 + 0.25), max_size=5, unique=True), st.lists(st.integers(1, 130).map(lambda number: number / 4), max_size=4), st.integers(0, 2))
+       st.lists(st.tuples(st.integers(1, 150).map(lambda number: number / 2), st.sampled_from(['a', 'filled'])), max_size=8, unique=True),
+       st.lists(st.integers(1, 150).map(lambda number: number / 2 + 0.25), max_size=5, unique=True), st.lists(st.integers(1, 320).map(lambda number: number / 4), max_size=4), st.integers(0, 2))
 def test_prices_and_logs_say_the_same_whenever_the_logs_are_read(when, rows, prices, looks, locked):
     rows = [(second, what, number + 1) for number, (second, what) in enumerate(sorted(rows))]
-    looks = sorted({*looks, 40.0})
-    assert sorted(_with_prices(when, rows, prices, looks, locked=min(locked, len(looks) - 1))) == sorted(_with_prices(when, rows, prices, [number / 4 for number in range(1, 161)]))
+    looks = sorted({*looks, 85.0})                           # the clock strikes at 60
+    assert sorted(_with_prices(when, rows, prices, looks, locked=min(locked, len(looks) - 1))) == sorted(_with_prices(when, rows, prices, [number / 2 for number in range(1, 171)]))
 
 
 def test_a_rest_is_held_against_every_time_that_a_log_can_still_speak_of():
@@ -180,13 +180,15 @@ def test_a_rest_is_held_against_every_time_that_a_log_can_still_speak_of():
     assert told == [*prices, 5]
 
 
-def test_what_was_not_waited_for_any_longer_is_said(monkeypatch):
+@pytest.mark.parametrize('beside', [False, True])
+def test_what_was_not_waited_for_any_longer_is_said(beside):
     """The strategy service says for 20 s that its log is complete up to 0. A pair of prices is told after ten of them, and that a signal may belong between them."""
     async def play(desk, now):
         gaps, book = [], desk.service.book
         found = book._found
         book._found = lambda trigger, events, at, seen, not_known=(), absent=(): gaps.extend(not_known) or found(trigger, events, at, seen, not_known, absent)
-        book.add('default', 't', {'when': {'count': {'any': [A, PRICES]}, 'times': 2, 'within': '6s', 'same_symbol': False}, 'expires_s': 7200, 'repeat': True, 'listings': {'1': {'conId': 5}}}, T0)
+        pair = {'count': {'any': [A, PRICES]}, 'times': 2, 'within': '6s', 'same_symbol': False}
+        book.add('default', 't', {'when': {'any': [pair, {'no': A, 'for': 60}]} if beside else pair, 'expires_s': 7200, 'repeat': True, 'listings': {'1': {'conId': 5}}}, T0)
         book.level(T0, 5, 'price', 99.0, {'kind': 'price', 'symbol': 'F', 'price': 99.0})
         for look in (1, 5.25, 8, 11, 14, 17, 20):
             now[0] = T0 + look

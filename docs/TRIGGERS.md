@@ -304,8 +304,12 @@ waits, and `wait` says why it says nothing.
 - **An event is written down with its place in the log, in one transaction**, and looked at
   after that, in the order in which things happened: what fired, what it used and what was
   dropped is one transaction again. After a fault it is looked at again, and does not
-  count twice. Where a condition puts a price together with what a log says, it waits for
-  the log to be read up to the price: two to three seconds.
+  count twice. Where a condition puts a price, a holding or a clock together with what a log
+  says, it waits for the log to be read up to that moment: two to three seconds. A log that
+  can be read and gets no further (no strategy service runs) is waited for ten seconds; what
+  is told then says under `not_known` what else may have come. With a `--cooldown` what a
+  log says late is held against every earlier time that it fired (2,000 of them; of what is
+  older than those nothing is told).
 - A source that cannot be read is said by `mmr triggers list` and by a `wait` that
   ends with nothing.
 - `trader/triggers/conditions.py` is the condition language: pure, and held to a

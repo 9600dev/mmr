@@ -654,9 +654,10 @@ class TriggerBook:
                     gaps.append((trigger.created_at, first))
                 if gaps:
                     said.append({'leaf': leaf.kind, 'of': leaf.subject, 'from_at': max(begins, min(gap[0] for gap in gaps)), 'to_at': min(ends, max(gap[1] for gap in gaps))})
-        for leaf in trigger.leaves if not trigger.waits else ():             # it was not waited for any longer, and another one may have belonged to it
+        for leaf in trigger.leaves:                          # it was not waited for any longer, and another one may have belonged to it
             known = self.known.get(leaf.kind, -math.inf)
-            if leaf.kind in trigger.logs and known < match.last[0]:
+            if leaf.kind in (trigger.sources & {SIGNAL, ORDER} if trigger.waits else trigger.logs) and leaf.index not in trigger.states and known < match.last[0] \
+                    and not any(each['leaf'] == leaf.kind and each['of'] == leaf.subject for each in said):
                 said.append({'leaf': leaf.kind, 'of': leaf.subject, 'from_at': max(known, match.first[0], trigger.created_at), 'to_at': match.last[0]})
         return said
 

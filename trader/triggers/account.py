@@ -59,7 +59,8 @@ def _left(row: Dict[str, Any]) -> Any:
 
 def _waits(row: Dict[str, Any], orders: List[Dict[str, Any]]) -> str:
     """A stop has a parent for as long as it lives: only one that still works has to fill first."""
-    return f'waits for #{row["parentId"]} to fill' if row.get('parentId') and any(each.get('orderId') == row['parentId'] for each in orders) else ''
+    return f'waits for #{row["parentId"]} to fill' if row.get('parentId') and any(        # two sessions with IB can give one number to two orders
+        (each.get('orderId'), each.get('clientId'), each.get('conId')) == (row['parentId'], row.get('clientId'), row.get('conId')) for each in orders) else ''
 
 
 def order_in_words(row: Dict[str, Any], orders: List[Dict[str, Any]]) -> str:

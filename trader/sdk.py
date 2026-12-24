@@ -1139,6 +1139,8 @@ class MMR:
                     rows = [row for row in consume(self._rpc.rpc(
                         return_type=list[SecurityDefinition]).resolve_contract(Contract(conId=con_id)))
                         if row.conId == con_id]
+                if not usable_magnifier(getattr(rows[0], 'priceMagnifier', None)):
+                    raise ValueError('IB states no unit for it')
                 known[con_id] = price_magnifier(rows[0])
                 self.__dict__.setdefault('_price_units_unknown', set()).discard(con_id)
             except Exception as ex:

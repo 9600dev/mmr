@@ -18,17 +18,20 @@ import os
 import re
 import subprocess
 from pathlib import Path
-from typing import Any, Iterator, Mapping, NamedTuple, Pattern, Set, Tuple
+from typing import Any, Dict, Iterator, Mapping, NamedTuple, Optional, Pattern, Set, Tuple, cast
 
 # As IBKR writes them: U1234567, a paper one DU1234567 or DUA123456, F and I of advisors. Not an ISIN (US and ten digits).
 _ACCOUNT = re.compile(r'(?<![A-Za-z0-9])(D?)[UFI][A-Z]?\d{5,9}(?![A-Za-z0-9])')
 _ADDRESS = re.compile(r'[\w.+-]+@[\w-]+(?:\.[\w-]+)*\.[A-Za-z]{2,}')
 _HOME = re.compile(r'''/(?:Users|home)/(?:[^/\s"'\\:,;)]|\\u[0-9a-fA-F]{4})+''')
-_ARGUMENT = re.compile(r'''(--[\w-]*(?:key|token|password|secret)[=\s]+)(?!<)(?:"(?:[^"\\]|\\.)*"|'[^']*'|\S+)''', re.IGNORECASE)
+# A whole word of a shell, however it is quoted: 'it'"'"'s one'.
+_ARGUMENT = re.compile(r'''(--[\w-]*(?:key|token|password|secret)[=\s]+)(?!<not shown>)(?:"(?:[^"\\]|\\.)*"|'[^']*'|\\.|[^\s'"\\])+''', re.IGNORECASE)
+_NEVER = re.compile(r'passw|secret|(?:^|_)token$|api_?key|approver_?key|credential', re.IGNORECASE)       # fields whose value is told to nobody
 MOST = 20_000_000                        # bytes of an answer that are looked through
 _SECRET = re.compile(r'account|passw|user_?id|user_?name|login|(?:^|_)key(?:$|_)|api_?key|token|secret|credential', re.IGNORECASE)
 # Values of such settings that say nothing of anybody, and logins that are nobody's name.
 _WORDS = frozenset('none null true false yes disabled enabled default paper live local changeme password secret token success message data title error status'.split())
+_FIELD = re.compile(r'[A-Za-z_]+')
 _LOGINS = frozenset('root trader admin administrator user users ubuntu debian runner docker nobody guest test home node app service'.split())
 
 
@@ -45,7 +48,9 @@ def _is_a_word(value: str) -> bool:
 
 
 def _values(settings: Mapping[str, Any]) -> Iterator[str]:
-    return (value.strip() for name, value in settings.items() if _SECRET.search(name) and isinstance(value, str) and len(value.strip()) >= 4 and not _is_a_word(value.strip()))
+    """Every one of them. A number of four digits is one that stands in every other text."""
+    return (value.strip() for name, value in settings.items() if _SECRET.search(name) and isinstance(value, str) and len(value.strip()) >= (6 if value.strip().isdigit() else 4)
+            and value.strip().lower() not in _WORDS)
 
 
 def _settings() -> Iterator[Mapping[str, Any]]:
@@ -87,17 +92,18 @@ def _names() -> Tuple[Set[str], Set[str]]:
     return (set() if a_word else {login}), {name.strip() for name in full if ' ' in name.strip() and name.strip().lower() not in ('system administrator',)}
 
 
-def _known() -> _Known:
-    """Read again when a setting has changed: a runner lives for days, and a key is given anew."""
-    return _known_of(tuple(sorted({value for settings in _settings() for value in _values(settings)})))
+def _known(strict: bool = False) -> _Known:
+    """Read again when a setting has changed: a runner lives for days, and a key is given anew. ``strict``: a password
+    that is a word of the trade is one as well, for a text that can be written anew."""
+    return _known_of(tuple(sorted({value for settings in _settings() for value in _values(settings) if strict or not _is_a_word(value)})))
 
 
-@functools.lru_cache(maxsize=2)
+@functools.lru_cache(maxsize=4)
 def _known_of(values: Tuple[str, ...]) -> _Known:
     logins, full = _names()
 
-    def either(values: Any) -> str:
-        return '|'.join(re.escape(value) for value in sorted(values, key=len, reverse=True))
+    def either(some: Any) -> str:
+        return '|'.join(re.escape(value) for value in sorted(some, key=len, reverse=True))
     try:
         at = re.escape(getpass.getuser())
     except (KeyError, OSError):
@@ -112,8 +118,8 @@ def _account(found: Any) -> str:
     return '<paper account>' if found[1] else '<live account>'
 
 
-def without(text: str) -> str:
-    known = _known()
+def without(text: str, known: Optional[_Known] = None) -> str:
+    known = known or _known()
     text = _ARGUMENT.sub(r'\1<not shown>', text)
     text = known.values.sub(lambda found: _account(match) if (match := _ACCOUNT.fullmatch(found[0])) else '<not shown>', text)
     text = _ACCOUNT.sub(_account, text)
@@ -125,20 +131,30 @@ def without(text: str) -> str:
 def written(what: str, text: str) -> str:
     """Words of a person that an LLM is to act on: they are given as they are, or not at all. Of an instruction that
     something was taken out of nobody knows what it still says."""
-    if without(text) != text:
-        raise ValueError(f'{what} would tell an LLM an account number, a login, a key, an address, a home directory or a name: write it without. It would read: {without(text)[:200]!r}')
+    if (left := without(text, _known(strict=True))) != text:
+        raise ValueError(f'{what} would tell an LLM an account number, a login, a password, a key, an address, a home directory or a name: write it without. It would read: {left[:200]!r}')
     return text
 
 
 def stripped(document: Any) -> Any:
-    """The same of every text in a document, before it is written as JSON. A number stays the number that it is."""
-    if isinstance(document, str):
-        return without(document)
-    if isinstance(document, dict):
-        return {(without(key) if isinstance(key, str) else key): stripped(value) for key, value in document.items()}
-    if isinstance(document, (list, tuple)):
-        return [stripped(each) for each in document]
-    return document
+    """The same of every text in a document, before it is written as JSON. A number stays the number that it is, and the name of a field its name."""
+    known, seen = _known(), cast(Dict[str, str], {})                               # the settings are read once for a document, and a text that comes six thousand times is looked at once
+
+    def clean(text: str) -> str:
+        if text not in seen:
+            seen[text] = without(text, known)
+        return seen[text]
+
+    def of(value: Any) -> Any:
+        if isinstance(value, str):
+            return clean(value)
+        if isinstance(value, dict):
+            return {(name if not isinstance(name, str) or _FIELD.fullmatch(name) else clean(name)):
+                    '<not shown>' if isinstance(name, str) and isinstance(each, str) and each and _NEVER.search(name) else of(each) for name, each in value.items()}
+        if isinstance(value, (list, tuple)):
+            return [of(each) for each in value]
+        return value
+    return of(document)
 
 
 def answer(text: str) -> str:

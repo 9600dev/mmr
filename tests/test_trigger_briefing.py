@@ -8,6 +8,7 @@ import os
 import re
 import shlex
 import sys
+import time
 from types import SimpleNamespace
 
 import pytest
@@ -52,7 +53,7 @@ def _nothing_of(text):
     (f'key={KEY}&x', 'key=<not shown>&x'), (f'the password {PASSWORD}', 'the password <not shown>'),
     (f'FileNotFoundError: {HOME}/.config/mmr/x.yaml', 'FileNotFoundError: ~/.config/mmr/x.yaml'), ('/home/somebody/x and "/Users/else"', '~/x and "~"'), ('/Users/jos\\u00e9/x', '~/x'),
     (f'log in as {LOGIN}', 'log in as <not shown>'), (f'approve 3 --approver-key {APPROVER}', 'approve 3 --approver-key <not shown>'), ('approve 3 --approver-key=another', 'approve 3 --approver-key=<not shown>'), ('approve 3 --approver-key "one two three" --yes', 'approve 3 --approver-key <not shown> --yes'),
-    ("--token 'one two' x", '--token <not shown> x'),
+    ("--token 'one two' x", '--token <not shown> x'), (f'approve 3 --approver-key {shlex.quote("it" + chr(39) + "s a key")} --yes', 'approve 3 --approver-key <not shown> --yes'),
     ('signed, nora quist', 'signed, <a person>'), (f'files of {NAME}', 'files of <a person>'), (f'{NAME}@workshop wrote', '<a person> wrote'), ('mail a.b+c@example.co.uk now', 'mail <an address> now')])
 def test_what_is_a_persons_is_taken_out(person, text, becomes):
     assert private.without(text) == becomes and private.stripped({text: [text, (1, None)]}) == {becomes: [becomes, [1, None]]}
@@ -85,6 +86,37 @@ def test_a_word_of_the_trade_is_no_secret_whatever_is_set_to_it(monkeypatch, wor
     monkeypatch.setenv('TWS_USERID', word)
     text = f'{word} and {{"{word}": 1}}'
     assert private.without(text) == text
+
+
+def test_a_password_is_one_whatever_word_it_is(person, monkeypatch):
+    """With `Momentum` for a password it stood in an answer's own field of that name, and in the instructions."""
+    monkeypatch.setenv('TWS_PASSWORD', 'Momentum')
+    assert private.stripped({'password': 'Momentum', 'web_token': 'x', 'ideas': 'Momentum', 'token_count': 3}) == {'password': '<not shown>', 'web_token': '<not shown>', 'ideas': 'Momentum', 'token_count': 3}
+    with pytest.raises(ValueError, match='would tell an LLM'):
+        private.written('it', 'my word is Momentum')
+
+
+def test_the_fields_of_an_answer_keep_their_names(person, monkeypatch):
+    """With the login `filled` an order had no field `filled` any more."""
+    monkeypatch.setenv('TWS_USERID', 'filled')
+    assert private.stripped({'filled': 3, 'status': 'it was filled', PAPER: 1}) == {'filled': 3, 'status': 'it was <not shown>', '<paper account>': 1}
+
+
+def test_what_was_no_secret_when_it_was_written_can_be_one_when_it_is_told(person, monkeypatch):
+    """A token became 123456, and "never buy more than 123456 shares" lost its number between the asking and the telling."""
+    call = {'now': 'x', 'signals': [{'trigger': 't', 'what': [], 'ask': f'Never buy more than {TOKEN} shares', 'note': ''}]}
+    with pytest.raises(ValueError, match='the ask of t would tell an LLM'):
+        briefing.prompt('me', call, [])
+    monkeypatch.setenv('MMR_WEB_TOKEN', '1234')              # four digits are in every other text
+    assert f'Never buy more than {TOKEN} shares' in briefing.prompt('me', call, [])
+
+
+def test_a_long_answer_is_cleaned_in_no_time(person):
+    """The settings were read again for every field of six thousand bars: 167 seconds."""
+    bars = [{'date': f'2026-12-23T{number // 3600:02}:{number // 60 % 60:02}:{number % 60:02}', 'open': 1.0, 'close': number / 7, 'volume': number, 'symbol': 'F', 'account': PAPER} for number in range(6_000)]
+    began = time.monotonic()
+    said = json.loads(private.answer(json.dumps({'data': bars})))
+    assert time.monotonic() - began < 5.0 and said['data'][5_999] == {**bars[5_999], 'account': '<paper account>'}
 
 
 def test_a_key_that_was_given_anew_is_known(person):
@@ -182,6 +214,7 @@ def test_what_the_broker_does_not_confirm_is_said_whatever_else_is_not_known(per
     ([{}], 'stop #7'), ([{'quantity': 1.0, 'remaining': 1.0}], 'stop #7 for 1 of 10 only'), ([{'remaining': 4.0}, {'orderId': 9, 'remaining': 6.0}], 'stop #7, #9'),
     ([{'status': 'PendingCancel', 'remaining': 1.0}], 'no stop that is known to work and #7 may not protect it (PendingCancel)'), ([{'status': 'Cancelled'}], 'no stop'), ([{'action': 'BUY'}], 'no stop'), ([{'conId': 5}], 'no stop'),
     ([{'parentId': 6}], 'stop #7'), ([{'parentId': 6}, {'orderId': 6, 'action': 'BUY', 'orderType': 'LMT', 'lmtPrice': 9.0}], 'no stop that is known to work and #7 may not protect it (PreSubmitted, waits for #6 to fill)'),
+    ([{'parentId': 6}, {'orderId': 6, 'conId': 5}], 'stop #7'), ([{'parentId': 6, 'clientId': 1}, {'orderId': 6, 'action': 'BUY', 'orderType': 'LMT', 'clientId': 2}], 'stop #7'),
     ([{'remaining': None, 'filled': 7.0}], 'stop #7 for 3 of 10 only'), ([{'remaining': None, 'filled': None}], 'no stop that is known to work and #7 may not protect it (PreSubmitted, how much of it is left is not known)'),
     ([{'status_notes': ['IB is holding this order until the venue opens']}], 'no stop that is known to work and #7 may not protect it (PreSubmitted, IB is holding this order until the venue opens)'),
     ([{'remaining': 5.0}, {'orderId': 9, 'status': 'Inactive'}, {'orderId': 10, 'status': 'ValidationError'}], 'stop #7 for 5 of 10 only and #10 may not protect it (ValidationError)')])
@@ -276,7 +309,7 @@ def test_nothing_of_a_person_reaches_the_llm(person, tmp_path, monkeypatch):
     """The prompt, where the harness is started (both real ones tell their model), and the answers of the one tool."""
     at = f'{HOME}/x of {PAPER}, {LIVE}, {KEY}, {PASSWORD}, {NAME}@{NAME}.example.com'
     call = {'call': 1, 'again': False, 'begun': 0, 'given_at': NOW, 'watching': [at], 'still_waiting': 0, 'now': 'x', 'trouble': {'prices': f'FileNotFoundError: {at}'}, 'attached': {'status': {'data': _ANSWERS['status'], at: at}},
-            'signals': [{'trigger': 't', 'what': [at], 'merged': 1, 'ask': at, 'note': at}]}
+            'signals': [{'trigger': 't', 'what': [at], 'merged': 1, 'ask': 'Buy?', 'note': '', 'found': [{'events': [{'strategy': at}]}]}]}
     script = tmp_path / 'harness.py'
     script.write_text(f'''
 import os, subprocess, sys
@@ -294,6 +327,9 @@ print("OUTCOME: done")''')
     seen = next((where / 'calls').glob('*/answer.txt')).read_text()
     assert desk.finished == ['done'] and seen.count('ANSWER') == 3 and seen.count('an answer of ~/x of <paper account>, <live account>, <not shown>, <not shown>, <an address>') == 3 and "STARTED IN" in seen and seen.count('[]\n') >= 1
     assert _nothing_of(seen) == [] and '"kind": "paper"' in seen
+    call['signals'][0]['ask'], desk = at, _Desk({**call, 'call': 2, 'given_at': NOW + 1})                  # and what it is to do is not altered: the call fails, and says why
+    runner.run('me', runner.harness_of(f'{sys.executable} {script}', True), {'model': '', 'time_s': 60.0, 'max_usd': 1.0, 'max_usd_per_day': 5.0}, where, desk, lambda _: None)
+    assert desk.finished[0].startswith('FAILED: the ask of t would tell an LLM') and _nothing_of(desk.finished[0]) == []
 
 
 def _put(tmp_path, answer):

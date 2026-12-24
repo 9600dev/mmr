@@ -148,9 +148,14 @@ def keep(directory: Path, number: int, words: List[str]) -> None:
             process.wait()
             status = None
     said = ''
-    with contextlib.suppress(Exception):                     # how it ended is written down, whatever its words are
-        said = answer_of(directory, number, 500)
+    with contextlib.suppress(Exception):                     # how it ended is written down, whatever its words are; and only the beginning of them is looked through
+        said = next((private.without(text)[:500] for name in ('out', 'err') if (text := _beginning(directory / f'{number}.{name}', 4000))), '')
     Actions(directory).write(number, status=status, answer=said)
+
+
+def _beginning(path: Path, most: int) -> str:
+    with open(path, errors='replace') as file:
+        return file.read(most).strip()
 
 
 def answer_of(directory: Path, number: int, most: int = 0, name: str = '') -> str:

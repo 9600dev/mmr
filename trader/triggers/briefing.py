@@ -95,7 +95,11 @@ def instructions() -> str:
 
 
 def prompt(agent: str, call: Dict[str, Any], before: List[Dict[str, Any]], confined: bool = True, owner: str = '') -> str:
-    """Words of ours and of the owner, and one document: JSON, in which no text can begin a line of its own."""
+    """Words of ours and of the owner, and one document: JSON, in which no text can begin a line of its own. ``ValueError``
+    if something would have to be taken out of what it is to do: a number that was none when that was written can be a key by now."""
+    for each in call['signals'] if isinstance(call.get('signals'), list) else ():
+        for name in ('ask', 'note'):
+            private.written(f'the {name} of {each.get("trigger")}', str(each.get(name) or ''))
     words = private.without(WORDS.replace('{how}', AS_A_TOOL if confined else AS_A_COMMAND).replace('{costs}', costs()).replace('{agent}', agent)
                             .replace('{owner}', OWNER.replace('{words}', owner) if owner else ''))
     keys = ('call', 'only_reduces', 'it_ran', 'signals', 'dropped', 'attached', 'account', 'still_waiting', 'watching', 'trouble')

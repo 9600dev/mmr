@@ -649,6 +649,9 @@ def _wait(args: argparse.Namespace, agent: str, client: TriggerClient, say: Call
         say(dated({**answer, 'why': why}), 'No call', [why, *more])
         return
     data = _in_full(answer, agent)
+    for each in data['signals']:
+        for name in ('ask', 'note'):
+            private.written(f'the {name} of {each["trigger"]}', each.get(name) or '')
     if not client.ask('reads', agent, client.reader):        # what is attached took a while, and a newer `wait` has the call now
         why = f'another reader took the calls of {agent} while this one was reading what is attached: this one ends'
         say({'call': None, 'replaced': True, 'why': why}, 'No call', [why])
