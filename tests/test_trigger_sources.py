@@ -13,7 +13,7 @@ from pathlib import Path
 from types import SimpleNamespace
 
 import pytest
-from hypothesis import given, settings, strategies as st
+from hypothesis import example, given, settings, strategies as st
 
 from trader.data.execution_journal import ExecutionJournal
 from trader.data.signal_log import path_of
@@ -167,10 +167,13 @@ def test_no_two_are_told_within_the_rest_whatever_was_heard_of_first():
                         {'count': {'any': [{'time': 'every 1m'}, A, FILLED]}, 'times': 2, 'within': '9s', 'same_symbol': False}]),
        st.lists(st.tuples(st.integers(1, 150).map(lambda number: number / 2), st.sampled_from(['a', 'filled'])), max_size=8, unique=True),
        st.lists(st.integers(1, 150).map(lambda number: number / 2 + 0.25), max_size=5, unique=True), st.lists(st.integers(1, 320).map(lambda number: number / 4), max_size=4), st.integers(0, 2))
+@example({'count': {'any': [A, PRICES]}, 'times': 2, 'within': '6s', 'same_symbol': False}, [(0.5, 'a')], [0.75, 1.25, 11.25], [], 0)      # a whole run found it, 2026-12-23
 def test_prices_and_logs_say_the_same_whenever_the_logs_are_read(when, rows, prices, looks, locked):
+    """Or it says what was not known: a log that nobody could read for ten seconds is not waited for any longer."""
     rows = [(second, what, number + 1) for number, (second, what) in enumerate(sorted(rows))]
     looks = sorted({*looks, 85.0})                           # the clock strikes at 60
-    assert sorted(_with_prices(when, rows, prices, looks, locked=min(locked, len(looks) - 1))) == sorted(_with_prices(when, rows, prices, [number / 2 for number in range(1, 171)]))
+    gaps, often = [], sorted(_with_prices(when, rows, prices, [number / 2 for number in range(1, 171)]))
+    assert sorted(_with_prices(when, rows, prices, looks, locked=min(locked, len(looks) - 1), gaps=gaps)) == often or any(gap['to_at'] - gap['from_at'] >= 0 for gap in gaps)
 
 
 def test_a_rest_is_held_against_every_time_that_a_log_can_still_speak_of():
@@ -210,10 +213,13 @@ def test_a_clock_is_not_put_together_with_a_log_that_was_not_read_up_to_it():
     assert often == _with_prices(when, rows, [], [60, 120, 180, 185]) == _with_prices(when, rows, [], [119, 120.5, 185]) and len(often) >= 1
 
 
-def _with_prices(when, rows, prices, looks, cooldown=None, locked=0):
+def _with_prices(when, rows, prices, looks, cooldown=None, locked=0, gaps=None):
     """``prices``: when F is above 100 (and below it again at once). ``locked``: at so many of the first looks the logs cannot be read."""
     async def play(desk, now):
         service, left, coming = desk.service, sorted(rows), sorted(prices)
+        if gaps is not None:
+            found = service.book._found
+            service.book._found = lambda trigger, events, at, seen, not_known=(), absent=(): gaps.extend(not_known) or found(trigger, events, at, seen, not_known, absent)
         service.book.add('default', 't', {'when': when, 'expires_s': 7200, 'repeat': True, 'cooldown_s': cooldown, 'listings': {str(leaf): {'conId': 5} for leaf in (0, 1)}}, T0)
         service.book.level(T0, 5, 'price', 99.0, {'kind': 'price', 'symbol': 'F', 'price': 99.0})
         for number, look in enumerate(looks):

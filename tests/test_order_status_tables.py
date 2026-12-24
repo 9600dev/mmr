@@ -181,6 +181,9 @@ CATALOGUE = {
     # says a cancel was requested and not seen to end (PendingCancel, compared by itself) or
     # UNPROTECTED as it did before.
     ('trader/trading/trading_runtime.py', '_after_a_failed_put_back'): ['confirmed'],
+    # What a called LLM is told of the account (_ENDED, _WORKING): an order that is over is not listed, and only a stop
+    # that the broker has confirmed is said to protect anything.
+    ('trader/triggers/account.py', '<module>'): ['finished', 'confirmed'],
 }
 
 

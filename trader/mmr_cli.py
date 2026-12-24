@@ -1051,13 +1051,31 @@ def _time_back(text: str) -> float:
         raise argparse.ArgumentTypeError(str(ex)) from None
 
 
+def _unit_in_words(said: dict) -> str:
+    return f'{said["currency"]} / {said["price_magnifier"]}' if 'price_magnifier' in said else f'{said["currency"]} or hundredths of it' if 'price_unit_unknown' in said else said['currency']
+
+
 def _print_recent(said: dict) -> None:
     """For a person: what it comes to, and the newest thirty rows."""
     import pandas as pd
     summary = {name: ' '.join(str(part) for part in value) if isinstance(value, (list, tuple)) else value for name, value in said['summary'].items()}
-    print_dict({'of': said['of'], 'from': said['from'], 'to': said['to'], **summary}, title=f'{said["symbol"]} ({said["exchange"]}, {said["currency"]})')
+    print_dict({'of': said['of'], 'from': said['from'], 'to': said['to'], **summary}, title=f'{said["symbol"]} ({said["exchange"]}, {_unit_in_words(said)})')
     rows = said['rows'][-30:]
     print_df(pd.DataFrame(rows, columns=said['columns']), title=f'the newest {len(rows)} of {len(said["rows"])}' if len(rows) < len(said['rows']) else '')
+    for note in said.get('notes', []):
+        _print_words(f'note: {note}', 'yellow')
+
+
+def _print_glance(said: dict) -> None:
+    import pandas as pd
+    from trader.data.glance import in_words
+    if 'error' in said:
+        _print_words(f'{said["symbol"]}: {said["error"]}', 'red')
+        return
+    quote = f'  bid {said["bid"]} ask {said["ask"]} (spread {said["spread_pct"]}%)' if said['bid'] and said['ask'] else ''
+    print_df(pd.DataFrame(in_words(said), columns=['', 'change', 'low', 'high', 'in range', 'volume', 'vs usual', 'moves/day']),
+             title=f'{said["symbol"]} ({said["exchange"]}, {_unit_in_words(said)})  {said["price"]}{quote}')
+    _print_words('  '.join(f'{name.replace("_", " ")}: {value}' for name, value in said['trend'].items() if value is not None), 'dim')
     for note in said.get('notes', []):
         _print_words(f'note: {note}', 'yellow')
 
@@ -1359,14 +1377,29 @@ def build_parser() -> argparse.ArgumentParser:
                               formatter_class=fmt)
     recent_p.add_argument('symbol', type=_ticker_arg, help='Symbol')
     recent_p.add_argument('--last', type=_time_back, default=600.0, help='How far back: 90s, 10m, 2h, 5d (default 10m, at most 30d). Of a market that is closed: its last ones')
-    recent_p.add_argument('--ticks', action='store_true', default=False, help='Every trade (of a currency pair every middle of bid and ask) instead of bars; five thousand at most')
-    recent_p.add_argument('--quotes', action='store_true', default=False, help='Every change of bid and ask')
+    every = recent_p.add_mutually_exclusive_group()
+    every.add_argument('--ticks', action='store_true', default=False, help='Every trade (of a currency pair every middle of bid and ask) instead of bars. The summary is of five thousand at most, and the newest 200 are listed')
+    every.add_argument('--quotes', action='store_true', default=False, help='Every change of the bid or the ask price, in the same way')
     recent_p.add_argument('--bar-size', dest='bar_size', default='', help='How long a bar is, like "1 min" (default: so that there are about a hundred)')
     recent_p.add_argument('--sectype', type=_sectype_arg, default='STK', help='Security type (STK, IND, FUT, CASH, ...)')
     recent_p.add_argument('--multiplier', default='', help=_MULTIPLIER_HELP)
     recent_p.add_argument('--expiration', '-e', default=None, help='Of a future: its contract month (2027-03), or its last trade date')
     recent_p.add_argument('--exchange', default='', help='Exchange hint (e.g. ASX, SEHK)')
     recent_p.add_argument('--currency', default='', help='Currency hint (e.g. AUD, HKD)')
+
+    glance_p = sub.add_parser('glance', help='How an instrument has done in the last minute, 10m, 30m, 2h, today, week, month, 3, 6 and 12 months',
+                              epilog='Examples:\n'
+                                     '  glance NVDA AMD --currency USD        # several at once\n'
+                                     '  glance BHP RIO FMG --exchange ASX\n'
+                                     '  glance MES --expiration 2027-03\n'
+                                     '  glance EURUSD --sectype CASH',
+                              formatter_class=fmt)
+    glance_p.add_argument('symbols', nargs='+', type=_ticker_arg, metavar='symbol', help='Symbols, at most 12')
+    glance_p.add_argument('--sectype', type=_sectype_arg, default='STK', help='Security type (STK, IND, FUT, CASH, ...)')
+    glance_p.add_argument('--multiplier', default='', help=_MULTIPLIER_HELP)
+    glance_p.add_argument('--expiration', '-e', default=None, help='Of a future: its contract month (2027-03), or its last trade date')
+    glance_p.add_argument('--exchange', default='', help='Exchange hint (e.g. ASX, SEHK)')
+    glance_p.add_argument('--currency', default='', help='Currency hint (e.g. AUD, HKD)')
 
     snap_p = sub.add_parser('snapshot', aliases=['snap'], help='Price snapshot',
                             epilog='Examples:\n'
@@ -1886,8 +1919,9 @@ def build_parser() -> argparse.ArgumentParser:
     sub.add_parser('market-hours', aliases=['mh'], help='Show market open/close status',
                    epilog='Examples:\n'
                           '  market-hours\n'
-                          '  mh',
-                   formatter_class=fmt)
+                          '  market-hours --sessions     # its hours, the next ones, breaks, short days and holidays',
+                   formatter_class=fmt).add_argument('--sessions', action='store_true', default=False,
+                                                     help='The hours of this session and the next of every market, futures included, in its own time and in yours')
 
     # logs
     logs_p = sub.add_parser('logs', help='View service logs (errors/warnings by default)',
@@ -3165,7 +3199,7 @@ def _role_rows(capability: str, *rows) -> Dict[Tuple[str, Optional[str]], str]:
 _ROLE_TABLE: Dict[Tuple[str, Optional[str]], str] = {
     **_role_rows(
         _CAP_READ,
-        'portfolio', 'positions', 'orders', 'trades', 'snapshot', 'snapshot-batch', 'recent', 'depth',
+        'portfolio', 'positions', 'orders', 'trades', 'snapshot', 'snapshot-batch', 'recent', 'glance', 'depth',
         'resolve', 'listen', 'watch', 'account', 'status', 'verify', 'preflight',
         ('diagnose', None, 'portfolio'), 'market-hours', 'logs',
         ('filter', None, 'show'),
@@ -3524,7 +3558,7 @@ def _dispatch(mmr: MMR, args: argparse.Namespace) -> bool:
     _ib_commands = {
         'portfolio', 'p', 'positions', 'pos', 'orders', 'trades', 'account',
         'buy', 'sell', 'cancel', 'cancel-all', 'close', 'protect',
-        'snapshot', 'snap', 'snapshot-batch', 'recent', 'depth', 'resolve',
+        'snapshot', 'snap', 'snapshot-batch', 'recent', 'glance', 'depth', 'resolve',
         'listen', 'watch', 'scan',
         'approve',
         'resize-positions',
@@ -3784,6 +3818,19 @@ def _dispatch(mmr: MMR, args: argparse.Namespace) -> bool:
                 console.print(f'[yellow]note: these prices are {escape(result["market_data"])}, not live: 15 minutes or more behind. An order meets another one.[/yellow]')
             if not _json_mode and result.get('price_magnifier'):
                 _print_words(f'note: {_price_unit_note(mmr, args.symbol)}', 'yellow')
+
+        elif cmd == 'glance':
+            if len(args.symbols) > 12:
+                raise ValueError(f'{len(args.symbols)} symbols: at most 12 at once, or IB answers the rest late')
+            named = [_named_future(mmr, argparse.Namespace(**{**vars(args), 'symbol': symbol})) for symbol in args.symbols]
+            results = mmr.glance([asked for asked, _kind in named], exchange=args.exchange, currency=args.currency, sec_type=named[0][1])
+            if _json_mode:
+                print(_json_dumps({'data': results if len(results) > 1 else results[0], 'title': f'At a glance: {", ".join(args.symbols)}', **({'success': False} if all('error' in each for each in results) else {})}))
+            else:
+                for result in results:
+                    _print_glance(result)
+            if all('error' in each for each in results):
+                _set_exit_code(1)
 
         elif cmd == 'recent':
             asked, kind = _named_future(mmr, args)
@@ -4115,6 +4162,19 @@ def _dispatch(mmr: MMR, args: argparse.Namespace) -> bool:
 
         elif cmd == 'diagnose':
             _handle_diagnose(mmr, args)
+
+        elif cmd in ('market-hours', 'mh') and args.sessions:
+            import datetime
+            from trader.data import trading_windows
+            now = datetime.datetime.now().astimezone()
+            told = trading_windows.windows(now)
+            if _json_mode:
+                print(_json_dumps({'data': {'time': trading_windows.moment(now), 'markets': told, 'currencies': trading_windows.CURRENCIES}, 'title': 'Market sessions'}))
+            else:
+                _print_words(trading_windows.moment(now), 'bold')
+                for each in told:
+                    _print_words(trading_windows.in_words(each), 'green' if each.get('now') == 'open' else '')
+                _print_words(trading_windows.CURRENCIES, '')
 
         elif cmd in ('market-hours', 'mh'):
             rows = mmr.market_hours()

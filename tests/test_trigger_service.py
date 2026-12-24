@@ -1204,6 +1204,20 @@ def test_what_is_attached_is_about_all_that_fired_however_it_is_spelled(ran):
     assert 'another listing' in command.attached([{'attach': ['news bhp'], 'found': [{'events': [event('BHP', currency='AUD', exchange='ASX')]}]}])['news bhp']['error']
 
 
+@pytest.mark.parametrize('says, wrong', [
+    ('{"data": {"symbol": "BHP", "conId": 21, "price": 40}}', True), ('{"data": {"symbol": "BHP", "conId": 22, "price": 25}}', False), ('{"data": [{"symbol": "BHP", "conId": 21}, {"symbol": "X", "conId": 9}]}', True),
+    ('{"data": [{"symbol": "BHP", "conId": 22}, {"symbol": "X", "conId": 9}]}', False), ('{"data": [], "instrument": {"conId": 21}}', False), ('{"data": {"instrument": {"conId": 21}, "rows": []}}', True),
+    ('{"data": {"symbol": "BHP", "conId": 21, "rows": "' + 'x' * command.ATTACHED_CHARS + '"}}', True), ('{"data": {"headline": "no number"}}', False)])
+def test_what_is_attached_is_of_the_instrument_that_fired(ran, says, wrong):
+    """A trigger for New York's BHP (conId 22) was handed the last minutes of Sydney's: the catalogue has that one, and a command without a currency finds it."""
+    ran.says = says
+    event = {'symbol': 'BHP', 'conid': 22, 'instrument': {'type': 'STK', 'currency': 'USD', 'exchange': 'NYSE'}}
+    answer = command.attached([{'attach': ['recent {symbol} --last 10m'], 'found': [{'events': [event]}]}])['recent BHP --last 10m']
+    assert ('BHP is conId 22 here, and this command answers for conId 21' in answer.get('error', '')) is wrong and len(ran) == 1
+    ran.says = '{"data": [{"symbol": "BHP", "conId": 21}]}'                 # and what names no symbol is of the account, whatever it lists
+    assert command.attached([{'attach': ['positions'], 'found': [{'events': [event]}]}])['positions'] == {'data': [{'symbol': 'BHP', 'conId': 21}]}
+
+
 def test_a_month_names_a_future_whatever_else_has_this_symbol(ran):
     share = {'symbol': 'ES', 'conid': 8, 'instrument': {'type': 'STK', 'currency': 'USD', 'exchange': 'NYSE'}}
     answers = command.attached([{'attach': ['snapshot {symbol} --expiration 2027-03 --source ib'], 'found': [{'events': [share]}]}])

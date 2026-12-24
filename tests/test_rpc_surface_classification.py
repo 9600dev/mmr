@@ -246,6 +246,7 @@ TRADER_ENDPOINTS: Dict[str, Row] = {
     'scanner_locations': _row(READ, 'scanner_locations'),
     'diagnose_portfolio_feed': _row(READ, 'diagnose_portfolio_feed'),
     'get_history_bars': _row(READ, 'get_history_bars'),
+    'get_recent': _row(READ, 'get_recent', 'routable_contract'),
     'get_news_headlines': _row(READ, 'get_news_headlines'),
     'execution_snapshot': _row(READ, 'execution_snapshot'),
     'check_order_margin': _row(READ, 'check_order_margin', 'routable_contract'),   # a what-if; never transmits
@@ -323,7 +324,7 @@ def test_every_endpoint_is_classified(api_class):
 
 def test_the_surface_is_the_size_it_was_counted_at():
     assert {api.__name__: len(_walked(api)) for api in APIS} == {
-        'DataServiceApi': 4, 'StrategyServiceApi': 10, 'TraderServiceApi': 64, 'TriggerServiceApi': 11}
+        'DataServiceApi': 4, 'StrategyServiceApi': 10, 'TraderServiceApi': 65, 'TriggerServiceApi': 11}
 
 
 def test_exactly_two_endpoints_may_open_exposure():
@@ -2802,6 +2803,7 @@ _NAMES_FROM_THE_MODULE: Dict[type, FrozenSet[str]] = {
         'asyncio', 'math', 'dt', 'logging', 'num', 'ops',           # plumbing: no reference to any service
         'Observer', 'Disposable', 'DisposableBase',                 # the observer place_order_simple waits on
         '_routed', 'Contract', 'is_inventory_listing_route',        # the routing helper and what it reads
+        'whole_market_route',       # a contract in, a copy of it that is routed through SMART or the same one out
         'price_unit_registry',      # what IB has said of an instrument's unit: a dictionary that is read
         'account_money',                                            # the account-row number reader: text in, a float or None out
         # D42, place_order_simple: the id generator (the intent id the Trader would have generated,

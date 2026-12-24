@@ -354,7 +354,7 @@ _OTHER = "other"        # changes something else - or is not in the table
 
 _COMMAND_CLASS: Dict[str, str] = {
     **dict.fromkeys((
-        "portfolio", "p", "positions", "pos", "orders", "trades", "snapshot", "snap", "snapshot-batch", "depth",
+        "portfolio", "p", "positions", "pos", "orders", "trades", "snapshot", "snap", "snapshot-batch", "recent", "glance", "depth",
         "resolve", "listen", "watch", "w", "account", "status", "verify", "preflight", "market-hours", "mh", "logs",
         "news", "news-fetch", "news-search", "news-enrich", "news-universe", "movers", "scan", "ideas", "scan-ideas",
         "portfolio-risk", "prisk", "reconcile", "portfolio-snapshot", "psnap", "portfolio-diff", "pdiff", "stream",
@@ -393,7 +393,7 @@ _SUB_ACTION_CLASS: Dict[str, Dict[Optional[str], str]] = {
     "proposals": {None: _READ, "show": _READ, "expire": _OTHER},
     "group": {None: _READ, "list": _READ, "show": _READ, "create": _OTHER, "delete": _OTHER, "add": _OTHER,
               "remove": _OTHER, "set": _OTHER},
-    "triggers": {None: _READ, "list": _READ, "calls": _READ, "add": _OTHER, "remove": _OTHER, "wait": _OTHER,
+    "triggers": {None: _READ, "list": _READ, "calls": _READ, "prompt": _READ, "add": _OTHER, "remove": _OTHER, "wait": _OTHER,
                  "limit": _OTHER, "run": _OTHER},
     "reservations": {None: _READ, "list": _READ, "settle": _OTHER},
     "universe": {None: _READ, "list": _READ, "show": _READ, "create": _OTHER, "delete": _OTHER, "add": _OTHER,

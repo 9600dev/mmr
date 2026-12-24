@@ -150,7 +150,9 @@ what else will come.
   was received, and of one that is not live `traded_at` says how old it is, or that nobody
   knows; of a fill the broker's time (`at_is` says so where that is not known). The `market_price`
   of a holding is in the same unit. What is not known says `not known`.
-- `--attach "recent {symbol} --last 10m"` hands over what the price did before it came
+- `--attach "glance {symbol} --currency {currency}"` hands over how it did in the last minute, hour, week and year (a command that answers for another
+  listing of that name than the one that fired is not handed over: it says which it found)
+- `--attach "recent {symbol} --currency {currency} --last 10m"` hands over what the price did before it came
   there: bars of the last minutes and a summary, or every trade with `--ticks`.
 - `--ask` and `--note` have at most 4,000 characters each. A longer one is refused, not
   shortened.
@@ -232,7 +234,7 @@ mmr triggers run --as night --with claude --model sonnet          # until nothin
 
 ### What it is told: the master prompt
 
-`mmr triggers prompt` shows it as it would go out now, and calls nobody. It has four parts:
+`mmr triggers prompt` shows it as it would go out now, and calls nobody. It has five parts:
 
 1. **How it works here** (`trader/triggers/briefing.py`): what MMR and the account are, how
    to look, open, protect and close, which commands there are, what to do with an answer
@@ -245,9 +247,15 @@ mmr triggers run --as night --with claude --model sonnet          # until nothin
    something else. "Never hold anything over a weekend", "crypto is not permitted on this account".
    They are words and not a limit: what must never happen belongs in `risk_limits` or
    `trading_filters.yaml`. A file that cannot be given whole is an error, not left out.
-4. **The account as it is at that moment**: paper or live, what it is worth, the day's result,
+4. **The time, and when each market trades** (`trader/data/trading_windows.py`): the moment of the
+   call here and in UTC; for New York, Toronto, Sydney, Tokyo, Hong Kong, London, Frankfurt, Paris and the
+   futures on indices, metals, oil and grain whether it trades now and for how many minutes
+   more, and its next two sessions in its own time and in yours, with breaks, short days, holidays and
+   the hours before and after; and the hours of currency pairs. `mmr market-hours --sessions` says the same.
+   It is of the calendars that also decide which bars a strategy sees; an instrument can have hours of its own.
+5. **The account as it is at that moment**: paper or live, what it is worth, the day's result,
    cash by currency, every position with its cost, price, result and stop, the working
-   orders, each limit with what is left of it, and which markets are open. What could
+   orders, and each limit with what is left of it. What could
    not be read is named (`not_read`). `--without-account` leaves this part out; the LLM
    can still ask `mmr` for it.
 

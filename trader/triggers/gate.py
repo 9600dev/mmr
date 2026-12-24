@@ -56,7 +56,7 @@ def _each(**commands: str) -> frozenset:
 # Each of these only reads and ends by itself. What the role table calls a read is more: `depth` draws a picture and
 # opens it, `listen` does not end, `data audit` can be told to write.
 READS = _each(account='', orders='', portfolio='', portfolio_diff='', portfolio_risk='', portfolio_snapshot='', positions='', trades='', status='', verify='',
-              market_hours='', resolve='', snapshot='', snapshot_batch='', recent='', scan='', ideas='', movers='', news='', news_search='', reconcile='', risk='',
+              market_hours='', resolve='', snapshot='', snapshot_batch='', recent='', glance='', scan='', ideas='', movers='', news='', news_search='', reconcile='', risk='',
               session='. limits', filter='show', history='list', financials='balance income cashflow ratios filing', proposals='. show',
               reservations='. list', universe='list show', group='list show', data='query status summary', options='expirations chain snapshot implied',
               forex='snapshot snapshot-all quote convert movers', strategies='. intents available inspect signals pnl fills', sweep='list show overfit',

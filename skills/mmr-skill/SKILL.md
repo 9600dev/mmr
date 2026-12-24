@@ -165,7 +165,7 @@ result = await MMRHelpers.snapshot("BHP", exchange="ASX", currency="AUD")
 result = await MMRHelpers.ideas("momentum", location="STK.AU.ASX", tickers=["BHP", "RIO", "FMG"])
 ```
 
-Common location codes: `STK.US.MAJOR` (US), `STK.AU.ASX` (Australia), `STK.CA` (Canada), `STK.HK.SEHK` (Hong Kong), `STK.JP.TSE` (Japan), `STK.EU.LSE` (London), `STK.EU.IBIS` (Xetra), `STK.EU` (Europe). Without `tickers` the whole market is scanned. The last minutes of any instrument: `mmr --json recent BHP --exchange ASX --last 30m` (`--ticks` for every trade). A quote with `market_data: delayed` is 15 minutes old or more.
+Common location codes: `STK.US.MAJOR` (US), `STK.AU.ASX` (Australia), `STK.CA` (Canada), `STK.HK.SEHK` (Hong Kong), `STK.JP.TSE` (Japan), `STK.EU.LSE` (London), `STK.EU.IBIS` (Xetra), `STK.EU` (Europe). Without `tickers` the whole market is scanned. How any instrument has done, over ten windows from the last minute to the last year: `mmr --json glance BHP RIO --exchange ASX` (ask this before the bars themselves). The last minutes of any instrument: `mmr --json recent BHP --exchange ASX --last 30m` (`--ticks` for every trade). A quote with `market_data: delayed` is 15 minutes old or more.
 
 ## MMRHelpers
 

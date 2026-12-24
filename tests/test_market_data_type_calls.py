@@ -5,8 +5,8 @@ IBKR's market-data type is a switch on the CONNECTION: 1 asks for live data
 accepts 15 to 20 minute delayed data in its place. It governs the requests
 served after it. MMR sets it in three places - ``Trader.setup_subscriptions``
 (type 3, at every connect and reconnect), the quote path (type 1 before every
-quote that has to be asked for) and the delayed bracket (3, the request, and 1
-when IB has served it: ``IBAIORx.DELAYED_HELD_S``) -
+quote that has to be asked for) and the delayed bracket (3, the request, 1; for
+a quote the 1 comes when IB has served it: ``IBAIORx.DELAYED_HELD_S``) -
 and streams are requested with no type of their own. Before this file nothing
 observed any of it: the connect-time call could be deleted or send another
 type, the bracket could lose either half, and every test passed (G91).
@@ -23,7 +23,9 @@ What it does was measured on the paper gateway on 2026-12-23, for shares in
 Tokyo without a subscription: it looks at the type when it serves a request,
 0.27 s after it for one and 0.77 s for the last of three. With the 1 sent 0.05
 or 0.2 s after the request it answered 354, with 0.5 or 1.0 s the delayed price.
-The bracket used to be closed at once, and no request for delayed data was one.
+The bracket of a quote used to be closed at once, and no request for delayed data
+was one. That of a stream still is, as the specification states it
+(``tests/invariants/test_ticker_publication_machine.py``): part of decision 14.
 """
 import asyncio
 
@@ -90,23 +92,42 @@ def test_a_delayed_stream_is_requested_inside_the_delayed_bracket():
     async def main():
         wire = Wire()
         wire.rx.subscribe_contract_direct(BHP, delayed=True)
-        await asyncio.sleep(IBAIORx.DELAYED_HELD_S - 0.1)
+        return shape(wire.sent())
+
+    assert run_virtual(main) == [('type', 3), ('stream', BHP.conId), ('type', 1)]
+
+
+async def _delayed_quote(wire, contract=BHP):
+    """A quote with ``delayed`` is asked for, and answered 0.05 s later."""
+    mark = wire.mark()
+    pending = asyncio.ensure_future(wire.rx.get_snapshot(contract, delayed=True))
+    await asyncio.sleep(0.05)
+    wire.quote(wire.request_id(contract.conId, mark), bid=40.1, ask=40.3, last=40.2, close=39.8, volume=5.0)
+    await pending
+
+
+def test_a_delayed_quote_holds_the_type_until_ib_has_served_it():
+    """IB reads the type when it serves the request, up to a second later: put back at once, every one of them was a request for live data."""
+    async def main():
+        wire = Wire()
+        await _delayed_quote(wire)
+        await asyncio.sleep(IBAIORx.DELAYED_HELD_S - 0.2)
         held = shape(wire.sent())
-        await asyncio.sleep(0.2)
+        await asyncio.sleep(0.3)
         return held, shape(wire.sent())
 
     held, after = run_virtual(main)
-    assert held == [('type', 3), ('stream', BHP.conId)] and after == [*held, ('type', 1)] and IBAIORx.DELAYED_HELD_S >= 1.0
+    assert held == [('type', 3), ('snapshot', BHP.conId)] and after == [*held, ('type', 1)] and IBAIORx.DELAYED_HELD_S >= 1.0
 
 
 @pytest.mark.parametrize('next_one, sent', [
     ('live stream', [('type', 1), ('stream', MSFT.conId)]), ('live quote', [('type', 1), ('snapshot', MSFT.conId)]),
-    ('delayed stream', [('type', 3), ('stream', MSFT.conId), ('later',), ('type', 1)])])
+    ('delayed stream', [('type', 3), ('stream', MSFT.conId), ('type', 1)]), ('delayed quote', [('type', 3), ('snapshot', MSFT.conId), ('later',), ('type', 1)])])
 def test_what_is_asked_for_while_delayed_data_are_still_accepted(next_one, sent):
-    """A live request says that it is one, and nothing is sent when the time is over; a delayed one holds the bracket for itself."""
+    """A live request says that it is one, and nothing is sent when the time is over; a delayed quote holds the type for itself."""
     async def main():
         wire = Wire()
-        wire.rx.subscribe_contract_direct(BHP, delayed=True)
+        await _delayed_quote(wire)
         await asyncio.sleep(1.0)
         mark = wire.mark()
         if next_one == 'live quote':
@@ -114,6 +135,8 @@ def test_what_is_asked_for_while_delayed_data_are_still_accepted(next_one, sent)
             await asyncio.sleep(0.05)
             wire.quote(wire.request_id(MSFT.conId, mark), bid=40.1, ask=40.3, last=40.2, close=39.8, volume=5.0)
             await pending
+        elif next_one == 'delayed quote':
+            await _delayed_quote(wire, MSFT)
         else:
             wire.rx.subscribe_contract_direct(MSFT, delayed=next_one == 'delayed stream')
         await asyncio.sleep(IBAIORx.DELAYED_HELD_S - 0.5)                 # that of the first one is over
@@ -125,16 +148,16 @@ def test_what_is_asked_for_while_delayed_data_are_still_accepted(next_one, sent)
     assert run_virtual(main) == sent
 
 
-def test_a_bracket_is_not_closed_on_another_connection():
+def test_the_type_is_not_put_back_on_another_connection():
     """The one that was made meanwhile has a type of its own."""
     async def main():
         wire = Wire()
-        wire.rx.subscribe_contract_direct(BHP, delayed=True)
+        await _delayed_quote(wire)
         wire.ib.client._startTime = object()
         await asyncio.sleep(10.0)
         return shape(wire.sent())
 
-    assert run_virtual(main) == [('type', 3), ('stream', BHP.conId)]
+    assert run_virtual(main) == [('type', 3), ('snapshot', BHP.conId)]
 
 
 def test_a_quote_sends_the_live_type_only_when_it_has_to_ask():

@@ -5558,16 +5558,77 @@ class MMR:
         ``quotes`` every bid and ask. A summary, and the rows as lists under ``columns`` (``trader.data.recent``)."""
         from trader.data import recent
         contract = self._resolve_contract(symbol, sec_type=sec_type, exchange=exchange, currency=currency)
-        magnifier = price_magnifier(getattr(self, 'last_resolved', None))
         of = recent.asked(seconds, contract.secType or sec_type, bar_size, ticks, quotes)
         answer = consume(self._rpc.rpc(return_type=dict).get_recent(contract, seconds, of.what, of.bar_size, of.duration))
         if not answer['rows']:
             raise ValueError(f'there is nothing of {contract.symbol} in that time: the market was closed, or nothing was traded. Ask for a longer time')
-        now = time.time()
-        said = recent.told(answer['rows'], of, now, now - seconds, answer['whole'])
-        notes = [*said.pop('notes', []), *answer['said']]
-        return {'symbol': contract.symbol, 'conId': contract.conId, 'secType': contract.secType, 'exchange': contract.primaryExchange or contract.exchange, 'currency': contract.currency,
-                **({'price_magnifier': magnifier} if magnifier != 1 else {}), **said, **({'notes': notes} if notes else {})}
+        said = recent.told(answer['rows'], of, time.time(), seconds, answer['whole'])
+        unit, in_words = self._unit_of(contract)
+        notes = [*in_words, *answer['said'], *said.get('notes', [])]
+        columns, rows = said.pop('columns'), said.pop('rows')        # the notes stand before them: what is cut short is cut at its end
+        return {**self._names(contract), **unit, **said, **({'notes': notes} if notes else {}), 'columns': columns, 'rows': rows}
+
+    @staticmethod
+    def _names(contract: Contract) -> dict:
+        return {'symbol': contract.symbol, 'conId': contract.conId, 'secType': contract.secType, 'exchange': contract.primaryExchange or contract.exchange, 'currency': contract.currency}
+
+    def _unit_of(self, contract: Contract) -> Tuple[dict, List[str]]:
+        """What an answer says of the unit of its prices, where it is not the currency or not known; and in words."""
+        magnifier = self._price_magnifier_of(contract)
+        if contract.conId in self.__dict__.get('_price_units_unknown', ()):
+            return {'price_unit_unknown': True}, [f'whether these prices are in {contract.currency} or in hundredths of it is not known']
+        return ({}, []) if magnifier == 1 else ({'price_magnifier': magnifier}, [f'these prices are in {"hundredths" if magnifier == 100 else f"parts of 1/{magnifier}"} of {contract.currency}'])
+
+    def glance(self, symbols: List[Union[str, int]], exchange: str = '', currency: str = '', sec_type: str = 'STK') -> List[dict]:
+        """Each instrument at a glance (``trader.data.glance``), all of them at once. One that cannot be told has an ``error``."""
+        from concurrent.futures import ThreadPoolExecutor
+        from trader.data import glance, recent
+        from trader.listeners.ib_informational import refusal_in_words
+
+        def one(asked: tuple) -> dict:
+            symbol, contract, wrong = asked
+            try:
+                return tell(contract) if contract is not None else {'symbol': str(symbol), 'error': wrong}
+            except Exception as ex:                          # noqa: BLE001 - the others are told all the same
+                return {'symbol': str(symbol), 'error': refusal_in_words(ex) or str(ex) or type(ex).__name__}
+
+        def tell(contract: Contract) -> dict:
+            what, wrong, quotes = recent.asked(60, contract.secType or sec_type).what, [], []
+
+            def bars(of: Tuple[str, str]) -> list:
+                try:
+                    return consume(self._rpc.rpc(return_type=dict).get_recent(contract, 60.0, what, *of))['rows']
+                except Exception as ex:                      # noqa: BLE001 - what there is is told, and what there is not
+                    wrong.append(refusal_in_words(ex) or str(ex))
+                    return []
+
+            def quote() -> None:
+                try:
+                    quotes.extend(consume(self._rpc.rpc(return_type=list[dict]).get_snapshots_batch([contract], True)))
+                except Exception as ex:                      # noqa: BLE001
+                    wrong.append(refusal_in_words(ex) or str(ex))
+            # Where nothing is quoted IB is waited for six seconds, and the minutes and days say what the last price was.
+            asking = threading.Thread(target=quote, name='glance-quote', daemon=True)
+            asking.start()
+            until = time.monotonic() + glance.QUOTE_WITHIN_S
+            with ThreadPoolExecutor(3) as at_once:
+                minutes, days, unit = *(at_once.submit(bars, of) for of in (glance.MINUTES, glance.DAYS)), at_once.submit(self._unit_of, contract)
+            asking.join(max(0.0, until - time.monotonic()))
+            quoted: dict = next(iter(quotes), {})
+            stated, in_words = unit.result()
+            said = glance.told(minutes.result(), days.result(), quoted, time.time(), None if 'price_unit_unknown' in stated else 1 / stated.get('price_magnifier', 1))
+            notes = [*in_words, *said.pop('notes', []), *([f'the quote is {quoted["market_data"]}: 15 minutes or more behind'] if quoted.get('market_data') else []),
+                     *([] if quoted or wrong else ['there is no quote of it now']), *dict.fromkeys(wrong)]
+            return {**self._names(contract), **stated, **said, **({'notes': notes} if notes else {})}
+
+        found: List[tuple] = []
+        for symbol in symbols:                               # one after the other: a resolution that fails names its own
+            try:
+                found.append((symbol, self._resolve_contract(symbol, sec_type=sec_type, exchange=exchange, currency=currency), ''))
+            except Exception as ex:                          # noqa: BLE001
+                found.append((symbol, None, refusal_in_words(ex) or str(ex) or type(ex).__name__))
+        with ThreadPoolExecutor(min(8, len(symbols) or 1)) as workers:
+            return list(workers.map(one, found))
 
     def snapshot_batch(self, symbols: list[str], exchange: str = '',
                        currency: str = '', source: str = 'ib',

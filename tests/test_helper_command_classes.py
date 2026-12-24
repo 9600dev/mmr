@@ -233,7 +233,7 @@ def test_the_two_named_classes_are_exactly_these_commands():
 
 # The reads, by name: a row that moves in or out of this list is looked at.
 READS = {
-    'portfolio', 'p', 'positions', 'pos', 'orders', 'trades', 'snapshot', 'snap', 'snapshot-batch', 'depth',
+    'portfolio', 'p', 'positions', 'pos', 'orders', 'trades', 'snapshot', 'snap', 'snapshot-batch', 'recent', 'glance', 'depth',
     'resolve', 'listen', 'watch', 'w', 'account', 'status', 'verify', 'preflight', 'market-hours', 'mh', 'logs',
     'news', 'news-fetch', 'news-search', 'news-enrich', 'news-universe', 'movers', 'scan', 'ideas', 'scan-ideas',
     'portfolio-risk', 'prisk', 'reconcile', 'portfolio-snapshot', 'psnap', 'portfolio-diff', 'pdiff', 'stream',
@@ -248,7 +248,7 @@ READS = {
     'options implied',
     'forex', 'forex snapshot', 'forex snap', 'forex snapshot-all', 'forex movers', 'forex quote', 'forex convert',
     'proposals', 'proposals show', 'group', 'group list', 'group show',
-    'triggers', 'triggers list', 'triggers calls', 'reservations', 'reservations list',
+    'triggers', 'triggers list', 'triggers calls', 'triggers prompt', 'reservations', 'reservations list',
     'universe', 'universe list', 'universe show', 'sweep', 'sweep list', 'sweep show', 'sweep overfit',
     'sweep watch', 'backtests', 'backtests list', 'backtests show', 'backtests confidence', 'backtests compare',
     'backtests help', 'backtests metrics', 'data', 'data summary', 'data query', 'data status',

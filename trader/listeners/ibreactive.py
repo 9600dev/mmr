@@ -19,6 +19,7 @@ from trader.common.ib_compat import (
 from trader.common.listener_helpers import Helpers
 from trader.common.logging_helper import setup_logging
 from trader.common.reactivex import EventSubject
+from trader.listeners.history_requests import HistoryRequests
 from trader.listeners.ib_history_worker import IBHistoryWorker
 from trader.objects import BarSize, TickList, WhatToShow
 from trader.trading import price_unit_registry
@@ -568,7 +569,7 @@ class IBAIORx():
                     self._note_stream_made(hash(c))
                 finally:
                     if delayed:
-                        self._live_again()                  # the bracket's close: back to live
+                        self._live_again(at_once=True)      # the bracket's close: back to live
             except Exception as ex:
                 logging.warning('10197 resubscribe failed for %s: %s',
                                 getattr(c, 'symbol', c), ex)
@@ -577,6 +578,8 @@ class IBAIORx():
     # IB looks at the market-data type when it SERVES a request, not when the request arrives: 0.3 s later for one,
     # 0.8 s for the last of three (paper gateway, 2026-12-23). The type was put back to live in the same breath, so
     # every request for delayed data was one for live data: 354, "not subscribed", for whatever it was asked for.
+    # For a quote that is asked for once the type is held; a stream keeps the bracket it always had (3, the request, 1),
+    # which the owner's specification states (tests/invariants/test_ticker_publication_machine.py).
     DELAYED_HELD_S = 3.0
 
     def _ask_for(self, delayed: bool) -> None:
@@ -595,8 +598,12 @@ class IBAIORx():
             held.cancel()
         return held is not None
 
-    def _live_again(self) -> None:
-        """After a request for delayed data: when IB has served it."""
+    def _live_again(self, at_once: bool = False) -> None:
+        """After a request for delayed data: when IB has served it, or ``at_once``."""
+        if at_once:
+            self.ib.reqMarketDataType(1)
+            logging.debug('reqMarketDataType(1)')
+            return
         connection = getattr(self.ib.client, '_startTime', None)
 
         def live() -> None:
@@ -1049,7 +1056,7 @@ class IBAIORx():
             self._shortable_readers.pop(stream_key, None)
 
         if delayed:
-            self._live_again()
+            self._live_again(at_once=not one_time_snapshot)
 
         def filter_reqid(error: IBAIORxError):
             return error.reqId == reqId
@@ -1125,7 +1132,7 @@ class IBAIORx():
                 self._shortable_readers.pop(stream_key, None)
 
         if delayed:
-            self._live_again()
+            self._live_again(at_once=not one_time_snapshot)
 
         def filter_contract(ticker):
             return self._filter_contract(contract, ticker)
@@ -1896,65 +1903,63 @@ class IBAIORx():
         gathered = await asyncio.gather(*(_one(c) for c in contracts), return_exceptions=False)
         return [r for r in gathered if r is not None]
 
+    def _history(self) -> HistoryRequests:
+        """Where history is asked for on this connection: no request of it is ever given up on in ib_async's books."""
+        requests: Optional[HistoryRequests] = self.__dict__.get('_history_requests')
+        if requests is None or requests.ib is not self.ib:
+            requests = self._history_requests = HistoryRequests(self.ib)
+        return requests
+
     async def get_history_bars(self, contract: Contract, duration: str = '60 D', bar_size: str = '1 day') -> list[dict]:
         """Get recent history bars for indicator computation."""
-        bars = await self.ib.reqHistoricalDataAsync(
-            contract, endDateTime='', durationStr=duration,
-            barSizeSetting=cast(typing.Any, bar_size), whatToShow='TRADES', useRTH=True,
-        )
+        bars = (await self._history().bars(contract, duration, bar_size, 'TRADES', True, LOOKUP_TIMEOUT_S, dates=1)).rows
         # ib_async 3 reads bar prices and volume as Decimal | None. These rows
         # cross RPC and feed pandas indicator maths: floats, NaN when absent.
         return [{'date': str(b.date), 'open': num(b.open), 'high': num(b.high),
                  'low': num(b.low), 'close': num(b.close), 'volume': num(b.volume)}
                 for b in (bars or [])]
 
-    RECENT_TIMEOUT_S = 15.0
+    RECENT_WITHIN_S = 25.0                                   # all of an answer: the caller waits 30
     TICKS_AT_ONCE, TICK_PAGES = 1000, 5                      # IB gives a thousand at a time
 
     async def get_recent(self, contract: Contract, seconds: float, what: str = 'TRADES', bar_size: str = '', duration: str = '') -> dict:
-        """The last ``seconds`` of an instrument, extended hours included: bars, or with no ``bar_size`` every tick.
-        ``{'rows', 'whole', 'said'}``: the rows as ``trader.data.recent.told`` takes them, whether they reach back that far
-        (five thousand ticks at most), and what IB said beside them. A refusal without a row is raised in IB's words."""
-        from trader.data.recent import BID_ASK
-        said, numbers = [], set()
-
-        def _note(reqId, errorCode, errorString, *_rest):
-            if reqId in numbers:
-                said.append((errorCode, ' '.join(str(errorString).split())))
-
-        async def _ask(request, name):
-            numbers.add(self.ib.client._reqIdSeq)            # the number that it is about to get
-            return await answered_within(request(), self.RECENT_TIMEOUT_S, f'{name} of {contract.symbol}')
-
-        now, whole = time.time(), True
+        """The last ``seconds`` of an instrument, extended hours included (a bar of a day is its regular session): bars, or with no ``bar_size`` every tick.
+        ``{'rows', 'whole', 'said'}``: the rows as ``trader.data.recent.told`` takes them (which leaves out what is older), whether they reach back
+        that far (five thousand ticks at most), and what IB said beside them. A refusal without a row is raised in IB's words."""
+        from trader.data import recent
+        loop = asyncio.get_running_loop()
+        until, now, whole = loop.time() + self.RECENT_WITHIN_S, time.time(), True
+        said: List[str] = []
         rows: list = []
-        self.ib.errorEvent += _note
-        try:
-            if bar_size:
-                bars = await _ask(lambda: self.ib.reqHistoricalDataAsync(contract, endDateTime='', durationStr=duration, barSizeSetting=cast(typing.Any, bar_size),
-                                                                         whatToShow=what, useRTH=False, formatDate=2), 'recent bars')
-                for bar in bars or []:
-                    at = bar.date.timestamp() if hasattr(bar.date, 'timestamp') else dt.datetime.combine(bar.date, dt.time(), dt.timezone.utc).timestamp()
-                    rows.append([at, num(bar.open), num(bar.high), num(bar.low), num(bar.close), max(0.0, num(bar.volume, 0.0)), num(bar.average, 0.0) or None, int(num(bar.barCount, 0.0))])
-            else:
-                end, whole = now, False
-                for _page in range(self.TICK_PAGES):
-                    ticks = await _ask(lambda: self.ib.reqHistoricalTicksAsync(contract, '', dt.datetime.fromtimestamp(end, dt.timezone.utc), self.TICKS_AT_ONCE, what, False, True), 'recent ticks')
-                    page = [[tick.time.timestamp(), num(tick.priceBid), num(tick.priceAsk), num(tick.sizeBid), num(tick.sizeAsk)] if what == BID_ASK
-                            else [tick.time.timestamp(), num(tick.price), num(tick.size), getattr(tick, 'exchange', '')] for tick in ticks or []]
-                    # The first second of what was there may have begun before it: it is taken whole from this page.
-                    rows = page + [row for row in rows if not page or row[0] > page[-1][0]]
-                    whole = not page or page[0][0] < now - seconds
-                    if whole:
-                        break
-                    end = min(page[0][0], end - 1.0)         # a page can end where a session begins, with much before it
-                rows = [row for row in rows if row[0] >= now - seconds]
-        finally:
-            self.ib.errorEvent -= _note
-        if not rows and said:
-            code, text = said[0]
+        if bar_size:
+            answer = await self._history().bars(contract, duration, bar_size, what, bar_size == '1 day', self.RECENT_WITHIN_S)
+            rows, refused = [recent.bar_row(bar) for bar in answer.rows], answer.said
+            if rows and answer.age > 1:
+                said.append(f'asked of IB {answer.age:.0f} seconds ago: it answers the same question once in fifteen seconds')
+        else:
+            end, whole, refused = now, False, []
+            for _page in range(self.TICK_PAGES):
+                try:
+                    answer = await self._history().ticks(contract, dt.datetime.fromtimestamp(end, dt.timezone.utc), self.TICKS_AT_ONCE, what, max(0.0, until - loop.time()))
+                except Exception as ex:                      # noqa: BLE001 - what came before it is told, and that it is not all
+                    if not rows:
+                        raise
+                    said.append(str(ex))
+                    break
+                refused += answer.said
+                page = [recent.tick_row(tick, what) for tick in answer.rows]
+                # The first second of what was there may have begun before it: it is taken whole from this page.
+                rows = page + [row for row in rows if not page or row[0] > page[-1][0]]
+                whole = page[0][0] < recent.begins(rows, now, seconds) if page else not answer.said
+                if whole or not page:
+                    break
+                end = min(page[0][0], end - 1.0)             # a page can end where a session begins, with much before it
+            start = recent.begins(rows, now, seconds)
+            rows = [row for row in rows if row[0] >= start]
+        if not rows and refused:
+            code, text = refused[0]
             raise RuntimeError(f'IB has nothing of it (error {code}): {text}')
-        return {'rows': rows, 'whole': whole, 'said': [f'{text} (IB {code})' for code, text in said]}
+        return {'rows': rows, 'whole': whole, 'said': [*said, *(f'{text} (IB {code})' for code, text in refused)]}
 
     # get_fundamental_data is gone: IBKR no longer serves fundamental data
     # through the TWS API and ib_async 3 removed reqFundamentalData.

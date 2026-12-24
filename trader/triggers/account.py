@@ -12,10 +12,10 @@ from typing import Any, Callable, Dict, List, Optional
 from trader.triggers import private
 from trader.triggers.conditions import figure
 
-READ: Dict[str, type] = {'status': dict, 'session': dict, 'account': dict, 'portfolio': list, 'orders': list, 'risk': list, 'market-hours': list}
+READ: Dict[str, type] = {'status': dict, 'session': dict, 'account': dict, 'portfolio': list, 'orders': list, 'risk': list}
 KINDS = {'<paper account>': 'paper', '<live account>': 'live'}      # what is left of a number once it was taken out
 MOST = 60                                # positions, and orders
-_ENDING = ('PendingCancel', 'ApiCancelled', 'Cancelled', 'Inactive', 'Filled')
+_ENDED = ('ApiCancelled', 'Cancelled', 'Inactive', 'Filled')
 _WORKING = ('PreSubmitted', 'Submitted')
 
 
@@ -81,7 +81,7 @@ def _stops(row: Dict[str, Any], orders: List[Dict[str, Any]]) -> str:
     """How much of a position is behind a stop that works, and what may not work."""
     size = row['position']
     stops = [each for each in orders if each.get('conId') == row.get('conId') and each.get('action') == ('BUY' if size < 0 else 'SELL') and str(each.get('orderType')).startswith(('STP', 'TRAIL'))
-             and each.get('status') not in _ENDING[1:]]
+             and each.get('status') not in _ENDED]
     if not stops:
         return 'no stop'
     sure = [each for each in stops if each.get('status') in _WORKING and not _waits(each, orders) and not each.get('status_notes') and _number(_left(each))]
@@ -202,9 +202,6 @@ def facts(ask: Callable[[List[str]], Any]) -> Dict[str, Any]:
         said['warnings'] = [str(each)[:300] for each in session['warnings'][:10]]
     if doubts['refused']:
         said['openings_are_refused'] = ' and '.join(doubts['refused'])
-    if read.get('market-hours'):
-        said['markets'] = [f'{row.get("exchange")} {str(row.get("status")).lower()}' + (f' ({row["session"]})' if row.get('status') == 'OPEN' and row.get('session') else '')
-                           + f', {row.get("next_event")} {row.get("relative")}' for row in read['market-hours']]
     if unread := {name: _why(answer) for name, answer in answers.items() if name not in read}:
         said['not_read'] = unread
     return said

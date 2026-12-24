@@ -177,7 +177,7 @@ _ANSWERS = {
     'orders': [_ORDER, {**_ORDER, 'orderId': 8, 'conId': 2, 'symbol': 'BBB', 'secType': 'FUT', 'multiplier': '50', 'orderType': 'LMT', 'lmtPrice': 7000.0, 'filled': 1.0, 'remaining': 9.0, 'price_magnifier': 100}],
     'risk': [{'limit': 'max_position_size_pct', 'value': 0.005}, {'limit': 'max_daily_loss', 'value': 400.0}, {'limit': 'max_open_orders', 'value': 15.0}, {'limit': 'max_signals_per_hour', 'value': 20.0},
              {'limit': 'max_opening_orders_per_hour', 'value': 0.0}, {'limit': 'max_leverage', 'value': 1.0}, {'limit': 'max_daily_open_notional', 'value': 5_000.0}, {'limit': 'min_margin_cushion', 'value': 0.1}],
-    'market-hours': [{'exchange': 'NYSE', 'status': 'OPEN', 'session': 'regular', 'next_event': 'closes', 'relative': 'in 2h 1m'}, {'exchange': 'LSE', 'status': 'CLOSED', 'session': '', 'next_event': 'opens', 'relative': 'in 9h'}]}
+}
 
 
 def _facts(notes=None, **other):
@@ -196,8 +196,7 @@ def test_the_account_in_words(person):
         'working_orders': ['#7 SELL 10 AAA (USD, conId 1) STP stop 9 GTC (PreSubmitted)', '#8 SELL 10 BBB (FUT, multiplier 50, USD, conId 2) LMT limit 7000 (in 1/100 USD) GTC (PreSubmitted; 1 filled; 9 left)'],
         'limits': ['one position is at most 0.5% of what the account is worth: 100.00 CAD', 'while the account has lost more than 400.00 CAD today nothing is opened', '15 working orders at most',
                    '20 opening orders an hour, those of a person and of every called LLM together', '5000 CAD opened in a day at most, in the whole account', 'all positions together at most 1 times what the account is worth',
-                   'nothing is opened with a margin cushion under 10%', 'what is sized for you is at most 500.00 CAD', 'by the rules for sizes 800.00 CAD and 4 positions are left'],
-        'markets': ['NYSE open (regular), closes in 2h 1m', 'LSE closed, opens in 9h']}
+                   'nothing is opened with a margin cushion under 10%', 'what is sized for you is at most 500.00 CAD', 'by the rules for sizes 800.00 CAD and 4 positions are left']}
     assert _nothing_of(json.dumps(said)) == []
 
 

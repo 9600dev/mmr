@@ -24,7 +24,7 @@ import time
 import uuid
 from concurrent.futures import ThreadPoolExecutor
 from pathlib import Path
-from typing import Any, Callable, Dict, List, Optional
+from typing import Any, Callable, Dict, List, Optional, Tuple
 
 from trader.triggers import account, briefing, clock, private
 from trader.triggers.book import named
@@ -331,7 +331,7 @@ def document_in_words(node: Any, whose: bool = False) -> str:
 MAX_ATTACHED, ATTACHED_CHARS, ATTACHED_SECONDS = 10, 20_000, 40
 # Each asks a service or a vendor, ends by itself and changes nothing, not even that a proposal has expired (which
 # `proposals` writes down) or a table that is not there yet (which every command on the trading database makes).
-ATTACHABLE = frozenset([(name, None) for name in ('snapshot', 'recent', 'portfolio-snapshot', 'portfolio', 'positions', 'orders', 'trades', 'account', 'market-hours',
+ATTACHABLE = frozenset([(name, None) for name in ('snapshot', 'recent', 'glance', 'portfolio-snapshot', 'portfolio', 'positions', 'orders', 'trades', 'account', 'market-hours',
                                                   'resolve', 'news', 'scan', 'movers')] + [(name, action) for name, actions in {
     'options': ('expirations', 'chain', 'snapshot', 'implied'), 'forex': ('snapshot', 'quote', 'convert', 'movers'),
     'financials': ('balance', 'income', 'cashflow', 'ratios', 'filing')}.items() for action in actions])
@@ -360,11 +360,27 @@ def attached_words(command: str, event: Dict[str, Any]) -> List[str]:
     return words
 
 
+def _names(args: Any, symbol: str) -> bool:
+    return any(str(each).upper() == symbol.upper() for value in vars(args).values() for each in (value if isinstance(value, list) else [value]))
+
+
+def is_of_another(answer: Any, symbol: str, con_id: Any) -> Optional[str]:
+    """Why this answer to a command that names ``symbol`` is not about ``con_id``; None if it is, or does not say. What a command states can be right and
+    still mean another listing: without a currency, BHP is the one that the local catalogue has."""
+    said = answer.get('data') if isinstance(answer, dict) else None
+    rows = [row for row in (said if isinstance(said, list) else [said]) if isinstance(row, dict)]
+    numbers = [(row.get('instrument') if isinstance(row.get('instrument'), dict) else row).get('conId') for row in rows if row is said or str(row.get('symbol')).upper() == symbol.upper()]
+    if not rows and isinstance(answer, dict) and 'cut' in answer and (found := re.search(r'"conId": ?(\d+)', str(answer.get('text')))):
+        numbers = [int(found.group(1))]
+    others = [each for each in numbers if type(each) is int and each > 0 and each != con_id]
+    return f'{symbol} is conId {con_id} here, and this command answers for conId {others[0]}: state --currency {{currency}} or --exchange {{exchange}}' if others and type(con_id) is int else None
+
+
 def names_what_fired(args: Any, event: Dict[str, Any]) -> None:
     """``args``: the command as the parser read it. ``ValueError`` where a command that names the symbol of what fired could mean another instrument: the share of an
     option, New York's BHP for Sydney's. What the command states is compared, not whether it states something."""
     what, symbol = event.get('instrument') or {}, str(_named_by(event) or '')
-    if not any(str(each).upper() == symbol.upper() for value in vars(args).values() for each in (value if isinstance(value, list) else [value])):
+    if not _names(args, symbol):
         return
     if getattr(args, 'source', None) in ('twelvedata', 'massive') and args.command != 'forex' and what.get('type') != 'STK':
         raise ValueError(f'{symbol} is {what.get("type", "not known")} here, and {args.source} quotes shares: leave --source out, or state --source ib')
@@ -418,6 +434,7 @@ def attached(signals: List[Dict[str, Any]]) -> Dict[str, Any]:
     """``{command: what it answered}``, all run at once."""
     lines: Dict[str, List[str]] = {}
     read: Dict[str, Any] = {}
+    about: Dict[str, List[Tuple[str, Any]]] = {}             # the instruments that a command names by their symbol
     answers: Dict[str, Any] = {}
     for signal_ in signals:
         events = [event for found in signal_['found'] for event in found['events']]
@@ -435,13 +452,17 @@ def attached(signals: List[Dict[str, Any]]) -> Dict[str, Any]:
                     for each in events:                      # a symbol that is written out means each that has it, whatever this one is about
                         if each is event or str(_named_by(each)).upper() in written_out:
                             names_what_fired(read[line], each)
+                            if _names(read[line], str(_named_by(each) or '')):
+                                about.setdefault(line, []).append((str(_named_by(each)), each.get('conid')))
                     lines.setdefault(line, words)
                 except ValueError as ex:
                     answers[command] = {'error': str(ex)}
 
     chosen = dict(list(lines.items())[:MAX_ATTACHED])
     with ThreadPoolExecutor(MAX_ATTACHED) as workers:
-        answers.update(zip(chosen, workers.map(answer_to, chosen.values())))
+        for line, answer in zip(chosen, workers.map(answer_to, chosen.values())):
+            wrong = next((why for symbol, con_id in about.get(line, []) if (why := is_of_another(answer, symbol, con_id))), None)
+            answers[line] = {'error': wrong} if wrong else answer
     if len(lines) > len(chosen):
         answers['not run'] = {'error': f'there are more commands: at most {MAX_ATTACHED} are run for a call'}
     return answers
