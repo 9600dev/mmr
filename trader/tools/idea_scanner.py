@@ -1668,6 +1668,8 @@ class IBIdeaScanner:
             scan_code = PRESET_SCAN_CODES.get(preset, 'TOP_PERC_GAIN')
             try:
                 at_the_scanner, instrument = scanned_as(location)
+                # Ten minutes before Tokyo opened one name in fifty had the volume of the preset: said beside what was found.
+                self.scanned_for = {'price_from': filters.min_price or 0.0, 'volume_today_from': int(filters.min_volume or 0)}
                 scanner_results = consume(
                     self._rpc.rpc(return_type=list[dict]).scanner_data(
                         scan_code=scan_code,

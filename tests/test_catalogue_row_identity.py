@@ -2567,6 +2567,9 @@ def test_a_dispatched_command_for_a_ticker_with_a_dot_on_its_exchange_is_for_tha
     assert service.ib_requests == [], f'{command} asked IB {service.asked_of_ib()}'
 
 
+TOKYO_SAID = 'if Tokyo is meant: 4391 --exchange TSEJ (TSE is Toronto)'
+
+
 def test_an_exchange_near_a_stored_venue_is_not_that_venue_for_the_service_or_the_sdk(near_stack):
     """`TSE` is Toronto; Tokyo is `TSEJ`. The Tokyo ticker 4391 on TSE and Royal Bank of Canada
     on TSEJ - a hint that is a prefix of the stored venue, and one the stored venue is a prefix
@@ -2578,8 +2581,9 @@ def test_an_exchange_near_a_stored_venue_is_not_that_venue_for_the_service_or_th
         assert service.resolve_symbol(text, exchange=exchange) == []
         assert service.resolve_symbol(text, exchange=exchange, sec_type='STK') == []
         assert sdk.resolve(text, exchange=exchange) == [], f'{text} on {exchange} resolved to a listing elsewhere'
-        with pytest.raises(ValueError, match=f'Could not resolve symbol: {text}$'):
+        with pytest.raises(ValueError) as refused:                  # the words name the other venue (2026-12-24), nothing asks it
             sdk.buy(text, quantity=300, market=True, exchange=exchange)
+        assert str(refused.value) == f'Could not resolve symbol: {text}' + (f' ({TOKYO_SAID})' if text == '4391' else '')
     assert service.orders == []
     assert set(service.asked_of_ib()) == {('4391', 'STK', 'TSE', ''), ('RY', 'STK', 'TSEJ', '')}
     assert sdk.resolve('4391', exchange='TSEJ') == [definition(**TOKYO_4391)]
@@ -2608,7 +2612,8 @@ def test_no_dispatched_command_takes_an_exchange_near_a_stored_venue_for_that_ve
     assert ProposalStore(near_stack.db).query() == []
     assert '128221987' not in out and '4458964' not in out, out      # neither listing is shown for the other venue
     if argv[0] in ('resolve', 'universe'):                           # the two whose answer IS the catalogue's
-        assert out == f'Could not resolve: {"4391" if "4391" in argv else "RY"}'
+        how = '' if 'RY' in argv else f' {TOKYO_SAID}' if argv[0] == 'resolve' else f'. {TOKYO_SAID}'
+        assert out == f'Could not resolve: {"4391" if "4391" in argv else "RY"}{how}'
 
 
 @pytest.fixture

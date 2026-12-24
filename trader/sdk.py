@@ -8154,6 +8154,8 @@ class MMR:
                                  **({'delayed': scanner.delayed} if getattr(scanner, 'delayed', None) else {})}
         if getattr(scanner, 'session', None):
             df.attrs['looked_at']['session'] = scanner.session
+        if getattr(scanner, 'scanned_for', None):
+            df.attrs['looked_at']['scanned_for'] = scanner.scanned_for
         return df
 
     #: rows asked for beyond the number wanted, to replace the ones a scan leaves out

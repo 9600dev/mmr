@@ -5,6 +5,7 @@ Only the refusal says more. Nothing is looked up under the other name: a ticker 
 import types
 from unittest.mock import MagicMock
 
+import pandas as pd
 import pytest
 
 from trader import mmr_cli
@@ -76,6 +77,29 @@ def test_so_does_a_refused_search_for_ideas(location, more):
     with pytest.raises(IdeaScannerError) as refused:
         IBIdeaScanner(client).scan(preset='momentum', location=location)
     assert str(refused.value).startswith(REFUSED + more)
+
+
+def test_a_search_says_what_the_scan_was_asked_for(monkeypatch, capsys):
+    """Ten minutes before the open of Tokyo one name in fifty was looked at: the preset asks IB for the volume of today (2026-12-24)."""
+    scanner = types.SimpleNamespace(incomplete=[], looked_at=1, removed={'change below 2%': 1}, scanned_for={'price_from': 1.0, 'volume_today_from': 500_000})
+    df = MMR._with_incomplete([], scanner, pd.DataFrame())
+    assert df.attrs['looked_at'] == {'names': 1, 'removed': {'change below 2%': 1}, 'scanned_for': {'price_from': 1.0, 'volume_today_from': 500_000}}
+    sdk = MagicMock()
+    sdk.scan_ideas.return_value = df
+    mmr_cli.dispatch(sdk, mmr_cli.build_parser().parse_args(['ideas', 'momentum', '--location', 'STK.JP.TSE']))
+    said = ' '.join(capsys.readouterr().out.split())
+    assert '1 name(s) looked at: 1 change below 2%' in said and 'IB was asked for shares at 1 or more, 500,000 or more of them traded today' in said
+
+
+def test_the_scan_that_is_asked_for_is_the_one_that_is_told(monkeypatch):
+    monkeypatch.setattr('trader.messaging.clientserver.consume', lambda answer: answer)
+    client = MagicMock()
+    client.rpc.return_value.scanner_data.return_value = []
+    scanner = IBIdeaScanner(client)
+    with pytest.raises(IdeaScannerError, match='returned no results'):
+        scanner.scan(preset='momentum', location='STK.JP.TSE')
+    asked = client.rpc.return_value.scanner_data.call_args.kwargs
+    assert scanner.scanned_for == {'price_from': asked['above_price'], 'volume_today_from': asked['above_volume']} and asked['above_volume'] > 0
 
 
 def test_the_hours_of_a_city_are_among_those_of_every_market(monkeypatch):

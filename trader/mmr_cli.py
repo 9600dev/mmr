@@ -4741,9 +4741,10 @@ def _no_rate_note(mmr, error) -> Optional[str]:
     except Exception as ex:
         logging.debug('the exchange rates could not be read for the note: %s', ex)
         return None
-    how = f'buy {currency}' if currency in (*_BEFORE_THE_DOLLAR, 'USD') else f'sell USD{currency}'
+    how = (f'`mmr buy {currency} --sectype CASH --market --quantity 30`' if currency in (*_BEFORE_THE_DOLLAR, 'USD')
+           else f'`mmr sell USD{currency} --sectype CASH --market --quantity 30`')
     return (f'the account holds no {currency}, and IB states an exchange rate only for a currency that is held: '
-            f'buy a little of it first, e.g. `mmr {how} --sectype CASH --market --quantity 30`')
+            f'buy a little of it first, e.g. {how}')
 
 
 def _print_direct_order(mmr, result, action: str, symbol: str, stated_month=None):
@@ -19565,6 +19566,9 @@ def _handle_ideas(mmr: MMR, args: argparse.Namespace):
         console.print(f"[dim]{names} name(s) looked at"
                       f"{': ' if removed else ''}"
                       f"{escape(', '.join(f'{count} {why}' for why, count in removed))}[/dim]")
+        if asked := looked_at.get('scanned_for'):
+            console.print(f"[dim]IB was asked for shares at {asked['price_from']:g} or more, {asked['volume_today_from']:,} or more of them traded "
+                          'today: before and early in a session few have that[/dim]')
 
     def _print_etp_summary():
         if not etp_summary:
@@ -19981,6 +19985,7 @@ def _handle_universe(mmr: MMR, args: argparse.Namespace):
                 f'[yellow]Warning: --exchange {escape(str(exchange))} given without --currency. '
                 f'For ASX use --currency AUD, SEHK → HKD, TSEJ → JPY (Tokyo; TSE is Toronto), etc.[/yellow]'
             )
+        there = accessor.library.list_symbols()                 # a misspelt name made a new universe without a word
         for symbol in args.symbols:
             try:
                 if getattr(args, 'expiration', None):
@@ -20006,6 +20011,9 @@ def _handle_universe(mmr: MMR, args: argparse.Namespace):
                     f'(conId={escape(str(defs[0].conId))}, exchange={escape(str(defs[0].primaryExchange or defs[0].exchange))}) '
                     f'to {escape(str(args.name))}[/green]'
                 )
+                if beside := sorted(name for name in there if not name.startswith('_')) if args.name not in there else []:
+                    _print_words(f'There was no universe "{args.name}": it is made now. The others: {", ".join(beside)}', 'yellow')
+                there = [args.name]
                 if currency and str(defs[0].currency).upper() != currency.upper():
                     # What is stored is an open decision of the owner (BUG-70); that it is not
                     # what was asked for is said.

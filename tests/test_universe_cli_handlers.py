@@ -429,7 +429,7 @@ def test_add_stores_the_resolved_row_in_the_named_universe_and_nowhere_else(db, 
     row = definition(**BHP_ASX)
     seed(db, portfolio=[definition(**AMD)], other=[])
     out = run_cli(RecordingMMR({'BHP': [row]}), capsys, 'universe', 'add', 'asx_watch', 'BHP')
-    assert out == 'Added BHP (conId=4036812, exchange=ASX) to asx_watch'
+    assert out == 'Added BHP (conId=4036812, exchange=ASX) to asx_watch There was no universe "asx_watch": it is made now. The others: other, portfolio'
     assert stored(db, 'asx_watch') == [row]                       # the whole row, every field
     assert stored(db, 'portfolio') == [definition(**AMD)] and stored(db, 'other') == []
     assert names(db) == ['portfolio', 'asx_watch', 'other']
@@ -463,6 +463,16 @@ def test_add_appends_to_what_the_universe_already_holds(db, capsys):
     seed(db, watch=[definition(**AMD)])
     run_cli(RecordingMMR({'BHP': [definition(**BHP_ASX)]}), capsys, 'universe', 'add', 'watch', 'BHP')
     assert stored(db, 'watch') == [definition(**AMD), definition(**BHP_ASX)]
+
+
+def test_add_says_once_that_it_made_the_universe(db, capsys):
+    """A misspelt name made a second universe without a word (2026-12-24)."""
+    seed(db, watch=[definition(**AMD)], _hidden=[])
+    both = RecordingMMR({'BHP': [definition(**BHP_ASX)], 'STM': [definition(**STM_PARIS)]})
+    made = run_cli(both, capsys, 'universe', 'add', 'wacth', 'NOPE', 'BHP', 'STM')
+    assert made.count('There was no universe "wacth": it is made now. The others: watch') == 1 and '_hidden' not in made
+    assert 'There was no universe' not in run_cli(both, capsys, 'universe', 'add', 'watch', 'BHP', 'STM')
+    assert 'There was no universe' not in run_cli(both, capsys, 'universe', 'add', 'nothing', 'NOPE')
 
 
 def test_add_skips_a_symbol_that_does_not_resolve_and_stores_the_others(db, capsys):
@@ -569,7 +579,7 @@ def test_today_add_of_an_instrument_stored_twice_adds_the_row_resolution_ranks_f
     service = Service(accessor)
     out = run_cli(sdk_for(service), capsys, 'universe', 'add', 'watch', 'AIG')
     assert stored(db, 'watch') == [definition(**AIG_SMART)]
-    assert out == 'Added AIG (conId=61319701, exchange=NYSE) to watch'
+    assert out == 'Added AIG (conId=61319701, exchange=NYSE) to watch There was no universe "watch": it is made now. The others: downloads, portfolio'
     assert service.ib_requests == []                              # the catalogue answered
 
 

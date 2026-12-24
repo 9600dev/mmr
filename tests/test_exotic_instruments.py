@@ -127,6 +127,7 @@ def test_a_name_with_several_listings_is_added_as_the_first_and_says_so(sdk, mon
     from trader.data import universe
     added = []
     monkeypatch.setattr(universe.UniverseAccessor, '__init__', lambda self, *a, **k: None)
+    monkeypatch.setattr(universe.UniverseAccessor, 'library', SimpleNamespace(list_symbols=lambda: ['x']), raising=False)
     monkeypatch.setattr(universe.UniverseAccessor, 'insert', lambda self, name, row, **_: added.append(row.conId))
     monkeypatch.setattr(cli, '_json_mode', False)
     monkeypatch.setattr(cli, '_exit_code', 0)
@@ -413,6 +414,7 @@ def test_a_universe_says_that_it_stored_another_currency(idealpro, monkeypatch, 
     from trader.data import universe
     added = []
     monkeypatch.setattr(universe.UniverseAccessor, '__init__', lambda self, *a, **k: None)
+    monkeypatch.setattr(universe.UniverseAccessor, 'library', SimpleNamespace(list_symbols=lambda: ['x']), raising=False)
     monkeypatch.setattr(universe.UniverseAccessor, 'insert', lambda self, name, row, **_: added.append(row.conId))
     monkeypatch.setattr(cli, '_json_mode', False)
     monkeypatch.setattr(cli, '_exit_code', 0)
