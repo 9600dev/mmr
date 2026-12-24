@@ -1078,7 +1078,7 @@ def _print_glance(said: dict) -> None:
     _print_words(f'the price is of {said["price_is_of"]}', 'dim')
     if session := said.get('session'):
         day = said['usual_day']
-        _print_words(f'session: {session["day"]} ({session["is"]}), close before it {session["close_before_it"]}, opened {session["opened_pct"]:+.2f}%' + (f', closed {session["close"]}' if 'close' in session else '')
+        _print_words(f'session: {session["day"]} ({session["is"]})' + (f', close before it {session["close_before_it"]}, opened {session["opened_pct"]:+.2f}%' if 'close_before_it' in session else '') + (f', closed {session["close"]}' if 'close' in session else '')
                      + (f'; on a usual day {day["volume"]:,}' if day['volume'] else '') + (f', worth {day["worth"]:,} {said["currency"]}' if day['worth'] else ''), 'dim')
     _print_words('  '.join(f'{name.replace("_", " ")}: {value}' for name, value in said.get('trend', {}).items() if value is not None), 'dim')
     for note in said.get('notes', []):

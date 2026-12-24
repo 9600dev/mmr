@@ -111,11 +111,21 @@ def told(minutes: Sequence[Sequence[Any]], days: Sequence[Sequence[Any]], quote:
             notes.append(f'the quote says {_price(bid)} to {_price(ask)}, and the last five minutes were from {_price(low)} to {_price(high)}: it is old and not used')
             bid = ask = middle = None
     over, began, ended = session_of(days[-1][0], hours, now) if days else (None, None, None)
+    early, night = None, []
+    if began is not None and ended is not None and began > now and len(days) > 1:       # Tokyo trades at night, and that is in the daily bar of a session that begins in the morning
+        early = days.pop()
+        at_that_hour = ended - (early[0] - days[-1][0])
+        over, began, ended = session_of(days[-1][0], hours, now)
+        night = [row for row in minutes if row[0] >= (at_that_hour if ended is None else ended)]        # of the last session IB often says nothing any more
+        notes.append(f'the session of {_date(early[0])} has not begun; what was traded for it already stands in "{SINCE}"')
+        if minutes and not night:
+            notes.append(f'the newest minute is of {_at(minutes[-1][0])}, before that: the minutes are not used')
+            minutes = []
     if minutes and days and (minutes[-1][0] + 60 <= began if began is not None else over is None and now - minutes[-1][0] >= STALE_S):
         notes.append(f'the newest minute is of {_at(minutes[-1][0])}, {"before the session of the newest daily bar" if began is not None else "and whether the newest daily bar is newer is not known"}: the minutes are not used')
         minutes = []
     # The newest of what traded; a quote only where there is no bar at all: nobody knows how old it is.
-    price, of = (minutes[-1][4], f'the newest minute, {_at(minutes[-1][0])}') if minutes else (days[-1][4], f'the daily bar of {_date(days[-1][0])}') if days else (last or middle, 'a quote, of which nobody knows how old it is')
+    price, of = (minutes[-1][4], f'the newest minute, {_at(minutes[-1][0])}') if minutes else ((early or days[-1])[4], f'the daily bar of {_date((early or days[-1])[0])}') if days else (last or middle, 'a quote, of which nobody knows how old it is')
     if price is None:
         raise ValueError('there is no price of it, no minute and no day')
     rows, money_a_day = [], None
@@ -139,6 +149,12 @@ def told(minutes: Sequence[Sequence[Any]], days: Sequence[Sequence[Any]], quote:
             if len(inside) < 0.8 * length:
                 notes.append(f'{name}: it was open, or traded, for {len(inside)} minutes of that')
     said: Dict[str, Any] = {'price': _price(price), 'price_is_of': of, 'asked_at': _at(now), 'bid': _price(bid), 'ask': _price(ask), 'spread_pct': _short((ask - bid) / middle * 100, 3) if bid and ask and middle and ask >= bid else None}
+    def _since(close: float) -> List[Any]:                   # the day and the minutes are asked for one after the other: the newer of the two knows more
+        volume = max(early[5] or 0, sum(row[5] or 0 for row in night if row[0] + 60 <= now)) if early else None
+        return _row(SINCE, close, price, [row[3] for row in (early, *night) if row], [row[2] for row in (early, *night) if row], volume, None, None)
+    if early and len(days) == 1:
+        said['session'], said['usual_day'] = {'day': _date(days[0][0]), 'is': 'over', 'close': _price(days[0][4])}, {'volume': None, 'worth': None}
+        rows.append(_since(days[0][4]))
     if len(days) > 1:
         newest, before = days[-1], days[-2]
         done = days if over else days[:-1]                   # the sessions that are over, as far as anybody knows
@@ -148,8 +164,10 @@ def told(minutes: Sequence[Sequence[Any]], days: Sequence[Sequence[Any]], quote:
         said['session'] = {'day': _date(newest[0]), 'is': 'over' if over else 'running' if over is False else 'not known to be over', 'close_before_it': _price(before[4]), 'opened_pct': _short((newest[1] / before[4] - 1) * 100),
                            **({'close': _price(newest[4])} if over else {})}
         rows.append(_row(SESSION, before[4], close, [newest[3]], [newest[2]], _good(newest[5]), newest[5] / usual_day if usual_day and _good(newest[5]) else None, None))
-        later = [row for row in minutes if ended is not None and over and row[0] >= ended]
-        if later:
+        later = [early, *night] if early else [row for row in minutes if ended is not None and over and row[0] >= ended]
+        if early:
+            rows.append(_since(newest[4]))
+        elif later:
             done_later = [row for row in later if row[0] + 60 <= now]
             volume = sum(row[5] or 0 for row in done_later)
             rows.append(_row(SINCE, newest[4], price, [row[3] for row in later], [row[2] for row in later], volume, volume / len(done_later) / usual if done_later and usual else None, None))

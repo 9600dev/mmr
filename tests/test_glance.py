@@ -84,6 +84,56 @@ def test_whether_a_session_is_over(hours, day, now, says):
     assert glance.session_of(dt.datetime(*day, tzinfo=dt.timezone.utc).timestamp(), (*hours, ''), dt.datetime(2026, 12, 23, *now, tzinfo=dt.timezone.utc).timestamp())[0] is says
 
 
+def test_a_daily_bar_of_a_session_that_has_not_begun_is_what_was_traded_since_the_last_one():
+    """Toyota at four in the morning, 2026-12-25: IB has a daily bar of that day with the trades of the night (17:00 to 06:00), and its session, which
+    begins at nine, was told as running, and the minutes of the night as older than it."""
+    now = dt.datetime(2026, 12, 23, 19, 10, tzinfo=dt.timezone.utc).timestamp()                          # 04:10 of the 24th there
+    days = [*_days(), [dt.datetime(2026, 12, 24, tzinfo=dt.timezone.utc).timestamp(), 100.2, 103.0, 100.2, 102.0, 11_000.0, 101.0, 9]]
+    night = _minutes(end=now, price=102.0)
+    hours = ('20261224:0900-20261224:1130;20261224:1230-20261224:1530', 'Japan', '')
+    said = _told(night, days, now=now, hours=hours)
+    rows = _rows(said)
+    assert said['session'] == {'day': 'Wed 2026-12-23', 'is': 'over', 'close_before_it': 99.9, 'opened_pct': .1, 'close': 100.0} and said['price_is_of'].startswith('the newest minute')
+    assert (rows['after it']['low'], rows['after it']['high'], rows['after it']['volume']) == (100.2, 103.0, 11_000) and rows['after it']['change_pct'] == round((said['price'] / 100 - 1) * 100, 2)
+    assert '10m' in rows and rows['1w']['high'] == 103.0 and rows['1w']['change_pct'] == round((said['price'] / 99.5 - 1) * 100, 2)
+    assert 'the session of Thu 2026-12-24 has not begun; what was traded for it already stands in "after it"' in said['notes']
+    without = _told([], days, now=now, hours=hours)
+    assert without['price'] == 102.0 and without['price_is_of'] == 'the daily bar of Thu 2026-12-24' and without['session']['is'] == 'over'
+    at_ten = _told(_minutes(end=now + 6 * 3600, price=102.0), days, now=now + 6 * 3600, hours=hours)
+    assert at_ten['session']['day'] == 'Thu 2026-12-24' and at_ten['session']['is'] == 'running'
+
+
+def test_what_was_traded_for_a_session_that_has_not_begun_is_told_once_and_whole(capsys, monkeypatch):
+    """The 48th review. Yesterday's last minute was taken for the price beside a newer night; the ranges knew the daily bar and not the minutes that are newer; the
+    minute that is not over was in the volume; and of two days there was no row of it at all."""
+    now = dt.datetime(2026, 12, 23, 19, 10, tzinfo=dt.timezone.utc).timestamp()
+    hours = ('20261224:0900-20261224:1130;20261224:1230-20261224:1530', 'Japan', '')
+    early = [dt.datetime(2026, 12, 24, tzinfo=dt.timezone.utc).timestamp(), 101.0, 103.0, 101.0, 102.0, 11_000.0, 102.0, 9]
+    of_the_day = _minutes(end=dt.datetime(2026, 12, 23, 6, 30, tzinfo=dt.timezone.utc).timestamp())      # to 15:30 there
+    said = _told(of_the_day, [*_days(), early], now=now, hours=hours)
+    assert (said['price'], said['price_is_of'], _rows(said)['after it']['change_pct']) == (102.0, 'the daily bar of Thu 2026-12-24', 2.0) and '10m' not in _rows(said)
+    assert any('before that: the minutes are not used' in note for note in said['notes'])
+
+    night = [*of_the_day, [now - 90, 102.0, 110.0, 99.0, 104.0, 40.0, 104.0, 3], [now - 30, 104.0, 104.0, 104.0, 104.0, 500.0, 104.0, 3]]
+    rows = _rows(_told(night, [*_days(), early], now=now, hours=hours))
+    assert (rows['after it']['low'], rows['after it']['high'], rows['after it']['volume'], rows['1w']['high']) == (99.0, 110.0, 11_000, 110.0)
+    night[-2][5] = 11_500.0                                  # the day was asked for before that minute was over
+    assert _rows(_told(night, [*_days(), early], now=now, hours=hours))['after it']['volume'] == 11_500
+
+    young = _told(night, [_days()[-1], early], now=now, hours=hours)
+    assert (young['price'], young['session']) == (104.0, {'day': 'Wed 2026-12-23', 'is': 'over', 'close': 100.0}) and _rows(young)['after it']['change_pct'] == 4.0
+    monkeypatch.setattr(cli, '_json_mode', False)
+    cli._print_glance({'symbol': 'YYY', 'exchange': 'TSEJ', 'currency': 'JPY', **young})
+    assert 'session: Wed 2026-12-23 (over), closed 100.0' in capsys.readouterr().out
+
+    # The day before had other hours, and IB says so: its last minute is none of the night, though the next session ends earlier in the day.
+    stated = ('20261223:0930-20261223:1600;20261224:0930-20261224:1300', 'US/Eastern', '')
+    before_dawn = dt.datetime(2026, 12, 24, 13, 10, tzinfo=dt.timezone.utc).timestamp()
+    till_four = _minutes(end=dt.datetime(2026, 12, 23, 21, 0, tzinfo=dt.timezone.utc).timestamp())
+    said = _told(till_four, [*_days(), early], now=before_dawn, hours=stated)
+    assert (said['price'], _rows(said)['after it']['change_pct']) == (102.0, 2.0)
+
+
 def test_what_the_columns_of_long_windows_are_of():
     """Four sessions of a thousand and one of a hundred thousand were a week of 104,000, and "1.0 times the usual". And 110 was 10% above the high of a year whose high was 120."""
     days = _days()
