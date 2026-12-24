@@ -30,7 +30,7 @@ from rich.table import Table
 from rich.text import Text
 from rich.markup import escape
 from trader.common.first_word import as_ib_has_them, refusals_among
-from trader.sdk import MMR, figure_in_full, resize_bound_refusal
+from trader.sdk import MMR, figure_in_full, pair_in_words, resize_bound_refusal
 from typing import Any, Dict, List, NamedTuple, Optional, Set, Tuple
 
 import argparse
@@ -1085,10 +1085,12 @@ def _print_glance(said: dict) -> None:
         _print_words(f'note: {note}', 'yellow')
 
 
-def _as_ib_spells_it(symbol: str) -> str:
-    """A hint for a ticker nobody knows: IB writes a share class and a preferred share with a
+def _as_ib_spells_it(symbol: str, sec_type: str = 'STK') -> str:
+    """A hint for a ticker nobody knows: a pair is no share, and IB writes a share class and a preferred share with a
     space (``BRK B``, ``BAC PRL``), most of the world with a dot or a dash."""
     import re
+    if pair_in_words(symbol) and str(sec_type or 'STK').upper() == 'STK':
+        return pair_in_words(symbol)
     read = re.fullmatch(r'([A-Z]{1,5})[.\-/](?:P?R?)?([A-Z])', str(symbol).upper())
     if not read:
         return ''
@@ -3895,8 +3897,8 @@ def _dispatch(mmr: MMR, args: argparse.Namespace) -> bool:
                 else:
                     _set_exit_code(1)  # as under --json
                     console.print(f'[yellow]Could not resolve: {escape(str(args.symbol))}[/yellow]')
-                    if _as_ib_spells_it(args.symbol):
-                        _print_words(_as_ib_spells_it(args.symbol), 'dim')
+                    if _as_ib_spells_it(args.symbol, args.sectype):
+                        _print_words(_as_ib_spells_it(args.symbol, args.sectype), 'dim')
                     elif not args.exchange and not args.currency:
                         console.print(
                             '[dim]IB has no listing for this symbol across any exchange. '
@@ -19919,8 +19921,8 @@ def _handle_universe(mmr: MMR, args: argparse.Namespace):
                         symbol, sec_type=sec_type,
                         exchange=exchange, currency=currency,
                     )
-                if not defs and _as_ib_spells_it(symbol):
-                    print_status(f'Could not resolve: {symbol}. {_as_ib_spells_it(symbol)}', success=False)
+                if not defs and _as_ib_spells_it(symbol, sec_type):
+                    print_status(f'Could not resolve: {symbol}. {_as_ib_spells_it(symbol, sec_type)}', success=False)
                     continue
                 if not defs:
                     hint = ''

@@ -319,6 +319,19 @@ def _contract_units(contract) -> Optional[float]:
     return None if derivative else 1.0
 
 
+_CURRENCIES = frozenset('AUD CAD CHF CNH CZK DKK EUR GBP HKD HUF ILS JPY KRW MXN NOK NZD PLN SEK SGD THB TRY USD ZAR'.split())
+_METALS = frozenset(('XAU', 'XAG', 'XPT', 'XPD'))
+
+
+def pair_in_words(symbol: Any) -> str:
+    """What to add to a pair that was named without its type (`glance EURUSD` is about a share of that name); '' for anything else."""
+    text = str(symbol or '').upper().replace('/', '')
+    first, second = text[:3], text[3:]
+    if second not in _CURRENCIES or first == second or first not in _CURRENCIES | _METALS:
+        return ''
+    return f'{text} is {"a metal" if first in _METALS else "a currency pair"}: add --sectype {"CMDTY" if first in _METALS else "CASH"}'
+
+
 def _dashed(day: Any) -> str:
     """IB's ``20270319`` and ``202703`` as ``2027-03-19`` and ``2027-03``; anything else as it is."""
     text = str(day or '').strip()
@@ -1031,7 +1044,8 @@ class MMR:
                     Contract(conId=int(symbol))))
         if not definitions:
             whole = (f'. A currency pair is named whole: {str(symbol).upper()}{currency.upper()}'
-                     if str(sec_type).upper() == 'CASH' and currency and len(str(symbol)) == 3 else '')
+                     if str(sec_type).upper() == 'CASH' and currency and len(str(symbol)) == 3
+                     else f'. {pair_in_words(symbol)}' if str(sec_type or 'STK').upper() == 'STK' and pair_in_words(symbol) else '')
             raise ValueError(f"Could not resolve symbol: {symbol}{whole}")
 
         def matches(definition):
@@ -5469,6 +5483,8 @@ class MMR:
                     # a "**symbol** or **figi** parameter" (2026-12-21): said
                     # here as what it means. Every other vendor error (the key,
                     # the rate limit, the network) is raised as it came.
+                    if pair_in_words(td_symbol):
+                        raise ValueError(f'twelvedata does not know the symbol {td_symbol!r}. {pair_in_words(td_symbol)}, or ask `mmr forex snapshot {td_symbol}`') from ex
                     raise ValueError(
                         f'twelvedata does not know the symbol {td_symbol!r} (its answer: 404, symbol missing or '
                         f'invalid). It quotes US-listed tickers: for another listing use --source ib with '
