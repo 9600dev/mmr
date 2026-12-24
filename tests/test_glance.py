@@ -117,6 +117,7 @@ def test_what_was_traded_for_a_session_that_has_not_begun_is_told_once_and_whole
     night = [*of_the_day, [now - 90, 102.0, 110.0, 99.0, 104.0, 40.0, 104.0, 3], [now - 30, 104.0, 104.0, 104.0, 104.0, 500.0, 104.0, 3]]
     rows = _rows(_told(night, [*_days(), early], now=now, hours=hours))
     assert (rows['after it']['low'], rows['after it']['high'], rows['after it']['volume'], rows['1w']['high']) == (99.0, 110.0, 11_000, 110.0)
+    assert 'is in no volume of 1m to 2h; that of the session and of the time after it can have it' in glance.MEANING          # 11,000 has the 500 (the 50th review)
     night[-2][5] = 11_500.0                                  # the day was asked for before that minute was over
     assert _rows(_told(night, [*_days(), early], now=now, hours=hours))['after it']['volume'] == 11_500
 

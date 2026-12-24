@@ -19,7 +19,7 @@ LONG = (('1w', 5), ('1mo', 21), ('3mo', 63), ('6mo', 126))   # in sessions
 SESSION, SINCE, YEAR = 'session', 'after it', '1y'
 COLUMNS = ('window', 'change_pct', 'low', 'high', 'at_pct_of_range', 'volume', 'volume_x_usual', 'moves_pct_a_day')
 MEANING = ('change_pct: from the price before the window. at_pct_of_range: 0 is the low of the window and 100 its high. volume_x_usual: per minute against the average minute of two days (quiet hours included), of a session against '
-           'the average of the last 20, of longer windows per session against the year; those leave a session out that is not over, in the volume too. A minute that is not over is in no volume. moves_pct_a_day: how much it moves in a day at the pace of that window. '
+           'the average of the last 20, of longer windows per session against the year; those leave a session out that is not over, in the volume too. A minute that is not over is in no volume of 1m to 2h; that of the session and of the time after it can have it. moves_pct_a_day: how much it moves in a day at the pace of that window. '
            'session: the day that is named in `session`, from the close before it. after it: from its close to now, in the hours after it.')
 STALE_S = 240                                                # minutes that end longer ago say nothing about a quote
 
