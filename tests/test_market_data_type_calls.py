@@ -148,6 +148,21 @@ def test_what_is_asked_for_while_delayed_data_are_still_accepted(next_one, sent)
     assert run_virtual(main) == sent
 
 
+def test_a_batch_of_delayed_quotes_says_it_once():
+    """Half of what a scan sent said it again, and the gateway takes a second for every thirty messages."""
+    async def main():
+        wire, mark = Wire(), None
+        pending = [asyncio.ensure_future(wire.rx.get_snapshot(contract, delayed=True)) for contract in POOL[1:]]
+        await asyncio.sleep(0.05)
+        for contract in POOL[1:]:
+            wire.quote(wire.request_id(contract.conId, mark or 0), bid=40.1, ask=40.3, last=40.2, close=39.8, volume=5.0)
+        await asyncio.gather(*pending)
+        await asyncio.sleep(10.0)
+        return shape(wire.sent())
+
+    assert run_virtual(main) == [('type', 3), *(('snapshot', contract.conId) for contract in POOL[1:]), ('type', 1)]
+
+
 def test_the_type_is_not_put_back_on_another_connection():
     """The one that was made meanwhile has a type of its own."""
     async def main():

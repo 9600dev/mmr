@@ -1710,7 +1710,7 @@ UNREACHED = {
 # and holds this list to it; the inventory covers every module here that is not DEFERRED.
 WORLD_MODULES = (
     'trader', 'trader.common', 'trader.common.contract_sink', 'trader.common.dataclass_cache',
-    'trader.common.exceptions', 'trader.common.helpers', 'trader.common.ib_compat',
+    'trader.common.exceptions', 'trader.common.helpers', 'trader.common.ib_compat', 'trader.common.orders_first',
     'trader.common.listener_helpers', 'trader.common.logging_helper', 'trader.common.reactivex',
     'trader.config', 'trader.container', 'trader.data', 'trader.data.bar_quality',
     'trader.data.currency_totals', 'trader.data.data_access',

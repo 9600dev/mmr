@@ -49,6 +49,7 @@ import deal
 from ib_async import IB, AccountValue, Contract, IBDefaults, Order, Ticker
 from ib_async.order import orderDecimal
 
+from trader.common.orders_first import orders_first
 from trader.trading.quote_usability import QuoteFacts
 
 
@@ -365,8 +366,8 @@ IB_DEFAULTS: IBDefaults = IBDefaults(unset=_NAN)
 
 
 def new_ib() -> IB:
-    """An ``IB`` whose tickers are unset-as-NaN, like every Ticker MMR builds."""
-    return IB(defaults=IB_DEFAULTS)
+    """An ``IB`` whose tickers are unset-as-NaN, like every Ticker MMR builds, and whose orders do not wait behind requests for market data."""
+    return orders_first(IB(defaults=IB_DEFAULTS))
 
 
 def new_ticker(contract: Optional[Contract] = None, **fields: Any) -> Ticker:

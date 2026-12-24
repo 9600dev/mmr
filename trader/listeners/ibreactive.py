@@ -583,11 +583,17 @@ class IBAIORx():
     # which the owner's specification states (tests/invariants/test_ticker_publication_machine.py).
     DELAYED_HELD_S = 3.0
 
-    def _ask_for(self, delayed: bool) -> None:
+    def _ask_for(self, delayed: bool, once: bool = False) -> None:
         """Before a request: delayed data are accepted for it, or - while they still are, for one before it - live again.
-        A live request that finds the connection as it was left sends nothing, as always."""
+        A live request that finds the connection as it was left sends nothing, as always; nor does the next of a batch of quotes
+        (``once``) that are all asked for at the same moment: half of what a scan sent said that again."""
         was_held = self._delayed_no_longer_held()
         if delayed:
+            if once:
+                connection, now, said = getattr(self.ib.client, '_startTime', None), asyncio.get_running_loop().time(), self.__dict__.get('_delayed_said')
+                if was_held and said is not None and said[0] == connection and now - said[1] < 0.5:
+                    return
+                self._delayed_said = (connection, now)
             logging.debug('reqMarketDataType(3)')
             self.ib.reqMarketDataType(3)
         elif was_held:
@@ -1034,7 +1040,7 @@ class IBAIORx():
     ) -> Observable[IBAIORxError]:
         generic_tick_list = ''.join(str(int(x)) for x in tick_list)
 
-        self._ask_for(delayed)              # 1 = live, 2 = frozen, 3 = delayed, 4 = delayed frozen
+        self._ask_for(delayed, one_time_snapshot)              # 1 = live, 2 = frozen, 3 = delayed, 4 = delayed frozen
 
         # reqMktData immediately returns with an empty ticker
         # and starts the subscription
@@ -1115,7 +1121,7 @@ class IBAIORx():
         """
         generic_tick_list = ''.join(str(int(x)) for x in tick_list)
 
-        self._ask_for(delayed)              # 1 = live, 2 = frozen, 3 = delayed, 4 = delayed frozen
+        self._ask_for(delayed, one_time_snapshot)              # 1 = live, 2 = frozen, 3 = delayed, 4 = delayed frozen
 
         # reqMktData immediately returns with an empty ticker
         # and starts the subscription

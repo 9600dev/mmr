@@ -179,7 +179,8 @@ Read this before quoting a green run to anyone.
   (row D2 of the kill matrix) is a declared survivor.
 * **Four more things are not as they are in production.** ib_async's request pacing is
   off (45 requests a second: a frame queued behind the throttle after `placeOrder` returned
-  is not seen; one family of the soak turns it on). Logging is off, so what the code would
+  is not seen; one family of the soak turns it on). Who goes first in that queue
+  is tested in `tests/test_orders_before_market_data.py`. Logging is off, so what the code would
   only have logged is seen only where a rule looks for it. Quotes are snapshot ticks at one
   fixed price an instrument (10.00 and 20.00): no spread, no stream, no 10197. Each is typed
   LIVE and has no age: a World reads a quote's age on the real clock, as ib_async stamps it
