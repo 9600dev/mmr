@@ -86,8 +86,29 @@ def test_only_the_time_that_was_asked_for_is_told():
     rows = [[NOW - 30 + at, 100.0 if at < 20 else 20.0, 100.0 if at < 20 else 20.0, 20.0, 20.0, 1.0, 20.0, 1] for at in range(30)]
     said = recent.told(rows, recent.asked(5, bar_size='1 secs'), NOW, 5)
     assert len(said['rows']) == 5 and said['summary']['change_pct'] == 0 and said['summary']['volume'] == 5 and 'notes' not in said
+    assert recent.told([[NOW - 600, 1.0, 1.0, 1.0, 1.0, 1.0, 1.0, 1]], recent.asked(3600, bar_size='1 hour'), NOW, 3600)['to'] == recent._stamp(NOW)       # the hour is not over
     longer = recent.told([[NOW - 90, 1.0, 1.0, 1.0, 1.0, 1.0, 1.0, 1], [NOW - 30, 1.0, 1.0, 1.0, 1.0, 1.0, 1.0, 1]], recent.asked(60, bar_size='1 min'), NOW, 60)
-    assert len(longer['rows']) == 2 and longer['notes'] == ['the first bar began 30 seconds before that time']
+    assert len(longer['rows']) == 2 and longer['notes'] == ['the first bar began 30 seconds before that time', 'the last bar is not over: it has 30 seconds to go']
+
+
+@pytest.mark.parametrize('zone', ['America/Vancouver', 'Asia/Tokyo', 'UTC'])
+def test_the_days_are_the_same_wherever_the_machine_stands(monkeypatch, zone):
+    """Two days asked for at one moment were +11% in Vancouver and none in Tokyo, where one day was an IndexError."""
+    monkeypatch.setenv('TZ', zone)
+    time.tzset()
+    try:
+        now, midnight = [dt.datetime(2026, 12, *when, tzinfo=dt.timezone.utc).timestamp() for when in ((23, 16), (22, 0))]
+        rows = [[midnight - 86_400, 90.0, 90.0, 90.0, 90.0, 1.0, 90.0, 1], [midnight, 100.0, 100.0, 100.0, 100.0, 1.0, 100.0, 1]]
+        two, one = (recent.told(rows, recent.asked(number * 86_400, bar_size='1 day'), now, number * 86_400) for number in (2, 1))
+        assert [row[0] for row in two['rows']] == ['2026-12-21', '2026-12-22'] and two['summary']['change_pct'] == 11.111 and [row[0] for row in one['rows']] == ['2026-12-22']
+    finally:
+        monkeypatch.undo()
+        time.tzset()
+
+
+def test_trades_that_are_all_unreported_have_no_prices_of_the_tape():
+    said = recent.told([[NOW - 9, 50.0, 5.0, 'X', recent.ODD], [NOW - 8, 100.0, 7.0, 'X', recent.ODD]], recent.asked(10, ticks=True), NOW, 10)
+    assert not {'first', 'last', 'high', 'low', 'change_pct'} & set(said['summary']) and said['summary']['volume'] == 12 and '2 of the trades are unreported' in said['notes'][0]
 
 
 @pytest.mark.parametrize('of, row', [({'ticks': True}, lambda at: [at, 10.0, 1.0, 'X', '']), ({'bar_size': '5 secs'}, lambda at: [at, 10.0, 10.0, 10.0, 10.0, 1.0, 10.0, 1])])
@@ -192,7 +213,8 @@ def test_a_market_that_is_closed_is_asked_once_and_nothing_is_nothing():
     said = _asked(ib, 60)
     assert len(ib.asked) == 1 and said['whole'] is True and 118 <= len(said['rows']) <= 122
     ib.first = -1.0
-    assert _asked(ib, 60) == {'rows': [], 'whole': True, 'said': []}
+    nothing = _asked(ib, 60)
+    assert (nothing['rows'], nothing['whole'], nothing['said']) == ([], True, []) and abs(nothing['at'] - time.time()) < 5
 
 
 # ── the command ──────────────────────────────────────────────────────────────

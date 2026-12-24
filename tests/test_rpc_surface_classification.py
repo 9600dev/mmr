@@ -247,6 +247,7 @@ TRADER_ENDPOINTS: Dict[str, Row] = {
     'diagnose_portfolio_feed': _row(READ, 'diagnose_portfolio_feed'),
     'get_history_bars': _row(READ, 'get_history_bars'),
     'get_recent': _row(READ, 'get_recent', 'routable_contract'),
+    'get_glance': _row(READ, 'get_glance', 'routable_contract'),
     'get_news_headlines': _row(READ, 'get_news_headlines'),
     'execution_snapshot': _row(READ, 'execution_snapshot'),
     'check_order_margin': _row(READ, 'check_order_margin', 'routable_contract'),   # a what-if; never transmits
@@ -324,7 +325,7 @@ def test_every_endpoint_is_classified(api_class):
 
 def test_the_surface_is_the_size_it_was_counted_at():
     assert {api.__name__: len(_walked(api)) for api in APIS} == {
-        'DataServiceApi': 4, 'StrategyServiceApi': 10, 'TraderServiceApi': 65, 'TriggerServiceApi': 11}
+        'DataServiceApi': 4, 'StrategyServiceApi': 10, 'TraderServiceApi': 66, 'TriggerServiceApi': 11}
 
 
 def test_exactly_two_endpoints_may_open_exposure():

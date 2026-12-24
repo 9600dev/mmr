@@ -1075,7 +1075,11 @@ def _print_glance(said: dict) -> None:
     quote = f'  bid {said["bid"]} ask {said["ask"]} (spread {said["spread_pct"]}%)' if said['bid'] and said['ask'] else ''
     print_df(pd.DataFrame(in_words(said), columns=['', 'change', 'low', 'high', 'in range', 'volume', 'vs usual', 'moves/day']),
              title=f'{said["symbol"]} ({said["exchange"]}, {_unit_in_words(said)})  {said["price"]}{quote}')
-    _print_words('  '.join(f'{name.replace("_", " ")}: {value}' for name, value in said['trend'].items() if value is not None), 'dim')
+    if session := said.get('session'):
+        day = said['usual_day']
+        _print_words(f'session: {session["day"]} ({session["is"]}), close before it {session["close_before_it"]}, opened {session["opened_pct"]:+.2f}%' + (f', closed {session["close"]}' if 'close' in session else '')
+                     + (f'; on a usual day {day["volume"]:,}' if day['volume'] else '') + (f', worth {day["worth"]:,} {said["currency"]}' if day['worth'] else ''), 'dim')
+    _print_words('  '.join(f'{name.replace("_", " ")}: {value}' for name, value in said.get('trend', {}).items() if value is not None), 'dim')
     for note in said.get('notes', []):
         _print_words(f'note: {note}', 'yellow')
 
@@ -1916,12 +1920,20 @@ def build_parser() -> argparse.ArgumentParser:
                                'Diagnoses the "MarginUsed non-zero but positions=0" bug.')
 
     # market-hours
-    sub.add_parser('market-hours', aliases=['mh'], help='Show market open/close status',
+    hours_p = sub.add_parser('market-hours', aliases=['mh'], help='Show market open/close status',
                    epilog='Examples:\n'
                           '  market-hours\n'
-                          '  market-hours --sessions     # its hours, the next ones, breaks, short days and holidays',
-                   formatter_class=fmt).add_argument('--sessions', action='store_true', default=False,
-                                                     help='The hours of this session and the next of every market, futures included, in its own time and in yours')
+                          '  market-hours --sessions     # of every market, its hours, the next ones, breaks, short days and holidays\n'
+                          '  market-hours BHP --exchange ASX                # what IBKR states for one instrument\n'
+                          '  market-hours MES --expiration 2027-03',
+                   formatter_class=fmt)
+    hours_p.add_argument('symbol', type=_ticker_arg, nargs='?', default=None, help='The hours that IBKR states for this instrument (needs trader_service)')
+    hours_p.add_argument('--sessions', action='store_true', default=False, help='The hours of this session and the next of every market, futures included, in its own time and in yours')
+    hours_p.add_argument('--sectype', type=_sectype_arg, default='STK', help='Security type (STK, IND, FUT, CASH, ...)')
+    hours_p.add_argument('--multiplier', default='', help=_MULTIPLIER_HELP)
+    hours_p.add_argument('--expiration', '-e', default=None, help='Of a future: its contract month (2027-03), or its last trade date')
+    hours_p.add_argument('--exchange', default='', help='Exchange hint (e.g. ASX, SEHK)')
+    hours_p.add_argument('--currency', default='', help='Currency hint (e.g. AUD, HKD)')
 
     # logs
     logs_p = sub.add_parser('logs', help='View service logs (errors/warnings by default)',
@@ -4163,18 +4175,27 @@ def _dispatch(mmr: MMR, args: argparse.Namespace) -> bool:
         elif cmd == 'diagnose':
             _handle_diagnose(mmr, args)
 
+        elif cmd in ('market-hours', 'mh') and args.symbol:
+            asked, kind = _named_future(mmr, args)
+            result = mmr.trading_hours(asked, exchange=args.exchange, currency=args.currency, sec_type=kind)
+            if _json_mode:
+                print(_json_dumps({'data': result, 'title': f'Trading hours: {args.symbol}'}))
+            else:
+                print_dict({name: '\n'.join(value) if isinstance(value, list) else value for name, value in result.items()}, title=f'{result["symbol"]} ({result["exchange"]}, {result["currency"]}), as IBKR states it')
+
         elif cmd in ('market-hours', 'mh') and args.sessions:
             import datetime
             from trader.data import trading_windows
             now = datetime.datetime.now().astimezone()
             told = trading_windows.windows(now)
             if _json_mode:
-                print(_json_dumps({'data': {'time': trading_windows.moment(now), 'markets': told, 'currencies': trading_windows.CURRENCIES}, 'title': 'Market sessions'}))
+                print(_json_dumps({'data': {'time': trading_windows.moment(now), 'markets': told, 'currencies': trading_windows.CURRENCIES, 'one_instrument': trading_windows.FUTURES}, 'title': 'Market sessions'}))
             else:
                 _print_words(trading_windows.moment(now), 'bold')
                 for each in told:
                     _print_words(trading_windows.in_words(each), 'green' if each.get('now') == 'open' else '')
                 _print_words(trading_windows.CURRENCIES, '')
+                _print_words(trading_windows.FUTURES, 'dim')
 
         elif cmd in ('market-hours', 'mh'):
             rows = mmr.market_hours()
@@ -21142,6 +21163,8 @@ def main():
                 is_local = True
         if cmd == 'triggers':
             is_local = True             # its own service answers
+        if cmd in ('market-hours', 'mh') and args.symbol:
+            is_local = False            # what IBKR states for one instrument is asked of IBKR
         # Snapshot commands routed via TwelveData (or any non-ib source) skip
         # trader_service entirely — they hit a REST endpoint directly.
         if cmd in ('snapshot', 'snap', 'snapshot-batch') and _effective_snapshot_source(args) != 'ib':

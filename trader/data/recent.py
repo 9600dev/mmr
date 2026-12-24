@@ -47,6 +47,13 @@ def asked(seconds: float, sec_type: str = 'STK', bar_size: str = '', ticks: bool
     return Asked(TRADES if traded else MIDPOINT, size[0], f'{max(30, math.ceil(seconds))} S' if seconds <= 86_400 else f'{math.ceil(seconds / 86_400)} D')
 
 
+def regular_days(sec_type: str, currency: str = '') -> bool:
+    """Whether the daily bars of it are asked for as the regular session alone. Of a future, a currency and metal a day is a trading day, evening
+    before included; and IB counts the closing auctions of Sydney and London as outside the regular hours, so that the close of those is not
+    the official one (OBM 1.42 for 1.415 and LLOY 93.98 for 94.14 on 2026-12-23)."""
+    return sec_type.upper() in ('STK', 'IND', 'OPT', 'WAR') and currency.upper() not in ('AUD', 'GBP')
+
+
 def bar_row(bar: Any) -> List[Any]:
     """``[epoch, open, high, low, close, volume, average, count]`` of a bar of IB. A day is the midnight of its date in UTC. What IB does not state is None."""
     from trader.common.ib_compat import num
@@ -103,24 +110,23 @@ def _figure(value: float) -> float:
 
 
 def told(rows: Sequence[Sequence[Any]], of: Asked, now: float, seconds: float, whole: bool = True) -> Dict[str, Any]:
-    """``rows``: those of ``bar_row`` or ``tick_row``, the oldest first; those before the last ``seconds`` are left out. ``whole``: false if
+    """``now``: when they were asked for. ``rows``: those of ``bar_row`` or ``tick_row``, the oldest first; those before the last ``seconds`` are left out. ``whole``: false if
     they do not reach back that far."""
     step = next((each[1] for each in SIZES if each[0] == of.bar_size), 0)
     if not rows:
         raise ValueError('there is nothing to tell of')
     newest, start, notes = rows[-1][0] + step, begins(rows, now, seconds, step), []
     daily = of.bar_size == '1 day'                           # its bars are of a session, and of no moment of it
-    if daily:
-        first = _day(start) if start == now - seconds else dt.datetime.fromtimestamp(start, dt.timezone.utc).date().isoformat()
-        rows = [row for row in rows if _session(row[0]) >= first]
-    else:
-        rows = [row for row in rows if row[0] + step > start or (not step and row[0] == start)]
+    rows = [row for row in rows if row[0] + step > start or (not step and row[0] == start)]          # of days: those that were not over then, anywhere the same
+    if not daily:
         if newest <= now - seconds:
             notes.append(f'nothing came in the last {_long(seconds)}: this is the last {_long(seconds)} before {_stamp(newest)}, {_long(now - newest)} ago')
         elif now - newest > 120:
             notes.append(f'the newest is {_long(now - newest)} old: nothing came since, the market is closed, or this account has no live data for it')
         if step and rows[0][0] < start - 1:
             notes.append(f'the first bar began {_long(start - rows[0][0])} before that time')
+        if step >= 60 and newest > now + 1:
+            notes.append(f'the last bar is not over: it has {_long(newest - now)} to go')
     days = _day(rows[0][0]) != _day(rows[-1][0])
 
     def at(epoch: float) -> str:
@@ -155,7 +161,7 @@ def told(rows: Sequence[Sequence[Any]], of: Asked, now: float, seconds: float, w
     if len(listed) > SHOWN:
         notes.append(f'the newest {SHOWN} of {len(listed)} are listed; the summary is of all of them')
         listed = listed[-SHOWN:]
-    return {'of': kind, 'from': _session(rows[0][0]) if daily else _stamp(rows[0][0]), 'to': _session(rows[-1][0]) if daily else _stamp(rows[-1][0] + step), 'summary': summary,
+    return {'of': kind, 'from': _session(rows[0][0]) if daily else _stamp(rows[0][0]), 'to': _session(rows[-1][0]) if daily else _stamp(min(rows[-1][0] + step, max(now, rows[-1][0]))), 'summary': summary,
             **({'notes': notes} if notes else {}), 'columns': columns, 'rows': listed}
 
 
@@ -180,11 +186,11 @@ def _of_bars(rows: Sequence[Sequence[Any]], at: Callable[[float], str]) -> Dict[
 
 
 def _of_ticks(rows: Sequence[Sequence[Any]], traded: bool, at: Callable[[float], str]) -> Dict[str, Any]:
-    told_of = [row for row in rows if not row[4]] or rows
-    said = _moved(told_of[0][1], told_of[-1][1], ((row[0], row[1]) for row in told_of), ((row[0], row[1]) for row in told_of), at)
+    told_of = [row for row in rows if not row[4]]
+    said = _moved(told_of[0][1], told_of[-1][1], ((row[0], row[1]) for row in told_of), ((row[0], row[1]) for row in told_of), at) if told_of else {}
     if not traded:
         return {**said, 'changes': len(rows)}
-    volume, up, down, before, side = sum(row[2] or 0 for row in rows), 0.0, 0.0, told_of[0][1], 0
+    volume, up, down, before, side = sum(row[2] or 0 for row in rows), 0.0, 0.0, told_of[0][1] if told_of else 0.0, 0
     for row in rows:                                         # a trade at the price before it belongs to the side of that one, and so does an unreported one
         if not row[4]:
             side, before = 1 if row[1] > before else -1 if row[1] < before else side, row[1]

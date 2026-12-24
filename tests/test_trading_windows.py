@@ -33,10 +33,28 @@ def test_the_evening_before_christmas_eve():
         'sessions': [{'day': 'Thu 2026-12-24', 'hours': '09:30-13:00', 'here': 'Thu 07:30-11:00', 'before_and_after': '04:00-17:00', 'short': True},
                      {'day': 'Mon 2026-12-28', 'hours': '09:30-16:00', 'here': 'Mon 07:30-14:00', 'before_and_after': '04:00-20:00'}]}
     sydney = _of(EVE, 'Sydney')
-    assert (sydney['now'], sydney['until'], sydney['minutes_left'], sydney['no_session']) == ('open', '14:10', 41, ['Fri 2026-12-25', 'Mon 2026-12-28']) and sydney['sessions'][0]['short'] and sydney['sessions'][1]['day'] == 'Tue 2026-12-29'
+    assert (sydney['now'], sydney['until'], sydney['minutes_left'], sydney['no_session']) == ('open', '14:00', 31, ['Fri 2026-12-25', 'Mon 2026-12-28']) and sydney['sessions'][0]['short'] and sydney['sessions'][1]['day'] == 'Tue 2026-12-29'
     assert trading_windows.in_words(sydney) == (
-        'Sydney (ASX): OPEN until 14:10 (41 minutes), it is Thu 13:29 there. Regular hours: Thu 2026-12-24 10:00-14:10 (a SHORT day) = Wed 16:00-20:10 here; Tue 2026-12-29 10:00-16:10 = Mon 16:00-22:10 here. '
-        'No session on Fri 2026-12-25, Mon 2026-12-28. The last ten minutes are the closing auction, continuous trading ends before them')
+        'Sydney (ASX): OPEN until 14:00 (31 minutes), it is Thu 13:29 there. Regular hours: Thu 2026-12-24 10:00-14:00 (a SHORT day, then an auction until 14:10) = Wed 16:00-20:00 here; '
+        'Tue 2026-12-29 10:00-16:00 (then an auction until 16:10) = Mon 16:00-22:00 here. No session on Fri 2026-12-25, Mon 2026-12-28. '
+        'It opens in stages in its first ten minutes; for about ten minutes after the auction orders can still match at the closing price')
+
+
+@pytest.mark.parametrize('market, zone, day, hour, minute, now, until', [
+    ('Sydney', 'Australia/Sydney', 23, 15, 59, 'open', '16:00'), ('Sydney', 'Australia/Sydney', 23, 16, 0, 'closing auction', '16:10'), ('Sydney', 'Australia/Sydney', 23, 16, 10, 'closed', 'Thu 10:00'),
+    ('Tokyo', 'Asia/Tokyo', 23, 15, 24, 'open', '15:25'), ('Tokyo', 'Asia/Tokyo', 23, 15, 28, 'closing auction', '15:30'), ('Hong Kong', 'Asia/Hong_Kong', 24, 12, 4, 'closing auction', '12:10'),
+    ('Hong Kong', 'Asia/Hong_Kong', 23, 12, 4, 'paused', '13:00'), ('London', 'Europe/London', 24, 12, 32, 'closing auction', '12:35')])
+def test_a_closing_auction_is_neither_open_nor_closed(market, zone, day, hour, minute, now, until):
+    said = _of(dt.datetime(2026, 12, day, hour, minute, tzinfo=ZoneInfo(zone)), market)
+    assert (said['now'], said['until']) == (now, until) and ('no continuous trading' in trading_windows.in_words(said)) is (now == 'closing auction')
+
+
+def test_the_futures_of_an_exchange_close_at_different_minutes_on_a_short_day():
+    """MES 12:15 and ZC 12:05, by IBKR; the calendar has 12:00 for both. The minute is not said as if it were known."""
+    said = _of(EVE, 'futures on US')
+    assert said['about'] and said['sessions'][0]['closes_about'] and 'closes_about' not in said['sessions'][1]
+    words = trading_windows.in_words(said)
+    assert 'OPEN until about Thu 12:00' in words and '(a SHORT day that ends about then)' in words and 'market-hours SYMBOL' in trading_windows.FUTURES
 
 
 def test_a_break_is_no_end_of_the_day():
@@ -76,8 +94,9 @@ def test_they_say_what_the_bars_are_judged_by():
     from trader.data import market_session
     for number in range(0, 21 * 96, 7):
         now = dt.datetime(2026, 12, 14, tzinfo=dt.timezone.utc) + dt.timedelta(minutes=15 * number)
-        for (_name, calendar, _zone), said in zip(trading_windows.MARKETS[:8], trading_windows.windows(now, DENVER)):
-            assert (said['now'] == 'open') is market_session.in_regular_session(now, calendar), (now, calendar)
+        for (_name, calendar, _zone, (_within, beyond), *_), said in zip(trading_windows.MARKETS[:8], trading_windows.windows(now, DENVER)):
+            judged = market_session.in_regular_session(now, calendar)
+            assert (said['now'] == 'open') is judged or (said['now'] == 'closing auction' and (judged or beyond)), (now, calendar)
 
 
 def test_a_calendar_that_cannot_be_read_takes_no_other_with_it(monkeypatch):
@@ -93,8 +112,8 @@ def test_the_prompt_has_the_time_and_every_market():
     said = briefing.prompt('desk', {'now': EVE.isoformat(), 'call': 1, 'signals': []}, [])
     document = json.loads(said[said.rindex('\n{\n'):])
     assert document['time'].endswith('02:29 UTC') and document['time'].startswith('Wednesday 2026-12-23 ') or document['time'].startswith('Thursday 2026-12-24 ')
-    assert len(document['markets']) == len(trading_windows.MARKETS) + 1 and any(line.startswith('Sydney (ASX): OPEN until 14:10 (41 minutes)') for line in document['markets'])
-    assert sum(map(len, document['markets'])) < 4_000 and '`time` and `markets`' in said and '--sessions' in said
+    assert len(document['markets']) == len(trading_windows.MARKETS) + 2 and any(line.startswith('Sydney (ASX): OPEN until 14:00 (31 minutes)') for line in document['markets'])
+    assert sum(map(len, document['markets'])) < 4_200 and '`time` and `markets`' in said and '--sessions' in said
     broken = briefing.prompt('desk', {'now': 'no time', 'call': 1, 'signals': []}, [])
     assert 'when they trade could not be read (ValueError)' in broken
 
@@ -105,3 +124,34 @@ def test_the_command(monkeypatch, capsys, json_mode):
     cli._dispatch(SimpleNamespace(), cli.build_parser().parse_args([*(['--json'] if json_mode else []), 'market-hours', '--sessions']))
     out = capsys.readouterr().out
     assert (len(json.loads(out)['data']['markets']) == len(trading_windows.MARKETS)) if json_mode else all(name.split(' (')[0] in out for name, *_ in trading_windows.MARKETS)
+
+
+# ── one instrument ───────────────────────────────────────────────────────────
+
+MES = ('20261222:1700-20261223:1600;20261223:1700-20261224:1215;20261225:CLOSED;20261227:1700-20261228:1600', '20261223:0830-20261223:1600;20261224:0830-20261224:1215;20261225:CLOSED;20261228:0830-20261228:1600', 'US/Central')
+
+
+def test_what_ibkr_states_for_one_instrument():
+    said = trading_windows.of_instrument(*MES, EVE, DENVER)
+    assert said == {'now': 'trading outside its regular hours', 'there': 'Wed 20:29 (US/Central)', 'until': 'Thu 12:15', 'minutes_left': 946,
+                    'regular_hours': ['Thu 12-24 08:30-12:15 = Thu 07:30-Thu 11:15 here', 'Mon 12-28 08:30-16:00 = Mon 07:30-Mon 15:00 here'],
+                    'all_hours': ['Wed 12-23 17:00-Thu 12:15 = Wed 16:00-Thu 11:15 here', 'Sun 12-27 17:00-Mon 16:00 = Sun 16:00-Mon 15:00 here'], 'closed_on': ['Fri 2026-12-25']}
+    assert trading_windows.of_instrument(*MES, EVE + dt.timedelta(hours=14), DENVER)['now'] == 'regular hours' and trading_windows.of_instrument(*MES, EVE - dt.timedelta(hours=4), DENVER)['until'] == 'Wed 17:00'
+    for wrong, says in ((('', '', 'US/Central'), 'states no hours'), ((MES[0], MES[1], 'Nowhere/Else'), 'time zone that is not known'), (('20261223:1700', '', 'US/Central'), 'not enough values'), (('20261223:1700-20261223:1600', '', 'US/Central'), 'is no time')):
+        with pytest.raises(ValueError, match=says):
+            trading_windows.of_instrument(*wrong, EVE, DENVER)
+
+
+def test_the_command_for_one_instrument_asks_ibkr_and_not_the_catalogue(monkeypatch, capsys):
+    from trader.sdk import MMR
+    from ib_async import Contract
+    asked = []
+    service = SimpleNamespace(is_setup=True, rpc=lambda return_type=None: SimpleNamespace(resolve_contract=lambda contract: asked.append(contract.conId) or [
+        SimpleNamespace(conId=7, tradingHours='20261224:CLOSED', liquidHours='', timeZoneId='Japan'), SimpleNamespace(conId=8, tradingHours=MES[0], liquidHours=MES[1], timeZoneId=MES[2])]))
+    mmr = MMR.__new__(MMR)
+    mmr._client, mmr._resolve_contract = service, lambda symbol, **_how: Contract(conId=8, symbol=symbol, secType='FUT', exchange='CME', currency='USD')
+    monkeypatch.setattr('trader.sdk.consume', lambda answer: answer)
+    monkeypatch.setattr(cli, '_json_mode', True)
+    cli._dispatch(mmr, cli.build_parser().parse_args(['--json', 'market-hours', 'MES', '--sectype', 'FUT']))
+    said = json.loads(capsys.readouterr().out)['data']
+    assert asked == [8] and said['symbol'] == 'MES' and said['closed_on'] == ['Fri 2026-12-25']

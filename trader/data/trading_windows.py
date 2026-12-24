@@ -2,8 +2,10 @@
 in the time of this machine. Breaks, short days, holidays and what trades before and after the regular hours are in it.
 
 For the prompt of a called LLM and `mmr market-hours --sessions`. Of the calendars that decide which bars a strategy sees
-(``trader.data.market_session``) and no second opinion on them; no order is judged by this. What a calendar does not know is a
-session that an exchange cancelled this morning, and the hours of one instrument that has its own.
+(``trader.data.market_session``), with the closing auctions beside them; no order is judged by this. What a calendar does not know
+is a session that an exchange cancelled this morning, and the hours of one instrument: of that ``of_instrument`` reads what IBKR
+says (`mmr market-hours SYMBOL`). On a short day the futures of one exchange close at different minutes (24 December 2026:
+MES 12:15, ZC 12:05, and the calendar has 12:00 for both), so theirs are "about".
 """
 
 from __future__ import annotations
@@ -15,12 +17,22 @@ from functools import lru_cache
 from typing import Any, Dict, List, NamedTuple, Optional, Tuple
 from zoneinfo import ZoneInfo
 
-# What it is called, the calendar, its time zone.
-MARKETS: Tuple[Tuple[str, str, str], ...] = (
-    ('New York (NYSE, NASDAQ, ARCA)', 'NYSE', 'America/New_York'), ('Toronto (TSE)', 'TSX', 'America/Toronto'), ('Sydney (ASX)', 'ASX', 'Australia/Sydney'), ('Tokyo (TSEJ)', 'XTKS', 'Asia/Tokyo'),
-    ('Hong Kong (SEHK)', 'HKEX', 'Asia/Hong_Kong'), ('London (LSE)', 'LSE', 'Europe/London'), ('Frankfurt (IBIS)', 'XFRA', 'Europe/Berlin'), ('Paris (SBF)', 'XPAR', 'Europe/Paris'),
-    ('futures on US indices (ES, MES, NQ)', 'CME_Equity', 'America/Chicago'), ('gold and silver futures (GC, SI)', 'CMEGlobex_GC', 'America/Chicago'),
-    ('oil futures (CL)', 'CMEGlobex_CL', 'America/Chicago'), ('grain futures (ZC, ZW, ZS)', 'CME_Agriculture', 'America/Chicago'))
+class Market(NamedTuple):
+    name: str
+    calendar: str
+    zone: str
+    auction: Tuple[int, int] = (0, 0)                        # minutes of the closing auction: at the end of the calendar's hours, and after them
+    besides: str = ''
+    about: bool = False                                      # its products close at different minutes on a short day
+
+
+MARKETS: Tuple[Market, ...] = (
+    Market('New York (NYSE, NASDAQ, ARCA)', 'NYSE', 'America/New_York'), Market('Toronto (TSE)', 'TSX', 'America/Toronto'),
+    Market('Sydney (ASX)', 'ASX', 'Australia/Sydney', (10, 0), 'It opens in stages in its first ten minutes; for about ten minutes after the auction orders can still match at the closing price'),
+    Market('Tokyo (TSEJ)', 'XTKS', 'Asia/Tokyo', (5, 0)), Market('Hong Kong (SEHK)', 'HKEX', 'Asia/Hong_Kong', (0, 10)), Market('London (LSE)', 'LSE', 'Europe/London', (0, 5)),
+    Market('Frankfurt (IBIS)', 'XFRA', 'Europe/Berlin', (0, 5)), Market('Paris (SBF)', 'XPAR', 'Europe/Paris', (0, 5)),
+    Market('futures on US indices (ES, MES, NQ)', 'CME_Equity', 'America/Chicago', about=True), Market('gold and silver futures (GC, SI)', 'CMEGlobex_GC', 'America/Chicago', about=True),
+    Market('oil futures (CL)', 'CMEGlobex_CL', 'America/Chicago', about=True), Market('grain futures (ZC, ZW, ZS)', 'CME_Agriculture', 'America/Chicago', about=True))
 AHEAD = 14                                                   # days that are looked at: Tokyo is closed for six at the new year
 
 
@@ -49,13 +61,16 @@ def _sessions(calendar: str, first: dt.date) -> Tuple[Session, ...]:
     return tuple(found)
 
 
-def _state(sessions: Tuple[Session, ...], now: dt.datetime) -> Tuple[str, Optional[dt.datetime]]:
+def _state(sessions: Tuple[Session, ...], now: dt.datetime, auction: Tuple[int, int]) -> Tuple[str, Optional[dt.datetime]]:
     """What it is doing, and until when."""
+    within, beyond = (dt.timedelta(minutes=each) for each in auction)
     for each in sessions:
         if each.pause and each.pause[0] <= now < each.pause[1]:
             return 'paused', each.pause[1]
-        if each.opens <= now < each.closes:
-            return 'open', each.pause[0] if each.pause and now < each.pause[0] else each.closes
+        if each.opens <= now < each.closes - within:
+            return 'open', each.pause[0] if each.pause and now < each.pause[0] else each.closes - within
+        if each.closes - within <= now < each.closes + beyond:
+            return 'closing auction', each.closes + beyond
         if each.before <= now < each.opens:
             return 'before hours', each.opens
         if each.closes <= now < each.after:
@@ -71,8 +86,8 @@ def windows(now: dt.datetime, here: Optional[dt.tzinfo] = None, number: int = 2)
         raise ValueError('a moment without its zone is none')
     now = now.astimezone(dt.timezone.utc)
     told: List[Dict[str, Any]] = []
-    for name, calendar, zone in MARKETS:
-        there = ZoneInfo(zone)
+    for name, calendar, zone, auction, _besides, about in MARKETS:
+        there, (within, beyond) = ZoneInfo(zone), (dt.timedelta(minutes=each) for each in auction)
 
         def at(moment: dt.datetime, day: Optional[dt.date] = None, where: Optional[dt.tzinfo] = there) -> str:
             local = moment.astimezone(where)
@@ -80,26 +95,29 @@ def windows(now: dt.datetime, here: Optional[dt.tzinfo] = None, number: int = 2)
         try:
             sessions = _sessions(calendar, now.astimezone(there).date() - dt.timedelta(3))
             usual = Counter(each.closes.astimezone(there).time() for each in sessions).most_common(1)[0][0]
-            state, until = _state(sessions, now)
-            coming = [each for each in sessions if each.after > now][:number]
-            listed = [{'day': f'{each.day:%a %Y-%m-%d}', 'hours': f'{at(each.opens, each.day)}-{at(each.closes, each.opens.astimezone(there).date())}', 'here': f'{at(each.opens, None, here)}-{at(each.closes, each.opens.astimezone(here).date(), here)}',
-                       **({'pause': f'{at(each.pause[0], each.day)}-{at(each.pause[1], each.day)}'} if each.pause else {}),
-                       **({'before_and_after': f'{at(each.before, each.day)}-{at(each.after, each.day)}'} if each.before < each.opens or each.after > each.closes else {}),
-                       **({'short': True} if each.closes.astimezone(there).time() < usual else {})} for each in coming]
+            state, until = _state(sessions, now, auction)
+            coming = [each for each in sessions if max(each.after, each.closes + beyond) > now][:number]
+            listed = []
+            for each in coming:
+                ends, short = each.closes - within, each.closes.astimezone(there).time() < usual
+                listed.append({
+                    'day': f'{each.day:%a %Y-%m-%d}', 'hours': f'{at(each.opens, each.day)}-{at(ends, each.opens.astimezone(there).date())}', 'here': f'{at(each.opens, None, here)}-{at(ends, each.opens.astimezone(here).date(), here)}',
+                    **({'pause': f'{at(each.pause[0], each.day)}-{at(each.pause[1], each.day)}'} if each.pause else {}), **({'closing_auction_until': at(each.closes + beyond, each.day)} if any(auction) else {}),
+                    **({'before_and_after': f'{at(each.before, each.day)}-{at(each.after, each.day)}'} if each.before < each.opens or each.after > each.closes else {}),
+                    **({'short': True} if short else {}), **({'closes_about': True} if short and about else {})})
             days = {each.day for each in sessions}
             first, last = now.astimezone(there).date(), coming[-1].day if coming else now.astimezone(there).date()
             none = [day for day in (first + dt.timedelta(number) for number in range((last - first).days + 1)) if day.weekday() < 5 and day not in days]
             told.append({'market': name, 'there': f'{now.astimezone(there):%a %H:%M}', 'now': state, **({'until': at(until, now.astimezone(there).date()), 'minutes_left': math.ceil((until - now).total_seconds() / 60)} if until else {}),
+                         **({'about': True} if about and state == 'open' and listed[0].get('short') else {}),
                          'sessions': listed, **({'no_session': [f'{day:%a %Y-%m-%d}' for day in none]} if none else {})})
         except Exception as ex:                              # noqa: BLE001 - the others are told all the same
             told.append({'market': name, 'error': f'its hours could not be read ({type(ex).__name__})'})
     return told
 
 
-_NOW = {'open': 'OPEN until {until}', 'paused': 'in its break until {until}', 'before hours': 'before its regular hours, which begin {until}', 'after hours': 'after its regular hours, trading until {until}',
-        'overnight': 'overnight trading (limit orders only) until {until}', 'closed': 'closed until {until}'}
-# What the calendar has in its hours, and is no trading as at other times.
-_BESIDES = {'Sydney (ASX)': 'The last ten minutes are the closing auction, continuous trading ends before them'}
+_NOW = {'open': 'OPEN until {until}', 'paused': 'in its break until {until}', 'closing auction': 'in its closing auction until {until}, no continuous trading', 'before hours': 'before its regular hours, which begin {until}',
+        'after hours': 'after its regular hours, trading until {until}', 'overnight': 'overnight trading (limit orders only) until {until}', 'closed': 'closed until {until}'}
 
 
 def in_words(told: Dict[str, Any]) -> str:
@@ -108,15 +126,16 @@ def in_words(told: Dict[str, Any]) -> str:
         return f'{told["market"]}: {told["error"]}'
 
     def session(each: Dict[str, Any]) -> str:
-        more = [f'{words} {each[name]}' for name, words in (('pause', 'break'), ('before_and_after', 'extended hours')) if name in each]
-        more = ['a SHORT day'] * ('short' in each) + more
+        more = [f'{words} {each[name]}' for name, words in (('pause', 'break'), ('closing_auction_until', 'then an auction until'), ('before_and_after', 'extended hours')) if name in each]
+        more = ['a SHORT day' + ' that ends about then' * ('closes_about' in each)] * ('short' in each) + more
         return f'{each["day"]} {each["hours"]}' + (f' ({", ".join(more)})' if more else '') + f' = {each["here"]} here'
-    left = told.get('minutes_left', 0)
-    return (f'{told["market"]}: {_NOW[told["now"]].format(until=told.get("until", "it is known when"))}' + (f' ({left} minute{"s" * (left != 1)})' if 0 < left < 120 else f' ({left / 60:.0f} hours)' if left else '')
+    left, besides = told.get('minutes_left', 0), {each.name: each.besides for each in MARKETS}.get(told['market'])
+    return (f'{told["market"]}: {_NOW[told["now"]].format(until="about " * ("about" in told) + told.get("until", "it is known when"))}' + (f' ({left} minute{"s" * (left != 1)})' if 0 < left < 120 else f' ({left / 60:.0f} hours)' if left else '')
             + f', it is {told["there"]} there. Regular hours: ' + ('; '.join(map(session, told['sessions'])) or 'none in two weeks')
-            + (f'. No session on {", ".join(told["no_session"])}' if told.get('no_session') else '') + (f'. {_BESIDES[told["market"]]}' if told['market'] in _BESIDES else ''))
+            + (f'. No session on {", ".join(told["no_session"])}' if told.get('no_session') else '') + (f'. {besides}' if besides else ''))
 
 
+FUTURES = 'of any future, and of any share whose hours matter to the minute: `market-hours SYMBOL`, with --sectype FUT --expiration 2027-03 for a future, has the hours that IBKR states for it'
 CURRENCIES = 'currency pairs (IDEALPRO): Sunday 17:15 to Friday 17:00 New York time, with a pause of 15 minutes every day at 17:00; not on Christmas and New Year\'s Day'
 
 
@@ -125,3 +144,44 @@ def moment(now: dt.datetime, here: Optional[dt.tzinfo] = None) -> str:
     local = now.astimezone(here)
     offset = local.strftime('%z')
     return f'{local:%A %Y-%m-%d %H:%M} {local:%Z} (UTC{offset[:3]}:{offset[3:5]}), {local.astimezone(dt.timezone.utc):%H:%M} UTC'
+
+
+# ── one instrument, as IBKR states it ────────────────────────────────────────
+
+def _stretches(stated: str, there: dt.tzinfo) -> Tuple[List[Tuple[dt.datetime, dt.datetime]], List[str]]:
+    """``20261223:1700-20261224:1215;20261225:CLOSED``: when it trades, and the days on which it does not. ``ValueError`` for anything else."""
+    trades, closed = [], []
+    for part in filter(None, str(stated or '').split(';')):
+        if part.endswith(':CLOSED'):
+            closed.append(f'{dt.datetime.strptime(part[:8], "%Y%m%d"):%a %Y-%m-%d}')
+            continue
+        begins, ends = (dt.datetime.strptime(each, '%Y%m%d:%H%M').replace(tzinfo=there).astimezone(dt.timezone.utc) for each in part.split('-'))
+        if not begins < ends:
+            raise ValueError(f'{part!r} is no time')
+        trades.append((begins, ends))
+    return sorted(trades), closed
+
+
+def zone_of(name: Any) -> dt.tzinfo:
+    try:
+        return ZoneInfo(str(name or ''))
+    except Exception:                                        # noqa: BLE001 - whatever ZoneInfo makes of a name that is none
+        raise ValueError(f'IBKR states its hours in a time zone that is not known here ({name!r})') from None
+
+
+def of_instrument(trading: str, regular: str, zone: str, now: dt.datetime, here: Optional[dt.tzinfo] = None, number: int = 4) -> Dict[str, Any]:
+    """``tradingHours`` and ``liquidHours`` of IBKR's contract details, from ``now`` on. ``ValueError`` if they cannot be read."""
+    there = zone_of(zone)
+    if not trading:
+        raise ValueError('IBKR states no hours for it')
+    now = now.astimezone(dt.timezone.utc)
+
+    def span(each: Tuple[dt.datetime, dt.datetime]) -> str:
+        begins, ends, from_here, to_here = (moment.astimezone(where) for where in (there, here) for moment in each)
+        return f'{begins:%a %m-%d %H:%M}-{ends:%H:%M}' * (begins.date() == ends.date()) + f'{begins:%a %m-%d %H:%M}-{ends:%a %H:%M}' * (begins.date() != ends.date()) + f' = {from_here:%a %H:%M}-{to_here:%a %H:%M} here'
+    (all_of_it, closed), (liquid, _closed) = _stretches(trading, there), _stretches(regular, there)
+    current = next((each for each in all_of_it if each[0] <= now < each[1]), None)
+    until = current[1] if current else next((each[0] for each in all_of_it if each[0] > now), None)
+    return {'now': ('regular hours' if any(each[0] <= now < each[1] for each in liquid) else 'trading outside its regular hours') if current else 'closed', 'there': f'{now.astimezone(there):%a %H:%M} ({zone})',
+            **({'until': f'{until.astimezone(there):%a %H:%M}', 'minutes_left': math.ceil((until - now).total_seconds() / 60)} if until else {}),
+            'regular_hours': [span(each) for each in liquid if each[1] > now][:number], 'all_hours': [span(each) for each in all_of_it if each[1] > now][:number], **({'closed_on': closed} if closed else {})}

@@ -271,6 +271,7 @@ def ran(monkeypatch):
     class Ran(list):
         says, wrong = '{"data": 1}', ''
     ran = Ran()
+    command.private.stripped({})                             # git is asked once for the name of this person, by the same function that is replaced here
 
     def run(line, stdout, stderr, **_):
         if line[-1] == 'SLOW':
@@ -1207,7 +1208,7 @@ def test_what_is_attached_is_about_all_that_fired_however_it_is_spelled(ran):
 @pytest.mark.parametrize('says, wrong', [
     ('{"data": {"symbol": "BHP", "conId": 21, "price": 40}}', True), ('{"data": {"symbol": "BHP", "conId": 22, "price": 25}}', False), ('{"data": [{"symbol": "BHP", "conId": 21}, {"symbol": "X", "conId": 9}]}', True),
     ('{"data": [{"symbol": "BHP", "conId": 22}, {"symbol": "X", "conId": 9}]}', False), ('{"data": [], "instrument": {"conId": 21}}', False), ('{"data": {"instrument": {"conId": 21}, "rows": []}}', True),
-    ('{"data": {"symbol": "BHP", "conId": 21, "rows": "' + 'x' * command.ATTACHED_CHARS + '"}}', True), ('{"data": {"headline": "no number"}}', False)])
+    ('{"data": {"symbol": "BHP", "conId": 21, "rows": "' + 'x' * command.ATTACHED_CHARS + '"}}', True), ('{"data": [{"symbol": "X", "conId": 9, "rows": "' + 'x' * command.ATTACHED_CHARS + '"}, {"symbol": "BHP", "conId": 22}]}', False), ('{"data": {"headline": "no number"}}', False)])
 def test_what_is_attached_is_of_the_instrument_that_fired(ran, says, wrong):
     """A trigger for New York's BHP (conId 22) was handed the last minutes of Sydney's: the catalogue has that one, and a command without a currency finds it."""
     ran.says = says

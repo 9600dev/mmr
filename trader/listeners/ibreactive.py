@@ -1924,23 +1924,23 @@ class IBAIORx():
 
     async def get_recent(self, contract: Contract, seconds: float, what: str = 'TRADES', bar_size: str = '', duration: str = '') -> dict:
         """The last ``seconds`` of an instrument, extended hours included (a bar of a day is its regular session): bars, or with no ``bar_size`` every tick.
-        ``{'rows', 'whole', 'said'}``: the rows as ``trader.data.recent.told`` takes them (which leaves out what is older), whether they reach back
-        that far (five thousand ticks at most), and what IB said beside them. A refusal without a row is raised in IB's words."""
+        ``{'rows', 'at', 'whole', 'said'}``: the rows as ``trader.data.recent.told`` takes them (which leaves out what is older), when that was, whether they
+        reach back that far (five thousand ticks at most), and what IB said beside them. A refusal without a row is raised in IB's words."""
         from trader.data import recent
         loop = asyncio.get_running_loop()
         until, now, whole = loop.time() + self.RECENT_WITHIN_S, time.time(), True
         said: List[str] = []
         rows: list = []
         if bar_size:
-            answer = await self._history().bars(contract, duration, bar_size, what, bar_size == '1 day', self.RECENT_WITHIN_S)
+            answer = await self._history().bars(contract, duration, bar_size, what, bar_size == '1 day' and recent.regular_days(contract.secType, contract.currency), self.RECENT_WITHIN_S)
             rows, refused = [recent.bar_row(bar) for bar in answer.rows], answer.said
             if rows and answer.age > 1:
                 said.append(f'asked of IB {answer.age:.0f} seconds ago: it answers the same question once in fifteen seconds')
         else:
-            end, whole, refused = now, False, []
+            end, whole, refused = int(now) + 1, False, []    # the second that a page is asked for up to is not in it
             for _page in range(self.TICK_PAGES):
                 try:
-                    answer = await self._history().ticks(contract, dt.datetime.fromtimestamp(end, dt.timezone.utc), self.TICKS_AT_ONCE, what, max(0.0, until - loop.time()))
+                    answer = await self._history().ticks(contract, end, self.TICKS_AT_ONCE, what, max(0.0, until - loop.time()))
                 except Exception as ex:                      # noqa: BLE001 - what came before it is told, and that it is not all
                     if not rows:
                         raise
@@ -1948,18 +1948,52 @@ class IBAIORx():
                     break
                 refused += answer.said
                 page = [recent.tick_row(tick, what) for tick in answer.rows]
-                # The first second of what was there may have begun before it: it is taken whole from this page.
+                # Its first second is there whole (measured), so nothing is asked for twice; and nothing is told twice if it were.
                 rows = page + [row for row in rows if not page or row[0] > page[-1][0]]
                 whole = page[0][0] < recent.begins(rows, now, seconds) if page else not answer.said
                 if whole or not page:
                     break
-                end = min(page[0][0], end - 1.0)             # a page can end where a session begins, with much before it
+                end = min(int(page[0][0]), end - 1)          # a page can end where a session begins, with much before it
             start = recent.begins(rows, now, seconds)
             rows = [row for row in rows if row[0] >= start]
         if not rows and refused:
             code, text = refused[0]
             raise RuntimeError(f'IB has nothing of it (error {code}): {text}')
-        return {'rows': rows, 'whole': whole, 'said': [*said, *(f'{text} (IB {code})' for code, text in refused)]}
+        return {'rows': rows, 'at': now, 'whole': whole, 'said': [*said, *(f'{text} (IB {code})' for code, text in refused)]}
+
+    async def get_glance(self, contracts: list[Contract]) -> list[dict]:
+        """What `mmr glance` is made of, for all of them at once: ``{'minutes', 'days', 'quote', 'hours', 'at', 'wrong'}`` each. A quote is
+        waited for ``QUOTE_WITHIN_S`` and the rest as long as ``get_recent`` waits; what did not come is in ``wrong``."""
+        from trader.data import glance, recent
+
+        async def one(contract: Contract) -> dict:
+            wrong: List[str] = []
+
+            async def or_none(request, nothing):
+                try:
+                    return await request
+                except Exception as ex:                      # noqa: BLE001 - what there is is told, and what there is not
+                    wrong.append(str(ex) or type(ex).__name__)
+                    return nothing
+
+            async def bars(of: tuple) -> list:
+                return (await self.get_recent(contract, 60.0, recent.asked(60, contract.secType).what, *of))['rows']
+
+            async def quote() -> dict:                       # where nothing is quoted IB is waited for six seconds: that goes on without us
+                asking = asyncio.ensure_future(self.get_snapshots_batch([contract], delayed=True))
+                await asyncio.wait({asking}, timeout=glance.QUOTE_WITHIN_S)
+                if asking.done():
+                    return next(iter(asking.result()), {})
+                asking.add_done_callback(lambda ended: ended.cancelled() or ended.exception())
+                return {}
+
+            async def hours() -> Optional[tuple]:
+                details = await contract_details_within(self.ib, contract, 10.0)
+                stated = next((each for each in details or [] if each.contract is not None and each.contract.conId == contract.conId), None)
+                return None if stated is None else (stated.liquidHours if recent.regular_days(contract.secType, contract.currency) else stated.tradingHours, stated.timeZoneId)
+            minutes, days, quoted, stated = await asyncio.gather(or_none(bars(glance.MINUTES), []), or_none(bars(glance.DAYS), []), or_none(quote(), {}), or_none(hours(), None))
+            return {'minutes': minutes, 'days': days, 'quote': quoted, 'hours': stated, 'at': time.time(), 'wrong': wrong}
+        return list(await asyncio.gather(*(one(contract) for contract in contracts)))
 
     # get_fundamental_data is gone: IBKR no longer serves fundamental data
     # through the TWS API and ib_async 3 removed reqFundamentalData.

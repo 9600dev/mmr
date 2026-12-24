@@ -933,6 +933,13 @@ class TraderServiceApi(RPCHandler):
         return await self.trader.get_recent(whole_market_route(_routed(self.trader, contract)), seconds, what, bar_size, duration)
 
     @rpcmethod
+    async def get_glance(self, contracts: list) -> list[dict]:
+        """What `mmr glance` is made of, for up to twelve instruments at once (``IBAIORx.get_glance``). A read: nothing is stored."""
+        if len(contracts or []) > 12:
+            raise ValueError('at most twelve instruments at once')
+        return await self.trader.get_glance([whole_market_route(_routed(self.trader, contract)) for contract in contracts or []])
+
+    @rpcmethod
     async def get_news_headlines(self, conId: int, provider_codes: str = '',
                                   total_results: int = 5) -> list[dict]:
         return await self.trader.get_news_headlines(conId, provider_codes, total_results)

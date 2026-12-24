@@ -24,7 +24,7 @@ import time
 import uuid
 from concurrent.futures import ThreadPoolExecutor
 from pathlib import Path
-from typing import Any, Callable, Dict, List, Optional, Tuple
+from typing import Any, Callable, Dict, List, Optional, Sequence, Tuple
 
 from trader.triggers import account, briefing, clock, private
 from trader.triggers.book import named
@@ -370,8 +370,6 @@ def is_of_another(answer: Any, symbol: str, con_id: Any) -> Optional[str]:
     said = answer.get('data') if isinstance(answer, dict) else None
     rows = [row for row in (said if isinstance(said, list) else [said]) if isinstance(row, dict)]
     numbers = [(row.get('instrument') if isinstance(row.get('instrument'), dict) else row).get('conId') for row in rows if row is said or str(row.get('symbol')).upper() == symbol.upper()]
-    if not rows and isinstance(answer, dict) and 'cut' in answer and (found := re.search(r'"conId": ?(\d+)', str(answer.get('text')))):
-        numbers = [int(found.group(1))]
     others = [each for each in numbers if type(each) is int and each > 0 and each != con_id]
     return f'{symbol} is conId {con_id} here, and this command answers for conId {others[0]}: state --currency {{currency}} or --exchange {{exchange}}' if others and type(con_id) is int else None
 
@@ -410,8 +408,9 @@ def only_reads(words: List[str]) -> Any:
     return line.args
 
 
-def answer_to(words: List[str], most: int = ATTACHED_CHARS) -> Any:
-    """What a command of ``mmr`` answers in JSON, without the number of an account or a name (``private``)."""
+def answer_to(words: List[str], most: int = ATTACHED_CHARS, about: Sequence[Tuple[str, Any]] = ()) -> Any:
+    """What a command of ``mmr`` answers in JSON, without the number of an account or a name (``private``). ``about``: the symbols that it names
+    and the conIds that they have to be of."""
     with tempfile.TemporaryFile() as out, tempfile.TemporaryFile() as err:        # what it prints is not held in memory
         try:
             subprocess.run([sys.executable, '-m', 'trader.cli_front', '--json', *words], stdout=out, stderr=err, timeout=ATTACHED_SECONDS, stdin=subprocess.DEVNULL)
@@ -422,12 +421,13 @@ def answer_to(words: List[str], most: int = ATTACHED_CHARS) -> Any:
             return {'error': f'an answer of {size} bytes is not given on: ask for less of it'}
         said.seek(0)
         text = private.answer(said.read().decode(errors='replace').strip())           # and only then cut: half a key is known no more
-    if len(text) > most:
-        return {'cut': f'the first {most} of {len(text)} characters', 'text': text[:most]}
     try:
-        return json.loads(text)
+        answer = json.loads(text)
     except ValueError:
-        return {'text': text}
+        answer = {'text': text}
+    if wrong := next((why for symbol, con_id in about if (why := is_of_another(answer, symbol, con_id))), None):
+        return {'error': wrong}
+    return answer if len(text) <= most else {'cut': f'the first {most} of {len(text)} characters', 'text': text[:most]}
 
 
 def attached(signals: List[Dict[str, Any]]) -> Dict[str, Any]:
@@ -460,9 +460,7 @@ def attached(signals: List[Dict[str, Any]]) -> Dict[str, Any]:
 
     chosen = dict(list(lines.items())[:MAX_ATTACHED])
     with ThreadPoolExecutor(MAX_ATTACHED) as workers:
-        for line, answer in zip(chosen, workers.map(answer_to, chosen.values())):
-            wrong = next((why for symbol, con_id in about.get(line, []) if (why := is_of_another(answer, symbol, con_id))), None)
-            answers[line] = {'error': wrong} if wrong else answer
+        answers.update(zip(chosen, workers.map(lambda line: answer_to(chosen[line], about=about.get(line, ())), chosen)))
     if len(lines) > len(chosen):
         answers['not run'] = {'error': f'there are more commands: at most {MAX_ATTACHED} are run for a call'}
     return answers

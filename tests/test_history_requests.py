@@ -143,7 +143,7 @@ def test_two_who_ask_the_same_share_a_request_until_nobody_waits():
 def test_a_caller_who_is_cancelled_leaves_the_request_to_ib():
     async def test(ib):
         history = HistoryRequests(ib)
-        caller = asyncio.ensure_future(history.ticks(_share(), 'now', 1000, 'TRADES', 20))
+        caller = asyncio.ensure_future(history.ticks(_share(), 100, 1000, 'TRADES', 20))
         await asyncio.sleep(1)
         caller.cancel()
         await asyncio.wait([caller])
@@ -167,17 +167,37 @@ def test_ibs_pacing_rules_are_kept():
         assert [round(at - began) for at, _name in ib.asked] == [0] * 5 + [2] * 2           # five of one instrument in two seconds
         again = [await history.bars(_share(1, 'AA'), '600 S', '5 secs', 'TRADES', False, 20) for _ in range(2)]
         assert len(ib.asked) == 8 and again[1].rows == again[0].rows                        # the same within fifteen seconds is not asked again
+        assert [answer.age > 0.04 for answer in again] == [True, True]
+        ticks = [await history.ticks(_share(2, 'BB'), 100, 1000, 'TRADES', 20) for _ in range(2)]
+        assert len(ib.asked) == 9 and ticks[0].rows == ticks[1].rows
         await asyncio.sleep(16)
         await history.bars(_share(1, 'AA'), '600 S', '5 secs', 'TRADES', False, 20)
-        assert len(ib.asked) == 9
-        for number in range(IN_TEN_MINUTES - 9):
-            await history.ticks(_share(100 + number, f'S{number}'), 'now', 1000, 'TRADES', 20)
+        assert len(ib.asked) == 10
+        for number in range(IN_TEN_MINUTES - 10):
+            await history.ticks(_share(100 + number, f'S{number}'), 100, 1000, 'TRADES', 20)
         with pytest.raises(RuntimeError, match=r'IB allows 60 requests .* in ten minutes, and they are used up: the next one in 5\d\d s\. Bars of "1 min" and longer do not count'):
-            await history.ticks(_share(99, 'ONE'), 'now', 1000, 'TRADES', 20)
+            await history.ticks(_share(99, 'ONE'), 100, 1000, 'TRADES', 20)
         assert (await history.bars(_share(99, 'ONE'), '2 D', '1 min', 'TRADES', False, 20)).rows == ['row']
         await asyncio.sleep(600)
-        assert (await history.ticks(_share(99, 'ONE'), 'now', 1000, 'BID_ASK', 20)).rows == ['row'] and sum(each[1] for each in history._sent) == 2     # a quote counts twice
+        assert (await history.ticks(_share(99, 'ONE'), 100, 1000, 'BID_ASK', 20)).rows == ['row'] and sum(each[1] for each in history._sent) == 2     # a quote counts twice
         answering.cancel()
+    _run(test)
+
+
+def test_what_came_to_nothing_is_not_asked_again_within_fifteen_seconds():
+    """Counted from when it was sent, and not from when it was wished for."""
+    async def test(ib):
+        history, loop = HistoryRequests(ib), asyncio.get_running_loop()
+        began = loop.time()
+        with pytest.raises(asyncio.TimeoutError):
+            await history.ticks(_share(), 100, 1000, 'TRADES', 5)
+        with pytest.raises(asyncio.TimeoutError, match='was asked for 5 seconds ago without an answer, and IB allows the same request once in 15'):
+            await history.ticks(_share(), 100, 1000, 'TRADES', 5)
+        patient = asyncio.ensure_future(history.ticks(_share(), 100, 1000, 'TRADES', 20))
+        await asyncio.sleep(11)
+        assert [round(at - began) for at, _name in ib.asked] == [0, 15] and ib.cancelled == [1]
+        ib.answers[2].set_result(['late'])
+        assert (await patient).rows == ['late'] and (await history.ticks(_share(), 100, 1000, 'TRADES', 5)).rows == ['late'] and len(ib.asked) == 2
     _run(test)
 
 

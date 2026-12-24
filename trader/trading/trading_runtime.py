@@ -11037,6 +11037,9 @@ class Trader():
     async def get_recent(self, contract, seconds: float, what: str = 'TRADES', bar_size: str = '', duration: str = '') -> dict:
         return await self.client.get_recent(contract, seconds, what, bar_size, duration)
 
+    async def get_glance(self, contracts) -> list[dict]:
+        return await self.client.get_glance(contracts)
+
     async def get_market_depth(self, contract, num_rows: int = 5, is_smart_depth: bool = False) -> dict:
         return await self.client.get_market_depth(contract, num_rows=num_rows, is_smart_depth=is_smart_depth)
 

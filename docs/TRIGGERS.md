@@ -250,9 +250,10 @@ mmr triggers run --as night --with claude --model sonnet          # until nothin
 4. **The time, and when each market trades** (`trader/data/trading_windows.py`): the moment of the
    call here and in UTC; for New York, Toronto, Sydney, Tokyo, Hong Kong, London, Frankfurt, Paris and the
    futures on indices, metals, oil and grain whether it trades now and for how many minutes
-   more, and its next two sessions in its own time and in yours, with breaks, short days, holidays and
-   the hours before and after; and the hours of currency pairs. `mmr market-hours --sessions` says the same.
-   It is of the calendars that also decide which bars a strategy sees; an instrument can have hours of its own.
+   more, and its next two sessions in its own time and in yours, with breaks, closing auctions, short days,
+   holidays and the hours before and after; and the hours of currency pairs. `mmr market-hours --sessions`
+   says the same. It is of the calendars that also decide which bars a strategy sees; of one instrument
+   `mmr market-hours SYMBOL` has what IBKR states, which on a short day is the only word on a future.
 5. **The account as it is at that moment**: paper or live, what it is worth, the day's result,
    cash by currency, every position with its cost, price, result and stop, the working
    orders, and each limit with what is left of it. What could
