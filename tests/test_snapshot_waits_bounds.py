@@ -1,7 +1,7 @@
 """How long a quote request can take: the three waits, pinned in both directions.
 
-A direct order asks for a quote under the account order lock, so the time a
-quote request takes is time the lock is held (gap G93). That time is decided
+An order that uses a quote waits for it before it takes the account order lock
+(until 2026-12 with the lock: gap G93). That time is decided
 by three numbers in ``IBAIORx.__get_single_mrkt_data`` - 4 s for bid / ask /
 last, 2 s more for the previous close and volume, 15 s before a silent request
 is given up on - and before this file no assertion bounded any of them from
@@ -18,6 +18,7 @@ with no timeout of its own.
 import asyncio
 
 import pytest
+from ib_async import Contract
 from hypothesis import HealthCheck, given, settings, strategies as st
 
 from snapshot_path_harness import KnownDefect, Wire, at, known_defect, now, run_virtual, stock
@@ -321,3 +322,109 @@ def test_streaming_spot_fx_needs_no_last_trade_or_new_request():
     wire, mark, ticker, error, took = _ask(_forex(), stream=dict(bid=1.05, ask=1.06))
     assert error is None and ticker.bid == 1.05 and ticker.ask == 1.06
     assert took == 0 and wire.cancels(mark) == []
+
+
+# ── IB's own word that a quote has all that there is for it ──────────────────
+
+def _told_the_end(values, end, more=()):
+    """What a quote is answered with, and after how long, when these values come at 0.2 s and IB ends it at ``end``. ``more``: values that come later."""
+    async def main():
+        wire = Wire()
+        pending = asyncio.ensure_future(wire.rx.get_snapshot(MSFT))
+        await asyncio.sleep(0)
+        began, request = now(), wire.request_id(MSFT.conId)
+        at(0.2, lambda: wire.receive(*wire.quote_frames(request, **values), *([wire.snapshot_end_frame(request)] if end == 0.2 else [])))          # in one packet, as IB sends it
+        for second, later in more:
+            at(second, lambda later=later: wire.quote(request, **later))
+        if end != 0.2:
+            at(end, lambda: wire.snapshot_end(request))
+        return await pending, now() - began
+    return run_virtual(main)
+
+
+@pytest.mark.parametrize('values', [QUOTE, {**QUOTE, 'close': 407.8}, {**QUOTE, 'volume': 5.0}], ids=['a future without a volume', 'no volume', 'no close'])
+def test_a_complete_quote_that_ib_ends_waits_for_no_close_and_no_volume(values):
+    """An ounce of gold has no volume in its quote: every opening waited 2.3 s for it, 3.2 s in all."""
+    ticker, took = _told_the_end(values, 0.2)
+    assert took == pytest.approx(0.2 + SETTLE, **EXACT) and ticker.last == values['last']
+
+
+def test_it_ends_when_ib_says_so_and_not_before():
+    assert _told_the_end(QUOTE, 1.5)[1] == pytest.approx(1.5 + SETTLE, **EXACT)
+    ticker, took = _told_the_end(QUOTE, 1.5, [(1.0, EXTRAS)])
+    assert took == pytest.approx(1.0 + SETTLE, **EXACT) and ticker.volume == EXTRAS['volume']
+    assert _told_the_end(QUOTE, 11.0)[1] == pytest.approx(0.2 + GRACE + SETTLE, **EXACT)
+
+
+@pytest.mark.parametrize('values, waits', [(dict(last=348.56, **EXTRAS), PARTIAL + SETTLE), (dict(last=348.56), PARTIAL + GRACE + SETTLE), (dict(bid=5.0, ask=5.01), PARTIAL + GRACE + SETTLE),
+                                           (dict(close=187.48), PARTIAL + GRACE + SETTLE), (dict(bid=-1.0, ask=-1.0, last=58.66, close=57.81), 0.2 + GRACE + SETTLE),
+                                           (dict(bid=5.0, ask=5.01, last=-1.0), 0.2 + GRACE + SETTLE)],
+                         ids=['no bid and no ask', 'a last', 'no last', 'yesterday', 'after the close', 'never traded'])
+def test_one_without_its_prices_waits_as_it_did(values, waits):
+    """An order that is stated in money can be sized on what a stream brings meanwhile: cut short, such a sale was refused for want of a bid (the twenty-ninth review)."""
+    assert _told_the_end(values, 0.2)[1] == pytest.approx(waits, **EXACT)
+
+
+def test_a_connection_that_ends_is_no_word_of_ibs_about_the_quote():
+    async def main():
+        wire = Wire()
+        pending = asyncio.ensure_future(wire.rx.get_snapshot(MSFT))
+        await asyncio.sleep(0.2)
+        wire.quote(wire.request_id(MSFT.conId), **QUOTE)
+        wire.ib.client._onSocketDisconnected('')
+        await asyncio.sleep(1.0)
+        waiting = not pending.done()
+        pending.cancel()
+        return waiting
+    assert run_virtual(main)
+
+
+@pytest.mark.parametrize('begins', [-0.1, 0.0, 0.035, 0.09], ids=['before', 'with the end', '35 ms after it', '90 ms after it'])
+@pytest.mark.parametrize('stream', [dict(bid=6.0, ask=6.01, last=6.0, halted=0.0), dict(bid=5.0, ask=5.01, last=5.0, halted=1.0)], ids=['another price', 'a halt'])
+def test_a_stream_that_begins_beside_it_is_heard_as_before(begins, stream):
+    """An order that was sized at 5.00 beside a stream at 6.00 bought 1,800 where the limit on one position had refused it, and one of a halted share was
+    not refused; a sale of 9,000 in money sent 1,800 for 1,500 (the twenty-seventh review)."""
+    async def main():
+        wire = Wire()
+        pending = asyncio.ensure_future(wire.rx.get_snapshot(MSFT))
+        await asyncio.sleep(0.2)
+        once, mark = wire.request_id(MSFT.conId), wire.mark()
+
+        def stream_begins():
+            wire.rx.subscribe_contract_direct(MSFT)
+        def ends():
+            wire.receive(*wire.quote_frames(once, bid=5.0, ask=5.01, last=5.0, halted=0.0), wire.snapshot_end_frame(once))
+        at(0.2, ends)
+        at(0.2 + begins, stream_begins)
+        at(0.8, lambda: wire.quote(wire.request_id(MSFT.conId, mark), **stream))
+        began = now()
+        answer = await pending
+        return answer.last, answer.halted, now() - began
+    last, halted, took = run_virtual(main)
+    assert (last, halted) == (stream['last'], stream['halted']) and took == pytest.approx(0.2 + GRACE + SETTLE, abs=0.02)
+
+
+def test_what_a_quote_listened_with_is_let_go():
+    async def main():
+        wire = Wire()
+        pending = asyncio.ensure_future(wire.rx.get_snapshot(MSFT))
+        await asyncio.sleep(0)
+        request = wire.request_id(MSFT.conId)
+        ticker = wire.ib.wrapper.subscriptions.get_sub(request).ticker
+        wire.quote(request, **VALUES)
+        await pending
+        return len(ticker.updateEvent.done_event)
+    assert run_virtual(main) == 0
+
+
+def test_a_pair_whose_bid_is_above_its_ask_is_no_complete_quote_for_having_a_last():
+    async def main():
+        wire = Wire()
+        pair = Contract(conId=12087792, symbol='EUR', secType='CASH', exchange='IDEALPRO', currency='USD')
+        pending = asyncio.ensure_future(wire.rx.get_snapshot(pair))
+        await asyncio.sleep(0)
+        began, request = now(), wire.request_id(pair.conId)
+        wire.receive(*wire.quote_frames(request, bid=1.07, ask=1.06, last=1.065), wire.snapshot_end_frame(request))
+        await pending
+        return now() - began
+    assert run_virtual(main) >= PARTIAL

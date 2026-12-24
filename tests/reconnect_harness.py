@@ -785,7 +785,7 @@ class FakeGateway:
         if name == 'mktData' and detail['snapshot'] and detail['conId'] in self.quotes:
             quote = self.quotes[detail['conId']]
             frames = [proto_frame(IN_TICK_PRICE, _pb('TickPrice')(
-                reqId=detail['reqId'], tickType=tick_type, price=quote[field], size='100'))
+                reqId=detail['reqId'], tickType=tick_type, price=quote[field], size='0' if quote[field] == -1 else '100'))
                 for tick_type, field in ((1, 'bid'), (2, 'ask'), (4, 'last')) if field in quote]
             session.market_data.pop(detail['reqId'], None)
             return frames + [proto_frame(IN_SNAPSHOT_END, _pb('TickSnapshotEnd')(reqId=detail['reqId']))]

@@ -45,8 +45,9 @@ logging = setup_logging(module_name="ibreactivex")
 _INFO, _WARNING = 20, 30  # stdlib logging.WARNING (`logging` here is this module's Logger)
 
 # The three waits of a quote request (``IBAIORx.__get_single_mrkt_data``), in
-# seconds. A direct order asks for its quote under the account order lock, so
-# these bound how long that lock is held for market data.
+# seconds. An order that uses a quote asks for it BEFORE it takes the account
+# order lock (`Trader._quote_read_before_the_lock`), but for the opening part of
+# one that is found out under the lock: there these bound how long it is held.
 #
 # PARTIAL_WAIT: how long to wait for bid, ask AND last before accepting
 # whatever has arrived. 4s is empirically tuned: cold-subscribe to ASX symbols
@@ -1546,6 +1547,35 @@ class IBAIORx():
             observer = AutoDetachObserver[Ticker](on_next=on_next, on_error=on_error, on_completed=on_completed)
             subscription = xs.subscribe(observer)
 
+            # IB says when a quote has all that there is for it (tickSnapshotEnd):
+            # at once when that is everything, after eleven seconds when something
+            # may still come. A quote that has its bid, ask and last (-1 is IB's word
+            # that there is none, and no price) then does not
+            # wait for a close and a volume that never come, as an ounce of gold
+            # did for two seconds (paper, 2026-12-24). It spares that wait and no
+            # other: one without its prices goes on, for an order can be sized on
+            # what a stream brings meanwhile. And where the instrument has a stream
+            # by 0.1 s after the end - the 0.1 s that every quote takes at its end,
+            # listened to here - nothing is cut short: the stream's price, and its
+            # word of a halt, are the later ones. A connection that ends says
+            # nothing of a quote.
+            own, client = releases.ticker, self.ib.client
+            settled = False
+
+            def ended(*_: Any) -> None:
+                if client.isConnected():                     # the socket: the connection ends every quote too, and still calls itself ready then
+                    asyncio.get_running_loop().call_later(0.1, that_is_all)
+
+            def that_is_all() -> None:
+                nonlocal settled
+                if (_complete_event.is_set() and not _extras_event.is_set() and self._live_ticker(contract)[0] is None
+                        and all(0 < num(price, 0.0) < math.inf for price in (own.bid, own.ask, own.last))):
+                    settled = True
+                    _extras_event.set()
+            if own is not None:
+                own.updateEvent.done_event += ended
+                releases.append(lambda: own.updateEvent.done_event.disconnect(ended))
+
             # A live stream that is only partly filled (after hours: a last and no
             # quote) may not tick again inside the wait. Its current state is
             # still IB's answer; without this seed the request above — which sent
@@ -1604,7 +1634,8 @@ class IBAIORx():
                     pass  # no prior close / volume for this name — return as is
             observer.on_completed()
             subscription.dispose()
-            await asyncio.sleep(0.1)
+            if not settled:
+                await asyncio.sleep(0.1)
             if thrown_exception is not None:
                 ex = cast(Exception, thrown_exception)
                 raise ex
