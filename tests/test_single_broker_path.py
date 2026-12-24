@@ -42,6 +42,7 @@ EXECUTIONER = 'trader/trading/executioner.py'
 RUNTIME = 'trader/trading/trading_runtime.py'
 IBRX = 'trader/listeners/ibreactive.py'
 REACH = 'scripts/execution_reach.py'
+QUEUE = 'trader/common/orders_first.py'
 
 # door -> {(file, enclosing scope): number of references}. A reference is the
 # attribute or the bare name, called or not: `f = ib.placeOrder` is a door too.
@@ -63,8 +64,12 @@ REFERENCES: Dict[str, Dict[Tuple[str, str], int]] = {
     },
     'whatIfOrder': {},
     'exerciseOptions': {},
-    # ib_async's raw wire: an order could be encoded by hand.
-    'sendMsg': {},
+    # ib_async's raw wire: an order could be encoded by hand. The queue between ib_async and the socket is ours since 2026-12-24: it hands on,
+    # as they are, the messages that ib_async has encoded, builds none and is given none by MMR's own code. That each goes out once and
+    # unchanged is held by tests/test_orders_before_market_data.py. The two: the frame to the socket, and itself again when there is room.
+    'sendMsg': {
+        (QUEUE, 'OrdersFirst.sendMsg'): 2,
+    },
     'sendProto': {},
     # MMR's own two steps to ib.placeOrder.
     'subscribe_place_order': {
@@ -86,6 +91,7 @@ DEFINITIONS: Dict[str, List[Tuple[str, str]]] = {
     'subscribe_place_order': [(IBRX, 'IBAIORx.subscribe_place_order')],
     'subscribe_place_order_direct': [(EXECUTIONER, 'TradeExecutioner.subscribe_place_order_direct')],
     'red_button': [(RUNTIME, 'Trader.red_button')],
+    'sendMsg': [(QUEUE, 'OrdersFirst.sendMsg')],
 }
 
 DOORS = sorted(REFERENCES)

@@ -7,6 +7,7 @@ market data stood in front of it. An exit would have waited as long.
 The client is ib_async's own; replaced are the clock of its throttle and the socket.
 """
 
+import contextlib
 import struct
 from collections import Counter
 from typing import Any, List, Tuple
@@ -147,16 +148,6 @@ def _played(plays: Any, steps: List[Tuple[str, int, float]], own: bool) -> Wire:
     return wire
 
 
-def _told(wire: Wire) -> List[Tuple[float, int, bytes]]:
-    told, said = [], b''
-    for at, kind, frame in wire.sent:
-        if kind == ids.REQ_MARKET_DATA_TYPE:
-            said = frame[8:]
-        else:
-            told.append((at, kind, frame + said if kind == ids.REQ_MKT_DATA else frame))
-    return told
-
-
 @settings(max_examples=300, deadline=None)
 @given(STEPS)
 def test_every_message_is_sent_once_as_it_was_and_no_order_later_than_before(steps):
@@ -164,7 +155,6 @@ def test_every_message_is_sent_once_as_it_was_and_no_order_later_than_before(ste
     with pytest.MonkeyPatch.context() as plays:
         ours, before = _played(plays, steps, True), _played(plays, steps, False)
     assert type(ours.client).__name__ == 'OrdersFirst' and type(before.client) is ib_client.Client and not ours.client._msgQ and not ours.client._first
-    ours.sent, before.sent = _told(ours), _told(before)       # which kind each quote is of, instead of how often it was said
     assert Counter(frame for *_, frame in ours.sent) == Counter(frame for *_, frame in before.sent)
     kinds = {frame: goes_first(frame[4:]) for *_, frame in ours.sent}
     for kind in set(kinds.values()):                          # in each queue the sequence is the one in which they were given
@@ -185,23 +175,12 @@ def test_orders_alone_go_in_their_sequence_and_no_later(steps):
     assert [frame for *_, frame in ours] == [frame for *_, frame in before] and all(now[0] <= then[0] + 1e-3 for now, then in zip(ours, before))
 
 
-def test_that_quotes_are_to_be_live_is_said_once_for_a_batch_and_again_after_another_kind(clock):
-    wire = _wire(clock)
-
-    def ask(kind: int) -> None:
-        wire.client.reqMarketDataType(kind)
-        wire.client.reqMktData(1000 + len(wire.sent), SHARE, '', True, False, [])
-    for kind in [1] * 30 + [3, 3, 1, 1]:
-        ask(kind)
-    assert len(wire.when(ids.REQ_MARKET_DATA_TYPE)) == 4 and len(wire.when(ids.REQ_MKT_DATA)) == 34       # a 3 is always said: the owner's specification states where
-    clock.until(clock.now + 2.5)                               # and after two seconds, whatever IB made of the one before
-    ask(1)
-    assert len(wire.when(ids.REQ_MARKET_DATA_TYPE)) == 5
-    wire.client.reset()                                        # another connection was told nothing
-    Wire(wire.client, clock)
-    wire = wire.client.conn
-    ask(1)
-    assert len(wire.when(ids.REQ_MARKET_DATA_TYPE)) == 1
+@settings(max_examples=200, deadline=None)
+@given(st.lists(st.tuples(st.sampled_from(sorted(ASK)), st.integers(1, 4), st.sampled_from([0.0, 0.1, 0.4])), max_size=11))
+def test_while_nothing_waits_it_is_ib_asyncs_own_to_the_message_and_to_the_moment(steps):
+    with pytest.MonkeyPatch.context() as plays:
+        ours, before = _played(plays, steps, True), _played(plays, steps, False)
+    assert ours.sent == before.sent and before.client.tally.mostQueued == 0
 
 
 def test_without_a_limit_nothing_waits(clock):
@@ -375,3 +354,36 @@ def test_history_and_a_new_stream_come_whatever_comes_first():
     written = run_virtual(main)
     begun = written[0][0]
     assert all(next(at for at, kind in written if kind == what) - begun <= 2.1 for what in (ids.REQ_HISTORICAL_DATA, ids.REQ_MKT_DATA))
+
+
+@pytest.mark.parametrize('answered, waits', [(True, 20.0), (False, 6.0), (False, 30.0)])
+def test_the_same_history_is_not_asked_twice_within_fifteen_seconds_of_when_ib_heard_it(answered, waits):
+    """The fifteen seconds ran from when it was given: behind two hundred others the second one reached IB eleven seconds after the first, and behind more of them,
+    given up and asked again, both went out together (the twenty-second review)."""
+    import asyncio
+    from snapshot_path_harness import Wire as RealWire, run_virtual, stock
+    from trader.listeners.history_requests import HistoryRequests
+
+    async def main() -> Tuple[List[float], List[float]]:
+        wire = RealWire()
+        written, history, ages = _recorded(wire), HistoryRequests(wire.ib), []
+        for number in range(400):
+            wire.ib.client.reqContractDetails(5000 + number, SHARE)
+        loop = asyncio.get_running_loop()
+        began, first = loop.time(), wire.ib.client._reqIdSeq
+        while loop.time() < began + 40.0:
+            asking = asyncio.ensure_future(history.bars(stock(1, 'AAPL'), '60 S', '1 secs', 'TRADES', False, waits))
+            if answered:
+                while not asking.done() and ids.REQ_HISTORICAL_DATA not in [kind for _at, kind in written]:
+                    await asyncio.sleep(0.05)
+                await asyncio.sleep(0.3)
+                if first is not None:
+                    wire.ib.wrapper.historicalDataEnd(first, '', '')
+                    first = None
+            with contextlib.suppress(asyncio.TimeoutError):
+                ages.append((await asking).age)
+            await asyncio.sleep(1.0)
+        return [at for at, kind in written if kind == ids.REQ_HISTORICAL_DATA], ages
+    asked, ages = run_virtual(main)
+    assert len(asked) >= 2 and all(later - before >= 15.0 for before, later in zip(asked, asked[1:]))
+    assert not answered or 0.25 <= ages[0] <= 0.5 and all(age < 15.0 for age in ages)        # since IB heard it, not since it was given

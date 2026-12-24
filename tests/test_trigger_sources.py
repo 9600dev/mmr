@@ -473,22 +473,33 @@ def test_an_order_that_is_over_is_not_waited_for():
     _on_a_desk(play)
 
 
-def _told_of_an_order(when, rows, looks, restart=None):
-    """``([when it fires], [what became of each order, of the last notice], is it over)``: the service over a real journal."""
+def _told_of_an_order(when, rows, looks, restarts=()):
+    """``([when it fires], [what had become of the orders, of each notice], is it over)``: the service over a real journal. ``restarts``: before which looks it is
+    another process, on the same files."""
     async def play(desk, now):
-        service = desk.service
-        service.book.add('default', 't', {'when': when, 'expires_s': 7200, 'repeat': True}, T0)
-        left, fates = list(rows), []
-        found = service.book._found
-        service.book._found = lambda trigger, events, *more: fates.append([(each['order_id'], each['symbol'], each['was'], round(each['at'] - T0)) for each in events[0].get('fate', [])]) or found(trigger, events, *more)
+        fired, told = [], []
+
+        def listening(service):
+            found = service.book._found
+            service.book._found = lambda trigger, events, at, *more: fired.append((round(at - T0), [(each['order_id'], each['symbol'], each['was'], round(each['at'] - T0))
+                                                                                                    for each in events[0].get('fate', [])])) or found(trigger, events, at, *more)
+        listening(desk.service)
+        desk.service.book.add('default', 't', {'when': when, 'expires_s': 7200, 'repeat': True}, T0)
+        left = list(rows)
         for look in looks:
             now[0] = T0 + look
+            if look in restarts:
+                desk.service.book.db.close()
+                desk = _Desk(Path(desk.path).parent, desk.service.clock)
+                listening(desk.service)
             desk.write(*[row for row in left if row[0] <= look], complete=look)
             left = [row for row in left if row[0] > look]
-            await service.ask_trader()
-            await service.read_logs()
-            await service.pass_time()
-        return desk.fired, fates[-1] if fates else None, not service.book.active()
+            await desk.service.ask_trader()
+            await desk.service.read_logs()
+            await desk.service.pass_time()
+        told = desk.service.book.db.execute('SELECT SUM(merged) FROM inbox').fetchone()[0] or 0
+        assert told == len(fired)
+        return [at for at, _fate in fired], [fate for _at, fate in fired if fate], not desk.service.book.active()
     return _on_a_desk(play)
 
 
@@ -501,25 +512,40 @@ PART = {'remaining': 3, 'status': 'Submitted'}
 
 def test_an_order_that_was_cancelled_is_not_said_to_be_unfilled_for_ever():
     when = {'no': {'order': 'filled', 'order_id': 5101}, 'for': '1m'}
-    assert _told_of_an_order(when, [(80, 'cancelled', 1, _of(5101, 1))], range(1, 400)) == ([60, 120], [(5101, 'S1', 'cancelled', 80)], True)
+    assert _told_of_an_order(when, [(80, 'cancelled', 1, _of(5101, 1))], range(1, 400)) == ([60, 120], [[(5101, 'S1', 'cancelled', 80)]], True)
     assert _told_of_an_order(when, [(80, 'cancelled', 1, _of(5102, 1))], range(1, 200)) == ([60, 120, 180], [], False)          # another order
     assert _told_of_an_order({**when, 'no': {**when['no'], 'symbol': 'S2'}}, [(80, 'cancelled', 1, _of(5101, 1))], range(1, 200))[2] is False
     assert _told_of_an_order({'no': {'order': 'filled'}, 'for': '1m'}, [(80, 'cancelled', 1, _of(5101, 1))], range(1, 200))[0] == [60, 120, 180]     # of every order
 
 
-def test_the_end_of_one_order_is_not_that_of_another_with_its_number():
-    """Two orders that work at once with one number: of two clients. The watch ends when both have (the twentieth and the twenty-first review)."""
+@pytest.mark.parametrize('looks, restarts', [(range(1, 400), ()), (range(1, 400), range(7, 400, 30)), ([300], ()), ([1, 300], (300,)), ([90, 200, 260, 330], (200, 330))])
+def test_what_had_become_of_it_is_told_as_of_the_moment_that_is_told(looks, restarts):
+    """After an hour without the service the notice of the first minute named a cancellation of the fourth, and the watch ended there (the twenty-second review)."""
+    when, rows = {'no': {'order': 'filled', 'order_id': 17}, 'for': '1m'}, [(3, 'submitted', 1, {'order_id': 17}), (210, 'cancelled', 1, _of(17, 2))]
+    assert _told_of_an_order(when, rows, looks, restarts) == ([60, 120, 180, 240], [[(17, 'S1', 'cancelled', 210)]], True)
+
+
+def test_one_that_was_filled_after_all_was_not_cancelled():
+    """IB says `Cancelled` of an order that it fills 25 ms later, and the journal keeps both rows."""
+    when, rows = {'no': {'order': 'rejected', 'order_id': 17}, 'for': '1m'}, [(20, 'cancelled', 1, _of(17, 2)), (21, 'filled', 1, _of(17, 2, superseded='Cancelled'))]
+    assert _told_of_an_order(when, rows, range(1, 100)) == ([60], [[(17, 'S1', 'filled', 21)]], True)
+
+    async def play(desk, now):
+        desk.write(*rows, complete=30)
+        with pytest.raises(ValueError, match='order 17 is over: it was filled at'):
+            desk.service._not_over(leaves(parse({'order': 'rejected', 'order_id': 17})), {}, 9)
+    _on_a_desk(play)
+
+
+@pytest.mark.parametrize('rows', [
+    [(5, 'filled', 1, _of(17, 2, **PART)), (6, 'filled', 1, _of(17, 3, **PART)), (20, 'cancelled', 1, _of(17, 2))],                  # of two clients
+    [(3, 'submitted', 1, {'order_id': 17}), (20, 'cancelled', 2, _of(17, 2))],                                                       # ours works, another one's ended
+    [(3, 'submitted', 1, {'order_id': 17}), (20, 'cancelled', 1, _of(17, 2)), (30, 'cancelled', 2, _of(17, 3))],
+    [(20, 'cancelled', 1, _of(17, 2)), (30, 'submitted', 2, {'order_id': 17})]])                                                      # and the number was given again
+def test_of_two_orders_with_one_number_nothing_is_said_and_the_watch_goes_on(rows):
     when = {'no': {'order': 'filled', 'order_id': 17}, 'for': '1m'}
-    ends = [(20, 'cancelled', 1, _of(17, 2)), (210, 'cancelled', 1, _of(17, 3))]
-    for begun in ([(5, 'filled', 1, _of(17, 2, **PART)), (6, 'filled', 1, _of(17, 3, **PART))], [(5, 'submitted', 1, {'order_id': 17}), (6, 'submitted', 1, {'order_id': 17})]):
-        for looks in (range(1, 400), [90, 200, 260, 330, 400]):
-            fired, fates, over = _told_of_an_order(when, [*begun, *ends], looks)
-            assert over and fired[-1] >= 180 and fates == [(17, 'S1', 'cancelled', 20), (17, 'S1', 'cancelled', 210)], (begun, looks)
-    # Of two instruments each is told with its own; and one that names its instrument or its side is about that one alone.
-    two = [(5, 'submitted', 1, {'order_id': 17}), (6, 'submitted', 2, {'order_id': 17}), (20, 'cancelled', 1, _of(17, 2)), (70, 'rejected', 2, _of(17, 3))]
-    assert _told_of_an_order(when, two, range(1, 300)) == ([60, 120], [(17, 'S1', 'cancelled', 20), (17, 'S2', 'rejected', 70)], True)
-    assert _told_of_an_order({**when, 'no': {**when['no'], 'symbol': 'S1'}}, two, range(1, 300)) == ([60], [(17, 'S1', 'cancelled', 20)], True)
-    assert _told_of_an_order({**when, 'no': {**when['no'], 'action': 'SELL'}}, two, range(1, 200))[1:] == ([], False)
+    fired, told, over = _told_of_an_order(when, rows, range(25, 200))
+    assert fired[-2:] == [120, 180] and told == [] and not over
 
 
 def test_a_row_that_nobody_can_read_ends_no_watch_and_stops_no_other_order():

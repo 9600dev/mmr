@@ -190,6 +190,18 @@ async def test_the_two_legs_of_a_filled_bracket_are_one_exit(desk):  # noqa: F81
 
 
 @pytest.mark.asyncio
+@pytest.mark.parametrize('types, one', [(('LMT', 'STP'), True), (('TRAIL', 'LMT'), True), (('STP', 'STP PRT'), False), (('STP', 'MKT'), False), (('LMT', 'LMT'), False), (('STP LMT', 'MOC'), False)])
+async def test_only_a_stop_and_a_limit_are_alternatives(desk, types, one):  # noqa: F811
+    """Whatever was no stop of the four that were known was taken for a target: a stop beside a market order (the twenty-second review)."""
+    d = _pulses(desk(aaa=65))
+    for number, kind in enumerate(types):
+        leg = d.gateway.other_order(AAA, 'SELL', 65, order_id=4932 + number, order_type=kind)
+        leg.parentId, leg.ocaGroup, leg.ocaType = 4931, '1156357420', 3
+    await d.connect_time_read()
+    assert (_suffix(d), _suffix(d)) == ('', '' if one else f' exits_over=[{AAA.conId}:130/65]')
+
+
+@pytest.mark.asyncio
 async def test_two_stops_of_one_group_and_of_two_parents_are_two_exits(desk):  # noqa: F811
     """Type 3 reduces the others when one fills, and does not keep both from filling: only the two legs of ONE bracket are taken for one (the twentieth review)."""
     d = _pulses(desk(aaa=65))

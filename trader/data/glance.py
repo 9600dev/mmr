@@ -48,7 +48,7 @@ def _log(before: float, after: float) -> List[float]:
 
 
 def _volume(value: Optional[float]) -> Optional[float]:
-    """As it is, a part of a coin as well: what a person is shown of it is ``_short_number``."""
+    """As it is, to the hundred-millionth of a coin (a sum of floats has more digits than it means): what a person is shown of it is ``_short_number``."""
     return None if not value else int(value) if float(value).is_integer() else round(value, 8)
 
 

@@ -50,11 +50,12 @@ MAX_WAIT_S = 25.0                    # of one request; the command asks again
 RUNNER_HOLDS_S = 180.0
 _SOURCES = {SIGNAL: 'signals', ORDER: 'orders'}
 _EVENTS = {'SIGNAL': SIGNAL, 'ORDER_FILLED': 'filled', 'ORDER_CANCELLED': 'cancelled', 'ORDER_REJECTED': 'rejected'}
+_ORDER_ROW = """SELECT rowid, payload, (SELECT json_extract(receipt.payload, '$.time') FROM broker_execution_receipts AS receipt WHERE json_valid(event.payload) AND json_valid(receipt.payload) AND receipt.identity =
+                    substr(json_extract(event.payload, '$.metadata.broker_identity'), 1, instr(json_extract(event.payload, '$.metadata.broker_identity'), ':'))
+                    || json_extract(event.payload, '$.metadata.execId')) FROM broker_event_outbox AS event WHERE"""
+_OF_A_NUMBER = f"{_ORDER_ROW} json_valid(payload) AND json_extract(payload, '$.order_id') = ? ORDER BY rowid"
 _LOGS = {SIGNAL: ('SELECT id, payload FROM signals WHERE id > ? ORDER BY id LIMIT ?', 'SELECT MAX(id) FROM signals'),
-         ORDER: ("""SELECT rowid, payload, (SELECT json_extract(receipt.payload, '$.time') FROM broker_execution_receipts AS receipt WHERE json_valid(event.payload) AND json_valid(receipt.payload) AND receipt.identity =
-                        substr(json_extract(event.payload, '$.metadata.broker_identity'), 1, instr(json_extract(event.payload, '$.metadata.broker_identity'), ':'))
-                        || json_extract(event.payload, '$.metadata.execId')) FROM broker_event_outbox AS event WHERE rowid > ? ORDER BY rowid LIMIT ?""",
-                 'SELECT MAX(rowid) FROM broker_event_outbox')}
+         ORDER: (f'{_ORDER_ROW} rowid > ? ORDER BY rowid LIMIT ?', 'SELECT MAX(rowid) FROM broker_event_outbox')}
 
 
 def recorded_event(payload: str, executed: Optional[str] = None) -> Optional[Dict[str, Any]]:
@@ -85,39 +86,22 @@ def recorded_event(payload: str, executed: Optional[str] = None) -> Optional[Dic
     return event
 
 
-def _numbered(log: sqlite3.Connection, leaves: List[conditions.Leaf], newest: Optional[int]) -> List[Tuple[int, str]]:
-    """The rows of the log of orders that have the number of one of these, up to the row ``newest``."""
-    numbers = sorted({leaf.order_id for leaf in leaves if leaf.order_id is not None})
-    return log.execute(f"""SELECT rowid, payload FROM broker_event_outbox WHERE rowid <= ? AND json_valid(payload)
-        AND json_extract(payload, '$.order_id') IN ({", ".join("?" * len(numbers))}) ORDER BY rowid""", [2 ** 62 if newest is None else newest, *numbers]).fetchall() if numbers else []
-
-
-def _orders(rows: List[Tuple[int, str]], leaf: conditions.Leaf, pairs: Dict[int, str]) -> List[Optional[Tuple[int, Dict[str, Any]]]]:
-    """The orders that a leaf with a number is about: how each ended, and in which row; None for one that goes on, and for a row that cannot be read. A number
-    is given again to another client and in another year: which order a row is of is told by the journal's name of it. The row that says that one was sent
-    has none yet; the next name that is new is taken for it."""
-    ends: Dict[Any, Optional[Tuple[int, Dict[str, Any]]]] = {}
-    sent, unreadable = 0, False
-    for number, payload in rows:
-        try:
-            row = json.loads(payload)
-            strategy, action = str(row.get('strategy_name') or '').split('|')[0], str(row.get('action') or '').replace('Action.', '').upper()
-            names = {str(row.get('symbol') or '').upper(), pairs.get(int(row.get('conid') or 0), '').upper()}
-            if (row.get('order_id') != leaf.order_id or leaf.symbol and leaf.symbol.upper() not in names or leaf.action and leaf.action != action
-                    or leaf.strategy and not fnmatch.fnmatchcase(strategy, leaf.strategy)):
-                continue
-            event = recorded_event(payload)
-        except (ValueError, KeyError, TypeError, AttributeError):
-            unreadable = True
-            continue
-        if event is None:
-            sent += row.get('event_type') == 'ORDER_SUBMITTED'
-            continue
-        if (name := event.get('_order')) not in ends:
-            sent, ends[name] = max(0, sent - 1), None
-        if ends[name] is None and event['kind'] in ORDER_ENDS:
-            ends[name] = (number, event)
-    return [*ends.values(), *([None] * (sent + unreadable))]
+def _how_it_ended(rows: List[Tuple[Any, ...]], leaf: conditions.Leaf, pairs: Dict[int, str], at: float) -> Optional[Dict[str, Any]]:
+    """What the journal knew at that moment of the end of THE order with the number that a leaf states. None where it had not ended, and wherever that is not certain: a
+    number is given again to another client and in another year, and of two orders with one number nothing is said."""
+    orders, end, heard = set(), None, math.inf
+    for _row, payload, executed in rows:
+        row, event = json.loads(payload), recorded_event(payload, executed)
+        more = row.get('metadata') if isinstance(row.get('metadata'), dict) else {}
+        orders.update(filter(None, [(int(row.get('conid') or 0), str(row.get('action') or '').replace('Action.', '')), more.get('broker_identity')]))
+        if event is not None and event['kind'] in ORDER_ENDS and (end is None or end['kind'] != 'filled'):          # one that was filled after all was not cancelled: a later row says it
+            end, heard = event, dt.datetime.fromisoformat(row['timestamp']).timestamp()
+    if end is None or heard > at or len(orders) != 2:        # one instrument and side, and one name
+        return None
+    symbols = {end['symbol'].upper(), pairs.get(end['conid'], '').upper()}
+    if leaf.symbol and leaf.symbol.upper() not in symbols or leaf.action and leaf.action != end['action'].upper() or leaf.strategy and not fnmatch.fnmatchcase(end['strategy'], leaf.strategy):
+        return None
+    return {'order_id': leaf.order_id, 'action': end['action'], 'symbol': end['symbol'], 'was': end['kind'], 'at': end['at']}
 
 
 def day_result_pct(row: Dict[str, Any]) -> Optional[float]:
@@ -366,38 +350,53 @@ class TriggerService:
     def _not_over(self, leaves: List[conditions.Leaf], pairs: Dict[int, str], newest: int) -> List[str]:
         """``ValueError`` where all that the log has under the number of an order has ended: it does not come again, and "not filled yet" would
         be untrue. IB gives a number again to another client and in another year: where one goes on, which has ended is only said."""
-        with contextlib.suppress(FileNotFoundError):         # no order was ever written down
-            rows, notes = _numbered(self._log(ORDER), leaves, newest), []
-            for leaf in leaves:
-                orders = _orders(rows, leaf, pairs)
-                over = [f'was {event["kind"]} at {dt.datetime.fromtimestamp(event["at"]):%H:%M:%S on %d %b %Y} ({event["action"]} {event["symbol"]})' for _row, event in filter(None, orders)]
-                if over and None not in orders:
-                    raise ValueError(f'order {leaf.order_id} is over: it {over[-1]}. Nothing more comes of it. If you mean another one: state its symbol, or leave the number out')
-                if over:
-                    notes.append(f'another order {leaf.order_id} {over[-1]}: if you mean that one, nothing more comes of it')
-            return notes
-        return []
+        notes = []
+        for leaf in leaves:
+            rows: List[Tuple[Any, ...]] = []
+            if leaf.order_id is not None:
+                with contextlib.suppress(FileNotFoundError):         # no order was ever written down
+                    rows = self._log(ORDER).execute(_OF_A_NUMBER, [leaf.order_id]).fetchall()
+            orders: Dict[Any, Optional[Dict[str, Any]]] = {}         # by the journal's name of each: how it ended, or None
+            for number, payload, executed in rows:
+                try:
+                    row, event = json.loads(payload), recorded_event(payload, executed)
+                    names = {str(row.get('symbol') or '').upper(), pairs.get(int(row.get('conid') or 0), '').upper()}
+                except (ValueError, KeyError, TypeError, AttributeError):
+                    orders['cannot be read'] = None
+                    continue
+                if number > newest or leaf.symbol and leaf.symbol.upper() not in names:
+                    continue
+                if event is None:                            # it was sent; what comes of it is said under another name
+                    orders['sent'] = None
+                    continue
+                orders.pop('sent', None)
+                if orders.get(name := event.get('_order')) is None or event['kind'] == 'filled':       # after "cancelled" as well: then it was not
+                    orders[name] = event if event['kind'] in ORDER_ENDS else None
+            over = [f'was {event["kind"]} at {dt.datetime.fromtimestamp(event["at"]):%H:%M:%S on %d %b %Y} ({event["action"]} {event["symbol"]})' for event in orders.values() if event]
+            if over and None not in orders.values():
+                raise ValueError(f'order {leaf.order_id} is over: it {over[-1]}. Nothing more comes of it. If you mean another one: state its symbol, or leave the number out')
+            if over:
+                notes.append(f'another order {leaf.order_id} {over[-1]}: if you mean that one, nothing more comes of it')
+        return notes
 
-    def _fate(self, trigger: Trigger, leaves: List[conditions.Leaf]) -> List[Dict[str, Any]]:
-        """What became of the orders that a silence is about, by their numbers, where all of them have ended: a cancelled order is not filled any more. The
+    def _fate(self, trigger: Trigger, leaves: List[conditions.Leaf], at: float) -> List[Dict[str, Any]]:
+        """What had become by then of the orders that a silence is about, by their numbers, where each of them had ended: a cancelled order is not filled any more. The
         journal is asked when it is to be told, as it is when a trigger is set: nothing is kept of it, and what is not certain has not ended."""
         if not leaves or any(leaf.kind != ORDER or leaf.order_id is None for leaf in leaves):
             return []
+        fates = {}
         try:
             with contextlib.closing(sqlite3.connect(self.logs[ORDER], timeout=0.5)) as log:
                 log.execute('PRAGMA query_only = ON')
-                rows = _numbered(log, leaves, None)
-        except sqlite3.Error as ex:
+                for leaf in leaves:
+                    fate = _how_it_ended(log.execute(_OF_A_NUMBER, [leaf.order_id]).fetchall(), leaf, self.pairs, at)
+                    if fate is None:
+                        return []
+                    fates[leaf.order_id] = fate
+        except (sqlite3.Error, ValueError, KeyError, TypeError, AttributeError) as ex:         # a row that cannot be read may be of this order
             logging.warning('triggers: what became of the orders of %s is not known (%s): it goes on being watched', trigger.name, ex)
             return []
-        fates: Dict[int, Dict[str, Any]] = {}
-        for leaf in leaves:
-            orders = _orders(rows, leaf, self.pairs)
-            if not orders or None in orders:
-                return []
-            fates.update({row: {'order_id': leaf.order_id, 'action': event['action'], 'symbol': event['symbol'], 'was': event['kind'], 'at': event['at']}
-                          for row, event in filter(None, orders) if row > trigger.since.get(ORDER, 0)})     # one that had ended before is not the one that was meant
-        return [fates[row] for row in sorted(fates)]
+        return sorted(fates.values(), key=lambda fate: fate['at'])
 
     def _complete(self) -> float:
         """Up to when the strategy service says that the log of signals has all of them."""

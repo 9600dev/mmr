@@ -46,11 +46,11 @@ class HistoryRequests:
 
     def __init__(self, ib: Any) -> None:
         self.ib = ib
-        self._open: Dict[Hashable, Tuple[asyncio.Task, int, float, List[int]]] = {}         # what was asked: the task, its number, when it was sent, and how many wait for it
+        self._open: Dict[Hashable, Tuple[asyncio.Task, int, _Counted, List[int]]] = {}      # what was asked: the task, its number, by what its age is known, and how many wait for it
         self._said: Dict[int, List[Tuple[int, str]]] = {}
         self._given_up: Set[int] = set()                     # that IB was told nobody waits for
         self._sent: Deque[_Counted] = deque()                # what counts for the pacing rules
-        self._last: Dict[Hashable, Tuple[float, Optional[Tuple[list, float]], List[Tuple[int, str]]]] = {}          # of those that count: when it was sent last, and what came when
+        self._last: Dict[Hashable, Tuple[_Counted, Optional[Tuple[list, float]], List[Tuple[int, str]]]] = {}       # of those that count: the last one, and what came when
         ib.errorEvent += self._heard
 
     def _heard(self, number: Any, code: Any, words: Any, *_more: Any) -> None:
@@ -73,13 +73,14 @@ class HistoryRequests:
         loop = asyncio.get_running_loop()
         until = loop.time() + within
         while key not in self._open:
-            sent, came, words = self._last.get(key, (-math.inf, None, []))
-            if counts_for is not None and loop.time() - sent < SAME_AGAIN_S:
+            last, came, words = self._last.get(key, (None, None, []))
+            since = math.inf if last is None else self._age(last, loop.time())
+            if counts_for is not None and since < SAME_AGAIN_S:
                 if came is not None:
-                    return Answer(came[0], words, loop.time() - sent, came[1], True)
-                if sent + SAME_AGAIN_S >= until:             # it came to nothing, and asking the same again now is not allowed
-                    raise asyncio.TimeoutError(f'{name} was asked for {loop.time() - sent:.0f} seconds ago without an answer, and IB allows the same request once in {SAME_AGAIN_S:.0f}')
-                await asyncio.sleep(sent + SAME_AGAIN_S - loop.time())
+                    return Answer(came[0], words, since, came[1], True)
+                if loop.time() + SAME_AGAIN_S - since >= until:             # it came to nothing, and asking the same again now is not allowed
+                    raise asyncio.TimeoutError(f'{name} was asked for {since:.0f} seconds ago without an answer, and IB allows the same request once in {SAME_AGAIN_S:.0f}')
+                await asyncio.sleep(SAME_AGAIN_S - since)
                 continue
             if len(self._open) >= AT_ONCE:
                 await asyncio.wait([each[0] for each in self._open.values()], timeout=max(0.0, until - loop.time()), return_when=asyncio.FIRST_COMPLETED)
@@ -91,11 +92,8 @@ class HistoryRequests:
                     raise asyncio.TimeoutError(f'{name} was not asked for: IB allows few of these requests at a time')
                 await asyncio.sleep(wait)
                 continue
-            self._begin(key, ask, loop, counts_for is not None)
-            if counts_for is not None:
-                mark = getattr(self.ib.client, 'mark', None)
-                self._sent.append(_Counted(None if mark is None else mark(), loop.time(), cost, counts_for))
-        task, number, sent, waiting = self._open[key]
+            self._begin(key, ask, loop, counts_for, cost)
+        task, number, asked, waiting = self._open[key]
         said = self._said[number]
         waiting[0] += 1
         try:
@@ -111,19 +109,21 @@ class HistoryRequests:
         if task.cancelled():
             raise ConnectionError(f'the connection to IB ended before the {name} came')
         rows, at = task.result()
-        return Answer(rows, said, loop.time() - sent, at)
+        return Answer(rows, said, self._age(asked, loop.time()), at)
 
-    def _begin(self, key: Hashable, ask: Callable[[], Awaitable[list]], loop: asyncio.AbstractEventLoop, counts: bool) -> None:
-        number = self.ib.client._reqIdSeq                    # that it is about to get: it is sent before the next line, with nothing between them
+    def _begin(self, key: Hashable, ask: Callable[[], Awaitable[list]], loop: asyncio.AbstractEventLoop, counts_for: Any, cost: int) -> None:
+        number = self.ib.client._reqIdSeq                    # that it is about to get: it is given to the socket before the next line, with nothing between them
         said = self._said[number] = []
 
         async def answered() -> Tuple[list, float]:
             return await ask(), time.time()
         task: asyncio.Task = asyncio.Task(answered(), loop=loop, eager_start=True)
-        sent = loop.time()
-        self._open[key] = (task, number, sent, [0])
-        if counts:
-            self._last = {each: last for each, last in self._last.items() if sent - last[0] < SAME_AGAIN_S} | {key: (sent, None, [])}
+        mark, now = getattr(self.ib.client, 'mark', None), loop.time()
+        asked = _Counted(None if mark is None else mark(), now, cost, counts_for)
+        self._open[key] = (task, number, asked, [0])
+        if counts_for is not None:
+            self._sent.append(asked)
+            self._last = {each: last for each, last in self._last.items() if self._age(last[0], now) < SAME_AGAIN_S} | {key: (asked, None, [])}
 
         def over(ended: asyncio.Task) -> None:
             for each in [each for each, (of, *_rest) in self._open.items() if of is ended]:
@@ -131,8 +131,8 @@ class HistoryRequests:
             if self._said.get(number) is said:
                 del self._said[number]
             failed = None if ended.cancelled() else ended.exception()              # nobody may be waiting for it any more
-            if not ended.cancelled() and failed is None and counts and number not in self._given_up and key in self._last:
-                self._last[key] = (sent, ended.result(), said)
+            if not ended.cancelled() and failed is None and number not in self._given_up and self._last.get(key, (None,))[0] is asked:
+                self._last[key] = (asked, ended.result(), said)
             self._given_up.discard(number)
         task.add_done_callback(over)
 

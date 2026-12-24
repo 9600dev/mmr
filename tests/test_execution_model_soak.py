@@ -347,7 +347,9 @@ from execution_model.observe import S
 from execution_model.runtime import REPLACED, SENTRY, Replaced, Runtime, wait_out_midnight
 from execution_model.vloop import Livelock, VirtualLoop
 from execution_model.world import World
-from trader.trading.trading_runtime import Trader      # (after the model: it says where ``trader`` may log)
+from trader.common import ib_compat      # (after the model: it says where ``trader`` may log)
+from trader.common.orders_first import MORE_FOR_THE_FIRST, OrdersFirst
+from trader.trading.trading_runtime import Trader
 
 REPOSITORY = Path(__file__).resolve().parents[1]
 
@@ -3408,6 +3410,7 @@ def test_where_the_throttle_engages_a_paced_walk_ends_there_by_name_and_no_other
     says so of that world, I12 and I5b. That is what a paced world cannot show, as the manual
     says of it in section 2, and not something production did: at eighteen the request that is
     held is the open's margin preview, before anything of it is sent, as it was meant to be.)"""
+    monkeypatch.setattr(ib_compat, 'orders_first', lambda ib: ib)          # ib_async's own queue. Ours sends in the instant at which there is room: the next test
     monkeypatch.setattr(Client, 'MaxRequests', 18)
     monkeypatch.setattr(VirtualLoop, 'SPIN_LIMIT', 200_000)
     names = 'simple.sell-40-mkt protect.stp simple.buy-100-mkt simple.sell-40-mkt protect.stp'
@@ -3426,6 +3429,21 @@ def test_where_the_throttle_engages_a_paced_walk_ends_there_by_name_and_no_other
     assert free.ended == '' and len(free.names) == 5 and free.stands == ()
     assert free.where(5) == 'in the second that ends it' and free.where(-1) == 'in what is given'
     assert World.current is None
+
+
+def test_with_the_queue_of_orders_first_a_walk_goes_on_where_the_throttle_engages(monkeypatch):
+    """The queue that production has since 2026-12-24 (``OrdersFirst``): it sends in the instant in which the second is over, and an exact clock is no
+    difficulty for it. The same walk, with the same eighteen for its orders, is held back and goes to its end, and the specification has nothing to say of it."""
+    monkeypatch.setattr(Client, 'MaxRequests', 18 - MORE_FOR_THE_FIRST)
+    held, given = [], OrdersFirst.sendMsg
+
+    def seen(self, message):
+        given(self, message)
+        held.append(len(self._first) + len(self._msgQ))
+    monkeypatch.setattr(OrdersFirst, 'sendMsg', seen)
+    names = 'simple.sell-40-mkt protect.stp simple.buy-100-mkt simple.sell-40-mkt protect.stp'
+    walked = replay('link-and-process/nominal/long-100/prompt', names, pinned=PINNED)
+    assert max(held) >= 1 and walked.ended == '' and walked.names == tuple(names.split()) and walked.stands == ()
 
 
 def test_with_the_throttle_on_and_not_engaging_a_walk_is_the_walk_it_is_with_it_off():

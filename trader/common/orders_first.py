@@ -10,10 +10,7 @@ it; an exit waits as long). ``OrdersFirst`` is ib_async's client with two queues
 * the rest, in the sequence in which it was given. ``reqMarketDataType`` stands among it: it says of what kind the quotes are that are asked for
   AFTER it. Contract details do as well: before the quotes they could keep a price from coming for as long as a scan of a whole market lasts.
 
-What a message says is untouched. One is left out: that quotes are to be live (``reqMarketDataType(1)``) where the last one said the same, less
-than ``SAID_S`` before. It is asked for before every single quote, which made it half of the messages of a scan, and the gateway takes 1.4
-seconds for forty of any kind.
-
+No message is changed or left out, and while nothing waits everything is sent at once, in the sequence in which it was given: what ib_async does.
 Nothing here decides whether an order is sent.
 """
 
@@ -27,16 +24,13 @@ from typing import Any, Deque, Dict, Optional, Tuple
 
 from ib_async import _pb_msgids as ids
 from ib_async import client as ib_client
-from ib_async._pb import MarketDataTypeRequest_pb2
 
 FIRST = frozenset((
     ids.PLACE_ORDER, ids.CANCEL_ORDER, ids.REQ_GLOBAL_CANCEL, ids.EXERCISE_OPTIONS,
     ids.REQ_OPEN_ORDERS, ids.REQ_ALL_OPEN_ORDERS, ids.REQ_AUTO_OPEN_ORDERS, ids.REQ_COMPLETED_ORDERS, ids.REQ_EXECUTIONS, ids.REQ_POSITIONS, ids.CANCEL_POSITIONS,
     ids.REQ_ACCT_DATA, ids.REQ_PNL, ids.CANCEL_PNL, ids.REQ_CURRENT_TIME, ids.REQ_IDS, ids.REQ_MANAGED_ACCTS, ids.START_API))
-_KIND = struct.pack('>I', ids.REQ_MARKET_DATA_TYPE + ids.PROTOBUF_MSG_ID)
-_LIVE = _KIND + MarketDataTypeRequest_pb2.MarketDataTypeRequest(marketDataType=1).SerializeToString()
 MORE_FOR_THE_FIRST = 4                                       # of the five between ib_async's 45 a second and IBKR's 50: a bracket, and the question before it
-SAID_S, KEPT_S = 2.0, 900.0
+KEPT_S = 900.0
 
 
 def goes_first(message: bytes) -> bool:
@@ -50,7 +44,6 @@ class OrdersFirst(ib_client.Client):
 
     def reset(self) -> None:                                 # for every connection, the first one included
         super().reset()
-        self._live_at: Optional[float] = None                # when it was last told that quotes are to be live, if it was not told another kind since
         self._first: Deque[bytes] = deque()
         self._of_the_rest: Deque[float] = deque()            # when each of the rest was sent, within the last second
         self._given = self._gone = 0                         # of the rest: how many so far
@@ -58,11 +51,6 @@ class OrdersFirst(ib_client.Client):
 
     def sendMsg(self, msg: Optional[bytes]) -> None:
         loop = ib_client.getLoop()
-        if msg and msg[:4] == _KIND:
-            now = loop.time()
-            if msg == _LIVE and self._live_at is not None and now - self._live_at < SAID_S:
-                return                                       # the quotes wait in one sequence with it, so that it holds for what comes now as well
-            self._live_at = now if msg == _LIVE else None
         if msg and goes_first(msg):
             self._first.append(msg)
         elif msg:

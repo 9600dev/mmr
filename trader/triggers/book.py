@@ -189,7 +189,7 @@ class TriggerBook:
         self.known: Dict[str, float] = {row['kind']: row['up_to'] for row in self.db.execute('SELECT * FROM known')}      # kind -> up to when what happened of it is known
         self.blind: List[Tuple[str, float, float]] = [tuple(row) for row in self.db.execute('SELECT kind, from_at, to_at FROM blind')]       # (kind, from, to): nobody could look
         self.away: Set[str] = set()                          # kinds that nobody can look at just now: the service keeps it
-        self.fate: Callable[[Trigger, List[Leaf]], List[Dict[str, Any]]] = lambda _trigger, _leaves: []          # what became of the orders that these are about, if all have ended: the service knows
+        self.fate: Callable[[Trigger, List[Leaf], float], List[Dict[str, Any]]] = lambda _trigger, _leaves, _at: []          # what became of the orders that these are about, if all have ended: the service knows
         self._read_here: Set[str] = set()                    # kinds that this process has read to their end once
         self._lagging: Dict[str, float] = {}                 # kind -> since when something waits for it to say more
         self._last_at = -math.inf                            # when anything was last asked of this
@@ -811,7 +811,7 @@ class TriggerBook:
             over = [silence for silence in trigger.silences if any(silence.start in each.leaves for each in used)]
             if over:                                         # its start is not among what did happen, and stands in the way of nothing
                 self._forget(trigger, list(match.used))
-            fates = {silence.start: fate for silence in over if (fate := self.fate(trigger, [leaf for leaf in trigger.leaves if leaf.index in silence.ends]))}
+            fates = {silence.start: fate for silence in over if (fate := self.fate(trigger, [leaf for leaf in trigger.leaves if leaf.index in silence.ends], complete))}
             if fates or not self._cooling(trigger, complete):       # the last that is said of it is said, whether it rests or not
                 trigger.fired, trigger.last_fired_at, fired = trigger.fired + 1, max(complete, trigger.last_fired_at or complete), True
                 if trigger.spec['cooldown_s']:

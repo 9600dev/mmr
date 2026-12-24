@@ -79,6 +79,8 @@ JSON or `@FILE`, and joins may stand inside joins:
   When it is cancelled or rejected it cannot be filled any more: that is told with the
   silence, once, and then the trigger is over as well (an `any` of several, when all are).
   An order that is over already is refused, with what became of it.
+  Where two clients have given an order the same number, nothing is said of either and the
+  watch goes on: state the symbol as well.
 - **A time of an exchange is one of its trading days**: `close-10m NYSE` is 12:50 on a day
   that ends at 13:00, and does not come on a holiday, where `15:50 NYSE` is after the close
   of the short day (the event says the hours of the day). `every 30m NYSE` is during the

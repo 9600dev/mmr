@@ -193,7 +193,7 @@ def _merged(times: List[Tuple[dt.datetime, dt.datetime]]) -> List[Tuple[dt.datet
 # its stop at 21:31). Exchanges differ, and IBKR holds the stops of some back.
 OUTSIDE = {'STK': 'trading outside its regular hours: a market order and a stop wait for them',
            **dict.fromkeys(('FUT', 'CASH', 'CMDTY', 'CRYPTO'), 'trading outside its regular hours: a limit order works; a market order and a stop did for gold futures, and another exchange may hold them back')}
-NO_STOPS = 'a limit order by `propose SYMBOL BUY --limit PRICE --tif IOC` (the broker did not take one for the day), and no stop'
+NO_STOPS = 'a limit order by `propose SYMBOL BUY --sectype CRYPTO --exchange PAXOS --limit PRICE --tif IOC` (the broker did not take one for the day), and no stop'
 
 
 def of_instrument(trading: str, regular: str, zone: str, now: dt.datetime, here: Optional[dt.tzinfo] = None, number: int = 4, sec_type: str = 'STK') -> Dict[str, Any]:

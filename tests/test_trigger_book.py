@@ -1077,7 +1077,7 @@ def test_what_became_of_an_order_is_told_with_the_last_silence_about_it(tmp_path
     for when, cooldown in ((one, None), (one, 3000), ({'any': [one, two]}, None), ({'any': [one, {'any': [two, two]}]}, 3000)):
         book = TriggerBook(str(tmp_path / f'{len(str(when))}{cooldown}.sqlite'))
         over = set()
-        book.fate = lambda _trigger, leaves: [fate for leaf in leaves if leaf.order_id in over]
+        book.fate = lambda _trigger, leaves, _at: [fate for leaf in leaves if leaf.order_id in over]
         _add(book, when=when, repeat=True, cooldown_s=cooldown)
         assert book.tick(T0 + 70, T0 + 70) == ['t']
         book.done('default', book.take('default', T0 + 73)[0]['call'])
@@ -1092,7 +1092,7 @@ def test_what_became_of_an_order_is_told_with_the_last_silence_about_it(tmp_path
 
 def test_an_any_of_two_silences_goes_on_with_the_one_that_is_left(book):
     _add(book, when={'any': [{'no': {'order': 'filled', 'order_id': number}, 'for': '1m'} for number in (1, 2)]}, repeat=True)
-    book.fate = lambda _trigger, leaves: [{'order_id': 1, 'action': 'BUY', 'symbol': 'F', 'was': 'cancelled', 'at': T0}] if leaves[0].order_id == 1 else []
+    book.fate = lambda _trigger, leaves, _at: [{'order_id': 1, 'action': 'BUY', 'symbol': 'F', 'was': 'cancelled', 'at': T0}] if leaves[0].order_id == 1 else []
     assert book.tick(T0 + 70, T0 + 70) == ['t'] and len(book.active()) == 1 and book.tick(T0 + 130, T0 + 130) == ['t'] and len(book.active()) == 1
     assert [silence.start for silence in book.active()[0].silences if any(silence.start in each.leaves for each in book.active()[0].happened)] == [book.active()[0].silences[1].start]
 

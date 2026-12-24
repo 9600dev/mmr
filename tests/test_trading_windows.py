@@ -4,8 +4,11 @@
 the next day and Sydney at 14:10 this one, nor that Tokyo's "closes in 2m" was its lunch.
 """
 
+import contextlib
 import datetime as dt
 import json
+import re
+from pathlib import Path
 from types import SimpleNamespace
 from zoneinfo import ZoneInfo
 
@@ -175,3 +178,16 @@ def test_the_command_for_one_instrument_asks_ibkr_and_not_the_catalogue(monkeypa
     cli._dispatch(mmr, cli.build_parser().parse_args(['--json', 'market-hours', 'MES', '--sectype', 'FUT']))
     said = json.loads(capsys.readouterr().out)['data']
     assert asked == [8] and said['symbol'] == 'MES' and said['closed_on'] == ['Fri 2026-12-25'] and said['regular_hours']
+
+
+@pytest.mark.parametrize('text', ['the hours of an instrument', 'the briefing'])
+def test_the_order_for_a_cryptocurrency_that_is_shown_is_one_for_a_cryptocurrency(text, monkeypatch, capsys):
+    """`propose BTC BUY --limit 50000 --tif IOC` stood there: a share of a fund that is listed as BTC (the twenty-second review)."""
+    words = trading_windows.NO_STOPS if text != 'the briefing' else Path(briefing.__file__).read_text()
+    (command,) = [each for each in re.findall(r'`(propose SYMBOL [^`]*)`', words) if 'IOC' in each]
+    asked = []
+    sdk = SimpleNamespace(propose=lambda *args, **kwargs: asked.append((args, kwargs)) or (1, None, None))
+    with contextlib.suppress(AttributeError):                # what it prints afterwards needs more of the SDK than this
+        cli._handle_propose(sdk, cli.build_parser().parse_args(command.replace('SYMBOL', 'BTC').replace('PRICE', '50000').split()))
+    (args, kwargs), = asked
+    assert (kwargs.get('symbol', args[:1] and args[0]), kwargs['sec_type'], kwargs['exchange'], kwargs['execution'].tif, kwargs['execution'].limit_price) == ('BTC', 'CRYPTO', 'PAXOS', 'IOC', 50000.0)

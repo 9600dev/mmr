@@ -208,10 +208,11 @@ def test_the_rpc_quote_reaches_ib_as_the_snapshot_the_caller_asked_for(delayed, 
     assert ticker.last == 77.0
 
 
-@pytest.mark.parametrize('delayed, expected_types', [(False, [1, 1, 1]), (True, [3, 3, 3, 1])])
+@pytest.mark.parametrize('delayed, expected_types', [(False, [1]), (True, [3, 1])])
 def test_a_batch_asks_for_every_contract_as_a_snapshot_of_the_kind_the_caller_asked_for(delayed, expected_types):
     """``Trader.get_snapshots_batch`` hands the whole list and the caller's
-    ``delayed`` to ``IBAIORx``; each member is its own one-time snapshot."""
+    ``delayed`` to ``IBAIORx``; each member is its own one-time snapshot. Of what kind they are to be is said once, before the first:
+    said before each it was half of what a scan sent (2026-12-24). A quote asked for alone says it every time, as the next test shows."""
     contracts = [AAPL, MSFT, BHP]
 
     async def main():
@@ -227,11 +228,30 @@ def test_a_batch_asks_for_every_contract_as_a_snapshot_of_the_kind_the_caller_as
         return wire, rows
 
     wire, rows = run_virtual(main)
-    assert wire.types() == expected_types
+    assert wire.types() == expected_types and wire.sent()[0] == ('type', expected_types[0])
     assert sorted((kind, con_id, snapshot, ticks) for kind, _, con_id, snapshot, ticks in wire.requests()) == sorted(
         ('request', contract.conId, True, '') for contract in contracts)
     assert {row['conId']: row['last'] for row in rows} == {c.conId: float(c.conId % 997) for c in contracts}
     assert wire.rx._streaming_contracts == {} and wire.cancels() == []
+
+
+def test_live_is_said_again_after_another_kind_after_two_seconds_and_for_a_quote_alone():
+    async def ask(wire, contracts, delayed=False, alone=False):
+        mark = wire.mark()
+        pending = asyncio.ensure_future(wire.rx.get_snapshot(contracts[0]) if alone else wire.rx.get_snapshots_batch(contracts, delayed, True))
+        await asyncio.sleep(0.05)
+        for contract in contracts:
+            wire.quote(wire.request_id(contract.conId, mark), bid=9.9, ask=10.1, last=10.0, close=9.8, volume=5.0)
+        await pending
+        return [message[1] for message in wire.sent(mark) if message[0] == 'type']
+
+    async def main():
+        wire = Wire()
+        said = [await ask(wire, [AAPL, MSFT]), await ask(wire, [AAPL, MSFT]), await ask(wire, [AAPL], alone=True), await ask(wire, [AAPL])]       # of one that is a batch of one as well
+        said += [await ask(wire, [AAPL, MSFT], True), await ask(wire, [AAPL, MSFT])]
+        await asyncio.sleep(2.1)
+        return [*said, await ask(wire, [AAPL, MSFT])]
+    assert run_virtual(main) == [[1], [], [1], [1], [3], [1], [1]]
 
 
 def test_a_batch_row_names_where_its_instrument_is_listed_and_its_route_only_when_no_listing_is_known():

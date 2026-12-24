@@ -267,3 +267,34 @@ def test_delayed_data_are_named_so_before_ib_says_the_type_of_the_quote(together
             rows += await pending
         return [row.get('market_data') for row in rows]
     assert run_virtual(main) == ['delayed', None]
+
+
+@pytest.mark.parametrize('live_first', [True, False])
+def test_two_quotes_of_one_share_at_one_moment_have_each_its_own_answer(live_first):
+    """A live one and a delayed one: the price of the delayed one ended both, and the live one was handed on with it and without a word (the twenty-second review)."""
+    async def main():
+        wire, asked = Wire(), {}
+        for delayed in ([False, True] if live_first else [True, False]):
+            mark = wire.mark()
+            task = asyncio.ensure_future(wire.rx.get_snapshots_batch([BHP], delayed=delayed))
+            await asyncio.sleep(0.02)
+            asked[delayed] = (task, wire.request_id(BHP.conId, mark))
+        wire.receive(wire.error_frame(asked[True][1], 10167, 'Requested market data is not subscribed. Displaying delayed market data.'),
+                     *wire.quote_frames(asked[True][1], bid=99.9, ask=100.1, last=100.0, close=99.0, volume=5.0))
+        await asyncio.sleep(0.5)
+        assert asked[True][0].done() and not asked[False][0].done()
+        wire.quote(asked[False][1], bid=139.9, ask=140.1, last=140.0, close=138.0, volume=7.0)
+        return [(row['last'], row.get('market_data')) for delayed in (False, True) for row in await asked[delayed][0]]
+    assert run_virtual(main) == [(140.0, None), (100.0, 'delayed')]
+
+
+def test_a_stream_that_begins_meanwhile_answers_a_quote_as_well():
+    async def main():
+        wire = Wire()
+        pending = asyncio.ensure_future(wire.rx.get_snapshot(AAPL))
+        await asyncio.sleep(0.02)
+        mark = wire.mark()
+        wire.rx.subscribe_contract_direct(AAPL)
+        wire.quote(wire.request_id(AAPL.conId, mark), bid=9.9, ask=10.1, last=10.0, close=9.8, volume=5.0)
+        return (await asyncio.wait_for(pending, 1.0)).last
+    assert run_virtual(main) == 10.0

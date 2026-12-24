@@ -12157,8 +12157,8 @@ class Trader():
                 continue
             fields = self._exit_report_fields(trade)
             working.append((trade, order, fields))
-            stop = str(getattr(order, 'orderType', '') or '').upper() in self._STOP_ORDER_TYPES
-            groups.setdefault((fields['ocaGroup'], getattr(order, 'clientId', 0), fields['parentId'], str(order.action).upper()), []).append(stop)
+            kind = str(getattr(order, 'orderType', '') or '').upper()
+            groups.setdefault((fields['ocaGroup'], getattr(order, 'clientId', 0), fields['parentId'], str(order.action).upper()), []).append('stop' if kind in self._STOP_ORDER_TYPES else kind)
             members[fields['ocaGroup']] = members.get(fields['ocaGroup'], 0) + 1
         orders = []
         for trade, order, fields in working:
@@ -12168,17 +12168,17 @@ class Trader():
                 action=str(getattr(order, 'action', '') or '').upper(),
                 # The two legs of a filled bracket are one group of type 3 (measured on paper, 2026-12-23), and when one
                 # fills IB ends the other: here, where it is only said, they are alternatives. For the room that a new
-                # exit has they go on counting in full (``reserved_capacity``). A stop and a target of one parent and no third order,
+                # exit has they go on counting in full (``reserved_capacity``). A stop and a limit of one parent and no third order,
                 # that is: type 3 itself reduces the others and does not keep two from filling.
                 quantity=fields['remaining'], oca_group=fields['ocaGroup'],
                 oca_type=1 if fields['ocaGroup'] and fields['parentId'] and members[fields['ocaGroup']] == 2 and sorted(
-                    groups[fields['ocaGroup'], getattr(order, 'clientId', 0), fields['parentId'], str(order.action).upper()]) == [False, True] else fields['ocaType'],
+                    groups[fields['ocaGroup'], getattr(order, 'clientId', 0), fields['parentId'], str(order.action).upper()]) == ['LMT', 'stop'] else fields['ocaType'],
                 stop=str(getattr(order, 'orderType', '') or '').upper() in self._STOP_ORDER_TYPES,
                 parent_id=fields['parentId']))
         return {found.con_id: f'{found.working:g}/{found.position:g}'
                 for found in exits_exceeding_position(held, orders)}
 
-    _STOP_ORDER_TYPES = frozenset({'STP', 'STP LMT', 'TRAIL', 'TRAIL LIMIT'})
+    _STOP_ORDER_TYPES = frozenset({'STP', 'STP LMT', 'STP PRT', 'TRAIL', 'TRAIL LIMIT'})
 
     def _exits_over_pulse_text(self) -> str:
         """`` exits_over=[<conId>:<working>/<held>,...]`` while working exits

@@ -1,6 +1,7 @@
 # the fundamentals of asyncio: https://www.integralist.co.uk/posts/python-asyncio/
 
 from trader.listeners import ib_informational
+from ib_async import util as ib_util
 from ib_async.client import Client
 from ib_async.contract import Contract, ContractDescription, ContractDetails
 from ib_async.ib import IB
@@ -328,6 +329,7 @@ class _OfOneRequest(List[Callable[[], None]]):
     """What ends the subscriptions of one request for a quote, and what IB said of that request."""
 
     delayed_comes = False
+    ticker: Optional[Ticker] = None      # its own; None where the stream of the instrument answers
 
 
 class IBAIORx():
@@ -598,14 +600,21 @@ class IBAIORx():
         was_held = self._delayed_no_longer_held()
         if delayed:
             if once:
-                connection, now, said = getattr(self.ib.client, '_startTime', None), asyncio.get_running_loop().time(), self.__dict__.get('_delayed_said')
+                connection, now, said = getattr(self.ib.client, '_startTime', None), ib_util.getLoop().time(), self.__dict__.get('_delayed_said')
                 if was_held and said is not None and said[0] == connection and now - said[1] < 0.5:
                     return
                 self._delayed_said = (connection, now)
             logging.debug('reqMarketDataType(3)')
+            self._live_said = None
             self.ib.reqMarketDataType(3)
         elif was_held:
             self.ib.reqMarketDataType(1)
+
+    def _live_for_many(self) -> bool:
+        """Whether IB was told less than two seconds ago that quotes are to be live, on this connection, and nothing else since: what a
+        batch asks for stands behind that. A quote that is asked for alone - an order's is - says it for itself."""
+        said = self.__dict__.get('_live_said')
+        return said is not None and said[0] == getattr(self.ib.client, '_startTime', None) and ib_util.getLoop().time() - said[1] < 2.0
 
     def _asked_delayed(self) -> Deque[int]:
         """The numbers of the last requests for delayed data."""
@@ -1168,8 +1177,14 @@ class IBAIORx():
             self._asked_delayed().append(reqId)
             self._live_again(at_once=not one_time_snapshot)
 
+        # A quote that is asked for once has a Ticker of its own, and so has another one for the same instrument at that moment: of
+        # live prices and of delayed ones. The stream of the instrument answers both.
+        own = result if one_time_snapshot and reqId >= 0 and isinstance(result, Ticker) else None
+        if isinstance(release_into, _OfOneRequest):
+            release_into.ticker = own
+
         def filter_contract(ticker):
-            return self._filter_contract(contract, ticker)
+            return self._filter_contract(contract, ticker) and (own is None or ticker is own or ticker is self._live_ticker(contract)[0])
 
         contract_filter: Observable[Ticker] = self.contracts_subject.pipe(
             ops.filter(filter_contract)
@@ -1391,6 +1406,7 @@ class IBAIORx():
         delayed: bool = False,
         wait_timeout: float = HARD_WAIT,
         quote_only: bool = False,
+        one_of_many: bool = False,
     ) -> Ticker:
         # A spot FX snapshot, and one of spot metal, can have a two-sided market
         # and previous close but no last trade or volume. Waiting for those costs 4 + 2 seconds
@@ -1430,11 +1446,13 @@ class IBAIORx():
         # where reqMktData silently delivers no ticks — a stale
         # market-data-type setting from a prior delayed/frozen request
         # on the same connection appears to be the cause. Calling
-        # reqMarketDataType(1) every time is cheap and idempotent.
+        # reqMarketDataType(1) every time is idempotent. It is not cheap for a
+        # whole batch: it was half of what a scan sent (``_live_for_many``).
         if not delayed:
             try:
-                self._delayed_no_longer_held()
-                self.ib.reqMarketDataType(1)
+                if self._delayed_no_longer_held() or not (one_of_many and self._live_for_many()):
+                    self._live_said = (getattr(self.ib.client, '_startTime', None), ib_util.getLoop().time())
+                    self.ib.reqMarketDataType(1)
             except Exception:
                 pass
 
@@ -1583,7 +1601,7 @@ class IBAIORx():
                 raise ex
             answer = cast(Ticker, populated_ticker)
             # IB's word on the type of a quote can be later than its prices; where it has said to THIS request that delayed ones come, that much is known.
-            if releases.delayed_comes and answer.marketDataType is None:
+            if releases.delayed_comes and answer.marketDataType is None and answer is releases.ticker:
                 answer.marketDataType = 3
             return answer
         finally:
@@ -1641,14 +1659,17 @@ class IBAIORx():
         contract: Contract,
         delayed: bool = False,
         quote_only: bool = False,
+        one_of_many: bool = False,
     ) -> Ticker:
         """``quote_only``: a complete bid, ask and last is the answer. The close and the
-        volume come up to three seconds later, and not every caller shows them."""
+        volume come up to three seconds later, and not every caller shows them.
+        ``one_of_many``: that it is to be live need not be said again for it."""
         return await self.__get_single_mrkt_data(
             contract=contract,
             snapshot=True,
             delayed=delayed,
             quote_only=quote_only,
+            one_of_many=one_of_many,
         )
 
     # A depth request, once its first rows are in: how long without an update
@@ -1918,9 +1939,11 @@ class IBAIORx():
         Failures don't abort the batch — symbols that fail get omitted
         from the result (logged at WARNING). Matches the prior contract.
         """
+        more = {name: True for name, wanted in (('quote_only', quote_only), ('one_of_many', len(contracts) > 1)) if wanted}
+
         async def _one(contract: Contract):
             try:
-                ticker = await self.get_snapshot(contract, delayed=delayed, **({'quote_only': True} if quote_only else {}))
+                ticker = await self.get_snapshot(contract, delayed=delayed, **more)
                 return {
                     'symbol': contract.symbol, 'conId': contract.conId,
                     'exchange': contract.primaryExchange or contract.exchange,
