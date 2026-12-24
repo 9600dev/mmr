@@ -1134,7 +1134,7 @@ def test_the_newer_conditions_in_words(words, document):
 
 def test_nested_and_newer_conditions_are_said_in_words():
     no, on = {'no': {'order': 'filled', 'order_id': 1934}, 'for': '10m'}, {'on': {'price': 'GLD', 'below': 330}, 'while': {'all': [{'price': 'SPY', 'above': 700}, {'position': 'any', 'loses_pct': 2}]}}
-    assert command.document_in_words(no) == 'no order filled order_id 1934 for 10m' and command.document_in_words({'any': [no, {'time': 'open NYSE'}]}) == '(no order filled order_id 1934 for 10m) or it is open NYSE'
+    assert command.document_in_words(no) == 'no order filled #1934 for 10m' and command.document_in_words({'any': [no, {'time': 'open NYSE'}]}) == '(no order filled #1934 for 10m) or it is open NYSE'
     assert command.document_in_words(on) == 'GLD below 330 while (SPY above 700 and holding any loses 2%)'
 
 
@@ -1266,7 +1266,7 @@ def test_what_an_llm_got_wrong_is_answered_with_what_is_right(mmr, line, says):
 
 
 def test_a_condition_in_words_has_the_numbers_that_were_stated():
-    assert command.document_in_words({'order_id': 1234567, 'order': 'filled'}) == 'order filled order_id 1234567'
+    assert command.document_in_words({'order_id': 1234567, 'order': 'filled'}) == 'order filled #1234567'
     assert command.document_in_words({'above': 28212.25, 'price': 'NQ'}) == 'NQ above 28212.25'
     assert command.in_words({'kind': 'price', 'symbol': 'NQ', 'price': 28242.75, 'was': 1234567.5}) == 'NQ is at 28242.75 (was 1234567.5)'
 

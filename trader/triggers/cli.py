@@ -271,7 +271,7 @@ def in_words(event: Dict[str, Any]) -> str:
     if kind == 'time':
         return f'it is time, {event["time"]}' + (f' ({event["says"]})' if event.get('says') else '') + (f' (it came {event["missed"]} times more while nobody was here)' if event.get('missed') else '')
     if kind == 'start':
-        return f'no {event.get("of", "such thing")} since {_when(event["at"])} ({event["since"]})'
+        return f'no {event.get("of", "such thing")} since {_when(event["at"])} ({event["since"]})' + (f'; it was {event["became"]} at {_when(event["became_at"])}, and nothing more comes of it' if event.get('became') else '')
     if kind == 'position':
         return f'{symbol} is {"down" if event["day_pct"] < 0 else "up"} {figure(abs(event["day_pct"]))}% on the day'
     at = f' at {figure(price)}{unit}' if price else ''
@@ -326,7 +326,7 @@ def document_in_words(node: Any, whose: bool = False) -> str:
     if 'after' in node:
         return f'{inner(node["after"])} and no {inner(node["unless"])}{within}'
     kind = next((each for each in ('price', 'signal', 'order', 'position', 'time') if each in node), next(iter(node)))
-    rest = ' '.join(f'{key.replace("_pct", "")} {value if isinstance(value, int) else figure(value)}{"%" if key.endswith("_pct") else ""}' if isinstance(value, (int, float)) else str(value)
+    rest = ' '.join(f'#{value}' if key == 'order_id' else f'{key.replace("_pct", "")} {value if isinstance(value, int) else figure(value)}{"%" if key.endswith("_pct") else ""}' if isinstance(value, (int, float)) else str(value)
                     for key, value in node.items() if key not in (kind, 'within')) + within
     return ' '.join(part for part in ({'price': '', 'position': 'holding', 'time': 'it is'}.get(kind, kind), str(node[kind]), rest) if part)
 

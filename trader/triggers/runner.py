@@ -371,7 +371,7 @@ def run(agent: str, harness: Harness, options: Dict[str, Any], directory: Path, 
                 commands = gate.done_in(place)
                 ran = '; '.join(acted(commands))
                 outcome = outcome_of(answer) if answer.ok else f'FAILED: {outcome_of(answer)}' + (f'. It ran: {ran}' if ran else '')
-                say(f'  {outcome}  [{clock() - started:.0f} s' + (f', {answer.cost:.2f} USD' if answer.cost is not None else '') + ']')
+                say(f'  {outcome}  [{clock() - started:.0f} s' + (f', {answer.cost:.{2 if answer.cost >= 0.1 else 4}f} USD' if answer.cost is not None else '') + ']')
                 over(name, call, outcome, commands, cost=answer.cost, may_cost=options['max_usd'], seconds=round(clock() - started, 1), session=answer.session)
             failures = 0 if answer.ok else failures + 1
         say(f'{failures} calls in a row failed: the runner ends. {directory} has what they said')

@@ -1068,6 +1068,46 @@ def test_one_order_is_not_another_of_the_same_symbol(book):
     assert book.tick(T0 + 304, T0 + 304) == ['t']
 
 
+def _ended(book, at, kind, number, symbol='F', action='BUY'):
+    return book.event(at, at, 5, {'kind': kind, 'symbol': symbol, 'order_id': number, 'action': action})
+
+
+@pytest.mark.parametrize('cooldown', [None, 3000])
+def test_an_order_that_was_cancelled_is_not_said_to_be_unfilled_for_ever(tmp_path, cooldown):
+    """`stuck` of order 5101 went on every minute after it had been cancelled (paper, 2026-12-23). It is told once, with what became of it."""
+    from trader.triggers.cli import in_words
+    book = TriggerBook(str(tmp_path / 'triggers.sqlite'))
+    _add(book, when={'no': {'order': 'filled', 'order_id': 5101, 'symbol': 'F'}, 'for': '1m'}, repeat=True, cooldown_s=cooldown)
+    assert book.tick(T0 + 70, T0 + 70) == ['t']
+    first, _why = book.take('default', T0 + 73)
+    assert 'became' not in str(first['signals'])
+    book.done('default', first['call'])
+    assert _ended(book, T0 + 75, 'cancelled', 5102) == [] and _ended(book, T0 + 76, 'cancelled', 5101, 'BHP') == []       # another order, and that number of another symbol
+    assert _ended(book, T0 + 80, 'cancelled', 5101) == [] and len(book.active()) == 1
+    book.close()
+    book = TriggerBook(str(tmp_path / 'triggers.sqlite'))                       # a restart does not forget it
+    assert book.tick(T0 + 130, T0 + 130) == ['t'] and book.active() == [] and book.tick(T0 + 300, T0 + 300) == []
+    (event,) = book.take('default', T0 + 301)[0]['signals'][0]['found'][0]['events']
+    assert (event['became'], event['became_at'], event['at']) == ('cancelled', T0 + 80, T0 + 60)
+    assert 'it was cancelled at ' in in_words(event) and in_words(event).endswith('and nothing more comes of it')
+    assert [each['state'] for each in book.listed(None, True)] == ['over: it cannot come any more']
+    book.close()
+
+
+def test_a_silence_about_two_orders_goes_on_while_one_of_them_works(book):
+    _add(book, when={'no': {'any': [{'order': 'filled', 'order_id': 1}, {'order': 'filled', 'order_id': 2}]}, 'for': '1m'}, repeat=True)
+    _ended(book, T0 + 5, 'cancelled', 1)
+    assert book.tick(T0 + 70, T0 + 70) == ['t'] and len(book.active()) == 1
+    _ended(book, T0 + 75, 'rejected', 2)
+    assert book.tick(T0 + 130, T0 + 130) == ['t'] and book.active() == []
+
+
+def test_a_silence_about_every_order_does_not_end_with_one(book):
+    _add(book, when={'no': {'order': 'filled'}, 'for': '1m'}, repeat=True)
+    _ended(book, T0 + 5, 'cancelled', 1)
+    assert [book.tick(T0 + second, T0 + second) for second in (70, 130)] == [['t'], ['t']] and len(book.active()) == 1
+
+
 # ── the sixth review ─────────────────────────────────────────────────────────
 
 def test_a_moment_is_told_once_whatever_becomes_of_its_calendar(book, monkeypatch):

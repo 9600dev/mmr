@@ -63,6 +63,7 @@ KEPT_S = 90 * 86400.0                 # how long what is over can be looked up, 
 LAST_ONES = 100                       # numbers of what has to be so: a signal is read half a second after its moment, and a price has moved four times since
 SHOWN = MAX_EVENTS                    # single events named in one signal, the newest
 _ACTIVE, _DONE, _REMOVED, _EXPIRED, _UNREAD, _OVER = 'active', 'fired', 'removed', 'expired', 'not understood', 'over: it came'
+_ENDED = 'over: it cannot come any more'
 AT_ONCE = 500                         # moments of a clock, or silences, that one step deals with
 _VERSION = 3
 TURN_S = 2.0                           # and no longer than this for one call: whoever waits for an answer waits for it
@@ -332,11 +333,18 @@ class TriggerBook:
         """From here on it is counted how long nothing came. Each "no" has starts of its own; one that can never be complete is forgotten."""
         ended = [each.number for each in trigger.happened if silence.start in each.leaves and each.at <= at <= each.at + silence.within]
         self._forget(trigger, ended)
-        if not silence.for_good or since != 'it came' and not any(at <= each.at <= at + silence.within and not silence.ends.isdisjoint(each.leaves) for each in trigger.happened):
+        cannot = self._cannot_come(trigger, silence, at) is not None
+        if not cannot and (not silence.for_good or since != 'it came' and not any(at <= each.at <= at + silence.within and not silence.ends.isdisjoint(each.leaves) for each in trigger.happened)):
             what = ' or '.join(conditions.leaf_in_words(leaf) for leaf in trigger.leaves if leaf.index in silence.ends)
             self._remember(trigger, Occurrence(self.advance('events', 1), at, (silence.start,), data={'kind': START, 'at': at, 'since': since, 'of': what}))
         elif trigger.tree.how == 'no' and not any(silence.start in each.leaves for each in trigger.happened):
-            self._end(trigger, _OVER)                        # it came, and does not come twice: nothing is waited for any more, or still to be told
+            self._end(trigger, _ENDED if cannot else _OVER)  # it came, and does not come twice: nothing is waited for any more, or still to be told
+
+    @staticmethod
+    def _cannot_come(trigger: Trigger, silence: conditions.Silence, by: float) -> Optional[Tuple[float, str]]:
+        """When and how the order ended that this silence is about, if it was another way than the one that is waited for: a cancelled order is not filled any more."""
+        ends = [max(((at, kind) for kind in conditions.ORDER_ENDS if (at := trigger.watched.get(f'over:{index}:{kind}')) is not None and at <= by), default=None) for index in silence.ends]
+        return None if None in ends else max(each for each in ends if each is not None)
 
     def _forget(self, trigger: Trigger, numbers: List[int]) -> None:
         if numbers:
@@ -399,6 +407,12 @@ class TriggerBook:
             if asked and (place is None or place > trigger.since.get(kind, 0)):
                 self._happens(trigger, asked, at, conid, event)
                 asking.append(trigger)
+            if event['kind'] in conditions.ORDER_ENDS and trigger.silences and (place is None or place > trigger.since.get(kind, 0)):
+                over = [leaf.index for leaf in trigger.leaves if leaf.order_id is not None and leaf.index not in asked and any(leaf.index in silence.ends for silence in trigger.silences)
+                        and any(conditions.is_asked_for(replace(leaf, subject='any'), {**event, 'symbol': name}) for name in {event.get('symbol'), also or event.get('symbol')})]
+                trigger.watched.update({f'over:{index}:{event["kind"]}': at for index in over})
+                if over:
+                    self._save(trigger)
         if place is not None:
             self.set_place(kind, place)
         return asking
@@ -808,11 +822,14 @@ class TriggerBook:
             over = [silence for silence in trigger.silences if any(silence.start in each.leaves for each in used)]
             if over:                                         # its start is not among what did happen, and stands in the way of nothing
                 self._forget(trigger, list(match.used))
-            if not self._cooling(trigger, complete):
+            cannot = {silence.start: self._cannot_come(trigger, silence, complete) for silence in over}
+            became = {start: {'became': how[1], 'became_at': how[0]} for start, how in cannot.items() if how is not None}
+            if became or not self._cooling(trigger, complete):       # the last that is said of it is said, whether it rests or not
                 trigger.fired, trigger.last_fired_at, fired = trigger.fired + 1, max(complete, trigger.last_fired_at or complete), True
                 if trigger.spec['cooldown_s']:
                     self._rests(trigger, complete)
-                self._found(trigger, [each.data for each in used], complete, now, self._not_known(trigger, match), self._did_not_come(trigger, match))
+                self._found(trigger, [{**each.data, **next((became[leaf] for leaf in each.leaves if leaf in became), {})} for each in used], complete, now,
+                            self._not_known(trigger, match), self._did_not_come(trigger, match))
                 if not trigger.spec['repeat']:
                     self._end(trigger, _DONE)
                     break
