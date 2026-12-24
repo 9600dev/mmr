@@ -128,6 +128,13 @@ class TestResubscribeReissuesEveryCachedContract:
         assert rx._md_last_tick_at > before
 
 
+def _streaming(rx, streams):
+    """``streams`` are what ib_async has a stream for: ``tickers()``, and by contract ``ticker(contract)`` - what is not the latter is one quote, and no sign of life."""
+    rx.ib.tickers = lambda: streams
+    rx.ib.ticker = lambda contract: next((each for each in streams if each.contract is contract), None)
+    return streams
+
+
 class TestRecoveredAnnouncementCountsLiveTickers:
     def test_clear_branch_counts_tickers_not_the_cache(self, caplog):
         """The first live RECOVERED line said '0 subscriptions live again'
@@ -141,9 +148,8 @@ class TestRecoveredAnnouncementCountsLiveTickers:
         rx = _rx()
         rx._md_retry_interval = 0.01
         rx._md_lost_at = time.time() - 10
-        streams = [SimpleNamespace(contract=Contract(conId=i)) for i in (1, 2, 3)]
+        streams = _streaming(rx, [SimpleNamespace(contract=Contract(conId=i)) for i in (1, 2, 3)])
         rx._note_market_data(streams[:2])          # ticks flowed after the loss, on two of the three
-        rx.ib.tickers = lambda: streams
         rx._shutdown = False
 
         async def one_tick():
@@ -179,9 +185,8 @@ class TestRecoveredAnnouncementCountsLiveTickers:
         ten are named and the other two are counted."""
         rx = _rx()
         rx._md_lost_at = time.time() - 10
-        streams = [SimpleNamespace(contract=Contract(conId=i, symbol=f'S{i}')) for i in range(1, 14)]
+        streams = _streaming(rx, [SimpleNamespace(contract=Contract(conId=i, symbol=f'S{i}')) for i in range(1, 14)])
         rx._note_market_data(streams[:1])
-        rx.ib.tickers = lambda: streams
         said, = self._announced(rx, caplog)
         assert said == (
             'market data RECOVERED after competing-session loss (10197) - 1 of 13 streams have ticked since the '
@@ -196,8 +201,7 @@ class TestRecoveredAnnouncementCountsLiveTickers:
         streams = [SimpleNamespace(contract=Contract(symbol='UNQ')),            # no conId: not hashable
                    SimpleNamespace(contract=None),
                    SimpleNamespace(contract=Contract(conId=7, symbol='SEVEN'))]
-        rx._note_market_data(streams)
-        rx.ib.tickers = lambda: streams
+        rx._note_market_data(_streaming(rx, streams))
         said, = self._announced(rx, caplog)
         assert said.endswith('1 of 3 streams have ticked since the loss; not yet: UNQ (conId 0), ? (conId ?)')
         assert rx._md_lost_at is None and rx._md_retry_action() == 'idle'
@@ -205,7 +209,7 @@ class TestRecoveredAnnouncementCountsLiveTickers:
     def test_when_the_tickers_cannot_be_read_the_streams_are_the_cached_contracts(self, caplog):
         rx = _rx()
         rx._md_lost_at = time.time() - 10
-        rx._note_market_data([SimpleNamespace(contract=Contract(conId=3, symbol='CCC'))])
+        rx._note_market_data(_streaming(rx, [SimpleNamespace(contract=Contract(conId=3, symbol='CCC'))]))
 
         def unreadable():
             raise RuntimeError('ticker registry moved')

@@ -275,9 +275,43 @@ def test_what_is_asked_for_once_is_no_part_of_the_published_stream(trader, door)
     run_virtual(main)
 
 
-def test_only_the_last_thousand_are_remembered(trader):
-    wire = Wire(account=ACCOUNT, rx=IBAIORx('127.0.0.1', 1, 7, ib_account=ACCOUNT))
-    tickers = [object() for _ in range(1500)]
-    for ticker in tickers:
-        wire.rx._note_own(ticker)
-    assert [wire.rx.of_one_quote(ticker) for ticker in tickers] == [False] * 500 + [True] * 1000 and not wire.rx.of_one_quote(object())
+def test_nor_is_one_that_still_waits_behind_a_thousand_others(trader):
+    """The single quotes were remembered, the last thousand of them: behind as many the first was taken for the stream again (the twenty-fourth review)."""
+    async def main():
+        wire = Wire(account=ACCOUNT, rx=IBAIORx('127.0.0.1', 1, 7, ib_account=ACCOUNT))
+        trader.client = wire.rx
+        pending = asyncio.ensure_future(wire.rx.get_snapshot(AAPL, delayed=True))
+        await asyncio.sleep(0.05)
+        once, mark = wire.request_id(AAPL.conId), wire.mark()
+        trader.publish_contract(AAPL, delayed=False)
+        stream_id = wire.request_id(AAPL.conId, mark)
+        live = asyncio.ensure_future(wire.rx.get_snapshots_batch([AAPL], False, True))
+        others = [asyncio.ensure_future(wire.rx.get_snapshot(stock(10_000 + number, f'S{number}'))) for number in range(1200)]
+        await asyncio.sleep(0.05)
+        published = len(trader.zmq_pubsub_server.published)
+        wire.quote(once, bid=99.9, ask=100.1, last=100.0, close=99.0, volume=5.0)
+        await asyncio.sleep(0.05)
+        assert trader.zmq_pubsub_server.published[published:] == [] and not live.done()
+        _tick(wire, trader, stream_id, 'its first', bid=140.0, ask=140.2, last=140.1)
+        assert [row['last'] for row in await live] == [140.1] and (await pending).last == 100.0
+        for each in others:
+            each.cancel()
+        await asyncio.gather(*others, return_exceptions=True)
+    run_virtual(main)
+
+
+def test_the_quotes_of_others_are_no_sign_that_a_stream_is_back():
+    async def main():
+        wire = Wire()
+        pending = asyncio.ensure_future(wire.rx.get_snapshot(AAPL))
+        await asyncio.sleep(0.02)
+        once, mark = wire.request_id(AAPL.conId), wire.mark()
+        wire.rx.subscribe_contract_direct(AAPL)
+        wire.rx._md_lost_at = 1.0
+        wire.quote(once, bid=9.9, ask=10.1, last=10.0, close=9.8, volume=5.0)
+        before = wire.rx._md_streams_ticked_since_loss()
+        wire.quote(wire.request_id(AAPL.conId, mark), last=10.1)
+        await pending
+        return before, wire.rx._md_streams_ticked_since_loss()
+    before, after = run_virtual(main)
+    assert before.startswith('0 of 1') and after.startswith('1 of 1'), (before, after)

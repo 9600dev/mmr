@@ -1141,6 +1141,14 @@ def test_nested_and_newer_conditions_are_said_in_words():
     assert command.document_in_words(on) == 'GLD below 330 while (SPY above 700 and holding any loses 2%)'
 
 
+def test_the_seconds_of_a_time_are_said(served, mmr):
+    """`2026-12-24T01:23:31-07:00 is next 2026-12-24T01:23-07:00`."""
+    for second, says in ((31, ':31'), (0, '')):
+        at = (dt.datetime.now().astimezone() + dt.timedelta(hours=1)).replace(second=second, microsecond=0)
+        note = mmr('add', f'x{second}', '--expires', '2h', '--at', at.isoformat())['notes'][0]
+        assert note == f'{at.isoformat()} is next {at:%Y-%m-%dT%H:%M}{says}{at.isoformat()[19:]}'
+
+
 def test_a_time_and_what_is_so_from_the_command_to_the_call(served, mmr):
     served.feed.first = {'AAPL': 199.0}
     added = mmr('add', 'x', '--expires', '2d', '--when', '{"on": {"any": [{"signal": "any"}, {"time": "every 1h"}]}, "while": {"price": "AAPL", "below": 200}}')

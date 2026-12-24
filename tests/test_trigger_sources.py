@@ -560,6 +560,22 @@ def test_when_all_with_the_number_have_ended_each_is_told_as_far_as_it_was_known
     assert _told_of_an_order(when, [ends[0], (90, 'submitted', 2, {'order_id': 17})], looks, restarts) == ([60], [[(17, 'S1', 'cancelled', 20)]], True)
 
 
+def test_the_end_of_another_clients_order_is_not_that_of_ours():
+    """The same number, share and side: the row that says that ours was sent names our client, as the broker's name of an order does (the twenty-fourth review)."""
+    def ours(name):
+        return {'order_id': 17, name: 'submission:X:7:direct:ab:17' if name[0] == 's' else 'X:2026-12-24:7:17'}
+    theirs, when = {'order_id': 17, 'broker_identity': 'X:2026-12-24:9:17'}, {'no': {'order': 'filled', 'order_id': 17}, 'for': '1m'}
+    rows = [(10, 'submitted', 1, ours('submission_identity')), (20, 'cancelled', 1, theirs), (210, 'cancelled', 1, ours('broker_identity'))]
+    for each in (rows, [(5, 'filled', 1, {**theirs, **PART}), *rows]):
+        for looks in (range(1, 400), [300]):
+            assert _told_of_an_order(when, each, looks) == ([60, 120, 180, 240], [[(17, 'S1', 'cancelled', 20), (17, 'S1', 'cancelled', 210)]], True)
+
+    async def play(desk, now):
+        desk.write(*rows[:2], complete=30)
+        assert 'another order 17 was cancelled' in desk.service._not_over(leaves(parse(when['no'])), {}, 9)[0]
+    _on_a_desk(play)
+
+
 def test_which_of_two_orders_with_a_number_is_meant_is_said_by_its_symbol_its_side_and_its_strategy():
     """Asked for the sale of one that works, `mmr triggers add` said that it had been cancelled: a purchase with the same number had (the twenty-third review)."""
     async def play(desk, now):

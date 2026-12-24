@@ -4,6 +4,7 @@ import argparse
 import asyncio
 import signal
 
+from trader.common.loop_health import configure_event_loop
 from trader.common.logging_helper import log_writes_in_a_thread, prune_old_logs, setup_logging
 from trader.container import Container, default_config_path
 
@@ -20,6 +21,7 @@ def main():
     service = Container.create(args.config or default_config_path()).resolve(TriggerService)
 
     async def run():
+        monitor = configure_event_loop(asyncio.get_running_loop(), logging)          # says it when something held the loop: a `triggers list` took 4.4 s once
         task = asyncio.ensure_future(service.run())
         for number in (signal.SIGINT, signal.SIGTERM):
             asyncio.get_running_loop().add_signal_handler(number, task.cancel)
@@ -27,6 +29,8 @@ def main():
             await task
         except asyncio.CancelledError:
             logging.info('trigger_service stopped')
+        finally:
+            monitor.stop()
 
     asyncio.run(run())
 

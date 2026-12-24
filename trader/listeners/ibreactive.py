@@ -458,7 +458,8 @@ class IBAIORx():
         try:
             for ticker in tickers:
                 try:
-                    self._md_ticked_at[hash(ticker.contract)] = now
+                    if self.of_a_stream(ticker):
+                        self._md_ticked_at[hash(ticker.contract)] = now
                 except Exception:
                     continue        # not identifiable (no conId): it cannot be matched to a stream either
         except Exception:
@@ -1082,7 +1083,7 @@ class IBAIORx():
         # IB for everything on this list - written first, a refused request
         # stayed on it for good (BUG-103).
         stream_key = None if one_time_snapshot else hash(contract)
-        result = self._contracts_source.call_event_subscriber_sync(
+        self._contracts_source.call_event_subscriber_sync(
             lambda: self.ib.reqMktData(
                 contract=contract,
                 genericTickList=generic_tick_list,
@@ -1095,8 +1096,6 @@ class IBAIORx():
         if stream_key is not None:
             self._note_stream(stream_key, contract, delayed, made=reqId >= 0)
             self._shortable_readers.pop(stream_key, None)
-        elif reqId >= 0:
-            self._note_own(result)
 
         if delayed:
             self._asked_delayed().append(reqId)
@@ -1111,16 +1110,10 @@ class IBAIORx():
 
         return err
 
-    def _note_own(self, ticker: Any) -> None:
-        """The Ticker of a quote that is asked for once. IB fills it for eleven seconds, delayed prices too: it is nobody else's."""
-        own: Dict[int, Any] = self.__dict__.setdefault('_own_tickers', {})
-        own[id(ticker)] = ticker                             # kept, so that the number is no other one's
-        while len(own) > 1000:                               # twenty seconds of nothing else, at 45 a second
-            del own[next(iter(own))]
-
-    def of_one_quote(self, ticker: Any) -> bool:
-        """Whether this is not the instrument's stream but one quote, which only who asked for it may take for its price."""
-        return id(ticker) in self.__dict__.get('_own_tickers', {})
+    def of_a_stream(self, ticker: Any) -> bool:
+        """Whether this is the instrument's stream, and not one quote that was asked for once: such a one has a Ticker of its own, which IB fills
+        for eleven seconds, with delayed prices too, and only who asked for it may take those for its price."""
+        return ticker is not None and self._live_ticker(getattr(ticker, 'contract', None))[0] is ticker
 
     def _sent_req_id(self, peeked: int) -> int:
         """The request id a market-data call just used, or -2 when it sent
@@ -1193,13 +1186,11 @@ class IBAIORx():
         # A quote that is asked for once has a Ticker of its own, and so has another one for the same instrument at that moment: of
         # live prices and of delayed ones. The stream of the instrument answers both.
         own = result if one_time_snapshot and reqId >= 0 and isinstance(result, Ticker) else None
-        if own is not None:
-            self._note_own(own)
         if isinstance(release_into, _OfOneRequest):
             release_into.ticker = own
 
         def filter_contract(ticker):
-            return self._filter_contract(contract, ticker) and (ticker is own or not self.of_one_quote(ticker))
+            return self._filter_contract(contract, ticker) and (ticker is own or self.of_a_stream(ticker))
 
         contract_filter: Observable[Ticker] = self.contracts_subject.pipe(
             ops.filter(filter_contract)

@@ -2872,11 +2872,11 @@ class Trader():
         # Strategies and triggers take what comes here for the price of the
         # instrument. A quote that was asked for once has a Ticker of its own
         # and ends eleven seconds later, delayed ones too: it is no part of it.
-        of_one_quote = getattr(self.client, 'of_one_quote', None)
+        of_a_stream = getattr(self.client, 'of_a_stream', None)
 
         def on_next(ticker: Ticker):
             try:
-                if of_one_quote is None or of_one_quote(ticker) is not True:
+                if of_a_stream is None or of_a_stream(ticker) is not False:
                     self.zmq_pubsub_server.put(('ticker', ticker))
             except Exception as ex:
                 self._note_dropped_tick(ex)

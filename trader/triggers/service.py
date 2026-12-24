@@ -86,10 +86,17 @@ def recorded_event(payload: str, executed: Optional[str] = None) -> Optional[Dic
     return event
 
 
+def _client_of(row: Dict[str, Any]) -> str:
+    """Whose order a row is about: the client in the broker's name of it (``account:day:client:number``), or in the one under which it was sent."""
+    more = row.get('metadata') if isinstance(row.get('metadata'), dict) else {}
+    parts = str(more.get('broker_identity') or more.get('submission_identity') or '').split(':')
+    return parts[2] if parts[0] == 'submission' and len(parts) > 2 or len(parts) == 4 else ''
+
+
 def _ended(rows: List[Tuple[Any, ...]], leaf: conditions.Leaf, pairs: Dict[int, str], up_to: float = math.inf) -> Tuple[List[Tuple[int, Dict[str, Any]]], bool]:
     """How the orders ended that a leaf with a number is about, as the journal knew it at that moment: the row and what it says of each; and whether that is all of them. A number is
-    given again to another client and in another year. The row that says that one was sent has not the broker's name of it, which its later rows have: one goes on while more were
-    sent of an instrument and side than are named, or one was sent after the last had ended."""
+    given again to another client and in another year. The row that says that one was sent has not the broker's name of it, which its later rows have: one goes on while a client
+    sent more of an instrument and side than are named, or one after the last had ended."""
     ends: Dict[Tuple[Any, Any], Optional[Tuple[int, Dict[str, Any]]]] = {}
     sent: Dict[Any, List[int]] = {}
     for number, payload, executed in rows:
@@ -100,7 +107,7 @@ def _ended(rows: List[Tuple[Any, ...]], leaf: conditions.Leaf, pairs: Dict[int, 
         if (leaf.symbol and leaf.symbol.upper() not in (str(row.get('symbol') or '').upper(), pairs.get(conid, '').upper()) or leaf.action and leaf.action != action
                 or leaf.strategy and not fnmatch.fnmatchcase(strategy, leaf.strategy)):
             continue
-        what, event = (conid, action), recorded_event(payload, executed)
+        what, event = (conid, action, _client_of(row)), recorded_event(payload, executed)
         if event is None:
             sent.setdefault(what, []).append(number)
             continue
@@ -646,8 +653,8 @@ class TriggerService:
             if leaf.kind == TIME:
                 comes = trigger.watched.get(f'next:{leaf.index}')
                 hours = clock.in_words(clock.read(leaf.subject), comes or 0)
-                notes.append(f'{leaf.subject} is next {dt.datetime.fromtimestamp(comes or 0).astimezone().isoformat(timespec="minutes")}' + (f' ({hours})' if hours else '')
-                             + (': after it expires' if (comes or 0) >= trigger.expires_at else ''))
+                notes.append(f'{leaf.subject} is next {dt.datetime.fromtimestamp(comes or 0).astimezone().isoformat(timespec="seconds" if (comes or 0) % 60 else "minutes")}'
+                             + (f' ({hours})' if hours else '') + (': after it expires' if (comes or 0) >= trigger.expires_at else ''))
                 notes += clock.outside(clock.read(leaf.subject), comes or 0, min(trigger.expires_at, self.clock() + 14 * 86400))
         return list(dict.fromkeys(notes))
 
