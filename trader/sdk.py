@@ -332,6 +332,29 @@ def pair_in_words(symbol: Any) -> str:
     return f'{text} is {"a metal" if first in _METALS else "a currency pair"}: add --sectype {"CMDTY" if first in _METALS else "CASH"}'
 
 
+#: what others call a market, in a ticker (Yahoo: ``7203.T``) or by itself, and what IB does. Said to who used the other name; nothing is looked up under it.
+_MARKETS_ELSEWHERE = {
+    'TSEJ': ('T', 'TYO', 'JPX', 'TOKYO', 'TKS'), 'SEHK': ('HK', 'HKG', 'HKEX', 'HKSE'), 'ASX': ('AX', 'SYD'), 'LSE': ('L', 'LON'), 'TSE': ('TO', 'TSX', 'TOR'),
+    'IBIS': ('DE', 'XETRA', 'ETR', 'GER'), 'SBF': ('PA', 'PAR', 'EPA'), 'AEB': ('AS', 'AMS'), 'BVME': ('MI', 'MIL'), 'BM': ('MC', 'BME'), 'EBS': ('SW', 'SWX', 'VTX')}
+
+
+_MARKET_NAMES = {'TSEJ': 'Tokyo', 'SEHK': 'Hong Kong', 'ASX': 'Sydney', 'LSE': 'London', 'TSE': 'Toronto', 'IBIS': 'Xetra', 'SBF': 'Paris', 'AEB': 'Amsterdam', 'BVME': 'Milan', 'BM': 'Madrid', 'EBS': 'Zurich'}
+
+
+def market_in_words(symbol: Any, exchange: Any = '') -> str:
+    """How IB names the instrument that was asked for by the name another vendor has for it (`7203.T`, `7203 --exchange TYO`); '' where that is not the matter."""
+    text, asked = str(symbol or '').strip().upper(), str(exchange or '').strip().upper()
+    ticker, _, suffix = text.rpartition('.')
+    theirs = asked or (suffix if ticker else '')
+    market = next((ours for ours, names in _MARKETS_ELSEWHERE.items() if theirs in names), '')
+    if asked == 'TSE' and text.isdigit():
+        market = 'TSEJ'                                      # Tokyo's tickers are numbers; TSE is Toronto
+    if not market or asked and asked == market:
+        return ''
+    named = (ticker if ticker and not asked else text).lstrip('0') if market == 'SEHK' else ticker if ticker and not asked else text
+    return f'if {_MARKET_NAMES[market]} is meant: {named} --exchange {market}' + (' (TSE is Toronto)' if asked == 'TSE' else '')
+
+
 def _dashed(day: Any) -> str:
     """IB's ``20270319`` and ``202703`` as ``2027-03-19`` and ``2027-03``; anything else as it is."""
     text = str(day or '').strip()
@@ -1045,7 +1068,8 @@ class MMR:
         if not definitions:
             whole = (f'. A currency pair is named whole: {str(symbol).upper()}{currency.upper()}'
                      if str(sec_type).upper() == 'CASH' and currency and len(str(symbol)) == 3
-                     else f'. {pair_in_words(symbol)}' if str(sec_type or 'STK').upper() == 'STK' and pair_in_words(symbol) else '')
+                     else f'. {pair_in_words(symbol)}' if str(sec_type or 'STK').upper() == 'STK' and pair_in_words(symbol)
+                     else f' ({market_in_words(symbol, exchange)})' if market_in_words(symbol, exchange) else '')
             raise ValueError(f"Could not resolve symbol: {symbol}{whole}")
 
         def matches(definition):
@@ -8139,27 +8163,32 @@ class MMR:
         stockType, kept) and ``warnings`` (e.g. enrichment failure).
         """
         # Check location against trading filters
-        from trader.tools.idea_scanner import location_refused, scanned_as
+        from trader.tools.idea_scanner import location_refused, locations_in_words, scanned_as
         from trader.trading.trading_filter import TradingFilter
         tf = TradingFilter.load()
         if not tf.is_empty():
             if reason := location_refused(tf, location_code):
                 raise ValueError(f'Trading filter blocked location {location_code}: {reason}')
         at_the_scanner, kind = scanned_as(location_code, instrument)
-        results = consume(
-            self._rpc.rpc(return_type=list[dict]).scanner_data(
-                scan_code=scan_code,
-                instrument=kind,
-                location_code=at_the_scanner,
-                # Rights, warrants and units are taken out below: `--num 5`
-                # answered with 2 rows on a day when three led the list. IB
-                # gives 50 rows at most.
-                num_rows=num_rows if include_all else max(num_rows, min(50, num_rows + self._SCAN_SPARE_ROWS)),
-                above_price=above_price,
-                above_volume=above_volume,
-                market_cap_above=market_cap_above,
+        try:
+            results = consume(
+                self._rpc.rpc(return_type=list[dict]).scanner_data(
+                    scan_code=scan_code,
+                    instrument=kind,
+                    location_code=at_the_scanner,
+                    # Rights, warrants and units are taken out below: `--num 5`
+                    # answered with 2 rows on a day when three led the list. IB
+                    # gives 50 rows at most.
+                    num_rows=num_rows if include_all else max(num_rows, min(50, num_rows + self._SCAN_SPARE_ROWS)),
+                    above_price=above_price,
+                    above_volume=above_volume,
+                    market_cap_above=market_cap_above,
+                )
             )
-        )
+        except RuntimeError as refused:
+            if 'IB refused the market scan' in str(refused) and locations_in_words(location_code):
+                raise RuntimeError(f'{refused}. {locations_in_words(location_code)}') from refused
+            raise
         if not results:
             return pd.DataFrame()
         return self._enrich_scan_rows(list(results), include_all=include_all, limit=num_rows)

@@ -2231,7 +2231,7 @@ class MMRHelpers:
         otherwise resolve() defaults to USD/SMART and silently picks the
         wrong contract (e.g. a US-listed ADR instead of the ASX primary)
         or fails outright. ASX → ``exchange="ASX", currency="AUD"``;
-        SEHK → ``HKD``; TSE → ``JPY``; CA → ``"TSE" or "VENTURE", "CAD"``.
+        SEHK → ``HKD``; Tokyo → ``"TSEJ", "JPY"``; CA → ``"TSE" or "VENTURE", "CAD"``.
 
         Example:
         # US (defaults OK)

@@ -30,7 +30,7 @@ from rich.table import Table
 from rich.text import Text
 from rich.markup import escape
 from trader.common.first_word import as_ib_has_them, refusals_among
-from trader.sdk import MMR, figure_in_full, pair_in_words, resize_bound_refusal
+from trader.sdk import MMR, figure_in_full, market_in_words, pair_in_words, resize_bound_refusal
 from typing import Any, Dict, List, NamedTuple, Optional, Sequence, Set, Tuple
 
 import argparse
@@ -1099,16 +1099,15 @@ def _print_glance(said: dict) -> None:
         _print_words(f'note: {note}', 'yellow')
 
 
-def _as_ib_spells_it(symbol: str, sec_type: str = 'STK') -> str:
+def _as_ib_spells_it(symbol: str, sec_type: str = 'STK', exchange: str = '') -> str:
     """A hint for a ticker nobody knows: a pair is no share, and IB writes a share class and a preferred share with a
     space (``BRK B``, ``BAC PRL``), most of the world with a dot or a dash."""
     import re
     if pair_in_words(symbol) and str(sec_type or 'STK').upper() == 'STK':
         return pair_in_words(symbol)
     read = re.fullmatch(r'([A-Z]{1,5})[.\-/](?:P?R?)?([A-Z])', str(symbol).upper())
-    if not read:
-        return ''
-    return f'IB writes a share class with a space, "{read.group(1)} {read.group(2)}", and a preferred share as "{read.group(1)} PR{read.group(2)}"'
+    share = f'IB writes a share class with a space, "{read.group(1)} {read.group(2)}", and a preferred share as "{read.group(1)} PR{read.group(2)}"' if read else ''
+    return '; '.join(filter(None, [market_in_words(symbol, exchange), share]))      # VOD.L is London, BAC.L a preferred share
 
 
 def _effective_snapshot_source(args) -> str:
@@ -3907,13 +3906,14 @@ def _dispatch(mmr: MMR, args: argparse.Namespace) -> bool:
             if not defs:
                 # No match at all — empty local DB, empty IB discovery.
                 if _json_mode:
+                    how = _as_ib_spells_it(args.symbol, args.sectype, args.exchange)
                     print(_json_dumps({'success': False, 'data': [],
-                                      'message': f'Could not resolve: {args.symbol}'}))
+                                      'message': f'Could not resolve: {args.symbol}' + (f'. {how}' if how else '')}))
                 else:
                     _set_exit_code(1)  # as under --json
                     console.print(f'[yellow]Could not resolve: {escape(str(args.symbol))}[/yellow]')
-                    if _as_ib_spells_it(args.symbol, args.sectype):
-                        _print_words(_as_ib_spells_it(args.symbol, args.sectype), 'dim')
+                    if _as_ib_spells_it(args.symbol, args.sectype, args.exchange):
+                        _print_words(_as_ib_spells_it(args.symbol, args.sectype, args.exchange), 'dim')
                     elif not args.exchange and not args.currency:
                         console.print(
                             '[dim]IB has no listing for this symbol across any exchange. '
@@ -4201,7 +4201,12 @@ def _dispatch(mmr: MMR, args: argparse.Namespace) -> bool:
 
         elif cmd in ('market-hours', 'mh') and args.symbol:
             asked, kind = _named_future(mmr, args)
-            result = mmr.trading_hours(asked, exchange=args.exchange, currency=args.currency, sec_type=kind)
+            try:
+                result = mmr.trading_hours(asked, exchange=args.exchange, currency=args.currency, sec_type=kind)
+            except ValueError as unknown:
+                if 'Could not resolve' in str(unknown):         # `market-hours Tokyo`
+                    raise ValueError(f'{unknown}. The hours of whole markets: market-hours --sessions') from unknown
+                raise
             if _json_mode:
                 print(_json_dumps({'data': result, 'title': f'Trading hours: {args.symbol}'}))
             else:
@@ -19960,7 +19965,7 @@ def _handle_universe(mmr: MMR, args: argparse.Namespace):
         if exchange and not currency:
             console.print(
                 f'[yellow]Warning: --exchange {escape(str(exchange))} given without --currency. '
-                f'For ASX use --currency AUD, SEHK → HKD, TSE → JPY, etc.[/yellow]'
+                f'For ASX use --currency AUD, SEHK → HKD, TSEJ → JPY (Tokyo; TSE is Toronto), etc.[/yellow]'
             )
         for symbol in args.symbols:
             try:
@@ -19971,8 +19976,8 @@ def _handle_universe(mmr: MMR, args: argparse.Namespace):
                         symbol, sec_type=sec_type,
                         exchange=exchange, currency=currency,
                     )
-                if not defs and _as_ib_spells_it(symbol, sec_type):
-                    print_status(f'Could not resolve: {symbol}. {_as_ib_spells_it(symbol, sec_type)}', success=False)
+                if not defs and _as_ib_spells_it(symbol, sec_type, exchange):
+                    print_status(f'Could not resolve: {symbol}. {_as_ib_spells_it(symbol, sec_type, exchange)}', success=False)
                     continue
                 if not defs:
                     hint = ''

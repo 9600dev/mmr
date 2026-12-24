@@ -452,6 +452,13 @@ def scanned_as(location: str, instrument: str = 'STK') -> Tuple[str, str]:
     return code, (_SCANNED_AS.get('.'.join(code.split('.')[:2]), instrument) if instrument in ('', 'STK') else instrument)
 
 
+def locations_in_words(location: str) -> str:
+    """The codes of the whole markets, for who typed one that is none of them (``STK.JP.TSEJ``); '' for one that is."""
+    if (location or '').strip().upper() in _LOCATION_EXCHANGE:
+        return ''
+    return f'Whole markets: {", ".join(code for code in _LOCATION_EXCHANGE if code not in _AT_THE_SCANNER.values())}'
+
+
 def location_refused(trading_filter: Any, location: str) -> str:
     """Why the trading filter does not let this market be scanned, '' if it does. A market is denied under each of its
     two names, and allowed under each."""
@@ -1679,7 +1686,7 @@ class IBIdeaScanner:
                 if 'IB refused the market scan' not in str(ex):
                     raise
                 raise IdeaScannerError(
-                    f'{ex}. Try --tickers or --universe to specify symbols explicitly.') from ex
+                    f'{ex}. {locations_in_words(location) or "Try --tickers or --universe to specify symbols explicitly"}.') from ex
             if not scanner_results:
                 # Distinguish "API failed" from "no matches". The previous
                 # return-empty-DataFrame path made these indistinguishable.
