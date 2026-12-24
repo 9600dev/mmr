@@ -156,7 +156,7 @@ def add_parser(sub: Any, formatter: Any) -> None:
     add = action('add', 'Register a trigger')
     add.add_argument('name', help='A name to find it by')
     add.add_argument('--when', type=_document, action='append', help='The condition in JSON, or @FILE')
-    add.add_argument('--price', dest='when', type=_price, action='append', help='"AAPL above 200", "AAPL below 180", "AAPL moves 3%%", "AAPL falls 1%% within 10m" (from its highest in that time), "AAPL rises 2%%" (from its lowest since then)')
+    add.add_argument('--price', dest='when', type=_price, action='append', help='"AAPL above 200", "AAPL below 180", "AAPL moves 3%%", "AAPL falls 1%% within 10m" (from its highest in that time; "moves" either way), "AAPL rises 2%%" (from its lowest since then)')
     add.add_argument('--signal', dest='when', type=lambda text: {'signal': text}, action='append', help='A strategy, a pattern like orb_*, or any')
     add.add_argument('--order', dest='when', type=_order, action='append', help='filled, cancelled, rejected, any of the three, or partly_filled; with a symbol: "filled AAPL"; or of one order: "filled #1934"')
     add.add_argument('--at', dest='when', type=_at, action='append', help='"close-10m NYSE", "open+5m ASX", "15:50 NYSE", "08:00 Europe/London", "every 30m NYSE", or a date and time with its zone')

@@ -115,7 +115,7 @@ def _limits(stated: Dict[Any, Any], session: Dict[str, Any], currency: Any) -> L
     worth, said, known = now.get('net_liquidation'), [], {name: value for name, value in stated.items() if _number(value)}
     if 'max_position_size_pct' in known:
         share = known['max_position_size_pct']
-        said.append(f'one position is at most {_share(share)} of what the account is worth' + (f': {_money(worth * share, currency)}' if _number(worth) else ''))
+        said.append(f'one position is at most {_share(share)} of what the account is worth' + (f': {_money(worth * share, currency)}' if _number(worth) else '') + ' (a currency pair is not held to it)')
     counts = ('max_open_orders', 'max_signals_per_hour')     # of these a nought is a limit, of the others it is none
     for name, words in (
             ('max_daily_loss', f'while the account has lost more than {_money(known.get("max_daily_loss"), currency)} today nothing is opened'),

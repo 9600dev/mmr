@@ -194,7 +194,7 @@ def test_the_account_in_words(person):
         'positions': ['AAA (USD, conId 1): 10 at 10, now 12.5, worth 125.00 USD, result 25.00 USD (+25.0%), stop #7',
                       'BBB (FUT, multiplier 50, USD, conId 2): short 3 at 10 a contract, now 12.5, worth -9,000.00 USD, result not known, no stop'],
         'working_orders': ['#7 SELL 10 AAA (USD, conId 1) STP stop 9 GTC (PreSubmitted)', '#8 SELL 10 BBB (FUT, multiplier 50, USD, conId 2) LMT limit 7000 (in 1/100 USD) GTC (PreSubmitted; 1 filled; 9 left)'],
-        'limits': ['one position is at most 0.5% of what the account is worth: 100.00 CAD', 'while the account has lost more than 400.00 CAD today nothing is opened', '15 working orders at most',
+        'limits': ['one position is at most 0.5% of what the account is worth: 100.00 CAD (a currency pair is not held to it)', 'while the account has lost more than 400.00 CAD today nothing is opened', '15 working orders at most',
                    '20 opening orders an hour, those of a person and of every called LLM together', '5000 CAD opened in a day at most, in the whole account', 'all positions together at most 1 times what the account is worth',
                    'nothing is opened with a margin cushion under 10%', 'what is sized for you is at most 500.00 CAD', 'by the rules for sizes 800.00 CAD and 4 positions are left']}
     assert _nothing_of(json.dumps(said)) == []
@@ -256,7 +256,7 @@ def test_a_price_whose_unit_is_not_known_says_so(person):
 def test_a_limit_of_nought_is_one(person):
     said = _facts(risk={'data': [{'limit': name, 'value': 0.0} for name in ('max_open_orders', 'max_position_size_pct', 'max_signals_per_hour', 'max_opening_orders_per_hour', 'max_daily_open_notional', 'max_daily_loss')]
                         + [{'limit': 'max_daily_open_notional_per_strategy', 'value': 200.0}]})['limits']
-    assert said[:5] == ['one position is at most 0% of what the account is worth: 0.00 CAD', 'while the account has lost more than 0.00 CAD today nothing is opened', '0 working orders at most',
+    assert said[:5] == ['one position is at most 0% of what the account is worth: 0.00 CAD (a currency pair is not held to it)', 'while the account has lost more than 0.00 CAD today nothing is opened', '0 working orders at most',
                         '0 opening orders an hour, those of a person and of every called LLM together', '200 CAD opened in a day at most by one strategy, or by all called LLM and persons together'] and 'sized' in said[5]
 
 

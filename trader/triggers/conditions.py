@@ -3,7 +3,7 @@
 A condition is a JSON document. Its LEAVES are things that happen:
 
     {"price": "AAPL", "above": 200}            the price goes to 200 or higher ("below" as well)
-    {"price": "AAPL", "moves_pct": 3}          3% either way from where it was
+    {"price": "AAPL", "moves_pct": 3}          3% either way from where it was; with a "within" it is read as an "any" of the two below
     {"price": "AAPL", "falls_pct": 1, "within": "10m"}     1% below the highest price of the last ten minutes, or, without a
                                                "within", since it was set or last fired; "rises_pct": above the lowest
     {"signal": "orb_*", "action": "BUY"}       a strategy emits a signal ("any": every strategy)
@@ -192,7 +192,7 @@ def _leaf(document: dict, kind: str, index: int) -> Leaf:
         _only(document, PRICE, 'above', 'below', *MOVES, 'within', *hints)
         test = _one_of(document, 'above', 'below', *MOVES)
         if 'within' in document and test not in MOVES[1:]:
-            raise ValueError(f'a price that is "{test}" has no "within": "falls_pct" and "rises_pct" have one' + (' (an "any" of the two is a move either way)' if test == 'moves_pct' else ''))
+            raise ValueError(f'a price that is "{test}" has no "within": "moves_pct", "falls_pct" and "rises_pct" have one')
         listing = tuple((name, _text(document, name)) for name in hints if _text(document, name))
         kind_of, month = dict(listing).get('sectype', '').upper(), dict(listing).get('expiration')
         if kind_of not in ('', *PRICED):
@@ -271,6 +271,9 @@ def parse(document: Any) -> Any:
         if 'at' in node and 'time' not in node:
             raise ValueError(f'a time is {{"time": {json.dumps(node["at"])}}} here')
         how = _one_of(node, *JOINS, PRICE, SIGNAL, ORDER, POSITION, TIME)
+        if how == PRICE and 'moves_pct' in node and 'within' in node:
+            way = {name: value for name, value in node.items() if name != 'moves_pct'}
+            return read({'any': [{**way, test: node['moves_pct']} for test in MOVES[1:]]}, alone)
         if how not in JOINS:
             return _leaf(node, how, another())
         if how == 'on':

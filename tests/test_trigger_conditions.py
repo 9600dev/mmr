@@ -65,7 +65,7 @@ def test_joins_nest_and_number_their_leaves():
     ({'no': {'all': [A, B], 'within': 5}, 'for': 9}, '"no" is of one thing'), ({'no': A, 'for': '8d'}, '"for" is at most 7d'), ({'all': [{'no': A, 'for': 5}, B], 'within': 9}, '"no" stands alone'), ({'order': 'filled', 'order_id': 0}, 'the number that `orders` shows'),
     ({'on': A}, 'needs a "while"'), ({'on': A, 'while': B}, 'something that is so or not'), ({'on': A, 'while': {'price': 'F', 'moves_pct': 1}}, 'something that is so or not'),
     ({'on': {'all': [A, B], 'within': 5}, 'while': {'price': 'F', 'above': 1}}, '"on" is one thing'), ({'on': A, 'while': {'all': [{'price': 'F', 'above': 1}], 'within': 5}}, "'within' is not understood"),
-    ({'price': 'F', 'moves_pct': 1, 'within': 5}, 'an "any" of the two'), ({'price': 'F', 'above': 1, 'within': 5}, 'has no "within"'), ({'price': 'F', 'falls_pct': 100}, 'no move of a price'),
+    ({'price': 'F', 'moves_pct': 1, 'above': 2, 'within': 5}, 'state one of'), ({'price': 'F', 'moves_pct': 100, 'within': 5}, 'no move of a price'), ({'price': 'F', 'above': 1, 'within': 5}, 'has no "within"'), ({'price': 'F', 'falls_pct': 100}, 'no move of a price'),
     ({'then': [C, A], 'within': 5, 'same_order': True}, 'true only where all that is joined are orders'), ({'then': [C, C], 'within': 5, 'same_order': True, 'same_symbol': False}, 'orders (of one symbol'),
     ({'count': A, 'times': 2, 'within': 5, 'distinct': 'symbol'}, '"distinct" is "strategy"'), ({'count': {'price': 'F', 'above': 1}, 'times': 2, 'within': 5, 'distinct': 'strategy'}, 'of signals and orders'),
     ({'on': A, 'while': {'price': 'F', 'falls_pct': 1}}, 'something that is so or not'), ({'order': 'filled', 'order_id': '7'}, 'the number that `orders` shows'), ({'price': 'F', 'above': 1, 'multiplier': '100'}, 'name the month too'), ({'any': [A] * 21}, 'at most 12'), ({'all': [A, B], 'within': 5, 'same_symbol': 'no'}, 'true or false')])
@@ -73,6 +73,17 @@ def test_a_document_that_is_no_condition_is_told_why(document, says):
     with pytest.raises(ValueError) as refused:
         parse(document)
     assert says in str(refused.value)
+
+
+def test_a_move_within_a_time_is_a_fall_or_a_rise():
+    """`USDJPY moves 0.12% within 10m` was refused in the words of the JSON (an LLM on paper, 2026-12-24)."""
+    of = {'price': 'USDJPY', 'sectype': 'CASH', 'within': '10m'}
+    either = {'any': [{**of, 'falls_pct': 0.12}, {**of, 'rises_pct': 0.12}]}
+    assert parse({**of, 'moves_pct': 0.12}) == parse(either)
+    assert parse({'count': {**of, 'moves_pct': 0.12}, 'times': 2, 'within': '1h'}) == parse({'count': either, 'times': 2, 'within': '1h'})
+    assert parse({'any': [{'time': '15:50 NYSE'}, {**of, 'moves_pct': 0.12}]}) == parse({'any': [{'time': '15:50 NYSE'}, either]})
+    with pytest.raises(ValueError, match='something that is so or not'):
+        parse({'on': {'price': 'F', 'above': 1}, 'while': {**of, 'moves_pct': 0.12}})
 
 
 def test_alternatives_that_can_be_about_one_instrument_are_accepted():

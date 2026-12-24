@@ -53,7 +53,8 @@ JSON or `@FILE`, and joins may stand inside joins:
 - **A fall counts from the highest price, a rise from the lowest**: of the last `within`, or
   without one since the trigger was set or last fired. `falls 2%` is a stop that trails,
   and `{"then": [TSLA falls 2%, TSLA rises 1%], "within": "1d"}` a rebound of one percent
-  from the low. `moves 3%` is either way from where it was. (After a restart of the service
+  from the low. `moves 3%` is either way from where it was, and
+  `moves 1% within 10m` a fall or a rise of that. (After a restart of the service
   a `within` begins anew.) None of them counts from ANOTHER part of the condition: `16:00,
   then AAPL moves 1%` is not one percent from the price of 16:00. What can be said is a fall
   or a rise of 1% `within` the half hour after it, from the high or the low of that time.
