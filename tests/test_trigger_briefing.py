@@ -14,9 +14,10 @@ import pytest
 
 from trader.triggers import account, briefing, cli, gate, private, runner
 
-PAPER, LIVE, KEY, PASSWORD = 'DUX0000001', 'U00000002', 'k3y-of-the-vendor', 'hunter2-hunter2'
-NAME, HOME = 'nora.quist', '/Users/nora.quist'
-MINE = (PAPER, LIVE, KEY, PASSWORD, NAME, 'nora', 'quist')
+PAPER, LIVE, KEY, PASSWORD = 'DUX0000001', 'U00000002', 'k3y-of-the-vendor', 'correct"horse'
+LOGIN, APPROVER, TOKEN = 'quistlogin', 'approve-with-this', '123456'
+NAME, HOME, FULL = 'nora.quist', '/Users/nora.quist', 'Nora Quist'
+MINE = (PAPER, LIVE, KEY, PASSWORD, LOGIN, APPROVER, NAME, 'nora', 'quist')
 NOW = 1_766_500_000.0
 
 
@@ -26,12 +27,18 @@ def person(tmp_path, monkeypatch):
     stated = tmp_path / 'trader.yaml'
     stated.write_text(f'ib_paper_account: {PAPER}\nib_live_account: {LIVE}\nmassive_api_key: {KEY}\nduckdb_path: {HOME}/mmr.duckdb\nib_paper_port: 7497\nsome_token: disabled\n')
     monkeypatch.setenv('TRADER_CONFIG', str(stated))
-    monkeypatch.setenv('TWS_PASSWORD', PASSWORD)
+    for name, value in (('TWS_PASSWORD', PASSWORD), ('TWS_USERID', LOGIN), ('MMR_APPROVER_KEY', APPROVER), ('MMR_WEB_TOKEN', TOKEN)):
+        monkeypatch.setenv(name, value)
+    monkeypatch.setattr(private.subprocess, 'run', _git(private.subprocess.run))
     monkeypatch.setattr(private.getpass, 'getuser', lambda: NAME)
     monkeypatch.setattr(private.Path, 'home', classmethod(lambda _: private.Path(HOME)))
-    private._of_this_machine.cache_clear()
+    private._known.cache_clear()
     yield
-    private._of_this_machine.cache_clear()
+    private._known.cache_clear()
+
+
+def _git(real):
+    return lambda line, *more, **how: SimpleNamespace(stdout=f'{FULL}\n') if line[:2] == ['git', 'config'] else real(line, *more, **how)
 
 
 def _nothing_of(text):
@@ -44,7 +51,8 @@ def _nothing_of(text):
     (f'{{"account": "{PAPER}"}}', '{"account": "<paper account>"}'), (f'of {LIVE}.', 'of <live account>.'), ('DU7654321 and DF7654321, F7654321 I7654321', '<paper account> and <paper account>, <live account> <live account>'),
     (f'key={KEY}&x', 'key=<not shown>&x'), (f'the password {PASSWORD}', 'the password <not shown>'),
     (f'FileNotFoundError: {HOME}/.config/mmr/x.yaml', 'FileNotFoundError: ~/.config/mmr/x.yaml'), ('/home/somebody/x and "/Users/else"', '~/x and "~"'), ('/Users/jos\\u00e9/x', '~/x'),
-    (f'{NAME}@workshop wrote', '<a person> wrote'), ('mail a.b+c@example.co.uk now', 'mail <an address> now')])
+    (f'log in as {LOGIN}', 'log in as <not shown>'), (f'approve 3 --approver-key {APPROVER}', 'approve 3 --approver-key <not shown>'), ('approve 3 --approver-key=another', 'approve 3 --approver-key=<not shown>'),
+    ('signed, nora quist', 'signed, <a person>'), (f'files of {NAME}', 'files of <a person>'), (f'{NAME}@workshop wrote', '<a person> wrote'), ('mail a.b+c@example.co.uk now', 'mail <an address> now')])
 def test_what_is_a_persons_is_taken_out(person, text, becomes):
     assert private.without(text) == becomes and private.stripped({text: [text, (1, None)]}) == {becomes: [becomes, [1, None]]}
 
@@ -55,38 +63,55 @@ def test_and_nothing_else_is(person, text):
     assert private.without(text) == text
 
 
+def test_a_document_stays_one_and_a_number_a_number(person):
+    """A token of six digits stood in an order's number, and the answer was no JSON any more."""
+    said = json.dumps({'orderId': int(TOKEN), 'price': float(TOKEN), 'token': TOKEN, 'password': PASSWORD, 'at': [f'{HOME}/x', None, True]})
+    assert json.loads(private.answer(said)) == {'orderId': 123456, 'price': 123456.0, 'token': '<not shown>', 'password': '<not shown>', 'at': ['~/x', None, True]}
+    assert private.answer('{"a": 1.50}') == '{"a": 1.50}' and private.answer(f'no document of {PAPER}') == 'no document of <paper account>'
+
+
+@pytest.mark.parametrize('login, text, becomes', [('trader', 'the trader said', 'the trader said'), ('price', 'the price of it', 'the price of it'), ('price', '/home/price/x', '~/x'), ('joe', 'joe', 'joe'), ('quist', 'by quist.', 'by <a person>.')])
+def test_a_login_that_is_a_word_is_taken_out_where_it_is_a_login(monkeypatch, login, text, becomes):
+    monkeypatch.setattr(private.getpass, 'getuser', lambda: login)
+    private._known.cache_clear()
+    assert private.without(text) == becomes
+    private._known.cache_clear()
+
+
 # ── the account ──────────────────────────────────────────────────────────────
 
 _POSITION = {'#': 1, 'account': PAPER, 'conId': 1, 'symbol': 'AAA', 'position': 10.0, 'mktPrice': 12.5, 'avgCost': 10.0, 'marketValue': 125.0, 'currency': 'USD', 'unrealizedPNL': 25.0, 'secType': 'STK', 'multiplier': '', '%': 25.0}
-_ORDER = {'orderId': 7, 'conId': 1, 'symbol': 'AAA', 'action': 'SELL', 'orderType': 'STP', 'quantity': 10.0, 'auxPrice': 9.0, 'lmtPrice': None, 'status': 'PreSubmitted', 'tif': 'GTC', 'filled': 0.0, 'secType': 'STK'}
+_ORDER = {'orderId': 7, 'conId': 1, 'symbol': 'AAA', 'currency': 'USD', 'action': 'SELL', 'orderType': 'STP', 'quantity': 10.0, 'remaining': 10.0, 'auxPrice': 9.0, 'lmtPrice': None, 'status': 'PreSubmitted', 'tif': 'GTC',
+          'filled': 0.0, 'secType': 'STK', 'parentId': None, 'status_notes': None, 'price_magnifier': None}
 _ANSWERS = {
-    'status': {'account': PAPER, 'connected': True, 'ib_upstream_connected': True, 'policy_files': {'trader_config': f'{HOME}/.config/mmr/trader.yaml'}},
+    'status': {'account': PAPER, 'connected': True, 'ib_upstream_connected': True, 'ib_answering': True, 'execution_journal': {'healthy': True}, 'policy_files': {'trader_config': f'{HOME}/.config/mmr/trader.yaml'}},
     'session': {'config': {'max_position_usd': 500.0}, 'portfolio': {'net_liquidation': 20_000.0, 'available_funds': 900.0, 'daily_pnl': -3.0, 'currency': 'CAD', 'daily_pnl_currency': 'CAD'},
                 'capacity': {'remaining_usd': 800.0, 'remaining_positions': 4}, 'base_currency': 'CAD', 'warnings': []},
-    'account': {'account': PAPER, 'cash': {'account': PAPER, 'currencies': {'CAD': {'cash': 1_000.0}, 'USD': {'cash': -50.0}}}},
-    'portfolio': [_POSITION,
-                  {**_POSITION, 'conId': 2, 'symbol': 'BBB', 'position': -3.0, 'secType': 'FUT', 'multiplier': '50', 'marketValue': -9_000.0, '%': None, 'unrealizedPNL': None}],
-    'orders': [_ORDER, {**_ORDER, 'orderId': 8, 'conId': 2, 'symbol': 'BBB', 'secType': 'FUT', 'multiplier': '50', 'action': 'SELL', 'orderType': 'LMT', 'lmtPrice': 70.0, 'filled': 1.0}],
-    'risk': [{'limit': 'max_position_size_pct', 'value': 0.1}, {'limit': 'max_daily_loss', 'value': 400.0}, {'limit': 'max_open_orders', 'value': 15.0}, {'limit': 'max_signals_per_hour', 'value': 20.0},
-             {'limit': 'max_opening_orders_per_hour', 'value': 0.0}, {'limit': 'max_leverage', 'value': 1.0}],
+    'account': {'account': PAPER, 'cash': {'account': PAPER, 'currencies': {'CAD': {'cash': 1_000.0}, 'USD': {'cash': -50.0}}}, 'cash_error': None},
+    'portfolio': [_POSITION, {**_POSITION, 'conId': 2, 'symbol': 'BBB', 'position': -3.0, 'secType': 'FUT', 'multiplier': '50', 'marketValue': -9_000.0, '%': None, 'unrealizedPNL': None}],
+    'orders': [_ORDER, {**_ORDER, 'orderId': 8, 'conId': 2, 'symbol': 'BBB', 'secType': 'FUT', 'multiplier': '50', 'orderType': 'LMT', 'lmtPrice': 7000.0, 'filled': 1.0, 'remaining': 9.0, 'price_magnifier': 100}],
+    'risk': [{'limit': 'max_position_size_pct', 'value': 0.005}, {'limit': 'max_daily_loss', 'value': 400.0}, {'limit': 'max_open_orders', 'value': 15.0}, {'limit': 'max_signals_per_hour', 'value': 20.0},
+             {'limit': 'max_opening_orders_per_hour', 'value': 0.0}, {'limit': 'max_leverage', 'value': 1.0}, {'limit': 'max_daily_open_notional', 'value': 5_000.0}, {'limit': 'min_margin_cushion', 'value': 0.1}],
     'market-hours': [{'exchange': 'NYSE', 'status': 'OPEN', 'session': 'regular', 'next_event': 'closes', 'relative': 'in 2h 1m'}, {'exchange': 'LSE', 'status': 'CLOSED', 'session': '', 'next_event': 'opens', 'relative': 'in 9h'}]}
 
 
-def _facts(**other):
+def _facts(notes=None, **other):
     answers = {**{name: {'data': answer} for name, answer in _ANSWERS.items()}, **other}
+    if notes:
+        answers['portfolio'] = {**answers['portfolio'], 'notes': notes}
     return account.facts(lambda words: answers[words[0]])
 
 
 def test_the_account_in_words(person):
     said = _facts()
     assert said == {
-        'kind': 'paper', 'worth': '20,000.00 CAD', 'free_for_new_positions': '900.00 CAD', 'result_today': '-3.00 CAD', 'cash': ['1,000.00 CAD', '-50.00 USD'],
-        'positions': ['BBB (FUT, multiplier 50, conId 2): short 3 at 10 a contract USD, now 12.5, worth -9,000.00 USD, result not known, no stop',
-                      'AAA: 10 at 10 USD, now 12.5, worth 125.00 USD, result 25.00 USD (+25.0%), stop #7'],
-        'working_orders': ['#7 SELL 10 AAA STP stop 9 GTC (PreSubmitted)', '#8 SELL 10 BBB (FUT, multiplier 50, conId 2) LMT limit 70 1 filled GTC (PreSubmitted)'],
-        'limits': ['one position: at most 10% of the account, 2,000.00 CAD; what is sized for you at most 500.00 CAD', 'all positions: 800.00 CAD and 4 positions more',
-                   'a loss of 400.00 CAD in a day ends all openings until the next', '15 working orders at most', '20 opening orders an hour, those of a person and of every called LLM together',
-                   'positions of at most 1 times what the account is worth'],
+        'kind': 'paper', 'worth': '20,000.00 CAD', 'available_funds': '900.00 CAD', 'result_of_the_positions_today': '-3.00 CAD', 'cash': ['1,000.00 CAD', '-50.00 USD'],
+        'positions': ['AAA (USD, conId 1): 10 at 10, now 12.5, worth 125.00 USD, result 25.00 USD (+25.0%), stop #7',
+                      'BBB (FUT, multiplier 50, USD, conId 2): short 3 at 10 a contract, now 12.5, worth -9,000.00 USD, result not known, no stop'],
+        'working_orders': ['#7 SELL 10 AAA (USD, conId 1) STP stop 9 GTC (PreSubmitted)', '#8 SELL 10 BBB (FUT, multiplier 50, USD, conId 2) LMT limit 7000 (in 1/100 USD) GTC (PreSubmitted; 1 filled; 9 left)'],
+        'limits': ['one position is at most 0.5% of what the account is worth: 100.00 CAD', 'while the account has lost more than 400.00 CAD today nothing is opened', '15 working orders at most',
+                   '20 opening orders an hour, those of a person and of every called LLM together', '5000 CAD opened in a day at most, in the whole account', 'all positions together at most 1 times what the account is worth',
+                   'nothing is opened with a margin cushion under 10%', 'what is sized for you is at most 500.00 CAD', 'by the rules for sizes 800.00 CAD and 4 positions are left'],
         'markets': ['NYSE open (regular), closes in 2h 1m', 'LSE closed, opens in 9h']}
     assert _nothing_of(json.dumps(said)) == []
 
@@ -94,25 +119,60 @@ def test_the_account_in_words(person):
 @pytest.mark.parametrize('of, kind', [(PAPER, 'paper'), (LIVE, 'live'), ('<paper account>', 'paper'), ('<live account>', 'live'), ('', 'not known: treat it as live'), (None, 'not known: treat it as live')])
 def test_the_kind_of_the_account_is_told_and_its_number_is_not(person, of, kind):
     """The number was taken out of the answer before the kind was read from it, and a paper account was a live one."""
-    assert _facts(status={'data': {'account': of, 'ib_upstream_connected': True}})['kind'] == kind
+    assert _facts(status={'data': {**_ANSWERS['status'], 'account': of}})['kind'] == kind
 
 
 def test_what_could_not_be_read_is_not_nothing(person):
     """No stop is written of a position whose orders are not known, and no position is missing without a word."""
     said = _facts(orders={'error': 'no answer within 30 s'}, status={'success': False, 'message': 'trader_service does not answer'})
-    assert said['not_read'] == {'orders': 'no answer within 30 s', 'status': 'trader_service does not answer'} and 'working_orders' not in said
+    assert said['not_read'] == {'orders': 'no answer within 30 s', 'status': 'trader_service does not answer'} and 'working_orders' not in said and said['not_to_be_relied_on']
     assert all(each.endswith('its orders are not known') for each in said['positions']) and said['kind'] == 'not known: treat it as live'
-    said = _facts(portfolio={'text': 'x'}, session={'text': ''})
-    assert 'positions' not in said and 'worth' not in said and said['not_read'] == {'portfolio': 'x', 'session': 'no answer'}
+    said = _facts(portfolio={'data': None, 'error': True, 'message': 'it broke'}, session={'text': ''}, orders={'data': None}, account={'data': {'cash': {'currencies': {}}, 'cash_error': 'late'}})
+    assert not {'positions', 'worth', 'working_orders'} & set(said) and said['not_read'] == {'portfolio': 'it broke', 'session': 'it answered in no way that is understood', 'orders': 'it answered in no way that is understood'}
+    assert said['cash'] == 'not known'
     said = _facts(portfolio={'data': []}, orders={'data': []})
     assert said['positions'] == said['working_orders'] == 'none'
-    assert _facts(status={'data': {'account': PAPER, 'ib_upstream_connected': False, 'daily_loss_refuses_openings': {'daily_pnl': 1}}})['openings_are_refused'] == \
-        "the day's loss is at its limit and there is no connection to IBKR"
 
 
-def test_many_positions_are_the_largest(person):
-    said = _facts(portfolio={'data': [{**_POSITION, 'symbol': f'S{number}', 'marketValue': float(number)} for number in range(1, 101)]})['positions']
-    assert len(said) == account.MOST + 1 and said[0].startswith('S100:') and said[-1] == 'and 40 smaller ones: `portfolio` has them'
+@pytest.mark.parametrize('of, doubt, refused', [
+    ({'ib_account_managed': False}, 'reads as empty', 'does not manage the account'), ({'ib_answering': False}, 'does not answer just now', None), ({'ib_upstream_connected': False}, 'what was known before', 'no connection to IBKR'),
+    ({'execution_journal': {'healthy': False}}, None, 'journal of orders'), ({'config_findings': ['x']}, None, 'trader.yaml'), ({'account_values_warning': 'x'}, 'in full', None),
+    ({'daily_loss_refuses_openings': {'daily_pnl': -550.0, 'max_daily_loss': 400.0}}, None, 'has lost 550.00 CAD today and the limit is 400.00 CAD')])
+def test_an_empty_account_that_may_not_be_one(person, of, doubt, refused):
+    said = _facts(status={'data': {**_ANSWERS['status'], **of}}, portfolio={'data': []})
+    assert (doubt is None) == ('not_to_be_relied_on' not in said) and (doubt or '') in str(said.get('not_to_be_relied_on')) and (said['positions'] == 'none') == (doubt is None)
+    assert (refused is None) == ('openings_are_refused' not in said) and (refused or '') in str(said.get('openings_are_refused'))
+
+
+def test_what_the_broker_does_not_confirm_is_said_whatever_else_is_not_known(person):
+    said = _facts(portfolio={'data': [{**_POSITION, 'unconfirmed': True}, {**_POSITION, 'position': None}]}, orders={'error': 'late'}, notes=['any row may be of another account'])
+    assert said['positions'][0].endswith('its orders are not known, THE BROKER DOES NOT CONFIRM IT') and 'its size is not known' in said['positions'][1]
+    assert said['not_to_be_relied_on'] == ['any row may be of another account']
+
+
+@pytest.mark.parametrize('orders, says', [
+    ([{}], 'stop #7'), ([{'quantity': 1.0, 'remaining': 1.0}], 'stop #7 for 1 of 10 only'), ([{'remaining': 4.0}, {'orderId': 9, 'remaining': 6.0}], 'stop #7, #9'),
+    ([{'status': 'PendingCancel', 'remaining': 1.0}], 'no stop that is known to work and #7 may not protect it (PendingCancel)'), ([{'status': 'Cancelled'}], 'no stop'), ([{'action': 'BUY'}], 'no stop'), ([{'conId': 5}], 'no stop'),
+    ([{'parentId': 6}], 'no stop that is known to work and #7 may not protect it (PreSubmitted, waits for #6)'),
+    ([{'status_notes': ['IB is holding this order until the venue opens']}], 'no stop that is known to work and #7 may not protect it (PreSubmitted, IB is holding this order until the venue opens)'),
+    ([{'remaining': 5.0}, {'orderId': 9, 'status': 'Inactive'}, {'orderId': 10, 'status': 'ValidationError'}], 'stop #7 for 5 of 10 only and #10 may not protect it (ValidationError)')])
+def test_how_much_of_a_position_has_a_stop(person, orders, says):
+    """One of ten shares, being cancelled, was "stop #7"."""
+    assert _facts(portfolio={'data': [_POSITION]}, orders={'data': [{**_ORDER, **each} for each in orders]})['positions'][0].endswith(f'(+25.0%), {says}')
+
+
+def test_many_rows_are_read_whole_and_the_first_of_them_shown(person, monkeypatch):
+    """The answer was cut in the middle of a row after 20,000 characters, and none of a hundred positions was told."""
+    rows = [{**_POSITION, 'conId': number, 'symbol': f'S{number}'} for number in range(1, 151)]
+    def answers(line, stdout=None, **_):
+        if line[0] == 'git':
+            return SimpleNamespace(stdout=FULL)
+        stdout.write(json.dumps({'data': rows if line[-1] == 'portfolio' else _ANSWERS[line[-1]]}).encode())
+    monkeypatch.setattr(cli.subprocess, 'run', answers)
+    said = cli._account()
+    assert len(said['positions']) == account.MOST + 1 and said['positions'][-1] == 'and 90 more: `portfolio` has them' and 'not_read' not in said
+    monkeypatch.setattr(cli.subprocess, 'run', lambda line, stdout, **_: stdout.write(('x ' * (cli.ATTACHED_CHARS // 2 - 2) + KEY).encode()))
+    assert _nothing_of(json.dumps(cli.answer_to(['news']))) == [] and 'k3y' not in json.dumps(cli.answer_to(['news']))
 
 
 # ── the words ────────────────────────────────────────────────────────────────
@@ -120,12 +180,13 @@ def test_many_positions_are_the_largest(person):
 def test_every_command_that_is_named_is_one_and_may_be_run():
     """An LLM tries what it is told of: a command that is refused costs a turn, and one that does not exist its trust."""
     words = briefing.prompt('me', {'now': 'x'}, []).partition('\n{')[0]
-    named = [shlex.split(each.replace('...', '').replace('NAME', 'x').replace('ID', '3').replace('PRICE', '9').replace(' N ', ' 1 ').replace('TARGET STOP', '12 8'))
+    named = [shlex.split(each.replace('...', '').replace('NAME', 'x').replace('SYMBOL', 'F').replace('ID', '3').replace('PRICE', '9').replace(' N', ' 1').replace('TARGET STOP', '12 8'))
              for each in re.findall(r'`([^`]+)`', words) if re.match(r'[a-z]', each) and each.split()[0] in _commands()]
     assert len(named) > 35
     for each in named:
         line = gate.read(each if each != ['options', 'sell'] else [*each, 'F', '-e', '2027-01-15', '-s', '9', '-r', 'C', '-q', '1'])
         assert '--help' in each or (line.text == '' and (line.command, line.action) in gate.READS | gate.ACTS), (each, line.text)
+        assert line.command != 'close' or line.args.yes, 'nobody is there to be asked'
     assert '{' not in words and set(re.findall(r'^- ([A-Z]{3}):', words, re.MULTILINE)) == {'USD', 'CAD', 'AUD', 'HKD', 'SGD'} and '- AUD: 0.08% of the value, at least 6\n' in words
 
 
@@ -138,9 +199,9 @@ def test_the_owner_is_heard_and_heard_whole(person, tmp_path, monkeypatch):
     from trader import container
     monkeypatch.setattr(container, 'ensure_config_dir', lambda: tmp_path)
     assert briefing.instructions() == '' and '<owner>' not in briefing.prompt('me', {'now': 'x'}, [])
-    (tmp_path / briefing.INSTRUCTIONS).write_text(f'Never trade options. Mine is {PAPER}.\n')
+    (tmp_path / briefing.INSTRUCTIONS).write_text(f'Never trade options. Mine is {PAPER}. {FULL}\n')
     words = briefing.prompt('me', {'now': 'x'}, [], owner=briefing.instructions())
-    assert '<owner>\nNever trade options. Mine is <paper account>.\n</owner>' in words
+    assert '<owner>\nNever trade options. Mine is <paper account>. <a person>\n</owner>' in words
     (tmp_path / briefing.INSTRUCTIONS).write_text('x' * (briefing.MOST + 1))
     with pytest.raises(ValueError, match='at most 12,000'):
         briefing.instructions()
@@ -176,7 +237,7 @@ def test_nothing_of_a_person_reaches_the_llm(person, tmp_path, monkeypatch):
     script.write_text(f'''
 import os, subprocess, sys
 print("PROMPT", sys.stdin.read(), "STARTED IN", os.getcwd(), os.listdir())
-for words in (["triggers", "list"], ["orders", "--no-such"], ["{at}"]):
+for words in (["triggers", "list"], ["orders", "--no-such"], [{at!r}]):
     ran = subprocess.run(["mmr", *words], capture_output=True, text=True)
     print("ANSWER", ran.stdout, ran.stderr)
 print("OUTCOME: done")''')
@@ -204,6 +265,7 @@ from pathlib import Path
 from trader.triggers import gate, private
 private.getpass.getuser = lambda: {NAME!r}
 private.Path.home = classmethod(lambda _: Path({HOME!r}))
+private._names = lambda: ({{{NAME!r}}}, {{{FULL!r}}})
 def run(directory, agent, words, only_reduces):
     (directory / "1.out").write_text("an answer of " + {answer!r})
     return gate.Ran("", False, 1, 0)
@@ -228,7 +290,7 @@ def test_the_line_that_starts_a_harness_tells_nothing_either(person, tmp_path, n
 # ── asked for ────────────────────────────────────────────────────────────────
 
 def test_the_account_is_not_told_where_that_is_wished(person, monkeypatch):
-    monkeypatch.setattr(cli, 'answer_to', lambda words: {'data': _ANSWERS[words[0]]})
+    monkeypatch.setattr(cli, 'answer_to', lambda words, _most=0: {'data': _ANSWERS[words[0]]})
     said = []
     for more in ({}, {'without_account': True}):
         args = SimpleNamespace(**{'trigger_action': 'prompt', 'agent': 'me', 'without_account': False, **more})

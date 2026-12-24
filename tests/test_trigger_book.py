@@ -1424,3 +1424,23 @@ def test_a_thousand_signals_of_one_strategy_do_not_hold_up_the_others(book):
         book.tick(T0 + 1200, T0 + 1200)
         assert time.monotonic() - before < books.TURN_S + 3
     assert not trigger.pending and len(trigger.happened) <= books.MAX_KEPT and time.monotonic() - began < 15
+
+
+def test_what_waits_is_in_the_same_order_after_a_restart(tmp_path):
+    """A fill and a signal of one instant, in this order in the logs: a signal goes first. Read again from the disk the fill did, and "reported" the join backwards."""
+    for restarts in (False, True):
+        path = str(tmp_path / f'{restarts}.sqlite')
+        book = TriggerBook(path)
+        _add(book, 'join', when={'then': [SIGNAL, FILLED], 'within': 10})
+        _add(book, 'either', when={'any': [SIGNAL, FILLED]}, repeat=True, cooldown_s=5)
+        book.unread = {'signal'}                             # it is locked just now: nobody knows what came before the fill
+        _fill(book, T0 + 5), _signal(book, T0 + 5)
+        if restarts:
+            book.close()
+            book = TriggerBook(path)
+        book.unread = set()
+        book.tick(T0 + 20, {'signal': T0 + 20, 'order': T0 + 20})
+        told = {signal['trigger']: [event['kind'] for found in signal['found'] for event in found['events']] for signal in book.take('default', T0 + 30)[0]['signals']}
+        assert told == {'join': ['signal', 'filled'], 'either': ['signal']}, restarts
+        assert book.db.execute('SELECT COUNT(*) FROM happened WHERE pending = 1').fetchone()[0] == 0
+        book.close()

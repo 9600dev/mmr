@@ -146,6 +146,61 @@ def test_one_log_is_read_to_its_end_too_before_its_rows_are_put_together(others)
     assert _after_an_outage({'count': FILLED, 'times': 2, 'within': 6}, rows, [60]) == [5, 12]
 
 
+PRICES = {'price': 'F', 'above': 100}
+
+
+@pytest.mark.parametrize('looks', [[5.125, 12, 15, 20], [5.5, 12, 15, 20], [1.5, 5.2, 5.4, 11, 13, 20], [30]])
+def test_a_price_is_not_put_together_with_what_a_log_says_before_the_log_was_read(looks):
+    """Two of any: prices at 1 and 5.25, signals at 5 and 11.25. Read at 5.5 the price was ahead of the signal of 5, and 1 and 5.25 were the only pair."""
+    assert _with_prices({'count': {'any': [A, PRICES]}, 'times': 2, 'within': '6s', 'same_symbol': False}, [(5, 'a', 1), (11.25, 'a', 1)], [1, 5.25], looks) == [5, 11.25]
+
+
+def test_no_two_are_told_within_the_rest_whatever_was_heard_of_first():
+    """A price of 50 is told at once, and then a locked log gives up its signals of 5 and 6: the first of them is told and not both."""
+    assert _with_prices({'any': [A, PRICES]}, [(5, 'a', 1), (6, 'a', 1)], [50], [51, 60], cooldown=40, locked=1) == [50, 5]
+    assert _with_prices({'any': [A, PRICES]}, [(5, 'a', 1), (6, 'a', 1)], [50], [7, 60], cooldown=40) == [5, 50]
+
+
+@settings(max_examples=60, deadline=None)
+@given(st.sampled_from([{'count': {'any': [A, PRICES]}, 'times': 2, 'within': '6s', 'same_symbol': False}, {'then': [PRICES, A], 'within': '8s', 'same_symbol': False},
+                        {'then': [A, PRICES], 'within': '8s', 'same_symbol': False}, {'all': [A, PRICES, FILLED], 'within': '20s', 'same_symbol': False}]),
+       st.lists(st.tuples(st.integers(1, 60).map(lambda number: number / 2), st.sampled_from(['a', 'filled'])), max_size=8, unique=True),
+       st.lists(st.integers(1, 60).map(lambda number: number / 2 + 0.25), max_size=5, unique=True), st.lists(st.integers(1, 130).map(lambda number: number / 4), max_size=4), st.integers(0, 2))
+def test_prices_and_logs_say_the_same_whenever_the_logs_are_read(when, rows, prices, looks, locked):
+    rows = [(second, what, number + 1) for number, (second, what) in enumerate(sorted(rows))]
+    looks = sorted({*looks, 40.0})
+    assert sorted(_with_prices(when, rows, prices, looks, locked=min(locked, len(looks) - 1))) == sorted(_with_prices(when, rows, prices, [number / 4 for number in range(1, 161)]))
+
+
+def _with_prices(when, rows, prices, looks, cooldown=None, locked=0):
+    """``prices``: when F is above 100 (and below it again at once). ``locked``: at so many of the first looks the logs cannot be read."""
+    async def play(desk, now):
+        service, left, coming = desk.service, sorted(rows), sorted(prices)
+        service.book.add('default', 't', {'when': when, 'expires_s': 7200, 'repeat': True, 'cooldown_s': cooldown, 'listings': {str(leaf): {'conId': 5} for leaf in (0, 1)}}, T0)
+        service.book.level(T0, 5, 'price', 99.0, {'kind': 'price', 'symbol': 'F', 'price': 99.0})
+        for number, look in enumerate(looks):
+            for at in [each for each in coming if each <= look]:
+                now[0] = T0 + at
+                for price in (101.0, 99.0):
+                    service.book.level(now[0], 5, 'price', price, {'kind': 'price', 'symbol': 'F', 'price': price})
+                coming.remove(at)
+            now[0] = T0 + look
+            desk.write(*[row for row in left if row[0] <= look], complete=look)
+            left = [row for row in left if row[0] > look]
+            await service.ask_trader()
+            if number >= locked:
+                await service.read_logs()
+            await service.pass_time()
+        for more in (3, 6):                                  # what waits for a log to be complete is looked at when it is
+            now[0] = T0 + looks[-1] + more
+            desk.write(complete=looks[-1] + more)
+            await service.ask_trader()
+            await service.read_logs()
+            await service.pass_time()
+        return desk.fired
+    return _on_a_desk(play)
+
+
 def test_what_came_from_one_log_alone_is_not_put_together_while_the_other_is_locked():
     """Two of any, signals at 1 and 6 and fills at 5 and 12: after ten seconds 1 and 6 were taken, and nothing said that there had been more."""
     when, rows = {'count': {'any': [A, FILLED]}, 'times': 2, 'within': 6, 'same_symbol': False}, [(1, 'a', 1), (5, 'filled', 1), (6, 'a', 1), (12, 'filled', 1)]

@@ -4,6 +4,7 @@ An LLM is a shell command or a small script here; the service is a stand-in that
 and what was finished. What the two real harnesses may do was tried with them: docs/TRIGGERS.md.
 """
 
+import io
 import json
 import os
 import signal
@@ -537,6 +538,38 @@ def test_who_asks_what_there_is_is_told(tmp_path, asked):
     assert not said.failed and 'orders' in said.text and 'options buy' in said.text and 'strategies deploy' not in said.text and gate.Actions(tmp_path).lines() == []
 
 
+@pytest.mark.parametrize('keeper, wrong, says', [
+    ('import json, sys; print(chr(10) + json.dumps({"number": 1, "epoch": 1, "status": 0, "answer": "placed"}), file=open(sys.argv[1] + "/actions.jsonl", "a"))', 'wait', None),
+    ('pass', 'wait', 'UNKNOWN: no answer within'), ('pass', '', 'UNKNOWN: no answer within'),
+    ('import json, sys; print(chr(10) + json.dumps({"number": 1, "epoch": 1, "status": 0, "answer": "placed"}), file=open(sys.argv[1] + "/actions.jsonl", "a"))', 'answer', 'UNKNOWN: its answer cannot be read')])
+@pytest.mark.parametrize('way', ['tool', 'command'])
+def test_what_was_run_is_never_said_not_to_have_been(tmp_path, monkeypatch, capsys, keeper, wrong, says, way):
+    """`approve 3` had run and was written down with its answer; then the waiting for it failed, and the LLM was told that "it was not run"."""
+    real = subprocess.Popen
+
+    def start(line, **more):
+        process = real([sys.executable, '-c', keeper, str(tmp_path)], **more)
+        if wrong == 'wait':
+            process.wait = lambda *_: (_ for _ in ()).throw(OSError('no child'))
+        return process
+    monkeypatch.setattr(gate.subprocess, 'Popen', start)
+    monkeypatch.setattr(gate, 'SECONDS', -14.0)
+    (tmp_path / '1.out').write_text('order 7 placed')
+    if wrong == 'answer':
+        monkeypatch.setattr(gate, 'answer_of', lambda *_, **__: (_ for _ in ()).throw(MemoryError()))
+    held = gate.Gate(tmp_path)
+    if way == 'tool':
+        monkeypatch.setattr(sys, 'stdin', io.StringIO(json.dumps({'id': 1, 'method': 'tools/call', 'params': {'name': 'mmr', 'arguments': {'command': 'approve 3'}}}) + '\n'))
+        gate.serve(tmp_path, 'me', False)
+        answer = json.loads(capsys.readouterr().out)['result']
+        text, failed = answer['content'][0]['text'], answer['isError']
+    else:
+        failed = gate.as_command(tmp_path, 'me', ['approve', '3'], False) != 0
+        text = capsys.readouterr().out
+    held.shut()
+    assert 'not run' not in text and (('order 7 placed' in text and not failed) if says is None else (says in text and '`orders`' in text and failed)), text
+
+
 def test_two_commands_at_once_are_two_commands(tmp_path):
     """A program can start both; with one number the end of the first was the end of the second."""
     from concurrent.futures import ThreadPoolExecutor
@@ -681,7 +714,7 @@ def _with_a_slow_mmr(tmp_path, monkeypatch, seconds, limit=120):
     (fake / 'triggers').mkdir(parents=True)
     (fake / '__init__.py').write_text(''), (fake / 'triggers' / '__init__.py').write_text('')
     (fake / 'cli_front.py').write_text(f'import time\ntime.sleep({seconds})\nprint("order 7 placed")\n')
-    (fake / 'triggers' / 'private.py').write_text('def without(text):\n    return text\n')
+    (fake / 'triggers' / 'private.py').write_text('def without(text):\n    return text\nanswer = without\n')
     source = open(gate.__file__).read().replace('SECONDS, CHARS = 120,', f'SECONDS, CHARS = {limit},')
     (fake / 'triggers' / 'gate.py').write_text(source.replace("line = read(words)\n", "line = Read('approve', None, 'APPROVE', None, '')\n"))
     monkeypatch.setenv('PYTHONPATH', str(tmp_path / 'fake'))

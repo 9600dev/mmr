@@ -47,6 +47,7 @@ LATEST, BATCH, QUEUE, DROP = 'latest', 'batch', 'queue', 'drop'
 MAX_TRIGGERS = 100                    # active ones, of all agents
 MAX_LIFE_S = 90 * 86400.0
 PRICE_COOLDOWN_S = 60.0               # of a price or a holding that repeats, when none is stated
+MAX_RESTS = 100                       # times that a trigger with a cooldown fired: what a log says late is held against them
 MAX_KEPT = 300                        # events of one trigger that wait for the rest of its condition
 MAX_PENDING = 20_000                  # and that were not looked at yet: a log of many hours
 PATIENCE_S = 10.0                     # a source that says nothing for longer is not waited for with what the others say
@@ -63,14 +64,14 @@ LAST_ONES = 100                       # numbers of what has to be so: a signal i
 SHOWN = MAX_EVENTS                    # single events named in one signal, the newest
 _ACTIVE, _DONE, _REMOVED, _EXPIRED, _UNREAD, _OVER = 'active', 'fired', 'removed', 'expired', 'not understood', 'over: it came'
 AT_ONCE = 500                         # moments of a clock, or silences, that one step deals with
-_VERSION = 2
+_VERSION = 3
 TURN_S = 2.0                           # and no longer than this for one call: whoever waits for an answer waits for it
 
 _SCHEMA = '''
 CREATE TABLE IF NOT EXISTS triggers (
     id INTEGER PRIMARY KEY AUTOINCREMENT, agent TEXT NOT NULL, name TEXT NOT NULL, spec TEXT NOT NULL, state TEXT NOT NULL,
     created_at REAL NOT NULL, expires_at REAL NOT NULL, since TEXT NOT NULL, fired INTEGER NOT NULL DEFAULT 0, last_fired_at REAL,
-    dropped INTEGER NOT NULL DEFAULT 0, dropped_said INTEGER NOT NULL DEFAULT 0, watched TEXT NOT NULL DEFAULT '{}');
+    dropped INTEGER NOT NULL DEFAULT 0, dropped_said INTEGER NOT NULL DEFAULT 0, watched TEXT NOT NULL DEFAULT '{}', rests TEXT NOT NULL DEFAULT '[]');
 CREATE UNIQUE INDEX IF NOT EXISTS one_active_name ON triggers (agent, name) WHERE state = 'active';
 CREATE INDEX IF NOT EXISTS by_state ON triggers (state);
 CREATE INDEX IF NOT EXISTS with_losses ON triggers (agent) WHERE dropped > dropped_said;
@@ -127,6 +128,8 @@ class Trigger:
     looked: Tuple[float, float] = (-math.inf, 0.0)                      # the moment up to which what happened has been looked at
     judged: float = -math.inf                    # and up to when what did not
     sources: frozenset = frozenset()             # of a condition where it matters what came first: where the things come from
+    joined: bool = False                         # it puts several things together
+    rests: List[float] = field(default_factory=list)                    # with a cooldown: the last moments at which it fired
 
 
 def named(text: Any, what: str) -> str:
@@ -252,19 +255,20 @@ class TriggerBook:
 
     def _read(self, row) -> Trigger:
         fields = {name: row[name] for name in row.keys() if name != 'dropped_said'}
-        trigger = Trigger(**{**fields, **{name: json.loads(row[name]) for name in ('spec', 'watched', 'since')}})
+        trigger = Trigger(**{**fields, **{name: json.loads(row[name]) for name in ('spec', 'watched', 'since', 'rests')}})
         trigger.tree = conditions.parse(trigger.spec['when'])
         trigger.leaves = conditions.leaves(trigger.tree)
         trigger.kinds = frozenset(leaf.kind for leaf in trigger.leaves)
         trigger.window, trigger.waits = conditions.longest_window(trigger.tree), conditions.waits(trigger.tree)
         trigger.states, trigger.silences = conditions.states(trigger.tree), conditions.silences(trigger.tree)
-        trigger.happened = [Occurrence(each['number'], each['at'], tuple(json.loads(each['leaves'])), each['conid'], each['symbol'],
-                                       bool(each['spent']), json.loads(each['data'])) for each in self.db.execute(
-            'SELECT * FROM happened WHERE trigger_id = ? ORDER BY at, number', [trigger.id])]
+        trigger.happened = sorted((Occurrence(each['number'], each['at'], tuple(json.loads(each['leaves'])), each['conid'], each['symbol'],
+                                              bool(each['spent']), json.loads(each['data'])) for each in self.db.execute(
+            'SELECT * FROM happened WHERE trigger_id = ?', [trigger.id])), key=lambda each: each.moment)
         trigger.pending = {number for (number,) in self.db.execute('SELECT number FROM happened WHERE trigger_id = ? AND pending = 1', [trigger.id])}
         trigger.looked = max((each.moment for each in trigger.happened if each.number not in trigger.pending), default=trigger.looked)
         sources = frozenset(leaf.kind for leaf in trigger.leaves if leaf.index not in trigger.states)
-        trigger.sources = sources - {TIME, START} if trigger.waits or trigger.spec['cooldown_s'] or not conditions.stands_alone(trigger.tree) else frozenset()
+        trigger.joined = not conditions.stands_alone(trigger.tree)
+        trigger.sources = sources - {TIME, START} if trigger.waits or trigger.spec['cooldown_s'] or trigger.joined else frozenset()
         return trigger
 
     # ── triggers ─────────────────────────────────────────────────────────────
@@ -368,8 +372,8 @@ class TriggerBook:
         self.db.execute('DELETE FROM happened WHERE trigger_id = ?', [trigger.id])
 
     def _save(self, trigger: Trigger) -> None:
-        self.db.execute('UPDATE triggers SET state = ?, watched = ?, fired = ?, last_fired_at = ?, dropped = ? WHERE id = ?', [
-            trigger.state, json.dumps(trigger.watched), trigger.fired, trigger.last_fired_at, trigger.dropped, trigger.id])
+        self.db.execute('UPDATE triggers SET state = ?, watched = ?, fired = ?, last_fired_at = ?, dropped = ?, rests = ? WHERE id = ?', [
+            trigger.state, json.dumps(trigger.watched), trigger.fired, trigger.last_fired_at, trigger.dropped, json.dumps(trigger.rests), trigger.id])
 
     # ── what happened ────────────────────────────────────────────────────────
 
@@ -676,8 +680,8 @@ class TriggerBook:
 
     @staticmethod
     def _cooling(trigger: Trigger, at: float) -> bool:
-        rest = trigger.spec['cooldown_s']
-        return bool(rest) and trigger.last_fired_at is not None and abs(at - trigger.last_fired_at) < rest       # what is heard of late can be from long before it
+        rest = trigger.spec['cooldown_s']                     # what is heard of late can be from long before the last time, and between two
+        return bool(rest) and any(abs(at - moment) < rest for moment in trigger.rests)
 
     def _happens(self, trigger: Trigger, leaves: List[int], at: float, conid: int, event: Dict[str, Any]) -> None:
         """``event`` is what these leaves asked for: it is written down, and ``_look`` looks at it when its turn has come."""
@@ -704,8 +708,9 @@ class TriggerBook:
         it in the order in which it happened and not in which it was heard of. A log that is not read to its end is waited for. A source that is
         behind with what it knows (a service is down) for long is not, or a level would not be told because no strategy runs."""
         waited_for, slow = trigger.sources & self.unread, set()
-        if trigger.waits:
-            waited_for = trigger.sources
+        logs = trigger.sources & {SIGNAL, ORDER}
+        if trigger.waits or trigger.joined and logs != trigger.sources:        # a price is heard of at once, and what a log says a second later
+            waited_for = trigger.sources if trigger.waits else logs
             first = next((each.at for each in trigger.happened if each.number in trigger.pending), math.inf)
             slow = {kind for kind in waited_for - self.unread if self.known.get(kind, -math.inf) < first < math.inf and now - self._lagging.setdefault(kind, now) > PATIENCE_S}
         clocks = [math.nextafter(self._next_time(trigger, now)[0], -math.inf)] if TIME in trigger.kinds else []
@@ -777,7 +782,8 @@ class TriggerBook:
         """For every match there is among what happened up to this moment."""
         fired = False
         while trigger.state == _ACTIVE:
-            match = conditions.find(trigger.tree, [each for each in trigger.happened if each.moment <= moment and each.at >= moment[0] - trigger.window], known)
+            match = conditions.find(trigger.tree, [each for each in trigger.happened if each.moment <= moment and each.at >= moment[0] - trigger.window
+                                                   and each.number not in trigger.pending], known)
             if match is None:
                 break
             used = [each for each in trigger.happened if each.number in match.used]
@@ -790,6 +796,8 @@ class TriggerBook:
                 self._forget(trigger, list(match.used))
             if not self._cooling(trigger, complete):
                 trigger.fired, trigger.last_fired_at, fired = trigger.fired + 1, max(complete, trigger.last_fired_at or complete), True
+                if trigger.spec['cooldown_s']:
+                    trigger.rests = sorted([*trigger.rests, complete])[-MAX_RESTS:]
                 self._found(trigger, [each.data for each in used], complete, now, self._not_known(trigger, match), self._did_not_come(trigger, match))
                 if not trigger.spec['repeat']:
                     self._end(trigger, _DONE)

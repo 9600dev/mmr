@@ -147,16 +147,20 @@ def keep(directory: Path, number: int, words: List[str]) -> None:
                 os.killpg(process.pid, signal.SIGKILL)
             process.wait()
             status = None
-    Actions(directory).write(number, status=status, answer=answer_of(directory, number, 500))
+    said = ''
+    with contextlib.suppress(Exception):                     # how it ended is written down, whatever its words are
+        said = answer_of(directory, number, 500)
+    Actions(directory).write(number, status=status, answer=said)
 
 
-def answer_of(directory: Path, number: int, most: int) -> str:
-    for name in ('out', 'err'):
-        with contextlib.suppress(OSError), open(directory / f'{number}.{name}', errors='replace') as file:
-            text = file.read(most + 1).strip()
+def answer_of(directory: Path, number: int, most: int = 0, name: str = '') -> str:
+    """What the command printed, or one of the two streams of it (``name``), without anything of a person (``private``), and
+    then the first ``most`` characters: a key that is cut in two would be known no more."""
+    for each in [name] if name else ('out', 'err'):
+        with contextlib.suppress(OSError):
+            text = private.answer((directory / f'{number}.{each}').read_text(errors='replace').strip())
             if text:
-                size = os.fstat(file.fileno()).st_size
-                return text if len(text) <= most else f'{text[:most]}\n... cut: {size} bytes in all'
+                return text if not most or len(text) <= most else f'{text[:most]}\n... cut: {len(text)} characters in all'
     return ''
 
 
@@ -203,13 +207,31 @@ def run(directory: Path, agent: str, command: Any, only_reduces: bool = False) -
         keeper = subprocess.Popen([sys.executable, '-m', 'trader.triggers.gate', 'keep', str(directory), str(number), *words], stdin=subprocess.DEVNULL,
                                   stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL, start_new_session=True,
                                   env={**os.environ, **({'MMR_TRIGGER_ONLY_REDUCES': '1'} if only_reduces else {})})
-        with contextlib.suppress(OSError):                   # from here on it was run, whatever else fails
+    # From here on it was run, whatever else fails: what came of it is what its keeper wrote down, and nothing else is said of it.
+    try:
+        with contextlib.suppress(OSError):
             actions.write(number, pid=keeper.pid)
-    keeper.wait()
-    end = next((line for line in reversed(actions.lines()) if line['number'] == number and 'status' in line), None)
-    if end is None or end['status'] is None:
-        return Ran(f'no answer within {SECONDS} s: what it did is not known; read `orders` before anything else', True, number)
-    return Ran(answer_of(directory, number, CHARS), False, number, end['status'])
+        status = _end_of(actions, number, keeper)
+        if status is not None:
+            return Ran(answer_of(directory, number, CHARS), False, number, status)
+        why = f'no answer within {SECONDS} s'
+    except Exception as ex:                                  # noqa: BLE001
+        why = f'its answer cannot be read ({type(ex).__name__})'
+    return Ran(f'UNKNOWN: {why}, and what it did is not known. Read `orders` and `portfolio` before anything else, and do not send it again', True, number)
+
+
+def _end_of(actions: Actions, number: int, keeper: subprocess.Popen) -> Optional[int]:
+    """The status that the keeper wrote down; None: there is none, and the command may have done anything."""
+    until = time.monotonic() + SECONDS + 15.0
+    while True:
+        over = time.monotonic() > until
+        with contextlib.suppress(Exception):                 # it cannot be waited for: it still writes down what comes of it
+            keeper.wait(max(0.1, until - time.monotonic()))
+            over = True
+        end = next((line for line in reversed(actions.lines()) if line['number'] == number and 'status' in line), None)
+        if end is not None or over:
+            return end and end['status']
+        time.sleep(0.1)
 
 
 def as_command(directory: Path, agent: str, words: List[str], only_reduces: bool) -> int:
@@ -219,15 +241,18 @@ def as_command(directory: Path, agent: str, words: List[str], only_reduces: bool
         ran = run(directory, agent, words, only_reduces)
     except Exception as ex:                                  # as in `serve`: then it was not run
         ran = Ran(f'it was not run ({type(ex).__name__}: {ex})', True)
-    if ran.failed or not ran.number:
-        status = 1 if ran.failed else ran.status or 0
-        words = private.without(ran.text)
-        print(json.dumps({'success': False, 'message': words}) if status else words)
-        return status
-    for name, stream in (('out', sys.stdout), ('err', sys.stderr)):
-        with contextlib.suppress(OSError), open(directory / f'{ran.number}.{name}', errors='replace') as file:
-            stream.write(private.without(file.read()))
-    return ran.status or 0
+    if not ran.failed and ran.number:
+        try:
+            for name, stream in (('out', sys.stdout), ('err', sys.stderr)):
+                if text := answer_of(directory, ran.number, name=name):
+                    print(text, file=stream)
+            return ran.status or 0
+        except Exception as ex:                              # noqa: BLE001 - it was run, and this is not the answer that says so
+            ran = Ran(f'UNKNOWN: it was run and its answer cannot be shown ({type(ex).__name__}): read `orders` and `portfolio`', True, ran.number)
+    status = 1 if ran.failed else ran.status or 0
+    words = private.without(ran.text)
+    print(json.dumps({'success': False, 'message': words}) if status else words)
+    return status
 
 
 def put_as_command(directory: Path, agent: str, only_reduces: bool, role: str) -> Path:
@@ -263,7 +288,7 @@ def serve(directory: Path, agent: str, only_reduces: bool) -> None:
                 text, failed = run(directory, agent, str((given.get('arguments') or {}).get('command') or ''), only_reduces)[:2]
             except Exception as ex:                          # it could not be written down, or not be started: then it was not run
                 text, failed = f'it was not run ({type(ex).__name__}: {ex})', True
-            answer(number, result={'content': [{'type': 'text', 'text': private.without(text)}], 'isError': failed})
+            answer(number, result={'content': [{'type': 'text', 'text': private.answer(text)}], 'isError': failed})
         elif number is not None:
             answer(number, error={'code': -32601, 'message': f'{method} is not known here'})
 

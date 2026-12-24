@@ -1715,9 +1715,10 @@ class MMR:
             # premium ($0.01 for a contract that costs $1). A derivative whose
             # multiplier cannot be read is not valued.
             _sec_type = str(getattr(t.contract, 'secType', '') or '').upper()
-            _units = _contract_units(t.contract)
+            _units, _magnifier = _contract_units(t.contract), 1
             if _units:
-                _units = money_multiplier(_units, self._price_magnifier_of(t.contract))
+                _magnifier = self._price_magnifier_of(t.contract)
+                _units = money_multiplier(_units, _magnifier)
             order_value = price * _qty * _units if price and _units else None
             currency = getattr(t.contract, 'currency', '')
             acct_pct = None
@@ -1762,6 +1763,8 @@ class MMR:
                 'quantity': _qty,
                 'lmtPrice': _lmt or None,
                 'auxPrice': _aux or None,
+                # Of an instrument whose price is quoted in hundredths of its currency (pence, cents); None of the others.
+                'price_magnifier': _magnifier if _magnifier != 1 else None,
                 # A trailing stop: its trail (a percent; an AMOUNT is in
                 # auxPrice) and the stop price IB is holding it at now. The
                 # row said neither, so `mmr orders` listed one as

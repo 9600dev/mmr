@@ -394,7 +394,7 @@ def only_reads(words: List[str]) -> Any:
     return line.args
 
 
-def answer_to(words: List[str]) -> Any:
+def answer_to(words: List[str], most: int = ATTACHED_CHARS) -> Any:
     """What a command of ``mmr`` answers in JSON, without the number of an account or a name (``private``)."""
     with tempfile.TemporaryFile() as out, tempfile.TemporaryFile() as err:        # what it prints is not held in memory
         try:
@@ -402,11 +402,10 @@ def answer_to(words: List[str]) -> Any:
         except subprocess.TimeoutExpired:
             return {'error': f'no answer within {ATTACHED_SECONDS} s'}
         said = out if out.seek(0, os.SEEK_END) else err
-        length = said.seek(0, os.SEEK_END)
         said.seek(0)
-        text = private.without(said.read(ATTACHED_CHARS).decode(errors='replace').strip())
-    if length > ATTACHED_CHARS:
-        return {'cut': f'the first {ATTACHED_CHARS} of {length} bytes', 'text': text}
+        text = private.answer(said.read().decode(errors='replace').strip())           # and only then cut: half a key is known no more
+    if len(text) > most:
+        return {'cut': f'the first {most} of {len(text)} characters', 'text': text[:most]}
     try:
         return json.loads(text)
     except ValueError:
@@ -510,8 +509,8 @@ def handle(args: argparse.Namespace, config: Dict[str, Any], say: Callable[..., 
             say(answer, f'Calls of {agent}', [
                 f'#{call["call"]}  {call["given_at"]}  {", ".join(signal["trigger"] for signal in call["signals"])}  '
                 f'{call["outcome"] or ("done" if call["done_at"] else "not done")}' for call in answer] or ['No call yet'])
-        elif action == 'wait':
-            _wait(args, agent, client, say)
+        elif action == 'wait':                               # an LLM reads this as well
+            _wait(args, agent, client, lambda document, title, lines: say(private.stripped(document), title, [private.without(line) for line in lines]))
         elif action == 'prompt':
             words = _prompt(args, named(agent, 'an agent'))
             say({'prompt': words, 'characters': len(words)}, 'What an LLM is told', words.splitlines())
@@ -586,7 +585,7 @@ class _Desk:
 
     def in_full(self, call: Dict[str, Any]) -> Dict[str, Any]:
         with ThreadPoolExecutor(1) as beside:
-            stands = beside.submit(account.facts, answer_to) if self.with_account else None
+            stands = beside.submit(_account) if self.with_account else None
             full = _in_full(call, self.agent)
             return {**full, 'account': stands.result() if stands else {'not_told': 'the person whose account it is does not want it told: ask `mmr` for what you need'}}
 
@@ -625,9 +624,13 @@ def _run(args: argparse.Namespace, agent: str, client: TriggerClient, beats: Tri
         signal.signal(signal.SIGTERM, before)
 
 
+def _account() -> Dict[str, Any]:
+    return account.facts(lambda words: answer_to(words, 5_000_000))                 # it is made short by its rows, and not cut in the middle of one
+
+
 def _prompt(args: argparse.Namespace, agent: str) -> str:
     now = {'now': _when(time.time()), 'signals': 'what fired stands here, with its `ask` and what is attached'}
-    return briefing.prompt(agent, {**now, **({} if args.without_account else {'account': account.facts(answer_to)})}, [], owner=briefing.instructions())
+    return briefing.prompt(agent, {**now, **({} if args.without_account else {'account': _account()})}, [], owner=briefing.instructions())
 
 
 def _wait(args: argparse.Namespace, agent: str, client: TriggerClient, say: Callable[..., None]) -> None:

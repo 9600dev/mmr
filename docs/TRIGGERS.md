@@ -251,8 +251,12 @@ mmr triggers run --as night --with claude --model sonnet          # until nothin
 
 **Nothing of a person is in it.** No account number, login, password, key, address or name:
 the account is written from fields that are named one by one, and the whole prompt, every
-attached answer and every answer of the LLM's tool pass `trader/triggers/private.py`, which
-puts `<paper account>` or `<live account>` where a number was and `~` for a home directory.
+attached answer, every answer of the LLM's tool and what `triggers wait` prints pass
+`trader/triggers/private.py`, which puts `<paper account>` or `<live account>` where a number
+was and `~` for a home directory. It knows what `trader.yaml`, `.env` and the environment say
+is an account, a login, a password or a key, the login of this machine, and your full name as
+the machine and git have it. A first name or a nickname in words of your own it cannot
+know: `mmr triggers prompt` shows what goes out.
 The harness is started in an empty directory of nobody's, because Claude Code and Codex
 tell their model where they are, and Codex is told not to state the time zone or the way
 to its skills. What the harness's maker knows of you from your login there is another
@@ -294,9 +298,11 @@ waits, and `wait` says why it says nothing.
   does not lock. Each says, or trader_service does, up to when it is complete. **It never opens the trading database**, where an exit has to write
   before it is sent. What was written while the service was down is read when it is
   back. Each source has a thread and a connection of its own.
-- **An event and all that it did are one transaction**: what fired, what it used, what
-  was dropped, and the place in the log. After a fault it is read again and does
-  not count twice.
+- **An event is written down with its place in the log, in one transaction**, and looked at
+  after that, in the order in which things happened: what fired, what it used and what was
+  dropped is one transaction again. After a fault it is looked at again, and does not
+  count twice. Where a condition puts a price together with what a log says, it waits for
+  the log to be read up to the price: two to three seconds.
 - A source that cannot be read is said by `mmr triggers list` and by a `wait` that
   ends with nothing.
 - `trader/triggers/conditions.py` is the condition language: pure, and held to a
