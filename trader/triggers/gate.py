@@ -15,7 +15,8 @@ rules, for what is done with it.
   told from one that did nothing (``actions.jsonl`` of the call's directory);
 * when the call is over, or its runner is gone or has lost its hold, the gate is shut. A start and the
   shutting exclude each other (``starting``): once it is shut nothing can begin any more, and what had
-  begun ends within ``SECONDS``.
+  begun ends within ``SECONDS``;
+* no account number, key or name of a person is in an answer (``private``).
 """
 
 from __future__ import annotations
@@ -26,13 +27,14 @@ import io
 import json
 import os
 import shlex
-import shutil
 import signal
 import subprocess
 import sys
 import time
 from pathlib import Path
 from typing import Any, Dict, Iterator, List, NamedTuple, Optional, Tuple
+
+from trader.triggers import private
 
 SECONDS, CHARS = 120, 30_000
 SHUTS_AFTER_S = 45.0                     # without a sign that the runner still takes the agent's calls
@@ -203,17 +205,19 @@ def run(directory: Path, agent: str, command: Any, only_reduces: bool = False) -
 
 def as_command(directory: Path, agent: str, words: List[str], only_reduces: bool) -> int:
     """``mmr`` as a harness with a shell of its own finds it: the whole answer, and the status of the command."""
+    private.without('')                                      # what is to be taken out is known before anything is done
     try:
         ran = run(directory, agent, words, only_reduces)
     except Exception as ex:                                  # as in `serve`: then it was not run
         ran = Ran(f'it was not run ({type(ex).__name__}: {ex})', True)
     if ran.failed or not ran.number:
         status = 1 if ran.failed else ran.status or 0
-        print(json.dumps({'success': False, 'message': ran.text}) if status else ran.text)
+        words = private.without(ran.text)
+        print(json.dumps({'success': False, 'message': words}) if status else words)
         return status
     for name, stream in (('out', sys.stdout), ('err', sys.stderr)):
         with contextlib.suppress(OSError), open(directory / f'{ran.number}.{name}', errors='replace') as file:
-            shutil.copyfileobj(file, stream)
+            stream.write(private.without(file.read()))
     return ran.status or 0
 
 
@@ -231,6 +235,7 @@ def serve(directory: Path, agent: str, only_reduces: bool) -> None:
     def answer(number: Any, **content: Any) -> None:
         print(json.dumps({'jsonrpc': '2.0', 'id': number, **content}), flush=True)
 
+    private.without('')                                      # what is to be taken out is known before anything is done
     for line in sys.stdin:
         try:
             asked: Dict[str, Any] = json.loads(line)
@@ -249,7 +254,7 @@ def serve(directory: Path, agent: str, only_reduces: bool) -> None:
                 text, failed = run(directory, agent, str((given.get('arguments') or {}).get('command') or ''), only_reduces)[:2]
             except Exception as ex:                          # it could not be written down, or not be started: then it was not run
                 text, failed = f'it was not run ({type(ex).__name__}: {ex})', True
-            answer(number, result={'content': [{'type': 'text', 'text': text}], 'isError': failed})
+            answer(number, result={'content': [{'type': 'text', 'text': private.without(text)}], 'isError': failed})
         elif number is not None:
             answer(number, error={'code': -32601, 'message': f'{method} is not known here'})
 

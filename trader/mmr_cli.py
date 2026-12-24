@@ -3144,7 +3144,7 @@ _ROLE_TABLE: Dict[Tuple[str, Optional[str]], str] = {
         ('data', None, 'summary', 'query', 'status', 'audit'),
         ('strategies', None, 'intents', 'available', 'inspect', 'signals', 'pnl', 'fills'),
         ('group', None, 'list', 'show'),
-        ('triggers', None, 'list', 'calls'),
+        ('triggers', None, 'list', 'calls', 'prompt'),
         ('options', None, 'expirations', 'chain', 'snapshot', 'implied'),
         ('forex', None, 'snapshot', 'snapshot-all', 'movers', 'quote', 'convert'),
         # The REPL's own two. main() and _dispatch answer them without asking

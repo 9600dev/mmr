@@ -185,7 +185,9 @@ mmr triggers run --as night --with claude --model sonnet          # until nothin
   another agent are not on it. Each command is written down before it is started.
   When the call is over, or the runner is gone, the gate is shut: nothing that is
   left of the session can begin anything more, and it is ended. What each is given was read from its
-  request to the model (Claude Code and Codex 0.180, 2026-12-23), not asked of it.
+  request to the model (Claude Code 2.1.357 and Codex 0.180, 2026-12-23), not asked of it:
+  `scripts/harness_requests.py` does that again, without a login and without a cent, after an
+  update of either.
 - `--with "COMMAND ..." --unconfined` starts anything that reads a prompt on standard
   input and prints its answer, for instance `--with "llmvm -p -m gpt-6.3-astra"`. It is
   told to use the program `mmr`, and the `mmr` that it finds first on its PATH is the
@@ -204,8 +206,8 @@ mmr triggers run --as night --with claude --model sonnet          # until nothin
   `mmr triggers wait` are refused, after a restart of the service as well. When it
   was killed another one can start three minutes later: the last command of its LLM
   has certainly ended by then.
-- Every call is a fresh session. It is told how to work, and gets one JSON
-  document: what fired, its own `--ask` and `--note`, the attached data, and the
+- Every call is a fresh session. It is told how to work here and how the account stands
+  (below), and what fired, with its own `--ask` and `--note`, the attached data, and the
   outcomes of the last five calls with the commands they ran. It ends with a line
   `OUTCOME: ...`, which is what the next one is shown.
 - **A call is made once.** It is written down as begun before the LLM starts. One that
@@ -225,6 +227,38 @@ mmr triggers run --as night --with claude --model sonnet          # until nothin
   for every call (one when it is begun and one when it is over, of which the last is kept
   once a day has passed), and `calls/TIME-NUMBER/` with the
   prompt, every command and its answer (`actions.jsonl`), and what the LLM said.
+
+### What it is told: the master prompt
+
+`mmr triggers prompt` shows it as it would go out now, and calls nobody. It has four parts:
+
+1. **How it works here** (`trader/triggers/briefing.py`): what MMR and the account are, how
+   to look, open, protect and close, which commands there are, what to do with an answer
+   that says UNKNOWN, that a position which was there before is not its own.
+2. **What it costs and what the broker expects**: IBKR's charges for shares from the price
+   list that a backtest is charged by (`trader/simulation/commission.py`), the rest as
+   "from about"; whole shares, lots, pence and cents, contract sizes, credit in a currency.
+3. **Your own words**, if you have any: `~/.config/mmr/trading_instructions.md` (at most
+   12,000 characters) is given to every session and comes before an `--ask` that says
+   something else. "Never hold anything over a weekend", "crypto is not permitted on this account".
+   They are words and not a limit: what must never happen belongs in `risk_limits` or
+   `trading_filters.yaml`. A file that cannot be given whole is an error, not left out.
+4. **The account as it is at that moment**: paper or live, what it is worth, the day's result,
+   cash by currency, every position with its cost, price, result and stop, the working
+   orders, each limit with what is left of it, and which markets are open. What could
+   not be read is named (`not_read`). `--without-account` leaves this part out; the LLM
+   can still ask `mmr` for it.
+
+**Nothing of a person is in it.** No account number, login, password, key, address or name:
+the account is written from fields that are named one by one, and the whole prompt, every
+attached answer and every answer of the LLM's tool pass `trader/triggers/private.py`, which
+puts `<paper account>` or `<live account>` where a number was and `~` for a home directory.
+The harness is started in an empty directory of nobody's, because Claude Code and Codex
+tell their model where they are, and Codex is told not to state the time zone or the way
+to its skills. What the harness's maker knows of you from your login there is another
+matter. So is `--unconfined`: such a program can read whatever you can. **The positions and
+sums themselves do go to the maker of the model**, with every call: that is what the
+account part is, and what the switch is for.
 
 ## While you are busy
 
@@ -269,7 +303,8 @@ waits, and `wait` says why it says nothing.
   search of every combination by `tests/test_trigger_conditions.py`. `book.py` is the
   inbox, `service.py` the sources, `trader/messaging/trigger_service_api.py` what it
   answers, `cli.py` the command, `runner.py` is `triggers run` and `gate.py` the tool
-  of the LLM it calls.
+  of the LLM it calls; `briefing.py`, `account.py` and `private.py` are what that LLM is
+  told, how the account stands, and what neither may have in it.
 
 **Not built yet:** a webhook, for an LLM that runs as a server. It would take its
 calls from the same inbox.

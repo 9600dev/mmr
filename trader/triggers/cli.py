@@ -26,7 +26,7 @@ from concurrent.futures import ThreadPoolExecutor
 from pathlib import Path
 from typing import Any, Callable, Dict, List, Optional
 
-from trader.triggers import clock
+from trader.triggers import account, briefing, clock, private
 from trader.triggers.book import named
 from trader.triggers.conditions import figure, seconds
 
@@ -189,6 +189,9 @@ def add_parser(sub: Any, formatter: Any) -> None:
     run.add_argument('--time', type=_minutes, default=600.0, help=f'How long one call may take: {NO_TIME} (default 10m)')
     run.add_argument('--max-usd', type=_usd, default=2.0, help='What one call may cost (default 2). claude keeps to it. Codex does not say what it cost: each call counts as this much, whatever it was')
     run.add_argument('--max-usd-per-day', type=_usd, default=20.0, help='And all calls in 24 hours (default 20): a call that may not fit waits')
+    prompt = action('prompt', 'Show what an LLM that is called now would be told, and call none')
+    for each in (run, prompt):
+        each.add_argument('--without-account', action='store_true', help='Do not tell it how the account stands (positions, cash, orders, limits). It can still ask `mmr`')
     limit = action('limit', 'How often you are called at most')
     limit.add_argument('--max-per-day', type=int, default=None, help='Calls in 24 hours (200 if nothing is stated)')
     limit.add_argument('--min-gap', type=_duration, default=None, help=f'Between two calls: {NO_TIME}')
@@ -391,6 +394,25 @@ def only_reads(words: List[str]) -> Any:
     return line.args
 
 
+def answer_to(words: List[str]) -> Any:
+    """What a command of ``mmr`` answers in JSON, without the number of an account or a name (``private``)."""
+    with tempfile.TemporaryFile() as out, tempfile.TemporaryFile() as err:        # what it prints is not held in memory
+        try:
+            subprocess.run([sys.executable, '-m', 'trader.cli_front', '--json', *words], stdout=out, stderr=err, timeout=ATTACHED_SECONDS, stdin=subprocess.DEVNULL)
+        except subprocess.TimeoutExpired:
+            return {'error': f'no answer within {ATTACHED_SECONDS} s'}
+        said = out if out.seek(0, os.SEEK_END) else err
+        length = said.seek(0, os.SEEK_END)
+        said.seek(0)
+        text = private.without(said.read(ATTACHED_CHARS).decode(errors='replace').strip())
+    if length > ATTACHED_CHARS:
+        return {'cut': f'the first {ATTACHED_CHARS} of {length} bytes', 'text': text}
+    try:
+        return json.loads(text)
+    except ValueError:
+        return {'text': text}
+
+
 def attached(signals: List[Dict[str, Any]]) -> Dict[str, Any]:
     """``{command: what it answered}``, all run at once."""
     lines: Dict[str, List[str]] = {}
@@ -416,26 +438,9 @@ def attached(signals: List[Dict[str, Any]]) -> Dict[str, Any]:
                 except ValueError as ex:
                     answers[command] = {'error': str(ex)}
 
-    def run(words: List[str]) -> Any:
-        with tempfile.TemporaryFile() as out, tempfile.TemporaryFile() as err:        # what it prints is not held in memory
-            try:
-                subprocess.run([sys.executable, '-m', 'trader.cli_front', '--json', *words], stdout=out, stderr=err, timeout=ATTACHED_SECONDS, stdin=subprocess.DEVNULL)
-            except subprocess.TimeoutExpired:
-                return {'error': f'no answer within {ATTACHED_SECONDS} s'}
-            said = out if out.seek(0, os.SEEK_END) else err
-            length = said.seek(0, os.SEEK_END)
-            said.seek(0)
-            text = said.read(ATTACHED_CHARS).decode(errors='replace').strip()
-        if length > ATTACHED_CHARS:
-            return {'cut': f'the first {ATTACHED_CHARS} of {length} bytes', 'text': text}
-        try:
-            return json.loads(text)
-        except ValueError:
-            return {'text': text}
-
     chosen = dict(list(lines.items())[:MAX_ATTACHED])
     with ThreadPoolExecutor(MAX_ATTACHED) as workers:
-        answers.update(zip(chosen, workers.map(run, chosen.values())))
+        answers.update(zip(chosen, workers.map(answer_to, chosen.values())))
     if len(lines) > len(chosen):
         answers['not run'] = {'error': f'there are more commands: at most {MAX_ATTACHED} are run for a call'}
     return answers
@@ -507,6 +512,9 @@ def handle(args: argparse.Namespace, config: Dict[str, Any], say: Callable[..., 
                 f'{call["outcome"] or ("done" if call["done_at"] else "not done")}' for call in answer] or ['No call yet'])
         elif action == 'wait':
             _wait(args, agent, client, say)
+        elif action == 'prompt':
+            words = _prompt(args, named(agent, 'an agent'))
+            say({'prompt': words, 'characters': len(words)}, 'What an LLM is told', words.splitlines())
         elif action == 'run':
             return _run(args, agent, client, TriggerClient(config))
         else:
@@ -539,8 +547,8 @@ class _Desk:
 
     BEAT_S = 10.0
 
-    def __init__(self, agent: str, client: TriggerClient, beats: TriggerClient):
-        self.agent, self.client, self.beats = agent, client, beats
+    def __init__(self, agent: str, client: TriggerClient, beats: TriggerClient, with_account: bool = True):
+        self.agent, self.client, self.beats, self.with_account = agent, client, beats, with_account
         client.reader = client.reader.replace('wait:', 'run:')
         self.lost, self.gate = '', None
         self.ended = threading.Event()
@@ -577,7 +585,10 @@ class _Desk:
         return wait_for_call(self.client, self.agent, 60.0 if new else 0.0, None, '', new)
 
     def in_full(self, call: Dict[str, Any]) -> Dict[str, Any]:
-        return _in_full(call, self.agent)
+        with ThreadPoolExecutor(1) as beside:
+            stands = beside.submit(account.facts, answer_to) if self.with_account else None
+            full = _in_full(call, self.agent)
+            return {**full, 'account': stands.result() if stands else {'not_told': 'the person whose account it is does not want it told: ask `mmr` for what you need'}}
 
     def begin(self, call: int) -> bool:
         return self.client.ask('begin', self.agent, call, self.client.reader)
@@ -604,13 +615,19 @@ def _run(args: argparse.Namespace, agent: str, client: TriggerClient, beats: Tri
         raise KeyboardInterrupt
     before = signal.signal(signal.SIGTERM, end)              # a harness is not left behind
     try:
-        with _Desk(agent, client, beats) as desk:
+        briefing.instructions()                              # what cannot be given is said now, not at the first call
+        with _Desk(agent, client, beats, not args.without_account) as desk:
             say(f'{args.harness} is called for the triggers of {agent}; Ctrl-C ends it. What it does is kept in {directory}'
                 + ('' if harness.confined else '. It is NOT confined to `mmr`'))
             return runner.run(agent, harness, {'model': args.model, 'time_s': args.time, 'max_usd': args.max_usd, 'max_usd_per_day': args.max_usd_per_day},
                               directory, desk, say)
     finally:
         signal.signal(signal.SIGTERM, before)
+
+
+def _prompt(args: argparse.Namespace, agent: str) -> str:
+    now = {'now': _when(time.time()), 'signals': 'what fired stands here, with its `ask` and what is attached'}
+    return briefing.prompt(agent, {**now, **({} if args.without_account else {'account': account.facts(answer_to)})}, [], owner=briefing.instructions())
 
 
 def _wait(args: argparse.Namespace, agent: str, client: TriggerClient, say: Callable[..., None]) -> None:

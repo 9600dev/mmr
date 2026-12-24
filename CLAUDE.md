@@ -627,6 +627,7 @@ triggers add fills --order any --expires 5d --repeat      # also --signal "orb_*
 triggers wait --timeout 10m                  # blocks until something fires, prints it and ends; next time with --done N
 triggers list                                # what is watched and how each one stands
 triggers run --with claude --model sonnet    # with no session open: calls an LLM for every signal; its only tool is `mmr`, through trader/triggers/gate.py
+triggers prompt                              # what that LLM is told: how it works here, costs, your trading_instructions.md, the account; never an account number, a key or a name
 forex snapshot EURUSD                        # Forex snapshot (TwelveData by default; --source ib for bid/ask)
 forex snapshot EURUSD --source massive       # Forex snapshot via Massive
 forex quote EUR USD                          # Last price (TwelveData by default; --source ib for bid/ask)

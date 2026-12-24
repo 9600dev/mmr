@@ -121,7 +121,7 @@ _classify(
     ('strategies', None), ('strategies', 'available'), ('strategies', 'fills'), ('strategies', 'inspect'),
     ('strategies', 'intents'), ('strategies', 'pnl'), ('strategies', 'signals'),
     ('sweep', None), ('sweep', 'list'), ('sweep', 'overfit'), ('sweep', 'show'), ('sweep', 'watch'),
-    ('triggers', None), ('triggers', 'list'), ('triggers', 'calls'),
+    ('triggers', None), ('triggers', 'list'), ('triggers', 'calls'), ('triggers', 'prompt'),
     ('universe', None), ('universe', 'list'), ('universe', 'show'),
 )
 _classify(
@@ -245,10 +245,10 @@ def _verdict(command, namespace, role: str) -> str:
 
 
 def test_the_walk_finds_the_whole_surface():
-    """Guard the guard: 218 (command, sub-action) rows were counted at bb94882, and seven of `triggers` came since."""
+    """Guard the guard: 218 (command, sub-action) rows were counted at bb94882, and eight of `triggers` came since."""
     with_sub = [row for row in WALKED if row.sub is not None or row.dest is None]
-    assert len(with_sub) == 225
-    assert len({row.key for row in WALKED}) == 162
+    assert len(with_sub) == 226
+    assert len({row.key for row in WALKED}) == 163
     assert {'buy', 'approve', 'strategies', 'strat', 'to-market', 'risk'} <= {row.command for row in WALKED}
 
 
