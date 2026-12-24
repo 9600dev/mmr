@@ -1140,7 +1140,9 @@ class MMR:
                         return_type=list[SecurityDefinition]).resolve_contract(Contract(conId=con_id)))
                         if row.conId == con_id]
                 known[con_id] = price_magnifier(rows[0])
+                self.__dict__.setdefault('_price_units_unknown', set()).discard(con_id)
             except Exception as ex:
+                self.__dict__.setdefault('_price_units_unknown', set()).add(con_id)
                 logger.warning('the unit in which conId %s is quoted could not be read (%s: %s); its price is '
                                'read as whole currency', con_id, type(ex).__name__, ex)
                 return 1
@@ -1765,6 +1767,7 @@ class MMR:
                 'auxPrice': _aux or None,
                 # Of an instrument whose price is quoted in hundredths of its currency (pence, cents); None of the others.
                 'price_magnifier': _magnifier if _magnifier != 1 else None,
+                'price_unit_unknown': cid in self.__dict__.get('_price_units_unknown', ()) or None,
                 # A trailing stop: its trail (a percent; an AMOUNT is in
                 # auxPrice) and the stop price IB is holding it at now. The
                 # row said neither, so `mmr orders` listed one as
@@ -4562,12 +4565,12 @@ class MMR:
     # ------------------------------------------------------------------
 
     @staticmethod
-    def _ambiguous_position_error(symbol: str, rows: pd.DataFrame) -> str:
+    def _ambiguous_position_error(symbol: str, rows: pd.DataFrame, verb: str = 'close') -> str:
         listings = ', '.join(
             f"conId {int(r['conId'])} ({r.get('currency', '') or '?'}, {figure_in_full(float(r['position']))})"
             for _, r in rows.iterrows())
         return (f'{symbol} names more than one open position: {listings}. '
-                f'Pass the conId (`mmr close {symbol} --conid <id>`).')
+                f'Pass the conId (`mmr {verb} {symbol} --conid <id>`).')
 
     @staticmethod
     def _close_rows(frame, symbol, con_id):

@@ -270,6 +270,7 @@ HELD = [{'symbol': 'BHP', 'secType': 'STK', 'conId': 21, 'position': 100.0, 'mkt
     ('F --conid 23 --stop 0.12 --action BUY', ('F     270115C00014000', 23, 2.0, 'OPT')),
     ('--conid 22 --stop 45', ('BHP', 22, 7.0, None)), ('BHP --conid 22 --stop 45', ('BHP', 22, 7.0, None)),
     ('--conid 24 --stop 1', 'no such position with conId 24'), ('F --conid 22 --stop 45', 'no such position with conId 22'),
+    ('BHP --stop 45', 'BHP names more than one open position: conId 21 (AUD, 100), conId 22 (USD, 7)'), ('BHP --currency USD --stop 45', ('BHP', 22, 7.0, None)),
     ('--stop 45', 'by its symbol, or by --conid N'), ('F --stop 0.12', 'Held on F: F 270115C00014000 - name it with `--conid 23`')])
 def test_protect_names_a_position_by_its_contract(words, sent, monkeypatch, capsys):
     asked = []

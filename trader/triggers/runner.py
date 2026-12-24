@@ -37,7 +37,7 @@ from dataclasses import dataclass
 from pathlib import Path
 from typing import Any, Callable, Dict, IO, List, Optional, Protocol, Set
 
-from trader.triggers import briefing, gate
+from trader.triggers import briefing, gate, private
 
 FAILURES_IN_A_ROW = 3
 REMEMBERED = 5
@@ -121,7 +121,7 @@ def harness_of(name: str, unconfined: bool = False) -> Harness:
 def outcome_of(answer: Answer) -> str:
     lines = [line.strip() for line in answer.text.strip().splitlines() if line.strip()]
     said = next((line.lstrip('*# ').partition(':')[2].strip(' *') for line in reversed(lines) if line.lstrip('*# ').upper().startswith('OUTCOME')), '')
-    return (said or (lines[-1] if lines else 'it said nothing'))[:400]
+    return private.without(said or (lines[-1] if lines else 'it said nothing'))[:400]        # and only then cut
 
 
 def acted(commands: List[Dict[str, Any]]) -> List[str]:

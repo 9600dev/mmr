@@ -45,14 +45,24 @@ def _instrument(row: Dict[str, Any]) -> str:
 def _price(row: Dict[str, Any], value: Any) -> str:
     """A limit and a stop are in the unit of the exchange, and a position's price in whole currency: 700 and 7.00 are one price."""
     magnifier = row.get('price_magnifier')
-    return _figure(value) + (f' (in 1/{figure(magnifier)} {row.get("currency")})' if _number(magnifier) and magnifier != 1 else '')
+    unit = f'in 1/{figure(magnifier)} {row.get("currency")}' if _number(magnifier) and magnifier != 1 else \
+        f'whether in {row.get("currency")} or in hundredths of it is not known' if row.get('price_unit_unknown') else ''
+    return _figure(value) + (f' ({unit})' if unit else '')
 
 
 def _left(row: Dict[str, Any]) -> Any:
-    return row['remaining'] if _number(row.get('remaining')) else row.get('quantity')
+    """None: it is not known how much of it still works."""
+    if _number(row.get('remaining')):
+        return row['remaining']
+    return max(0.0, row['quantity'] - row['filled']) if _number(row.get('quantity')) and _number(row.get('filled')) else None
 
 
-def order_in_words(row: Dict[str, Any]) -> str:
+def _waits(row: Dict[str, Any], orders: List[Dict[str, Any]]) -> str:
+    """A stop has a parent for as long as it lives: only one that still works has to fill first."""
+    return f'waits for #{row["parentId"]} to fill' if row.get('parentId') and any(each.get('orderId') == row['parentId'] for each in orders) else ''
+
+
+def order_in_words(row: Dict[str, Any], orders: List[Dict[str, Any]]) -> str:
     kind = str(row.get('orderType') or '')
     words = [f'#{row.get("orderId")}', str(row.get('action')), _figure(row.get('quantity')), _instrument(row), kind]
     if _number(row.get('lmtPrice')) and 'LMT' in kind:
@@ -62,7 +72,7 @@ def order_in_words(row: Dict[str, Any]) -> str:
         words.append(f'stop {_price(row, stop)}')
     said = [str(row.get('status')), *([f'{_figure(row["filled"])} filled'] if _number(row.get('filled')) and row['filled'] else []),
             *([f'{_figure(row["remaining"])} left'] if _number(row.get('remaining')) and row['remaining'] != row.get('quantity') else []),
-            *([f'waits for #{row["parentId"]} to fill'] if row.get('parentId') else []), *(str(each)[:200] for each in row.get('status_notes') or [])]
+            *filter(None, [_waits(row, orders)]), *(str(each)[:200] for each in row.get('status_notes') or [])]
     return ' '.join([*words, str(row.get('tif') or ''), f'({"; ".join(said)})'])
 
 
@@ -73,12 +83,12 @@ def _stops(row: Dict[str, Any], orders: List[Dict[str, Any]]) -> str:
              and each.get('status') not in _ENDING[1:]]
     if not stops:
         return 'no stop'
-    sure = [each for each in stops if each.get('status') in _WORKING and not each.get('parentId') and not each.get('status_notes') and _number(_left(each))]
+    sure = [each for each in stops if each.get('status') in _WORKING and not _waits(each, orders) and not each.get('status_notes') and _number(_left(each))]
     covered = min(abs(size), sum(_left(each) for each in sure))
     named = ', '.join(f'#{each.get("orderId")}' for each in sure)
     said = [f'stop {named}' + ('' if covered >= abs(size) else f' for {_figure(covered)} of {_figure(abs(size))} only')] if covered else ['no stop that is known to work']
     return ' and '.join(said + [f'#{each.get("orderId")} may not protect it ({each.get("status")}'
-                                + (f', waits for #{each["parentId"]}' if each.get('parentId') else '') + ''.join(f', {str(note)[:120]}' for note in each.get('status_notes') or []) + ')'
+                                + ('' if _number(_left(each)) else ', how much of it is left is not known') + ''.join(f', {why}' for why in filter(None, [_waits(each, orders)])) + ''.join(f', {str(note)[:120]}' for note in each.get('status_notes') or []) + ')'
                                 for each in stops if each not in sure])
 
 
@@ -102,15 +112,17 @@ def _limits(stated: Dict[Any, Any], session: Dict[str, Any], currency: Any) -> L
     """In words: what the risk gate refuses, and then what is left by the rules for sizes."""
     config, capacity, now = (session.get(name) if isinstance(session.get(name), dict) else {} for name in ('config', 'capacity', 'portfolio'))
     worth, said, known = now.get('net_liquidation'), [], {name: value for name, value in stated.items() if _number(value)}
-    if known.get('max_position_size_pct'):
+    if 'max_position_size_pct' in known:
         share = known['max_position_size_pct']
         said.append(f'one position is at most {_share(share)} of what the account is worth' + (f': {_money(worth * share, currency)}' if _number(worth) else ''))
+    counts = ('max_open_orders', 'max_signals_per_hour')     # of these a nought is a limit, of the others it is none
     for name, words in (
             ('max_daily_loss', f'while the account has lost more than {_money(known.get("max_daily_loss"), currency)} today nothing is opened'),
             ('max_open_orders', '{} working orders at most'), ('max_signals_per_hour', '{} opening orders an hour, those of a person and of every called LLM together'),
             ('max_opening_orders_per_hour', '{} opening orders an hour in the whole account'), ('max_daily_open_notional', '{} ' + str(currency) + ' opened in a day at most, in the whole account'),
+            ('max_daily_open_notional_per_strategy', '{} ' + str(currency) + ' opened in a day at most by one strategy, or by all called LLM and persons together'),
             ('max_leverage', 'all positions together at most {} times what the account is worth')):
-        if known.get(name):
+        if known.get(name) or name in known and name in (*counts, 'max_daily_loss', 'max_leverage'):
             said.append(words.format(figure(known[name])))
     if known.get('min_margin_cushion'):
         said.append(f'nothing is opened with a margin cushion under {_share(known["min_margin_cushion"])}')
@@ -175,14 +187,14 @@ def facts(ask: Callable[[List[str]], Any]) -> Dict[str, Any]:
     if isinstance(cash, dict) and isinstance(cash.get('currencies'), dict) and not read['account'].get('cash_error'):
         said['cash'] = [_money((each or {}).get('cash'), name) for name, each in cash['currencies'].items()]
     elif 'account' in read:
-        said['cash'] = 'not known'
+        said['cash'] = 'not known' + (f': {str(read["account"]["cash_error"])[:200]}' if read['account'].get('cash_error') else '')
     orders = read.get('orders')
     if 'portfolio' in read:
         rows = [row for row in read['portfolio'] if row.get('position') != 0]
         said['positions'] = [position_in_words(row, orders) for row in rows[:MOST]] + ([f'and {len(rows) - MOST} more: `portfolio` has them'] if len(rows) > MOST else []) \
             or ('none' if not said.get('not_to_be_relied_on') else 'none that MMR can see: see not_to_be_relied_on')
     if orders is not None:
-        said['working_orders'] = [order_in_words(row) for row in orders[-MOST:]] + ([f'and {len(orders) - MOST} earlier ones: `orders` has them'] if len(orders) > MOST else []) or 'none'
+        said['working_orders'] = [order_in_words(row, orders) for row in orders[-MOST:]] + ([f'and {len(orders) - MOST} earlier ones: `orders` has them'] if len(orders) > MOST else []) or 'none'
     if 'risk' in read or 'session' in read:
         said['limits'] = _limits({row.get('limit'): row.get('value') for row in read.get('risk', [])}, session, currency)
     if isinstance(session.get('warnings'), list) and session['warnings']:

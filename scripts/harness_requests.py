@@ -6,7 +6,8 @@
 Each is started exactly as the runner starts it, but told to ask a server on this machine, which writes the
 request down and refuses it: nothing leaves the machine and nothing is paid for. The harness is given no login.
 Run it after an update of either: what they add of their own (directories, a time zone, an address, new tools)
-changes without a word. The status is 1 if a name, a number of an account or a path of this person is in a request.
+changes without a word. The status is 1 if a name, a number of an account or a path of this person is in a request
+(what kind of thing it is is printed, and not the thing), and 2 if one that was asked for could not be looked at.
 """
 
 from __future__ import annotations
@@ -91,19 +92,23 @@ def main(names: List[str]) -> int:
     status = 0
     for name in names or list(runner.HARNESSES):
         if not shutil.which(name):
-            print(f'{name}: not installed')
+            print(f'{name}: not installed: NOT CHECKED')
+            status = max(status, 2 if names else 0)
             continue
         requests = recorded(name)
         if not requests:
-            print(f'{name}: no request came; nothing is known')
-            status = 1
+            print(f'{name}: no request came: NOT CHECKED')
+            status = max(status, 2)
             continue
         body = json.loads(max(requests, key=lambda each: len(each[1]))[1])
         found = [what for what, value in of_this_person().items() if value and any(re.search(rf'(?<!\w){re.escape(value)}(?!\w)', text, re.IGNORECASE) for _, text in requests)]
-        if any(private.without(text) != text for _, text in requests):
-            found.append('something that private.py takes out: ' + ', '.join(sorted({word for _, text in requests for word in set(text.split()) - set(private.without(text).split())})[:5]))
+        for mark, what in (('<paper account>', 'a number of an account'), ('<live account>', 'a number of an account'), ('<not shown>', 'a login, a password or a key'), ('<a person>', 'a name'),
+                           ('<an address>', 'an address'), ('~', 'a home directory')):
+            times = sum(private.without(text).count(mark) - text.count(mark) for _, text in requests)
+            if times > 0:
+                found.append(f'{what} ({times} times)')
         print(f'{name}: {len(requests)} requests; tools: {"; ".join(tools(body)) or "none"}; ' + (f'FOUND {"; ".join(found)}' if found else 'nothing of this person'))
-        status |= bool(found)
+        status = max(status, int(bool(found)))
     return status
 
 

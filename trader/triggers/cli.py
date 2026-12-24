@@ -402,6 +402,8 @@ def answer_to(words: List[str], most: int = ATTACHED_CHARS) -> Any:
         except subprocess.TimeoutExpired:
             return {'error': f'no answer within {ATTACHED_SECONDS} s'}
         said = out if out.seek(0, os.SEEK_END) else err
+        if (size := said.seek(0, os.SEEK_END)) > private.MOST:
+            return {'error': f'an answer of {size} bytes is not given on: ask for less of it'}
         said.seek(0)
         text = private.answer(said.read().decode(errors='replace').strip())           # and only then cut: half a key is known no more
     if len(text) > most:
@@ -486,6 +488,8 @@ def handle(args: argparse.Namespace, config: Dict[str, Any], say: Callable[..., 
                 if differs := [name for name, value in hints.items() if value and str(document.get(name, value)).upper() != str(value).upper()]:
                     raise ValueError(f'--{differs[0]} is {hints[differs[0]]}, and the price of {document["price"]} says {document[differs[0]]}: which is it?')
                 document.update({name: value for name, value in hints.items() if value and name not in document})
+            for name in ('ask', 'note'):
+                private.written(f'--{name}', getattr(args, name) or '')
             for command in args.attach:
                 only_reads(attached_words(command, {'symbol': 'AAPL', 'instrument': {'type': 'STK', 'currency': 'USD', 'exchange': 'NASDAQ', 'last_trade': '20270319', 'multiplier': '1'}}))
             answer = client.ask('register', agent, args.name, {

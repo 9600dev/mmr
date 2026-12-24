@@ -256,7 +256,10 @@ attached answer, every answer of the LLM's tool and what `triggers wait` prints 
 was and `~` for a home directory. It knows what `trader.yaml`, `.env` and the environment say
 is an account, a login, a password or a key, the login of this machine, and your full name as
 the machine and git have it. A first name or a nickname in words of your own it cannot
-know: `mmr triggers prompt` shows what goes out.
+know: `mmr triggers prompt` shows what goes out. Words that an LLM is to act on (`--ask`,
+`--note`, your instructions) are never altered: with something of that kind in them they are
+refused where they are written, because nobody knows what is left of an instruction that
+had a word taken out.
 The harness is started in an empty directory of nobody's, because Claude Code and Codex
 tell their model where they are, and Codex is told not to state the time zone or the way
 to its skills. What the harness's maker knows of you from your login there is another

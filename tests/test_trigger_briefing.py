@@ -14,7 +14,7 @@ import pytest
 
 from trader.triggers import account, briefing, cli, gate, private, runner
 
-PAPER, LIVE, KEY, PASSWORD = 'DUX0000001', 'U00000002', 'k3y-of-the-vendor', 'correct"horse'
+PAPER, LIVE, KEY, PASSWORD = 'DUX0000001', 'U00000002', 'k3y-of-the-vendor', '$correct"horse'
 LOGIN, APPROVER, TOKEN = 'quistlogin', 'approve-with-this', '123456'
 NAME, HOME, FULL = 'nora.quist', '/Users/nora.quist', 'Nora Quist'
 MINE = (PAPER, LIVE, KEY, PASSWORD, LOGIN, APPROVER, NAME, 'nora', 'quist')
@@ -32,9 +32,9 @@ def person(tmp_path, monkeypatch):
     monkeypatch.setattr(private.subprocess, 'run', _git(private.subprocess.run))
     monkeypatch.setattr(private.getpass, 'getuser', lambda: NAME)
     monkeypatch.setattr(private.Path, 'home', classmethod(lambda _: private.Path(HOME)))
-    private._known.cache_clear()
-    yield
-    private._known.cache_clear()
+    private._known_of.cache_clear()
+    yield stated
+    private._known_of.cache_clear()
 
 
 def _git(real):
@@ -51,7 +51,8 @@ def _nothing_of(text):
     (f'{{"account": "{PAPER}"}}', '{"account": "<paper account>"}'), (f'of {LIVE}.', 'of <live account>.'), ('DU7654321 and DF7654321, F7654321 I7654321', '<paper account> and <paper account>, <live account> <live account>'),
     (f'key={KEY}&x', 'key=<not shown>&x'), (f'the password {PASSWORD}', 'the password <not shown>'),
     (f'FileNotFoundError: {HOME}/.config/mmr/x.yaml', 'FileNotFoundError: ~/.config/mmr/x.yaml'), ('/home/somebody/x and "/Users/else"', '~/x and "~"'), ('/Users/jos\\u00e9/x', '~/x'),
-    (f'log in as {LOGIN}', 'log in as <not shown>'), (f'approve 3 --approver-key {APPROVER}', 'approve 3 --approver-key <not shown>'), ('approve 3 --approver-key=another', 'approve 3 --approver-key=<not shown>'),
+    (f'log in as {LOGIN}', 'log in as <not shown>'), (f'approve 3 --approver-key {APPROVER}', 'approve 3 --approver-key <not shown>'), ('approve 3 --approver-key=another', 'approve 3 --approver-key=<not shown>'), ('approve 3 --approver-key "one two three" --yes', 'approve 3 --approver-key <not shown> --yes'),
+    ("--token 'one two' x", '--token <not shown> x'),
     ('signed, nora quist', 'signed, <a person>'), (f'files of {NAME}', 'files of <a person>'), (f'{NAME}@workshop wrote', '<a person> wrote'), ('mail a.b+c@example.co.uk now', 'mail <an address> now')])
 def test_what_is_a_persons_is_taken_out(person, text, becomes):
     assert private.without(text) == becomes and private.stripped({text: [text, (1, None)]}) == {becomes: [becomes, [1, None]]}
@@ -73,16 +74,43 @@ def test_a_document_stays_one_and_a_number_a_number(person):
 @pytest.mark.parametrize('login, text, becomes', [('trader', 'the trader said', 'the trader said'), ('price', 'the price of it', 'the price of it'), ('price', '/home/price/x', '~/x'), ('joe', 'joe', 'joe'), ('quist', 'by quist.', 'by <a person>.')])
 def test_a_login_that_is_a_word_is_taken_out_where_it_is_a_login(monkeypatch, login, text, becomes):
     monkeypatch.setattr(private.getpass, 'getuser', lambda: login)
-    private._known.cache_clear()
+    private._known_of.cache_clear()
     assert private.without(text) == becomes
-    private._known.cache_clear()
+    private._known_of.cache_clear()
+
+
+@pytest.mark.parametrize('word', ['never', 'NVDA', 'success', 'position', 'short', 'live'])
+def test_a_word_of_the_trade_is_no_secret_whatever_is_set_to_it(monkeypatch, word):
+    """With a login called `never`, "never open a short position" became "open a short position"."""
+    monkeypatch.setenv('TWS_USERID', word)
+    text = f'{word} and {{"{word}": 1}}'
+    assert private.without(text) == text
+
+
+def test_a_key_that_was_given_anew_is_known(person):
+    assert private.without('new-k3y-of-today') == 'new-k3y-of-today'
+    person.write_text(person.read_text() + 'twelvedata_api_key: new-k3y-of-today\n')
+    assert private.without('new-k3y-of-today') == '<not shown>'
+
+
+def test_an_outcome_is_cleaned_before_it_is_cut(person):
+    assert 'k3y' not in runner.outcome_of(runner.Answer(True, 'OUTCOME: ' + 'x ' * 196 + KEY))
+
+
+@pytest.mark.parametrize('name', ['ask', 'note'])
+def test_what_an_llm_is_to_do_is_given_as_it_was_written_or_not_at_all(person, name):
+    """Something taken out of an instruction makes another one of it."""
+    args = SimpleNamespace(trigger_action='add', agent='me', name='t', when=[{'signal': 'any'}], currency='', exchange='', sectype='', expiration='', multiplier='', attach=[], ask='', note='')
+    setattr(args, name, f'Tell {PAPER} about it')
+    with pytest.raises(ValueError, match=f"--{name} would tell an LLM .*Tell <paper account> about it"):
+        cli.handle(args, {}, lambda *_: None)
 
 
 # ── the account ──────────────────────────────────────────────────────────────
 
 _POSITION = {'#': 1, 'account': PAPER, 'conId': 1, 'symbol': 'AAA', 'position': 10.0, 'mktPrice': 12.5, 'avgCost': 10.0, 'marketValue': 125.0, 'currency': 'USD', 'unrealizedPNL': 25.0, 'secType': 'STK', 'multiplier': '', '%': 25.0}
 _ORDER = {'orderId': 7, 'conId': 1, 'symbol': 'AAA', 'currency': 'USD', 'action': 'SELL', 'orderType': 'STP', 'quantity': 10.0, 'remaining': 10.0, 'auxPrice': 9.0, 'lmtPrice': None, 'status': 'PreSubmitted', 'tif': 'GTC',
-          'filled': 0.0, 'secType': 'STK', 'parentId': None, 'status_notes': None, 'price_magnifier': None}
+          'filled': 0.0, 'secType': 'STK', 'parentId': None, 'status_notes': None, 'price_magnifier': None, 'price_unit_unknown': None}
 _ANSWERS = {
     'status': {'account': PAPER, 'connected': True, 'ib_upstream_connected': True, 'ib_answering': True, 'execution_journal': {'healthy': True}, 'policy_files': {'trader_config': f'{HOME}/.config/mmr/trader.yaml'}},
     'session': {'config': {'max_position_usd': 500.0}, 'portfolio': {'net_liquidation': 20_000.0, 'available_funds': 900.0, 'daily_pnl': -3.0, 'currency': 'CAD', 'daily_pnl_currency': 'CAD'},
@@ -129,7 +157,7 @@ def test_what_could_not_be_read_is_not_nothing(person):
     assert all(each.endswith('its orders are not known') for each in said['positions']) and said['kind'] == 'not known: treat it as live'
     said = _facts(portfolio={'data': None, 'error': True, 'message': 'it broke'}, session={'text': ''}, orders={'data': None}, account={'data': {'cash': {'currencies': {}}, 'cash_error': 'late'}})
     assert not {'positions', 'worth', 'working_orders'} & set(said) and said['not_read'] == {'portfolio': 'it broke', 'session': 'it answered in no way that is understood', 'orders': 'it answered in no way that is understood'}
-    assert said['cash'] == 'not known'
+    assert said['cash'] == 'not known: late'
     said = _facts(portfolio={'data': []}, orders={'data': []})
     assert said['positions'] == said['working_orders'] == 'none'
 
@@ -153,12 +181,26 @@ def test_what_the_broker_does_not_confirm_is_said_whatever_else_is_not_known(per
 @pytest.mark.parametrize('orders, says', [
     ([{}], 'stop #7'), ([{'quantity': 1.0, 'remaining': 1.0}], 'stop #7 for 1 of 10 only'), ([{'remaining': 4.0}, {'orderId': 9, 'remaining': 6.0}], 'stop #7, #9'),
     ([{'status': 'PendingCancel', 'remaining': 1.0}], 'no stop that is known to work and #7 may not protect it (PendingCancel)'), ([{'status': 'Cancelled'}], 'no stop'), ([{'action': 'BUY'}], 'no stop'), ([{'conId': 5}], 'no stop'),
-    ([{'parentId': 6}], 'no stop that is known to work and #7 may not protect it (PreSubmitted, waits for #6)'),
+    ([{'parentId': 6}], 'stop #7'), ([{'parentId': 6}, {'orderId': 6, 'action': 'BUY', 'orderType': 'LMT', 'lmtPrice': 9.0}], 'no stop that is known to work and #7 may not protect it (PreSubmitted, waits for #6 to fill)'),
+    ([{'remaining': None, 'filled': 7.0}], 'stop #7 for 3 of 10 only'), ([{'remaining': None, 'filled': None}], 'no stop that is known to work and #7 may not protect it (PreSubmitted, how much of it is left is not known)'),
     ([{'status_notes': ['IB is holding this order until the venue opens']}], 'no stop that is known to work and #7 may not protect it (PreSubmitted, IB is holding this order until the venue opens)'),
     ([{'remaining': 5.0}, {'orderId': 9, 'status': 'Inactive'}, {'orderId': 10, 'status': 'ValidationError'}], 'stop #7 for 5 of 10 only and #10 may not protect it (ValidationError)')])
 def test_how_much_of_a_position_has_a_stop(person, orders, says):
     """One of ten shares, being cancelled, was "stop #7"."""
     assert _facts(portfolio={'data': [_POSITION]}, orders={'data': [{**_ORDER, **each} for each in orders]})['positions'][0].endswith(f'(+25.0%), {says}')
+
+
+def test_a_price_whose_unit_is_not_known_says_so(person):
+    """The unit of a share in London could not be read, and "stop 700" stood beside "now 7.25" as if it were in pounds."""
+    said = _facts(orders={'data': [{**_ORDER, 'currency': 'GBP', 'auxPrice': 700.0, 'price_unit_unknown': True}]})['working_orders'][0]
+    assert 'stop 700 (whether in GBP or in hundredths of it is not known)' in said
+
+
+def test_a_limit_of_nought_is_one(person):
+    said = _facts(risk={'data': [{'limit': name, 'value': 0.0} for name in ('max_open_orders', 'max_position_size_pct', 'max_signals_per_hour', 'max_opening_orders_per_hour', 'max_daily_open_notional', 'max_daily_loss')]
+                        + [{'limit': 'max_daily_open_notional_per_strategy', 'value': 200.0}]})['limits']
+    assert said[:5] == ['one position is at most 0% of what the account is worth: 0.00 CAD', 'while the account has lost more than 0.00 CAD today nothing is opened', '0 working orders at most',
+                        '0 opening orders an hour, those of a person and of every called LLM together', '200 CAD opened in a day at most by one strategy, or by all called LLM and persons together'] and 'sized' in said[5]
 
 
 def test_many_rows_are_read_whole_and_the_first_of_them_shown(person, monkeypatch):
@@ -199,9 +241,11 @@ def test_the_owner_is_heard_and_heard_whole(person, tmp_path, monkeypatch):
     from trader import container
     monkeypatch.setattr(container, 'ensure_config_dir', lambda: tmp_path)
     assert briefing.instructions() == '' and '<owner>' not in briefing.prompt('me', {'now': 'x'}, [])
-    (tmp_path / briefing.INSTRUCTIONS).write_text(f'Never trade options. Mine is {PAPER}. {FULL}\n')
-    words = briefing.prompt('me', {'now': 'x'}, [], owner=briefing.instructions())
-    assert '<owner>\nNever trade options. Mine is <paper account>. <a person>\n</owner>' in words
+    (tmp_path / briefing.INSTRUCTIONS).write_text('Never trade options.\n')
+    assert '<owner>\nNever trade options.\n</owner>' in briefing.prompt('me', {'now': 'x'}, [], owner=briefing.instructions())
+    (tmp_path / briefing.INSTRUCTIONS).write_text(f'Never trade options. {FULL}\n')
+    with pytest.raises(ValueError, match='trading_instructions.md would tell an LLM .*Never trade options. <a person>'):
+        briefing.instructions()
     (tmp_path / briefing.INSTRUCTIONS).write_text('x' * (briefing.MOST + 1))
     with pytest.raises(ValueError, match='at most 12,000'):
         briefing.instructions()
@@ -267,7 +311,7 @@ private.getpass.getuser = lambda: {NAME!r}
 private.Path.home = classmethod(lambda _: Path({HOME!r}))
 private._names = lambda: ({{{NAME!r}}}, {{{FULL!r}}})
 def run(directory, agent, words, only_reduces):
-    (directory / "1.out").write_text("an answer of " + {answer!r})
+    (directory / "1.out").write_text("an answer of " + {answer!r}), (directory / "1.err").write_text("")
     return gate.Ran("", False, 1, 0)
 gate.run = run
 sys.exit(gate.as_command(Path({str(directory)!r}), "me", sys.argv[1:], False))''')

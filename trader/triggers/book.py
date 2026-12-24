@@ -47,7 +47,7 @@ LATEST, BATCH, QUEUE, DROP = 'latest', 'batch', 'queue', 'drop'
 MAX_TRIGGERS = 100                    # active ones, of all agents
 MAX_LIFE_S = 90 * 86400.0
 PRICE_COOLDOWN_S = 60.0               # of a price or a holding that repeats, when none is stated
-MAX_RESTS = 100                       # times that a trigger with a cooldown fired: what a log says late is held against them
+MAX_RESTS = 2000                      # times that a trigger with a cooldown fired: what a log says late is held against them
 MAX_KEPT = 300                        # events of one trigger that wait for the rest of its condition
 MAX_PENDING = 20_000                  # and that were not looked at yet: a log of many hours
 PATIENCE_S = 10.0                     # a source that says nothing for longer is not waited for with what the others say
@@ -128,7 +128,7 @@ class Trigger:
     looked: Tuple[float, float] = (-math.inf, 0.0)                      # the moment up to which what happened has been looked at
     judged: float = -math.inf                    # and up to when what did not
     sources: frozenset = frozenset()             # of a condition where it matters what came first: where the things come from
-    joined: bool = False                         # it puts several things together
+    logs: frozenset = frozenset()                # that it puts together with prices, holdings or a clock: those are heard of at once, and what a log says a second later
     rests: List[float] = field(default_factory=list)                    # with a cooldown: the last moments at which it fired
 
 
@@ -267,8 +267,9 @@ class TriggerBook:
         trigger.pending = {number for (number,) in self.db.execute('SELECT number FROM happened WHERE trigger_id = ? AND pending = 1', [trigger.id])}
         trigger.looked = max((each.moment for each in trigger.happened if each.number not in trigger.pending), default=trigger.looked)
         sources = frozenset(leaf.kind for leaf in trigger.leaves if leaf.index not in trigger.states)
-        trigger.joined = not conditions.stands_alone(trigger.tree)
-        trigger.sources = sources - {TIME, START} if trigger.waits or trigger.spec['cooldown_s'] or trigger.joined else frozenset()
+        joined = not conditions.stands_alone(trigger.tree)
+        trigger.sources = sources - {TIME, START} if trigger.waits or trigger.spec['cooldown_s'] or joined else frozenset()
+        trigger.logs = sources & {SIGNAL, ORDER} if joined and sources - {SIGNAL, ORDER, START} else frozenset()
         return trigger
 
     # ── triggers ─────────────────────────────────────────────────────────────
@@ -372,8 +373,8 @@ class TriggerBook:
         self.db.execute('DELETE FROM happened WHERE trigger_id = ?', [trigger.id])
 
     def _save(self, trigger: Trigger) -> None:
-        self.db.execute('UPDATE triggers SET state = ?, watched = ?, fired = ?, last_fired_at = ?, dropped = ?, rests = ? WHERE id = ?', [
-            trigger.state, json.dumps(trigger.watched), trigger.fired, trigger.last_fired_at, trigger.dropped, json.dumps(trigger.rests), trigger.id])
+        self.db.execute('UPDATE triggers SET state = ?, watched = ?, fired = ?, last_fired_at = ?, dropped = ? WHERE id = ?', [
+            trigger.state, json.dumps(trigger.watched), trigger.fired, trigger.last_fired_at, trigger.dropped, trigger.id])
 
     # ── what happened ────────────────────────────────────────────────────────
 
@@ -653,6 +654,10 @@ class TriggerBook:
                     gaps.append((trigger.created_at, first))
                 if gaps:
                     said.append({'leaf': leaf.kind, 'of': leaf.subject, 'from_at': max(begins, min(gap[0] for gap in gaps)), 'to_at': min(ends, max(gap[1] for gap in gaps))})
+        for leaf in trigger.leaves if not trigger.waits else ():             # it was not waited for any longer, and another one may have belonged to it
+            known = self.known.get(leaf.kind, -math.inf)
+            if leaf.kind in trigger.logs and known < match.last[0]:
+                said.append({'leaf': leaf.kind, 'of': leaf.subject, 'from_at': max(known, match.first[0], trigger.created_at), 'to_at': match.last[0]})
         return said
 
     @staticmethod
@@ -681,7 +686,16 @@ class TriggerBook:
     @staticmethod
     def _cooling(trigger: Trigger, at: float) -> bool:
         rest = trigger.spec['cooldown_s']                     # what is heard of late can be from long before the last time, and between two
-        return bool(rest) and any(abs(at - moment) < rest for moment in trigger.rests)
+        if not rest or not trigger.rests:
+            return False
+        nearest = bisect.bisect(trigger.rests, at)
+        return any(abs(at - moment) < rest for moment in trigger.rests[max(0, nearest - 1):nearest + 1]) or len(trigger.rests) >= MAX_RESTS and nearest == 0
+
+    def _rests(self, trigger: Trigger, at: float) -> None:
+        """It fired at this moment. The moments are kept for as long as a log can still say something of that time."""
+        old = min([at, *(self.known.get(kind, -math.inf) for kind in trigger.sources & {SIGNAL, ORDER})]) - trigger.spec['cooldown_s'] - SETTLES_S
+        trigger.rests = sorted([*(moment for moment in trigger.rests if moment >= old), at])[-MAX_RESTS:]
+        self.db.execute('UPDATE triggers SET rests = ? WHERE id = ?', [json.dumps(trigger.rests), trigger.id])
 
     def _happens(self, trigger: Trigger, leaves: List[int], at: float, conid: int, event: Dict[str, Any]) -> None:
         """``event`` is what these leaves asked for: it is written down, and ``_look`` looks at it when its turn has come."""
@@ -708,9 +722,8 @@ class TriggerBook:
         it in the order in which it happened and not in which it was heard of. A log that is not read to its end is waited for. A source that is
         behind with what it knows (a service is down) for long is not, or a level would not be told because no strategy runs."""
         waited_for, slow = trigger.sources & self.unread, set()
-        logs = trigger.sources & {SIGNAL, ORDER}
-        if trigger.waits or trigger.joined and logs != trigger.sources:        # a price is heard of at once, and what a log says a second later
-            waited_for = trigger.sources if trigger.waits else logs
+        if trigger.waits or trigger.logs:
+            waited_for = trigger.sources if trigger.waits else trigger.logs
             first = next((each.at for each in trigger.happened if each.number in trigger.pending), math.inf)
             slow = {kind for kind in waited_for - self.unread if self.known.get(kind, -math.inf) < first < math.inf and now - self._lagging.setdefault(kind, now) > PATIENCE_S}
         clocks = [math.nextafter(self._next_time(trigger, now)[0], -math.inf)] if TIME in trigger.kinds else []
@@ -797,7 +810,7 @@ class TriggerBook:
             if not self._cooling(trigger, complete):
                 trigger.fired, trigger.last_fired_at, fired = trigger.fired + 1, max(complete, trigger.last_fired_at or complete), True
                 if trigger.spec['cooldown_s']:
-                    trigger.rests = sorted([*trigger.rests, complete])[-MAX_RESTS:]
+                    self._rests(trigger, complete)
                 self._found(trigger, [each.data for each in used], complete, now, self._not_known(trigger, match), self._did_not_come(trigger, match))
                 if not trigger.spec['repeat']:
                     self._end(trigger, _DONE)

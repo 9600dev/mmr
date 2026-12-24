@@ -163,13 +163,49 @@ def test_no_two_are_told_within_the_rest_whatever_was_heard_of_first():
 
 @settings(max_examples=60, deadline=None)
 @given(st.sampled_from([{'count': {'any': [A, PRICES]}, 'times': 2, 'within': '6s', 'same_symbol': False}, {'then': [PRICES, A], 'within': '8s', 'same_symbol': False},
-                        {'then': [A, PRICES], 'within': '8s', 'same_symbol': False}, {'all': [A, PRICES, FILLED], 'within': '20s', 'same_symbol': False}]),
+                        {'then': [A, PRICES], 'within': '8s', 'same_symbol': False}, {'all': [A, PRICES, FILLED], 'within': '20s', 'same_symbol': False},
+                        {'count': {'any': [{'time': 'every 1m'}, A, FILLED]}, 'times': 2, 'within': '9s', 'same_symbol': False}]),
        st.lists(st.tuples(st.integers(1, 60).map(lambda number: number / 2), st.sampled_from(['a', 'filled'])), max_size=8, unique=True),
        st.lists(st.integers(1, 60).map(lambda number: number / 2 + 0.25), max_size=5, unique=True), st.lists(st.integers(1, 130).map(lambda number: number / 4), max_size=4), st.integers(0, 2))
 def test_prices_and_logs_say_the_same_whenever_the_logs_are_read(when, rows, prices, looks, locked):
     rows = [(second, what, number + 1) for number, (second, what) in enumerate(sorted(rows))]
     looks = sorted({*looks, 40.0})
     assert sorted(_with_prices(when, rows, prices, looks, locked=min(locked, len(looks) - 1))) == sorted(_with_prices(when, rows, prices, [number / 4 for number in range(1, 161)]))
+
+
+def test_a_rest_is_held_against_every_time_that_a_log_can_still_speak_of():
+    """A hundred prices were told while the log was locked, and the hundred and first moment was forgotten: 5 AND 6 were told then."""
+    prices = [50 + 40 * number for number in range(101)]
+    told = _with_prices({'any': [A, PRICES]}, [(5, 'a', 1), (6, 'a', 1)], prices, [4100, 4101], cooldown=40, locked=1)
+    assert told == [*prices, 5]
+
+
+def test_what_was_not_waited_for_any_longer_is_said(monkeypatch):
+    """The strategy service says for 20 s that its log is complete up to 0. A pair of prices is told after ten of them, and that a signal may belong between them."""
+    async def play(desk, now):
+        gaps, book = [], desk.service.book
+        found = book._found
+        book._found = lambda trigger, events, at, seen, not_known=(), absent=(): gaps.extend(not_known) or found(trigger, events, at, seen, not_known, absent)
+        book.add('default', 't', {'when': {'count': {'any': [A, PRICES]}, 'times': 2, 'within': '6s', 'same_symbol': False}, 'expires_s': 7200, 'repeat': True, 'listings': {'1': {'conId': 5}}}, T0)
+        book.level(T0, 5, 'price', 99.0, {'kind': 'price', 'symbol': 'F', 'price': 99.0})
+        for look in (1, 5.25, 8, 11, 14, 17, 20):
+            now[0] = T0 + look
+            if look in (1, 5.25):
+                for price in (101.0, 99.0):
+                    book.level(now[0], 5, 'price', price, {'kind': 'price', 'symbol': 'F', 'price': price})
+            desk.write(complete=0)
+            await desk.service.ask_trader()
+            await desk.service.read_logs()
+            await desk.service.pass_time()
+        return desk.fired, [(gap['leaf'], gap['from_at'] - T0, gap['to_at'] - T0) for gap in gaps]
+    assert _on_a_desk(play) == ([5.25], [('signal', 1.0, 5.25)])
+
+
+def test_a_clock_is_not_put_together_with_a_log_that_was_not_read_up_to_it():
+    """Every minute or a signal, twice within a minute: signals at 119.75 and 179.75. Whether the clock of 120 was looked at first made another pair of it."""
+    when, rows = {'count': {'any': [{'time': 'every 1m'}, A]}, 'times': 2, 'within': '60s', 'same_symbol': False}, [(119.75, 'a', 1), (179.75, 'a', 1)]
+    often = _with_prices(when, rows, [], [number / 4 for number in range(1, 740)])
+    assert often == _with_prices(when, rows, [], [60, 120, 180, 185]) == _with_prices(when, rows, [], [119, 120.5, 185]) and len(often) >= 1
 
 
 def _with_prices(when, rows, prices, looks, cooldown=None, locked=0):

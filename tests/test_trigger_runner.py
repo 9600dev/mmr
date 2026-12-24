@@ -541,7 +541,9 @@ def test_who_asks_what_there_is_is_told(tmp_path, asked):
 @pytest.mark.parametrize('keeper, wrong, says', [
     ('import json, sys; print(chr(10) + json.dumps({"number": 1, "epoch": 1, "status": 0, "answer": "placed"}), file=open(sys.argv[1] + "/actions.jsonl", "a"))', 'wait', None),
     ('pass', 'wait', 'UNKNOWN: no answer within'), ('pass', '', 'UNKNOWN: no answer within'),
-    ('import json, sys; print(chr(10) + json.dumps({"number": 1, "epoch": 1, "status": 0, "answer": "placed"}), file=open(sys.argv[1] + "/actions.jsonl", "a"))', 'answer', 'UNKNOWN: its answer cannot be read')])
+    ('import json, sys; print(chr(10) + json.dumps({"number": 1, "epoch": 1, "status": 0, "answer": "placed"}), file=open(sys.argv[1] + "/actions.jsonl", "a"))', 'answer', 'UNKNOWN: its answer cannot be read'),
+    ('import json, sys; print(chr(10) + json.dumps({"number": 1, "epoch": 1, "status": 0, "answer": "order 7 placed ..."}), file=open(sys.argv[1] + "/actions.jsonl", "a"))', 'file', None),
+    ('import json, sys; print(chr(10) + json.dumps({"number": 1, "epoch": 1, "status": 0, "answer": ""}), file=open(sys.argv[1] + "/actions.jsonl", "a"))', 'file', 'UNKNOWN: it ended with status 0 and its answer cannot be read')])
 @pytest.mark.parametrize('way', ['tool', 'command'])
 def test_what_was_run_is_never_said_not_to_have_been(tmp_path, monkeypatch, capsys, keeper, wrong, says, way):
     """`approve 3` had run and was written down with its answer; then the waiting for it failed, and the LLM was told that "it was not run"."""
@@ -554,7 +556,9 @@ def test_what_was_run_is_never_said_not_to_have_been(tmp_path, monkeypatch, caps
         return process
     monkeypatch.setattr(gate.subprocess, 'Popen', start)
     monkeypatch.setattr(gate, 'SECONDS', -14.0)
-    (tmp_path / '1.out').write_text('order 7 placed')
+    (tmp_path / '1.out').write_text('order 7 placed'), (tmp_path / '1.err').write_text('')
+    if wrong == 'file':
+        (tmp_path / '1.out').unlink(), (tmp_path / '1.out').mkdir()
     if wrong == 'answer':
         monkeypatch.setattr(gate, 'answer_of', lambda *_, **__: (_ for _ in ()).throw(MemoryError()))
     held = gate.Gate(tmp_path)
@@ -568,6 +572,16 @@ def test_what_was_run_is_never_said_not_to_have_been(tmp_path, monkeypatch, caps
         text = capsys.readouterr().out
     held.shut()
     assert 'not run' not in text and (('order 7 placed' in text and not failed) if says is None else (says in text and '`orders`' in text and failed)), text
+
+
+def test_an_answer_that_is_too_long_is_still_a_document(tmp_path, monkeypatch):
+    """It was cut in the middle and cleaned again as if it were words: an order's number that is a token as well was no number any more."""
+    monkeypatch.setenv('MMR_WEB_TOKEN', '123456')
+    (tmp_path / '1.out').write_text(json.dumps({'orderId': 123456, 'price': 123456.78, 'message': 'x' * 40_000}))
+    said = json.loads(gate.answer_of(tmp_path, 1, gate.CHARS))
+    assert said['cut'].startswith('the first 30000 of 40') and said['text'].startswith('{"orderId": 123456, "price": 123456.78, ')
+    monkeypatch.setattr(gate.private, 'MOST', 10)
+    assert 'ask for less' in json.loads(gate.answer_of(tmp_path, 1))['cut']
 
 
 def test_two_commands_at_once_are_two_commands(tmp_path):
@@ -714,7 +728,7 @@ def _with_a_slow_mmr(tmp_path, monkeypatch, seconds, limit=120):
     (fake / 'triggers').mkdir(parents=True)
     (fake / '__init__.py').write_text(''), (fake / 'triggers' / '__init__.py').write_text('')
     (fake / 'cli_front.py').write_text(f'import time\ntime.sleep({seconds})\nprint("order 7 placed")\n')
-    (fake / 'triggers' / 'private.py').write_text('def without(text):\n    return text\nanswer = without\n')
+    (fake / 'triggers' / 'private.py').write_text('def without(text):\n    return text\nanswer = without\nMOST = 1000000\n')
     source = open(gate.__file__).read().replace('SECONDS, CHARS = 120,', f'SECONDS, CHARS = {limit},')
     (fake / 'triggers' / 'gate.py').write_text(source.replace("line = read(words)\n", "line = Read('approve', None, 'APPROVE', None, '')\n"))
     monkeypatch.setenv('PYTHONPATH', str(tmp_path / 'fake'))

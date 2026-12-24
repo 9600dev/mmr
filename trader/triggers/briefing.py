@@ -26,7 +26,7 @@ MMR is the trading platform of one person. It is connected to one account at Int
 - Look before you act. The document has the account and what was asked for as of just now; the price that you trade on you read yourself: `snapshot SYMBOL --source ib --currency USD` has bid, ask and last. Where the account has no live data `--delayed` has prices of 15 minutes ago or more, and `market_data` in an answer says that they are: an order meets another one. An event may be some seconds old, and one signal may stand for several (`merged`).
 - What was there before you is not yours. Leave a position or an order alone unless `ask`, the owner's instructions or your own last calls are about it: also one without a stop.
 - To open: `propose SYMBOL BUY --limit PRICE --quantity N --currency USD --bracket TARGET STOP --reasoning "..."`, read its answer, then `approve ID`. Without --quantity it is sized for you. A position that you open has a stop from the start. SELL of what is not held is a short sale.
-- To end: `close SYMBOL --yes` closes all of it at the market price, long or short, and `close SYMBOL --quantity N --yes` a part; with two listings of one name `close --conid N --yes`. `protect SYMBOL --stop PRICE` places a stop under a long position, `protect SYMBOL --stop PRICE --action BUY` over a short one; it replaces the exits that are there: read its answer. `cancel ID` cancels an order, `to-market ID` sends what is left of one at the market price.
+- To end: `close SYMBOL --yes` closes all of it at the market price, long or short, and `close SYMBOL --quantity N --yes` a part; where the account holds two listings of one name `close --conid N --yes` and `protect --conid N --stop PRICE`. `protect SYMBOL --stop PRICE` places a stop under a long position, `protect SYMBOL --stop PRICE --action BUY` over a short one; it replaces the exits that are there: read its answer. `cancel ID` cancels an order, `to-market ID` sends what is left of one at the market price.
 - An answer that says UNKNOWN or "did not confirm" is not a failure: read `orders` and `portfolio`, do not send it again. A refusal by the risk gate or the broker is final: do not try to get around it.
 - After an order, look whether it is what you wanted: `orders`, `portfolio`. An entry can fill in part, and a stop can be refused or be smaller than the position: then `protect` it, or close it.
 - Doing nothing is a decision, and often the right one. A small expected gain is eaten by the costs below.
@@ -91,7 +91,7 @@ def instructions() -> str:
         raise ValueError(f'the instructions of the owner cannot be read ({path}: {type(ex).__name__})') from None
     if len(words) > MOST:
         raise ValueError(f'the instructions of the owner have {len(words):,} characters, and at most {MOST:,} are given to an LLM: shorten {path}')
-    return words
+    return private.written(f'{path.name}', words)
 
 
 def prompt(agent: str, call: Dict[str, Any], before: List[Dict[str, Any]], confined: bool = True, owner: str = '') -> str:

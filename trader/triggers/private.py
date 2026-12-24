@@ -24,10 +24,11 @@ from typing import Any, Iterator, Mapping, NamedTuple, Pattern, Set, Tuple
 _ACCOUNT = re.compile(r'(?<![A-Za-z0-9])(D?)[UFI][A-Z]?\d{5,9}(?![A-Za-z0-9])')
 _ADDRESS = re.compile(r'[\w.+-]+@[\w-]+(?:\.[\w-]+)*\.[A-Za-z]{2,}')
 _HOME = re.compile(r'''/(?:Users|home)/(?:[^/\s"'\\:,;)]|\\u[0-9a-fA-F]{4})+''')
-_ARGUMENT = re.compile(r'(--[\w-]*(?:key|token|password|secret)[=\s]+)(?!<)\S+', re.IGNORECASE)
+_ARGUMENT = re.compile(r'''(--[\w-]*(?:key|token|password|secret)[=\s]+)(?!<)(?:"(?:[^"\\]|\\.)*"|'[^']*'|\S+)''', re.IGNORECASE)
+MOST = 20_000_000                        # bytes of an answer that are looked through
 _SECRET = re.compile(r'account|passw|user_?id|user_?name|login|(?:^|_)key(?:$|_)|api_?key|token|secret|credential', re.IGNORECASE)
 # Values of such settings that say nothing of anybody, and logins that are nobody's name.
-_WORDS = frozenset('none null true false yes disabled enabled default paper live local changeme password secret token'.split())
+_WORDS = frozenset('none null true false yes disabled enabled default paper live local changeme password secret token success message data title error status'.split())
 _LOGINS = frozenset('root trader admin administrator user users ubuntu debian runner docker nobody guest test home node app service'.split())
 
 
@@ -37,9 +38,14 @@ class _Known(NamedTuple):
     home: str
 
 
+def _is_a_word(value: str) -> bool:
+    """One of the language in which orders are given: taken out, "never open a short" would be "open a short". ``NVDA`` as well."""
+    from trader.triggers.briefing import WORDS
+    return value.lower() in _WORDS or value.isalpha() and (len(value) < 6 or re.search(rf'(?<!\w){re.escape(value)}(?!\w)', WORDS, re.IGNORECASE) is not None)
+
+
 def _values(settings: Mapping[str, Any]) -> Iterator[str]:
-    return (value.strip() for name, value in settings.items()
-            if _SECRET.search(name) and isinstance(value, str) and len(value.strip()) >= 4 and value.strip().lower() not in _WORDS and not value.strip().startswith(('/', '~', '$')))
+    return (value.strip() for name, value in settings.items() if _SECRET.search(name) and isinstance(value, str) and len(value.strip()) >= 4 and not _is_a_word(value.strip()))
 
 
 def _settings() -> Iterator[Mapping[str, Any]]:
@@ -81,8 +87,13 @@ def _names() -> Tuple[Set[str], Set[str]]:
     return (set() if a_word else {login}), {name.strip() for name in full if ' ' in name.strip() and name.strip().lower() not in ('system administrator',)}
 
 
-@functools.lru_cache(maxsize=1)
 def _known() -> _Known:
+    """Read again when a setting has changed: a runner lives for days, and a key is given anew."""
+    return _known_of(tuple(sorted({value for settings in _settings() for value in _values(settings)})))
+
+
+@functools.lru_cache(maxsize=2)
+def _known_of(values: Tuple[str, ...]) -> _Known:
     logins, full = _names()
 
     def either(values: Any) -> str:
@@ -91,7 +102,7 @@ def _known() -> _Known:
         at = re.escape(getpass.getuser())
     except (KeyError, OSError):
         at = 'nobody'
-    secrets = either({value for settings in _settings() for value in _values(settings)})
+    secrets = either(values)
     return _Known(re.compile(rf'(?<![A-Za-z0-9])(?:{secrets})(?![A-Za-z0-9])' if secrets else r'(?!)'),
                   re.compile('|'.join(filter(None, [rf'(?<!\w){at}@[\w.-]+', rf'(?<!\w)(?:{either(logins)})(?!\w)' if logins else '',
                                                     rf'(?<!\w)(?i:{either(full)})(?!\w)' if full else '']))), str(Path.home()))
@@ -109,6 +120,14 @@ def without(text: str) -> str:
     if known.home != '/':
         text = text.replace(known.home, '~')
     return known.names.sub('<a person>', _ADDRESS.sub('<an address>', _HOME.sub('~', text)))
+
+
+def written(what: str, text: str) -> str:
+    """Words of a person that an LLM is to act on: they are given as they are, or not at all. Of an instruction that
+    something was taken out of nobody knows what it still says."""
+    if without(text) != text:
+        raise ValueError(f'{what} would tell an LLM an account number, a login, a key, an address, a home directory or a name: write it without. It would read: {without(text)[:200]!r}')
+    return text
 
 
 def stripped(document: Any) -> Any:

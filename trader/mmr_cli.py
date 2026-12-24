@@ -7075,6 +7075,14 @@ def _handle_protect(mmr: MMR, args: argparse.Namespace):
         match = df[df['symbol'] == symbol]
         if wanted is not None:
             match = match[match['conId'] == wanted]
+        elif len(match) > 1 and 'conId' in match.columns:
+            # A row of size zero is the last mark of a position that was closed. Of two that are held the FIRST was
+            # protected, whichever stood first: a stop of 45 for BHP in Sydney went to BHP in New York.
+            for held in (match[match['position'] != 0], match[match['currency'] == args.currency] if args.currency and 'currency' in match.columns else match):
+                match = match.loc[match.index.intersection(held.index)] if not held.empty else match
+            if match['conId'].nunique() > 1:
+                print_status(MMR._ambiguous_position_error(symbol, match, 'protect'), success=False)
+                return
         if not match.empty:
             pos_size = float(match.iloc[0]['position'])
             held_as = str(match.iloc[0].get('secType') or 'STK')
