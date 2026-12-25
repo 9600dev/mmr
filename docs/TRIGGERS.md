@@ -48,6 +48,9 @@ JSON or `@FILE`, and joins may stand inside joins:
 | `{"on": A, "while": S}` | A happens, and S is so at that moment: a price `above` or `below` a level, a holding that `loses_pct` or `gains_pct`, or an `all` / `any` of them |
 
 - `add` says back what it understood (`fires_when`). Read it.
+- A price stream that was lost is noticed when it is renewed, every 30 s: what ended in
+  the time before that is told as if it had been seen. What ends later waits for the
+  next price, and says of what time nobody knows (`not_known`).
 - **A price that stays** (`above 200 for 5m`) begins when it gets to 200 and fires five
   minutes later, unless it was under 200 in between; 200 itself is not under it. It then
   begins anew the next time it gets there. One that is above 200 already when the trigger is

@@ -870,8 +870,8 @@ class TriggerBook:
         """What came and would have stood in the way of something, where nothing has begun that it could stand in the way of, and nothing
         can be heard of any more that began before it. A price that trembles around its level leaves hundreds of these."""
         waits, kinds = conditions.waits_for(trigger.tree, {}), {leaf.index: leaf.kind for leaf in trigger.leaves}
-        heard = {kind: self.known.get(kind, -math.inf) if kind in (SIGNAL, ORDER) else math.nextafter(self._next_time(trigger, self._last_at)[0], -math.inf) if kind == TIME else math.inf
-                 for kind in trigger.kinds}
+        heard = {kind: self.known.get(kind, -math.inf) if kind in (SIGNAL, ORDER) else math.nextafter(self._next_time(trigger, self._last_at)[0], -math.inf) if kind == TIME
+                 else trigger.judged if kind == START else math.inf for kind in trigger.kinds}           # a "no" that repeats begins again when it is told: up to there none does any more
         begun = [[one.moment for one in trigger.happened if not one.spent and not each.begins.isdisjoint(one.leaves)] for each in waits]           # in their order
 
         def is_needed(one: Occurrence) -> bool:

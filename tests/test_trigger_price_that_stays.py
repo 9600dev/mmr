@@ -430,8 +430,25 @@ def test_what_would_stand_in_the_way_of_nothing_is_not_kept(book, beside):  # no
     _price(book, T0 + 1, 90.0, 7, 'H')
     _price(book, T0 + 2, 10.5)
     for number in range(1, 1701):
-        assert _price(book, T0 + 2 + 2 * number, 9.0 + 2 * (number % 2), 6, 'G') == []
+        assert _price(book, T0 + 2 + 2 * number, 9.0 + 2 * (number % 2), 6, 'G') == [] == book.tick(T0 + 3 + 2 * number, T0 + 3 + 2 * number)
     assert book.active()[0].dropped == 0 and book.tick(T0 + 3650, T0 + 3650) == ['t']
+
+
+@pytest.mark.parametrize('crossed', [280, 305])
+def test_a_silence_that_begins_again_later_is_ended_by_what_came_long_ago(book, crossed):  # noqa: F811
+    """"No signal and no F above 10 for a minute", while the log of signals was behind for all of 13 minutes and F crossed 305 times: the crossings had been thrown
+    away when the silences were judged, and eleven were told that there had not been (169)."""
+    _add(book, when={'no': {'any': [{'signal': 'any'}, {'price': 'F', 'above': 10}]}, 'for': '1m'}, repeat=True, cooldown_s=0, when_busy='queue:500', listings={'2': {'conId': 5}})
+    _price(book, T0 + 1, 9.0)
+    crossings = {round(130 + 2 * number, 1) for number in range(crossed)}
+    for second in range(2, 810):
+        if second in crossings:
+            _price(book, T0 + second, 11.0)
+            _price(book, T0 + second + 0.5, 9.0)
+        book.tick(T0 + second + 0.75, {'price': T0 + second + 0.75, 'signal': T0 + (second + 0.75 if second >= 780 else 1)})
+    told = [each['at'] - T0 for (events,) in book.db.execute('SELECT events FROM inbox').fetchall() for each in json.loads(events)]
+    last = 130 + 2 * (crossed - 1) + 60
+    assert told == [60, 120, last] or crossed > 300 and set(told) <= {60, 120, last} and book.active()[0].dropped > 0       # more is not kept than there is room for, and that is said
 
 
 _PATH = st.lists(st.sampled_from([99, 100, 101]), min_size=80, max_size=80)
