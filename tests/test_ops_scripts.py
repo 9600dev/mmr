@@ -506,7 +506,7 @@ def test_every_scheduled_job_in_the_template_is_loaded_by_the_start_script():
     reports it: ``sleeve_upkeep`` was in the config, documented as nightly, and
     had never been scheduled (found 2026-11-16; it had only been run by hand)."""
     scheduled = {job['name'] for job in _template_jobs() if not job.get('start_on_pycron_start')}
-    assert scheduled == {'data_refresh_us', 'data_audit', 'data_refresh_asx', 'db_backup', 'sleeve_upkeep',
+    assert scheduled == {'data_refresh_us', 'data_audit', 'data_refresh_asx', 'data_refresh_holdings', 'db_backup', 'sleeve_upkeep',
                          'preflight_us', 'preflight_asx'}
     started = _scheduled_jobs_started_by_the_script()
     assert set(started) == scheduled

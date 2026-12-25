@@ -65,7 +65,7 @@ def test_a_failed_job_fails_the_batch_whatever_was_skipped(refresh):
 
 def test_every_job_the_template_schedules_is_optional():
     jobs = yaml.safe_load((ROOT / 'config_defaults/data_refresh.yaml').read_text())['jobs']
-    assert len(jobs) == 4 and all(job['optional'] is True for job in jobs.values())
+    assert len(jobs) == 5 and all(job['optional'] is True for job in jobs.values())
 
 
 # ── what reads the database ──────────────────────────────────────────────────

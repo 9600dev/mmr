@@ -146,6 +146,19 @@ jobs:
       catch_up_minutes: 240      # until 10:00 ET — hours before the next
                                  # Sydney open
       timeout_minutes: 90
+    - name: data_refresh_holdings
+      description: daily prices of the stocks the account holds — for `mmr portfolio-risk`
+      command: python3
+      arguments: -m trader.mmr_cli data refresh holdings_daily
+      start: "40 6 * * 1-5"      # 6:40 AM ET weekdays: New York's last session
+                                 # is published and Sydney's day is over; one
+                                 # that is still trading (London, Frankfurt)
+                                 # is taken the next morning. Before the audit.
+      start_on_pycron_start: False
+      restart_if_found: False
+      restart_if_finished: False
+      catch_up_minutes: 240
+      timeout_minutes: 30
     - name: db_backup
       description: clean DuckDB snapshot to the host-mounted backups/ dir
       command: python3

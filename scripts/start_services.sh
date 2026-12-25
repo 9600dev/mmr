@@ -1786,7 +1786,7 @@ run_pycron() {
     size=$({ wc -c < "$log"; } 2>/dev/null || echo 0)
     [ "$size" -le "$PYCRON_LOG_MAX_BYTES" ] || mv -f "$log" "$log.1" || true
     exec $PY -m pycron.pycron --config "$HOME/.config/mmr/pycron.yaml" \
-        -s db_backup -s data_refresh_us -s data_refresh_asx -s data_audit \
+        -s db_backup -s data_refresh_us -s data_refresh_asx -s data_refresh_holdings -s data_audit \
         -s sleeve_upkeep -s preflight_us -s preflight_asx \
         --no-health-check \
         >> "$log" 2>&1

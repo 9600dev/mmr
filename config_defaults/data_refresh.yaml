@@ -18,10 +18,12 @@
 #                (use a synthetic universe via `mmr universe create ...`
 #                + `mmr universe add ...` if you want an ad-hoc list).
 #   source     — 'twelvedata', 'massive', or 'ib'. Optional — when
-#                omitted, the runner auto-picks: US exchanges (NASDAQ,
-#                NYSE, SMART, ARCA) → 'twelvedata' (cheap, fast). All
-#                others (ASX, SEHK, TSE, EU, ...) → 'ib' (TwelveData
-#                doesn't cover international equities).
+#                omitted, each member has its own: a US listing is asked of
+#                'twelvedata' (cheap, fast; of 'ib' where there is no key for
+#                it), any other (ASX, SEHK, TSE, EU, ...) of 'ib'.
+#   stocks_only — bool, default false. When true, members that are no stock or
+#                fund are left out. For `portfolio`: an option or a future that
+#                has expired has no prices, and the job would fail every night.
 #   bar_size   — "1 day", "1 min", etc. Same vocab as `mmr data download`.
 #   days       — lookback window. Keep 1-min windows small (90d for US,
 #                30d for ASX) — IB historical pacing is the bottleneck.
@@ -68,3 +70,15 @@ jobs:
     source: ib
     bar_size: "1 min"
     days: 30                     # IB historical pacing makes longer windows expensive
+
+  # ---- What is held ----
+  # `portfolio` is kept by trader_service: what the account has held since the
+  # service last started. `mmr portfolio-risk` needs the daily prices of the
+  # holdings to say how they move together; without them that part of the
+  # report is NOT CHECKED.
+  holdings_daily:
+    universe: portfolio
+    optional: true
+    stocks_only: true
+    bar_size: "1 day"
+    days: 365
