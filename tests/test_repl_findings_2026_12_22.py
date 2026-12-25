@@ -92,6 +92,14 @@ def test_a_price_in_a_table_has_the_decimals_that_it_has(monkeypatch, capsys, va
     assert f' {text} ' in out and ' 1.23 ' in out
 
 
+@pytest.mark.parametrize('value, text', [(0.0676, '0.0676'), (1e-07, '0.0000001'), (4.1555, '4.16'), (0.0, '0'), (84.0, '84'), (-1.0, '-1'), (1603.8, '1,604'), (23_516_640.0, '23,516,640')])
+def test_a_part_of_a_coin_is_a_volume_in_a_table(monkeypatch, capsys, value, text):
+    """`recent BTC` said 0 for every minute (2026-12-24)."""
+    monkeypatch.setattr(cli, '_json_mode', False)
+    cli.print_df(pd.DataFrame({'time': ['16:58:00'], 'volume': [value]}))
+    assert f' {text} ' in capsys.readouterr().out
+
+
 def test_a_value_nobody_stated_is_a_dash(screen):
     cli.print_df(pd.DataFrame({'a': [None, 'x'], 'b': [float('nan'), 1.0]}))
     cli.print_dict({'bid': float('nan')})

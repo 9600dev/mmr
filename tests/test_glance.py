@@ -398,6 +398,15 @@ def test_a_called_llm_may_ask_for_it_and_a_trigger_may_attach_it():
     triggers.only_reads(['glance', 'AAA', '--exchange', 'ASX'])
 
 
+@pytest.mark.parametrize('extreme, price, name', [(3, 12.0, 'low'), (2, 900.0, 'high'), (3, 62.0, None), (2, 150.0, None)])
+def test_one_trade_far_from_its_day_is_said(extreme, price, name):
+    """IB's daily bar of BTC of 2026-12-04 has a low of 7,919.75 on a day about 50,000: `at_pct_of_range` and the low of the year were told from it without a word."""
+    days = _days()
+    days[-30][extreme] = price
+    notes = _told(days=days).get('notes', [])
+    assert [f'the {name} of ' in note and f', {price}, is far from' in note for note in notes] == ([True] if name else [])
+
+
 def test_a_part_of_a_bitcoin_is_a_volume():
     from trader.data.glance import _short_number
     assert [_short_number(each) for each in (0.1312, 12.5, 7.0, 0.0, 397.6, 12_345.0)] == ['0.131', '12.5', '7', '0', '398', '12.35K']

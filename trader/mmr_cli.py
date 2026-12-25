@@ -464,7 +464,7 @@ def print_df(df, title=None, notes=None):
                     sign = '+' if val > 0 else ''
                     cells.append(f'[{color}]{sign}{val:.2f}%[/{color}]')
                 elif col == 'volume':
-                    cells.append(f'{val:,.0f}')
+                    cells.append(f'{val:,.0f}' if abs(val) >= 100 or val == round(val, 0) else figure_in_full(float(f'{val:.3g}')))        # 0.0676 of a bitcoin read 0
                 elif col in _PRICES:
                     cells.append(_price_text(val))
                 else:

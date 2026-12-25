@@ -189,6 +189,10 @@ def told(minutes: Sequence[Sequence[Any]], days: Sequence[Sequence[Any]], quote:
                 said['trend'].update(pct_from_high_of_the_year=_short((price / high - 1) * 100), pct_from_low_of_the_year=_short((price / low - 1) * 100))
         said['usual_day'] = {'volume': _volume(round(usual_day) if usual_day and usual_day >= 100 else usual_day),         # an average: of a coin it can be a part of one
                              'worth': int(money_a_day) if money_a_day else None}
+        for row, name, extreme, other in ((min(days[1:], key=lambda row: row[3]), 'low', 3, min), (max(days[1:], key=lambda row: row[2]), 'high', 2, max)):
+            beside = other(row[1], row[4])
+            if min(row[extreme], beside) < .6 * max(row[extreme], beside):          # BTC of PAXOS, 2026-12-04: 7,919.75 on a day about 50,000, the low of every range since
+                notes.append(f'the {name} of {_date(row[0])}, {_price(row[extreme])}, is far from where that session opened and closed ({_price(row[1])}, {_price(row[4])}): it may be one trade at a wrong price, and every window with that day has it as its {name}')
         if now - (newest[0] + 86_400) > 5 * 86_400:
             notes.append(f'the newest session that IB has of it is of {_date(newest[0])}')
         if over is None:
