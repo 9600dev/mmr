@@ -43,7 +43,7 @@ import json
 import math
 import re
 from dataclasses import dataclass, field, replace
-from typing import Any, Dict, Iterable, List, Optional, Sequence, Set, Tuple
+from typing import Any, Callable, Dict, Iterable, List, Optional, Sequence, Set, Tuple
 
 from trader.triggers import clock
 
@@ -607,14 +607,32 @@ def waits(node: Any) -> List[Tuple[Tuple[int, ...], float]]:
     return here + [each for part in node.parts for each in waits(part)]
 
 
-def cannot_be_judged(node: Any, unseen: Set[int]) -> bool:
-    """Does an ``after`` or a ``no`` say that something did not happen of which nothing is known? ``unseen``: the prices that have
-    never come. Where all that could begin it is among them it has not begun, and says nothing."""
+def begins_of(node: Any, unseen: Set[int]) -> Set[int]:
+    """The leaves that begin an ``after`` or a ``no`` which cannot be judged: it would say that something did not happen of which nothing is
+    known. ``unseen``: the prices that have never come."""
     if isinstance(node, Leaf):
-        return False
-    if node.how in ('after', 'no') and any(leaf.index in unseen for leaf in leaves(node.parts[1])) and not all(leaf.index in unseen for leaf in leaves(node.parts[0])):
-        return True
-    return any(cannot_be_judged(part, unseen) for part in node.parts)
+        return set()
+    here = node.how in ('after', 'no') and any(leaf.index in unseen for leaf in leaves(node.parts[1]))
+    return set().union({leaf.index for leaf in leaves(node.parts[0])} if here else (), *(begins_of(part, unseen) for part in node.parts))
+
+
+def as_far_as_known(node: Any, unseen: Set[int]) -> Any:
+    """The same condition with nothing in the place of what cannot be judged: the other branches of an "any" go on."""
+    if isinstance(node, Leaf):
+        return node
+    if node.how in ('after', 'no') and any(leaf.index in unseen for leaf in leaves(node.parts[1])):
+        return Join('any', ())
+    return replace(node, parts=tuple(as_far_as_known(part, unseen) for part in node.parts))
+
+
+def ends_of(node: Any, same: Callable[[Leaf, Leaf], bool]) -> Dict[int, Tuple[int, float]]:
+    """Of an ``after`` that waits for one price of an instrument after another of it: the leaf that ends the wait, to the one that begins it and how
+    long it waits. Prices of one instrument are told in their order, so neither is needed any more once it has ended."""
+    if isinstance(node, Leaf):
+        return {}
+    here = {node.parts[1].index: (node.parts[0].index, node.within)} if node.how == 'after' and all(
+        isinstance(part, Leaf) and part.kind == PRICE for part in node.parts) and same(*node.parts) else {}
+    return {**here, **{key: each for part in node.parts for key, each in ends_of(part, same).items()}}
 
 
 @dataclass(frozen=True)

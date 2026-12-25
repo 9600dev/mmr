@@ -320,7 +320,7 @@ class TriggerService:
             self.orders_at = began
 
     def _in_trouble(self, kind: str) -> bool:
-        return any(what in self.trouble for what in (('prices',) if kind == PRICE else ('holdings', 'the day of a holding')))
+        return any(what in self.trouble for what in (('prices',) if kind == PRICE else ('holdings', 'the day of a holding'))) and not (kind == PRICE and self.prices_apart)
 
     async def _prices_first(self) -> bool:
         """What waits is looked at before anything that is judged by it: a time that passes, a signal "while" a price is under a level."""
@@ -509,14 +509,16 @@ class TriggerService:
         """The streams that the triggers need are open, and no others."""
         async with self.registering:
             await self._release_the_rest()
-            needed = self._contracts()
+            needed, self.prices_apart = self._contracts(), False
             failed = await self._on('prices', self.feed.renew)
             for conid in set(needed) - set(self.feed.wanted):
                 try:
                     await self._on('prices', self.feed.want, needed[conid])
                 except Exception as ex:
                     failed[conid] = f'{type(ex).__name__}: {ex}'
-        if failed:
+        if failed:                          # one that no price has come of holds up what is about it alone, and not the others
+            self.prices_apart = not any(leaf.kind == PRICE and trigger.watched.get(str(leaf.index)) is not None and trigger.spec['listings'].get(str(leaf.index), {}).get('conId') in failed
+                                        for trigger in self._asked(PRICE) for leaf in trigger.leaves)
             raise ConnectionError('; '.join(f'{needed[conid].symbol if conid in needed else conid}: {why}' for conid, why in failed.items()))
 
     async def _release_the_rest(self) -> None:
@@ -645,7 +647,8 @@ class TriggerService:
 
     async def _where_it_stands(self, trigger: Trigger) -> List[str]:
         """The first price of each instrument, waited for a few seconds, and what is true of it already."""
-        prices = [leaf for leaf in trigger.leaves if leaf.kind == PRICE]
+        prices = [leaf for leaf in trigger.leaves if leaf.kind == PRICE and not leaf.strictly]          # what ends one that stays is the same price once more
+        stays = {begins: within for begins, within in trigger.ends.values()}
         until = self.loop.time() + 5.0
         while any(str(leaf.index) not in trigger.watched for leaf in prices) and self.loop.time() < until:
             await asyncio.sleep(0.1)
@@ -660,7 +663,8 @@ class TriggerService:
             elif leaf.index in trigger.states:
                 notes.append(f'{what} is at {conditions.figure(value)}: {conditions.leaf_in_words(leaf)} is {"so" if conditions.is_there(leaf, value) else "not so"} now')
             elif conditions.is_there(leaf, value) and leaf.index not in against:
-                notes.append(f'{what} is at {conditions.figure(value)}, {leaf.test} {conditions.figure(leaf.level)} already: it fires when it comes back there')
+                notes.append(f'{what} is at {conditions.figure(value)}, {leaf.test} {conditions.figure(leaf.level)} already: '
+                             + (f'the {stays[leaf.index]:g} s begin when it comes back there' if leaf.index in stays else 'it fires when it comes back there'))
             else:
                 notes.append(f'{what} is at {conditions.figure(value)}')
             if leaf.test in conditions.MOVES and leaf.level < 0.05:

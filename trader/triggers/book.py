@@ -122,6 +122,7 @@ class Trigger:
     kinds: frozenset = frozenset()
     states: Set[int] = field(default_factory=set)                       # leaves that are so or not
     silences: List[conditions.Silence] = field(default_factory=list)
+    ends: Dict[int, Tuple[int, float]] = field(default_factory=dict)          # see ``conditions.ends_of``
     turns: Dict[str, List[Tuple[float, float]]] = field(default_factory=dict)  # of what is so or not: when it turned, and to what number; since this process began
     behind: bool = False                         # there was more to look at than one step takes: it is not over yet
     windows: Dict[str, List[Tuple[float, float]]] = field(default_factory=dict)       # of a fall or a rise "within": see ``conditions.extreme_of``
@@ -264,6 +265,8 @@ class TriggerBook:
         trigger.kinds = frozenset(leaf.kind for leaf in trigger.leaves)
         trigger.window, trigger.waits = conditions.longest_window(trigger.tree), conditions.waits(trigger.tree)
         trigger.states, trigger.silences = conditions.states(trigger.tree), conditions.silences(trigger.tree)
+        contract = {leaf.index: trigger.spec['listings'].get(str(leaf.index), {}).get('conId', leaf.subject.upper()) for leaf in trigger.leaves}
+        trigger.ends = conditions.ends_of(trigger.tree, lambda one, other: contract[one.index] == contract[other.index])
         trigger.happened = sorted((Occurrence(each['number'], each['at'], tuple(json.loads(each['leaves'])), each['conid'], each['symbol'],
                                               bool(each['spent']), json.loads(each['data'])) for each in self.db.execute(
             'SELECT * FROM happened WHERE trigger_id = ?', [trigger.id])), key=lambda each: each.moment)
@@ -482,6 +485,8 @@ class TriggerBook:
                     trigger.turns[key] = [*trigger.turns.get(key, []), (at, number)][-50:]
                 if before is None:
                     trigger.watched[f'since:{key}'] = at
+                    if trigger.waits:                        # what could not be judged without it can be now
+                        trigger.judged = -math.inf
                 if there:
                     way = conditions.way_to(leaf, before, stood.get(trigger.id, before), number)
                     asked.setdefault((trigger.id, way), (trigger, [], before))[1].append(leaf.index)
@@ -674,14 +679,21 @@ class TriggerBook:
                 for begins, ends, indices in match.absent if trigger.states.isdisjoint(indices)]
 
     def _known(self, trigger: Trigger, now: float) -> float:
-        """Up to when it is known what happened, and what did not, of all that this trigger asks for. Of a price that has
-        never come nothing is known, which matters where its absence would mean something."""
-        unseen = {leaf.index for leaf in trigger.leaves if leaf.kind == PRICE and leaf.index not in trigger.states and trigger.watched.get(str(leaf.index)) is None}
-        if unseen and conditions.cannot_be_judged(trigger.tree, unseen):
-            return -math.inf
+        """Up to when it is known what happened, and what did not, of all that this trigger asks for."""
         # What comes after a moment of its clock that was not dealt with yet is not known before that.
         clocks = [math.nextafter(self._next_time(trigger, now)[0], -math.inf)] if TIME in trigger.kinds else []
         return min([now, *clocks, *(self.known.get(kind, -math.inf) for kind in trigger.kinds - {TIME, START})])
+
+    @staticmethod
+    def _unseen(trigger: Trigger) -> Set[int]:
+        """The prices that have never come: of them nothing is known."""
+        return {leaf.index for leaf in trigger.leaves if leaf.kind == PRICE and leaf.index not in trigger.states and trigger.watched.get(str(leaf.index)) is None}
+
+    def _cannot_be_judged(self, trigger: Trigger) -> float:
+        """When the first thing began that waits for something not to happen of which nothing is known: a first price will say of what
+        time that is. ``inf``: there is none."""
+        begins = conditions.begins_of(trigger.tree, unseen) if (unseen := self._unseen(trigger)) else ()
+        return min((each.at for each in trigger.happened if begins and not each.spent and not begins.isdisjoint(each.leaves)), default=math.inf)
 
     def _over(self, trigger: Trigger, now: float) -> bool:
         """Its time is up, and nothing from before that can turn up any more. A row of a log can, however long the log
@@ -689,7 +701,8 @@ class TriggerBook:
         if now < trigger.expires_at:
             return False
         logs = min([now, *(self.known.get(kind, -math.inf) for kind in trigger.kinds & {SIGNAL, ORDER})])
-        return logs >= trigger.expires_at and (not trigger.waits or now >= trigger.expires_at + LATE_S or self._known(trigger, now) >= trigger.expires_at)
+        return logs >= trigger.expires_at and (not trigger.waits or now >= trigger.expires_at + LATE_S
+                                               or self._known(trigger, now) >= trigger.expires_at and self._cannot_be_judged(trigger) == math.inf)
 
     @staticmethod
     def _cooling(trigger: Trigger, at: float) -> bool:
@@ -710,6 +723,9 @@ class TriggerBook:
         at = max(at, trigger.created_at)                     # what happened before it was set, and is heard of now, counts as from then
         if trigger.state != _ACTIVE or at >= trigger.expires_at or not trigger.sources and self._cooling(trigger, at):
             return self._save(trigger)
+        leaves = self._ends_what_waited(trigger, leaves, at)
+        if not leaves:
+            return self._save(trigger)
         so, said = self._are_so(trigger, at) if trigger.states else ([], [])
         self._remember(trigger, Occurrence(self.advance('events', 1), at, (*leaves, *so), conid, str(event.get('symbol') or ''), False,
                                            {**event, 'at': event.get('at', at), **({'while': said} if said else {})}), pending=True)
@@ -718,6 +734,20 @@ class TriggerBook:
             self._forget(trigger, [next(each.number for each in trigger.happened if each.number in trigger.pending)])
         before = (at, -math.inf)                             # heard of late: what was looked at after its moment is looked at again
         trigger.looked, trigger.judged = min(trigger.looked, before), min(trigger.judged, at) if trigger.looked > before else trigger.judged
+
+    def _ends_what_waited(self, trigger: Trigger, leaves: List[int], at: float) -> List[int]:
+        """A price that was to stay, and went back: what began is over, and neither is kept. A price that trembles around its level does so hundreds
+        of times an hour, and what is kept is bounded. The leaves that are something else as well."""
+        for index in [each for each in leaves if each in trigger.ends]:
+            begins, within = trigger.ends[index]
+            for one in [each for each in trigger.happened if begins in each.leaves and at <= each.at + within]:       # what was complete before this stays: it is told
+                rest = tuple(each for each in one.leaves if each != begins)
+                if rest:
+                    trigger.happened[trigger.happened.index(one)] = replace(one, leaves=rest)
+                    self.db.execute('UPDATE happened SET leaves = ? WHERE trigger_id = ? AND number = ?', [json.dumps(rest), trigger.id, one.number])
+                else:
+                    self._forget(trigger, [one.number])
+        return [each for each in leaves if each not in trigger.ends]
 
     def _goes_on(self, now: float) -> None:
         """After a time when this stood still, with the machine asleep, nothing has been waited for yet."""
@@ -790,6 +820,7 @@ class TriggerBook:
         last began: nothing else says that it goes on."""
         old = min([trigger.looked[0], *([trigger.judged] if trigger.waits else []), *(self.known.get(leaf.kind, -math.inf) for leaf in trigger.leaves
                                                                                      if leaf.kind not in (TIME, START) and leaf.index not in trigger.states)]) - trigger.window
+        old = min(old, self._cannot_be_judged(trigger))
         looked_at = [each for each in trigger.happened if each.number not in trigger.pending]
         gone = [each for each in looked_at if each.at < old]
         if len(looked_at) - len(gone) > MAX_KEPT:
@@ -801,9 +832,10 @@ class TriggerBook:
 
     def _fire(self, trigger: Trigger, moment: Tuple[float, float], known: float, now: float) -> bool:
         """For every match there is among what happened up to this moment."""
-        fired = False
+        fired, unseen = False, self._unseen(trigger) if trigger.waits else set()
+        tree = conditions.as_far_as_known(trigger.tree, unseen) if unseen else trigger.tree
         while trigger.state == _ACTIVE:
-            match = conditions.find(trigger.tree, [each for each in trigger.happened if each.moment <= moment and each.at >= moment[0] - trigger.window
+            match = conditions.find(tree, [each for each in trigger.happened if each.moment <= moment and each.at >= moment[0] - trigger.window
                                                    and each.number not in trigger.pending], known)
             if match is None:
                 break
