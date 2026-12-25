@@ -187,6 +187,11 @@ SELF_CHECKS = {
     'trader/trading/position_picture.py': ('checked_after_own_fill', 'checked_after_position_message',
                                            'checked_behind_until'),
     'trader/trading/position_sizing.py': ('_confidence_scale', '_volatility_multiplier', 'compute_atr'),
+    # checked_rate_to_base, checked_base_per_dollar - the owner's decision of 2026-12-25: what a currency the account
+    # states no rate for is worth, by IB's last price of its pair with the dollar. The contracted forms that
+    # CrossHair and tests/test_an_opening_in_a_currency_not_held.py ask; nothing under trader/ calls them (PairPrices
+    # runs the plain ones, for openings alone), so no order meets them.
+    'trader/trading/pair_rate.py': ('checked_rate_to_base', 'checked_base_per_dollar'),
     # checked_money_multiplier - Cluster L (2026-12-23): what a price of 1 makes one unit worth where
     # IB quotes in hundredths. The contracted form that CrossHair and tests/test_prices_in_hundredths.py
     # ask; nothing under trader/ calls it (TradeExecutioner._multiplier runs the plain

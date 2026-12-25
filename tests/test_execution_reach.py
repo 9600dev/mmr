@@ -5049,9 +5049,12 @@ OUT_OF_THE_LOOP = {
         _asked('place_order_simple', catalogue.contract(X), 'BUY', 500.0, None, 9.0, market_order=False),
         _AMOUNT + _AMOUNT_THAT_OPENS + (T + '_place_order_simple :: if not limit_price #1 -> false',
                                         T + '_place_order_simple :: if local is None #1 -> false'), start='flat'),
+    # (An EXIT: since the owner's decision of 2026-12-25 an opening in such a currency asks IB for the last price of
+    # its pair, which is history, and the simulated gateway has none. An exit asks nothing, and sizes nothing without
+    # a rate. The opening is tests/test_an_opening_in_a_currency_not_held.py.)
     'a direct order sized from an amount, in a currency the account has no rate for': Request(
-        _asked('place_order_simple', _nameless(currency='EUR'), 'BUY', 500.0, None, None, market_order=True),
-        _AMOUNT + (_AT_THE_MARKET, T + '_place_order_simple :: if local is None #1 -> true'), start='flat'),
+        _asked('place_order_simple', _nameless(currency='EUR'), 'SELL', 500.0, None, None, market_order=True),
+        _AMOUNT + (_AT_THE_MARKET, T + '_place_order_simple :: if local is None #1 -> true')),
     'a direct order sized from an amount, with no quote to size it by': Request(
         _asked('place_order_simple', catalogue.contract(X), 'BUY', 500.0, None, None, market_order=True),
         (T + '_place_order_simple :: if quantity is None #1 -> true', _AT_THE_MARKET,

@@ -551,6 +551,11 @@ TARGETS = [
     # quotes in hundredths. A value that is too low lets an opening past the
     # gate, so: never lowered but by a magnifier IB uses, and never to nothing.
     "trader.trading.price_units.checked_money_multiplier",
+    # The owner's decision of 2026-12-25: what a currency the account holds none
+    # of is worth to an opening, by its pair with the dollar. A rate turned
+    # upside down makes a million yen a hundred, and passes every gate.
+    "trader.trading.pair_rate.checked_rate_to_base",
+    "trader.trading.pair_rate.checked_base_per_dollar",
     # D16 (BUG-45, owner decision 50): which rows of ONE order number are one
     # submission's - from its own ORDER_SUBMITTED row (else from the first
     # row) up to the next submission row that is not its own. The decision

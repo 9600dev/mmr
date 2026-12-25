@@ -217,6 +217,10 @@ CENSUS = [
     # it - and only where this task does NOT hold the lock: under it nothing is asked
     # (tests/test_prices_in_hundredths.py holds the lock's owner beside every question).
     ('Trader._learn_the_price_unit', 'contract_details_within()', 1, 2.0, HERE),
+    # IB's last price of a currency's pair with the dollar, for an opening in a currency the account states no rate for
+    # (the owner, 2026-12-25): PairPrices.WAIT_S. As the line above: only where this task does NOT hold the lock
+    # (tests/test_an_opening_in_a_currency_not_held.py holds the lock's owner beside every question).
+    ('Trader._tier_notional', 'self._pair_prices().ask()', 1, 4.0, HERE),
     # the gate's order history, read in the gate's worker thread (owner decision 16a, D43): each
     # read is given RiskGate.HISTORY_READ_DEADLINE_S, and an opening makes at most two - the hour's
     # submissions, and the day's turnover when a cap is on. One row per order path.

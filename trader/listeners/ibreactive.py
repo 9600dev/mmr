@@ -15,18 +15,18 @@ from reactivex.observable import Observable
 from reactivex.observer import AutoDetachObserver, Observer
 from reactivex.subject import Subject
 from trader.common.ib_compat import (
-    forget_unanswered, new_ib, not_live, num, place_order_checked, withdrawing_unanswered_startup_requests,
+    forget_unanswered, new_ib, not_live, num, num_or_none, place_order_checked, withdrawing_unanswered_startup_requests,
 )
 from trader.common.listener_helpers import Helpers
 from trader.common.logging_helper import setup_logging
-from trader.common.orders_first import asked_for, MANY, OrdersFirst
+from trader.common.orders_first import asked_for, MANY, ORDER, OrdersFirst
 from trader.common.reactivex import EventSubject
 from trader.listeners.history_requests import HistoryRequests
 from trader.listeners.ib_history_worker import IBHistoryWorker
 from trader.objects import BarSize, TickList, WhatToShow
 from trader.trading import price_unit_registry
 from collections import deque
-from typing import Callable, cast, Deque, Dict, Iterator, List, Optional, Set, TypeVar, Union
+from typing import Callable, cast, Deque, Dict, Iterator, List, Optional, Set, Tuple, TypeVar, Union
 
 from decimal import Decimal
 
@@ -2057,6 +2057,18 @@ class IBAIORx():
         return [{'date': str(b.date), 'open': num(b.open), 'high': num(b.high),
                  'low': num(b.low), 'close': num(b.close), 'volume': num(b.volume)}
                 for b in (bars or [])]
+
+    async def last_daily_price(self, contract: Contract, within: float) -> Tuple[float, dt.date]:
+        """The last price of an instrument that is quoted and not traded (a currency pair), and the day that it is of: the
+        middle of bid and ask at the end of the newest daily bar, which is now while the pair is quoted. For an opening
+        that waits for it (``trader.trading.pair_rate``); raises when there is none, in IB's words where it said any."""
+        with asked_for(ORDER):
+            answer = await self._history().bars(contract, '5 D', '1 day', 'MIDPOINT', False, within)
+        for bar in reversed(answer.rows):
+            price = num_or_none(bar.close)
+            if price is not None and price > 0:
+                return price, bar.date.date() if isinstance(bar.date, dt.datetime) else bar.date
+        raise LookupError('; '.join(f'{text} (IB {code})' for code, text in answer.said) or 'no price in the last five days')
 
     RECENT_WITHIN_S = 25.0                                   # all of an answer: the caller waits 30
     TICKS_AT_ONCE, TICK_PAGES = 1000, 5                      # IB gives a thousand at a time

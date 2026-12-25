@@ -1,0 +1,396 @@
+"""An OPENING in a currency the account holds none of is valued at IB's last price of the pair.
+
+IB states an exchange rate only for a currency the account holds. The first share in a new one had no value in the
+account's currency, and the risk gate refused it beside a live quote (Toyota, paper, 2026-12-24). The owner's decision
+of 2026-12-25: such an opening may be valued at IB's last price of that currency pair, if it is a few days old at most;
+openings alone.
+
+The order path here is the real one of ``tests/staged_broker.py`` with the real risk gate: 100,000 CAD, a cap of 10 % a
+position, a dollar at 1.40 CAD that the account holds, and 160 yen to the dollar that it does not: 1,000 yen are 8.75 CAD.
+"""
+
+from __future__ import annotations
+
+import asyncio
+import datetime as dt
+import json
+import logging
+import math
+from types import SimpleNamespace
+
+import pytest
+from hypothesis import given, strategies as st
+from ib_async import Contract, Forex, Stock
+
+from staged_broker import ACCOUNT, OTHER_ACCOUNT, staged_stack
+from trader import mmr_cli as cli
+from trader.trading.pair_prices import PairPrices
+from trader.trading.pair_rate import (base_per_dollar, checked_base_per_dollar, checked_rate_to_base, dollar_pair,
+                                      MAX_AGE_DAYS, rate_to_base)
+
+TOYOTA, NESTLE, PAIR = 7203, 7204, 7205
+NOW = dt.datetime(2026, 12, 27, 23, 30, tzinfo=dt.timezone.utc)              # Tokyo opens on Monday morning
+FRIDAY = dt.date(2026, 12, 25)
+
+
+def toyota() -> Contract:
+    return Stock('7203', 'SMART', 'JPY', conId=TOYOTA)
+
+
+def nestle() -> Contract:
+    return Stock('NESN', 'SMART', 'CHF', conId=NESTLE)
+
+
+# ── the rule ─────────────────────────────────────────────────────────────────
+
+@pytest.mark.parametrize('currency, pair', [('JPY', ('USD', 'JPY')), (' hkd ', ('USD', 'HKD')), ('CHF', ('USD', 'CHF')), ('CAD', ('USD', 'CAD')),
+                                            ('EUR', ('EUR', 'USD')), ('GBP', ('GBP', 'USD')), ('AUD', ('AUD', 'USD')), ('NZD', ('NZD', 'USD')),
+                                            ('USD', None), ('', None), ('BASE', None), ('J1Y', None), ('ЯПН', None)])
+def test_the_pair_is_named_as_idealpro_lists_it(currency, pair):
+    assert dollar_pair(currency) == pair
+
+
+@pytest.mark.parametrize('price, dollar_first, worth', [(160.0, True, 0.00875), (1.25, False, 1.75), (0.8, True, 1.75), (7.8, True, 1.4 / 7.8)])
+def test_which_way_a_price_is_read(price, dollar_first, worth):
+    assert rate_to_base(1.4, price, dollar_first, 1) == checked_rate_to_base(1.4, price, dollar_first, 1) == pytest.approx(worth)
+
+
+def test_what_a_dollar_is_worth_to_an_account_that_holds_none():
+    assert checked_base_per_dollar(1.4, True, 0) == 1.4 and checked_base_per_dollar(1.25, False, 0) == 0.8
+
+
+@pytest.mark.parametrize('days, used', [(-2, False), (-1, True), (0, True), (4, True), (MAX_AGE_DAYS, True), (MAX_AGE_DAYS + 1, False), (400, False)])
+def test_a_price_is_used_for_a_few_days(days, used):
+    assert (rate_to_base(1.4, 160.0, True, days) is not None) is (base_per_dollar(1.4, True, days) is not None) is used
+
+
+@pytest.mark.parametrize('price', [0.0, -1.0, math.nan, math.inf, -math.inf])
+def test_what_is_no_price_gives_no_rate(price):
+    for first in (True, False):
+        assert rate_to_base(1.4, price, first, 0) is None and base_per_dollar(price, first, 0) is None and rate_to_base(price, 1.4, first, 0) is None
+
+
+@given(st.floats(), st.floats(), st.booleans(), st.integers(-10, 10))
+def test_the_contracts_hold_for_every_number(per_dollar, price, dollar_first, days):
+    checked_rate_to_base(per_dollar, price, dollar_first, days)
+    checked_base_per_dollar(price, dollar_first, days)
+
+
+# ── an order ─────────────────────────────────────────────────────────────────
+
+@pytest.fixture
+def desk(tmp_path):
+    """The staged stack for an account in CAD, IB's prices of the pairs, and what was asked of it."""
+    stack = staged_stack(tmp_path, gate=True)
+    stack.prices = {'USD.JPY': (160.0, FRIDAY), 'USD.CHF': (0.8, FRIDAY), 'USD.CAD': (1.4, FRIDAY)}
+    stack.asked, stack.under_the_lock, stack.now = [], [], NOW
+
+    async def last_daily_price(pair, within):
+        name = f'{pair.symbol}.{pair.currency}'
+        assert (pair.secType, pair.exchange, within) == ('CASH', 'IDEALPRO', PairPrices.WAIT_S)
+        stack.asked.append((name, len(stack.broker.sent)))
+        stack.under_the_lock += [name] if getattr(stack.trader, '_order_lock_owner', None) is not None else []
+        await asyncio.sleep(0)
+        if stack.prices.get(name) is None:
+            raise LookupError('HMDS query returned no data (IB 162)')
+        return stack.prices[name]
+
+    stack.trader.client.last_daily_price = last_daily_price
+    stack.trader._pair_prices()._clock = lambda: stack.now.timestamp()
+    stack.rates = {'USD': '1.4'}
+    stack.trader.client.ib.accountValues = lambda: [
+        SimpleNamespace(tag='NetLiquidation', currency='CAD', account=ACCOUNT, value='100000'),
+        SimpleNamespace(tag='NetLiquidation', currency='EUR', account=OTHER_ACCOUNT, value='9'),
+        SimpleNamespace(tag='$LEDGER-ExchangeRate', currency='JPY', account=OTHER_ACCOUNT, value='77'),
+        *(SimpleNamespace(tag='$LEDGER-ExchangeRate', currency=name, account=ACCOUNT, value=value) for name, value in stack.rates.items())]
+    stack.broker.quote(toyota(), bid=999.0, ask=1000.0, last=1000.0)
+    stack.broker.quote(nestle(), bid=79.9, ask=80.0, last=80.0)
+    yield stack
+    stack.close()
+    assert stack.under_the_lock == []           # no question while an order of the account holds the others up
+
+
+async def _order(stack, path, contract, action, quantity=None, *, amount=None, limit=None):
+    before = len(stack.broker.sent)
+    if path == 'direct':
+        reply = await stack.api.place_order_simple(contract, action, amount, quantity, limit, market_order=limit is None)
+    else:
+        spec = {'order_type': 'LIMIT', 'limit_price': limit} if limit else {'order_type': 'MARKET'}
+        reply = await stack.api.place_expressive_order(contract, action, quantity, spec)
+    return [(sent.action, sent.quantity) for sent in stack.broker.sent[before:]], str(reply.error or '')
+
+
+def _recorded(stack, event='ORDER_SUBMITTED'):
+    return [each.metadata for each in reversed(stack.trader.event_store.query_all(limit=50)) if each.event_type.name == event]
+
+
+PATHS = pytest.mark.parametrize('path', ['direct', 'expressive'])
+
+
+@pytest.mark.asyncio
+@PATHS
+@pytest.mark.parametrize('limit', [None, 1000.0])
+async def test_an_opening_is_valued_at_the_price_of_the_pair(desk, path, limit, caplog):
+    """1,100 shares at 1,000 yen are 9,625 CAD, under the cap of 10,000; 1,200 are 10,500."""
+    with caplog.at_level(logging.INFO):
+        assert await _order(desk, path, toyota(), 'BUY', 1100, limit=limit) == ([('BUY', 1100)], '')
+    assert desk.asked == [('USD.JPY', 0)]                                    # once, and before anything was sent
+    assert "an opening in it is valued at IB's price of USD.JPY, 160 of 2026-12-25" in caplog.text
+    row = _recorded(desk)[-1]
+    assert row['notional_evaluable'] is True and row['notional'] == pytest.approx(9625.0)
+    desk.broker.sent.clear()
+    sent, refused = await _order(desk, path, toyota(), 'BUY', 1200, limit=limit)
+    assert sent == [] and 'concentration too high' in refused
+    assert len(desk.asked) == 1                                              # what was told a moment ago is used
+
+
+@pytest.mark.asyncio
+@PATHS
+async def test_a_short_is_opened_the_same_way(desk, path):
+    assert await _order(desk, path, toyota(), 'SELL', 1100) == ([('SELL', 1100)], '')
+    assert desk.asked == [('USD.JPY', 0)]
+
+
+@pytest.mark.asyncio
+async def test_an_amount_buys_what_it_pays_for(desk):
+    """1,000 CAD are 114,285 yen: 114 shares at 1,000."""
+    assert await _order(desk, 'direct', toyota(), 'BUY', amount=1000.0) == ([('BUY', 114)], '')
+    assert desk.asked == [('USD.JPY', 0)]
+
+
+@pytest.mark.asyncio
+@PATHS
+async def test_the_rate_the_account_states_is_the_one_that_is_used(desk, path):
+    desk.rates['JPY'] = '0.005'                                              # 1,900 shares are 9,500 CAD at it, and 16,625 at the pair's
+    assert await _order(desk, path, toyota(), 'BUY', 1900) == ([('BUY', 1900)], '')
+    assert desk.asked == []
+
+
+@pytest.mark.asyncio
+@PATHS
+async def test_a_rate_that_is_stated_later_takes_over(desk, path):
+    assert (await _order(desk, path, toyota(), 'BUY', 100))[0] == [('BUY', 100)]
+    desk.rates['JPY'] = '0.05'
+    sent, refused = await _order(desk, path, toyota(), 'BUY', 1000)
+    assert sent == [] and 'concentration too high' in refused
+
+
+@pytest.mark.asyncio
+@PATHS
+@pytest.mark.parametrize('price', [None, (160.0, FRIDAY - dt.timedelta(days=4)), (math.nan, FRIDAY), (0.0, FRIDAY), (160.0, FRIDAY + dt.timedelta(days=9))])
+async def test_without_a_recent_price_it_is_refused_as_it_was(desk, path, price):
+    desk.prices['USD.JPY'] = price
+    sent, refused = await _order(desk, path, toyota(), 'BUY', 100)
+    assert sent == [] and 'no price available to value the position' in refused
+    assert _recorded(desk) == [] and all(row['notional_evaluable'] is False for row in _recorded(desk, 'RISK_GATE_REJECTED'))
+    if path == 'direct':
+        sent, refused = await _order(desk, path, toyota(), 'BUY', amount=1000.0)
+        assert sent == [] and 'FX rate unavailable' in refused
+
+
+@pytest.mark.asyncio
+async def test_a_price_is_asked_for_again_and_the_last_one_kept_while_it_is_recent(desk, caplog):
+    assert (await _order(desk, 'expressive', toyota(), 'BUY', 100))[0] == [('BUY', 100)]
+    desk.now += dt.timedelta(minutes=14)
+    assert (await _order(desk, 'expressive', toyota(), 'BUY', 100))[0] == [('BUY', 100)] and len(desk.asked) == 1
+    desk.now += dt.timedelta(minutes=2)
+    desk.prices['USD.JPY'] = None
+    with caplog.at_level(logging.WARNING):
+        assert (await _order(desk, 'expressive', toyota(), 'BUY', 100))[0] == [('BUY', 100)] and len(desk.asked) == 2
+    assert 'is used while it is recent' in caplog.text and 'IB 162' in caplog.text
+    desk.now += dt.timedelta(days=4)
+    sent, refused = await _order(desk, 'expressive', toyota(), 'BUY', 100)
+    assert sent == [] and 'no price available to value the position' in refused
+
+
+@pytest.mark.asyncio
+@PATHS
+async def test_an_account_without_dollars_asks_for_its_own_currency_too(desk, path):
+    """What a franc is worth in CAD goes by the dollar: 0.80 francs and 1.40 CAD for one. 70 shares at 80 francs are 9,800 CAD."""
+    desk.rates.clear()
+    assert await _order(desk, path, nestle(), 'BUY', 70) == ([('BUY', 70)], '')
+    assert sorted(desk.asked) == [('USD.CAD', 0), ('USD.CHF', 0)]
+    sent, refused = await _order(desk, path, nestle(), 'BUY', 80)
+    assert sent == [] and 'concentration too high' in refused
+
+
+@pytest.mark.asyncio
+async def test_ib_is_waited_for_no_longer_than_the_bound(desk):
+    """The adapter is given the bound (asserted in ``desk``); a price that does not come in it is no price."""
+    async def slow(_pair, _within):
+        raise asyncio.TimeoutError('IB did not answer the request for bars of USD within 4s')
+    desk.trader.client.last_daily_price = slow
+    sent, refused = await _order(desk, 'expressive', toyota(), 'BUY', 100, limit=1000.0)
+    assert sent == [] and 'no price available to value the position' in refused
+
+
+# ── exits ────────────────────────────────────────────────────────────────────
+
+@pytest.mark.asyncio
+@PATHS
+@pytest.mark.parametrize('held, action', [(9000, 'SELL'), (-9000, 'BUY')])
+@pytest.mark.parametrize('limit', [None, 990.0])
+async def test_an_exit_asks_nothing_and_waits_for_nothing(desk, path, held, action, limit):
+    """And is recorded as it was: without a value, for the account states no rate - also where an opening before it was told the pair's price."""
+    desk.broker.hold(toyota(), held)
+    assert (await _order(desk, path, toyota(), action, 9000, limit=limit))[0] == [(action, 9000)]
+    assert desk.asked == [] and _recorded(desk)[-1]['notional_evaluable'] is False
+    await desk.trader._pair_prices().ask(['JPY'])
+    desk.broker.hold(toyota(), held)
+    assert (await _order(desk, path, toyota(), action, 10, limit=limit))[0] == [(action, 10)]
+    assert _recorded(desk)[-1]['notional_evaluable'] is False
+
+
+@pytest.mark.asyncio
+async def test_an_exit_by_amount_is_answered_as_it_was(desk):
+    desk.broker.hold(toyota(), 500)
+    await desk.trader._pair_prices().ask(['JPY'])
+    desk.asked.clear()
+    sent, refused = await _order(desk, 'direct', toyota(), 'SELL', amount=1000.0)
+    assert sent == [] and 'FX rate unavailable' in refused and desk.asked == []
+
+
+@pytest.mark.asyncio
+@PATHS
+async def test_the_part_that_closes_goes_out_and_the_part_that_opens_is_refused(desk, path):
+    desk.broker.hold(toyota(), 100)
+    sent, said = await _order(desk, path, toyota(), 'SELL', 160)
+    assert sent == [('SELL', 100)] and desk.asked == [] and 'no price available to value the position' in said
+
+
+@pytest.mark.asyncio
+@PATHS
+async def test_an_order_whose_position_cannot_be_read_waits_for_nothing(desk, path, monkeypatch):
+    """It may be a close."""
+    monkeypatch.setattr(desk.trader, '_signed_position', lambda *_a, **_k: 1 / 0)
+    await _order(desk, path, toyota(), 'SELL', 100)
+    assert desk.asked == []
+
+
+@pytest.mark.asyncio
+@PATHS
+async def test_a_currency_pair_keeps_what_it_had(desk, path):
+    """It is not judged by its value: placed, unvalued, and nothing asked."""
+    pair = Forex('EURJPY', conId=PAIR)
+    desk.broker.quote(pair, bid=176.0, ask=176.1, last=176.0)
+    assert (await _order(desk, path, pair, 'BUY', 30000))[0] == [('BUY', 30000)]
+    assert desk.asked == [] and _recorded(desk)[-1]['notional_evaluable'] is False
+
+
+@pytest.mark.asyncio
+async def test_the_approver_threshold_is_compared_with_money(desk):
+    """2,000 USD are 320,000 yen."""
+    desk.trader.approver_required_above_usd, desk.trader.approver_key = 2000.0, 'a-key-nobody-sends'
+    assert (await _order(desk, 'expressive', toyota(), 'BUY', 310, limit=1000.0))[0] == [('BUY', 310)]
+    sent, refused = await _order(desk, 'expressive', toyota(), 'BUY', 330, limit=1000.0)
+    assert sent == [] and 'approver' in refused.lower() and 'could not be valued' not in refused
+
+
+# ── what the client is told ──────────────────────────────────────────────────
+
+@pytest.mark.asyncio
+async def test_the_trader_says_what_an_opening_is_valued_at(desk):
+    assert await desk.api.get_opening_rate('USD') == {'rate': 1.4, 'of_the_account': True, 'price': None, 'why': ''}
+    assert await desk.api.get_opening_rate(' jpy') == {
+        'rate': pytest.approx(0.00875), 'of_the_account': False, 'price': "IB's price of USD.JPY, 160 of 2026-12-25", 'why': ''}
+    assert desk.asked == [('USD.JPY', 0)]
+    told = await desk.api.get_opening_rate('SEK')
+    assert told['rate'] is None and told['why'] == 'the account holds no SEK, and IB gave no price of USD.SEK from the last days'
+    assert (await desk.api.get_opening_rate('seven'))['why'] == 'SEVEN is no currency IB lists a pair of'
+    assert (await desk.api.get_opening_rate(''))['rate'] is None
+    assert desk.trader.fx_rates_to_base() == {'CAD': 1.0, 'USD': 1.4}        # and the account's own rates are what they were
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize('rows, answer', [
+    ([(dt.date(2026, 12, 24), 161.9), (dt.date(2026, 12, 25), 160.0)], (160.0, FRIDAY)),
+    ([(FRIDAY, 160.0), (dt.datetime(2026, 12, 28, tzinfo=dt.timezone.utc), None)], (160.0, FRIDAY)),
+    ([(FRIDAY, 160.0), (dt.datetime(2026, 12, 28, tzinfo=dt.timezone.utc), 161.0)], (161.0, dt.date(2026, 12, 28))),
+    ([(FRIDAY, -1), (FRIDAY, 0)], 'no price in the last five days'), ([], 'HMDS query returned no data \\(IB 162\\)')])
+async def test_the_newest_price_of_a_pair_and_its_day(rows, answer):
+    from trader.listeners.ibreactive import IBAIORx
+    asked = []
+
+    async def bars(*what):
+        asked.append(what)
+        return SimpleNamespace(rows=[SimpleNamespace(date=day, close=close) for day, close in rows], said=[] if rows else [(162, 'HMDS query returned no data')])
+    adapter = IBAIORx.__new__(IBAIORx)
+    adapter._history = lambda: SimpleNamespace(bars=bars)
+    pair = Contract(secType='CASH', symbol='USD', currency='JPY', exchange='IDEALPRO')
+    if isinstance(answer, str):
+        with pytest.raises(LookupError, match=answer):
+            await adapter.last_daily_price(pair, 4.0)
+    else:
+        assert await adapter.last_daily_price(pair, 4.0) == answer
+    assert asked == [(pair, '5 D', '1 day', 'MIDPOINT', False, 4.0)]
+
+
+def _sdk(tmp_duckdb_path, told, *, held=0.0, rates=None):
+    import test_sdk as fakes
+    client = fakes._make_mock_rpc()
+    listing = fakes.FakeSecurityDefinition('7203', TOYOTA, exchange='TSEJ', primaryExchange='TSEJ', currency='JPY')
+    listing.priceMagnifier = 1
+    rpc = client.rpc.return_value
+    rpc.resolve_symbol.return_value = [listing]
+    ticker = fakes.FakeTicker()
+    ticker.last = 1000.0
+    rpc.get_opening_quote.return_value = fakes.opening_quote_answer(fakes.live_now(ticker))
+    rpc.get_snapshot.return_value = ticker
+    rpc.get_fx_rates.return_value = rates or {'CAD': 1.0, 'USD': 1.4}
+    rpc.get_opening_rate.side_effect = told if isinstance(told, Exception) else None
+    rpc.get_opening_rate.return_value = told
+    rpc.get_positions.return_value = [SimpleNamespace(contract=toyota(), position=held, account=ACCOUNT, avgCost=1.0)] if held else []
+    mmr = fakes._make_mmr_with_mock(client)
+    mmr._container.config.return_value = {'duckdb_path': tmp_duckdb_path}
+    return mmr, rpc
+
+
+TOLD = {'rate': 0.00875, 'of_the_account': False, 'price': "IB's price of USD.JPY, 160 of 2026-12-25", 'why': ''}
+NOT_TOLD = {'rate': None, 'of_the_account': False, 'price': None, 'why': 'IB gave no price of USD.JPY from the last days'}
+
+
+@pytest.mark.parametrize('action, held, told, rates, shares, asked', [
+    ('BUY', 0.0, TOLD, None, 114, 1), ('SELL', 0.0, TOLD, None, 114, 1), ('BUY', 300.0, TOLD, None, 114, 1),
+    ('BUY', 0.0, NOT_TOLD, None, None, 1), ('BUY', 0.0, ConnectionError('an older service'), None, None, 1),
+    ('SELL', 300.0, TOLD, None, None, 0),                                                    # it reduces: as it was, refused for want of a rate
+    ('BUY', 0.0, TOLD, {'CAD': 1.0, 'JPY': 0.01}, 100, 0)])
+def test_an_approved_amount_buys_what_it_pays_for(tmp_duckdb_path, action, held, told, rates, shares, asked):
+    from trader.common.reactivex import SuccessFail
+    from trader.data.proposal_store import ProposalStore
+    from trader.trading.proposal import ExecutionSpec, TradeProposal
+    mmr, rpc = _sdk(tmp_duckdb_path, told, held=held, rates=rates)
+    rpc.place_expressive_order.return_value = SuccessFail.success(obj=[])
+    proposal_id = ProposalStore(tmp_duckdb_path).add(TradeProposal(
+        symbol='7203', action=action, amount=1000.0, exchange='TSEJ', currency='JPY', execution=ExecutionSpec(order_type='MARKET')))
+    result = mmr.approve(proposal_id)
+    assert result.is_success() is (shares is not None), result.error
+    assert rpc.get_opening_rate.call_count == asked
+    if shares is None:
+        assert 'FX rate unavailable' in str(result.error) and not rpc.place_expressive_order.called
+    else:
+        assert rpc.place_expressive_order.call_args.kwargs['quantity'] == shares
+
+
+@pytest.mark.parametrize('told, error, said', [
+    (TOLD, 'risk gate rejected: no price available to value the position', None),                            # it was the quote that was missing
+    (NOT_TOLD, 'risk gate rejected: no price available to value the position', 'gave no recent price of the pair to value the order at'),
+    (NOT_TOLD, 'risk gate rejected: position concentration too high', None)])
+def test_a_refusal_for_want_of_a_rate_says_so(told, error, said):
+    mmr = SimpleNamespace(last_resolved=toyota(), _fx_rates=lambda: {'CAD': 1.0}, opening_rate=lambda currency: told)
+    note = cli._no_rate_note(mmr, error)
+    assert (note is None) if said is None else (said in note and '`mmr sell USDJPY --sectype CASH --market --quantity 30`' in note)
+
+
+def test_a_proposal_says_what_it_is_valued_at_and_that_the_money_is_owed(tmp_duckdb_path, monkeypatch, capsys):
+    mmr, rpc = _sdk(tmp_duckdb_path, TOLD)
+    rpc.get_account_values.return_value = {'NetLiquidation': {'value': '100000', 'currency': 'CAD'}, 'GrossPositionValue': {'value': '0'}, 'BuyingPower': {'value': '200000'}}
+    monkeypatch.setattr(cli, '_json_mode', True)
+    args = ['propose', '7203', 'BUY', '--limit', '1000', '--quantity', '100', '--exchange', 'TSEJ', '--currency', 'JPY']
+    cli._handle_propose(mmr, cli.build_parser().parse_args(args))
+    document = json.loads(capsys.readouterr().out)
+    note, = [each for each in document['notes'] if 'holds no JPY' in each]
+    assert "valued at IB's price of USD.JPY, 160 of 2026-12-25" in note and 'owes the JPY' in note
+    assert document['data']['leverage']['estimated_leverage'] == pytest.approx(0.01)         # 875 CAD of 100,000
+    rpc.get_fx_rates.return_value = {'CAD': 1.0, 'JPY': 0.01}
+    cli._handle_propose(mmr, cli.build_parser().parse_args(args))
+    assert not [each for each in json.loads(capsys.readouterr().out).get('notes', ()) if 'holds no JPY' in each]     # of this proposal, and of none before it

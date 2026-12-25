@@ -1173,7 +1173,7 @@ def _in_london(magnifier=100, mark=1.2644, currency='GBP', sec_type='STK'):
     import pandas as pd
     listing = SimpleNamespace(symbol='VOD', currency=currency, secType=sec_type, priceMagnifier=magnifier)
     sent = []
-    mmr = SimpleNamespace(last_resolved=listing, asked=[], sent=sent, _fx_rates=lambda: {'CAD': 1.0, 'USD': 1.4},
+    mmr = SimpleNamespace(last_resolved=listing, asked=[], sent=sent, _fx_rates=lambda: {'CAD': 1.0, 'USD': 1.4}, opening_rate=lambda _currency: {'rate': None},
                           portfolio=lambda: pd.DataFrame([{'symbol': 'VOD', 'conId': 7001, 'position': 3.0,
                                                            'mktPrice': mark, 'currency': currency, 'secType': sec_type}]))
     mmr._resolve_contract = lambda con_id: mmr.asked.append(con_id)

@@ -31,6 +31,7 @@ from rich.text import Text
 from rich.markup import escape
 from trader.common.first_word import as_ib_has_them, refusals_among
 from trader.sdk import MMR, figure_in_full, market_in_words, pair_in_words, resize_bound_refusal
+from trader.trading.pair_rate import BEFORE_THE_DOLLAR, DOLLAR
 from typing import Any, Dict, List, NamedTuple, Optional, Sequence, Set, Tuple
 
 import argparse
@@ -4766,26 +4767,32 @@ def _refused_by_its_lot_or_step(mmr, args, spec) -> List[str]:
     return said
 
 
-#: the currencies that IDEALPRO lists before the dollar; the others stand behind it, as USDJPY
-_BEFORE_THE_DOLLAR = ('EUR', 'GBP', 'AUD', 'NZD')
-
-
 def _no_rate_note(mmr, error) -> Optional[str]:
-    """`no price available` was said of a share with a live quote: what was missing
-    is the exchange rate, which IB states only for a currency the account holds."""
+    """`no price available` was said of a share with a live quote: what was missing is the exchange rate. IB states one
+    only for a currency the account holds; an opening in another is valued at the last price of the pair, unless IB gave none."""
     if 'no price available to value the position' not in str(error or ''):
         return None
     currency = str(getattr(getattr(mmr, 'last_resolved', None), 'currency', '') or '')
     try:
-        if not currency or currency in mmr._fx_rates():
-            return None
+        if not currency or currency in mmr._fx_rates() or mmr.opening_rate(currency).get('rate'):
+            return None                         # it is the quote that was missing
     except Exception as ex:
         logging.debug('the exchange rates could not be read for the note: %s', ex)
         return None
-    how = ('' if currency == 'USD' else f', e.g. `mmr buy {currency}USD --sectype CASH --market --quantity 30`' if currency in _BEFORE_THE_DOLLAR
+    how = ('' if currency == DOLLAR else f', e.g. `mmr buy {currency}USD --sectype CASH --market --quantity 30`' if currency in BEFORE_THE_DOLLAR
            else f', e.g. `mmr sell USD{currency} --sectype CASH --market --quantity 30`')
-    return (f'the account holds no {currency}, and IB states an exchange rate only for a currency that is held: '
-            f'buy a little of it first{how}')
+    return (f'the account holds no {currency}, IB states an exchange rate only for a currency that is held, and it gave no recent price of the '
+            f'pair to value the order at: try again, or buy a little of it first{how}')
+
+
+def _not_held_note(mmr) -> Optional[str]:
+    """What an order in a currency the account holds none of is valued at, and that it is paid for with money that is owed."""
+    told = getattr(mmr, 'last_opening_rate', None)
+    if not isinstance(told, dict) or not told.get('price'):
+        return None
+    currency = told.get('currency')
+    return (f'the account holds no {currency}: the order is valued at {told["price"]}. When it fills, a margin account owes the {currency} '
+            f'and pays interest on it until as much is bought')
 
 
 def _print_direct_order(mmr, result, action: str, symbol: str, stated_month=None):
@@ -5380,7 +5387,7 @@ def _handle_propose(mmr: MMR, args: argparse.Namespace):
             result['quantity_unit'] = 'contracts'
         if group_warning:
             result['group_warning'] = group_warning
-        notes = _stated_and_not_used(args) + [note for note in (_price_unit_note(mmr, args.symbol),) if note] + _refused_by_its_lot_or_step(mmr, args, spec)
+        notes = _stated_and_not_used(args) + [note for note in (_price_unit_note(mmr, args.symbol), _not_held_note(mmr)) if note] + _refused_by_its_lot_or_step(mmr, args, spec)
         print(_json_dumps({"data": result, "title": f"Proposal #{proposal_id}",
                            **({'notes': notes} if notes else {})}))
         return
@@ -5402,6 +5409,7 @@ def _handle_propose(mmr: MMR, args: argparse.Namespace):
     print_status(f'Proposal #{proposal_id} created (PENDING): {summary}')
     for note in _stated_and_not_used(args) + [_price_unit_note(mmr, args.symbol),
                                               _which_future_note(mmr, args.symbol, getattr(args, 'expiration', None)),
+                                              _not_held_note(mmr),
                                               *_refused_by_its_lot_or_step(mmr, args, spec)]:
         if note:
             _print_words(f'note: {note}', 'yellow')
@@ -17121,14 +17129,6 @@ def _handle_data_migrate_symbols(args: argparse.Namespace):
 
 # ---- data refresh / data status -----------------------------------------
 
-# US-exchange codes that route to TwelveData by default. Anything else falls
-# through to IB. Kept module-level so a future symbol-level override can
-# reference the same list.
-_US_EXCHANGES_FOR_TD = frozenset({
-    'NASDAQ', 'NYSE', 'ARCA', 'AMEX', 'BATS', 'IEX', 'SMART',
-})
-
-
 def _load_data_refresh_yaml() -> Dict[str, Any]:
     """Load ~/.config/mmr/data_refresh.yaml; raise a clear error if absent
     or malformed. Returns the parsed dict."""
@@ -17150,17 +17150,31 @@ def _load_data_refresh_yaml() -> Dict[str, Any]:
     return data
 
 
-def _auto_source_for_universe(universe_symbols) -> str:
-    """Pick 'twelvedata' or 'ib' based on the dominant exchange in
-    ``universe_symbols``. Bias to TD when any meaningful fraction of the
-    universe is US-listed, since TD downloads cost ~nothing and IB
-    historical pacing is the bottleneck."""
-    if not universe_symbols:
-        return 'ib'
-    us_count = sum(1 for sd in universe_symbols
-                   if (sd.exchange or '').upper() in _US_EXCHANGES_FOR_TD
-                   or (sd.primaryExchange or '').upper() in _US_EXCHANGES_FOR_TD)
-    return 'twelvedata' if us_count >= len(universe_symbols) / 2 else 'ib'
+def _members_of_a_job(spec: Dict[str, Any], definitions) -> Tuple[list, list]:
+    """The instruments a refresh job is about, and those of its universe that it leaves out: with ``stocks_only: true``
+    everything that is no stock or fund. An option or a future that has expired has no prices any more, and a job for
+    what is held failed every night from the day it did until the trader's next start."""
+    members = list(definitions or [])
+    if spec.get('stocks_only') is not True:
+        return members, []
+    stocks = [sd for sd in members if str(getattr(sd, 'secType', '') or 'STK').upper() == 'STK']
+    return stocks, [sd for sd in members if sd not in stocks]
+
+
+def _by_source(members, stated: Optional[str], *, with_a_key: bool) -> List[Tuple[str, list]]:
+    """Who is asked for which of them. The source a job states is asked for all. With none stated TwelveData is
+    asked for the US listings, where there is a key for it, and IB for the others: a universe can hold both."""
+    from trader.data.listing_guard import vendor_ticker
+
+    def is_theirs(security) -> bool:
+        try:
+            return bool(with_a_key and not _listing_source_mismatch(security, 'twelvedata') and vendor_ticker(security.symbol))
+        except ValueError:                      # a preferred, a warrant: no spelling of it at a vendor is known
+            return False
+    if stated:
+        return [(stated, list(members))]
+    of_the_us = [sd for sd in members if is_theirs(sd)]
+    return [(source, some) for source, some in (('twelvedata', of_the_us), ('ib', [sd for sd in members if sd not in of_the_us])) if some]
 
 
 def _is_empty_window_response(exc: BaseException) -> bool:
@@ -17271,77 +17285,83 @@ def _handle_data_refresh(args: argparse.Namespace):
                                      f'or take the job out of data_refresh.yaml'})
             continue
 
-        if not source:
-            source = _auto_source_for_universe(uni.security_definitions)
+        members, left_out = _members_of_a_job(spec, uni.security_definitions)
+        if not members:
+            results.append({'job': job_name, 'success': True, 'skipped': True,
+                            'reason': f'no stock among the {len(left_out)} instrument(s) of universe {universe_name!r}, and the job is for stocks only'})
+            continue
+        if left_out and not _json_mode:
+            console.print(f'[dim]{escape(str(job_name))}: left out, for it is no stock: {escape(", ".join(sorted(str(sd.symbol) for sd in left_out)))}[/dim]')
+        for source, listings in _by_source(members, source, with_a_key=bool(container_cfg.get('twelvedata_api_key'))):
+            symbols = [sd.symbol for sd in listings]
+            if not _json_mode:
+                console.print(
+                    f'[bold]→ {escape(str(job_name))}[/]: {len(symbols)} symbols, '
+                    f'{escape(str(bar_size))} × {days}d, source={escape(str(source))}'
+                )
 
-        symbols = [sd.symbol for sd in uni.security_definitions]
-        if not _json_mode:
-            console.print(
-                f'[bold]→ {escape(str(job_name))}[/]: {len(symbols)} symbols, '
-                f'{escape(str(bar_size))} × {days}d, source={escape(str(source))}'
+            # Reuse _handle_data_download: build a synthetic argparse.Namespace
+            # so we don't duplicate the download logic. The downstream worker
+            # is incremental by default (skips already-current ranges).
+            dl_args = _ap.Namespace(
+                symbols=symbols,
+                bar_size=bar_size,
+                days=days,
+                source=source,
+                force=force,
+                # The universe's EXACT instruments. Passing only their symbols made
+                # the download re-resolve each name across every universe and take
+                # the first match — so a job could fill a different listing than
+                # the one its universe names.
+                security_definitions=listings,
             )
-
-        # Reuse _handle_data_download: build a synthetic argparse.Namespace
-        # so we don't duplicate the download logic. The downstream worker
-        # is incremental by default (skips already-current ranges).
-        dl_args = _ap.Namespace(
-            symbols=symbols,
-            bar_size=bar_size,
-            days=days,
-            source=source,
-            force=force,
-            # The universe's EXACT instruments. Passing only their symbols made
-            # the download re-resolve each name across every universe and take
-            # the first match — so a job could fill a different listing than
-            # the one its universe names.
-            security_definitions=list(uni.security_definitions),
-        )
-        try:
-            # _handle_data_download() prints JSON to stdout when _json_mode is
-            # set — for a multi-job batch that's noisy. Run it in non-JSON
-            # mode locally and synthesise a single JSON summary at the end.
-            saved_json_mode = _json_mode
-            _json_mode = False
             try:
-                summary = _handle_data_download(dl_args) or {}
-                # A job is only successful if nothing failed. Previously every
-                # job was marked success=True even when every symbol failed,
-                # so a stale universe looked fresh — a fail-loudly violation
-                # that could lead to trading on stale data.
-                dl_failed = int(summary.get('failed', 0))
-                dl_empty = int(summary.get('no_data', 0))
-                # POSTCONDITION, not just "did it run". A job that wrote
-                # nothing, found nothing already current, and got an empty
-                # response for every symbol has achieved nothing — but every
-                # individual call succeeded, so without this it exits 0 and the
-                # series quietly falls behind. That is the 2026-07-27 failure:
-                # the run fired 30 min after the close, the vendor had not
-                # published the daily bar, and nothing reported a problem.
-                achieved_nothing = _refresh_achieved_nothing(summary)
-                job_ok = dl_failed == 0 and not achieved_nothing
-                if achieved_nothing and not _json_mode:
-                    console.print(
-                        f'[red]  {escape(str(job_name))}: every symbol returned empty and '
-                        f'nothing was already current — the source has not '
-                        f'published this window yet, or the window is wrong. '
-                        f'Nothing was refreshed.[/red]')
-                results.append({'job': job_name, 'success': job_ok,
-                                'universe': universe_name, 'source': source,
-                                'symbols': len(symbols), 'bar_size': bar_size,
-                                'days': days, 'downloaded': summary.get('completed', 0),
-                                'failed_symbols': dl_failed,
-                                **({'rebuilt': summary['rebuilt']} if summary.get('rebuilt') else {}),
-                                **({'seams': summary['seams']} if summary.get('seams') else {}),
-                                **({} if job_ok else {'error': (
-                                    f'{dl_failed} symbol(s) failed to download'
-                                    if dl_failed else
-                                    f'nothing refreshed: {dl_empty} symbol(s) '
-                                    f'returned empty, 0 written, 0 already current')})})
-            finally:
-                _json_mode = saved_json_mode
-        except Exception as ex:
-            results.append({'job': job_name, 'success': False,
-                            'error': f'{type(ex).__name__}: {ex}'})
+                # _handle_data_download() prints JSON to stdout when _json_mode is
+                # set — for a multi-job batch that's noisy. Run it in non-JSON
+                # mode locally and synthesise a single JSON summary at the end.
+                saved_json_mode = _json_mode
+                _json_mode = False
+                try:
+                    summary = _handle_data_download(dl_args) or {}
+                    # A job is only successful if nothing failed. Previously every
+                    # job was marked success=True even when every symbol failed,
+                    # so a stale universe looked fresh — a fail-loudly violation
+                    # that could lead to trading on stale data.
+                    dl_failed = int(summary.get('failed', 0))
+                    dl_empty = int(summary.get('no_data', 0))
+                    # POSTCONDITION, not just "did it run". A job that wrote
+                    # nothing, found nothing already current, and got an empty
+                    # response for every symbol has achieved nothing — but every
+                    # individual call succeeded, so without this it exits 0 and the
+                    # series quietly falls behind. That is the 2026-07-27 failure:
+                    # the run fired 30 min after the close, the vendor had not
+                    # published the daily bar, and nothing reported a problem.
+                    achieved_nothing = _refresh_achieved_nothing(summary)
+                    job_ok = dl_failed == 0 and not achieved_nothing
+                    if achieved_nothing and not _json_mode:
+                        console.print(
+                            f'[red]  {escape(str(job_name))}: every symbol returned empty and '
+                            f'nothing was already current — the source has not '
+                            f'published this window yet, or the window is wrong. '
+                            f'Nothing was refreshed.[/red]')
+                    results.append({'job': job_name, 'success': job_ok,
+                                    'universe': universe_name, 'source': source,
+                                    'symbols': len(symbols), 'bar_size': bar_size,
+                                    'days': days, 'downloaded': summary.get('completed', 0),
+                                    **({'left_out': [f'{sd.symbol} ({sd.secType})' for sd in left_out]} if left_out else {}),
+                                    'failed_symbols': dl_failed,
+                                    **({'rebuilt': summary['rebuilt']} if summary.get('rebuilt') else {}),
+                                    **({'seams': summary['seams']} if summary.get('seams') else {}),
+                                    **({} if job_ok else {'error': (
+                                        f'{dl_failed} symbol(s) failed to download'
+                                        if dl_failed else
+                                        f'nothing refreshed: {dl_empty} symbol(s) '
+                                        f'returned empty, 0 written, 0 already current')})})
+                finally:
+                    _json_mode = saved_json_mode
+            except Exception as ex:
+                results.append({'job': job_name, 'success': False,
+                                'error': f'{type(ex).__name__}: {ex}'})
 
     skipped = sum(1 for r in results if r.get('skipped'))
     ok = sum(1 for r in results if r['success']) - skipped
@@ -17432,6 +17452,10 @@ def _handle_quarantine_bad_bars(args: argparse.Namespace):
     total = db.execute_atomic(_move)
     print_status(f'moved {n:,} impossible bar(s) out of tick_data; '
                  f'quarantine now holds {total:,}')
+
+
+#: what shares are split into, and joined from
+_RATIOS_OF_SPLITS = [ratio for k in (2, 3, 4, 5, 6, 7, 8, 10, 15, 20, 25, 30, 40, 50, 100) for ratio in ((float(k), 1.0), (1.0, float(k)))]
 
 
 def _classify_jumps_against_splits(jumps, bars, dates, splits):
@@ -17652,6 +17676,7 @@ def _handle_data_audit(args: argparse.Namespace):
         have_splits = True
     except Exception:
         have_splits = False
+    like_a_split: List[str] = []                # with no list to compare a jump with: those of the size of one
 
     # A series keyed by its TICKER rather than its conId. Not a bar defect, so
     # no per-bar rule can find it - but it is a store defect with the same
@@ -17722,6 +17747,9 @@ def _handle_data_audit(args: argparse.Namespace):
                         'FROM corporate_splits WHERE conid = ? OR ticker = ?',
                         [sym, sym], fetch='all') or []
                     jumps = _classify_jumps_against_splits(jumps, compared, dates, srows)
+                else:
+                    like_a_split += [f'{_label(sym)} on {_venue_time(sym, rows[judged[f.index]][0])}' for f in jumps if _classify_jumps_against_splits(
+                        [f], compared, dates, [(dates[f.index], *ratio) for ratio in _RATIOS_OF_SPLITS])[0].rule == 'split_explained_jump']
                 jumps = [f._replace(index=judged[f.index]) for f in jumps]
             findings += jumps
             for f in findings:
@@ -17769,13 +17797,22 @@ def _handle_data_audit(args: argparse.Namespace):
             return
 
     if not have_splits:
-        # A failing note only when there IS a jump nobody could classify. With
-        # none there is nothing unclassified, and a new install failed its
-        # nightly audit for a table it had no use for yet.
-        words = ('corporate_splits table not found — large jumps reported '
-                 'unclassified (run scripts/fetch_splits.py)')
-        if any(k.endswith('|large_jump') and v for k, v in current.items()):
-            _note(words)
+        # Which of the jumps are splits cannot be told then. One of the size of
+        # a split fails the audit, whatever number is accepted: old prices may
+        # stand on another basis than the new ones. Any other is a price that
+        # moved, and a job that failed every night for one (2026-12-25), or
+        # for a table that nothing needed, says nothing on the night when
+        # something is wrong.
+        count = sum(v for k, v in current.items() if k.endswith('|large_jump'))
+        how = '`python3 scripts/fetch_splits.py` fetches the list, with a Massive key'
+        if like_a_split:
+            _note(f'corporate_splits table not found, and {len(like_a_split)} large jump(s) are of the size of a split ('
+                  + ', '.join(like_a_split[:5]) + (', ...' if len(like_a_split) > 5 else '') + f'): {how}')
+        elif count:
+            advisories.append(f'corporate_splits table not found: {count} large jump(s) were compared with no list of splits, and none is of the size of one. '
+                              f'{how} (not a finding)')
+            if not _json_mode:
+                console.print(f'[dim]{escape(advisories[-1])}[/dim]')
         else:
             advisories.append('corporate_splits table not found (scripts/fetch_splits.py): no large jump is '
                               'stored, so nothing needed it (not a finding)')
@@ -17897,7 +17934,7 @@ def _handle_data_status(now=None):
         universe_name = spec.get('universe')
         bar_size = spec.get('bar_size', '1 day')
         uni = accessor.get(universe_name) if universe_name else None
-        sec_defs = uni.security_definitions if uni else []
+        sec_defs = _members_of_a_job(spec, uni.security_definitions)[0] if uni else []
         last_bars = store.last_bars([str(sd.conId) for sd in sec_defs], bar_size)
         row = _job_freshness(sec_defs, last_bars, bar_size, now,
                              calendar_for=lambda sd: _cached_calendar_for(sd, calendars))

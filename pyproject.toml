@@ -462,6 +462,11 @@ only_mutate = [
     # hundredth of what it costs, or an amount that buys a hundred times too
     # many. No mutation pass was run for it and the baseline has no floor yet.
     "trader/trading/price_units.py",
+    # 2026-12-25: what an opening in a currency the account states no rate for
+    # is valued at. A clause that is missed is an opening valued at a rate
+    # turned upside down, or at a price of last month. No mutation pass was
+    # run for it and the baseline has no floor yet.
+    "trader/trading/pair_rate.py",
     # D37 (owner decision 12, BUG-34): who an order is and whether this client
     # placed it. A clause that is missed is two orders counted as one, or an
     # order of this client judged by an all-clients answer (and released on

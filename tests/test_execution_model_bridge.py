@@ -2448,10 +2448,12 @@ def test_what_a_bridge_reaches_of_the_sdk_is_reviewed_and_so_is_every_clock_it_r
         'MMR.to_market', 'MMR.approve', 'MMR.cancel', 'MMR._entry_reduces_position', 'MMR._approval_required',
         'MMR._held_quantity', 'MMR._rpc', 'MMR._another_clients_order', 'MMR._opening_quote_for',
         'MMR._proposal_store', 'MMR._proposal_ttl', 'MMR._recorded_request', 'MMR._resolve_contract', 'MMR._cut_of',
-        'MMR._to_base', 'MMR._record_request', 'MMR._fx_rates', 'MMR._price_magnifier_of',
+        'MMR._to_base', 'MMR._record_request', 'MMR._rates_for_an_entry', 'MMR._price_magnifier_of',
         'MMR._lost_final_transition', 'MMR.execution_snapshot', 'MMR.resolve', 'MMR._dedupe_venue_duplicates',
-        '_terms_of', 'pair_in_words', 'market_in_words', 'MMR._listing_text', '_cut_of', 'price_magnifier',
-        'MMR._refuse_numeric_symbol_that_is_a_conid', '_dashed')
+        '_terms_of', 'pair_in_words', 'market_in_words', 'MMR._listing_text', '_cut_of', 'MMR._fx_rates',
+        'MMR.opening_rate', 'price_magnifier', 'MMR._refuse_numeric_symbol_that_is_a_conid', '_dashed')
+    # (`_rates_for_an_entry` and `opening_rate`: what an approved amount in a currency the account holds none of is
+    # turned into shares at, asked of the trader where its own rates do not name the currency: 2026-12-25. No clock.)
     # (`_price_magnifier_of` and `price_magnifier` say in what unit an instrument is quoted, for the size of an
     # approved amount: Cluster L, 2026-12-23. No clock in either.)
     # (`pair_in_words` says of a name that was not found that it is a currency pair, `market_in_words` what IB calls

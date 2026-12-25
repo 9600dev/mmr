@@ -1733,6 +1733,7 @@ WORLD_MODULES = (
     'trader.trading.order_identity', 'trader.trading.order_lifecycle', 'trader.trading.order_math',
     'trader.trading.order_reference', 'trader.trading.order_split', 'trader.trading.order_status',
     'trader.trading.order_structure', 'trader.trading.order_validator',
+    'trader.trading.pair_prices', 'trader.trading.pair_rate',
     'trader.trading.portfolio', 'trader.trading.position_picture', 'trader.trading.position_sizing',
     'trader.trading.price_unit_registry', 'trader.trading.price_units',
     'trader.trading.proposal',

@@ -61,6 +61,8 @@ from trader.listeners.ibreactive import contract_details_within, IBAIORx, IBAIOR
 from trader.messaging.clientserver import MessageBusServer, MultithreadedTopicPubSub, RPCClient, RPCServer
 from trader.objects import Action, ContractOrderPair, ExecutorCondition
 from trader.trading import price_unit_registry
+from trader.trading.pair_prices import PairPrices
+from trader.trading.pair_rate import dollar_pair
 from trader.trading.book import BookSubject
 from trader.trading.executioner import (
     OrderNotSentRefusal, TradeExecutioner, WorkingOrdersUnreadableError, _working_reduction_quantity,
@@ -69,7 +71,7 @@ from trader.trading.executioner import (
 from trader.trading.executioner import EXCHANGE_RATES_UNREADABLE, exchange_rates_unreadable
 from trader.trading.executioner import order_left_working_line
 from trader.trading.executioner import POSITION_UNREAD, OpeningPositionUnreadError
-from trader.trading.executioner import take_cuts
+from trader.trading.executioner import take_cuts, value_of_an_opening
 from trader.trading.portfolio import Portfolio
 from trader.trading.strategy import Strategy, StrategyConfig, StrategyState
 from typing import Any, Callable, cast, Dict, Iterator, List, NamedTuple, Optional, Tuple, Union
@@ -3649,6 +3651,76 @@ class Trader():
         except (KeyError, TypeError, ValueError, AttributeError):
             return None
 
+    # ------------------------------------------------------------------
+    # The rate of a currency the account states none for (the owner, 2026-12-25): for openings alone. An exit never
+    # comes past these, waits for none of them, and is sized, valued and recorded by ``convert_notional`` as it was.
+    # ------------------------------------------------------------------
+
+    def _pair_prices(self) -> PairPrices:
+        prices: Optional[PairPrices] = self.__dict__.get('_pair_prices_told')
+        if prices is None:
+            prices = self._pair_prices_told = PairPrices(lambda pair, within: self.client.last_daily_price(pair, within), lambda: self._quote_clock())
+        return prices
+
+    def _account_currency(self) -> str:
+        """The currency the account is kept in: that of its NetLiquidation, as ``fx_rates_to_base`` reads it. '' when it is not known."""
+        return next((str(row.currency) for row in self.client.ib.accountValues()
+                     if row.account == self.ib_account and row.tag == 'NetLiquidation' and row.currency and row.currency != 'BASE'), '')
+
+    def convert_at_a_pair_price(self, value: float, currency: str, target: str = 'BASE') -> Optional[float]:
+        """``convert_notional`` for an OPENING that it had no rate for: at IB's last price of the currency against the
+        dollar (``trader.trading.pair_rate``), as far as that has been told. Nothing is asked for here."""
+        try:
+            if not currency or not math.isfinite(value) or value < 0:
+                return None
+            rates = self._pair_prices().beside(self.fx_rates_to_base(), self._account_currency(), currency)
+            converted = value * rates[currency] / (1.0 if target == 'BASE' else rates[target])
+            return converted if math.isfinite(converted) else None
+        except Exception as ex:                 # noqa: BLE001 - no rate, which the caller refuses the opening for
+            logging.debug('no value of an amount in %s by the price of its pair: %s: %s', currency, type(ex).__name__, ex)
+            return None
+
+    def _only_opens_as_read(self, contract: Contract, action: Any, quantity: Any, force_open: bool = False) -> bool:
+        """``_only_opens_at_the_look`` of a position that was READ: one that could not be read is no opening here, for the order may be a close."""
+        return self._only_opens_at_the_look(contract, action, quantity, force_open) and (force_open or self._position_was_read_for(contract))
+
+    def _pair_prices_for(self, contract: Contract, action: Any, quantity: Any, force_open: bool, allow_open: bool) -> Tuple[str, ...]:
+        """The currencies whose price has to be asked for before this order takes the lock: none for an order that is
+        no opening as a whole, none for a currency pair (it is not judged by its value), and none where the account
+        states the rate, which is nearly always so. Never raises."""
+        try:
+            # An amount that is not shares yet opens whatever it comes to, or reduces first: the look at one share says which.
+            if (not allow_open or is_forex(getattr(contract, 'secType', '') or '')
+                    or not self._only_opens_as_read(contract, action, quantity or 1, force_open)):
+                return ()
+            return self._pair_prices().to_ask(self.fx_rates_to_base(), self._account_currency(), contract.currency)
+        except Exception as ex:                 # noqa: BLE001 - it is then valued as it always was
+            logging.debug('whether an order needs the price of a currency pair could not be told: %s: %s', type(ex).__name__, ex)
+            return ()
+
+    def _rate_of_an_amount(self, contract: Contract, action: Any) -> Optional[float]:
+        """What an order given as an amount is turned into shares at: the account's rate, and for one that opens,
+        whatever its size, the price of the pair where the account states none. One that reduces has the account's or none."""
+        rate = self.convert_notional(1.0, contract.currency)
+        if rate is None and not is_forex(contract.secType) and self._only_opens_as_read(contract, action, 1):
+            return self.convert_at_a_pair_price(1.0, contract.currency)
+        return rate
+
+    async def rate_for_an_opening(self, currency: str) -> dict:
+        """What one unit of ``currency`` is worth in the account's, for whoever turns an amount into shares for an
+        OPENING, or says why one was refused: ``{'rate', 'of_the_account', 'price', 'why'}``. ``price`` names the pair's
+        price where the account states no rate; ``why`` says what is missing where there is no rate at all."""
+        currency = str(currency or '').strip().upper()
+        rates = self.fx_rates_to_base()
+        if currency in rates:
+            return {'rate': rates[currency], 'of_the_account': True, 'price': None, 'why': ''}
+        await self._pair_prices().ask(self._pair_prices().to_ask(rates, self._account_currency(), currency))
+        rate, told = self.convert_at_a_pair_price(1.0, currency), self._pair_prices().of(currency)
+        pair = '.'.join(dollar_pair(currency) or ())
+        return {'rate': rate, 'of_the_account': False, 'price': str(told) if told is not None and rate is not None else None,
+                'why': '' if rate is not None else f'the account holds no {currency}, and IB gave no price of {pair} from the last days' if pair
+                else f'{currency or "no name"} is no currency IB lists a pair of'}
+
     def aggregate_position_value(self, contract: Contract, action: str,
                                  quantity: float, order_value: float,
                                  opening_part: bool = False) -> float:
@@ -4517,7 +4589,7 @@ class Trader():
             return False
 
     @asynccontextmanager
-    async def _quote_read_before_the_lock(self, contract: Contract, wanted: bool):
+    async def _quote_read_before_the_lock(self, contract: Contract, wanted: bool, pairs: Tuple[str, ...] = ()):
         """Read the quote of the order that is about to be placed, BEFORE it
         takes the account order lock, and hand it on to the placement (see
         ``_quote_for_order``). Entered first in the ``async with`` that takes
@@ -4535,10 +4607,15 @@ class Trader():
 
         A read that fails is remembered as "no quote" and is not raised: the
         order may turn out, under the lock, to need none.
+
+        ``pairs``: the currencies an opening is valued by the price of
+        (``_pair_prices_for``), asked for beside the quote.
         """
         conid = _conid_or_none(contract)
         nested = getattr(self, '_order_lock_owner', None) is asyncio.current_task()
         if not wanted or nested or conid is None or _handed_on_for(contract) is not None:
+            if pairs and not nested:
+                await self._pair_prices().ask(pairs)
             yield
             return
         tick: Any = None
@@ -4546,6 +4623,7 @@ class Trader():
         # Beside the quote, not after it: what unit the quote is in.
         unit = (asyncio.ensure_future(self._learn_the_price_unit(contract))
                 if price_unit_registry.not_known(contract) else None)
+        priced = asyncio.ensure_future(self._pair_prices().ask(pairs)) if pairs else None
         try:
             with asked_for(ORDER):              # it does not stand behind the quotes of a scan
                 tick = await self.client.get_snapshot(contract)
@@ -4553,6 +4631,8 @@ class Trader():
             error = ex
         if unit is not None:
             await unit
+        if priced is not None:
+            await priced
         if tick is None and error is None:
             error = LookupError('market data answered with no quote')
         streamed = any(self._has_price(self._stream_of(contract), side) for side in ('bid', 'ask', 'last', 'close'))
@@ -5499,6 +5579,8 @@ class Trader():
                 and getattr(self, '_order_lock_owner', None) is not asyncio.current_task()
                 and self._only_opens_at_the_look(contract, action, quantity, False)):
             await self._learn_the_price_unit(contract)
+        if getattr(self, '_order_lock_owner', None) is not asyncio.current_task():
+            await self._pair_prices().ask(self._pair_prices_for(contract, action, quantity, False, True))
         multiplier = TradeExecutioner._multiplier(contract)
 
         # The quote, or nothing: a failed snapshot, a snapshot without the side
@@ -5551,6 +5633,8 @@ class Trader():
             bid, ask, last, close, act, order_type, limit_price, quantity, multiplier,
             anchor=anchor, limit_pushes_up=limit_pushes_up)
         converted = self.convert_notional(notional, contract.currency, target_currency) if evaluable else None
+        if evaluable and converted is None and not is_forex(contract.secType) and self._only_opens_as_read(contract, action, quantity):
+            converted = self.convert_at_a_pair_price(notional, contract.currency, target_currency)
         answer = (converted, True) if converted is not None else (0.0, False)
         # Left for the placement that follows (see _QUOTE_GAP_FOUND), and
         # None when nothing was found: every valuation replaces the last.
@@ -6112,6 +6196,7 @@ class Trader():
                     and self._only_opens_at_the_look(contract, action, quantity, force_open)):
                 await self._learn_the_price_unit(contract)
             _position_picture_wait_is_over()    # this order waits nowhere after this
+        pairs = () if nested else self._pair_prices_for(contract, action, quantity, force_open, allow_open)
         # What the budget match of an approved amount found about the quote
         # it compared the amount on is taken HERE, at the first line that
         # can, and stands for this placement (see _QUOTE_GAP_FOUND): its
@@ -6119,7 +6204,7 @@ class Trader():
         # above, not an argument of the hashed call.
         with _quote_gap_taken_for_the_placement(not nested), \
                 _opening_withheld_for_the_placement(not nested, opening_withheld):
-            async with self._quote_read_before_the_lock(contract, uses_a_quote), self.serialized_orders():
+            async with self._quote_read_before_the_lock(contract, uses_a_quote, pairs), self.serialized_orders():
                 if not nested:
                     self._take_the_newer_streamed_price(contract)
                 result = await self._run_order_intent('expressive', client_intent_id,
@@ -8921,7 +9006,7 @@ class Trader():
                     type(rates_error).__name__, rates_error)
                 return SuccessFail.fail(error=EXCHANGE_RATES_UNREADABLE)
 
-            converted = self.convert_notional(position_value, contract.currency)
+            converted = value_of_an_opening(self, position_value, contract)
             position_value_evaluable = position_value_evaluable and converted is not None
             position_value = converted if converted is not None else 0.0
             try:
@@ -10426,7 +10511,8 @@ class Trader():
         # other request.
         request_notes: List[str] = []
         _REQUEST_NOTES.set(request_notes)
-        async with self._quote_read_before_the_lock(contract, uses_a_quote), self.serialized_orders():
+        pairs = self._pair_prices_for(contract, action, quantity, False, allow_open)
+        async with self._quote_read_before_the_lock(contract, uses_a_quote, pairs), self.serialized_orders():
             self._take_the_newer_streamed_price(contract)
             intent_id = client_intent_id
             if not intent_id and not isinstance(getattr(self, 'duckdb_path', None), str):
@@ -10623,7 +10709,7 @@ class Trader():
             # base-per-instrument rate is the pure, contracted
             # base_amount.local_amount; no usable rate sizes nothing (a
             # missing rate is never a rate of one).
-            local = local_amount(equity_amount, self.convert_notional(1.0, contract.currency))
+            local = local_amount(equity_amount, self._rate_of_an_amount(contract, action))
             if local is None:
                 return rx.throw(ValueError(NO_RATE))
             equity_amount = local

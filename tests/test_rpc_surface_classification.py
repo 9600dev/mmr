@@ -257,6 +257,8 @@ TRADER_ENDPOINTS: Dict[str, Row] = {
     'debug_raw_account_values': _row(READ, 'client.ib.accountValues'),
     'reconcile_with_broker': _row(READ, 'reconcile_with_broker'),                 # report-only
     'get_fx_rates': _row(READ, 'fx_rates_to_base'),
+    # what an OPENING in a currency the account states no rate for is valued at: IB's last price of the pair (2026-12-25)
+    'get_opening_rate': _row(READ, 'rate_for_an_opening'),
     'get_account_values': _row(READ, 'client.ib.accountValues', 'client.ib.managedAccounts', 'ib_account'),
     'get_account_cash_by_currency': _row(
         READ, 'client.ib.accountValues', 'client.ib.managedAccounts', 'ib_account',
@@ -325,7 +327,7 @@ def test_every_endpoint_is_classified(api_class):
 
 def test_the_surface_is_the_size_it_was_counted_at():
     assert {api.__name__: len(_walked(api)) for api in APIS} == {
-        'DataServiceApi': 4, 'StrategyServiceApi': 10, 'TraderServiceApi': 66, 'TriggerServiceApi': 11}
+        'DataServiceApi': 4, 'StrategyServiceApi': 10, 'TraderServiceApi': 67, 'TriggerServiceApi': 11}
 
 
 def test_exactly_two_endpoints_may_open_exposure():
@@ -3040,6 +3042,7 @@ _ARGUMENTS: Dict[str, Any] = {
     'client_intent_id': lambda: 'intent-1',
     'reason': lambda: 'reconciled by hand',
     'viewer': lambda: 'viewer-1',
+    'currency': lambda: 'JPY',
 }
 
 

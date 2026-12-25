@@ -22,7 +22,7 @@ from trader.data.universe import Universe, UniverseAccessor
 from trader.objects import Action, Basket, ContractOrderPair, ExecutorCondition
 from trader.trading import price_unit_registry
 from trader.trading.approved_order import ApprovedOrder, ExitReason, mint_approved_order
-from trader.trading.gate_decision import ORDER_HISTORY_UNREADABLE
+from trader.trading.gate_decision import is_forex, ORDER_HISTORY_UNREADABLE
 from trader.trading.gate_evidence import record_refusal
 from trader.trading.order_identity import has_api_order_id, placed_by
 from trader.trading.order_identity import order_identity
@@ -150,6 +150,16 @@ def exchange_rates_unreadable(trader: 'Trader') -> Optional[Exception]:
     except Exception as ex:
         return ex
     return None
+
+
+def value_of_an_opening(trader: 'Trader', value: float, contract: Contract) -> Optional[float]:
+    """``value`` of an OPENING order in the account's currency: at the rate the account states, else at IB's last price
+    of the currency's pair with the dollar (the owner, 2026-12-25; ``Trader.convert_at_a_pair_price``). None: no rate,
+    which the gate refuses a stock for. A currency pair is not judged by its value and keeps what it had."""
+    converted = trader.convert_notional(value, getattr(contract, 'currency', ''))
+    if converted is None and not is_forex(getattr(contract, 'secType', '') or ''):
+        converted = trader.convert_at_a_pair_price(value, getattr(contract, 'currency', ''))
+    return converted
 
 
 def position_for_the_log(trader: 'Trader', contract: Contract) -> str:
@@ -764,7 +774,10 @@ class TradeExecutioner():
                 self._multiplier(contract),
             )
             priced = notional_evaluable         # False: no price to value it on. True and not converted: no rate.
-            converted = self.trader.convert_notional(notional, getattr(contract, 'currency', '')) if priced else None
+            converted = None
+            if priced:
+                converted = (self.trader.convert_notional(notional, getattr(contract, 'currency', '')) if is_exit
+                             else value_of_an_opening(self.trader, notional, contract))
             notional_evaluable, notional = converted is not None, (converted if converted is not None else 0.0)
             metadata['account'] = self.trader.ib_account
             metadata['notional_currency'] = 'BASE'
@@ -2062,8 +2075,7 @@ class TradeExecutioner():
                     getattr(contract, 'conId', '?'), type(rates_error).__name__, rates_error)
                 return rx.throw(ValueError(EXCHANGE_RATES_UNREADABLE))
             if position_value_hint is not None:
-                position_value_hint = self.trader.convert_notional(
-                    position_value_hint, getattr(contract, 'currency', ''))
+                position_value_hint = value_of_an_opening(self.trader, position_value_hint, contract)
             try:
                 # Said only for the opening part of a position-crossing
                 # order (BUG-426); for any other order the call is the one

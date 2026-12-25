@@ -1309,6 +1309,12 @@ class TraderServiceApi(RPCHandler):
         return self.trader.fx_rates_to_base()
 
     @rpcmethod
+    async def get_opening_rate(self, currency: str) -> dict:
+        """What one unit of ``currency`` is worth in the account's currency for an OPENING: the rate the account
+        states, else IB's last price of the pair (``Trader.rate_for_an_opening``). A read; an exit never asks it."""
+        return await self.trader.rate_for_an_opening(currency)
+
+    @rpcmethod
     def get_account_values(self) -> dict:
         """Return key account values (cash, net liquidation, buying power, etc.).
 
