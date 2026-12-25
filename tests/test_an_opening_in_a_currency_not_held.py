@@ -12,6 +12,7 @@ position, a dollar at 1.40 CAD that the account holds, and 160 yen to the dollar
 from __future__ import annotations
 
 import asyncio
+import contextlib
 import datetime as dt
 import json
 import logging
@@ -112,6 +113,14 @@ def desk(tmp_path):
     yield stack
     stack.close()
     assert stack.under_the_lock == []           # no question while an order of the account holds the others up
+
+
+@contextlib.asynccontextmanager
+async def _taken_for_an_order(trader, contract, action, **how):
+    """What an order does with the price of a pair: asks for it first of all, and may be valued at it later."""
+    await trader._learn_the_price_of_a_pair(contract, action, how.get('may_open', True))
+    async with trader._priced_by_its_pair(contract, action, **how):
+        yield
 
 
 async def _order(stack, path, contract, action, quantity=None, *, amount=None, limit=None):
@@ -397,8 +406,8 @@ async def test_a_fill_of_the_time_that_ib_was_asked_in_is_waited_for(desk, path,
 
 @pytest.mark.asyncio
 @PATHS
-@pytest.mark.parametrize('fails_at', [1, 2, 3])
-async def test_a_line_of_the_log_refuses_no_order(desk, path, fails_at, monkeypatch):
+@pytest.mark.parametrize('fails_at', [1, 2])
+async def test_a_line_of_the_log_refuses_no_order(desk, path, fails_at, monkeypatch, caplog):
     """What it reads of the account raised, and a hundred shares that had their value were refused for it (the critic, 154)."""
     from trader.trading import trading_runtime
     rows, said = desk.trader.client.ib.accountValues, trading_runtime.Trader._say_the_price_of_a_pair
@@ -417,12 +426,68 @@ async def test_a_line_of_the_log_refuses_no_order(desk, path, fails_at, monkeypa
         finally:
             trader.client.ib.accountValues = rows
     monkeypatch.setattr(trading_runtime.Trader, '_say_the_price_of_a_pair', say)
-    assert await _order(desk, path, toyota(), 'BUY', 100) == ([('BUY', 100)], '')
+    with caplog.at_level(logging.INFO):
+        assert await _order(desk, path, toyota(), 'BUY', 100) == ([('BUY', 100)], '')
+    assert 'is valued at the price of its pair (ConnectionError' in caplog.text                 # it did fail there
+
+
+@pytest.mark.asyncio
+@PATHS
+async def test_what_has_become_a_close_while_ib_was_asked_takes_no_quote(desk, path):
+    """Flat when the price of the pair was asked for, 700 held when it came: the order only closes now. It went for a quote all the same, the stop
+    of the 700 filled during it, and the sale of 700 opened a short (the critic, 155). A close uses no quote: 9915150e asked for none."""
+    quotes, read = [], desk.trader.client.get_snapshot
+
+    async def snapshot(*args, **kwargs):
+        quotes.append(args)
+        return await read(*args, **kwargs)
+    desk.trader.client.get_snapshot = snapshot
+    _while_ib_is_asked(desk, lambda: desk.broker.hold(toyota(), 700))
+    assert (await _order(desk, path, toyota(), 'SELL', 700))[0] == [('SELL', 700)]
+    assert desk.asked == [('USD.JPY', 0)] and quotes == []
+
+
+@pytest.mark.asyncio
+@PATHS
+@pytest.mark.parametrize('behind_at_once', [True, False])
+async def test_an_order_has_one_wait_for_its_position(desk, path, monkeypatch, behind_at_once):
+    """A fill before the order, or one of the time in which IB was asked, and more of it during the wait: one bound for all of them (the critic, 157)."""
+    loop, trader = asyncio.get_running_loop(), desk.trader
+    trader._connection_in_force = lambda: True
+    monkeypatch.setattr(type(trader), 'POSITION_PICTURE_WAIT_S', 0.6)
+
+    def reported():
+        desk.broker.hold(toyota(), 300)
+        trader._position_pictures()[TOYOTA] = position_picture.after_position_message(trader._picture_of(TOYOTA), 300.0, trader._picture_clock(), 0.6, 0.25)
+        trader._position_picture_changed()
+    if behind_at_once:
+        _a_fill_of_its_own(desk, 300.0)
+        loop.call_later(0.4, reported)
+    _while_ib_is_asked(desk, lambda: _a_fill_of_its_own(desk, 300.0))        # that is never reported
+    began = loop.time()
+    await _order(desk, path, toyota(), 'BUY', 100)
+    assert (0.35 if behind_at_once else 0.65) < loop.time() - began < 0.9    # 0.1 s for IB and 0.6 for the position, not twice that
+
+
+@pytest.mark.asyncio
+async def test_what_was_told_for_the_order_before_it_prices_one_that_waited(desk):
+    """The second share of a name, a second after the first: it waits for the report, and IB is not asked again."""
+    loop, trader = asyncio.get_running_loop(), desk.trader
+    trader._connection_in_force = lambda: True
+    assert (await _order(desk, 'expressive', toyota(), 'BUY', 100))[0] == [('BUY', 100)]
+
+    def reported():
+        desk.broker.hold(toyota(), 100)
+        trader._position_pictures()[TOYOTA] = position_picture.after_positions_read(100.0)
+        trader._position_picture_changed()
+    _a_fill_of_its_own(desk, 100.0)
+    loop.call_later(0.2, reported)
+    assert await _order(desk, 'expressive', toyota(), 'BUY', 100) == ([('BUY', 100)], '') and len(desk.asked) == 1
 
 
 @pytest.mark.asyncio
 async def test_a_fill_that_is_not_reported_holds_the_price_back_for_the_bound_and_no_longer(desk):
-    async with desk.trader._priced_by_its_pair(toyota(), 'BUY'):
+    async with _taken_for_an_order(desk.trader, toyota(), 'BUY'):
         assert desk.trader.convert_at_a_pair_price(1000.0, toyota()) == pytest.approx(8.75)
         _a_fill_of_its_own(desk, 100.0)
         assert desk.trader.convert_at_a_pair_price(1000.0, toyota()) is None
@@ -450,10 +515,10 @@ async def test_what_an_opening_is_valued_at_is_said_where_it_is_used(desk, path,
 async def test_a_look_before_the_order_says_nothing(desk, caplog):
     """The budget of an approved amount is compared first, in the same words (149)."""
     with caplog.at_level(logging.INFO):
-        async with desk.trader._priced_by_its_pair(toyota(), 'BUY', ahead=True):
+        async with _taken_for_an_order(desk.trader, toyota(), 'BUY', ahead=True):
             assert desk.trader.convert_at_a_pair_price(1000.0, toyota()) == pytest.approx(8.75)
         assert 'is valued at' not in caplog.text
-        async with desk.trader._priced_by_its_pair(toyota(), 'BUY'):
+        async with _taken_for_an_order(desk.trader, toyota(), 'BUY'):
             assert desk.trader.convert_at_a_pair_price(1000.0, toyota()) == desk.trader.convert_at_a_pair_price(1000.0, toyota())
     assert caplog.text.count(SAID) == 1
 
@@ -475,7 +540,7 @@ async def test_a_failure_of_what_the_price_needs_stops_no_order(desk, path, fail
     desk.broker.hold(toyota(), 100)
     looked = []
     desk.trader.client.ib.positions = lambda account='': looked.append(1) or ([] if len(looked) == 1 else listed(account=account) if account else listed())
-    async with desk.trader._priced_by_its_pair(toyota(), 'SELL'):
+    async with _taken_for_an_order(desk.trader, toyota(), 'SELL'):
         pass
     assert len(reads) >= fails_at and len(desk.asked) == asks                # it has failed in there, and stopped nothing
     desk.trader._pair_prices()._told.clear()
@@ -502,12 +567,12 @@ async def test_the_mark_of_an_order_is_gone_after_it(desk):
     assert (await _order(desk, 'expressive', toyota(), 'BUY', 100))[0] == [('BUY', 100)]
     assert trading_runtime._AT_A_PAIR_PRICE.get() is None
     assert desk.trader.convert_at_a_pair_price(1000.0, toyota()) is None
-    async with desk.trader._priced_by_its_pair(toyota(), 'BUY'):
+    async with _taken_for_an_order(desk.trader, toyota(), 'BUY'):
         assert desk.trader.convert_at_a_pair_price(1000.0, toyota()) == pytest.approx(8.75) and desk.trader.convert_at_a_pair_price(1000.0, nestle()) is None
         desk.broker.hold(toyota(), -100)                                     # it covers now
         assert desk.trader.convert_at_a_pair_price(1000.0, toyota()) is None
     desk.broker.hold(toyota(), 0)
-    async with desk.trader._priced_by_its_pair(toyota(), 'BUY', may_open=False):
+    async with _taken_for_an_order(desk.trader, toyota(), 'BUY', may_open=False):
         assert desk.trader.convert_at_a_pair_price(1000.0, toyota()) is None
 
 
@@ -688,6 +753,20 @@ def test_an_approved_amount_of_a_pair_is_sized_as_it_was(tmp_duckdb_path):
     with pytest.raises(ValueError, match='unavailable'):
         mmr._to_base(1.0, 'JPY', mmr._rates_of_an_opening(Forex('EURJPY'), 'BUY'))
     assert not rpc.get_opening_rate.called and mmr._rates_of_an_opening(toyota(), 'BUY')['JPY'] == 0.00875
+
+
+@pytest.mark.parametrize('as_json', [True, False])
+@pytest.mark.parametrize('error, sent', [('Risk gate rejected: no price available to value the position', False),
+                                         ('PARTIAL: flip split: reduction 100 submitted, but the opening remainder of 100 was refused: no price available to value the position', True)])
+def test_nobody_is_told_to_try_again_what_went_out_in_part(monkeypatch, capsys, error, sent, as_json):
+    """`sell 200` beside 100 held: the hundred were sold, and the screen said "Try again", which sells two hundred more (the critic, 156)."""
+    from trader.common.reactivex import SuccessFail
+    asked = []
+    mmr = SimpleNamespace(last_resolved=toyota(), _fx_rates=lambda: {'CAD': 1.0}, opening_rate=lambda currency: asked.append(currency) or NOT_TOLD)
+    monkeypatch.setattr(cli, '_json_mode', as_json)
+    cli._print_direct_order(mmr, SuccessFail.fail(error=error), 'SELL', '7203')
+    said = ''.join(capsys.readouterr())
+    assert len(asked) == (0 if sent else 1) and ('Try again' in ' '.join(said.split())) is not sent
 
 
 @pytest.mark.parametrize('error, asks', [('Risk gate: no price available to value the position', 1),

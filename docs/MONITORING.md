@@ -1214,8 +1214,10 @@ none is an escalation by itself):
   is valued at IB's price of <PAIR>, <price> of <day>` (trader log, INFO; since
   2026-12-25): an opening in a currency the account holds none of, said once an order,
   where the price is used. `there is no exchange rate for an opening in <SYMBOL> (conId
-  <n>): ...` (WARNING) says which price is missing, and the opening is refused with `no
-  price available to value the position`. The same refusal without that line: the order
+  <n>): ...` (WARNING) says which price is missing at that moment; without a rate by its
+  turn the opening is refused with `no price available to value the position`, and with
+  one that the account has told meanwhile it goes out: the receipt says which. The same
+  refusal without that line: the order
   was not known to open and do nothing else (it went through zero, or IB had not
   reported a fill of the last seconds yet), or its quote had no price. The part that
   closes may have gone out (`PARTIAL`): read the receipt, `mmr orders` and the holding

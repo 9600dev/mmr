@@ -4809,10 +4809,10 @@ def _print_direct_order(mmr, result, action: str, symbol: str, stated_month=None
         return [note for note in (_price_unit_note(mmr, symbol), _which_future_note(mmr, symbol, stated_month),
                                   _no_rate_note(mmr, result.error) if rate and not result.is_success() else None,
                                   None if result.is_success() else _price_step_note(mmr, symbol, result.error)) if note]
-    # The rate is asked of the trader. Where a part of the order WAS sent (an exit, beside an opening that was refused) its receipt does not wait for that.
+    # The rate is asked of the trader, and `Try again` is advised. Neither where a part of the order WAS sent: an exit, beside an opening that was refused.
     sent = getattr(result, 'execution_outcome', None) or str(result.error or '').startswith('PARTIAL')
     _print_trade_result(result, action, symbol, mmr, notes(rate=not sent) if _json_mode else ())
-    for note in () if _json_mode else notes(rate=True):
+    for note in () if _json_mode else notes(rate=not sent):
         _print_words(f'  note: {note}', 'yellow')
 
 

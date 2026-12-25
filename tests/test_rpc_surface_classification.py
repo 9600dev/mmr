@@ -186,7 +186,7 @@ TRADER_ENDPOINTS: Dict[str, Row] = {
     'place_expressive_order': _row(
         GATED_OPEN, 'require_proposal_approval', 'duckdb_path', '_tier_notional', 'proposal_ttl',
         # an approved amount in a currency the account holds none of: the price of the pair, 4 s at most (2026-12-25)
-        '_priced_by_its_pair',
+        '_learn_the_price_of_a_pair', '_priced_by_its_pair',
         'split_for_order', 'place_expressive_order', 'routable_contract',
         '_position_picture_behind', '_wait_for_the_position_picture'),      # answer A, as above
     # -- reductions and cancels

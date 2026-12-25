@@ -1017,6 +1017,7 @@ class TraderServiceApi(RPCHandler):
                         # independent snapshots. Valuing at the marketable
                         # side with zero tolerance refused every amount-sized
                         # open on any positive spread and failed the proposal.
+                        await self.trader._learn_the_price_of_a_pair(contract, action)
                         async with self.trader._priced_by_its_pair(contract, action, ahead=True):
                             base, evaluable = await self.trader._tier_notional(
                                 contract, action, quantity, proposal.execution.order_type,

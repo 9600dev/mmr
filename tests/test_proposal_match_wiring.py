@@ -2194,6 +2194,9 @@ class _GateOnlyTrader:
     def valuations(self) -> int:
         return len(self.asked)
 
+    async def _learn_the_price_of_a_pair(self, contract, action):
+        pass
+
     @contextlib.asynccontextmanager
     async def _priced_by_its_pair(self, contract, action, ahead=False):      # (2026-12-25: no currency here is without a rate)
         yield
