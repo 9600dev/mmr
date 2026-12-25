@@ -191,6 +191,16 @@ def test_a_name_that_has_traded_today_is_told_as_it_is_beside_one_that_has_not()
     assert (df.price[STAR], df.volume[STAR], df.price['S02'], df.volume['S02']) == (10.9, 5_000_000, 10.6, 2_000_000)
 
 
+def test_in_the_night_after_a_session_the_volume_is_that_of_the_session(monkeypatch):
+    """IB clears it of what nobody streams, and leaves the last price: every name but the streamed ones fell to the volume floor (2026-12-24, 19:40 in New York)."""
+    ib = Closed(traded=['S01', 'S02'])
+    quotes = ib.get_snapshots_batch
+    monkeypatch.setattr(ib, 'get_snapshots_batch', lambda contracts, delayed: [{**row, 'volume': 0.0} if row['symbol'] == 'S02' else row for row in quotes(contracts, delayed)])
+    scanner = IBIdeaScanner(ib)
+    df = scanner.scan('momentum', 'STK.AU.ASX', top_n=5, etp_mode='none', tickers=['S01', 'S02']).set_index('ticker')
+    assert (df.volume['S01'], df.volume['S02'], df.price['S02']) == (1_000_000, 2_000_000, 10.6) and scanner.session == '2026-12-24'
+
+
 def test_a_quiet_name_without_history_has_the_close_and_never_minus_one():
     scanner = IBIdeaScanner(Closed(no_history=['S02']))
     scanner.scan('momentum', 'STK.AU.ASX', top_n=5, etp_mode='none', tickers=['S01', 'S02'])

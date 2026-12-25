@@ -288,6 +288,28 @@ def test_the_scan_asks_for_it_and_says_which_prices_are_delayed(mmr):
     assert not any('delayed' in each for each in mmr.scan().attrs['warnings'])
 
 
+@pytest.mark.parametrize('quote, volume', [
+    ({'last': 94.07, 'open': 93.61, 'high': float('nan'), 'low': float('nan'), 'volume': 0.0}, None),            # KO in the evening: it had traded all day
+    ({'last': 94.07, 'open': 93.61, 'high': -1, 'low': -1, 'volume': 0.0}, None),
+    ({'last': 94.07, 'open': float('nan'), 'high': float('nan'), 'low': float('nan'), 'volume': 0.0}, 0.0),      # not opened yet
+    ({'last': 94.07, 'open': 93.61, 'high': 94.2, 'low': 93.5, 'volume': 0.0}, 0.0), ({'last': 1.0, 'open': 1.0, 'volume': 0.0}, 0.0),
+    ({'last': 94.07, 'open': 93.61, 'high': float('nan'), 'low': float('nan'), 'volume': 5.0}, 5.0), ({'volume': -1}, None)])
+def test_a_volume_that_ib_has_cleared_is_not_known(quote, volume):
+    from trader.sdk import normalize_ib_quote
+    said = normalize_ib_quote(dict(quote))['volume']
+    assert (None if said != said else said) == volume
+
+
+@pytest.mark.parametrize('idle, says', [(('CIIT', 'IREX', 'QUIET'), 'none of these has been traded today'), (('QUIET',), '1 of these have not been traded today'), ((), None)])
+def test_a_list_of_a_closed_market_says_so(mmr, idle, says):
+    rpc = mmr._test_rpc
+    nothing = dict.fromkeys(('bid', 'ask', 'last', 'open', 'high', 'low'), -1)
+    rpc.get_snapshots_batch.return_value = [{'symbol': row['symbol'], 'conId': row['conId'], 'last': 5.0, 'bid': 4.9, 'ask': 5.1, 'open': 5.0, 'high': 5.2, 'low': 4.8, 'close': 4.9, 'volume': 10.0,
+                                             **({**nothing, 'volume': 0.0} if row['symbol'] in idle else {})} for row in ROWS]
+    said = [each for each in mmr.scan().attrs['warnings'] if 'traded today' in each]
+    assert [each.startswith(says) for each in said] == ([True] if says else [])
+
+
 def test_what_ib_says_of_the_scan_is_a_warning_and_no_column(mmr, monkeypatch):
     rpc = mmr._test_rpc
     rpc.scanner_data.return_value[0]['ib_says'] = 'not precise (error 492)'

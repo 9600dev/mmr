@@ -1504,9 +1504,9 @@ def _is_price(value: Any) -> bool:
 
 
 def _as_the_last_session(snap: Dict[str, Any], bars: List[Dict[str, Any]]) -> Dict[str, Any]:
-    """The snapshot of a name that has not traded today as it would have been at the end of its last session (``of_session``: which); as it is where
-    there are no two daily bars to tell it from, or where it has traded."""
-    if _is_price(snap.get('last')) or _is_price(snap.get('volume')) or len(bars) < 2 or not (_is_price(bars[-1].get('close')) and _is_price(bars[-2].get('close'))):
+    """The snapshot of a name without a volume as it was at the end of its last session (``of_session``: which); as it is where there are no two
+    daily bars to tell it from, or where it has one."""
+    if _is_price(snap.get('volume')) or len(bars) < 2 or not (_is_price(bars[-1].get('close')) and _is_price(bars[-2].get('close'))):
         return snap
     last = bars[-1]
     return {**snap, 'last': last['close'], 'of_session': str(last.get('date'))[:10],
@@ -1777,10 +1777,10 @@ class IBIdeaScanner:
                     else:
                         history_failures.append((sym, 'no bars returned'))
 
-        # 3a. A name that has not traded today (before the open, on a holiday) has a
-        #     snapshot of NaN and of a volume of 0, and every one of them fell to the
-        #     volume floor. It is told as the session before was, from its daily bar.
-        quiet = {str(snap.get('symbol')) for snap in snapshots if not _is_price(snap.get('last')) and not (_is_price(snap.get('volume')))}
+        # 3a. A name without a volume (before the open, on a holiday, and in the night after
+        #     a session, when IB has cleared it) fell to the volume floor, as every other
+        #     name of its market did. It is told as its last session was, from the daily bar.
+        quiet = {str(snap.get('symbol')) for snap in snapshots if not _is_price(snap.get('volume'))}
         if quiet:
             _fetch_history([c for c in contracts if c.symbol in quiet][:self.HISTORY_FETCHES])
             snapshots = [_as_the_last_session(snap, history_map.get(str(snap.get('symbol')), [])) for snap in snapshots]

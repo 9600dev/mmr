@@ -519,7 +519,10 @@ def normalize_ib_quote(q: dict) -> dict:
             q[price_key] = p
     if 'volume' in q:
         v = _num(q.get('volume'))
-        q['volume'] = v if v >= 0 else float('nan')
+        # An open and no high: it has traded today, and the volume of 0 beside them is IB's word for one that it
+        # does not have now. KO and a share up 96% read 0 on the evening of 2026-12-24.
+        cleared = v == 0 and _num(q.get('open')) > 0 and 'high' in q and _m.isnan(_num(q['high'])) and _m.isnan(_num(q.get('low')))
+        q['volume'] = v if v >= 0 and not cleared else float('nan')
     prev = q.get('close', float('nan'))
     last = q.get('last', float('nan'))
     q['previous_close'] = prev
@@ -8315,6 +8318,10 @@ class MMR:
             old = [str(c.symbol) for c in contracts if quotes.get(c.conId, {}).get('market_data')]
             if old:
                 warnings.append(f'{"all" if len(old) == len(contracts) else len(old)} of these prices are delayed by 15 minutes or more: this account has no live data for them')
+            idle = [c for c in contracts if c.conId in quotes and not any(quotes[c.conId].get(name, 0) > 0 for name in ('last', 'bid', 'ask'))]
+            if idle:
+                warnings.append(f'{"none" if len(idle) == len(contracts) else f"{len(idle)}"} of these {"has" if len(idle) == len(contracts) else "have not"} been traded today: '
+                                'their market has not opened or is closed (`market-hours --sessions`)')
             missing = [c for c in contracts if c.conId not in quotes]
             if missing and not any('enrichment failed' in each for each in warnings):
                 why = why_no_quote(self._rpc, missing[0], True)
