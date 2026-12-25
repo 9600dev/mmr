@@ -298,3 +298,15 @@ def test_a_name_that_answers_when_it_is_asked_again_is_not_said_to_have_no_price
     client = MagicMock()
     client.rpc.return_value.get_snapshot.return_value = answer
     assert why_no_quote(client, object(), True) == says
+
+
+def test_every_reason_is_told_where_no_name_is_left(monkeypatch):
+    """KO without a history hid that AAPL has a price when it is asked again (the critic)."""
+    ib = Closed(no_history=['S01'])
+    quotes = ib.get_snapshots_batch
+    monkeypatch.setattr(ib, 'get_snapshots_batch', lambda contracts, delayed: [row if row['symbol'] == 'S01' else {**row, 'volume': 5e6} for row in quotes(contracts, delayed)])
+    monkeypatch.setattr(ib, 'get_snapshot', lambda contract, delayed: SimpleNamespace(last=218.0, bid=None, ask=None), raising=False)
+    with pytest.raises(IdeaScannerError) as refused:
+        IBIdeaScanner(ib).scan('momentum', 'STK.AU.ASX', etp_mode='none', tickers=['S01', 'S02', 'S03'])
+    said = str(refused.value)
+    assert 'S01: not scored: IB has no volume of today' in said and 'S02: not scored: IB gave no price for it in the list - it has a price now' in said and 'S03: not scored: IB gave no price for it in the list' in said

@@ -23,7 +23,7 @@ def test_a_word_that_is_no_command_is_answered_with_the_one_that_is(capsys, type
     assert says in _refused(capsys, *typed.split())
 
 
-@pytest.mark.parametrize('typed', ['flatten AAPL', 'liquidate AAPL --yes', 'sell-all AAPL', 'panic AAPL MSFT', 'flatten --conid=265598', 'flatten --conid 265598', 'flatten AAPL --quantity=10', 'flatten --dry-run'])
+@pytest.mark.parametrize('typed', ['flatten AAPL', 'liquidate AAPL --yes', 'sell-all AAPL', 'panic AAPL MSFT', 'flatten --conid=265598', 'flatten --conid 265598', 'flatten AAPL --quantity=10', 'flatten --dry-run', '--dry-run flatten AAPL', '--conid=265598 flatten', 'close-position MSFT'])
 def test_who_names_one_position_is_not_sent_to_close_all_of_them(capsys, typed):
     """`flatten AAPL` was answered with `close-all-positions`, which cancels every order and closes every position (the critic)."""
     said = _refused(capsys, *typed.split())
@@ -32,17 +32,23 @@ def test_who_names_one_position_is_not_sent_to_close_all_of_them(capsys, typed):
 
 @pytest.mark.parametrize('typed, says', [
     ('flatten AAPL --quantity=10', '`close SYMBOL`'), ('flatten --conid 265598', '`close SYMBOL`'), ('quote BHP --exchange=ASX --currency=AUD', '`snapshot SYMBOL`'),
-    ('ticks EURUSD --sectype=CASH', '`recent SYMBOL --ticks`')])
+    ('ticks EURUSD --sectype=CASH', '`recent SYMBOL --ticks`'), ('--quantity=10 flatten AAPL', '`close SYMBOL`'), ('--exchange=ASX quote BHP', '`snapshot SYMBOL`'), ('--json quote AAPL', '`snapshot AAPL`')])
 def test_no_name_is_filled_in_where_the_advice_would_leave_out_what_else_was_typed(capsys, typed, says):
     """`close AAPL` is the whole holding, and `snapshot BHP` another listing than the one that was asked for (the critic)."""
     assert f'did you mean {says}' in _refused(capsys, *typed.split())
+
+
+def test_who_names_one_order_is_not_sent_to_cancel_all_of_them(capsys):
+    """`cancel-all` asks nothing before it cancels every order, and was proposed for `cancel-order 35` (the critic, 2026-12-24)."""
+    said = _refused(capsys, 'cancel-order', '35')
+    assert 'cancel-all' not in said and '`cancel ORDER`' in said and '`cancel-all`' in _refused(capsys, 'cancelall')
 
 
 def test_the_arguments_can_be_any_iterable():
     assert cli.build_parser().parse_args(iter(['cancel', '35'])).order_id == 35
 
 
-@pytest.mark.parametrize('typed', ['options AAPL --exchange SMART', 'forex EUR JPY --source ib', 'forex EUR', 'forex EUR JPY GBP', 'history 7203', 'options AAPL MSFT', 'forex USDJPYX'])
+@pytest.mark.parametrize('typed', ['options AAPL --exchange SMART', 'options --expiration=2027-01-15 AAPL', 'forex EUR JPY --source ib', 'forex EUR', 'forex EUR JPY GBP', 'history 7203', 'options AAPL MSFT', 'forex USDJPYX'])
 def test_what_the_other_command_could_not_say_whole_is_not_proposed(capsys, typed):
     """`forex EUR JPY` was sent to `forex snapshot EUR`, which is EURUSD (the critic)."""
     said = _refused(capsys, *typed.split())
@@ -62,5 +68,5 @@ def test_every_command_that_is_named_is_one_and_none_of_the_words_is():
             ('options', 'AAPL'), ('opt', 'AAPL270319C00250000'), ('fx', 'EURUSD'), ('history', 'AAPL'), ('data', 'AAPL'), ('u', 'sp500'), ('group', 'tech'))}:
         words = named.replace('SYMBOL', 'AAPL').split()
         assert words[0] in commands
-        if words[0] not in ('propose', 'buy', 'sell', 'protect'):              # these want a size or a price as well
+        if words[0] not in ('propose', 'buy', 'sell', 'protect', 'cancel'):    # these want a size, a price or a number as well
             parser.parse_args(words)

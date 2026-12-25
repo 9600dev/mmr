@@ -1297,7 +1297,7 @@ _MEANT_BY = {
         'pnl profit profits performance': ('portfolio', 'strategies pnl'), 'balance cash money funds buying-power': ('account', 'portfolio-snapshot'),
         'quote price last': ('snapshot SYMBOL', 'glance SYMBOL'), 'holdings holding': ('portfolio',), 'chart graph trend': ('glance SYMBOL', 'recent SYMBOL'),
         'bars candles': ('recent SYMBOL',), 'ticks tape': ('recent SYMBOL --ticks',), 'hours calendar market markets open': ('market-hours', 'market-hours --sessions'), 'stop stop-loss stoploss trail': ('protect SYMBOL',),
-        'sellall sell-all liquidate flatten panic': ('close SYMBOL', 'close-all-positions'), 'order trade': ('propose', 'buy', 'sell', 'orders'), 'lookup search find symbol contract': ('resolve SYMBOL',),
+        'sellall sell-all liquidate flatten panic': ('close SYMBOL', 'close-all-positions'), 'close-position exit-position': ('close SYMBOL',), 'cancel-order': ('cancel ORDER', 'orders'), 'order trade': ('propose', 'buy', 'sell', 'orders'), 'lookup search find symbol contract': ('resolve SYMBOL',),
         'screener screen gainers': ('scan', 'movers', 'ideas'), 'losers': ('scan losers', 'movers --losers'), 'limits': ('risk',), 'alert alerts watchlist trigger': ('triggers', 'watch SYMBOL')}.items() for word in words.split()}
 
 
@@ -1360,7 +1360,8 @@ class _CommandParser(argparse.ArgumentParser):
             return None
         choices = [choice.strip().strip("'") for choice in read.group(3).split(',')]
         word = read.group(2).lower()
-        after = self._typed[self._typed.index(read.group(2)) + 1:] if read.group(2) in self._typed else []
+        at = self._typed.index(read.group(2)) if read.group(2) in self._typed else len(self._typed)
+        after = [*(each for each in self._typed[:at] if each not in ('--json', '--debug', '-d')), *self._typed[at + 1:]]        # what else was typed, wherever it stands
         # An option says which listing, how much or a dry run: a command that leaves it out is another one, so then no name is filled in.
         names = after if not any(each.startswith('-') for each in after) else ['', '']
         verb = None if difflib.get_close_matches(word, choices, n=1) else _the_verb_for(self.prog.removeprefix('mmr '), [read.group(2), *names])
@@ -1369,10 +1370,11 @@ class _CommandParser(argparse.ArgumentParser):
         if len(choices) <= 8:
             return None
         if self.prog == 'mmr' and word in _MEANT_BY:
-            meant = [command.replace('SYMBOL', names[0]) if len(names) == 1 and re.fullmatch(r'[\w.:-]+', names[0]) else command for command in _MEANT_BY[word]
-                     if not (after and command == 'close-all-positions')]           # whoever says more does not mean all of them
+            meant = [command.replace('SYMBOL', names[0]) if len(names) == 1 and re.fullmatch(r'[\w.:-]+', names[0]) else command for command in _MEANT_BY[word]]
         else:
             meant = [word] if word in choices else difflib.get_close_matches(word, choices, n=3)
+        if after:                                            # whoever names a position or an order does not mean all of them: `cancel-order 35`
+            meant = [command for command in meant if command not in ('close-all-positions', 'cancel-all')]
         listing = '`help`' if self.prog == 'mmr' else f'`{self.prog} --help`'
         return (f'{read.group(1)}' + (f' - did you mean {" or ".join(f"`{m}`" for m in meant)}?' if meant else ' -')
                 + f' {listing} lists them')

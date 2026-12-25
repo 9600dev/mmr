@@ -48,6 +48,9 @@ def data_route(valid_exchanges: Any, listing: str) -> str:
     return listing
 
 
+ANSWERS_ALONE = 'it has a price now, asked for by itself: look again'
+
+
 def why_no_quote(rpc: Any, contract: Any, delayed: bool) -> str:
     """IB's reason for giving no quote for ``contract``, or '' when it has none
     to give. The batch of quotes leaves a refused name out and says nothing
@@ -59,7 +62,7 @@ def why_no_quote(rpc: Any, contract: Any, delayed: bool) -> str:
     except Exception as ex:
         return refusal_in_words(ex) or ''
     if any(_is_price(getattr(quote, name, None)) for name in ('last', 'bid', 'ask')):
-        return 'it has a price now, asked for by itself: look again'
+        return ANSWERS_ALONE
     return ''
 
 
@@ -167,9 +170,13 @@ def _names_not_answered(asked: Optional[List[str]], candidates: List[Dict[str, A
         for name in dict.fromkeys(asked) if name.upper() not in answered and name not in said]
     if not candidates:
         names = [row['ticker'] for row in incomplete]
+        by_reason: Dict[str, List[str]] = {}
+        for row in incomplete:
+            by_reason.setdefault(row['reason'], []).append(row['ticker'])
+        why = [reason if len(by_reason) == 1 else f'{", ".join(of[:10])}{", ..." if len(of) > 10 else ""}: {reason}' for reason, of in by_reason.items()]
         raise IdeaScannerError(
             f'none of the {len(names)} name(s) asked for could be looked at '
-            f'({", ".join(names[:10])}{", ..." if len(names) > 10 else ""}): {incomplete[0]["reason"]}')
+            f'({", ".join(names[:10])}{", ..." if len(names) > 10 else ""}): {"; ".join(why[:5])}')
 
 
 def _best_by_score(candidates: List[Dict[str, Any]], score_fn: Callable[[Dict], tuple],
@@ -1815,8 +1822,9 @@ class IBIdeaScanner:
         priced = {c['ticker'] for c in ranked}
         unpriced = [c for c in contracts if c.symbol not in priced]
         why = why_no_quote(self._rpc, unpriced[0], True) if unpriced else ''
-        self.incomplete += [{'ticker': c.symbol, 'reason': 'not scored: IB gave no price for it'
-                             + (f' - of {unpriced[0].symbol} it says: {why}' if why else '')}
+        again = why == ANSWERS_ALONE                         # that is of the one that was asked for again
+        self.incomplete += [{'ticker': c.symbol, 'reason': 'not scored: IB gave no price for it in the list'
+                             + (f' - {why}' if again and c is unpriced[0] else f' - of {unpriced[0].symbol} it says: {why}' if why and not again else '')}
                             for c in unpriced]
         _names_not_answered([c.symbol for c in contracts] or [row['ticker'] for row in self.incomplete], ranked, self.incomplete, 'IB')
         self.looked_at, self.removed = len(ranked), {}
