@@ -1291,6 +1291,20 @@ def _add_commission_argument(parser: argparse.ArgumentParser) -> None:
                              'currency each instrument trades in')
 
 
+#: what a person or an LLM types first, and which command that is: `quote` was asked whether it meant `quit`. Said, never run.
+_MEANT_BY = {
+    word: commands for words, commands in {
+        'pnl profit profits performance': ('portfolio', 'strategies pnl'), 'balance cash money funds buying-power': ('account', 'portfolio-snapshot'),
+        'quote price last': ('snapshot SYMBOL', 'glance SYMBOL'), 'holdings holding': ('portfolio',), 'chart graph trend': ('glance SYMBOL', 'recent SYMBOL'),
+        'bars candles ticks tape': ('recent SYMBOL',), 'hours calendar market markets open': ('market-hours', 'market-hours --sessions'), 'stop stop-loss stoploss trail': ('protect SYMBOL',),
+        'sellall sell-all liquidate flatten panic': ('close-all-positions',), 'order trade': ('propose', 'buy', 'sell', 'orders'), 'lookup search find symbol contract': ('resolve SYMBOL',),
+        'screener screen gainers losers': ('scan', 'movers', 'ideas'), 'limits': ('risk',), 'alert alerts watchlist trigger': ('triggers', 'watch SYMBOL')}.items() for word in words.split()}
+
+#: a command that wants a verb and was given a name: `options AAPL`
+_VERB_FOR_A_NAME = {'mmr options': 'options chain {}', 'mmr opt': 'options chain {}', 'mmr forex': 'forex snapshot {}', 'mmr fx': 'forex snapshot {}', 'mmr history': 'data query {}',
+                    'mmr data': 'data query {}', 'mmr universe': 'universe show {}', 'mmr u': 'universe show {}', 'mmr group': 'group show {}'}
+
+
 class _CommandParser(argparse.ArgumentParser):
     """argparse's parser, which remembers what it refused a command line for:
     ``--json`` owes a document for that too. Its sub-parsers are of this class."""
@@ -1331,10 +1345,12 @@ class _CommandParser(argparse.ArgumentParser):
         if read is None:
             return None
         choices = [choice.strip().strip("'") for choice in read.group(3).split(',')]
+        word = read.group(2).lower()
+        if self.prog in _VERB_FOR_A_NAME and re.fullmatch(r'[\w.:-]+', word) and not difflib.get_close_matches(word, choices, n=1):
+            return f'{message} - did you mean `{_VERB_FOR_A_NAME[self.prog].format(read.group(2))}`?'
         if len(choices) <= 8:
             return None
-        word = read.group(2).lower()
-        meant = [word] if word in choices else difflib.get_close_matches(word, choices, n=3)
+        meant = [word] if word in choices else list(_MEANT_BY.get(word, ())) if self.prog == 'mmr' and word in _MEANT_BY else difflib.get_close_matches(word, choices, n=3)
         listing = '`help`' if self.prog == 'mmr' else f'`{self.prog} --help`'
         return (f'{read.group(1)}' + (f' - did you mean {" or ".join(f"`{m}`" for m in meant)}?' if meant else ' -')
                 + f' {listing} lists them')
