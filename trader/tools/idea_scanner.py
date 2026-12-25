@@ -1498,6 +1498,21 @@ def parse_report_snapshot(xml_str: str) -> Dict[str, Any]:
     return data
 
 
+def _is_price(value: Any) -> bool:
+    """IB's words for a value that it does not have are NaN and -1, and both are true."""
+    return isinstance(value, (int, float)) and math.isfinite(value) and value > 0
+
+
+def _as_the_last_session(snap: Dict[str, Any], bars: List[Dict[str, Any]]) -> Dict[str, Any]:
+    """The snapshot of a name that has not traded today as it would have been at the end of its last session (``of_session``: which); as it is where
+    there are no two daily bars to tell it from, or where it has traded."""
+    if _is_price(snap.get('last')) or _is_price(snap.get('volume')) or len(bars) < 2 or not (_is_price(bars[-1].get('close')) and _is_price(bars[-2].get('close'))):
+        return snap
+    last = bars[-1]
+    return {**snap, 'last': last['close'], 'of_session': str(last.get('date'))[:10],
+            **{name: last.get(name) for name in ('open', 'high', 'low', 'volume')}}
+
+
 def _bar_of_the_day_before(bars: List[Dict[str, Any]], ib_close: Any, exchange: str,
                            now: Optional[pd.Timestamp] = None) -> Dict[str, Any]:
     """The daily bar that a quote's change is measured from: the last or the one before.
@@ -1736,12 +1751,47 @@ class IBIdeaScanner:
             self._rpc.rpc(return_type=list[dict]).get_snapshots_batch(contracts, True)
         )
 
+        history_map: Dict[str, list[dict]] = {}
+        history_failures: list = []
+
+        def _fetch_one(contract):
+            try:
+                bars = consume(
+                    self._rpc.rpc(return_type=list[dict]).get_history_bars(contract, '60 D', '1 day')
+                )
+                return (contract.symbol, bars, None)
+            except Exception as ex:
+                return (contract.symbol, None, ex)
+
+        def _fetch_history(wanted: list) -> None:
+            if not wanted:
+                return
+            with ThreadPoolExecutor(max_workers=8) as pool:
+                for fut in as_completed([pool.submit(_fetch_one, c) for c in wanted]):
+                    sym, bars, ex = fut.result()
+                    if ex is not None:
+                        history_failures.append((sym, str(ex)))
+                        logger.warning('history fetch failed for %s: %s', sym, ex)
+                    elif bars:
+                        history_map[sym] = bars
+                    else:
+                        history_failures.append((sym, 'no bars returned'))
+
+        # 3a. A name that has not traded today (before the open, on a holiday) has a
+        #     snapshot of NaN and of a volume of 0, and every one of them fell to the
+        #     volume floor. It is told as the session before was, from its daily bar.
+        quiet = {str(snap.get('symbol')) for snap in snapshots if not _is_price(snap.get('last')) and not (_is_price(snap.get('volume')))}
+        if quiet:
+            _fetch_history([c for c in contracts if c.symbol in quiet][:self.HISTORY_FETCHES])
+            snapshots = [_as_the_last_session(snap, history_map.get(str(snap.get('symbol')), [])) for snap in snapshots]
+            self.session = max((snap['of_session'] for snap in snapshots if snap.get('of_session')), default=None)
+
         # 3b. Rank EVERY name on its snapshot (IB's close there is the previous
         #    one) and keep the best that history can be fetched for. The
         #    change and relative-volume bounds wait for the history.
         from trader.trading.trading_filter import TradingFilter
         tf = TradingFilter.load()
-        ranked = self._build_candidates(snapshots, {})
+        ranked = self._build_candidates(snapshots, history_map)            # of the quiet ones alone, so far
         priced = {c['ticker'] for c in ranked}
         unpriced = [c for c in contracts if c.symbol not in priced]
         why = why_no_quote(self._rpc, unpriced[0], True) if unpriced else ''
@@ -1768,30 +1818,9 @@ class IBIdeaScanner:
         #    Was sequential: 30 fetches × ~0.5s = 15s of pure wait, the
         #    main reason a 50-symbol scan took ~20s end-to-end. With an
         #    8-way pool it drops to ~3-4s.
-        history_map: Dict[str, list[dict]] = {}
-        history_failures: list = []
-
-        def _fetch_one(contract):
-            try:
-                bars = consume(
-                    self._rpc.rpc(return_type=list[dict]).get_history_bars(contract, '60 D', '1 day')
-                )
-                return (contract.symbol, bars, None)
-            except Exception as ex:
-                return (contract.symbol, None, ex)
-
-        if contracts:
-            with ThreadPoolExecutor(max_workers=8) as pool:
-                futures = {pool.submit(_fetch_one, c): c for c in contracts}
-                for fut in as_completed(futures):
-                    sym, bars, ex = fut.result()
-                    if ex is not None:
-                        history_failures.append((sym, str(ex)))
-                        logger.warning('history fetch failed for %s: %s', sym, ex)
-                    elif bars:
-                        history_map[sym] = bars
-                    else:
-                        history_failures.append((sym, 'no bars returned'))
+        failed = {sym for sym, _why in history_failures}
+        _fetch_history([c for c in contracts if c.symbol not in history_map and c.symbol not in failed])
+        history_failures = [(sym, why) for sym, why in history_failures if sym in chosen]
 
         # When every history fetch fails, indicators will be None and scoring
         # becomes meaningless — better to fail than return nonsense rankings.
@@ -2006,10 +2035,10 @@ class IBIdeaScanner:
                 continue
             seen.add(symbol)
 
-            price = snap.get('last') or snap.get('close') or 0.0
-            if not price or price != price:  # NaN check
-                price = snap.get('bid') or snap.get('ask') or 0.0
-            if not price or price != price:
+            # IB's words for "no price" are NaN and -1, and both are true: on a day without
+            # trading every name of Sydney was taken out as "price below 5" (2026-12-25 there).
+            price = next(filter(_is_price, map(snap.get, ('last', 'close', 'bid', 'ask'))), None)
+            if price is None:
                 continue
 
             volume = snap.get('volume') or 0
@@ -2024,7 +2053,7 @@ class IBIdeaScanner:
             prev_close = snap.get('close') or 0.0
             prev_volume = 0
             if len(bars) >= 2:
-                prev_bar = _bar_of_the_day_before(bars, snap.get('close'), snap.get('exchange', ''))
+                prev_bar = bars[-2] if snap.get('of_session') else _bar_of_the_day_before(bars, snap.get('close'), snap.get('exchange', ''))
                 prev_close = _close_of(prev_bar, snap.get('close'), beside=bars[-1 if prev_bar is bars[-2] else -2])
                 prev_volume = prev_bar.get('volume', 0) or 0
 

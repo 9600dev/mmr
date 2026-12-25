@@ -19610,10 +19610,10 @@ def _handle_ideas(mmr: MMR, args: argparse.Namespace):
                           f"leveraged/inverse list was applied.[/yellow]")
 
     session = (looked_at or {}).get('session')
-    if session and session < _new_york_day():
+    if session and (args.location or session < _new_york_day()):
         # Before the open a gap of yesterday read as one of this morning.
-        console.print(f'[dim]Prices, changes and gaps are those of the session of {escape(str(session))}; '
-                      f'`--source massive` has the pre-market from 04:00 New York.[/dim]')
+        console.print(f'[dim]Prices, changes and gaps are those of the session of {escape(str(session))}'
+                      + ('; `--source massive` has the pre-market from 04:00 New York.' if not args.location else ': nothing was traded since.') + '[/dim]')
 
     delayed = (looked_at or {}).get('delayed')
     if delayed:
