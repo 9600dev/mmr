@@ -33,6 +33,7 @@ from trader.triggers.conditions import figure, seconds
 EXAMPLES = '''Examples:
   triggers add breakout --price "AAPL above 200" --currency USD --expires 6h --ask "Does the breakout hold? Buy or leave it."
   triggers add band --price "AAPL above 200" --price "AAPL below 180" --currency USD --expires 1d      # either
+  triggers add holds --price "AAPL above 200 for 5m" --currency USD --expires 6h      # it gets there and stays for five minutes
   triggers add drop --price "SPY falls 0.5% within 10m" --currency USD --expires 5d --repeat   # from its highest in ten minutes
   triggers add ends --order any --expires 5d --repeat                    # an order ended: filled, cancelled, rejected
   triggers add pain --position "any loses 5%" --expires 5d --repeat --cooldown 1h
@@ -93,8 +94,9 @@ def _three(text: str, what: str, tests: Dict[str, str], subject: str) -> Dict[st
 
 def _price(text: str) -> Dict[str, Any]:
     what, joined, within = str(text).partition(' within ')
+    what, stays, how_long = (what, '', '') if joined else what.partition(' for ')
     read = _three(what, 'a price', {'above': 'above', 'below': 'below', 'moves': 'moves_pct', 'falls': 'falls_pct', 'rises': 'rises_pct'}, 'AAPL')
-    return {'price': read['subject'], read['test']: read['number'], **({'within': within.strip()} if joined else {})}
+    return {'price': read['subject'], read['test']: read['number'], **({'within': within.strip()} if joined else {'for': how_long.strip()} if stays else {})}
 
 
 def _position(text: str) -> Dict[str, Any]:
@@ -156,7 +158,7 @@ def add_parser(sub: Any, formatter: Any) -> None:
     add = action('add', 'Register a trigger')
     add.add_argument('name', help='A name to find it by')
     add.add_argument('--when', type=_document, action='append', help='The condition in JSON, or @FILE')
-    add.add_argument('--price', dest='when', type=_price, action='append', help='"AAPL above 200", "AAPL below 180", "AAPL moves 3%%", "AAPL falls 1%% within 10m" (from its highest in that time; "moves" either way), "AAPL rises 2%%" (from its lowest since then)')
+    add.add_argument('--price', dest='when', type=_price, action='append', help='"AAPL above 200", "AAPL below 180", "AAPL above 200 for 5m" (and not under it again in that time), "AAPL moves 3%%", "AAPL falls 1%% within 10m" (from its highest in that time; "moves" either way), "AAPL rises 2%%" (from its lowest since then)')
     add.add_argument('--signal', dest='when', type=lambda text: {'signal': text}, action='append', help='A strategy, a pattern like orb_*, or any')
     add.add_argument('--order', dest='when', type=_order, action='append', help='filled, cancelled, rejected, any of the three, or partly_filled; with a symbol: "filled AAPL"; or of one order: "filled #1934"')
     add.add_argument('--at', dest='when', type=_at, action='append', help='"close-10m NYSE", "open+5m ASX", "15:50 NYSE", "08:00 Europe/London", "every 30m NYSE", or a date and time with its zone')
@@ -327,7 +329,8 @@ def document_in_words(node: Any, whose: bool = False) -> str:
     if 'after' in node:
         return f'{inner(node["after"])} and no {inner(node["unless"])}{within}'
     kind = next((each for each in ('price', 'signal', 'order', 'position', 'time') if each in node), next(iter(node)))
-    rest = ' '.join(f'#{value}' if key == 'order_id' else f'{key.replace("_pct", "")} {value if isinstance(value, int) else figure(value)}{"%" if key.endswith("_pct") else ""}' if isinstance(value, (int, float)) else str(value)
+    node = {**node, 'for': f'{node["for"]}s'} if isinstance(node.get('for'), (int, float)) else node
+    rest = ' '.join(f'#{value}' if key == 'order_id' else f'{key.replace("_pct", "")} {value if isinstance(value, int) else figure(value)}{"%" if key.endswith("_pct") else ""}' if isinstance(value, (int, float)) else f'for {value}' if key == 'for' else str(value)
                     for key, value in node.items() if key not in (kind, 'within')) + within
     return ' '.join(part for part in ({'price': '', 'position': 'holding', 'time': 'it is'}.get(kind, kind), str(node[kind]), rest) if part)
 

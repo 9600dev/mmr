@@ -649,7 +649,7 @@ class TriggerService:
         until = self.loop.time() + 5.0
         while any(str(leaf.index) not in trigger.watched for leaf in prices) and self.loop.time() < until:
             await asyncio.sleep(0.1)
-        notes = await self._which_are_there(trigger)
+        notes, against = await self._which_are_there(trigger), conditions.stand_against(trigger.tree)
         for leaf in prices:
             listing = trigger.spec['listings'][str(leaf.index)]
             value, instrument = trigger.watched.get(str(leaf.index)), instrument_of(listing)
@@ -659,7 +659,7 @@ class TriggerService:
                 notes.append(f'{what}: no price has come yet (is its market open, and has the account its data?)')
             elif leaf.index in trigger.states:
                 notes.append(f'{what} is at {conditions.figure(value)}: {conditions.leaf_in_words(leaf)} is {"so" if conditions.is_there(leaf, value) else "not so"} now')
-            elif conditions.is_there(leaf, value):
+            elif conditions.is_there(leaf, value) and leaf.index not in against:
                 notes.append(f'{what} is at {conditions.figure(value)}, {leaf.test} {conditions.figure(leaf.level)} already: it fires when it comes back there')
             else:
                 notes.append(f'{what} is at {conditions.figure(value)}')

@@ -51,7 +51,7 @@ def test_joins_nest_and_number_their_leaves():
     ('AAPL > 200', 'is an object like'), ({}, 'state one of "any"'), ({'price': 'AAPL'}, 'state one of "above", "below", "moves_pct"'),
     ({'price': 'AAPL', 'above': 200, 'below': 100}, 'not above and below'), ({'price': 'AAPL', 'above': '200'}, 'a number above 0'),
     ({'price': 'AAPL', 'above': math.nan}, 'a number above 0'), ({'price': 'AAPL', 'above': True}, 'a number above 0'), ({'price': '', 'above': 1}, 'names nothing'),
-    ({'price': 'AAPL', 'above': 200, 'for': '5m'}, "'for' is not understood beside \"price\""), ({'signal': 'a', 'action': 'HOLD'}, 'BUY or SELL'),
+    ({'price': 'AAPL', 'above': 200, 'volume': 5}, "'volume' is not understood beside \"price\""), ({'signal': 'a', 'action': 'HOLD'}, 'BUY or SELL'),
     ({'order': 'gone'}, 'filled, cancelled, rejected, partly_filled, or any'), ({'all': [A, B]}, 'needs a "within"'), ({'all': [A], 'within': 5}, 'two conditions or more'),
     ({'any': [A, B], 'within': 5}, "'within' is not understood beside \"any\""), ({'count': A, 'within': 5}, 'whole number from 2'),
     ({'count': A, 'times': 1, 'within': 5}, 'whole number from 2'), ({'after': A, 'within': 5}, 'needs an "unless"'),

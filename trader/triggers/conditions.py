@@ -3,6 +3,7 @@
 A condition is a JSON document. Its LEAVES are things that happen:
 
     {"price": "AAPL", "above": 200}            the price goes to 200 or higher ("below" as well)
+    {"price": "AAPL", "above": 200, "for": "5m"}           ... and is not under it again for five minutes (an "after" ... "unless" of the two)
     {"price": "AAPL", "moves_pct": 3}          3% either way from where it was; with a "within" it is read as an "any" of the two below
     {"price": "AAPL", "falls_pct": 1, "within": "10m"}     1% below the highest price of the last ten minutes, or, without a
                                                "within", since it was set or last fired; "rises_pct": above the lowest
@@ -73,6 +74,7 @@ class Leaf:
     strategy: str = ''
     order_id: Optional[int] = None       # None: every order
     within: float = 0.0          # of a fall or a rise: from the extreme of so many seconds; 0 = since it began to count
+    strictly: bool = False       # past the level, not at it: what ends a price that stays above it
     listing: Tuple[Tuple[str, str], ...] = ()        # exchange / currency / sectype / expiration / multiplier of a price
 
     @property
@@ -274,6 +276,11 @@ def parse(document: Any) -> Any:
         if how == PRICE and 'moves_pct' in node and 'within' in node:
             way = {name: value for name, value in node.items() if name != 'moves_pct'}
             return read({'any': [{**way, test: node['moves_pct']} for test in MOVES[1:]]}, alone)
+        if how == PRICE and 'for' in node:
+            there = _leaf({name: value for name, value in node.items() if name != 'for'}, PRICE, another())
+            if there.test not in ('above', 'below'):
+                raise ValueError(f'"for" is how long a price stays "above" or "below" a level; one that "{there.test}" has a "within"')
+            return Join('after', (there, replace(there, index=another(), test='below' if there.test == 'above' else 'above', strictly=True)), _window(node, 'for'))
         if how not in JOINS:
             return _leaf(node, how, another())
         if how == 'on':
@@ -421,6 +428,13 @@ def states(node: Any) -> Set[int]:
         return set()
     here = {leaf.index for leaf in leaves(node.parts[1])} if node.how == 'on' else set()
     return here.union(*map(states, node.parts))
+
+
+def stand_against(node: Any) -> Set[int]:
+    """The leaves of every ``unless``: what comes there fires nothing."""
+    if isinstance(node, Leaf):
+        return set()
+    return set().union({leaf.index for leaf in leaves(node.parts[1])} if node.how == 'after' else (), *map(stand_against, node.parts))
 
 
 def leaves(node: Any) -> List[Leaf]:
@@ -686,6 +700,8 @@ def is_there(leaf: Leaf, value: Optional[float]) -> Optional[bool]:
     """Is the number at the level the leaf watches, or past it? None: there is no number. (A move has no level.)"""
     if value is None:
         return None
+    if leaf.strictly and value == leaf.level:
+        return False
     if leaf.test in ('above', 'below'):
         return value >= leaf.level if leaf.test == 'above' else value <= leaf.level
     # The day's result of a holding in percent: a loss of 5 is -5.

@@ -25,6 +25,7 @@ wait for a trigger**, and must not: an LLM that is slow or gone protects nothing
 | Condition | In words | In JSON |
 |---|---|---|
 | a price gets somewhere | `--price "AAPL above 200"`, `"AAPL below 180"`, `"AAPL moves 3%"` | `{"price": "AAPL", "above": 200, "currency": "USD"}` |
+| ... and stays there | `--price "AAPL above 200 for 5m"` | `{"price": "AAPL", "above": 200, "for": "5m"}` |
 | a price turns | `--price "SPY falls 0.5% within 10m"`, `"TSLA rises 1%"` | `{"price": "SPY", "falls_pct": 0.5, "within": "10m"}` |
 | a strategy's signal | `--signal "orb_*"`, `--signal any` | `{"signal": "orb_*", "action": "BUY", "symbol": "GLD"}` |
 | an order ends | `--order filled`, `--order "any F"` (filled, cancelled or rejected) | `{"order": "filled", "symbol": "F", "strategy": "orb_*"}` |
@@ -47,6 +48,10 @@ JSON or `@FILE`, and joins may stand inside joins:
 | `{"on": A, "while": S}` | A happens, and S is so at that moment: a price `above` or `below` a level, a holding that `loses_pct` or `gains_pct`, or an `all` / `any` of them |
 
 - `add` says back what it understood (`fires_when`). Read it.
+- **A price that stays** (`above 200 for 5m`) begins when it gets to 200 and fires five
+  minutes later, unless it was under 200 in between; 200 itself is not under it. It then
+  begins anew the next time it gets there. One that is above 200 already when the trigger is
+  added has to come back to it first, as for a price without a time.
 - `all`, `then`, `count` and `after` join things about ONE instrument, unless the join says
   `"same_symbol": false`: three rejected orders are three of one symbol. `"same_order":
   true` is narrower: partly filled, and then not filled within five minutes, of one order.
