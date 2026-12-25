@@ -4790,6 +4790,15 @@ def _no_rate_note(mmr, error) -> Optional[str]:
             f'IB states an exchange rate for a currency that is held{how}')
 
 
+def _no_quote_note(mmr) -> Optional[str]:
+    """Why a proposal was made without a quote, in the words of who refused it."""
+    why = getattr(mmr, 'no_quote_at_the_proposal', '')
+    if not isinstance(why, str) or not why:
+        return None
+    said = why.partition('errorString: ')[2].partition(' Check API status')[0] or why
+    return f'made without a quote ({said[:200]}): an opening at the market, or by --amount, needs one that is live when it is approved; a limit with a --quantity does not'
+
+
 def _not_held_note(mmr, args) -> Optional[str]:
     """What an opening in a currency the account holds none of is valued at, and that shares are paid for with money that is owed.
     Of a proposal that opens and reduces nothing, by the position that `propose` has read; nothing is asked for it."""
@@ -5394,7 +5403,7 @@ def _handle_propose(mmr: MMR, args: argparse.Namespace):
             result['quantity_unit'] = 'contracts'
         if group_warning:
             result['group_warning'] = group_warning
-        notes = _stated_and_not_used(args) + [note for note in (_price_unit_note(mmr, args.symbol), _not_held_note(mmr, args)) if note] + _refused_by_its_lot_or_step(mmr, args, spec)
+        notes = _stated_and_not_used(args) + [note for note in (_price_unit_note(mmr, args.symbol), _no_quote_note(mmr), _not_held_note(mmr, args)) if note] + _refused_by_its_lot_or_step(mmr, args, spec)
         print(_json_dumps({"data": result, "title": f"Proposal #{proposal_id}",
                            **({'notes': notes} if notes else {})}))
         return
@@ -5416,7 +5425,7 @@ def _handle_propose(mmr: MMR, args: argparse.Namespace):
     print_status(f'Proposal #{proposal_id} created (PENDING): {summary}')
     for note in _stated_and_not_used(args) + [_price_unit_note(mmr, args.symbol),
                                               _which_future_note(mmr, args.symbol, getattr(args, 'expiration', None)),
-                                              _not_held_note(mmr, args),
+                                              _no_quote_note(mmr), _not_held_note(mmr, args),
                                               *_refused_by_its_lot_or_step(mmr, args, spec)]:
         if note:
             _print_words(f'note: {note}', 'yellow')

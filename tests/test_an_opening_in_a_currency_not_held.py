@@ -831,3 +831,26 @@ def test_only_shares_are_paid_for_with_borrowed_money(typed, note):
     said = str(cli._not_held_note(SimpleNamespace(currency_without_a_rate='JPY', pairs_that_price_it=('USD.JPY',), held_at_the_proposal=0.0), args))
     assert 'holds no JPY' in said and ('borrowed' in said) is note
     assert cli._not_held_note(SimpleNamespace(currency_without_a_rate='', held_at_the_proposal=0.0), args) is None and cli._not_held_note(SimpleNamespace(), args) is None
+
+
+NO_LIVE_DATA = 'reqId: 10399, errorCode: 354, errorString: Requested market data is not subscribed. Check API status by selecting the Account menu'
+
+
+@pytest.mark.parametrize('words, held, noted, rates_read', [
+    ('BUY --quantity 100 --limit 1000', 0.0, True, 1), ('BUY --quantity 100 --market', 0.0, True, 1), ('SELL --quantity 100 --limit 1000', 0.0, True, 1),
+    ('SELL --quantity 100 --market', 100.0, False, 0)])                                       # an exit asks for no quote, and for nothing else than it did
+def test_a_proposal_on_a_market_without_live_data_says_both(tmp_duckdb_path, monkeypatch, capsys, words, held, noted, rates_read):
+    """Tokyo on the paper account, 2026-12-25: the quote was refused, and with it went all that is read after it: the proposal was made without a word
+    of the yen that the account does not hold, and of the quote it did not get."""
+    mmr, rpc = _sdk(tmp_duckdb_path, TOLD, held=held, rates={'CAD': 1.0, 'USD': 1.4})
+    rpc.get_account_values.return_value = {'NetLiquidation': {'value': '100000', 'currency': 'CAD'}, 'GrossPositionValue': {'value': '0'}, 'BuyingPower': {'value': '200000'}}
+
+    def refused(*_args, **_kwargs):
+        raise RuntimeError(NO_LIVE_DATA)
+    mmr.snapshot = refused
+    monkeypatch.setattr(cli, '_json_mode', True)
+    cli._handle_propose(mmr, cli.build_parser().parse_args(['propose', '7203', *words.split(), '--exchange', 'TSEJ', '--currency', 'JPY']))
+    document = json.loads(capsys.readouterr().out)
+    said = ' '.join(document.get('notes', ()))
+    assert document['data']['proposal_id'] and ("valued at IB's last price of USD.JPY" in said) is noted
+    assert ('made without a quote (Requested market data is not subscribed.)' in said) is noted and rpc.get_fx_rates.call_count == rates_read

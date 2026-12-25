@@ -2991,7 +2991,8 @@ class MMR:
         if validation_errors:
             raise ValueError(f'Invalid execution spec: {"; ".join(validation_errors)}')
 
-        self.currency_without_a_rate, self.pairs_that_price_it, self.held_at_the_proposal = '', (), None    # of this proposal, for what the screen says of it; no order reads them
+        # Of this proposal, for what the screen says of it; no order reads them.
+        self.currency_without_a_rate, self.pairs_that_price_it, self.held_at_the_proposal, self.no_quote_at_the_proposal = '', (), None, ''
         # Refuse a malformed proposal at the door rather than at approval
         # (2026-11-05: `propose F BUY --quantity -5` and an unresolvable symbol
         # were both stored PENDING; only approve refused them).
@@ -3328,13 +3329,17 @@ class MMR:
             # took to answer - up to the partial wait when it is dark. Flat,
             # same side and unreadable all answer False, so an entry the SDK
             # cannot see as a reduction asks exactly as it did.
-            if snap is None and not self._entry_reduces_position(
-                    metadata.get('con_id') or metadata.get('conId'), action):
+            opens = snap is None and not self._entry_reduces_position(
+                metadata.get('con_id') or metadata.get('conId'), action)
+            if opens:
                 _pinned = metadata.get('con_id') or metadata.get('conId')
-                if own_quote and type(_pinned) is int and _pinned > 0:
-                    snap = self.snapshot(_pinned, exchange=exchange, currency=currency, sec_type=sec_type)
-                else:
-                    snap = self.snapshot(symbol, exchange=exchange, currency=currency)
+                try:
+                    if own_quote and type(_pinned) is int and _pinned > 0:
+                        snap = self.snapshot(_pinned, exchange=exchange, currency=currency, sec_type=sec_type)
+                    else:
+                        snap = self.snapshot(symbol, exchange=exchange, currency=currency)
+                except Exception as ex:         # noqa: BLE001 - a market without live data: the rest is read all the same, and this is said
+                    self.no_quote_at_the_proposal = ' '.join(str(ex).split()) or type(ex).__name__
             if snap:
                 snapshot_info = {
                     'bid': snap.get('bid'),
@@ -3367,12 +3372,12 @@ class MMR:
                         (price,), quantity, money_multiplier(
                             TradeExecutioner._multiplier(valuation_contract),
                             self._price_magnifier_of(valuation_contract)))
-                    if not evaluable:
-                        raise ValueError('proposal leverage notional is unavailable')
-                    rates = self._fx_rates()
+                    rates = self._fx_rates() if evaluable or opens else {valuation_contract.currency: 1.0}         # an exit asks for no more than it did
                     if valuation_contract.currency not in rates:
                         self.currency_without_a_rate = valuation_contract.currency
                         self.pairs_that_price_it = PairPrices.pairs(rates, str(acct_vals.get('NetLiquidation', {}).get('currency', '') or ''), valuation_contract.currency)
+                    if not evaluable:
+                        raise ValueError('proposal leverage notional is unavailable')
                     order_value = self._to_base(local_value, valuation_contract.currency, rates)
                 else:
                     order_value = amount or 0  # Amount is explicitly account-base currency.
