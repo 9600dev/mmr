@@ -8312,10 +8312,10 @@ class MMR:
             old = [str(c.symbol) for c in contracts if quotes.get(c.conId, {}).get('market_data')]
             if old:
                 warnings.append(f'{"all" if len(old) == len(contracts) else len(old)} of these prices are delayed by 15 minutes or more: this account has no live data for them')
-            idle = [c for c in contracts if c.conId in quotes and not any(quotes[c.conId].get(name, 0) > 0 for name in ('last', 'bid', 'ask'))]
+            idle = [c for c in contracts if c.conId in quotes and not any(quotes[c.conId].get(name, 0) > 0 for name in ('last', 'bid', 'ask', 'open', 'high', 'volume'))]
             if idle:
-                warnings.append(f'{"none" if len(idle) == len(contracts) else f"{len(idle)}"} of these {"has" if len(idle) == len(contracts) else "have not"} been traded today: '
-                                'their market has not opened or is closed (`market-hours --sessions`)')
+                warnings.append(f'IB has no price and no volume of today for {"any" if len(idle) == len(contracts) else len(idle)} of these: '
+                                'is their market open? (`market-hours --sessions`)')
             missing = [c for c in contracts if c.conId not in quotes]
             if missing and not any('enrichment failed' in each for each in warnings):
                 why = why_no_quote(self._rpc, missing[0], True)

@@ -1768,6 +1768,12 @@ class IBAIORx():
                 currency=contract.currency,
             )
 
+        from logging import ERROR as _ERROR   # `logging` is this module's logger, not the library
+        request_id, said = self.ib.client._reqIdSeq, []
+
+        def _note_refusal(reqId, errorCode, errorString, *_rest):
+            if reqId == request_id and ib_informational.ib_log_level(errorCode, errorString) >= _ERROR:
+                said.append(f'{" ".join(str(errorString).split())} (error {errorCode})')
         ticker = self.ib.reqMktDepth(depth_contract, numRows=num_rows, isSmartDepth=is_smart_depth)
 
         # Event-driven wait: use asyncio.Event + ticker.updateEvent callback
@@ -1784,6 +1790,7 @@ class IBAIORx():
             return len(ticker.domBids) >= num_rows and len(ticker.domAsks) >= num_rows
 
         ticker.updateEvent += _on_depth_update
+        self.ib.errorEvent += _note_refusal                  # it was sent in this pass of the loop: no answer can have come yet
 
         try:
             try:
@@ -1791,8 +1798,9 @@ class IBAIORx():
             except asyncio.TimeoutError:
                 self.ib.cancelMktDepth(depth_contract, isSmartDepth=is_smart_depth)
                 raise TimeoutError(
-                    f'No market depth data received for {contract.symbol} within 5s. '
-                    f'Its market is closed (`market-hours {contract.symbol}`), or this account has no Level 2 market data subscription for this exchange.'
+                    f'No market depth data received for {contract.symbol} within 5s'
+                    + (f': {"; ".join(dict.fromkeys(said))}' if said else '. Its market may be closed (`market-hours --sessions`), or the account without a '
+                                                                  'Level 2 market data subscription for this exchange.')
                 )
 
             # The first update is a part of the book, not the book.
@@ -1810,6 +1818,7 @@ class IBAIORx():
                     break   # quiet, or the bound: the book is answered as it stands
         finally:
             ticker.updateEvent -= _on_depth_update
+            self.ib.errorEvent -= _note_refusal
 
         # Capture data before cancelling
         bids = [

@@ -12,7 +12,7 @@ from unittest.mock import MagicMock
 import pandas as pd
 import pytest
 
-from trader.tools.idea_scanner import IBIdeaScanner, TwelveDataIdeaScanner, apply_filters, PRESETS
+from trader.tools.idea_scanner import IBIdeaScanner, IdeaScannerError, TwelveDataIdeaScanner, apply_filters, PRESETS
 
 STAR = 'S40'
 
@@ -198,18 +198,53 @@ def test_in_the_night_after_a_session_the_volume_is_that_of_the_session(monkeypa
     monkeypatch.setattr(ib, 'get_snapshots_batch', lambda contracts, delayed: [{**row, 'volume': 0.0} if row['symbol'] == 'S02' else row for row in quotes(contracts, delayed)])
     scanner = IBIdeaScanner(ib)
     df = scanner.scan('momentum', 'STK.AU.ASX', top_n=5, etp_mode='none', tickers=['S01', 'S02']).set_index('ticker')
-    assert (df.volume['S01'], df.volume['S02'], df.price['S02']) == (1_000_000, 2_000_000, 10.6) and scanner.session == '2026-12-24'
+    assert (df.volume['S01'], df.volume['S02'], df.price['S02']) == (1_000_000, 2_000_000, 10.6) and scanner.session is None and df.session['S02'] == '2026-12-24'
 
 
-def test_a_quiet_name_without_history_has_the_close_and_never_minus_one():
+def _reasons(scanner):
+    return {row['ticker']: row['reason'] for row in scanner.incomplete}
+
+
+def test_a_quiet_name_without_its_last_session_is_named_and_not_dropped_as_thin():
+    """The strongest mover of 61, 25 million shares, was "volume below 500,000" when it stood last in the list (the critic, 2026-12-24)."""
     scanner = IBIdeaScanner(Closed(no_history=['S02']))
-    scanner.scan('momentum', 'STK.AU.ASX', top_n=5, etp_mode='none', tickers=['S01', 'S02'])
-    assert scanner.removed == {'volume below 500,000': 1} and not any('price below' in why for why in scanner.removed)
+    df = scanner.scan('momentum', 'STK.AU.ASX', top_n=5, etp_mode='none', tickers=['S01', 'S02'])
+    assert list(df.ticker) == ['S01'] and scanner.removed == {} and 'its daily history could not be read: pacing violation' in _reasons(scanner)['S02']
+    ib = Closed()
+    scanner = IBIdeaScanner(ib)
+    df = scanner.scan('momentum', 'STK.AU.ASX', top_n=100, etp_mode='none', tickers=[f'S{i:02d}' for i in range(62)])
+    assert len(df) == len(ib.histories) == IBIdeaScanner.HISTORY_FETCHES == 60 and set(_reasons(scanner)) == {'S60', 'S61'} and 'for 60 names at most: name fewer' in _reasons(scanner)['S60']
+    with pytest.raises(IdeaScannerError, match='IB has no volume of today for it, and its daily history could not be read'):
+        IBIdeaScanner(Closed(no_history=['S01'])).scan('momentum', 'STK.AU.ASX', etp_mode='none', tickers=['S01'])
+
+
+def test_the_day_is_said_of_the_row_where_the_list_has_two():
+    """A live AAPL beside a quiet KO of the 23rd: the whole list was called the session of the 23rd (the critic)."""
+    scanner = IBIdeaScanner(Closed(traded=[STAR]))
+    df = scanner.scan('momentum', 'STK.AU.ASX', top_n=5, etp_mode='none', tickers=[STAR, 'S02']).set_index('ticker')
+    assert scanner.session is None and df.session['S02'] == '2026-12-24' and pd.isna(df.session[STAR])
+    scanner.scan('momentum', 'STK.AU.ASX', top_n=1, etp_mode='none', tickers=['S02'])
+    assert scanner.session == '2026-12-24'
+    df = scanner.scan('momentum', 'STK.AU.ASX', top_n=1, etp_mode='none', tickers=[STAR])                  # the same scanner again: nothing is left of the scan before
+    assert scanner.session is None and 'session' not in df.columns
+
+
+def test_a_spread_that_nobody_quotes_is_unknown():
+    df = IBIdeaScanner(Closed(traded=[STAR])).scan('momentum', 'STK.AU.ASX', top_n=5, etp_mode='none', tickers=[STAR, 'S02']).set_index('ticker')
+    assert df.spread_pct[STAR] > 0 and pd.isna(df.spread_pct['S02'])
 
 
 @pytest.mark.parametrize('snap, price', [
-    ({'last': 5.0, 'close': 4.0}, 5.0), ({'last': float('nan'), 'close': 4.0, 'bid': -1}, 4.0), ({'last': -1, 'close': None, 'bid': 3.0, 'ask': 3.1}, 3.0),
+    ({'last': 5.0, 'close': 4.0}, 5.0), ({'last': float('nan'), 'close': 4.0, 'bid': -1}, 4.0), ({'last': -1, 'close': None, 'bid': 3.0, 'ask': 3.2}, 3.0),
+    ({'last': float('nan'), 'close': 200.0, 'bid': 217.9, 'ask': 218.1}, 217.9),
     ({'last': float('nan'), 'close': float('nan'), 'bid': -1, 'ask': 3.1}, 3.1), ({'last': float('nan'), 'close': 0.0, 'bid': -1, 'ask': -1}, None), ({}, None)])
 def test_what_is_no_price_is_not_taken_for_one(snap, price):
     rows = IBIdeaScanner._build_candidates([{'symbol': 'X', 'volume': 0, **snap}], {})
     assert [row['price'] for row in rows] == ([] if price is None else [price])
+
+
+def test_the_change_of_a_name_without_a_last_price_is_that_of_its_quote_or_unknown():
+    """200 the day before, 217.90 to 218.10 now: it read 200 and 0% (the critic)."""
+    quoted, silent = ({'symbol': name, 'volume': 5_000, 'last': float('nan'), 'close': 200.0, **more} for name, more in (('Q', {'bid': 217.9, 'ask': 218.1}), ('S', {'bid': -1, 'ask': -1})))
+    changes = {row['ticker']: row['change_pct'] for row in IBIdeaScanner._build_candidates([quoted, silent], {})}
+    assert changes == {'Q': 8.95, 'S': None}

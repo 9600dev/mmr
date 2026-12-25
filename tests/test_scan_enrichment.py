@@ -300,14 +300,19 @@ def test_a_volume_that_ib_has_cleared_is_not_known(quote, volume):
     assert (None if said != said else said) == volume
 
 
-@pytest.mark.parametrize('idle, says', [(('CIIT', 'IREX', 'QUIET'), 'none of these has been traded today'), (('QUIET',), '1 of these have not been traded today'), ((), None)])
+@pytest.mark.parametrize('idle, says', [(('CIIT', 'IREX', 'QUIET'), 'IB has no price and no volume of today for any of these'), (('QUIET',), 'IB has no price and no volume of today for 1 of these'), ((), None)])
 def test_a_list_of_a_closed_market_says_so(mmr, idle, says):
     rpc = mmr._test_rpc
     nothing = dict.fromkeys(('bid', 'ask', 'last', 'open', 'high', 'low'), -1)
     rpc.get_snapshots_batch.return_value = [{'symbol': row['symbol'], 'conId': row['conId'], 'last': 5.0, 'bid': 4.9, 'ask': 5.1, 'open': 5.0, 'high': 5.2, 'low': 4.8, 'close': 4.9, 'volume': 10.0,
                                              **({**nothing, 'volume': 0.0} if row['symbol'] in idle else {})} for row in ROWS]
-    said = [each for each in mmr.scan().attrs['warnings'] if 'traded today' in each]
+    said = [each for each in mmr.scan().attrs['warnings'] if 'of today for' in each]
     assert [each.startswith(says) for each in said] == ([True] if says else [])
+
+
+def test_a_volume_without_a_quote_is_a_day_that_was_traded(mmr):
+    mmr._test_rpc.get_snapshots_batch.return_value = [{'symbol': row['symbol'], 'conId': row['conId'], 'last': -1, 'bid': -1, 'ask': -1, 'open': 5.0, 'high': 5.2, 'low': 4.8, 'close': 4.9, 'volume': 1e6} for row in ROWS]
+    assert not any('of today for' in each for each in mmr.scan().attrs['warnings'])
 
 
 def test_what_ib_says_of_the_scan_is_a_warning_and_no_column(mmr, monkeypatch):

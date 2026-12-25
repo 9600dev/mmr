@@ -1503,6 +1503,12 @@ def _is_price(value: Any) -> bool:
     return isinstance(value, (int, float)) and math.isfinite(value) and value > 0
 
 
+def _the_one_session(rows: List[Dict[str, Any]], name: str) -> Optional[str]:
+    """The day that all of these are told of; None where some are of today, or of another day."""
+    days = {row.get(name) for row in rows}
+    return days.pop() if len(days) == 1 else None
+
+
 def _as_the_last_session(snap: Dict[str, Any], bars: List[Dict[str, Any]]) -> Dict[str, Any]:
     """The snapshot of a name without a volume as it was at the end of its last session (``of_session``: which); as it is where there are no two
     daily bars to tell it from, or where it has one."""
@@ -1637,6 +1643,7 @@ class IBIdeaScanner:
         self._instrument_meta: Dict[str, Dict[str, Any]] = {}
         # What this scan could not look at in full: {'ticker', 'reason'} each.
         self.incomplete = []
+        self.session, self.scanned_for = None, {}
         # Check location against trading filters before doing any work
         from trader.trading.trading_filter import TradingFilter
         tf = TradingFilter.load()
@@ -1782,9 +1789,18 @@ class IBIdeaScanner:
         #     name of its market did. It is told as its last session was, from the daily bar.
         quiet = {str(snap.get('symbol')) for snap in snapshots if not _is_price(snap.get('volume'))}
         if quiet:
-            _fetch_history([c for c in contracts if c.symbol in quiet][:self.HISTORY_FETCHES])
+            asked = [c for c in contracts if c.symbol in quiet][:self.HISTORY_FETCHES]
+            _fetch_history(asked)
             snapshots = [_as_the_last_session(snap, history_map.get(str(snap.get('symbol')), [])) for snap in snapshots]
-            self.session = max((snap['of_session'] for snap in snapshots if snap.get('of_session')), default=None)
+            # Without a volume and without its last session a name would fall to the volume floor: that is said.
+            quiet -= {str(snap.get('symbol')) for snap in snapshots if snap.get('of_session')}
+            why_not = {c.symbol: 'its daily history has no two sessions' for c in asked} | {sym: f'its daily history could not be read: {why}' for sym, why in history_failures}
+            self.incomplete += [{'ticker': c.symbol, 'reason': 'not scored: IB has no volume of today for it, and '
+                                 + why_not.get(c.symbol, f'the history of the last session is asked for {self.HISTORY_FETCHES} names at most: name fewer')}
+                                for c in contracts if c.symbol in quiet]
+            contracts = [c for c in contracts if c.symbol not in quiet]
+            snapshots = [snap for snap in snapshots if str(snap.get('symbol')) not in quiet]
+            self.session = _the_one_session(snapshots, 'of_session')
 
         # 3b. Rank EVERY name on its snapshot (IB's close there is the previous
         #    one) and keep the best that history can be fetched for. The
@@ -1798,7 +1814,7 @@ class IBIdeaScanner:
         self.incomplete += [{'ticker': c.symbol, 'reason': 'not scored: IB gave no price for it'
                              + (f' - of {unpriced[0].symbol} it says: {why}' if why else '')}
                             for c in unpriced]
-        _names_not_answered([c.symbol for c in contracts], ranked, self.incomplete, 'IB')
+        _names_not_answered([c.symbol for c in contracts] or [row['ticker'] for row in self.incomplete], ranked, self.incomplete, 'IB')
         self.looked_at, self.removed = len(ranked), {}
         self.delayed = sorted(str(snap.get('symbol')) for snap in snapshots if snap.get('market_data'))
         ranked = apply_filters(
@@ -1876,7 +1892,7 @@ class IBIdeaScanner:
         # 9. Sort + top_n
         candidates.sort(key=lambda c: c['score'], reverse=True)
         candidates = candidates[:top_n]
-
+        self.session = _the_one_session(candidates, 'session')
 
         # 11. Optionally enrich with news (IB reqHistoricalNews)
         if news and candidates:
@@ -2037,8 +2053,11 @@ class IBIdeaScanner:
 
             # IB's words for "no price" are NaN and -1, and both are true: on a day without
             # trading every name of Sydney was taken out as "price below 5" (2026-12-25 there).
-            price = next(filter(_is_price, map(snap.get, ('last', 'close', 'bid', 'ask'))), None)
-            if price is None:
+            price = next(filter(_is_price, map(snap.get, ('last', 'bid', 'ask'))), None)
+            of_before = price is None                            # its close of the session before says nothing of today
+            if of_before:
+                price = snap.get('close')
+            if not _is_price(price):
                 continue
 
             volume = snap.get('volume') or 0
@@ -2060,7 +2079,7 @@ class IBIdeaScanner:
             # Unavailable inputs are None (null), not 0.0: a name that did not
             # move is scored and one nothing is known about must not look like it.
             change_pct: Optional[float] = None
-            if prev_close > 0:
+            if prev_close > 0 and not of_before:
                 change_pct = ((price - prev_close) / prev_close) * 100.0
 
             gap_pct: Optional[float] = None
@@ -2077,7 +2096,7 @@ class IBIdeaScanner:
                 range_pct = ((day_high - day_low) / day_low) * 100.0
 
             # spread
-            spread_pct = 0.0
+            spread_pct: Optional[float] = None               # of now, and unknown where the market is closed
             bid = snap.get('bid') or 0.0
             ask = snap.get('ask') or 0.0
             if bid > 0 and ask > 0 and price > 0:
@@ -2085,13 +2104,14 @@ class IBIdeaScanner:
 
             candidates.append({
                 'ticker': symbol,
+                **({'session': snap['of_session']} if snap.get('of_session') else {}),
                 'price': round(float(price), 2),
                 'change_pct': round(change_pct, 2) if change_pct is not None else None,
                 'volume': int(volume) if volume and volume == volume else 0,
                 'gap_pct': round(gap_pct, 2) if gap_pct is not None else None,
                 'rel_vol': round(rel_vol, 2) if rel_vol is not None else None,
                 'range_pct': round(range_pct, 2),
-                'spread_pct': round(spread_pct, 3),
+                'spread_pct': round(spread_pct, 3) if spread_pct is not None else None,
                 'vwap': None,        # not in the snapshot
                 'exchange': snap.get('exchange', ''),
                 'currency': snap.get('currency', ''),

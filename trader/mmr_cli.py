@@ -1480,7 +1480,7 @@ def build_parser() -> argparse.ArgumentParser:
                                   '  resolve AMD\n'
                                   '  resolve 4391',
                            formatter_class=fmt)
-    res_p.add_argument('symbol', type=_ticker_arg, help='Symbol or conId')
+    res_p.add_argument('symbol', type=_ticker_arg, help='The symbol; a number is a ticker (4391 of Tokyo), not a conId')
     res_p.add_argument('--sectype', type=_sectype_arg, default='STK', help='Security type (STK, CASH, OPT, FUT, etc.)')
     res_p.add_argument('--multiplier', default='', help=_MULTIPLIER_HELP)
     res_p.add_argument('--expiration', '-e', default=None,
@@ -19695,6 +19695,8 @@ def _handle_ideas(mmr: MMR, args: argparse.Namespace):
 
         # Indicators line
         indicators = []
+        if row.get('session') and row.get('session') == row.get('session') and not session:
+            indicators.append(f'of the session of {row["session"]}')
         gap_pct = row.get('gap_pct')
         if gap_pct is not None and gap_pct == gap_pct:
             indicators.append(f'gap {gap_pct:+.1f}%')

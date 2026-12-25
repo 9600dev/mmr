@@ -287,6 +287,30 @@ class TestGetMarketDepthAsync:
         mock_ib.cancelMktDepth.assert_called_once()
 
     @pytest.mark.asyncio
+    @pytest.mark.parametrize('sent, says', [
+        ([(41, 309, 'Max number (3) of market depth requests has been reached')], ': Max number (3) of market depth requests has been reached (error 309)'),
+        ([(40, 309, 'of another request'), (41, 2152, 'Exchanges - Depth: NASDAQ; Top: IEX;')], '. Its market may be closed'), ([], '. Its market may be closed')])
+    async def test_what_ib_says_is_the_reason_and_otherwise_none_is_claimed(self, sent, says):
+        """Error 309, three books at once, was told as a closed market or a missing subscription (the critic, 2026-12-24)."""
+        from eventkit import Event
+        ibrx, mock_ib = _make_ibrx_with_mock_ib()
+        mock_ib.errorEvent, mock_ib.client._reqIdSeq = Event('errorEvent'), 41
+
+        def request(contract, numRows=5, isSmartDepth=False):
+            for each in sent:
+                asyncio.get_running_loop().call_soon(mock_ib.errorEvent.emit, *each, contract)
+            return Ticker()
+        mock_ib.reqMktDepth.side_effect = request
+        original_wait_for = asyncio.wait_for
+
+        async def fast_wait_for(coro, timeout=None):
+            return await original_wait_for(coro, timeout=0.1)
+        with patch('trader.listeners.ibreactive.asyncio.wait_for', side_effect=fast_wait_for):
+            with pytest.raises(TimeoutError) as refused:
+                await ibrx.get_market_depth(Contract(conId=99, symbol='NODATA', secType='STK', exchange='ASX', currency='AUD'))
+        assert str(refused.value).startswith(f'No market depth data received for NODATA within 5s{says}') and len(mock_ib.errorEvent) == 0
+
+    @pytest.mark.asyncio
     async def test_callback_cleaned_up_on_success(self):
         """updateEvent listener is removed after successful data retrieval."""
         ibrx, mock_ib = _make_ibrx_with_mock_ib()
