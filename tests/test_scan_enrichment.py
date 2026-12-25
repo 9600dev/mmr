@@ -288,6 +288,18 @@ def test_the_scan_asks_for_it_and_says_which_prices_are_delayed(mmr):
     assert not any('delayed' in each for each in mmr.scan().attrs['warnings'])
 
 
+def test_what_ib_says_of_the_scan_is_a_warning_and_no_column(mmr, monkeypatch):
+    rpc = mmr._test_rpc
+    rpc.scanner_data.return_value[0]['ib_says'] = 'not precise (error 492)'
+    df = mmr.scan(location_code='STK.JP.TSE')
+    assert 'IB says of this scan: not precise (error 492)' in df.attrs['warnings'] and 'ib_says' not in df.columns
+    from trader.tools.idea_scanner import IBIdeaScanner
+    scanner = IBIdeaScanner(mmr._rpc)
+    monkeypatch.setattr('trader.messaging.clientserver.consume', lambda answer: answer)
+    scanner.scan(preset='momentum', location='STK.JP.TSE')
+    assert scanner.scanned_for['ib_says'] == 'not precise (error 492)'
+
+
 @pytest.mark.parametrize('stated, scanned, passes', [
     ({'deny_locations': ['STK.CA']}, 'STK.NA.CANADA', False), ({'deny_locations': ['STK.NA.CANADA']}, 'STK.CA', False), ({'deny_locations': ['STK.CA']}, 'STK.AU.ASX', True),
     ({'locations': ['STK.AU.ASX']}, 'STK.HK.ASX', True), ({'locations': ['STK.AU.ASX']}, 'STK.US.MAJOR', False)])

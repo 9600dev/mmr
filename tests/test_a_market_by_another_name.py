@@ -17,7 +17,8 @@ from trader.tools.idea_scanner import _AT_THE_SCANNER, _LOCATION_EXCHANGE, IBIde
     ('7203.T', '', 'if Tokyo is meant: 7203 --exchange TSEJ'), ('7203', 'tyo', 'if Tokyo is meant: 7203 --exchange TSEJ'), ('7203', 'TSE', 'if Tokyo is meant: 7203 --exchange TSEJ (TSE is Toronto)'),
     ('0700.HK', '', 'if Hong Kong is meant: 700 --exchange SEHK'), ('0005', 'HKEX', 'if Hong Kong is meant: 5 --exchange SEHK'), ('bhp.ax', '', 'if Sydney is meant: BHP --exchange ASX'),
     ('VOD.L', '', 'if London is meant: VOD --exchange LSE'), ('SHOP.TO', '', 'if Toronto is meant: SHOP --exchange TSE'), ('SAP', 'XETRA', 'if Xetra is meant: SAP --exchange IBIS'),
-    ('SHOP', 'TSE', ''), ('7203', 'TSEJ', ''), ('BHP', 'ASX', ''), ('7203', '', ''), ('T', '', ''), ('.T', '', ''), ('BRK.B', '', ''), ('AAPL', 'NASDAQ', ''), (265598, '', ''), (None, None, ''), ('', '', '')])
+    ('7203.T', 'TYO', 'if Tokyo is meant: 7203 --exchange TSEJ'), ('7203.T', 'TSEJ', 'if Tokyo is meant: 7203 --exchange TSEJ'), ('0700.HK', 'HKEX', 'if Hong Kong is meant: 700 --exchange SEHK'), ('BRK.B', 'LON', 'if London is meant: BRK.B --exchange LSE'),
+    ('SHOP', 'TSE', ''), ('7203', 'TSEJ', ''), ('BRK.B', 'ASX', ''), ('BHP', 'ASX', ''), ('7203', '', ''), ('T', '', ''), ('.T', '', ''), ('BRK.B', '', ''), ('AAPL', 'NASDAQ', ''), (265598, '', ''), (None, None, ''), ('', '', '')])
 def test_what_ib_calls_it(typed, exchange, says):
     assert market_in_words(typed, exchange) == says
 
@@ -96,7 +97,7 @@ def test_the_scan_that_is_asked_for_is_the_one_that_is_told(monkeypatch):
     client = MagicMock()
     client.rpc.return_value.scanner_data.return_value = []
     scanner = IBIdeaScanner(client)
-    with pytest.raises(IdeaScannerError, match='returned no results'):
+    with pytest.raises(IdeaScannerError, match='returned no results.*asked for shares at 5 or more, 500,000 or more of them traded today'):
         scanner.scan(preset='momentum', location='STK.JP.TSE')
     asked = client.rpc.return_value.scanner_data.call_args.kwargs
     assert scanner.scanned_for == {'price_from': asked['above_price'], 'volume_today_from': asked['above_volume']} and asked['above_volume'] > 0

@@ -63,15 +63,36 @@ def _get_massive_client(api_key: str = ''):
     return RESTClient(api_key=api_key)
 
 
-def nearest_open(dates: List[str], now: Optional[dt.datetime] = None) -> str:
+#: the classes of options that are settled by the opening of the day on which they expire: they have traded for the last time on the session before, and IB calls
+#: them by THAT day (asked of it on 2026-12-24: SPX, NDX, RUT, DJX, MXEA and MXEF of Friday 2027-01-15 are 20270114 there, VIX of Wednesday 2027-01-20 is 20270119)
+SETTLED_BY_THE_OPENING = frozenset(('SPX', 'NDX', 'RUT', 'VIX', 'VIXW', 'DJX', 'MXEA', 'MXEF'))
+#: the underlyings that have no other class; SPX, NDX and RUT have one that trades to the close of every day that is listed (SPXW, NDXP, RUTW)
+ALL_BY_THE_OPENING = frozenset(('VIX', 'DJX', 'MXEA', 'MXEF'))
+
+
+def session_before(day: str) -> str:
+    """The last day before this one (YYYY-MM-DD) on which New York had a session."""
+    from trader.data.market_session import regular_session
+    date = dt.date.fromisoformat(day)
+    for back in range(1, 8):
+        earlier = date - dt.timedelta(days=back)
+        if regular_session('NYSE', earlier).window is not None:
+            return earlier.isoformat()
+    raise ValueError(f'the session before {day} could not be read')
+
+
+def nearest_open(symbol: str, dates: List[str], now: Optional[dt.datetime] = None) -> str:
     """The first of these expirations that can still be traded: the list has today's until midnight, and its options end with the session (on a short
-    day at 13:00). Where that cannot be told it is the first."""
+    day at 13:00). ``ValueError`` when all of them have ended."""
     from trader.data.market_session import regular_session
     moment = pd.Timestamp(now or dt.datetime.now(dt.timezone.utc))
     today = moment.tz_convert('America/New_York').date()
     window = regular_session('NYSE', today).window
-    over = [day for day in dates if day < today.isoformat() or day == today.isoformat() and window is not None and window[1] <= moment]
-    return next((day for day in dates if day not in over), dates[0])
+    ended = symbol.upper() in ALL_BY_THE_OPENING or window is not None and window[1] <= moment
+    for day in sorted(dates):
+        if day > today.isoformat() or day == today.isoformat() and not ended:
+            return day
+    raise ValueError(f'every expiration of {symbol.upper()} that is listed has ended, the last on {max(dates)}')
 
 
 def get_option_dates(symbol: str, api_key: str = '') -> List[str]:

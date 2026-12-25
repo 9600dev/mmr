@@ -33,7 +33,8 @@ def _next(text, now, times=1, zone=NEW_YORK, since=None):
     ('close+10h NYSE', '2026-12-24T01:00', ['12-24 02:00', '12-24 23:00', '12-29 02:00']),                    # after midnight it is yesterday's
     ('15:50 NYSE', '2026-12-23T16:00', ['12-24 15:50', '12-28 15:50']), ('08:00 Europe/London', '2026-12-24T01:00', ['12-24 03:00', '12-25 03:00']),
     ('every 30m', '2026-12-26T03:07', ['12-26 03:37', '12-26 04:07']), ('every 1h NYSE', '2026-12-24T11:15', ['12-24 12:15', '12-28 10:15', '12-28 11:15']),
-    ('2026-12-24T12:50-05:00', '2026-12-24T12:00', ['12-24 12:50']), ('2026-12-24T17:50Z', '2026-12-24T12:50', [None])])
+    ('2026-12-24T12:50-05:00', '2026-12-24T12:00', ['12-24 12:50']), ('2026-12-24T17:50Z', '2026-12-24T12:50', [None]),
+    ('2026-12-24 10:50 America/Denver', '2026-12-24T12:00', ['12-24 12:50']), ('2026-12-24T12:50:30 NYSE', '2026-12-24T12:00', ['12-24 12:50']), ('2026-12-24 17:50 utc', '2026-12-24T12:00', ['12-24 12:50'])])
 def test_when_it_comes_next(text, now, says):
     assert _next(text, now, len(says)) == says
 
@@ -51,7 +52,8 @@ def test_a_time_of_day_stays_when_the_clocks_change():
 @pytest.mark.parametrize('text, says', [
     ('close NOWHERE', 'the hours of \'NOWHERE\' are not known'), ('15:50 CME', 'a zone like America/Chicago'), ('15:50', 'says not where'), ('close', 'says not where'), ('25:00 NYSE', 'no time of day'),
     ('every 10s', 'from 1m to 7d'), ('every', 'from 1m to 7d'), ('every 8d', 'from 1m to 7d'), ('2026-12-24T12:50', 'says no zone'), ('soon', 'a time is "close-10m NYSE"'), ('close-13h NYSE', 'at most 12h'),
-    ('15:50 America/Nowhere', 'no time zone'), ('15:50 ../x', 'no time zone')])
+    ('15:50 America/Nowhere', 'no time zone'), ('15:50 ../x', 'no time zone'), ('2026-12-24 12:50 America/Nowhere', 'no time zone'), ('2026-12-24 12:50 NOWHERE', 'are not known'),
+    ('2026-12-24T12:50-05:00 America/New_York', 'says two zones'), ('2026-12-24 25:50 America/Denver', 'a time is'), ('in 10m', 'is "every 10m" without --repeat')])
 def test_what_is_no_time(text, says):
     with pytest.raises(ValueError, match=says):
         clock.read(text)

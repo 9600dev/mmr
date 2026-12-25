@@ -1696,7 +1696,9 @@ class IBIdeaScanner:
                     f'IB scanner returned no results for location={location!r} '
                     f'scan_code={scan_code!r}. This usually means the scanner '
                     f'does not support this location, or your IB account lacks '
-                    f'market data subscriptions for it. Try --tickers or '
+                    f'market data subscriptions for it. It was asked for shares at '
+                    f'{self.scanned_for["price_from"]:g} or more, {self.scanned_for["volume_today_from"]:,} or more of them '
+                    f'traded today: before and early in a session few have that. Try --tickers or '
                     f'--universe to specify symbols explicitly.'
                 )
 
@@ -1712,6 +1714,8 @@ class IBIdeaScanner:
                 exchange_hint = _loc_parts[2]
             contracts = []
             conid_map: Dict[str, int] = {}  # symbol → conId for news lookup
+            if said := [r['ib_says'] for r in scanner_results if r.get('ib_says')]:
+                self.scanned_for['ib_says'] = said[0]
             for r in scanner_results:
                 raw_exchange = r.get('exchange', '') or exchange_hint or 'SMART'
                 primary = raw_exchange if raw_exchange != 'SMART' else ''

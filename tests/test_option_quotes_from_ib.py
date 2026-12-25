@@ -3,6 +3,7 @@
 2026-12-23. A plan without options answered NOT_AUTHORIZED to both, so an option could be bought and
 its price could not be seen - with IB quoting every one of them.
 """
+import datetime as dt
 import json
 import math
 from types import SimpleNamespace
@@ -12,6 +13,7 @@ import pytest
 
 from trader import mmr_cli as cli
 from trader.sdk import MMR
+from trader.tools.chain import nearest_open, session_before
 
 
 class BadResponse(Exception):
@@ -37,7 +39,7 @@ QUOTES = {1: dict(bid=0.43, ask=0.45, last=0.44, volume=84.0), 2: dict(bid=-1.0,
 @pytest.fixture
 def sdk(monkeypatch):
     mmr = MMR.__new__(MMR)
-    mmr.listed, mmr.looked_up, mmr.quoted, mmr.refusal = list(F), [], [], REFUSED
+    mmr.listed, mmr.looked_up, mmr.quoted, mmr.refusal = list(F), [], [], BadResponse(str(REFUSED))
 
     def refuse(*args, **kwargs):
         raise mmr.refusal
@@ -59,14 +61,69 @@ def sdk(monkeypatch):
     return mmr
 
 
-@pytest.mark.parametrize('now, day', [
-    ('2026-12-24T17:59', '2026-12-24'), ('2026-12-24T18:00', '2026-12-28'),                        # 13:00 in New York, the end of a short day
-    ('2026-12-28T20:59', '2026-12-28'), ('2026-12-28T21:00', '2026-12-30'), ('2026-12-26T12:00', '2026-12-28'), ('2026-12-29T03:00', '2026-12-30'), ('2027-06-01T12:00', '2026-12-24')])
-def test_the_nearest_expiration_is_one_that_still_trades(now, day):
+@pytest.mark.parametrize('symbol, now, day', [
+    ('AAPL', '2026-12-24T17:59', '2026-12-24'), ('AAPL', '2026-12-24T18:00', '2026-12-28'),        # 13:00 in New York, the end of a short day
+    ('AAPL', '2026-12-28T20:59', '2026-12-28'), ('AAPL', '2026-12-28T21:00', '2026-12-30'), ('AAPL', '2026-12-26T12:00', '2026-12-28'), ('AAPL', '2026-12-29T03:00', '2026-12-30'),
+    ('vix', '2026-12-28T15:00', '2026-12-30'), ('VIX', '2026-12-27T15:00', '2026-12-28')])         # settled by the opening: they ended on the day before
+def test_the_nearest_expiration_is_one_that_still_trades(symbol, now, day):
     """`options chain AAPL` in the evening of 2026-12-24 was of the options that had ended at 13:00 that day."""
-    import datetime as dt
-    from trader.tools.chain import nearest_open
-    assert nearest_open(['2026-12-24', '2026-12-28', '2026-12-30'], dt.datetime.fromisoformat(now + '+00:00')) == day
+    assert nearest_open(symbol, ['2026-12-28', '2026-12-24', '2026-12-30'], dt.datetime.fromisoformat(now + '+00:00')) == day
+
+
+def test_where_all_of_them_have_ended_that_is_said():
+    with pytest.raises(ValueError, match='every expiration of AAPL that is listed has ended, the last on 2026-12-30'):
+        nearest_open('AAPL', ['2026-12-28', '2026-12-30'], dt.datetime.fromisoformat('2027-06-01T12:00+00:00'))
+
+
+def _index(con_id, strike, day, trading_class, symbol='SPX'):
+    return _listed(con_id, strike, 'C', symbol=symbol, tradingClass=trading_class, lastTradeDateOrContractMonth=day)
+
+
+def test_two_classes_of_an_index_are_two_contracts(sdk, monkeypatch, capsys):
+    """SPX of the third Friday is settled in the morning and SPXW at the close: contracts of both had one ticker between them (the critic, 2026-12-24).
+    And IB calls the one of the morning by the Thursday, on which SPXW of that Thursday trades as well."""
+    sdk.listed = [_index(1, 6000.0, '20270114', 'SPX'), _index(2, 6000.0, '20270115', 'SPXW'), _index(3, 6005.0, '20270115', 'SPXW'), _index(4, 6000.0, '20270114', 'SPXW')]
+    chain = sdk.options_chain('SPX', DAY)
+    assert dict(zip(chain.conId, chain.ticker)) == {1: 'O:SPX270115C06000000', 2: 'O:SPXW270115C06000000', 3: 'O:SPXW270115C06005000'}
+    assert list(chain.trading_class) == ['SPX', 'SPXW', 'SPXW'] and list(chain.last_trading_day) == ['2027-01-14', '2027-01-15', '2027-01-15'] and set(chain.expiration) == {DAY}
+    assert [(contract.lastTradeDateOrContractMonth, contract.tradingClass) for contract in sdk.looked_up] == [('20270115', ''), ('20270114', 'SPX')]
+    assert 'SPX: settled by the opening of 2027-01-15' in chain.attrs['note'] and '--expiration 2027-01-14 --trading-class SPX' in chain.attrs['note']
+    assert [contract.lastTradeDateOrContractMonth for contract in sdk.quoted[-1]] == ['20270114', '20270115', '20270115']
+    assert [sdk.options_snapshot(ticker)['conId'] for ticker in chain.ticker] == list(chain.conId) and {contract.symbol for contract in sdk.looked_up} == {'SPX'}
+    sdk.looked_up.clear()
+    assert list(sdk.options_chain('SPXW', DAY).conId) == [2, 3] and len(sdk.looked_up) == 1
+    monkeypatch.setattr(cli, '_json_mode', False)
+    cli._handle_options(sdk, cli.build_parser().parse_args(['options', 'chain', 'SPX', '-e', DAY]))
+    said = capsys.readouterr().out
+    assert said.count('call SPXW') == 2 and said.count('call SPX ') == 1
+
+
+def test_a_day_that_is_no_third_friday_is_one_question(sdk):
+    sdk.listed = [_index(1, 6000.0, '20270122', 'SPXW')]
+    assert list(sdk.options_chain('SPX', '2027-01-22').conId) == [1] and len(sdk.looked_up) == 1
+
+
+def test_an_order_that_two_classes_answer_names_them(sdk):
+    sdk.listed = [_index(1, 6000.0, '20270114', 'SPX'), _index(4, 6000.0, '20270114', 'SPXW')]
+    with pytest.raises(ValueError, match='Nothing was sent. They are of the trading classes SPX, SPXW: `propose` takes one with --trading-class'):
+        sdk._resolve_option_contract('SPX', '2027-01-14', 6000.0, 'C')
+
+
+def test_the_options_of_vix_are_called_by_the_day_before(sdk, monkeypatch):
+    """`options chain VIX` found nothing at IB: the vendor says Wednesday and IB Tuesday (2026-12-24)."""
+    monkeypatch.setattr(MMR, 'options_expirations', lambda self, symbol: ['2026-12-30', '2027-01-06'])
+    monkeypatch.setattr('trader.tools.chain.nearest_open', lambda symbol, dates: '2026-12-30')
+    sdk.listed = [_index(1, 19.0, '20261229', 'VIX', 'VIX'), _index(2, 19.0, '20261230', 'VIX', 'VIX')]
+    chain = sdk.options_chain('VIX')
+    assert list(chain.conId) == [1] and list(chain.ticker) == ['O:VIX261230C00019000'] and '(-e 2026-12-29)' in chain.attrs['note']
+    assert [contract.lastTradeDateOrContractMonth for contract in sdk.looked_up] == ['20261229']
+    sdk.listed = []
+    with pytest.raises(ValueError, match='VIX 2026-12-30: IB names it by its last trading day, 2026-12-29'):
+        cli._handle_options(sdk, cli.build_parser().parse_args(['options', 'buy', 'VIX', '-e', '2026-12-30', '-s', '19', '-r', 'C', '-q', '1', '--limit', '0.4']))
+
+
+def test_the_session_before_a_day():
+    assert [session_before(day) for day in ('2026-12-30', '2026-12-28', '2027-01-19', '2027-01-15')] == ['2026-12-29', '2026-12-24', '2027-01-15', '2027-01-14']
 
 
 def test_the_chain_is_ibs_when_the_plan_has_no_option_quotes(sdk):
@@ -92,9 +149,16 @@ def test_only_what_was_asked_for_is_quoted(sdk):
 
 def test_the_refusal_of_the_plan_stands_where_ib_has_nothing(sdk):
     """How the skill tells the plan: a window with no strikes in it."""
-    with pytest.raises(BadResponse, match='NOT_AUTHORIZED'):
+    with pytest.raises(BadResponse, match='NOT_AUTHORIZED') as refused:
         sdk.options_chain('F', DAY, strike_min=10_000, strike_max=10_001)
-    assert sdk.quoted == []
+    assert sdk.quoted == [] and refused.value.__notes__ == ['IB lists 4 contracts of F 2027-01-15, with strikes from 12.5 to 13: none is what was asked for']
+
+
+def test_the_command_says_which_strikes_there_are_before_it_says_the_plan(sdk, monkeypatch):
+    said = []
+    monkeypatch.setattr(cli, 'print_status', lambda text, *_, **__: said.append(text))
+    cli.dispatch(sdk, cli.build_parser().parse_args(['options', 'chain', 'F', '-e', DAY, '--strike-min', '455']))
+    assert len(said) == 1 and said[0].startswith('IB lists 4 contracts of F 2027-01-15, with strikes from 12.5 to 13: none is what was asked for. Massive.com: your plan') and 'NOT_AUTHORIZED' in said[0]
 
 
 @pytest.mark.parametrize('day, says', [('2027-01-16', 'F has no options that expire on 2027-01-16: the nearest days are 2027-01-15, 2027-01-22 (all of them: options expirations F)'),
@@ -116,6 +180,26 @@ def test_an_order_of_such_a_day_says_so_too(sdk, monkeypatch, side, day, says):
     with pytest.raises(ValueError, match=says):
         cli._handle_options(sdk, args)
     assert len(sent) == 1
+
+
+def test_strikes_that_nobody_lists_are_not_a_day_without_options(sdk, monkeypatch):
+    """IB lists contracts of that day, and the vendor's list of days has left it out."""
+    monkeypatch.setattr(MMR, 'options_expirations', lambda self, symbol: ['2027-01-22'])
+    with pytest.raises(BadResponse, match='NOT_AUTHORIZED'):
+        sdk.options_chain('F', DAY, strike_min=10_000)
+    sdk.listed = []
+    with pytest.raises(ValueError, match='no options that expire on 2027-01-15'):
+        sdk.options_chain('F', DAY, strike_min=10_000)
+
+
+def test_an_empty_answer_of_the_vendor_says_it_as_well(sdk, monkeypatch):
+    monkeypatch.setattr(MMR, '_options_chain_of_massive', lambda *_: pd.DataFrame())
+    with pytest.raises(ValueError, match='no options that expire on 2027-01-16'):
+        cli._handle_options(sdk, cli.build_parser().parse_args(['options', 'chain', 'F', '-e', '2027-01-16']))
+    said = []
+    monkeypatch.setattr(cli, 'print_status', lambda text, *_, **__: said.append(text))
+    cli._handle_options(sdk, cli.build_parser().parse_args(['options', 'chain', 'F', '-e', DAY, '--strike-min', '9000']))
+    assert said == ['No chain data for F']
 
 
 def test_the_expirations_that_cannot_be_read_leave_the_refusal(sdk, monkeypatch):

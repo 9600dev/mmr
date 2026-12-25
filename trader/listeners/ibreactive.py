@@ -2281,6 +2281,9 @@ class IBAIORx():
                 # The routes this listing accepts: a Hong Kong one has no SMART.
                 'validExchanges': (det.validExchanges or None) if det is not None else None,
             })
+        if refusals:
+            # 492 comes WITH rows: of a market without a subscription the scan is "not precise" (Tokyo, 2026-12-24). It stood in the log only.
+            rows[0]['ib_says'] = '; '.join(dict.fromkeys(f'{text} (error {code})' for code, text in refusals))
         return rows
 
     async def scanner_parameters_xml(self) -> str:

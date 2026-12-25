@@ -107,6 +107,18 @@ async def test_a_scan_that_returned_rows_is_answered_with_them():
     assert [row['symbol'] for row in rows] == ['BHP']
 
 
+NOT_PRECISE = 'You must subscribe for additional permissions to obtain precise results for scanner.Parameter:Most Active;Real-Time Market Data:Japan (TSEJ)'
+
+
+@pytest.mark.asyncio
+async def test_what_ib_says_beside_the_rows_goes_with_them_once():
+    """492 of a market without a subscription: the rows are there, and not precise (Tokyo, 2026-12-24)."""
+    ibrx = _ibrx((REQ, 492, NOT_PRECISE), (REQ, 492, NOT_PRECISE), (REQ, 162, CANCELLED), rows=[_row(), _row('CBA', 4036818)])
+    rows = await ibrx.scanner_data(location_code='STK.HK.TSE_JPN')
+    assert [row.get('ib_says') for row in rows] == [f'{NOT_PRECISE} (error 492)', None]
+    assert all('ib_says' not in row for row in await _ibrx((REQ, 162, CANCELLED), rows=[_row()]).scanner_data())
+
+
 @pytest.mark.asyncio
 @pytest.mark.parametrize('events', [(), ((REQ, 162, NOT_CONFIGURED),)], ids=['answered', 'refused'])
 async def test_the_listener_is_gone_when_the_scan_is_over(events):

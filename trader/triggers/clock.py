@@ -5,7 +5,7 @@
     15:50 NYSE                  that time of the exchange, on its trading days
     08:00 Europe/London         every day
     every 30m [NYSE]            from when it was set on; with an exchange only during its regular session
-    2026-12-24T12:50-05:00      once
+    2026-12-24T12:50-05:00      once; also 2026-12-24 12:50 America/New_York, or NYSE
 
 The sessions are those of ``trader/data/market_session.py``. A day whose hours nobody could tell raises.
 """
@@ -19,7 +19,7 @@ from dataclasses import dataclass
 from typing import Any, List, Optional, Tuple
 from zoneinfo import ZoneInfo
 
-FORMS = '"close-10m NYSE", "open+5m ASX", "15:50 NYSE", "08:00 Europe/London", "every 30m", "every 30m NYSE" or "2026-12-24T12:50-05:00"'
+FORMS = '"close-10m NYSE", "open+5m ASX", "15:50 NYSE", "08:00 Europe/London", "every 30m", "every 30m NYSE", "2026-12-24T12:50-05:00" or "2026-12-24 12:50 America/New_York"'
 LOOKS_AHEAD_DAYS = 15                        # a market is not closed for longer
 _UNITS = {'s': 1, 'm': 60, 'h': 3600, 'd': 86400}
 
@@ -57,10 +57,21 @@ def read(text: str) -> Clock:
                 raise ValueError(f'{place!r} is no time zone, like America/New_York') from None
             return Clock('time', int(found[1]) * 3600 + int(found[2]) * 60, zone=place)
         return Clock('time', int(found[1]) * 3600 + int(found[2]) * 60, exchange=_exchange(place, text))
+    day, _, named = str(text).strip().rpartition(' ')        # 2026-12-24 17:02 America/Denver, or NYSE
+    named = named if re.fullmatch(r'[A-Za-z][A-Za-z_/+-]*', named) and re.search(r'\d:\d\d', day) else ''
     try:
-        moment = dt.datetime.fromisoformat(str(text).strip())
+        moment = dt.datetime.fromisoformat(day if named else str(text).strip())
     except ValueError:
+        if re.fullmatch(r'in\s+\d+[smhd]?', str(text).strip().lower()):
+            raise ValueError(f'a time from now is "every {str(text).split()[-1]}" without --repeat: it is told once') from None
         raise ValueError(f'a time is {FORMS}; not {text!r}') from None
+    if named and moment.tzinfo is not None:
+        raise ValueError(f'{text!r} says two zones')
+    if named:
+        try:
+            moment = moment.replace(tzinfo=ZoneInfo(named) if '/' in named or named.upper() == 'UTC' else _zone_of(_exchange(named, text)))
+        except (OSError, KeyError):
+            raise ValueError(f'{named!r} is no time zone, like America/New_York') from None
     if moment.tzinfo is None:
         raise ValueError(f'{text} says no zone: add one, like {moment.isoformat(timespec="minutes")}-05:00')
     return Clock('once', moment.timestamp())

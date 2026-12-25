@@ -346,12 +346,15 @@ def market_in_words(symbol: Any, exchange: Any = '') -> str:
     text, asked = str(symbol or '').strip().upper(), str(exchange or '').strip().upper()
     ticker, _, suffix = text.rpartition('.')
     theirs = asked or (suffix if ticker else '')
+    if asked in _MARKETS_ELSEWHERE and ticker and suffix in _MARKETS_ELSEWHERE[asked]:
+        theirs = suffix                                      # 7203.T --exchange TSEJ: the exchange is right, the ticker is not
     market = next((ours for ours, names in _MARKETS_ELSEWHERE.items() if theirs in names), '')
     if asked == 'TSE' and text.isdigit():
         market = 'TSEJ'                                      # Tokyo's tickers are numbers; TSE is Toronto
-    if not market or asked and asked == market:
+    if not market:
         return ''
-    named = (ticker if ticker and not asked else text).lstrip('0') if market == 'SEHK' else ticker if ticker and not asked else text
+    named = ticker if ticker and (not asked or suffix in _MARKETS_ELSEWHERE[market]) else text             # 7203.T --exchange TYO says it twice
+    named = named.lstrip('0') if market == 'SEHK' else named
     return f'if {_MARKET_NAMES[market]} is meant: {named} --exchange {market}' + (' (TSE is Toronto)' if asked == 'TSE' else '')
 
 
@@ -361,6 +364,17 @@ def _dashed(day: Any) -> str:
     if text.isdigit() and len(text) in (6, 8):
         return '-'.join(filter(None, (text[:4], text[4:6], text[6:])))
     return text
+
+
+def _by_the_day_before(symbol: str, expiration: str) -> str:
+    """What an order for an option of VIX has to say: everybody else calls it by the Wednesday on which it is settled, IB by the Tuesday on which it traded for the last time."""
+    from trader.tools.chain import ALL_BY_THE_OPENING, session_before
+    if symbol.upper() not in ALL_BY_THE_OPENING:
+        return ''
+    try:
+        return f'IB names it by its last trading day, {session_before(_dashed(str(expiration).replace("-", "")))}'
+    except ValueError:
+        return ''
 
 
 def _terms_of(stated: Callable[..., Any]) -> Dict[str, Any]:
@@ -3820,7 +3834,7 @@ class MMR:
         if not found:
             raise ValueError(f'IB knows no option {words} in {currency or "USD"}'
                              + (f' of trading class {trading_class}' if trading_class else '')
-                             + f': `mmr options expirations {symbol}` lists the expirations')
+                             + f': {_by_the_day_before(symbol, expiration) or f"`mmr options expirations {symbol}` lists the expirations"}')
         if len(found) != 1:
             listed = '; '.join(
                 f'conId {row.conId} (trading class {getattr(row, "tradingClass", "") or "?"}, '
@@ -6967,8 +6981,10 @@ class MMR:
             )
         matches = self._dedupe_venue_duplicates(defs)
         if len(matches) != 1:
+            classes = sorted({str(getattr(row, 'tradingClass', '') or '?') for row in matches})
             raise ValueError(f'Ambiguous option {named}: '
-                             f'IB returned multiple contracts. Nothing was sent.')
+                             f'IB returned multiple contracts. Nothing was sent.'
+                             + (f' They are of the trading classes {", ".join(classes)}: `propose` takes one with --trading-class' if len(classes) > 1 else ''))
         d = matches[0]
         if (type(d.conId) is not int or d.conId <= 0 or d.secType != 'OPT'
                 or d.symbol.upper() != symbol.upper() or d.currency != 'USD'):
@@ -7011,6 +7027,10 @@ class MMR:
     #: The most quotes a chain asks of IB: each is a market-data line, of a hundred, while it is waited for.
     IB_CHAIN_MOST = 40
 
+    #: the classes whose name is not that of their underlying, by which an option ticker calls them
+    _NAMED_BY_ITS_CLASS = {'SPXW': 'SPX', 'NDXP': 'NDX', 'RUTW': 'RUT', 'VIXW': 'VIX', 'BRKB': 'BRK B'}
+    _CLASS_OF = {'BRK B': 'BRKB'}
+
     def options_chain(
         self,
         symbol: str,
@@ -7037,7 +7057,7 @@ class MMR:
                 dates = self.options_expirations(symbol)
                 if not dates:
                     raise
-                expiration = nearest_open(dates)
+                expiration = nearest_open(symbol, dates)
             try:
                 chain = self._options_chain_of_ib(symbol, expiration, contract_type, strike_min, strike_max)
             except ValueError:
@@ -7046,8 +7066,10 @@ class MMR:
                 logger.warning('options chain: IB could not be asked either: %s', ex)
                 raise refused
             if chain.empty:
-                if asked:
+                if asked and not chain.attrs.get('listed'):
                     self.refuse_a_day_without_options(symbol, asked)
+                if chain.attrs.get('listed'):
+                    refused.add_note(chain.attrs['listed'])
                 raise
             return chain
 
@@ -7056,9 +7078,10 @@ class MMR:
         try:
             day = dt.date.fromisoformat(expiration)
             listed = [dt.date.fromisoformat(each) for each in self.options_expirations(symbol)]
-        except Exception as ex:
-            logger.debug('the expirations of %s could not be read: %s', symbol, ex)
+        except Exception:                                    # no day, or no vendor: whoever asks has a refusal of its own
             return
+        if day in listed and _by_the_day_before(symbol, expiration):
+            raise ValueError(f'{symbol.upper()} {day}: {_by_the_day_before(symbol, expiration)}')
         if listed and day not in listed:
             near = sorted(sorted(listed, key=lambda each: abs((each - day).days))[:4])
             raise ValueError(f'{symbol.upper()} has no options that expire on {day}: the nearest days are {", ".join(map(str, near))} (all of them: options expirations {symbol.upper()})')
@@ -7068,22 +7091,40 @@ class MMR:
         return type(refused).__name__ == 'BadResponse' and 'NOT_AUTHORIZED' in str(refused)
 
     def _options_chain_of_ib(self, symbol: str, expiration: str, contract_type: Optional[str] = None,
-                             strike_min: Optional[float] = None, strike_max: Optional[float] = None) -> pd.DataFrame:
+                             strike_min: Optional[float] = None, strike_max: Optional[float] = None, of_the_class: bool = False) -> pd.DataFrame:
         """Every listed contract of one expiration (one lookup), then a quote of each: at most
-        ``IB_CHAIN_MOST``, the ones nearest to the price of the underlying."""
-        symbol, last_day = symbol.upper(), str(expiration).replace('-', '')
-        listed = self._dedupe_venue_duplicates(consume(
-            self._rpc.rpc(return_type=list[SecurityDefinition]).resolve_contract(Contract(
-                symbol=symbol, secType='OPT', exchange='SMART', currency='USD', lastTradeDateOrContractMonth=last_day))) or [])
+        ``IB_CHAIN_MOST``, the ones nearest to the price of the underlying. ``of_the_class``: ``symbol`` is the root of a ticker, which
+        names one class (SPX is settled in the morning, SPXW at the close: two contracts of one strike)."""
+        from trader.tools.chain import ALL_BY_THE_OPENING, SETTLED_BY_THE_OPENING, session_before
+        root, last_day = symbol.upper(), str(expiration).replace('-', '')
+        symbol = self._NAMED_BY_ITS_CLASS.get(root, root)
+        of_the_class = of_the_class or root != symbol
+        # IB calls what is settled by the opening by the day before. SPX, NDX and RUT have it once a month, beside the class of the close.
+        monthly = symbol in SETTLED_BY_THE_OPENING and symbol not in ALL_BY_THE_OPENING and 14 <= int(last_day[-2:]) <= 21 and (not of_the_class or root == symbol)
+        earlier = session_before(f'{last_day[:4]}-{last_day[4:6]}-{last_day[6:]}').replace('-', '') if symbol in ALL_BY_THE_OPENING or monthly else ''
+        questions = ([dict(lastTradeDateOrContractMonth=last_day)] if symbol not in ALL_BY_THE_OPENING else []) + (
+            [dict(lastTradeDateOrContractMonth=earlier, **({'tradingClass': symbol} if monthly else {}))] if earlier else [])
+
+        def class_of(row: SecurityDefinition) -> str:
+            return str(getattr(row, 'tradingClass', '') or symbol)
+        listed = [row for question in questions for row in self._dedupe_venue_duplicates(consume(
+            self._rpc.rpc(return_type=list[SecurityDefinition]).resolve_contract(Contract(symbol=symbol, secType='OPT', exchange='SMART', currency='USD', **question))) or [])
+            if row.secType == 'OPT' and str(row.symbol).upper() == symbol and str(row.lastTradeDateOrContractMonth) == (earlier if class_of(row) in SETTLED_BY_THE_OPENING else last_day)]
         kinds = {'C': 'call', 'P': 'put'}
         wanted = {row.conId: row for row in listed
-                  if row.secType == 'OPT' and str(row.symbol).upper() == symbol and row.right in kinds
-                  and str(row.lastTradeDateOrContractMonth) == last_day
+                  if row.right in kinds
+                  and (not of_the_class or class_of(row) == self._CLASS_OF.get(root, root))
                   and (not contract_type or kinds[row.right] == contract_type.lower())
                   and (strike_min is None or row.strike >= strike_min) and (strike_max is None or row.strike <= strike_max)}
         if not wanted:
-            return pd.DataFrame()
+            none = pd.DataFrame()
+            if strikes := [row.strike for row in listed]:     # of that day, before what was asked of strike and type
+                none.attrs['listed'] = f'IB lists {len(strikes)} contracts of {symbol} {expiration}, with strikes from {figure_in_full(min(strikes))} to {figure_in_full(max(strikes))}: none is what was asked for'
+            return none
         note = 'quotes of IB: no open interest, implied volatility or greeks'
+        if by_the_opening := sorted({class_of(row) for row in wanted.values()} & SETTLED_BY_THE_OPENING):
+            note += (f'; {" and ".join(by_the_opening)}: settled by the opening of {expiration} and traded for the last time on {_dashed(earlier)}, '
+                     f'the day by which an order names it at IB (' + (f'`propose` with --expiration {_dashed(earlier)} --trading-class {symbol}' if monthly else f'-e {_dashed(earlier)}') + ')')
         if len(wanted) > self.IB_CHAIN_MOST:
             try:
                 try:
@@ -7102,7 +7143,7 @@ class MMR:
         quotes = {int(row['conId']): normalize_ib_quote(dict(row)) for row in consume(
             self._rpc.rpc(return_type=list[dict]).get_snapshots_batch([Contract(
                 conId=row.conId, symbol=row.symbol, secType='OPT', exchange='SMART', currency=row.currency,
-                multiplier=str(row.multiplier or ''), lastTradeDateOrContractMonth=last_day, strike=row.strike, right=row.right)
+                multiplier=str(row.multiplier or ''), lastTradeDateOrContractMonth=str(row.lastTradeDateOrContractMonth), strike=row.strike, right=row.right)
                 for row in wanted.values()], False)) or []}
 
         def known(quote: dict, name: str) -> Optional[float]:
@@ -7114,7 +7155,8 @@ class MMR:
             bid, ask = known(quote, 'bid'), known(quote, 'ask')
             mid = (bid + ask) / 2.0 if bid is not None and ask is not None else None
             rows.append({
-                'ticker': self._build_massive_option_ticker(symbol, expiration, row.strike, row.right),
+                'ticker': self._build_massive_option_ticker(class_of(row).replace(' ', ''), expiration, row.strike, row.right),
+                'trading_class': class_of(row), 'last_trading_day': _dashed(row.lastTradeDateOrContractMonth),
                 'type': kinds[row.right], 'strike': row.strike, 'expiration': expiration, 'bid': bid, 'ask': ask, 'mid': mid,
                 'last': known(quote, 'last'), 'volume': known(quote, 'volume'),
                 **dict.fromkeys(('open_interest', 'iv', 'delta', 'gamma', 'theta', 'vega')),
@@ -7166,7 +7208,7 @@ class MMR:
             dates = get_option_dates(symbol, api_key=api_key)
             if not dates:
                 return pd.DataFrame()
-            expiration = nearest_open(dates)
+            expiration = nearest_open(symbol, dates)
 
         from massive import RESTClient
         client = RESTClient(api_key=api_key)
@@ -7275,7 +7317,7 @@ class MMR:
                 raise
             try:
                 of_ib = self._options_chain_of_ib(parsed['symbol'], parsed['expiration'], {'C': 'call', 'P': 'put'}.get(parsed['right']),
-                                                  parsed['strike'], parsed['strike'])
+                                                  parsed['strike'], parsed['strike'], of_the_class=True)
             except Exception as ex:
                 logger.warning('option snapshot: IB could not be asked either: %s', ex)
                 raise refused
@@ -8243,7 +8285,7 @@ class MMR:
             else:
                 kept.append(row)
 
-        warnings: list = []
+        warnings: list = [f'IB says of this scan: {row["ib_says"]}' for row in results if row.get('ib_says')]
         quotes: dict = {}
         if kept:
             contracts = []
