@@ -729,6 +729,8 @@ def _why_filtered(c: Dict, filters: ScanFilter, trading_filter=None) -> Optional
         return f'volume below {filters.min_volume:,}'
     # An unknown (None) change cannot be shown to be inside a bound.
     change = c['change_pct']
+    if change is None and (filters.min_change_pct is not None or filters.max_change_pct is not None):
+        return 'change not known'
     if filters.min_change_pct is not None and (change is None or change < filters.min_change_pct):
         return f'change below {filters.min_change_pct:g}%'
     if filters.max_change_pct is not None and (change is None or change > filters.max_change_pct):
@@ -1512,10 +1514,10 @@ def _the_one_session(rows: List[Dict[str, Any]], name: str) -> Optional[str]:
 def _as_the_last_session(snap: Dict[str, Any], bars: List[Dict[str, Any]]) -> Dict[str, Any]:
     """The snapshot of a name without a volume as it was at the end of its last session (``of_session``: which); as it is where there are no two
     daily bars to tell it from, or where it has one."""
-    if _is_price(snap.get('volume')) or len(bars) < 2 or not (_is_price(bars[-1].get('close')) and _is_price(bars[-2].get('close'))):
+    if _is_price(snap.get('volume')) or len(bars) < 2 or not (_is_price(bars[-1].get('close')) and _is_price(bars[-1].get('volume')) and _is_price(bars[-2].get('close'))):
         return snap
     last = bars[-1]
-    return {**snap, 'last': last['close'], 'of_session': str(last.get('date'))[:10],
+    return {**snap, 'last': last['close'], 'bid': None, 'ask': None, 'of_session': str(last.get('date'))[:10],
             **{name: last.get(name) for name in ('open', 'high', 'low', 'volume')}}
 
 
@@ -1794,7 +1796,7 @@ class IBIdeaScanner:
             snapshots = [_as_the_last_session(snap, history_map.get(str(snap.get('symbol')), [])) for snap in snapshots]
             # Without a volume and without its last session a name would fall to the volume floor: that is said.
             quiet -= {str(snap.get('symbol')) for snap in snapshots if snap.get('of_session')}
-            why_not = {c.symbol: 'its daily history has no two sessions' for c in asked} | {sym: f'its daily history could not be read: {why}' for sym, why in history_failures}
+            why_not = {c.symbol: 'its daily history has no two sessions with a price and a volume' for c in asked} | {sym: f'its daily history could not be read: {why}' for sym, why in history_failures}
             self.incomplete += [{'ticker': c.symbol, 'reason': 'not scored: IB has no volume of today for it, and '
                                  + why_not.get(c.symbol, f'the history of the last session is asked for {self.HISTORY_FETCHES} names at most: name fewer')}
                                 for c in contracts if c.symbol in quiet]
@@ -1820,10 +1822,11 @@ class IBIdeaScanner:
         ranked = apply_filters(
             ranked, replace(filters, min_change_pct=None, max_change_pct=None, min_relative_volume=0.0),
             trading_filter=tf if not tf.is_empty() else None, removed=self.removed)
+        fetched = [c for c in ranked if c['ticker'] in history_map]                 # those cost nothing more
         ranked, cut = _best_by_score(
-            ranked, score_fn, max(top_n * 3, self.HISTORY_FETCHES), 'price history')
+            [c for c in ranked if c['ticker'] not in history_map], score_fn, max(top_n * 3, self.HISTORY_FETCHES), 'price history')
         self.incomplete += cut
-        chosen = {c['ticker'] for c in ranked}
+        chosen = {c['ticker'] for c in (*fetched, *ranked)}
         contracts = [c for c in contracts if c.symbol in chosen]
         snapshots = [snap for snap in snapshots if snap.get('symbol') in chosen]
 

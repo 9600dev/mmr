@@ -1769,12 +1769,14 @@ class IBAIORx():
             )
 
         from logging import ERROR as _ERROR   # `logging` is this module's logger, not the library
-        request_id, said = self.ib.client._reqIdSeq, []
+        said: list = []
 
         def _note_refusal(reqId, errorCode, errorString, *_rest):
             if reqId == request_id and ib_informational.ib_log_level(errorCode, errorString) >= _ERROR:
                 said.append(f'{" ".join(str(errorString).split())} (error {errorCode})')
         ticker = self.ib.reqMktDepth(depth_contract, numRows=num_rows, isSmartDepth=is_smart_depth)
+        # The number of the subscription itself: a second request for one book is the first one's, and takes no number.
+        request_id = getattr(self.ib.wrapper.subscriptions.find_market_data_for_contract(depth_contract, 'mktDepth'), 'reqId', None)
 
         # Event-driven wait: use asyncio.Event + ticker.updateEvent callback
         # instead of polling.  The callback fires on the event loop whenever

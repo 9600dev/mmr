@@ -248,3 +248,46 @@ def test_the_change_of_a_name_without_a_last_price_is_that_of_its_quote_or_unkno
     quoted, silent = ({'symbol': name, 'volume': 5_000, 'last': float('nan'), 'close': 200.0, **more} for name, more in (('Q', {'bid': 217.9, 'ask': 218.1}), ('S', {'bid': -1, 'ask': -1})))
     changes = {row['ticker']: row['change_pct'] for row in IBIdeaScanner._build_candidates([quoted, silent], {})}
     assert changes == {'Q': 8.95, 'S': None}
+
+
+@pytest.mark.parametrize('volume', [float('nan'), -1, 0, None])
+def test_a_daily_bar_without_a_volume_is_no_session_to_tell(monkeypatch, volume):
+    ib = Closed()
+    bars = ib.get_history_bars
+    monkeypatch.setattr(ib, 'get_history_bars', lambda *asked: [*bars(*asked)[:-1], {**bars(*asked)[-1], 'volume': volume}] if asked[0].symbol == 'S02' else bars(*asked))
+    scanner = IBIdeaScanner(ib)
+    df = scanner.scan('momentum', 'STK.AU.ASX', top_n=5, etp_mode='none', tickers=['S01', 'S02'], custom_filters={'min_volume': 0})
+    assert list(df.ticker) == ['S01'] and 'no two sessions with a price and a volume' in _reasons(scanner)['S02']
+
+
+def test_the_spread_of_now_does_not_judge_the_price_of_then(monkeypatch):
+    """A close of 71 and a bid and an ask of 78.10 and 81.90 before the open: left out for a spread above 5% (the critic)."""
+    ib = Closed()
+    quotes = ib.get_snapshots_batch
+    monkeypatch.setattr(ib, 'get_snapshots_batch', lambda contracts, delayed: [{**row, 'bid': 11.0, 'ask': 12.5} for row in quotes(contracts, delayed)])
+    df = IBIdeaScanner(ib).scan('momentum', 'STK.AU.ASX', top_n=5, etp_mode='none', tickers=['S01'])
+    assert list(df.ticker) == ['S01'] and df.iloc[0].spread_pct is None and df.iloc[0].price == 10.6
+
+
+def test_a_name_whose_history_is_there_takes_no_place_in_the_cut():
+    """Sixty quiet names and a live one: 61 histories were fetched, and S59 was left out because "history was fetched for 60 only" (the critic)."""
+    ib = Closed(traded=['S60'])
+    scanner = IBIdeaScanner(ib)
+    df = scanner.scan('momentum', 'STK.AU.ASX', top_n=100, etp_mode='none', tickers=[f'S{i:02d}' for i in range(61)])
+    assert len(ib.histories) == 61 and scanner.incomplete == [] and len(df) + sum(scanner.removed.values()) == 61
+
+
+def test_a_change_that_nobody_knows_is_none_on_the_screen_and_in_the_filter(monkeypatch, capsys):
+    from trader import mmr_cli as cli
+    from trader.tools.idea_scanner import to_dataframe
+    row, = IBIdeaScanner._build_candidates([{'symbol': 'S', 'volume': 5_000_000, 'last': float('nan'), 'close': 200.0, 'bid': -1, 'ask': -1}], {})
+    removed: dict = {}
+    assert apply_filters([row], PRESETS['momentum'].filters, removed=removed) == [] and removed == {'change not known': 1}
+    df = to_dataframe([{**row, 'score': 1.0, 'signal': 'WATCH'}])
+    df.attrs['looked_at'] = {'names': 1, 'removed': {}}
+    sdk = MagicMock()
+    sdk.scan_ideas.return_value = df
+    monkeypatch.setattr(cli, '_json_mode', False)
+    cli.dispatch(sdk, cli.build_parser().parse_args(['ideas', 'momentum', '--location', 'STK.AU.ASX']))
+    said = capsys.readouterr().out
+    assert 'change n/a' in said and '0.00%' not in said

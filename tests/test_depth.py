@@ -289,12 +289,14 @@ class TestGetMarketDepthAsync:
     @pytest.mark.asyncio
     @pytest.mark.parametrize('sent, says', [
         ([(41, 309, 'Max number (3) of market depth requests has been reached')], ': Max number (3) of market depth requests has been reached (error 309)'),
-        ([(40, 309, 'of another request'), (41, 2152, 'Exchanges - Depth: NASDAQ; Top: IEX;')], '. Its market may be closed'), ([], '. Its market may be closed')])
+        ([(42, 309, 'of another request'), (41, 2152, 'Exchanges - Depth: NASDAQ; Top: IEX;')], '. Its market may be closed'), ([], '. Its market may be closed')])
     async def test_what_ib_says_is_the_reason_and_otherwise_none_is_claimed(self, sent, says):
         """Error 309, three books at once, was told as a closed market or a missing subscription (the critic, 2026-12-24)."""
         from eventkit import Event
         ibrx, mock_ib = _make_ibrx_with_mock_ib()
-        mock_ib.errorEvent, mock_ib.client._reqIdSeq = Event('errorEvent'), 41
+        mock_ib.errorEvent = Event('errorEvent')
+        mock_ib.client._reqIdSeq = 42                        # the next one's: this book is asked for already, as 41
+        mock_ib.wrapper.subscriptions.find_market_data_for_contract.return_value.reqId = 41
 
         def request(contract, numRows=5, isSmartDepth=False):
             for each in sent:

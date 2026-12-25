@@ -19638,7 +19638,7 @@ def _handle_ideas(mmr: MMR, args: argparse.Namespace):
     if session and (args.location or session < _new_york_day()):
         # Before the open a gap of yesterday read as one of this morning.
         console.print(f'[dim]Prices, changes and gaps are those of the session of {escape(str(session))}'
-                      + ('; `--source massive` has the pre-market from 04:00 New York.' if not args.location else ', the last one of this market.') + '[/dim]')
+                      + ('; `--source massive` has the pre-market from 04:00 New York.' if not args.location else ': IB has nothing newer of what is shown.') + '[/dim]')
 
     delayed = (looked_at or {}).get('delayed')
     if delayed:
@@ -19683,13 +19683,13 @@ def _handle_ideas(mmr: MMR, args: argparse.Namespace):
     for _, row in df.iterrows():
         ticker = row.get('ticker', '')
         price = row.get('price', 0) or 0
-        change_pct = row.get('change_pct', 0) or 0
+        change_pct = float('nan') if row.get('change_pct') is None else row['change_pct']
         change = f'{"+" if change_pct > 0 else ""}{change_pct:.2f}%' if change_pct == change_pct else 'change n/a'
         volume = row.get('volume', 0) or 0
         score = row.get('score', 0) or 0
         signal = row.get('signal', '')
 
-        color = 'green' if change_pct >= 0 else 'red'
+        color = 'white' if change_pct != change_pct else 'green' if change_pct >= 0 else 'red'
         sig_color = 'green' if signal == 'BUY' else 'red' if signal == 'SELL' else 'yellow'
 
         # Header: ticker, price, change, signal, score
