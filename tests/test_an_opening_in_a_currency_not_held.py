@@ -299,6 +299,11 @@ def _a_fill_of_its_own(desk, signed):
     desk.trader._position_pictures()[TOYOTA] = position_picture.after_own_fill(position_picture.FLAT, signed, now, desk.trader.POSITION_PICTURE_WAIT_S, 0.25)
 
 
+def _a_fill_more(desk, signed):
+    trader = desk.trader
+    trader._position_pictures()[TOYOTA] = position_picture.after_own_fill(trader._picture_of(TOYOTA), signed, trader._picture_clock(), trader.POSITION_PICTURE_WAIT_S, 0.25)
+
+
 def _behind(desk):
     _a_fill_of_its_own(desk, 100.0)
 
@@ -462,11 +467,14 @@ async def test_an_order_has_one_wait_for_its_position(desk, path, monkeypatch, b
         trader._position_picture_changed()
     if behind_at_once:
         _a_fill_of_its_own(desk, 300.0)
+        loop.call_later(0.2, lambda: _a_fill_more(desk, 300.0))              # and more, that is never reported
         loop.call_later(0.4, reported)
     _while_ib_is_asked(desk, lambda: _a_fill_of_its_own(desk, 300.0))        # that is never reported
+    waits, wait = [], trader._wait_for_the_position_picture
+    trader._wait_for_the_position_picture = lambda contract: waits.append(contract.conId) or wait(contract)
     began = loop.time()
     await _order(desk, path, toyota(), 'BUY', 100)
-    assert (0.35 if behind_at_once else 0.65) < loop.time() - began < 0.9    # 0.1 s for IB and 0.6 for the position, not twice that
+    assert waits == [toyota().conId] and loop.time() - began > (0.55 if behind_at_once else 0.65)               # 0.6 s for the position, once, after 0.1 for IB
 
 
 @pytest.mark.asyncio

@@ -132,6 +132,13 @@ def _fault(site, error, trader, hits):
             hits.append(site)
             raise error
         return mock.patch.object(trader, '_tier_notional', no_valuation)
+    if site == 'the price of a currency pair is asked for':
+        # (By this handler: the placement behind it asks as well, in its own time.)
+        return mock.patch.object(trader, '_learn_the_price_of_a_pair', _raising_on_call(
+            1, trader._learn_the_price_of_a_pair, error, hits, site))
+    if site == 'the order may be valued at it':
+        return mock.patch.object(trader, '_priced_by_its_pair', _raising_on_call(
+            1, trader._priced_by_its_pair, error, hits, site))
     if site == 'the valuation is recorded':
         return mock.patch.object(authorization, 'BaseValue', _raising(error, hits, site))
     if site == 'the size is judged':
@@ -166,6 +173,8 @@ _SITES = {
     'the request is compared with the row': ('authorization.compare', 'quantity', False),
     'a condition could not be evaluated': ('raise', 'quantity', False),
     'is a valuation needed': ('authorization.budget_valuation_needed', 'quantity', False),
+    'the price of a currency pair is asked for': ('self.trader._learn_the_price_of_a_pair', 'amount', False),
+    'the order may be valued at it': ('self.trader._priced_by_its_pair', 'amount', False),
     'the order is valued': ('self.trader._tier_notional', 'amount', False),
     'the valuation is recorded': ('authorization.BaseValue', 'amount', False),
     'the size is judged': ('authorization.sized_as_approved', 'quantity', False),

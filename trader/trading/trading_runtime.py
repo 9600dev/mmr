@@ -3730,9 +3730,9 @@ class Trader():
                 return False
             if position_picture.behind_until(self._picture_of(conid), self._picture_clock(), self.POSITION_PICTURE_WAIT_S) is not None:
                 return False
-            held = opening_position([row.position for row in ib.positions(account=self.ib_account)
-                                     if row.account == self.ib_account and int(getattr(row.contract, 'conId', 0) or 0) == conid])
-            return held is not None and math.isfinite(held) and (held == 0 or (held > 0) is (side == 'BUY'))
+            sizes = [num_or_none(row.position) for row in ib.positions(account=self.ib_account)
+                     if row.account == self.ib_account and int(getattr(row.contract, 'conId', 0) or 0) == conid]
+            return all(size is not None and math.isfinite(size) and (size == 0 or (size > 0) is (side == 'BUY')) for size in sizes)
         except Exception as ex:                 # noqa: BLE001 - the order is then valued as it always was
             logging.debug('whether an order on conId %s only opens could not be told: %s: %s', conid, type(ex).__name__, ex)
             return False
@@ -6115,6 +6115,7 @@ class Trader():
         materially different result from either half alone and the caller must
         not have to infer it.
         """
+        _AT_A_PAIR_PRICE.set(None)              # neither half is valued at the price of a pair
         logging.warning(
             'flip split: %s %s %s crosses zero — placing reduction %s (exit-class) '
             'then opening remainder %s (gated)',
@@ -8776,7 +8777,6 @@ class Trader():
         if not force_open:
             plan = self.split_for_order(contract, action, quantity)
             if plan.is_flip:
-                _AT_A_PAIR_PRICE.set(None)      # neither half is valued at the price of a pair
                 return await self._place_flip_split(
                     contract, action, plan, execution_spec, algo_name,
                     approver_key, allow_open=allow_open)
@@ -10988,12 +10988,12 @@ class Trader():
                 'that rule: an exit is unaffected',
                 action, getattr(contract, 'symbol', '?'), type(ex).__name__, ex)
         if plan.is_flip:
-            _AT_A_PAIR_PRICE.set(None)          # neither half is valued at the price of a pair
             logging.warning(
                 'flip split (direct path): %s %s %s crosses zero — reduction %s '
                 '(exit-class) then remainder %s (%s)',
                 action, final_qty, contract.symbol, plan.reduce_qty, plan.open_qty,
                 'gated' if allow_open else 'REFUSED: opens need propose → approve')
+            _AT_A_PAIR_PRICE.set(None)          # neither half is valued at the price of a pair
             reduce_order = self.executioner.helper_create_order(
                 contract, action, latest_tick, None, plan.reduce_qty,
                 limit_price, market_order, stop_loss_percentage, algo_name)

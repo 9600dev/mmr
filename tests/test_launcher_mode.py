@@ -525,7 +525,7 @@ class TestInsideTheContainer:
         # the scheduler is started with its named jobs, against the container's own pycron.yaml
         arguments = run.launches()['pycron.pycron']['arguments']
         assert arguments[:2] == ['--config', str(box.config_dir / 'pycron.yaml')]
-        assert '--no-health-check' in arguments and arguments.count('-s') == 7
+        assert '--no-health-check' in arguments and arguments.count('-s') == 8
 
     @pytest.mark.parametrize('before, mode', AS_SHIPPED_OR_PLAIN + LEFT_BY_THE_WIZARD + LEFT_BY_A_HAND)
     def test_the_mode_line_of_a_file_shaped_like_the_mounted_one_states_the_containers_mode(self, box, before, mode):
