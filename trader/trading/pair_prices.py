@@ -12,7 +12,7 @@ from typing import Any, Awaitable, Callable, Dict, Iterable, Mapping, NamedTuple
 
 from ib_async.contract import Contract
 
-from trader.trading.pair_rate import base_per_dollar, dollar_pair, DOLLAR, rate_to_base
+from trader.trading.pair_rate import base_per_dollar, dollar_pair, DOLLAR, rate_to_base, usable
 
 
 class PairPrice(NamedTuple):
@@ -43,9 +43,17 @@ class PairPrices:
     def of(self, currency: str) -> Optional[PairPrice]:
         return self._told.get(currency)
 
+    def is_recent(self, currency: str) -> bool:
+        """Has a price of it been told that is still used?"""
+        told = self._told.get(currency)
+        return told is not None and usable(told.price, (self._today() - told.day).days)
+
+    def _today(self) -> dt.date:
+        return dt.datetime.fromtimestamp(self._clock(), dt.timezone.utc).date()
+
     def beside(self, rates: Mapping[str, float], base: str, currency: str) -> Dict[str, float]:
         """The account's own rates, and what is known of ``currency`` and of the dollar where it states none."""
-        today, more = dt.datetime.fromtimestamp(self._clock(), dt.timezone.utc).date(), {}
+        today, more = self._today(), {}
         per_dollar = rates.get(DOLLAR)
         own = self._told.get(base)
         if per_dollar is None and own is not None:

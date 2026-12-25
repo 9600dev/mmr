@@ -647,7 +647,7 @@ cancel-all                   # Cancel every working order this trader placed; na
 to-market 36                 # Cancel a WORKING order and send what is left of it at market
 ```
 
-A share in a currency the account does not hold can be bought like any other: it is valued at IB's last price of that currency (five days old at most), and on a margin account the broker lends the money, at interest, until the position is closed or as much of the currency is bought. A limit, a stop and a quote are in the unit of the exchange - most shares in London in pence, grain futures in cents - and an `--amount` is always money.
+A share in a currency the account does not hold can be bought like any other: it is valued at IB's last price of that currency (five days old at most), and a margin account pays for it with borrowed money of that currency, at interest while it owes any. A limit, a stop and a quote are in the unit of the exchange - most shares in London in pence, grain futures in cents - and an `--amount` is always money.
 
 Say one price type and one size: an order that says `--market` and states a `--limit`, or a quantity of 0 and an amount, is refused where it would open a position. An opening limit order placed while the US regular and extended sessions are closed is refused unless it says `--overnight` (trade in the overnight session) or, on `propose`, `--no-outside-rth` (rest until the regular session).
 

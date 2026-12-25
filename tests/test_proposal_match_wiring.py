@@ -2194,6 +2194,10 @@ class _GateOnlyTrader:
     def valuations(self) -> int:
         return len(self.asked)
 
+    @contextlib.asynccontextmanager
+    async def _priced_by_its_pair(self, contract, action):      # (2026-12-25: no currency here is without a rate)
+        yield
+
     async def _tier_notional(self, contract, action, quantity, order_type, limit_price, **kwargs):
         # WHICH order is valued is part of the question: the side decides whether the ask or
         # the bid stands in for a missing last trade.

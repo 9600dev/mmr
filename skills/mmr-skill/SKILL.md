@@ -165,7 +165,7 @@ result = await MMRHelpers.snapshot("BHP", exchange="ASX", currency="AUD")
 result = await MMRHelpers.ideas("momentum", location="STK.AU.ASX", tickers=["BHP", "RIO", "FMG"])
 ```
 
-A share in a currency the account holds none of can be opened: it is valued at IB's last price of that currency, and a margin account then owes the currency, at interest, until the position is closed (`propose` says so in `notes`). Lots: 100 shares in Tokyo, state a `quantity`.
+A share in a currency the account holds none of can be opened: it is valued at IB's last price of that currency (`propose` says at which, in `notes`), and a purchase on a margin account is paid for with borrowed money of that currency, at interest while the account owes any. Lots: 100 shares in Tokyo, state a `quantity`.
 
 Common location codes: `STK.US.MAJOR` (US), `STK.AU.ASX` (Australia), `STK.CA` (Canada), `STK.HK.SEHK` (Hong Kong), `STK.JP.TSE` (Japan), `STK.EU.LSE` (London), `STK.EU.IBIS` (Xetra), `STK.EU` (Europe). Without `tickers` the whole market is scanned. How any instrument has done, over ten windows from the last minute to the last year: `mmr --json glance BHP RIO --exchange ASX` (ask this before the bars themselves). The last minutes of any instrument: `mmr --json recent BHP --exchange ASX --last 30m` (`--ticks` for every trade). A quote with `market_data: delayed` is 15 minutes old or more.
 

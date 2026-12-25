@@ -1500,21 +1500,18 @@ class MMR:
         """What the trader values an OPENING in ``currency`` at: ``{'rate', 'of_the_account', 'price', 'why'}``."""
         return consume(self._rpc.rpc(return_type=dict).get_opening_rate(currency)) or {}
 
-    def _rates_for_an_entry(self, currency: str, action: str, held: Callable[[], Optional[float]]) -> dict:
-        """``_fx_rates``, and for an entry that OPENS in a currency the account states no rate for, the trader's
-        (``get_opening_rate``: IB's last price of the pair). Without one either, the currency stays without a rate.
-        ``held``: the position, None when it is not known; asked only where the rate is missing. An entry that
-        reduces it, or may, is valued as it always was."""
+    def _rates_of_an_opening(self, currency: str, sec_type: Any) -> dict:
+        """``_fx_rates``, and for an entry that is KNOWN to open, in a currency the account states no rate for, the
+        trader's (``get_opening_rate``: IB's last price of the pair). Without one either, the currency stays without a
+        rate. A currency pair has the account's or none. ``last_opening_rate`` has what was told, for the screen."""
+        self.last_opening_rate = None
         rates = self._fx_rates()
-        if currency and currency not in rates:
-            position = held()
-            if position is None or (position > 0 if str(action).upper() == 'SELL' else position < 0):
-                return rates
+        if currency and currency not in rates and str(sec_type or '').strip().upper() != 'CASH':
             try:
                 told = self.opening_rate(currency)
                 rate = told.get('rate')
                 if isinstance(rate, (int, float)) and math.isfinite(rate) and rate > 0:
-                    self.last_opening_rate = {'currency': currency, **told}     # for what the screen says of it
+                    self.last_opening_rate = {'currency': currency, **told}
                     return {**rates, currency: float(rate)}
             except Exception as ex:
                 logging.debug('no rate of %s for an opening: %s: %s', currency, type(ex).__name__, ex)
@@ -2995,7 +2992,6 @@ class MMR:
         if validation_errors:
             raise ValueError(f'Invalid execution spec: {"; ".join(validation_errors)}')
 
-        self.last_opening_rate = None           # of this proposal, and of none before it
         # Refuse a malformed proposal at the door rather than at approval
         # (2026-11-05: `propose F BUY --quantity -5` and an unresolvable symbol
         # were both stored PENDING; only approve refused them).
@@ -3373,8 +3369,7 @@ class MMR:
                             self._price_magnifier_of(valuation_contract)))
                     if not evaluable:
                         raise ValueError('proposal leverage notional is unavailable')
-                    order_value = self._to_base(local_value, valuation_contract.currency, self._rates_for_an_entry(
-                        valuation_contract.currency, action, lambda: self._held_quantity(valuation_contract.conId)))
+                    order_value = self._to_base(local_value, valuation_contract.currency, self._fx_rates())
                 else:
                     order_value = amount or 0  # Amount is explicitly account-base currency.
 
@@ -3471,7 +3466,11 @@ class MMR:
         None: every part of it reduces, it is an ordinary purchase, or the
         position is not known. A report for the one who reviews it: approval
         judges the opening part by itself, and nothing is refused here.
+
+        Where nothing of it reduces, ``last_opening_rate`` has what it will be
+        valued at if the account holds none of its currency, else None.
         """
+        self.last_opening_rate = None
         proposal = self._proposal_store().get(proposal_id)
         if proposal is None:
             return None
@@ -3484,6 +3483,12 @@ class MMR:
         if held == 0 or (held < 0) == selling:
             # Nothing on the other side to reduce: a purchase is the ordinary
             # case, a sale is a short.
+            listing = getattr(self, 'last_resolved', None)
+            currency = proposal.currency or (listing.currency if listing is not None and listing.conId == (pinned.get('con_id') or pinned.get('conId')) else '')
+            try:
+                self._rates_of_an_opening(currency, proposal.sec_type)
+            except ValueError as ex:
+                logging.debug('the exchange rates could not be read for the review of a proposal: %s', ex)
             return {'held': held, 'opens': quantity} if selling else None
         beyond = (quantity or 0) - abs(held)
         return {'held': held, 'opens': beyond} if beyond > 0 else None
@@ -4328,7 +4333,8 @@ class MMR:
                 # refuses sizing; it is never an implicit rate of one.
                 _cur = getattr(contract, 'currency', '') or proposal.currency or ''
                 # (An opening in a currency the account holds none of: IB's last price of the pair is its rate.)
-                _price_base = self._to_base(price, _cur, self._rates_for_an_entry(_cur, proposal.action, lambda: held))
+                _price_base = self._to_base(price, _cur, self._rates_of_an_opening(_cur, contract.secType)
+                                            if held is not None and not reduces else self._fx_rates())
                 # Contract multiplier (OPT/FUT: e.g. 100) scales notional per
                 # contract — an option at $5 premium with multiplier 100 costs
                 # $500/contract, not $5. Without this, `amount` was divided by the

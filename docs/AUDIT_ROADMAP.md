@@ -932,7 +932,7 @@ Nothing could fill and nothing traded; every order that was placed was
 cancelled afterwards and the book was left as found. What the commands did
 matched the documents. Five things were found beside that. None is about
 what reaches the broker: each is something the operator is told or shown.
-None is repaired.
+All five were repaired by 2026-12-22.
 
 - **K1. `mmr proposals show` never checks the pinned conId.** *Closed
   2026-12-21: `main` connects for `proposals show`, as it does for `propose`,
@@ -1083,7 +1083,32 @@ How, and what is left:
 - **Not measured:** the unit of the PORTFOLIO's price for a grain future. A
   protective order on one is not judged against the market.
 
-## What is open (2026-12-20)
+## Cluster M - put off in the days of 2026-12-23 to 25
+
+Found by trading on paper with people and LLMs at the command line, by the
+model and by an outside reviewer, and left on purpose. Each is as it was before
+those days.
+
+- **M1 - a one-time quote that IB serves delayed can count as live** when a
+  word for "live" comes for it without new prices. Nobody has seen IB do it.
+  First a trace from the paper gateway, then: such a quote opens nothing.
+- **M2 - an exit that is typed while an opening has its margin preview waits
+  for it**, 10 s at most (`WHATIF_TIMEOUT_S`). Measured on 2026-12-24: 0.1 s
+  alone, 1.0 to 1.3 s beside three scans, and no preview without an answer in
+  two weeks of logs. Right: the preview before the account order lock, as the
+  quote is.
+- **M3 - an order through zero is valued once, at its turn.** A price that
+  comes between its two parts changes nothing.
+- **M4 - about one quote in a hundred that is asked for once stays without an
+  answer**, and the command says so after its wait. Asking again is built on a
+  branch and not merged: it takes sends from orders when many are asked for.
+- **M5 - an option of a few funds and indices is offered as the nearest
+  expiration up to fifteen minutes after it has stopped trading.**
+- **M6 - on an account with no dollars, the approver tier cannot value an order
+  in a currency the account does hold**, and refuses the opening: its threshold is in
+  USD, and only an order in a currency that is not held asks IB for that rate.
+
+## What is open (2026-12-25)
 
 This replaces the "Recommended sequence" of July 2026, which ordered
 Clusters A to E: A, B, C and D are done (their own headings say when), and
@@ -1110,7 +1135,8 @@ of E the snapshot subscriptions and the shortable-shares stream are done.
   I2, I4 (1-minute volume: the bars already stored), I6, I3.
 - **Cluster J**: everything in it is something not established; J5 (nothing
   about a live gateway has been measured) stands before arming one.
-- **Cluster K**: K1 to K5.
+- **Cluster K**: nothing; K4's reply to the caller is still several lines.
+- **Cluster M**: M1 to M6.
 - **The verification gates that are not re-recorded** (J10 and
   `docs/VERIFICATION_2026-12.md`, "Limits of this verification"): mutation
   floors for 23 of the 72 modules in scope, no coverage floor, no mutation

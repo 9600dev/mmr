@@ -51,7 +51,7 @@ def refresh(monkeypatch, capsys):
 def test_each_listing_is_asked_of_who_has_it_and_a_contract_that_expires_of_nobody(refresh):
     status, asked, said = refresh(HOLDINGS, [AIG, CALL, BHP, BRK, FUTURE, PREFERRED, TOYOTA, OLD_ROW])
     assert status == 0 and asked == [('twelvedata', ['AIG', 'BRK B', 'IBM'], [1, 2, 8]), ('ib', ['BHP', 'JPM PRC', '7203'], [4, 3, 5])]
-    assert [row['left_out'] for row in said['results']] == [['SPY (OPT)', 'MNQ (FUT)']] * 2 and (said['ok'], said['failed']) == (2, 0)
+    assert [row['left_out'] for row in said['results']] == [['SPY (OPT)', 'MNQ (FUT)']] * 2 and (said['ok'], said['failed']) == (1, 0)                # one job, of two sources
 
 
 def test_without_a_key_ib_is_asked_for_all(refresh):
@@ -61,7 +61,13 @@ def test_without_a_key_ib_is_asked_for_all(refresh):
 def test_the_failure_of_one_source_fails_the_job_and_the_other_is_still_asked(refresh):
     status, asked, said = refresh(HOLDINGS, [AIG, BHP], answer={'twelvedata': {'completed': 0, 'failed': 1, 'no_data': 0, 'skipped_up_to_date': 0}})
     assert status == 1 and [source for source, *_ in asked] == ['twelvedata', 'ib']
-    assert [(row['source'], row['success']) for row in said['results']] == [('twelvedata', False), ('ib', True)]
+    assert [(row['source'], row['success']) for row in said['results']] == [('twelvedata', False), ('ib', True)] and (said['ok'], said['failed']) == (0, 1)
+
+
+def test_a_holding_that_nothing_came_for_is_named(refresh):
+    """AIG and BHP had their bars, BRK B none, and the job said that all was well (the critic, 146)."""
+    status, asked, said = refresh(HOLDINGS, [AIG, BRK, BHP], answer={'twelvedata': {'completed': 1, 'failed': 0, 'no_data': 1, 'nothing_came': ['BRK B'], 'skipped_up_to_date': 0}})
+    assert status == 0 and [row.get('nothing_came') for row in said['results']] == [['BRK B'], None] and (said['ok'], said['failed']) == (1, 0)
 
 
 def test_nothing_but_contracts_is_skipped_and_said(refresh):

@@ -167,9 +167,9 @@ splits was never fetched: `python3 scripts/fetch_splits.py` in the container, wi
 a Massive key, and the next audit judges the jumps by it.
 
 `data_refresh_holdings` (since 2026-12-25; 6:40 in New York) keeps the daily prices
-of the stocks that are held, for `mmr portfolio-risk`. `FAILED` there names the
-symbol a vendor did not have; the report then says of its correlation check that it
-was not made for that holding. An install from before that day has the job in
+of the stocks that are held, for `mmr portfolio-risk`. `FAILED` there is a symbol that
+its source refused, named in the job's output, and `nothing came for` one that it had no bar
+of; the report then says of how many holdings there were no prices, and not of which. An install from before that day has the job in
 neither file: copy `holdings_daily` into `data_refresh.yaml` and
 `data_refresh_holdings` into `pycron.yaml` from `config_defaults/`.
 

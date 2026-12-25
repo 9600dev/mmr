@@ -4785,14 +4785,15 @@ def _no_rate_note(mmr, error) -> Optional[str]:
             f'pair to value the order at: try again, or buy a little of it first{how}')
 
 
-def _not_held_note(mmr) -> Optional[str]:
-    """What an order in a currency the account holds none of is valued at, and that it is paid for with money that is owed."""
+def _not_held_note(mmr, action: str) -> Optional[str]:
+    """What an opening in a currency the account holds none of is valued at, and that a purchase is paid for with money that is owed."""
     told = getattr(mmr, 'last_opening_rate', None)
     if not isinstance(told, dict) or not told.get('price'):
         return None
     currency = told.get('currency')
-    return (f'the account holds no {currency}: the order is valued at {told["price"]}. When it fills, a margin account owes the {currency} '
-            f'and pays interest on it until as much is bought')
+    return (f'the account holds no {currency}: the order is valued at {told["price"]}.'
+            + (f' A purchase is paid for with borrowed {currency} on a margin account, at interest while the account owes any'
+               if str(action).upper() == 'BUY' else ''))
 
 
 def _print_direct_order(mmr, result, action: str, symbol: str, stated_month=None):
@@ -5387,7 +5388,7 @@ def _handle_propose(mmr: MMR, args: argparse.Namespace):
             result['quantity_unit'] = 'contracts'
         if group_warning:
             result['group_warning'] = group_warning
-        notes = _stated_and_not_used(args) + [note for note in (_price_unit_note(mmr, args.symbol), _not_held_note(mmr)) if note] + _refused_by_its_lot_or_step(mmr, args, spec)
+        notes = _stated_and_not_used(args) + [note for note in (_price_unit_note(mmr, args.symbol), _not_held_note(mmr, args.action)) if note] + _refused_by_its_lot_or_step(mmr, args, spec)
         print(_json_dumps({"data": result, "title": f"Proposal #{proposal_id}",
                            **({'notes': notes} if notes else {})}))
         return
@@ -5409,7 +5410,7 @@ def _handle_propose(mmr: MMR, args: argparse.Namespace):
     print_status(f'Proposal #{proposal_id} created (PENDING): {summary}')
     for note in _stated_and_not_used(args) + [_price_unit_note(mmr, args.symbol),
                                               _which_future_note(mmr, args.symbol, getattr(args, 'expiration', None)),
-                                              _not_held_note(mmr),
+                                              _not_held_note(mmr, args.action),
                                               *_refused_by_its_lot_or_step(mmr, args, spec)]:
         if note:
             _print_words(f'note: {note}', 'yellow')
@@ -5780,7 +5781,9 @@ def _handle_approve(mmr: MMR, args: argparse.Namespace):
 
     result = mmr.approve(args.proposal_id, approver_key=approver_key)
     succeeded, message = _approval_message(args.proposal_id, result, mmr)
-    no_rate = None if succeeded else _no_rate_note(mmr, message)
+    # Not where a part of it WAS sent (an exit, beside an opening that was refused): its receipt waits for no price of a currency.
+    sent = isinstance(getattr(result, 'obj', None), dict) and 'reduction' in result.obj or 'PARTIAL' in message
+    no_rate = None if succeeded or sent else _no_rate_note(mmr, message)
     if no_rate:
         message = f'{message}. {no_rate[0].upper()}{no_rate[1:]}'
     if succeeded and not _json_mode and getattr(result, 'warnings', None):
@@ -16233,6 +16236,7 @@ def _handle_data_download(args: argparse.Namespace):
     now_utc = dt.datetime.now(dt.timezone.utc)
     completed = 0
     no_data = 0
+    nothing_came: List[str] = []
     failed = 0
     skipped_up_to_date = 0
     total_rows_written = 0
@@ -16478,6 +16482,7 @@ def _handle_data_download(args: argparse.Namespace):
             # back empty for the daily bar, the job exited 0, and the series
             # silently fell a session behind.
             no_data += 1
+            nothing_came.append(str(symbol))
             if not _json_mode:
                 console.print(f'[yellow]  No data returned for {escape(str(symbol))}[/yellow]')
 
@@ -16505,6 +16510,7 @@ def _handle_data_download(args: argparse.Namespace):
             'skipped_up_to_date': skipped_up_to_date,
             'failed': failed,
             'no_data': no_data,
+            **({'nothing_came': nothing_came} if nothing_came else {}),
             'rows_written': total_rows_written,
             'rebuilt': rebuilt,
             'seams': seams,
@@ -16526,6 +16532,7 @@ def _handle_data_download(args: argparse.Namespace):
         'skipped_up_to_date': skipped_up_to_date,
         'failed': failed,
         'no_data': no_data,
+        'nothing_came': nothing_came,
         'rows_written': total_rows_written,
         'rebuilt': rebuilt,
         'seams': seams,
@@ -17350,6 +17357,7 @@ def _handle_data_refresh(args: argparse.Namespace):
                                     'days': days, 'downloaded': summary.get('completed', 0),
                                     **({'left_out': [f'{sd.symbol} ({sd.secType})' for sd in left_out]} if left_out else {}),
                                     'failed_symbols': dl_failed,
+                                    **({'nothing_came': list(summary['nothing_came'])} if summary.get('nothing_came') else {}),
                                     **({'rebuilt': summary['rebuilt']} if summary.get('rebuilt') else {}),
                                     **({'seams': summary['seams']} if summary.get('seams') else {}),
                                     **({} if job_ok else {'error': (
@@ -17363,9 +17371,13 @@ def _handle_data_refresh(args: argparse.Namespace):
                 results.append({'job': job_name, 'success': False,
                                 'error': f'{type(ex).__name__}: {ex}'})
 
-    skipped = sum(1 for r in results if r.get('skipped'))
-    ok = sum(1 for r in results if r['success']) - skipped
-    fail = len(results) - ok - skipped
+    # A job is one job, also where two sources were asked for its listings.
+    by_job: Dict[str, list] = {}
+    for r in results:
+        by_job.setdefault(str(r['job']), []).append(r)
+    skipped = sum(1 for rows in by_job.values() if all(r.get('skipped') for r in rows))
+    fail = sum(1 for rows in by_job.values() if not all(r['success'] for r in rows))
+    ok = len(by_job) - skipped - fail
     if _json_mode:
         print(_json_dumps({
             'success': fail == 0,
@@ -17380,8 +17392,10 @@ def _handle_data_refresh(args: argparse.Namespace):
             mark = '[green]✓[/]' if r['success'] else '[red]✗[/]'
             detail = (f"{r.get('symbols','?')} syms via {r.get('source','?')}"
                       if r['success'] else r.get('error', '?'))
+            if r.get('nothing_came'):
+                detail += f"; nothing came for {', '.join(r['nothing_came'])}"
             console.print(f'  {mark} {escape(str(r["job"]))}: {escape(str(detail))}')
-        console.print(f'[bold]{ok}/{len(results)} jobs ok[/]'
+        console.print(f'[bold]{ok}/{len(by_job)} jobs ok[/]'
                       + (f', {fail} failed' if fail else '') + (f', {skipped} skipped' if skipped else ''))
 
     # One-shot mode (cron, or a shell): non-zero exit on failure, matching
@@ -17455,7 +17469,7 @@ def _handle_quarantine_bad_bars(args: argparse.Namespace):
 
 
 #: what shares are split into, and joined from
-_RATIOS_OF_SPLITS = [ratio for k in (2, 3, 4, 5, 6, 7, 8, 10, 15, 20, 25, 30, 40, 50, 100) for ratio in ((float(k), 1.0), (1.0, float(k)))]
+_RATIOS_OF_SPLITS = [ratio for k in (1.5, 2, 2.5, 3, 4, 5, 6, 7, 8, 10, 15, 20, 25, 30, 40, 50, 100) for ratio in ((float(k), 1.0), (1.0, float(k)))]
 
 
 def _classify_jumps_against_splits(jumps, bars, dates, splits):
@@ -17725,16 +17739,19 @@ def _handle_data_audit(args: argparse.Namespace):
             step = expected.get(bar_size)
             if step and step < 86400.0:
                 findings += spacing_findings(bars, step)
-            # Daily bars are compared one by one. An INTRADAY history changes
+            # Daily bars are compared one after the other, across the no-data
+            # markers of the days between: IB's series have one for every
+            # weekend, and a split that was executed on a Monday was compared
+            # with an empty Sunday (2026-12-25). An INTRADAY history changes
             # basis where two fetches met, and a fetch brings whole sessions,
             # so there it is the last close of a session against the first of
-            # the next one, across the no-data markers of the days between. A
+            # the next one. A
             # move inside a session is a bad print or a halt, and there were a
             # thousand of those in the store of 2026-12-21.
             daily = bar_size == '1 day'
             intraday = bar_size not in _DAILY_OR_SLOWER
             judged = [i for i, b in enumerate(bars)
-                      if daily or (intraday and b.close is not None and _math.isfinite(b.close))]
+                      if (daily or intraday) and b.close is not None and _math.isfinite(b.close)]
             compared = [bars[i] for i in judged]
             jumps = unexplained_jumps(compared, threshold=0.30)
             if jumps:
@@ -17846,7 +17863,7 @@ def _handle_data_audit(args: argparse.Namespace):
     if _json_mode:
         # ONE document. The per-regression status lines used to follow as
         # separate JSON objects, which no parser accepts.
-        print(_json_dumps({'success': not regressions,
+        print(_json_dumps({'success': not regressions and not notes,
                            'data': {'counts': current, 'baseline': baseline,
                                     'regressions': regressions,
                                     'info': dict(sorted(info.items())),

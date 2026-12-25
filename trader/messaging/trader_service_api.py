@@ -1017,10 +1017,11 @@ class TraderServiceApi(RPCHandler):
                         # independent snapshots. Valuing at the marketable
                         # side with zero tolerance refused every amount-sized
                         # open on any positive spread and failed the proposal.
-                        base, evaluable = await self.trader._tier_notional(
-                            contract, action, quantity, proposal.execution.order_type,
-                            proposal.execution.limit_price, target_currency='BASE',
-                            anchor='last', limit_pushes_up=False)
+                        async with self.trader._priced_by_its_pair(contract, action):
+                            base, evaluable = await self.trader._tier_notional(
+                                contract, action, quantity, proposal.execution.order_type,
+                                proposal.execution.limit_price, target_currency='BASE',
+                                anchor='last', limit_pushes_up=False)
                         base_value = authorization.BaseValue(base, evaluable)
                     sized = authorization.sized_as_approved(compared, base_value)
                     # The match alone. The age of the proposal is judged below,

@@ -15,8 +15,9 @@ THE RULE
     other one behind it (USD.JPY: yen for one dollar). ``rate_to_base`` makes of such a price what
     one unit of the currency is worth in the account's. ``base_per_dollar`` is the same question
     of the account's own currency, for an account that holds no dollars either. A price that is no
-    number above zero, or is older than ``MAX_AGE_DAYS`` or of a day that has not come, gives no
-    rate, and never a rate of one.
+    number above zero, is older than ``MAX_AGE_DAYS`` or of a day after tomorrow gives no rate, and
+    never a rate of one. (Tomorrow's is a price of now: a day of the currency market begins at 17:15
+    in New York on the evening before.)
 
 A price can stand for days: currencies are not traded from Friday to Sunday evening (New York),
 nor on two holidays. Five days reach across the longest of these gaps, and no further.

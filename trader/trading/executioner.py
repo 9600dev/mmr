@@ -22,7 +22,7 @@ from trader.data.universe import Universe, UniverseAccessor
 from trader.objects import Action, Basket, ContractOrderPair, ExecutorCondition
 from trader.trading import price_unit_registry
 from trader.trading.approved_order import ApprovedOrder, ExitReason, mint_approved_order
-from trader.trading.gate_decision import is_forex, ORDER_HISTORY_UNREADABLE
+from trader.trading.gate_decision import ORDER_HISTORY_UNREADABLE
 from trader.trading.gate_evidence import record_refusal
 from trader.trading.order_identity import has_api_order_id, placed_by
 from trader.trading.order_identity import order_identity
@@ -154,12 +154,10 @@ def exchange_rates_unreadable(trader: 'Trader') -> Optional[Exception]:
 
 def value_of_an_opening(trader: 'Trader', value: float, contract: Contract) -> Optional[float]:
     """``value`` of an OPENING order in the account's currency: at the rate the account states, else at IB's last price
-    of the currency's pair with the dollar (the owner, 2026-12-25; ``Trader.convert_at_a_pair_price``). None: no rate,
-    which the gate refuses a stock for. A currency pair is not judged by its value and keeps what it had."""
+    of the currency's pair with the dollar, for an order that only opens (the owner, 2026-12-25;
+    ``Trader.convert_at_a_pair_price``). None: no rate, which the gate refuses a stock for."""
     converted = trader.convert_notional(value, getattr(contract, 'currency', ''))
-    if converted is None and not is_forex(getattr(contract, 'secType', '') or ''):
-        converted = trader.convert_at_a_pair_price(value, getattr(contract, 'currency', ''))
-    return converted
+    return trader.convert_at_a_pair_price(value, contract) if converted is None else converted
 
 
 def position_for_the_log(trader: 'Trader', contract: Contract) -> str:

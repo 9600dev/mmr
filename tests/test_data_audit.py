@@ -579,7 +579,7 @@ class TestIntradaySeriesOnTwoBases:
         assert document['data']['counts'] == {'1 min|split_explained_jump': 1}
 
 
-@pytest.mark.parametrize('jump, code', [(None, 0), (20, 1), (0.25, 1), (0.5, 1), (0.62, 0), (1.4, 0)])
+@pytest.mark.parametrize('jump, code', [(None, 0), (20, 1), (0.25, 1), (0.5, 1), (2 / 3, 1), (1.5, 1), (0.4, 1), (0.58, 0), (1.4, 0)])
 def test_a_store_without_the_split_table_fails_only_when_a_jump_wants_it(tmp_path, monkeypatch, capsys, jump, code):
     """A new install has no `corporate_splits` and, at first, no jump either: its nightly audit
     failed all the same, for a table nothing needed. A jump of the size of a split is still said and
@@ -592,6 +592,17 @@ def test_a_store_without_the_split_table_fails_only_when_a_jump_wants_it(tmp_pat
     monkeypatch.setattr(cli, '_exit_code', 0)
     document, _ = _audit(tmp_path, monkeypatch, capsys, {'101': frame}, {'1 day|large_jump': 5})
     data = document['data']
+    assert document['success'] is not bool(code)
     assert cli._exit_code == code           # what the process ends with; the jump itself is an accepted one
     assert any('corporate_splits' in note and 'S101' in note and '2026-11-04' in note for note in data['notes']) is bool(code)
     assert any('corporate_splits' in advisory for advisory in data['advisories']) is not bool(code)
+
+
+def test_a_split_over_a_weekend_is_seen_across_the_empty_days(tmp_path, monkeypatch, capsys):
+    """IB's daily series have a row without data for every Saturday and Sunday: the Monday was compared with the empty
+    Sunday, and a split that is executed on a Monday, as most are, was never looked at (the critic, 144)."""
+    frame = _daily(['2026-11-05', '2026-11-06', '2026-11-07', '2026-11-08', '2026-11-09'], empty=['2026-11-07', '2026-11-08'])
+    frame.loc[frame.index[4]:, ['open', 'high', 'low', 'close']] /= 2
+    monkeypatch.setattr(cli, '_exit_code', 0)
+    document, _ = _audit(tmp_path, monkeypatch, capsys, {'101': frame}, {'1 day|large_jump': 5}, splits=[('S101', '101', datetime.date(2026, 11, 9), 2.0, 1.0)])
+    assert document['data']['counts'] == {'1 day|split_explained_jump': 1}

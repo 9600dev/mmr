@@ -97,6 +97,7 @@ def desk(tmp_path):
 
     stack.trader.client.last_daily_price = last_daily_price
     stack.trader._pair_prices()._clock = lambda: stack.now.timestamp()
+    stack.trader._positions_synced_ib = stack.trader.client.ib               # this connection has read the account's positions
     stack.rates = {'USD': '1.4'}
     stack.trader.client.ib.accountValues = lambda: [
         SimpleNamespace(tag='NetLiquidation', currency='CAD', account=ACCOUNT, value='100000'),
@@ -252,19 +253,65 @@ async def test_an_exit_by_amount_is_answered_as_it_was(desk):
 
 @pytest.mark.asyncio
 @PATHS
-async def test_the_part_that_closes_goes_out_and_the_part_that_opens_is_refused(desk, path):
+@pytest.mark.parametrize('told_before', [False, True])
+async def test_the_part_that_closes_goes_out_and_the_part_that_opens_is_refused(desk, path, told_before):
+    """Whatever has been told for an order before it: the opening part went out once the price was known, and was refused until then (the critic, 137)."""
     desk.broker.hold(toyota(), 100)
+    if told_before:
+        assert (await desk.api.get_opening_rate('JPY'))['rate']
+        desk.asked.clear()
     sent, said = await _order(desk, path, toyota(), 'SELL', 160)
     assert sent == [('SELL', 100)] and desk.asked == [] and 'no price available to value the position' in said
 
 
+def _no_size(desk):
+    desk.trader.get_positions = lambda: [SimpleNamespace(account=ACCOUNT, contract=toyota(), position=None, avgCost=0.0)]
+
+
+def _not_synced(desk):
+    desk.trader._positions_synced_ib = None
+
+
+def _unreadable(desk):
+    desk.trader.get_positions = lambda: 1 / 0
+
+
+def _behind(desk):
+    desk.trader._position_picture_behind = lambda contract: True
+
+
 @pytest.mark.asyncio
 @PATHS
-async def test_an_order_whose_position_cannot_be_read_waits_for_nothing(desk, path, monkeypatch):
-    """It may be a close."""
-    monkeypatch.setattr(desk.trader, '_signed_position', lambda *_a, **_k: 1 / 0)
+@pytest.mark.parametrize('in_doubt', [_no_size, _not_synced, _unreadable, _behind])
+async def test_an_order_that_may_be_a_close_waits_for_no_price(desk, path, in_doubt, monkeypatch):
+    """A row that states no size reads as nothing held: the sale of the hundred that came back a moment later had waited for USD.JPY (the critic, 138)."""
+    monkeypatch.setattr(type(desk.trader), 'POSITION_PICTURE_WAIT_S', 0.05)
+    in_doubt(desk)
+    assert desk.trader._needs_the_price_of_a_pair(toyota(), 'SELL') is False
     await _order(desk, path, toyota(), 'SELL', 100)
     assert desk.asked == []
+
+
+@pytest.mark.parametrize('held, side, opens', [(0, 'BUY', True), (0, 'SELL', True), (50, 'BUY', True), (50, 'SELL', False), (-50, 'SELL', True), (-50, 'buy', False), (0, 'HOLD', False), (math.nan, 'SELL', False), (math.nan, 'BUY', False)])
+def test_what_opens_whatever_its_size(desk, held, side, opens):
+    desk.trader.get_positions = lambda: [SimpleNamespace(account=ACCOUNT, contract=toyota(), position=held, avgCost=0.0)]
+    assert desk.trader._needs_the_price_of_a_pair(toyota(), side) is opens
+    assert desk.trader._needs_the_price_of_a_pair(Forex('EURJPY', conId=PAIR), side) is False
+    desk.rates['JPY'] = '0.009'
+    assert desk.trader._needs_the_price_of_a_pair(toyota(), side) is False
+
+
+@pytest.mark.asyncio
+async def test_the_mark_of_an_order_is_gone_after_it(desk):
+    """The next order of the same task is not valued at a pair because the one before it was."""
+    from trader.trading import trading_runtime
+    assert (await _order(desk, 'expressive', toyota(), 'BUY', 100))[0] == [('BUY', 100)]
+    assert trading_runtime._AT_A_PAIR_PRICE.get() is None
+    assert desk.trader.convert_at_a_pair_price(1000.0, toyota()) is None
+    async with desk.trader._priced_by_its_pair(toyota(), 'BUY'):
+        assert desk.trader.convert_at_a_pair_price(1000.0, toyota()) == pytest.approx(8.75) and desk.trader.convert_at_a_pair_price(1000.0, nestle()) is None
+    async with desk.trader._priced_by_its_pair(toyota(), 'BUY', may_open=False):
+        assert desk.trader.convert_at_a_pair_price(1000.0, toyota()) is None
 
 
 @pytest.mark.asyncio
@@ -296,9 +343,28 @@ async def test_the_trader_says_what_an_opening_is_valued_at(desk):
     assert desk.asked == [('USD.JPY', 0)]
     told = await desk.api.get_opening_rate('SEK')
     assert told['rate'] is None and told['why'] == 'the account holds no SEK, and IB gave no price of USD.SEK from the last days'
+    desk.rates.clear()                                                       # and no dollars either: its own currency's price is missing, not the yen's
+    desk.prices['USD.CAD'] = None
+    assert (await desk.api.get_opening_rate('JPY'))['why'] == 'the account holds no JPY, and IB gave no price of USD.CAD from the last days'
+    assert (await desk.api.get_opening_rate('USD'))['why'] == 'the account holds no USD, and IB gave no price of USD.CAD from the last days'
+    desk.prices['USD.CAD'] = (1.4, FRIDAY)
+    assert await desk.api.get_opening_rate('USD') == {'rate': 1.4, 'of_the_account': False, 'price': "IB's price of USD.CAD, 1.4 of 2026-12-25", 'why': ''}
+    assert (await desk.api.get_opening_rate('JPY'))['price'] == "IB's price of USD.JPY, 160 of 2026-12-25 and IB's price of USD.CAD, 1.4 of 2026-12-25"
+    desk.rates['USD'] = '1.4'
     assert (await desk.api.get_opening_rate('seven'))['why'] == 'SEVEN is no currency IB lists a pair of'
     assert (await desk.api.get_opening_rate(''))['rate'] is None
     assert desk.trader.fx_rates_to_base() == {'CAD': 1.0, 'USD': 1.4}        # and the account's own rates are what they were
+
+
+@pytest.mark.asyncio
+async def test_a_rate_the_account_states_while_ib_is_asked_is_the_accounts(desk):
+    asked = desk.trader.client.last_daily_price
+
+    async def meanwhile(pair, within):
+        desk.rates['JPY'] = '0.009'
+        return await asked(pair, within)
+    desk.trader.client.last_daily_price = meanwhile
+    assert await desk.api.get_opening_rate('JPY') == {'rate': 0.009, 'of_the_account': True, 'price': None, 'why': ''}
 
 
 @pytest.mark.asyncio
@@ -381,6 +447,43 @@ def test_a_refusal_for_want_of_a_rate_says_so(told, error, said):
     assert (note is None) if said is None else (said in note and '`mmr sell USDJPY --sectype CASH --market --quantity 30`' in note)
 
 
+def test_an_approved_amount_of_a_pair_is_sized_as_it_was(tmp_duckdb_path):
+    """EURJPY for 1,000 CAD had no rate and failed; it bought 649 euros (the critic, 141)."""
+    mmr, rpc = _sdk(tmp_duckdb_path, TOLD)
+    with pytest.raises(ValueError, match='unavailable'):
+        mmr._to_base(1.0, 'JPY', mmr._rates_of_an_opening('JPY', 'CASH'))
+    assert not rpc.get_opening_rate.called and mmr._rates_of_an_opening('JPY', 'STK')['JPY'] == 0.00875
+
+
+@pytest.mark.parametrize('error, asks', [('Risk gate: no price available to value the position', 1),
+                                         ('PARTIAL: flip split: reduction 100 submitted, but the opening remainder of 60 was refused: no price available to value the position', 0)])
+def test_the_receipt_of_an_approved_exit_does_not_wait_for_the_advice(monkeypatch, capsys, error, asks):
+    """The critic, 140: a hundred were sold, and the answer waited for the price of USD.JPY."""
+    from trader.common.reactivex import SuccessFail
+    asked = []
+    mmr = SimpleNamespace(last_resolved=toyota(), _fx_rates=lambda: {'CAD': 1.0}, opening_rate=lambda currency: asked.append(currency) or NOT_TOLD,
+                          approve=lambda *_a, **_k: SuccessFail.fail(error=error))
+    monkeypatch.setattr(cli, '_json_mode', True)
+    cli._handle_approve(mmr, cli.build_parser().parse_args(['approve', '7']))
+    assert len(asked) == asks and json.loads(capsys.readouterr().out)['success'] is False
+
+
+@pytest.mark.parametrize('action, held, asks, words', [('BUY', 0.0, 1, ['valued at', 'borrowed JPY']), ('SELL', 0.0, 1, ['valued at']), ('SELL', 300.0, 0, []), ('BUY', -300.0, 0, [])])
+def test_a_proposal_says_what_it_is_valued_at_and_a_reduction_asks_nothing_more(tmp_duckdb_path, monkeypatch, capsys, action, held, asks, words):
+    """Nor does it read the positions once more than it did (the critic, 139): that stands in front of every exit that is proposed. A short sale borrows no currency (143)."""
+    mmr, rpc = _sdk(tmp_duckdb_path, TOLD, held=held)
+    monkeypatch.setattr(cli, '_json_mode', True)
+    args = ['propose', '7203', action, '--limit', '1000', '--quantity', '100', '--exchange', 'TSEJ', '--currency', 'JPY']
+    cli._handle_propose(mmr, cli.build_parser().parse_args(args))
+    notes = [each for each in json.loads(capsys.readouterr().out).get('notes', ()) if 'holds no JPY' in each]
+    assert rpc.get_opening_rate.call_count == asks and len(notes) == bool(words)
+    assert all(word in notes[0] for word in words) and ('borrowed' in ''.join(notes)) is ('borrowed JPY' in words)
+    with_a_rate, rpc_with_a_rate = _sdk(tmp_duckdb_path + '2', TOLD, held=held, rates={'CAD': 1.0, 'JPY': 0.01})
+    cli._handle_propose(with_a_rate, cli.build_parser().parse_args(args))
+    capsys.readouterr()
+    assert rpc.get_positions.call_count == rpc_with_a_rate.get_positions.call_count
+
+
 def test_a_proposal_says_what_it_is_valued_at_and_that_the_money_is_owed(tmp_duckdb_path, monkeypatch, capsys):
     mmr, rpc = _sdk(tmp_duckdb_path, TOLD)
     rpc.get_account_values.return_value = {'NetLiquidation': {'value': '100000', 'currency': 'CAD'}, 'GrossPositionValue': {'value': '0'}, 'BuyingPower': {'value': '200000'}}
@@ -389,8 +492,8 @@ def test_a_proposal_says_what_it_is_valued_at_and_that_the_money_is_owed(tmp_duc
     cli._handle_propose(mmr, cli.build_parser().parse_args(args))
     document = json.loads(capsys.readouterr().out)
     note, = [each for each in document['notes'] if 'holds no JPY' in each]
-    assert "valued at IB's price of USD.JPY, 160 of 2026-12-25" in note and 'owes the JPY' in note
-    assert document['data']['leverage']['estimated_leverage'] == pytest.approx(0.01)         # 875 CAD of 100,000
+    assert "valued at IB's price of USD.JPY, 160 of 2026-12-25" in note and 'paid for with borrowed JPY' in note
+    assert document['data']['leverage'] is None                                              # an estimate is not worth a question that an exit would wait for
     rpc.get_fx_rates.return_value = {'CAD': 1.0, 'JPY': 0.01}
     cli._handle_propose(mmr, cli.build_parser().parse_args(args))
     assert not [each for each in json.loads(capsys.readouterr().out).get('notes', ()) if 'holds no JPY' in each]     # of this proposal, and of none before it
