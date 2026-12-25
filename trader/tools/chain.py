@@ -83,7 +83,9 @@ def session_before(day: str) -> str:
 
 def nearest_open(symbol: str, dates: List[str], now: Optional[dt.datetime] = None) -> str:
     """The first of these expirations that can still be traded: the list has today's until midnight, and its options end with the session (on a short
-    day at 13:00). ``ValueError`` when all of them have ended."""
+    day at 13:00; those of some funds and indices a quarter of an hour later, for which the next day is chosen that much too early).
+    ``ValueError`` when all of them have ended."""
+    symbol = 'VIX' if symbol.upper() == 'VIXW' else symbol
     from trader.data.market_session import regular_session
     moment = pd.Timestamp(now or dt.datetime.now(dt.timezone.utc))
     today = moment.tz_convert('America/New_York').date()

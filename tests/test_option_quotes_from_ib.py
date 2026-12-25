@@ -65,7 +65,7 @@ def sdk(monkeypatch):
     ('AAPL', '2026-12-24T17:59', '2026-12-24'), ('AAPL', '2026-12-24T18:00', '2026-12-28'),        # 13:00 in New York, the end of a short day
     ('AAPL', '2026-12-28T20:59', '2026-12-28'), ('AAPL', '2026-12-28T21:00', '2026-12-30'), ('AAPL', '2026-12-26T12:00', '2026-12-28'), ('AAPL', '2026-12-29T03:00', '2026-12-30'),
     ('vix', '2026-12-24T17:59', '2026-12-28'), ('VIX', '2026-12-24T18:00', '2026-12-30'), ('VIX', '2026-12-27T15:00', '2026-12-30'),         # those of the 28th traded for the last time on the 24th
-    ('VIX', '2026-12-29T20:59', '2026-12-30'), ('DJX', '2026-12-28T15:00', '2026-12-28')])
+    ('VIX', '2026-12-29T20:59', '2026-12-30'), ('vixw', '2026-12-28T15:00', '2026-12-30'), ('DJX', '2026-12-28T15:00', '2026-12-28')])
 def test_the_nearest_expiration_is_one_that_still_trades(symbol, now, day):
     """`options chain AAPL` in the evening of 2026-12-24 was of the options that had ended at 13:00 that day."""
     assert nearest_open(symbol, ['2026-12-28', '2026-12-24', '2026-12-30'], dt.datetime.fromisoformat(now + '+00:00')) == day

@@ -143,7 +143,7 @@ def in_words(told: Dict[str, Any]) -> str:
 
 
 FUTURES = 'of any future, and of any share whose hours matter to the minute: `market-hours SYMBOL`, with --sectype FUT --expiration 2027-03 for a future, has the hours that IBKR states for it'
-CURRENCIES = 'currency pairs (IDEALPRO): Sunday 17:15 to Friday 17:00 New York time, with a pause of 15 minutes every day at 17:00; not on Christmas and New Year\'s Day. Cryptocurrencies (PAXOS, --sectype CRYPTO --currency USD): always, on holidays too'
+CURRENCIES = 'currency pairs (IDEALPRO): Sunday 17:15 to Friday 17:00 New York time, with a pause of 15 minutes every day at 17:00; not on Christmas and New Year\'s Day. Cryptocurrencies (--sectype CRYPTO): on holidays too; the weekend: `market-hours BTC --sectype CRYPTO`'
 
 
 def moment(now: dt.datetime, here: Optional[dt.tzinfo] = None) -> str:

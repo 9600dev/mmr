@@ -63,7 +63,8 @@ def read(text: str) -> Clock:
         moment = dt.datetime.fromisoformat(day if named else str(text).strip())
     except ValueError:
         if ahead := re.fullmatch(r'in\s+(\d+[smhd]?)', str(text).strip().lower()):
-            raise ValueError(f'a time from now is "every {ahead[1]}" without --repeat, which is told once; from 1m to 7d') from None
+            read(f'every {ahead[1]}')                        # raises for one that is too short or too long
+            raise ValueError(f'a time from now is "every {ahead[1]}" without --repeat: it is told once') from None
         raise ValueError(f'a time is {FORMS}; not {text!r}') from None
     if named and moment.tzinfo is not None:
         raise ValueError(f'{text!r} says two zones')
