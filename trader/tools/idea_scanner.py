@@ -1796,7 +1796,7 @@ class IBIdeaScanner:
             snapshots = [_as_the_last_session(snap, history_map.get(str(snap.get('symbol')), [])) for snap in snapshots]
             # Without a volume and without its last session a name would fall to the volume floor: that is said.
             quiet -= {str(snap.get('symbol')) for snap in snapshots if snap.get('of_session')}
-            why_not = {c.symbol: 'its daily history has no two sessions with a price and a volume' for c in asked} | {sym: f'its daily history could not be read: {why}' for sym, why in history_failures}
+            why_not = {c.symbol: 'its daily history has ' + ('no price or no volume for its last session' if len(history_map.get(c.symbol, [])) > 1 else 'fewer than two sessions') for c in asked} | {sym: f'its daily history could not be read: {why}' for sym, why in history_failures}
             self.incomplete += [{'ticker': c.symbol, 'reason': 'not scored: IB has no volume of today for it, and '
                                  + why_not.get(c.symbol, f'the history of the last session is asked for {self.HISTORY_FETCHES} names at most: name fewer')}
                                 for c in contracts if c.symbol in quiet]
@@ -2056,11 +2056,9 @@ class IBIdeaScanner:
 
             # IB's words for "no price" are NaN and -1, and both are true: on a day without
             # trading every name of Sydney was taken out as "price below 5" (2026-12-25 there).
+            # Its close is of the session before, and says nothing of today: a name with that alone is one without a price.
             price = next(filter(_is_price, map(snap.get, ('last', 'bid', 'ask'))), None)
-            of_before = price is None                            # its close of the session before says nothing of today
-            if of_before:
-                price = snap.get('close')
-            if not _is_price(price):
+            if price is None:
                 continue
 
             volume = snap.get('volume') or 0
@@ -2082,7 +2080,7 @@ class IBIdeaScanner:
             # Unavailable inputs are None (null), not 0.0: a name that did not
             # move is scored and one nothing is known about must not look like it.
             change_pct: Optional[float] = None
-            if prev_close > 0 and not of_before:
+            if prev_close > 0:
                 change_pct = ((price - prev_close) / prev_close) * 100.0
 
             gap_pct: Optional[float] = None

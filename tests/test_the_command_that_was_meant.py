@@ -13,11 +13,28 @@ def _refused(capsys, *words):
 
 
 @pytest.mark.parametrize('typed, says', [
-    ('quote AAPL', 'did you mean `snapshot SYMBOL` or `glance SYMBOL`?'), ('PnL', 'did you mean `portfolio` or `strategies pnl`?'), ('balance', 'did you mean `account`'), ('hours', '`market-hours --sessions`'),
-    ('stop AAPL 300', '`protect SYMBOL`'), ('ordrs', 'did you mean `orders`'), ('whatsup', "invalid choice: 'whatsup' - `help` lists them"),
-    ('options AAPL', 'did you mean `options chain AAPL`?'), ('forex EURUSD', 'did you mean `forex snapshot EURUSD`?'), ('history AAPL', 'did you mean `data query AAPL`?'), ('universe sp500', 'did you mean `universe show sp500`?')])
+    ('quote AAPL', 'did you mean `snapshot AAPL` or `glance AAPL`?'), ('quote', 'did you mean `snapshot SYMBOL` or `glance SYMBOL`?'), ('PnL', 'did you mean `portfolio` or `strategies pnl`?'),
+    ('balance', 'did you mean `account`'), ('hours', '`market-hours --sessions`'), ('stop AAPL 300', '`protect SYMBOL`'), ('ordrs', 'did you mean `orders`'),
+    ('whatsup', "invalid choice: 'whatsup' - `help` lists them"), ('losers', 'did you mean `scan losers` or `movers --losers`?'), ('ticks AAPL', 'did you mean `recent AAPL --ticks`?'),
+    ('options AAPL', 'did you mean `options chain AAPL`?'), ('options O:AAPL270319C00250000', 'did you mean `options snapshot O:AAPL270319C00250000`?'), ('forex EURUSD', 'did you mean `forex snapshot EURUSD`?'),
+    ('forex EUR JPY', 'did you mean `forex snapshot EURJPY`?'), ('--json fx usd jpy', 'did you mean `forex snapshot usdjpy`?'), ('history AAPL', 'did you mean `data query AAPL`?'),
+    ('universe sp500', 'did you mean `universe show sp500`?'), ('flatten', 'did you mean `close SYMBOL` or `close-all-positions`?')])
 def test_a_word_that_is_no_command_is_answered_with_the_one_that_is(capsys, typed, says):
     assert says in _refused(capsys, *typed.split())
+
+
+@pytest.mark.parametrize('typed', ['flatten AAPL', 'liquidate AAPL --yes', 'sell-all AAPL', 'panic AAPL MSFT'])
+def test_who_names_one_position_is_not_sent_to_close_all_of_them(capsys, typed):
+    """`flatten AAPL` was answered with `close-all-positions`, which cancels every order and closes every position (the critic)."""
+    said = _refused(capsys, *typed.split())
+    assert 'close-all-positions' not in said and 'did you mean `close ' in said
+
+
+@pytest.mark.parametrize('typed', ['forex EUR', 'forex EUR JPY GBP', 'history 7203', 'options AAPL MSFT', 'forex USDJPYX'])
+def test_what_the_other_command_could_not_say_whole_is_not_proposed(capsys, typed):
+    """`forex EUR JPY` was sent to `forex snapshot EUR`, which is EURUSD (the critic)."""
+    said = _refused(capsys, *typed.split())
+    assert 'did you mean' not in said and 'choose from' in said
 
 
 def test_a_mistyped_verb_is_still_answered_with_the_verbs(capsys):
@@ -29,7 +46,8 @@ def test_every_command_that_is_named_is_one_and_none_of_the_words_is():
     parser = cli.build_parser()
     commands = next(action.choices for action in parser._actions if getattr(action, 'choices', None) and 'portfolio' in action.choices)
     assert not set(cli._MEANT_BY) & set(commands)
-    for named in {command for several in cli._MEANT_BY.values() for command in several} | {form.format('AAPL') for form in cli._VERB_FOR_A_NAME.values()}:
+    for named in {command for several in cli._MEANT_BY.values() for command in several} | {cli._the_verb_for(command, [name]) for command, name in (
+            ('options', 'AAPL'), ('opt', 'AAPL270319C00250000'), ('fx', 'EURUSD'), ('history', 'AAPL'), ('data', 'AAPL'), ('u', 'sp500'), ('group', 'tech'))}:
         words = named.replace('SYMBOL', 'AAPL').split()
         assert words[0] in commands
         if words[0] not in ('propose', 'buy', 'sell', 'protect'):              # these want a size or a price as well

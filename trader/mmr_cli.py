@@ -1296,19 +1296,32 @@ _MEANT_BY = {
     word: commands for words, commands in {
         'pnl profit profits performance': ('portfolio', 'strategies pnl'), 'balance cash money funds buying-power': ('account', 'portfolio-snapshot'),
         'quote price last': ('snapshot SYMBOL', 'glance SYMBOL'), 'holdings holding': ('portfolio',), 'chart graph trend': ('glance SYMBOL', 'recent SYMBOL'),
-        'bars candles ticks tape': ('recent SYMBOL',), 'hours calendar market markets open': ('market-hours', 'market-hours --sessions'), 'stop stop-loss stoploss trail': ('protect SYMBOL',),
-        'sellall sell-all liquidate flatten panic': ('close-all-positions',), 'order trade': ('propose', 'buy', 'sell', 'orders'), 'lookup search find symbol contract': ('resolve SYMBOL',),
-        'screener screen gainers losers': ('scan', 'movers', 'ideas'), 'limits': ('risk',), 'alert alerts watchlist trigger': ('triggers', 'watch SYMBOL')}.items() for word in words.split()}
+        'bars candles': ('recent SYMBOL',), 'ticks tape': ('recent SYMBOL --ticks',), 'hours calendar market markets open': ('market-hours', 'market-hours --sessions'), 'stop stop-loss stoploss trail': ('protect SYMBOL',),
+        'sellall sell-all liquidate flatten panic': ('close SYMBOL', 'close-all-positions'), 'order trade': ('propose', 'buy', 'sell', 'orders'), 'lookup search find symbol contract': ('resolve SYMBOL',),
+        'screener screen gainers': ('scan', 'movers', 'ideas'), 'losers': ('scan losers', 'movers --losers'), 'limits': ('risk',), 'alert alerts watchlist trigger': ('triggers', 'watch SYMBOL')}.items() for word in words.split()}
 
-#: a command that wants a verb and was given a name: `options AAPL`
-_VERB_FOR_A_NAME = {'mmr options': 'options chain {}', 'mmr opt': 'options chain {}', 'mmr forex': 'forex snapshot {}', 'mmr fx': 'forex snapshot {}', 'mmr history': 'data query {}',
-                    'mmr data': 'data query {}', 'mmr universe': 'universe show {}', 'mmr u': 'universe show {}', 'mmr group': 'group show {}'}
+
+
+def _the_verb_for(command: str, names: List[str]) -> Optional[str]:
+    """A command that wants a verb and was given a name: `options AAPL`, `forex EUR JPY`. None where the command that is meant cannot say all
+    of what was typed: `forex snapshot EUR` is EURUSD."""
+    import re
+    name = ''.join(names) if command in ('forex', 'fx') and [len(each) for each in names] == [3, 3] else names[0] if len(names) == 1 else ''
+    if not re.fullmatch(r'[\w.:-]*[^\W\d][\w.:-]*', name):                 # none, several, or a number, which `data query` reads as a conId
+        return None
+    if command in ('forex', 'fx'):
+        return f'forex snapshot {name}' if re.fullmatch(r'[A-Za-z]{6}', name) else None
+    if command in ('options', 'opt'):
+        return f'options snapshot {name}' if re.fullmatch(r'(?:[oO]:)?[A-Za-z]+\d{6,7}[CPcp]\d{8}', name) else f'options chain {name}'
+    verb = {'history': 'data query', 'data': 'data query', 'universe': 'universe show', 'u': 'universe show', 'group': 'group show'}.get(command)
+    return f'{verb} {name}' if verb else None
 
 
 class _CommandParser(argparse.ArgumentParser):
     """argparse's parser, which remembers what it refused a command line for:
     ``--json`` owes a document for that too. Its sub-parsers are of this class."""
     refused_for = ''
+    _typed: Sequence[str] = ()
     left_over_of = ''       # the command whose words were left over; argparse has the TOP parser refuse them
 
     def parse_known_args(self, args=None, namespace=None):
@@ -1316,6 +1329,7 @@ class _CommandParser(argparse.ArgumentParser):
             _CommandParser.left_over_of = ''
         if self.prog in ('mmr strategies', 'mmr proposals') and list(args or ())[:1] == ['list']:
             args = args[1:]     # alone they list, as `group list` and `universe list` do: the word says no more
+        self._typed = [str(word) for word in (sys.argv[1:] if args is None else args)]
         found, left = super().parse_known_args(args, namespace)
         if left and not _CommandParser.left_over_of:        # the innermost parser returns first
             _CommandParser.left_over_of = self.prog
@@ -1346,11 +1360,18 @@ class _CommandParser(argparse.ArgumentParser):
             return None
         choices = [choice.strip().strip("'") for choice in read.group(3).split(',')]
         word = read.group(2).lower()
-        if self.prog in _VERB_FOR_A_NAME and re.fullmatch(r'[\w.:-]+', word) and not difflib.get_close_matches(word, choices, n=1):
-            return f'{message} - did you mean `{_VERB_FOR_A_NAME[self.prog].format(read.group(2))}`?'
+        after = self._typed[self._typed.index(read.group(2)) + 1:] if read.group(2) in self._typed else []
+        names = [each for each in after if not each.startswith('-')]
+        verb = None if difflib.get_close_matches(word, choices, n=1) else _the_verb_for(self.prog.removeprefix('mmr '), [read.group(2), *names])
+        if verb:
+            return f'{message} - did you mean `{verb}`?'
         if len(choices) <= 8:
             return None
-        meant = [word] if word in choices else list(_MEANT_BY.get(word, ())) if self.prog == 'mmr' and word in _MEANT_BY else difflib.get_close_matches(word, choices, n=3)
+        if self.prog == 'mmr' and word in _MEANT_BY:
+            meant = [command.replace('SYMBOL', names[0]) if len(names) == 1 and re.fullmatch(r'[\w.:-]+', names[0]) else command for command in _MEANT_BY[word]
+                     if not (names and command == 'close-all-positions')]           # whoever names one does not mean all of them
+        else:
+            meant = [word] if word in choices else difflib.get_close_matches(word, choices, n=3)
         listing = '`help`' if self.prog == 'mmr' else f'`{self.prog} --help`'
         return (f'{read.group(1)}' + (f' - did you mean {" or ".join(f"`{m}`" for m in meant)}?' if meant else ' -')
                 + f' {listing} lists them')
@@ -19638,7 +19659,7 @@ def _handle_ideas(mmr: MMR, args: argparse.Namespace):
     if session and (args.location or session < _new_york_day()):
         # Before the open a gap of yesterday read as one of this morning.
         console.print(f'[dim]Prices, changes and gaps are those of the session of {escape(str(session))}'
-                      + ('; `--source massive` has the pre-market from 04:00 New York.' if not args.location else ': IB has nothing newer of what is shown.') + '[/dim]')
+                      + ('; `--source massive` has the pre-market from 04:00 New York.' if not args.location else ', by the daily bar: IB has no volume of today for what is shown.') + '[/dim]')
 
     delayed = (looked_at or {}).get('delayed')
     if delayed:
