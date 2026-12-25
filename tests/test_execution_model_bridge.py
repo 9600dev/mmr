@@ -2450,11 +2450,12 @@ def test_what_a_bridge_reaches_of_the_sdk_is_reviewed_and_so_is_every_clock_it_r
         'MMR._proposal_store', 'MMR._proposal_ttl', 'MMR._recorded_request', 'MMR._resolve_contract', 'MMR._cut_of',
         'MMR._to_base', 'MMR._record_request', 'MMR._fx_rates', 'MMR._price_magnifier_of',
         'MMR._lost_final_transition', 'MMR.execution_snapshot', 'MMR.resolve', 'MMR._dedupe_venue_duplicates',
-        '_terms_of', 'pair_in_words', 'MMR._listing_text', '_cut_of', 'price_magnifier',
+        '_terms_of', 'pair_in_words', 'market_in_words', 'MMR._listing_text', '_cut_of', 'price_magnifier',
         'MMR._refuse_numeric_symbol_that_is_a_conid', '_dashed')
     # (`_price_magnifier_of` and `price_magnifier` say in what unit an instrument is quoted, for the size of an
     # approved amount: Cluster L, 2026-12-23. No clock in either.)
-    # (`pair_in_words` says of a name that was not found that it is a currency pair: 2026-12-24. No clock.)
+    # (`pair_in_words` says of a name that was not found that it is a currency pair, `market_in_words` what IB calls
+    # the market that it names: 2026-12-24. Words of a refusal, made of what was typed alone. No clock.)
     # (`_dashed` writes the month of a future in the name of a listing, and `_terms_of` reads the terms of an option
     # or a future off IB's definition of the conId, a block of `_resolve_contract` until 2026-12-23: no clock in either.)
     # (Two joined on the trunk of fast-batch-25, and neither reads a clock: what is held of the instrument, and
