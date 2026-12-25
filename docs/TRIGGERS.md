@@ -31,7 +31,7 @@ wait for a trigger**, and must not: an LLM that is slow or gone protects nothing
 | a part of it is filled | `--order "partly_filled F"` | `{"order": "partly_filled", "symbol": "F"}` |
 | a holding's day | `--position "any loses 5%"`, `"F gains 10%"` | `{"position": "any", "loses_pct": 5}` |
 | one order | `--order "filled #1934"` | `{"order": "filled", "order_id": 1934}` |
-| a time | `--at "close-10m NYSE"`, `"open+5m ASX"`, `"15:50 NYSE"`, `"08:00 Europe/London"`, `"every 30m NYSE"` | `{"time": "close-10m NYSE"}` |
+| a time | `--at "close-10m NYSE"`, `"open+5m ASX"`, `"15:50 NYSE"`, `"08:00 Europe/London"`, `"every 30m NYSE"`, once: `"2026-12-28 09:45 America/New_York"` | `{"time": "close-10m NYSE"}` |
 
 Several of the short ones are joined by "or". The rest is said with `--when`, in
 JSON or `@FILE`, and joins may stand inside joins:

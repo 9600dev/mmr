@@ -407,6 +407,13 @@ def test_one_trade_far_from_its_day_is_said(extreme, price, name):
     assert [f'the {name} of ' in note and f', {price}, is far from' in note for note in notes] == ([True] if name else [])
 
 
+def test_what_is_said_of_an_odd_trade_holds_while_the_session_runs():
+    days = _days()
+    days[-1][3] = 12.0
+    note, = _told(days=days)['notes']
+    assert 'first and the last price of that session' in note and 'closed' not in note and note.endswith('the windows that hold that day reach to it')
+
+
 def test_a_part_of_a_bitcoin_is_a_volume():
     from trader.data.glance import _short_number
     assert [_short_number(each) for each in (0.1312, 12.5, 7.0, 0.0, 397.6, 12_345.0)] == ['0.131', '12.5', '7', '0', '398', '12.35K']

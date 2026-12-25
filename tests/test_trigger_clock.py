@@ -53,7 +53,7 @@ def test_a_time_of_day_stays_when_the_clocks_change():
     ('close NOWHERE', 'the hours of \'NOWHERE\' are not known'), ('15:50 CME', 'a zone like America/Chicago'), ('15:50', 'says not where'), ('close', 'says not where'), ('25:00 NYSE', 'no time of day'),
     ('every 10s', 'from 1m to 7d'), ('every', 'from 1m to 7d'), ('every 8d', 'from 1m to 7d'), ('2026-12-24T12:50', 'says no zone'), ('soon', 'a time is "close-10m NYSE"'), ('close-13h NYSE', 'at most 12h'),
     ('15:50 America/Nowhere', 'no time zone'), ('15:50 ../x', 'no time zone'), ('2026-12-24 12:50 America/Nowhere', 'no time zone'), ('2026-12-24 12:50 NOWHERE', 'are not known'),
-    ('2026-12-24T12:50-05:00 America/New_York', 'says two zones'), ('2026-12-24 25:50 America/Denver', 'a time is'), ('in 10m', 'is "every 10m" without --repeat')])
+    ('2026-12-24T12:50-05:00 America/New_York', 'says two zones'), ('2026-12-24 25:50 America/Denver', 'a time is'), ('in 10m', 'is "every 10m" without --repeat'), ('2027-03-14 02:30 America/Denver', 'does not exist')])
 def test_what_is_no_time(text, says):
     with pytest.raises(ValueError, match=says):
         clock.read(text)

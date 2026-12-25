@@ -64,7 +64,8 @@ def sdk(monkeypatch):
 @pytest.mark.parametrize('symbol, now, day', [
     ('AAPL', '2026-12-24T17:59', '2026-12-24'), ('AAPL', '2026-12-24T18:00', '2026-12-28'),        # 13:00 in New York, the end of a short day
     ('AAPL', '2026-12-28T20:59', '2026-12-28'), ('AAPL', '2026-12-28T21:00', '2026-12-30'), ('AAPL', '2026-12-26T12:00', '2026-12-28'), ('AAPL', '2026-12-29T03:00', '2026-12-30'),
-    ('vix', '2026-12-28T15:00', '2026-12-30'), ('VIX', '2026-12-27T15:00', '2026-12-28')])         # settled by the opening: they ended on the day before
+    ('vix', '2026-12-24T17:59', '2026-12-28'), ('VIX', '2026-12-24T18:00', '2026-12-30'), ('VIX', '2026-12-27T15:00', '2026-12-30'),         # those of the 28th traded for the last time on the 24th
+    ('VIX', '2026-12-29T20:59', '2026-12-30'), ('DJX', '2026-12-28T15:00', '2026-12-28')])
 def test_the_nearest_expiration_is_one_that_still_trades(symbol, now, day):
     """`options chain AAPL` in the evening of 2026-12-24 was of the options that had ended at 13:00 that day."""
     assert nearest_open(symbol, ['2026-12-28', '2026-12-24', '2026-12-30'], dt.datetime.fromisoformat(now + '+00:00')) == day
@@ -80,14 +81,14 @@ def _index(con_id, strike, day, trading_class, symbol='SPX'):
 
 
 def test_two_classes_of_an_index_are_two_contracts(sdk, monkeypatch, capsys):
-    """SPX of the third Friday is settled in the morning and SPXW at the close: contracts of both had one ticker between them (the critic, 2026-12-24).
-    And IB calls the one of the morning by the Thursday, on which SPXW of that Thursday trades as well."""
+    """SPX and SPXW of a third Friday are two contracts of one strike, and had one ticker between them (the critic, 2026-12-24).
+    And IB calls SPX by the Thursday, its last trading day, on which SPXW of that Thursday trades as well."""
     sdk.listed = [_index(1, 6000.0, '20270114', 'SPX'), _index(2, 6000.0, '20270115', 'SPXW'), _index(3, 6005.0, '20270115', 'SPXW'), _index(4, 6000.0, '20270114', 'SPXW')]
     chain = sdk.options_chain('SPX', DAY)
     assert dict(zip(chain.conId, chain.ticker)) == {1: 'O:SPX270115C06000000', 2: 'O:SPXW270115C06000000', 3: 'O:SPXW270115C06005000'}
     assert list(chain.trading_class) == ['SPX', 'SPXW', 'SPXW'] and list(chain.last_trading_day) == ['2027-01-14', '2027-01-15', '2027-01-15'] and set(chain.expiration) == {DAY}
     assert [(contract.lastTradeDateOrContractMonth, contract.tradingClass) for contract in sdk.looked_up] == [('20270115', ''), ('20270114', 'SPX')]
-    assert 'SPX: settled by the opening of 2027-01-15' in chain.attrs['note'] and '--expiration 2027-01-14 --trading-class SPX' in chain.attrs['note']
+    assert 'SPX of 2027-01-15: trades for the last time on 2027-01-14' in chain.attrs['note'] and '--expiration 2027-01-14 --trading-class SPX' in chain.attrs['note']
     assert [contract.lastTradeDateOrContractMonth for contract in sdk.quoted[-1]] == ['20270114', '20270115', '20270115']
     assert [sdk.options_snapshot(ticker)['conId'] for ticker in chain.ticker] == list(chain.conId) and {contract.symbol for contract in sdk.looked_up} == {'SPX'}
     sdk.looked_up.clear()
@@ -118,8 +119,29 @@ def test_the_options_of_vix_are_called_by_the_day_before(sdk, monkeypatch):
     assert list(chain.conId) == [1] and list(chain.ticker) == ['O:VIX261230C00019000'] and '(-e 2026-12-29)' in chain.attrs['note']
     assert [contract.lastTradeDateOrContractMonth for contract in sdk.looked_up] == ['20261229']
     sdk.listed = []
-    with pytest.raises(ValueError, match='VIX 2026-12-30: IB names it by its last trading day, 2026-12-29'):
-        cli._handle_options(sdk, cli.build_parser().parse_args(['options', 'buy', 'VIX', '-e', '2026-12-30', '-s', '19', '-r', 'C', '-q', '1', '--limit', '0.4']))
+    for day, says in (('2026-12-30', 'IB names the options of VIX that expire on 2026-12-30 by their last trading day: -e 2026-12-29'),
+                      ('2026-12-29', 'Could not resolve option contract: VIX 2026-12-29 19.25'),                                         # the day is right, and there is no such strike
+                      ('2026-12-28', 'VIX has no options that trade for the last time on 2026-12-28: the nearest days are 2026-12-29, 2027-01-05')):
+        with pytest.raises(ValueError, match=says):
+            cli._handle_options(sdk, cli.build_parser().parse_args(['options', 'buy', 'VIX', '-e', day, '-s', '19.25', '-r', 'C', '-q', '1', '--limit', '0.4']))
+    with pytest.raises(ValueError, match='2026-12-29 is the last trading day of the options of VIX that expire on 2026-12-30: a chain is asked for by that day, -e 2026-12-30'):
+        sdk.options_chain('VIX', '2026-12-29')
+
+
+@pytest.mark.parametrize('day, con_id, asked', [('2027-01-14', 3, ['20270114', '20270113']), (DAY, 1, ['20270115', '20270114'])])
+def test_the_daily_class_of_the_dow_ends_on_its_own_day(sdk, day, con_id, asked):
+    """DJXW of every day beside the monthly DJX: an order that took the day of the note was for another contract (the critic)."""
+    sdk.listed = [_index(1, 500.0, '20270114', 'DJX', 'DJX'), _index(2, 500.0, '20270113', 'DJXW', 'DJX'), _index(3, 500.0, '20270114', 'DJXW', 'DJX')]
+    chain = sdk.options_chain('DJX', day)
+    assert list(chain.conId) == [con_id] and [contract.lastTradeDateOrContractMonth for contract in sdk.looked_up] == asked
+    assert chain.ticker[0] == {3: 'O:DJXW270114C00500000', 1: 'O:DJX270115C00500000'}[con_id] and ('-e' in chain.attrs['note'] or '--expiration' in chain.attrs['note']) is (con_id == 1)
+
+
+def test_an_adjusted_option_is_read_back(sdk):
+    sdk.listed = [_listed(1, 2.5, 'C', symbol='ENLV', tradingClass='ENLV'), _listed(2, 2.5, 'C', symbol='ENLV', tradingClass='ENLV1')]
+    tickers = list(sdk.options_chain('ENLV', DAY).ticker)
+    assert tickers == ['O:ENLV270115C00002500', 'O:ENLV1270115C00002500'] and [sdk.options_snapshot(ticker)['conId'] for ticker in tickers] == [1, 2]
+    assert MMR._parse_massive_option_ticker(tickers[1]) == {'symbol': 'ENLV', 'trading_class': 'ENLV1', 'expiration': DAY, 'right': 'C', 'strike': 2.5}
 
 
 def test_the_session_before_a_day():
@@ -193,13 +215,17 @@ def test_strikes_that_nobody_lists_are_not_a_day_without_options(sdk, monkeypatc
 
 
 def test_an_empty_answer_of_the_vendor_says_it_as_well(sdk, monkeypatch):
-    monkeypatch.setattr(MMR, '_options_chain_of_massive', lambda *_: pd.DataFrame())
+    monkeypatch.undo()
+    monkeypatch.setattr(MMR, 'options_expirations', lambda self, symbol: ['2027-01-22'])
+    call = SimpleNamespace(details=SimpleNamespace(strike_price=12.5, contract_type='call', ticker='O:F270115C00012500', expiration_date=DAY), last_quote=None, last_trade=None, day=None, greeks=None,
+                           underlying_asset=None, open_interest=None, implied_volatility=None, break_even_price=None)
+    monkeypatch.setattr('massive.RESTClient', lambda **_: SimpleNamespace(list_snapshot_options_chain=lambda underlying_asset, params: [call] if params['expiration_date'] == DAY else []))
     with pytest.raises(ValueError, match='no options that expire on 2027-01-16'):
         cli._handle_options(sdk, cli.build_parser().parse_args(['options', 'chain', 'F', '-e', '2027-01-16']))
     said = []
     monkeypatch.setattr(cli, 'print_status', lambda text, *_, **__: said.append(text))
     cli._handle_options(sdk, cli.build_parser().parse_args(['options', 'chain', 'F', '-e', DAY, '--strike-min', '9000']))
-    assert said == ['No chain data for F']
+    assert said == ['No chain data for F: Massive.com lists 1 contracts of F 2027-01-15, with strikes from 12.5 to 12.5: none is what was asked for']
 
 
 def test_the_expirations_that_cannot_be_read_leave_the_refusal(sdk, monkeypatch):

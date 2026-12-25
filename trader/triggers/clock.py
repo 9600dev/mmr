@@ -62,16 +62,19 @@ def read(text: str) -> Clock:
     try:
         moment = dt.datetime.fromisoformat(day if named else str(text).strip())
     except ValueError:
-        if re.fullmatch(r'in\s+\d+[smhd]?', str(text).strip().lower()):
-            raise ValueError(f'a time from now is "every {str(text).split()[-1]}" without --repeat: it is told once') from None
+        if ahead := re.fullmatch(r'in\s+(\d+[smhd]?)', str(text).strip().lower()):
+            raise ValueError(f'a time from now is "every {ahead[1]}" without --repeat, which is told once; from 1m to 7d') from None
         raise ValueError(f'a time is {FORMS}; not {text!r}') from None
     if named and moment.tzinfo is not None:
         raise ValueError(f'{text!r} says two zones')
     if named:
         try:
-            moment = moment.replace(tzinfo=ZoneInfo(named) if '/' in named or named.upper() == 'UTC' else _zone_of(_exchange(named, text)))
+            zone = ZoneInfo('UTC') if named.upper() == 'UTC' else ZoneInfo(named) if '/' in named else _zone_of(_exchange(named, text))
         except (OSError, KeyError):
             raise ValueError(f'{named!r} is no time zone, like America/New_York') from None
+        moment = moment.replace(tzinfo=zone)                 # of an hour that comes twice in autumn: the first
+        if moment.astimezone(dt.timezone.utc).astimezone(zone).replace(tzinfo=None) != moment.replace(tzinfo=None):
+            raise ValueError(f'{text!r} does not exist: the clocks go forward over it')
     if moment.tzinfo is None:
         raise ValueError(f'{text} says no zone: add one, like {moment.isoformat(timespec="minutes")}-05:00')
     return Clock('once', moment.timestamp())

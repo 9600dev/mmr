@@ -18521,7 +18521,7 @@ def _a_day_without_options_is_said(mmr: MMR, symbol: str, expiration: str):
         yield
     except ValueError as unknown:
         if 'Could not resolve option contract' in str(unknown):
-            mmr.refuse_a_day_without_options(symbol, expiration)
+            mmr.refuse_a_day_without_options(symbol, expiration, of_an_order=True)
         raise
 
 
@@ -19004,9 +19004,10 @@ def _handle_options(mmr: MMR, args: argparse.Namespace):
             strike_max=args.strike_max,
         )
         if df.empty:
-            if expiration:
+            there = df.attrs.get('listed')
+            if expiration and not there:
                 mmr.refuse_a_day_without_options(symbol, expiration)
-            print_status(f'No chain data for {symbol}', success=False)
+            print_status(f'No chain data for {symbol}' + (f': {there}' if there else ''), success=False)
             return
 
         title = f'Options Chain: {symbol} ({df.iloc[0]["expiration"]})'
