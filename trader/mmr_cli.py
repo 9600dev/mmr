@@ -1434,7 +1434,7 @@ def build_parser() -> argparse.ArgumentParser:
     snap_p.add_argument('--multiplier', default='', help=_MULTIPLIER_HELP)
     snap_p.add_argument('--expiration', '-e', default=None,
                         help='FUTURE: its month, YYYY-MM, or its last trade date, YYYY-MM-DD (with --sectype FUT)')
-    snap_p.add_argument('--exchange', default='', help='Exchange hint (e.g. ASX, TSE, SEHK)')
+    snap_p.add_argument('--exchange', default='', help='Exchange hint (e.g. ASX, SEHK, TSEJ for Tokyo; TSE is Toronto)')
     snap_p.add_argument('--currency', default='', help='Currency hint (e.g. AUD, JPY, HKD)')
     snap_p.add_argument('--source', choices=['ib', 'twelvedata'], default=None,
                         help=f'Data source (default: {_src_default(["ib", "twelvedata"], "ib")} from '
@@ -1449,7 +1449,7 @@ def build_parser() -> argparse.ArgumentParser:
                                           '  snapshot-batch BHP CBA --exchange ASX --currency AUD',
                                    formatter_class=fmt)
     snap_batch_p.add_argument('symbols', nargs='+', help='Symbols to snapshot')
-    snap_batch_p.add_argument('--exchange', default='', help='Exchange hint (e.g. ASX, TSE, SEHK)')
+    snap_batch_p.add_argument('--exchange', default='', help='Exchange hint (e.g. ASX, SEHK, TSEJ for Tokyo; TSE is Toronto)')
     snap_batch_p.add_argument('--currency', default='', help='Currency hint (e.g. AUD, JPY, HKD)')
     snap_batch_p.add_argument('--source', choices=['ib', 'twelvedata'], default=None,
                               help=f'Data source (default: {_src_default(["ib", "twelvedata"], "ib")} '
@@ -1468,7 +1468,7 @@ def build_parser() -> argparse.ArgumentParser:
                               formatter_class=fmt)
     depth_p.add_argument('symbol', type=_ticker_arg, help='Symbol to query')
     depth_p.add_argument('--rows', type=_count_arg, default=5, help='Number of price levels (default: 5)')
-    depth_p.add_argument('--exchange', default='', help='Exchange hint (e.g. ASX, TSE, SEHK)')
+    depth_p.add_argument('--exchange', default='', help='Exchange hint (e.g. ASX, SEHK, TSEJ for Tokyo; TSE is Toronto)')
     depth_p.add_argument('--currency', default='', help='Currency hint (e.g. AUD, JPY, HKD)')
     depth_p.add_argument('--smart', action='store_true', default=False, help='Use SMART depth aggregation')
     depth_p.add_argument('--no-open', action='store_true', default=False, help='Do not open PNG in Preview')
@@ -1485,7 +1485,7 @@ def build_parser() -> argparse.ArgumentParser:
     res_p.add_argument('--multiplier', default='', help=_MULTIPLIER_HELP)
     res_p.add_argument('--expiration', '-e', default=None,
                        help='FUTURE: its month, YYYY-MM, or its last trade date, YYYY-MM-DD')
-    res_p.add_argument('--exchange', default='', help='Exchange hint (e.g. ASX, TSE, SEHK)')
+    res_p.add_argument('--exchange', default='', help='Exchange hint (e.g. ASX, SEHK, TSEJ for Tokyo; TSE is Toronto)')
     res_p.add_argument('--currency', default='', help='Currency hint (e.g. AUD, JPY, HKD)')
 
     # buy
@@ -1504,7 +1504,7 @@ def build_parser() -> argparse.ArgumentParser:
     buy_p.add_argument('--multiplier', default='', help=_MULTIPLIER_HELP)
     buy_p.add_argument('--expiration', '-e', default=None,
                        help='FUTURE: its month, YYYY-MM, or its last trade date, YYYY-MM-DD (with --sectype FUT)')
-    buy_p.add_argument('--exchange', default='', help='Exchange hint (e.g. ASX, TSE, SEHK)')
+    buy_p.add_argument('--exchange', default='', help='Exchange hint (e.g. ASX, SEHK, TSEJ for Tokyo; TSE is Toronto)')
     buy_p.add_argument('--currency', default='', help='Currency hint (e.g. AUD, JPY, HKD)')
     buy_p.add_argument('--overnight', action='store_true', default=False,
                        help='Let an OPENING limit order trade in the US overnight session (20:00-04:00 ET). '
@@ -1526,7 +1526,7 @@ def build_parser() -> argparse.ArgumentParser:
     sell_p.add_argument('--multiplier', default='', help=_MULTIPLIER_HELP)
     sell_p.add_argument('--expiration', '-e', default=None,
                        help='FUTURE: its month, YYYY-MM, or its last trade date, YYYY-MM-DD (with --sectype FUT)')
-    sell_p.add_argument('--exchange', default='', help='Exchange hint (e.g. ASX, TSE, SEHK)')
+    sell_p.add_argument('--exchange', default='', help='Exchange hint (e.g. ASX, SEHK, TSEJ for Tokyo; TSE is Toronto)')
     sell_p.add_argument('--currency', default='', help='Currency hint (e.g. AUD, JPY, HKD)')
     sell_p.add_argument('--overnight', action='store_true', default=False,
                        help='Let an OPENING limit order trade in the US overnight session (20:00-04:00 ET). '
@@ -1847,7 +1847,7 @@ def build_parser() -> argparse.ArgumentParser:
     listen_p.add_argument('--multiplier', default='', help=_MULTIPLIER_HELP)
     listen_p.add_argument('--expiration', '-e', default=None,
                           help='FUTURE: its month, YYYY-MM, or its last trade date, YYYY-MM-DD (with --sectype FUT)')
-    listen_p.add_argument('--exchange', default='', help='Exchange hint (e.g. ASX, TSE, SEHK)')
+    listen_p.add_argument('--exchange', default='', help='Exchange hint (e.g. ASX, SEHK, TSEJ for Tokyo; TSE is Toronto)')
     listen_p.add_argument('--currency', default='', help='Currency hint (e.g. AUD, JPY, HKD)')
 
     # watch — portfolio cards (no args), or refreshing-table dashboard for
@@ -2478,7 +2478,7 @@ def build_parser() -> argparse.ArgumentParser:
     propose_p.add_argument('--enrich-news-limit', type=int, default=3,
                            help='Number of articles to attach when --enrich-news is set (default: 3)')
     propose_p.add_argument('--sectype', type=_sectype_arg, default='STK', help='Security type (STK, CASH, OPT, etc.)')
-    propose_p.add_argument('--exchange', default='', help='Exchange hint (e.g. ASX, TSE, SEHK)')
+    propose_p.add_argument('--exchange', default='', help='Exchange hint (e.g. ASX, SEHK, TSEJ for Tokyo; TSE is Toronto)')
     propose_p.add_argument('--currency', default='', help='Currency hint (e.g. AUD, JPY, HKD)')
     propose_p.add_argument('--group', default='', help='Position group name (e.g. mining, tech)')
     propose_p.add_argument('--multiplier', default='', help=_MULTIPLIER_HELP)
@@ -2679,7 +2679,7 @@ def build_parser() -> argparse.ArgumentParser:
     uni_add_p.add_argument('name', help='Universe name')
     uni_add_p.add_argument('symbols', nargs='+', help='Symbols to add')
     uni_add_p.add_argument('--exchange', default='',
-                             help='Exchange hint for non-US listings (e.g. ASX, SEHK, TSE)')
+                             help='Exchange hint for non-US listings (e.g. ASX, SEHK, TSEJ for Tokyo; TSE is Toronto)')
     uni_add_p.add_argument('--currency', default='',
                              help='Currency hint (e.g. AUD, HKD, JPY)')
     uni_add_p.add_argument('--sectype', type=_sectype_arg, default='STK',
@@ -3028,7 +3028,7 @@ def build_parser() -> argparse.ArgumentParser:
         choices=['massive', 'twelvedata', 'ib'],
         default=_src_default(['massive', 'twelvedata', 'ib'], 'massive'),
         help='Data source (default: %(default)s). Use `ib` for international '
-             'exchanges (ASX, SEHK, TSE, EU) where massive/twelvedata do '
+             'exchanges (ASX, SEHK, TSEJ, EU) where massive/twelvedata do '
              'not have coverage — requires trader_service / IB Gateway.',
     )
     data_dl_p.add_argument(
@@ -18017,7 +18017,7 @@ def _handle_depth(mmr: MMR, args: argparse.Namespace):
             if args.exchange:
                 console.print(
                     f'[yellow]Hint: verify the exchange code is correct '
-                    f'(e.g. ASX, not Ax). Common codes: ASX, TSE, SEHK, NYSE, NASDAQ.[/yellow]'
+                    f'(e.g. ASX, not Ax). Common codes: ASX, TSEJ (Tokyo), TSE (Toronto), SEHK, LSE, NYSE, NASDAQ.[/yellow]'
                 )
             else:
                 console.print(

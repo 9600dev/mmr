@@ -1792,7 +1792,7 @@ class IBAIORx():
                 self.ib.cancelMktDepth(depth_contract, isSmartDepth=is_smart_depth)
                 raise TimeoutError(
                     f'No market depth data received for {contract.symbol} within 5s. '
-                    f'Check that you have Level 2 market data subscriptions for this exchange.'
+                    f'Its market is closed (`market-hours {contract.symbol}`), or this account has no Level 2 market data subscription for this exchange.'
                 )
 
             # The first update is a part of the book, not the book.

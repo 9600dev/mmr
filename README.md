@@ -543,7 +543,7 @@ In the Docker setup these files live in a named volume, not on the host; `./dock
 |--------|----------|-----|
 | **TwelveData** | US equities | The shipped default (`default_data_source: twelvedata`) for the commands that take `--source`: `snapshot`, `ideas`, `movers`, `financials`, `data download` |
 | **Massive.com** (Polygon.io) | US equities, options, forex, news | Server-side indicators, batch snapshots (a full `ideas` scan in about 4 s), fundamentals, news with sentiment, options chains. Pick it with `--source massive` on the commands that offer it (`ideas`, `movers`, `financials`, `data download`) |
-| **IB APIs** | Everything IB lists (ASX, TSE, SEHK, EU ...) | The broker's own quotes - what an order is sized and valued on - plus streaming, depth, the scanner, and history and `ideas` for non-US markets (30 to 90 s a scan) |
+| **IB APIs** | Everything IB lists (ASX, TSEJ, SEHK, EU ...) | The broker's own quotes - what an order is sized and valued on - plus streaming, depth, the scanner, and history and `ideas` for non-US markets (30 to 90 s a scan) |
 
 Yahoo Finance is explicitly not used. A vendor answers a bare ticker with its US listing, so every download path refuses to fill a non-US instrument from TwelveData or Massive.
 

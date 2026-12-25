@@ -150,7 +150,7 @@ Most data-fetching helpers accept `source="massive"|"twelvedata"`. Quick rules:
 - **Watch rate limits on TwelveData.** A Grow plan is 610 credits/min and `get_statistics` costs ~100 credits per call. Scanner's `_fetch_fundamentals` now handles this gracefully — it short-circuits remaining tickers when it sees a rate-limit error and returns partial fundamentals rather than raising. Single-shot `ratios(source="twelvedata")` in tight loops will hit the wall after ~6 calls.
 - **Known data-quality gotcha on TwelveData**: specific session dates show ~95% volume under-reporting across multiple symbols (2025-04-28, 2025-07-03, 2026-04-15 observed in the batch we downloaded). Prices on those days are correct; bar counts are correct; only volume is off. If a strategy leans on absolute volume, cross-check against Massive for those days before trusting it.
 
-## International Stocks (ASX, TSE, SEHK, etc.)
+## International Stocks (ASX, TSEJ, SEHK, etc.)
 
 Many commands accept `exchange` and `currency` hints for international stocks. A ticker is never guessed: one that is listed in several places and is in no local universe is refused with every candidate named (`'AMD' is more than one listing - ...`). Pass `currency="USD"` for a US stock, or register it once with `universe_add`, after which the bare ticker means that listing. For example:
 
