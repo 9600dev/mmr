@@ -19019,7 +19019,9 @@ def _handle_options(mmr: MMR, args: argparse.Namespace):
         # Format for display
         table = Table(title=title)
         table.add_column('type', style='bold')
-        several = 'trading_class' in df.columns and df['trading_class'].nunique() > 1
+        several = 'trading_class' in df.columns and df['trading_class'].nunique() > 1      # SPX and SPXW of one strike
+        if several:
+            table.add_column('class')
         columns = {'strike': ('strike', '.2f'), 'bid': ('bid', '.2f'), 'ask': ('ask', '.2f'), 'mid': ('mid', '.2f'),
                    'last': ('last', '.2f'), 'volume': ('volume', '.0f'), 'OI': ('open_interest', '.0f'), 'iv%': ('iv', '.1f'),
                    'delta': ('delta', '.4f'), 'gamma': ('gamma', '.4f'), 'theta': ('theta', '.4f'), 'vega': ('vega', '.4f'),
@@ -19032,11 +19034,12 @@ def _handle_options(mmr: MMR, args: argparse.Namespace):
         for _, row in df.iterrows():
             ct = row['type']
             type_style = '[cyan]call[/cyan]' if ct == 'call' else '[magenta]put[/magenta]'
-            if several:                                      # SPX is settled in the morning, SPXW at the close
-                type_style += f' {_cell(row["trading_class"])}'
-            table.add_row(type_style, *(
-                '-' if row[name] is None or row[name] != row[name] else f'{row[name]:{form}}' + ('%' if head == 'iv%' else '')
-                for head, (name, form) in columns.items()))
+            figures = ['-' if row[name] is None or row[name] != row[name] else f'{row[name]:{form}}' + ('%' if head == 'iv%' else '')
+                       for head, (name, form) in columns.items()]
+            if several:
+                table.add_row(type_style, _cell(row['trading_class']), *figures)
+            else:
+                table.add_row(type_style, *figures)
         console.print(table)
         if note:
             _print_words(note, 'dim')

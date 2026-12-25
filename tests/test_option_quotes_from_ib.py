@@ -96,7 +96,7 @@ def test_two_classes_of_an_index_are_two_contracts(sdk, monkeypatch, capsys):
     monkeypatch.setattr(cli, '_json_mode', False)
     cli._handle_options(sdk, cli.build_parser().parse_args(['options', 'chain', 'SPX', '-e', DAY]))
     said = capsys.readouterr().out
-    assert said.count('call SPXW') == 2 and said.count('call SPX ') == 1
+    assert said.count('│ call │ SPXW ') == 2 and said.count('│ call │ SPX ') == 1
 
 
 def test_a_day_that_is_no_third_friday_is_one_question(sdk):
