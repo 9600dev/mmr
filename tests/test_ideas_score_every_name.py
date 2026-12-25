@@ -256,7 +256,7 @@ def test_a_daily_bar_without_a_volume_is_no_session_to_tell(monkeypatch, volume)
     monkeypatch.setattr(ib, 'get_history_bars', lambda *asked: [*bars(*asked)[:-1], {**bars(*asked)[-1], 'volume': volume}] if asked[0].symbol == 'S02' else bars(*asked))
     scanner = IBIdeaScanner(ib)
     df = scanner.scan('momentum', 'STK.AU.ASX', top_n=5, etp_mode='none', tickers=['S01', 'S02'], custom_filters={'min_volume': 0})
-    assert list(df.ticker) == ['S01'] and 'no price or no volume for its last session' in _reasons(scanner)['S02']
+    assert list(df.ticker) == ['S01'] and 'no price or no volume for one of its last two sessions' in _reasons(scanner)['S02']
 
 
 def test_the_spread_of_now_does_not_judge_the_price_of_then(monkeypatch):
@@ -290,3 +290,11 @@ def test_a_change_that_nobody_knows_is_none_on_the_screen_and_in_the_filter(monk
     cli.dispatch(sdk, cli.build_parser().parse_args(['ideas', 'momentum', '--location', 'STK.AU.ASX']))
     said = capsys.readouterr().out
     assert 'change n/a' in said and '0.00%' not in said
+
+
+@pytest.mark.parametrize('answer, says', [(SimpleNamespace(last=218.0, bid=217.9, ask=218.1), 'it has a price now, asked for by itself: look again'), (SimpleNamespace(last=float('nan'), bid=-1, ask=None), ''), (None, '')])
+def test_a_name_that_answers_when_it_is_asked_again_is_not_said_to_have_no_price(answer, says):
+    from trader.tools.idea_scanner import why_no_quote
+    client = MagicMock()
+    client.rpc.return_value.get_snapshot.return_value = answer
+    assert why_no_quote(client, object(), True) == says

@@ -1312,7 +1312,7 @@ def _the_verb_for(command: str, names: List[str]) -> Optional[str]:
     if command in ('forex', 'fx'):
         return f'forex snapshot {name}' if re.fullmatch(r'[A-Za-z]{6}', name) else None
     if command in ('options', 'opt'):
-        return f'options snapshot {name}' if re.fullmatch(r'(?:[oO]:)?[A-Za-z]+\d{6,7}[CPcp]\d{8}', name) else f'options chain {name}'
+        return f'options snapshot {name}' if re.fullmatch(r'(?:[oO]:)?[A-Za-z.]+\d{6,7}[CPcp]\d{8}', name) else f'options chain {name}'
     verb = {'history': 'data query', 'data': 'data query', 'universe': 'universe show', 'u': 'universe show', 'group': 'group show'}.get(command)
     return f'{verb} {name}' if verb else None
 
@@ -1329,7 +1329,7 @@ class _CommandParser(argparse.ArgumentParser):
             _CommandParser.left_over_of = ''
         if self.prog in ('mmr strategies', 'mmr proposals') and list(args or ())[:1] == ['list']:
             args = args[1:]     # alone they list, as `group list` and `universe list` do: the word says no more
-        self._typed = [str(word) for word in (sys.argv[1:] if args is None else args)]
+        args = self._typed = [str(word) for word in (sys.argv[1:] if args is None else args)]
         found, left = super().parse_known_args(args, namespace)
         if left and not _CommandParser.left_over_of:        # the innermost parser returns first
             _CommandParser.left_over_of = self.prog
@@ -1361,7 +1361,8 @@ class _CommandParser(argparse.ArgumentParser):
         choices = [choice.strip().strip("'") for choice in read.group(3).split(',')]
         word = read.group(2).lower()
         after = self._typed[self._typed.index(read.group(2)) + 1:] if read.group(2) in self._typed else []
-        names = [each for each in after if not each.startswith('-')]
+        # An option says which listing, how much or a dry run: a command that leaves it out is another one, so then no name is filled in.
+        names = after if not any(each.startswith('-') for each in after) else ['', '']
         verb = None if difflib.get_close_matches(word, choices, n=1) else _the_verb_for(self.prog.removeprefix('mmr '), [read.group(2), *names])
         if verb:
             return f'{message} - did you mean `{verb}`?'
@@ -1369,7 +1370,7 @@ class _CommandParser(argparse.ArgumentParser):
             return None
         if self.prog == 'mmr' and word in _MEANT_BY:
             meant = [command.replace('SYMBOL', names[0]) if len(names) == 1 and re.fullmatch(r'[\w.:-]+', names[0]) else command for command in _MEANT_BY[word]
-                     if not (names and command == 'close-all-positions')]           # whoever names one does not mean all of them
+                     if not (after and command == 'close-all-positions')]           # whoever says more does not mean all of them
         else:
             meant = [word] if word in choices else difflib.get_close_matches(word, choices, n=3)
         listing = '`help`' if self.prog == 'mmr' else f'`{self.prog} --help`'
@@ -19658,8 +19659,8 @@ def _handle_ideas(mmr: MMR, args: argparse.Namespace):
     session = (looked_at or {}).get('session')
     if session and (args.location or session < _new_york_day()):
         # Before the open a gap of yesterday read as one of this morning.
-        console.print(f'[dim]Prices, changes and gaps are those of the session of {escape(str(session))}'
-                      + ('; `--source massive` has the pre-market from 04:00 New York.' if not args.location else ', by the daily bar: IB has no volume of today for what is shown.') + '[/dim]')
+        console.print(f'[dim]Prices, changes and gaps are those of the {"daily bar" if args.location else "session"} of {escape(str(session))}'
+                      + ('; `--source massive` has the pre-market from 04:00 New York.' if not args.location else ': the quotes of what is shown came without a volume.') + '[/dim]')
 
     delayed = (looked_at or {}).get('delayed')
     if delayed:

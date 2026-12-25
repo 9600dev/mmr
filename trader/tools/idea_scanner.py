@@ -55,9 +55,11 @@ def why_no_quote(rpc: Any, contract: Any, delayed: bool) -> str:
     from trader.listeners.ib_informational import refusal_in_words
     from trader.messaging.clientserver import consume
     try:
-        consume(rpc.rpc(return_type=Any).get_snapshot(contract, delayed))
+        quote = consume(rpc.rpc(return_type=Any).get_snapshot(contract, delayed))
     except Exception as ex:
         return refusal_in_words(ex) or ''
+    if any(_is_price(getattr(quote, name, None)) for name in ('last', 'bid', 'ask')):
+        return 'it has a price now, asked for by itself: look again'
     return ''
 
 
@@ -1796,7 +1798,7 @@ class IBIdeaScanner:
             snapshots = [_as_the_last_session(snap, history_map.get(str(snap.get('symbol')), [])) for snap in snapshots]
             # Without a volume and without its last session a name would fall to the volume floor: that is said.
             quiet -= {str(snap.get('symbol')) for snap in snapshots if snap.get('of_session')}
-            why_not = {c.symbol: 'its daily history has ' + ('no price or no volume for its last session' if len(history_map.get(c.symbol, [])) > 1 else 'fewer than two sessions') for c in asked} | {sym: f'its daily history could not be read: {why}' for sym, why in history_failures}
+            why_not = {c.symbol: 'its daily history has ' + ('no price or no volume for one of its last two sessions' if len(history_map.get(c.symbol, [])) > 1 else 'fewer than two sessions') for c in asked} | {sym: f'its daily history could not be read: {why}' for sym, why in history_failures}
             self.incomplete += [{'ticker': c.symbol, 'reason': 'not scored: IB has no volume of today for it, and '
                                  + why_not.get(c.symbol, f'the history of the last session is asked for {self.HISTORY_FETCHES} names at most: name fewer')}
                                 for c in contracts if c.symbol in quiet]
