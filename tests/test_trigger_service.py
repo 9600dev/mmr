@@ -60,6 +60,7 @@ class _Feed:
 
     def __init__(self, service):
         self.service, self.wanted, self.quotes, self.first, self.released, self.ending = service, {}, {}, {}, [], set()
+        self.unanswered = set()
 
     def open(self):
         return set(self.wanted) | self.ending

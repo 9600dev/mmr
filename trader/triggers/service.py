@@ -298,8 +298,9 @@ class TriggerService:
     def price(self, conid: int, quote: Dict[str, Any]) -> None:
         listing = next((each for trigger in self._asked(PRICE) for each in trigger.spec['listings'].values() if each['conId'] == conid), None)
         if listing is not None:
-            if conid in self.book.dark:     # it was there all the time, or it is again
-                self._is_lit(conid, quote['at'], self.TROUBLE_AFTER_S)
+            if conid in self.book.dark:
+                # Where the renewal had no answer it was there all the time, if they come this close; where it was refused it was gone.
+                self.book.lit(conid, quote['at'], conid not in self.feed.unanswered or quote['at'] - self.book.dark[conid] > self.TROUBLE_AFTER_S)
             self.lit_at[conid] = max(self.lit_at.get(conid, -math.inf), quote['at'])
             self._fired(self.book.level(quote['at'], conid, PRICE, quote['price'], {
                 'kind': PRICE, 'conid': conid, **quote, 'instrument': instrument_of(listing)}, now=self.clock()))
@@ -519,7 +520,7 @@ class TriggerService:
             try:
                 failed = dict(await self._on('prices', self.feed.renew))
             except Exception as ex:
-                failed = {conid: f'{type(ex).__name__}: {ex}' for conid in needed}
+                failed, self.feed.unanswered = {conid: f'{type(ex).__name__}: {ex}' for conid in needed}, set(needed)
             for conid in set(needed) - set(self.feed.wanted) - set(failed):
                 try:
                     await self._on('prices', self.feed.want, needed[conid])
@@ -528,23 +529,19 @@ class TriggerService:
             for conid in needed:
                 if conid not in failed:
                     if conid in self.book.dark:
-                        self._is_lit(conid, self.clock())
+                        self.book.lit(conid, self.clock())
                     self.lit_at[conid] = max(self.lit_at.get(conid, -math.inf), began)
                 elif self.lit_at.get(conid, -math.inf) < began:
-                    self.book.dark.add(conid)
+                    self.book.unlit(conid, self.lit_at.get(conid, self.opened_at))
         if failed:
             raise ConnectionError('; '.join(f'{needed[conid].symbol if conid in needed else conid}: {why}' for conid, why in failed.items()))
 
-    def _is_lit(self, conid: int, at: float, at_least: float = 0.0) -> None:
-        """Its price is to be seen again. For how long it was not is written down: a renewal that fails while the prices go on coming says nothing."""
-        since = self.lit_at.get(conid, self.opened_at)
-        self.book.lit(conid, since if at - since > at_least else None, at)
-
     async def _release_the_rest(self) -> None:
         needed = set(self._contracts())
-        for conid in (set(self.feed.wanted) | set(self.lit_at) | self.book.dark) - needed:
+        for conid in (set(self.feed.wanted) | set(self.lit_at) | set(self.book.dark)) - needed:
             self.lit_at.pop(conid, None)
-            self.book.dark.discard(conid)
+            if conid in self.book.dark:
+                self.book.lit(conid, self.clock())
             if conid in self.feed.wanted:
                 await self._on('prices', self.feed.release, conid)
 
@@ -590,7 +587,7 @@ class TriggerService:
                         await self._on('prices', self.feed.want, contract)
                         self.lit_at[conid] = max(self.lit_at.get(conid, -math.inf), self.clock())
                     except Exception as ex:
-                        self.book.dark.add(conid)
+                        self.book.unlit(conid, self.clock())
                         notes.append(f'the price of {name_of(contract)} cannot be streamed ({ex}): it is asked for again every 30 s')
         if self.away & trigger.kinds:                        # nobody had asked for a price yet: ask now, and not in five seconds
             with contextlib.suppress(Exception):

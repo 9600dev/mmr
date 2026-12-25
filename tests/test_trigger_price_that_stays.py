@@ -6,8 +6,11 @@ only touched it and fell back never went below, and had "stayed".
 """
 
 import itertools
+import json
 import re
+import tempfile
 import time
+from pathlib import Path
 
 import pytest
 from hypothesis import given, settings, strategies as st
@@ -232,7 +235,7 @@ def test_one_that_had_a_price_and_lost_its_stream_holds_them_up(served, mmr):  #
     served.feed.first = {'AAPL': 199.0}
     mmr('add', 'x', '--price', 'AAPL above 200 for 1s', '--expires', '1h')
     served.feed.renew = lambda: {AAPL: 'the stream ended'}
-    assert _soon(lambda: 'prices' in served.service.trouble) and served.service.book.dark == {AAPL}
+    assert _soon(lambda: 'prices' in served.service.trouble) and set(served.service.book.dark) == {AAPL}
     served.feed.price(served.feed.wanted[AAPL], 201.0)
     time.sleep(2.0)
     assert [each.name for each in served.service.book.active()] == ['x']
@@ -267,7 +270,7 @@ def test_a_stream_that_was_lost_holds_up_no_other(served, mmr):  # noqa: F811
     served.feed.first = {'AAPL': 199.0, 'XYZ': 12.0}
     mmr('add', 'x', '--price', 'AAPL above 200 for 1s', '--price', 'XYZ below 10 for 1s', '--expires', '1h')
     served.feed.renew = lambda: {XYZ_CONID: 'its stream made room'}
-    assert _soon(lambda: served.service.book.dark == {XYZ_CONID})
+    assert _soon(lambda: set(served.service.book.dark) == {XYZ_CONID})
     served.feed.price(served.feed.wanted[AAPL], 201.0)
     assert _soon(lambda: served.service.book.active() == [], 10)
     signal = mmr('wait', '--timeout', '10')['signals'][0]
@@ -281,7 +284,7 @@ def test_what_nobody_could_see_is_said_of_the_time_it_was_so(served, mmr):  # no
     listing = served.feed.wanted[AAPL]
     served.feed.price(listing, 201.0)
     served.feed.renew = lambda: {AAPL: 'not asked for again'}
-    assert _soon(lambda: served.service.book.dark == {AAPL})
+    assert _soon(lambda: set(served.service.book.dark) == {AAPL})
     time.sleep(1.5)
     assert [each.name for each in served.service.book.active()] == ['x']     # nothing is said of a time in which nobody can see it
     served.feed.renew = lambda: {}
@@ -294,7 +297,7 @@ def test_a_renewal_that_fails_while_the_prices_come_says_nothing(served, mmr):  
     served.service.TROUBLE_AFTER_S = 5.0
     served.feed.first = {'AAPL': 199.0}
     mmr('add', 'x', '--price', 'AAPL above 200 for 1s', '--expires', '1h')
-    listing, served.feed.renew = served.feed.wanted[AAPL], lambda: {AAPL: 'not asked for again'}
+    listing, served.feed.renew, served.feed.unanswered = served.feed.wanted[AAPL], lambda: {AAPL: 'not asked for again'}, {AAPL}
     until = time.time() + 4.0
     while served.service.book.active() and time.time() < until:
         served.feed.price(listing, 201.0)
@@ -316,7 +319,7 @@ def test_who_was_not_asked_for_again_is_named():
     feed._view, feed._listens = view, lambda: None
     feed.wanted = {1: 'fine', 2: 'refused', 3: 'silent', 4: 'later', 5: 'last'}
     failed = feed.renew()
-    assert asked == ['fine', 'refused', 'silent'] and set(failed) == {2, 3, 4, 5} and 'did not answer' in failed[5]
+    assert asked == ['fine', 'refused', 'silent'] and set(failed) == {2, 3, 4, 5} and 'did not answer' in failed[5] and feed.unanswered == {3, 4, 5}
 
 
 def test_what_was_so_at_a_crossing_is_not_kept_for_itself(book):  # noqa: F811
@@ -361,3 +364,118 @@ def test_half_a_second_is_past_as_well():
     found = {'at': T0 + 0.5, 'events': [{'kind': 'price', 'symbol': 'F', 'price': 10.5, 'at': T0}], 'absent': []}
     assert cli._found_in_words(found)[0].startswith('F got to 10.5 at ')
     assert cli._found_in_words({**found, 'at': T0 + 1e-7})[0] == 'F is at 10.5'                                      # that is itself
+
+
+# ── up to when it is known ───────────────────────────────────────────────────
+
+def _not_known(book, now):
+    call = book.take('default', now)[0]
+    return [(each['of'], each['from_at'] - T0, each['to_at'] - T0) for signal in call['signals'] for found in signal['found'] for each in found.get('not_known', [])]
+
+
+def test_a_restart_does_not_make_a_price_seen(tmp_path):
+    """The stream was lost, the service was started again, and the alert said that AAPL had not been under 200 (165)."""
+    ours = TriggerBook(str(tmp_path / 'x.sqlite'))
+    _add(ours, when=STAYS, listings={'0': {'conId': 5}, '1': {'conId': 5}})
+    _price(ours, T0 + 1, 9.0)
+    _price(ours, T0 + 2, 10.5)
+    ours.tick(T0 + 20, T0 + 20)
+    ours.unlit(5, T0 + 15)
+    for second in range(21, 360):
+        assert ours.tick(T0 + second, T0 + second) == []
+    ours.close()
+    ours = TriggerBook(str(tmp_path / 'x.sqlite'))
+    assert ours.tick(T0 + 361, T0 + 361) == [] and ours.dark == {5: T0 + 15}
+    ours.lit(5, T0 + 420)
+    assert ours.tick(T0 + 421, T0 + 421) == ['t'] and _not_known(ours, T0 + 422) == [('F', 15.0, 302.0)] and ours.dark == {}
+    ours.close()
+
+
+def test_what_was_complete_before_it_got_dark_stays_complete(book):  # noqa: F811
+    """F had stayed for its five minutes at 302, its stream made room at 365, and the SPY that was waited for came at 420 (166)."""
+    when = {'then': [STAYS, SPY], 'within': '15m', 'same_symbol': False}
+    _add(book, when=when, listings={'0': {'conId': 5}, '1': {'conId': 5}, '2': {'conId': 6}})
+    _price(book, T0 + 1, 9.0)
+    _price(book, T0 + 1, 500.0, 6, 'SPY')
+    _price(book, T0 + 2, 10.5)
+    for second in range(3, 365):
+        book.tick(T0 + second, T0 + second)
+    book.unlit(5, T0 + 364)
+    assert (_price(book, T0 + 420, 551.0, 6, 'SPY') or book.tick(T0 + 431, T0 + 431)) == ['t'] and _not_known(book, T0 + 440) == []
+
+
+@pytest.mark.parametrize('answered', [True, False])
+def test_a_stream_that_was_refused_was_gone(served, mmr, answered):  # noqa: F811
+    """It came back within the ten seconds that a renewal without an answer is given, and the gap was not said (167)."""
+    served.service.TROUBLE_AFTER_S = 5.0
+    served.feed.first = {'AAPL': 199.0}
+    mmr('add', 'x', '--price', 'AAPL above 200 for 1s', '--expires', '1h')
+    listing = served.feed.wanted[AAPL]
+    served.feed.price(listing, 201.0)
+    served.feed.renew, served.feed.unanswered = lambda: {AAPL: 'no room'}, set() if answered else {AAPL}
+    assert _soon(lambda: set(served.service.book.dark) == {AAPL})
+    time.sleep(1.5)
+    served.feed.price(listing, 201.0)
+    served.feed.renew = lambda: {}
+    assert _soon(lambda: served.service.book.active() == [], 10)
+    assert ('not_known' in mmr('wait', '--timeout', '10')['signals'][0]) is answered
+
+
+@pytest.mark.parametrize('beside', [{'no': {'price': 'G', 'above': 10}, 'for': '1h'}, {'after': {'price': 'H', 'above': 100}, 'unless': {'price': 'G', 'above': 10}, 'within': '1h', 'same_symbol': False}])
+def test_what_would_stand_in_the_way_of_nothing_is_not_kept(book, beside):  # noqa: F811
+    """At 300 crossings of G what had begun for F was forgotten for them (168)."""
+    when, numbers = {'any': [{'price': 'F', 'above': 10, 'for': '1h'}, beside]}, {'F': 5, 'G': 6, 'H': 7}
+    _add(book, when=when, expires_s=7200, listings={str(leaf.index): {'conId': numbers[leaf.subject]} for leaf in leaves(parse(when)) if leaf.kind == 'price'})
+    _price(book, T0 + 1, 9.0)
+    _price(book, T0 + 1, 90.0, 7, 'H')
+    _price(book, T0 + 2, 10.5)
+    for number in range(1, 1701):
+        assert _price(book, T0 + 2 + 2 * number, 9.0 + 2 * (number % 2), 6, 'G') == []
+    assert book.active()[0].dropped == 0 and book.tick(T0 + 3650, T0 + 3650) == ['t']
+
+
+_PATH = st.lists(st.sampled_from([99, 100, 101]), min_size=80, max_size=80)
+_OUT = st.lists(st.tuples(st.integers(1, 75), st.integers(1, 30)), max_size=3)
+
+
+@settings(max_examples=300, deadline=None)
+@given(_PATH, _PATH, st.lists(st.integers(1, 6), min_size=80, max_size=80), _OUT, st.integers(3, 12), st.lists(st.integers(1, 79), max_size=2))
+def test_what_is_told_is_true_or_says_what_nobody_saw(one, other, pace, outages, long, restarts):
+    """F and G go over 100 and back, second by second; F cannot be seen at times, and the service is started again at times. What is told without
+    ``not_known`` was so, and all that was so and could be seen is told."""
+    paths = {'F': [one[sum(pace[:n + 1]) % 80] for n in range(80)], 'G': [other[(n // 5) % 80] for n in range(80)]}
+    numbers, dark = {'F': 5, 'G': 6}, {second for begins, lasts in outages for second in range(begins, begins + lasts)}
+    when = {'any': [{'price': name, 'above': 100, 'for': long} for name in 'FG']}
+    with tempfile.TemporaryDirectory() as directory:
+        path = str(Path(directory) / 'x.sqlite')
+        ours = TriggerBook(path)
+        _add(ours, when=when, repeat=True, cooldown_s=0, when_busy='queue:500', listings={str(leaf.index): {'conId': numbers[leaf.subject]} for leaf in leaves(parse(when))})
+        for second in range(80):
+            if second in restarts:
+                ours.close()
+                ours = TriggerBook(path)
+            if second in dark and 5 not in ours.dark:
+                ours.unlit(5, T0 + second - 0.5)
+            if second not in dark and 5 in ours.dark:
+                ours.lit(5, T0 + second)
+            for name in 'FG':
+                if name == 'G' or second not in dark:
+                    _price(ours, T0 + second, float(paths[name][second]), numbers[name], name)
+            ours.tick(T0 + second + 0.25, T0 + second + 0.25)
+        if 5 in ours.dark:
+            ours.lit(5, T0 + 80)
+        for second in range(80, 100):
+            ours.tick(T0 + second + 0.25, T0 + second + 0.25)
+        told = [(event['symbol'], round(event['at'] - T0), 'not_known' in found) for (events,) in ours.db.execute('SELECT events FROM inbox').fetchall() for found in json.loads(events) for event in found['events']]
+        ours.close()
+
+    def stays(name, begins):
+        """What nobody saw after the last second is not known to be otherwise."""
+        return all(price >= 100 for price in paths[name][begins:begins + long + 1])
+    for name, begins, unknown in told:
+        assert stays(name, begins) or unknown and name == 'F', (name, begins)
+    for name in 'FG':
+        for begins in range(1, 80 - long):
+            seen = name == 'G' or dark.isdisjoint(range(begins - 1, begins + long + 1))
+            if seen and paths[name][begins - 1] < 100 <= paths[name][begins] and stays(name, begins):
+                assert (name, begins, False) in told, (name, begins, told)

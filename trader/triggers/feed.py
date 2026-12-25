@@ -68,6 +68,7 @@ class PriceFeed:
         self.wanted: Dict[int, Contract] = {}
         self.quotes: Dict[int, Dict[str, Any]] = {}          # conId -> its last price, with ``at``
         self.ending: Dict[int, float] = {}                   # conId -> until when a stream may go on whose end nobody confirmed
+        self.unanswered: Set[int] = set()                    # conIds of which the last renewal does not say whether their stream goes on
         self._stop = threading.Event()
         self._thread: Optional[threading.Thread] = None
 
@@ -106,12 +107,14 @@ class PriceFeed:
         """Say that every stream is still wanted, which also opens it again after a restart of trader_service.
         ``{conId: what went wrong}``. A service that does not answer is not asked for the next one, and it is said of all that were not asked."""
         failed: Dict[int, str] = {}
+        self.unanswered = set()
         if self.wanted:
             self._listens()
         for number, (conid, contract) in enumerate(self.wanted.items()):
             try:
                 self._view(contract)
             except (ConnectionError, TimeoutError) as ex:
+                self.unanswered = set(list(self.wanted)[number:])
                 return {**failed, conid: f'{type(ex).__name__}: {ex}', **{each: 'not asked for again, for trader_service did not answer' for each in list(self.wanted)[number + 1:]}}
             except Exception as ex:
                 failed[conid] = f'{type(ex).__name__}: {ex}'

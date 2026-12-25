@@ -43,7 +43,7 @@ import json
 import math
 import re
 from dataclasses import dataclass, field, replace
-from typing import Any, Callable, Dict, Iterable, List, Optional, Sequence, Set, Tuple
+from typing import Any, Callable, Dict, Iterable, List, Mapping, Optional, Sequence, Set, Tuple
 
 from trader.triggers import clock
 
@@ -91,6 +91,7 @@ class Join:
     same_symbol: bool = True
     same_order: bool = False
     distinct: bool = False       # each of a count is of another strategy
+    until: float = math.inf      # of an "after" or a "no": up to when it is known what came of what must not come
 
 
 _AT_ONE_INSTANT = {TIME: -1, SIGNAL: 0, START: 2}
@@ -480,7 +481,7 @@ def _matches(node: Any, happened: Sequence[Occurrence], now: float, everything: 
     if node.how == 'after':
         return _tightest(_nothing_followed(node, happened, now, everything))
     if node.how == 'no':                                     # after its start, unless it comes: the book sets a start anew whenever it came or was told
-        return _tightest(_nothing_followed(Join('after', node.parts, node.within, same_symbol=False), happened, now, everything))
+        return _tightest(_nothing_followed(Join('after', node.parts, node.within, same_symbol=False, until=node.until), happened, now, everything))
     by_instrument: Dict[Any, List[Occurrence]] = {}
     for each in happened:
         if not (node.same_symbol and each.is_of_every_instrument):
@@ -579,7 +580,7 @@ def _nothing_followed(node: Join, happened: Sequence[Occurrence], now: float, ev
                 vetoes.setdefault(scope, []).append(each.moment)
     for each in happened:
         due = (each.at + node.within, math.inf)
-        if first.intersection(each.leaves) and not each.spent and due[0] <= now:
+        if first.intersection(each.leaves) and not each.spent and due[0] <= min(now, node.until):
             for scope in ('any',) if not node.same_symbol or each.is_of_every_instrument else ('time', whose(each)):
                 came = vetoes.get(scope, [])
                 place = bisect.bisect_right(came, each.moment)
@@ -607,22 +608,31 @@ def waits(node: Any) -> List[Tuple[Tuple[int, ...], float]]:
     return here + [each for part in node.parts for each in waits(part)]
 
 
-def begins_of(node: Any, unseen: Set[int]) -> Set[int]:
-    """The leaves that begin an ``after`` or a ``no`` which cannot be judged: it would say that something did not happen of which nothing is
-    known. ``unseen``: the prices that have never come."""
+@dataclass(frozen=True)
+class Wait:
+    """Of an ``after`` or a ``no``: what begins it, what must not come, for how long, and up to when it is known what came."""
+    begins: frozenset
+    vetoes: frozenset
+    within: float
+    until: float
+
+
+def waits_for(node: Any, seen_to: Mapping[int, float]) -> List[Wait]:
+    """Every ``after`` and ``no``. ``seen_to``: the leaves of prices that nobody can see just now, to up to when they could be seen."""
     if isinstance(node, Leaf):
-        return set()
-    here = node.how in ('after', 'no') and any(leaf.index in unseen for leaf in leaves(node.parts[1]))
-    return set().union({leaf.index for leaf in leaves(node.parts[0])} if here else (), *(begins_of(part, unseen) for part in node.parts))
+        return []
+    begins, vetoes = (frozenset(leaf.index for leaf in leaves(part)) for part in node.parts[:2]) if node.how in ('after', 'no') else (frozenset(), frozenset())
+    here = [Wait(begins, vetoes, node.within, min((seen_to[each] for each in vetoes if each in seen_to), default=math.inf))] if vetoes else []
+    return here + [each for part in node.parts for each in waits_for(part, seen_to)]
 
 
-def as_far_as_known(node: Any, unseen: Set[int]) -> Any:
-    """The same condition with nothing in the place of what cannot be judged: the other branches of an "any" go on."""
+def as_far_as_known(node: Any, seen_to: Mapping[int, float]) -> Any:
+    """The same condition, in which no ``after`` and no ``no`` says anything of a time in which nobody could see what it is about: the other
+    branches of an "any" go on, and what was complete before that stays complete."""
     if isinstance(node, Leaf):
         return node
-    if node.how in ('after', 'no') and any(leaf.index in unseen for leaf in leaves(node.parts[1])):
-        return Join('any', ())
-    return replace(node, parts=tuple(as_far_as_known(part, unseen) for part in node.parts))
+    until = min((seen_to[leaf.index] for leaf in leaves(node.parts[1]) if leaf.index in seen_to), default=math.inf) if node.how in ('after', 'no') else math.inf
+    return replace(node, until=until, parts=tuple(as_far_as_known(part, seen_to) for part in node.parts))
 
 
 def ends_of(node: Any, same: Callable[[Leaf, Leaf], bool]) -> Dict[int, Tuple[int, float]]:
