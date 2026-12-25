@@ -2990,7 +2990,7 @@ class MMR:
         if validation_errors:
             raise ValueError(f'Invalid execution spec: {"; ".join(validation_errors)}')
 
-        self.currency_without_a_rate = ''       # of this proposal, for what the screen says of it; no order reads it
+        self.currency_without_a_rate, self.held_at_the_proposal = '', None      # of this proposal, for what the screen says of it; no order reads them
         # Refuse a malformed proposal at the door rather than at approval
         # (2026-11-05: `propose F BUY --quantity -5` and an unresolvable symbol
         # were both stored PENDING; only approve refused them).
@@ -3472,7 +3472,7 @@ class MMR:
         if proposal is None:
             return None
         pinned = proposal.metadata or {}
-        held = self._held_quantity(pinned.get('con_id') or pinned.get('conId'))
+        held = self.held_at_the_proposal = self._held_quantity(pinned.get('con_id') or pinned.get('conId'))
         if held is None:
             return None
         selling = str(proposal.action or '').upper() == 'SELL'

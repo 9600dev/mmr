@@ -1109,6 +1109,13 @@ those days.
 - **M6 - on an account with no dollars, the approver tier cannot value an order
   in a currency the account does hold**, and refuses the opening: its threshold is in
   USD, and only an order in a currency that is not held asks IB for that rate.
+- **M7 - an approved amount is made into a number of shares once, and that number
+  is sent whatever is held by then.** A sale by amount that was to open a short
+  sells a holding instead when somebody buys the same share in the seconds
+  between, or before `approve` is asked for a second time; its stop is replaced as
+  for any exit. A stated quantity does the same, in every currency. Since
+  2026-12-25 it can also happen in a currency the account does not hold, where the
+  amount could not be made into shares before.
 
 ## What is open (2026-12-25)
 
@@ -1138,7 +1145,7 @@ of E the snapshot subscriptions and the shortable-shares stream are done.
 - **Cluster J**: everything in it is something not established; J5 (nothing
   about a live gateway has been measured) stands before arming one.
 - **Cluster K**: nothing; K4's reply to the caller is still several lines.
-- **Cluster M**: M1 to M6.
+- **Cluster M**: M1 to M7.
 - **The verification gates that are not re-recorded** (J10 and
   `docs/VERIFICATION_2026-12.md`, "Limits of this verification"): mutation
   floors for 23 of the 72 modules in scope, no coverage floor, no mutation

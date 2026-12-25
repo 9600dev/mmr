@@ -40,8 +40,15 @@ class PairPrices:
         self._clock = clock                     # seconds of the epoch
         self._told: Dict[str, PairPrice] = {}
 
-    def of(self, currency: str) -> Optional[PairPrice]:
-        return self._told.get(currency)
+    @staticmethod
+    def legs(rates: Mapping[str, float], base: str, currency: str) -> Tuple[str, ...]:
+        """Whose prices against the dollar a value in ``currency`` is made of: its own, and that of the account's
+        currency where the account states no rate for the dollar."""
+        return tuple(each for each in dict.fromkeys((currency,) if DOLLAR in rates else (currency, base)) if dollar_pair(each) is not None)
+
+    def named(self, rates: Mapping[str, float], base: str, currency: str) -> str:
+        """Those prices in words, as far as they have been told."""
+        return ' and '.join(str(self._told[each]) for each in self.legs(rates, base, currency) if each in self._told)
 
     def is_recent(self, currency: str) -> bool:
         """Has a price of it been told that is still used?"""
@@ -71,10 +78,9 @@ class PairPrices:
         where the account states the rate, and its own currency's too where the account states none for the dollar."""
         if not base or currency in rates:
             return ()
-        needed = {currency} if DOLLAR in rates else {currency, base}
         now = self._clock()
-        return tuple(sorted(each for each in needed if dollar_pair(each) is not None
-                            and not (each in self._told and 0 <= now - self._told[each].asked < self.AGAIN_S)))
+        return tuple(each for each in self.legs(rates, base, currency)
+                     if not (each in self._told and 0 <= now - self._told[each].asked < self.AGAIN_S))
 
     async def ask(self, currencies: Iterable[str]) -> None:
         """Never raises: without a price the opening has no value, and is refused for that as it always was."""

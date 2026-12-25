@@ -39,6 +39,9 @@ BEFORE_THE_DOLLAR = ('EUR', 'GBP', 'AUD', 'NZD')
 #: The oldest price that is used, in days since the day it is of.
 MAX_AGE_DAYS = 5
 
+#: Why there is no rate of any currency yet, just after a connect.
+NO_CURRENCY_OF_THE_ACCOUNT = 'the account has not told its own currency yet (its net liquidation)'
+
 
 def dollar_pair(currency: str) -> Optional[Tuple[str, str]]:
     """The two halves of the pair as IDEALPRO lists it; None for the dollar and for what is no currency."""

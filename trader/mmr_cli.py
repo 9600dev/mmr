@@ -31,7 +31,7 @@ from rich.text import Text
 from rich.markup import escape
 from trader.common.first_word import as_ib_has_them, refusals_among
 from trader.sdk import MMR, figure_in_full, market_in_words, pair_in_words, resize_bound_refusal
-from trader.trading.pair_rate import BEFORE_THE_DOLLAR, dollar_pair, DOLLAR
+from trader.trading.pair_rate import BEFORE_THE_DOLLAR, dollar_pair, DOLLAR, NO_CURRENCY_OF_THE_ACCOUNT
 from typing import Any, Dict, List, NamedTuple, Optional, Sequence, Set, Tuple
 
 import argparse
@@ -4782,6 +4782,8 @@ def _no_rate_note(mmr, error) -> Optional[str]:
     except Exception as ex:
         logging.debug('the exchange rates could not be read for the note: %s', ex)
         return None
+    if told.get('why') == NO_CURRENCY_OF_THE_ACCOUNT:
+        return f'{NO_CURRENCY_OF_THE_ACCOUNT}: the order could not be valued. Try again in a moment'
     how = ('' if currency == DOLLAR else f', e.g. `mmr buy {currency}USD --sectype CASH --market --quantity 30`' if currency in BEFORE_THE_DOLLAR
            else f', e.g. `mmr sell USD{currency} --sectype CASH --market --quantity 30`')
     return (f'{told.get("why") or f"the account holds no {currency}"}: the order could not be valued. Try again, or buy a little {currency} first: '
@@ -4790,12 +4792,12 @@ def _no_rate_note(mmr, error) -> Optional[str]:
 
 def _not_held_note(mmr, args) -> Optional[str]:
     """What an opening in a currency the account holds none of is valued at, and that shares are paid for with money that is owed.
-    By what `propose` has read; nothing is asked for it."""
-    currency = str(getattr(mmr, 'currency_without_a_rate', '') or '')
-    if dollar_pair(currency) is None or str(args.sectype or 'STK').upper() == 'CASH':
+    Of a proposal that opens and reduces nothing, by the position that `propose` has read; nothing is asked for it."""
+    currency, held, buys = str(getattr(mmr, 'currency_without_a_rate', '') or ''), getattr(mmr, 'held_at_the_proposal', None), args.action.upper() == 'BUY'
+    if dollar_pair(currency) is None or str(args.sectype or 'STK').upper() == 'CASH' or held is None or (held and (held > 0) is not buys):
         return None
-    pays = args.action.upper() == 'BUY' and str(args.sectype or 'STK').upper() == 'STK' and getattr(args, 'strike', None) is None
-    return (f'the account holds no {currency}: what opens in it is valued at IB\'s last price of {".".join(dollar_pair(currency) or ())}, a few days old at most.'
+    pays = buys and str(args.sectype or 'STK').upper() == 'STK' and getattr(args, 'strike', None) is None
+    return (f'the account holds no {currency}: this opening is valued at IB\'s last price of {".".join(dollar_pair(currency) or ())}, a few days old at most.'
             + (f' On a margin account shares are then paid for with borrowed {currency}, at interest while the account owes any' if pays else ''))
 
 

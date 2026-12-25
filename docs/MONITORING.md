@@ -1212,10 +1212,12 @@ none is an escalation by itself):
   unavailable` no longer follows from the account feed raising.
 - `the account states no exchange rate for <CCY>: an opening in <SYMBOL> (conId <n>)
   is valued at IB's price of <PAIR>, <price> of <day>` (trader log, INFO; since
-  2026-12-25): an opening in a currency the account holds none of. `an opening in
-  <SYMBOL> (conId <n>) has no value in the account's currency: ...` (WARNING) says which
-  price is missing, and the opening is refused with `no price available to value the
-  position`. `IB gave no price of <PAIR> (...)` before it is why: IB's history did not
+  2026-12-25): an opening in a currency the account holds none of, said once an order,
+  where the price is used. `there is no exchange rate for an opening in <SYMBOL> (conId
+  <n>): ...` (WARNING) says which price is missing, and the opening is refused with `no
+  price available to value the position`. The same refusal without that line, in the
+  seconds after a fill in the same share: IB had not reported the new position yet, and
+  the order could not be known to open. Send it again. `IB gave no price of <PAIR> (...)` before it is why: IB's history did not
   answer in 4 s or has no such pair. Try again, or buy a little of the currency. Exits
   ask nothing of the kind.
 - `IB was asked in what unit <SYMBOL> (conId <n>) is quoted, and ...` (trader log,

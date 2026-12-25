@@ -2195,7 +2195,7 @@ class _GateOnlyTrader:
         return len(self.asked)
 
     @contextlib.asynccontextmanager
-    async def _priced_by_its_pair(self, contract, action):      # (2026-12-25: no currency here is without a rate)
+    async def _priced_by_its_pair(self, contract, action, say=True):      # (2026-12-25: no currency here is without a rate)
         yield
 
     async def _tier_notional(self, contract, action, quantity, order_type, limit_price, **kwargs):
