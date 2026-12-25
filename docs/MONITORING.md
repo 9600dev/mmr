@@ -161,7 +161,17 @@ any of these change (and `pycron: scheduled jobs OK` when they clear):
 
 **A `data_audit FAILED` line is an escalation**: it means the stored bars
 regressed against the recorded baseline (or the audit itself broke), and
-backtests read those bars.
+backtests read those bars. One case is a matter of a minute: `corporate_splits
+table not found, and N large jump(s) are of the size of a split`. The list of
+splits was never fetched: `python3 scripts/fetch_splits.py` in the container, with
+a Massive key, and the next audit judges the jumps by it.
+
+`data_refresh_holdings` (since 2026-12-25; 6:40 in New York) keeps the daily prices
+of the stocks that are held, for `mmr portfolio-risk`. `FAILED` there names the
+symbol a vendor did not have; the report then says of its correlation check that it
+was not made for that holding. An install from before that day has the job in
+neither file: copy `holdings_daily` into `data_refresh.yaml` and
+`data_refresh_holdings` into `pycron.yaml` from `config_defaults/`.
 
 A `db_backup FAILED` line is one of three states, and the job's output tail says
 which: the snapshot is incomplete (`DB backup INCOMPLETE`); the snapshot is
@@ -1200,6 +1210,25 @@ none is an escalation by itself):
   `opening order not sent: ... the exchange rates of the account could not be
   read (...)` is the opening refused for it. `DURABILITY DEGRADED: exit audit
   unavailable` no longer follows from the account feed raising.
+- `the account states no exchange rate for <CCY>: an opening in it is valued at
+  IB's price of <PAIR>, <price> of <day>` (trader log, INFO; since 2026-12-25): an
+  opening in a currency the account holds none of. `... and IB gave no price of
+  <PAIR> (...): an opening in it cannot be valued` (WARNING): the opening is refused
+  with `no price available to value the position`. IB's history did not answer in 4 s
+  or has no such pair; try again, or buy a little of the currency. Exits ask nothing
+  of the kind.
+- `IB was asked in what unit <SYMBOL> (conId <n>) is quoted, and ...` (trader log,
+  WARNING): it was not told in 2 s whether a price is in pence or cents. The order is
+  valued as if it were in whole currency, a hundred times too high where it is not:
+  an opening may be refused as too large, an amount buys too few. Ask again.
+- Lines that begin with `triggers:` are trigger_service's and concern no order: a
+  source that cannot be read (`... cannot be read (...); triggers on it wait`), a
+  trigger of an older release (`... is not understood any more and has ended`), an order
+  whose end is not known yet. `the signal log cannot be written (...): N signal(s)
+  wait` is strategy_service's: the disk is full or not writable, no trigger on a
+  signal fires until it is, and the strategies trade on. `conId <n> is no longer
+  streamed for `mmr listen` or a trigger: its place is needed`: IB's hundred or so
+  market-data lines are used up, and what an order needs goes first.
 - `exit policy for <name> conId <n> has no recorded interval/session and the
   strategy is not loaded; time exits are deferred` (ERROR) is no longer printed
   at every start: when it appears, that holding's time exit is not being

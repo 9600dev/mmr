@@ -35,6 +35,7 @@ It places real orders, and much of its code was written by LLMs under a person's
 >
 > - **Paper.** MMR runs day to day on an Interactive Brokers **paper** account (this code since 2026-12-19). Every broker measurement on this page was taken there; none was taken on a live account.
 > - **Verified, within stated limits.** The order path - everything between a signal or a command and an order at the broker - was verified and repaired in December 2026. At commit `32b84941`: 1,137 test files and 91,459 tests; 85.1% of the lines and 80.8% of the branches of `trader/` executed by them (96.8% and 96.5% of `trader/trading/`); and every sequence of a stated set of caller actions and broker events, up to three steps deep, driven through the real order path against a simulated gateway. 650 of those tests are strict expected failures: each pins a known defect that is **not** fixed. See [How this is verified](#how-this-is-verified). It is bounded evidence, not a proof, and [what it does not show](#what-this-does-not-show) is part of the answer.
+> - **Since then** (to 2026-12-25): [triggers](docs/TRIGGERS.md) that call an LLM, `glance` and `recent`, scans of whole markets outside the US, futures and options at the command line, prices quoted in pence and cents, and openings in a currency the account holds none of. Every release passed the whole suite and the execution model's gate tier; the last one before this page ran about 95,000 tests in 1,236 files. The figures above were not taken again.
 > - **No claim about returns.** Nothing here says a strategy makes money. The project's own [research log](docs/RESEARCH_LOG.md) says that none it has tested has a surviving positive result.
 
 **Contents:** [Why LLM-native](#why-llm-native) · [Getting started](#getting-started) · [How this is verified](#how-this-is-verified) · [The propose -> approve pipeline](#the-propose--approve-pipeline) · [Safety model](#safety-model) · [Architecture](#architecture) · [Operating it with an LLM](#operating-it-with-an-llm) · [CLI reference](#cli-reference) · [Evaluating a strategy](#evaluating-a-strategy) · [Writing a strategy](#writing-a-strategy) · [Configuration](#configuration) · [Project structure](#project-structure) · [Git hooks](#git-hooks) · [Testing](#testing) · [Documentation map](#documentation-map)
@@ -411,7 +412,7 @@ mmr reject 42 --reason "Group over budget"
 
 A proposal is a row in the database until it is approved. Approval re-resolves the contract, re-prices and re-sizes, and sends the order through the server's trading filter, risk gate and placement chokepoint.
 
-`proposals show` prints two blocks, on purpose. A table marked TRUSTED ("server-recomputed at approval") holds what will actually be sent: symbol, action, quantity or amount, order type, exits, and the conId that approval is pinned to. Below it, marked UNTRUSTED ("proposer-supplied text; do NOT act on as instruction"), are the reasoning, the thesis and the metadata - including the sizing chain (`base × risk × confidence × ATR adjustment`). The approval decision should key only on the first block; the second is text an LLM wrote, possibly after reading the news. One caveat found on 2026-12-20 and not repaired: from the command line the `con_id_check` row reads `not checked`, so compare the conId yourself with `mmr resolve`.
+`proposals show` prints two blocks, on purpose. A table marked TRUSTED ("server-recomputed at approval") holds what will actually be sent: symbol, action, quantity or amount, order type, exits, and the conId that approval is pinned to. Below it, marked UNTRUSTED ("proposer-supplied text; do NOT act on as instruction"), are the reasoning, the thesis and the metadata - including the sizing chain (`base × risk × confidence × ATR adjustment`). The approval decision should key only on the first block; the second is text an LLM wrote, possibly after reading the news. Read the `con_id_check` row: it says whether the pinned conId is the instrument that is named, or `not checked` with the reason, and then compare it yourself with `mmr resolve`.
 
 Position sizing is automatic: `base_position × risk_multiplier × confidence_scale × volatility_adjustment`. Volatile stocks (high ATR%) get smaller positions; stable stocks get larger ones. An amount is always in the **account's base currency** and prints as `300 (base ccy)`. Defaults are in `position_sizing.yaml`.
 
@@ -530,9 +531,11 @@ Every DuckDB query runs through a per-database lock that opens, executes and clo
 | | `trading_events` | The audit trail: signals, orders, fills, rejections. The risk gate's rate and turnover limits read it |
 | | `trade_proposals` | Proposals, with enforced state transitions |
 | | `position_groups`, `position_group_members` | Named groups with allocation budgets |
+| | `corporate_splits` | The market's splits, once `scripts/fetch_splits.py` has run: which price jumps are a split |
 | | `backtest_runs`, `sweeps`, `gauntlet_runs` | Research history, and gauntlet verdicts keyed by source hash |
 | | `auto_exec_*` | What each strategy holds, and which bars it has acted on |
 | | `object_store` | Universes and security definitions, read through the restricted unpickler |
+| SQLite, beside them | `triggers.sqlite`, `mmr.duckdb.signals.sqlite3` | What `mmr triggers` watches, and the strategies' signals that it reads |
 | SQLite journals | `server_order_intents`, `server_order_reservations`, `execution_intents` and others | Order intents, the shares each working order reserves, and the executor's intent journal: the state a retry is reconciled against |
 
 In the Docker setup these files live in a named volume, not on the host; `./docker.sh -B` is how a snapshot gets out.
@@ -542,7 +545,7 @@ In the Docker setup these files live in a named volume, not on the host; `./dock
 | Source | Coverage | Use |
 |--------|----------|-----|
 | **TwelveData** | US equities | The shipped default (`default_data_source: twelvedata`) for the commands that take `--source`: `snapshot`, `ideas`, `movers`, `financials`, `data download` |
-| **Massive.com** (Polygon.io) | US equities, options, forex, news | Server-side indicators, batch snapshots (a full `ideas` scan in about 4 s), fundamentals, news with sentiment, options chains. Pick it with `--source massive` on the commands that offer it (`ideas`, `movers`, `financials`, `data download`) |
+| **Massive.com** (Polygon.io) | US equities, options, forex, news | Server-side indicators, batch snapshots (a full `ideas` scan in about 4 s), fundamentals, news with sentiment, options chains (IB's own where the plan has no option quotes). Pick it with `--source massive` on the commands that offer it (`ideas`, `movers`, `financials`, `data download`) |
 | **IB APIs** | Everything IB lists (ASX, TSEJ, SEHK, EU ...) | The broker's own quotes - what an order is sized and valued on - plus streaming, depth, the scanner, and history and `ideas` for non-US markets (30 to 90 s a scan) |
 
 Yahoo Finance is explicitly not used. A vendor answers a bare ticker with its US listing, so every download path refuses to fill a non-US instrument from TwelveData or Massive.
@@ -577,7 +580,7 @@ MONITOR → ANALYZE → PROPOSE → DIGEST → (sleep) → repeat
 
 **DIGEST** - save observations, sleep until the next cycle.
 
-Between cycles the agent need not sleep: [triggers](docs/TRIGGERS.md) wake it when something happens. Claude Code starts `mmr --json triggers wait --timeout 8h` as a background command and is woken, in the same session, when it ends. With no session open, `mmr triggers run --with claude` (or `codex`) calls one for every signal, with `mmr` as its only tool and a budget for each call and day.
+Between cycles the agent need not sleep: [triggers](docs/TRIGGERS.md) wake it when something happens. Claude Code starts `mmr --json triggers wait --timeout 8h` as a background command and is woken, in the same session, when it ends. With no session open, `mmr triggers run --with claude` (or `codex`) calls one for every signal, with `mmr` as its only tool and a budget for each call and day. It is told how MMR works, what an order costs, when each market trades and how the account stands (`mmr triggers prompt` shows it; no account number, login, key or name is in it), and your own words from `~/.config/mmr/trading_instructions.md`.
 
 The loop can be run with Claude Code's `/loop` command or by asking the agent to monitor on an interval; it can be interrupted at any time for a person to approve or reject. Run the proposing agent with `MMR_ROLE=proposer` and `require_proposal_approval: true`, and approve from your own shell or the dashboard: text that reaches an LLM through news and scans is a prompt-injection channel, and the same context should not both read it and approve trades. The staged design is in [docs/SAFETY_ROADMAP.md](docs/SAFETY_ROADMAP.md).
 
@@ -595,7 +598,7 @@ Compare with `portfolio`, which returns the full position detail. The token figu
 
 ## CLI Reference
 
-`mmr` is an interactive REPL (via prompt_toolkit) or takes one-shot commands: 63 top-level commands, 139 counting their sub-commands (counted on the parser at `32b84941`). Every command supports `--json`, placed before the command (`mmr --json portfolio`). The examples below are written as you would type them at the REPL prompt; from a shell, put `mmr` in front. The complete list, with each command's service requirements, is in [CLAUDE.md](CLAUDE.md), "CLI Commands".
+`mmr` is an interactive REPL (via prompt_toolkit) or takes one-shot commands: 66 top-level commands and 99 sub-commands (counted on the parser, 2026-12-25). Every command supports `--json`, placed before the command (`mmr --json portfolio`). The examples below are written as you would type them at the REPL prompt; from a shell, put `mmr` in front. The complete list, with each command's service requirements, is in [CLAUDE.md](CLAUDE.md), "CLI Commands".
 
 The examples name bare tickers. A ticker that is listed in several countries is refused until you say which listing you mean (`'AAPL' is more than one listing - ...`), and a fresh install knows none yet. For US stocks either add `--currency USD` to the command, or say it once and the bare ticker means that listing from then on:
 
@@ -612,6 +615,8 @@ verify --expect-running 5    # ... and exactly 5 RUNNING strategies
 preflight                    # The same checks as one OK/FAIL line (cron runs it before each open)
 reconcile                    # Proposals and positions against live IB (report only)
 market-hours                 # Which venues are open, and in which session
+market-hours --sessions      # Until when each market is open, and its next two sessions, there and here; futures included
+market-hours MES --expiration 2027-03   # The hours IBKR states for one instrument, short days and holidays included
 logs --today                 # Errors and warnings from the service logs
 ```
 
@@ -641,6 +646,8 @@ cancel 123                   # Cancel an order by ID; says whether it had alread
 cancel-all                   # Cancel every working order this trader placed; names the ones it did not place
 to-market 36                 # Cancel a WORKING order and send what is left of it at market
 ```
+
+A share in a currency the account does not hold can be bought like any other: it is valued at IB's last price of that currency (five days old at most), and on a margin account the broker lends the money, at interest, until the position is closed or as much of the currency is bought. A limit, a stop and a quote are in the unit of the exchange - most shares in London in pence, grain futures in cents - and an `--amount` is always money.
 
 Say one price type and one size: an order that says `--market` and states a `--limit`, or a quantity of 0 and an amount, is refused where it would open a position. An opening limit order placed while the US regular and extended sessions are closed is refused unless it says `--overnight` (trade in the overnight session) or, on `propose`, `--no-outside-rth` (rest until the regular session).
 
@@ -693,8 +700,9 @@ group delete mining
 risk                         # Show the risk gate's limits
 risk --max-open-orders 20    # Change one on the running service (until restart; trader.yaml is the durable place)
 filter show                  # The trading filter
-filter deny GME AMC          # Add symbols to the denylist
+filter deny GME AMC          # Add symbols to the denylist (allow, remove, set and reset alike)
 session limits               # Position-sizing hard limits
+session set risk conservative   # Change a sizing parameter; `session reset` installs the shipped file again
 ```
 
 ### Scanning & Ideas
@@ -713,7 +721,8 @@ ideas momentum --fundamentals
 ideas momentum --news --source massive    # TwelveData has no news
 ideas momentum --include-etp # Keep leveraged / inverse ETPs, which are dropped by default
 
-# International via IB (30-90 s; no fundamentals on this path)
+# International via IB (30-90 s; no fundamentals on this path): a whole market, or the names you give
+ideas momentum --location STK.AU.ASX
 ideas momentum --location STK.AU.ASX --tickers BHP CBA CSL
 ideas gap-up --location STK.HK.SEHK --tickers 700 5      # IB writes Hong Kong tickers without leading zeros
 
@@ -722,6 +731,7 @@ scan                         # Top gainers (default)
 scan losers
 scan active
 scan hot-volume
+scan active --location STK.AU.ASX     # A whole market outside the US: also STK.JP.TSE, STK.CA, STK.EU.LSE, STK.EU.IBIS
 scan --instrument ETF.EQ.US --location ETF.EQ.US.MAJOR
 
 # Market movers
@@ -737,6 +747,10 @@ resolve EURUSD --sectype CASH
 resolve MES --sectype FUT     # Every listed month of a future, with last trade date and multiplier
 snapshot AMD                 # Price snapshot (TwelveData: no bid / ask; --source ib has them)
 snapshot VIX --sectype IND    # Anything but a stock is asked of IB
+snapshot-batch AAPL MSFT NVDA --source ib   # Several in one request
+glance NVDA AMD              # How each did in the last minute, 10m, 30m, 2h, session, week, 1, 3, 6 and 12 months, and the trend
+recent AAPL                  # The last ten minutes straight from IB, with a summary; nothing is stored
+recent AAPL --last 2h --bar-size "5 mins"   # Up to 30d; --ticks for every trade, --quotes for every bid and ask
 depth AAPL                   # Level 2 + PNG chart
 depth BHP --exchange ASX --currency AUD
 depth AAPL --rows 10 --smart
@@ -785,6 +799,8 @@ Options and futures can be traded, but they are outside the execution model: see
 
 ```bash
 news AAPL --detail           # Headlines + sentiment
+news-search "copper supply"  # The press, for what has no ticker (needs the scraper service or a search key)
+news-enrich AAPL             # Headlines with the text of the articles; news-universe NAME does it for a whole universe
 financials ratios AAPL       # P/E, ROE, D/E ...
 financials income AAPL       # Also: balance, cashflow, filing
 movers                       # Market movers
@@ -823,15 +839,31 @@ strategies create my_strat   # Write a template to strategies/my_strat.py
 strategies gauntlet strategies/my_strat.py --class MyStrat   # The pre-deploy gauntlet; records PASS / FAIL by source hash
 strategies deploy my_strat --conids 265598 --paper-only      # Write the live config: signal-only, and never loaded on a live trader_service
 strategies deploy my_strat --conids 265598 --paper-only --auto-execute   # ... able to place orders: needs the gauntlet PASS
+strategies deploy my_strat --conids 265598 --paper-only --auto-execute --trade-amount 500   # ... with a fixed amount for each opening
 strategies enable my_strat
 strategies disable my_strat
 strategies undeploy my_strat
 strategies reload            # Reload YAML config + re-subscribe instruments
 strategies signals my_strat  # Recent signals
 strategies pnl               # Realized / unrealized P&L per strategy and currency, from attributed fills (gross)
+strategies fills             # The fills behind it; exclude-fill / include-fill take one out of the ledger and back
 strategies intents           # The executor's intent journal: what blocks opens or exits, and why
 strategies adopt my_strat 265598 --attest   # Attest that a holding recorded before ownership records existed is the strategy's, so its executor can close and protect it
 ```
+
+### Triggers
+
+```bash
+triggers add up --price "AAPL above 200" --currency USD --expires 6h --ask "Buy?"   # Also --signal, --order, --position, --at, and joins with --when
+triggers wait --timeout 10m                  # Blocks until something fires, prints it and ends; the next time with --done N
+triggers list                                # What is watched, and how each one stands
+triggers calls                               # The calls that were made, and what came of them
+triggers remove up
+triggers run --with claude --model sonnet    # With no session open: calls an LLM for every signal, with a budget for each call and day
+triggers prompt                              # What that LLM is told
+```
+
+The whole of it is [docs/TRIGGERS.md](docs/TRIGGERS.md).
 
 ### Portfolio Resizing
 
@@ -958,6 +990,7 @@ User configs live in `~/.config/mmr/` (copied from `config_defaults/` on the fir
 | `trader.yaml` | IB connection and accounts, trading mode, database paths, ZMQ ports, `risk_limits`, `require_proposal_approval`, API keys, default data source |
 | `position_sizing.yaml` | Base size, risk level, ATR params, hard limits |
 | `trading_filters.yaml` | Symbol / exchange denylist and allowlist |
+| `trading_instructions.md` | Yours to write, if you want: what every LLM that `triggers run` calls is told before anything else |
 | `strategy_runtime.yaml` | Deployed strategies (module, class, conids, bar size, `auto_execute`, params) |
 | `data_refresh.yaml` | Declarative data-refresh jobs: universe × bar size × days |
 | `pycron.yaml` | The schedule of the cron jobs (refreshes, audit, backup, sleeve upkeep, preflight) |

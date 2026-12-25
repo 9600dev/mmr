@@ -47,7 +47,7 @@ await MMRHelpers.exec_mode()
 - **trader_service required**: portfolio, positions, orders, trades, account, resolve, snapshot, depth, buy, sell, cancel, cancel_all, close_all_positions, resize_positions, `cli("close ...")`, `cli("protect ...")`, approve, strategies (list/enable/disable/reload), `strategy_deploy`, `strategy_undeploy` (they write the YAML locally and then wait for strategy_service to acknowledge the applied configuration: with no service they answer `Configuration saved for NAME; runtime application pending` with success false - a saved YAML is not a deployment), `universe_add`, `buy_option`, `sell_option`, `risk`, `scan`, `ideas` (with `--location` for international markets), `listen`, `watch`
 - **data_service required**: history_massive, history_twelvedata, history_ib
 - **massive_api_key or twelvedata_api_key** (no service needed): balance_sheet, income_statement, cash_flow, ratios, `data_download`, `ideas` (default US path), `movers`, `movers_detail`, `snapshot`, `snapshot_batch`, `forex_snapshot`, `forex_quote`, `forex_convert`, and the live ticker dashboard (`watch SYM... --source twelvedata`) — all accept `source="massive"|"twelvedata"` (`forex_*` also takes `"ib"` for trader_service routing)
-- **massive_api_key only** (no service needed): filing_section, `options_expirations`, `options_chain`, `options_snapshot`, `options_implied`, `news`, `forex_snapshot` (massive source), `forex_movers`, `stream`
+- **massive_api_key only** (no service needed): filing_section, `options_expirations`, `options_chain`, `options_snapshot`, `options_implied` (where the plan has no option quotes, chain and snapshot are IB's and need trader_service; there are no greeks then), `news`, `forex_snapshot` (massive source), `forex_movers`, `stream`
 - **No service needed**: universe_list, universe_show, universe_create, universe_delete, universe_remove, universe_import, status, market_hours, `data_summary`, `data_query`, `backtest`, `backtest_sweep`, `backtest_batch`, `backtests_list`, `backtests_show`, `backtests_confidence`, `backtests_archive`, `backtests_unarchive`, `sweep_run`, `sweeps_list`, `sweeps_show`, `strategies_inspect`, `strategy_create`, `strategy_signals`, `strategy_backtest`, `propose`, `proposals`, `reject`, `session_limits`, `session_status`, `group_list`, `group_create`, `group_delete`, `group_show`, `group_add`, `group_remove`, `group_set`, `logs`
 
 ## Reality check first — `preflight()` before anything else
@@ -165,6 +165,8 @@ result = await MMRHelpers.snapshot("BHP", exchange="ASX", currency="AUD")
 result = await MMRHelpers.ideas("momentum", location="STK.AU.ASX", tickers=["BHP", "RIO", "FMG"])
 ```
 
+A share in a currency the account holds none of can be opened: it is valued at IB's last price of that currency, and a margin account then owes the currency, at interest, until the position is closed (`propose` says so in `notes`). Lots: 100 shares in Tokyo, state a `quantity`.
+
 Common location codes: `STK.US.MAJOR` (US), `STK.AU.ASX` (Australia), `STK.CA` (Canada), `STK.HK.SEHK` (Hong Kong), `STK.JP.TSE` (Japan), `STK.EU.LSE` (London), `STK.EU.IBIS` (Xetra), `STK.EU` (Europe). Without `tickers` the whole market is scanned. How any instrument has done, over ten windows from the last minute to the last year: `mmr --json glance BHP RIO --exchange ASX` (ask this before the bars themselves). The last minutes of any instrument: `mmr --json recent BHP --exchange ASX --last 30m` (`--ticks` for every trade). A quote with `market_data: delayed` is 15 minutes old or more.
 
 ## MMRHelpers
@@ -204,7 +206,7 @@ Common field-name gotchas in the backtest summary: `total_return` (NOT `return_p
 | `MMRHelpers.account()` | IB account ID |
 | `MMRHelpers.status()` | service health with PnL (DailyPnL, UnrealizedPnL, RealizedPnL, TotalPnL) |
 | `MMRHelpers.ib_data_farms(timeout=10)` | Direct IB Gateway data-farm health probe — distinguishes "broken farm" / "session conflict" / "subscription gate" / "upstream outage". Use when snapshots / history time out, before assuming a subscription issue. |
-| `MMRHelpers.market_hours()` | market open/close status for major exchanges |
+| `MMRHelpers.market_hours()` | market open/close status for major exchanges. `MMRHelpers.cli("--json market-hours --sessions")` has every market, futures included: until when it is open and its next two sessions |
 
 For API orders, identify each row by client and order number. Manual orders can share order number zero, so use their permanent IDs. An unavailable `acctPct` can mean a missing FX rate. The SDK and CLI both get the current working set from the trader. Use the journal and reconciliation for history.
 
