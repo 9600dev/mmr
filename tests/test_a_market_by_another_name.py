@@ -52,6 +52,18 @@ def test_a_letter_that_can_be_a_market_or_a_share_class_is_told_as_both():
     assert mmr_cli._as_ib_spells_it('BRK.B').startswith('IB writes a share class') and mmr_cli._as_ib_spells_it('7203', 'STK', 'TYO') == 'if Tokyo is meant: 7203 --exchange TSEJ'
 
 
+def test_a_conid_is_told_from_a_ticker():
+    assert 'nothing is looked up by a conId here: name the symbol' in mmr_cli._as_ib_spells_it('265598') and mmr_cli._as_ib_spells_it('7203') == ''
+
+
+def test_a_search_of_us_shares_refuses_a_ticker_from_abroad_before_it_asks_the_vendor(monkeypatch):
+    """`ideas --tickers AAPL 7203.T`: the vendor refused the list for the one, in words about a missing parameter."""
+    sdk, said = MagicMock(), []
+    monkeypatch.setattr(mmr_cli, 'print_status', lambda text, *_, success=True, **__: said.append((success, text)))
+    mmr_cli.dispatch(sdk, mmr_cli.build_parser().parse_args(['ideas', 'momentum', '--tickers', 'AAPL', 'BRK.B', '7203.T']))
+    assert len(said) == 1 and said[0][0] is False and said[0][1].startswith('7203.T: if Tokyo is meant: 7203 --exchange TSEJ. Without --location') and not sdk.scan_ideas.called
+
+
 def test_a_location_that_is_none_is_answered_with_those_that_are():
     said = locations_in_words('stk.jp.tsej')
     assert said.startswith('Whole markets: STK.US, ') and 'STK.JP.TSE,' in said and 'STK.AU.ASX' in said and not any(theirs in said for theirs in _AT_THE_SCANNER.values())

@@ -1108,7 +1108,8 @@ def _as_ib_spells_it(symbol: str, sec_type: str = 'STK', exchange: str = '') -> 
         return pair_in_words(symbol)
     read = re.fullmatch(r'([A-Z]{1,5})[.\-/](?:P?R?)?([A-Z])', str(symbol).upper())
     share = f'IB writes a share class with a space, "{read.group(1)} {read.group(2)}", and a preferred share as "{read.group(1)} PR{read.group(2)}"' if read else ''
-    return '; '.join(filter(None, [market_in_words(symbol, exchange), share]))      # VOD.L is London, BAC.L a preferred share
+    number = 'a number is read as a ticker (Tokyo and Hong Kong have such), and nothing is looked up by a conId here: name the symbol' if re.fullmatch(r'\d{5,}', str(symbol)) else ''
+    return '; '.join(filter(None, [market_in_words(symbol, exchange), share, number]))      # VOD.L is London, BAC.L a preferred share
 
 
 def _effective_snapshot_source(args) -> str:
@@ -19476,6 +19477,14 @@ def _handle_ideas(mmr: MMR, args: argparse.Namespace):
     # so an empty `headline` column doesn't look like a silent bug.
     if data_source == 'twelvedata' and use_news and not args.location:
         console.print('[yellow]Note: TwelveData has no news endpoint — news columns will be empty.[/yellow]')
+
+    if not args.location:
+        # One 7203.T made the vendor refuse the whole list, AAPL beside it included, with the words "symbol parameter is missing or invalid".
+        abroad = [f'{ticker}: {market_in_words(ticker)}' for ticker in args.tickers or () if market_in_words(ticker)]
+        if abroad:
+            print_status(f'{"; ".join(abroad)}. Without --location this looks at US shares: `ideas {args.preset} --location STK.JP.TSE --tickers 7203` is of Tokyo, '
+                         'STK.AU.ASX, STK.HK.SEHK and STK.EU.LSE are others', success=False)
+            return
 
     # Each `mmr ideas` is a new process, and the TwelveData ETP filter starts
     # by fetching the vendor's whole US ETF list (2 to 25 s on 2026-12-09). The
