@@ -1310,10 +1310,11 @@ class TraderServiceApi(RPCHandler):
         return self.trader.fx_rates_to_base()
 
     @rpcmethod
-    async def get_opening_rate(self, currency: str) -> dict:
+    async def get_opening_rate(self, currency: str, contract: Optional[Contract] = None, action: str = '') -> dict:
         """What one unit of ``currency`` is worth in the account's currency for an OPENING: the rate the account
-        states, else IB's last price of the pair (``Trader.rate_for_an_opening``). A read; an exit never asks it."""
-        return await self.trader.rate_for_an_opening(currency)
+        states, else IB's last price of the pair (``Trader.rate_for_an_opening``), which is told for an order on
+        ``contract`` only while this service knows that it opens. A read; an exit never asks it."""
+        return await self.trader.rate_for_an_opening(currency, contract, action)
 
     @rpcmethod
     def get_account_values(self) -> dict:

@@ -30,7 +30,7 @@ class PairPrice(NamedTuple):
 
 
 class PairPrices:
-    #: How long an opening waits for a price, beside the wait for its quote.
+    #: How long an opening waits for a price, before it asks for its quote.
     WAIT_S = 4.0
     #: A price is asked for again when the last answer is older than this.
     AGAIN_S = 900.0
@@ -88,8 +88,7 @@ class PairPrices:
         try:
             price, day = await self._read(Contract(secType='CASH', symbol=halves[0], currency=halves[1], exchange='IDEALPRO'), self.WAIT_S)
             told = self._told[currency] = PairPrice(pair, float(price), day, self._clock())
-            logging.info('the account states no exchange rate for %s: an opening in it is valued at %s', currency, told)
+            logging.debug('told: %s', told)
         except Exception as ex:                 # noqa: BLE001 - see the docstring of `ask`
             before: Any = self._told.get(currency)
-            logging.warning('the account states no exchange rate for %s, and IB gave no price of %s (%s: %s): %s', currency, pair, type(ex).__name__, ex,
-                            f'{before} is used while it is recent' if before else 'an opening in it cannot be valued')
+            logging.warning('IB gave no price of %s (%s: %s)%s', pair, type(ex).__name__, ex, f': {before} is used while it is recent' if before else '')

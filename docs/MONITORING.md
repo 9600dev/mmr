@@ -1210,13 +1210,14 @@ none is an escalation by itself):
   `opening order not sent: ... the exchange rates of the account could not be
   read (...)` is the opening refused for it. `DURABILITY DEGRADED: exit audit
   unavailable` no longer follows from the account feed raising.
-- `the account states no exchange rate for <CCY>: an opening in it is valued at
-  IB's price of <PAIR>, <price> of <day>` (trader log, INFO; since 2026-12-25): an
-  opening in a currency the account holds none of. `... and IB gave no price of
-  <PAIR> (...): an opening in it cannot be valued` (WARNING): the opening is refused
-  with `no price available to value the position`. IB's history did not answer in 4 s
-  or has no such pair; try again, or buy a little of the currency. Exits ask nothing
-  of the kind.
+- `the account states no exchange rate for <CCY>: an opening in <SYMBOL> (conId <n>)
+  is valued at IB's price of <PAIR>, <price> of <day>` (trader log, INFO; since
+  2026-12-25): an opening in a currency the account holds none of. `an opening in
+  <SYMBOL> (conId <n>) has no value in the account's currency: ...` (WARNING) says which
+  price is missing, and the opening is refused with `no price available to value the
+  position`. `IB gave no price of <PAIR> (...)` before it is why: IB's history did not
+  answer in 4 s or has no such pair. Try again, or buy a little of the currency. Exits
+  ask nothing of the kind.
 - `IB was asked in what unit <SYMBOL> (conId <n>) is quoted, and ...` (trader log,
   WARNING): it was not told in 2 s whether a price is in pence or cents. The order is
   valued as if it were in whole currency, a hundred times too high where it is not:

@@ -1102,8 +1102,10 @@ those days.
 - **M4 - about one quote in a hundred that is asked for once stays without an
   answer**, and the command says so after its wait. Asking again is built on a
   branch and not merged: it takes sends from orders when many are asked for.
-- **M5 - an option of a few funds and indices is offered as the nearest
-  expiration up to fifteen minutes after it has stopped trading.**
+- **M5 - on the day an option expires, the chain that is shown without a date
+  is of the next expiration from the close of the shares on**, although the options
+  of some funds trade fifteen minutes longer and those of VIX an hour. With
+  `--expiration` the day itself is shown.
 - **M6 - on an account with no dollars, the approver tier cannot value an order
   in a currency the account does hold**, and refuses the opening: its threshold is in
   USD, and only an order in a currency that is not held asks IB for that rate.

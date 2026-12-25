@@ -198,11 +198,11 @@ class _QuoteHandedOn:
 _QUOTE_HANDED_ON: ContextVar[Optional[_QuoteHandedOn]] = ContextVar('mmr_order_quote', default=None)
 
 
-# The conId of the order this task is placing, when it was found to open and to do nothing else before it took the
+# The conId and the side of the order this task is placing, when it was found to open and to do nothing else before it took the
 # lock (``Trader._priced_by_its_pair``): it may be valued at IB's last price of its currency's pair, where the
 # account states no rate. None for every other order, a half of one through zero included, whatever has been told of
 # the currency for an order before it. No fingerprint knows this one either.
-_AT_A_PAIR_PRICE: ContextVar[Optional[int]] = ContextVar('mmr_order_at_a_pair_price', default=None)
+_AT_A_PAIR_PRICE: ContextVar[Optional[Tuple[int, str]]] = ContextVar('mmr_order_at_a_pair_price', default=None)
 
 
 def _conid_or_none(contract: Any) -> Optional[int]:
@@ -3688,49 +3688,66 @@ class Trader():
             return None
 
     def convert_at_a_pair_price(self, value: float, contract: Contract, target: str = 'BASE') -> Optional[float]:
-        """``convert_notional`` for an OPENING that it had no rate for. Answers for the one instrument that this task's
-        order was found to open before it took the lock (``_priced_by_its_pair``) and for nothing else: not for the
-        opening part of an order through zero, whatever has been told of the currency before."""
-        if _AT_A_PAIR_PRICE.get() is None or _AT_A_PAIR_PRICE.get() != _conid_or_none(contract):
+        """``convert_notional`` for an OPENING that it had no rate for. Answers for the one instrument and side that this
+        task's order was found to open before it took the lock (``_priced_by_its_pair``), while the broker's list
+        still says that it opens, and for nothing else: a holding that came in the meantime ends it, and so does an
+        order that goes through zero, whatever has been told of the currency before."""
+        mark = _AT_A_PAIR_PRICE.get()
+        if mark is None or mark[0] != _conid_or_none(contract) or not self._only_opens_by_ibs_list(*mark):
             return None
         return self._by_the_price_of_a_pair(value, contract.currency, target)
 
-    def _needs_the_price_of_a_pair(self, contract: Contract, action: Any) -> bool:
-        """Is an order on this side of the instrument an opening and nothing else, however large, in a currency the account
-        states no rate for? Said of a position that is KNOWN: the connection has read the account's positions, every
-        row of the instrument states its size, and no fill of this service's own is missing in it. In any doubt False:
-        the order may be a close, and a close waits for no price of a currency. False for a currency pair, which is
-        not judged by its value. Never raises. (In this order: an exit is over after the look at the position.)"""
+    def _only_opens_by_ibs_list(self, conid: int, side: str) -> bool:
+        """Is an order on this side of the instrument an opening and nothing else, however large, by the position list of
+        the connection ITSELF? The connection is up, has read the account's positions, and every row of the instrument
+        states its size: none, or one on the side of the order. The cache that ``get_positions`` falls back on when
+        that list cannot be read is not asked: it can be behind, or empty. In any doubt False. Never raises."""
         try:
-            side = str(action).strip().upper()
-            if (side not in ('BUY', 'SELL') or is_forex(getattr(contract, 'secType', '') or '')
-                    or getattr(self, '_positions_synced_ib', None) is not self.client.ib):
+            ib = self.client.ib
+            if side not in ('BUY', 'SELL') or getattr(self, '_positions_synced_ib', None) is not ib or ib.isConnected() is not True:
                 return False
-            held, _as_classified = self._opening_position_read(int(contract.conId or 0))
-            if held is None or not math.isfinite(held) or not (held == 0 or (held > 0) is (side == 'BUY')):
+            held = opening_position([row.position for row in ib.positions(account=self.ib_account)
+                                     if row.account == self.ib_account and int(getattr(row.contract, 'conId', 0) or 0) == conid])
+            return held is not None and math.isfinite(held) and (held == 0 or (held > 0) is (side == 'BUY'))
+        except Exception as ex:                 # noqa: BLE001 - the order is then valued as it always was
+            logging.debug('whether an order on conId %s only opens could not be told: %s: %s', conid, type(ex).__name__, ex)
+            return False
+
+    def _needs_the_price_of_a_pair(self, contract: Contract, action: Any) -> bool:
+        """Is this an opening and nothing else (``_only_opens_by_ibs_list``), with no fill of this service's own missing in
+        the position, in a currency the account states no rate for? In any doubt False: the order may be a close, and a
+        close waits for no price of a currency. False for a currency pair, which is not judged by its value. Never raises."""
+        try:
+            if is_forex(getattr(contract, 'secType', '') or '') or not self._only_opens_by_ibs_list(int(contract.conId or 0), str(action).strip().upper()):
                 return False
             return contract.currency not in self.fx_rates_to_base() and not self._position_picture_behind(contract)
-        except Exception as ex:                 # noqa: BLE001 - it is then valued as it always was
+        except Exception as ex:                 # noqa: BLE001 - as above
             logging.debug('whether an order needs the price of a currency pair could not be told: %s: %s', type(ex).__name__, ex)
             return False
 
     @asynccontextmanager
     async def _priced_by_its_pair(self, contract: Contract, action: Any, may_open: bool = True):
         """Entered before the account order lock is taken: an order that only opens, in a currency the account states no
-        rate for, asks IB for the price of the pair here (4 s at most) and may be valued at it inside. Any other
-        order passes without a wait, and is valued as it always was."""
+        rate for, asks IB for the price of the pair here (4 s at most) and may be valued at it inside, while it still
+        only opens (``convert_at_a_pair_price``). Any other order passes without a wait, and is valued as it always
+        was. Nothing in here keeps an order from being placed."""
         opens = may_open and self._needs_the_price_of_a_pair(contract, action)
         if opens:
-            await self._ask_for_pairs(contract.currency)
-        mark = _AT_A_PAIR_PRICE.set(_conid_or_none(contract)) if opens else None
+            try:
+                told = await self.rate_for_an_opening(contract.currency)
+                if told['rate'] is None:
+                    logging.warning('an opening in %s (conId %s) has no value in the account\'s currency: %s', contract.symbol, contract.conId, told['why'])
+                elif not told['of_the_account']:
+                    logging.info('the account states no exchange rate for %s: an opening in %s (conId %s) is valued at %s',
+                                 contract.currency, contract.symbol, contract.conId, told['price'])
+            except Exception as ex:             # noqa: BLE001 - the opening then has no value, and is refused for that as it always was
+                logging.warning('the price of %s could not be asked for: %s: %s', contract.currency, type(ex).__name__, ex)
+        mark = _AT_A_PAIR_PRICE.set((int(contract.conId), str(action).strip().upper())) if opens else None
         try:
             yield
         finally:
             if mark is not None:
                 _AT_A_PAIR_PRICE.reset(mark)
-
-    async def _ask_for_pairs(self, currency: str) -> None:
-        await self._pair_prices().ask(self._pair_prices().to_ask(self.fx_rates_to_base(), self._account_currency(), currency))
 
     def _rate_of_an_amount(self, contract: Contract) -> Optional[float]:
         """What an order given as an amount is turned into shares at: the account's rate, and for one that only opens the
@@ -3738,15 +3755,27 @@ class Trader():
         rate = self.convert_notional(1.0, contract.currency)
         return self.convert_at_a_pair_price(1.0, contract) if rate is None else rate
 
-    async def rate_for_an_opening(self, currency: str) -> dict:
+    async def rate_for_an_opening(self, currency: str, contract: Optional[Contract] = None, action: Any = '') -> dict:
         """What one unit of ``currency`` is worth in the account's, for whoever turns an amount into shares for an
         OPENING, or says why one was refused: ``{'rate', 'of_the_account', 'price', 'why'}``. ``price`` names the prices of
-        pairs that it is made of where the account states no rate; ``why`` what is missing where there is no rate at all."""
-        currency = str(currency or '').strip().upper()
-        await self._ask_for_pairs(currency)
+        pairs that it is made of where the account states no rate; ``why`` what is missing where there is no rate at all.
+        With a contract and an action it answers for that order alone, and has no price for one that is not known to
+        only open, before the wait or after it: a caller's own look at the positions can be of a moment without any."""
+        currency, none = str(currency or '').strip().upper(), {'rate': None, 'of_the_account': False, 'price': None}
+
+        def not_known_to_open() -> bool:
+            return contract is not None and currency not in self.fx_rates_to_base() and not self._needs_the_price_of_a_pair(contract, action)
+        if not_known_to_open():
+            return {**none, 'why': f'the account states no rate for {currency}, and the price of the pair is for an order that is known to open and to reduce nothing'}
+        rates, base = self.fx_rates_to_base(), self._account_currency()
+        await self._pair_prices().ask(self._pair_prices().to_ask(rates, base, currency))
         rates, base = self.fx_rates_to_base(), self._account_currency()      # as they are now: IB can have stated one meanwhile
         if currency in rates:
             return {'rate': rates[currency], 'of_the_account': True, 'price': None, 'why': ''}
+        if not_known_to_open():
+            return {**none, 'why': f'the account states no rate for {currency}, and it is not known any more that the order only opens'}
+        if not base:
+            return {**none, 'why': "the account has not told its own currency yet (its net liquidation)"}
         rate = self._by_the_price_of_a_pair(1.0, currency)
         legs = [each for each in dict.fromkeys([currency] + ([] if DOLLAR in rates else [base])) if dollar_pair(each) is not None]
         if rate is not None:
@@ -3754,7 +3783,7 @@ class Trader():
         missing = ['.'.join(dollar_pair(each) or ()) for each in legs if not self._pair_prices().is_recent(each)]
         why = (f'the account holds no {currency}, and IB gave no price of {" or ".join(missing)} from the last days' if missing and (currency == DOLLAR or dollar_pair(currency))
                else f'{currency or "no name"} is no currency IB lists a pair of')
-        return {'rate': None, 'of_the_account': False, 'price': None, 'why': why}
+        return {**none, 'why': why}
 
     def aggregate_position_value(self, contract: Contract, action: str,
                                  quantity: float, order_value: float,
@@ -8720,6 +8749,7 @@ class Trader():
         if not force_open:
             plan = self.split_for_order(contract, action, quantity)
             if plan.is_flip:
+                _AT_A_PAIR_PRICE.set(None)      # neither half is valued at the price of a pair
                 return await self._place_flip_split(
                     contract, action, plan, execution_spec, algo_name,
                     approver_key, allow_open=allow_open)
@@ -10930,6 +10960,7 @@ class Trader():
                 'that rule: an exit is unaffected',
                 action, getattr(contract, 'symbol', '?'), type(ex).__name__, ex)
         if plan.is_flip:
+            _AT_A_PAIR_PRICE.set(None)          # neither half is valued at the price of a pair
             logging.warning(
                 'flip split (direct path): %s %s %s crosses zero — reduction %s '
                 '(exit-class) then remainder %s (%s)',

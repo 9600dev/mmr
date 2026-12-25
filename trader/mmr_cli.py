@@ -31,7 +31,7 @@ from rich.text import Text
 from rich.markup import escape
 from trader.common.first_word import as_ib_has_them, refusals_among
 from trader.sdk import MMR, figure_in_full, market_in_words, pair_in_words, resize_bound_refusal
-from trader.trading.pair_rate import BEFORE_THE_DOLLAR, DOLLAR
+from trader.trading.pair_rate import BEFORE_THE_DOLLAR, dollar_pair, DOLLAR
 from typing import Any, Dict, List, NamedTuple, Optional, Sequence, Set, Tuple
 
 import argparse
@@ -4774,26 +4774,29 @@ def _no_rate_note(mmr, error) -> Optional[str]:
         return None
     currency = str(getattr(getattr(mmr, 'last_resolved', None), 'currency', '') or '')
     try:
-        if not currency or currency in mmr._fx_rates() or mmr.opening_rate(currency).get('rate'):
+        if not currency or currency in mmr._fx_rates():
+            return None
+        told = mmr.opening_rate(currency)
+        if told.get('rate'):
             return None                         # it is the quote that was missing
     except Exception as ex:
         logging.debug('the exchange rates could not be read for the note: %s', ex)
         return None
     how = ('' if currency == DOLLAR else f', e.g. `mmr buy {currency}USD --sectype CASH --market --quantity 30`' if currency in BEFORE_THE_DOLLAR
            else f', e.g. `mmr sell USD{currency} --sectype CASH --market --quantity 30`')
-    return (f'the account holds no {currency}, IB states an exchange rate only for a currency that is held, and it gave no recent price of the '
-            f'pair to value the order at: try again, or buy a little of it first{how}')
+    return (f'{told.get("why") or f"the account holds no {currency}"}: the order could not be valued. Try again, or buy a little {currency} first: '
+            f'IB states an exchange rate for a currency that is held{how}')
 
 
-def _not_held_note(mmr, action: str) -> Optional[str]:
-    """What an opening in a currency the account holds none of is valued at, and that a purchase is paid for with money that is owed."""
-    told = getattr(mmr, 'last_opening_rate', None)
-    if not isinstance(told, dict) or not told.get('price'):
+def _not_held_note(mmr, args) -> Optional[str]:
+    """What an opening in a currency the account holds none of is valued at, and that shares are paid for with money that is owed.
+    By what `propose` has read; nothing is asked for it."""
+    currency = str(getattr(mmr, 'currency_without_a_rate', '') or '')
+    if dollar_pair(currency) is None or str(args.sectype or 'STK').upper() == 'CASH':
         return None
-    currency = told.get('currency')
-    return (f'the account holds no {currency}: the order is valued at {told["price"]}.'
-            + (f' A purchase is paid for with borrowed {currency} on a margin account, at interest while the account owes any'
-               if str(action).upper() == 'BUY' else ''))
+    pays = args.action.upper() == 'BUY' and str(args.sectype or 'STK').upper() == 'STK' and getattr(args, 'strike', None) is None
+    return (f'the account holds no {currency}: what opens in it is valued at IB\'s last price of {".".join(dollar_pair(currency) or ())}, a few days old at most.'
+            + (f' On a margin account shares are then paid for with borrowed {currency}, at interest while the account owes any' if pays else ''))
 
 
 def _print_direct_order(mmr, result, action: str, symbol: str, stated_month=None):
@@ -5388,7 +5391,7 @@ def _handle_propose(mmr: MMR, args: argparse.Namespace):
             result['quantity_unit'] = 'contracts'
         if group_warning:
             result['group_warning'] = group_warning
-        notes = _stated_and_not_used(args) + [note for note in (_price_unit_note(mmr, args.symbol), _not_held_note(mmr, args.action)) if note] + _refused_by_its_lot_or_step(mmr, args, spec)
+        notes = _stated_and_not_used(args) + [note for note in (_price_unit_note(mmr, args.symbol), _not_held_note(mmr, args)) if note] + _refused_by_its_lot_or_step(mmr, args, spec)
         print(_json_dumps({"data": result, "title": f"Proposal #{proposal_id}",
                            **({'notes': notes} if notes else {})}))
         return
@@ -5410,7 +5413,7 @@ def _handle_propose(mmr: MMR, args: argparse.Namespace):
     print_status(f'Proposal #{proposal_id} created (PENDING): {summary}')
     for note in _stated_and_not_used(args) + [_price_unit_note(mmr, args.symbol),
                                               _which_future_note(mmr, args.symbol, getattr(args, 'expiration', None)),
-                                              _not_held_note(mmr, args.action),
+                                              _not_held_note(mmr, args),
                                               *_refused_by_its_lot_or_step(mmr, args, spec)]:
         if note:
             _print_words(f'note: {note}', 'yellow')

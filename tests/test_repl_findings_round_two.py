@@ -1269,7 +1269,8 @@ def test_the_advice_for_a_missing_rate_can_be_followed(monkeypatch, capsys, curr
 def test_a_missing_dollar_is_advised_without_a_pair():
     mmr = _in_london(magnifier=1, currency='USD')
     mmr._fx_rates = lambda: {'CAD': 1.0}
-    assert str(cli._no_rate_note(mmr, 'risk gate rejected: no price available to value the position')).endswith('buy a little of it first')
+    said = str(cli._no_rate_note(mmr, 'risk gate rejected: no price available to value the position'))
+    assert 'buy a little USD first' in said and '`' not in said
 
 
 @pytest.mark.parametrize('success, words', [(False, 'PARTIAL: reduction SUBMITTED; opening REJECTED: no price available to value the position'), (True, 'no price available to value the position')])
