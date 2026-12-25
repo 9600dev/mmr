@@ -675,8 +675,9 @@ class TriggerBook:
 
     def _known(self, trigger: Trigger, now: float) -> float:
         """Up to when it is known what happened, and what did not, of all that this trigger asks for. Of a price that has
-        never come nothing is known."""
-        if any(leaf.kind == PRICE and leaf.index not in trigger.states and trigger.watched.get(str(leaf.index)) is None for leaf in trigger.leaves):
+        never come nothing is known, which matters where its absence would mean something."""
+        unseen = {leaf.index for leaf in trigger.leaves if leaf.kind == PRICE and leaf.index not in trigger.states and trigger.watched.get(str(leaf.index)) is None}
+        if unseen and conditions.cannot_be_judged(trigger.tree, unseen):
             return -math.inf
         # What comes after a moment of its clock that was not dealt with yet is not known before that.
         clocks = [math.nextafter(self._next_time(trigger, now)[0], -math.inf)] if TIME in trigger.kinds else []

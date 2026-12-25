@@ -801,7 +801,7 @@ class TriggerService:
             row['prices'] = []
             row['times'] = [{'time': leaf.subject, 'next_at': trigger.watched.get(f'next:{leaf.index}')} for leaf in trigger.leaves if leaf.kind == TIME]
             for leaf in trigger.leaves:
-                if leaf.kind != PRICE:
+                if leaf.kind != PRICE or leaf.strictly:      # that ends one that stays: the same price once more
                     continue
                 listing = trigger.spec['listings'][str(leaf.index)]
                 quote = self.feed.quotes.get(listing['conId'], {})

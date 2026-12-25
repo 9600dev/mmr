@@ -6,10 +6,12 @@ only touched it and fell back never went below, and had "stayed".
 """
 
 import itertools
+import re
 
 import pytest
 
 from test_trigger_book import _add, _price, book, T0  # noqa: F401 - the fixture
+from test_trigger_service import _soon, AAPL, mmr, served  # noqa: F401 - the fixtures
 from trader.triggers import cli, conditions
 from trader.triggers.conditions import leaves, parse
 
@@ -87,3 +89,40 @@ def test_it_is_typed_and_said(typed, document, words):
     assert cli._price(typed) == document and cli.document_in_words(document) == words
     assert cli.document_in_words({**document, 'for': 90}) == words.rpartition(' ')[0] + ' 90s'
     assert cli.document_in_words({'then': [document, {'order': 'filled'}], 'within': '2h'}).startswith(words + ', then ')
+
+
+# ── beside something of which no price comes ─────────────────────────────────
+
+XYZ = {'price': 'XYZ', 'below': 10}
+
+
+@pytest.mark.parametrize('when, fires', [
+    ({'any': [STAYS, XYZ]}, True), ({'any': [XYZ, STAYS]}, True), ({'any': [STAYS, {**XYZ, 'for': '1m'}]}, True),
+    ({'any': [STAYS, {'then': [XYZ, STAYS], 'within': '1h', 'same_symbol': False}]}, True),
+    # that XYZ was not under ten is not known of a price that never came, and is not said
+    ({'after': {'price': 'F', 'above': 10}, 'unless': XYZ, 'within': '5m', 'same_symbol': False}, False), ({'no': XYZ, 'for': '5m'}, False)])
+def test_a_price_that_never_comes_stands_in_the_way_of_what_is_about_it_alone(book, when, fires):  # noqa: F811
+    """AAPL stayed for its five minutes, and the trigger said nothing until it expired, for XYZ had no price (a review, 2026-12-25)."""
+    tree = parse(when)
+    listings = {str(leaf.index): {'conId': 5 if leaf.subject == 'F' else 6} for leaf in leaves(tree)}
+    _add(book, when=when, listings=listings)
+    assert _goes(book, (0, 9), (1, 10.5), (3, 11)) == ([6] if fires else [])
+
+
+# ── the call ─────────────────────────────────────────────────────────────────
+
+def test_the_call_tells_of_it_in_the_past(served, mmr):  # noqa: F811
+    """It got to 200, stayed, and had fallen to 198 when somebody heard of it: "AAPL is at 200" was what they were told."""
+    served.feed.first = {'AAPL': 199.0}
+    added = mmr('add', 'x', '--price', 'AAPL above 200 for 1s', '--expires', '1h')
+    assert added['notes'] == ['AAPL (NYSE, USD) is at 199'] and added['fires_when'] == 'AAPL above 200 for 1s'      # not "below 200 already"
+    assert [each['price'] for each in mmr('list')['triggers'][0]['prices']] == [199.0]                            # one price, once
+    listing = served.feed.wanted[AAPL]
+    served.feed.price(listing, 200.0)
+    served.feed.price(listing, 201.0)
+    assert _soon(lambda: served.service.book.active() == [], 10)
+    served.feed.price(listing, 198.0)
+    signal = mmr('wait', '--timeout', '10')['signals'][0]
+    got, stayed = signal['what']
+    assert re.fullmatch(r'AAPL got to 200 USD at 20\S+ \(was 199\)', got) and re.fullmatch(r'no AAPL below 200 from then to 20\S+', stayed)
+    assert signal['condition'] == 'AAPL above 200 for 1s'

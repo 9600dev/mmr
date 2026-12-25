@@ -607,6 +607,16 @@ def waits(node: Any) -> List[Tuple[Tuple[int, ...], float]]:
     return here + [each for part in node.parts for each in waits(part)]
 
 
+def cannot_be_judged(node: Any, unseen: Set[int]) -> bool:
+    """Does an ``after`` or a ``no`` say that something did not happen of which nothing is known? ``unseen``: the prices that have
+    never come. Where all that could begin it is among them it has not begun, and says nothing."""
+    if isinstance(node, Leaf):
+        return False
+    if node.how in ('after', 'no') and any(leaf.index in unseen for leaf in leaves(node.parts[1])) and not all(leaf.index in unseen for leaf in leaves(node.parts[0])):
+        return True
+    return any(cannot_be_judged(part, unseen) for part in node.parts)
+
+
 @dataclass(frozen=True)
 class Silence:
     start: int                   # its leaf

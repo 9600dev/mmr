@@ -262,14 +262,15 @@ def _which(symbol: Any, what: Dict[str, Any], conid: Any) -> str:
     return ' '.join(str(part) for part in (symbol, *more, '' if kind == 'not known' else kind, '' if more or not conid or kind in ('IND', 'CMDTY') else f'(conId {conid})') if part)
 
 
-def in_words(event: Dict[str, Any]) -> str:
+def in_words(event: Dict[str, Any], then: bool = False) -> str:
+    """``then``: something was waited for after it, and it is told of only now."""
     kind, symbol, price, what = event.get('kind'), event.get('symbol') or event.get('conid'), event.get('price'), event.get('instrument') or {}
     symbol = _which(_named_by(event) or symbol, what, event.get('conid'))
     quoted = what.get('quoted_in', 'not known')
     unit = '' if quoted == 'not known' or what.get('type') == 'CASH' else f' (in {quoted})' if '/' in quoted else f' {quoted}'
     if kind == 'price':
         was = f' (was {figure(event["was"])})' if event.get('was') is not None else ''
-        return f'{symbol} is at {figure(price)}{unit}{was}{_old(event)}'
+        return f'{symbol} {"got to" if then else "is at"} {figure(price)}{unit}{f" at {_when(event["at"])}" if then else ""}{was}{_old(event)}'
     if kind == 'time':
         return f'it is time, {event["time"]}' + (f' ({event["says"]})' if event.get('says') else '') + (f' (it came {event["missed"]} times more while nobody was here)' if event.get('missed') else '')
     if kind == 'start':
@@ -287,13 +288,14 @@ def in_words(event: Dict[str, Any]) -> str:
 def _found_in_words(found: Dict[str, Any]) -> List[str]:
     """What happened, and what did not: with two silences asked for, which one it was."""
     begun = [event['at'] for event in found['events'] if event.get('kind') == 'start']
+    waited = {each['from_at'] for each in found.get('absent', []) if each['to_at'] > each['from_at']}
     left, last = found.get('of', 0) - len(found['events']), max((event['at'] for event in found['events'] if isinstance(event.get('at'), (int, float))), default=0.0)
 
     def before(event: Dict[str, Any]) -> str:
         """Of one that is a minute older than the newest: a signal of half an hour ago is worth less than the one that came now."""
         age = last - event['at'] if isinstance(event.get('at'), (int, float)) and event.get('kind') not in ('time', 'start') else 0.0
         return '' if age < 60 else f', {age / 60:.0f} min before the last of these' if age < 7200 else f', {age / 3600:.1f} hours before the last of these'
-    return ([f'{left} earlier ones that are not shown'] if left > 0 else []) + [in_words(event) + _while(event) + before(event) for event in found['events']] + [
+    return ([f'{left} earlier ones that are not shown'] if left > 0 else []) + [in_words(event, event.get('at') in waited) + _while(event) + before(event) for event in found['events']] + [
         f'no {each["of"]} from then to {_when(each["to_at"])}' for each in found.get('absent', []) if each['from_at'] not in begun]
 
 
@@ -564,7 +566,7 @@ def _in_full(answer: Dict[str, Any], agent: str) -> Dict[str, Any]:
     """A call as it is handed over: in words, with what is attached read now."""
     for each in answer['signals']:
         each['what'] = [words for found in each['found'] for words in _found_in_words(found)]
-        if re.search(r'"(all|then|count|after|no|on)":', json.dumps(each['when'])):                      # what was found is not all that was asked: it was the third time, or in an order
+        if re.search(r'"(all|then|count|after|no|on|for)":', json.dumps(each['when'])):                      # what was found is not all that was asked: it was the third time, or in an order
             each['condition'] = document_in_words(each['when'])
         gaps = [gap for found in each['found'] for gap in found.pop('not_known', [])]
         if gaps:
