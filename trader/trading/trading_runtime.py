@@ -3706,9 +3706,16 @@ class Trader():
         converted = self._by_the_price_of_a_pair(value, contract.currency, target)
         if converted is not None and not mark.said:
             mark.said = True
-            logging.info('the account states no exchange rate for %s: an opening in %s (conId %s) is valued at %s', contract.currency, contract.symbol,
-                         mark.conid, self._pair_prices().named(self.fx_rates_to_base(), self._account_currency(), contract.currency))
+            self._say_the_price_of_a_pair(contract)
         return converted
+
+    def _say_the_price_of_a_pair(self, contract: Contract) -> None:
+        """One line of the log. It reads the account once more, and no order is refused because that failed."""
+        try:
+            named = self._pair_prices().named(self.fx_rates_to_base(), self._account_currency(), contract.currency)
+        except Exception as ex:                 # noqa: BLE001 - see the docstring
+            named = f'the price of its pair ({type(ex).__name__} while it was read for this line)'
+        logging.info('the account states no exchange rate for %s: an opening in %s (conId %s) is valued at %s', contract.currency, contract.symbol, contract.conId, named)
 
     def _only_opens_by_ibs_list(self, conid: int, side: str) -> bool:
         """Is an order on this side of the instrument an opening and nothing else, however large, by the position list of
@@ -3743,11 +3750,13 @@ class Trader():
             return False
 
     @asynccontextmanager
-    async def _priced_by_its_pair(self, contract: Contract, action: Any, may_open: bool = True, say: bool = True):
+    async def _priced_by_its_pair(self, contract: Contract, action: Any, may_open: bool = True, ahead: bool = False):
         """Entered before the account order lock is taken: an order that only opens, in a currency the account states no
         rate for, asks IB for the price of the pair here (4 s at most) and may be valued at it inside, while it still
-        only opens (``convert_at_a_pair_price``). Any other order passes without a wait, and is valued as it always
-        was. Nothing in here keeps an order from being placed. ``say`` False: a look before the order's own."""
+        only opens (``convert_at_a_pair_price``). An own fill of the time that this took is waited for as one before it is
+        (3 s at most): whichever rate answers in the end, the cap is judged on a position that has it. Any other order
+        passes without a wait, and is valued as it always was. Nothing in here keeps an order from being placed.
+        ``ahead``: a handler's look, before the order's own."""
         opens = may_open and self._needs_the_price_of_a_pair(contract, action)
         if opens:
             try:
@@ -3756,7 +3765,11 @@ class Trader():
                     logging.warning('there is no exchange rate for an opening in %s (conId %s): %s', contract.symbol, contract.conId, told['why'])
             except Exception as ex:             # noqa: BLE001 - the opening then has no value, and is refused for that as it always was
                 logging.warning('the price of %s could not be asked for: %s: %s', contract.currency, type(ex).__name__, ex)
-        mark = _AT_A_PAIR_PRICE.set(_AtAPairPrice(int(contract.conId), str(action).strip().upper(), said=not say)) if opens else None
+            if self._position_picture_behind(contract):
+                await self._wait_for_the_position_picture(contract)
+            if not ahead:
+                _position_picture_wait_is_over()        # again, and what these looks remembered is not the next order's
+        mark = _AT_A_PAIR_PRICE.set(_AtAPairPrice(int(contract.conId), str(action).strip().upper(), said=ahead)) if opens else None
         try:
             yield
         finally:
@@ -6262,7 +6275,7 @@ class Trader():
             if (allow_open and not uses_a_quote and price_unit_registry.not_known(contract)
                     and self._only_opens_at_the_look(contract, action, quantity, force_open)):
                 await self._learn_the_price_unit(contract)
-            _position_picture_wait_is_over()    # this order waits nowhere after this
+            _position_picture_wait_is_over()    # it waits nowhere after this, but for the price of a pair
         # What the budget match of an approved amount found about the quote
         # it compared the amount on is taken HERE, at the first line that
         # can, and stands for this placement (see _QUOTE_GAP_FOUND): its
@@ -10572,7 +10585,7 @@ class Trader():
         if self._position_picture_behind(contract):
             await self._wait_for_the_position_picture(contract)
             uses_a_quote = self._direct_order_uses_a_quote(contract, action, quantity, allow_open)
-        _position_picture_wait_is_over()    # this order waits nowhere after this
+        _position_picture_wait_is_over()    # it waits nowhere after this, but for the price of a pair
         # Filled by _place_order_simple for a request that contradicts itself
         # (decision 6), and handed over on the observable of an order that
         # was built: `request_notes`. Empty - and not handed over - for every

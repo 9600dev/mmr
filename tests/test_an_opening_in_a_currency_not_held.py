@@ -356,6 +356,70 @@ async def test_an_amount_is_not_made_into_shares_beside_a_fill_that_is_not_repor
     assert sent == [] and 'FX rate unavailable' in said
 
 
+def _while_ib_is_asked(desk, then):
+    """``then`` happens while the price of the pair is asked for, 0.1 s after the question."""
+    asked = desk.trader.client.last_daily_price
+
+    async def meanwhile(pair, within):
+        await asyncio.sleep(0.1)
+        then()
+        return await asked(pair, within)
+    desk.trader.client.last_daily_price = meanwhile
+
+
+@pytest.mark.asyncio
+@PATHS
+@pytest.mark.parametrize('states_its_rate', [False, True])
+@pytest.mark.parametrize('size, refused', [(700, 'concentration too high'), (400, '')])
+async def test_a_fill_of_the_time_that_ib_was_asked_in_is_waited_for(desk, path, states_its_rate, size, refused):
+    """The order before it fills while the price is asked for, and the account may state its own rate for the yen then: at that rate the second 700
+    went out, judged on a position without the first (the critic, 152, a second time). It waits for the report now, and is judged with it."""
+    loop, trader = asyncio.get_running_loop(), desk.trader
+    trader._connection_in_force = lambda: True
+
+    def reported():
+        desk.broker.hold(toyota(), 700)
+        trader._position_pictures()[TOYOTA] = position_picture.after_position_message(trader._picture_of(TOYOTA), 700.0, trader._picture_clock(), 3.0, 0.25)
+        trader._position_picture_changed()
+
+    def filled():
+        _a_fill_of_its_own(desk, 700.0)
+        desk.rates.update({'JPY': '0.00875'} if states_its_rate else {})
+        loop.call_later(0.3, reported)
+    _while_ib_is_asked(desk, filled)
+    began = loop.time()
+    sent, said = await _order(desk, path, toyota(), 'BUY', size)
+    assert sent == ([] if refused else [('BUY', size)]) and refused in said
+    assert 0.35 < loop.time() - began < 2.5                                  # as long as the report took, and no longer
+    from trader.trading import trading_runtime
+    assert trading_runtime._PICTURE_WAIT_ENDS.get() is None                  # the next order has its own
+
+
+@pytest.mark.asyncio
+@PATHS
+@pytest.mark.parametrize('fails_at', [1, 2, 3])
+async def test_a_line_of_the_log_refuses_no_order(desk, path, fails_at, monkeypatch):
+    """What it reads of the account raised, and a hundred shares that had their value were refused for it (the critic, 154)."""
+    from trader.trading import trading_runtime
+    rows, said = desk.trader.client.ib.accountValues, trading_runtime.Trader._say_the_price_of_a_pair
+
+    def say(trader, contract):
+        reads = []
+
+        def values():
+            reads.append(1)
+            if len(reads) == fails_at:
+                raise ConnectionError('no rows')
+            return rows()
+        trader.client.ib.accountValues = values
+        try:
+            said(trader, contract)
+        finally:
+            trader.client.ib.accountValues = rows
+    monkeypatch.setattr(trading_runtime.Trader, '_say_the_price_of_a_pair', say)
+    assert await _order(desk, path, toyota(), 'BUY', 100) == ([('BUY', 100)], '')
+
+
 @pytest.mark.asyncio
 async def test_a_fill_that_is_not_reported_holds_the_price_back_for_the_bound_and_no_longer(desk):
     async with desk.trader._priced_by_its_pair(toyota(), 'BUY'):
@@ -386,7 +450,7 @@ async def test_what_an_opening_is_valued_at_is_said_where_it_is_used(desk, path,
 async def test_a_look_before_the_order_says_nothing(desk, caplog):
     """The budget of an approved amount is compared first, in the same words (149)."""
     with caplog.at_level(logging.INFO):
-        async with desk.trader._priced_by_its_pair(toyota(), 'BUY', say=False):
+        async with desk.trader._priced_by_its_pair(toyota(), 'BUY', ahead=True):
             assert desk.trader.convert_at_a_pair_price(1000.0, toyota()) == pytest.approx(8.75)
         assert 'is valued at' not in caplog.text
         async with desk.trader._priced_by_its_pair(toyota(), 'BUY'):
@@ -656,16 +720,27 @@ def test_a_proposal_says_what_an_opening_is_valued_at_and_asks_for_nothing(tmp_d
     document = json.loads(capsys.readouterr().out)
     notes = [each for each in document.get('notes', ()) if 'holds no JPY' in each]
     assert not rpc.get_opening_rate.called and len(notes) == said and ('borrowed JPY' in ''.join(notes)) is borrowed
-    assert not said or "valued at IB's last price of USD.JPY" in notes[0]
+    assert not said or "valued at IB's last price of USD.JPY and USD.CAD, a few days old" in notes[0]
     assert (document['data']['leverage'] is None) is ('JPY' not in rates)    # an estimate is not worth a question that an exit would wait for
     read, (other, rpc_other) = rpc.get_positions.call_count, _sdk(tmp_duckdb_path + '2', TOLD, held=held, rates={'CAD': 1.0, 'JPY': 0.01})
     cli._handle_propose(other, cli.build_parser().parse_args(['propose', '7203', *words.split(), '--limit', '1000', '--exchange', 'TSEJ', '--currency', currency]))
     assert read == rpc_other.get_positions.call_count
 
 
+def test_a_share_in_dollars_that_are_not_held(tmp_duckdb_path, monkeypatch, capsys):
+    """The account's own currency is the one that is asked for; `propose` said nothing of it."""
+    mmr, rpc = _sdk(tmp_duckdb_path, TOLD, rates={'CAD': 1.0})
+    rpc.resolve_symbol.return_value[0].currency = 'USD'
+    rpc.get_account_values.return_value = {'NetLiquidation': {'value': '100000', 'currency': 'CAD'}, 'GrossPositionValue': {'value': '0'}, 'BuyingPower': {'value': '200000'}}
+    monkeypatch.setattr(cli, '_json_mode', True)
+    cli._handle_propose(mmr, cli.build_parser().parse_args(['propose', '7203', 'BUY', '--quantity', '100', '--limit', '10', '--exchange', 'TSEJ', '--currency', 'USD']))
+    notes = json.loads(capsys.readouterr().out)['notes']
+    assert any("holds no USD: this opening is valued at IB's last price of USD.CAD, a few days old at most" in note and 'borrowed USD' in note for note in notes)
+
+
 @pytest.mark.parametrize('typed, note', [(['MNQ', 'BUY', '--sectype', 'FUT', '--expiration', '2027-03'], False), (['7203', 'BUY'], True), (['7203', 'BUY', '--expiration', '2027-01-15', '--strike', '3000', '--right', 'C'], False)])
 def test_only_shares_are_paid_for_with_borrowed_money(typed, note):
     args = cli.build_parser().parse_args(['propose', *typed, '--quantity', '1', '--limit', '3'])
-    said = str(cli._not_held_note(SimpleNamespace(currency_without_a_rate='JPY', held_at_the_proposal=0.0), args))
+    said = str(cli._not_held_note(SimpleNamespace(currency_without_a_rate='JPY', pairs_that_price_it=('USD.JPY',), held_at_the_proposal=0.0), args))
     assert 'holds no JPY' in said and ('borrowed' in said) is note
     assert cli._not_held_note(SimpleNamespace(currency_without_a_rate='', held_at_the_proposal=0.0), args) is None and cli._not_held_note(SimpleNamespace(), args) is None

@@ -1112,8 +1112,8 @@ those days.
 - **M7 - an approved amount is made into a number of shares once, and that number
   is sent whatever is held by then.** A sale by amount that was to open a short
   sells a holding instead when somebody buys the same share in the seconds
-  between, or before `approve` is asked for a second time; its stop is replaced as
-  for any exit. A stated quantity does the same, in every currency. Since
+  between, or before `approve` is asked for a second time; the stop of that holding
+  is cancelled to make room for the sale, as for any exit. A stated quantity does the same, in every currency. Since
   2026-12-25 it can also happen in a currency the account does not hold, where the
   amount could not be made into shares before.
 

@@ -46,6 +46,11 @@ class PairPrices:
         currency where the account states no rate for the dollar."""
         return tuple(each for each in dict.fromkeys((currency,) if DOLLAR in rates else (currency, base)) if dollar_pair(each) is not None)
 
+    @classmethod
+    def pairs(cls, rates: Mapping[str, float], base: str, currency: str) -> Tuple[str, ...]:
+        """The names of those pairs, as IDEALPRO lists them."""
+        return tuple('.'.join(dollar_pair(each) or ()) for each in cls.legs(rates, base, currency))
+
     def named(self, rates: Mapping[str, float], base: str, currency: str) -> str:
         """Those prices in words, as far as they have been told."""
         return ' and '.join(str(self._told[each]) for each in self.legs(rates, base, currency) if each in self._told)

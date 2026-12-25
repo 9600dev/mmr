@@ -4793,11 +4793,12 @@ def _no_rate_note(mmr, error) -> Optional[str]:
 def _not_held_note(mmr, args) -> Optional[str]:
     """What an opening in a currency the account holds none of is valued at, and that shares are paid for with money that is owed.
     Of a proposal that opens and reduces nothing, by the position that `propose` has read; nothing is asked for it."""
-    currency, held, buys = str(getattr(mmr, 'currency_without_a_rate', '') or ''), getattr(mmr, 'held_at_the_proposal', None), args.action.upper() == 'BUY'
-    if dollar_pair(currency) is None or str(args.sectype or 'STK').upper() == 'CASH' or held is None or (held and (held > 0) is not buys):
+    currency, pairs = str(getattr(mmr, 'currency_without_a_rate', '') or ''), getattr(mmr, 'pairs_that_price_it', ())
+    held, buys = getattr(mmr, 'held_at_the_proposal', None), args.action.upper() == 'BUY'
+    if not isinstance(pairs, tuple) or not pairs or str(args.sectype or 'STK').upper() == 'CASH' or held is None or (held and (held > 0) is not buys):
         return None
     pays = buys and str(args.sectype or 'STK').upper() == 'STK' and getattr(args, 'strike', None) is None
-    return (f'the account holds no {currency}: this opening is valued at IB\'s last price of {".".join(dollar_pair(currency) or ())}, a few days old at most.'
+    return (f'the account holds no {currency}: this opening is valued at IB\'s last price of {" and ".join(pairs)}, a few days old at most.'
             + (f' On a margin account shares are then paid for with borrowed {currency}, at interest while the account owes any' if pays else ''))
 
 

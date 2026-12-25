@@ -24,6 +24,7 @@ from trader.messaging.clientserver import consume, RPCClient, TopicPubSub, pack,
 from trader.trading.base_currency import to_base
 from trader.trading.close_order import (close_order, close_source, finite_size, may_close_from_positions_report,
                                         unreadable_size_refusal)
+from trader.trading.pair_prices import PairPrices
 from trader.trading.price_units import may_be_magnified, money_multiplier, usable_magnifier
 from typing import TYPE_CHECKING, Any, Callable, Dict, List, Optional, Tuple, Union
 
@@ -2990,7 +2991,7 @@ class MMR:
         if validation_errors:
             raise ValueError(f'Invalid execution spec: {"; ".join(validation_errors)}')
 
-        self.currency_without_a_rate, self.held_at_the_proposal = '', None      # of this proposal, for what the screen says of it; no order reads them
+        self.currency_without_a_rate, self.pairs_that_price_it, self.held_at_the_proposal = '', (), None    # of this proposal, for what the screen says of it; no order reads them
         # Refuse a malformed proposal at the door rather than at approval
         # (2026-11-05: `propose F BUY --quantity -5` and an unresolvable symbol
         # were both stored PENDING; only approve refused them).
@@ -3369,7 +3370,9 @@ class MMR:
                     if not evaluable:
                         raise ValueError('proposal leverage notional is unavailable')
                     rates = self._fx_rates()
-                    self.currency_without_a_rate = '' if valuation_contract.currency in rates else valuation_contract.currency
+                    if valuation_contract.currency not in rates:
+                        self.currency_without_a_rate = valuation_contract.currency
+                        self.pairs_that_price_it = PairPrices.pairs(rates, str(acct_vals.get('NetLiquidation', {}).get('currency', '') or ''), valuation_contract.currency)
                     order_value = self._to_base(local_value, valuation_contract.currency, rates)
                 else:
                     order_value = amount or 0  # Amount is explicitly account-base currency.
