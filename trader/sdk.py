@@ -359,12 +359,6 @@ def market_in_words(symbol: Any, exchange: Any = '') -> str:
     return f'if {_MARKET_NAMES[market]} is meant: {named} --exchange {market}' + (' (TSE is Toronto)' if asked == 'TSE' else '')
 
 
-def _first_price(quote: Dict[str, Any], *names: str) -> float:
-    """The first of these that is a price; 0 when none is. NaN and -1 are IB's words for one that it does not have, and both are true."""
-    known = (num_or_none(quote.get(name)) for name in names)
-    return next((value for value in known if value is not None and math.isfinite(value) and value > 0), 0)
-
-
 def _dashed(day: Any) -> str:
     """IB's ``20270319`` and ``202703`` as ``2027-03-19`` and ``2027-03``; anything else as it is."""
     text = str(day or '').strip()
@@ -3340,7 +3334,7 @@ class MMR:
                 buying_power = float(acct_vals.get('BuyingPower', {}).get('value', 0))
 
                 # Estimate order value using snapshot price if no limit
-                snap_price = _first_price(snap or {}, 'last', 'ask')
+                snap_price = snap.get('last') or snap.get('ask') or 0 if snap else 0
                 price = spec.limit_price or snap_price
                 if quantity is not None:
                     from trader.trading.executioner import TradeExecutioner

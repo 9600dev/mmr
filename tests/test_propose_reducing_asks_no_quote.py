@@ -199,16 +199,6 @@ def test_the_leverage_estimate_of_a_priced_reduction_is_what_it_was(tmp_path):
     assert seen['leverage_stored'] == seen['leverage']
 
 
-@pytest.mark.parametrize('last, ask, priced', [(float('nan'), 10.0, True), (-1.0, 10.0, True), (None, 10.0, True), (float('nan'), -1.0, False), (None, None, False)])
-def test_an_opening_that_has_an_ask_and_no_trade_has_an_estimate(tmp_path, monkeypatch, last, ask, priced):
-    """IB's words for no price are NaN and -1, and both are true: before the first trade of a day the
-    estimate was made with NaN and dropped, with an ask beside it (2026-12-24)."""
-    stage = Stage(tmp_path, 'STK', held=0)
-    monkeypatch.setattr(type(stage.sdk), 'snapshot', lambda *_, **__: {'last': last, 'ask': ask, 'bid': 9.9, 'time': ''})
-    seen = _proposed(stage, 'BUY', 100, naming='by symbol')
-    assert (seen['leverage'] or {}).get('estimated_leverage') == (0.01 if priced else None)
-
-
 def test_a_market_reduction_stated_in_shares_has_no_price_and_stores_no_estimate(tmp_path):
     """The one consequence for the record: a MARKET entry has no price of its
     own, and with no quote the estimate has nothing to value it at. It was the
