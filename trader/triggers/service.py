@@ -185,6 +185,8 @@ class TriggerService:
         self.prices: Deque[Tuple[int, Dict[str, Any]]] = collections.deque()             # that the loop has not looked at yet
         self.prices_lock = threading.Lock()
         self.instruments: Dict[int, Dict[str, Any]] = {}             # as the catalogue has them
+        self.opened_at = 0.0
+        self.lit_at: Dict[int, float] = {}                           # conId -> up to when it is known that its price was to be seen
         self.not_there: Dict[int, float] = {}                        # conId -> not asked of the catalogue again before
         self.pairs: Dict[int, str] = {}                              # conId -> the whole name of a currency pair, of which the logs have one half
         self.away: Set[str] = {PRICE, POSITION}                      # kinds that nobody can look at just now: until trader_service has said that it hears from IB
@@ -204,7 +206,7 @@ class TriggerService:
             sdk.numeric_symbol_guard = sdk.chain_lookup_guard = True
             return sdk
         self.mmr = mmr or await self._on('sdk', connected)           # it need not answer yet: each question asks again
-        self.book.away, self.book.fate = self.away, self._fate
+        self.book.away, self.book.fate, self.opened_at = self.away, self._fate, self.clock()
         for each in self.book.active():
             self.pairs.update({conid: pair for pair, conid in each.spec.get('pairs', {}).items()})
             self.pairs.update({listing['conId']: name for listing in each.spec['listings'].values() for name in [instrument_of(listing)['symbol']] if listing['contract'].get('secType') == 'CASH'})
@@ -296,6 +298,9 @@ class TriggerService:
     def price(self, conid: int, quote: Dict[str, Any]) -> None:
         listing = next((each for trigger in self._asked(PRICE) for each in trigger.spec['listings'].values() if each['conId'] == conid), None)
         if listing is not None:
+            if conid in self.book.dark:     # it was there all the time, or it is again
+                self._is_lit(conid, quote['at'], self.TROUBLE_AFTER_S)
+            self.lit_at[conid] = max(self.lit_at.get(conid, -math.inf), quote['at'])
             self._fired(self.book.level(quote['at'], conid, PRICE, quote['price'], {
                 'kind': PRICE, 'conid': conid, **quote, 'instrument': instrument_of(listing)}, now=self.clock()))
 
@@ -320,7 +325,8 @@ class TriggerService:
             self.orders_at = began
 
     def _in_trouble(self, kind: str) -> bool:
-        return any(what in self.trouble for what in (('prices',) if kind == PRICE else ('holdings', 'the day of a holding'))) and not (kind == PRICE and self.prices_apart)
+        """(A price that cannot be had is no trouble of the others: ``keep_streams``.)"""
+        return kind == POSITION and any(what in self.trouble for what in ('holdings', 'the day of a holding'))
 
     async def _prices_first(self) -> bool:
         """What waits is looked at before anything that is judged by it: a time that passes, a signal "while" a price is under a level."""
@@ -506,24 +512,41 @@ class TriggerService:
         return {listing['conId']: Contract(**listing['contract']) for each in self._asked(PRICE) for listing in each.spec['listings'].values()}
 
     async def keep_streams(self) -> None:
-        """The streams that the triggers need are open, and no others."""
+        """The streams that the triggers need are open, and no others. One that cannot be had holds up what is about its instrument and nothing else."""
         async with self.registering:
             await self._release_the_rest()
-            needed, self.prices_apart = self._contracts(), False
-            failed = await self._on('prices', self.feed.renew)
-            for conid in set(needed) - set(self.feed.wanted):
+            needed, began = self._contracts(), self.clock()
+            try:
+                failed = dict(await self._on('prices', self.feed.renew))
+            except Exception as ex:
+                failed = {conid: f'{type(ex).__name__}: {ex}' for conid in needed}
+            for conid in set(needed) - set(self.feed.wanted) - set(failed):
                 try:
                     await self._on('prices', self.feed.want, needed[conid])
                 except Exception as ex:
                     failed[conid] = f'{type(ex).__name__}: {ex}'
-        if failed:                          # one that no price has come of holds up what is about it alone, and not the others
-            self.prices_apart = not any(leaf.kind == PRICE and trigger.watched.get(str(leaf.index)) is not None and trigger.spec['listings'].get(str(leaf.index), {}).get('conId') in failed
-                                        for trigger in self._asked(PRICE) for leaf in trigger.leaves)
+            for conid in needed:
+                if conid not in failed:
+                    if conid in self.book.dark:
+                        self._is_lit(conid, self.clock())
+                    self.lit_at[conid] = max(self.lit_at.get(conid, -math.inf), began)
+                elif self.lit_at.get(conid, -math.inf) < began:
+                    self.book.dark.add(conid)
+        if failed:
             raise ConnectionError('; '.join(f'{needed[conid].symbol if conid in needed else conid}: {why}' for conid, why in failed.items()))
 
+    def _is_lit(self, conid: int, at: float, at_least: float = 0.0) -> None:
+        """Its price is to be seen again. For how long it was not is written down: a renewal that fails while the prices go on coming says nothing."""
+        since = self.lit_at.get(conid, self.opened_at)
+        self.book.lit(conid, since if at - since > at_least else None, at)
+
     async def _release_the_rest(self) -> None:
-        for conid in set(self.feed.wanted) - set(self._contracts()):
-            await self._on('prices', self.feed.release, conid)
+        needed = set(self._contracts())
+        for conid in (set(self.feed.wanted) | set(self.lit_at) | self.book.dark) - needed:
+            self.lit_at.pop(conid, None)
+            self.book.dark.discard(conid)
+            if conid in self.feed.wanted:
+                await self._on('prices', self.feed.release, conid)
 
     # ── registering ──────────────────────────────────────────────────────────
 
@@ -565,7 +588,9 @@ class TriggerService:
                 if conid not in self.feed.wanted:
                     try:
                         await self._on('prices', self.feed.want, contract)
+                        self.lit_at[conid] = max(self.lit_at.get(conid, -math.inf), self.clock())
                     except Exception as ex:
+                        self.book.dark.add(conid)
                         notes.append(f'the price of {name_of(contract)} cannot be streamed ({ex}): it is asked for again every 30 s')
         if self.away & trigger.kinds:                        # nobody had asked for a price yet: ask now, and not in five seconds
             with contextlib.suppress(Exception):

@@ -232,7 +232,7 @@ def test_one_that_had_a_price_and_lost_its_stream_holds_them_up(served, mmr):  #
     served.feed.first = {'AAPL': 199.0}
     mmr('add', 'x', '--price', 'AAPL above 200 for 1s', '--expires', '1h')
     served.feed.renew = lambda: {AAPL: 'the stream ended'}
-    assert _soon(lambda: 'prices' in served.service.trouble) and served.service.prices_apart is False
+    assert _soon(lambda: 'prices' in served.service.trouble) and served.service.book.dark == {AAPL}
     served.feed.price(served.feed.wanted[AAPL], 201.0)
     time.sleep(2.0)
     assert [each.name for each in served.service.book.active()] == ['x']
@@ -255,3 +255,109 @@ def test_one_that_is_there_already_is_said_once(served, mmr):  # noqa: F811
     served.feed.first = {'AAPL': 210.0}
     assert mmr('add', 'x', '--price', 'AAPL above 200 for 5m', '--expires', '1h')['notes'] == [
         'AAPL (NYSE, USD) is at 210, above 200 already: the 300 s begin when it comes back there']
+
+
+# ── a price that nobody can see for a time ───────────────────────────────────
+
+XYZ_CONID = 1000 + sum(map(ord, 'XYZ'))
+
+
+def test_a_stream_that_was_lost_holds_up_no_other(served, mmr):  # noqa: F811
+    """XYZ had a price, and its stream made room for one of a strategy; AAPL went on (160, a second time)."""
+    served.feed.first = {'AAPL': 199.0, 'XYZ': 12.0}
+    mmr('add', 'x', '--price', 'AAPL above 200 for 1s', '--price', 'XYZ below 10 for 1s', '--expires', '1h')
+    served.feed.renew = lambda: {XYZ_CONID: 'its stream made room'}
+    assert _soon(lambda: served.service.book.dark == {XYZ_CONID})
+    served.feed.price(served.feed.wanted[AAPL], 201.0)
+    assert _soon(lambda: served.service.book.active() == [], 10)
+    signal = mmr('wait', '--timeout', '10')['signals'][0]
+    assert signal['what'][0].startswith('AAPL got to 201') and 'not_known' not in signal
+
+
+def test_what_nobody_could_see_is_said_of_the_time_it_was_so(served, mmr):  # noqa: F811
+    """The renewals did not get as far as AAPL, its stream ended, and it was asked for again: "no AAPL below 200 from then to" was all that was said (163)."""
+    served.feed.first = {'AAPL': 199.0}
+    mmr('add', 'x', '--price', 'AAPL above 200 for 1s', '--expires', '1h')
+    listing = served.feed.wanted[AAPL]
+    served.feed.price(listing, 201.0)
+    served.feed.renew = lambda: {AAPL: 'not asked for again'}
+    assert _soon(lambda: served.service.book.dark == {AAPL})
+    time.sleep(1.5)
+    assert [each.name for each in served.service.book.active()] == ['x']     # nothing is said of a time in which nobody can see it
+    served.feed.renew = lambda: {}
+    assert _soon(lambda: served.service.book.active() == [], 10)
+    signal = mmr('wait', '--timeout', '10')['signals'][0]
+    assert len(signal['not_known']) == 1 and signal['not_known'][0].startswith('whether the price of AAPL got there between 20')
+
+
+def test_a_renewal_that_fails_while_the_prices_come_says_nothing(served, mmr):  # noqa: F811
+    served.service.TROUBLE_AFTER_S = 5.0
+    served.feed.first = {'AAPL': 199.0}
+    mmr('add', 'x', '--price', 'AAPL above 200 for 1s', '--expires', '1h')
+    listing, served.feed.renew = served.feed.wanted[AAPL], lambda: {AAPL: 'not asked for again'}
+    until = time.time() + 4.0
+    while served.service.book.active() and time.time() < until:
+        served.feed.price(listing, 201.0)
+        time.sleep(0.02)
+    assert served.service.book.active() == [] and 'not_known' not in mmr('wait', '--timeout', '10')['signals'][0]
+
+
+def test_who_was_not_asked_for_again_is_named():
+    from trader.triggers.feed import PriceFeed
+    feed = PriceFeed(None, 'tcp://127.0.0.1:1', lambda *a: None)
+    asked = []
+
+    def view(contract):
+        asked.append(contract)
+        if contract == 'refused':
+            raise ValueError('no such contract')
+        if contract == 'silent':
+            raise TimeoutError('5 s')
+    feed._view, feed._listens = view, lambda: None
+    feed.wanted = {1: 'fine', 2: 'refused', 3: 'silent', 4: 'later', 5: 'last'}
+    failed = feed.renew()
+    assert asked == ['fine', 'refused', 'silent'] and set(failed) == {2, 3, 4, 5} and 'did not answer' in failed[5]
+
+
+def test_what_was_so_at_a_crossing_is_not_kept_for_itself(book):  # noqa: F811
+    """With an "on H while F" beside it every crossing of G left a line that F was so, and seven hundred of them pushed the hour of F out (161, a second time)."""
+    when = {'any': [{'price': 'F', 'above': 10, 'for': '1h'}, {'price': 'G', 'above': 10, 'for': '1h'}, {'on': {'price': 'H', 'above': 100}, 'while': {'price': 'F', 'above': 3}}]}
+    _add(book, when=when, expires_s=7200, listings={str(leaf.index): {'conId': {'F': 5, 'G': 6, 'H': 7}[leaf.subject]} for leaf in leaves(parse(when))})
+    _price(book, T0 + 1, 9.0)
+    _price(book, T0 + 2, 10.5)
+    _price(book, T0 + 2, 50.0, 7, 'H')
+    for number in range(1, 801):
+        assert _price(book, T0 + 3 + number, 9.0 + 2 * (number % 2), 6, 'G') == []
+    trigger, = book.active()
+    assert len(trigger.happened) == 1 and trigger.dropped == 0 and book.tick(T0 + 3650, T0 + 3650) == ['t']
+
+
+def test_what_was_told_is_not_kept(book):  # noqa: F811
+    """A trigger that repeats told of G four hundred times, and kept all of them (161)."""
+    when = {'any': [{'price': 'F', 'above': 10, 'for': '1h'}, {'price': 'G', 'above': 10, 'for': '1s'}]}
+    _add(book, when=when, expires_s=7200, repeat=True, cooldown_s=0, listings={'0': {'conId': 5}, '1': {'conId': 5}, '2': {'conId': 6}, '3': {'conId': 6}})
+    _price(book, T0 + 1, 9.0)
+    _price(book, T0 + 2, 10.5)
+    told = 0
+    for number in range(1, 401):
+        _price(book, T0 + 8 * number, 9.0, 6, 'G')
+        _price(book, T0 + 8 * number + 1, 11.0, 6, 'G')
+        told += bool(book.tick(T0 + 8 * number + 5, T0 + 8 * number + 5))
+    trigger, = book.active()
+    assert told == 400 and len(trigger.happened) == 1 == book.db.execute('SELECT COUNT(*) FROM happened').fetchone()[0] and book.tick(T0 + 3650, T0 + 3650) == ['t']
+
+
+@pytest.mark.parametrize('around, more, fired', [
+    ({'then': [{'price': 'F', 'above': 10, 'for': '1m'}, SPY_UNLESS_XYZ], 'within': '3m', 'same_symbol': False}, (), [10]),                   # what came before it
+    ({'then': [SPY_UNLESS_XYZ, {'price': 'F', 'above': 20}], 'within': '5m', 'same_symbol': False}, ((4, 'F', 21),), [10]),                    # and after it
+    ({'all': [SPY_UNLESS_XYZ, {'price': 'F', 'above': 20}], 'within': '5m', 'same_symbol': False}, ((4, 'F', 21),), [10])])
+def test_a_first_price_that_comes_late_finds_all_that_belongs_to_it(book, around, more, fired):  # noqa: F811
+    """F stays from 0:30, SPY goes over 550 at 2:00 and again at 6:30, and the first price of XYZ comes at ten minutes (164)."""
+    goes = _of(book, around, {'F': 5, 'SPY': 6, 'XYZ': 7})
+    assert goes((0, 'F', 9), (0.5, 'F', 10.5), (0, 'SPY', 500), (2, 'SPY', 551), (6, 'SPY', 500), (6.5, 'SPY', 551), (10, 'XYZ', 12), *more) == fired
+
+
+def test_half_a_second_is_past_as_well():
+    found = {'at': T0 + 0.5, 'events': [{'kind': 'price', 'symbol': 'F', 'price': 10.5, 'at': T0}], 'absent': []}
+    assert cli._found_in_words(found)[0].startswith('F got to 10.5 at ')
+    assert cli._found_in_words({**found, 'at': T0 + 1e-7})[0] == 'F is at 10.5'                                      # that is itself

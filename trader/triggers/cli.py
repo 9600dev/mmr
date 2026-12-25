@@ -295,7 +295,7 @@ def _found_in_words(found: Dict[str, Any]) -> List[str]:
         """Of one that is a minute older than the newest: a signal of half an hour ago is worth less than the one that came now."""
         age = last - event['at'] if isinstance(event.get('at'), (int, float)) and event.get('kind') not in ('time', 'start') else 0.0
         return '' if age < 60 else f', {age / 60:.0f} min before the last of these' if age < 7200 else f', {age / 3600:.1f} hours before the last of these'
-    return ([f'{left} earlier ones that are not shown'] if left > 0 else []) + [in_words(event, isinstance(event.get('at'), (int, float)) and event['at'] <= whole - 1.0) + _while(event) + before(event) for event in found['events']] + [
+    return ([f'{left} earlier ones that are not shown'] if left > 0 else []) + [in_words(event, isinstance(event.get('at'), (int, float)) and event['at'] < whole - 0.001) + _while(event) + before(event) for event in found['events']] + [
         f'no {each["of"]} from then to {_when(each["to_at"])}' for each in found.get('absent', []) if each['from_at'] not in begun]
 
 

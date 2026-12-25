@@ -104,15 +104,15 @@ class PriceFeed:
 
     def renew(self) -> Dict[int, str]:
         """Say that every stream is still wanted, which also opens it again after a restart of trader_service.
-        ``{conId: what went wrong}``. A service that does not answer is not asked for the next one."""
+        ``{conId: what went wrong}``. A service that does not answer is not asked for the next one, and it is said of all that were not asked."""
         failed: Dict[int, str] = {}
         if self.wanted:
             self._listens()
-        for conid, contract in self.wanted.items():
+        for number, (conid, contract) in enumerate(self.wanted.items()):
             try:
                 self._view(contract)
             except (ConnectionError, TimeoutError) as ex:
-                return {**failed, conid: f'{type(ex).__name__}: {ex}'}
+                return {**failed, conid: f'{type(ex).__name__}: {ex}', **{each: 'not asked for again, for trader_service did not answer' for each in list(self.wanted)[number + 1:]}}
             except Exception as ex:
                 failed[conid] = f'{type(ex).__name__}: {ex}'
         return failed

@@ -431,10 +431,10 @@ def states(node: Any) -> Set[int]:
 
 
 def stand_against(node: Any) -> Set[int]:
-    """The leaves of every ``unless``: what comes there fires nothing."""
+    """The leaves of every ``unless`` and ``no``: what comes there fires nothing."""
     if isinstance(node, Leaf):
         return set()
-    return set().union({leaf.index for leaf in leaves(node.parts[1])} if node.how == 'after' else (), *map(stand_against, node.parts))
+    return set().union({leaf.index for leaf in leaves(node.parts[1])} if node.how in ('after', 'no') else (), *map(stand_against, node.parts))
 
 
 def leaves(node: Any) -> List[Leaf]:
