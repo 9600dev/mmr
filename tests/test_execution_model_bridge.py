@@ -2524,7 +2524,7 @@ def reads_of(source: str, reached: tuple) -> dict:
 # and what the SDK imports when it is imported. None of them is first imported in the middle of a world.
 BRIDGE_MODULES = (
     'trader.data.listing_guard', 'trader.data.market_hours_timeline', 'trader.data.position_records',
-    'trader.sdk', 'trader.trading.base_currency', 'trader.trading.close_order',
+    'trader.sdk', 'trader.trading.base_currency', 'trader.trading.close_order', 'trader.trading.not_permitted',
 )
 
 _A_LIFE = '''

@@ -198,6 +198,8 @@ def facts(ask: Callable[[List[str]], Any]) -> Dict[str, Any]:
         said['working_orders'] = [order_in_words(row, orders) for row in orders[-MOST:]] + ([f'and {len(orders) - MOST} earlier ones: `orders` has them'] if len(orders) > MOST else []) or 'none'
     if 'risk' in read or 'session' in read:
         said['limits'] = _limits({row.get('limit'): row.get('value') for row in read.get('risk', [])}, session, currency)
+    if isinstance(session.get('not_permitted'), list) and session['not_permitted']:
+        said['the_broker_does_not_let_it_open'] = [str(each)[:300] for each in session['not_permitted'][:10]]
     if isinstance(session.get('warnings'), list) and session['warnings']:
         said['warnings'] = [str(each)[:300] for each in session['warnings'][:10]]
     if doubts['refused']:

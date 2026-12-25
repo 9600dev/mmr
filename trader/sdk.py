@@ -24,6 +24,7 @@ from trader.messaging.clientserver import consume, RPCClient, TopicPubSub, pack,
 from trader.trading.base_currency import to_base
 from trader.trading.close_order import (close_order, close_source, finite_size, may_close_from_positions_report,
                                         unreadable_size_refusal)
+from trader.trading.not_permitted import in_words, Refused, refused_for_want_of_permission
 from trader.trading.pair_prices import PairPrices
 from trader.trading.price_units import may_be_magnified, money_multiplier, usable_magnifier
 from typing import TYPE_CHECKING, Any, Callable, Dict, List, Optional, Tuple, Union
@@ -2589,7 +2590,17 @@ class MMR:
         config = PositionSizingConfig.load()
         state, base_currency, pnl_currencies = self._portfolio_state_with_currencies(reporting=True)
         summary = PositionSizer(config, _gate_daily_loss_limit()).session_summary(state)
-        return label_session_currency(summary, base_currency, pnl_currencies)
+        refused = self.refused_for_want_of_permission()
+        return {**label_session_currency(summary, base_currency, pnl_currencies), **({'not_permitted': [in_words(each) for each in refused]} if refused else {})}
+
+    def refused_for_want_of_permission(self, days: int = 60) -> List[Refused]:
+        """What IB did not let this account open of late (``trader.trading.not_permitted``). Of the stored proposals; empty where they cannot be read."""
+        try:
+            since = dt.datetime.now() - dt.timedelta(days=days)
+            return refused_for_want_of_permission(each for each in self._proposal_store().query(limit=500) if each.created_at is None or each.created_at >= since)
+        except Exception as ex:                 # noqa: BLE001 - a report, and no order waits for it
+            logging.debug('what IB refused of late could not be read: %s: %s', type(ex).__name__, ex)
+            return []
 
     def reconcile(self) -> dict:
         """Report-only broker-truth reconciliation. Requires trader_service.
@@ -4533,7 +4544,7 @@ class MMR:
                         self._lost_final_transition(store, proposal_id, reduction_ids,
                                                     'FAILED with the reduction recorded')
                     return result
-                store.try_transition(proposal_id, 'APPROVED', 'FAILED')
+                store.try_transition(proposal_id, 'APPROVED', 'FAILED', rejection_reason=str(result.error or '').partition('\nstartup_time: ')[0][:1000])
                 # The server answered, without UNKNOWN and without a reduction
                 # receipt: a clean refusal that reserved no broker order.
                 return SuccessFail.never_sent(error=result.error, exception=result.exception)

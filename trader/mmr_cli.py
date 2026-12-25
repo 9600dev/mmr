@@ -31,6 +31,7 @@ from rich.text import Text
 from rich.markup import escape
 from trader.common.first_word import as_ib_has_them, refusals_among
 from trader.sdk import MMR, figure_in_full, market_in_words, pair_in_words, resize_bound_refusal
+from trader.trading.not_permitted import in_words, words_of_ib
 from trader.trading.pair_rate import BEFORE_THE_DOLLAR, dollar_pair, DOLLAR, NO_CURRENCY_OF_THE_ACCOUNT
 from typing import Any, Dict, List, NamedTuple, Optional, Sequence, Set, Tuple
 
@@ -4799,6 +4800,16 @@ def _no_quote_note(mmr) -> Optional[str]:
     return f'made without a quote ({said[:200]}): an opening at the market, or by --amount, needs one that is live when it is approved; a limit with a --quantity does not'
 
 
+def _not_permitted_note(mmr, args) -> Optional[str]:
+    """What IB said to the last order of this kind on this account. Of shares nothing: they are traded, and one of them is no word of another."""
+    kind = str(args.sectype or 'STK').upper()
+    if kind == 'STK' and getattr(args, 'strike', None) is None:
+        return None
+    kinds = ('OPT', 'FOP') if getattr(args, 'strike', None) is not None else (kind,)
+    refused = [each for each in mmr.refused_for_want_of_permission() if each.sec_type in kinds]
+    return f'{in_words(refused[0])}. This one will be refused as well unless the account may trade it by now' if refused else None
+
+
 def _not_held_note(mmr, args) -> Optional[str]:
     """What an opening in a currency the account holds none of is valued at, and that shares are paid for with money that is owed.
     Of a proposal that opens and reduces nothing, by the position that `propose` has read; nothing is asked for it."""
@@ -4848,14 +4859,12 @@ def _the_reason(text) -> str:
     """A refusal as a person needs it. Under every refusal of the gate the server prints its own state -
     when it started, that it is connected, a call stack - and the reason was the first of ten lines. It is
     whole in the ``--json`` document and in the log."""
-    import re
     said, state, rest = str(text).partition('\nstartup_time: ')
     # An opening is shown to IB before it is sent, and what IB would not take
     # was told inside a sentence about the margin that could not be computed.
-    preview = re.search(r'whatIfOrder was refused by the broker: (\d+) (.+?)\) — refusing to open new', said, re.S)
-    if preview:
-        words = ' '.join(preview.group(2).replace('<br>', ' ').split()).removeprefix('Order rejected - reason:').rstrip('. ')
-        return f'IB would not take this order, and it was not sent: {words} (IB error {preview.group(1)})'
+    refused = words_of_ib(said)
+    if refused:
+        return f'IB would not take this order, and it was not sent: {refused[1]} (IB error {refused[0]})'
     if not state:
         return said
     inner = rest.partition('\ninner_exception:\n')[2].strip()
@@ -5328,7 +5337,9 @@ def _handle_propose(mmr: MMR, args: argparse.Namespace):
             group=getattr(args, 'group', ''),
         )
     else:
-        pinned = {}
+        # Of what is typed here and is no share the quote is its own, as an option's is: BTC was looked for as a share. (What a strategy
+        # proposes asks as it did: it can be an exit that the position read does not show, BUG-99.)
+        pinned = {'own_quote': True} if str(args.sectype or 'STK').upper() != 'STK' else {}
         if getattr(args, 'expiration', None):
             future = mmr.future_contract(args.symbol, args.expiration, args.exchange, args.currency, args.multiplier)
             # The month that was typed is the one that is reviewed and sent.
@@ -5403,7 +5414,7 @@ def _handle_propose(mmr: MMR, args: argparse.Namespace):
             result['quantity_unit'] = 'contracts'
         if group_warning:
             result['group_warning'] = group_warning
-        notes = _stated_and_not_used(args) + [note for note in (_price_unit_note(mmr, args.symbol), _no_quote_note(mmr), _not_held_note(mmr, args)) if note] + _refused_by_its_lot_or_step(mmr, args, spec)
+        notes = _stated_and_not_used(args) + [note for note in (_price_unit_note(mmr, args.symbol), _not_permitted_note(mmr, args), _no_quote_note(mmr), _not_held_note(mmr, args)) if note] + _refused_by_its_lot_or_step(mmr, args, spec)
         print(_json_dumps({"data": result, "title": f"Proposal #{proposal_id}",
                            **({'notes': notes} if notes else {})}))
         return
@@ -5425,7 +5436,7 @@ def _handle_propose(mmr: MMR, args: argparse.Namespace):
     print_status(f'Proposal #{proposal_id} created (PENDING): {summary}')
     for note in _stated_and_not_used(args) + [_price_unit_note(mmr, args.symbol),
                                               _which_future_note(mmr, args.symbol, getattr(args, 'expiration', None)),
-                                              _no_quote_note(mmr), _not_held_note(mmr, args),
+                                              _not_permitted_note(mmr, args), _no_quote_note(mmr), _not_held_note(mmr, args),
                                               *_refused_by_its_lot_or_step(mmr, args, spec)]:
         if note:
             _print_words(f'note: {note}', 'yellow')
@@ -5587,7 +5598,7 @@ def _handle_proposals(mmr: MMR, args: argparse.Namespace):
                         console.print(f'  exit legs filled: {figure_in_full(_exit_q)}{_exit_px_s}')
                 rejection_reason = detail.get('rejection_reason')
                 if rejection_reason:
-                    console.print(f'  rejection_reason: {escape(str(rejection_reason))}', emoji=False)
+                    console.print(f'  rejection_reason: {escape(_the_reason(rejection_reason))}', emoji=False)
                 confidence = detail.get('confidence')
                 if confidence is not None:
                     console.print(f'  confidence:       {escape(str(confidence))}')
@@ -8156,6 +8167,8 @@ def _handle_session(mmr: MMR, args: argparse.Namespace):
         console.print(port_table)
     else:
         console.print('[dim]No portfolio data (trader_service not connected)[/dim]')
+    for refused in summary.get('not_permitted', ()):
+        _print_words(refused, 'yellow')
 
     # Capacity section
     cap = summary['capacity']
