@@ -92,6 +92,62 @@ class _PosRecord(TypedDict):
     sec_type: Optional[str]
 
 
+# What these are worth is money of nobody: only their gain is paid in their currency.
+_NO_MONEY_OF_THEIR_CURRENCY = ('FUT', 'CFD', 'CASH')
+
+# A currency is named from a thousandth of the account, and warned of from a quarter of it:
+# a pair moves about a third as far in a day as a share does, and a share is warned of at 10%.
+CURRENCY_SHOWN_FROM, CURRENCY_WARNED_FROM = 0.001, 0.25
+
+
+def _finite(value: object) -> Optional[float]:
+    return float(value) if isinstance(value, (int, float)) and not isinstance(value, bool) and math.isfinite(value) else None
+
+
+def currency_exposure(positions: List[dict], cash: Any, net_liquidation: float) -> Tuple[List[dict], List[str]]:
+    """What is held and owed in each currency but the account's own, the largest first, and why one is not told.
+
+    IBKR lists no position for a currency pair (2026-12-27): a sale of AUDUSD is less AUD and more
+    USD, and the cash balances are the only place that has it. Beside them stands what the holdings
+    in that currency are worth, because a loan in USD under US shares is no bet against the dollar.
+
+    ``positions``: ``marketValue`` in the account's currency. ``cash``: as ``MMR.account_cash`` has it.
+    """
+    balances = cash.get('currencies') if isinstance(cash, dict) else None
+    if not isinstance(balances, dict):
+        return [], ['the cash balances could not be read']
+    base, rows, unknown = str(cash.get('base_currency') or ''), [], []
+    holdings: Dict[str, float] = {}
+    for p in positions:
+        if p.get('secType') not in _NO_MONEY_OF_THEIR_CURRENCY:
+            name = str(p.get('currency') or '')
+            holdings[name] = holdings.get(name, 0.0) + float(p.get('marketValue', p.get('mktValue', 0)) or 0)
+    for name in sorted({*balances, *holdings} - {base, ''}):
+        said = balances.get(name) or {'cash': 0.0, 'base_value': 0.0}
+        amount, value = _finite(said.get('cash')), _finite(said.get('base_value'))
+        if amount is None or value is None:
+            unknown.append(f'what {name} is worth, or how much of it there is, is not known')
+            continue
+        held = holdings.get(name, 0.0)
+        if max(abs(value), abs(held)) >= CURRENCY_SHOWN_FROM * net_liquidation:
+            rows.append({'currency': name, 'cash': round(amount, 2), 'cash_value': round(value, 2), 'holdings_value': round(held, 2),
+                         'net_value': round(value + held, 2), 'net_pct': round((value + held) / net_liquidation, 4)})
+    return sorted(rows, key=lambda row: -abs(row['net_value'])), unknown
+
+
+def currency_warnings(rows: List[dict], net_liquidation: float) -> List[dict]:
+    """Of the currencies that are bet on or against with money: shares in one are weighed as shares."""
+    warnings = []
+    for row in rows:
+        same_way = row['cash_value'] * row['net_value'] > 0
+        by_money = min(abs(row['cash_value']), abs(row['net_value'])) / net_liquidation if same_way else 0.0
+        if by_money > CURRENCY_WARNED_FROM:
+            warnings.append({'level': 'warning', 'symbols': [row['currency']], 'message': (
+                f'{row["currency"]}: {"short" if row["net_value"] < 0 else "long"} {abs(row["net_pct"]):.1%} of the account in currency '
+                f'(cash {row["cash"]:,.2f} {row["currency"]})')})
+    return warnings
+
+
 # A check that reading again would not make: there is nothing stored to read.
 NO_STORED_PRICES = 'holdings have no stored daily prices'
 
@@ -113,6 +169,9 @@ class RiskReport:
     ungrouped_symbols: List[str] = field(default_factory=list)
     correlation_clusters: List[dict] = field(default_factory=list)
     data_coverage: int = 0
+    # Every currency but the account's own, with its cash and the holdings in it: a currency
+    # pair is no position at IBKR, and in none of the figures above.
+    currency_exposure: List[dict] = field(default_factory=list)
     warnings: List[dict] = field(default_factory=list)
     # The checks that could NOT be made and why ("group budgets: <reason>"):
     # an empty group or cluster list beside one of these is not a clean one.
@@ -219,6 +278,8 @@ class PortfolioRiskAnalyzer:
         group_store=None,
         *,
         groups_unavailable: str = '',
+        cash: Any = None,
+        cash_unavailable: str = '',
     ) -> RiskReport:
         """Build a risk report from live portfolio positions.
 
@@ -232,14 +293,26 @@ class PortfolioRiskAnalyzer:
             For group allocation analysis.
         groups_unavailable : str, optional
             Why the caller has no group store to pass although one was meant.
+        cash : dict, optional
+            The balances of the account by currency (``MMR.account_cash``), for ``currency_exposure``.
+        cash_unavailable : str, optional
+            Why the caller has none to pass although they were meant.
         """
         report = RiskReport(
             total_positions=len(positions),
             net_liquidation=net_liquidation,
         )
 
+        warnings: List[dict] = []
+        unknown_currencies = [cash_unavailable] if cash_unavailable else []
+        if cash is not None and net_liquidation > 0:
+            report.currency_exposure, unknown_currencies = currency_exposure(positions, cash, net_liquidation)
+            warnings.extend(currency_warnings(report.currency_exposure, net_liquidation))
+
         if not positions or net_liquidation <= 0:
-            report.summary = 'No positions or account data available.'
+            report.unavailable.extend(f'currencies: {each}' for each in unknown_currencies)
+            report.warnings = warnings + [{'level': 'warning', 'message': f'NOT CHECKED - {said}', 'symbols': []} for said in report.unavailable]
+            report.summary = 'No positions or account data available.' if not report.currency_exposure else f'No positions. {self._currencies_in_words(report)}'
             return report
 
         # Normalize position data. We preserve the *signed* market value (shorts
@@ -303,7 +376,6 @@ class PortfolioRiskAnalyzer:
             report.hhi = round(sum(w ** 2 for w in portfolio_weights), 4)
 
         # Concentration warnings
-        warnings = []
         for sym, pct in weights.items():
             if pct > 0.15:
                 warnings.append({
@@ -407,6 +479,7 @@ class PortfolioRiskAnalyzer:
                 report.unavailable.append(
                     f'correlated clusters: {len(held) - data_coverage} of {len(held)} {NO_STORED_PRICES} '
                     f'(`mmr data download SYMBOL ... --bar-size "1 day" --days 90` stores them)')
+        report.unavailable.extend(f'currencies: {each}' for each in unknown_currencies)
         report.correlation_clusters = correlation_clusters
         report.data_coverage = data_coverage
 
@@ -592,6 +665,11 @@ class PortfolioRiskAnalyzer:
             logging.warning('correlation clustering failed: %s', ex, exc_info=True)
             raise
 
+    @staticmethod
+    def _currencies_in_words(report: RiskReport) -> str:
+        shown = [f'{row["currency"]} {row["net_pct"]:+.0%}' for row in report.currency_exposure if abs(row['net_pct']) >= 0.05]
+        return f'Currencies, cash and holdings together: {", ".join(shown)}.' if shown else ''
+
     def _generate_summary(self, report: RiskReport) -> str:
         """Generate a plain-English summary paragraph."""
         parts = []
@@ -619,6 +697,9 @@ class PortfolioRiskAnalyzer:
             parts.append(f'Concentration is moderate (HHI={report.hhi:.3f}).')
         else:
             parts.append(f'Diversification is good (HHI={report.hhi:.3f}).')
+
+        if said := self._currencies_in_words(report):
+            parts.append(said)
 
         critical = [w for w in report.warnings if w['level'] == 'critical']
         warning_count = len([w for w in report.warnings if w['level'] == 'warning'])

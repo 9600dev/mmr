@@ -2667,7 +2667,14 @@ class MMR:
         except Exception as ex:
             no_groups = f'{type(ex).__name__}: {ex}'
 
-        report = analyzer.analyze(positions, net_liq, group_store=gs, groups_unavailable=no_groups)
+        # A currency pair is no position at IBKR: only the balances have it.
+        cash, no_cash = None, ''
+        try:
+            cash = self.account_cash()
+        except Exception as ex:
+            no_cash = f'{type(ex).__name__}: {ex}'
+
+        report = analyzer.analyze(positions, net_liq, group_store=gs, groups_unavailable=no_groups, cash=cash, cash_unavailable=no_cash)
         out = report.to_dict()
         # Values in the report are account-base-currency (positions are FX-
         # converted before analysis); say which currency that is.

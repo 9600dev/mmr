@@ -6237,6 +6237,14 @@ def _handle_portfolio_risk(mmr: MMR, args: argparse.Namespace):
     console.print(f'[bold]Gross Exposure:[/bold] {exposure:.1%}')
     console.print()
 
+    # Currencies: a pair is no position at IBKR, and in none of the figures above
+    if currencies := report.get('currency_exposure', []):
+        console.print('[bold]Currencies[/bold] (cash and holdings in each; currency pairs are only here):')
+        for row in currencies:
+            console.print(f'  {escape(str(row["currency"])):4s}  {row["net_pct"]:+.1%}  {escape(_money(row["net_value"], currency))}  '
+                          f'cash {row["cash"]:,.2f} {escape(str(row["currency"]))}, holdings {escape(_money(row["holdings_value"], currency))}')
+        console.print()
+
     # Group allocations
     groups = report.get('group_allocations', [])
     if groups:
