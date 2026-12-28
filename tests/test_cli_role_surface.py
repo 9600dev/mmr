@@ -101,7 +101,7 @@ _classify(
     'account', 'depth', 'exit', 'glance', 'help', 'ideas', 'listen', 'logs', 'market-hours', 'movers',
     'news', 'news-enrich', 'news-fetch', 'news-search', 'news-universe', 'orders', 'portfolio',
     'portfolio-diff', 'portfolio-risk', 'portfolio-snapshot', 'positions', 'preflight', 'reconcile',
-    'recent', 'resolve', 'scan', 'snapshot', 'snapshot-batch', 'status', 'stream', 'trades', 'verify', 'watch',
+    'recent', 'resolve', 'scan', 'snapshot', 'snapshot-batch', 'status', 'stream', 'trades', 'fees', 'verify', 'watch',
     ('backtests', None), ('backtests', 'compare'), ('backtests', 'confidence'), ('backtests', 'help'),
     ('backtests', 'list'), ('backtests', 'show'),
     ('data', None), ('data', 'audit'), ('data', 'query'), ('data', 'status'), ('data', 'summary'),
@@ -247,8 +247,8 @@ def _verdict(command, namespace, role: str) -> str:
 def test_the_walk_finds_the_whole_surface():
     """Guard the guard: 218 (command, sub-action) rows were counted at bb94882, and nine of `triggers` and `recent` came since."""
     with_sub = [row for row in WALKED if row.sub is not None or row.dest is None]
-    assert len(with_sub) == 229
-    assert len({row.key for row in WALKED}) == 166
+    assert len(with_sub) == 230
+    assert len({row.key for row in WALKED}) == 167
     assert {'buy', 'approve', 'strategies', 'strat', 'to-market', 'risk'} <= {row.command for row in WALKED}
 
 

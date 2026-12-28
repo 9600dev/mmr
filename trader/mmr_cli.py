@@ -1425,6 +1425,13 @@ def build_parser() -> argparse.ArgumentParser:
                    formatter_class=fmt)
 
     # trades
+    fees_p = sub.add_parser('fees', help='What IBKR charged for these orders, or would charge for a proposal',
+                            epilog='Examples:\n'
+                                   '  fees 10916 11023            # what was charged, in the currency that it was charged in\n'
+                                   '  fees --proposal 118         # what the entry of this proposal would cost: a preview, nothing is placed',
+                            formatter_class=fmt)
+    fees_p.add_argument('order_ids', type=int, nargs='*', metavar='ORDER_ID', help='Orders of the trader (`trades` has their numbers)')
+    fees_p.add_argument('--proposal', type=int, default=None, help='A proposal: what IBKR says that its entry costs; its exit costs about as much again')
     sub.add_parser('trades', help='Active trades',
                    epilog='Examples:\n'
                           '  trades',
@@ -2512,6 +2519,8 @@ def build_parser() -> argparse.ArgumentParser:
     propose_p.add_argument('--confidence', type=_number_between(0, 1), default=0.0, help='Confidence 0-1')
     propose_p.add_argument('--thesis', default='', help='Short thesis label')
     propose_p.add_argument('--source', default='manual', help='Source label (manual, llm, scanner)')
+    propose_p.add_argument('--preview-fee', action='store_true', default=False,
+                           help='Say what IBKR would charge for the entry (a preview: nothing is placed). The exit costs about as much again')
     propose_p.add_argument('--enrich-news', dest='enrich_news', action='store_true', default=False,
                            help='Fetch top news articles for the symbol via the news service '
                                 '(~/dev/scraper at :8089) and append a "News context" section to '
@@ -3271,7 +3280,7 @@ def _role_rows(capability: str, *rows) -> Dict[Tuple[str, Optional[str]], str]:
 _ROLE_TABLE: Dict[Tuple[str, Optional[str]], str] = {
     **_role_rows(
         _CAP_READ,
-        'portfolio', 'positions', 'orders', 'trades', 'snapshot', 'snapshot-batch', 'recent', 'glance', 'depth',
+        'portfolio', 'positions', 'orders', 'trades', 'fees', 'snapshot', 'snapshot-batch', 'recent', 'glance', 'depth',
         'resolve', 'listen', 'watch', 'account', 'status', 'verify', 'preflight',
         ('diagnose', None, 'portfolio'), 'market-hours', 'logs',
         ('filter', None, 'show'),
@@ -3877,6 +3886,8 @@ def _dispatch(mmr: MMR, args: argparse.Namespace) -> bool:
                         f'{value_str}{market_str}{parent_str}{fill_str}{name_str}{status_str}{identity}'
                     )
 
+        elif cmd == 'fees':
+            _handle_fees(mmr, args)
         elif cmd == 'trades':
             df = mmr.trades(with_prices=True)
             print_df(df if _json_mode or df.empty else _trades_on_the_screen(df), title='Trades')
@@ -5404,6 +5415,8 @@ def _handle_propose(mmr: MMR, args: argparse.Namespace):
             # none, or the position could not be read.
             'opens_beyond_holding': beyond,
         }
+        if args.preview_fee:
+            result['fee_preview'] = mmr.fee_preview_of(proposal_id)      # of the entry; the exit costs about as much again
         if option is not None and detail:
             # The contract as IB has just confirmed it for the review block
             # (None when it did not), the pin, and the unit of `quantity`.
@@ -5434,6 +5447,8 @@ def _handle_propose(mmr: MMR, args: argparse.Namespace):
         summary += f' [{exit_type}]'
 
     print_status(f'Proposal #{proposal_id} created (PENDING): {summary}')
+    if args.preview_fee:
+        _print_words(_fee_in_words(mmr.fee_preview_of(proposal_id)), 'dim')
     for note in _stated_and_not_used(args) + [_price_unit_note(mmr, args.symbol),
                                               _which_future_note(mmr, args.symbol, getattr(args, 'expiration', None)),
                                               _not_permitted_note(mmr, args), _no_quote_note(mmr), _not_held_note(mmr, args),
@@ -6294,6 +6309,33 @@ def _confirm(prompt: str, assume_yes: bool) -> Optional[bool]:
         return input(prompt).strip().lower() == 'y'
     except EOFError:
         return None
+
+
+def _fee_in_words(said: dict) -> str:
+    if said.get('fee') is None:
+        return f'What IBKR would charge is not known: {said.get("why")}'
+    return f'IBKR would charge {said["fee"]:,.2f} {said["currency"]} for the entry, and about as much again for the exit'
+
+
+def _handle_fees(mmr: MMR, args: argparse.Namespace) -> None:
+    if args.proposal is not None:
+        said = mmr.fee_preview_of(args.proposal)
+        if _json_mode:
+            print_dict({'proposal': args.proposal, **said}, title=f'Fee of proposal #{args.proposal}')
+        else:
+            _print_words(_fee_in_words(said), 'default')
+        return
+    if not args.order_ids:
+        print_status('fees: state the numbers of orders (`mmr trades` has them), or --proposal ID', success=False)
+        return
+    charged = mmr.order_fees(args.order_ids)
+    rows = [{'order_id': number, **(charged.get(number) or {'quantity': 0.0, 'fees': {}, 'con_id': None})} for number in dict.fromkeys(args.order_ids)]
+    if _json_mode:
+        print(_json_dumps({'data': rows, 'title': 'Fees'}))
+        return
+    for row in rows:
+        _print_words(f'#{row["order_id"]}: ' + (', '.join(f'{fee:,.4f} {currency}' for currency, fee in row['fees'].items()) + f' for {figure_in_full(row["quantity"])}'
+                                                 if row['fees'] else 'nothing that IBKR has said: it was not filled, it is of another program, or it was filled a moment ago'), 'default')
 
 
 def _trade_summary(result) -> dict:

@@ -260,6 +260,7 @@ class Standing(NamedTuple):
     no_stop: bool = False
     entry: Optional[float] = None            # at what it was filled
     exits: Tuple[Tuple[float, Optional[float]], ...] = ()                # quantity and price
+    orders: Tuple[Tuple[int, float, float], ...] = ()                    # the filled ones: number, quantity, and which part of it is this trade's
     by_orders: float = 0.0                   # how much of that was closed by other orders than its own stop and target
     over: str = ''                           # why nothing more is to come of it
     unknown: bool = False                    # it was sent, and nobody knows what came of it
@@ -269,24 +270,37 @@ def _same(line: Dict[str, Any], trade: Dict[str, Any]) -> bool:
     return (line.get('desk'), line.get('con_id')) == (trade['desk'], trade['con_id'])
 
 
-def _closings(ledger: Ledger, trade: Dict[str, Any], ask: Ask) -> List[Tuple[float, Optional[float]]]:
+class _Closing(NamedTuple):
+    size: float
+    price: Optional[float]
+    orders: Tuple[Tuple[int, float], ...]    # number and quantity
+    of: float                                # all that they closed: this trade's part of it is ``size``
+
+
+def _filled(said: Dict[str, Any]) -> Tuple[Tuple[int, float], ...]:
+    """The orders of a proposal of which something was filled."""
+    return tuple((int(number), size) for number, each in ((said.get('fill') or {}).get('orders') or {}).items() if (size := _number((each or {}).get('filled_quantity'))))
+
+
+def _closings(ledger: Ledger, trade: Dict[str, Any], ask: Ask) -> List[_Closing]:
     """What closed trades of this desk in this instrument and is not used up by an older one: ``standings`` ends those first."""
     fills = {line['order_id']: line for line in ledger.of('fill')}
-    closed: List[Tuple[float, float, Optional[float]]] = []
+    closed: List[Tuple[float, _Closing]] = []
     for line in ledger.of('close'):
         if line.get('proposal') and _same(line, trade) and line.get('action') != trade['action']:
-            fill = _data(ask(['proposals', 'show', str(line['proposal'])]), dict, f'proposal {line["proposal"]}').get('fill') or {}
+            said = _data(ask(['proposals', 'show', str(line['proposal'])]), dict, f'proposal {line["proposal"]}')
+            fill = said.get('fill') or {}
             if size := _number(fill.get('filled_quantity')):
-                closed.append((line['epoch'], size, _number(fill.get('avg_fill_price'))))
+                closed.append((line['epoch'], _Closing(size, _number(fill.get('avg_fill_price')), _filled(said), size)))
         elif (fill := fills.get(line.get('order_id'))) and _same({**fill, 'desk': line.get('desk')}, trade) and fill.get('action') != trade['action']:
-            closed.append((line['epoch'], fill['quantity'], fill.get('price')))
+            closed.append((line['epoch'], _Closing(fill['quantity'], fill.get('price'), ((line['order_id'], fill['quantity']),), fill['quantity'])))
     used = sum(end.get('by_orders') or 0.0 for end in ledger.ended().values() if _same(end, trade) and end.get('action') == trade['action'])
     mine = []
-    for _, size, price in sorted(closed, key=lambda each: each[0]):
-        gone = min(size, used)
+    for _, each in sorted(closed, key=lambda one: one[0]):
+        gone = min(each.size, used)
         used -= gone
-        if size - gone > _EPS:
-            mine.append((size - gone, price))
+        if each.size - gone > _EPS:
+            mine.append(each._replace(size=each.size - gone))
     return mine
 
 
@@ -300,11 +314,12 @@ def standing(trade: Dict[str, Any], book: Book, ledger: Ledger, ask: Ask) -> Sta
     if status != 'EXECUTED' or filled is None or fill.get('outcome') == 'unknown':     # sent, and nobody knows yet what came of it: all of it can have been filled
         return Standing(0.0, trade['quantity'], trade['loss'], trade['value'], unknown=True)
     exits = [(left, _number(fill.get('exit_avg_fill_price')))] if left else []
-    rest, by_orders = max(0.0, filled - left), 0.0
-    for size, price in _closings(ledger, trade, ask) if rest > _EPS else ():
-        size = min(size, rest)
+    rest, by_orders, orders = max(0.0, filled - left), 0.0, [(number, size, 1.0) for number, size in _filled(said)]
+    for each in _closings(ledger, trade, ask) if rest > _EPS else ():
+        size = min(each.size, rest)
         rest, by_orders = rest - size, by_orders + size
-        exits.append((size, price))
+        exits.append((size, each.price))
+        orders.extend((number, quantity, size / each.of) for number, quantity in each.orders)
         if rest <= _EPS:
             break
     rest, over = (rest, '') if rest > _EPS else (0.0, 'closed' if filled else '')
@@ -329,7 +344,7 @@ def standing(trade: Dict[str, Any], book: Book, ledger: Ledger, ask: Ask) -> Sta
     loss = risk_budget.loss_at_stop(waits, trade['entry'], trade['stop'], sells, trade['point'])
     if rest:
         loss += trade['loss'] if bare else risk_budget.loss_at_stop(rest, entry, stop, sells, trade['point'])
-    return Standing(rest, waits, loss, (rest + waits) * entry * trade['point'], bare, _number(fill.get('avg_fill_price')), tuple(exits), by_orders, '' if waits else over)
+    return Standing(rest, waits, loss, (rest + waits) * entry * trade['point'], bare, _number(fill.get('avg_fill_price')), tuple(exits), tuple(orders), by_orders, '' if waits else over)
 
 
 def standings(ledger: Ledger, book: Book, ask: Ask) -> List[Tuple[Dict[str, Any], Standing]]:
@@ -340,7 +355,7 @@ def standings(ledger: Ledger, book: Book, ask: Ask) -> List[Tuple[Dict[str, Any]
     for trade in ledger.running():
         stands = standing(trade, book, ledger, ask)
         if stands.over:
-            _end(ledger, trade, stands)
+            _end(ledger, trade, stands, book, ask)
         elif stands.held or stands.waits:
             open_.append((trade, stands))
     return open_
@@ -419,7 +434,7 @@ class Budget:
                 return Judged(words, f'not even {figure(lot)} of it fits: at the stop that loses {_money(one, book.currency)} and is worth {_money(lot * price.entry * price.point, book.currency)}; '
                                      f'a trade may lose {_money(min(left, book.worth * self.a_trade_pct / 100), book.currency)} now and be worth {_money(value, book.currency)}. Choose something smaller, or leave it')
             words = [*words, '--quantity', figure(most)]
-        return Judged(words)
+        return Judged([*words, '--preview-fee'])
 
     def _left(self, book: Book, kind: str) -> Tuple[float, float, str]:
         """What a new trade may still lose, what it may be worth, and why there can be none."""
@@ -490,9 +505,10 @@ class Budget:
         for trade in self.ledger.running():
             if (trade['desk'], trade['con_id'], trade['sec_type']) == (self.agent, asked.con_id, 'CASH') and trade['action'] == ('BUY' if asked.sells else 'SELL'):
                 try:
-                    stands = standing(trade, Book(1.0, '', {}, [], [], 1.0), self.ledger, self.ask)
+                    nothing = Book(1.0, '', {}, [], [], 1.0)
+                    stands = standing(trade, nothing, self.ledger, self.ask)
                     if stands.over:
-                        _end(self.ledger, trade, stands)
+                        _end(self.ledger, trade, stands, nothing, self.ask)
                     held += trade['quantity'] if stands.unknown else stands.held
                 except Exception:                            # noqa: BLE001
                     held += trade['quantity']
@@ -571,18 +587,43 @@ def _costs(trade: Dict[str, Any], quantity: float, price: float) -> float:
 def results(ledger: Ledger, desk: Optional[str], book: Book, ask: Ask) -> List[Dict[str, Any]]:
     """Every trade that was filled or can still be, the oldest first."""
     open_ = {trade['proposal']: stands for trade, stands in standings(ledger, book, ask)}
+    _put_right(ledger, book, ask)
     ended, reviews, said = ledger.ended(), {line['proposal']: line['words'] for line in ledger.of('review')}, []
     for trade in ledger.trades():
         number = trade['proposal']
         end, stands = ended.get(number), open_.get(number)
         if desk is not None and trade['desk'] != desk or end is None and stands is None or end is not None and end['outcome'] == 'not filled':
             continue
-        said.append({**trade, 'ended': end is not None, **({name: end[name] for name in ('exit', 'result', 'r', 'outcome')} if end else {}), **({'filled_at': end.get('entry')} if end else {}),
+        said.append({**trade, 'ended': end is not None, **({**{name: end[name] for name in ('exit', 'result', 'r', 'outcome')}, 'filled_at': end.get('entry'), 'costs': end.get('costs'), 'costs_known': bool(end.get('costs_known'))} if end else {}),
                      **({'held': stands.held, 'waits': stands.waits, 'can_still_lose': round(stands.loss, 2)} if stands else {}), **({'review': reviews[number]} if number in reviews else {})})
     return said
 
 
-def _end(ledger: Ledger, trade: Dict[str, Any], stands: Standing) -> None:
+def _charged(orders: Any, book: Book, ask: Ask) -> Optional[float]:
+    """What IBKR charged for them, in the currency of the account; None: it has not said it of all of them, or it cannot be read."""
+    try:
+        said = {row.get('order_id'): row for row in _data(ask(['fees', *(str(number) for number, _, _ in orders)]), list, 'what was charged')}
+        rows = [(said.get(number) or {}, size, part) for number, size, part in orders]
+        if not rows or any((_number(row.get('quantity')) or 0.0) + _EPS < size or not row.get('fees') for row, size, _ in rows):
+            return None
+        return sum(fee * rate_of(currency, book, ask) * part for row, _, part in rows for currency, fee in row['fees'].items())
+    except Exception:                                        # noqa: BLE001 - it is asked again with the next look at the results
+        return None
+
+
+def _put_right(ledger: Ledger, book: Book, ask: Ask) -> None:
+    """A trade ends a moment before IBKR says what it cost: then its result is about, until it has."""
+    trades = {trade['proposal']: trade for trade in ledger.trades()}
+    for number, end in ledger.ended().items():
+        if end.get('gross') is not None and not end.get('costs_known') and time.time() - end['epoch'] < 7 * 86400 and (costs := _charged(end.get('orders') or [], book, ask)) is not None:
+            ledger.write(**{**{name: value for name, value in end.items() if name != 'epoch'}, **_net(end['gross'], costs, end['planned']), 'costs_known': True, 'epoch': end['epoch']})
+
+
+def _net(gross: float, costs: float, planned: float) -> Dict[str, Any]:
+    return {'costs': round(costs, 2), 'result': round(gross - costs, 2), 'r': round((gross - costs) / planned, 2) if planned else None, 'outcome': 'gain' if gross > costs else 'loss'}
+
+
+def _end(ledger: Ledger, trade: Dict[str, Any], stands: Standing, book: Book, ask: Ask) -> None:
     line: Dict[str, Any] = {'kind': 'result', 'proposal': trade['proposal'], 'desk': trade['desk'], 'con_id': trade['con_id'], 'action': trade['action'], 'by_orders': stands.by_orders,
                             'entry': stands.entry, 'exit': None, 'result': None, 'r': None, 'outcome': 'not filled'}
     if stands.over != 'not filled':
@@ -591,9 +632,11 @@ def _end(ledger: Ledger, trade: Dict[str, Any], stands: Standing) -> None:
         if stands.over == 'closed' and stands.entry is not None and size and all(price is not None for _, price in stands.exits):
             leaves = sum(quantity * (price or 0.0) for quantity, price in stands.exits) / size
             gain = (stands.entry - leaves if trade['action'] == 'SELL' else leaves - stands.entry) * size * trade['point']
-            costs = _costs(trade, size, stands.entry) + sum(_costs(trade, quantity, price or 0.0) for quantity, price in stands.exits)
-            planned = trade['loss'] * size / trade['quantity']
-            line.update({'exit': leaves, 'costs': round(costs, 2), 'result': round(gain - costs, 2), 'r': round((gain - costs) / planned, 2) if planned else None, 'outcome': 'gain' if gain > costs else 'loss'})
+            costs, planned = _charged(stands.orders, book, ask), trade['loss'] * size / trade['quantity']
+            known = costs is not None
+            if costs is None:
+                costs = _costs(trade, size, stands.entry) + sum(_costs(trade, quantity, price or 0.0) for quantity, price in stands.exits)
+            line.update({'exit': leaves, 'gross': gain, 'planned': planned, 'orders': [list(each) for each in stands.orders], 'costs_known': known, **_net(gain, costs, planned)})
     ledger.write(**line)
 
 
@@ -601,7 +644,7 @@ def in_words(each: Dict[str, Any]) -> str:
     words = [f'#{each["proposal"]} {each["action"]} {figure(each["quantity"])} {each["contract"]} at {figure(each["entry"])}', f'stop {figure(each["stop"])}' if each.get('stop') is not None else 'no stop',
              f'chance given {each["confidence"]:.0%}', f'wrong if: {each["thesis"]}']
     if each['ended']:
-        words.append(f'closed at {figure(each["exit"])}, {each["result"]:+,.2f} {each["base"]} after about its costs' + (f' ({each["r"]:+.2f} of what it risked)' if each['r'] is not None else '') if each['result'] is not None else f'result {each["outcome"]}')
+        words.append(f'closed at {figure(each["exit"])}, {each["result"]:+,.2f} {each["base"]} after {"" if each.get("costs_known") else "about "}its costs' + (f' ({each["r"]:+.2f} of what it risked)' if each['r'] is not None else '') if each['result'] is not None else f'result {each["outcome"]}')
     return ', '.join(words)
 
 
@@ -620,7 +663,8 @@ def record(trades: List[Dict[str, Any]]) -> Dict[str, Any]:
     base = done[-1]['base']
     said = {'closed': len(done), 'won': won, 'won_pct': round(won / len(done) * 100, 1), 'chance_given_pct': round(given * 100, 1), 'result': round(sum(each['result'] for each in done), 2), 'currency': base,
             'mean_r': round(sum(risked) / len(risked), 2) if risked else None, 'brier': round(sum((each['confidence'] - (each['result'] > 0)) ** 2 for each in done) / len(done), 3), 'by_chance_given': groups}
-    said['says'] = (f'{len(done)} closed, {won} with a gain ({won / len(done):.0%}, and {given:.0%} was the chance given), {said["result"]:+,.2f} {base} after about their costs'
+    said['says'] = (f'{len(done)} closed, {won} with a gain ({won / len(done):.0%}, and {given:.0%} was the chance given), {said["result"]:+,.2f} {base} after their costs'
+                    + (f' (of {about} about what IBKR charges, which it has not said)' if (about := sum(not each.get('costs_known') for each in done)) else '')
                     + (f', {said["mean_r"]:+.2f} of what was risked on average' if risked else '') + (f'. Under {FEW} trades that says nothing yet' if len(done) < FEW else ''))
     return said
 

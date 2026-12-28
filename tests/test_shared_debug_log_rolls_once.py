@@ -115,9 +115,19 @@ def test_only_the_shared_log_is_changed():
 
 
 def test_the_configuration_in_force_uses_it():
-    handler = logging.getHandlerByName('debug_file_handler')
-    assert type(handler) is logging_helper.SharedRotatingFileHandler and isinstance(
-        handler, logging.handlers.RotatingFileHandler)
+    """Asked of a process of its own. The handlers are of the whole process, and a test file that puts a configuration of
+    its own in their place, which some have to, made this one red whenever it ran before it (twice on 2026-12-27)."""
+    script = textwrap.dedent('''
+        import logging, logging.handlers
+        from trader.common import logging_helper
+        logging_helper.setup_logging(module_name='any')
+        handler = logging.getHandlerByName('debug_file_handler')
+        assert type(handler) is logging_helper.SharedRotatingFileHandler, type(handler)
+        assert isinstance(handler, logging.handlers.RotatingFileHandler)
+    ''')
+    root = os.path.dirname(os.path.dirname(os.path.abspath(__file__)))
+    done = subprocess.run([sys.executable, '-c', script], cwd=root, env={**os.environ, 'PYTHONPATH': root}, capture_output=True, text=True, timeout=50)
+    assert done.returncode == 0, done.stderr[-2000:]
 
 
 def test_processes_that_fill_it_at_the_same_time_lose_no_line_and_leave_no_empty_backup(path):

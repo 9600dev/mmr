@@ -225,6 +225,7 @@ TRADER_ENDPOINTS: Dict[str, Row] = {
     'get_trades': _row(READ, 'book.get_trades'),
     'get_trade_log': _row(READ, 'book.get_trade_log'),
     'get_orders': _row(READ, 'book.get_orders'),
+    'get_order_fees': _row(READ, 'fees_of_orders'),                               # what IBKR charged, from the fills and a file of its own
     'get_pnl': _row(READ, 'get_pnl'),
     'get_snapshot': _row(READ, 'client.get_snapshot', 'routable_contract'),
     # the quote and the server's verdict on it for an opening (owner decision 7): asked by approve before it
@@ -329,7 +330,7 @@ def test_every_endpoint_is_classified(api_class):
 
 def test_the_surface_is_the_size_it_was_counted_at():
     assert {api.__name__: len(_walked(api)) for api in APIS} == {
-        'DataServiceApi': 4, 'StrategyServiceApi': 10, 'TraderServiceApi': 67, 'TriggerServiceApi': 11}
+        'DataServiceApi': 4, 'StrategyServiceApi': 10, 'TraderServiceApi': 68, 'TriggerServiceApi': 11}
 
 
 def test_exactly_two_endpoints_may_open_exposure():
@@ -3028,6 +3029,7 @@ _ARGUMENTS: Dict[str, Any] = {
     'order_type': lambda: 'STP',
     'target_quantity': lambda: 250.0,
     'order_id': lambda: 7,
+    'order_ids': lambda: [7],
     'client_id': lambda: 7,
     'con_id': lambda: 100,
     'conid': lambda: 100,

@@ -233,7 +233,7 @@ def test_the_two_named_classes_are_exactly_these_commands():
 
 # The reads, by name: a row that moves in or out of this list is looked at.
 READS = {
-    'portfolio', 'p', 'positions', 'pos', 'orders', 'trades', 'snapshot', 'snap', 'snapshot-batch', 'recent', 'glance', 'depth',
+    'portfolio', 'p', 'positions', 'pos', 'orders', 'trades', 'fees', 'snapshot', 'snap', 'snapshot-batch', 'recent', 'glance', 'depth',
     'resolve', 'listen', 'watch', 'w', 'account', 'status', 'verify', 'preflight', 'market-hours', 'mh', 'logs',
     'news', 'news-fetch', 'news-search', 'news-enrich', 'news-universe', 'movers', 'scan', 'ideas', 'scan-ideas',
     'portfolio-risk', 'prisk', 'reconcile', 'portfolio-snapshot', 'psnap', 'portfolio-diff', 'pdiff', 'stream',

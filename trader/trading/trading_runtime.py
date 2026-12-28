@@ -26,6 +26,7 @@ from trader.common.reactivex import AnonymousObserver, REFUSAL_CLASSES, REFUSAL_
 from trader.data.data_access import PortfolioSummary, SecurityDefinition, TickStorage
 from trader.data.event_store import EventStore, EventType, TradingEvent
 from trader.data.market_data import SecurityDataStream
+from trader.data.order_fees import OrderFees
 from trader.data.universe import Universe, UniverseAccessor
 from trader.trading.approved_order import ExitReason, mint_approved_order
 from trader.trading.base_amount import NO_RATE, local_amount
@@ -3201,8 +3202,31 @@ class Trader():
             # exchange and regulatory fees. The key stays `commission` for
             # every reader of this dict.
             'commission': numeric.commissionAndFees,
+            'commissionCurrency': str(getattr(order_state, 'commissionCurrency', '') or ''),
             'warningText': order_state.warningText,
         }
+
+    # ── what orders cost (trader/data/order_fees.py): read and kept, and no order waits for any of it ──
+
+    def _fees(self) -> OrderFees:
+        fees = self.__dict__.get('_order_fees')
+        if fees is None:
+            fees = self.__dict__['_order_fees'] = OrderFees(self.duckdb_path)
+        return fees
+
+    def _keep_order_fees(self) -> None:
+        """On every pulse: what IBKR has said since the last one of what it charged. Never raises."""
+        try:
+            self._fees().sweep(self.client.ib.fills())
+        except Exception as ex:
+            logging.debug('what was charged could not be looked through: %s: %s', type(ex).__name__, ex)
+
+    async def fees_of_orders(self, order_ids: List[int]) -> dict:
+        """What IBKR charged for these orders of this client: ``{order id: {quantity, fees: {currency: amount}, con_id}}``. An order
+        that is not in it was not filled, or IBKR has not said yet; ``quantity`` is how much of it the fees are for."""
+        fees = self._fees()
+        now = fees.sweep(self.client.ib.fills())
+        return await asyncio.to_thread(fees.of, list(order_ids), str(self.ib_account), int(self.trading_runtime_ib_client_id), now)
 
     @asynccontextmanager
     async def serialized_orders(self):
@@ -11320,6 +11344,7 @@ class Trader():
         # the instant of its connection is judged here (_note_login).
         self._note_login(getattr(getattr(self, 'client', None), 'ib', None), at_pulse=True)
         self._expire_stream_views()
+        self._keep_order_fees()
         try:
             book = getattr(self, 'book', None)
             ib_connected = self.client.ib.isConnected()

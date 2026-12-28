@@ -281,7 +281,10 @@ mmr triggers results                 # what every desk traded, what it expected 
 ```
 
 It has the chance that was given beside what came, by groups: whether 0.7 is right more often than
-0.5 is what 30 trades begin to say, and fewer do not. Costs are about what `triggers prompt` tells.
+0.5 is what 30 trades begin to say, and fewer do not. Its results are after what IBKR charged
+(`mmr fees`); one that IBKR has not said yet is reckoned from the list that `triggers prompt` tells,
+reads "about", and is put right when it has. What opens a position is shown what IBKR says that
+its entry will cost (`fee_preview`: a preview, nothing is placed) before it is approved.
 When a trade has ended, the next session of that desk writes one line about it (`REVIEW #118: ...`),
 which is kept with it. All of it is in `~/.local/share/mmr/agents/trades.jsonl`; what a trade that is
 still open stands at is asked of MMR each time. A trade that somebody else closed has no result.

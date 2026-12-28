@@ -15,7 +15,7 @@ from ib_async.contract import Contract
 from ib_async.objects import PortfolioItem, Position
 from ib_async.order import Order, Trade
 from ib_async.ticker import Ticker
-from trader.common.ib_compat import account_money, not_live, num, num_or_none, reported
+from trader.common.ib_compat import account_money, new_market_order, not_live, num, num_or_none, reported
 from trader.common.reactivex import SuccessFail
 from trader.data.data_access import PortfolioSummary, SecurityDefinition
 from trader.data.listing_guard import vendor_ticker
@@ -1452,6 +1452,37 @@ class MMR:
         except Exception:
             return None
         return held if math.isfinite(held) else None
+
+    def order_fees(self, order_ids: List[int]) -> dict:
+        """What IBKR charged for these orders of the trader: ``{order id: {'quantity', 'fees': {currency: amount}, 'con_id'}}``.
+        One that is not in it was not filled, or IBKR has not said yet. The currency is the one it was charged in."""
+        return {int(number): said for number, said in (consume(self._rpc.rpc(return_type=dict).get_order_fees([int(each) for each in order_ids])) or {}).items()}
+
+    def fee_preview(self, contract: Any, action: str, quantity: float) -> dict:
+        """What IBKR says that ONE market order like this costs: ``{'fee', 'currency'}``, or ``{'why'}`` it is not known. A preview:
+        nothing is placed. For what is shown beside a proposal; no order waits for it."""
+        try:
+            order = new_market_order(action=str(action).upper(), totalQuantity=float(quantity), tif='DAY', account=self.account())
+            said = consume(self._rpc.rpc(return_type=dict).check_order_margin(contract, order)) or {}
+        except Exception as ex:
+            return {'why': f'{type(ex).__name__}: {ex}'[:300]}
+        fee, currency = num_or_none(said.get('commission')), said.get('commissionCurrency')
+        return {'fee': fee, 'currency': currency} if fee is not None and currency else {'why': 'IBKR stated none'}
+
+    def fee_preview_of(self, proposal_id: int) -> dict:
+        """The same for a proposal: of its entry, and its exit costs about as much again."""
+        proposal = self._proposal_store().get(proposal_id)
+        con_id = (proposal.metadata or {}).get('con_id') if proposal is not None else None
+        if not con_id or not proposal.quantity:
+            return {'why': 'the proposal states no quantity' if con_id else 'which instrument it is for is not known by its number'}
+        kind, exchange = proposal.sec_type or 'STK', proposal.exchange or ''
+        if not exchange and kind not in ('STK', 'CASH'):     # the trader knows where a share and a pair are sent; a future names its exchange, or IB refuses the preview (321)
+            try:
+                found = consume(self._rpc.rpc(return_type=list[SecurityDefinition]).resolve_contract(Contract(conId=int(con_id)))) or []
+                exchange = next((str(row.exchange) for row in found if row.conId == int(con_id) and row.exchange), '')
+            except Exception as ex:
+                return {'why': f'{type(ex).__name__}: {ex}'[:300]}
+        return self.fee_preview(Contract(conId=int(con_id), secType=kind, symbol=proposal.symbol, currency=proposal.currency or '', exchange=exchange), proposal.action, proposal.quantity)
 
     def _opening_quote_for(self, contract: Any) -> dict:
         """The trader's answer to "may an OPENING be sized or valued on this

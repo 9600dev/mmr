@@ -354,7 +354,7 @@ _OTHER = "other"        # changes something else - or is not in the table
 
 _COMMAND_CLASS: Dict[str, str] = {
     **dict.fromkeys((
-        "portfolio", "p", "positions", "pos", "orders", "trades", "snapshot", "snap", "snapshot-batch", "recent", "glance", "depth",
+        "portfolio", "p", "positions", "pos", "orders", "trades", "fees", "snapshot", "snap", "snapshot-batch", "recent", "glance", "depth",
         "resolve", "listen", "watch", "w", "account", "status", "verify", "preflight", "market-hours", "mh", "logs",
         "news", "news-fetch", "news-search", "news-enrich", "news-universe", "movers", "scan", "ideas", "scan-ideas",
         "portfolio-risk", "prisk", "reconcile", "portfolio-snapshot", "psnap", "portfolio-diff", "pdiff", "stream",

@@ -49,6 +49,7 @@ One command each; `--help` after a command explains it. `SYMBOL` is a share unle
 IBKR charges every order, the entry and the exit each. For shares MMR reckons with IBKR's fixed price list; what this account really pays may be another plan, and taxes and exchange fees come on top (where the most is under the least, the most is charged):
 {costs}
 Elsewhere expect a minimum of a few dollars an order. An option in the US costs from about 0.65 USD a contract, a future from about 0.85 USD a contract and the exchange's fee, a currency conversion at least about 2 USD. The spread between bid and ask is paid as well, once in and out.
+`fee_preview` in the answer to a proposal is what IBKR itself says that the entry costs, and the exit costs about as much again: where it is there, go by it and not by this list. `fees ID` says what was charged for an order.
 
 # What the broker expects
 - Whole shares only. Tokyo and Hong Kong trade in lots (often 100), Australia wants a first purchase of 500 AUD or more.

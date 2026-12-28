@@ -708,6 +708,11 @@ class TraderServiceApi(RPCHandler):
         return await self.trader.client.get_snapshot(contract=contract, delayed=delayed)
 
     @rpcmethod
+    async def get_order_fees(self, order_ids: list[int]) -> dict:
+        """What IBKR charged for these orders of this service, by order (``Trader.fees_of_orders``). A read."""
+        return await self.trader.fees_of_orders(order_ids)
+
+    @rpcmethod
     async def get_opening_quote(self, contract: Contract) -> dict:
         """The quote of ``contract`` and whether an OPENING may be sized or
         valued on it, judged by this service (``Trader.opening_quote``; owner

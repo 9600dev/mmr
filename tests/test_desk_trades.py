@@ -24,7 +24,7 @@ class World:
         self.now, self.positions, self.orders, self.proposals, self.trades, self.sent, self.broken = 1_798_400_000.0, [], [], {}, [], [], set()
         self.quotes = {'1OZ': {'conId': GOLD, 'bid': 3624.0, 'ask': 3624.25, 'currency': 'USD'}, 'NVDA': {'conId': NVDA, 'bid': 142.7, 'ask': 142.72, 'currency': 'USD'},
                        'AUDUSD': {'bid': 0.64967, 'ask': 0.6497}, 'USDJPY': {'bid': 162.0, 'ask': 162.02}}
-        self.number = 9000
+        self.number, self.fees = 9000, {}
 
     def ask(self, words):
         what = words[0] if words[0] != 'proposals' else f'proposals {words[2]}'
@@ -34,6 +34,7 @@ class World:
                 'account': lambda: {'data': {'cash': {'base_currency': 'CAD', 'currencies': {'USD': {'cash': -45.0, 'exchange_rate': 1.4354}, 'CAD': {'cash': 1e5, 'exchange_rate': 1.0}}}}},
                 'portfolio': lambda: {'data': self.positions}, 'orders': lambda: {'data': self.orders}, 'trades': lambda: {'data': self.trades},
                 'snapshot': lambda: {'data': self.quotes[words[1]]}, 'resolve': lambda: {'data': [{'conId': GOLD, 'multiplier': '1'}, {'conId': 9, 'multiplier': '100'}]}, 'forex': lambda: {'data': self.quotes[words[2]]},
+                'fees': lambda: {'data': [{'order_id': int(number), **self.fees.get(int(number), {'quantity': 0.0, 'fees': {}})} for number in words[1:]]},
                 'proposals': lambda: {'data': self.proposals[int(words[2])]}}[words[0]]()
 
     def carry_out(self, _directory, _actions, said, words, _only_reduces, _refused):
@@ -62,7 +63,8 @@ class World:
         ids = [self.number + n for n in (1, 2, 3)]
         self.number += 3
         exits, side = {'BUY': 'SELL', 'SELL': 'BUY'}[p['action']], 1 if p['action'] == 'BUY' else -1
-        p.update(status='EXECUTED', order_ids=ids, fill={'outcome': 'filled', 'filled_quantity': size, 'avg_fill_price': p['limit_price'] or self.price, 'exit_filled_quantity': 0.0, 'exit_avg_fill_price': None})
+        p.update(status='EXECUTED', order_ids=ids, fill={'outcome': 'filled', 'filled_quantity': size, 'avg_fill_price': p['limit_price'] or self.price, 'exit_filled_quantity': 0.0, 'exit_avg_fill_price': None,
+                                                           'orders': {str(ids[0]): {'filled_quantity': size}, str(ids[2]): {'filled_quantity': 0.0}}})
         if p['stop_loss_price']:
             self.orders += [{'orderId': ids[1], 'conId': p['con_id'], 'action': exits, 'orderType': 'LMT', 'lmtPrice': p['take_profit_price'], 'remaining': size},
                             {'orderId': ids[2], 'conId': p['con_id'], 'action': exits, 'orderType': 'STP', 'auxPrice': p['stop_loss_price'], 'remaining': size}]
@@ -73,6 +75,7 @@ class World:
         """Its stop or its target was filled."""
         p = self.proposals[number]
         p['fill'].update(exit_filled_quantity=p['quantity'], exit_avg_fill_price=price)
+        p['fill']['orders'][str(p['order_ids'][2])]['filled_quantity'] = p['quantity']
         self.orders, self.positions = ([row for row in rows if row['conId'] != p['con_id']] for rows in (self.orders, self.positions))
 
 
@@ -331,6 +334,36 @@ def test_the_record_holds_the_chances_against_what_came():
     said = desk_trades.record(rows + [{'ended': False, 'result': None}])
     assert (said['closed'], said['won'], said['won_pct'], said['chance_given_pct'], said['result'], said['mean_r']) == (4, 2, 50.0, 57.5, -20.0, -0.2)
     assert said['by_chance_given'] == [{'given': '0% to 50%', 'trades': 1, 'won': 1}, {'given': '60% to 70%', 'trades': 2, 'won': 1}, {'given': '70% to 100%', 'trades': 1, 'won': 0}] and 'says nothing yet' in said['says']
+
+
+def test_the_result_is_after_what_ibkr_charged_in_the_currency_that_it_did(world):
+    """The AUDUSD of 2026-12-27: 40 cents of gain, and 2.8684 CAD for each of its two orders."""
+    fx = world.desk('fx')
+    _short_aud(fx, '--quantity', '20000')
+    world.orders, world.price = [], 0.64965
+    fx('propose', 'AUDUSD', 'BUY', '--sectype', 'CASH', '--market', '--quantity', '20000')
+    fx('approve', '119')
+    each, = _results(world)                                  # IBKR has not said it yet: about
+    assert not each['costs_known'] and 'after about its costs' in desk_trades.in_words(each) and 'which it has not said' in desk_trades.record([each])['says']
+    world.fees = {9001: {'quantity': 20_000.0, 'fees': {'CAD': 2.8684}}, 9004: {'quantity': 10_000.0, 'fees': {'CAD': 1.4342}}}
+    assert not _results(world)[0]['costs_known']             # and of a part of it is not of it
+    world.fees[9004] = {'quantity': 20_000.0, 'fees': {'CAD': 2.8684}}
+    each, = _results(world)
+    assert each['costs_known'] and each['costs'] == 5.74 and each['result'] == pytest.approx(0.4 * 1.4354 - 5.7368, abs=0.01) and each['outcome'] == 'loss' and 'after its costs' in desk_trades.in_words(each)
+    world.fees = {}                                          # it is written down
+    assert _results(world)[0]['costs'] == 5.74
+
+
+def test_an_exit_that_closed_two_trades_costs_each_its_part(world):
+    world.fees = {1: {'quantity': 10_000.0, 'fees': {'CAD': 2.0}}, 2: {'quantity': 40_000.0, 'fees': {'CAD': 4.0}}}
+    assert desk_trades._charged([(1, 10_000.0, 1.0), (2, 40_000.0, 0.25)], desk_trades.read_book(world.ask), world.ask) == pytest.approx(3.0)
+
+
+def test_what_opens_is_shown_its_fee_and_what_closes_does_not_wait_for_one(world):
+    fx = world.desk('fx')
+    _short_aud(fx)
+    fx('propose', 'AUDUSD', 'BUY', '--sectype', 'CASH', '--market', '--quantity', '49000')
+    assert ['--preview-fee' in words for words in world.sent if words[0] == 'propose'] == [True, False]
 
 
 # ── around it ────────────────────────────────────────────────────────────────

@@ -235,6 +235,7 @@ mmr/
 │   │   ├── recent.py, glance.py # what `mmr recent` and `mmr glance` tell, made of IB's bars and ticks (pure)
 │   │   ├── trading_windows.py # when each market trades, and its next two sessions (`market-hours --sessions`, a called LLM)
 │   │   ├── signal_log.py      # the strategies' signals in a small SQLite file, for the triggers
+│   │   ├── order_fees.py      # what IBKR charged for each execution, in a small SQLite file: read off the fills on every pulse, and no order waits for it
 │   │   ├── server_order_journal.py # the trader's order intents and reservations (SQLite)
 │   │   ├── market_session.py  # is this minute tradeable? (extended hours INCLUDED) — gates live bar dispatch
 │   │   ├── backtest_store.py  # BacktestStore + SweepStore — run history + parent sweep metadata
@@ -482,6 +483,8 @@ resolve EURUSD --sectype CASH # Resolve forex pair via IB (IDEALPRO)
 resolve MES --sectype FUT     # Every listed month of a future, with last trade date and multiplier
 portfolio                    # Current portfolio; marks rows the positions read does not report (`unconfirmed`), Return % is n/a for options and futures
 orders                       # Open orders
+fees 10916 11023             # What IBKR charged for these orders, in the currency it was charged in (a pair on a CAD account: in CAD)
+fees --proposal 118          # What the entry of a proposal would cost: a preview, nothing is placed (also `propose --preview-fee`)
 buy AMD --market --amount 100.0
 buy EUR --sectype CASH --market --quantity 20000  # Forex buy
 buy MET --expiration 2027-01 --market --quantity 1   # A future, by its contract month (or last trade date YYYY-MM-DD); also sell, propose, snapshot, universe add
