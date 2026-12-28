@@ -1279,6 +1279,11 @@ is an open line of the remediation record):
 - **So the sale back of a pair is an opening.** A direct `sell` of the 20,000
   was refused `Direct order rejected: require_proposal_approval is true ...`;
   the same sale needs `propose` and `approve`, and faces every opening gate.
+- **Since 2026-12-27 the amount of a currency trade is taken out of the figure
+  that the daily-loss check judges** (`docs/BEHAVIOUR.md`, "The amount of a
+  currency trade is no result of the day"). What follows holds for a trade made
+  outside MMR or before trader_service was last started. `mmr status` says at
+  what the day is judged while it is not IB's figure.
 - **After a conversion the daily-loss check can refuse every opening of the
   account.** The account's daily P&L, which is the figure the check reads,
   stood at about minus the notional of the purchase in the account's base

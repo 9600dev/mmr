@@ -97,6 +97,7 @@ pycron/pycron.py ──► Cron scheduler (db_backup, data_refresh_*, data_audit
 - **An input that applies and cannot be read refuses the opening** (`unevaluable:`): daily P&L, NetLiquidation, price, position, order history, exchange rate, leverage. `skipped:` means the check does not apply. Never fold the two together.
 - An opening that is sized or valued on a quote needs one that is live, not halted and at most `opening_quote_max_age_s` (60 s) old.
 - An opening in a currency the account holds none of is valued at IB's last price of its pair with the dollar, five days old at most (`pair_rate.py`). An exit never asks for it.
+- The daily loss is IBKR's figure of the account without the amounts of own currency trades, which IBKR books in it as a loss (a purchase) or a gain (a sale), and never better than what the account's worth has lost since the first of them (`currency_day.py`).
 - The order rate and the per-strategy cap count under the owner name that is stamped on the order.
 - With `require_proposal_approval` on, a direct order never carries the authority to open. `mmr close` only ever reduces.
 - While the trader knows that its picture of a position is behind (its own fill not yet reported, positions unread after a connect), an order waits up to 3 s before the account order lock and is then judged afresh.
@@ -270,6 +271,7 @@ mmr/
 │   │   ├── executor_account.py # pure: do the executor's holdings and intents belong to the account the trader states? (bind / rebind / unbound / mismatch)
 │   │   ├── quote_usability.py # pure: is this quote usable for an OPENING (received within the bound, after any recorded loss, LIVE, not halted)? + the setting's validator; asked by the server's opening paths (`Trader._opening_quote_gap`) and, through the RPC `get_opening_quote`, by `approve` and `to-market`
 │   │   ├── pair_rate.py       # pure: what a currency the account states no rate for is worth to an OPENING; pair_prices.py asks IB for the pair
+│   │   ├── currency_day.py    # pure: what the daily-loss check judges when a currency was traded (IB books the whole amount of it)
 │   │   ├── price_units.py     # pure: what a price of 1 is worth where IB quotes in hundredths (pence, cents); price_unit_registry.py keeps what IB said
 │   │   ├── position_picture.py # pure: is the broker's position report for an instrument behind this service's own fills (size told, signed gap, when the latest own fill was counted, when the gap last moved)? - one of the three states in which an order waits up to 3 s before the account order lock (the module is handed the bound and holds none)
 │   │   ├── direct_order_request.py # pure: does a direct order say two things at once (market AND a limit; a quantity of 0 AND an amount)? + the refusal's words and the note of the reading a reduction got
@@ -467,7 +469,8 @@ mmr                          # trader.cli_front:main (hands a database command t
 ```
 status                       # Service connectivity check; under its table, when the service states them: trader.yaml findings,
                              #   limits changed on the running service, the policy files in force, a gate with no trading filter,
-                             #   self-checks of the order path that failed, a daily loss that refuses every opening (`--json`:
+                             #   self-checks of the order path that failed, a daily loss that refuses every opening, a day that is not
+                             #   judged by IB's figure because a currency was traded (`--json`: daily_figure,
                              #   config_findings, risk_limits_changed, policy_files, trading_filter, failed_self_checks,
                              #   daily_loss_refuses_openings); a failed self-check that is guarded is
                              #   marked `guarded: the order went on` (`went_on: true` in its entry)

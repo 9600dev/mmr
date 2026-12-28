@@ -1587,6 +1587,10 @@ CLOCK_READS = {
         'checked_behind_until': (2, ARGUMENT, 'likewise, twice: the two postconditions of the question an order '
                                  'asks before the order lock (Trader._report_behind_until, guarded and counted)'),
     },
+    'trader.trading.currency_day': {
+        'checked_after_figures': (2, ARGUMENT, 'two of its postconditions compare the age of a trade and of an entry with the PARAMETER ``now``; '
+                                  'the clock is its caller\'s (Trader._picture_clock)'),
+    },
     'trader.trading.gateway_marker': {
         'MarkerWriter.write': (1, IDLE, 'read_at of what the writer saw. No MarkerWriter exists in a World: the '
                                'trader\'s half of the gateway recovery is off there (gateway_lost_after_s=0, '
@@ -1730,7 +1734,7 @@ WORLD_MODULES = (
     'trader.strategy.execution_intents', 'trader.strategy.execution_queue', 'trader.strategy.parameters',
     'trader.strategy.signal_handoff', 'trader.strategy.strategy_runtime', 'trader.trading',
     'trader.trading.approved_order', 'trader.trading.base_amount', 'trader.trading.book',
-    'trader.trading.config_findings', 'trader.trading.direct_order_request', 'trader.trading.emergency_quantity',
+    'trader.trading.config_findings', 'trader.trading.currency_day', 'trader.trading.direct_order_request', 'trader.trading.emergency_quantity',
     'trader.trading.execution_replay', 'trader.trading.executioner', 'trader.trading.executor_account',
     'trader.trading.exit_class', 'trader.trading.gate_decision',
     'trader.trading.gate_evidence', 'trader.trading.gate_valuation', 'trader.trading.gateway_marker',

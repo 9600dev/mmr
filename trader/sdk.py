@@ -6439,6 +6439,8 @@ class MMR:
             daily_loss_refuses_openings: {daily_pnl, max_daily_loss} - only
                 while the daily-loss check refuses every opening: the ACCOUNT's
                 figure it reads, which ``pnl`` is not
+            daily_figure: {ibkr, judged} - only while the check judges another
+                figure than IB's, because a currency was traded
             streaming: int (count of contracts being streamed)
             pending_proposals: int
         """
@@ -6482,6 +6484,8 @@ class MMR:
                 result['unsettled_reservations'] = svc_status['unsettled_reservations']
             if isinstance(svc_status.get('daily_loss_refuses_openings'), dict):
                 result['daily_loss_refuses_openings'] = svc_status['daily_loss_refuses_openings']
+            if isinstance(svc_status.get('daily_figure'), dict):
+                result['daily_figure'] = svc_status['daily_figure']
         except Exception:
             pass
 

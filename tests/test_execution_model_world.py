@@ -2791,7 +2791,8 @@ def test_every_clock_read_on_the_order_path_is_the_worlds_or_on_the_reviewed_lis
     # functions, one of them in a module of its own. Nothing of an order reads them.)
     # (99, 76, 28 until 2026-12-27: what the broker charged for each execution, written down on a pulse: four
     # reads in two functions of a module of its own. Nothing of an order reads them.)
-    assert (sum(count for count, _kind, _why in entries), len(entries), len(CLOCK_READS)) == (103, 78, 29)
+    # (103, 78, 29 until later that day: a contract's argument called ``now``, twice, in the module of a currency trade's day.)
+    assert (sum(count for count, _kind, _why in entries), len(entries), len(CLOCK_READS)) == (105, 79, 30)
     # What is on the list as "no clock: a parameter" is spelt as a contract's argument (``_.now``,
     # ``_.today``) at least as often as it is counted. (A real ``datetime.now()`` in one of those
     # functions would be one read MORE than is reviewed, and fail above.)

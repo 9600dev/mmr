@@ -30,6 +30,7 @@ from trader.data.order_fees import OrderFees
 from trader.data.universe import Universe, UniverseAccessor
 from trader.trading.approved_order import ExitReason, mint_approved_order
 from trader.trading.base_amount import NO_RATE, local_amount
+from trader.trading import currency_day
 from trader.trading.config_findings import (
     MARKET_DATA_TYPE, NOT_A_MARKET_DATA_TYPE, NOT_A_QUOTE_AGE, QUOTE_AGE, TIER_REFUSAL, Finding, held_findings, refusal_text, usable_threshold,
 )
@@ -1146,6 +1147,7 @@ class Trader():
         # including positions closed by other clients before this process ran.
         self._account_pnl_lock = threading.RLock()
         self._account_pnl_subscription: Optional[_AccountPnLSubscription] = None
+        self._currency_day: currency_day.Day = currency_day.NONE     # beside it, under its lock
         # The main event loop, captured on connect(). Used when IB callbacks
         # fire on threads other than the loop thread.
         self._main_loop: Optional[asyncio.AbstractEventLoop] = None
@@ -1894,7 +1896,8 @@ class Trader():
             # new order, and for no order a connection loads).
             self._own_orders_listed()
             for event, note in ((_ev, self._own_order_reported), (exec_event, self._own_order_reported),
-                                (self.client.ib.newOrderEvent, self._own_order_sent)):
+                                (self.client.ib.newOrderEvent, self._own_order_sent),
+                                (exec_event, self._currency_trade_filled)):
                 try:
                     event.disconnect(note)
                 except Exception:
@@ -5904,6 +5907,7 @@ class Trader():
         if lock is None:
             return
         with lock:
+            self._currency_day = currency_day.after_break(self.__dict__.get('_currency_day', currency_day.NONE))
             subscription = self._account_pnl_subscription
             self._account_pnl_subscription = None
             if subscription is None:
@@ -6000,6 +6004,7 @@ class Trader():
                         subscription.pending.append((pnl, value))
                     elif pnl is subscription.pnl:
                         subscription.value = value
+                        self._note_the_day(pnl, value)
 
             subscription.callback = observe
             try:
@@ -6011,20 +6016,83 @@ class Trader():
                 for pnl, value in subscription.pending:
                     if pnl is subscription.pnl:
                         subscription.value = value
+                        self._note_the_day(pnl, value)
                 subscription.pending.clear()
             except Exception as ex:
                 if self._account_pnl_subscription is subscription:
                     self._invalidate_account_pnl()
                 logging.warning('account PnL subscription unavailable: %s', ex)
 
+    # ── what a currency trade does to that figure (trader/trading/currency_day.py): noted on the broker's events, asked where the
+    # daily loss is read. Whatever fails here leaves IBKR's figure as it is, which is what was judged before.
+
+    def _account_worth(self) -> Optional[float]:
+        """The pinned account's NetLiquidation, by the row that ``gather_risk_inputs`` takes. None: it carries no number."""
+        for row in self.client.ib.accountValues():
+            if row.tag == 'NetLiquidation' and row.currency != 'BASE' and (not row.account or row.account == self.ib_account):
+                return account_money(row.value)
+        return None
+
+    def _note_the_day(self, pnl: PnL, figure: Optional[float]) -> None:
+        """IBKR told its figures of the day. Never raises."""
+        if figure is None:
+            return
+        try:
+            was = self.__dict__.get('_currency_day', currency_day.NONE)
+            day = self._currency_day = currency_day.after_figures(
+                was, figure, pnl.realizedPnL, pnl.unrealizedPnL, self._account_worth(), self._picture_clock())
+            before, now = currency_day.total(was.standing), currency_day.total(day.standing)
+            if abs(now - before) >= currency_day.SLIGHT:
+                logging.info("IBKR's daily figure of the account, %.2f, holds %.2f for currency trades (it was %.2f): that is their amount and no "
+                             'result, and the daily-loss check does not count it', figure, now, before)
+        except Exception as ex:
+            self._currency_day = currency_day.NONE
+            logging.warning("what currency trades did to IBKR's daily figure could not be told (%s); the figure is judged as it stands", _named(ex))
+
+    def _currency_trade_filled(self, trade: Any, fill: Any) -> None:
+        """execDetailsEvent: an order of this client was filled (what a connection loads as history is not told by it). Never raises."""
+        try:
+            contract, execution = fill.contract, fill.execution
+            if contract.secType != 'CASH' or execution.acctNumber != self.ib_account:
+                return
+            quantity, price, side = num(execution.shares), num(execution.price), {'BOT': -1.0, 'SLD': 1.0}[execution.side]
+            rates = self.fx_rates_to_base()
+            each = price * rates[contract.currency] if contract.currency in rates else rates.get(contract.symbol)
+            with self._account_pnl_lock:
+                # With no rate for either currency its amount is not known: no more than the account is worth, then.
+                amount = quantity * each if each is not None else self._account_worth() or 0.0
+                self._currency_day = currency_day.after_trade(self.__dict__.get('_currency_day', currency_day.NONE), side * amount, self._picture_clock())
+        except Exception as ex:
+            logging.warning("a currency trade could not be noted (%s): if IBKR's daily figure has its whole amount in it, the daily-loss check counts it", _named(ex))
+
+    def _daily_result(self, figure: float) -> float:
+        """What the daily-loss check judges where IBKR tells ``figure``. Never raises."""
+        day = self.__dict__.get('_currency_day', currency_day.NONE)
+        if day.since is None and not day.standing:
+            return figure
+        try:
+            return currency_day.judged(day, figure, self._account_worth())
+        except Exception as ex:
+            logging.warning("the day's result could not be told from IBKR's figure and currency trades (%s); the figure is judged as it stands", _named(ex))
+            return figure
+
+    def _daily_figure_and_result(self) -> Optional[dict]:
+        """``{'ibkr', 'judged'}`` while the two differ, for ``status()``. Never raises."""
+        try:
+            with self._account_pnl_lock:
+                judged, evaluable = self._read_account_daily_pnl()
+                figure = self._account_pnl_subscription.value if evaluable and self._account_pnl_subscription is not None else None
+            return None if figure is None or abs(figure - judged) < currency_day.SLIGHT else {'ibkr': round(figure, 2), 'judged': round(judged, 2)}
+        except Exception as ex:
+            logging.debug("IBKR's daily figure could not be set beside the one that is judged: %s", ex)
+            return None
+
     def _daily_loss_refusing_openings(self) -> Optional[dict]:
         """``{'daily_pnl', 'max_daily_loss'}`` while the daily-loss check
         refuses every opening of the account, else None. For ``status()``.
 
         The check reads the ACCOUNT's figure, which nothing showed: `mmr
-        status` adds up the positions'. IB counts a currency purchase as a
-        loss of its whole amount, so the two can be far apart, and every
-        opening was refused with nothing in the status that said why."""
+        status` adds up the positions', and the two can be far apart."""
         try:
             gate = self.risk_gate
             daily_pnl, evaluable = self._read_account_daily_pnl()
@@ -6037,7 +6105,8 @@ class Trader():
             return None
 
     def _read_account_daily_pnl(self) -> tuple[float, bool]:
-        """Read one coherent callback checkpoint, without requesting data."""
+        """Read one coherent callback checkpoint, without requesting data: IBKR's figure, without what currency trades put into it
+        and with what they lost (``_daily_result``)."""
         lock = getattr(self, '_account_pnl_lock', None)
         if lock is None:
             return 0.0, False
@@ -6046,7 +6115,7 @@ class Trader():
             if (subscription is None or subscription.value is None
                     or not self._account_pnl_is_current(subscription)):
                 return 0.0, False
-            return subscription.value, True
+            return self._daily_result(subscription.value), True
 
     def gather_risk_inputs(self) -> RiskInputs:
         """Read the account state the risk gate needs, marking per-field
@@ -12056,6 +12125,9 @@ class Trader():
         _daily_loss = self._daily_loss_refusing_openings()
         if _daily_loss is not None:
             status['daily_loss_refuses_openings'] = _daily_loss
+        _daily_figure = self._daily_figure_and_result()
+        if _daily_figure is not None:
+            status['daily_figure'] = _daily_figure
         # Policy a client needs BEFORE it does something irreversible (e.g.
         # cancelling an order it means to replace): the effective value in
         # this process, env overrides included.

@@ -4164,6 +4164,8 @@ def _dispatch(mmr: MMR, args: argparse.Namespace) -> bool:
                     result.update(login_account_stated(_raw_status))
                     if daily_loss_line(_raw_status) is not None:
                         result['daily_loss_refuses_openings'] = _raw_status['daily_loss_refuses_openings']
+                    if daily_figure_line(_raw_status) is not None:
+                        result['daily_figure'] = _raw_status['daily_figure']
                 except Exception:       # noqa: BLE001 - one more thing status could not read
                     _journal_block = None
                     _configuration = {}
@@ -4216,6 +4218,8 @@ def _dispatch(mmr: MMR, args: argparse.Namespace) -> bool:
                 _daily_loss = daily_loss_line(result)
                 if _daily_loss is not None:
                     console.print(f'\n[bold yellow]Daily loss:[/bold yellow] {escape(_daily_loss)}.')
+                elif (_day := daily_figure_line(result)) is not None:
+                    console.print(f'\n[bold]Daily loss:[/bold] {escape(_day)}.')
                 _login_row = login_account_row(result)
                 if _login_row is not None:
                     console.print(f'\n[bold red]IB account:[/bold red] {escape(_login_row[1])}')
@@ -4716,10 +4720,11 @@ def _bare_shares_note(symbol: str, left: float) -> str:
             f'`mmr protect {symbol} --stop PRICE` (or --trail PERCENT) places one')
 
 
-# Said where a trade of a currency pair is proposed and where one was sent: the
-# refusals it can lead to come later, on orders that have nothing to do with it.
-CURRENCY_DAY_NOTE = ("IB counts a currency trade in the account's daily loss, for about its whole amount: past max_daily_loss "
-                     'every new position is refused for the rest of the day, selling the currency back included '
+# Said where a trade of a currency pair is proposed and where one was sent: what
+# can come of it comes later, on orders that have nothing to do with it.
+CURRENCY_DAY_NOTE = ("IB puts the whole amount of a currency trade into the account's daily figure for a while. The daily-loss check takes it "
+                     'out again, and counts what the trade really won or lost. It cannot for one that was filled before the trader last '
+                     'started or was made elsewhere: a purchase can then refuse every new position until IB takes it out itself '
                      '(exits still go out; `mmr status` says so while it lasts)')
 
 
@@ -11107,9 +11112,23 @@ def daily_loss_line(raw: Any) -> Optional[str]:
         figure, limit = float(stated['daily_pnl']), float(stated['max_daily_loss'])     # type: ignore[index]
     except (TypeError, KeyError, ValueError):
         return None
-    return (f'every new position is refused: IB puts the account at {figure:,.2f} for the day, past max_daily_loss '
-            f'{limit:,.0f} (account base currency). Exits still go out. A currency trade of today counts as '
-            f'a loss of about its whole amount')
+    ours = daily_figure_line(raw)
+    return (f'every new position is refused: the account is at {figure:,.2f} for the day, past max_daily_loss '
+            f'{limit:,.0f} (account base currency). Exits still go out. '
+            + (ours or 'If a currency was bought elsewhere, or before the trader last started, IB can have its whole amount in that figure for a while'))
+
+
+def daily_figure_line(raw: Any) -> Optional[str]:
+    """What `mmr status` says while the daily-loss check judges another figure
+    than IB's (currency trades: trader/trading/currency_day.py); None
+    otherwise. Pure."""
+    stated = raw.get('daily_figure') if isinstance(raw, dict) else None
+    try:
+        ibkr, judged = float(stated['ibkr']), float(stated['judged'])                   # type: ignore[index]
+    except (TypeError, KeyError, ValueError):
+        return None
+    return (f"The day is judged at {judged:,.2f}, and not at IB's {ibkr:,.2f}: IB has the amounts of currency trades in it, or leaves out "
+            'what they lost')
 
 
 def failed_self_checks_in(raw: Any) -> dict:

@@ -901,6 +901,13 @@ an empty local fill history do not establish the account's daily total. Missing,
 invalid or sentinel values make this input unevaluable and refuse openings;
 they do not refuse reductions.
 
+What is judged is that figure without the amounts of this service's own currency trades (the owner, 2026-12-27;
+`trader/trading/currency_day.py`). IBKR puts the whole amount of the first trade in a currency pair into it for a
+while, a purchase as a loss and a sale as a gain, and never what the trade won or lost. An amount is taken out only
+where `daily - realized - unrealized` moved within seconds of an own currency fill and by no more than its amount.
+From the first own currency fill on, the day is also measured by the change of NetLiquidation since, and the worse of
+the two is judged. An account in which this process has seen no currency fill is judged by IBKR's figure as it is.
+
 Disconnect, reconnect and upstream-loss boundaries revoke the previous PnL
 receipt before waiting or cleaning up. The replacement subscription must
 receive its own callback, including when IB reports that data was maintained.

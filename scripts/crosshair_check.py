@@ -697,6 +697,14 @@ TARGETS = [
     ("trader.trading.position_picture.checked_after_own_fill", 60),
     ("trader.trading.position_picture.checked_after_position_message", 60),
     ("trader.trading.position_picture.checked_behind_until", 60),
+    # currency_day (2026-12-27): what the daily-loss check judges when a currency was traded. The clauses: with no own
+    # currency trade the figure is IBKR's and no entry comes into being; a trade alone changes nothing that is judged; what is
+    # judged is never better than IBKR's figure without the purchases in it, never better at all where the account's worth is
+    # not known, and never better than that worth bears out. The measured evening and the simulated market are
+    # tests/test_currency_day.py.
+    ("trader.trading.currency_day.checked_after_figures", 60),
+    ("trader.trading.currency_day.checked_after_trade", 60),
+    ("trader.trading.currency_day.checked_judged", 60),
 ]
 
 
