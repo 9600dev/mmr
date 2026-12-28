@@ -1,17 +1,25 @@
 """How much of a currency pair the account holds: what this service's own orders have bought and sold of it.
 
-IBKR's list of positions leaves out the FIRST trade in a pair and has every later one. Measured on the paper gateway on
-2026-12-27: 300 EUR.USD bought and sold again are listed as -300, 700 AUD.USD that were sold, bought, bought and sold as
-+700, and 49,000 that were bought and sold again as -49,000 - each of them an account that holds nothing of the pair.
+IBKR's list of positions has what was traded in a pair since some moment, WITHOUT the first of those trades, and nothing of
+what was before. Measured on the paper gateway on 2026-12-27 and 28, on the trader's connection and on fresh ones alike:
+300 EUR.USD bought and sold again are listed as -300; 49,000 AUD.USD bought and sold again as -49,000; 700 bought are not
+listed, 300 more are listed as 300, and when all 1,000 are sold it says -700. After the nightly restart the list is empty.
 An order against such a row was taken for one that REDUCES, and what reduces faces no gate: 49,000 could have been bought
 with no approval, whatever the account had lost. And what was really held was not listed, so the order that closed it
 was taken for one that OPENS, and was refused whenever an opening is.
 
 The record of the orders (``order_lifecycle``) is durable, knows every fill of an own order and is complete across
-restarts: on the same evening it added up to nothing in both pairs, over 27 orders of five weeks. So a pair is held as
-that record says, where there is a fill of it. Not where there is none, nor where one of the orders is in doubt (its
-filled quantity is not known, or it was working when the connection was lost and nothing has been said of it since):
-then IBKR's row is taken, as before.
+restarts: on the same evening it added up to nothing in both pairs, over 27 orders of five weeks.
+
+THE RULE. IBKR's row is its own omission, and the pair is held as the record says, where the row is what the own orders
+after some moment add up to (after the last one: nothing). Where it is not, something of the pair was traded elsewhere
+(TWS, another API client), and the record knows a part alone: IBKR's row counts, as before, and the record only where it
+says more on the same side. So what reduces a holding by IBKR's word is an exit still, but against a row that is an omission.
+IBKR's row counts also where there is no own fill in the pair, and where one of the orders is in doubt (its filled quantity
+is not known, or it was working when the connection was lost and nothing has been said of it since).
+
+LEFT. A pair that was bought elsewhere and sold here to the last unit reads as sold short by that amount: IBKR lists
+nothing then, as it does for a real short of one trade. What it changes is that buying it back is no opening.
 """
 from __future__ import annotations
 
@@ -22,50 +30,58 @@ import deal
 from trader.trading.position_picture import in_step, readable
 
 
-#: The statuses of the record after which nothing more of an order is filled.
-ENDED = frozenset({'Filled', 'Cancelled', 'ApiCancelled', 'Inactive'})
-
-
 class OwnOrder(NamedTuple):
     """An order of this service on the pair."""
     buys: bool
     filled: float
     certain: bool                    # what it has filled is known, and known to be all there is of it by now
+    at: float = 0.0                  # when it was filled
+
+
+def signed(order: OwnOrder) -> float:
+    return order.filled if order.buys else -order.filled
 
 
 def net_of(orders: Tuple[OwnOrder, ...]) -> Optional[float]:
-    """Bought less sold; None: nothing of it was filled, or it cannot be told."""
+    """Bought less sold; None: it cannot be told."""
     net, turned = 0.0, 0.0
     for order in orders:
         if not order.certain or not readable(order.filled) or order.filled < 0.0:
             return None
-        net += order.filled if order.buys else -order.filled
+        net += signed(order)
         turned += order.filled
-    if turned == 0.0:
-        return None
     return 0.0 if in_step(net, turned) else net
+
+
+def is_an_omission(told: float, orders: Tuple[OwnOrder, ...]) -> bool:
+    """``told`` is what the orders after some moment add up to: IBKR's list, without the first trade and what was before."""
+    since, turned = 0.0, abs(told)
+    for order in sorted(orders, key=lambda each: each.at, reverse=True):
+        if in_step(told - since, turned):
+            return True
+        since += signed(order)
+        turned += order.filled
+    return False                     # all of them, or something else besides
 
 
 def held(told: float, orders: Tuple[OwnOrder, ...]) -> float:
     """What the account holds of the pair, where IBKR's list says ``told``."""
     net = net_of(orders)
-    return told if net is None else net
-
-
-def _turned(orders: Tuple[OwnOrder, ...], buys: bool) -> float:
-    """What the orders of one side have filled, and a little more: the sum is made in another order here."""
-    return sum((order.filled for order in orders if order.buys is buys), 0.0) + 1e-9 * (1.0 + sum((order.filled for order in orders), 0.0))
+    if net is None:
+        return told
+    return net if is_an_omission(told, orders) or net * told > 0.0 and abs(net) > abs(told) else told
 
 
 def _bounded(orders: Tuple[OwnOrder, ...]) -> bool:
-    return all(readable(order.filled) and 0.0 <= order.filled < 1e12 for order in orders)
+    return all(readable(order.filled) and 0.0 <= order.filled < 1e12 and readable(order.at) for order in orders)
 
 
-@deal.pre(lambda told, orders: readable(told) and _bounded(orders))
-@deal.ensure(lambda _: bool(_.orders) or _.result == _.told)
+@deal.pre(lambda told, orders: readable(told) and abs(told) < 1e12 and _bounded(orders))
+# IBKR's word or the record's, and nothing else.
+@deal.ensure(lambda _: _.result == _.told or _.result == net_of(_.orders))
 @deal.ensure(lambda _: all(order.certain for order in _.orders) or _.result == _.told)
-# Never more than was bought, on the one side, nor than was sold, on the other - unless it is IBKR's own word.
-@deal.ensure(lambda _: _.result == _.told or -_turned(_.orders, False) <= _.result <= _turned(_.orders, True))
+# What is held by IBKR's word is held, on that side and no less of it, unless its word is an omission.
+@deal.ensure(lambda _: is_an_omission(_.told, _.orders) or (_.result >= _.told if _.told > 0.0 else _.result <= _.told))
 @deal.safe
 def checked_held(told: float, orders: Tuple[OwnOrder, ...]) -> float:
     """The contracted form, for CrossHair and the tests; nothing under trader/ calls it."""

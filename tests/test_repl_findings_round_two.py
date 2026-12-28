@@ -794,7 +794,7 @@ def test_a_currency_trade_says_what_it_does_to_the_day_s_loss(screen, monkeypatc
     cli._handle_propose(_recording_sdk(), cli.build_parser().parse_args(
         ['propose', 'EUR', 'BUY', '--market', '--quantity', '20', '--sectype', sec_type]))
     for text in (reply, ' '.join(screen.getvalue().split())):
-        assert ("in the account's daily loss" in text) is said, text
+        assert ("into the account's daily figure" in text) is said, text
 
 
 # ── without the REPL ─────────────────────────────────────────────────────────

@@ -4373,7 +4373,8 @@ class Trader():
             rows = [row for row in self.order_tracker.marked_snapshot() if row['conId'] == conid and row['account'] == self.ib_account]
             orders = tuple(pair_holding.OwnOrder(
                 {'BUY': True, 'SELL': False}[row['action']], float(row['filled']),
-                bool(row.get('fillQuantityKnown', True)) and not row.get('identityAmbiguous') and (row['status'] in pair_holding.ENDED or bool(row['observedSinceReplay'])))
+                bool(row.get('fillQuantityKnown', True)) and not row.get('identityAmbiguous') and (row['status'] in self._TERMINAL_STATUSES or bool(row['observedSinceReplay'])),
+                dt.datetime.fromisoformat((row.get('execution') or {}).get('time') or row['observed_at']).timestamp())
                 for row in rows)
             return pair_holding.held(told, orders)
         except Exception as ex:
