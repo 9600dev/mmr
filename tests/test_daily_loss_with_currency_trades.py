@@ -241,6 +241,18 @@ def test_a_file_that_cannot_be_read_or_written_costs_nothing_but_itself(trader, 
     assert judged(trader) == pytest.approx(-56.1, abs=0.1)
 
 
+def test_an_amount_is_said_when_it_comes_and_when_it_goes_and_not_when_the_rate_moves_it(trader, caplog):
+    caplog.set_level(logging.INFO)
+    trader.tell(0.0)
+    trader._currency_trade_filled(*filled('SLD', 20_000, 0.65))
+    trader.tell(18_653.2, worth=89_997.1)
+    for step in range(1, 6):
+        trader.tell(18_653.2 + 3.0 * step, worth=89_997.1, after=180.0)
+    trader.tell(0.0, worth=89_997.1, after=180.0)
+    said = [line.getMessage().partition(', holds ')[2].partition(' for currency trades')[0] for line in caplog.records if ', holds ' in line.getMessage()]
+    assert said == ['18653.20', '0.00']
+
+
 def test_what_the_status_says():
     figure = {'daily_figure': {'ibkr': 18_653.2, 'judged': -2.9}}
     assert "at -2.90, and not at IB's 18,653.20" in cli.daily_figure_line(figure)

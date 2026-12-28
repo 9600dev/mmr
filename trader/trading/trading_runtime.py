@@ -6128,7 +6128,7 @@ class Trader():
                 was, figure, pnl.realizedPnL, pnl.unrealizedPnL, self._account_worth(), self._picture_clock())
             self._keep_the_day()
             before, now = currency_day.total(was.standing), currency_day.total(day.standing)
-            if abs(now - before) >= currency_day.SLIGHT:
+            if [entry.at for entry in was.standing] != [entry.at for entry in day.standing]:        # and not that the rate has moved one
                 logging.info("IBKR's daily figure of the account, %.2f, holds %.2f for currency trades (it was %.2f): that is their amount and no "
                              'result, and the daily-loss check does not count it', figure, now, before)
         except Exception as ex:
