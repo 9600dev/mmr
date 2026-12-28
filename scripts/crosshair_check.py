@@ -705,6 +705,9 @@ TARGETS = [
     ("trader.trading.currency_day.checked_after_figures", 60),
     ("trader.trading.currency_day.checked_after_trade", 60),
     ("trader.trading.currency_day.checked_judged", 60),
+    # pair_holding (2026-12-28): what is held of a currency pair, by the own fills. IBKR's word where there is no order or one is
+    # in doubt; otherwise never more than was bought, nor than was sold. tests/test_pair_holding.py has the measured rows.
+    ("trader.trading.pair_holding.checked_held", 60),
 ]
 
 

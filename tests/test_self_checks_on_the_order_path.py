@@ -196,6 +196,10 @@ SELF_CHECKS = {
     # them (the Trader runs the plain ones, on the broker's events and in Trader._daily_result, each inside its own guard:
     # what fails there leaves IBKR's figure), so no order meets them.
     'trader/trading/currency_day.py': ('checked_after_figures', 'checked_after_trade', 'checked_judged'),
+    # checked_held - 2026-12-28: what is held of a currency pair, by this service's own fills. The contracted form that CrossHair
+    # and tests/test_pair_holding.py ask; nothing under trader/ calls it (Trader._held_of_a_pair runs the plain one, inside its own
+    # guard: what fails there leaves IBKR's list), so no order meets it.
+    'trader/trading/pair_holding.py': ('checked_held',),
     'trader/trading/pair_rate.py': ('checked_rate_to_base', 'checked_base_per_dollar'),
     # checked_money_multiplier - Cluster L (2026-12-23): what a price of 1 makes one unit worth where
     # IB quotes in hundredths. The contracted form that CrossHair and tests/test_prices_in_hundredths.py

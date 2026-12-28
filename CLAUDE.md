@@ -93,7 +93,7 @@ pycron/pycron.py ──► Cron scheduler (db_backup, data_refresh_*, data_audit
 **Event store**: `trader/data/event_store.py` records trading events (signals, orders, fills, rejections) in DuckDB for audit trail and risk gate lookback. All writes and queries use the atomic `DuckDBConnection.execute`/`execute_atomic` APIs — earlier versions leaked connections on the hot path.
 
 **Risk gate** (`trader/trading/risk_gate.py`; the whole story in `docs/BEHAVIOUR.md`):
-- **Only opening orders are judged.** `Trader.order_reduces_exposure()` classifies an order against the live broker position: a SELL against any long, or a BUY against any short, is an exit whatever its size. `Trader.split_for_order()` is the one place that decides how much of an order opens; the part beyond the position is a separate, gated opening.
+- **Only opening orders are judged.** `Trader.order_reduces_exposure()` classifies an order against the live broker position (of a currency pair: against what MMR's own fills add up to, `pair_holding.py`, because IBKR's list leaves out the first trade in it): a SELL against any long, or a BUY against any short, is an exit whatever its size. `Trader.split_for_order()` is the one place that decides how much of an order opens; the part beyond the position is a separate, gated opening.
 - **An input that applies and cannot be read refuses the opening** (`unevaluable:`): daily P&L, NetLiquidation, price, position, order history, exchange rate, leverage. `skipped:` means the check does not apply. Never fold the two together.
 - An opening that is sized or valued on a quote needs one that is live, not halted and at most `opening_quote_max_age_s` (60 s) old.
 - An opening in a currency the account holds none of is valued at IB's last price of its pair with the dollar, five days old at most (`pair_rate.py`). An exit never asks for it.
@@ -271,6 +271,7 @@ mmr/
 │   │   ├── executor_account.py # pure: do the executor's holdings and intents belong to the account the trader states? (bind / rebind / unbound / mismatch)
 │   │   ├── quote_usability.py # pure: is this quote usable for an OPENING (received within the bound, after any recorded loss, LIVE, not halted)? + the setting's validator; asked by the server's opening paths (`Trader._opening_quote_gap`) and, through the RPC `get_opening_quote`, by `approve` and `to-market`
 │   │   ├── pair_rate.py       # pure: what a currency the account states no rate for is worth to an OPENING; pair_prices.py asks IB for the pair
+│   │   ├── pair_holding.py    # pure: what is held of a currency pair, by the own fills
 │   │   ├── currency_day.py    # pure: what the daily-loss check judges when a currency was traded (IB books the whole amount of it)
 │   │   ├── price_units.py     # pure: what a price of 1 is worth where IB quotes in hundredths (pence, cents); price_unit_registry.py keeps what IB said
 │   │   ├── position_picture.py # pure: is the broker's position report for an instrument behind this service's own fills (size told, signed gap, when the latest own fill was counted, when the gap last moved)? - one of the three states in which an order waits up to 3 s before the account order lock (the module is handed the bound and holds none)

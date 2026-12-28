@@ -1272,6 +1272,9 @@ none is an escalation by itself):
 **A currency pair** (seen on the paper gateway on 2026-12-19 with EUR.USD, on
 an account whose base currency is CAD; none of it is repaired, and each point
 is an open line of the remediation record):
+- **Since 2026-12-28 a pair is held as MMR's own fills say**, and closing it is
+  an exit (`docs/BEHAVIOUR.md`, "A currency pair is held as this service's own
+  fills say"). The points below hold for a pair that was traded outside MMR.
 - **The broker's position list did not mirror the pair's fill.** After BUY
   20,000 EUR at market had filled, the list told the pair's size as 0 just
   before and just after the fill, and the size that reflects the purchase

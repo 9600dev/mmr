@@ -50,6 +50,7 @@ from trader.trading.order_identity import order_identity, placed_by
 from trader.trading.order_status import ACTIVE as _WORKING_ROW_STATUSES
 from trader.trading.reduction_capacity import WorkingOrder, exits_exceeding_position, restorable_quantity
 from trader.trading import order_reference
+from trader.trading import pair_holding
 from trader.trading import position_picture
 from trader.trading.order_reference import checked_stamped_owner, split_order_reference, stamped_owner
 from trader.trading.order_split import SplitPlan, split_order
@@ -4344,6 +4345,8 @@ class Trader():
             if c is not None and int(getattr(c, 'conId', 0) or 0) == conid:
                 without_size = without_size or getattr(p, 'position', 0.0) is None
                 total += float(getattr(p, 'position', 0.0) or 0.0)
+        if conid in self._pairs():
+            total = self._held_of_a_pair(conid, total)
         # What this read said, for a caller that asks in the same synchronous
         # stretch (_position_was_read_for). A note and nothing else.
         _POSITION_AS_READ.set((conid, total))
@@ -4352,6 +4355,45 @@ class Trader():
         # order is given before the order lock (_position_picture_behind).
         _ROW_WITHOUT_SIZE.set(conid if without_size else None)
         return total
+
+    # ── a currency pair is held as this service's own fills say (trader/trading/pair_holding.py): IBKR's list of positions leaves
+    # out the first trade in it. Everything else is held as IBKR says.
+
+    def _pairs(self) -> set:
+        """The conIds that are known to be currency pairs: an order named one, or IBKR's list has one."""
+        return self.__dict__.setdefault('_pairs_seen', set())
+
+    def _note_a_pair(self, contract: Any) -> None:
+        if str(getattr(contract, 'secType', '') or '').upper() == 'CASH' and (conid := _conid_or_none(contract)):
+            self._pairs().add(conid)
+
+    def _held_of_a_pair(self, conid: int, told: float) -> float:
+        """What is held of the pair, where IBKR's list says ``told``. Never raises: what cannot be told is IBKR's word."""
+        try:
+            rows = [row for row in self.order_tracker.marked_snapshot() if row['conId'] == conid and row['account'] == self.ib_account]
+            orders = tuple(pair_holding.OwnOrder(
+                {'BUY': True, 'SELL': False}[row['action']], float(row['filled']),
+                bool(row.get('fillQuantityKnown', True)) and not row.get('identityAmbiguous') and (row['status'] in pair_holding.ENDED or bool(row['observedSinceReplay'])))
+                for row in rows)
+            return pair_holding.held(told, orders)
+        except Exception as ex:
+            logging.warning("what is held of the currency pair conId %s could not be told from this service's own orders (%s); IBKR's list is "
+                            'taken, which leaves out the first trade in it', conid, _named(ex))
+            return told
+
+    def _pairs_as_filled(self, positions: List[Position]) -> List[Position]:
+        """IBKR's rows, those of currency pairs with the size that is held; one of which nothing is held is left out."""
+        said = []
+        for row in positions:
+            if str(getattr(row.contract, 'secType', '') or '').upper() == 'CASH' and row.position is not None:
+                self._note_a_pair(row.contract)
+                told = float(row.position)
+                size = self._held_of_a_pair(int(row.contract.conId or 0), told)
+                if size == 0.0:
+                    continue
+                row = row if size == told else replace(row, position=size)
+            said.append(row)
+        return said
 
     def _opening_position(self, conid: int) -> Optional[float]:
         """The signed position an OPENING order on ``conid`` is valued
@@ -4461,6 +4503,7 @@ class Trader():
         """
         # Until the read below has answered, nothing was read as opening.
         self._classified_as_opening = False
+        self._note_a_pair(contract)
         try:
             conid = int(getattr(contract, 'conId', 0) or 0)
             qty = float(quantity or 0.0)
@@ -4576,6 +4619,7 @@ class Trader():
         makes the whole quantity an opening, a quantity makes the plan empty
         (BUG-249: the splitter raised instead).
         """
+        self._note_a_pair(contract)
         try:
             conid = int(getattr(contract, 'conId', 0) or 0)
             qty = float(quantity or 0.0)
@@ -5248,8 +5292,8 @@ class Trader():
         is every instrument that has not just filled - nothing is asked at
         all. Dictionary and attribute reads and one clock reading: no broker
         read, no position read."""
-        if getattr(self, '_positions_synced_ib', None) is not self.client.ib:
-            return None
+        if getattr(self, '_positions_synced_ib', None) is not self.client.ib or conid in self._pairs():
+            return None                 # a pair is held as the fills say, and its report would be waited for in vain
         picture = self._picture_of(conid)
         if picture.gap == 0.0 or _PICTURE_QUESTION_FAILED.get():
             return None
@@ -12428,7 +12472,7 @@ class Trader():
                 account=self.ib_account
             ) if self.ib_account else ib.positions()
             if positions:
-                return [p for p in positions if p.account == self.ib_account]
+                return self._pairs_as_filled([p for p in positions if p.account == self.ib_account])
             # Empty. Once this connection has completed a positions sync, empty
             # is the ANSWER: the account is flat. The cache below is never
             # cleared, so falling back to it here reported a position that was
@@ -12440,7 +12484,7 @@ class Trader():
                 return []
         except Exception as ex:
             logging.warning('ib.positions() failed, using cache: %s', ex)
-        return [p for p in self.portfolio.get_positions() if p.account == self.ib_account]
+        return self._pairs_as_filled([p for p in self.portfolio.get_positions() if p.account == self.ib_account])
 
     def _exit_report_fields(self, trade) -> dict:
         """What the report on working exits larger than the position reads
