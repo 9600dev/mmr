@@ -4731,9 +4731,13 @@ def left_without_an_exit(replaced, sent) -> float:
     return left if math.isfinite(left) and size > 0 and left > 0 else 0.0
 
 
-def _bare_shares_note(symbol: str, left: float) -> str:
-    return (f'{figure_in_full(left)} {symbol} that had a working exit have none now: '
-            f'`mmr protect {symbol} --stop PRICE` (or --trail PERCENT) places one')
+def _bare_shares_note(symbol: str, left: float, short: bool = False, con_id: Optional[int] = None) -> str:
+    """``con_id``: of an option or a future, which `protect` knows by nothing else."""
+    named = symbol if con_id is None else f'--conid {con_id}'
+    said = f'{figure_in_full(left)} {symbol} that had a working exit have none now: '
+    if short:
+        return said + f'`mmr protect {named} --stop PRICE --action BUY` (or --trail PERCENT) places one'
+    return said + f'`mmr protect {named} --stop PRICE` (or --trail PERCENT) places one'
 
 
 # Said where a trade of a currency pair is proposed and where one was sent: what
@@ -4933,7 +4937,7 @@ def _print_trade_result(result, action: str, symbol: str, mmr=None, more: Sequen
         # only: `protect` takes a ticker.
         left_bare = left_without_an_exit(replaced, _order_size_placed(result.obj))
         if left_bare and not _json_mode and getattr(getattr(result.obj, 'contract', None), 'secType', '') == 'STK':
-            notes.append(_bare_shares_note(symbol, left_bare))
+            notes.append(_bare_shares_note(symbol, left_bare, action == 'BUY'))
         if not _json_mode and getattr(getattr(result.obj, 'contract', None), 'secType', '') == 'CASH':
             notes.append(CURRENCY_DAY_NOTE)
     if crossed:
@@ -5189,7 +5193,7 @@ def _proposed_option(args: argparse.Namespace):
     missing = [name for name, value in stated.items() if value is None]
     if missing:
         return (f'an option is named by its expiration, strike and right: {", ".join(missing)} '
-                f'{"is" if len(missing) == 1 else "are"} missing')
+                f'{"is" if len(missing) == 1 else "are"} missing' + (' (a future is named by --sectype FUT and its --expiration)' if missing == ['--strike', '--right'] else ''))
     if str(getattr(args, 'sectype', '') or '').strip().upper() not in ('', 'STK', 'OPT'):
         return f'--expiration / --strike / --right name an option (OPT), not {args.sectype}'
     try:
@@ -5879,7 +5883,7 @@ def _handle_approve(mmr: MMR, args: argparse.Namespace):
             proposal = mmr.proposal_detail(args.proposal_id) or {}
             left_bare = left_without_an_exit(result.warnings, proposal.get('quantity'))
             if left_bare and str(proposal.get('sec_type')) == 'STK':
-                message = f"{message}. {_bare_shares_note(str(proposal.get('symbol')), left_bare)}"
+                message = f"{message}. {_bare_shares_note(str(proposal.get('symbol')), left_bare, proposal.get('action') == 'BUY')}"
         except Exception as ex:
             logging.debug('approve: the shares left without an exit could not be counted: %s', ex)
     print_status(message, success=succeeded)
@@ -6581,8 +6585,9 @@ def _handle_close(mmr: MMR, args: argparse.Namespace):
     if result.is_success():
         # A close of a part takes the stop of all of it: `sell` and `approve` said what that leaves bare, and this did not.
         left_bare = left_without_an_exit(info['replaced'], _order_size_placed(result.obj))
-        if left_bare and getattr(getattr(result.obj, 'contract', None), 'secType', '') == 'STK':
-            close_notes.append(_bare_shares_note(str(symbol), left_bare))
+        if left_bare:
+            stock = getattr(getattr(result.obj, 'contract', None), 'secType', '') == 'STK'
+            close_notes.append(_bare_shares_note(str(symbol), left_bare, pos_size < 0, None if stock else con_id))
         only_strategies = bool(by_strategy) and info['order_id'] is None
         # What is printed as submitted is the size that went OUT (BUG-239).
         # The server sends less than was asked when the position had shrunk
@@ -7583,7 +7588,13 @@ def _handle_protect(mmr: MMR, args: argparse.Namespace):
         held_notes = [*held_notes, far]
     if not ok and order_type != 'TRAIL' and con_id and 'minimum price variation' in str(getattr(result, 'error', '')):
         # IB says that the price is none and not which ones there are. Asked afterwards: a protective order waits for no question.
-        wrong = mmr.prices_between_steps({'conId': con_id, 'symbol': symbol, 'secType': held_as, 'exchange': '', 'currency': currency or ''}, [value])
+        listing: Any = {'conId': con_id, 'symbol': symbol, 'secType': held_as, 'exchange': '', 'currency': currency or ''}
+        if held_as != 'STK':                                 # the row of a future names no exchange, and its steps are those of one
+            try:
+                listing = mmr._resolve_contract(con_id, sec_type=held_as)
+            except Exception as ex:                          # noqa: BLE001 - it is then told what IB said, and no more
+                logging.debug('protect: the listing of conId %s could not be read: %s', con_id, ex)
+        wrong = mmr.prices_between_steps(listing, [value])
         held_notes = [mmr.step_words(symbol, wrong)] if wrong else []
     if _json_mode:
         document = {'success': ok,

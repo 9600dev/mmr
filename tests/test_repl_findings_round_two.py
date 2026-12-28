@@ -201,17 +201,18 @@ def test_a_part_sale_that_cancels_the_stop_says_what_is_left_bare(screen, monkey
     assert 'none now' not in printed('OPT')                     # `protect` takes a ticker
 
 
-@pytest.mark.parametrize('sold, kind, left', [(4, 'STK', '6'), (10, 'STK', None), (4, 'OPT', None)])
+@pytest.mark.parametrize('sold, kind, held, left', [(4, 'STK', 10.0, '`mmr protect F --stop PRICE`'), (10, 'STK', 10.0, None), (4, 'FUT', 10.0, '`mmr protect --conid 9599491 --stop PRICE`'),
+                                                    (4, 'STK', -10.0, '`mmr protect F --stop PRICE --action BUY`')])
 @pytest.mark.parametrize('as_json', [False, True])
-def test_a_close_of_a_part_says_what_is_left_bare(sold, kind, left, as_json):
+def test_a_close_of_a_part_says_what_is_left_bare(sold, kind, held, left, as_json):
     """`approve` said it of the same sale, and the document said that `close` did (2026-12-28)."""
     reply = SuccessFail.success(obj=SimpleNamespace(order=SimpleNamespace(orderId=91, totalQuantity=float(sold)), log=[],
                                                     orderStatus=SimpleNamespace(status='Filled'), contract=SimpleNamespace(secType=kind)))
     reply.warnings = ['cancelled working TRAIL SELL 10 F (order 90) — reducing orders may not exceed the position']
-    book = AccountRpc((Holding('F', 9599491, 10.0, primary='NYSE', price=12.45),), place_order_simple=lambda **order: reply)
+    book = AccountRpc((Holding('F', 9599491, held, primary='NYSE', price=12.45),), place_order_simple=lambda **order: reply)
     result = run_mmr([*(['--json'] if as_json else []), 'close', 'F', '--quantity', str(sold), '--yes'], sdk_over(book))
     said = json.loads(result.stdout).get('notes', []) if as_json else [result.flat]
-    assert result.returncode == 0 and any(f'{left} F that had a working exit have none now' in line for line in said) is (left is not None)
+    assert result.returncode == 0 and any(f'6 F that had a working exit have none now: {left}' in line for line in said) is (left is not None)
 
 
 def _spec(**stated):

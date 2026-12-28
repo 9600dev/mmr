@@ -28,7 +28,7 @@ from staged_broker import ACCOUNT, audit, other, staged_stack
 from test_sdk import _make_mmr_with_mock, _make_mock_rpc
 from trader.common.reactivex import SuccessFail
 from trader.data.data_access import PortfolioSummary
-from ib_async import Stock
+from ib_async import Contract, Stock
 
 
 AVERAGE_COST = {'AUDIT': 7.5, 'OTHER': 26.0}      # what was paid; never what a trigger is judged against
@@ -139,6 +139,18 @@ def test_a_price_that_ib_refused_is_told_the_nearest_ones_and_nothing_is_asked_b
     assert f'the nearest are {nearest}' in note
     command.sdk.place_protective_order = lambda **_: SuccessFail.fail(error='DEFERRED: another order')
     assert 'notes' not in command.protect(*argv) and 'notes' not in command.protect('AUDIT', '--trail', '8.013') and len(asked) == 1
+
+
+def test_the_nearest_prices_of_a_future_are_those_of_its_exchange(command):
+    """Its row names none, and a schedule of steps is one of an exchange: 1480.3 for the ether future was refused and nothing said why (2026-12-28)."""
+    listing, asked, rpc = Contract(conId=audit().conId, symbol='AUDIT', secType='FUT', exchange='CME', currency='USD'), [], command.sdk._client.rpc.return_value
+    rpc.get_price_steps.side_effect = lambda contract: asked.append(contract.exchange) or {'steps': [[0.0, 0.5]], 'magnifier': 1}
+    frame = command.sdk.portfolio
+    command.sdk.portfolio = lambda *a, **k: frame(*a, **k).assign(secType='FUT')
+    command.sdk._resolve_contract = lambda con_id, sec_type='STK', **_: listing if (con_id, sec_type) == (listing.conId, 'FUT') else None
+    command.sdk.place_protective_order = lambda **_: SuccessFail.fail(error='Error 110: The price does not conform to the minimum price variation for this contract.')
+    note, = command.protect('--conid', str(listing.conId), '--stop', '8.3')['notes']
+    assert asked == ['CME'] and 'the nearest are 8 and 8.5' in note
 
 
 def test_force_places_the_order_as_given(command):

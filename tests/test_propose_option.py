@@ -299,6 +299,7 @@ def test_the_command_reads_an_option_off_its_three_arguments():
 
 @pytest.mark.parametrize('words, said', [
     (('AAPL', 'BUY', '--expiration', '2027-01-15', '--quantity', '1'), '--strike, --right are missing'),
+    (('MET', 'BUY', '--expiration', '2027-01', '--quantity', '1'), 'a future is named by --sectype FUT and its --expiration'),
     (('AAPL', 'BUY', '--strike', '250', '--right', 'C', '--quantity', '1'), '--expiration is missing'),
     ((*OPTION,), 'states --quantity'),
     ((*OPTION, '--amount', '500'), 'not sized from an amount'),
