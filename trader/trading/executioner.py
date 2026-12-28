@@ -329,14 +329,28 @@ def split_displaced(displaced: list, own_client_id) -> tuple:
     return cancelled, elsewhere, outstanding
 
 
+def _prices_of(order) -> str:
+    """' stop 138.25', ' limit 12', ' trail 2%': the prices that an order of
+    its type HAS. IB reports a limit of its own on a plain stop and on a
+    trailing one (a stop at 12.8 was told as "stop 12.8 limit 12.83"), and
+    the ``auxPrice`` of a trailing order is its distance and no stop."""
+    def stated(name: str) -> float:
+        value = num(getattr(order, name, None), 0.0)
+        return value if value and value < 1e300 else 0.0
+    kind = str(getattr(order, 'orderType', ''))
+    if kind.startswith('TRAIL'):
+        percent, distance = stated('trailingPercent'), stated('auxPrice')
+        first = f' trail {percent:g}%' if percent else f' trail {distance:g}' if distance else ''
+    else:
+        first = f' stop {stated("auxPrice"):g}' if stated('auxPrice') else ''
+    return first + (f' limit {stated("lmtPrice"):g}' if stated('lmtPrice') and ('LMT' in kind or 'LIMIT' in kind) else '')
+
+
 def _order_words(contract, order, quantity) -> str:
     """'STP SELL 100 AAPL stop 138.25' - the words a line about an order
     whose cancel is outstanding names it by."""
-    aux = num(getattr(order, 'auxPrice', None), 0.0)
-    lmt = num(getattr(order, 'lmtPrice', None), 0.0)
-    px = (f' stop {aux:g}' if aux and aux < 1e300 else '') + (f' limit {lmt:g}' if lmt and lmt < 1e300 else '')
     return (f"{getattr(order, 'orderType', '?')} {getattr(order, 'action', '?')} "
-            f"{float(quantity or 0):g} {getattr(contract, 'symbol', '?')}{px}")
+            f"{float(quantity or 0):g} {getattr(contract, 'symbol', '?')}{_prices_of(order)}")
 
 
 def outstanding_cancel_sentence(outstanding: list, symbol: str, own_client_id=None) -> str:
@@ -434,9 +448,7 @@ def describe_displaced(displaced: list) -> list:
             contract, order, remaining = item
         except (TypeError, ValueError):
             continue
-        aux = num(getattr(order, 'auxPrice', None), 0.0)
-        lmt = num(getattr(order, 'lmtPrice', None), 0.0)
-        px = (f' stop {aux:g}' if aux and aux < 1e300 else '') + (f' limit {lmt:g}' if lmt and lmt < 1e300 else '')
+        px = _prices_of(order)
         if isinstance(item, CancelNotConfirmed):
             lines.append(
                 f"a cancel was requested for working {_order_words(contract, order, remaining)} "
