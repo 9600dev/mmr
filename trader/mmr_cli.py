@@ -5277,11 +5277,15 @@ def _exits_end_too_note(action: str, symbol: str, spec: Any) -> Optional[str]:
     everywhere else a stop stays until it is cancelled."""
     if spec.tif != 'GTD' or spec.exit_type == 'NONE' or not spec.good_till_date:
         return None
-    level = (f'--stop {figure_in_full(spec.stop_loss_price)}' if spec.stop_loss_price is not None
-             else f'--trail {figure_in_full(spec.trailing_stop_percent)}' if spec.trailing_stop_percent is not None else '--trail PERCENT')
-    day = spec.good_till_date
+    day, short = spec.good_till_date, action == 'SELL'
+    if spec.stop_loss_price is not None:
+        level = figure_in_full(spec.stop_loss_price)
+        stays = f'`mmr protect {symbol} --stop {level} --action BUY`' if short else f'`mmr protect {symbol} --stop {level}`'
+    else:
+        level = figure_in_full(spec.trailing_stop_percent or 2)
+        stays = f'`mmr protect {symbol} --trail {level} --action BUY`' if short else f'`mmr protect {symbol} --trail {level}`'
     return (f'what protects this position ends on the last day of its entry, {day[:4]}-{day[4:6]}-{day[6:8]}, also when the position is '
-            f'still held then. Once it has filled, `mmr protect {symbol} {level}{" --action BUY" if action == "SELL" else ""}` places a stop that stays')
+            f'still held then. Once it has filled, {stays} places a stop that stays' + ('' if spec.trailing_stop_amount is None else ' (its distance is a percentage)'))
 
 
 def _handle_propose(mmr: MMR, args: argparse.Namespace):

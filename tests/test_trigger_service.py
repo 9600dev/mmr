@@ -569,6 +569,8 @@ def test_a_row_that_cannot_be_read_does_not_stand_in_the_way(served, mmr):
     mmr('add', 'x', '--signal', 'any', '--expires', '1h')
     assert _soon(lambda: signal_log.os.path.exists(served.signals.path)) and _soon(lambda: 'signals' not in served.service.trouble)
     with __import__('sqlite3').connect(served.signals.path) as other:
+        # The file is there a moment before its table is.
+        assert _soon(lambda: other.execute("SELECT 1 FROM sqlite_master WHERE name = 'signals'").fetchone())
         other.execute("INSERT INTO signals (at, payload) VALUES ('2026', '{\"event_type\": \"SIGNAL\"}'), ('2026', 'null')")
     _record(served, EventType.SIGNAL, symbol='F')
     assert mmr('wait', '--timeout', '10')['signals'][0]['what'] == ['orb_gld: BUY signal on F (conId 77) at 12.5']

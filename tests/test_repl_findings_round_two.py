@@ -222,7 +222,7 @@ def _spec(**stated):
     ('BUY', _spec(exit_type='STOP_LOSS', stop_loss_price=11.9), 'mmr protect F --stop 11.9` places'),
     ('SELL', _spec(exit_type='BRACKET', stop_loss_price=12.9, take_profit_price=11.0), 'mmr protect F --stop 12.9 --action BUY` places'),
     ('BUY', _spec(exit_type='TRAILING_STOP', trailing_stop_percent=2.0), 'mmr protect F --trail 2` places'),
-    ('BUY', _spec(exit_type='TRAILING_STOP', trailing_stop_amount=0.5), 'mmr protect F --trail PERCENT` places'),
+    ('BUY', _spec(exit_type='TRAILING_STOP', trailing_stop_amount=0.5), 'mmr protect F --trail 2` places a stop that stays (its distance is a percentage)'),
     ('BUY', _spec(), None), ('BUY', _spec(exit_type='STOP_LOSS', stop_loss_price=11.9, tif='GTC', good_till_date=None), None)])
 def test_the_exits_of_an_entry_with_a_last_day_are_said_to_end_with_it(action, spec, places):
     """The stop of a Ford entry good till 2026-12-29 read `GTD 20261229` at IBKR: a stop stays, said everything that is read (2026-12-28)."""
