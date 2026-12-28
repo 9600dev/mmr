@@ -51,9 +51,13 @@ UNIVERSE_READERS = frozenset({'ideas', 'scan-ideas', 'watch', 'w', 'stream'})
 
 def reads_a_universe(command: Optional[str], argv: List[str]) -> bool:
     """Does this line name a universe, in any spelling argparse takes (``-u X``,
-    ``-uX``, ``--universe=X``, ``--univ X``)?"""
+    ``-uX``, ``--universe=X``, ``--univ X``)? Or, of ``fees``, a proposal, which
+    is a row of the same database: what an order was charged is asked of the
+    trader, and stays on the host."""
     if command == 'news-universe':
         return True
+    if command == 'fees':
+        return any(len(token) > 2 and '--proposal'.startswith(token.split('=', 1)[0]) for token in argv)
     return command in UNIVERSE_READERS and any(
         (token.startswith('-u') if not token.startswith('--')
          else len(token) > 3 and '--universe'.startswith(token.split('=', 1)[0])) for token in argv)

@@ -75,9 +75,11 @@ def test_every_job_the_template_schedules_is_optional():
     (['ideas', '--universe=x'], True), (['ideas', '--univ', 'x'], True), (['watch', '-u', 'x'], True),
     (['stream', '--universe', 'x'], True), (['news-universe', 'x'], True),
     (['ideas', 'momentum'], False), (['ideas', '--tickers', 'A'], False), (['watch'], False),
-    (['snapshot', '-u'], False), (['orders'], False), ([], False)])
+    (['snapshot', '-u'], False), (['orders'], False), ([], False),
+    # A proposal is a row of the database; what an order was charged is asked of the trader (2026-12-27).
+    (['fees', '--proposal', '118'], True), (['--json', 'fees', '--prop=118'], True), (['fees', '10916', '11023'], False), (['fees'], False)])
 def test_a_line_that_names_a_universe_is_the_databases(argv, reads):
-    command = argv[0] if argv else None
+    command = next((word for word in argv if not word.startswith('-')), None)
     assert cli_front.reads_a_universe(command, argv) is reads
     assert (cli._database_command(command, argv) in cli_front.DB_BACKED_COMMANDS) is reads
 
