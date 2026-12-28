@@ -466,6 +466,8 @@ def attached(signals: List[Dict[str, Any]]) -> Dict[str, Any]:
                         read[line] = only_reads(words)
                     written_out = {word.upper() for word in shlex.split(command)}
                     for each in events:                      # a symbol that is written out means each that has it, whatever this one is about
+                        if not (each.get('symbol') or each.get('conid') or each.get('instrument')):
+                            continue                         # a time or a silence is about no instrument: nothing that the command could be mistaken for
                         if each is event or str(_named_by(each)).upper() in written_out:
                             names_what_fired(read[line], each)
                             if _names(read[line], str(_named_by(each) or '')):

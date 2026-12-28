@@ -1277,6 +1277,26 @@ def test_what_is_attached_is_about_all_that_fired_however_it_is_spelled(ran):
     assert 'another listing' in command.attached([{'attach': ['news bhp'], 'found': [{'events': [event('BHP', currency='AUD', exchange='ASX')]}]}])['news bhp']['error']
 
 
+@pytest.mark.parametrize('nothing', [{'kind': 'time', 'time': 'open+10m ASX', 'at': 1.0, 'says': ''}, {'kind': 'start', 'at': 1.0, 'since': 0.0, 'of': 'filled'}])
+def test_what_is_written_out_is_run_for_a_time_which_is_about_no_instrument(ran, nothing):
+    """`--at "open+10m ASX" --attach "glance BHP ..."`: a time has no symbol, "" was found among the options that nobody had stated, and the command was refused for
+    " is not known in a currency that is not known here" (2026-12-27; every desk that was called by the clock had read its prices for itself)."""
+    lines = ['glance BHP CBA --exchange ASX --currency AUD', 'recent 1OZ --sectype FUT --expiration 2027-02 --last 2h', 'glance EURUSD USDJPY --sectype CASH', 'snapshot SLV --source ib --currency USD', 'news AAPL', 'orders']
+    answers = command.attached([{'attach': lines, 'found': [{'events': [nothing]}]}])
+    assert answers == {line: {'data': 1} for line in lines} and sorted(map(command.shlex.join, ran)) == sorted(lines)
+    ran.clear()                                              # what it asks to have filled in there is not, and that is said
+    assert 'the symbol of what fired is not known' in command.attached([{'attach': ['glance {symbol}'], 'found': [{'events': [nothing]}]}])['glance {symbol}']['error'] and ran == []
+
+
+def test_a_time_beside_an_instrument_hides_nothing_of_it(ran):
+    """An option on F and then a time: `snapshot F` still is no command for the option. And an instrument that nobody could tell is not a time."""
+    time_, option = {'kind': 'time', 'time': '10:00 NYSE', 'at': 2.0, 'says': ''}, {'symbol': 'F', 'conid': 8, 'instrument': {'type': 'OPT', 'currency': 'USD', 'exchange': 'SMART'}}
+    for events in ([option, time_], [time_, option]):
+        assert 'no command finds it by its symbol' in command.attached([{'attach': ['snapshot F --currency USD'], 'found': [{'events': events}]}])['snapshot F --currency USD']['error'] and ran == []
+    unknown = {'symbol': '', 'conid': 9, 'instrument': {'conId': 9, 'type': 'not known', 'quoted_in': 'not known'}}
+    assert 'no command finds it by its symbol' in command.attached([{'attach': ['snapshot F --currency USD'], 'found': [{'events': [unknown]}]}])['snapshot F --currency USD']['error'] and ran == []
+
+
 @pytest.mark.parametrize('says, wrong', [
     ('{"data": {"symbol": "BHP", "conId": 21, "price": 40}}', True), ('{"data": {"symbol": "BHP", "conId": 22, "price": 25}}', False), ('{"data": [{"symbol": "BHP", "conId": 21}, {"symbol": "X", "conId": 9}]}', True),
     ('{"data": [{"symbol": "BHP", "conId": 22}, {"symbol": "X", "conId": 9}]}', False), ('{"data": [], "instrument": {"conId": 21}}', False), ('{"data": {"instrument": {"conId": 21}, "rows": []}}', True),
