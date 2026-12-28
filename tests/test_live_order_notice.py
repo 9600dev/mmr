@@ -23,6 +23,8 @@ from trader.listeners import ib_informational
 from trader.listeners.ib_informational import ib_log_level, is_live_order_notice
 
 NEEDLE = 'will not be placed at the exchange until'
+ODD = 'IdealPro minimum and will be routed as an odd lot order'
+ODD_AS_LOGGED = 'Order Message:\nBUY 20K AUD.USD Forex\nWarning: Your order size is below the AUD 25000 IdealPro minimum and will be routed as an odd lot order.'
 # As IB sent it on 2026-11-14 (a bracket placed on a Saturday) ...
 HELD = ('Order Message:\nBUY 1 AIG NYSE\nWarning: Your order will not be placed at the '
         'exchange until 2026-11-16 04:00:00 US/Eastern')
@@ -57,10 +59,12 @@ TEXTS = ('', 'x', HELD, HELD_AS_LOGGED, OUTSIDE_RTH, TIF_PRESET, ALREADY_CANCELL
 
 def _the_rule(code: int, message: str) -> bool:
     """The whole rule: the 2100-2199 range, 2109 and 10349, the five notices
-    of decision 48 whatever their text, and 399 carrying the hold text.
-    Nothing else is known to be a notice."""
+    of decision 48 whatever their text, and 399 carrying the hold text or that
+    of an odd lot in a currency pair (2026-12-27: twelve orders drew it on the
+    paper gateway, and every one filled or worked). Nothing else is known to be
+    a notice."""
     return (2100 <= code < 2200 or code in (2109, 10349) or code in (131, 404, 481, 10018, 10233)
-            or (code == 399 and NEEDLE in message))
+            or (code == 399 and (NEEDLE in message or ODD in message)))
 
 
 class TestTheTable:
@@ -77,7 +81,7 @@ class TestTheTable:
         assert is_live_order_notice(code) is True                   # the message is optional
 
     @pytest.mark.parametrize('text', [
-        HELD, HELD_AS_LOGGED, NEEDLE, f'x {NEEDLE} y',
+        HELD, HELD_AS_LOGGED, NEEDLE, f'x {NEEDLE} y', ODD, ODD_AS_LOGGED,
         # lower-case "your", as the gateway also writes it
         'Order Message:\nSELL 100 AAPL NASDAQ.NMS\nWarning: your order will not be placed at the exchange until '
         '2026-12-10 09:30:00 US/Eastern'])
@@ -86,6 +90,7 @@ class TestTheTable:
 
     @pytest.mark.parametrize('text', [
         '', 'x', 'Order Message: something IB has never been seen to say', OUTSIDE_RTH, TIF_PRESET,
+        'your order size is below the minimum and will be routed as an odd lot order',          # of a share: nobody has seen what that does
         NEEDLE.upper(), NEEDLE.replace(' ', ''), NEEDLE[:-1], NEEDLE[1:], 'will not be placed at the exchange',
         'Order Message:\nBUY 1 AIG NYSE\nWarning: Your order will be placed at the exchange at 04:00:00'])
     def test_399_with_any_other_text_is_not(self, text):
@@ -285,7 +290,7 @@ class TestTheTablesItReads:
         # That has to be decided, not inherited from a logging change: state
         # the new member here and in _the_rule, with what the order does.
         assert ib_informational.INFO_CODES == {2109, 10349}
-        assert ib_informational._WARNING_MESSAGES == ((399, NEEDLE),)
+        assert ib_informational._WARNING_MESSAGES == ((399, NEEDLE), (399, ODD))
         # Decision 48, and nothing beside it: 110 and 321 stay rejections of an order that never
         # worked; 105, 329, 434, 492 keep the verdict they had.
         assert ib_informational.LIVE_ORDER_NOTICE_CODES == {131, 404, 481, 10018, 10233}

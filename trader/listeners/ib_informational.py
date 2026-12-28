@@ -155,6 +155,9 @@ _INFO_MESSAGES = (
 # IB's notice that an order sent outside trading hours is HELD until the venue
 # opens: code 399 (its generic "order message") with this text.
 HELD_UNTIL_THE_VENUE_OPENS = (399, 'will not be placed at the exchange until')
+# IB's notice that an order in a currency pair is smaller than IDEALPRO takes
+# (25,000 of most currencies) and is sent as an odd lot: code 399 with this text.
+SENT_AS_AN_ODD_LOT = (399, 'IdealPro minimum and will be routed as an odd lot order')
 
 # Same idea at WARNING: worth seeing, not a failure.
 _WARNING_MESSAGES = (
@@ -165,6 +168,13 @@ _WARNING_MESSAGES = (
     # found 2026-11-14 placing a bracket on a Saturday. Other 399 texts stay
     # ERROR. It stays visible because a held EXIT is not protection.
     HELD_UNTIL_THE_VENUE_OPENS,
+    # Seen what the order does (paper, 2026-12-27): twelve orders of 300 to
+    # 20,000 drew it and every one was taken - the market and limit orders
+    # filled within a second, two stops and two targets worked until they
+    # were cancelled. As no notice it made a stop for a small currency
+    # position, which works, read as rejected where it was asked about before
+    # the broker had it working.
+    SENT_AS_AN_ODD_LOT,
 )
 
 
@@ -183,7 +193,8 @@ def is_live_order_notice(code: Any, message: Any = '') -> bool:
       default, an ignored attribute, a pricing warning;
     * a ``_WARNING_MESSAGES`` pair whose text is in the message - today 399
       with "will not be placed at the exchange until": the order was accepted
-      and is held until the venue opens.
+      and is held until the venue opens; and 399 with "IdealPro minimum and
+      will be routed as an odd lot order": it was accepted and is small.
 
     It is deliberately NOT ``ib_log_level(...) < ERROR``. 202 (a confirmed
     cancel, DEBUG) and 10148 "cannot be cancelled, state: Cancelled" (INFO)
@@ -226,7 +237,8 @@ def ib_log_level(code: int, message: str = '') -> int:
         that range as warnings too), the five notices about an order IB
         accepted (``LIVE_ORDER_NOTICE_CODES``: a notice about a live order is
         not logged as a failure, and is not quiet either) and 399's "held
-        until the venue opens" notice (``_WARNING_MESSAGES``).
+        until the venue opens" and "routed as an odd lot" notices
+        (``_WARNING_MESSAGES``).
     """
     if code in FARM_OK_CODES or code in DEBUG_CODES:
         return logging.DEBUG
