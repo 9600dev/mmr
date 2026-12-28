@@ -97,7 +97,7 @@ pycron/pycron.py ──► Cron scheduler (db_backup, data_refresh_*, data_audit
 - **An input that applies and cannot be read refuses the opening** (`unevaluable:`): daily P&L, NetLiquidation, price, position, order history, exchange rate, leverage. `skipped:` means the check does not apply. Never fold the two together.
 - An opening that is sized or valued on a quote needs one that is live, not halted and at most `opening_quote_max_age_s` (60 s) old.
 - An opening in a currency the account holds none of is valued at IB's last price of its pair with the dollar, five days old at most (`pair_rate.py`). An exit never asks for it.
-- The daily loss is IBKR's figure of the account without the amounts of own currency trades, which IBKR books in it as a loss (a purchase) or a gain (a sale), and never better than what the account's worth has lost since the first of them (`currency_day.py`).
+- The daily loss is IBKR's figure of the account without the amounts of own currency trades, which IBKR books in it as a loss (a purchase) or a gain (a sale), and never better than what the account's worth has lost since the first of them (`currency_day.py`; kept over a restart in `<duckdb_path>.currency_day.json`).
 - The order rate and the per-strategy cap count under the owner name that is stamped on the order.
 - With `require_proposal_approval` on, a direct order never carries the authority to open. `mmr close` only ever reduces.
 - While the trader knows that its picture of a position is behind (its own fill not yet reported, positions unread after a connect), an order waits up to 3 s before the account order lock and is then judged afresh.
@@ -237,6 +237,7 @@ mmr/
 │   │   ├── trading_windows.py # when each market trades, and its next two sessions (`market-hours --sessions`, a called LLM)
 │   │   ├── signal_log.py      # the strategies' signals in a small SQLite file, for the triggers
 │   │   ├── order_fees.py      # what IBKR charged for each execution, in a small SQLite file: read off the fills on every pulse, and no order waits for it
+│   │   ├── currency_day_file.py # what is known of the day's currency trades, for the next start of the trader
 │   │   ├── server_order_journal.py # the trader's order intents and reservations (SQLite)
 │   │   ├── market_session.py  # is this minute tradeable? (extended hours INCLUDED) — gates live bar dispatch
 │   │   ├── backtest_store.py  # BacktestStore + SweepStore — run history + parent sweep metadata

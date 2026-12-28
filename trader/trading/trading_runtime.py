@@ -26,6 +26,7 @@ from trader.common.reactivex import AnonymousObserver, REFUSAL_CLASSES, REFUSAL_
 from trader.data.data_access import PortfolioSummary, SecurityDefinition, TickStorage
 from trader.data.event_store import EventStore, EventType, TradingEvent
 from trader.data.market_data import SecurityDataStream
+from trader.data.currency_day_file import CurrencyDayFile
 from trader.data.order_fees import OrderFees
 from trader.data.universe import Universe, UniverseAccessor
 from trader.trading.approved_order import ExitReason, mint_approved_order
@@ -6024,6 +6025,7 @@ class Trader():
             except Exception:
                 return
 
+            self._recall_the_day()
             subscription = _AccountPnLSubscription(ib=ib, account=account)
             self._account_pnl_subscription = subscription
 
@@ -6078,6 +6080,37 @@ class Trader():
                 return account_money(row.value)
         return None
 
+    def _day_file(self) -> Optional[CurrencyDayFile]:
+        """None: a Trader without a database."""
+        if '_currency_day_file' not in self.__dict__:
+            path = self.__dict__.get('duckdb_path')
+            self.__dict__['_currency_day_file'] = CurrencyDayFile(path) if path else None
+        return self.__dict__['_currency_day_file']
+
+    def _recall_the_day(self) -> None:
+        """Once, before the first figures and the first trade: what the process before this one knew of the day's currency trades.
+        Never raises."""
+        if self.__dict__.get('_day_recalled'):
+            return
+        self.__dict__['_day_recalled'] = True
+        try:
+            file = self._day_file()
+            day = currency_day.NONE if file is None else file.read(self.ib_account, self._picture_clock())
+            if day != currency_day.NONE:
+                self._currency_day = day
+                logging.info("currency trades were made before this start: IBKR's daily figure held %.2f for them, and the daily-loss check goes on "
+                             'from there', currency_day.total(day.standing))
+        except Exception as ex:
+            logging.warning("the day's currency trades before this start could not be recalled (%s); IBKR's daily figure is judged as it stands", _named(ex))
+
+    def _keep_the_day(self) -> None:
+        """For the next start. Never raises."""
+        try:
+            if (file := self._day_file()) is not None:
+                file.keep(self.ib_account, self._currency_day, self._picture_clock())
+        except Exception as ex:
+            logging.warning("the day's currency trades could not be handed to their file (%s)", _named(ex))
+
     def _note_the_day(self, pnl: PnL, figure: Optional[float]) -> None:
         """IBKR told its figures of the day. Never raises."""
         if figure is None:
@@ -6086,6 +6119,7 @@ class Trader():
             was = self.__dict__.get('_currency_day', currency_day.NONE)
             day = self._currency_day = currency_day.after_figures(
                 was, figure, pnl.realizedPnL, pnl.unrealizedPnL, self._account_worth(), self._picture_clock())
+            self._keep_the_day()
             before, now = currency_day.total(was.standing), currency_day.total(day.standing)
             if abs(now - before) >= currency_day.SLIGHT:
                 logging.info("IBKR's daily figure of the account, %.2f, holds %.2f for currency trades (it was %.2f): that is their amount and no "
@@ -6106,7 +6140,9 @@ class Trader():
             with self._account_pnl_lock:
                 # With no rate for either currency its amount is not known: no more than the account is worth, then.
                 amount = quantity * each if each is not None else self._account_worth() or 0.0
+                self._recall_the_day()
                 self._currency_day = currency_day.after_trade(self.__dict__.get('_currency_day', currency_day.NONE), side * amount, self._picture_clock())
+                self._keep_the_day()
         except Exception as ex:
             logging.warning("a currency trade could not be noted (%s): if IBKR's daily figure has its whole amount in it, the daily-loss check counts it", _named(ex))
 

@@ -906,7 +906,9 @@ What is judged is that figure without the amounts of this service's own currency
 while, a purchase as a loss and a sale as a gain, and never what the trade won or lost. An amount is taken out only
 where `daily - realized - unrealized` moved within seconds of an own currency fill and by no more than its amount.
 From the first own currency fill on, the day is also measured by the change of NetLiquidation since, and the worse of
-the two is judged. An account in which this process has seen no currency fill is judged by IBKR's figure as it is.
+the two is judged. What is known of the day's currency fills outlives a restart of the service, in a file beside the
+trading database that is held against what IBKR tells next. An account with no currency fill that is known is judged by
+IBKR's figure as it is.
 
 Disconnect, reconnect and upstream-loss boundaries revoke the previous PnL
 receipt before waiting or cleaning up. The replacement subscription must
