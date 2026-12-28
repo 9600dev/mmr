@@ -7,6 +7,7 @@ from unittest.mock import MagicMock, patch
 import pandas as pd
 import pytest
 import pytz
+import requests
 
 from trader.listeners.twelvedata_history import TwelveDataHistoryWorker
 from trader.objects import BarSize, WhatToShow
@@ -452,7 +453,10 @@ class TestLiveSmoke:
         worker = TwelveDataHistoryWorker(twelvedata_api_key=os.getenv('TWELVEDATA_API_KEY'))
         end = dt.datetime.now()
         start = end - dt.timedelta(days=14)
-        df = worker.get_history('AAPL', BarSize.Days1, start, end)
+        try:
+            df = worker.get_history('AAPL', BarSize.Days1, start, end)
+        except requests.exceptions.ConnectionError as ex:          # the line is down, which is nothing of ours
+            pytest.skip(f'api.twelvedata.com cannot be reached: {type(ex).__name__}')
         assert not df.empty
         # Sanity: at least some trading days in 2 weeks
         assert len(df) >= 5

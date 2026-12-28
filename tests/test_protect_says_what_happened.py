@@ -119,7 +119,7 @@ async def test_a_replacement_whose_cancel_was_never_confirmed_is_not_called_unpr
     assert not result.is_success()
     assert f'IB REJECTED protective TRAIL SELL 100 AUDIT (order {trail_id})' in result.error
     assert f'PREVIOUS PROTECTION [{stop_id}] WAS CANCELLED AND COULD NOT BE RESTORED.' in result.error
-    assert (f'A cancel was requested for order {trail_id} (TRAIL SELL 100 AUDIT) and its end has not been seen: '
+    assert (f'A cancel was requested for order {trail_id} (TRAIL SELL 100 AUDIT trail 5%) and its end has not been seen: '
             f'it may still be working or may already be gone, so whether AUDIT has a working stop is NOT '
             f'CONFIRMED - check `mmr orders`.') in result.error
     assert 'UNPROTECTED' not in result.error

@@ -200,6 +200,16 @@ from trader.trading.risk_gate import RiskGate, RiskLimits
 from trader.trading.strategy import Signal, Strategy, StrategyContext, StrategyState
 
 
+@pytest.fixture(autouse=True, scope='session')
+def _a_twelvedata_client_is_made_without_the_vendor():
+    """The vendor's library asks api.twelvedata.com for its list of indicators when the first client of a process is
+    MADE. Five files make one with a key that is none and stand in for all that they ask of it: every run went out for
+    that list, and while the line was down (2026-12-28) eighteen tests were red. MMR uses no indicator of theirs.
+    ``patched`` is the library's own mark that it has the list."""
+    from twelvedata.utils import patch_endpoints_meta
+    setattr(patch_endpoints_meta, 'patched', True)
+
+
 # ---------------------------------------------------------------------------
 # Autouse: clear DuckDBConnection singleton cache between tests
 # ---------------------------------------------------------------------------
