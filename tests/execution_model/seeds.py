@@ -2005,7 +2005,7 @@ SEEDS = _table(
     Seed('P13', 'the protective legs of an entry are DAY orders, as before 2026-11-05: the stop expires at the close, '
                 'and the position is held without one from the next session on', (
         Edit(RUNTIME,
-             "        _leg_tif = spec.tif if spec.tif in ('GTC', 'GTD') else 'GTC'\n",
+             "        _leg_tif = 'GTC'\n",
              "        _leg_tif = 'DAY'\n"),),
          '1', 'I10', kind=SURVIVOR, trips=True,
          gap='The harm is real, and it happened (2026-11-05: a stop that inherited its entry\'s DAY expired at the '

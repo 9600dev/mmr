@@ -624,15 +624,14 @@ def test_a_position_only_the_positions_read_lists_is_still_closed_from_it():
     assert _sent(rpc) == [(AMD.con_id, 'SELL', 11.0, True, None, None)]
 
 
-def test_quantity_zero_is_no_quantity_so_an_unreadable_short_is_closed_whole(capsys):
-    """`--quantity 0` means the whole position, as it always did - and the
-    whole position is what the positions read reports (decision 11)."""
+def test_quantity_zero_is_refused_whatever_the_size_reads(capsys):
+    """`--quantity 0` meant the whole position until the owner's decision of 2026-12-28."""
     mmr, rpc = sdk_over(_desk(NAN, -40.0))
 
     run_cli(mmr, ['close', 'AMD', '--quantity', '0', '--yes'])
 
-    assert _reply(capsys)['success'] is True
-    assert _sent(rpc) == [(AMD.con_id, 'BUY', 40.0, True, None, None)]
+    assert _reply(capsys)['success'] is False
+    assert _sent(rpc) == []
 
 
 # --------------------------------------------------------------------------- close-all-positions does not ask

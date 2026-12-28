@@ -76,6 +76,8 @@ import yaml
 from execution_model import catalogue, explored, findings, seeds, tally
 
 REPOSITORY = Path(__file__).resolve().parents[1]
+# What the reach ledger comes to today. The document's dated parts say 583 of 1,104: three decisions went on 2026-12-28.
+LEDGER_NOW = (581, 1098)
 DOCUMENT = REPOSITORY / 'docs' / 'EXECUTION_MODEL.md'
 TEXT = DOCUMENT.read_text(encoding='utf-8')
 
@@ -717,7 +719,7 @@ def test_what_the_third_trunk_changed_is_said_and_what_it_names_is_in_the_tree()
     # the reach, the lines that are this trunk's, what was carried, the probes, and the two branches that tier 2
     # took on the trunk before and takes no more - each with a line that says so, and the first with a request.
     ledger = json.loads((REPOSITORY / 'scripts' / 'execution_reach_baseline.json').read_text())
-    assert (ledger['reached'], ledger['branches']) == (583, 1104)
+    assert (ledger['reached'], ledger['branches']) == LEDGER_NOW               # it was 583 of 1,104 then
     says(10, 'The ten placement functions have 1,104 branches, where they had 912, and tier 2 reaches 583 of them, '
              'where it reached 496',
          '153 lines were written for it from reading the code, and three carried lines that were untrue of this '
@@ -730,7 +732,7 @@ def test_what_the_third_trunk_changed_is_said_and_what_it_names_is_in_the_tree()
     lines = [outcome for outcome in held if not outcome['scenarios']]
     # (55 probes when that trunk's ledger was taken, as the section says. Two lines more carry one since
     # 2026-12-22: a protective trailing stop that states no trail became a symbol of the catalogue.)
-    assert len(lines) == 521 and sum(1 for line in lines if 'probe' in line) == 57
+    assert len(lines) == LEDGER_NOW[1] - LEDGER_NOW[0] and sum(1 for line in lines if 'probe' in line) == 57
     # (156 when that trunk's ledger was taken, as the section says: one of them was written again when the ledger
     # was taken with the units of 2026-12-16 on the tree, and says so in its signature.)
     assert sum(1 for line in lines if line['signed'].startswith('the ledger of the trunk of fast-batch-26')) == 155
@@ -843,7 +845,7 @@ def test_what_the_units_of_2026_12_16_changed_is_said_and_what_it_names_is_in_th
     # The ledger: the same branches and the same reach; one line is this pass's, and it is the clause the
     # section names. The guard a self-check is asked through is no function of the ten.
     ledger = json.loads((REPOSITORY / 'scripts' / 'execution_reach_baseline.json').read_text())
-    assert (ledger['reached'], ledger['branches']) == (583, 1104)
+    assert (ledger['reached'], ledger['branches']) == LEDGER_NOW               # it was 583 of 1,104 then
     own = [(function, decision['kind'], decision['test'], decision['nth'], name, decision[name]['why'])
            for function, entry in ledger['functions'].items() for decision in entry['decisions']
            for name in ('true', 'false', 'item', 'exhausted', 'caught', 'uncaught')
@@ -1050,9 +1052,9 @@ def test_what_unit_w1_changed_is_said_and_what_it_names_is_in_the_tree():
     # reach digest is the one the reach file pins. The gate was run again on the commit the part names, and its
     # digests are the two above (no third is quoted). The kill matrix and the default tier are said as they ended.
     ledger = json.loads((REPOSITORY / 'scripts' / 'execution_reach_baseline.json').read_text())
-    assert (ledger['reached'], ledger['branches']) == (583, 1104)
+    assert (ledger['reached'], ledger['branches']) == LEDGER_NOW               # it was 583 of 1,104 then
     assert (ledger['measured']['scenarios'], ledger['measured']['sequences']) == (121, 15_940)
-    assert "REACH = '410d74e47084b6acce3b5843b101b09574139ea80924899216b14b625a37ee7f'" in reach
+    assert "REACH_WITH_W1 = '410d74e47084b6acce3b5843b101b09574139ea80924899216b14b625a37ee7f'" in reach
     says(10, '**583 of 1,104 branches are reached, function for function what was on record, and each of the other '
              '521 has its signed line: every one was carried by identity to the branch it was written for, none '
              'was written, and no branch crossed between reached and not reached.**',
@@ -1103,7 +1105,7 @@ def test_what_unit_w1_changed_is_said_and_what_it_names_is_in_the_tree():
     # are held to each other and to the file's comment, and not counted again here.
     assert 43 + 14 + 5 + 2 == 64 and 64 + 2 == 66 and 8 + 2 * 3 == 14
     assert 'sixty branches' not in flat(part) and '58 branches' not in flat(part)
-    over_the_pin = flat(reach.split("REACH = '410d74e4")[0].rsplit('WITH UNIT W1 ON THE TREE', 1)[1].replace('#', ' '))
+    over_the_pin = flat(reach.split("REACH_WITH_W1 = '410d74e4")[0].rsplit('WITH UNIT W1 ON THE TREE', 1)[1].replace('#', ' '))
     assert ('66 branches run in another NUMBER of scenarios' in over_the_pin
             and '64 branches that the scenario did not take it takes now (43 of `Trader._place_expressive_order`, 14 '
                 'of the flip\'s split, 5 of `Trader._run_order_intent`, 2 of `Trader._place_standalone_order`)'
@@ -1538,8 +1540,8 @@ def test_the_figures_of_the_product_the_table_the_matrix_and_the_ledger_are_the_
             'P5b, P13)')
     # The reach ledger: the baseline.
     ledger = json.loads((REPOSITORY / 'scripts' / 'execution_reach_baseline.json').read_text())
-    assert (ledger['reached'], ledger['branches'], len(ledger['functions'])) == (583, 1104, 10)
-    says(1, 'the ten placement functions the exploration takes (583 of 1,104)',
+    assert (ledger['reached'], ledger['branches'], len(ledger['functions'])) == (*LEDGER_NOW, 10)
+    says(1, 'the ten placement functions the exploration takes (581 of 1,098)',
          '**It is of the ten functions as they are on the trunk, and of nothing a function hands on.**',
          '**The ledger does not follow them.**')
     says(2, f'**{ledger["branches"] - ledger["reached"]} branches of the placement functions are taken by no '

@@ -453,23 +453,21 @@ _LEGGED_LIMIT = ['bracket', 'stop-loss', 'trailing-percent', 'trailing-amount'] 
 
 @pytest.mark.asyncio
 @pytest.mark.parametrize('name', _LEGGED_LIMIT)
-async def test_owner_decision_unsure_01_today_the_legs_of_a_gtd_entry_expire_with_it(tmp_path, name):
-    """RECORDED FOR THE OWNER, not endorsed (register UNSURE-01, decision 12).
+async def test_the_legs_of_a_gtd_entry_outlive_its_last_day(tmp_path, name):
+    """The owner's decision of 2026-12-28 (register UNSURE-01, decision 12).
 
     Protective legs are good-till-cancelled so that a filled position keeps its stop from
-    the next session on (2026-11-05). The one exception is a GTD entry: its legs inherit
-    ``GTD`` AND the entry's date, so the stop of a position filled on the 17th is gone at
-    16:00 on the 18th. That is what the code does today (commit 752a0a9 made it so
-    deliberately; the comment three lines above it says the opposite), and it had no test
-    either way. Whichever way the owner decides, this test is the place to change.
-    """
+    the next session on (2026-11-05). A GTD entry was the one exception: its legs had
+    ``GTD`` AND the entry's date, so the stop of a position filled on the 17th was gone at
+    16:00 on the 18th. The date is how long the ENTRY may wait. IBKR takes the pair, and
+    ends the legs with an entry that ends unfilled (paper, 2026-12-28)."""
     spec, legs = BUY_SPECS[name]
     stack = staged_stack(tmp_path, gate=True)
     try:
         result = await stack.api.place_expressive_order(
             audit(), 'BUY', QUANTITY, dict(spec, tif='GTD', good_till_date=GTD_DATE), algo_name=OWNER)
         assert result.is_success(), result.error
-        assert [(s.tif, s.good_till_date) for s in stack.broker.sent] == [('GTD', GTD_DATE)] * len(legs)
+        assert [(s.tif, s.good_till_date) for s in stack.broker.sent] == [('GTD', GTD_DATE)] + [('GTC', '')] * (len(legs) - 1)
     finally:
         stack.close()
 

@@ -1636,7 +1636,7 @@ def build_parser() -> argparse.ArgumentParser:
     close_p.add_argument('target', nargs='?', default=None,
                          help='Symbol to close (or a row number, REPL only)')
     close_p.add_argument('--conid', type=int, default=None, help='Exact conId of the position to close')
-    close_p.add_argument('--quantity', type=float, default=None, help='Partial quantity (default: entire position)')
+    close_p.add_argument('--quantity', type=float, default=None, help='Partial quantity (default: entire position; 0 is refused)')
     close_p.add_argument('--yes', '-y', action='store_true', default=False,
                          help='Skip the confirmation prompt (required when not on a TTY / with --json)')
 
@@ -5276,22 +5276,6 @@ def _proposed_execution(args, order_type: str):
     )
 
 
-def _exits_end_too_note(action: str, symbol: str, spec: Any) -> Optional[str]:
-    """The exits of an entry that is good till a date are good till that date as well (the owner's to decide: UNSURE-01), and
-    everywhere else a stop stays until it is cancelled."""
-    if spec.tif != 'GTD' or spec.exit_type == 'NONE' or not spec.good_till_date:
-        return None
-    day, short = spec.good_till_date, action == 'SELL'
-    if spec.stop_loss_price is not None:
-        level = figure_in_full(spec.stop_loss_price)
-        stays = f'`mmr protect {symbol} --stop {level} --action BUY`' if short else f'`mmr protect {symbol} --stop {level}`'
-    else:
-        level = figure_in_full(spec.trailing_stop_percent or 2)
-        stays = f'`mmr protect {symbol} --trail {level} --action BUY`' if short else f'`mmr protect {symbol} --trail {level}`'
-    return (f'what protects this position ends on the last day of its entry, {day[:4]}-{day[4:6]}-{day[6:8]}, also when the position is '
-            f'still held then. Once it has filled, {stays} places a stop that stays' + ('' if spec.trailing_stop_amount is None else ' (its distance is a percentage)'))
-
-
 def _handle_propose(mmr: MMR, args: argparse.Namespace):
     _refuse_what_is_only_quoted(args.symbol, args.sectype)
 
@@ -5476,7 +5460,7 @@ def _handle_propose(mmr: MMR, args: argparse.Namespace):
             result['quantity_unit'] = 'contracts'
         if group_warning:
             result['group_warning'] = group_warning
-        notes = _stated_and_not_used(args) + [note for note in (_price_unit_note(mmr, args.symbol), _not_permitted_note(mmr, args), _no_quote_note(mmr), _not_held_note(mmr, args), _exits_end_too_note(args.action, args.symbol, spec)) if note] + _refused_by_its_lot_or_step(mmr, args, spec)
+        notes = _stated_and_not_used(args) + [note for note in (_price_unit_note(mmr, args.symbol), _not_permitted_note(mmr, args), _no_quote_note(mmr), _not_held_note(mmr, args)) if note] + _refused_by_its_lot_or_step(mmr, args, spec)
         print(_json_dumps({"data": result, "title": f"Proposal #{proposal_id}",
                            **({'notes': notes} if notes else {})}))
         return
@@ -5501,7 +5485,6 @@ def _handle_propose(mmr: MMR, args: argparse.Namespace):
     for note in _stated_and_not_used(args) + [_price_unit_note(mmr, args.symbol),
                                               _which_future_note(mmr, args.symbol, getattr(args, 'expiration', None)),
                                               _not_permitted_note(mmr, args), _no_quote_note(mmr), _not_held_note(mmr, args),
-                                              _exits_end_too_note(args.action, args.symbol, spec),
                                               *_refused_by_its_lot_or_step(mmr, args, spec)]:
         if note:
             _print_words(f'note: {note}', 'yellow')
@@ -6434,6 +6417,11 @@ def _handle_close(mmr: MMR, args: argparse.Namespace):
     if target is None and con_id is None:
         print_status('close: name the symbol to close (e.g. `close F --yes`) or pass --conid', success=False)
         return
+    if args.quantity == 0:
+        # It meant all of it, and somebody who works out a size and gets nothing has not asked for that (the owner, 2026-12-28).
+        print_status(f'close {target if con_id is None else con_id}: a quantity of 0 closes nothing, and nothing was sent. '
+                     'State how many to close, or leave --quantity out to close all of it', success=False)
+        return
     if target is not None and str(target).isdigit() and con_id is None:
         row = int(target)
         if not _interactive:
@@ -6503,8 +6491,7 @@ def _handle_close(mmr: MMR, args: argparse.Namespace):
             if finite_size(size) is None:
                 positions_said = f'the positions report says {size!r}'
 
-    # `--quantity 0` is no quantity: it means the whole position, as it did.
-    requested = args.quantity or None
+    requested = args.quantity
     # The size of the portfolio row, when it stated no number.
     unreadable = portfolio_row if portfolio_row is not None and finite_size(portfolio_row) is None else None
     pos_size, source = close_source(finite_size(portfolio_row), finite_size(positions_row))

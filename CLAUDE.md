@@ -502,7 +502,7 @@ sell EUR --sectype CASH --market --quantity 20000  # Forex sell
 cancel 123                   # Cancel order by ID
 cancel-all                   # Cancel every working order this trader placed; names the working orders it did not place (left working)
 to-market 36                 # Cancel a WORKING order and send what is left of it at market (keeps its stop leg); an order that has already ended is refused - use close
-close 1                      # Close position by row number
+close 1                      # Close position by row number; `close F --quantity 4 --yes` a part (it cancels the stop of all of it and says so; 0 is refused)
 strategies                   # List strategies
 strategies enable my_strat   # Enable a strategy
 strategies reload            # Reload strategies from YAML + re-subscribe (immediate reconciliation); prints each entry the runtime refused; arms a strategy whose gauntlet PASS was recorded after a disarmed load

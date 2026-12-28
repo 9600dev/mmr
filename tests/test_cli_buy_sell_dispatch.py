@@ -1081,22 +1081,21 @@ class TestASizeAskedForWithAMinusSign:
 class TestARequestedSizeThatIsNoSize:
     """What `close` does TODAY when the size asked for is zero, NaN or infinite.
 
-    None of this is specified, and the spec says so. It is pinned as it stands
-    for two reasons. Three wrong implementations of the size passed every test
-    before this class (a requested 0 closing the whole position through the
-    SDK; `--quantity 0` passed on as zero; a NaN clamped to the position). And
-    which answer is MEANT is the owner's decision (register, decision 13),
-    which is easier to take against facts:
+    Three wrong implementations of the size passed every test before this class
+    (a requested 0 closing the whole position through the SDK; `--quantity 0`
+    passed on as zero; a NaN clamped to the position). Which answer is MEANT was
+    the owner's decision (register, decision 13). It was taken for zero on
+    2026-12-28: `--quantity 0` closed the WHOLE position, and is refused now. The
+    others are pinned as they stand:
 
         asked for    MMR.close_position(quantity=)     mmr close --quantity
-        0            an order for 0 shares             the WHOLE position
+        0            an order for 0 shares             refused, nothing is sent
         NaN          an order for NaN shares           an order for NaN shares
         infinity     the whole position                the whole position
 
     The server refuses a quantity of zero or NaN before the broker sees it
-    (``TestTheTypedOrderIsTheBrokerOrder``), so three of the four odd cells
-    place nothing. `--quantity 0` is the one that trades: it closes everything.
-    A change to any cell fails here and has to be made on purpose.
+    (``TestTheTypedOrderIsTheBrokerOrder``), so none of the odd cells but
+    infinity places an order. A change to any cell fails here and has to be made on purpose.
     """
 
     @pytest.mark.parametrize('zero', [0, 0.0, -0.0])
@@ -1110,17 +1109,16 @@ class TestARequestedSizeThatIsNoSize:
         assert (order['action'], order['quantity']) == (action, 0)
 
     @pytest.mark.parametrize('typed', ['0', '0.0', '-0'])
-    @pytest.mark.parametrize(('symbol', 'action', 'held'), [('AMD', 'SELL', 11.0), ('SHOP', 'BUY', 40.0)])
-    def test_the_command_line_reads_zero_as_the_whole_position(self, symbol, action, held, typed, capsys):
-        """The handler tests the option for truth, so `--quantity 0` is the same
-        as no `--quantity` at all."""
+    @pytest.mark.parametrize('named', [['AMD'], ['SHOP'], ['--conid', str(AMD.con_id)]], ids=' '.join)
+    def test_the_command_line_refuses_zero_and_asks_nothing_of_the_trader(self, named, typed, capsys):
+        """It was the same as no `--quantity` at all: on 2026-12-28 it sold the six Ford shares that were left."""
         mmr, rpc = sdk_over(_book())
 
-        run_cli(mmr, ['close', symbol, '--quantity', typed, '--yes'])
+        run_cli(mmr, ['close', *named, '--quantity', typed, '--yes'])
 
-        order = _order(rpc)
-        assert (order['action'], order['quantity']) == (action, held)
-        assert json.loads(capsys.readouterr().out)['quantity'] == held
+        assert rpc.changes() == []
+        reply = json.loads(capsys.readouterr().out)
+        assert reply['success'] is False and 'closes nothing, and nothing was sent' in reply['message']
 
     @pytest.mark.parametrize('route', ['sdk', 'command line'])
     @pytest.mark.parametrize(('symbol', 'action'), [('AMD', 'SELL'), ('SHOP', 'BUY')])

@@ -240,7 +240,7 @@ git grep -n -E '^[[:space:]]*@given' -- 'tests/*.py' | wc -l                    
 git grep -l RuleBasedStateMachine -- 'tests/*.py' | wc -l                        # files with a state machine: 23
 git ls-files tests | grep -E '(^|/)test_[^/]*(exits|exit_differential)[^/]*\.py$' | wc -l   # test files named for exits: 156
 uv run python scripts/ty_gate.py                                                 # the type gate's diagnostics per scope
-uv run python scripts/execution_reach.py static                                  # the reach ledger: 583 of 1104 branches
+uv run python scripts/execution_reach.py static                                  # the reach ledger: 581 of 1098 branches
 ```
 
 The 88 deselected tests are the execution model's deeper soak walks, which do not run at the default tier.
@@ -258,7 +258,7 @@ Two more things about that table:
 2. **Every** sequence of a stated alphabet of caller actions and broker events is driven to a stated depth, nothing sampled: 15,940 sequences at the gate tier.
 3. Each step is judged at the broker's socket by a specification (19 rules, 52 clauses) that imports none of the code it judges.
 4. A kill matrix shows that the judge can fail: 81 rows - 71 seeded defects that the rule naming their harm must catch, 6 declared gaps where the harness does not name the defect, 4 controls.
-5. A reach ledger says what is never touched: the exploration takes 583 of the 1,104 branches of the ten placement functions, and each of the other 521 has a signed line saying what it needs or why it is out of scope.
+5. A reach ledger says what is never touched: the exploration takes 581 of the 1,098 branches of the ten placement functions, and each of the other 517 has a signed line saying what it needs or why it is out of scope.
 6. GREEN is the model's own tally, not pytest's exit code: on 2026-12-19 the gate tier was 668 tests, 611 passed and 57 failed exactly as pinned.
 
 A green run still carries the pinned findings: places where the order path is known to leave the specification. The manual is [docs/EXECUTION_MODEL.md](docs/EXECUTION_MODEL.md); read its section 2, "What it cannot show", before quoting a green run to anyone.

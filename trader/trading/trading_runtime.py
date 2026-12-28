@@ -8913,8 +8913,9 @@ class Trader():
         # at the close and left the filled position unprotected from the next
         # session on (2026-11-05, `propose --stop-loss`). A child of an entry
         # that never fills is cancelled with its parent, so GTC can't strand.
-        _leg_tif = spec.tif if spec.tif in ('GTC', 'GTD') else 'GTC'
-        _leg_gtd: str = (spec.good_till_date or '') if _leg_tif == 'GTD' else ''
+        # The last day of a GTD entry is the ENTRY's as well (the owner,
+        # 2026-12-28; UNSURE-01): its stop ended with it, filled or not.
+        _leg_tif = 'GTC'
 
         def _build_entry(**common) -> Order:
             if spec.order_type == 'MARKET':
@@ -9484,7 +9485,6 @@ class Trader():
                     transmit=False,
                     account=self.ib_account,
                     tif=_leg_tif,
-                    goodTillDate=_leg_gtd,
                     outsideRth=spec.outside_rth,
                 )
                 tp_trade = await _place_and_wait(contract, tp, leg_is_exit=True)
@@ -9513,7 +9513,6 @@ class Trader():
                     transmit=True,
                     account=self.ib_account,
                     tif=_leg_tif,
-                    goodTillDate=_leg_gtd,
                     outsideRth=spec.outside_rth,
                 )
                 sl_trade = await _place_and_wait(contract, sl, leg_is_exit=True)
@@ -9553,7 +9552,6 @@ class Trader():
                     transmit=True,
                     account=self.ib_account,
                     tif=_leg_tif,
-                    goodTillDate=_leg_gtd,
                     outsideRth=spec.outside_rth,
                 )
                 if spec.trailing_stop_percent:
@@ -9600,7 +9598,6 @@ class Trader():
                     transmit=True,
                     account=self.ib_account,
                     tif=_leg_tif,
-                    goodTillDate=_leg_gtd,
                     outsideRth=spec.outside_rth,
                 )
 
