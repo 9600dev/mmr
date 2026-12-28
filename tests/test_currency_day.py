@@ -357,6 +357,22 @@ def test_what_is_told_first_after_a_lost_connection_ends_nothing_by_itself():
     assert told(once, (0.0, 0.0, 0.0, WORTH), at=5_001.0).standing == ()
 
 
+def test_a_restart_of_the_gateway_ends_everything_at_once_and_is_believed_at_once():
+    """The deploy of 2026-12-28 at 05:56: 15,044 were in the figure, the first message after it was -88.10, and the next one came 24 seconds
+    later (it can be three minutes). Every opening was refused for as long, at -15,132."""
+    day = told(NONE, (-115.30, -84.76, -141.31, WORTH))
+    day = told(checked_after_trade(day, -23_299.0, 101.0), (-23_427.49, -84.76, -139.64, WORTH), at=102.0)
+    day = after_break(told(checked_after_trade(day, 38_340.0, 334.0), (14_937.89, -84.76, -131.85, WORTH), at=335.0))
+    half = told(day, (8.19, 0.0, 306.34, WORTH - 83.0), at=9_000.0)                      # of the same restart, on another connection
+    assert half.standing == day.standing and half.broken
+    for before in (day, half):
+        over = told(before, (-88.10, -32.54, -166.35, WORTH - 83.0), at=9_005.0)
+        assert over.standing == () and not over.broken and says(over) == pytest.approx(-198.30)
+    # nothing told yet is not that place, where an account begins its day at nothing
+    empty = after_break(traded(-60_000.0, -60_003.0))
+    assert told(empty, (0.0, 0.0, 0.0, WORTH), at=9_000.0).standing == empty.standing
+
+
 def test_two_different_words_are_not_one_that_lasts():
     day = traded(-650.0, -652.0)
     first = told(day, (-2_119.0, 0.0, 0.0, WORTH), at=900.0)

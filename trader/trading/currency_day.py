@@ -32,7 +32,9 @@ and when IBKR begins a new day. So:
     where the third fault is made good, and why taking a purchase out can hide no loss: the worth knows of it.
 
 After a lost connection the first message can hold half of the account: on 2026-12-27 at 23:59 it said +351 unrealized, and
--146 a second later. An offset that is another one than before is believed then when it is told twice. And when a share in a
+-146 a second later. An offset that is another one than before is believed then when it is told twice, or when it
+is the one from before the trades: a restart of the gateway takes all amounts out at once (2026-12-28), and the second message
+can be three minutes away. And when a share in a
 foreign currency is bought, the money is gone for a second before the share is there: 5 SAP at 190.62 EUR moved the offset by
 -1,467.03 in one message and back in the next (2026-12-28; their sale did not). So a move that nobody can explain, or that
 only looks like the end of one entry, is believed when it is still there after ten seconds, and until then nothing that is
@@ -221,7 +223,8 @@ def after_figures(day: Day, figure: float, realized: Optional[float], unrealized
             sure = of_a_trade or back or abs(moved) <= AT_ONCE * traded(standing)
             again = day.heard is not None and abs(offset - day.heard.offset) < SLIGHT
             heard = day.heard if day.heard is not None and again else Heard(offset, now)
-            if day.broken and not again or not sure and _within(heard.at, now, HOLDS_S):
+            back_again = back and (realized != 0.0 or unrealized != 0.0)     # and not a message that says nothing yet
+            if day.broken and not again and not back_again or not sure and _within(heard.at, now, HOLDS_S):
                 return day._replace(figure=figure, base=base, awaited=awaited, standing=standing, heard=heard)
             if of_a_trade:
                 standing = (*standing, Entry(moved, now, size(tuple(trade.amount for trade in awaited))))
