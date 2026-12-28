@@ -1,6 +1,6 @@
 """What called LLMs open is held to a limit, and what came of it is kept (trader/triggers/desk_trades.py, through the gate).
 
-The account is the paper one of 2026-12-27: 92,659 CAD, and two desks that were short of gold and of AUDUSD at once.
+An account of 92,000 CAD on 2026-12-27, and two desks that were short of gold and of AUDUSD at once.
 """
 import json
 import time
@@ -12,7 +12,7 @@ from trader.triggers import desk_trades, gate
 from trader.triggers.desk_trades import Budget, Ledger
 
 GOLD, AUD, NVDA = 765079312, 14433401, 4815747
-A_TRADE = 92_659.0 * 0.0025
+A_TRADE = 92_000.0 * 0.0025
 SAID = ['--confidence', '0.55', '--thesis', 'wrong above the evening range', '--reasoning', 'broke 3628 and held']
 GOLD_WORDS = ['--sectype', 'FUT', '--expiration', '2027-02', '--currency', 'USD']
 
@@ -30,7 +30,7 @@ class World:
         what = words[0] if words[0] != 'proposals' else f'proposals {words[2]}'
         if words[0] in self.broken or what in self.broken:
             return {'success': False, 'message': 'the database is busy'}
-        return {'session': lambda: {'data': {'portfolio': {'net_liquidation': 92_659.0, 'currency': 'CAD'}, 'config': {'max_position_pct': 0.1, 'max_position_usd': 25_000.0}}},
+        return {'session': lambda: {'data': {'portfolio': {'net_liquidation': 92_000.0, 'currency': 'CAD'}, 'config': {'max_position_pct': 0.1, 'max_position_usd': 25_000.0}}},
                 'account': lambda: {'data': {'cash': {'base_currency': 'CAD', 'currencies': {'USD': {'cash': -45.0, 'exchange_rate': 1.4354}, 'CAD': {'cash': 1e5, 'exchange_rate': 1.0}}}}},
                 'portfolio': lambda: {'data': self.positions}, 'orders': lambda: {'data': self.orders}, 'trades': lambda: {'data': self.trades},
                 'snapshot': lambda: {'data': self.quotes[words[1]]}, 'resolve': lambda: {'data': [{'conId': GOLD, 'multiplier': '1'}, {'conId': 9, 'multiplier': '100'}]}, 'forex': lambda: {'data': self.quotes[words[2]]},
@@ -219,7 +219,7 @@ def test_a_position_that_the_risk_gate_would_refuse_is_told_what_fits(world):
     run = world.desk('gold')
     run('propose', '1OZ', 'SELL', *GOLD_WORDS, '--limit', '3624', '--bracket', '3601', '3634', '--quantity', '9', *SAID)
     ran = run('approve', '118')
-    assert ran.failed and 'one position may be worth 9,265.90 CAD' in ran.text and 'At most 1 fit' in ran.text and world.proposals[118]['status'] == 'PENDING'
+    assert ran.failed and 'one position may be worth 9,200.00 CAD' in ran.text and 'At most 1 fit' in ran.text and world.proposals[118]['status'] == 'PENDING'
 
 
 def test_a_trade_is_told_at_the_price_of_its_fill(world):
@@ -338,14 +338,14 @@ def test_a_stop_that_was_moved_to_the_entry_gives_its_part_back(world):
     before = gold.budget.facts()
     world.orders[1]['auxPrice'] = 3624.0
     after = gold.budget.facts()
-    assert '434.59 CAD' in before['all_open_trades_of_called_llms_may_lose'] and '463.30 CAD of it are left' in after['all_open_trades_of_called_llms_may_lose']
+    assert '431.29 CAD' in before['all_open_trades_of_called_llms_may_lose'] and '460.00 CAD of it are left' in after['all_open_trades_of_called_llms_may_lose']
 
 
 def test_the_llm_is_told_what_is_left_what_is_open_and_what_to_look_back_on(world):
     gold = world.desk('gold')
     _short_gold(gold)
     facts = gold.budget.facts()
-    assert facts['one_trade_may_lose'] == '231.65 CAD' and facts['open'][0].startswith('#118 SELL 1 1OZ') and 'to_look_back_on' not in facts and world.desk('fx').budget.facts()['open'] == 'none'
+    assert facts['one_trade_may_lose'] == '230.00 CAD' and facts['open'][0].startswith('#118 SELL 1 1OZ') and 'to_look_back_on' not in facts and world.desk('fx').budget.facts()['open'] == 'none'
     world.now += 600
     world.ends(118, 3644.0)
     assert 'wrong if: wrong above the evening range' in gold.budget.facts()['to_look_back_on'][0]

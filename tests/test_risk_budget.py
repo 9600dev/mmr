@@ -8,7 +8,7 @@ from hypothesis import strategies as st
 from trader.triggers.risk_budget import A_TRADE_PCT, ALL_TRADES_PCT, PAIRS_VALUE_PCT, largest_quantity, loss_at_stop
 
 USD = 1.4354                             # one of them in CAD
-WORTH = 92_659.0
+WORTH = 92_000.0
 A_TRADE = WORTH * A_TRADE_PCT / 100
 
 
@@ -32,7 +32,7 @@ def test_a_short_sale_without_a_stop_has_no_end():
 def test_the_trades_of_that_evening_at_a_quarter_of_a_percent():
     assert largest_quantity(A_TRADE, WORTH * 0.10, 3624.0, 3644.0, True, USD, 1.0) == 1             # eight by the loss, one by the tenth of the account that a position may be
     assert largest_quantity(A_TRADE, math.inf, 3624.0, 3644.0, True, USD, 1.0) == 8
-    assert largest_quantity(A_TRADE, math.inf, 0.64967, 0.6504, True, USD, 1000.0) == 221_000       # more than twice the account
+    assert largest_quantity(A_TRADE, math.inf, 0.64967, 0.6504, True, USD, 1000.0) == 219_000       # more than twice the account
     assert largest_quantity(A_TRADE, WORTH * PAIRS_VALUE_PCT / 100, 0.64967, 0.6504, True, USD, 1000.0) == 49_000
 
 
