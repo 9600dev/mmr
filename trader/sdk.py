@@ -2760,6 +2760,11 @@ class MMR:
         out['currency'] = str(((acct_vals or {}).get('NetLiquidation', {}) or {}).get('currency', '') or '')
         return out
 
+    def _account_day(self) -> Optional[dict]:
+        """The day of the whole account as trader_service states it; None where it does not, or does not answer."""
+        told = (self.link_status() or {}).get('account_day')
+        return dict(told) if isinstance(told, dict) else None
+
     def portfolio_snapshot(self, *, portfolio_df=None) -> dict:
         """Compact portfolio snapshot for LLM loop monitoring.
 
@@ -2774,6 +2779,10 @@ class MMR:
         (after a reconnect: until its subscription answers), ``total_value``
         and ``exposure_pct`` while a position is not valued - ``warnings``
         names the positions, and their own figures in ``movers`` are None.
+
+        ``daily_pnl`` is the day of what is HELD: a position that was closed
+        today is not in it. ``account_day`` is the whole account's (see
+        ``status``), and None while it is not known.
         """
         import math
 
@@ -2874,6 +2883,7 @@ class MMR:
             'total_value': round(total_value, 2) if total_value is not None else None,
             'net_liquidation': round(net_liq, 2) if net_liq is not None else None,
             'daily_pnl': round(daily_pnl, 2) if daily_pnl is not None else None,
+            'account_day': self._account_day(),
             'position_count': _held_count(portfolio_df),
             'exposure_pct': round(exposure_pct, 4) if exposure_pct is not None else None,
             'movers': movers[:10],  # top 10 by absolute change; value/daily_pnl in each row's currency
@@ -6508,6 +6518,11 @@ class MMR:
                 figure it reads, which ``pnl`` is not
             daily_figure: {ibkr, judged} - only while the check judges another
                 figure than IB's, because a currency was traded
+            account_day: {judged, ibkr, realized, unrealized} in the account's
+                currency - the day of the whole ACCOUNT: what the daily-loss
+                check goes by, what IBKR says, and what that is made of.
+                ``pnl`` lacks every position that was closed today. Absent
+                until IBKR has told it, and from an older trader_service
             streaming: int (count of contracts being streamed)
             pending_proposals: int
         """
@@ -6551,8 +6566,9 @@ class MMR:
                 result['unsettled_reservations'] = svc_status['unsettled_reservations']
             if isinstance(svc_status.get('daily_loss_refuses_openings'), dict):
                 result['daily_loss_refuses_openings'] = svc_status['daily_loss_refuses_openings']
-            if isinstance(svc_status.get('daily_figure'), dict):
-                result['daily_figure'] = svc_status['daily_figure']
+            for told in ('daily_figure', 'account_day'):
+                if isinstance(svc_status.get(told), dict):
+                    result[told] = svc_status[told]
         except Exception:
             pass
 

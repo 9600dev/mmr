@@ -1289,7 +1289,7 @@ class MMRHelpers:
     async def status() -> dict:
         """
         Check service health / connectivity to trader_service.
-        Returns JSON dict with: connected, account, ib_upstream_connected, NetLiquidation, positions, DailyPnL, etc.
+        Returns JSON dict with: connected, account, ib_upstream_connected, account_values, positions, account_day, pnl, etc.
 
         IMPORTANT: Always check ib_upstream_connected before trading. If False, IB Gateway
         cannot reach IBKR servers — resolve, snapshot, buy, sell will all timeout.
@@ -1297,14 +1297,16 @@ class MMRHelpers:
         Currency: data["pnl"] sums per-position PnL in each INSTRUMENT's currency,
         unconverted. data["pnl"]["currency"] is that currency, or "MIXED" when
         positions span several (then use data["pnl"]["by_currency"], or
-        portfolio_snapshot() for a base-currency daily figure).
+        portfolio_snapshot() for a base-currency daily figure). A position that
+        was closed today is not in it: data["account_day"] is the whole account's
+        day in its base currency, "judged" being what the daily-loss limit goes by.
 
         Example:
         result = await MMRHelpers.status()
         # result["data"]["ib_upstream_connected"] → True (or False if Gateway can't reach IBKR)
         # result["data"]["ib_upstream_error"] → "..." (only present when ib_upstream_connected is False)
         # result["data"]["connected"] → True
-        # result["data"]["DailyPnL"] → "-$241.78"
+        # result["data"]["account_day"] → {"judged": -265.44, "ibkr": -149.0, "realized": -78.92, "unrealized": -180.8}
         """
         return await _run_cli_json("status")
 

@@ -204,7 +204,7 @@ Common field-name gotchas in the backtest summary: `total_return` (NOT `return_p
 | `MMRHelpers.orders()` | Working orders with `clientId`, `orderId`, `permId`, `conId`, `quantity`, instrument currency and account currency. Use `conId` to distinguish instruments with the same ticker. |
 | `MMRHelpers.trades()` | active trades with fill status |
 | `MMRHelpers.account()` | IB account ID |
-| `MMRHelpers.status()` | service health with PnL (DailyPnL, UnrealizedPnL, RealizedPnL, TotalPnL) |
+| `MMRHelpers.status()` | service health; `account_day` = the day of the whole account (`judged` counts for the daily loss, `ibkr`, `realized`, `unrealized`), `pnl` = the positions that are held (nothing that was closed today) |
 | `MMRHelpers.ib_data_farms(timeout=10)` | Direct IB Gateway data-farm health probe — distinguishes "broken farm" / "session conflict" / "subscription gate" / "upstream outage". Use when snapshots / history time out, before assuming a subscription issue. |
 | `MMRHelpers.market_hours()` | market open/close status for major exchanges. `MMRHelpers.cli("--json market-hours --sessions")` has every market, futures included: until when it is open and its next two sessions |
 

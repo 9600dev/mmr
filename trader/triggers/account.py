@@ -184,6 +184,10 @@ def facts(ask: Callable[[List[str]], Any]) -> Dict[str, Any]:
     if now:
         said['worth'], said['available_funds'] = (_money(now.get(name), currency) for name in ('net_liquidation', 'available_funds'))
         said['result_of_the_positions_today'] = _money(now.get('daily_pnl'), now.get('daily_pnl_currency') or currency)
+    day = status.get('account_day')
+    if isinstance(day, dict) and _number(day.get('judged')):         # what is held has no part of what was closed today
+        said['result_of_the_account_today'] = _money(day['judged'], currency) + ', by which the limit of the daily loss goes' \
+            + (f'; {_money(day["realized"], currency)} of it from what was closed' if _number(day.get('realized')) else '')
     cash = read.get('account', {}).get('cash')
     if isinstance(cash, dict) and isinstance(cash.get('currencies'), dict) and not read['account'].get('cash_error'):
         said['cash'] = [_money((each or {}).get('cash'), name) for name, each in cash['currencies'].items()]

@@ -6164,16 +6164,27 @@ class Trader():
             logging.warning("the day's result could not be told from IBKR's figure and currency trades (%s); the figure is judged as it stands", _named(ex))
             return figure
 
-    def _daily_figure_and_result(self) -> Optional[dict]:
-        """``{'ibkr', 'judged'}`` while the two differ, for ``status()``. Never raises."""
+    def _account_day(self) -> Optional[dict]:
+        """The day of the whole ACCOUNT, for ``status()``: ``judged`` is what the daily-loss check goes by, ``ibkr`` what IBKR says,
+        ``realized`` and ``unrealized`` what that is made of (None: not told). The positions' own figures lack every position that was
+        closed today. None: IBKR has told nothing yet. Never raises."""
         try:
             with self._account_pnl_lock:
                 judged, evaluable = self._read_account_daily_pnl()
-                figure = self._account_pnl_subscription.value if evaluable and self._account_pnl_subscription is not None else None
-            return None if figure is None or abs(figure - judged) < currency_day.SLIGHT else {'ibkr': round(figure, 2), 'judged': round(judged, 2)}
+                told = self._account_pnl_subscription
+                if not evaluable or told is None or told.value is None:
+                    return None
+                said = {'judged': judged, 'ibkr': told.value, 'realized': num_or_none(getattr(told.pnl, 'realizedPnL', None)),
+                        'unrealized': num_or_none(getattr(told.pnl, 'unrealizedPnL', None))}
+            return {name: None if value is None else round(value, 2) for name, value in said.items()}
         except Exception as ex:
-            logging.debug("IBKR's daily figure could not be set beside the one that is judged: %s", ex)
+            logging.debug("the account's day could not be told: %s", ex)
             return None
+
+    def _daily_figure_and_result(self) -> Optional[dict]:
+        """``{'ibkr', 'judged'}`` while the two differ, for ``status()``. Never raises."""
+        day = self._account_day()
+        return None if day is None or abs(day['ibkr'] - day['judged']) < currency_day.SLIGHT else {name: day[name] for name in ('ibkr', 'judged')}
 
     def _daily_loss_refusing_openings(self) -> Optional[dict]:
         """``{'daily_pnl', 'max_daily_loss'}`` while the daily-loss check
@@ -12213,6 +12224,9 @@ class Trader():
         _daily_loss = self._daily_loss_refusing_openings()
         if _daily_loss is not None:
             status['daily_loss_refuses_openings'] = _daily_loss
+        _account_day = self._account_day()
+        if _account_day is not None:
+            status['account_day'] = _account_day
         _daily_figure = self._daily_figure_and_result()
         if _daily_figure is not None:
             status['daily_figure'] = _daily_figure

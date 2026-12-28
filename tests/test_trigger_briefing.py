@@ -212,6 +212,15 @@ def test_the_account_in_words(person):
     assert _nothing_of(json.dumps(said)) == []
 
 
+@pytest.mark.parametrize('day, said', [
+    ({'judged': -265.44, 'ibkr': -149.0, 'realized': -78.92}, '-265.44 CAD, by which the limit of the daily loss goes; -78.92 CAD of it from what was closed'),
+    ({'judged': 12.0, 'realized': None}, '12.00 CAD, by which the limit of the daily loss goes'), ({'judged': None}, None), ('late', None)])
+def test_the_day_of_the_account_has_what_was_closed(person, day, said):
+    """A desk was told -75.64 of the day, and the limit was held against -265.44 (2026-12-28)."""
+    told = _facts(status={'data': {**_ANSWERS['status'], 'account_day': day}})
+    assert told.get('result_of_the_account_today') == said and told['result_of_the_positions_today'] == '-3.00 CAD'
+
+
 @pytest.mark.parametrize('of, kind', [(PAPER, 'paper'), (LIVE, 'live'), ('<paper account>', 'paper'), ('<live account>', 'live'), ('', 'not known: treat it as live'), (None, 'not known: treat it as live')])
 def test_the_kind_of_the_account_is_told_and_its_number_is_not(person, of, kind):
     """The number was taken out of the answer before the kind was read from it, and a paper account was a live one."""

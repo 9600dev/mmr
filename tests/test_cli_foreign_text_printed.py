@@ -157,6 +157,18 @@ def test_status_still_shows_its_pnl_rows_coloured_and_not_as_tags():
     assert '[green]' not in result.text and '[/red]' not in result.text
 
 
+def test_status_tells_the_day_of_the_account_from_the_day_of_what_is_held():
+    """After a stopped-out trade the only figure read "RealizedPnL +$0.00 USD" (2026-12-28)."""
+    status = {'connected': True, 'account': 'DU1234567', 'positions': 2, 'account_values': {'NetLiquidation': {'value': 90_000.0, 'currency': 'CAD'}},
+              'account_day': {'judged': -265.44, 'ibkr': -149.0, 'realized': -78.92, 'unrealized': None},
+              'pnl': {'daily': -50.43, 'unrealized': -128.64, 'realized': 0.0, 'total': -128.64, 'currency': 'USD'}}
+    said = ' '.join(run_mmr(['status'], RecordingSdk(status=lambda: status)).flat.replace('│', ' ').split())
+    for row in ('DailyPnL (account) -$149.00 CAD', 'RealizedPnL (account) -$78.92 CAD', 'counts as daily loss -$265.44 CAD', 'DailyPnL (held) -$50.43 USD', 'RealizedPnL (held) +$0.00 USD'):
+        assert row in said
+    status.pop('account_day')
+    assert '(account)' not in run_mmr(['status'], RecordingSdk(status=lambda: status)).flat
+
+
 @pytest.mark.parametrize('said', WORDS)
 def test_status_prints_the_lines_composed_for_it_with_the_services_words_whole(said):
     """The two lines `mmr status` prints as they were composed for it (the scan

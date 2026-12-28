@@ -263,6 +263,31 @@ def test_what_the_status_says():
         assert cli.daily_figure_line(nothing) is None
 
 
+def test_the_day_of_the_whole_account_is_stated(trader):
+    """A stopped-out trade was in no figure that `mmr status` or a called LLM read: they add up what is held (2026-12-28)."""
+    trader.data = None
+
+    def status():
+        trader._status_cache_ts = 0.0                     # built, and not the answer of the last second
+        return trader.status()
+    assert trader._account_day() is None and 'account_day' not in status()                # nothing was told yet
+    trader.tell(-149.004, realized=-78.92, unrealized=-180.8)
+    assert status()['account_day'] == {'judged': -149.0, 'ibkr': -149.0, 'realized': -78.92, 'unrealized': -180.8}
+    trader._currency_trade_filled(*filled('BOT', 49_000, 0.64935))
+    amount = -49_000 * 0.64935 * USD
+    trader.tell(-149.0 + amount, realized=-78.92, unrealized=-180.8, worth=89_950.0)
+    day = status()['account_day']
+    assert day['ibkr'] == round(-149.0 + amount, 2) and day['judged'] == pytest.approx(-199.0, abs=0.01) == pytest.approx(judged(trader), abs=0.01)
+    assert status()['daily_figure'] == {'ibkr': day['ibkr'], 'judged': day['judged']}
+
+
+def test_a_part_that_is_not_told_is_not_nothing(trader):
+    trader.tell(-5.0, realized=None, unrealized=None)
+    assert trader._account_day() == {'judged': -5.0, 'ibkr': -5.0, 'realized': None, 'unrealized': None}
+    trader._read_account_daily_pnl = lambda: 1 / 0
+    assert trader._account_day() is None and trader._daily_figure_and_result() is None
+
+
 def test_the_trader_listens_to_its_fills():
     assert PnL().realizedPnL is None                      # what IBKR leaves out
     assert '(exec_event, self._currency_trade_filled)' in inspect.getsource(Trader.setup_subscriptions)

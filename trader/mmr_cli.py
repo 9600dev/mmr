@@ -875,6 +875,29 @@ def print_list(items, title=None):
     console.print(table)
 
 
+def _pnl_amount(val, currency='') -> str:
+    """A gain or a loss in Rich markup, with its currency."""
+    if val is None or val != val:  # NaN
+        return '[dim]-[/dim]'
+    color = 'green' if val >= 0 else 'red'
+    sign = '+' if val >= 0 else '-'
+    suffix = f' {escape(str(currency))}' if currency else ''
+    return f'[{color}]{sign}${abs(val):,.2f}[/{color}]{suffix}'
+
+
+def _account_day_display(status: dict) -> dict:
+    """The rows of `mmr status` for the day of the whole account; none for a service that does not state it.
+
+    What was closed today is in these and not in the figures of what is held:
+    after a stopped-out trade those said "RealizedPnL +$0.00" (2026-12-28)."""
+    day = status.get('account_day')
+    if not isinstance(day, dict):
+        return {}
+    currency = ((status.get('account_values') or {}).get('NetLiquidation') or {}).get('currency', '')
+    return {label: _Markup(_pnl_amount(day.get(key), currency)) for label, key in (
+        ('DailyPnL (account)', 'ibkr'), ('RealizedPnL (account)', 'realized'), ('counts as daily loss', 'judged'))}
+
+
 def _status_pnl_display(pnl: dict) -> dict:
     """`mmr status` PnL rows (Rich markup), each amount with its currency.
 
@@ -884,24 +907,16 @@ def _status_pnl_display(pnl: dict) -> dict:
     A block without the currency fields (an older SDK behind the container
     proxy) is rendered unlabelled rather than guessed at.
     """
-    def _amount(val, currency=''):
-        if val is None or val != val:  # NaN
-            return '[dim]-[/dim]'
-        color = 'green' if val >= 0 else 'red'
-        sign = '+' if val >= 0 else '-'
-        suffix = f' {escape(str(currency))}' if currency else ''
-        return f'[{color}]{sign}${abs(val):,.2f}[/{color}]{suffix}'
-
     by_currency = pnl.get('by_currency') or {}
     rows = {}
     for label, key in (('DailyPnL', 'daily'), ('UnrealizedPnL', 'unrealized'),
                        ('RealizedPnL', 'realized'), ('TotalPnL', 'total')):
         if pnl.get('mixed_currencies') and by_currency:
-            rows[label] = _Markup('  '.join(_amount((by_currency[ccy] or {}).get(key), ccy)
+            rows[label] = _Markup('  '.join(_pnl_amount((by_currency[ccy] or {}).get(key), ccy)
                                             for ccy in sorted(by_currency)))
         else:
             currency = pnl.get('currency')
-            rows[label] = _Markup(_amount(pnl.get(key), currency if isinstance(currency, str) else ''))
+            rows[label] = _Markup(_pnl_amount(pnl.get(key), currency if isinstance(currency, str) else ''))
     return rows
 
 
@@ -4196,8 +4211,9 @@ def _dispatch(mmr: MMR, args: argparse.Namespace) -> bool:
                 if 'cushion' in result and result['cushion'] is not None:
                     display['Cushion'] = f"{result['cushion']:.4f}"
                 display['positions'] = result.get('positions', '?')
+                display.update(_account_day_display(result))
                 if result.get('pnl'):
-                    display.update(_status_pnl_display(result['pnl']))
+                    display.update({f'{name} (held)': figure for name, figure in _status_pnl_display(result['pnl']).items()})
                 for k in ('open_orders', 'streaming', 'pending_proposals'):
                     if k in result:
                         display[k] = result[k]

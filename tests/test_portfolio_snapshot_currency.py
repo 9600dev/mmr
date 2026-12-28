@@ -51,3 +51,14 @@ def test_missing_fx_rate_omits_totals_with_warning():
 def test_fx_rpc_failure_omits_totals_with_warning():
     snap = _mmr(TimeoutError('boom')).portfolio_snapshot()
     assert snap['exposure_pct'] is None and snap['warnings']
+
+
+@pytest.mark.parametrize('stated', [{'judged': -265.44, 'ibkr': -149.0, 'realized': -78.92, 'unrealized': -180.8}, None, 'late'])
+def test_the_day_of_the_account_stands_beside_the_day_of_what_is_held(stated):
+    """A position that was closed today is in the first one only. An older trader_service states none."""
+    mmr = _mmr({'CAD': 1.0, 'USD': 1.4})
+    mmr._client.rpc.return_value.get_status.return_value = {} if stated is None else {'account_day': stated}
+    snap = mmr.portfolio_snapshot()
+    assert snap['daily_pnl'] == pytest.approx(-100 * 1.4 + 50) and snap['account_day'] == (stated if isinstance(stated, dict) else None)
+    mmr._client.rpc.return_value.get_status.side_effect = TimeoutError('late')
+    assert mmr.portfolio_snapshot()['account_day'] is None
