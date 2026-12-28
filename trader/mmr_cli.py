@@ -5272,6 +5272,18 @@ def _proposed_execution(args, order_type: str):
     )
 
 
+def _exits_end_too_note(action: str, symbol: str, spec: Any) -> Optional[str]:
+    """The exits of an entry that is good till a date are good till that date as well (the owner's to decide: UNSURE-01), and
+    everywhere else a stop stays until it is cancelled."""
+    if spec.tif != 'GTD' or spec.exit_type == 'NONE' or not spec.good_till_date:
+        return None
+    level = (f'--stop {figure_in_full(spec.stop_loss_price)}' if spec.stop_loss_price is not None
+             else f'--trail {figure_in_full(spec.trailing_stop_percent)}' if spec.trailing_stop_percent is not None else '--trail PERCENT')
+    day = spec.good_till_date
+    return (f'what protects this position ends on the last day of its entry, {day[:4]}-{day[4:6]}-{day[6:8]}, also when the position is '
+            f'still held then. Once it has filled, `mmr protect {symbol} {level}{" --action BUY" if action == "SELL" else ""}` places a stop that stays')
+
+
 def _handle_propose(mmr: MMR, args: argparse.Namespace):
     _refuse_what_is_only_quoted(args.symbol, args.sectype)
 
@@ -5456,7 +5468,7 @@ def _handle_propose(mmr: MMR, args: argparse.Namespace):
             result['quantity_unit'] = 'contracts'
         if group_warning:
             result['group_warning'] = group_warning
-        notes = _stated_and_not_used(args) + [note for note in (_price_unit_note(mmr, args.symbol), _not_permitted_note(mmr, args), _no_quote_note(mmr), _not_held_note(mmr, args)) if note] + _refused_by_its_lot_or_step(mmr, args, spec)
+        notes = _stated_and_not_used(args) + [note for note in (_price_unit_note(mmr, args.symbol), _not_permitted_note(mmr, args), _no_quote_note(mmr), _not_held_note(mmr, args), _exits_end_too_note(args.action, args.symbol, spec)) if note] + _refused_by_its_lot_or_step(mmr, args, spec)
         print(_json_dumps({"data": result, "title": f"Proposal #{proposal_id}",
                            **({'notes': notes} if notes else {})}))
         return
@@ -5481,6 +5493,7 @@ def _handle_propose(mmr: MMR, args: argparse.Namespace):
     for note in _stated_and_not_used(args) + [_price_unit_note(mmr, args.symbol),
                                               _which_future_note(mmr, args.symbol, getattr(args, 'expiration', None)),
                                               _not_permitted_note(mmr, args), _no_quote_note(mmr), _not_held_note(mmr, args),
+                                              _exits_end_too_note(args.action, args.symbol, spec),
                                               *_refused_by_its_lot_or_step(mmr, args, spec)]:
         if note:
             _print_words(f'note: {note}', 'yellow')
@@ -6562,6 +6575,10 @@ def _handle_close(mmr: MMR, args: argparse.Namespace):
     if size_note and _json_mode:
         close_notes.append(size_note)       # with a screen it was said before the confirmation
     if result.is_success():
+        # A close of a part takes the stop of all of it: `sell` and `approve` said what that leaves bare, and this did not.
+        left_bare = left_without_an_exit(info['replaced'], _order_size_placed(result.obj))
+        if left_bare and getattr(getattr(result.obj, 'contract', None), 'secType', '') == 'STK':
+            close_notes.append(_bare_shares_note(str(symbol), left_bare))
         only_strategies = bool(by_strategy) and info['order_id'] is None
         # What is printed as submitted is the size that went OUT (BUG-239).
         # The server sends less than was asked when the position had shrunk

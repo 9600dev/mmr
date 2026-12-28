@@ -212,6 +212,14 @@ def test_the_account_in_words(person):
     assert _nothing_of(json.dumps(said)) == []
 
 
+def test_every_protect_it_is_shown_states_one_price():
+    """`protect X --stop P --take-profit P` stood there, and `protect` takes one of its three (2026-12-28)."""
+    import inspect
+    import re
+    shown = re.findall(r'`(protect [^`]*)`', inspect.getsource(briefing))
+    assert len(shown) > 3 and [each for each in shown if ' --' in each and sum(name in each for name in ('--stop', '--trail', '--take-profit')) != 1] == []
+
+
 @pytest.mark.parametrize('day, said', [
     ({'judged': -265.44, 'ibkr': -149.0, 'realized': -78.92}, '-265.44 CAD, by which the limit of the daily loss goes; -78.92 CAD of it from what was closed'),
     ({'judged': 12.0, 'realized': None}, '12.00 CAD, by which the limit of the daily loss goes'), ({'judged': None}, None), ('late', None)])

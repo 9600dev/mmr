@@ -7324,6 +7324,10 @@ class MMR:
                 'break_even': None if mid is None else row.strike + (mid if row.right == 'C' else -mid),
                 'underlying_price': None, 'conId': con_id,
             })
+        # IB refuses the first quotes of the options of a session now and then (10197, for one second on 2026-12-28), and the batch leaves
+        # them out: strikes without a price and without a word.
+        if silent := sum(all(row[name] is None for name in ('bid', 'ask', 'last')) for row in rows):
+            note += f'; IB gave no price for {silent} of these {len(rows)} just now: ask again (its reason is in the log of trader_service)'
         chain = pd.DataFrame(rows).sort_values(by=['type', 'strike']).reset_index(drop=True)
         chain.attrs.update(source='ib', note=note)
         return chain

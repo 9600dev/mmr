@@ -278,6 +278,14 @@ def test_a_long_chain_is_cut_to_the_strikes_around_the_price(sdk, monkeypatch):
     assert chain.attrs['note'].startswith('the 40 of 100 contracts nearest to 30; ')
 
 
+@pytest.mark.parametrize('withheld, silent', [((1, 2, 3, 4), 4), ((3,), 1), ((), 0)])
+def test_a_contract_that_ib_gave_no_price_for_is_not_passed_over(sdk, monkeypatch, withheld, silent):
+    """The first quotes of a session were refused (10197) and left out of the batch: three strikes and no word (2026-12-28)."""
+    monkeypatch.setattr('trader.sdk.consume', lambda answer: [row for row in answer if not isinstance(row, dict) or row['conId'] not in withheld])
+    note = sdk.options_chain('F', DAY).attrs['note']
+    assert (f'IB gave no price for {silent} of these 4 just now' in note) is bool(silent) and ('gave no price' in note) is bool(silent)
+
+
 def test_one_contract_is_quoted_by_ib_as_well(sdk):
     quote = sdk.options_snapshot('O:F270115C00012500')
     assert (quote['source'], quote['conId'], quote['bid'], quote['ask'], quote['strike'], quote['right']) == ('ib', 1, 0.43, 0.45, 12.5, 'C')

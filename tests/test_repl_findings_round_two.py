@@ -18,7 +18,8 @@ import pytest
 from ib_async import Contract
 from rich.console import Console
 
-from agent_surface_harness import no_role_from_the_shell, nothing_leaves_the_process  # noqa: F401 (fixtures)
+from agent_surface_harness import (AccountRpc, Holding, no_role_from_the_shell, nothing_leaves_the_process,  # noqa: F401 (fixtures)
+                                   run_mmr, sdk_over)
 from approve_pipeline_fakes import CATALOGUE, FX, RecordingRpc, make_sdk
 from test_clientserver_rpc import _free_port
 from test_ideas_score_every_name import Ib
@@ -32,6 +33,7 @@ from trader.sdk import MMR
 from trader.simulation.backtester import Backtester
 from trader.tools.idea_scanner import data_route, IBIdeaScanner
 from trader.trading.order_structure import structural_rejection
+from trader.trading.proposal import ExecutionSpec
 from trader.trading.trading_runtime import Trader
 
 TENCENT = Contract(conId=152791428, symbol='700', secType='STK', exchange='SEHK', primaryExchange='SEHK',
@@ -197,6 +199,35 @@ def test_a_part_sale_that_cancels_the_stop_says_what_is_left_bare(screen, monkey
     said = printed('STK')
     assert '100 S32 that had a working exit have none now' in said and 'mmr protect S32 --stop PRICE' in said
     assert 'none now' not in printed('OPT')                     # `protect` takes a ticker
+
+
+@pytest.mark.parametrize('sold, kind, left', [(4, 'STK', '6'), (10, 'STK', None), (4, 'OPT', None)])
+@pytest.mark.parametrize('as_json', [False, True])
+def test_a_close_of_a_part_says_what_is_left_bare(sold, kind, left, as_json):
+    """`approve` said it of the same sale, and the document said that `close` did (2026-12-28)."""
+    reply = SuccessFail.success(obj=SimpleNamespace(order=SimpleNamespace(orderId=91, totalQuantity=float(sold)), log=[],
+                                                    orderStatus=SimpleNamespace(status='Filled'), contract=SimpleNamespace(secType=kind)))
+    reply.warnings = ['cancelled working TRAIL SELL 10 F (order 90) — reducing orders may not exceed the position']
+    book = AccountRpc((Holding('F', 9599491, 10.0, primary='NYSE', price=12.45),), place_order_simple=lambda **order: reply)
+    result = run_mmr([*(['--json'] if as_json else []), 'close', 'F', '--quantity', str(sold), '--yes'], sdk_over(book))
+    said = json.loads(result.stdout).get('notes', []) if as_json else [result.flat]
+    assert result.returncode == 0 and any(f'{left} F that had a working exit have none now' in line for line in said) is (left is not None)
+
+
+def _spec(**stated):
+    return ExecutionSpec(**{'order_type': 'LIMIT', 'limit_price': 12.2, 'tif': 'GTD', 'good_till_date': '20261229 23:59:59 US/Eastern', **stated})
+
+
+@pytest.mark.parametrize('action, spec, places', [
+    ('BUY', _spec(exit_type='STOP_LOSS', stop_loss_price=11.9), 'mmr protect F --stop 11.9` places'),
+    ('SELL', _spec(exit_type='BRACKET', stop_loss_price=12.9, take_profit_price=11.0), 'mmr protect F --stop 12.9 --action BUY` places'),
+    ('BUY', _spec(exit_type='TRAILING_STOP', trailing_stop_percent=2.0), 'mmr protect F --trail 2` places'),
+    ('BUY', _spec(exit_type='TRAILING_STOP', trailing_stop_amount=0.5), 'mmr protect F --trail PERCENT` places'),
+    ('BUY', _spec(), None), ('BUY', _spec(exit_type='STOP_LOSS', stop_loss_price=11.9, tif='GTC', good_till_date=None), None)])
+def test_the_exits_of_an_entry_with_a_last_day_are_said_to_end_with_it(action, spec, places):
+    """The stop of a Ford entry good till 2026-12-29 read `GTD 20261229` at IBKR: a stop stays, said everything that is read (2026-12-28)."""
+    said = cli._exits_end_too_note(action, 'F', spec)
+    assert (said is None) if places is None else (said is not None and places in said and '2026-12-29' in said)
 
 
 @pytest.mark.parametrize('daily_pnl, evaluable, said', [
