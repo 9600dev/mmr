@@ -248,7 +248,7 @@ READS = {
     'options implied',
     'forex', 'forex snapshot', 'forex snap', 'forex snapshot-all', 'forex movers', 'forex quote', 'forex convert',
     'proposals', 'proposals show', 'group', 'group list', 'group show',
-    'triggers', 'triggers list', 'triggers calls', 'triggers prompt', 'reservations', 'reservations list',
+    'triggers', 'triggers list', 'triggers calls', 'triggers results', 'triggers prompt', 'reservations', 'reservations list',
     'universe', 'universe list', 'universe show', 'sweep', 'sweep list', 'sweep show', 'sweep overfit',
     'sweep watch', 'backtests', 'backtests list', 'backtests show', 'backtests confidence', 'backtests compare',
     'backtests help', 'backtests metrics', 'data', 'data summary', 'data query', 'data status',

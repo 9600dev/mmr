@@ -32,11 +32,12 @@ import subprocess
 import sys
 import time
 from pathlib import Path
-from typing import Any, Dict, Iterator, List, NamedTuple, Optional, Tuple
+from typing import Any, Callable, Dict, Iterator, List, NamedTuple, Optional, Tuple
 
 from trader.triggers import private
 
 SECONDS, CHARS = 120, 30_000
+LIMIT = 'budget.json'                    # in the directory of a call: what its LLM may lose with what it opens (`desk_trades`)
 SHUTS_AFTER_S = 45.0                     # without a sign that the runner still takes the agent's calls
 
 TOOL = {
@@ -60,7 +61,7 @@ READS = _each(account='', orders='', portfolio='', portfolio_diff='', portfolio_
               session='. limits', filter='show', history='list', financials='balance income cashflow ratios filing', proposals='. show',
               reservations='. list', universe='list show', group='list show', data='query status summary', options='expirations chain snapshot implied',
               forex='snapshot snapshot-all quote convert movers', strategies='. intents available inspect signals pnl fills', sweep='list show overfit',
-              backtests='. list show confidence compare', triggers='. list calls')
+              backtests='. list show confidence compare', triggers='. list calls results')
 # And these trade, or keep what trading needs in order. Not here: what changes a limit, a filter or the roster of
 # strategies, settles a reservation, repairs data, or runs a file (a backtest runs the strategy that it is given).
 ACTS = _each(propose='', approve='', reject='', buy='', sell='', options='buy sell', cancel='', cancel_all='', close='', close_all_positions='', protect='',
@@ -202,6 +203,33 @@ def run(directory: Path, agent: str, command: Any, only_reduces: bool = False) -
         words = [*words[:2], '--as', agent, *words[2:]] if line.action else ['triggers', 'list', '--as', agent]
         if (theirs := read(words).args.agent) != agent:      # it states one itself
             return refused(f'these are the triggers of {theirs}, and you are {agent}')
+    if not (directory / LIMIT).exists():
+        return _carry_out(directory, actions, said, words, only_reduces, refused)
+    from trader.triggers.desk_trades import Budget
+    budget = Budget.of(directory, agent)                     # one that is there and cannot be read is an error: nothing is run then
+    if said not in Budget.ASKED:
+        ran = _carry_out(directory, actions, said, words, only_reduces, refused)
+        with contextlib.suppress(OSError):
+            budget.after(said, ran.text)
+        return ran
+    with budget.ledger.held() as alone:                      # until it was sent: two desks do not both take what is left
+        if not is_open(directory):
+            return refused('this call is over: nothing more is done for it')
+        judged = budget.judge(said, line.args, words)
+        if judged.refused:
+            return refused(judged.refused)
+        words = judged.words
+        if judged.line and judged.line['kind'] == 'trade' and not alone:
+            return refused('another desk is trading just now: nothing was sent. Try it again')
+        if judged.line:
+            budget.ledger.write(**judged.line)           # before it is sent: what is lost in between is asked for, and not forgotten
+        ran = _carry_out(directory, actions, said, words, only_reduces, refused)
+        with contextlib.suppress(OSError):
+            budget.after(said, ran.text)
+    return ran
+
+
+def _carry_out(directory: Path, actions: Actions, said: Tuple[str, Optional[str]], words: List[str], only_reduces: bool, refused: Callable[[str], Ran]) -> Ran:
     with starting(directory, shuts=False):
         if not is_open(directory):
             return refused('this call is over: nothing more is done for it')

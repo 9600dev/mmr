@@ -23,6 +23,7 @@ a call is begun and one when it is over.
 
 from __future__ import annotations
 
+import contextlib
 import fcntl
 import json
 import os
@@ -169,6 +170,8 @@ def call_harness(harness: Harness, options: Dict[str, Any], prompt: str, directo
     until, stopped = time.time() + options['time_s'], ''
     # Both real harnesses tell their model where they were started, and the directory of a call is in that of a person, with their name.
     nowhere = tempfile.mkdtemp(prefix='mmr-', dir='/tmp')
+    if budget := options.get('budget'):
+        budget.leave(directory)                              # the gate reads it there; a harness that MMR confines cannot write
     desk.gate = gate.Gate(directory)
     try:
         with open(directory / 'prompt.txt') as asked, open(directory / 'answer.txt', 'w') as out, open(directory / 'errors.txt', 'w') as err:
@@ -378,6 +381,9 @@ def run(agent: str, harness: Harness, options: Dict[str, Any], directory: Path, 
                 outcome = outcome_of(answer) if answer.ok else f'FAILED: {outcome_of(answer)}' + (f'. It ran: {ran}' if ran else '')
                 say(f'  {outcome}  [{clock() - started:.0f} s' + (f', {answer.cost:.{2 if answer.cost >= 0.1 else 4}f} USD' if answer.cost is not None else '') + ']')
                 over(name, call, outcome, commands, cost=answer.cost, may_cost=options['max_usd'], seconds=round(clock() - started, 1), session=answer.session)
+                if budget := options.get('budget'):
+                    with contextlib.suppress(Exception):     # the record waits for nobody: what is missing of it is asked for with the next call
+                        budget.over(answer.text if answer.ok else '')
             failures = 0 if answer.ok else failures + 1
         say(f'{failures} calls in a row failed: the runner ends. {directory} has what they said')
         return 1

@@ -556,6 +556,11 @@ TARGETS = [
     # upside down makes a million yen a hundred, and passes every gate.
     "trader.trading.pair_rate.checked_rate_to_base",
     "trader.trading.pair_rate.checked_base_per_dollar",
+    # The owner's decision of 2026-12-27: what a called LLM may lose with what it
+    # opens. A quantity that is too large is a loss beyond the limit, and with a
+    # stop close to the entry a position beyond the account.
+    "trader.triggers.risk_budget.loss_at_stop",
+    "trader.triggers.risk_budget.largest_quantity",
     # D16 (BUG-45, owner decision 50): which rows of ONE order number are one
     # submission's - from its own ORDER_SUBMITTED row (else from the first
     # row) up to the next submission row that is not its own. The decision

@@ -26,7 +26,7 @@ from concurrent.futures import ThreadPoolExecutor
 from pathlib import Path
 from typing import Any, Callable, Dict, List, Optional, Sequence, Tuple
 
-from trader.triggers import account, briefing, clock, private
+from trader.triggers import account, briefing, clock, desk_trades, private, risk_budget
 from trader.triggers.book import named
 from trader.triggers.conditions import figure, seconds
 
@@ -68,6 +68,16 @@ def _duration(text: str) -> float:
         return seconds(text)
     except ValueError as ex:
         raise argparse.ArgumentTypeError(str(ex))
+
+
+def _percent(text: str) -> float:
+    try:
+        number = float(str(text).strip().removesuffix('%'))
+    except ValueError:
+        number = math.nan
+    if not 0 < number <= 5:
+        raise argparse.ArgumentTypeError(f'a percentage of the account above 0 and up to 5, like 0.25, not {text!r}')
+    return number
 
 
 def _minutes(text: str) -> float:
@@ -149,8 +159,8 @@ def add_parser(sub: Any, formatter: Any) -> None:
 
     def action(name: str, words: str) -> Any:
         made = actions.add_parser(name, help=words, epilog=EXAMPLES if name in ('add', 'wait') else None, formatter_class=formatter)
-        made.add_argument('--as', dest='agent', default=None if name == 'list' else 'default',
-                          help='Whose triggers: a name of your own' + (' (everybody\'s if none is stated)' if name == 'list' else ' (default: default)'))
+        made.add_argument('--as', dest='agent', default=None if name in ('list', 'results') else 'default',
+                          help='Whose triggers: a name of your own' + (' (everybody\'s if none is stated)' if name in ('list', 'results') else ' (default: default)'))
         return made
 
     listed = action('list', 'The active triggers and how each one stands')
@@ -191,6 +201,10 @@ def add_parser(sub: Any, formatter: Any) -> None:
     run.add_argument('--time', type=_minutes, default=600.0, help=f'How long one call may take: {NO_TIME} (default 10m)')
     run.add_argument('--max-usd', type=_usd, default=2.0, help='What one call may cost (default 2). claude keeps to it. Codex does not say what it cost: each call counts as this much, whatever it was')
     run.add_argument('--max-usd-per-day', type=_usd, default=20.0, help='And all calls in 24 hours (default 20): a call that may not fit waits')
+    run.add_argument('--risk-per-trade', type=_percent, default=risk_budget.A_TRADE_PCT, help='What a trade that it opens may lose at its stop, in percent of the account (default %(default)s)')
+    run.add_argument('--risk-all-trades', type=_percent, default=risk_budget.ALL_TRADES_PCT, help='And all open trades of called LLMs together, those of other agents too (default %(default)s)')
+    results = action('results', 'What the called LLMs traded: what each was expected to do, what came of it, and how good the chances were that they gave')
+    results.add_argument('--limit', type=int, default=20, help='How many trades to show, the newest (default 20); the record is of all')
     prompt = action('prompt', 'Show what an LLM that is called now would be told, and call none')
     for each in (run, prompt):
         each.add_argument('--without-account', action='store_true', help='Do not tell it how the account stands (positions, cash, orders, limits). It can still ask `mmr`')
@@ -555,6 +569,8 @@ def handle(args: argparse.Namespace, config: Dict[str, Any], say: Callable[..., 
         elif action == 'prompt':
             words = _prompt(args, named(agent, 'an agent'))
             say({'prompt': words, 'characters': len(words)}, 'What an LLM is told', words.splitlines())
+        elif action == 'results':
+            _results(args, say)
         elif action == 'run':
             return _run(args, agent, client, TriggerClient(config))
         else:
@@ -589,7 +605,8 @@ class _Desk:
 
     BEAT_S = 10.0
 
-    def __init__(self, agent: str, client: TriggerClient, beats: TriggerClient, with_account: bool = True):
+    def __init__(self, agent: str, client: TriggerClient, beats: TriggerClient, with_account: bool = True, budget: Optional[desk_trades.Budget] = None):
+        self.budget = budget
         self.agent, self.client, self.beats, self.with_account = agent, client, beats, with_account
         client.reader = client.reader.replace('wait:', 'run:')
         self.lost, self.gate = '', None
@@ -627,10 +644,12 @@ class _Desk:
         return wait_for_call(self.client, self.agent, 60.0 if new else 0.0, None, '', new)
 
     def in_full(self, call: Dict[str, Any]) -> Dict[str, Any]:
-        with ThreadPoolExecutor(1) as beside:
+        with ThreadPoolExecutor(2) as beside:
             stands = beside.submit(_account) if self.with_account else None
+            trades = beside.submit(_told, self.budget) if self.budget else None
             full = _in_full(call, self.agent)
-            return {**full, 'account': stands.result() if stands else {'not_told': 'the person whose account it is does not want it told: ask `mmr` for what you need'}}
+            return {**full, 'account': stands.result() if stands else {'not_told': 'the person whose account it is does not want it told: ask `mmr` for what you need'},
+                    **({'your_trades': trades.result()} if trades else {})}
 
     def begin(self, call: int) -> bool:
         return self.client.ask('begin', self.agent, call, self.client.reader)
@@ -645,7 +664,10 @@ def _run(args: argparse.Namespace, agent: str, client: TriggerClient, beats: Tri
         raise ValueError(f'a call may cost {args.max_usd:g} USD and a day {args.max_usd_per_day:g}: no call would ever be made')
     agent = named(agent, 'an agent')
     # One place for an agent, whoever starts the runner and with what: what a day has cost is written there.
-    directory = Path('~/.local/share/mmr/agents').expanduser() / agent
+    directory = _agents() / agent
+    if args.risk_per_trade > args.risk_all_trades:
+        raise ValueError(f'a trade may lose {args.risk_per_trade:g}% and all together {args.risk_all_trades:g}%: no trade could ever lose that much')
+    budget = desk_trades.Budget(agent, _agents() / LEDGER, args.risk_per_trade, args.risk_all_trades)
     harness = runner.harness_of(args.harness, args.unconfined)
     if args.model and not harness.confined:
         raise ValueError('--model is for claude and codex: state the model of your own command in the command')
@@ -658,13 +680,39 @@ def _run(args: argparse.Namespace, agent: str, client: TriggerClient, beats: Tri
     before = signal.signal(signal.SIGTERM, end)              # a harness is not left behind
     try:
         briefing.instructions()                              # what cannot be given is said now, not at the first call
-        with _Desk(agent, client, beats, not args.without_account) as desk:
+        with _Desk(agent, client, beats, not args.without_account, budget) as desk:
             say(f'{args.harness} is called for the triggers of {agent}; Ctrl-C ends it. What it does is kept in {directory}'
                 + ('' if harness.confined else '. It is NOT confined to `mmr`'))
-            return runner.run(agent, harness, {'model': args.model, 'time_s': args.time, 'max_usd': args.max_usd, 'max_usd_per_day': args.max_usd_per_day},
+            return runner.run(agent, harness, {'model': args.model, 'time_s': args.time, 'max_usd': args.max_usd, 'max_usd_per_day': args.max_usd_per_day, 'budget': budget},
                               directory, desk, say)
     finally:
         signal.signal(signal.SIGTERM, before)
+
+
+LEDGER = 'trades.jsonl'                      # of all agents, because the limit is
+
+
+def _agents() -> Path:
+    return Path('~/.local/share/mmr/agents').expanduser()
+
+
+def _told(budget: desk_trades.Budget) -> Dict[str, Any]:
+    try:
+        return budget.facts()
+    except Exception as ex:                                  # noqa: BLE001 - a call is not lost for it: the gate asks for itself
+        return {'not_read': f'{ex}'[:300] or type(ex).__name__}
+
+
+def _results(args: argparse.Namespace, say: Callable[..., None]) -> None:
+    ledger = desk_trades.Ledger(_agents() / LEDGER)
+    trades: List[Dict[str, Any]] = []
+    if ledger.trades():
+        with ledger.held():
+            trades = desk_trades.results(ledger, args.agent, desk_trades.read_book(desk_trades.ask), desk_trades.ask)
+    how = desk_trades.record(trades)
+    lines = [('' if args.agent else f'{each["desk"]}: ') + desk_trades.in_words(each) + (f'\n    review: {each["review"]}' if each.get('review') else '') for each in trades[-max(1, args.limit):]]
+    by = [f'  given {each["given"]}: {each["won"]} of {each["trades"]} ended with a gain' for each in how.get('by_chance_given', [])]
+    say({'trades': trades[-max(1, args.limit):], 'record': how}, 'Trades of called LLMs', [*(lines or ['No trade yet']), how['says'], *by])
 
 
 def _account() -> Dict[str, Any]:

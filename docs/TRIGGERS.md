@@ -251,9 +251,44 @@ mmr triggers run --as night --with claude --model sonnet          # until nothin
   once a day has passed), and `calls/TIME-NUMBER/` with the
   prompt, every command and its answer (`actions.jsonl`), and what the LLM said.
 
+### What it may lose, and what is kept of its trades
+
+A quarter of a percent of the account for a trade, from its entry to its stop, and half a percent
+for all open trades of called LLMs together (the owner, 2026-12-27: one evening two desks were
+short of gold and of AUDUSD, each within a limit of its own, and it was one bet on the dollar).
+`--risk-per-trade` and `--risk-all-trades` of `triggers run` state others.
+
+- **The gate asks, before an `approve` is started.** It is no part of the trader: what a person or
+  a strategy sends, and every exit, goes as it did. An LLM cannot change the limit.
+- A `propose` without `--quantity` is sized: the most that the limit allows, and for a share or
+  a future no more than one position may be worth. More is refused, with what fits.
+- **A currency pair has a limit in value as well**, half of the account for all of them: with a stop
+  of seven pips a quarter of a percent would be twice the account, and a price that opens beyond a
+  stop does not ask for it.
+- What opens a position states `--confidence` (the chance that it ends with a gain after costs),
+  `--thesis` (what would show that it is wrong) and `--reasoning`. Without a stop all of it counts as
+  lost, and a short sale is refused. `buy`, `sell` and `options buy` are for what is held.
+- An open trade whose stop is gone keeps every desk from opening until it has one or is closed.
+  A stop that was moved to the entry gives its part of the limit back.
+- What cannot be read (the worth of the account, a rate, a price, the size of a contract) opens
+  nothing. **What closes is not asked**, whatever cannot be read, and does not wait for another desk.
+- IBKR has no position of a currency pair: that an order in one closes something is known from
+  the desk's own trades. It is closed by the other side of the same size, after its stop and its
+  target were cancelled. `portfolio-risk` shows what is held and owed in each currency.
+
+```bash
+mmr triggers results                 # what every desk traded, what it expected and what came; --as NAME for one
+```
+
+It has the chance that was given beside what came, by groups: whether 0.7 is right more often than
+0.5 is what 30 trades begin to say, and fewer do not. Costs are about what `triggers prompt` tells.
+When a trade has ended, the next session of that desk writes one line about it (`REVIEW #118: ...`),
+which is kept with it. All of it is in `~/.local/share/mmr/agents/trades.jsonl`; what a trade that is
+still open stands at is asked of MMR each time. A trade that somebody else closed has no result.
+
 ### What it is told: the master prompt
 
-`mmr triggers prompt` shows it as it would go out now, and calls nobody. It has five parts:
+`mmr triggers prompt` shows it as it would go out now, and calls nobody. It has six parts:
 
 1. **How it works here** (`trader/triggers/briefing.py`): what MMR and the account are, how
    to look, open, protect and close, which commands there are, what to do with an answer
@@ -273,7 +308,8 @@ mmr triggers run --as night --with claude --model sonnet          # until nothin
    holidays and the hours before and after; and the hours of currency pairs. `mmr market-hours --sessions`
    says the same. It is of the calendars that also decide which bars a strategy sees; of one instrument
    `mmr market-hours SYMBOL` has what IBKR states, which on a short day is the only word on a future.
-5. **The account as it is at that moment**: paper or live, what it is worth, the day's result,
+5. **What its trades may still lose**, those that are open, how the ended ones came out beside the chances that it gave them, and which of them it has not looked back on yet.
+6. **The account as it is at that moment**: paper or live, what it is worth, the day's result,
    cash by currency, every position with its cost, price, result and stop, the working
    orders, and each limit with what is left of it. What could
    not be read is named (`not_read`). `--without-account` leaves this part out; the LLM
@@ -350,6 +386,8 @@ waits, and `wait` says why it says nothing.
   answers, `cli.py` the command, `runner.py` is `triggers run` and `gate.py` the tool
   of the LLM it calls; `briefing.py`, `account.py` and `private.py` are what that LLM is
   told, how the account stands, and what neither may have in it.
+
+`desk_trades.py` holds a called LLM to its limit and keeps its trades, and `risk_budget.py` is the arithmetic of it.
 
 **Not built yet:** a webhook, for an LLM that runs as a server. It would take its
 calls from the same inbox.

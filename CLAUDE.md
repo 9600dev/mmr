@@ -106,7 +106,7 @@ pycron/pycron.py ──► Cron scheduler (db_backup, data_refresh_*, data_audit
 
 **Position groups**: `trader/data/position_groups.py` stores named groups with allocation budgets in DuckDB (e.g. "mining" at 20% max). The `propose` command accepts `--group` to tag trades and auto-register membership. The portfolio risk analyzer checks group allocations against budgets.
 
-**Portfolio risk**: `trader/trading/portfolio_risk.py` analyzes concentration (HHI), position weights, group budget compliance, and return correlation clusters. It reports both gross and signed exposure (`gross_exposure_pct`, `net_exposure_pct`, `long_exposure_pct`, `short_exposure_pct`) so hedged books aren't mis-flagged as concentrated. HHI is computed on gross weights (risk-exposure view); concentration warnings fire on gross (>10% warning, >15% critical), but correlation-cluster warnings fire on *signed* combined weight — a correlated long/short pair nets near zero and is correctly treated as hedged, not clustered. The plain-English summary explicitly notes "hedged" when gross and |net| diverge. A check that could not be made (no prices, an unreadable group store) is listed under `unavailable` and as a `NOT CHECKED` warning: an empty warning list alone does not say that everything was looked at. Correlation uses the stored prices of the conId that is held.
+**Portfolio risk**: `trader/trading/portfolio_risk.py` analyzes concentration (HHI), position weights, group budget compliance, and return correlation clusters. It reports both gross and signed exposure (`gross_exposure_pct`, `net_exposure_pct`, `long_exposure_pct`, `short_exposure_pct`) so hedged books aren't mis-flagged as concentrated. HHI is computed on gross weights (risk-exposure view); concentration warnings fire on gross (>10% warning, >15% critical), but correlation-cluster warnings fire on *signed* combined weight — a correlated long/short pair nets near zero and is correctly treated as hedged, not clustered. The plain-English summary explicitly notes "hedged" when gross and |net| diverge. A check that could not be made (no prices, an unreadable group store) is listed under `unavailable` and as a `NOT CHECKED` warning: an empty warning list alone does not say that everything was looked at. Correlation uses the stored prices of the conId that is held. `currency_exposure` has the cash and the holdings of each foreign currency: IBKR lists no position for a currency pair, and it is in none of the other figures.
 
 **Trading filter**: `trader/trading/trading_filter.py` enforces symbol/exchange denylist/allowlist rules. Checked by the executioner and risk gate before any order placement.
 
@@ -121,7 +121,7 @@ pycron/pycron.py ──► Cron scheduler (db_backup, data_refresh_*, data_audit
 - Attribution and intents survive restarts and belong to ONE account. On another account the executor acts on nothing and says so. An UNKNOWN intent blocks new entries until the trader's journal or the operator resolves it.
 - Orders MMR did not place are never cancelled. They hold their shares; an exit is cut around them or deferred, and says which.
 
-**Proposer/approver split** (off by default): `approver_required_above_usd` makes an opening above that value need a key (exits never do; give the executor none). `mmr proposals show` separates trusted fields from untrusted text: decide on the trusted ones, and read `con_id_check`. `MMR_ROLE` is an allow-list, and **a new CLI command needs a row in `mmr_cli._ROLE_TABLE`**. An LLM that `mmr triggers run` calls gets the reading and trading rows of that table and what `trader/triggers/gate.py` adds, nothing else.
+**Proposer/approver split** (off by default): `approver_required_above_usd` makes an opening above that value need a key (exits never do; give the executor none). `mmr proposals show` separates trusted fields from untrusted text: decide on the trusted ones, and read `con_id_check`. `MMR_ROLE` is an allow-list, and **a new CLI command needs a row in `mmr_cli._ROLE_TABLE`**. An LLM that `mmr triggers run` calls gets the reading and trading rows of that table and what `trader/triggers/gate.py` adds, nothing else; what it opens is held to a loss of 0.25% of the account a trade and 0.5% for all such trades together (`trader/triggers/desk_trades.py`), and what closes is not asked.
 
 **Strategy reconciliation**: every 30 s the strategy service re-reads `strategy_runtime.yaml` when it changed, retires and loads deployments, re-subscribes, and publishes a feed for every holding a strategy owns. One bad entry is refused by name and the rest applies; a file with no `strategies` list is refused whole. A changed source or entry is a new generation, and the old one may not open any more. Strategy code runs in a child process per strategy (`trader/strategy/callback_worker.py`). **Write conIds as integers.** Saving the file is not a deployment: check that the service acknowledged it (`mmr strategies reload`).
 
@@ -289,7 +289,7 @@ mmr/
 │   │   ├── callback_worker.py # the process a strategy's code runs in
 │   │   └── execution_intents.py # the executor's journal of what it has asked for
 │   ├── triggers/              # `mmr triggers` (docs/TRIGGERS.md): conditions.py (what is waited for), book.py (what is written down),
-│   │                          #   service.py (the service), runner.py + gate.py (calling an LLM, and its one tool), briefing.py (what it is told),
+│   │                          #   service.py (the service), runner.py + gate.py (calling an LLM, and its one tool), desk_trades.py + risk_budget.py (what it may lose, and what came of its trades), briefing.py (what it is told),
 │   │                          #   private.py (what never leaves), cli.py
 │   ├── simulation/
 │   │   ├── backtester.py      # Backtester — replay historical data through strategies
@@ -658,6 +658,7 @@ triggers add fills --order any --expires 5d --repeat      # also --signal "orb_*
 triggers wait --timeout 10m                  # blocks until something fires, prints it and ends; next time with --done N
 triggers list                                # what is watched and how each one stands; triggers remove NAME
 triggers calls                               # the calls that were made, with their outcomes
+triggers results                             # what called LLMs traded: what was expected, what came, and how good the chances were that they gave
 triggers limit --max-per-day 50 --min-gap 5m # how often an agent is called at most
 triggers run --with claude --model sonnet    # with no session open: calls an LLM for every signal; its only tool is `mmr`, through trader/triggers/gate.py
 triggers prompt                              # what that LLM is told: how it works here, costs, your trading_instructions.md, the account; never an account number, a key or a name
