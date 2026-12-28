@@ -201,6 +201,30 @@ def test_the_other_ways_to_open_are_shut_and_those_to_close_are_not(world):
     assert run('approve', '--all').failed
 
 
+@pytest.mark.parametrize('stated', [{'symbol': 'AUD', 'currency': '', 'typed': 'AUDUSD'}, {'symbol': 'AUD', 'currency': 'USD', 'typed': None}, {'symbol': 'AUDUSD', 'currency': '', 'typed': None}, {'symbol': 'AUD', 'currency': '', 'typed': None}])
+def test_a_pair_is_the_same_one_however_the_proposal_keeps_it(world, stated):
+    """Paper, 2026-12-27: `propose AUDUSD` without --currency is kept as AUD with no currency, and each was refused: "what its currency is worth in CAD is not known"."""
+    fx = world.desk('fx')
+    fx('propose', 'AUDUSD', 'SELL', '--sectype', 'CASH', '--limit', '0.64967', '--bracket', '0.6481', '0.6504', *SAID)
+    world.proposals[118].update(symbol=stated['symbol'], currency=stated['currency'], metadata={'symbol_as_typed': stated['typed']} if stated['typed'] else {})
+    ran = fx('approve', '118')
+    assert not ran.failed and world.ledger.of('trade')[0]['contract'] == 'AUDUSD' and world.ledger.of('trade')[0]['currency'] == 'USD', ran.text
+
+
+def test_a_position_that_the_risk_gate_would_refuse_is_told_what_fits(world):
+    """Nine ounces of gold lost little enough at the stop and were half of the account: the gate let them by, and the proposal was used up."""
+    run = world.desk('gold')
+    run('propose', '1OZ', 'SELL', *GOLD_WORDS, '--limit', '3624', '--bracket', '3601', '3634', '--quantity', '9', *SAID)
+    ran = run('approve', '118')
+    assert ran.failed and 'one position may be worth 9,265.90 CAD' in ran.text and 'At most 1 fit' in ran.text and world.proposals[118]['status'] == 'PENDING'
+
+
+def test_a_trade_is_told_at_the_price_of_its_fill(world):
+    _short_gold(world.desk('gold'))
+    world.proposals[118]['fill']['avg_fill_price'] = 3625.5
+    assert 'at 3625.5,' in desk_trades.in_words(_results(world)[0])
+
+
 # ── what closes goes out ─────────────────────────────────────────────────────
 
 def test_an_exit_is_asked_for_nothing(world):

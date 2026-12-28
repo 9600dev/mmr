@@ -190,7 +190,11 @@ def of_a_proposal(said: Dict[str, Any]) -> Asked:
     future, option = metadata.get('future') or {}, metadata.get('option') or {}
     last, size = str(future.get('last_trade') or ''), future.get('multiplier') or option.get('multiplier')
     con_id = said.get('con_id') or metadata.get('con_id')
-    return Asked(str(said.get('symbol') or ''), str(said.get('sec_type') or 'STK').upper(), str(said.get('exchange') or ''), str(said.get('currency') or ''), int(con_id) if con_id else None,
+    symbol, kind, currency = str(said.get('symbol') or '').upper(), str(said.get('sec_type') or 'STK').upper(), str(said.get('currency') or '').upper()
+    if kind == 'CASH':                                       # `propose AUDUSD` is kept as AUD, and its other half only where it was stated beside it
+        typed = str(metadata.get('symbol_as_typed') or '').upper().replace('.', '').replace('/', '')
+        symbol, currency = next(((name[:3], name[3:]) for name in (typed, symbol + currency, symbol) if len(name) == 6), (symbol, currency or 'USD'))
+    return Asked(symbol, kind, str(said.get('exchange') or ''), currency, int(con_id) if con_id else None,
                  str(said.get('action')).upper() == 'SELL', _number(said.get('quantity')), _number(said.get('limit_price')), _number(said.get('stop_loss_price')), _number(said.get('take_profit_price')),
                  _number(said.get('trailing_stop_percent')), _number(said.get('trailing_stop_amount')),
                  f'{last[:4]}-{last[4:6]}-{last[6:]}' if len(last) == 8 else str(option.get('expiration') or ''), float(size) if size and re.fullmatch(r'\d+(\.\d+)?', str(size)) else None)
@@ -463,14 +467,15 @@ class Budget:
         if why:
             return Judged(words, why)
         most, tolerated = book.worth * self.a_trade_pct / 100, 1.02                    # the rate and the worth of the account have moved since it was sized
-        if loss > min(most, left) * tolerated or asked.kind == 'CASH' and value > value_most * tolerated:
+        if loss > min(most, left) * tolerated or value > value_most * tolerated:
             fits = 0.0 if not price.stop and asked.sells else risk_budget.largest_quantity(
-                min(most, left), value_most if asked.kind == 'CASH' else math.inf, price.entry, price.stop, asked.sells, price.point, 1000.0 if asked.kind == 'CASH' else 1.0)
+                min(most, left), value_most, price.entry, price.stop, asked.sells, price.point, 1000.0 if asked.kind == 'CASH' else 1.0)
             loses = 'without a stop there is no end to what it can lose' if loss == math.inf else f'it would lose {_money(loss, book.currency)} at its stop' if price.stop is not None else f'without a stop it can lose all of it, {_money(loss, book.currency)}'
             limit = f'a trade may lose {_money(most, book.currency)} ({self.a_trade_pct:g}% of the account)' if most <= left else \
                 f'{_money(left, book.currency)} are left of the {self.all_trades_pct:g}% that all open trades of called LLMs may lose together'
-            if asked.kind == 'CASH' and value > value_most * tolerated:
-                loses, limit = f'it is worth {_money(value, book.currency)}', f'{_money(value_most, book.currency)} are left for currency pairs ({risk_budget.PAIRS_VALUE_PCT:g}% of the account)'
+            if loss <= min(most, left) * tolerated:          # then it is its size
+                loses, limit = f'it is worth {_money(value, book.currency)}', f'{_money(value_most, book.currency)} are left for currency pairs ({risk_budget.PAIRS_VALUE_PCT:g}% of the account)' if asked.kind == 'CASH' else \
+                    f'one position may be worth {_money(value_most, book.currency)}'
             return Judged(words, f'{loses}, and {limit}. ' + (f'At most {figure(fits)} fit: reject this one and propose that' if fits else 'Nothing of it fits now: reject it'))
         contract = f'{asked.pair}' if asked.kind == 'CASH' else ' '.join(filter(None, [asked.symbol, asked.month, asked.kind if asked.kind != 'STK' else '']))
         return Judged(words, line={
@@ -578,7 +583,7 @@ def results(ledger: Ledger, desk: Optional[str], book: Book, ask: Ask) -> List[D
         if desk is not None and trade['desk'] != desk or end is None and stands is None or end is not None and end['outcome'] == 'not filled':
             continue
         said.append({**trade, 'ended': end is not None, **({name: end[name] for name in ('exit', 'result', 'r', 'outcome')} if end else {}), **({'filled_at': end.get('entry')} if end else {}),
-                     **({'held': stands.held, 'waits': stands.waits, 'can_still_lose': round(stands.loss, 2)} if stands else {}), **({'review': reviews[number]} if number in reviews else {})})
+                     **({'held': stands.held, 'waits': stands.waits, 'can_still_lose': round(stands.loss, 2), 'filled_at': stands.entry} if stands else {}), **({'review': reviews[number]} if number in reviews else {})})
     return said
 
 
@@ -598,7 +603,7 @@ def _end(ledger: Ledger, trade: Dict[str, Any], stands: Standing) -> None:
 
 
 def in_words(each: Dict[str, Any]) -> str:
-    words = [f'#{each["proposal"]} {each["action"]} {figure(each["quantity"])} {each["contract"]} at {figure(each["entry"])}', f'stop {figure(each["stop"])}' if each.get('stop') is not None else 'no stop',
+    words = [f'#{each["proposal"]} {each["action"]} {figure(each["quantity"])} {each["contract"]} at {figure(each.get("filled_at") or each["entry"])}', f'stop {figure(each["stop"])}' if each.get('stop') is not None else 'no stop',
              f'chance given {each["confidence"]:.0%}', f'wrong if: {each["thesis"]}']
     if each['ended']:
         words.append(f'closed at {figure(each["exit"])}, {each["result"]:+,.2f} {each["base"]} after about its costs' + (f' ({each["r"]:+.2f} of what it risked)' if each['r'] is not None else '') if each['result'] is not None else f'result {each["outcome"]}')
