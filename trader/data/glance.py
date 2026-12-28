@@ -19,7 +19,7 @@ LONG = (('1w', 5), ('1mo', 21), ('3mo', 63), ('6mo', 126))   # in sessions
 SESSION, SINCE, YEAR = 'session', 'after it', '1y'
 COLUMNS = ('window', 'change_pct', 'low', 'high', 'at_pct_of_range', 'volume', 'volume_x_usual', 'moves_pct_a_day')
 MEANING = ('change_pct: from the price before the window. at_pct_of_range: 0 is the low of the window and 100 its high. volume_x_usual: per minute against the average minute of two days (quiet hours included), of a session against '
-           'the average of the last 20, of longer windows per session against the year; those leave a session out that is not over, in the volume too. A minute that is not over is in no volume of 1m to 2h; that of the session and of the time after it can have it. moves_pct_a_day: how much it moves in a day at the pace of that window. '
+           'the average of the last 20 (of one that is running: against the same part of it by the clock, and a market trades more when it opens and closes), of longer windows per session against the year; those leave a session out that is not over, in the volume too. A minute that is not over is in no volume of 1m to 2h; that of the session and of the time after it can have it. moves_pct_a_day: how much it moves in a day at the pace of that window. '
            'session: the day that is named in `session`, from the close before it. after it: from its close to now, in the hours after it.')
 STALE_S = 240                                                # minutes that end longer ago say nothing about a quote
 
@@ -161,9 +161,12 @@ def told(minutes: Sequence[Sequence[Any]], days: Sequence[Sequence[Any]], quote:
         close = newest[4] if over is not False else price
         volumes = [row[5] for row in done[-20:] if _good(row[5])]
         usual_day = sum(volumes) / len(volumes) if len(volumes) >= 5 else None
-        said['session'] = {'day': _date(newest[0]), 'is': 'over' if over else 'running' if over is False else 'not known to be over', 'close_before_it': _price(before[4]), 'opened_pct': _short((newest[1] / before[4] - 1) * 100),
+        # 0.13 times a usual day, after a third of it, was read as a dead market (SAP, 2026-12-28).
+        gone = (now - began) / (ended - began) if over is False and began is not None and ended is not None and began < now < ended else None
+        part = 1.0 if gone is None else gone
+        said['session'] = {'day': _date(newest[0]), 'is': 'over' if over else 'running' if over is False else 'not known to be over', **({} if gone is None else {'gone_pct': round(gone * 100)}), 'close_before_it': _price(before[4]), 'opened_pct': _short((newest[1] / before[4] - 1) * 100),
                            **({'close': _price(newest[4])} if over else {})}
-        rows.append(_row(SESSION, before[4], close, [newest[3]], [newest[2]], _good(newest[5]), newest[5] / usual_day if usual_day and _good(newest[5]) else None, None))
+        rows.append(_row(SESSION, before[4], close, [newest[3]], [newest[2]], _good(newest[5]), newest[5] / usual_day / part if usual_day and _good(newest[5]) and part >= .05 else None, None))
         later = [early, *night] if early else [row for row in minutes if ended is not None and over and row[0] >= ended]
         if early:
             rows.append(_since(newest[4]))

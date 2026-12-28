@@ -3,6 +3,7 @@
 An LLM bought a share on a snapshot: it had asked for the bars of the last hour, and `mmr data query` has only what was stored.
 """
 
+import re
 import asyncio
 import datetime as dt
 import json
@@ -241,3 +242,26 @@ def test_a_called_llm_may_ask_for_it_and_a_trigger_may_attach_it():
     assert (line.command, line.action) in gate.READS and line.capability == 'READ'
     triggers.only_reads(['recent', 'AAA', '--last', '10m'])
     assert '--last' in gate.read(['recent', 'AAA', '--last', '0s']).text
+
+
+@pytest.mark.parametrize('seconds, answer, words', [
+    (600, RuntimeError('IB has nothing of it (error 162): HMDS query returned no data: ASML@AEB Trades'), 'no live data for it: then what IB has ends fifteen minutes ago. Ask for a longer time, like --last 1h (IB has'),
+    (86_400, RuntimeError('IB has nothing of it (error 162): HMDS query returned no data: ASML@AEB Trades'), 'the market was closed, or nothing was traded. Ask for a longer time (IB has'),
+    (600, {'rows': []}, 'no live data for it'), (600, RuntimeError('IB has nothing of it (error 162): No market data permissions for IBIS STK'), 'No market data permissions')])
+def test_nothing_in_that_time_says_what_it_can_mean(monkeypatch, seconds, answer, words):
+    """ASML in Amsterdam on 2026-12-28: "no data" of the last ten minutes, and an hour of it was there. The account has it fifteen minutes late."""
+    from types import SimpleNamespace
+
+    from ib_async import Contract
+
+    from trader.sdk import MMR
+
+    def get_recent(*_asked):
+        if isinstance(answer, Exception):
+            raise answer
+        return answer
+    sdk = MMR.__new__(MMR)
+    monkeypatch.setattr(MMR, '_rpc', SimpleNamespace(rpc=lambda **_: SimpleNamespace(get_recent=get_recent)))
+    sdk._resolve_contract = lambda *_a, **_k: Contract(conId=117589399, symbol='ASML', secType='STK', exchange='AEB', currency='EUR')
+    with pytest.raises(type(answer) if 'permissions' in words else ValueError, match=re.escape(words)):
+        sdk.recent('ASML', seconds)

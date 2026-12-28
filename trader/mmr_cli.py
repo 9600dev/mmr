@@ -1095,7 +1095,7 @@ def _print_glance(said: dict) -> None:
     _print_words(f'the price is of {said["price_is_of"]}', 'dim')
     if session := said.get('session'):
         day = said['usual_day']
-        _print_words(f'session: {session["day"]} ({session["is"]})' + (f', close before it {session["close_before_it"]}, opened {session["opened_pct"]:+.2f}%' if 'close_before_it' in session else '') + (f', closed {session["close"]}' if 'close' in session else '')
+        _print_words(f'session: {session["day"]} ({session["is"]}' + (f', {session["gone_pct"]}% of it gone' if 'gone_pct' in session else '') + ')' + (f', close before it {session["close_before_it"]}, opened {session["opened_pct"]:+.2f}%' if 'close_before_it' in session else '') + (f', closed {session["close"]}' if 'close' in session else '')
                      + (f'; on a usual day {day["volume"]:,}' if day['volume'] else '') + (f', worth {day["worth"]:,} {said["currency"]}' if day['worth'] else ''), 'dim')
     _print_words('  '.join(f'{name.replace("_", " ")}: {value}' for name, value in said.get('trend', {}).items() if value is not None), 'dim')
     for note in said.get('notes', []):
@@ -4034,7 +4034,7 @@ def _dispatch(mmr: MMR, args: argparse.Namespace) -> bool:
                 currency=args.currency,
                 allow_overnight=bool(getattr(args, 'overnight', False)),
             )
-            _print_direct_order(mmr, result, 'BUY', args.symbol, args.expiration)
+            _print_direct_order(mmr, result, 'BUY', args.symbol, args.expiration, args.limit)
 
         elif cmd == 'sell':
             _refuse_what_is_only_quoted(args.symbol, args.sectype)
@@ -4050,7 +4050,7 @@ def _dispatch(mmr: MMR, args: argparse.Namespace) -> bool:
                 currency=args.currency,
                 allow_overnight=bool(getattr(args, 'overnight', False)),
             )
-            _print_direct_order(mmr, result, 'SELL', args.symbol, args.expiration)
+            _print_direct_order(mmr, result, 'SELL', args.symbol, args.expiration, args.limit)
 
         elif cmd == 'cancel':
             result = mmr.cancel(args.order_id)
@@ -4750,9 +4750,12 @@ def _which_future_note(mmr, typed: str, stated=None) -> Optional[str]:
     return f'{typed} was taken for {MMR._listing_text(listing)}, the one a universe holds: --expiration YYYY-MM names another'
 
 
-def _price_step_note(mmr, typed: str, error) -> Optional[str]:
+def _price_step_note(mmr, typed: str, error, limit=None) -> Optional[str]:
     """IB says that a price is on no step and not what the steps are."""
     listing = getattr(mmr, 'last_resolved', None)
+    if limit and 'minimum price variation' in str(error or '') and str(getattr(listing, 'symbol', '')).upper() == str(typed).upper() \
+            and (wrong := mmr.prices_between_steps(listing, [limit])):
+        return mmr.step_words(typed, wrong)
     step = getattr(listing, 'minTick', None)
     if 'minimum price variation' not in str(error or '') or not isinstance(step, (int, float)) or not step > 0 \
             or str(getattr(listing, 'symbol', '')).upper() != str(typed).upper():
@@ -4762,7 +4765,8 @@ def _price_step_note(mmr, typed: str, error) -> Optional[str]:
 
 def _refused_by_its_lot_or_step(mmr, args, spec) -> List[str]:
     """What IB will refuse at the approval, said when it is proposed: a size that is no whole lot (100 shares in Tokyo), a price between two steps.
-    By the listing that the command resolved and what is in the proposal's execution; nothing is asked for it, and nothing is stopped."""
+    By the listing that the command resolved, IBKR's schedule of its price steps and what is in the proposal's execution; nothing is stopped here
+    (`approve` refuses an opening with such a price)."""
     from decimal import Decimal
     listing = getattr(mmr, 'last_resolved', None)
     if getattr(args, 'strike', None) is not None or str(getattr(listing, 'symbol', '')).upper() != str(args.symbol).upper():
@@ -4776,9 +4780,13 @@ def _refused_by_its_lot_or_step(mmr, args, spec) -> List[str]:
         said.append(f'{args.symbol} trades in lots of {figure_in_full(lot)}: IB refuses {figure_in_full(args.quantity)}')
     elif lot > 1 and not args.quantity:
         said.append(f'{args.symbol} trades in lots of {figure_in_full(lot)}, and an amount is turned into shares whatever the lot is: state a --quantity')
-    if step and _price_unit_note(mmr, args.symbol) is None:
-        between = [figure_in_full(price) for price in (spec.limit_price if spec.order_type == 'LIMIT' else None, spec.take_profit_price, spec.stop_loss_price)
-                   if isinstance(price, (int, float)) and math.isfinite(price) and Decimal(str(price)) % step]
+    prices = [price for price in (spec.limit_price if spec.order_type == 'LIMIT' else None, spec.take_profit_price, spec.stop_loss_price)
+              if isinstance(price, (int, float)) and math.isfinite(price)]
+    wrong = getattr(mmr, 'prices_ib_refuses', None)          # what `propose` has found, by IBKR's schedule of its steps
+    if wrong:
+        said.append(mmr.step_words(args.symbol, wrong))
+    elif wrong is None and step and _price_unit_note(mmr, args.symbol) is None:      # the schedule is not known: by the smallest of its steps
+        between = [figure_in_full(price) for price in prices if Decimal(str(price)) % step]
         if between:
             said.append(f'the smallest price step of {args.symbol} is {figure_in_full(step)}: IB refuses {", ".join(between)}')
     return said
@@ -4838,13 +4846,13 @@ def _not_held_note(mmr, args) -> Optional[str]:
             + (f' On a margin account shares are then paid for with borrowed {currency}, at interest while the account owes any' if pays else ''))
 
 
-def _print_direct_order(mmr, result, action: str, symbol: str, stated_month=None):
+def _print_direct_order(mmr, result, action: str, symbol: str, stated_month=None, limit=None):
     """The answer to `buy` / `sell`, and on the screen what its price unit or a
     missing exchange rate has to do with it."""
     def notes(*, rate: bool) -> List[str]:
         return [note for note in (_price_unit_note(mmr, symbol), _which_future_note(mmr, symbol, stated_month),
                                   _no_rate_note(mmr, result.error) if rate and not result.is_success() else None,
-                                  None if result.is_success() else _price_step_note(mmr, symbol, result.error)) if note]
+                                  None if result.is_success() else _price_step_note(mmr, symbol, result.error, limit)) if note]
     # The rate is asked of the trader, and `Try again` is advised. Neither where a part of the order WAS sent: an exit, beside an opening that was refused.
     sent = getattr(result, 'execution_outcome', None) or str(result.error or '').startswith('PARTIAL')
     _print_trade_result(result, action, symbol, mmr, notes(rate=not sent) if _json_mode else ())
@@ -7536,6 +7544,10 @@ def _handle_protect(mmr: MMR, args: argparse.Namespace):
     far = _far_from_the_market(value, mark, order_type) if ok else None
     if far:
         held_notes = [*held_notes, far]
+    if not ok and order_type != 'TRAIL' and con_id and 'minimum price variation' in str(getattr(result, 'error', '')):
+        # IB says that the price is none and not which ones there are. Asked afterwards: a protective order waits for no question.
+        wrong = mmr.prices_between_steps({'conId': con_id, 'symbol': symbol, 'secType': held_as, 'exchange': '', 'currency': currency or ''}, [value])
+        held_notes = [mmr.step_words(symbol, wrong)] if wrong else []
     if _json_mode:
         document = {'success': ok,
                     'order_id': order_id,
@@ -7568,6 +7580,8 @@ def _handle_protect(mmr: MMR, args: argparse.Namespace):
             _print_words(f'  note: {line}', 'yellow')
     else:
         console.print(f'[red]Failed to place protective order: {escape(str(getattr(result, "error", "unknown")))}[/red]')
+        for line in held_notes:
+            _print_words(f'  note: {line}', 'yellow')
     if not ok:
         _set_exit_code(1)
 

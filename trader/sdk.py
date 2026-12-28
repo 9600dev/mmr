@@ -26,8 +26,9 @@ from trader.trading.close_order import (close_order, close_source, finite_size, 
                                         unreadable_size_refusal)
 from trader.trading.not_permitted import in_words, Refused, refused_for_want_of_permission
 from trader.trading.pair_prices import PairPrices
+from trader.trading.price_steps import between, Between
 from trader.trading.price_units import may_be_magnified, money_multiplier, usable_magnifier
-from typing import TYPE_CHECKING, Any, Callable, Dict, List, Optional, Tuple, Union
+from typing import TYPE_CHECKING, Any, Callable, Dict, Iterable, List, Optional, Tuple, Union
 
 if TYPE_CHECKING:
     from trader.messaging.data_service_api import DataServiceApi
@@ -1484,6 +1485,46 @@ class MMR:
                 return {'why': f'{type(ex).__name__}: {ex}'[:300]}
         return self.fee_preview(Contract(conId=int(con_id), secType=kind, symbol=proposal.symbol, currency=proposal.currency or '', exchange=exchange), proposal.action, proposal.quantity)
 
+    def prices_between_steps(self, contract: Any, prices: Iterable[Any]) -> Optional[Dict[float, Between]]:
+        """Those of ``prices`` that the instrument does not have, by IBKR's schedule of its steps, each with its neighbours. None:
+        the schedule is not known (no service, no answer), and IBKR says what it thinks of the price, as it always did."""
+        stated = [price for price in map(num_or_none, prices) if price is not None]
+        if not stated:
+            return {}
+        try:
+            said = consume(self._rpc.rpc(return_type=dict).get_price_steps(self._to_contract(contract))) or {}
+            steps, magnifier = tuple((float(start), float(step)) for start, step in said['steps']), int(said['magnifier'])
+        except Exception:                                    # nothing is held against a price that nobody can judge here
+            return None
+        return {price: found for price in stated if (found := between(steps, price, magnifier)) is not None}
+
+    @staticmethod
+    def step_words(symbol: str, wrong: Dict[float, Between]) -> str:
+        return '; '.join(f'IB refuses {figure_in_full(price)} for {symbol}: its prices go in steps of {figure_in_full(found.step)} there, and the nearest are '
+                         f'{figure_in_full(found.below)} and {figure_in_full(found.above)}' for price, found in wrong.items())
+
+    def _note_prices_between_steps(self, proposal_id: int, contract: Any, spec: Any) -> None:
+        """Which prices of this OPENING its exchange does not have, kept with the proposal: ``approve`` refuses it by that and has
+        nothing to ask, least of all for what closes a position. ``prices_ib_refuses`` is None where nobody could say."""
+        stated = [price for price in (spec.limit_price if spec.order_type == 'LIMIT' else None, spec.take_profit_price, spec.stop_loss_price) if price]
+        wrong = self.prices_ib_refuses = self.prices_between_steps(contract, stated)
+        if wrong:
+            self._proposal_store().update_metadata(proposal_id, {'prices_between_steps': [[price, *found] for price, found in wrong.items()]})
+
+    def _an_opening_at_no_price(self, contract: Any, proposal: Any) -> str:
+        """Why IBKR would refuse this OPENING: a limit, a target or a stop that is on no price step, as ``propose`` has noted. '' where
+        nothing is noted (and nothing is asked then), and for what closes, or may close, a position: that is IBKR's to judge."""
+        try:
+            noted = {float(price): Between(float(below), float(above), float(step)) for price, below, above, step in (proposal.metadata or {}).get('prices_between_steps') or ()}
+        except (TypeError, ValueError):
+            return ''
+        if not noted:
+            return ''
+        held = self._held_quantity(getattr(contract, 'conId', 0))
+        if held is None or (held > 0 if str(proposal.action).upper() == 'SELL' else held < 0):
+            return ''
+        return self.step_words(getattr(contract, 'symbol', '') or proposal.symbol, noted)
+
     def _opening_quote_for(self, contract: Any) -> dict:
         """The trader's answer to "may an OPENING be sized or valued on this
         instrument's quote" (``get_opening_quote``; owner decision 7): its
@@ -2112,16 +2153,23 @@ class MMR:
         return dt.datetime.now(dt.timezone.utc)
 
     @classmethod
-    def _market_order_notes(cls, contract) -> list:
+    def _market_order_notes(cls, contract, closes: Optional[tuple] = None) -> list:
         """What an operator should know about a MARKET order just sent: outside
         the venue's regular session IB holds it for the next open (measured
         2026-12-08: sent 21:15 ET, held until 09:30), which is not what
-        "close it" usually means. Information only; never raises."""
+        "close it" usually means. ``closes``: ``(action, quantity)`` of a
+        ``close``, which takes no ``--limit`` itself: the command that trades
+        before that is named. Information only; never raises."""
         try:
             from trader.data import market_session
             note = market_session.market_order_hold(
                 cls._order_instant(), getattr(contract, 'exchange', '') or '',
                 getattr(contract, 'primaryExchange', '') or '', getattr(contract, 'secType', '') or '')
+            if note and closes and getattr(contract, 'secType', '') == 'STK':
+                action, quantity = closes
+                note = note.replace('state `--limit PRICE` in place of `--market`', (
+                    f'`mmr {action.lower()} {contract.symbol} --quantity {figure_in_full(quantity)} --limit PRICE'
+                    + (f' --currency {contract.currency}' if contract.currency else '') + '` does, and takes the place of this order'))
         except Exception:
             return []
         return [note] if note else []
@@ -3042,6 +3090,7 @@ class MMR:
 
         # Of this proposal, for what the screen says of it; no order reads them.
         self.currency_without_a_rate, self.pairs_that_price_it, self.held_at_the_proposal, self.no_quote_at_the_proposal = '', (), None, ''
+        self.prices_ib_refuses: Optional[Dict[float, Between]] = None
         # Refuse a malformed proposal at the door rather than at approval
         # (2026-11-05: `propose F BUY --quantity -5` and an unresolvable symbol
         # were both stored PENDING; only approve refused them).
@@ -3397,6 +3446,10 @@ class MMR:
                     'time': str(snap.get('time', '')),
                 }
                 self._proposal_store().update_metadata(proposal_id, {'snapshot': snapshot_info})
+
+            _pin = metadata.get('con_id') or metadata.get('conId')
+            if _pin and (spec.order_type == 'LIMIT' or spec.exit_type != 'NONE') and (opens or snap is not None and not self._entry_reduces_position(_pin, action)):
+                self._note_prices_between_steps(proposal_id, self._resolve_contract(_pin, sec_type=sec_type, exchange=exchange, currency=currency), spec)
 
             acct_vals = consume(self._rpc.rpc(return_type=dict).get_account_values())
             if acct_vals:
@@ -4419,6 +4472,12 @@ class MMR:
                     error='No valid quantity or amount specified'
                           + (f': {UNSIZED_NON_STOCK_ADVICE}' if _advised else ''))
 
+            # A bracket whose stop is on no price step is refused leg by leg: the entry stays behind and nobody knows what became
+            # of it (2026-12-28). A repeat sends what the first attempt sent.
+            if not resuming and (refused := self._an_opening_at_no_price(contract, proposal)):
+                store.update_status(proposal_id, 'FAILED')
+                return SuccessFail.never_sent(error=f'Proposal #{proposal_id}: nothing was sent. {refused}. Propose again with prices on a step.')
+
             # The order-placement RPC is the one call where a client-side
             # timeout is genuinely ambiguous: the request may already be
             # executing on trader_service. We must NOT mark such a proposal
@@ -4980,7 +5039,7 @@ class MMR:
             only_part = getattr(result, 'close_only_reduces', None)
             result.notes = ([only_part] if isinstance(only_part, str) and only_part else []) \
                 + ([size_note] if size_note else []) \
-                + self._market_order_notes(contract)
+                + self._market_order_notes(contract, (action, close_qty))
         return result
 
     # What trader_service answers a direct order with when no share of it
@@ -5689,9 +5748,17 @@ class MMR:
         from trader.data import recent
         contract = self._resolve_contract(symbol, sec_type=sec_type, exchange=exchange, currency=currency)
         of = recent.asked(seconds, contract.secType or sec_type, bar_size, ticks, quotes)
-        answer = consume(self._rpc.rpc(return_type=dict).get_recent(contract, seconds, of.what, of.bar_size, of.duration))
+        nothing = (f'there is nothing of {contract.symbol} in that time: the market was closed'
+                   + (', nothing was traded, or this account has no live data for it: then what IB has ends fifteen minutes ago. Ask for a longer time, like --last 1h' if seconds <= 1800
+                      else ', or nothing was traded. Ask for a longer time'))
+        try:
+            answer = consume(self._rpc.rpc(return_type=dict).get_recent(contract, seconds, of.what, of.bar_size, of.duration))
+        except Exception as ex:
+            if 'query returned no data' in str(ex):          # the last ten minutes of ASML in Amsterdam, 2026-12-28: "no data", and an hour of it was there
+                raise ValueError(f'{nothing} ({ex})') from ex
+            raise
         if not answer['rows']:
-            raise ValueError(f'there is nothing of {contract.symbol} in that time: the market was closed, or nothing was traded. Ask for a longer time')
+            raise ValueError(nothing)
         said = recent.told(answer['rows'], of, answer['at'], seconds, answer['whole'])
         unit, in_words = self._unit_of(contract)
         notes = [*in_words, *answer['said'], *said.get('notes', [])]

@@ -362,6 +362,18 @@ def _the_quotes_arrived_six_hours_ago(rpc: RecordingRpc) -> None:
     rpc.received = rpc.received - dt.timedelta(hours=6)
 
 
+@path('a price between two steps of the exchange', **_NEVER_SENT)
+def _(ctx):
+    ctx.rpc.price_steps = [[0.0, 0.07]]                  # no price of the bracket is one of these, and `propose` notes it
+    return _approve(ctx, ctx.quantity_proposal(BHP, 'BUY', 40.0))
+
+
+@path('resume: a price between two steps is the first attempt\'s, and goes to IBKR', success=True, flagged=False, status='EXECUTED', requests=1, orders=1)
+def _(ctx):
+    ctx.rpc.price_steps = [[0.0, 0.07]]
+    return _approve(ctx, _claimed_but_never_on_the_wire(ctx), resume=True)
+
+
 @path('no quote an opening may be sized on', **_NEVER_SENT)
 def _(ctx):
     # An amount whose entry does not reduce a position is sized only on a quote the
@@ -1069,6 +1081,15 @@ def test_the_defect_rows_are_the_ones_this_file_knows():
     }
 
 
+def _a_first_attempts_alone() -> set:
+    """The one ``return`` after the claim that no resume makes, by its words: a price between two steps of the exchange is refused
+    before anything is sent, and a resume may stand beside an order that the first attempt has sent (``if not resuming and``)."""
+    source, first = inspect.getsourcelines(MMR.approve)
+    found = {first + number for number, line in enumerate(source) if 'nothing was sent. {refused}' in line}
+    assert len(found) == 1 and any('if not resuming and (refused :=' in line for line in source)
+    return found
+
+
 def _return_statements_of_approve() -> tuple[set, set]:
     """Line numbers of every ``return`` in ``MMR.approve``, and of those that
     follow the claim (they are the ones inside its ``try`` statement: the
@@ -1152,7 +1173,8 @@ def test_every_return_after_the_claim_is_reached_by_a_first_attempt_and_by_a_res
     them apart inside one ``return`` ("... if resuming else ...") is seen only
     by a row that gets there as a resume.
 
-    The four returns before the claim cannot be reached by a resume at all
+    One of them is a first attempt's alone (``_a_first_attempts_alone``), and
+    the four returns before the claim cannot be reached by a resume at all
     (an unknown id; a row that is not PENDING and not being resumed; an
     expired PENDING row; a lost claim race), and are not asked to be."""
     return_lines, after_the_claim = _return_statements_of_approve()
@@ -1161,7 +1183,7 @@ def test_every_return_after_the_claim_is_reached_by_a_first_attempt_and_by_a_res
 
     missing = sorted((line, 'as a resume' if resuming else 'as a first attempt')
                      for line in after_the_claim for resuming in (False, True)
-                     if (line, resuming) not in reached)
+                     if (line, resuming) not in reached and not (resuming and line in _a_first_attempts_alone()))
     assert not missing, f'trader/sdk.py: return statements of approve after the claim that no row reaches: {missing}'
     before_the_claim_as_a_resume = sorted(line for line, resuming in reached
                                           if resuming and line not in after_the_claim)

@@ -99,6 +99,7 @@ pycron/pycron.py ──► Cron scheduler (db_backup, data_refresh_*, data_audit
 - An opening in a currency the account holds none of is valued at IB's last price of its pair with the dollar, five days old at most (`pair_rate.py`). An exit never asks for it.
 - The daily loss is IBKR's figure of the account without the amounts of own currency trades, which IBKR books in it as a loss (a purchase) or a gain (a sale), and never better than what the account's worth has lost since the first of them (`currency_day.py`; kept over a restart in `<duckdb_path>.currency_day.json`).
 - The order rate and the per-strategy cap count under the owner name that is stamped on the order.
+- An opening that states a price the exchange does not have (the step can depend on the price): `propose` names the two nearest and notes it, and `approve` refuses by the note, without asking (`price_steps.py`).
 - With `require_proposal_approval` on, a direct order never carries the authority to open. `mmr close` only ever reduces.
 - While the trader knows that its picture of a position is behind (its own fill not yet reported, positions unread after a connect), an order waits up to 3 s before the account order lock and is then judged afresh.
 - Limits come from `risk_limits:` in the `trader.yaml` the service was started with. Anything there that is not understood starts the service, says so, and refuses every opening until a restart on a corrected file.
@@ -249,6 +250,7 @@ mmr/
 │   ├── listeners/
 │   │   ├── ibreactive.py      # IBAIORx: RxPY wrapper around ib_async
 │   │   ├── ib_history_worker.py
+│   │   ├── price_schedules.py # IBKR's price steps of an instrument on its route, asked once a day
 │   │   ├── history_requests.py # every request of trader_service for history: shared, bounded, never withdrawn
 │   │   ├── twelvedata_history.py # TwelveData REST history worker
 │   │   ├── massive_history.py # Massive.com REST history worker
@@ -273,6 +275,7 @@ mmr/
 │   │   ├── quote_usability.py # pure: is this quote usable for an OPENING (received within the bound, after any recorded loss, LIVE, not halted)? + the setting's validator; asked by the server's opening paths (`Trader._opening_quote_gap`) and, through the RPC `get_opening_quote`, by `approve` and `to-market`
 │   │   ├── pair_rate.py       # pure: what a currency the account states no rate for is worth to an OPENING; pair_prices.py asks IB for the pair
 │   │   ├── pair_holding.py    # pure: what is held of a currency pair, by the own fills
+│   │   ├── price_steps.py     # pure: which prices an instrument has, by IBKR's schedule (listeners/price_schedules.py asks for it)
 │   │   ├── currency_day.py    # pure: what the daily-loss check judges when a currency was traded (IB books the whole amount of it)
 │   │   ├── price_units.py     # pure: what a price of 1 is worth where IB quotes in hundredths (pence, cents); price_unit_registry.py keeps what IB said
 │   │   ├── position_picture.py # pure: is the broker's position report for an instrument behind this service's own fills (size told, signed gap, when the latest own fill was counted, when the gap last moved)? - one of the three states in which an order waits up to 3 s before the account order lock (the module is handed the bound and holds none)

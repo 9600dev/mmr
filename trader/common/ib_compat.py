@@ -269,6 +269,14 @@ def forget_unanswered(ib: Any, name: str) -> bool:
         return False
 
 
+def market_rule(ib: Any, number: int) -> Any:
+    """``ib.reqMarketRuleAsync`` without its own limit of a second (for ``answered_within``, which waits and withdraws nothing).
+    After it ib_async counts the request as given up, and a trader that has given one up on a connection believes no list of all
+    clients' orders any more (``Trader._no_request_given_up``)."""
+    from ib_async._requests import CompositeKey
+    return ib._startSingletonRequest(CompositeKey('marketRule', (number,)), lambda: ib.client.reqMarketRule(number))
+
+
 # What ib_async's connect calls the start-up requests MMR asks again itself
 # (``IB._startupRequests`` names each by what it fetches, and
 # ``IB.requestTimeoutEvent`` reports one it gave up on under that name), and

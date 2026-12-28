@@ -1632,6 +1632,10 @@ CLOCK_READS = {
         'CurrencyDayFile._write': (2, STAMP, 'a disk that refuses is said once in ten minutes'),
         'CurrencyDayFile.read': (1, STAMP, 'how old the file is that another process left: a World begins with none'),
     },
+    'trader.listeners.price_schedules': {
+        'PriceSchedules.of': (2, IDLE, 'how long a price schedule is kept: asked by MMR.propose for an opening that states prices, '
+                              'over an RPC that no World has'),
+    },
     'trader.data.order_fees': {
         'OrderFees._put': (3, STAMP, 'what the broker charged, written down on a pulse: rows of more than two years ago '
                            'go, and a disk that refuses is said once in ten minutes. No order reads any of it'),
@@ -1734,7 +1738,7 @@ WORLD_MODULES = (
     'trader.data.market_data', 'trader.data.market_session', 'trader.data.order_fees', 'trader.data.position_groups', 'trader.data.currency_day_file',
     'trader.data.proposal_expiry', 'trader.data.proposal_store', 'trader.data.proposal_transitions',
     'trader.data.server_order_journal', 'trader.data.signal_log', 'trader.data.store', 'trader.data.universe', 'trader.listeners',
-    'trader.listeners.history_requests', 'trader.listeners.ib_history_worker', 'trader.listeners.ib_informational', 'trader.listeners.ibreactive',
+    'trader.listeners.history_requests', 'trader.listeners.ib_history_worker', 'trader.listeners.ib_informational', 'trader.listeners.ibreactive', 'trader.listeners.price_schedules', 'trader.trading.price_steps',
     'trader.messaging', 'trader.messaging.clientserver', 'trader.messaging.strategy_service_api',
     'trader.messaging.trader_service_api', 'trader.objects', 'trader.strategy', 'trader.strategy.auto_executor',
     'trader.strategy.execution_intents', 'trader.strategy.execution_queue', 'trader.strategy.parameters',

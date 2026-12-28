@@ -518,6 +518,9 @@ only_mutate = [
     # 2026-12-28: what is held of a currency pair. A clause that is missed is an order that opens and faces no gate, or one
     # that closes and is refused. No mutation pass was run and the baseline has no floor for it.
     "trader/trading/pair_holding.py",
+    # 2026-12-28: which prices an instrument has. A clause that is missed is a bracket whose exits IBKR refuses one by one, or an
+    # opening that is refused at a price that exists. No mutation pass was run and the baseline has no floor for it.
+    "trader/trading/price_steps.py",
 ]
 # The fast, deterministic oracle: the invariants spec + the focused kernel unit
 # tests + the deal-contract tests. mutmut maps each mutant to the covering
@@ -1048,6 +1051,7 @@ pytest_add_cli_args_test_selection = [
     # every clause against a body that breaks it. NOT tests/test_daily_loss_with_currency_trades.py (through the Trader).
     "tests/test_currency_day.py",
     "tests/test_pair_holding.py",
+    "tests/test_price_steps.py",
     # U21 (BUG-45, 2026-12-14): proposal_outcome.py. What the average fill
     # price is when a fill row has no proven price - the rule for every
     # journal and every subset of its rows that a read holds, and every shape

@@ -411,6 +411,9 @@ class _Recorder:
     async def check_order_margin(self, contract, order):
         self.handed.append(contract)
 
+    async def price_steps(self, contract):
+        self.handed.append(contract)
+
     async def opening_quote(self, contract):
         self.handed.append(contract)
 
@@ -418,6 +421,7 @@ class _Recorder:
 READS = {
     'get_snapshot': lambda api, contract: api.get_snapshot(contract, False),
     'get_opening_quote': lambda api, contract: api.get_opening_quote(contract),
+    'get_price_steps': lambda api, contract: api.get_price_steps(contract),
     'get_market_depth': lambda api, contract: api.get_market_depth(contract),
     'get_snapshots_batch': lambda api, contract: api.get_snapshots_batch([contract]),
     'check_order_margin': lambda api, contract: api.check_order_margin(contract, Order(action='SELL', totalQuantity=1)),
@@ -452,4 +456,5 @@ def test_the_rpc_entries_that_route_are_the_ones_covered_here():
         'place_order_simple', 'place_expressive_order', 'resize_position', 'emergency_close_position',
         'place_standalone_order', 'get_snapshot', 'get_market_depth', 'get_snapshots_batch', 'check_order_margin',
         'get_opening_quote',                # the tenth (2026-12-15): the quote an opening is sized on, a read
+        'get_price_steps',                  # 2026-12-28: which prices it has on that route, a read
         'get_recent', 'get_glance'])        # 2026-12-23: history for a person and a called LLM, reads

@@ -241,7 +241,7 @@ def _sdk(rpc, directory) -> MMR:
     mmr._container = MagicMock()
     # The SDK's own stores (the proposal store) live under the test's directory, not the checkout.
     mmr._container.config.return_value = {'duckdb_path': str(directory / 'sdk.duckdb')}
-    mmr._market_order_notes = lambda contract: []           # which session the venue is in: not this file's
+    mmr._market_order_notes = lambda *_: []           # which session the venue is in: not this file's
     return mmr
 
 

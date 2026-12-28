@@ -308,6 +308,7 @@ class RecordingRpc:
         self.portfolio: list = []                         # PortfolioSummary-shaped tuples
         self.calls: list[tuple[str, tuple, dict]] = []
         # method name -> exception raised instead of an answer (the request never arrives)
+        self.price_steps: list = []
         self.faults: dict[str, BaseException] = {}
         # Runs at the seam after the request left the SDK and before the trader sees it.
         self.before_place: Optional[Callable[[dict], None]] = None
@@ -386,6 +387,10 @@ class RecordingRpc:
         if fault is not None:
             raise fault
         return opening_quote_answer(self._rpc_get_snapshot(contract))
+
+    def _rpc_get_price_steps(self, _contract):
+        """No schedule, unless a test states one: IBKR judges every price then."""
+        return {'steps': self.price_steps, 'magnifier': 1} if self.price_steps else {'why': 'none is stated'}
 
     def _rpc_get_fx_rates(self):
         return dict(self.fx)

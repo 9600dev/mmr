@@ -231,6 +231,7 @@ TRADER_ENDPOINTS: Dict[str, Row] = {
     # the quote and the server's verdict on it for an opening (owner decision 7): asked by approve before it
     # sizes an amount, and by to-market before it cancels an order whose replacement would open
     'get_opening_quote': _row(READ, 'opening_quote', 'routable_contract'),
+    'get_price_steps': _row(READ, 'price_steps', 'routable_contract'),            # which prices the instrument has: asked by propose for an opening that states prices, and after a refusal
     'get_snapshots_batch': _row(READ, 'get_snapshots_batch', 'routable_contract'),
     'get_market_depth': _row(READ, 'get_market_depth', 'routable_contract'),
     'get_published_contracts': _row(READ, 'zmq_pubsub_contracts.keys'),
@@ -330,7 +331,7 @@ def test_every_endpoint_is_classified(api_class):
 
 def test_the_surface_is_the_size_it_was_counted_at():
     assert {api.__name__: len(_walked(api)) for api in APIS} == {
-        'DataServiceApi': 4, 'StrategyServiceApi': 10, 'TraderServiceApi': 68, 'TriggerServiceApi': 11}
+        'DataServiceApi': 4, 'StrategyServiceApi': 10, 'TraderServiceApi': 69, 'TriggerServiceApi': 11}
 
 
 def test_exactly_two_endpoints_may_open_exposure():

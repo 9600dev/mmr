@@ -26,6 +26,7 @@ import pytest
 import trader.mmr_cli as cli
 from staged_broker import ACCOUNT, audit, other, staged_stack
 from test_sdk import _make_mmr_with_mock, _make_mock_rpc
+from trader.common.reactivex import SuccessFail
 from trader.data.data_access import PortfolioSummary
 from ib_async import Stock
 
@@ -118,6 +119,26 @@ def test_a_trigger_on_the_wrong_side_of_the_market_is_refused_and_nothing_is_tou
     assert ('--force' in reply['message']) == (argv[1:] != ['--trail', '100'])
     assert command.rpc_calls == [] and command.broker.sent == [] and command.broker.cancels == []
     assert cli._exit_code == 1
+
+
+@pytest.mark.parametrize('argv, nearest', [(['AUDIT', '--stop', '8.013'], '8 and 8.02'), (['AUDIT', '--take-profit', '12.019'], '12 and 12.02')])
+def test_a_price_that_ib_refused_is_told_the_nearest_ones_and_nothing_is_asked_before_the_order(command, argv, nearest):
+    """DTE on 2026-12-28, 28.003: "does not conform to the minimum price variation", and not what would. A protective order waits for no question."""
+    asked, rpc = [], command.sdk._client.rpc.return_value
+
+    def get_price_steps(contract):
+        asked.append(len(command.broker.sent))
+        return {'steps': [[0.0, 0.01], [5.0, 0.02]], 'magnifier': 1} if contract.conId == audit().conId else {}
+    rpc.get_price_steps.side_effect = get_price_steps
+    assert command.protect(*argv)['success'] is True and asked == [] and len(command.broker.sent) == 1
+    refused = SuccessFail.fail(error='UNKNOWN: ... Error 110: The price does not conform to the minimum price variation for this contract.')
+    command.sdk.place_protective_order = lambda **_: refused
+    reply = command.protect(*argv)
+    assert reply['success'] is False and 'minimum price variation' in reply['message'] and len(asked) == 1
+    note, = reply['notes']
+    assert f'the nearest are {nearest}' in note
+    command.sdk.place_protective_order = lambda **_: SuccessFail.fail(error='DEFERRED: another order')
+    assert 'notes' not in command.protect(*argv) and 'notes' not in command.protect('AUDIT', '--trail', '8.013') and len(asked) == 1
 
 
 def test_force_places_the_order_as_given(command):

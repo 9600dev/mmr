@@ -709,6 +709,9 @@ TARGETS = [
     # IBKR's where an order is in doubt; and what is held by IBKR's word is held, on that side and no less of it, unless its word
     # is what the own orders after some moment add up to. tests/test_pair_holding.py has the measured rows.
     ("trader.trading.pair_holding.checked_held", 60),
+    # price_steps (2026-12-28): which prices an instrument has. Nothing is said against a price without a schedule that has a step
+    # for it, and what is named instead is around it and one step wide. IBKR's schedules are in tests/test_price_steps.py.
+    ("trader.trading.price_steps.checked_between", 60),
 ]
 
 

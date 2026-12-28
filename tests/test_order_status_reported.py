@@ -566,3 +566,20 @@ def test_every_wording_of_the_sdks_note_counts_as_already_said():
     assert len(set(notes.values())) == 3
     for note in notes.values():
         assert cli.held_order_notes(_held(), 'PreSubmitted', ['another note', note]) == []
+
+
+def test_a_close_that_is_held_for_the_open_names_the_command_that_trades_before_it(monkeypatch):
+    """`close F` at 06:17 in New York (2026-12-28) cancelled the stop, was held until 09:30, and advised `--limit`, which close does not take."""
+    from ib_async import Contract
+
+    from trader.data import market_session
+    from trader.sdk import MMR
+    monkeypatch.setattr(market_session, 'market_order_hold', lambda *_: SDK_HOLD_NOTE)
+    ford = Contract(symbol='F', secType='STK', exchange='SMART', primaryExchange='NYSE', currency='USD')
+    note, = MMR._market_order_notes(ford, ('SELL', 3.0))
+    assert note.endswith('for US stocks): `mmr sell F --quantity 3 --limit PRICE --currency USD` does, and takes the place of this order')
+    assert MMR._market_order_notes(ford) == [SDK_HOLD_NOTE]                                         # a direct order takes --limit itself
+    assert MMR._market_order_notes(Contract(symbol='F', secType='OPT'), ('SELL', 1.0)) == [SDK_HOLD_NOTE]
+    assert MMR._market_order_notes(ford, ('SELL',)) == []                                  # the order has been sent: whatever fails here is no answer to it
+    monkeypatch.setattr(market_session, 'market_order_hold', lambda *_: None)
+    assert MMR._market_order_notes(ford, ('SELL', 3.0)) == []

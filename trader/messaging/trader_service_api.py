@@ -724,6 +724,13 @@ class TraderServiceApi(RPCHandler):
         return await self.trader.opening_quote(contract)
 
     @rpcmethod
+    async def get_price_steps(self, contract: Contract) -> dict:
+        """Which prices the instrument has, by IBKR's schedule: ``{'steps': [[from, step], ...], 'magnifier': n}``, or ``{'why'}``
+        that is not known (``Trader.price_steps``). ``MMR.propose`` asks it for an opening that states prices, and the
+        command line after IBKR has refused one. No order waits for it."""
+        return await self.trader.price_steps(_routed(self.trader, contract))
+
+    @rpcmethod
     async def get_market_depth(self, contract: Contract, num_rows: int = 5, is_smart_depth: bool = False) -> dict:
         # Position records carry exchange=''; IB rejects market-data and order
         # requests on that shape (321). Supply the routing venue at the boundary.

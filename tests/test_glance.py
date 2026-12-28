@@ -50,10 +50,22 @@ def test_every_window_is_measured_from_the_price_before_it():
     assert (rows['1m']['change_pct'], rows['10m']['change_pct'], rows['session']['change_pct'], rows['1w']['change_pct']) == (.01, .1, .2, round((100.1 / 99.5 - 1) * 100, 2))
     usual = sum(row[5] for row in _minutes()) / 1500
     assert (rows['10m']['volume'], rows['10m']['volume_x_usual']) == (300, round(30 / usual, 2))
-    assert (rows['session']['volume'], rows['session']['volume_x_usual'], rows['session']['low'], rows['session']['high'], rows['session']['at_pct_of_range']) == (500, .5, 74.0, 101.0, 97)
-    assert said['session'] == {'day': 'Wed 2026-12-23', 'is': 'running', 'close_before_it': 99.9, 'opened_pct': .05} and said['spread_pct'] == .02
+    assert (rows['session']['volume'], rows['session']['volume_x_usual'], rows['session']['low'], rows['session']['high'], rows['session']['at_pct_of_range']) == (500, 2.17, 74.0, 101.0, 97)      # half a usual day, in 23% of one
+    assert said['session'] == {'day': 'Wed 2026-12-23', 'is': 'running', 'gone_pct': 23, 'close_before_it': 99.9, 'opened_pct': .05} and said['spread_pct'] == .02
     assert said['usual_day'] == {'volume': 1000, 'worth': 1001} and 'notes' not in said and (rows['1y']['low'], rows['1y']['high']) == (63.6, 101.0)
     assert len(json.dumps(said)) < 2_600                     # it is read by an LLM, several of them at once
+
+
+def test_the_volume_of_a_running_session_is_held_against_the_part_of_it_that_is_gone():
+    """SAP on 2026-12-28 after a third of its session: 0.13 times a usual day, which reads as a dead market. In the first minutes it says nothing, and a
+    session that is over, or whose hours nobody states, is held against a whole day."""
+    began, ended = glance.session_of(_days()[-1][0], HOURS, NOW)[1:]
+    of = lambda now, **more: _told(minutes=_minutes(end=now), now=now, **more)
+    third = of(began + (ended - began) / 3)
+    assert third['session']['gone_pct'] == 33 and _rows(third)['session']['volume_x_usual'] == 3.0          # a whole usual day by then
+    assert _rows(of(began + (ended - began) / 25))['session']['volume_x_usual'] is None
+    for whole in (of(ended + 3600), of(began + (ended - began) / 3, hours=None)):
+        assert 'gone_pct' not in whole['session'] and _rows(whole)['session']['volume_x_usual'] == 1.0
 
 
 def test_a_session_is_over_when_its_hours_are_and_what_came_after_it_stands_beside_it():

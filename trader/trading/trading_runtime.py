@@ -62,6 +62,7 @@ from trader.trading.risk_gate import (
 )
 from trader.trading.submission_outcome import claim_never_sent
 from trader.listeners.ibreactive import contract_details_within, IBAIORx, IBAIORxError, single_flight
+from trader.listeners.price_schedules import PriceSchedules
 from trader.messaging.clientserver import MessageBusServer, MultithreadedTopicPubSub, RPCClient, RPCServer
 from trader.objects import Action, ContractOrderPair, ExecutorCondition
 from trader.trading import price_unit_registry
@@ -5618,6 +5619,12 @@ class Trader():
             if math.isfinite(price) and price > 0:
                 return price, None
         return None, None
+
+    async def price_steps(self, contract: Contract) -> dict:
+        """IBKR's price steps of ``contract`` on its route (``trader/listeners/price_schedules.py``). A read for the
+        proposal of an opening that states prices; no order asks it. Never raises."""
+        with asked_for(ORDER):
+            return await self.__dict__.setdefault('_price_schedules', PriceSchedules()).of(self.client.ib, contract)
 
     async def opening_quote(self, contract: Contract) -> dict:
         """The quote of ``contract`` and whether an OPENING may be sized or
