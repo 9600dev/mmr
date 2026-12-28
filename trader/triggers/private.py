@@ -29,8 +29,8 @@ _ARGUMENT = re.compile(r'''(--[\w-]*(?:key|token|password|secret)[=\s]+)(?!<not 
 _NEVER = re.compile(r'passw|secret|(?:^|_)token$|api_?key|approver_?key|credential', re.IGNORECASE)       # fields whose value is told to nobody
 MOST = 20_000_000                        # bytes of an answer that are looked through
 _SECRET = re.compile(r'account|passw|user_?id|user_?name|login|(?:^|_)key(?:$|_)|api_?key|token|secret|credential', re.IGNORECASE)
-# Values of such settings that say nothing of anybody, and logins that are nobody's name.
-_WORDS = frozenset('none null true false yes disabled enabled default paper live local changeme password secret token success message data title error status'.split())
+# Values of such settings that say nothing of anybody (`trader` is the password that docker-compose.yml gives VNC where none is stated), and logins that are nobody's name.
+_WORDS = frozenset('none null true false yes disabled enabled default paper live local changeme password secret token success message data title error status trader'.split())
 _FIELD = re.compile(r'[A-Za-z_]+')
 _LOGINS = frozenset('root trader admin administrator user users ubuntu debian runner docker nobody guest test home node app service'.split())
 

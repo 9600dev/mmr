@@ -80,6 +80,18 @@ def test_a_login_that_is_a_word_is_taken_out_where_it_is_a_login(monkeypatch, lo
     private._known_of.cache_clear()
 
 
+def test_the_password_that_everybody_has_is_no_secret(person, monkeypatch):
+    """docker-compose.yml gives VNC the password `trader` where none is stated. With it in `.env` a called LLM read `RPC calls to <not shown>_service failed`,
+    and a mandate with the word in it was refused (2026-12-27)."""
+    from pathlib import Path
+    assert 'VNC_SERVER_PASSWORD: ${VNC_SERVER_PASSWORD:-trader}' in Path(__file__).parents[1].joinpath('docker-compose.yml').read_text()
+    text = 'RPC calls to trader_service failed: ask the trader'
+    monkeypatch.setenv('VNC_SERVER_PASSWORD', 'trader')
+    assert private.without(text) == text and private.written('--ask', text) == text and private.stripped({'x': text}) == {'x': text}
+    monkeypatch.setenv('VNC_SERVER_PASSWORD', 'one-of-my-own')       # and one that somebody chose is one
+    assert private.without('it is one-of-my-own') == 'it is <not shown>'
+
+
 @pytest.mark.parametrize('word', ['never', 'NVDA', 'success', 'position', 'short', 'live'])
 def test_a_word_of_the_trade_is_no_secret_whatever_is_set_to_it(monkeypatch, word):
     """With a login called `never`, "never open a short position" became "open a short position"."""
