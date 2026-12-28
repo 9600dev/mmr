@@ -27,6 +27,9 @@ and when IBKR begins a new day. So:
     figure as it was before that trade, and what the worth has changed by since. The WORSE of the two is judged. That is
     where the third fault is made good, and why taking a purchase out can hide no loss: the worth knows of it.
 
+After a lost connection the first message can hold half of the account: on 2026-12-27 at 23:59 it said +351 unrealized, and
+-146 a second later. An offset that is another one than before is believed when it is told twice.
+
 An account in which this process has seen no currency trade is judged by IBKR's figure, to the last digit.
 
 WHICH WAY IT ERRS. A purchase is taken out only where the account's worth is known before and after. When the offset
@@ -93,6 +96,8 @@ class Day(NamedTuple):
     awaited: Tuple[Trade, ...] = ()
     standing: Tuple[Entry, ...] = ()
     since: Optional[Since] = None
+    broken: bool = False                 # the connection was lost, and what it tells since is not believed yet ...
+    heard: Optional[float] = None        # ... but for this offset, when it is told once more
 
 
 NONE = Day()
@@ -166,6 +171,8 @@ def after_figures(day: Day, figure: float, realized: Optional[float], unrealized
     if realized is not None and unrealized is not None:
         offset = figure - realized - unrealized
         moved = 0.0 if day.offset is None else offset - day.offset
+        if day.broken and abs(moved) >= SLIGHT and (day.heard is None or abs(offset - day.heard) >= SLIGHT):
+            return day._replace(figure=figure, awaited=awaited, standing=standing, heard=offset)
         if base is None:
             base = offset
         elif abs(moved) < SLIGHT:
@@ -192,8 +199,8 @@ def after_figures(day: Day, figure: float, realized: Optional[float], unrealized
 
 
 def after_break(day: Day) -> Day:
-    """The connection was lost: a move that is told by the next one is not looked for among the trades before it."""
-    return day._replace(awaited=())
+    """The connection was lost."""
+    return day._replace(broken=True, heard=None)
 
 
 def judged(day: Day, figure: float, worth: Optional[float]) -> float:
@@ -217,7 +224,7 @@ def _clock(at: float, now: float) -> bool:
 
 
 def well_formed(day: Day, now: float) -> bool:
-    return (_money(day.figure) and _money(day.realized) and _money(day.offset) and _money(day.worth) and _money(day.base)
+    return (_money(day.figure) and _money(day.realized) and _money(day.offset) and _money(day.worth) and _money(day.base) and _money(day.heard)
             and all(_money(trade.amount) and trade.amount != 0.0 and _clock(trade.at, now) for trade in day.awaited)
             and all(_money(entry.amount) and entry.amount != 0.0 and _clock(entry.at, now) for entry in day.standing)
             and all(each is None or _money(each.figure) and _money(each.worth) and _clock(each.at, now) for each in (day.since, day.level)))

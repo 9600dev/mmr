@@ -234,12 +234,33 @@ def test_money_that_is_paid_in_hides_nothing_and_a_fee_begins_no_new_day():
     assert fee.since == day.since and says(fee) == pytest.approx(-2_005.0)
 
 
-def test_a_trade_before_a_lost_connection_is_not_looked_for_after_it():
+def test_a_trade_just_before_a_lost_connection_is_looked_for_after_it():
     day = after_break(checked_after_trade(told(NONE, (0.0, 0.0, 0.0, WORTH)), -650.0, 101.0))
-    day = told(day, (-652.0, 0.0, 0.0, WORTH), at=102.0)
-    assert day.standing == () and says(day) == -652.0
+    day = told(day, (-652.0, 0.0, 0.0, WORTH - 2.0), (-652.0, 0.0, 0.0, WORTH - 2.0), at=107.0)
+    assert len(day.standing) == 1 and says(day) == -2.0
     stands = told(after_break(traded(650.0, 648.0)), (600.0, 0.0, -48.0, WORTH - 50.0), at=900.0)
     assert says(stands) == pytest.approx(-50.0)
+
+
+def test_the_first_word_after_a_lost_connection_is_not_believed_alone():
+    """As it was told on 2026-12-27 at 23:59: +351 unrealized, and -146 a second later. What was lost on a pair stays lost."""
+    day = told(NONE, (-119.86, -84.73, -145.80, WORTH), at=90.0)
+    day = told(checked_after_trade(day, -60_000.0, 101.0), (-60_122.86, -84.73, -145.80, WORTH - 400.0), at=102.0)
+    day = after_break(day)
+    half = told(day, (-68.99, -53.91, 351.31, WORTH - 400.0), at=5_000.0)
+    assert half.standing == day.standing and half.since == day.since and half.base == day.base
+    whole = told(half, (-60_123.04, -84.73, -145.98, WORTH - 400.0), at=5_001.0)
+    assert says(whole) == pytest.approx(-519.86) and not whole.broken and len(whole.standing) == 1
+
+
+def test_a_new_day_after_a_lost_connection_is_believed_when_it_is_told_twice():
+    day = after_break(traded(-650.0, -652.0))
+    once = told(day, (0.0, 0.0, 300.0, WORTH), at=5_000.0)
+    assert once.standing == day.standing and once.heard == -300.0
+    twice = told(once, (-1.0, 0.0, 299.0, WORTH), at=5_001.0)
+    assert twice.standing == () and twice.since == Since(-1.0, WORTH, 5_001.0) and not twice.broken and says(twice) == -1.0
+    # ... and one that is told as it was before needs no second time
+    assert not told(day, (-660.0, 0.0, -8.0, WORTH - 11.0), at=5_000.0).broken
 
 
 @pytest.mark.parametrize('amount', [0.0, math.nan, math.inf, 1.7976931348623157e308, None])
