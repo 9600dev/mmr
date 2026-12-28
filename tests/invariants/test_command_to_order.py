@@ -68,10 +68,11 @@ WHAT IS NOT SAID
     size: zero, NaN, infinity. 2 says what is sent for every request that is
     a number of shares, with either sign, below or above what is held. For
     the others the two routes do not agree today (`quantity=0` sends an
-    order for 0 shares, while `--quantity 0` closes the whole position; NaN
-    is passed on as NaN and left for the server to refuse; infinity closes
-    everything), no document says which is meant, and the choice is the
-    owner's (register, decision 13). What each route does today is pinned
+    order for 0 shares, which the server refuses, while `--quantity 0` is
+    refused at once, by the owner's decision of 2026-12-28: it closed the
+    whole position; NaN is passed on as NaN and left for the server to
+    refuse; infinity closes everything), and for NaN and infinity the choice
+    is the owner's (register, decision 13). What each route does today is pinned
     outside the spec: tests/test_cli_buy_sell_dispatch.py::
     TestARequestedSizeThatIsNoSize. What IS said of them here is the harm
     alone: whatever is asked for, nothing is sent that could add to the
