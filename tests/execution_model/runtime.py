@@ -1622,6 +1622,11 @@ CLOCK_READS = {
         'ledger_by_currency': (1, ARGUMENT, 'the deal postcondition reads the PARAMETER ``today``; the clock is its '
                                'caller\'s (EventStore.realized_pnl_by_strategy: the PnL ledger, a CLI read)'),
     },
+    'trader.data.order_fees': {
+        'OrderFees._put': (3, STAMP, 'what the broker charged, written down on a pulse: rows of more than two years ago '
+                           'go, and a disk that refuses is said once in ten minutes. No order reads any of it'),
+        'fee_of': (1, STAMP, 'when an execution was, for one that states no time: a World\'s all do'),
+    },
     'trader.data.db_timing': {
         '_TransactionTimer.__init__': (1, IDLE, _TIMINGS),
         '_TransactionTimer.begin': (1, IDLE, _TIMINGS),
@@ -1716,7 +1721,7 @@ WORLD_MODULES = (
     'trader.data.currency_totals', 'trader.data.data_access',
     'trader.data.db_backup', 'trader.data.db_timing', 'trader.data.duckdb_store', 'trader.data.event_store',
     'trader.data.execution_journal', 'trader.data.fill_pairing', 'trader.data.lock_retry',
-    'trader.data.market_data', 'trader.data.market_session', 'trader.data.position_groups',
+    'trader.data.market_data', 'trader.data.market_session', 'trader.data.order_fees', 'trader.data.position_groups',
     'trader.data.proposal_expiry', 'trader.data.proposal_store', 'trader.data.proposal_transitions',
     'trader.data.server_order_journal', 'trader.data.signal_log', 'trader.data.store', 'trader.data.universe', 'trader.listeners',
     'trader.listeners.history_requests', 'trader.listeners.ib_history_worker', 'trader.listeners.ib_informational', 'trader.listeners.ibreactive',

@@ -85,6 +85,7 @@ def test_why_the_caller_has_no_balances_is_said():
 
 def test_the_command_shows_them(capsys, monkeypatch):
     from types import SimpleNamespace
+    monkeypatch.setattr(cli, '_json_mode', False)              # another file's `--json` stays on in a process that ran it
     report = {**_report([US_SHARE], _cash(AUD=(-30_000.0, 0.9), USD=(100.0, 1.4))).to_dict(), 'currency': 'CAD'}
     cli._handle_portfolio_risk(SimpleNamespace(risk_report=lambda: report), SimpleNamespace())
     said = capsys.readouterr().out

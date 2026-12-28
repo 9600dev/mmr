@@ -1789,7 +1789,9 @@ def test_a_whole_life_reaches_for_nothing_outside_the_world_and_the_world_owns_i
         assert opened and {Path(path).parent for path in opened} == {instance.data_dir}
         assert sorted(path.name for path in instance.data_dir.iterdir() if 'sqlite3' not in path.name) == [
             'mmr.duckdb']
-        assert [path.name for path in instance.data_dir.glob('*.sqlite3')] == ['mmr.duckdb.execution.sqlite3']
+        # The journal of orders, and what the broker charged for them (written on a pulse; no order reads it).
+        assert sorted(path.name for path in instance.data_dir.glob('*.sqlite3')) == [
+            'mmr.duckdb.execution.sqlite3', 'mmr.duckdb.fees.sqlite3']
         assert {'trader.yaml', 'trading_filters.yaml'} <= {path.name for path in instance.config_dir.iterdir()}
     assert not directory.exists()
 
@@ -2787,7 +2789,9 @@ def test_every_clock_read_on_the_order_path_is_the_worlds_or_on_the_reviewed_lis
     # (94, 71, 26 until 129e1bcc: the DuckDB phase timings, a diagnostic no World switches on.)
     # (96, 73, 27 until 2026-12-23: when an answer to `mmr recent` and `mmr glance` came, three reads in three
     # functions, one of them in a module of its own. Nothing of an order reads them.)
-    assert (sum(count for count, _kind, _why in entries), len(entries), len(CLOCK_READS)) == (99, 76, 28)
+    # (99, 76, 28 until 2026-12-27: what the broker charged for each execution, written down on a pulse: four
+    # reads in two functions of a module of its own. Nothing of an order reads them.)
+    assert (sum(count for count, _kind, _why in entries), len(entries), len(CLOCK_READS)) == (103, 78, 29)
     # What is on the list as "no clock: a parameter" is spelt as a contract's argument (``_.now``,
     # ``_.today``) at least as often as it is counted. (A real ``datetime.now()`` in one of those
     # functions would be one read MORE than is reviewed, and fail above.)

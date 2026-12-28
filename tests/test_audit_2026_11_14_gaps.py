@@ -69,7 +69,7 @@ class TestMarginCheckIsBounded:
             'initMarginBefore': 1.0, 'maintMarginBefore': 2.0, 'equityWithLoanBefore': 3.0,
             'initMarginChange': 4.0, 'maintMarginChange': 5.0, 'equityWithLoanChange': 6.0,
             'initMarginAfter': 7.0, 'maintMarginAfter': 8.0, 'equityWithLoanAfter': 9.0,
-            'commission': 0.5, 'warningText': 'careful'}
+            'commission': 0.5, 'commissionCurrency': '', 'warningText': 'careful'}
 
     @pytest.mark.asyncio
     async def test_a_list_reply_is_its_first_state_and_an_empty_one_is_a_failure(self):

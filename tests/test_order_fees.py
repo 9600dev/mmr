@@ -1,7 +1,8 @@
 """What IBKR charged is kept (trader/data/order_fees.py). The figures are those of the paper account on 2026-12-27."""
+import asyncio
 import datetime as dt
 import sqlite3
-import time
+import threading
 from decimal import Decimal
 from types import SimpleNamespace
 
@@ -26,11 +27,12 @@ def fees(tmp_path):
 
 
 def _kept(fees, *fills):
-    fees.sweep(fills)
-    until = time.monotonic() + 5
-    while fees.lock.locked() or not all(fee_of(fill) is None or fee_of(fill).execution in fees.written for fill in fills):
-        assert time.monotonic() < until
-        time.sleep(0.01)
+    """A sweep as the trader makes it, on an event loop, which ends after what was handed to its threads."""
+    async def pulse():
+        return fees.sweep(fills)
+    rows = asyncio.run(pulse())
+    assert not fees.writing and all(row.execution in fees.written for row in rows)
+    return rows
 
 
 def test_the_fee_of_an_order_is_in_the_currency_that_it_was_charged_in(fees):
@@ -64,7 +66,7 @@ def test_a_number_of_another_program_or_account_is_not_this_order(fees):
 
 
 def test_what_was_just_found_is_told_before_it_is_in_the_file(fees, monkeypatch):
-    monkeypatch.setattr(fees, '_write', lambda rows: None)
+    monkeypatch.setattr(fees, '_hand_over', lambda rows: None)
     assert fees.of([10916], ME, CLIENT, fees.sweep([_fill()]))[10916]['fees'] == {'USD': 0.66}
 
 
@@ -72,7 +74,10 @@ def test_a_file_that_is_just_being_made_is_waited_for(tmp_path):
     """The first answer came while the first fee was being written: `database is locked`."""
     for number in range(40):
         fees = OrderFees(str(tmp_path / f'{number}.duckdb'))
-        assert fees.of([10916], ME, CLIENT, fees.sweep([_fill()]))[10916]['fees'] == {'USD': 0.66}
+
+        async def asked():
+            return await asyncio.to_thread(fees.of, [10916], ME, CLIENT, fees.sweep([_fill()]))
+        assert asyncio.run(asked())[10916]['fees'] == {'USD': 0.66}
 
 
 def test_a_disk_that_is_full_is_said_once_and_tried_again(fees, monkeypatch, caplog):
@@ -93,7 +98,28 @@ def test_a_fill_that_cannot_be_read_keeps_no_other_out(fees):
 def test_nothing_is_written_twice_and_what_is_very_old_goes(fees, monkeypatch):
     _kept(fees, _fill(), _fill(1, number='old.1.01', at=NOW - dt.timedelta(days=order_fees.KEPT_DAYS + 1)))
     assert fees.of([1], ME, CLIENT) == {}
-    started = []
-    monkeypatch.setattr(order_fees.threading, 'Thread', lambda **how: started.append(how) or SimpleNamespace(start=lambda: None))
+    handed = []
+    monkeypatch.setattr(fees, '_hand_over', handed.append)
     fees.sweep([_fill()])
-    assert started == []
+    assert handed == []
+
+
+def test_a_slow_disk_holds_one_thread_and_never_the_loop(fees, monkeypatch):
+    """The worker threads are those that an order's own work is handed to as well."""
+    slow, begun = threading.Event(), []
+    monkeypatch.setattr(fees, '_put', lambda rows: begun.append(rows) or slow.wait(10))
+
+    async def pulses():
+        for number in range(5):
+            assert len(fees.sweep([_fill(number='a.1.01'), _fill(number=f'b.{number}.01')])) == 2
+            await asyncio.sleep(0.01)
+        assert len(begun) == 1 and fees.writing
+        slow.set()
+    asyncio.run(pulses())
+    assert not fees.writing
+
+
+def test_with_no_loop_to_hand_it_to_it_is_found_again(fees):
+    assert len(fees.sweep([_fill()])) == 1 and not fees.writing and fees.written == {}
+    _kept(fees, _fill())
+    assert fees.of([10916], ME, CLIENT)

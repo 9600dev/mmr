@@ -5,7 +5,7 @@ puts it on the ``Fill`` that the trader holds anyway: nothing has to be asked fo
 order. ``sweep`` looks through those fills on every pulse and before every answer, and writes down what is new.
 
 Nothing of an order rests on it. It is a file apart because ``trading_events`` is a DuckDB file, which an exit has to
-write before it is sent; this one is SQLite in WAL mode, and it is written by a thread of its own.
+write before it is sent; this one is SQLite in WAL mode, and it is written on a worker thread, one write at a time.
 
 A fee is in the currency that IBKR charges it in, which is not always that of the instrument: on an account in CAD a
 sale of AUDUSD was charged 2.8684 CAD (2026-12-27).
@@ -13,6 +13,7 @@ sale of AUDUSD was charged 2.8684 CAD (2026-12-27).
 
 from __future__ import annotations
 
+import asyncio
 import logging
 import os
 import sqlite3
@@ -76,14 +77,23 @@ class OrderFees:
         self.written: Dict[str, Tuple[int, float]] = {}
         self.lock = threading.Lock()                         # one at a time, a reader or a writer: nobody but this process has the file
         self.said = 0.0
+        self.writing = False                                 # from the moment a write is handed over until it has ended
 
     def sweep(self, fills: Iterable[Any]) -> List[Fee]:
         """Those that IBKR has reported, and the new ones on their way to the file."""
         rows = list(_newest(filter(None, map(self._read, fills))).values())
         new = [row for row in rows if self.written.get(row.execution) != (row.revision, row.fee)]
-        if new and not self.lock.locked():
-            threading.Thread(target=self._write, args=(new,), name='order-fees', daemon=True).start()
+        if new and not self.writing:
+            self._hand_over(new)
         return rows
+
+    def _hand_over(self, rows: List[Fee]) -> None:
+        """To a worker thread of the event loop, which knows of its work and ends after it (the trader sweeps on its loop)."""
+        self.writing = True
+        try:
+            asyncio.get_running_loop().run_in_executor(None, self._write, rows)
+        except Exception:                                    # noqa: BLE001 - no loop, or one that is ending: the next sweep finds them again
+            self.writing = False
 
     @staticmethod
     def _read(fill: Any) -> Optional[Fee]:
@@ -94,6 +104,12 @@ class OrderFees:
             return None
 
     def _write(self, rows: List[Fee]) -> None:
+        try:
+            self._put(rows)
+        finally:
+            self.writing = False
+
+    def _put(self, rows: List[Fee]) -> None:
         with self.lock:
             try:
                 with closing(self._open()) as db:
