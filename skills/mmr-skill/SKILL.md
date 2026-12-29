@@ -241,7 +241,7 @@ Buy/sell require: `market=True` or `limit_price=X`. Plus: `quantity=N` (shares) 
 
 ```python
 r = await MMRHelpers.cli("--json close AMD --yes")           # the whole position at market; --quantity N for a part; --conid N when two listings share the ticker
-r = await MMRHelpers.cli("--json protect AMD --stop 95.50")  # a GTC stop for the whole position; --trail PCT or --take-profit P instead; --quantity N; --action BUY for a short
+r = await MMRHelpers.cli("--json protect AMD --stop 95.50")  # a GTC stop for the whole position; --trail PCT or --take-profit P instead, or --stop S --take-profit T for a pair of which one ends the other; --quantity N; --action BUY for a short
 ```
 
 - `close` without `--yes` places nothing from a helper: it answers `close AMD: confirmation required — pass --yes for non-interactive use` and exits 1.

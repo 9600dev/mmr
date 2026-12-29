@@ -1647,6 +1647,7 @@ def build_parser() -> argparse.ArgumentParser:
                '  protect PLS --stop 4.75 --quantity 2000     # protect part of it\n'
                '  protect PLS --trail 8                        # 8% trailing stop\n'
                '  protect AAPL --take-profit 260               # take-profit LMT\n'
+               '  protect AAPL --stop 238 --take-profit 260    # both: what one fills is taken off the other\n'
                '  protect XYZ --stop 10 --exchange ASX --currency AUD --action SELL\n'
                '  protect --conid 887857160 --stop 0.12 --action BUY   # an option or a future, by its conId',
         formatter_class=fmt)
@@ -7416,11 +7417,12 @@ def _handle_protect(mmr: MMR, args: argparse.Namespace):
     if not symbol and wanted is None:
         print_status('protect: name the position by its symbol, or by --conid N', success=False)
         return
-    # Exactly one protection type.
+    # One protection type; or a target beside a stop, which is a pair.
     chosen = [(args.stop, 'STP'), (args.trail, 'TRAIL'), (args.take_profit, 'LMT')]
     active = [(v, ot) for v, ot in chosen if v is not None]
-    if len(active) != 1:
-        msg = 'specify exactly one of --stop, --trail, or --take-profit'
+    target = args.take_profit if len(active) == 2 and args.take_profit is not None else None
+    if len(active) != 1 and target is None:
+        msg = 'specify one of --stop, --trail, or --take-profit; or a --take-profit beside a --stop or a --trail'
         if _json_mode:
             print(_json_dumps({'success': False, 'message': msg}))
         else:
@@ -7511,7 +7513,9 @@ def _handle_protect(mmr: MMR, args: argparse.Namespace):
     # reached the server, which cancelled the position's bracket legs to make
     # room, sent a trailing stop with no trail, had it rejected by IB (321)
     # and could put back only one of the two legs.
-    invalid = _protect_value_error(order_type, value)
+    invalid = _protect_value_error(order_type, value) or (_protect_value_error('LMT', target) if target is not None else None)
+    if not invalid and target is not None and order_type == 'STP' and (target - value) * (1 if args.action == 'SELL' else -1) <= 0:
+        invalid = f'a target of {target:g} is not on the other side of a stop of {value:g}'
     if invalid:
         msg = (f'{symbol}: refused — {invalid}. Nothing was placed or cancelled. '
                f'To exit now use `mmr close {symbol}`.')
@@ -7529,7 +7533,8 @@ def _handle_protect(mmr: MMR, args: argparse.Namespace):
     # position; --force places it anyway.
     if not getattr(args, 'force', False):
         from trader.trading.proposal import protective_trigger_error
-        reason = protective_trigger_error(args.action, order_type, value, mark)
+        reason = protective_trigger_error(args.action, order_type, value, mark) or (
+            protective_trigger_error(args.action, 'LMT', target, mark) if target is not None else None)
         if reason and pos_size and pos_size < 0 and args.action == 'SELL':
             # The default side. What was wrong with the price of a SELL told
             # the holder of a short nothing.
@@ -7549,12 +7554,16 @@ def _handle_protect(mmr: MMR, args: argparse.Namespace):
     limit_price = value if order_type == 'LMT' else 0.0
     trailing_percent = value if order_type == 'TRAIL' else 0.0
 
-    result = mmr.place_protective_order(
-        symbol=symbol, action=args.action, quantity=qty, order_type=order_type,
-        aux_price=aux_price, limit_price=limit_price, trailing_percent=trailing_percent,
-        tif=args.tif, exchange=args.exchange, currency=currency, con_id=con_id,
-        # Asked for as a stock, a holding of options or futures could not be protected at all.
-        **({'sec_type': held_as} if held_as != 'STK' else {}))
+    # Asked for as a stock, a holding of options or futures could not be protected at all.
+    where: Dict[str, Any] = dict(tif=args.tif, exchange=args.exchange, currency=currency, con_id=con_id, **({'sec_type': held_as} if held_as != 'STK' else {}))
+    beside = None
+    if target is not None:
+        result, beside = mmr.place_protective_pair(
+            symbol=symbol, action=args.action, quantity=qty, take_profit=target, stop=aux_price, trailing_percent=trailing_percent, **where)
+    else:
+        result = mmr.place_protective_order(
+            symbol=symbol, action=args.action, quantity=qty, order_type=order_type,
+            aux_price=aux_price, limit_price=limit_price, trailing_percent=trailing_percent, **where)
 
     ok = result.is_success() if hasattr(result, 'is_success') else bool(result)
     refused = _first_word_of_ib(mmr, result) if ok else []
@@ -7587,6 +7596,18 @@ def _handle_protect(mmr: MMR, args: argparse.Namespace):
                 logging.debug('protect: the listing of conId %s could not be read: %s', con_id, ex)
         wrong = mmr.prices_between_steps(listing, [value])
         held_notes = [mmr.step_words(symbol, wrong)] if wrong else []
+    second = None
+    if target is not None and ok:
+        # The stop stands whatever became of this one, and is told first.
+        not_placed = None if beside is not None and beside.is_success() else str(getattr(beside, 'error', '') or 'it was not asked for')
+        said = [] if not_placed else _first_word_of_ib(mmr, beside)
+        second_trade = getattr(beside, 'obj', None) if not not_placed else None
+        second = {'success': not not_placed and not said, 'order_id': getattr(getattr(second_trade, 'order', None), 'orderId', None), 'price': target,
+                  'broker_status': _order_status(second_trade)[0] if second_trade is not None else None}
+        if not second['success']:
+            why = not_placed or '; '.join(said)
+            second['message'] = (f'the target of {figure_in_full(target)} was NOT placed: {why}' + ('' if refused else '. The stop works without it')
+                                 + f'; the whole command again asks for both')
     if _json_mode:
         document = {'success': ok,
                     'order_id': order_id,
@@ -7602,21 +7623,32 @@ def _handle_protect(mmr: MMR, args: argparse.Namespace):
             document['quantity_sent'] = cut_sent
         if held_notes:
             document['notes'] = held_notes
+        if second is not None:
+            document['take_profit'] = second
+            if not second['success']:
+                document.update(success=False, message=f'{document["message"]}; {second["message"]}')
         if refused:
             document.update(success=False, message=f'{symbol} is NOT protected: {"; ".join(refused)}')
             ok = False
         print(_json_dumps(document))
+        ok = ok and (second is None or second['success'])
     elif ok:
         for line in refused:
             print_status(f'{symbol} is NOT protected: {line}', success=False)
         console.print(f'[green]Protective {escape(str(args.action))} {escape(str(order_type))} placed: {escape(str(desc))} '
                       f'for {escape(placed_for)} {escape(str(symbol))} ({escape(str(args.tif))}) — order {escape(str(order_id))}, {escape(str(broker_status))}[/green]')
+        if second is not None and second['success']:
+            _print_words(f'  and a target @ {figure_in_full(target)} - order {second["order_id"]}, {second["broker_status"]}: what one of the two fills is taken off the other, '
+                         'and the cancel of one ends both', 'green')
         for line in replaced:
             console.print(f'[yellow]  ! {escape(str(line))}[/yellow]')
         for line in cut_lines:
             _print_words(f'  cut: {line}', 'yellow')
         for line in held_notes:
             _print_words(f'  note: {line}', 'yellow')
+        if second is not None and not second['success']:
+            print_status(f'{symbol}: {second["message"]}', success=False)
+            ok = False
     else:
         console.print(f'[red]Failed to place protective order: {escape(str(getattr(result, "error", "unknown")))}[/red]')
         for line in held_notes:

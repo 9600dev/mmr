@@ -661,6 +661,7 @@ close 1                      # REPL only: row 1 of the portfolio table just show
 protect AMD --stop 140       # A protective stop (GTC) for the whole position; replaces your earlier one and says so
 protect AMD --trail 2.5      # A trailing stop, in percent
 protect AMD --take-profit 190    # A take-profit limit
+protect AMD --stop 140 --take-profit 190   # Both: what one of them fills is taken off the other; replaces the two legs of a bracket
 close-all-positions --dry-run    # List what would be closed
 close-all-positions --yes        # Cancel this trader's working orders, then close everything
 ```

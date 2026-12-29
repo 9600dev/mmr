@@ -143,6 +143,7 @@ pycron/pycron.py ──► Cron scheduler (db_backup, data_refresh_*, data_audit
 
 **Dated changes**: what changed on 2026-11-06, 11-14, 11-15, 11-16, 12-08, 12-09, 12-11, 12-13 to 12-16, 12-21, 12-22 and 12-23, with the reasons and the limits that remain, is in `docs/BEHAVIOUR.md` under "Behaviours changed ...". Things an operator meets most:
 - `protect` and `close` say which working exits they replaced, what was cut and what was not sent. Read the reply to its end.
+- The stop and the target of a bracket are one group at IB: the cancel of one ends the other, and `mmr cancel` says so. To move a stop and keep a target: `protect X --stop S --take-profit T`.
 - `mmr close X` goes through the strategy's executor for what a strategy holds. A row reported `NOT sent yet` is still open, and its stop is gone.
 - A cancel is a request until the broker confirms it (about 0.3 s).
 - After an auto-executor or gateway message, `docs/MONITORING.md` says what it means.
@@ -500,6 +501,7 @@ buy MET --expiration 2027-01 --market --quantity 1   # A future, by its contract
 sell AMD --market --quantity 10
 sell EUR --sectype CASH --market --quantity 20000  # Forex sell
 cancel 123                   # Cancel order by ID
+protect AMD --stop 140 --take-profit 190   # A stop, a target (or --trail PERCENT), or a pair of which one ends the other; --action BUY for a short
 cancel-all                   # Cancel every working order this trader placed; names the working orders it did not place (left working)
 to-market 36                 # Cancel a WORKING order and send what is left of it at market (keeps its stop leg); an order that has already ended is refused - use close
 close 1                      # Close position by row number; `close F --quantity 4 --yes` a part (it cancels the stop of all of it and says so; 0 is refused)

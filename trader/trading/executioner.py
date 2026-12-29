@@ -1139,6 +1139,16 @@ class TradeExecutioner():
             # decision 3).
             if own and not ((order.action == 'SELL' and held > 0) or (order.action == 'BUY' and held < 0)):
                 raise RuntimeError('UNKNOWN: reduction already filled or reserved; reconcile intent')
+            # A target waits beside the stop of its own group (`protect --stop
+            # --take-profit`). It is no exit that has to go out now, and that
+            # stop is what protects the position: it is not cancelled to make
+            # room for the target. Any other order of a group displaces as before.
+            its_stops = [t for t in own if order.orderType == 'LMT' and order.ocaGroup and t.order.ocaGroup == order.ocaGroup
+                         and str(t.order.orderType).startswith(('STP', 'TRAIL'))]
+            if its_stops:
+                raise RuntimeError(
+                    f'DEFERRED: {order.action} {num(order.totalQuantity):g} not placed: it does not fit beside what else is working, '
+                    f'and the stop it belongs to ({", ".join(str(t.order.orderId) for t in its_stops)}) is not cancelled for it{reread_note}')
             return own
 
         own = displaced_on(working, unobserved, held)

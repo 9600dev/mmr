@@ -4720,12 +4720,14 @@ class MMR:
         con_id: Optional[int] = None,
         order_ref: str = '',
         client_intent_id: str = '',
+        oca_group: str = '',
     ) -> SuccessFail:
         """Place a standalone protective order (STP / TRAIL / LMT) for an existing
         position. Resolves the contract (preferring a cached one from the last
         portfolio() call, else exchange/currency-hinted resolution) and submits
         via the trader_service. order_type: 'STP', 'TRAIL', or 'LMT'.
-        ``order_ref`` stamps orderRef for fill attribution."""
+        ``order_ref`` stamps orderRef for fill attribution. ``oca_group``: see
+        ``place_protective_pair``."""
         order_type = (order_type or '').upper()
         if order_type not in ('STP', 'TRAIL', 'LMT'):
             return SuccessFail.never_sent(error=f"order_type must be STP/TRAIL/LMT, got {order_type!r}")
@@ -4754,12 +4756,29 @@ class MMR:
                     tif=tif,
                     order_ref=order_ref,
                     client_intent_id=intent_id,
+                    **({'oca_group': oca_group} if oca_group else {}),
                 )
             )
         except Exception as ex:
             result = SuccessFail.fail(error=f'UNKNOWN: protective intent {intent_id}: {ex}', exception=ex)
         result.client_intent_id = intent_id
         return result
+
+    def place_protective_pair(self, symbol: Union[str, int], action: str, quantity: float, take_profit: float, stop: float = 0.0,
+                              trailing_percent: float = 0.0, **more: Any) -> Tuple[SuccessFail, Optional[SuccessFail]]:
+        """A stop (or a trailing one) and a target for the same shares: what one of them fills, IB takes off the other.
+
+        The stop goes first, and by itself: from its placement on the position is protected, whatever becomes of the target. That
+        one is for as many shares as the stop went out for, and it is not asked for when the stop was not placed (then the
+        second answer is None). A target that fails leaves the stop as it is."""
+        group = f'mmr-{uuid.uuid4().hex[:12]}'
+        first = self.place_protective_order(symbol=symbol, action=action, quantity=quantity, order_type='TRAIL' if trailing_percent else 'STP',
+                                            aux_price=0.0 if trailing_percent else stop, trailing_percent=trailing_percent, oca_group=group, **more)
+        if not first.is_success():
+            return first, None
+        sent = num_or_none(getattr(getattr(first.obj, 'order', None), 'totalQuantity', None))
+        return first, self.place_protective_order(symbol=symbol, action=action, quantity=sent if sent and 0 < sent <= quantity else quantity,
+                                                  order_type='LMT', limit_price=take_profit, oca_group=group, **more)
 
     # ------------------------------------------------------------------
     # Position closing

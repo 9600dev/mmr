@@ -1227,6 +1227,7 @@ class TraderServiceApi(RPCHandler):
         outside_rth: bool = True,
         order_ref: str = '',
         client_intent_id: str = '',
+        oca_group: str = '',
     ) -> SuccessFail[Trade]:
         """Place a standalone protective order (stop, trailing stop, limit)."""
         # Position records carry exchange=''; IB rejects market-data and order
@@ -1246,6 +1247,7 @@ class TraderServiceApi(RPCHandler):
             outside_rth=outside_rth,
             order_ref=order_ref,
             client_intent_id=client_intent_id,
+            **({'oca_group': oca_group} if oca_group else {}),
         )
 
     @rpcmethod

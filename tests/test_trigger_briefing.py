@@ -212,12 +212,13 @@ def test_the_account_in_words(person):
     assert _nothing_of(json.dumps(said)) == []
 
 
-def test_every_protect_it_is_shown_states_one_price():
-    """`protect X --stop P --take-profit P` stood there, and `protect` takes one of its three (2026-12-28)."""
+def test_every_protect_it_is_shown_is_one_that_is_taken():
+    """`protect X --stop P --take-profit P` stood there when `protect` took one of its three (2026-12-28). It is a pair since the 29th."""
     import inspect
     import re
     shown = re.findall(r'`(protect [^`]*)`', inspect.getsource(briefing))
-    assert len(shown) > 3 and [each for each in shown if ' --' in each and sum(name in each for name in ('--stop', '--trail', '--take-profit')) != 1] == []
+    kinds = [tuple(name for name in ('--stop', '--trail', '--take-profit') if name in each) for each in shown if ' --' in each]
+    assert len(shown) > 3 and set(kinds) <= {('--stop',), ('--trail',), ('--take-profit',), ('--stop', '--take-profit'), ('--trail', '--take-profit')} and ('--stop', '--take-profit') in kinds
 
 
 @pytest.mark.parametrize('day, said', [

@@ -290,7 +290,7 @@ def test_exactly_one_kind_of_protection_per_command(command):
     for argv in (['AUDIT'], ['AUDIT', '--stop', '8', '--trail', '5'],
                  ['AUDIT', '--stop', '8', '--take-profit', '12', '--trail', '5']):
         reply = command.protect(*argv)
-        assert reply['success'] is False and 'exactly one of --stop, --trail, or --take-profit' in reply['message']
+        assert reply['success'] is False and 'specify one of --stop, --trail, or --take-profit' in reply['message']
     assert command.rpc_calls == []
 
 

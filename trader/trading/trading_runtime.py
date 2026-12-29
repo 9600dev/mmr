@@ -96,6 +96,7 @@ from contextvars import ContextVar, copy_context
 from dataclasses import dataclass, field, replace
 from functools import partial
 import math
+import re
 import os
 import reactivex as rx
 import reactivex.operators as ops
@@ -9698,12 +9699,14 @@ class Trader():
         self, contract: Contract, action: str, quantity: float, order_type: str,
         aux_price: float = 0, limit_price: float = 0, trailing_percent: float = 0,
         tif: str = 'GTC', outside_rth: bool = True, order_ref: str = '',
-        client_intent_id: str = '',
+        client_intent_id: str = '', oca_group: str = '',
     ) -> SuccessFail:
         args = (contract, action, quantity, order_type)
         kwargs = dict(aux_price=aux_price, limit_price=limit_price,
                       trailing_percent=trailing_percent, tif=tif,
-                      outside_rth=outside_rth, order_ref=order_ref)
+                      outside_rth=outside_rth, order_ref=order_ref,
+                      # Left out where there is none: the request is known by what it states, and stays the one it was.
+                      **({'oca_group': oca_group} if oca_group else {}))
         # The position picture (the owner's answer A of 2026-12-16): a
         # protective order asked right after the fill it protects - the
         # executor's stop after its opening fill - used to be refused as "does
@@ -9896,6 +9899,7 @@ class Trader():
         tif: str = 'GTC',
         outside_rth: bool = True,
         order_ref: str = '',
+        oca_group: str = '',
     ) -> SuccessFail:
         """Place a standalone order (e.g. protective stop for an existing position).
 
@@ -9911,7 +9915,15 @@ class Trader():
         SELL — is an ungated exposure door and is refused. Deliberately no
         risk-limit checks beyond that: protective orders must never be
         refusable by limits.
+
+        ``oca_group``: this order and the others of that name are alternatives,
+        a stop and a target for the same shares. IB reduces the others by what
+        one fills, with block (type 2: never two of them at once), and ends them
+        with the last share (measured on paper, 2026-12-29). The coordination
+        counts them once, and never ends one of them to make room for another.
         """
+        if oca_group and not re.fullmatch(r'mmr-[0-9a-f]{12}', oca_group):
+            return SuccessFail.fail(error=f'{oca_group!r} is no name of a group of exits; nothing was placed')
         # The working exits this placement's coordination cancelled, kept in
         # ONE variable from the moment the record is read: the handler at
         # the end reports this list. It used to read the executioner's
@@ -9984,6 +9996,8 @@ class Trader():
 
             if order_ref:
                 order.orderRef = order_ref
+            if oca_group:
+                order.ocaGroup, order.ocaType = oca_group, 2
 
             task = asyncio.Event()
             result_trade: Optional[Trade] = None
@@ -11432,9 +11446,14 @@ class Trader():
                 line = f'IB ends order {number} with it ({_order_words(contract, order, num(order.totalQuantity))}): the two are one group'
                 if str(order.orderType).upper() in self._STOP_ORDER_TYPES:
                     named = str(contract.symbol) if contract.secType == 'STK' else f'--conid {contract.conId}'
-                    trails = str(order.orderType).upper().startswith('TRAIL')
-                    price = f'--trail {num(order.trailingPercent, 0.0):g}' if trails and num_or_none(order.trailingPercent) and num(order.trailingPercent) < 1e300 else '--trail PERCENT' if trails else f'--stop {num(order.auxPrice, 0.0):g}'
-                    line += f'. What is held has no stop then: `mmr protect {named} {price}{" --action BUY" if order.action == "BUY" else ""}` places one'
+                    percent = num_or_none(order.trailingPercent)
+                    if str(order.orderType).upper().startswith('TRAIL'):
+                        trail = f'{percent:g}' if percent and percent < 1e300 else 'PERCENT'
+                        again = f'`mmr protect {named} --trail {trail} --action BUY`' if order.action == 'BUY' else f'`mmr protect {named} --trail {trail}`'
+                    else:
+                        price = f'{num(order.auxPrice, 0.0):g}'
+                        again = f'`mmr protect {named} --stop {price} --action BUY`' if order.action == 'BUY' else f'`mmr protect {named} --stop {price}`'
+                    line += f'. What is held has no stop then: {again} places one'
                 lines.append(line)
             return lines
         except Exception as ex:
