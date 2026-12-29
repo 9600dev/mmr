@@ -2277,6 +2277,7 @@ class Trader():
                         await self.reconcile_with_broker()
                     except Exception as ex:
                         logging.warning('startup reconciliation failed: %s', ex)
+                    await self._read_reservations_after_the_start()
 
                 try:
                     asyncio.get_event_loop().create_task(_delayed_reconcile())
@@ -12291,6 +12292,36 @@ class Trader():
         for key in list(self.__dict__.get('_pending_operator_settlements') or ()):
             merged.pop(key, None)
         return list(merged.values())
+
+    async def _read_reservations_after_the_start(self) -> None:
+        """The account's unsettled reservation rows, read once for the count of
+        the pulse, and for an exit that is asked while the journal cannot be
+        read later.
+
+        Nothing read them until the first order, the first reduction or `mmr
+        reservations`: on 2026-12-28 the pulse said ``unsettled_reservations=None``
+        for ten hours after a restart, which is when an operator asks what the
+        process before it left behind.
+
+        It fills an empty cache and never replaces one. An order that is
+        reserved meanwhile adds itself to the cache after its own row is
+        written (``reserve_broker_order``), so whichever of the two comes
+        first, the rows are complete. Report only: a failure is said, and the
+        next order reads for itself as before."""
+        account = getattr(self, 'ib_account', None)
+        if not account or getattr(self, '_server_reservation_cache', None) is not None:
+            return
+        try:
+            journal = await asyncio.to_thread(self.server_order_journal)
+            rows = await asyncio.to_thread(journal.reservations, account)
+        except Exception as ex:
+            logging.warning('the order reservations could not be read after the start (%s): the pulse carries '
+                            'unsettled_reservations=None until they are; `mmr reservations` lists the rows',
+                            f'{type(ex).__name__}: {ex}'.rstrip(': '))
+            return
+        if (getattr(self, '_server_reservation_cache', None) is None and self.ib_account == account
+                and not self.__dict__.get('_pending_operator_settlements')):
+            self._server_reservation_cache = (account, rows)
 
     def _unsettled_reservation_count(self) -> Optional[int]:
         """How many unsettled reservations hold exit capacity NOW: the number

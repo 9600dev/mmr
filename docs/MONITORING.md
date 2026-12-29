@@ -944,10 +944,12 @@ Reads:
   memory behind it is the running process's. `unsettled_reservations=None`
   has three causes, and only two of them are logged. With no log line at all:
   the trader has no complete read of the account's reservation rows yet. That
-  is what the pulse reads after every start of trader_service, until the
-  journal's rows are first read whole - by the first order reserved in the
-  order journal, the first reduction evaluated, or `mmr reservations` (without
-  `--all`); run that command to get a number. With one WARNING per reason,
+  is what the pulse reads for the first seconds after a start of
+  trader_service, which reads the rows once, eight seconds after its first
+  connection. (Until 2026-12-29 it stayed so until the first order, the first
+  reduction or `mmr reservations`: ten hours in the night before.) If that read
+  fails, one WARNING says so - `the order reservations could not be read after
+  the start (...)` - and those three still read them. With one WARNING per reason,
   said again when the same failure returns after a count that worked: the
   trader holds a claim that its cached rows and its in-memory journal state
   differently, or it could not judge the rows - `the reservations that hold

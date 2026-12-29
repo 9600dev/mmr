@@ -846,3 +846,25 @@ def test_a_startup_reconciliation_that_fails_is_a_warning_and_nothing_more(world
         world.advance(9)
     assert 'startup reconciliation failed: proposal store unreadable' in caplog.text
     assert world.set_up() and world.errors == []
+
+
+@pytest.mark.parametrize('fails', [False, True])
+def test_the_reservations_are_read_after_the_report_of_the_start_also_when_that_failed(world, fails):
+    trader = world.trader
+    trader._startup_reconciled = False
+    ran = []
+
+    async def report():
+        ran.append('report')
+        if fails:
+            raise RuntimeError('proposal store unreadable')
+
+    async def read():
+        ran.append('reservations')
+
+    trader.reconcile_with_broker, trader._read_reservations_after_the_start = report, read
+    world.start()
+    world.advance(9)
+    _reconnect(world)
+    world.advance(30)
+    assert ran == ['report', 'reservations']

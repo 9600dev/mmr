@@ -686,3 +686,68 @@ def test_the_generated_ledgers_reach_every_kind_of_row():
     assert seen >= {'settled', 'retired', 'matched to a broker observation', 'reserving', 'scope', 'unreadable',
                     'unrecorded', 'blocking, in memory alone', 'stated differently',
                     'settled by the operator in memory; not yet in the journal'}
+
+
+# ---------------------------------------------------------------------------- after a start
+
+async def _left_behind_by_the_process_before(stack):
+    """A stop whose receipt was lost, and a trader that has read no row since."""
+    stack.broker.lose_receipt(lambda sent: sent.order_type == 'STP')
+    await stack.api.place_standalone_order(audit(), 'SELL', 40, 'STP', aux_price=7.5)
+    del stack.trader._server_reservation_cache
+    assert stack.trader._unsettled_reservation_count() is None
+
+
+@pytest.mark.asyncio
+async def test_the_rows_are_read_once_after_the_start(stack, caplog):
+    """2026-12-28: None for ten hours after a restart, until somebody would have sent an order."""
+    trader = stack.trader
+    await _left_behind_by_the_process_before(stack)
+
+    await trader._read_reservations_after_the_start()
+
+    assert trader._unsettled_reservation_count() == 1
+    assert ' unsettled_reservations=1 ' in _pulse(trader, caplog)
+    assert [row['blocking'] for row in await stack.api.list_order_reservations()] == [True]
+    assert stack.broker.working() == [] and stack.broker.sent == []                        # and nothing is sent for it
+
+
+@pytest.mark.asyncio
+async def test_that_read_never_takes_the_place_of_what_is_known_already(stack, monkeypatch):
+    """An order that is reserved while the rows are being read is in the count, whichever comes first."""
+    trader = stack.trader
+    await _left_behind_by_the_process_before(stack)
+    journal = trader.server_order_journal()
+    real, read, go_on = journal.reservations, asyncio.Event(), asyncio.Event()
+    loop = asyncio.get_running_loop()
+
+    def slow(account):
+        rows = real(account)
+        loop.call_soon_threadsafe(read.set)
+        asyncio.run_coroutine_threadsafe(go_on.wait(), loop).result(10)
+        return rows
+
+    monkeypatch.setattr(journal, 'reservations', slow)
+    reading = asyncio.create_task(trader._read_reservations_after_the_start())
+    await asyncio.wait_for(read.wait(), 10)
+    monkeypatch.setattr(journal, 'reservations', real)
+    await _stop(stack, 25, other())                         # its receipt is lost as well: `lose_receipt` stands
+    known = {row['order_id'] for row in trader._server_reservation_cache[1]}
+    go_on.set()
+    await reading
+
+    assert len(known) == 2 and {row['order_id'] for row in trader._server_reservation_cache[1]} == known
+
+
+@pytest.mark.asyncio
+async def test_a_read_that_fails_after_the_start_is_said_and_the_count_stays_none(stack, monkeypatch, caplog):
+    trader = stack.trader
+    await _left_behind_by_the_process_before(stack)
+    monkeypatch.setattr(trader.server_order_journal(), 'reservations', _raising(OSError('disk I/O error')))
+    with caplog.at_level(logging.WARNING):
+        await trader._read_reservations_after_the_start()
+    assert trader._unsettled_reservation_count() is None
+    said, = [r.getMessage() for r in caplog.records if 'after the start' in r.getMessage()]
+    assert 'disk I/O error' in said and '`mmr reservations`' in said
+    monkeypatch.undo()
+    assert len(await stack.api.list_order_reservations()) == 1 and trader._unsettled_reservation_count() == 1
