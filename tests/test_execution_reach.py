@@ -36,7 +36,7 @@ that does not take the half hour:
   with the measurement's: every sequence of a scenario played alone, in the exploration's
   order; the first that takes a branch. (With every branch put on record one sequence early,
   nothing here used to fail.)
-* THE REACHED HALF IS REPLAYED, which is the gate itself in seconds: the 581 branches that
+* THE REACHED HALF IS REPLAYED, which is the gate itself in seconds: the 589 branches that
   ran are on record with 81 sequences, each a sequence of a scenario of tier 2 (over its
   alphabet, within its depth); each is a test, named by its sequence: it is played as the
   exploration plays it, under the instrument, takes the branches it answers for, and takes
@@ -591,19 +591,19 @@ COMES_TO = [
     ('Trader._place_expressive_order', 146, 226),       # 148 of 232 until the legs of a dated entry lost its date (2026-12-28)
     ('Trader._place_flip_split', 21, 40),
     ('Trader._place_order_simple', 78, 148),
-    ('Trader._place_standalone_order', 43, 90),
+    ('Trader._place_standalone_order', 45, 96),          # 43 of 90, and 104 of 178 below, until an order could name a group (2026-12-29)
     ('Trader._resize_position', 24, 60),
     ('Trader.margin_checks', 18, 28),
     ('Trader.unobserved_reduction_quantity', 31, 54),
     ('TradeExecutioner.subscribe_place_order_direct', 38, 86),
-    ('TradeExecutioner._coordinate_reduction', 104, 178),
-    ('all of them', 581, 1098),
+    ('TradeExecutioner._coordinate_reduction', 110, 192),
+    ('all of them', 589, 1118),
 ]
-# The 517 branches (521 until 2026-12-28: four went with three decisions, and two that ran) that did not run, by the kind of line each has (``reach.KINDS``, in its order): a sequence the
+# The 529 branches (521 until 2026-12-28, when four went with three decisions, and 517 until the pair of `protect` came on the 29th) that did not run, by the kind of line each has (``reach.KINDS``, in its order): a sequence the
 # catalogue can spell (played); what a later component is to bring (the line says which, in a field); a symbol
 # nobody has planned (a request no symbol makes, a broker the simulated gateway is not); a cell of the chokepoint
 # table (played); out of scope, and taken by nothing in the model.
-LINES = (42, 168, 130, 15, 162)
+LINES = (42, 168, 130, 15, 174)
 # ... and, of those, the 100 that were written (or written again) when the ledger was taken on the first trunk
 # and still stand (they were 130, and 119 on the second), the 118 that were written (or written again) when it
 # was taken on the trunk of fast-batch-17 and still stand (they were 132), the 155 that were written (153) or
@@ -642,7 +642,10 @@ REACH_WITH_W1 = '410d74e47084b6acce3b5843b101b09574139ea80924899216b14b625a37ee7
 # Since 2026-12-28 the legs of an entry are good till cancelled whatever the entry's time in force: three decisions of
 # ``_place_expressive_order`` went, and with them two of the branches that ran (in 115 scenarios each). It is the ledger
 # above without those two.
-REACH = 'cf9045c2c0ed0ab754a1677844437963e815601363cce7299459433f939ec915'
+REACH_OF_THE_28TH = 'cf9045c2c0ed0ab754a1677844437963e815601363cce7299459433f939ec915'
+# And since 2026-12-29 an order can name a group (the pair of ``protect``): ten decisions more, eight of whose outcomes run - that
+# there is none. Measured whole twice, on memory and on the database, with one digest.
+REACH = '87d320d8a8e423b3c67e46e5a4247ad6e74199a443471a45b4709504153bdf03'
 
 
 def test_what_the_ledger_comes_to_is_pinned():
@@ -663,7 +666,7 @@ def test_what_the_ledger_comes_to_is_pinned():
 
 
 def test_the_branches_that_hang_on_one_scenario_are_named():
-    """Reached is not the same as robustly reached. THREE of the 581 branches are taken by one
+    """Reached is not the same as robustly reached. THREE of the 589 branches are taken by one
     scenario of the 121 and by no other: one edit to the catalogue away from the gate. They
     are named here with the sequence that takes each, so that whoever drops or reshapes that
     scenario knows what goes with it. (The first came with a fix unit of the trunk of
@@ -1107,20 +1110,20 @@ def on_record() -> dict:
     return by
 
 
-def test_eighty_one_sequences_answer_for_every_branch_that_is_on_record_as_reached():
+def test_eighty_two_sequences_answer_for_every_branch_that_is_on_record_as_reached():
     by = on_record()
-    assert (len(by), sum(len(branches) for branches in by.values())) == (81, 581)
-    # 51 of the 81 are sequences of scenarios tier 1 explores too (they answer for 520 of the branches); the
+    assert (len(by), sum(len(branches) for branches in by.values())) == (82, 589)
+    # 52 of the 82 are sequences of scenarios tier 1 explores too (they answer for 528 of the branches); the
     # other 30 are of scenarios only tier 2 has, played below all the same: one world each.
     shared = [witness for witness in by if catalogue.SCENARIOS[witness.partition(reach.WITNESS)[0]].tier == 1]
-    assert (len(shared), sum(len(by[witness]) for witness in shared)) == (51, 520)
+    assert (len(shared), sum(len(by[witness]) for witness in shared)) == (52, 528)
 
 
 @pytest.mark.parametrize('witness', list(on_record()), ids=list(on_record()))
 def test_a_branch_on_record_as_reached_is_taken_when_the_sequence_on_record_for_it_is_played(witness):
     """THE REACHED HALF OF THE LEDGER, replayed: the gate "a branch that stops being reached
     fails", in seconds and in the default suite. Every branch that ran is on record with the
-    first sequence that ran it: 81 sequences answer for all 581, and each is a test here,
+    first sequence that ran it: 82 sequences answer for all 589, and each is a test here,
     named by its sequence. Each is a sequence of a scenario of tier 2, over its alphabet and
     within its depth (held above); it is played as the exploration plays it
     (``explore.play``: the scenario's world, start, broker and what is given; a world of its
@@ -1345,9 +1348,11 @@ def test_whoever_has_read_every_line_signs_them_all_as_they_stand(tmp_path, monk
     # (Two of the first build's 131 lines were written again on 2026-12-22, when a trailing stop that states no
     # trail became a symbol of the catalogue and the chokepoint began to refuse it: each names the symbol and
     # carries it as its probe.)
-    # (And four went on 2026-12-28 with the decisions they were of: the date of a dated entry on its legs.)
-    assert signatures == {'C13 build, 2026-12-12 (not yet reviewed by the owner)': 125,
+    # (And four went on 2026-12-28 with the decisions they were of: the date of a dated entry on its legs. Eleven were written again on
+    # the 29th: they said that nothing builds an order in a group, and a pair of `protect` does.)
+    assert signatures == {'C13 build, 2026-12-12 (not yet reviewed by the owner)': 114,
                           'K6, 2026-12-22: the trailing rule of order_structure (not yet reviewed by the owner)': 2,
+                          'the pair of `protect`, 2026-12-29 (not yet reviewed by the owner)': 23,
                           'C13 review fixes, 2026-12-12 (not yet reviewed by the owner)': 15,
                           'C13 review fixes, round 2, 2026-12-12 (not yet reviewed by the owner)': 1,
                           'the ledger of the trunk, 2026-12-15 (not yet reviewed by the owner)': 100,
@@ -1372,7 +1377,7 @@ def test_whoever_has_read_every_line_signs_them_all_as_they_stand(tmp_path, monk
     bare, _notes = reach.build(SOURCE, reach_on_record(), LEDGER['measured'])
     path.write_text(reach.written(bare))
     assert reach.main(['sign', '--all', '--by', 'somebody']) == 1
-    assert capsys.readouterr().out.startswith(f'nothing was signed ({sum(LINES)}):') and sum(LINES) == 517
+    assert capsys.readouterr().out.startswith(f'nothing was signed ({sum(LINES)}):') and sum(LINES) == 529
     assert reach.read_ledger() == bare
 
 
@@ -1401,7 +1406,7 @@ def test_the_check_ends_with_1_for_a_lost_branch_an_untrue_line_or_a_failed_prob
     assert reach.main(['check']) == 0
     out = capsys.readouterr().out
     assert out.endswith(holds)
-    assert ['all', 'of', 'them', '581', '/', '1098'] in [line.split() for line in out.splitlines()]
+    assert ['all', 'of', 'them', '589', '/', '1118'] in [line.split() for line in out.splitlines()]
     assert f'reach digest {REACH}' in out
     lost, gained = a_reached(LEDGER), an_unreached(LEDGER)
     handed['reach'] = {name: each for name, each in then.items() if name != lost}
@@ -1684,12 +1689,12 @@ def test_one_symbol_more_after_a_sequence_the_ledger_holds_takes_the_branch_its_
     carried = {json.dumps({**probe, 'then': probe['then'][:length]}, sort_keys=True)
                for _name, probe in reach.probes_of(LEDGER) if 'cell' not in probe
                for length in range(1, len(probe['then']) + 1)}
-    # (38 beginnings and 117 held: one more of each since 2026-12-22, a protective trailing stop that states no
-    # trail. They were 37 and 116: five more of each than when the ledger was taken, the five beginnings of the
+    # (38 beginnings and 118 held: one more held since 2026-12-29, the 82nd sequence that answers for a branch, and one more of each
+    # since the 22nd, a protective trailing stop that states no trail. They were 37 and 116: five more of each than when the ledger was taken, the five beginnings of the
     # sequence that was put on a line afterwards - a refusal remembered for ANOTHER intent.)
     assert (len(on_record()) - len(witnesses), len(carried)) == (1, 38)
     assert {json.dumps(probe, sort_keys=True) for probe in held} >= carried
-    assert len(held) == len({json.dumps(probe, sort_keys=True) for probe in held}) == 117
+    assert len(held) == len({json.dumps(probe, sort_keys=True) for probe in held}) == 118
     prefix = {'world': 'open-orders-unanswered', 'start': 'long-100',
               'then': ['simple.sell-40-lmt', 'drop', 'long-wait']}
     assert prefix in held
@@ -1739,8 +1744,8 @@ def test_suggest_says_of_each_branch_the_shortest_thing_that_takes_it_alone(tmp_
     assert {name: probe for name, probe in suggested.items() if probe} == {
         single_name: single, cell_name: cell, deep_name: deep}
     assert capsys.readouterr().out.strip() == (
-        'of the 517 branches that no sequence of tier 2 takes: 1 are taken by a caller action of the catalogue alone, '
-        '1 more by a cell of the chokepoint table, 1 more by one symbol after a sequence the ledger holds, and 514 by '
+        'of the 529 branches that no sequence of tier 2 takes: 1 are taken by a caller action of the catalogue alone, '
+        '1 more by a cell of the chokepoint table, 1 more by one symbol after a sequence the ledger holds, and 526 by '
         f'none of them: {out}')
     # Without --deep nothing goes one symbol further, and nothing is said of it.
     asked.clear()
@@ -1748,8 +1753,8 @@ def test_suggest_says_of_each_branch_the_shortest_thing_that_takes_it_alone(tmp_
     assert [command for command, _jobs in asked] == ['product', 'table']
     assert json.loads(out.read_text())[deep_name] is None
     assert capsys.readouterr().out.strip() == (
-        'of the 517 branches that no sequence of tier 2 takes: 1 are taken by a caller action of the catalogue alone, '
-        f'1 more by a cell of the chokepoint table, and 515 by none of them: {out}')
+        'of the 529 branches that no sequence of tier 2 takes: 1 are taken by a caller action of the catalogue alone, '
+        f'1 more by a cell of the chokepoint table, and 527 by none of them: {out}')
 
 
 # ---------------------------------------------------------------------------
@@ -5870,7 +5875,7 @@ def test_the_lines_that_nothing_plays_are_counted_by_what_holds_them():
     assert by_hand <= apart | table and (len(by_hand & apart), len(by_hand & table)) == (18, 3)
     assert not by_hand & by_request
     # The lines that were written, or written again, when the ledger was taken on a trunk say so in their
-    # signature: 100 of the 517 on the first (they were 130 of 319: eleven were written again, or their branches
+    # signature: 100 of the 529 on the first (they were 130 of 319: eleven were written again, or their branches
     # went, on the second, and nineteen more on the third), 118 on the trunk of fast-batch-17 (they were 132),
     # 155 on the trunk of fast-batch-26 (they were 156) and one with the units of 2026-12-16. Of those, by kind:
     # what they are held by is the tables above.

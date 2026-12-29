@@ -3099,11 +3099,11 @@ line that says what it would need. One outcome of one decision of
 
 ```console
 $ python scripts/execution_reach.py static
-the ledger is of the source as it stands: 581 of 1098 branches reached, and a signed line for each of the other 517
+the ledger is of the source as it stands: 589 of 1118 branches reached, and a signed line for each of the other 529
 ```
 
 Read that number the right way round. It does not say that half the path is
-verified. It says that for 517 branches the model, however green, says nothing,
+verified. It says that for 529 branches the model, however green, says nothing,
 and for each of them there is a line a person can read and dispute. A test in
 the ordinary suite holds the ledger to the source, so production code that
 changes a decision without the ledger being taken again fails. And every

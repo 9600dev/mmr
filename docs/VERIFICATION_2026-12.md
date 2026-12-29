@@ -27,7 +27,7 @@ Written 2026-12-20. "The published tree" is `master` at `32b84941` (published 20
 | Type gate | 75 files of the kernel scope at 0 diagnostics; 47 files of the advisory scope at 84, under a baseline of 87 |
 | The execution model's gate (tier 2) | 15,940 sequences in 121 scenarios, judged by 19 rules in 52 clauses; 668 tests, 57 of them pinned findings; GREEN on `5735031b` (2026-12-19), and no file under `trader/` has changed since |
 | Its kill matrix | 81 rows: 71 seeded defects that a rule must name, 6 declared gaps of the harness, 4 controls. Ten rows and the control were judged on the tree with the bound at 3 s (`46e531cc` and `5735031b`, 2026-12-19), each as declared; the whole matrix was last run on an earlier tree |
-| Its reach ledger | Tier 2 takes 581 of the 1,098 branches of the ten placement functions; each of the other 517 has a signed line that says why (none reviewed by the owner yet) |
+| Its reach ledger | Tier 2 takes 589 of the 1,118 branches of the ten placement functions; each of the other 529 has a signed line that says why (none reviewed by the owner yet) |
 | The defect register | 455 numbered defects, 17 of them high; 239 fix units merged, and five more units since from the owner's later answers (W1 to W4 and W1b) |
 
 **Coverage, measured on 2026-12-20** on `32b84941`: the whole suite, as whole files in six processes, each under `coverage run --branch --source=trader`, then combined - line and branch coverage of `trader/`.

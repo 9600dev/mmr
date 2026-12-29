@@ -71,7 +71,7 @@ Around the exploration sit five supports. Each is a separate gate with its own c
    time, is named by the rule that names its harm: 81 rows, of which 71 are kills, 6 are
    declared gaps of the harness and 4 are controls. `scripts/execution_kill_matrix.py`.
 5. **The reach ledger.** Which branches of the ten placement functions the exploration
-   takes (581 of 1,098), and a signed line for each one it does not.
+   takes (589 of 1,118), and a signed line for each one it does not.
    `scripts/execution_reach.py`.
    **It is of the ten functions as they are on the trunk, and of nothing a function hands
    on.** It was taken again twice on 2026-12-15: on the tree that holds the fix units and the
@@ -205,14 +205,15 @@ Read this before quoting a green run to anyone.
 * **Six rows of the kill matrix are declared gaps.** One defect nothing sees (D2), and five
   the harness goes red on without naming the rule (R6, P2, P5, P5b, P13). Each says why in
   `tests/execution_model/seeds.py`.
-* **517 branches of the placement functions are taken by no sequence.** Each has a line in
+* **529 branches of the placement functions are taken by no sequence.** Each has a line in
   `scripts/execution_reach_baseline.json` saying what it needs or why it is out of scope.
   A branch no sequence takes is a branch the model says nothing about, however green it is.
   168 of them wait for something that is not built (a storage fault, a kill point inside a
   call, a second caller, a broker read that is no number), and nothing can hold such a line
-  to what it names. 374 of the 517 lines were written, or written again, when the ledger
+  to what it names. 397 of the 529 lines were written, or written again, when the ledger
   was taken again (100 on the first trunk, 118 on the trunk of `fast-batch-17`, 155 on the
-  trunk of `fast-batch-26`, and one with the units of 2026-12-16; none with unit W1, on
+  trunk of `fast-batch-26`, one with the units of 2026-12-16, and 23 with the
+  pair of `protect`, 2026-12-29; none with unit W1, on
   whose tree every line was carried, and none when it was taken again with the unit's
   bound at three seconds), from reading
   the code, and have been tried against far less than the lines of the ledger before: every

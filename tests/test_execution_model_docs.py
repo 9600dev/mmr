@@ -76,8 +76,8 @@ import yaml
 from execution_model import catalogue, explored, findings, seeds, tally
 
 REPOSITORY = Path(__file__).resolve().parents[1]
-# What the reach ledger comes to today. The document's dated parts say 583 of 1,104: three decisions went on 2026-12-28.
-LEDGER_NOW = (581, 1098)
+# What the reach ledger comes to today. The document's dated parts say 583 of 1,104: three decisions went on 2026-12-28, and ten came with the pair of `protect` on the 29th.
+LEDGER_NOW = (589, 1118)
 DOCUMENT = REPOSITORY / 'docs' / 'EXECUTION_MODEL.md'
 TEXT = DOCUMENT.read_text(encoding='utf-8')
 
@@ -1541,7 +1541,7 @@ def test_the_figures_of_the_product_the_table_the_matrix_and_the_ledger_are_the_
     # The reach ledger: the baseline.
     ledger = json.loads((REPOSITORY / 'scripts' / 'execution_reach_baseline.json').read_text())
     assert (ledger['reached'], ledger['branches'], len(ledger['functions'])) == (*LEDGER_NOW, 10)
-    says(1, 'the ten placement functions the exploration takes (581 of 1,098)',
+    says(1, 'the ten placement functions the exploration takes (589 of 1,118)',
          '**It is of the ten functions as they are on the trunk, and of nothing a function hands on.**',
          '**The ledger does not follow them.**')
     says(2, f'**{ledger["branches"] - ledger["reached"]} branches of the placement functions are taken by no '

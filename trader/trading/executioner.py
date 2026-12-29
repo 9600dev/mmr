@@ -1144,7 +1144,7 @@ class TradeExecutioner():
             # stop is what protects the position: it is not cancelled to make
             # room for the target. Any other order of a group displaces as before.
             its_stops = [t for t in own if order.orderType == 'LMT' and order.ocaGroup and t.order.ocaGroup == order.ocaGroup
-                         and str(t.order.orderType).startswith(('STP', 'TRAIL'))]
+                         and t.order.orderType != 'LMT']
             if its_stops:
                 raise RuntimeError(
                     f'DEFERRED: {order.action} {num(order.totalQuantity):g} not placed: it does not fit beside what else is working, '
