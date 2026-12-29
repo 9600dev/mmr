@@ -174,6 +174,9 @@ def test_the_command_for_one_instrument_asks_ibkr_and_not_the_catalogue(monkeypa
     mmr = MMR.__new__(MMR)
     mmr._client, mmr._resolve_contract = service, lambda symbol, **_how: Contract(conId=8, symbol=symbol, secType='FUT', exchange='CME', currency='USD')
     monkeypatch.setattr('trader.sdk.consume', lambda answer: answer)
+    # The hours of MES above are those of one week: read on the evening before, and not on the day the suite runs (red since 2026-12-28).
+    stated = trading_windows.of_instrument
+    monkeypatch.setattr(trading_windows, 'of_instrument', lambda trading, regular, zone, _now, **more: stated(trading, regular, zone, EVE, **more))
     monkeypatch.setattr(cli, '_json_mode', True)
     cli._dispatch(mmr, cli.build_parser().parse_args(['--json', 'market-hours', 'MES', '--sectype', 'FUT']))
     said = json.loads(capsys.readouterr().out)['data']
