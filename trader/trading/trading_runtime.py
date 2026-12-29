@@ -74,7 +74,7 @@ from trader.trading.executioner import (
     position_for_the_log,
 )
 from trader.trading.executioner import EXCHANGE_RATES_UNREADABLE, exchange_rates_unreadable
-from trader.trading.executioner import order_left_working_line
+from trader.trading.executioner import _order_words, order_left_working_line
 from trader.trading.executioner import POSITION_UNREAD, OpeningPositionUnreadError
 from trader.trading.executioner import take_cuts, value_of_an_opening
 from trader.trading.portfolio import Portfolio
@@ -426,7 +426,6 @@ def _after_a_failed_put_back(trader: Any, displaced: list, symbol: str) -> str:
     """
     unprotected = f' — {symbol} IS UNPROTECTED.'
     try:
-        from trader.trading.executioner import _order_words
         reader = getattr(trader, 'every_working_order', None)
         if not callable(reader):
             return unprotected
@@ -11410,6 +11409,37 @@ class Trader():
     @log_method
     def cancel_order(self, order_id: int) -> Optional[Trade]:
         return self.executioner.cancel_order_id(order_id)
+
+    def ended_by_the_cancel_of(self, order_id: int) -> List[str]:
+        """The working orders that IB ends when this one is cancelled, a line each, with how a stop among them is had again.
+
+        The target and the stop of a filled bracket are one group at IB (type 3), and a pair of `protect` is one that MMR made (type
+        2). Cancelling a member ends the others in the same second (measured on paper with 2 F, 2026-12-29: of all three types, and
+        whichever of the two was cancelled). `mmr cancel TARGET` said "Cancel requested" and no more, and the position was
+        without its stop. Words only: asked after the cancel was sent, in the same handler call, and it never raises."""
+        try:
+            own = self.trading_runtime_ib_client_id
+            trades = {trade.order.orderId: trade for trade in self.client.ib.openTrades() if placed_by(getattr(trade.order, 'clientId', None), trade.order.orderId, own)}
+            this = trades.pop(order_id, None)
+            group = self._exit_report_fields(this)['ocaGroup'] if this is not None and this.orderStatus.status not in self._TERMINAL_STATUSES else ''
+            if not group:
+                return []
+            lines = []
+            for number, trade in sorted(trades.items()):
+                order, contract = trade.order, trade.contract
+                if self._exit_report_fields(trade)['ocaGroup'] != group or trade.orderStatus.status in self._TERMINAL_STATUSES:
+                    continue
+                line = f'IB ends order {number} with it ({_order_words(contract, order, num(order.totalQuantity))}): the two are one group'
+                if str(order.orderType).upper() in self._STOP_ORDER_TYPES:
+                    named = str(contract.symbol) if contract.secType == 'STK' else f'--conid {contract.conId}'
+                    trails = str(order.orderType).upper().startswith('TRAIL')
+                    price = f'--trail {num(order.trailingPercent, 0.0):g}' if trails and num_or_none(order.trailingPercent) and num(order.trailingPercent) < 1e300 else '--trail PERCENT' if trails else f'--stop {num(order.auxPrice, 0.0):g}'
+                    line += f'. What is held has no stop then: `mmr protect {named} {price}{" --action BUY" if order.action == "BUY" else ""}` places one'
+                lines.append(line)
+            return lines
+        except Exception as ex:
+            logging.warning('what else IB ends with the cancel of order %s could not be said: %s', order_id, ex)
+            return []
 
     def cancel_not_made(self, order_id: int) -> str:
         """Why the ``cancel_order(order_id)`` that has just answered None made

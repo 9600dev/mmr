@@ -4075,7 +4075,7 @@ def _dispatch(mmr: MMR, args: argparse.Namespace) -> bool:
                 # The service answers success for every order of ours a cancel
                 # request was written for - one that had already filled
                 # included. What happened is in the Trade it returns.
-                _print_cancel_answer(cancel_answer(args.order_id, result.obj))
+                _print_cancel_answer({**cancel_answer(args.order_id, result.obj), **({'ends_with_it': ends} if (ends := list(getattr(result, 'warnings', None) or [])) else {})})
             else:
                 print_status(f'Cancel failed: {result.error}', success=False)
 
@@ -4669,6 +4669,8 @@ def cancel_answer(order_id, trade) -> dict:
 def _print_cancel_answer(answer: dict) -> None:
     if not _json_mode:
         print_status(answer['message'], success=answer['success'])
+        for line in answer.get('ends_with_it') or []:
+            _print_words(f'  ! {line}', 'yellow')
         return
     if not answer['success']:
         _set_exit_code(1)

@@ -692,7 +692,10 @@ class TraderServiceApi(RPCHandler):
         failure used to carry no text, "Cancel failed: None")."""
         order = self.trader.cancel_order(order_id)
         if order:
-            return SuccessFail.success(order)
+            answer = SuccessFail.success(order)
+            if ended := self.trader.ended_by_the_cancel_of(order_id):
+                answer.warnings = ended
+            return answer
         else:
             return SuccessFail.fail(error=self.trader.cancel_not_made(order_id))
 

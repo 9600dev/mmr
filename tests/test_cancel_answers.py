@@ -32,7 +32,7 @@ from decimal import Decimal
 from types import SimpleNamespace
 
 import pytest
-from ib_async import IB, Order, OrderStatus, Position, Stock, Trade
+from ib_async import IB, Future, Order, OrderStatus, Position, Stock, Trade
 
 from command_harness import _the_cli, no_role_and_no_key, sdk_over
 from trader.messaging.clientserver import pack, unpack
@@ -512,3 +512,72 @@ def test_a_clock_that_runs_backwards_never_silences_the_line(caplog):
         desk.cancel_order(999)
 
     assert len(_errors(caplog)) == 2
+
+
+# ---------------------------------------------------------------------------
+# What IB ends with it (2026-12-29)
+# ---------------------------------------------------------------------------
+
+GOLD = Future('1OZ', '20270127', 'COMEX', conId=765079312, currency='USD', multiplier='1')
+
+
+def _pair(desk, *, group='517776981', contract=AMD, action='SELL', stop=None, client_id=OWN):
+    """The legs of a bracket that was placed on this connection: the group is in IB's own copy of the orders alone."""
+    legs = desk.rest(11, total=8), desk.rest(12, total=8, client_id=client_id)
+    for leg in legs:
+        leg.contract, leg.order.action, leg.order.parentId = contract, action, 10
+        leg.serverOrder = Order(ocaGroup=group, ocaType=3)
+    legs[1].order.orderType, legs[1].order.lmtPrice, legs[1].order.auxPrice = 'STP', 0, 735.2
+    for name, value in (stop or {}).items():
+        setattr(legs[1].order, name, value)
+    return legs
+
+
+@pytest.mark.parametrize('how, says', [
+    ({}, 'IB ends order 12 with it (STP SELL 8 AMD stop 735.2): the two are one group. What is held has no stop then: `mmr protect AMD --stop 735.2` places one'),
+    ({'action': 'BUY', 'contract': GOLD}, 'What is held has no stop then: `mmr protect --conid 765079312 --stop 735.2 --action BUY` places one'),
+    ({'stop': {'orderType': 'TRAIL', 'trailingPercent': 2.5, 'auxPrice': None}}, '`mmr protect AMD --trail 2.5` places one')], ids=['a share', 'a short future', 'a trailing stop'])
+def test_the_cancel_of_a_target_names_the_stop_that_goes_with_it(how, says, capsys, monkeypatch):
+    """Measured on paper with 2 F: the stop of a bracket was gone in the second its target was cancelled, and the answer
+    was "Cancel requested" and nothing else."""
+    desk = Desk()
+    _pair(desk, **how)
+    printed, exit_status = _cancel(desk, 11, capsys, monkeypatch)
+    assert printed['success'] is True and exit_status == 0 and printed['message'].startswith('Cancel requested for order 11')
+    line, = printed['ends_with_it']
+    assert line.endswith(says), line
+    assert desk.written == [11], 'the cancel is the one that was asked for, and no other'
+
+    desk = Desk()
+    _pair(desk, **how)
+    text, _status = _cancel(desk, 11, capsys, monkeypatch, as_json=False)
+    assert ' '.join(says.split()) in text
+
+
+def test_the_cancel_of_the_stop_names_the_target_and_places_nothing_instead(capsys, monkeypatch):
+    desk = Desk()
+    _pair(desk)
+    printed, _status = _cancel(desk, 12, capsys, monkeypatch)
+    assert printed['ends_with_it'] == ['IB ends order 11 with it (LMT SELL 8 AMD limit 100): the two are one group'] and desk.written == [12]
+
+
+@pytest.mark.parametrize('case', ['no group', 'another group', 'of another client', 'ended before', 'it had filled'])
+def test_nothing_is_named_that_does_not_go_with_it(case, capsys, monkeypatch):
+    desk = Desk()
+    target, stop = _pair(desk, group='' if case == 'no group' else '517776981', client_id=OTHER if case == 'of another client' else OWN)
+    if case == 'another group':
+        stop.serverOrder.ocaGroup = '517776982'
+    if case == 'ended before':
+        desk.report(stop, 'Cancelled', 0)
+    if case == 'it had filled':
+        desk.report(target, 'Filled', 8)
+    printed, _status = _cancel(desk, 11, capsys, monkeypatch)
+    assert 'ends_with_it' not in printed
+
+
+def test_a_group_that_cannot_be_read_costs_the_words_and_not_the_cancel(capsys, monkeypatch):
+    desk = Desk()
+    _pair(desk)
+    desk.trader._exit_report_fields = lambda trade: (_ for _ in ()).throw(LookupError('broken'))
+    printed, exit_status = _cancel(desk, 11, capsys, monkeypatch)
+    assert printed['success'] is True and exit_status == 0 and 'ends_with_it' not in printed and desk.written == [11]

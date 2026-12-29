@@ -195,7 +195,7 @@ TRADER_ENDPOINTS: Dict[str, Row] = {
     'emergency_close_position': _row(
         REDUCE_ONLY, 'get_positions', 'ib_account', 'routable_contract', 'place_expressive_order',
         '_position_picture_behind', '_wait_for_the_position_picture'),      # answer A, as above
-    'cancel_order': _row(REDUCE_ONLY, 'cancel_order', 'cancel_not_made'),       # the second is a read: the reason
+    'cancel_order': _row(REDUCE_ONLY, 'cancel_order', 'cancel_not_made', 'ended_by_the_cancel_of'),       # reads, the last two: the reason, and what IB ends with it
     'cancel_all': _row(REDUCE_ONLY, 'cancel_all'),
     'close_strategy_holding': _row(REDUCE_ONLY, 'close_strategy_holding'),
     # -- operator acts
