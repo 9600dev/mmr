@@ -12596,12 +12596,17 @@ class Trader():
         except Exception:
             remaining = None
         group = getattr(order, 'ocaGroup', '')
+        parent = whole('parentId')
+        if not group and isinstance(ordered := getattr(trade, 'serverOrder', None), Order):
+            # An order of this session is kept as it was sent, and IB names the group of a bracket's legs itself: that is in IB's own
+            # copy. Every bracket was twice its position in the pulse until the next connection read it anew (2026-12-29).
+            order, group = ordered, ordered.ocaGroup
         group = group if isinstance(group, str) else ''
         return {
             'remaining': remaining,
             'ocaGroup': group,
             'ocaType': whole('ocaType') if group else 0,
-            'parentId': whole('parentId'),
+            'parentId': parent,
         }
 
     def _exits_over_position(self) -> Optional[Dict[int, str]]:

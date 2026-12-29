@@ -191,6 +191,22 @@ async def test_the_two_legs_of_a_filled_bracket_are_one_exit(desk):  # noqa: F81
 
 
 @pytest.mark.asyncio
+@pytest.mark.parametrize('group, kind, said', [('517776981', 3, ''), ('', 0, f' exits_over=[{AAA.conId}:16/8]')])
+async def test_the_legs_of_a_bracket_of_this_session_are_one_exit_too(desk, group, kind, said):  # noqa: F811
+    """8 SPY, bought with a target and a stop, were ``16/8`` in every pulse: ib_async keeps an order as it was sent, and has the
+    group that IB gave it in ``trade.serverOrder`` alone (paper, 2026-12-29)."""
+    d = _pulses(desk(aaa=8))
+    for number, order_type in ((13278, 'LMT'), (13279, 'STP')):
+        leg = d.gateway.other_order(AAA, 'SELL', 8, order_id=number, order_type=order_type)
+        leg.parentId, leg.ocaGroup, leg.ocaType = 13277, group, kind
+    await d.connect_time_read()
+    for trade in d.ib.openTrades():
+        assert trade.serverOrder.ocaGroup == group, 'control: this is where it is'
+        trade.order.ocaGroup, trade.order.ocaType = '', 0
+    assert (_suffix(d), _suffix(d)) == ('', said)
+
+
+@pytest.mark.asyncio
 @pytest.mark.parametrize('types, one', [(('LMT', 'STP'), True), (('TRAIL', 'LMT'), True), (('STP', 'STP PRT'), False), (('STP PRT', 'LMT'), True), (('STP', 'MKT'), False), (('LMT', 'LMT'), False), (('STP LMT', 'MOC'), False)])
 async def test_only_a_stop_and_a_limit_are_alternatives(desk, types, one):  # noqa: F811
     """Whatever was no stop of the four that were known was taken for a target: a stop beside a market order (the twenty-second review)."""
