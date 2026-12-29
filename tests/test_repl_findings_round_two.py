@@ -106,6 +106,8 @@ def test_other_words_of_ib_keep_their_text_and_other_errors_are_not_ibs():
         'this IB account has no market data subscription for this instrument (IB error 354)')
     assert refusal_in_words(Exception(IBAIORxError(3, 354, 'not subscribed.Delayed market data is available.8306 TSEJ', None))) == (
         'this IB account has no market data subscription for this instrument (IB error 354); prices of 15 minutes ago it does have: --delayed')
+    assert refusal_in_words(Exception(IBAIORxError(3, 10168, 'Requested market data is not subscribed. Delayed market data is not enabled.', None))) == (
+        'this IB account has no market data subscription for this instrument (IB error 10168); it may have prices of 15 minutes ago: --delayed')
     assert refusal_in_words(ValueError('errorCode: 354')) is None
 
 

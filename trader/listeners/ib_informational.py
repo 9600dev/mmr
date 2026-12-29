@@ -269,6 +269,9 @@ ORDER_WARNING_STATUS = 'ValidationError'
 # How ``IBAIORxError`` writes itself, which is how a refusal reaches a caller.
 _REFUSAL = re.compile(r'reqId: -?\d+, errorCode: (\d+), errorString: (.*?)(?:, contract: (.*))?$', re.S)
 NO_MARKET_DATA_SUBSCRIPTION = 354
+# "Requested market data is not subscribed. Delayed market data is not enabled.": the same refusal. Which of the two comes is chance:
+# one question, asked twice within a minute, was answered with 10168 and with 354 (NDX, paper, 2026-12-29).
+NOR_DELAYED_ENABLED = 10168
 
 
 def refusal_in_words(error: Any) -> Optional[str]:
@@ -279,11 +282,12 @@ def refusal_in_words(error: Any) -> Optional[str]:
     if read is None:
         return None
     code, said, contract = int(read.group(1)), read.group(2).strip(), read.group(3) or ''
-    if code == NO_MARKET_DATA_SUBSCRIPTION:
+    if code in (NO_MARKET_DATA_SUBSCRIPTION, NOR_DELAYED_ENABLED):
         venue = re.search(r"primaryExchange='([^']+)'", contract) or re.search(r"exchange='([^']+)'", contract)
         return ('this IB account has no market data subscription for '
-                + (venue.group(1) if venue else 'this instrument') + ' (IB error 354)'
-                + ('; prices of 15 minutes ago it does have: --delayed' if 'Delayed market data is available' in said else ''))
+                + (venue.group(1) if venue else 'this instrument') + f' (IB error {code})'
+                + ('; prices of 15 minutes ago it does have: --delayed' if 'Delayed market data is available' in said else
+                   '; it may have prices of 15 minutes ago: --delayed' if code == NOR_DELAYED_ENABLED else ''))
     return f'IB refused the request (error {code}): {said}'
 
 

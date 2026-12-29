@@ -31,6 +31,7 @@ from typing import Callable, cast, Deque, Dict, Iterator, List, Optional, Set, T
 from decimal import Decimal
 
 import asyncio
+import contextlib
 import backoff
 import re
 import typing
@@ -407,7 +408,8 @@ class IBAIORx():
         # reconnect: an entry is a stream requested on this connection or an
         # earlier one.
         self._streaming_contracts: Dict[int, Contract] = {}
-        # Number of transient readers sharing a stream they opened. A
+        # Number of transient readers sharing a stream they opened (of the
+        # shortable shares, and of an index: _ended_with_its_last_reader). A
         # persistent subscription takes ownership by removing this entry.
         self._shortable_readers: Dict[int, int] = {}
         # Number of quote requests waiting for a tick of an instrument. A quote
@@ -1440,6 +1442,8 @@ class IBAIORx():
         # on every such read. Keep the ordinary waits for other instruments
         # and for requests with extra ticks.
         cash = snapshot and not tick_list and getattr(contract, 'secType', '') in ('CASH', 'CMDTY')
+        # Nobody bids for an index, and it has no volume.
+        index = not tick_list and getattr(contract, 'secType', '') == 'IND'
         import math
         def _populated(x):
             if x is None:
@@ -1450,6 +1454,8 @@ class IBAIORx():
                 return True
 
         def _complete(ticker):
+            if index:
+                return _populated(ticker.last)
             if not (_populated(ticker.bid) and _populated(ticker.ask)):
                 return False
             if cash:
@@ -1515,7 +1521,7 @@ class IBAIORx():
             _first_event.set()
             if _complete(ticker):
                 _complete_event.set()
-            if _populated(ticker.close) and (cash or _populated(ticker.volume)):
+            if _populated(ticker.close) and (cash or index or _populated(ticker.volume)):
                 _extras_event.set()
 
         def on_error(ex: Exception):
@@ -1686,6 +1692,19 @@ class IBAIORx():
         # carries (NaN unless it asked for 236). When this call opens the
         # stream it also closes it; it used to stay open for the life of the
         # connection, one market-data line per symbol ever asked about.
+        with self._ended_with_its_last_reader(contract):
+            result = await self.__get_single_mrkt_data(
+                contract,
+                tick_list=[TickList.Shortable],
+                snapshot=False,
+                delayed=delayed,
+            )
+            return num(result.shortableShares)
+
+    @contextlib.contextmanager
+    def _ended_with_its_last_reader(self, contract: Contract) -> Iterator[None]:
+        """What is asked within may open the instrument's stream, for want of another way to get an answer. The last one of those who
+        ask so ends it, unless there was a stream before, or somebody has subscribed to it since: then it is theirs."""
         _, had_stream = self._live_ticker(contract)
         try:
             key = hash(contract)
@@ -1695,13 +1714,7 @@ class IBAIORx():
         if temporary:
             self._shortable_readers[key] = self._shortable_readers.get(key, 0) + 1
         try:
-            result = await self.__get_single_mrkt_data(
-                contract,
-                tick_list=[TickList.Shortable],
-                snapshot=False,
-                delayed=delayed,
-            )
-            return num(result.shortableShares)
+            yield
         finally:
             if temporary and key in self._shortable_readers:
                 self._shortable_readers[key] -= 1
@@ -1720,7 +1733,14 @@ class IBAIORx():
     ) -> Ticker:
         """``quote_only``: a complete bid, ask and last is the answer. The close and the
         volume come up to three seconds later, and not every caller shows them.
-        ``one_of_many``: that it is to be live need not be said again for it (``_live_for_many``)."""
+        ``one_of_many``: that it is to be live need not be said again for it (``_live_for_many``).
+
+        An index is asked for as a stream, for as long as its first prices take: asked for once, IB sends the time of a trade (0) and no price,
+        ever, and its stream has the last value and the close within 0.2 s (SPX, paper, 2026-12-29; `snapshot VIX` answered with nothing but
+        nulls, and the chain of an index had no price to be cut around)."""
+        if getattr(contract, 'secType', '') == 'IND' and getattr(contract, 'conId', 0):
+            with self._ended_with_its_last_reader(contract):
+                return await self.__get_single_mrkt_data(contract=contract, snapshot=False, delayed=delayed, quote_only=quote_only, one_of_many=one_of_many)
         return await self.__get_single_mrkt_data(
             contract=contract,
             snapshot=True,

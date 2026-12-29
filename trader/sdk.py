@@ -2887,7 +2887,9 @@ class MMR:
             'position_count': _held_count(portfolio_df),
             'exposure_pct': round(exposure_pct, 4) if exposure_pct is not None else None,
             'movers': movers[:10],  # top 10 by absolute change; value/daily_pnl in each row's currency
-            'timestamp': str(dt.datetime.now()),
+            # Every other command states percent: -0.0274 beside them read as three hundredths of one.
+            'pct_unit': 'fractions: -0.0274 is -2.74%',
+            'timestamp': dt.datetime.now().astimezone().isoformat(timespec='seconds'),
         }
         if warnings:
             out['warnings'] = sorted(set(warnings))
@@ -2968,7 +2970,7 @@ class MMR:
         # (100.00 -> 81.84 over 50 cycles, nothing reported). Per position, not
         # per snapshot: in a real book something moves on most calls, and
         # re-baselining everything then would hide the quiet drifter again.
-        now = str(dt.datetime.now())
+        now = dt.datetime.now().astimezone().isoformat(timespec='seconds')      # with its zone: a container has another one than its reader, or none
         new = []
         removed = []
         changed = []

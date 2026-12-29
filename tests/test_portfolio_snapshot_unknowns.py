@@ -6,6 +6,7 @@ the trading loop reads at every cycle said "P&L 0.0, nothing moved" for a book n
 valued, with no warning.
 """
 import math
+from datetime import datetime
 
 import pytest
 
@@ -78,3 +79,10 @@ def test_the_command_prints_it(monkeypatch, capsys, json_mode):
     monkeypatch.setattr(cli, '_json_mode', json_mode)
     cli.print_dict(snapshot, title='Portfolio Snapshot')
     assert 'daily_pnl' in capsys.readouterr().out
+
+
+def test_the_unit_of_its_percentages_and_the_zone_of_its_time_are_stated():
+    """-0.0274 stood beside the -2.74 of every other command, and a time without a zone was the container's (2026-12-29)."""
+    snapshot, movers = _snapshot(('AAA', 10, 1000.0, -50.0))
+    assert movers['AAA']['change_pct'] == round(-50 / 1050, 4) and snapshot['pct_unit'].startswith('fractions')
+    assert datetime.fromisoformat(snapshot['timestamp']).utcoffset() is not None

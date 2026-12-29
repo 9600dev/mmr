@@ -3914,11 +3914,13 @@ def _dispatch(mmr: MMR, args: argparse.Namespace) -> bool:
                                   exchange=args.exchange, currency=args.currency,
                                   source=source, **({'sec_type': kind} if kind != 'STK' else {}))
             title = f'Snapshot: {args.symbol}' + (f' ({source})' if source != 'ib' else '')
-            print_dict(result, title=title)
-            if not _json_mode and source == 'ib' and all(
-                    not isinstance(result.get(name), (int, float)) or result[name] != result[name] for name in ('bid', 'ask', 'last', 'close')):
-                console.print('[yellow]IB sent no price for it: the account may have no data subscription for this '
-                              'instrument, or its market is closed (`mmr logs` has what IB said).[/yellow]')
+            nothing = source == 'ib' and all(
+                not isinstance(result.get(name), (int, float)) or result[name] != result[name] for name in ('bid', 'ask', 'last', 'close'))
+            why = ('IB sent no price for it: the account may have no data subscription for this '
+                   'instrument, or its market is closed (`mmr logs` has what IB said).')
+            print_dict({**result, 'note': why} if nothing and _json_mode else result, title=title)
+            if nothing and not _json_mode:
+                console.print(f'[yellow]{why}[/yellow]')
             if not _json_mode and result.get('market_data'):
                 console.print(f'[yellow]note: these prices are {escape(result["market_data"])}, not live: 15 minutes or more behind. An order meets another one.[/yellow]')
             if not _json_mode and result.get('price_magnifier'):

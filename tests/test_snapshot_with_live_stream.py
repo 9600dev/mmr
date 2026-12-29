@@ -202,3 +202,74 @@ async def test_shortable_shares_leaves_an_existing_stream_alone():
     assert math.isnan(shares), 'the live stream did not ask for tick 236'
     assert [kind for kind, *_ in sent] == ['reqMktData']
     assert rx._has_market_data_stream(AAPL)
+
+
+# ---------------------------------------------------------------------------- an index
+
+SPX = Contract(secType='IND', conId=416904, symbol='SPX', exchange='CBOE', currency='USD')
+
+
+def _an_index(prices=(7397.79, 7418.97)):
+    """IB as it answered on 2026-12-29: a quote that is asked for once gets the time of a trade and no price; a stream has both."""
+    rx, sent = _rx()
+
+    def asked(req_id, contract, *args):
+        sent.append(('reqMktData', req_id, args[1]))
+        if args[1]:
+            return
+
+        def comes():
+            ticker = rx.ib.ticker(contract)
+            ticker.last, ticker.close = prices
+            rx.ib.pendingTickersEvent.emit({ticker})
+        asyncio.get_running_loop().call_later(0.02, comes)
+
+    rx.ib.client.reqMktData = asked
+    return rx, sent
+
+
+@pytest.mark.asyncio
+async def test_an_index_is_asked_for_as_a_stream_that_ends_with_the_answer():
+    rx, sent = _an_index()
+    began = asyncio.get_running_loop().time()
+    ticker = await rx.get_snapshot(SPX)
+    assert (ticker.last, ticker.close) == (7397.79, 7418.97)
+    assert asyncio.get_running_loop().time() - began < 1.0                      # nobody bids for it: no four seconds for a bid
+    assert [(what[0], *what[2:]) for what in sent] == [('reqMktData', False), ('cancelMktData',)]
+    assert not rx._shortable_readers and hash(SPX) not in rx._streaming_contracts and rx.ib.ticker(SPX) is None
+
+
+@pytest.mark.asyncio
+async def test_two_who_ask_for_an_index_share_the_stream_and_the_last_one_ends_it():
+    rx, sent = _an_index()
+    first, second = await asyncio.gather(rx.get_snapshot(SPX), rx.get_snapshot(SPX))
+    assert first.last == second.last == 7397.79
+    assert [what[0] for what in sent] == ['reqMktData', 'cancelMktData']
+
+
+@pytest.mark.asyncio
+async def test_the_stream_of_an_index_that_somebody_reads_is_left_alone():
+    rx, sent = _an_index()
+    rx.ib.reqMktData(contract=SPX, genericTickList='', snapshot=False, regulatorySnapshot=False)
+    rx._streaming_contracts[hash(SPX)] = SPX
+    assert (await rx.get_snapshot(SPX)).last == 7397.79
+    assert [what[0] for what in sent] == ['reqMktData'] and hash(SPX) in rx._streaming_contracts
+
+    # And one that is subscribed while the question runs is no longer the question's to end.
+    rx, sent = _an_index()
+    asking = asyncio.create_task(rx.get_snapshot(SPX))
+    await asyncio.sleep(0)
+    rx.subscribe_contract(SPX)
+    assert (await asking).last == 7397.79
+    assert [what[0] for what in sent] == ['reqMktData'] and hash(SPX) in rx._streaming_contracts
+
+
+@pytest.mark.asyncio
+async def test_a_share_is_asked_for_once_as_before():
+    rx, sent = _rx()
+    asking = asyncio.create_task(rx.get_snapshot(AAPL))
+    await asyncio.sleep(0.01)
+    assert [(what[0], *what[2:]) for what in sent] == [('reqMktData', True)]
+    asking.cancel()
+    with pytest.raises(asyncio.CancelledError):
+        await asking

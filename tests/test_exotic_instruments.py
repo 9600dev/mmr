@@ -352,6 +352,13 @@ def test_a_quote_without_a_price_says_so(monkeypatch, capsys):
     out = capsys.readouterr()
     assert 'IB sent no price for it' in ' '.join((out.out + out.err).split())
 
+    monkeypatch.setattr(cli, '_json_mode', True)             # an agent was told nothing but nulls
+    cli._dispatch(mmr, cli.build_parser().parse_args(['--json', 'snapshot', 'SPX', '--sectype', 'IND']))
+    assert 'IB sent no price for it' in json.loads(capsys.readouterr().out)['data']['note']
+    mmr.snapshot = lambda *a, **k: dict(symbol='SPX', bid=nan, ask=nan, last=7397.79, close=7418.97)
+    cli._dispatch(mmr, cli.build_parser().parse_args(['--json', 'snapshot', 'SPX', '--sectype', 'IND']))
+    assert 'note' not in json.loads(capsys.readouterr().out)['data']
+
 
 # ── what is no contract ──────────────────────────────────────────────────────
 
