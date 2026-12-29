@@ -300,7 +300,7 @@ def _closings(ledger: Ledger, trade: Dict[str, Any], ask: Ask) -> List[_Closing]
             fill = said.get('fill') or {}
             if size := _number(fill.get('filled_quantity')):
                 closed.append((line['epoch'], _Closing(size, _number(fill.get('avg_fill_price')), _filled(said), size)))
-        elif (fill := fills.get(line.get('order_id'))) and _same({**fill, 'desk': line.get('desk')}, trade) and fill.get('action') != trade['action']:
+        elif (fill := fills.get(line.get('order_id'))) and fill['quantity'] and _same({**fill, 'desk': line.get('desk')}, trade) and fill.get('action') != trade['action']:
             closed.append((line['epoch'], _Closing(fill['quantity'], fill.get('price'), ((line['order_id'], fill['quantity']),), fill['quantity'])))
     used = sum(end.get('by_orders') or 0.0 for end in ledger.ended().values() if _same(end, trade) and end.get('action') == trade['action'])
     mine = []
@@ -375,8 +375,10 @@ def settle(ledger: Ledger, ask: Ask) -> None:
     open_ = {line['order_id'] for line in ledger.of('close') if line.get('order_id') and time.time() - line['epoch'] < 86400} - known
     if open_:
         for row in _data(ask(['trades']), list, 'the trades of today'):
-            if row.get('orderId') in open_ and row.get('status') == 'Filled' and _number(row.get('filled')):
-                ledger.write(kind='fill', order_id=row['orderId'], con_id=row.get('conId'), action=row.get('action'), quantity=float(row['filled']), price=_number(row.get('avgFillPrice')))
+            # One that ended is written down whatever it filled: a stop that was replaced has sold nothing, or a part, and is waited for no more.
+            if row.get('orderId') in open_ and (row.get('status') == 'Filled' and _number(row.get('filled')) or row.get('status') in ('Cancelled', 'ApiCancelled', 'Inactive')):
+                size = _number(row.get('filled')) or 0.0
+                ledger.write(kind='fill', order_id=row['orderId'], con_id=row.get('conId'), action=row.get('action'), quantity=size, price=_number(row.get('avgFillPrice')) if size else None)
 
 
 # ── the limit ────────────────────────────────────────────────────────────────
@@ -408,7 +410,7 @@ class Budget:
 
     # What is asked, and what is written down afterwards. Everything else a called LLM may do goes through as it did.
     ASKED = frozenset([('propose', None), ('approve', None), ('buy', None), ('sell', None), ('options', 'buy'), ('options', 'sell')])
-    CLOSES = frozenset([('close', None), ('close-all-positions', None), ('buy', None), ('sell', None), ('options', 'buy'), ('options', 'sell')])
+    CLOSES = frozenset([('close', None), ('close-all-positions', None), ('protect', None), ('buy', None), ('sell', None), ('options', 'buy'), ('options', 'sell')])
 
     def judge(self, said: Tuple[str, Optional[str]], args: Any, words: List[str]) -> Judged:
         try:
@@ -559,7 +561,8 @@ class Budget:
                              '`close SYMBOL --yes` or `close --conid N --yes` closes; of a currency pair, propose the other side of the same size')
 
     def after(self, said: Tuple[str, Optional[str]], answer: str) -> None:
-        """The order numbers of what closed something: at what it was filled is asked later (``settle``)."""
+        """The order numbers of what closed something, or will: at what it was filled is asked later (``settle``). A stop that was moved is
+        one of these. It was not (2026-12-29): the trade that it ended was closed "by another hand", and its result in no record."""
         if said in self.CLOSES:
             with contextlib.suppress(ValueError):
                 for number in _order_ids(json.loads(answer)):

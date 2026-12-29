@@ -288,6 +288,10 @@ short of gold and of AUDUSD, each within a limit of its own, and it was one bet 
 mmr triggers results                 # what every desk traded, what it expected and what came; --as NAME for one
 ```
 
+A trade ends with the order that closed it: its own stop or target, a `close`, or an order of
+`protect` that took their place (since 2026-12-29; until then such a trade was closed "by another
+hand" and had no result). What was closed from outside the desk still reads so.
+
 It has the chance that was given beside what came, by groups: whether 0.7 is right more often than
 0.5 is what 30 trades begin to say, and fewer do not. Its results are after what IBKR charged
 (`mmr fees`); one that IBKR has not said yet is reckoned from the list that `triggers prompt` tells,

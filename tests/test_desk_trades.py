@@ -57,7 +57,28 @@ class World:
             self.trades.append({'orderId': self.number, 'conId': row['conId'], 'action': 'SELL' if row['position'] > 0 else 'BUY', 'status': 'Filled', 'filled': abs(row['position']), 'avgFillPrice': self.price})
             self.positions, self.orders = [], []
             return gate.Ran(json.dumps({'success': True, 'order_id': self.number}), False, 1, 0)
+        if said == ('protect', None) and self.positions:
+            row, exits = self.positions[0], []
+            for kind, price in (('STP', args.stop), ('LMT', args.take_profit)):
+                if price is not None:
+                    self.number += 1
+                    exits.append({'orderId': self.number, 'conId': row['conId'], 'action': args.action, 'orderType': kind, 'auxPrice': price if kind == 'STP' else None, 'lmtPrice': price if kind == 'LMT' else None, 'remaining': abs(row['position'])})
+            for each in [each for each in self.orders if each['conId'] == row['conId']]:
+                self.ended(each['orderId'], 'Cancelled', 0.0)
+            self.orders += exits
+            self.trades += [{'orderId': each['orderId'], 'conId': row['conId'], 'action': args.action, 'status': 'Submitted', 'filled': 0.0} for each in exits]
+            return gate.Ran(json.dumps({'success': True, 'order_id': exits[0]['orderId'], 'take_profit': {'success': True, 'order_id': exits[1]['orderId']} if len(exits) > 1 else None}), False, 1, 0)
         return gate.Ran('{"success": true}', False, 1, 0)
+
+    def ended(self, number, status, filled, price=None):
+        """An order of `protect` is over, as `trades` tells it."""
+        self.orders = [each for each in self.orders if each['orderId'] != number]
+        for each in self.trades:
+            if each['orderId'] == number:
+                each.update(status=status, filled=filled, avgFillPrice=price)
+        for row in self.positions:
+            row['position'] += filled if row['position'] < 0 else -filled
+        self.positions = [row for row in self.positions if row['position']]
 
     def fill(self, number, filled=None):
         p, size = self.proposals[number], self.proposals[number]['quantity']
@@ -264,6 +285,41 @@ def test_a_trade_is_told_at_the_price_of_its_fill(world):
     _short_gold(world.desk('gold'))
     world.proposals[118]['fill']['avg_fill_price'] = 3625.5
     assert 'at 3625.5,' in desk_trades.in_words(_results(world)[0])
+
+
+@pytest.mark.parametrize('which, price, outcome', [(0, 3610.0, 'gain'), (1, 3601.0, 'gain'), (0, 3630.0, 'loss')], ids=['the stop that was moved', 'the target that stayed', 'the stop, at a loss'])
+def test_a_trade_that_a_moved_stop_ended_has_its_result(world, which, price, outcome):
+    """Its orders were nobody's: the trade was closed "by another hand", with no price and no result, and those that a trailed stop ends
+    are the ones that went well (2026-12-29)."""
+    run = world.desk('gold')
+    _short_gold(run)
+    assert not run('protect', '1OZ', '--stop', '3620', '--take-profit', '3601', '--action', 'BUY').failed
+    assert not run('protect', '1OZ', '--stop', '3610', '--take-profit', '3601', '--action', 'BUY').failed      # and once more: the first pair has filled nothing
+    world.now += 600
+    assert _results(world)[0]['ended'] is False
+
+    pair = [each['orderId'] for each in world.orders]
+    world.ended(pair[1 - which], 'Cancelled', 0.0)
+    world.ended(pair[which], 'Filled', 1.0, price)
+    said, = _results(world)
+    assert (said['ended'], said['exit'], said['outcome']) == (True, price, outcome) and said['result'] is not None
+    assert len([line for line in world.ledger.of('fill') if line['quantity']]) == 1
+
+
+def test_a_part_that_a_replaced_target_sold_is_in_the_result(world):
+    run = world.desk('gold')
+    run('propose', '1OZ', 'SELL', *GOLD_WORDS, '--limit', '3624', '--bracket', '3601', '3630', *SAID, '--quantity', '1')
+    run('approve', '118')
+    world.positions[0]['position'] = -2.0
+    world.proposals[118].update(quantity=2)
+    world.proposals[118]['fill'].update(filled_quantity=2.0)
+    run('protect', '1OZ', '--stop', '3620', '--take-profit', '3601', '--action', 'BUY')
+    world.now += 600
+    stop, target = (each['orderId'] for each in world.orders)
+    world.ended(target, 'Cancelled', 1.0, 3601.0)            # one of two at the target, and then it was cancelled
+    world.ended(stop, 'Filled', 1.0, 3620.0)
+    said, = _results(world)
+    assert said['ended'] and said['exit'] == pytest.approx((3601.0 + 3620.0) / 2)
 
 
 def test_an_open_trade_is_told_as_it_stands(world):
