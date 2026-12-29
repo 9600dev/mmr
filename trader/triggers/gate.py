@@ -38,6 +38,7 @@ from trader.triggers import private
 
 SECONDS, CHARS = 120, 30_000
 LIMIT = 'budget.json'                    # in the directory of a call: what its LLM may lose with what it opens (`desk_trades`)
+NOTE = 'note.txt'                        # and there: the note that its signals came with, for the triggers that it sets
 SHUTS_AFTER_S = 45.0                     # without a sign that the runner still takes the agent's calls
 
 TOOL = {
@@ -203,6 +204,8 @@ def run(directory: Path, agent: str, command: Any, only_reduces: bool = False) -
         words = [*words[:2], '--as', agent, *words[2:]] if line.action else ['triggers', 'list', '--as', agent]
         if (theirs := read(words).args.agent) != agent:      # it states one itself
             return refused(f'these are the triggers of {theirs}, and you are {agent}')
+    if said == ('triggers', 'add') and not getattr(line.args, 'note', '') and (directory / NOTE).exists():
+        words = [*words, '--note', (directory / NOTE).read_text()]
     if not (directory / LIMIT).exists():
         return _carry_out(directory, actions, said, words, only_reduces, refused)
     from trader.triggers.desk_trades import Budget
@@ -330,6 +333,14 @@ def serve(directory: Path, agent: str, only_reduces: bool) -> None:
 
 
 # ── open and shut ────────────────────────────────────────────────────────────
+
+def leave_note(directory: Path, call: Dict[str, Any]) -> None:
+    """What a desk may do stands in the note of the trigger that calls it. A trigger that the called LLM set without one called it
+    again with "trade by the mandate" and no mandate (2026-12-28): it has the note of this call. Of two signals with two notes both."""
+    notes = list(dict.fromkeys(str(each['note']).strip() for each in call['signals'] if str(each.get('note') or '').strip()))
+    if notes:
+        (directory / NOTE).write_text(both if len(both := '\n'.join(notes)) <= 4000 else notes[0])       # what a --note may have
+
 
 class Gate:
     """The runner's side. It holds a lock on ``open`` for as long as the call lasts - the lock is gone with the runner,

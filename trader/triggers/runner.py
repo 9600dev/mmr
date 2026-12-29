@@ -372,6 +372,7 @@ def run(agent: str, harness: Harness, options: Dict[str, Any], directory: Path, 
             started, answer, place = clock(), Answer(False, 'stopped by hand'), journal.place_of(name)
             try:
                 words = briefing.prompt(agent, call, journal.last(), harness.confined, briefing.instructions())
+                gate.leave_note(place, call)
                 answer = call_harness(harness, options, words, place, agent, desk, role, bool(call.get('only_reduces')))
             except (OSError, ValueError) as ex:
                 answer = Answer(False, str(ex) if isinstance(ex, ValueError) else f'{type(ex).__name__}: {ex}')

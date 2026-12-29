@@ -414,6 +414,27 @@ def _refused(line, directory, agent='me'):
     return text if refused else None
 
 
+def test_a_trigger_that_a_called_llm_sets_has_the_note_of_its_call(opened):
+    """The mandate of a desk stood in the note, and a trigger of its own called it again without (2026-12-28)."""
+    def added(line):
+        gate.run(opened.path, 'me', line)
+        return opened.ran[-1]
+    assert '--note' not in added('triggers add x --signal any --expires 1h')                       # nothing was left with the call
+    gate.leave_note(opened.path, {'signals': [{'note': ''}, {}]})
+    assert '--note' not in added('triggers add x --signal any --expires 1h')
+    gate.leave_note(opened.path, {'signals': [{'note': 'MANDATE: gold, "long" only.'}, {'note': 'MANDATE: gold, "long" only. '}, {'note': 'and be brief'}, {}]})
+    assert added('triggers add x --signal any --expires 1h')[-2:] == ['--note', 'MANDATE: gold, "long" only.\nand be brief']
+    assert added('triggers add x --signal any --expires 1h --note mine')[-2:] == ['--note', 'mine'] and '--note' not in added('triggers remove x') and '--note' not in added('orders')
+    gate.leave_note(opened.path, {'signals': [{'note': 'a' * 3000}, {'note': 'b' * 3000}]})
+    assert added('triggers add x --signal any --expires 1h')[-1] == 'a' * 3000
+
+
+def test_the_runner_leaves_the_note_where_the_gate_reads_it(run, tmp_path):
+    run([{**_call(1), 'signals': [{**_call(1)['signals'][0], 'note': 'MANDATE: gold only'}]}])
+    left, = (tmp_path / 'me').rglob(gate.NOTE)
+    assert left.read_text() == 'MANDATE: gold only'
+
+
 @pytest.fixture
 def opened(tmp_path, monkeypatch):
     """An open gate; ``opened.ran`` are the commands that were started."""

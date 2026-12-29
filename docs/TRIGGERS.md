@@ -251,6 +251,10 @@ mmr triggers run --as night --with claude --model sonnet          # until nothin
   once a day has passed), and `calls/TIME-NUMBER/` with the
   prompt, every command and its answer (`actions.jsonl`), and what the LLM said.
 
+A trigger that a called LLM adds without a `--note` has the note of its call: what a desk may do
+stands there, and until 2026-12-28 a trigger of its own called it again with "trade by the mandate"
+and no mandate. One with a `--note` has that alone.
+
 ### What it may lose, and what is kept of its trades
 
 A quarter of a percent of the account for a trade, from its entry to its stop, and half a percent
