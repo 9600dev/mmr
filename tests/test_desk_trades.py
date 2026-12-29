@@ -266,6 +266,24 @@ def test_a_trade_is_told_at_the_price_of_its_fill(world):
     assert 'at 3625.5,' in desk_trades.in_words(_results(world)[0])
 
 
+def test_an_open_trade_is_told_as_it_stands(world):
+    """An entry that waited read like one that was filled, how it stood had to be asked, and "wrong if: wrong if ..." (2026-12-29)."""
+    _short_gold(world.desk('gold'))
+    row, fill = world.positions[0], world.proposals[118]['fill']
+    row.update(unrealizedPNL=16.5, currency='USD')
+    said = desk_trades.in_words(_results(world)[0])
+    assert 'target 3601' in said and said.endswith('so far +16.50 USD before what it costs to close') and 'wrong if: above the evening range' in said and 'filled' not in said.lower()
+
+    row['position'] *= 2                                     # somebody else holds as much: what it says is not this trade's
+    assert 'so far' not in desk_trades.in_words(_results(world)[0])
+
+    world.positions.clear()                                  # and nothing is filled
+    fill.update(outcome='working', filled_quantity=0.0, avg_fill_price=None, orders={number: {'filled_quantity': 0.0} for number in fill['orders']})
+    entry = world.proposals[118]['order_ids'][0]
+    world.orders.append({'orderId': entry, 'conId': GOLD, 'action': 'SELL', 'orderType': 'LMT', 'lmtPrice': 3624.0, 'remaining': world.proposals[118]['quantity']})
+    assert desk_trades.in_words(_results(world)[0]).endswith('NOT FILLED YET')
+
+
 # ── what closes goes out ─────────────────────────────────────────────────────
 
 def test_an_exit_is_asked_for_nothing(world):
@@ -386,7 +404,7 @@ def test_the_llm_is_told_what_is_left_what_is_open_and_what_to_look_back_on(worl
     assert facts['one_trade_may_lose'] == '230.00 CAD' and facts['open'][0].startswith('#118 SELL 1 1OZ') and 'to_look_back_on' not in facts and world.desk('fx').budget.facts()['open'] == 'none'
     world.now += 600
     world.ends(118, 3644.0)
-    assert 'wrong if: wrong above the evening range' in gold.budget.facts()['to_look_back_on'][0]
+    assert 'wrong if: above the evening range' in gold.budget.facts()['to_look_back_on'][0]
     gold.budget.over('I looked back.\n- **REVIEW #118:** expected 3601, the dollar turned; wait for it next time\nREVIEW #7: not mine\nOUTCOME: flat')
     assert 'to_look_back_on' not in gold.budget.facts() and _results(world)[0]['review'] == 'expected 3601, the dollar turned; wait for it next time' and len(world.ledger.of('review')) == 1
 

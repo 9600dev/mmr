@@ -626,8 +626,16 @@ def results(ledger: Ledger, desk: Optional[str], book: Book, ask: Ask) -> List[D
         if desk is not None and trade['desk'] != desk or end is None and stands is None or end is not None and end['outcome'] == 'not filled':
             continue
         said.append({**trade, 'ended': end is not None, **({**{name: end[name] for name in ('exit', 'result', 'r', 'outcome')}, 'filled_at': end.get('entry'), 'costs': end.get('costs'), 'costs_known': bool(end.get('costs_known'))} if end else {}),
-                     **({'held': stands.held, 'waits': stands.waits, 'can_still_lose': round(stands.loss, 2), 'filled_at': stands.entry} if stands else {}), **({'review': reviews[number]} if number in reviews else {})})
+                     **({'held': stands.held, 'waits': stands.waits, 'can_still_lose': round(stands.loss, 2), 'filled_at': stands.entry, 'so_far': _so_far(trade, stands, book)} if stands else {}), **({'review': reviews[number]} if number in reviews else {})})
     return said
+
+
+def _so_far(trade: Dict[str, Any], stands: Standing, book: Book) -> Optional[str]:
+    """What the broker says that it has made: where the position is this trade and nothing else, and never of a pair, which has no position there."""
+    rows = [row for row in book.positions if row.get('conId') == trade['con_id'] and _number(row.get('position'))]
+    if len(rows) != 1 or rows[0]['position'] != stands.held * (1 if trade['action'] == 'BUY' else -1) or _number(rows[0].get('unrealizedPNL')) is None:
+        return None
+    return f'{rows[0]["unrealizedPNL"]:+,.2f} {rows[0].get("currency") or trade["currency"]}'
 
 
 def _charged(orders: Any, book: Book, ask: Ask) -> Optional[float]:
@@ -673,7 +681,11 @@ def _end(ledger: Ledger, trade: Dict[str, Any], stands: Standing, book: Book, as
 
 def in_words(each: Dict[str, Any]) -> str:
     words = [f'#{each["proposal"]} {each["action"]} {figure(each["quantity"])} {each["contract"]} at {figure(each.get("filled_at") or each["entry"])}', f'stop {figure(each["stop"])}' if each.get('stop') is not None else 'no stop',
-             f'chance given {each["confidence"]:.0%}', f'wrong if: {each["thesis"]}']
+             *([f'target {figure(each["target"])}'] if each.get('target') is not None else []), f'chance given {each["confidence"]:.0%}', f'wrong if: {re.sub("^ *wrong( if)?:? *", "", each["thesis"], flags=re.IGNORECASE)}']
+    if not each['ended'] and each.get('waits'):
+        words.append(f'{figure(each["held"])} of {figure(each["quantity"])} filled so far, the rest waits' if each.get('held') else 'NOT FILLED YET')
+    if not each['ended'] and each.get('so_far'):
+        words.append(f'so far {each["so_far"]} before what it costs to close')
     if each['ended']:
         words.append(f'closed at {figure(each["exit"])}, {each["result"]:+,.2f} {each["base"]} after {"" if each.get("costs_known") else "about "}its costs' + (f' ({each["r"]:+.2f} of what it risked)' if each['r'] is not None else '') if each['result'] is not None else f'result {each["outcome"]}')
     return ', '.join(words)
