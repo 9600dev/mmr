@@ -2224,12 +2224,13 @@ def test_the_start_up_reconciliation_runs_in_every_world_of_this_file_once_a_pro
     assert (RECONCILIATION.owner, RECONCILIATION.name, RECONCILIATION.design, RECONCILIATION.hides) == (
         'trader.trading.trading_runtime.Trader', 'reconcile_with_broker', 'tap', 'Nothing.')
     assert Trader.__dict__['reconcile_with_broker'] is before and World.current is None
-    # Production's own words for it, where they are: eight seconds, and then the reconciliation.
+    # Production's own words for it, where they are: eight seconds, the reconciliation, and since 2026-12-29 the one read of
+    # the unsettled reservations, which fills an empty cache and sends nothing (tests/test_pulse_counts_blocking_reservations.py).
     tree = ast.parse(Path(sys.modules[Trader.__module__].__file__).read_text())
     (delayed,) = [node for node in ast.walk(tree)
                   if isinstance(node, ast.AsyncFunctionDef) and node.name == '_delayed_reconcile']
-    assert [ast.unparse(node.value) for node in ast.walk(delayed) if isinstance(node, ast.Await)] == [
-        f'asyncio.sleep({RECONCILES_AFTER:g})', 'self.reconcile_with_broker()']
+    assert [ast.unparse(node.value) for node in sorted((node for node in ast.walk(delayed) if isinstance(node, ast.Await)), key=lambda node: node.lineno)] == [
+        f'asyncio.sleep({RECONCILES_AFTER:g})', 'self.reconcile_with_broker()', 'self._read_reservations_after_the_start()']
 
 
 def test_no_walk_begins_in_the_last_half_minute_of_a_day(monkeypatch):
