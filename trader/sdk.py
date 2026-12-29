@@ -3743,6 +3743,8 @@ class MMR:
             # ACCOUNT's base currency, sized through its FX rate (audit B5.13).
             'amount_currency': 'account base currency',
             'currency': getattr(p, 'currency', None),
+            # As it was stated (`--exchange`), None where it was not: of two listings in one currency nothing else here says which was meant.
+            'exchange': getattr(p, 'exchange', None) or None,
             'sec_type': p.sec_type,
             'order_type': p.execution.order_type,
             'limit_price': p.execution.limit_price,

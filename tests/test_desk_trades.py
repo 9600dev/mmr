@@ -24,7 +24,7 @@ class World:
         self.now, self.positions, self.orders, self.proposals, self.trades, self.sent, self.broken = 1_798_400_000.0, [], [], {}, [], [], set()
         self.quotes = {'1OZ': {'conId': GOLD, 'bid': 3624.0, 'ask': 3624.25, 'currency': 'USD'}, 'NVDA': {'conId': NVDA, 'bid': 142.7, 'ask': 142.72, 'currency': 'USD'},
                        'AUDUSD': {'bid': 0.64967, 'ask': 0.6497}, 'USDJPY': {'bid': 162.0, 'ask': 162.02}}
-        self.number, self.fees, self.gate_share = 9000, {}, 0.25
+        self.number, self.fees, self.gate_share, self.ambiguous = 9000, {}, 0.25, set()
 
     def ask(self, words):
         what = words[0] if words[0] != 'proposals' else f'proposals {words[2]}'
@@ -34,7 +34,7 @@ class World:
                 'account': lambda: {'data': {'cash': {'base_currency': 'CAD', 'currencies': {'USD': {'cash': -45.0, 'exchange_rate': 1.4354}, 'CAD': {'cash': 1e5, 'exchange_rate': 1.0}}}}},
                 'risk': lambda: {'data': [{'limit': 'max_open_orders', 'value': 15.0}, {'limit': 'max_position_size_pct', 'value': self.gate_share}]},
                 'portfolio': lambda: {'data': self.positions}, 'orders': lambda: {'data': self.orders}, 'trades': lambda: {'data': self.trades},
-                'snapshot': lambda: {'data': self.quotes[words[1]]}, 'resolve': lambda: {'data': [{'conId': GOLD, 'multiplier': '1'}, {'conId': 9, 'multiplier': '100'}]}, 'forex': lambda: {'data': self.quotes[words[2]]},
+                'snapshot': lambda: {'success': False, 'message': f"Error: '{words[1]}' is more than one listing"} if words[1] in self.ambiguous and '--exchange' not in words else {'data': self.quotes[words[1]]}, 'resolve': lambda: {'data': [{'conId': GOLD, 'multiplier': '1'}, {'conId': 9, 'multiplier': '100'}]}, 'forex': lambda: {'data': self.quotes[words[2]]},
                 'fees': lambda: {'data': [{'order_id': int(number), **self.fees.get(int(number), {'quantity': 0.0, 'fees': {}})} for number in words[1:]]},
                 'proposals': lambda: {'data': self.proposals[int(words[2])]}}[words[0]]()
 
@@ -45,7 +45,7 @@ class World:
             number = 118 + len(self.proposals)
             asked, (target, stop) = desk_trades.of_the_words(args), args.bracket or (None, args.stop_loss)
             self.proposals[number] = {
-                'id': number, 'symbol': asked.symbol, 'action': args.action, 'quantity': args.quantity, 'amount': args.amount, 'currency': asked.currency, 'sec_type': asked.kind, 'exchange': '', 'limit_price': args.limit,
+                'id': number, 'symbol': asked.symbol, 'action': args.action, 'quantity': args.quantity, 'amount': args.amount, 'currency': asked.currency, 'sec_type': asked.kind, 'exchange': args.exchange or None, 'limit_price': args.limit,
                 'take_profit_price': target, 'stop_loss_price': stop, 'trailing_stop_percent': args.trailing_stop_pct, 'trailing_stop_amount': args.trailing_stop_amt, 'reasoning': args.reasoning, 'confidence': args.confidence,
                 'thesis': args.thesis, 'source': args.source, 'status': 'PENDING', 'order_ids': [], 'con_id': {'1OZ': GOLD, 'AUD': AUD, 'NVDA': NVDA}.get(asked.symbol),
                 'metadata': {'future': {'last_trade': '20270127', 'multiplier': '1'}} if asked.kind == 'FUT' else {}}
@@ -264,6 +264,20 @@ def test_a_position_that_the_risk_gate_would_refuse_is_told_what_fits(world):
     world.proposals[118]['quantity'] = 9
     ran = run('approve', '118')
     assert ran.failed and 'one position may be worth 9,200.00 CAD' in ran.text and 'At most 1 fit' in ran.text and world.proposals[118]['status'] == 'PENDING'
+
+
+def test_of_two_listings_in_one_currency_the_one_that_was_proposed_is_priced(world):
+    """META is listed on NASDAQ and in London, both in dollars. The desk had stated --exchange NASDAQ, `approve` asked for the price
+    without it, and nothing could be opened in it at all (2026-12-29)."""
+    world.ambiguous.add('NVDA')
+    run = world.desk('gold')
+    words = ('propose', 'NVDA', 'BUY', '--currency', 'USD', '--limit', '142.72', '--bracket', '150', '135', '--quantity', '10', *SAID)
+    run(*words, '--exchange', 'NASDAQ')
+    ran = run('approve', '118')
+    assert not ran.failed and world.ledger.of('trade')[0]['symbol'] == 'NVDA', ran.text
+    run(*words)
+    ran = run('approve', '119')
+    assert ran.failed and 'more than one listing' in ran.text
 
 
 def test_the_lower_one_of_the_two_limits_of_a_position_holds(world):

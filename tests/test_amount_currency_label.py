@@ -52,6 +52,7 @@ def test_a_proposal_states_the_amounts_currency_beside_the_instruments(tmp_duckd
         5000.0, 'account base currency', 'AUD')
     assert detail['trusted']['amount_currency'] == 'account base currency'
     assert detail['trusted']['currency'] == 'AUD'
+    assert detail['exchange'] == detail['trusted']['exchange'] == 'ASX'      # as it was stated: two listings can be in one currency
 
 
 def test_the_label_the_cli_prints_is_the_one_the_sdk_stores():

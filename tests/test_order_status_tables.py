@@ -164,6 +164,7 @@ CATALOGUE = {
     ('trader/strategy/auto_executor.py', 'AutoExecutor._adopt_observed_protectives'): ['finished', 'finished'],
     ('trader/strategy/auto_executor.py', 'AutoExecutor._opening_is_broker_terminal'): ['finished'],
     ('trader/strategy/auto_executor.py', 'AutoExecutor._order_is_terminal'): ['finished'],
+    ('trader/triggers/desk_trades.py', 'settle'): ['dead'],                   # an exit that ended without filling whole is waited for no more
     ('trader/trading/book.py', 'BookSubject'): ['working or uncertain'],      # _ACTIVE_STATUSES
     ('trader/trading/execution_replay.py', 'replay_execution_history'): ['finished or unknown', 'finished or unknown'],
     ('trader/trading/executioner.py', 'TradeExecutioner._coordinate_reduction'): ['finished'],
