@@ -265,7 +265,11 @@ short of gold and of AUDUSD, each within a limit of its own, and it was one bet 
 - **The gate asks, before an `approve` is started.** It is no part of the trader: what a person or
   a strategy sends, and every exit, goes as it did. An LLM cannot change the limit.
 - A `propose` without `--quantity` is sized: the most that the limit allows, and for a share or
-  a future no more than one position may be worth. More is refused, with what fits.
+  a future no more than one position may be worth. That is the lower one of two limits:
+  `max_position_pct` (with `max_position_usd`) of `position_sizing.yaml`, and
+  `max_position_size_pct` of the risk gate; to raise it, raise both. More is refused, with what
+  fits: of a share or a future when it is proposed, before anything is stored, and in every case
+  at `approve`. What may close something is not measured when it is proposed.
 - **A currency pair has a limit in value as well**, half of the account for all of them: with a stop
   of seven pips a quarter of a percent would be twice the account, and a price that opens beyond a
   stop does not ask for it.

@@ -13,7 +13,7 @@ from types import SimpleNamespace
 
 import pytest
 
-from trader.triggers import account, briefing, cli, gate, private, runner
+from trader.triggers import account, briefing, cli, desk_trades, gate, private, runner
 
 PAPER, LIVE, KEY, PASSWORD = 'DUX0000001', 'U00000002', 'k3y-of-the-vendor', '$correct"horse'
 LOGIN, APPROVER, TOKEN = 'quistlogin', 'approve-with-this', '123456'
@@ -208,7 +208,7 @@ def test_the_account_in_words(person):
         'working_orders': ['#7 SELL 10 AAA (USD, conId 1) STP stop 9 GTC (PreSubmitted)', '#8 SELL 10 BBB (FUT, multiplier 50, USD, conId 2) LMT limit 7000 (in 1/100 USD) GTC (PreSubmitted; 1 filled; 9 left)'],
         'limits': ['one position is at most 0.5% of what the account is worth: 100.00 CAD (a currency pair is not held to it)', 'while the account has lost more than 400.00 CAD today nothing is opened', '15 working orders at most',
                    '20 opening orders an hour, those of a person and of every called LLM together', '5000 CAD opened in a day at most, in the whole account; a currency pair is not refused for it, and counts', 'all positions together at most 1 times what the account is worth',
-                   'nothing is opened with a margin cushion under 10%', 'what is sized for you is at most 500.00 CAD', 'by the rules for sizes 800.00 CAD and 4 positions are left']}
+                   'nothing is opened with a margin cushion under 10%', 'by the rules for sizes 800.00 CAD and 4 positions are left']}
     assert _nothing_of(json.dumps(said)) == []
 
 
@@ -282,11 +282,28 @@ def test_a_price_whose_unit_is_not_known_says_so(person):
     assert 'stop 700 (whether in GBP or in hundredths of it is not known)' in said
 
 
+@pytest.mark.parametrize('gate, share, most, says', [
+    (0.25, 0.10, 25_000.0, ['one position is at most 10% of what the account is worth: 2,000.00 CAD (a currency pair is not held to it)']),
+    (0.10, 0.20, 25_000.0, ['one position is at most 10% of what the account is worth: 2,000.00 CAD (a currency pair is not held to it)']),
+    (0.25, 0.20, 3_000.0, ['one position is at most 20% of what the account is worth: 4,000.00 CAD (a currency pair is not held to it)',
+                           'and one position is at most 3,000.00 CAD, whatever the account is worth']),
+    (None, None, 3_000.0, ['and one position is at most 3,000.00 CAD, whatever the account is worth'])])
+def test_what_one_position_may_be_worth_is_told_as_it_is_held_to(person, gate, share, most, says):
+    """25% was told, by the risk gate, and 10% was applied, by the rule for sizes: two desks proposed twice (2026-12-29)."""
+    session = _ANSWERS['session']
+    config = {name: value for name, value in (('max_position_pct', share), ('max_position_usd', most)) if value is not None}
+    answers = {**{name: {'data': answer} for name, answer in _ANSWERS.items()}, 'session': {'data': {**session, 'config': config}},
+               'risk': {'data': [{'limit': 'max_position_size_pct', 'value': gate}] if gate is not None else [{'limit': 'max_open_orders', 'value': 5.0}]}}
+    assert [each for each in account.facts(lambda words: answers[words[0]])['limits'] if 'one position' in each] == says
+    held_to = desk_trades.read_book(lambda words: answers[words[0]]).position_most
+    assert held_to == min(20_000.0 * min(share or 1.0, gate or 1.0), most)
+
+
 def test_a_limit_of_nought_is_one(person):
     said = _facts(risk={'data': [{'limit': name, 'value': 0.0} for name in ('max_open_orders', 'max_position_size_pct', 'max_signals_per_hour', 'max_opening_orders_per_hour', 'max_daily_open_notional', 'max_daily_loss')]
                         + [{'limit': 'max_daily_open_notional_per_strategy', 'value': 200.0}]})['limits']
     assert said[:5] == ['one position is at most 0% of what the account is worth: 0.00 CAD (a currency pair is not held to it)', 'while the account has lost more than 0.00 CAD today nothing is opened', '0 working orders at most',
-                        '0 opening orders an hour, those of a person and of every called LLM together', '200 CAD opened in a day at most by one strategy, or by all called LLM and persons together; a currency pair is not refused for it, and counts'] and 'sized' in said[5]
+                        '0 opening orders an hour, those of a person and of every called LLM together', '200 CAD opened in a day at most by one strategy, or by all called LLM and persons together; a currency pair is not refused for it, and counts'] and 'by the rules for sizes' in said[5]
 
 
 def test_many_rows_are_read_whole_and_the_first_of_them_shown(person, monkeypatch):

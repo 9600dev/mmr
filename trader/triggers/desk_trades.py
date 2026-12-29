@@ -126,11 +126,11 @@ class Book(NamedTuple):
     rates: Dict[str, float]
     positions: List[Dict[str, Any]]
     orders: List[Dict[str, Any]]
-    position_most: float                     # what a share or a future may be worth, by the rules for sizes
+    position_most: float                     # what a share or a future may be worth, by the rules for sizes and by the risk gate
 
 
 def read_book(ask: Ask) -> Book:
-    names = ('session', 'account', 'portfolio', 'orders')
+    names = ('session', 'account', 'portfolio', 'orders', 'risk')
     with ThreadPoolExecutor(len(names)) as workers:
         said = dict(zip(names, workers.map(lambda name: ask([name]), names)))
     session, account = _data(said['session'], dict, 'what the account is worth'), _data(said['account'], dict, 'the cash of the account')
@@ -143,9 +143,13 @@ def read_book(ask: Ask) -> Book:
     currency = str(now.get('currency') or session.get('base_currency') or cash.get('base_currency') or '')
     if currency:
         rates[currency] = 1.0
-    share, most = _number(config.get('max_position_pct')), _number(config.get('max_position_usd'))
+    # The gate of the trader asks for its own again, whatever is read here: what cannot be read is left to it.
+    limits = said['risk'].get('data') if isinstance(said['risk'], dict) else None
+    gate = next((_number(row.get('value')) for row in (limits if isinstance(limits, list) else []) if isinstance(row, dict) and row.get('limit') == 'max_position_size_pct'), None)
+    share = min((each for each in (_number(config.get('max_position_pct')), gate) if each is not None), default=None)
+    most = _number(config.get('max_position_usd'))
     return Book(worth, currency, rates, _data(said['portfolio'], list, 'the positions'), _data(said['orders'], list, 'the working orders'),
-                min([worth * share] * (share is not None) + [most] * (most is not None), default=worth))
+                min((each for each in (None if share is None else worth * share, most) if each is not None), default=worth))
 
 
 def rate_of(currency: str, book: Book, ask: Ask) -> float:
@@ -438,6 +442,8 @@ class Budget:
                 return Judged(words, f'not even {figure(lot)} of it fits: at the stop that loses {_money(one, book.currency)} and is worth {_money(lot * price.entry * price.point, book.currency)}; '
                                      f'a trade may lose {_money(min(left, book.worth * self.a_trade_pct / 100), book.currency)} now and be worth {_money(value, book.currency)}. Choose something smaller, or leave it')
             words = [*words, '--quantity', figure(most)]
+        elif why := self._stated_too_large(asked, args):
+            return Judged(words, why)
         return Judged([*words, '--preview-fee'])
 
     def _left(self, book: Book, kind: str) -> Tuple[float, float, str]:
@@ -448,6 +454,38 @@ class Budget:
         left = book.worth * self.all_trades_pct / 100 - sum(stands.loss for _, stands in trades)
         value = book.worth * risk_budget.PAIRS_VALUE_PCT / 100 - sum(stands.value for trade, stands in trades if trade['sec_type'] == 'CASH') if kind == 'CASH' else book.position_most
         return max(0.0, left), max(0.0, value), ''
+
+    def _measured(self, asked: Asked, size: float, price: Priced, book: Book, instead: str, nothing: str) -> Tuple[float, float, str]:
+        """What it loses at its stop, what it is worth, and why that is too much: with what fits, and what to do then."""
+        loss, value = risk_budget.loss_at_stop(size, price.entry, price.stop, asked.sells, price.point), size * price.entry * price.point
+        left, value_most, why = self._left(book, asked.kind)
+        most, tolerated = book.worth * self.a_trade_pct / 100, 1.02                    # the rate and the worth of the account have moved since it was sized
+        if why or loss <= min(most, left) * tolerated and value <= value_most * tolerated:
+            return loss, value, why
+        fits = 0.0 if not price.stop and asked.sells else risk_budget.largest_quantity(
+            min(most, left), value_most, price.entry, price.stop, asked.sells, price.point, 1000.0 if asked.kind == 'CASH' else 1.0)
+        loses = 'without a stop there is no end to what it can lose' if loss == math.inf else f'it would lose {_money(loss, book.currency)} at its stop' if price.stop is not None else f'without a stop it can lose all of it, {_money(loss, book.currency)}'
+        limit = f'a trade may lose {_money(most, book.currency)} ({self.a_trade_pct:g}% of the account)' if most <= left else \
+            f'{_money(left, book.currency)} are left of the {self.all_trades_pct:g}% that all open trades of called LLMs may lose together'
+        if loss <= min(most, left) * tolerated:              # then it is its size
+            loses, limit = f'it is worth {_money(value, book.currency)}', f'{_money(value_most, book.currency)} are left for currency pairs ({risk_budget.PAIRS_VALUE_PCT:g}% of the account)' if asked.kind == 'CASH' else \
+                f'one position may be worth {_money(value_most, book.currency)}'
+        return loss, value, f'{loses}, and {limit}. ' + (f'At most {figure(fits)} fit: {instead}' if fits else f'Nothing of it fits now{nothing}')
+
+    def _stated_too_large(self, asked: Asked, args: Any) -> str:
+        """Of an opening whose size is stated: what `approve` would say of it, before it is stored. Three desks of 2026-12-29 were each
+        refused their first size there, and needed three steps more. What cannot be read here is left to `approve`, and so is what may
+        close something, whatever currency was stated for it; of a pair and of an option that is not known before."""
+        if asked.kind == 'CASH' or asked.kind in _OPTIONS:
+            return ''
+        with contextlib.suppress(ValueError):
+            book = read_book(self.ask)
+            if any((row.get('symbol'), row.get('secType')) == (asked.symbol, asked.kind) and (_number(row.get('position')) or 0.0) * (1 if asked.sells else -1) > 0 for row in book.positions):
+                return ''
+            price = priced(asked, book, self.ask)
+            size = args.quantity if args.quantity is not None else args.amount / (price.entry * price.point)
+            return self._measured(asked, size, price, book, 'nothing is stored, propose that', ', and nothing is stored')[2] if size and size > 0 else ''
+        return ''
 
     def _approval(self, args: Any, words: List[str]) -> Judged:
         if getattr(args, 'all', False) or args.proposal_id is None:
@@ -477,21 +515,9 @@ class Budget:
             if not amount:
                 return Judged(words, 'it states no size: propose it anew with --quantity, or without one and with a stop, and it is sized')
             size = amount / (price.entry * price.point)
-        loss, value = risk_budget.loss_at_stop(size, price.entry, price.stop, asked.sells, price.point), size * price.entry * price.point
-        left, value_most, why = self._left(book, asked.kind)
+        loss, value, why = self._measured(asked, size, price, book, 'reject this one and propose that', ': reject it')
         if why:
             return Judged(words, why)
-        most, tolerated = book.worth * self.a_trade_pct / 100, 1.02                    # the rate and the worth of the account have moved since it was sized
-        if loss > min(most, left) * tolerated or value > value_most * tolerated:
-            fits = 0.0 if not price.stop and asked.sells else risk_budget.largest_quantity(
-                min(most, left), value_most, price.entry, price.stop, asked.sells, price.point, 1000.0 if asked.kind == 'CASH' else 1.0)
-            loses = 'without a stop there is no end to what it can lose' if loss == math.inf else f'it would lose {_money(loss, book.currency)} at its stop' if price.stop is not None else f'without a stop it can lose all of it, {_money(loss, book.currency)}'
-            limit = f'a trade may lose {_money(most, book.currency)} ({self.a_trade_pct:g}% of the account)' if most <= left else \
-                f'{_money(left, book.currency)} are left of the {self.all_trades_pct:g}% that all open trades of called LLMs may lose together'
-            if loss <= min(most, left) * tolerated:          # then it is its size
-                loses, limit = f'it is worth {_money(value, book.currency)}', f'{_money(value_most, book.currency)} are left for currency pairs ({risk_budget.PAIRS_VALUE_PCT:g}% of the account)' if asked.kind == 'CASH' else \
-                    f'one position may be worth {_money(value_most, book.currency)}'
-            return Judged(words, f'{loses}, and {limit}. ' + (f'At most {figure(fits)} fit: reject this one and propose that' if fits else 'Nothing of it fits now: reject it'))
         contract = f'{asked.pair}' if asked.kind == 'CASH' else ' '.join(filter(None, [asked.symbol, asked.month, asked.kind if asked.kind != 'STK' else '']))
         return Judged(words, line={
             'kind': 'trade', **line, 'symbol': asked.symbol, 'contract': contract, 'sec_type': asked.kind, 'currency': price.currency, 'quantity': size, 'entry': price.entry, 'stop': price.stop,

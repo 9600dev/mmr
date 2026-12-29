@@ -24,7 +24,7 @@ class World:
         self.now, self.positions, self.orders, self.proposals, self.trades, self.sent, self.broken = 1_798_400_000.0, [], [], {}, [], [], set()
         self.quotes = {'1OZ': {'conId': GOLD, 'bid': 3624.0, 'ask': 3624.25, 'currency': 'USD'}, 'NVDA': {'conId': NVDA, 'bid': 142.7, 'ask': 142.72, 'currency': 'USD'},
                        'AUDUSD': {'bid': 0.64967, 'ask': 0.6497}, 'USDJPY': {'bid': 162.0, 'ask': 162.02}}
-        self.number, self.fees = 9000, {}
+        self.number, self.fees, self.gate_share = 9000, {}, 0.25
 
     def ask(self, words):
         what = words[0] if words[0] != 'proposals' else f'proposals {words[2]}'
@@ -32,6 +32,7 @@ class World:
             return {'success': False, 'message': 'the database is busy'}
         return {'session': lambda: {'data': {'portfolio': {'net_liquidation': 92_000.0, 'currency': 'CAD'}, 'config': {'max_position_pct': 0.1, 'max_position_usd': 25_000.0}}},
                 'account': lambda: {'data': {'cash': {'base_currency': 'CAD', 'currencies': {'USD': {'cash': -45.0, 'exchange_rate': 1.4354}, 'CAD': {'cash': 1e5, 'exchange_rate': 1.0}}}}},
+                'risk': lambda: {'data': [{'limit': 'max_open_orders', 'value': 15.0}, {'limit': 'max_position_size_pct', 'value': self.gate_share}]},
                 'portfolio': lambda: {'data': self.positions}, 'orders': lambda: {'data': self.orders}, 'trades': lambda: {'data': self.trades},
                 'snapshot': lambda: {'data': self.quotes[words[1]]}, 'resolve': lambda: {'data': [{'conId': GOLD, 'multiplier': '1'}, {'conId': 9, 'multiplier': '100'}]}, 'forex': lambda: {'data': self.quotes[words[2]]},
                 'fees': lambda: {'data': [{'order_id': int(number), **self.fees.get(int(number), {'quantity': 0.0, 'fees': {}})} for number in words[1:]]},
@@ -140,7 +141,9 @@ def test_what_all_desks_can_lose_together_is_one_limit(world):
         assert not run('approve', str(118 + len(world.ledger.of('trade')))).failed
     ran = c(*words)
     assert not ran.failed and world.proposals[120]['quantity'] == 1                  # what is left of the half percent
-    c(*words, '--quantity', '20')
+    assert 'nothing is stored' in c(*words, '--quantity', '20').text
+    c(*words, '--quantity', '1')
+    world.proposals[121]['quantity'] = 20
     refused = c('approve', '121')
     assert refused.failed and '0.5%' in refused.text and 'At most 1 fit' in refused.text and world.sent[-1][0] == 'propose'
 
@@ -148,8 +151,25 @@ def test_what_all_desks_can_lose_together_is_one_limit(world):
 def test_a_trade_beyond_a_quarter_of_a_percent_is_refused_with_what_fits(world):
     run = world.desk('gold')
     run('propose', 'NVDA', 'BUY', '--currency', 'USD', '--limit', '142.72', '--bracket', '150', '135', '--quantity', '100', *SAID)
+    assert world.sent == []
+    world.broken.add('snapshot')                             # not to be measured then
+    run('propose', 'NVDA', 'BUY', '--currency', 'USD', '--limit', '142.72', '--bracket', '150', '135', '--quantity', '100', *SAID)
+    world.broken.clear()
     ran = run('approve', '118')
-    assert ran.failed and '0.25% of the account' in ran.text and 'At most 20 fit' in ran.text and world.ledger.lines() == []
+    assert ran.failed and '0.25% of the account' in ran.text and 'At most 20 fit' in ran.text and 'reject this one' in ran.text and world.ledger.lines() == []
+
+
+@pytest.mark.parametrize('row, stated, stored', [
+    ({'symbol': 'NVDA', 'conId': NVDA, 'secType': 'STK', 'currency': 'USD', 'position': -100.0}, [], True),                    # it may close them: `approve` says what of it does
+    ({'symbol': 'NVDA', 'conId': NVDA, 'secType': 'STK', 'currency': 'USD', 'position': 100.0}, [], False),
+    ({'symbol': 'NVDA', 'conId': 1, 'secType': 'FUT', 'currency': 'USD', 'position': -100.0}, [], False),
+    (None, ['--amount', '30000'], False), (None, ['--amount', '3000'], True)])
+def test_a_stated_size_is_measured_before_it_is_stored(world, row, stated, stored):
+    """Three desks proposed 90, 17 and 4, were told at `approve` that 45, 8 and 3 fit, and rejected and proposed anew (2026-12-29)."""
+    world.positions = [row] if row else []
+    ran = world.desk('gold')('propose', 'NVDA', 'BUY', '--currency', 'USD', '--limit', '142.72', '--bracket', '150', '135', *(stated or ['--quantity', '100']), *SAID)
+    assert ran.failed is not stored and bool(world.sent) is stored, ran.text
+    assert stored or 'nothing is stored' in ran.text
 
 
 @pytest.mark.parametrize('left_out, says', [('--confidence', '--confidence'), ('--thesis', '--thesis'), ('--reasoning', '--reasoning')])
@@ -217,9 +237,27 @@ def test_a_pair_is_the_same_one_however_the_proposal_keeps_it(world, stated):
 def test_a_position_that_the_risk_gate_would_refuse_is_told_what_fits(world):
     """Nine ounces of gold lost little enough at the stop and were half of the account: the gate let them by, and the proposal was used up."""
     run = world.desk('gold')
-    run('propose', '1OZ', 'SELL', *GOLD_WORDS, '--limit', '3624', '--bracket', '3601', '3634', '--quantity', '9', *SAID)
+    ran = run('propose', '1OZ', 'SELL', *GOLD_WORDS, '--limit', '3624', '--bracket', '3601', '3634', '--quantity', '9', *SAID)
+    assert ran.failed and 'At most 1 fit: nothing is stored, propose that' in ran.text and world.sent == []
+    run('propose', '1OZ', 'SELL', *GOLD_WORDS, '--limit', '3624', '--bracket', '3601', '3634', '--quantity', '1', *SAID)
+    world.proposals[118]['quantity'] = 9
     ran = run('approve', '118')
     assert ran.failed and 'one position may be worth 9,200.00 CAD' in ran.text and 'At most 1 fit' in ran.text and world.proposals[118]['status'] == 'PENDING'
+
+
+def test_the_lower_one_of_the_two_limits_of_a_position_holds(world):
+    """The rule for sizes said 10% and the risk gate less: what was sized by the first was refused by the second, and the proposal used up."""
+    world.gate_share = 0.06                                  # 5,520.00 CAD: one ounce is worth 5,202 of them
+    run = world.desk('gold')
+    assert desk_trades.read_book(world.ask).position_most == pytest.approx(5_520.0)
+    ran = run('propose', '1OZ', 'SELL', *GOLD_WORDS, '--limit', '3624', '--bracket', '3601', '3634', '--quantity', '2', *SAID)
+    assert ran.failed and 'At most 1 fit: nothing is stored, propose that' in ran.text and world.sent == []
+    run('propose', '1OZ', 'SELL', *GOLD_WORDS, '--limit', '3624', '--bracket', '3601', '3634', '--quantity', '1', *SAID)
+    world.proposals[118]['quantity'] = 2
+    ran = run('approve', '118')
+    assert ran.failed and 'one position may be worth 5,520.00 CAD' in ran.text and 'At most 1 fit' in ran.text
+    world.broken.add('risk')                                 # it cannot be read: the trader asks for its own again
+    assert desk_trades.read_book(world.ask).position_most == pytest.approx(9_200.0)
 
 
 def test_a_trade_is_told_at_the_price_of_its_fill(world):

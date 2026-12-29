@@ -113,9 +113,11 @@ def _limits(stated: Dict[Any, Any], session: Dict[str, Any], currency: Any) -> L
     """In words: what the risk gate refuses, and then what is left by the rules for sizes."""
     config, capacity, now = (session.get(name) if isinstance(session.get(name), dict) else {} for name in ('config', 'capacity', 'portfolio'))
     worth, said, known = now.get('net_liquidation'), [], {name: value for name, value in stated.items() if _number(value)}
-    if 'max_position_size_pct' in known:
-        share = known['max_position_size_pct']
-        said.append(f'one position is at most {_share(share)} of what the account is worth' + (f': {_money(worth * share, currency)}' if _number(worth) else '') + ' (a currency pair is not held to it)')
+    # Two rules hold for it, the risk gate's and the one for sizes (`desk_trades.Book.position_most`): of 25% and 10% the first alone was
+    # told, and two desks had what they proposed refused by the second (2026-12-29).
+    shares = [share for share in (known.get('max_position_size_pct'), config.get('max_position_pct')) if _number(share)]
+    if shares:
+        said.append(f'one position is at most {_share(min(shares))} of what the account is worth' + (f': {_money(worth * min(shares), currency)}' if _number(worth) else '') + ' (a currency pair is not held to it)')
     counts = ('max_open_orders', 'max_signals_per_hour')     # of these a nought is a limit, of the others it is none
     for name, words in (
             ('max_daily_loss', f'while the account has lost more than {_money(known.get("max_daily_loss"), currency)} today nothing is opened'),
@@ -127,8 +129,8 @@ def _limits(stated: Dict[Any, Any], session: Dict[str, Any], currency: Any) -> L
             said.append(words.format(figure(known[name])))
     if known.get('min_margin_cushion'):
         said.append(f'nothing is opened with a margin cushion under {_share(known["min_margin_cushion"])}')
-    if _number(config.get('max_position_usd')):
-        said.append(f'what is sized for you is at most {_money(config["max_position_usd"], currency)}')
+    if _number(config.get('max_position_usd')) and not (shares and _number(worth) and worth * min(shares) <= config['max_position_usd']):
+        said.append(f'and one position is at most {_money(config["max_position_usd"], currency)}, whatever the account is worth')
     if _number(capacity.get('remaining_usd')) and _number(capacity.get('remaining_positions')):
         said.append(f'by the rules for sizes {_money(capacity["remaining_usd"], currency)} and {_figure(capacity["remaining_positions"])} positions are left')
     return said
