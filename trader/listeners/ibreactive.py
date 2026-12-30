@@ -594,9 +594,14 @@ class IBAIORx():
                     if delayed:
                         self._live_again(at_once=True)      # the bracket's close: back to live
             except Exception as ex:
-                logging.warning('10197 resubscribe failed for %s: %s',
+                logging.warning('the stream of %s could not be asked for again: %s',
                                 getattr(c, 'symbol', c), ex)
         return len(contracts)
+
+    def renew_streams(self) -> int:
+        """Every stream cancelled and asked for again, behind whatever an order asks for (``Trader._ask_for_the_streams_anew``)."""
+        with asked_for(MANY):
+            return self._resubscribe_market_data()
 
     # IB looks at the market-data type when it SERVES a request, not when the request arrives: 0.3 s later for one,
     # 0.8 s for the last of three (paper gateway, 2026-12-23). The type was put back to live in the same breath, so

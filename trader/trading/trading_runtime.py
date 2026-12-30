@@ -2042,12 +2042,42 @@ class Trader():
     def _on_farm_ok(self, code: int, message: str) -> None:
         """A farm's broken spell is over (2104 / 2106 / 2107 / 2158)."""
         self._farm_epoch().note(int(code), str(message or ''), time.monotonic())
+        self._note_an_outage(int(code), str(message or ''))
         watch = getattr(self, '_gateway_watch', None)
         if watch is not None and int(code) in (2104, 2106, 2158):     # OK - "inactive" is not a sign of life
             watch.farm_ok(getattr(getattr(self, 'client', None), 'ib', None), time.monotonic())
             seen = getattr(self, '_gateway_observation', None)
             if seen is not None and seen.statement.state == gateway_recovery.LOST:
                 self._publish_gateway_state()     # the count starts again: say so now, not at the next pulse
+
+    def _note_an_outage(self, code: int, message: str) -> None:
+        """After an outage the streams are asked for anew (``ib_farms.StreamsOwed``): they had trades and no quotes. Never raises."""
+        try:
+            ib = self.client.ib
+            if self.__dict__.get('_streams_owed', (None, None))[0] is not ib:
+                self._streams_owed = (ib, ib_farms.StreamsOwed())
+            if not self._streams_owed[1].note(code, message):
+                return
+            try:
+                loop = asyncio.get_running_loop()
+            except RuntimeError:                # what IB says is told on its loop; a caller without one has no streams
+                return
+            if (waits := self.__dict__.pop('_streams_wait', None)) is not None:
+                waits.cancel()
+            self._streams_wait = loop.call_later(ib_farms.StreamsOwed.QUIET_S, self._ask_for_the_streams_anew, ib)
+        except Exception as ex:
+            logging.warning('whether the market data streams have to be asked for anew could not be told (IB message %s): %s', code, _named(ex))
+
+    def _ask_for_the_streams_anew(self, ib: Any) -> None:
+        try:
+            if self.client.ib is not ib or ib.isConnected() is not True or self._ib_upstream_connected is not True:
+                return                          # a connection of its own has streams of its own; and what is cut again says so when it is back
+            self._streams_owed[1].asked()
+            count = self.client.renew_streams()
+            logging.info('asked IB anew for %d market data streams after an outage: those that it had left open tell of trades, and no longer of bid and ask', count)
+        except Exception as ex:
+            logging.error('the market data streams could not be asked for anew after an outage (%s): the bid and ask of what is held can be those of '
+                          'before it, until trader_service is restarted', _named(ex))
 
     def _on_ib_error(self, error: IBAIORxError):
         """Track IB upstream connectivity from error codes.
@@ -2076,6 +2106,7 @@ class Trader():
         # First: what an older connection was told is not this one's.
         farms = self._farm_epoch()
         watch = getattr(self, '_gateway_watch', None)
+        self._note_an_outage(code, str(msg or ''))
 
         if code == 1100:
             if watch is not None:

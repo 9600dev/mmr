@@ -686,3 +686,35 @@ def test_mmr_propose_says_it_where_the_proposal_is_made(a_minimum_the_wide_quote
     assert 'State a quantity or an amount' in for_the_option and 'mmr close' in for_the_option
     assert ('NOT SIZED' in for_the_option) is (not json_mode)
     assert 'State a quantity' not in for_the_stock and 'NOT SIZED' not in for_the_stock
+
+
+# --------------------------------------------------------------------------
+# 8. Exits on the wrong side of its own price are said, and not refused (2026-12-30)
+# --------------------------------------------------------------------------
+
+@pytest.mark.parametrize('take_profit, stop, wrong', [(0.5, 0.4, 'take_profit_price'), (1.5, 1.2, 'stop_loss_price'), (1.5, 0.5, None)])
+@pytest.mark.parametrize('name', ['a future', 'a pair'])
+def test_exits_on_the_wrong_side_are_a_note_of_what_approve_will_say(desk, name, take_profit, stop, wrong):
+    """`propose AUDUSD BUY --market --bracket 0.64 0.63` with the pair at 0.647 was stored without a word: the quote that its exits
+    were held against was asked for as that of a share called AUDUSD. A refusal is not the repair: it met what closes a position
+    that could not be read (BUG-99)."""
+    from trader.trading.proposal import ExecutionSpec
+    instrument, namesake, price = NOT_STOCKS[name]
+    spec = ExecutionSpec(order_type='MARKET', exit_type='BRACKET', take_profit_price=price * take_profit, stop_loss_price=price * stop)
+    number, _leverage, quote = desk.sdk.propose(instrument.symbol, 'BUY', quantity=2.0, execution=spec, sec_type=instrument.sec_type,
+                                                metadata={'con_id': instrument.con_id}, currency=instrument.currency, own_quote=True)
+    assert number and quote['last'] == price
+    assert [said.split()[0] for said in desk.sdk.approve_will_refuse] == ([wrong] if wrong else [])
+    note = mmr_cli._exits_note(desk.sdk)
+    assert (note is None) if wrong is None else note.startswith('`approve` refuses this if it opens a position: ') and wrong in note
+    assert _quoted(desk.rpc) == [(instrument.con_id, instrument.sec_type)], 'one quote, its own: none of the share that has its symbol, and none more than before'
+
+
+def test_what_the_last_proposal_was_told_is_not_said_of_the_next(desk):
+    from trader.trading.proposal import ExecutionSpec
+    wrong = ExecutionSpec(order_type='MARKET', exit_type='STOP_LOSS', stop_loss_price=2.0)
+    ask = dict(quantity=2.0, sec_type='CASH', metadata={'con_id': EURGBP.con_id}, currency='GBP', own_quote=True)
+    desk.sdk.propose('EUR', 'BUY', execution=wrong, **ask)
+    assert desk.sdk.approve_will_refuse
+    desk.sdk.propose('EUR', 'BUY', execution=ExecutionSpec(), **ask)
+    assert desk.sdk.approve_will_refuse == [] and mmr_cli._exits_note(desk.sdk) is None and mmr_cli._exits_note(SimpleNamespace()) is None

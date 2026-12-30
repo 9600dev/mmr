@@ -3148,6 +3148,7 @@ class MMR:
         # Of this proposal, for what the screen says of it; no order reads them.
         self.currency_without_a_rate, self.pairs_that_price_it, self.held_at_the_proposal, self.no_quote_at_the_proposal = '', (), None, ''
         self.prices_ib_refuses: Optional[Dict[float, Between]] = None
+        self.approve_will_refuse: List[str] = []
         # Refuse a malformed proposal at the door rather than at approval
         # (2026-11-05: `propose F BUY --quantity -5` and an unresolvable symbol
         # were both stored PENDING; only approve refused them).
@@ -3410,8 +3411,13 @@ class MMR:
                 # A MARKET entry has no price of its own; judge its legs against
                 # the current quote when there is one (the snapshot is reused
                 # below, so this costs nothing extra). No quote = no judgement.
+                # With ``own_quote`` it is no share, and none is asked for by its
+                # symbol. Its own quote is read when it is stored (below), and
+                # what that says of the legs is a note: an order that closes
+                # what this read of the positions does not show is neither
+                # refused for them nor made to wait (BUG-99).
                 try:
-                    if _cached_snap is None:
+                    if _cached_snap is None and not own_quote:
                         _cached_snap = self.snapshot(symbol, exchange=exchange, currency=currency)
                     _reference = self._reference_price(_cached_snap)
                 except Exception as ex:
@@ -3503,6 +3509,8 @@ class MMR:
                     'time': str(snap.get('time', '')),
                 }
                 self._proposal_store().update_metadata(proposal_id, {'snapshot': snapshot_info})
+                if own_quote and opens and spec.order_type == 'MARKET' and spec.exit_type != 'NONE':
+                    self.approve_will_refuse = spec.validate(action=str(action).upper(), reference_price=self._reference_price(snap))
 
             _pin = metadata.get('con_id') or metadata.get('conId')
             if _pin and (spec.order_type == 'LIMIT' or spec.exit_type != 'NONE') and (opens or snap is not None and not self._entry_reduces_position(_pin, action)):

@@ -142,3 +142,35 @@ class FarmStatus:
             self._alerted = False
             return 'back'
         return None
+
+
+class StreamsOwed:
+    """Whether the market data streams of ONE gateway connection have to be asked for anew: after an outage, once.
+
+    "Connectivity ... has been restored - data maintained" (1102) holds for the trades and not for the quotes. Measured on the
+    paper gateway on 2026-12-30: it lost IBKR for two minutes at 06:47, and at 09:50 every stream that had been open told of new
+    trades and of the bid and the ask of 06:46. CAT stood at 585.31 to 586.70 and was traded at 574.75. The gateway has ONE
+    line to IBKR for an instrument, whoever reads it: a new request beside the old one, on a connection of its own, was given
+    no quote either. When the old request was cancelled, the next one had bid and ask within a second, also when it was made in
+    the same breath; two names that were left as they were still had none.
+    """
+    QUIET_S = 10.0                              # after the last word on it: the farms come back one after the other, for a minute
+
+    def __init__(self) -> None:
+        self._lost: set = set()                 # the market data farms that were broken; '' is all of them
+        self._back = False
+
+    def note(self, code: int, message: str) -> bool:
+        """True: (re)start the wait of ``QUIET_S``, at the end of which the streams are asked for."""
+        if code == 1101:                        # data lost: the connection is made anew, and every stream with it
+            self.asked()
+        elif code == 1100 or code == MARKET_DATA:
+            self._lost.add('' if code == 1100 else farm_name(message))
+        elif code == 1102 or code == 2104:      # not 2108: nobody needs what is inactive
+            self._back = self._back or bool(self._lost) and (code == 1102 or '' in self._lost or farm_name(message) in self._lost)
+        else:
+            return False
+        return self._back
+
+    def asked(self) -> None:
+        self._lost, self._back = set(), False

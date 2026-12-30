@@ -766,6 +766,7 @@ follow the newest session file and switch automatically after a restart.
 | all ERROR+ from any named logger | `errors.log` (plus the service file) |
 | scheduled jobs: last result of each, missed runs, scheduler heartbeat | `pycron_status.json` (read by `monitor_health.sh`); full output in `pycron_cron.log` |
 | ib_async internals (incl. G5's harmless `KeyError: 81` decoder noise) | console + `logs/debug.log` only |
+| `asked IB anew for N market data streams after an outage`: ten seconds after IBKR is back. Before it, bid and ask of what is streamed can be those of before the outage | `trader_service_<ts>.log` |
 | 10197 competing live session: first per outage at ERROR, per-contract repeats at WARNING, then `market data still dark ... re-requested N` / `RECOVERED` | `trader_service_<ts>.log` (`ibreactivex`); only the first reaches `errors.log` |
 | everything at DEBUG and above, one cross-session file | `logs/debug.log` (not session-stamped; rotates in place) |
 | what an `mmr` command or the prompt logged at WARNING or above (for example `mmr approve`'s `order(s) ... were submitted, but the proposal is ..., not APPROVED`), each line labelled `[mmr <command> pid=N]` | `logs/cli.log` (not session-stamped; rotates in place). The monitors do not read it, and a command writes no service-named file |

@@ -4816,6 +4816,13 @@ def _price_step_note(mmr, typed: str, error, limit=None) -> Optional[str]:
     return f'the smallest price step of {typed} is {figure_in_full(step)}'
 
 
+def _exits_note(mmr) -> Optional[str]:
+    """Of a pair or a future at the market with a stop or a target on the wrong side of its price. Said and not refused, as for a share: what
+    closes a position that could not be read has to get through (BUG-99), and its exits are then left out."""
+    wrong = getattr(mmr, 'approve_will_refuse', None)
+    return f'`approve` refuses this if it opens a position: {"; ".join(wrong)}' if isinstance(wrong, list) and wrong else None
+
+
 def _refused_by_its_lot_or_step(mmr, args, spec) -> List[str]:
     """What IB will refuse at the approval, said when it is proposed: a size that is no whole lot (100 shares in Tokyo), a price between two steps.
     By the listing that the command resolved, IBKR's schedule of its price steps and what is in the proposal's execution; nothing is stopped here
@@ -5493,7 +5500,7 @@ def _handle_propose(mmr: MMR, args: argparse.Namespace):
             result['quantity_unit'] = 'contracts'
         if group_warning:
             result['group_warning'] = group_warning
-        notes = _stated_and_not_used(args) + [note for note in (_price_unit_note(mmr, args.symbol), _not_permitted_note(mmr, args), _no_quote_note(mmr), _not_held_note(mmr, args)) if note] + _refused_by_its_lot_or_step(mmr, args, spec)
+        notes = _stated_and_not_used(args) + [note for note in (_price_unit_note(mmr, args.symbol), _not_permitted_note(mmr, args), _no_quote_note(mmr), _not_held_note(mmr, args), _exits_note(mmr)) if note] + _refused_by_its_lot_or_step(mmr, args, spec)
         print(_json_dumps({"data": result, "title": f"Proposal #{proposal_id}",
                            **({'notes': notes} if notes else {})}))
         return
@@ -5517,7 +5524,7 @@ def _handle_propose(mmr: MMR, args: argparse.Namespace):
         _print_words(_fee_in_words(mmr.fee_preview_of(proposal_id)), 'dim')
     for note in _stated_and_not_used(args) + [_price_unit_note(mmr, args.symbol),
                                               _which_future_note(mmr, args.symbol, getattr(args, 'expiration', None)),
-                                              _not_permitted_note(mmr, args), _no_quote_note(mmr), _not_held_note(mmr, args),
+                                              _not_permitted_note(mmr, args), _no_quote_note(mmr), _not_held_note(mmr, args), _exits_note(mmr),
                                               *_refused_by_its_lot_or_step(mmr, args, spec)]:
         if note:
             _print_words(f'note: {note}', 'yellow')

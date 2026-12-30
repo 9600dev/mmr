@@ -176,7 +176,7 @@ def test_a_bracket_that_cannot_be_opened_is_a_warning_and_the_other_streams_are_
         wire.settle()
     assert written(session, mark) == [('cancel',), ('cancel',), ('stream', AAPL.conId)]
     assert [record.getMessage() for record in caplog.records if record.levelno == logging.WARNING] == [
-        '10197 resubscribe failed for BHP: the type message could not be written']
+        'the stream of BHP could not be asked for again: the type message could not be written']
 
 
 # --------------------------------------------------------------------------- the record
