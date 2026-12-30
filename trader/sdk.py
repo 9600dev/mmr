@@ -8161,10 +8161,10 @@ class MMR:
             answer = self._twelvedata_client.quote(symbol=','.join(str(e.get('symbol')) for e in night)).as_json()
         except Exception as ex:
             answer, why = {}, f'their quotes could not be read ({type(ex).__name__})'
-        quotes = {answer['symbol']: answer} if isinstance(answer, dict) and 'symbol' in answer else answer
+        quotes: dict[Any, Any] = {} if not isinstance(answer, dict) else {answer['symbol']: answer} if 'symbol' in answer else answer
 
         def as_it_is_now(e: dict) -> Optional[dict]:
-            quote = quotes.get(e.get('symbol')) if isinstance(quotes, dict) else None
+            quote = quotes.get(e.get('symbol')) or {}
             try:
                 traded = dt.datetime.fromtimestamp(float(quote['last_quote_at']), ZoneInfo('America/New_York'))
                 if traded.replace(tzinfo=None) <= dt.datetime.fromisoformat(e['datetime']):

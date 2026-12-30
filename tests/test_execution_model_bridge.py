@@ -2451,9 +2451,11 @@ def test_what_a_bridge_reaches_of_the_sdk_is_reviewed_and_so_is_every_clock_it_r
         'MMR._to_base', 'MMR._record_request', 'MMR._price_magnifier_of', 'MMR._an_opening_at_no_price',
         'MMR._lost_final_transition',
         'MMR._rates_of_an_opening', 'MMR._fx_rates', 'MMR.execution_snapshot', 'MMR.resolve',
-        'MMR._dedupe_venue_duplicates', '_terms_of', 'pair_in_words', 'market_in_words', 'MMR._listing_text',
+        'MMR._dedupe_venue_duplicates', '_terms_of', 'pair_in_words', 'market_in_words', 'MMR._how_the_first_is_named', 'MMR._listing_text',
         '_cut_of', 'price_magnifier', 'MMR.step_words', 'MMR.opening_rate', 'MMR._refuse_numeric_symbol_that_is_a_conid', '_dashed',
         'figure_in_full')
+    # (`_how_the_first_is_named`: which options name the first of several listings, in the refusal of a ticker that is more
+    # than one: 2026-12-30. Words, made of the rows that were found. No clock.)
     # (`_an_opening_at_no_price`, `step_words` and `figure_in_full`: an opening for which `propose` noted a price that its
     # exchange does not have is not sent, and is told the nearest ones: 2026-12-28. Asked of the proposal alone. No clock.)
     # (`_rates_of_an_opening` and `opening_rate`: what an approved amount in a currency the account holds none of is
